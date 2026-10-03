@@ -8,3 +8,5 @@ apt-get autoclean -y;
 apt-get autoremove -y;
 deborphan | xargs apt-get -y remove --purge;
 deborphan --guess-data | xargs apt-get -y remove --purge;
+apt upgrade -o APT::Get::Always-Include-Phased-Updates=true
+apt dist-upgrade -o APT::Get::Always-Include-Phased-Updates=true
