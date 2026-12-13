@@ -1,4 +1,15 @@
-# Structural target only. Replace or extend with implementation targets.
+# Requirements: DEV-005
+# Cargo package vop-domain (shared/domain). Third-party crates come from Cargo.toml through
+# all_crate_deps(); only workspace path dependencies are listed here.
+
+load("//bazel/rules:vop_rust.bzl", "vop_rust_crate")
+
+vop_rust_crate(
+    package_name = "vop-domain",
+    crate_name = "vop_domain",
+)
+
+# Structural target kept for //:skeleton.
 filegroup(
     name = "skeleton",
     srcs = glob(["README.md", "src/**/*.rs"], exclude = ["BUILD.bazel"]),

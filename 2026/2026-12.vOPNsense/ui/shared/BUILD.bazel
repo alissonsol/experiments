@@ -1,4 +1,28 @@
-# Structural target only. Replace or extend with implementation targets.
+# Requirements: DEV-005, GUI-001
+# Shared TypeScript GUI code (tabs, store, components, transport interface),
+# imported by both frontend entries (ui/web, ui/native/src-ui). Built only as
+# part of their pnpm/esbuild bundles; :sources lets their Bazel genrules
+# (//ui/web:dist, //ui/native:frontend_dist) rebuild when it changes.
+
+filegroup(
+    name = "sources",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "node_modules/**",
+            "dist/**",
+            "coverage/**",
+        ],
+        allow_empty = True,
+    ),
+    visibility = [
+        "//ui/native:__pkg__",
+        "//ui/web:__pkg__",
+    ],
+)
+
+# Structural target kept for //:skeleton.
 filegroup(
     name = "skeleton",
     srcs = glob(["README.md", "src/**/*.rs"], exclude = ["BUILD.bazel"]),

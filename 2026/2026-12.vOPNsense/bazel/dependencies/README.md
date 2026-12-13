@@ -1,3 +1,14 @@
 # Dependencies
 
-Reserve for dependency resolution and lock management. Bzlmod external dependencies belong in the root `MODULE.bazel` (or reviewed extensions); commit the generated `MODULE.bazel.lock` and appropriate Rust dependency lock information once selected. No external libraries, registries or versions have been selected yet. Support the specification's latest-compatible and exact-version rebuild modes.
+Exact version records, written by `build.sh` in resolve mode and used
+unchanged by `build.sh --locked`:
+
+* `toolchains.MODULE.bazel` — Rust toolchain (version + archive SHA-256s) and
+  the FreeBSD guest sysroot (`base.txz` URL + SHA-256); included by the root
+  `MODULE.bazel`.
+* `versions.bzl` — product version, Bazel, Rust, FreeBSD release and
+  `base.txz` SHA-256 (also shipped as `versions.json` in each release).
+
+Other locks live at the root: `Cargo.lock`, `MODULE.bazel.lock` (includes the
+crate_universe pin), `rust-toolchain.toml`, `.bazelversion` and, once the
+frontend exists, `pnpm-lock.yaml`.

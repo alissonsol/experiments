@@ -1,7 +1,42 @@
-# Initial Bzlmod module. No external dependency or toolchain is selected yet.
-# Add versioned Rust/Bazel dependencies and commit the generated lockfile
-# when the implementation baseline has been qualified.
+# Requirements: DEV-001, DEV-005
+# vOPNsense Bazel module (Bzlmod). Bazel is the authoritative build and test
+# system (DEV-005). Rust crates come from the root Cargo workspace through
+# crate_universe; versions of the Rust toolchain and the FreeBSD sysroot are
+# kept in bazel/dependencies/toolchains.MODULE.bazel, which build.sh rewrites in
+# resolve mode and leaves untouched in --locked mode. MODULE.bazel.lock is
+# committed and enforced with --lockfile_mode=error in --locked builds.
 module(
     name = "vopnsense",
-    version = "0.0.0",
+    version = "0.1.0",
 )
+
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "rules_cc", version = "0.2.30")
+bazel_dep(name = "rules_shell", version = "0.10.0")
+bazel_dep(name = "rules_pkg", version = "1.4.0")
+bazel_dep(name = "rules_rust", version = "0.75.0")
+
+# Rust toolchains (Linux host + FreeBSD guest target) and the FreeBSD sysroot.
+include("//bazel/dependencies:toolchains.MODULE.bazel")
+
+# Absolute source path, for Cargo-compatible CARGO_MANIFEST_DIR in tests.
+workspace_info = use_repo_rule("//bazel/rules:workspace_info.bzl", "workspace_info")
+
+workspace_info(name = "vop_workspace_info")
+
+# Third-party crates: the root Cargo workspace is the single source of truth.
+# BUILD files use all_crate_deps() from @crates//:defs.bzl, so they stay stable
+# when crate sources or Cargo.toml dependency lists change.
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    # Member manifests are discovered from the workspace root manifest.
+    manifests = ["//:Cargo.toml"],
+    supported_platform_triples = [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-freebsd",
+    ],
+)
+use_repo(crate, "crates")

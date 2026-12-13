@@ -1,0 +1,85 @@
+# Requirements: DEV-005
+# Tests of the build tooling itself (part of //:all_tests).
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel/rules:file_modes.bzl", "executable_files", "non_executable_files")
+load("//bazel/rules:tar_tree.bzl", "tar_tree")
+
+# install-build-prerequisites.sh: a checksum mismatch installs nothing.
+sh_test(
+    name = "prereq_checksum_test",
+    size = "small",
+    srcs = ["prereq_checksum_test.sh"],
+    args = ["scripts/bootstrap/install-build-prerequisites.sh"],
+    data = ["//:scripts_files"],
+)
+
+# //:release file modes: *.sh, rc.d/* and bin/* are 0755, the rest 0644.
+filegroup(
+    name = "mode_fixtures",
+    srcs = glob(["testdata/modes/**"]),
+)
+
+executable_files(
+    name = "mode_fixtures_exec",
+    srcs = [":mode_fixtures"],
+)
+
+non_executable_files(
+    name = "mode_fixtures_data",
+    srcs = [":mode_fixtures"],
+)
+
+sh_test(
+    name = "file_modes_test",
+    size = "small",
+    srcs = ["file_modes_test.sh"],
+    args = [
+        "$(rootpaths :mode_fixtures_exec)",
+        "--",
+        "$(rootpaths :mode_fixtures_data)",
+    ],
+    data = [
+        ":mode_fixtures_data",
+        ":mode_fixtures_exec",
+    ],
+)
+
+# tar_tree (used for the native GUI frontend bundle): a tar becomes a
+# directory tree artifact with the same files.
+genrule(
+    name = "frontend_fixture_tar",
+    srcs = glob(["testdata/frontend/**"]),
+    outs = ["frontend_fixture.tar"],
+    cmd = "tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner " +
+          "-C $$(dirname $(execpath testdata/frontend/index.html)) -cf $@ .",
+)
+
+tar_tree(
+    name = "frontend_fixture_dir",
+    src = ":frontend_fixture_tar",
+)
+
+sh_test(
+    name = "tar_tree_test",
+    size = "small",
+    srcs = ["tar_tree_test.sh"],
+    args = ["$(rootpath :frontend_fixture_dir)"],
+    data = [":frontend_fixture_dir"],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":file_modes_test",
+        ":tar_tree_test",
+        ":prereq_checksum_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "skeleton",
+    srcs = glob(["*.sh"]),
+    visibility = ["//bazel:__pkg__"],
+)

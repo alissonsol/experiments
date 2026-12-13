@@ -1,0 +1,23 @@
+# Requirements: DEV-005
+# Cargo package vop-guestd (services/opnsense/guestd). Third-party crates come from Cargo.toml through
+# all_crate_deps(); only workspace path dependencies are listed here.
+
+load("//bazel/rules:vop_rust.bzl", "vop_rust_crate")
+
+vop_rust_crate(
+    package_name = "vop-guestd",
+    crate_name = "vop_guestd",
+    deps = [
+        "//shared/domain:lib",
+        "//shared/contracts:lib",
+    ],
+    # Guest binary: also built for x86_64-unknown-freebsd (OPNsense guest).
+    freebsd = True,
+)
+
+# Structural target (aggregated by the parent skeleton).
+filegroup(
+    name = "skeleton",
+    srcs = glob(["README.md", "Cargo.toml", "src/**/*.rs"], allow_empty = True),
+    visibility = ["//visibility:public"],
+)

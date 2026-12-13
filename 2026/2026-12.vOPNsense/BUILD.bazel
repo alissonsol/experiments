@@ -1,4 +1,220 @@
-# Structural repository target. No Rust compilation or appliance runtime.
+# Requirements: DEV-001, DEV-005
+# Root targets:
+#   //:release     pkg_tar of every product + scripts/, packaging/, docs/, versions.json
+#   //:all_tests   every unit, integration and contract test (hardware-dependent
+#                  vop-qual suites are tagged "manual" and excluded)
+#   //:skeleton    structural filegroup (build.sh --skeleton)
+
+load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "strip_prefix")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("//bazel/rules:file_modes.bzl", "executable_files", "non_executable_files")
+load("//bazel/rules:guest_bundle.bzl", "guest_bundle")
+load("//bazel/rules:versions_json.bzl", "versions_json")
+
+exports_files([
+    "Cargo.toml",
+    "Cargo.lock",
+    "MODULE.bazel",
+    "MODULE.bazel.lock",
+    "build.sh",
+    "run.sh",
+])
+
+# ---------------------------------------------------------------------------
+# Shared file sets (public wrappers around the structural package filegroups).
+# Crates embed packaging templates with include_str!; tests may read docs and
+# scripts at run time.
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "packaging_files",
+    srcs = ["//packaging:skeleton"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "docs_files",
+    srcs = ["//docs:skeleton"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "scripts_files",
+    srcs = ["//scripts:skeleton"],
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# Products. EXTEND THESE LISTS as components land; every entry must exist.
+# ---------------------------------------------------------------------------
+
+# Host binaries -> bin/. Each `:bins` filegroup holds all binaries of its Cargo
+# package (src/main.rs and src/bin/*), so new binaries such as vopnsensectl
+# (services/controller/src/bin/vopnsensectl.rs) appear without editing this list.
+HOST_BINARIES = [
+    "//services/controller:bins",  # vopnsensed, vopnsensectl
+    "//services/privileged:bins",  # vopnsense-privileged
+]
+
+# FreeBSD guest binaries -> share/guest/vop-guest-<v>-freebsd<major>-amd64.tar.zst
+GUEST_BINARIES = [
+    "//services/opnsense/guestd:freebsd_bins",  # vop-guestd
+    "//services/proxy/icapd:freebsd_bins",  # vop-icapd
+]
+
+# Optional products, enabled by build settings (build.sh decides):
+#   --//bazel/config:native_gui=true  -> bin/vopnsense-native (//ui/native)
+#   --//bazel/config:web_ui=true      -> share/ui/            (//ui/web:dist)
+# Not yet packaged (add here when their packages exist):
+#   //packaging/client:package_template  -> share/client/
+
+pkg_files(
+    name = "release_host_bins",
+    srcs = HOST_BINARIES + select({
+        "//bazel/config:native_gui_enabled": ["//ui/native:vopnsense-native"],
+        "//conditions:default": [],
+    }),
+    attributes = pkg_attributes(mode = "0755"),
+    prefix = "bin",
+    strip_prefix = strip_prefix.files_only(),
+)
+
+guest_bundle(
+    name = "guest_bundle",
+    binaries = GUEST_BINARIES,
+    packaging = [":packaging_files"],
+    visibility = ["//visibility:public"],
+)
+
+pkg_files(
+    name = "release_guest_bundle",
+    srcs = [":guest_bundle"],
+    attributes = pkg_attributes(mode = "0644"),
+    prefix = "share/guest",
+    strip_prefix = strip_prefix.files_only(),
+)
+
+# scripts/, packaging/ and docs/ keep their tree layout. Modes follow the file
+# kind (bazel/rules/file_modes.bzl): *.sh, rc.d/* and bin/* are 0755;
+# documentation, templates and PowerShell scripts are 0644.
+RELEASE_TREES = [
+    ":docs_files",
+    ":packaging_files",
+    ":scripts_files",
+]
+
+executable_files(
+    name = "release_tree_executables",
+    srcs = RELEASE_TREES,
+)
+
+non_executable_files(
+    name = "release_tree_data",
+    srcs = RELEASE_TREES,
+)
+
+pkg_files(
+    name = "release_scripts",
+    srcs = [":release_tree_executables"],
+    attributes = pkg_attributes(mode = "0755"),
+    strip_prefix = strip_prefix.from_root(),
+)
+
+pkg_files(
+    name = "release_tree_files",
+    srcs = [":release_tree_data"],
+    attributes = pkg_attributes(mode = "0644"),
+    strip_prefix = strip_prefix.from_root(),
+)
+
+versions_json(
+    name = "versions",
+    lockfiles = [
+        "Cargo.lock",
+        "MODULE.bazel.lock",
+    ],
+)
+
+pkg_files(
+    name = "release_versions",
+    srcs = [":versions"],
+    attributes = pkg_attributes(mode = "0644"),
+    strip_prefix = strip_prefix.files_only(),
+)
+
+# Browser GUI: //ui/web:dist is a tar of the bundle root; re-root it at share/ui/.
+genrule(
+    name = "web_ui_release_tar",
+    srcs = ["//ui/web:dist"],
+    outs = ["web_ui_release.tar"],
+    cmd = """
+set -eu
+d=$$(mktemp -d)
+trap 'rm -rf "$$d"' EXIT
+mkdir -p "$$d/share/ui"
+tar -xf $(location //ui/web:dist) -C "$$d/share/ui"
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$$d" -cf $@ share
+""",
+    tags = ["manual"],
+)
+
+pkg_tar(
+    name = "release",
+    srcs = [
+        ":release_guest_bundle",
+        ":release_host_bins",
+        ":release_scripts",
+        ":release_tree_files",
+        ":release_versions",
+    ],
+    extension = "tar",
+    visibility = ["//visibility:public"],
+    deps = select({
+        "//bazel/config:web_ui_enabled": [":web_ui_release_tar"],
+        "//conditions:default": [],
+    }),
+)
+
+# ---------------------------------------------------------------------------
+# Tests. Each Rust package exposes :tests (unit + integration + header check).
+# ---------------------------------------------------------------------------
+
+test_suite(
+    name = "all_tests",
+    tests = [
+        "//bazel/tests:tests",
+        "//bazel/toolchains/freebsd_smoke:tests",
+        "//services/cache:tests",
+        "//services/certificates:tests",
+        "//services/controller:tests",
+        "//services/filtering:tests",
+        "//services/host:tests",
+        "//services/maintenance:tests",
+        "//services/malware:tests",
+        "//services/network:tests",
+        "//services/opnsense:tests",
+        "//services/opnsense/guestd:tests",
+        "//services/privileged:tests",
+        "//services/proxy:tests",
+        "//services/proxy/icapd:tests",
+        "//services/recovery:tests",
+        "//services/telemetry:tests",
+        "//services/virtualization:tests",
+        "//shared/contracts:tests",
+        "//shared/domain:tests",
+        "//shared/storage:tests",
+        "//tests/acceptance:tests",
+        "//tests/fixtures/http-origin:tests",
+        "//tests/integration:tests",
+        "//tests/performance:tests",
+        "//ui/native:tests",
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Structural repository target (kept; build.sh --skeleton).
+# ---------------------------------------------------------------------------
+
 filegroup(
     name = "skeleton",
     srcs = [

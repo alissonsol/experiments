@@ -1,0 +1,75 @@
+# Requirements: DEV-005
+# Permanent smoke test of the FreeBSD guest toolchain: the same Rust crates and
+# bundled C code the guest binaries use (tokio, rusqlite/bundled SQLite, ring),
+# built for x86_64-unknown-freebsd through the platform transition, and checked
+# to be a FreeBSD ELF. Also built and unit-tested for the Linux host.
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel/dependencies:versions.bzl", "RUST_EDITION")
+load("//bazel/rules:guest_bundle.bzl", "guest_bundle")
+load("//bazel/rules:vop_rust.bzl", "FREEBSD_PLATFORM", "VOP_RUSTC_FLAGS")
+
+_DEPS = [
+    "@crates//:ring",
+    "@crates//:rusqlite",
+    "@crates//:tokio",
+]
+
+rust_binary(
+    name = "freebsd_smoke",
+    srcs = ["src/main.rs"],
+    edition = RUST_EDITION,
+    platform = FREEBSD_PLATFORM,
+    rustc_flags = VOP_RUSTC_FLAGS,
+    visibility = ["//visibility:public"],
+    deps = _DEPS,
+)
+
+rust_binary(
+    name = "host_smoke",
+    srcs = ["src/main.rs"],
+    edition = RUST_EDITION,
+    rustc_flags = VOP_RUSTC_FLAGS,
+    deps = _DEPS,
+)
+
+rust_test(
+    name = "host_smoke_test",
+    crate = ":host_smoke",
+    edition = RUST_EDITION,
+    rustc_flags = VOP_RUSTC_FLAGS,
+)
+
+sh_test(
+    name = "freebsd_elf_test",
+    size = "small",
+    srcs = ["check_freebsd_elf.sh"],
+    args = ["$(rootpath :freebsd_smoke)"],
+    data = [":freebsd_smoke"],
+)
+
+# Exercises the guest bundle rule with the smoke binary.
+guest_bundle(
+    name = "smoke_bundle",
+    binaries = [":freebsd_smoke"],
+    packaging = ["//:packaging_files"],
+)
+
+sh_test(
+    name = "smoke_bundle_test",
+    size = "small",
+    srcs = ["check_bundle.sh"],
+    args = ["$(rootpath :smoke_bundle)"],
+    data = [":smoke_bundle"],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":freebsd_elf_test",
+        ":smoke_bundle_test",
+        ":host_smoke_test",
+    ],
+    visibility = ["//visibility:public"],
+)

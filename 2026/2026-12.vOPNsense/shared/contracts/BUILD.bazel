@@ -1,4 +1,20 @@
-# Structural target only. Replace or extend with implementation targets.
+# Requirements: DEV-005
+# Cargo package vop-contracts (shared/contracts). Third-party crates come from Cargo.toml through
+# all_crate_deps(); only workspace path dependencies are listed here.
+
+load("//bazel/rules:vop_rust.bzl", "vop_rust_crate")
+
+vop_rust_crate(
+    package_name = "vop-contracts",
+    crate_name = "vop_contracts",
+    deps = [
+        "//shared/domain:lib",
+    ],
+    # ts_export.rs include_str!s the domain sources to count #[ts(export)] types.
+    compile_data = ["//shared/domain:rust_sources"],
+)
+
+# Structural target kept for //:skeleton.
 filegroup(
     name = "skeleton",
     srcs = glob(["README.md", "src/**/*.rs"], exclude = ["BUILD.bazel"]),

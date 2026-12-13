@@ -1,0 +1,6937 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "vOPNsense administrative API",
+    "description": "Loopback HTTPS and Unix-socket API of vopnsensed (design 20). Mutations require the X-Vop-CSRF header; long-running operations answer 202 with an operation id.",
+    "version": "1"
+  },
+  "paths": {
+    "/api/v1/advisories": {
+      "get": {
+        "tags": [
+          "advisories"
+        ],
+        "operationId": "get_advisories",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdvisoryList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/alarms": {
+      "get": {
+        "tags": [
+          "alarms"
+        ],
+        "operationId": "get_alarms",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlarmList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/alarms/{id}/ack": {
+      "post": {
+        "tags": [
+          "alarms"
+        ],
+        "operationId": "post_alarms_id_ack",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ack"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/approvals": {
+      "get": {
+        "tags": [
+          "approvals"
+        ],
+        "operationId": "get_approvals",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/approvals/{id}/approve": {
+      "post": {
+        "tags": [
+          "approvals"
+        ],
+        "operationId": "post_approvals_id_approve",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalDecisionResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/approvals/{id}/deny": {
+      "post": {
+        "tags": [
+          "approvals"
+        ],
+        "operationId": "post_approvals_id_deny",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalDecisionResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/attention": {
+      "get": {
+        "tags": [
+          "attention"
+        ],
+        "operationId": "get_attention",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttentionList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/attention/ack-all": {
+      "post": {
+        "tags": [
+          "attention"
+        ],
+        "operationId": "post_attention_ack_all",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AckAllResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/attention/preferences": {
+      "get": {
+        "tags": [
+          "attention"
+        ],
+        "operationId": "get_attention_preferences",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserAttentionPrefs"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "attention"
+        ],
+        "operationId": "put_attention_preferences",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetAttentionPreferences"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserAttentionPrefs"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/attention/{id}/ack": {
+      "post": {
+        "tags": [
+          "attention"
+        ],
+        "operationId": "post_attention_id_ack",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ack"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/av/limits": {
+      "get": {
+        "tags": [
+          "av"
+        ],
+        "operationId": "get_av_limits",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvLimitsReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/av/limits/verify": {
+      "post": {
+        "tags": [
+          "av"
+        ],
+        "operationId": "post_av_limits_verify",
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/backups": {
+      "get": {
+        "tags": [
+          "backups"
+        ],
+        "operationId": "get_backups",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "backups"
+        ],
+        "operationId": "post_backups",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBackup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/backups/{id}/restore": {
+      "post": {
+        "tags": [
+          "backups"
+        ],
+        "operationId": "post_backups_id_restore",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreBackup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ca": {
+      "get": {
+        "tags": [
+          "ca"
+        ],
+        "operationId": "get_ca",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ca/compromised": {
+      "post": {
+        "tags": [
+          "ca"
+        ],
+        "operationId": "post_ca_compromised",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarkCompromised"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ca/download-page": {
+      "get": {
+        "tags": [
+          "ca"
+        ],
+        "operationId": "get_ca_download_page",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollPageStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "ca"
+        ],
+        "operationId": "put_ca_download_page",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetEnrollPage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ca/package": {
+      "get": {
+        "tags": [
+          "ca"
+        ],
+        "operationId": "get_ca_package",
+        "responses": {
+          "200": {
+            "description": "Download",
+            "content": {
+              "application/zip": {}
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ca/rotate": {
+      "post": {
+        "tags": [
+          "ca"
+        ],
+        "operationId": "post_ca_rotate",
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ca/rotation/abort": {
+      "post": {
+        "tags": [
+          "ca"
+        ],
+        "operationId": "post_ca_rotation_abort",
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ca/rotation/commit": {
+      "post": {
+        "tags": [
+          "ca"
+        ],
+        "operationId": "post_ca_rotation_commit",
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cache/capacity": {
+      "get": {
+        "tags": [
+          "cache"
+        ],
+        "operationId": "get_cache_capacity",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapacityReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cache/inventory": {
+      "get": {
+        "tags": [
+          "cache"
+        ],
+        "operationId": "get_cache_inventory",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/CacheInventoryQuery"
+            },
+            "style": "form",
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CacheInventoryResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cache/objects/{key}": {
+      "delete": {
+        "tags": [
+          "cache"
+        ],
+        "operationId": "delete_cache_objects_key",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cache/purge": {
+      "post": {
+        "tags": [
+          "cache"
+        ],
+        "operationId": "post_cache_purge",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PurgeCacheRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cache/quarantine": {
+      "get": {
+        "tags": [
+          "cache"
+        ],
+        "operationId": "get_cache_quarantine",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuarantineView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cache/quarantine/{id}/reinspect": {
+      "post": {
+        "tags": [
+          "cache"
+        ],
+        "operationId": "post_cache_quarantine_id_reinspect",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/capabilities": {
+      "get": {
+        "tags": [
+          "capabilities"
+        ],
+        "operationId": "get_capabilities",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapabilityList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clients": {
+      "get": {
+        "tags": [
+          "clients"
+        ],
+        "operationId": "get_clients",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "clients"
+        ],
+        "operationId": "post_clients",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthorizeClientRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clients/{id}/de-enroll": {
+      "post": {
+        "tags": [
+          "clients"
+        ],
+        "operationId": "post_clients_id_de_enroll",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeEnrollRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clients/{id}/disable": {
+      "post": {
+        "tags": [
+          "clients"
+        ],
+        "operationId": "post_clients_id_disable",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clients/{id}/enable": {
+      "post": {
+        "tags": [
+          "clients"
+        ],
+        "operationId": "post_clients_id_enable",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clients/{id}/probe-arm": {
+      "post": {
+        "tags": [
+          "clients"
+        ],
+        "operationId": "post_clients_id_probe_arm",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clients/{id}/verify-code": {
+      "post": {
+        "tags": [
+          "clients"
+        ],
+        "operationId": "post_clients_id_verify_code",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyCodeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "get_config",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/drafts": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "post_config_drafts",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DraftView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/drafts/{id}": {
+      "patch": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "patch_config_drafts_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DraftView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/drafts/{id}/apply": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "post_config_drafts_id_apply",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/drafts/{id}/approve": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "post_config_drafts_id_approve",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ack"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/drafts/{id}/discard": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "post_config_drafts_id_discard",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ack"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/drafts/{id}/plan": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "post_config_drafts_id_plan",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Plan"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/drafts/{id}/validate": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "post_config_drafts_id_validate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/export": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "get_config_export",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ExportConfigQuery"
+            },
+            "style": "form",
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Download",
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "post_config_export",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProtectedExportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/import": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "post_config_import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DraftView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/revisions": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "get_config_revisions",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevisionList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/diagnostics": {
+      "post": {
+        "tags": [
+          "diagnostics"
+        ],
+        "operationId": "post_diagnostics",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiagnosticsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "operationId": "get_events",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/EventsQuery"
+            },
+            "style": "form",
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventsPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events/stream": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "operationId": "get_events_stream",
+        "responses": {
+          "200": {
+            "description": "Server-sent events; each `data:` line is a JSON DomainEvent",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/exceptions": {
+      "get": {
+        "tags": [
+          "exceptions"
+        ],
+        "operationId": "get_exceptions",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExceptionList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "exceptions"
+        ],
+        "operationId": "post_exceptions",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateExceptionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/exceptions/{id}": {
+      "delete": {
+        "tags": [
+          "exceptions"
+        ],
+        "operationId": "delete_exceptions_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/failure": {
+      "get": {
+        "tags": [
+          "failure"
+        ],
+        "operationId": "get_failure",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/failure/events": {
+      "get": {
+        "tags": [
+          "failure"
+        ],
+        "operationId": "get_failure_events",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEventList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/failure/policy": {
+      "put": {
+        "tags": [
+          "failure"
+        ],
+        "operationId": "put_failure_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetFailurePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/filtering/coverage": {
+      "get": {
+        "tags": [
+          "filtering"
+        ],
+        "operationId": "get_filtering_coverage",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoverageReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/filtering/events": {
+      "get": {
+        "tags": [
+          "filtering"
+        ],
+        "operationId": "get_filtering_events",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SecurityEventQuery"
+            },
+            "style": "form",
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityEventPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/filtering/stats": {
+      "get": {
+        "tags": [
+          "filtering"
+        ],
+        "operationId": "get_filtering_stats",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilteringStats"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/host/inventory": {
+      "get": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "get_host_inventory",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostInventory"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/host/prerequisites": {
+      "get": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "get_host_prerequisites",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrerequisiteReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/host/prerequisites/install": {
+      "post": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "post_host_prerequisites_install",
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/host/rediscover": {
+      "post": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "post_host_rediscover",
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ids/inventory": {
+      "get": {
+        "tags": [
+          "ids"
+        ],
+        "operationId": "get_ids_inventory",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdsInventory"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ids/mode": {
+      "put": {
+        "tags": [
+          "ids"
+        ],
+        "operationId": "put_ids_mode",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetIdsMode"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ids/rules/review": {
+      "post": {
+        "tags": [
+          "ids"
+        ],
+        "operationId": "post_ids_rules_review",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdsRuleReview"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/network/deactivate-restore": {
+      "post": {
+        "tags": [
+          "network"
+        ],
+        "operationId": "post_network_deactivate_restore",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeactivateRestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/network/host-captures": {
+      "get": {
+        "tags": [
+          "network"
+        ],
+        "operationId": "get_network_host_captures",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostCaptureList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/network/interfaces": {
+      "get": {
+        "tags": [
+          "network"
+        ],
+        "operationId": "get_network_interfaces",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterfaceList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/network/mgmt-proposal": {
+      "get": {
+        "tags": [
+          "network"
+        ],
+        "operationId": "get_network_mgmt_proposal",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MgmtProposal"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "openapi.json"
+        ],
+        "operationId": "get_openapi_json",
+        "responses": {
+          "200": {
+            "description": "Download",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/operations": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "operationId": "get_operations",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/operations/{id}": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "operationId": "get_operations_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/operations/{id}/cancel": {
+      "post": {
+        "tags": [
+          "operations"
+        ],
+        "operationId": "post_operations_id_cancel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ack"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/proxy/exclusions": {
+      "get": {
+        "tags": [
+          "proxy"
+        ],
+        "operationId": "get_proxy_exclusions",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExclusionsView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "proxy"
+        ],
+        "operationId": "put_proxy_exclusions",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExclusionsView"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/proxy/metrics": {
+      "get": {
+        "tags": [
+          "proxy"
+        ],
+        "operationId": "get_proxy_metrics",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyMetrics"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/proxy/transactions": {
+      "get": {
+        "tags": [
+          "proxy"
+        ],
+        "operationId": "get_proxy_transactions",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ProxyTransactionQuery"
+            },
+            "style": "form",
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyTransactionPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/session": {
+      "get": {
+        "tags": [
+          "session"
+        ],
+        "operationId": "get_session",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInfo"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/session/login": {
+      "post": {
+        "tags": [
+          "session"
+        ],
+        "operationId": "post_session_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInfo"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/v1/session/logout": {
+      "post": {
+        "tags": [
+          "session"
+        ],
+        "operationId": "post_session_logout",
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ack"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/setup/activate": {
+      "post": {
+        "tags": [
+          "setup"
+        ],
+        "operationId": "post_setup_activate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActivateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/setup/runtime-root": {
+      "post": {
+        "tags": [
+          "setup"
+        ],
+        "operationId": "post_setup_runtime_root",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeRootRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/setup/status": {
+      "get": {
+        "tags": [
+          "setup"
+        ],
+        "operationId": "get_setup_status",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/startup": {
+      "put": {
+        "tags": [
+          "startup"
+        ],
+        "operationId": "put_startup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/state": {
+      "get": {
+        "tags": [
+          "state"
+        ],
+        "operationId": "get_state",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StateSnapshot"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/telemetry/export": {
+      "post": {
+        "tags": [
+          "telemetry"
+        ],
+        "operationId": "post_telemetry_export",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TelemetryExportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/telemetry/exports/{id}": {
+      "get": {
+        "tags": [
+          "telemetry"
+        ],
+        "operationId": "get_telemetry_exports_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TelemetryExportStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/updates": {
+      "get": {
+        "tags": [
+          "updates"
+        ],
+        "operationId": "get_updates",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdatesReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/updates/apply": {
+      "post": {
+        "tags": [
+          "updates"
+        ],
+        "operationId": "post_updates_apply",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyUpdates"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/updates/check": {
+      "post": {
+        "tags": [
+          "updates"
+        ],
+        "operationId": "post_updates_check",
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/versions": {
+      "get": {
+        "tags": [
+          "versions"
+        ],
+        "operationId": "get_versions",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionsReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vm": {
+      "get": {
+        "tags": [
+          "vm"
+        ],
+        "operationId": "get_vm",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vm/console-tail": {
+      "get": {
+        "tags": [
+          "vm"
+        ],
+        "operationId": "get_vm_console_tail",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsoleTail"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vm/force-stop": {
+      "post": {
+        "tags": [
+          "vm"
+        ],
+        "operationId": "post_vm_force_stop",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VmActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vm/foreign": {
+      "get": {
+        "tags": [
+          "vm"
+        ],
+        "operationId": "get_vm_foreign",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForeignVmReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vm/restart": {
+      "post": {
+        "tags": [
+          "vm"
+        ],
+        "operationId": "post_vm_restart",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VmActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vm/start": {
+      "post": {
+        "tags": [
+          "vm"
+        ],
+        "operationId": "post_vm_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VmActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vm/stop": {
+      "post": {
+        "tags": [
+          "vm"
+        ],
+        "operationId": "post_vm_stop",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VmActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Ack": {
+        "type": "object",
+        "description": "Empty acknowledgement body.",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "Always `true`."
+          }
+        }
+      },
+      "AckAllResult": {
+        "type": "object",
+        "description": "`POST /attention/ack-all` response.",
+        "required": [
+          "acknowledged"
+        ],
+        "properties": {
+          "acknowledged": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Items acknowledged.",
+            "minimum": 0
+          }
+        }
+      },
+      "ActivateRequest": {
+        "type": "object",
+        "description": "`POST /setup/activate` body.",
+        "required": [
+          "draft",
+          "plan_hash",
+          "confirmation"
+        ],
+        "properties": {
+          "confirmation": {
+            "type": "string",
+            "description": "Typed confirmation."
+          },
+          "draft": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Validated draft.",
+            "minimum": 0
+          },
+          "plan_hash": {
+            "type": "string",
+            "description": "Plan hash."
+          }
+        }
+      },
+      "AdvisoryList": {
+        "type": "object",
+        "description": "`GET /advisories` response.",
+        "required": [
+          "advisories"
+        ],
+        "properties": {
+          "advisories": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Advisories."
+          },
+          "fetched_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last fetch."
+          }
+        }
+      },
+      "AlarmList": {
+        "type": "object",
+        "description": "`GET /alarms` response.",
+        "required": [
+          "alarms"
+        ],
+        "properties": {
+          "alarms": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Alarms (active first)."
+          }
+        }
+      },
+      "ApiErrorCode": {
+        "type": "string",
+        "description": "Machine-readable error code.",
+        "enum": [
+          "bad_request",
+          "validation_failed",
+          "unauthenticated",
+          "forbidden",
+          "csrf_failed",
+          "invalid_host",
+          "not_found",
+          "method_not_allowed",
+          "conflict",
+          "approval_required",
+          "approval_invalid",
+          "authorization_denied",
+          "operation_in_progress",
+          "invalid_state",
+          "payload_too_large",
+          "unsupported",
+          "service_unavailable",
+          "timeout",
+          "internal"
+        ]
+      },
+      "ApplyDraft": {
+        "type": "object",
+        "description": "`POST /config/drafts/{id}/apply` body.",
+        "required": [
+          "plan_hash"
+        ],
+        "properties": {
+          "plan_hash": {
+            "type": "string",
+            "description": "Plan hash (must match the approved plan)."
+          }
+        }
+      },
+      "ApplyUpdates": {
+        "type": "object",
+        "description": "`POST /updates/apply` body.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "confirmation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Typed confirmation for disruptive items."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Item IDs."
+          }
+        }
+      },
+      "ApprovalDecisionRequest": {
+        "type": "object",
+        "description": "`POST /approvals/{id}/{approve|deny}` body.",
+        "properties": {
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Comment recorded in the audit log."
+          },
+          "confirmation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Typed confirmation for disruptive approvals."
+          }
+        }
+      },
+      "ApprovalDecisionResponse": {
+        "type": "object",
+        "description": "Approval decision response.",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "type": "string",
+            "description": "Recorded decision."
+          },
+          "operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operation started by the approval, if any."
+          }
+        }
+      },
+      "ApprovalList": {
+        "type": "object",
+        "description": "`GET /approvals` response.",
+        "required": [
+          "approvals"
+        ],
+        "properties": {
+          "approvals": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Approvals (pending first)."
+          }
+        }
+      },
+      "ApproveDraft": {
+        "type": "object",
+        "description": "`POST /config/drafts/{id}/approve` body.",
+        "required": [
+          "plan_hash"
+        ],
+        "properties": {
+          "confirmation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Typed confirmation for disruptive plans."
+          },
+          "plan_hash": {
+            "type": "string",
+            "description": "Plan hash the operator saw."
+          }
+        }
+      },
+      "AttentionList": {
+        "type": "object",
+        "description": "`GET /attention` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Unacknowledged items."
+          }
+        }
+      },
+      "AuthorizeClientRequest": {
+        "type": "object",
+        "description": "`POST /clients` body: authorize a binding.",
+        "required": [
+          "display_name",
+          "kind",
+          "mac",
+          "network",
+          "enroll"
+        ],
+        "properties": {
+          "dhcp4_reservation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "IPv4 reservation."
+          },
+          "display_name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "duid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "DUID."
+          },
+          "enroll": {
+            "type": "boolean",
+            "description": "Enroll (proxy) rather than mark direct."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Kind."
+          },
+          "mac": {
+            "type": "string",
+            "description": "MAC."
+          },
+          "network": {
+            "type": "string",
+            "description": "Network."
+          }
+        }
+      },
+      "AvLimitsReport": {
+        "type": "object",
+        "description": "`GET /av/limits` response.",
+        "required": [
+          "configured",
+          "mismatches",
+          "budget"
+        ],
+        "properties": {
+          "budget": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory budget.",
+            "minimum": 0
+          },
+          "configured": {
+            "type": "object",
+            "description": "Configured."
+          },
+          "effective": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Verified effective limits."
+          },
+          "mismatches": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Mismatches."
+          },
+          "verified_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Verification time."
+          }
+        }
+      },
+      "BackupInfo": {
+        "type": "object",
+        "description": "A backup.",
+        "required": [
+          "id",
+          "created_at",
+          "size",
+          "encrypted",
+          "reason"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Created."
+          },
+          "encrypted": {
+            "type": "boolean",
+            "description": "Contains secrets (encrypted)."
+          },
+          "id": {
+            "type": "string",
+            "description": "ID."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Reason (manual, pre-update, scheduled)."
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Revision captured.",
+            "minimum": 0
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Size.",
+            "minimum": 0
+          }
+        }
+      },
+      "BackupList": {
+        "type": "object",
+        "description": "`GET /backups` response.",
+        "required": [
+          "backups"
+        ],
+        "properties": {
+          "backups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BackupInfo"
+            },
+            "description": "Backups."
+          }
+        }
+      },
+      "CaGenerationState": {
+        "type": "string",
+        "description": "State of a CA generation.",
+        "enum": [
+          "active",
+          "next",
+          "retired",
+          "compromised"
+        ]
+      },
+      "CaGenerationView": {
+        "type": "object",
+        "description": "One CA generation.",
+        "required": [
+          "generation",
+          "state",
+          "subject",
+          "fp_sha256",
+          "not_before",
+          "not_after",
+          "clients"
+        ],
+        "properties": {
+          "clients": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Enrolled clients trusting this generation.",
+            "minimum": 0
+          },
+          "fp_sha256": {
+            "type": "string",
+            "description": "SHA-256 fingerprint."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Generation.",
+            "minimum": 0
+          },
+          "not_after": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Not after."
+          },
+          "not_before": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Not before."
+          },
+          "state": {
+            "$ref": "#/components/schemas/CaGenerationState",
+            "description": "State."
+          },
+          "subject": {
+            "type": "string",
+            "description": "Subject."
+          }
+        }
+      },
+      "CaStatus": {
+        "type": "object",
+        "description": "`GET /ca` response.",
+        "required": [
+          "generations",
+          "enroll_page"
+        ],
+        "properties": {
+          "enroll_page": {
+            "$ref": "#/components/schemas/EnrollPageStatus",
+            "description": "Enrollment page."
+          },
+          "generations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CaGenerationView"
+            },
+            "description": "Generations."
+          },
+          "rotation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Rotation in progress."
+          }
+        }
+      },
+      "CacheInventoryQuery": {
+        "type": "object",
+        "description": "`GET /cache/inventory?q=&sort=&state=` query.",
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor."
+          },
+          "dir": {
+            "$ref": "#/components/schemas/SortDir",
+            "description": "Direction."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Page size.",
+            "minimum": 0
+          },
+          "q": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Text filter (name, host, URL)."
+          },
+          "sort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sort key."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "State filter."
+          }
+        }
+      },
+      "CacheInventoryResponse": {
+        "type": "object",
+        "description": "`GET /cache/inventory` response.",
+        "required": [
+          "objects",
+          "uncertain"
+        ],
+        "properties": {
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next cursor."
+          },
+          "objects": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Objects."
+          },
+          "reconciled_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last full reconciliation."
+          },
+          "uncertain": {
+            "type": "boolean",
+            "description": "Residency uncertain (shows the uncertainty banner)."
+          }
+        }
+      },
+      "CapabilityList": {
+        "type": "object",
+        "description": "`GET /capabilities` response.",
+        "required": [
+          "capabilities"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Capabilities."
+          }
+        }
+      },
+      "CapacityReport": {
+        "type": "object",
+        "description": "vop-domain type `CapacityReport`; defined by the generated TypeScript binding ui/shared/src/generated/CapacityReport.ts"
+      },
+      "ClientList": {
+        "type": "object",
+        "description": "`GET /clients` response.",
+        "required": [
+          "clients"
+        ],
+        "properties": {
+          "clients": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClientView"
+            },
+            "description": "Clients."
+          }
+        }
+      },
+      "ClientView": {
+        "type": "object",
+        "description": "A client with its binding (`GET /clients`).",
+        "required": [
+          "client",
+          "addresses"
+        ],
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Current addresses."
+          },
+          "binding": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Binding."
+          },
+          "client": {
+            "type": "object",
+            "description": "Client."
+          }
+        }
+      },
+      "ConfigDiff": {
+        "type": "object",
+        "description": "One field-level difference between revisions.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New value (JSON text)."
+          },
+          "before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Old value (JSON text)."
+          },
+          "path": {
+            "type": "string",
+            "description": "JSON path."
+          }
+        }
+      },
+      "ConfigFormat": {
+        "type": "string",
+        "description": "Configuration document format.",
+        "enum": [
+          "toml",
+          "json"
+        ]
+      },
+      "ConfigView": {
+        "type": "object",
+        "description": "`GET /config` response: the applied configuration (secrets as refs).",
+        "required": [
+          "config"
+        ],
+        "properties": {
+          "applied_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Applied at."
+          },
+          "config": {
+            "type": "object",
+            "description": "Configuration."
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Applied revision, if any.",
+            "minimum": 0
+          }
+        }
+      },
+      "ConflictBody": {
+        "type": "object",
+        "description": "Conflict details for `409 Conflict` (CFG-001: nothing is silently\noverwritten).",
+        "required": [
+          "base_revision",
+          "current_revision",
+          "diff"
+        ],
+        "properties": {
+          "base_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision the draft was based on.",
+            "minimum": 0
+          },
+          "current_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Currently applied revision.",
+            "minimum": 0
+          },
+          "diff": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiffEntry"
+            },
+            "description": "Three-way diff."
+          }
+        }
+      },
+      "ConsoleTail": {
+        "type": "object",
+        "description": "`GET /vm/console-tail` response (redacted).",
+        "required": [
+          "lines",
+          "truncated"
+        ],
+        "properties": {
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Lines."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Truncated at the start."
+          }
+        }
+      },
+      "CountRow": {
+        "type": "object",
+        "description": "A counter row.",
+        "required": [
+          "key",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Count.",
+            "minimum": 0
+          },
+          "key": {
+            "type": "string",
+            "description": "Key (rule, category, client)."
+          }
+        }
+      },
+      "CoverageReport": {
+        "type": "object",
+        "description": "`GET /filtering/coverage` response (design 14.4).",
+        "required": [
+          "scope",
+          "gaps",
+          "generated_at"
+        ],
+        "properties": {
+          "gaps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Known gaps."
+          },
+          "generated_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Generated at."
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Scope statement."
+          }
+        }
+      },
+      "CreateBackup": {
+        "type": "object",
+        "description": "`POST /backups` body.",
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Note."
+          },
+          "passphrase": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Passphrase to include encrypted secrets (`None` = no secrets;\nwrite-only)."
+          }
+        }
+      },
+      "CreateDraft": {
+        "type": "object",
+        "description": "`POST /config/drafts` body.",
+        "properties": {
+          "base": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Base revision (`None` = applied revision or empty config).",
+            "minimum": 0
+          },
+          "config": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Full configuration (`None` = copy of the base)."
+          },
+          "secrets": {
+            "type": "object",
+            "description": "Secret values to store for the draft (e.g. the PPPoE password),\nkeyed by the [`SecretRef`] the configuration uses. Write-only: the\nserver encrypts them into `secrets.enc` and only the reference enters\nthe configuration (DAT-003).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CreateExceptionRequest": {
+        "type": "object",
+        "description": "`POST /exceptions` body.",
+        "required": [
+          "scope",
+          "control",
+          "value",
+          "reason"
+        ],
+        "properties": {
+          "control": {
+            "type": "string",
+            "description": "Control."
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Expiry."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Mandatory reason."
+          },
+          "scope": {
+            "type": "object",
+            "description": "Scope."
+          },
+          "value": {
+            "type": "string",
+            "description": "Value (domain, address, SID)."
+          }
+        }
+      },
+      "DeEnrollRequest": {
+        "type": "object",
+        "description": "`POST /clients/{id}/de-enroll` body.",
+        "required": [
+          "reason",
+          "keep_as_direct"
+        ],
+        "properties": {
+          "keep_as_direct": {
+            "type": "boolean",
+            "description": "Keep the binding as a direct client."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Reason."
+          }
+        }
+      },
+      "DeactivateRestoreRequest": {
+        "type": "object",
+        "description": "`POST /network/deactivate-restore` body.",
+        "required": [
+          "confirmation"
+        ],
+        "properties": {
+          "capture_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Capture to restore (`None` = the pre-activation capture)."
+          },
+          "confirmation": {
+            "type": "string",
+            "description": "Typed confirmation."
+          }
+        }
+      },
+      "DiagnosticsRequest": {
+        "type": "object",
+        "description": "`POST /diagnostics` body: what to collect into a secret-free bundle.",
+        "properties": {
+          "config": {
+            "type": "boolean",
+            "description": "Include the applied configuration (secret references only)."
+          },
+          "console_tail": {
+            "type": "boolean",
+            "description": "Include the redacted VM console tail."
+          },
+          "events_since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Include recent events since this time."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operator note."
+          },
+          "privileged_journal": {
+            "type": "boolean",
+            "description": "Include the privileged journal."
+          }
+        }
+      },
+      "DiagnosticsResult": {
+        "type": "object",
+        "description": "Result of the diagnostics operation.",
+        "required": [
+          "operation_id",
+          "file_name",
+          "size",
+          "sha256",
+          "download"
+        ],
+        "properties": {
+          "download": {
+            "type": "string",
+            "description": "Download path (relative to the API prefix)."
+          },
+          "file_name": {
+            "type": "string",
+            "description": "Bundle file name."
+          },
+          "operation_id": {
+            "type": "string",
+            "description": "The diagnostics operation."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Hex SHA-256 of the bundle."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bundle size.",
+            "minimum": 0
+          }
+        }
+      },
+      "DiffEntry": {
+        "type": "object",
+        "description": "One differing field in a three-way configuration diff (values are JSON\ntext; `null` when absent).",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "base": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value in the common base revision."
+          },
+          "ours": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value in the caller's draft."
+          },
+          "path": {
+            "type": "string",
+            "description": "Field path."
+          },
+          "theirs": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value in the currently applied revision."
+          }
+        }
+      },
+      "DraftView": {
+        "type": "object",
+        "description": "Draft view (response of create/patch).",
+        "required": [
+          "id",
+          "status",
+          "config",
+          "issues"
+        ],
+        "properties": {
+          "base": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Base revision.",
+            "minimum": 0
+          },
+          "config": {
+            "type": "object",
+            "description": "Configuration."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Draft revision.",
+            "minimum": 0
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Latest validation issues."
+          },
+          "status": {
+            "$ref": "#/components/schemas/RevisionStatus",
+            "description": "Status."
+          }
+        }
+      },
+      "EnrollPageStatus": {
+        "type": "object",
+        "description": "Enrollment page status.",
+        "required": [
+          "enabled",
+          "networks",
+          "port",
+          "urls",
+          "downloads"
+        ],
+        "properties": {
+          "disable_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Auto-disable time."
+          },
+          "downloads": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Downloads since enabled.",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Serving."
+          },
+          "networks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Networks."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Port.",
+            "minimum": 0
+          },
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "URLs per network."
+          }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "description": "JSON body of every error response.",
+        "required": [
+          "code",
+          "message",
+          "issues"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ApiErrorCode",
+            "description": "Code."
+          },
+          "conflict": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConflictBody",
+                "description": "Conflict details (`conflict`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Validation issues (`validation_failed`)."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable message (never contains secrets)."
+          },
+          "operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operation holding the resource (`operation_in_progress`)."
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Request identifier for correlation with the audit log."
+          }
+        }
+      },
+      "EventsPage": {
+        "type": "object",
+        "description": "`GET /events` response.",
+        "required": [
+          "events",
+          "next_since",
+          "more"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SequencedEvent"
+            },
+            "description": "Events in order."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "More events exist."
+          },
+          "next_since": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Next `since`.",
+            "minimum": 0
+          }
+        }
+      },
+      "EventsQuery": {
+        "type": "object",
+        "description": "`GET /events?since=&kind=` query.",
+        "properties": {
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Kinds filter (comma-separated in the query string)."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Page size.",
+            "minimum": 0
+          },
+          "since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Exclusive lower bound (event sequence number).",
+            "minimum": 0
+          }
+        }
+      },
+      "ExceptionList": {
+        "type": "object",
+        "description": "`GET /exceptions` response.",
+        "required": [
+          "exceptions"
+        ],
+        "properties": {
+          "exceptions": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Exceptions."
+          }
+        }
+      },
+      "ExceptionRemoved": {
+        "type": "object",
+        "description": "`DELETE /exceptions/{id}` response.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Removed exception."
+          }
+        }
+      },
+      "ExclusionsView": {
+        "type": "object",
+        "description": "`GET/PUT /proxy/exclusions` body.",
+        "required": [
+          "policy"
+        ],
+        "properties": {
+          "policy": {
+            "type": "object",
+            "description": "Policy."
+          }
+        }
+      },
+      "ExportConfigQuery": {
+        "type": "object",
+        "description": "`GET /config/export` query: a secret-free export (secret references\nare replaced by placeholders).",
+        "properties": {
+          "format": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConfigFormat",
+                "description": "Format (default TOML)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ExportDataset": {
+        "type": "string",
+        "description": "Exportable datasets.",
+        "enum": [
+          "security_events",
+          "proxy_transactions",
+          "cache_inventory",
+          "metrics",
+          "audit"
+        ]
+      },
+      "ExportFormat": {
+        "type": "string",
+        "description": "Export format.",
+        "enum": [
+          "csv",
+          "jsonl"
+        ]
+      },
+      "FailureEvent": {
+        "type": "object",
+        "description": "A failure-policy activation.",
+        "required": [
+          "class",
+          "policy",
+          "reason",
+          "started_at",
+          "absent_protections"
+        ],
+        "properties": {
+          "absent_protections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Protections absent while active."
+          },
+          "class": {
+            "type": "string",
+            "description": "Class."
+          },
+          "ended_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Ended."
+          },
+          "policy": {
+            "type": "string",
+            "description": "Policy applied."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Reason."
+          },
+          "started_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Started."
+          }
+        }
+      },
+      "FailureEventList": {
+        "type": "object",
+        "description": "`GET /failure/events` response.",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailureEvent"
+            },
+            "description": "Events."
+          }
+        }
+      },
+      "FailureStatus": {
+        "type": "object",
+        "description": "`GET /failure` response.",
+        "required": [
+          "policy",
+          "disclosures"
+        ],
+        "properties": {
+          "active": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FailureEvent",
+                "description": "Active failure, if any."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disclosures": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Disclosures acknowledged for fail-open."
+          },
+          "policy": {
+            "type": "string",
+            "description": "Configured policy."
+          }
+        }
+      },
+      "FilteringStats": {
+        "type": "object",
+        "description": "`GET /filtering/stats` response (FLT-002).",
+        "required": [
+          "from",
+          "to",
+          "enrolled",
+          "direct",
+          "excluded",
+          "alerts",
+          "blocks",
+          "top_rules",
+          "top_categories",
+          "top_clients"
+        ],
+        "properties": {
+          "alerts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts.",
+            "minimum": 0
+          },
+          "blocks": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Blocks.",
+            "minimum": 0
+          },
+          "direct": {
+            "$ref": "#/components/schemas/TrafficCounters",
+            "description": "Direct-routed traffic."
+          },
+          "enrolled": {
+            "$ref": "#/components/schemas/TrafficCounters",
+            "description": "Enrolled (proxied) traffic."
+          },
+          "excluded": {
+            "$ref": "#/components/schemas/TrafficCounters",
+            "description": "Excluded (tunnelled) traffic."
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Window start."
+          },
+          "to": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Window end."
+          },
+          "top_categories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CountRow"
+            },
+            "description": "Top categories."
+          },
+          "top_clients": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CountRow"
+            },
+            "description": "Top clients."
+          },
+          "top_rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CountRow"
+            },
+            "description": "Top rules."
+          }
+        }
+      },
+      "ForeignVm": {
+        "type": "object",
+        "description": "A VM not managed by vOPNsense.",
+        "required": [
+          "name",
+          "hypervisor",
+          "running",
+          "conflicts"
+        ],
+        "properties": {
+          "conflicts": {
+            "type": "boolean",
+            "description": "Uses hardware virtualization (conflicts with KVM)."
+          },
+          "hypervisor": {
+            "type": "string",
+            "description": "Hypervisor (libvirt, VirtualBox, VMware, ...)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "running": {
+            "type": "boolean",
+            "description": "Running."
+          }
+        }
+      },
+      "ForeignVmReport": {
+        "type": "object",
+        "description": "`GET /vm/foreign` response.",
+        "required": [
+          "vms"
+        ],
+        "properties": {
+          "vms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ForeignVm"
+            },
+            "description": "VMs."
+          }
+        }
+      },
+      "HostCapture": {
+        "type": "object",
+        "description": "A captured host network state.",
+        "required": [
+          "id",
+          "captured_at",
+          "reason",
+          "files"
+        ],
+        "properties": {
+          "captured_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Time."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Files captured."
+          },
+          "id": {
+            "type": "string",
+            "description": "ID."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Reason (pre-activation, pre-change)."
+          }
+        }
+      },
+      "HostCaptureList": {
+        "type": "object",
+        "description": "`GET /network/host-captures` response.",
+        "required": [
+          "captures"
+        ],
+        "properties": {
+          "captures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostCapture"
+            },
+            "description": "Captures."
+          }
+        }
+      },
+      "HostInventory": {
+        "type": "object",
+        "description": "`GET /host/inventory` response.",
+        "required": [
+          "collected_at",
+          "os",
+          "kernel",
+          "cpus",
+          "memory",
+          "kvm",
+          "iommu",
+          "nics"
+        ],
+        "properties": {
+          "collected_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Collection time."
+          },
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Logical CPUs.",
+            "minimum": 0
+          },
+          "fs_free": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Filesystem free.",
+            "minimum": 0
+          },
+          "fs_total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Filesystem total under the runtime root candidate.",
+            "minimum": 0
+          },
+          "iommu": {
+            "type": "boolean",
+            "description": "IOMMU enabled."
+          },
+          "kernel": {
+            "type": "string",
+            "description": "Kernel."
+          },
+          "kvm": {
+            "type": "boolean",
+            "description": "Hardware virtualization available (`/dev/kvm`)."
+          },
+          "memory": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory.",
+            "minimum": 0
+          },
+          "nics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NicInfo"
+            },
+            "description": "NICs."
+          },
+          "os": {
+            "type": "string",
+            "description": "OS description (`Ubuntu 26.04 LTS`)."
+          }
+        }
+      },
+      "HttpMethod": {
+        "type": "string",
+        "description": "HTTP method.",
+        "enum": [
+          "GET",
+          "POST",
+          "PUT",
+          "PATCH",
+          "DELETE"
+        ]
+      },
+      "IdsInventory": {
+        "type": "object",
+        "description": "`GET /ids/inventory` response.",
+        "required": [
+          "mode",
+          "version",
+          "rules",
+          "pending_review"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "description": "Mode."
+          },
+          "pending_review": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Count of rules awaiting review.",
+            "minimum": 0
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IdsRuleEntry"
+            },
+            "description": "Rules (paged by the GUI)."
+          },
+          "version": {
+            "type": "string",
+            "description": "Rules version."
+          }
+        }
+      },
+      "IdsRuleAction": {
+        "type": "string",
+        "description": "Decision for an IDS rule in review.",
+        "enum": [
+          "alert",
+          "drop",
+          "disable"
+        ]
+      },
+      "IdsRuleDecision": {
+        "type": "object",
+        "description": "One review decision.",
+        "required": [
+          "sid",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/IdsRuleAction",
+            "description": "Action."
+          },
+          "sid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "SID.",
+            "minimum": 0
+          }
+        }
+      },
+      "IdsRuleEntry": {
+        "type": "object",
+        "description": "A rule in the IDS inventory.",
+        "required": [
+          "sid",
+          "rev",
+          "ruleset",
+          "msg",
+          "action",
+          "pending_review"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/IdsRuleAction",
+            "description": "Current action."
+          },
+          "msg": {
+            "type": "string",
+            "description": "Message."
+          },
+          "pending_review": {
+            "type": "boolean",
+            "description": "Awaiting review (new or changed)."
+          },
+          "rev": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Revision.",
+            "minimum": 0
+          },
+          "ruleset": {
+            "type": "string",
+            "description": "Ruleset."
+          },
+          "sid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "SID.",
+            "minimum": 0
+          }
+        }
+      },
+      "IdsRuleReview": {
+        "type": "object",
+        "description": "`POST /ids/rules/review` body.",
+        "required": [
+          "version",
+          "decisions"
+        ],
+        "properties": {
+          "decisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IdsRuleDecision"
+            },
+            "description": "Decisions."
+          },
+          "version": {
+            "type": "string",
+            "description": "Inventory version reviewed."
+          }
+        }
+      },
+      "ImpactKind": {
+        "type": "string",
+        "description": "Impact class of a plan step (design 9.3).",
+        "enum": [
+          "none",
+          "reload",
+          "brief_interruption",
+          "forwarding_interruption",
+          "host_network"
+        ]
+      },
+      "ImportConfig": {
+        "type": "object",
+        "description": "`POST /config/import` body.",
+        "required": [
+          "content",
+          "format"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "Configuration (TOML text or JSON)."
+          },
+          "format": {
+            "$ref": "#/components/schemas/ConfigFormat",
+            "description": "Format."
+          }
+        }
+      },
+      "InterfaceList": {
+        "type": "object",
+        "description": "`GET /network/interfaces` response.",
+        "required": [
+          "interfaces"
+        ],
+        "properties": {
+          "interfaces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InterfaceStatus"
+            },
+            "description": "Interfaces."
+          },
+          "roles": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Applied roles."
+          }
+        }
+      },
+      "InterfaceStatus": {
+        "type": "object",
+        "description": "Interface counters and status.",
+        "required": [
+          "name",
+          "role",
+          "collected_at"
+        ],
+        "properties": {
+          "collected_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Collected at."
+          },
+          "errors": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Errors.",
+            "minimum": 0
+          },
+          "link": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Link up."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name (host NIC, guest vtnet or VLAN)."
+          },
+          "role": {
+            "type": "string",
+            "description": "Role (wan, lan, vlan20, mgmt, host)."
+          },
+          "rx_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "RX bytes.",
+            "minimum": 0
+          },
+          "rx_rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "RX rate.",
+            "minimum": 0
+          },
+          "speed_mbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Speed (Mbit/s).",
+            "minimum": 0
+          },
+          "tx_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "TX bytes.",
+            "minimum": 0
+          },
+          "tx_rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "TX rate.",
+            "minimum": 0
+          }
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "description": "`POST /session/login` body: the one-time token from `vopnsensectl login-url`.",
+        "required": [
+          "ott"
+        ],
+        "properties": {
+          "ott": {
+            "type": "string",
+            "description": "256-bit token, hex (write-only: serialized as the real value so\nnon-browser clients can send it, never printed)."
+          }
+        }
+      },
+      "MarkCompromised": {
+        "type": "object",
+        "description": "`POST /ca/compromised` body.",
+        "required": [
+          "generation",
+          "confirmation"
+        ],
+        "properties": {
+          "confirmation": {
+            "type": "string",
+            "description": "Typed confirmation."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Generation.",
+            "minimum": 0
+          }
+        }
+      },
+      "MgmtProposal": {
+        "type": "object",
+        "description": "`GET /network/mgmt-proposal` response.",
+        "required": [
+          "rejected"
+        ],
+        "properties": {
+          "proposal": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Proposed management subnet (no overlap with host routes)."
+          },
+          "rejected": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Candidates rejected and why."
+          }
+        }
+      },
+      "NicInfo": {
+        "type": "object",
+        "description": "One host NIC.",
+        "required": [
+          "identity",
+          "driver",
+          "addresses",
+          "default_route",
+          "sriov"
+        ],
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host addresses currently configured."
+          },
+          "carrier": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Carrier."
+          },
+          "default_route": {
+            "type": "boolean",
+            "description": "Has the default route."
+          },
+          "driver": {
+            "type": "string",
+            "description": "Driver."
+          },
+          "identity": {
+            "type": "object",
+            "description": "Stable identity."
+          },
+          "iommu_group": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "NIC is in an IOMMU group usable for passthrough.",
+            "minimum": 0
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Role assigned in the applied configuration."
+          },
+          "speed_mbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Link speed (Mbit/s).",
+            "minimum": 0
+          },
+          "sriov": {
+            "type": "boolean",
+            "description": "SR-IOV capable."
+          }
+        }
+      },
+      "Operation": {
+        "type": "object",
+        "description": "vop-domain type `Operation`; defined by the generated TypeScript binding ui/shared/src/generated/Operation.ts"
+      },
+      "OperationAccepted": {
+        "type": "object",
+        "description": "`202 Accepted` body of every long-running endpoint.",
+        "required": [
+          "operation_id"
+        ],
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "description": "Operation to follow via `GET /operations/{id}` or SSE."
+          }
+        }
+      },
+      "OperationList": {
+        "type": "object",
+        "description": "`GET /operations` response.",
+        "required": [
+          "operations"
+        ],
+        "properties": {
+          "operations": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Operations (newest first)."
+          }
+        }
+      },
+      "PatchDraft": {
+        "type": "object",
+        "description": "`PATCH /config/drafts/{id}` body: an RFC 7396 JSON merge patch against\nthe draft, guarded by the expected draft revision.",
+        "required": [
+          "expected",
+          "patch"
+        ],
+        "properties": {
+          "expected": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Expected current draft (optimistic concurrency).",
+            "minimum": 0
+          },
+          "patch": {
+            "type": "object",
+            "description": "Merge patch."
+          },
+          "secrets": {
+            "type": "object",
+            "description": "Secret values to store or replace, keyed by reference (write-only,\nsee [`CreateDraft::secrets`]).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Plan": {
+        "type": "object",
+        "description": "`POST /config/drafts/{id}/plan` response.",
+        "required": [
+          "draft",
+          "diff",
+          "steps",
+          "plan_hash",
+          "requires_approval"
+        ],
+        "properties": {
+          "base": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Base.",
+            "minimum": 0
+          },
+          "diff": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigDiff"
+            },
+            "description": "Differences."
+          },
+          "draft": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Draft.",
+            "minimum": 0
+          },
+          "plan_hash": {
+            "type": "string",
+            "description": "Plan hash bound into the approval."
+          },
+          "requires_approval": {
+            "type": "boolean",
+            "description": "Approval required before apply."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanStep"
+            },
+            "description": "Steps in execution order."
+          }
+        }
+      },
+      "PlanStep": {
+        "type": "object",
+        "description": "A plan step.",
+        "required": [
+          "name",
+          "description",
+          "impact",
+          "privileged"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "Description."
+          },
+          "expected_interruption_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Expected interruption (ms).",
+            "minimum": 0
+          },
+          "impact": {
+            "$ref": "#/components/schemas/ImpactKind",
+            "description": "Impact."
+          },
+          "name": {
+            "type": "string",
+            "description": "Step name."
+          },
+          "privileged": {
+            "type": "boolean",
+            "description": "Requires a privileged operation."
+          }
+        }
+      },
+      "PrerequisiteItem": {
+        "type": "object",
+        "description": "Status of one prerequisite package.",
+        "required": [
+          "package",
+          "satisfied"
+        ],
+        "properties": {
+          "candidate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Candidate version."
+          },
+          "installed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Installed version."
+          },
+          "package": {
+            "type": "string",
+            "description": "Package."
+          },
+          "satisfied": {
+            "type": "boolean",
+            "description": "Requirement satisfied."
+          }
+        }
+      },
+      "PrerequisiteReport": {
+        "type": "object",
+        "description": "`GET /host/prerequisites` response.",
+        "required": [
+          "items",
+          "conditions"
+        ],
+        "properties": {
+          "conditions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Other unmet conditions (KVM, IOMMU, groups)."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PrerequisiteItem"
+            },
+            "description": "Packages."
+          }
+        }
+      },
+      "ProbeArmed": {
+        "type": "object",
+        "description": "`POST /clients/{id}/probe-arm` result.",
+        "required": [
+          "client_id",
+          "url",
+          "expires_at"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "description": "Client."
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Expiry."
+          },
+          "url": {
+            "type": "string",
+            "description": "Probe URL to open on the client."
+          }
+        }
+      },
+      "ProtectedExportRequest": {
+        "type": "object",
+        "description": "`POST /config/export` body: a **protected export** including secret\nvalues, encrypted with a key derived from `passphrase` (Argon2id,\ndesign 5.3). Long-running: the operation raises an approval that the\noperator must re-approve before the file is produced; the result is\ndownloaded from the operation.",
+        "required": [
+          "passphrase"
+        ],
+        "properties": {
+          "format": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConfigFormat",
+                "description": "Format (default TOML)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "passphrase": {
+            "type": "string",
+            "description": "Passphrase (≥ [`MIN_PASSPHRASE_LEN`] characters, write-only)."
+          }
+        }
+      },
+      "ProxyMetrics": {
+        "type": "object",
+        "description": "`GET /proxy/metrics` response (PXY-003).",
+        "required": [
+          "cache",
+          "capacity",
+          "resident_objects",
+          "evictions",
+          "reclaimed",
+          "direct",
+          "tunnelled",
+          "collected_at"
+        ],
+        "properties": {
+          "cache": {
+            "type": "object",
+            "description": "Ratios with denominators."
+          },
+          "capacity": {
+            "type": "object",
+            "description": "Capacity."
+          },
+          "collected_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Collected at."
+          },
+          "direct": {
+            "$ref": "#/components/schemas/TrafficCounters",
+            "description": "Direct traffic (separately labelled)."
+          },
+          "evictions": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Evictions in the window.",
+            "minimum": 0
+          },
+          "reclaimed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Reclaimed bytes in the window.",
+            "minimum": 0
+          },
+          "resident_objects": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Verified resident objects.",
+            "minimum": 0
+          },
+          "tunnelled": {
+            "$ref": "#/components/schemas/TrafficCounters",
+            "description": "Tunnelled (excluded) traffic."
+          }
+        }
+      },
+      "ProxyTransactionPage": {
+        "type": "object",
+        "description": "`GET /proxy/transactions` response.",
+        "required": [
+          "transactions"
+        ],
+        "properties": {
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next cursor."
+          },
+          "transactions": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Transactions."
+          }
+        }
+      },
+      "ProxyTransactionQuery": {
+        "type": "object",
+        "description": "`GET /proxy/transactions` query.",
+        "properties": {
+          "client": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Client address."
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor."
+          },
+          "from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "From."
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Host substring."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Page size.",
+            "minimum": 0
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Result filter."
+          },
+          "to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "To."
+          }
+        }
+      },
+      "PurgeCacheRequest": {
+        "type": "object",
+        "description": "`POST /cache/purge` body.",
+        "required": [
+          "confirmation"
+        ],
+        "properties": {
+          "confirmation": {
+            "type": "string",
+            "description": "Typed confirmation."
+          }
+        }
+      },
+      "QuarantineView": {
+        "type": "object",
+        "description": "`GET /cache/quarantine` response.",
+        "required": [
+          "items",
+          "used",
+          "quota"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Items."
+          },
+          "quota": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Quota.",
+            "minimum": 0
+          },
+          "used": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Used.",
+            "minimum": 0
+          }
+        }
+      },
+      "RestoreBackup": {
+        "type": "object",
+        "description": "`POST /backups/{id}/restore` body.",
+        "required": [
+          "confirmation"
+        ],
+        "properties": {
+          "confirmation": {
+            "type": "string",
+            "description": "Typed confirmation."
+          },
+          "passphrase": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Passphrase for encrypted secrets (write-only)."
+          }
+        }
+      },
+      "RevisionList": {
+        "type": "object",
+        "description": "`GET /config/revisions` response.",
+        "required": [
+          "revisions"
+        ],
+        "properties": {
+          "revisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RevisionSummary"
+            },
+            "description": "Revisions (newest first)."
+          }
+        }
+      },
+      "RevisionStatus": {
+        "type": "string",
+        "description": "Revision status.",
+        "enum": [
+          "draft",
+          "validated",
+          "planned",
+          "approved",
+          "applying",
+          "applied",
+          "superseded",
+          "failed",
+          "rolled_back",
+          "discarded"
+        ]
+      },
+      "RevisionSummary": {
+        "type": "object",
+        "description": "One revision.",
+        "required": [
+          "id",
+          "status",
+          "author",
+          "created_at",
+          "summary"
+        ],
+        "properties": {
+          "applied_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Applied."
+          },
+          "author": {
+            "type": "string",
+            "description": "Author."
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Created."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision.",
+            "minimum": 0
+          },
+          "parent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Parent revision.",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/RevisionStatus",
+            "description": "Status."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Summary text."
+          }
+        }
+      },
+      "RuntimeRootRequest": {
+        "type": "object",
+        "description": "`POST /setup/runtime-root` body.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Absolute path."
+          }
+        }
+      },
+      "SecurityEventPage": {
+        "type": "object",
+        "description": "`GET /filtering/events` response.",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Events."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next cursor."
+          },
+          "total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Total matching (if counted).",
+            "minimum": 0
+          }
+        }
+      },
+      "SecurityEventQuery": {
+        "type": "object",
+        "description": "`GET /filtering/events` query (FLT-001).",
+        "properties": {
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Action."
+          },
+          "addr": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Address (source or destination)."
+          },
+          "component": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Component."
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor."
+          },
+          "from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "From."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Page size.",
+            "minimum": 0
+          },
+          "q": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Free text."
+          },
+          "severity": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Minimum severity."
+          },
+          "sort": {
+            "$ref": "#/components/schemas/SortDir",
+            "description": "Sort direction by time."
+          },
+          "to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "To."
+          }
+        }
+      },
+      "SequencedEvent": {
+        "type": "object",
+        "description": "A stored event with its sequence number (SSE `id:`).",
+        "required": [
+          "seq",
+          "at",
+          "event"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Time."
+          },
+          "event": {
+            "type": "object",
+            "description": "Event."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic sequence.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionInfo": {
+        "type": "object",
+        "description": "`GET /session` response.",
+        "required": [
+          "user",
+          "uid",
+          "csrf_token",
+          "expires_at",
+          "admin_cert_fp_sha256"
+        ],
+        "properties": {
+          "admin_cert_fp_sha256": {
+            "type": "string",
+            "description": "Expected admin certificate fingerprint (shown on the login page)."
+          },
+          "csrf_token": {
+            "type": "string",
+            "description": "CSRF token to echo in `X-Vop-CSRF`."
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Absolute expiry."
+          },
+          "uid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "UID.",
+            "minimum": 0
+          },
+          "user": {
+            "type": "string",
+            "description": "User name."
+          }
+        }
+      },
+      "SetAttentionPreferences": {
+        "type": "object",
+        "description": "`PUT /attention/preferences` body: the caller's own preferences (the\nUID comes from the session). `GET /attention/preferences` answers\n[`UserAttentionPrefs`].",
+        "required": [
+          "sound",
+          "volume_pct",
+          "repeat_interval_secs"
+        ],
+        "properties": {
+          "muted_until": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Mute non-critical repetition until (clamped to 1 h ahead; `None`\nunmutes)."
+          },
+          "repeat_interval_secs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Repeat interval, 5–60 s.",
+            "minimum": 0
+          },
+          "sound": {
+            "type": "string",
+            "description": "Sound."
+          },
+          "volume_pct": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Volume, 0–100.",
+            "minimum": 0
+          }
+        }
+      },
+      "SetEnrollPage": {
+        "type": "object",
+        "description": "`PUT /ca/download-page` body.",
+        "required": [
+          "enabled",
+          "networks"
+        ],
+        "properties": {
+          "auto_disable_hours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Auto-disable after hours (1–168).",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Serve."
+          },
+          "networks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Networks."
+          }
+        }
+      },
+      "SetFailurePolicyRequest": {
+        "type": "object",
+        "description": "`PUT /failure/policy` body.",
+        "required": [
+          "policy",
+          "acknowledged"
+        ],
+        "properties": {
+          "acknowledged": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Disclosures acknowledged (all required for fail-open)."
+          },
+          "policy": {
+            "type": "string",
+            "description": "New policy."
+          }
+        }
+      },
+      "SetIdsMode": {
+        "type": "object",
+        "description": "`PUT /ids/mode` body.",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "description": "Mode."
+          }
+        }
+      },
+      "SetupStatus": {
+        "type": "object",
+        "description": "`GET /setup/status` response.",
+        "required": [
+          "step",
+          "prerequisites_ok"
+        ],
+        "properties": {
+          "activation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Activation operation in progress."
+          },
+          "draft": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Draft in progress.",
+            "minimum": 0
+          },
+          "prerequisites_ok": {
+            "type": "boolean",
+            "description": "Prerequisites satisfied."
+          },
+          "runtime_root": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Runtime root, once created."
+          },
+          "step": {
+            "$ref": "#/components/schemas/SetupStep",
+            "description": "Current step."
+          }
+        }
+      },
+      "SetupStep": {
+        "type": "string",
+        "description": "Setup step.",
+        "enum": [
+          "runtime_root",
+          "prerequisites",
+          "configure",
+          "activate",
+          "complete"
+        ]
+      },
+      "SortDir": {
+        "type": "string",
+        "description": "Sort order.",
+        "enum": [
+          "asc",
+          "desc"
+        ]
+      },
+      "StartupRequest": {
+        "type": "object",
+        "description": "`PUT /startup` body.",
+        "required": [
+          "autostart"
+        ],
+        "properties": {
+          "autostart": {
+            "type": "boolean",
+            "description": "Start `vopnsensed` (and the VM) at boot."
+          }
+        }
+      },
+      "StateSnapshot": {
+        "type": "object",
+        "description": "vop-domain type `StateSnapshot`; defined by the generated TypeScript binding ui/shared/src/generated/StateSnapshot.ts"
+      },
+      "TelemetryExportRequest": {
+        "type": "object",
+        "description": "`POST /telemetry/export` body.",
+        "required": [
+          "dataset",
+          "format"
+        ],
+        "properties": {
+          "dataset": {
+            "$ref": "#/components/schemas/ExportDataset",
+            "description": "Dataset."
+          },
+          "format": {
+            "$ref": "#/components/schemas/ExportFormat",
+            "description": "Format."
+          },
+          "from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "From."
+          },
+          "to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "To."
+          }
+        }
+      },
+      "TelemetryExportStatus": {
+        "type": "object",
+        "description": "`GET /telemetry/exports/{id}` response.",
+        "required": [
+          "operation_id",
+          "ready"
+        ],
+        "properties": {
+          "download": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Download path."
+          },
+          "operation_id": {
+            "type": "string",
+            "description": "Export operation."
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "Ready."
+          },
+          "rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Rows.",
+            "minimum": 0
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Size.",
+            "minimum": 0
+          }
+        }
+      },
+      "TrafficCounters": {
+        "type": "object",
+        "description": "Traffic counters for one treatment.",
+        "required": [
+          "bytes",
+          "packets",
+          "flows",
+          "requests"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes.",
+            "minimum": 0
+          },
+          "flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flows.",
+            "minimum": 0
+          },
+          "packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets.",
+            "minimum": 0
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Requests.",
+            "minimum": 0
+          }
+        }
+      },
+      "UpdateItem": {
+        "type": "object",
+        "description": "One available update.",
+        "required": [
+          "id",
+          "entry",
+          "disruptive",
+          "requires_approval"
+        ],
+        "properties": {
+          "disruptive": {
+            "type": "boolean",
+            "description": "Disruptive."
+          },
+          "entry": {
+            "type": "object",
+            "description": "Inventory entry."
+          },
+          "expected_interruption_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Expected interruption (s).",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "Item ID (component:name)."
+          },
+          "requires_approval": {
+            "type": "boolean",
+            "description": "Requires approval (UPD-002)."
+          }
+        }
+      },
+      "UpdatesReport": {
+        "type": "object",
+        "description": "`GET /updates` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last check."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpdateItem"
+            },
+            "description": "Items."
+          }
+        }
+      },
+      "UserAttentionPrefs": {
+        "type": "object",
+        "description": "vop-domain type `UserAttentionPrefs`; defined by the generated TypeScript binding ui/shared/src/generated/UserAttentionPrefs.ts"
+      },
+      "ValidationReport": {
+        "type": "object",
+        "description": "`POST /config/drafts/{id}/validate` response.",
+        "required": [
+          "valid",
+          "issues"
+        ],
+        "properties": {
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Issues."
+          },
+          "valid": {
+            "type": "boolean",
+            "description": "No error-severity issue."
+          }
+        }
+      },
+      "ValueFreshness": {
+        "type": "string",
+        "description": "Values shown in the GUI carry their freshness (GUI-002).",
+        "enum": [
+          "fresh",
+          "stale",
+          "unavailable"
+        ]
+      },
+      "VerifyCodeRequest": {
+        "type": "object",
+        "description": "`POST /clients/{id}/verify-code` body (out-of-band verification code\nshown on the enrollment page).",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Code."
+          }
+        }
+      },
+      "VersionsReport": {
+        "type": "object",
+        "description": "`GET /versions` response.",
+        "required": [
+          "inventory"
+        ],
+        "properties": {
+          "inventory": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Inventory."
+          },
+          "qualification": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Qualification of the running combination."
+          }
+        }
+      },
+      "VmActionRequest": {
+        "type": "object",
+        "description": "`POST /vm/{start|stop|restart|force-stop}` body.",
+        "properties": {
+          "confirmation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Typed confirmation for disruptive actions."
+          }
+        }
+      },
+      "VmState": {
+        "type": "string",
+        "description": "VM state from libvirt.",
+        "enum": [
+          "undefined",
+          "shut_off",
+          "running",
+          "paused",
+          "shutting_down",
+          "crashed"
+        ]
+      },
+      "VmStatus": {
+        "type": "object",
+        "description": "`GET /vm` response.",
+        "required": [
+          "state",
+          "vcpus",
+          "memory",
+          "guest_agent",
+          "autostart"
+        ],
+        "properties": {
+          "autostart": {
+            "type": "boolean",
+            "description": "Autostart."
+          },
+          "guest_agent": {
+            "type": "boolean",
+            "description": "Guest agent reachable."
+          },
+          "memory": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Configured memory.",
+            "minimum": 0
+          },
+          "memory_actual": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Actual balloon memory.",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/VmState",
+            "description": "State."
+          },
+          "uptime_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Uptime (s).",
+            "minimum": 0
+          },
+          "vcpus": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Configured vCPUs.",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "vop_session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "vop_session"
+      }
+    }
+  },
+  "security": [
+    {
+      "vop_session": []
+    }
+  ]
+}

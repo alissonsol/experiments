@@ -1,4 +1,168 @@
-# Structural target only. Replace or extend with implementation targets.
+# Requirements: DEV-005, DEV-006, GUI-001
+# Native GUI (Tauri 2, design 3.2 / 21.4): "Tauri binary with the
+# //ui/web:dist-equivalent native entry embedded".
+#
+# The binary needs the WebKitGTK development stack (libwebkit2gtk-4.1-dev,
+# libayatana-appindicator3-dev, librsvg2-dev; required build prerequisites) and
+# the frontend bundle, so its build targets are opt-in: tagged "manual" (not part
+# of //...) and entering //:release with --//bazel/config:native_gui=true, which
+# build.sh sets once ui/native/tauri.conf.json exists (and then fails with 69 if
+# WebKitGTK is missing; it never promotes a release without the native GUI).
+#
+# Frontend embedding: Tauri's generate_context! (and tauri-build in build.rs)
+# read build.frontendDist from tauri.conf.json at compile time. Under Bazel the
+# bundle is a generated tree artifact (:frontend_dist_dir, the unpacked
+# :frontend_dist tar built by `pnpm -C ui/native run build` into
+# ui/native/dist), so both the build script and rustc get
+#   TAURI_CONFIG={"build":{"frontendDist":"${pwd}/<tree path>"}}
+# which Tauri merges over tauri.conf.json. Cargo builds keep using the path in
+# tauri.conf.json itself.
+#
+# Tests: :req_header_test is always part of //:all_tests (it needs nothing but
+# the sources); :lib_test needs WebKitGTK and the frontend bundle and is run by
+# build.sh (bazel test //ui/native:gui_tests) only when the native GUI is built.
+
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel/dependencies:versions.bzl", "RUST_EDITION", "VOP_VERSION")
+load("//bazel/rules:tar_tree.bzl", "tar_tree")
+load("//bazel/rules:vop_rust.bzl", "VOP_RUSTC_FLAGS", "VOP_TEST_ENV")
+
+# ---------------------------------------------------------------------------
+# Frontend bundle (src-ui/main.ts + ui/shared, esbuild) -> tree artifact.
+# ---------------------------------------------------------------------------
+
+genrule(
+    name = "frontend_dist",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "node_modules/**",
+            "dist/**",
+            "src/**",
+            "build.rs",
+        ],
+        allow_empty = True,
+    ) + ["//ui/shared:sources"],
+    outs = ["frontend_dist.tar"],
+    cmd = "$(execpath //bazel/rules:build_web_ui.sh) $@ ui/native" + select({
+        "//bazel/config:locked": " --frozen",
+        "//conditions:default": "",
+    }),
+    local = True,
+    tags = [
+        "manual",
+        "no-cache",
+        "no-remote",
+        "requires-network",
+    ],
+    tools = ["//bazel/rules:build_web_ui.sh"],
+)
+
+tar_tree(
+    name = "frontend_dist_dir",
+    src = ":frontend_dist",
+    tags = ["manual"],
+)
+
+# rules_rust prefixes $(execpath ...) in rustc_env/build_script_env with
+# ${pwd}, which its process wrapper replaces with the execution root, so the
+# path is absolute and independent of where Tauri resolves tauri.conf.json from.
+NATIVE_TAURI_ENV = {
+    "TAURI_CONFIG": "{\"build\":{\"frontendDist\":\"$(execpath :frontend_dist_dir)\"}}",
+}
+
+NATIVE_CONFIG_FILES = glob(
+    ["tauri.conf.json", "capabilities/**", "icons/**", "Cargo.toml"],
+    allow_empty = True,
+)
+
+# ---------------------------------------------------------------------------
+# Rust targets.
+# ---------------------------------------------------------------------------
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = NATIVE_TAURI_ENV,
+    crate_root = "build.rs",
+    data = NATIVE_CONFIG_FILES + [":frontend_dist_dir"],
+    edition = RUST_EDITION,
+    tags = ["manual"],
+    version = VOP_VERSION,
+    deps = all_crate_deps(build = True),
+)
+
+rust_binary(
+    name = "vopnsense-native",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = NATIVE_CONFIG_FILES + [":frontend_dist_dir"],
+    crate_root = "src/main.rs",
+    edition = RUST_EDITION,
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env = {"CARGO_PKG_NAME": "vopnsense-native"} | NATIVE_TAURI_ENV,
+    rustc_flags = VOP_RUSTC_FLAGS,
+    tags = ["manual"],
+    version = VOP_VERSION,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        "//shared/contracts:lib",
+    ] + all_crate_deps(normal = True),
+)
+
+# Unit tests of the binary crate (#[cfg(test)]); gated with the binary.
+rust_test(
+    name = "lib_test",
+    compile_data = NATIVE_CONFIG_FILES + [":frontend_dist_dir"],
+    crate = ":vopnsense-native",
+    edition = RUST_EDITION,
+    env = VOP_TEST_ENV,
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    rustc_env = {"CARGO_PKG_NAME": "vopnsense-native"} | NATIVE_TAURI_ENV,
+    rustc_flags = VOP_RUSTC_FLAGS,
+    tags = ["manual"],
+    version = VOP_VERSION,
+    deps = all_crate_deps(normal_dev = True),
+)
+
+# ---------------------------------------------------------------------------
+# Tests.
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "rust_sources",
+    srcs = glob(["src/**/*.rs", "build.rs"], allow_empty = True),
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "req_header_test",
+    size = "small",
+    srcs = ["//bazel/rules:req_header_check.sh"],
+    args = ["$(rootpaths :rust_sources)"],
+    data = [":rust_sources"],
+)
+
+# Always run (//:all_tests).
+test_suite(
+    name = "tests",
+    tests = [":req_header_test"],
+    visibility = ["//visibility:public"],
+)
+
+# Needs WebKitGTK + the frontend bundle; build.sh runs it with the native GUI.
+test_suite(
+    name = "gui_tests",
+    tags = ["manual"],
+    tests = [":lib_test"],
+    visibility = ["//visibility:public"],
+)
+
+# Structural target kept for //:skeleton.
 filegroup(
     name = "skeleton",
     srcs = glob(["README.md", "src/**/*.rs"], exclude = ["BUILD.bazel"]),

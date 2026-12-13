@@ -1,3 +1,42 @@
-//! Reserved Rust library: shared/contracts.
-//! See the package README for responsibilities and specification references.
-//! No operational code is implemented.
+//! Requirements: APP-002, APP-003, APP-006, GUI-001, GUI-002, LOG-003, CFG-001
+//!
+//! `vop-contracts`: versioned wire contracts between vOPNsense processes.
+//!
+//! * [`api`] — the administrative HTTP API under `/api/v1` (design 20):
+//!   path constants, the endpoint table and request/response DTOs;
+//! * [`errors`] — API error codes, their HTTP status and the error body;
+//! * [`privileged`] — the closed operation set of `vopnsense-privileged`
+//!   (design 8) with argument validation, approval tokens (HMAC-SHA256
+//!   bound to the canonical operation hash) and length-prefixed framing;
+//! * [`openapi`] — the OpenAPI document of the API (design 20.2) and its
+//!   drift test against the committed `openapi.json`;
+//! * [`guest`] — the `vop-guestd` protocol (design 11.5, 16.2.1);
+//! * [`ts_export`] — writes TypeScript bindings for every API type into
+//!   `ui/shared/src/generated/`.
+
+pub mod api;
+pub mod errors;
+pub mod guest;
+pub mod openapi;
+pub mod privileged;
+pub mod ts_export;
+
+/// Contract version announced by the controller and guest agent. Bumped on
+/// any incompatible wire change.
+pub const CONTRACT_VERSION: u32 = 1;
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use serde::{Serialize, de::DeserializeOwned};
+    use std::fmt::Debug;
+
+    /// Serializes `value` to JSON and back and asserts equality.
+    pub fn json_round_trip<T>(value: &T)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + Debug,
+    {
+        let text = serde_json::to_string(value).expect("serialize");
+        let back: T = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(&back, value, "JSON round trip changed the value: {text}");
+    }
+}

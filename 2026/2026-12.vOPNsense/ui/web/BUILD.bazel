@@ -1,4 +1,41 @@
-# Structural target only. Replace or extend with implementation targets.
+# Requirements: DEV-005, GUI-002
+# Browser GUI bundle. //ui/web:dist produces dist.tar (index.html, bundle.js,
+# bundle.css, assets/) by running the pnpm workspace build (esbuild) on the
+# host Node toolchain installed by scripts/bootstrap/install-build-prerequisites.sh.
+# It is opt-in (tag "manual") and enters //:release with
+# --//bazel/config:web_ui=true, which build.sh sets once ui/web/package.json
+# exists. Node/pnpm are found in the user-scope install (~/.local) even though
+# the action PATH is fixed; --config=locked adds --frozen. See bazel/README.md for why this is a host genrule rather than
+# aspect_rules_js today.
+
+genrule(
+    name = "dist",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "node_modules/**",
+            "dist/**",
+        ],
+        allow_empty = True,
+    ) + ["//ui/shared:sources"],
+    outs = ["dist.tar"],
+    cmd = "$(execpath //bazel/rules:build_web_ui.sh) $@ ui/web" + select({
+        "//bazel/config:locked": " --frozen",
+        "//conditions:default": "",
+    }),
+    local = True,
+    tags = [
+        "manual",
+        "no-cache",
+        "no-remote",
+        "requires-network",
+    ],
+    tools = ["//bazel/rules:build_web_ui.sh"],
+    visibility = ["//visibility:public"],
+)
+
+# Structural target kept for //:skeleton.
 filegroup(
     name = "skeleton",
     srcs = glob(["README.md", "src/**"], exclude = ["BUILD.bazel"]),

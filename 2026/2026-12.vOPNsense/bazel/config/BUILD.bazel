@@ -1,0 +1,42 @@
+# Requirements: DEV-005
+# Build settings for optional products.
+
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+
+package(default_visibility = ["//visibility:public"])
+
+# Include the Tauri native GUI (//ui/native:vopnsense-native) in //:release.
+bool_flag(
+    name = "native_gui",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "native_gui_enabled",
+    flag_values = {":native_gui": "true"},
+)
+
+# Include the browser GUI bundle (//ui/web:dist) in //:release once the
+# frontend package exists (build.sh enables it when ui/web/package.json exists).
+bool_flag(
+    name = "web_ui",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "web_ui_enabled",
+    flag_values = {":web_ui": "true"},
+)
+
+# Reproducible mode (build.sh --locked -> --config=locked): frontend actions
+# use `pnpm install --frozen-lockfile` and never create pnpm-lock.yaml.
+config_setting(
+    name = "locked",
+    define_values = {"vop_locked": "1"},
+)
+
+filegroup(
+    name = "skeleton",
+    srcs = glob(["BUILD.bazel"]),
+    visibility = ["//bazel:__pkg__"],
+)

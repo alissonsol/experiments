@@ -1,0 +1,26 @@
+# Requirements: DEV-005
+# Cargo package vop-itest (tests/integration). Third-party crates come from Cargo.toml through
+# all_crate_deps(); only workspace path dependencies are listed here.
+
+load("//bazel/rules:vop_rust.bzl", "vop_rust_crate")
+
+vop_rust_crate(
+    package_name = "vop-itest",
+    crate_name = "vop_itest",
+    deps = [
+        "//shared/domain:lib",
+        "//shared/contracts:lib",
+        "//shared/storage:lib",
+        "//services/controller:lib",
+        "//services/opnsense/guestd:lib",
+        "//services/proxy/icapd:lib",
+        "//services/privileged:lib",
+    ],
+)
+
+# Structural target (aggregated by the parent skeleton).
+filegroup(
+    name = "skeleton",
+    srcs = glob(["README.md", "Cargo.toml", "src/**/*.rs"], allow_empty = True),
+    visibility = ["//visibility:public"],
+)

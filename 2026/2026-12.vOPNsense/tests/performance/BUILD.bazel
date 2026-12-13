@@ -1,0 +1,22 @@
+# Requirements: DEV-005
+# Cargo package vop-loadgen (tests/performance). Third-party crates come from Cargo.toml through
+# all_crate_deps(); only workspace path dependencies are listed here.
+
+load("//bazel/rules:vop_rust.bzl", "vop_rust_crate")
+
+vop_rust_crate(
+    package_name = "vop-loadgen",
+    crate_name = "vop_loadgen",
+    # src/test_origin.rs includes the origin's generator with #[path]; the
+    # file must be present in the sandbox of every compile of the crate.
+    compile_data = ["//tests/fixtures/http-origin:src/content.rs"],
+    # Hardware/appliance-dependent suites run only through scripts/qualification.
+    itest_tags = ["manual"],
+)
+
+# Structural target (aggregated by the parent skeleton).
+filegroup(
+    name = "skeleton",
+    srcs = glob(["README.md", "Cargo.toml", "src/**/*.rs"], allow_empty = True),
+    visibility = ["//visibility:public"],
+)

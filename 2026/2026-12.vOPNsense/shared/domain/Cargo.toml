@@ -10,7 +10,6 @@ name = "vop_domain"
 path = "src/lib.rs"
 
 [dependencies]
-anyhow.workspace = true
 hex.workspace = true
 ipnet.workspace = true
 once_cell.workspace = true
@@ -25,6 +24,7 @@ ts-rs.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+toml.workspace = true
 insta.workspace = true
 proptest.workspace = true
 serial_test.workspace = true

@@ -1,6 +1,27 @@
-# Structural target only. Replace or extend with implementation targets.
+# Requirements: DEV-005
+# Test tree root. Rust test crates (integration, acceptance, performance,
+# fixtures/http-origin) are Bazel packages of their own; //:all_tests
+# aggregates their :tests suites.
+
+# Structural target kept for //:skeleton (non-crate folders and READMEs).
 filegroup(
     name = "skeleton",
-    srcs = glob(["README.md", "unit/**", "integration/**", "acceptance/**", "feasibility/**", "performance/**", "soak/**", "fixtures/**"], exclude = ["BUILD.bazel"]),
+    srcs = glob(
+        ["README.md", "unit/**", "feasibility/**", "soak/**", "fixtures/**"],
+        exclude = ["BUILD.bazel"],
+    ) + [
+        "//tests/acceptance:skeleton",
+        "//tests/fixtures/http-origin:skeleton",
+        "//tests/integration:skeleton",
+        "//tests/performance:skeleton",
+    ],
     visibility = ["//:__pkg__"],
+)
+
+# Shared test fixtures (certs, Suricata rules, AV generators, ...) readable by
+# every Rust test (see VOP_COMMON_TEST_DATA in bazel/rules/vop_rust.bzl).
+filegroup(
+    name = "fixtures",
+    srcs = glob(["fixtures/**"], exclude = ["fixtures/README.md"], allow_empty = True),
+    visibility = ["//visibility:public"],
 )

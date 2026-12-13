@@ -5584,7 +5584,6 @@ dependencies = [
 name = "vop-domain"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "hex",
  "insta",
  "ipnet",
@@ -5599,6 +5598,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "toml",
  "tracing",
  "ts-rs",
  "uuid",
@@ -6056,7 +6056,6 @@ dependencies = [
 name = "vop-storage"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "argon2",
  "chacha20poly1305",
  "ciborium",

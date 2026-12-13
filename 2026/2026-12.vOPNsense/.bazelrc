@@ -1,3 +1,40 @@
-# Reserved repository-wide Bazel settings.
-# Keep the structural target independent of external Rust/toolchain rules.
-# Record the verified Bazel version in .bazelversion at implementation time.
+# Requirements: DEV-005
+# Repository-wide Bazel settings. Bazel version: .bazelversion (Bazelisk).
+
+common --enable_bzlmod
+common --enable_workspace=false
+
+# Hermetic-ish actions: fixed PATH, no leaking of the caller's environment.
+common --incompatible_strict_action_env
+build --action_env=PATH=/usr/local/bin:/usr/bin:/bin
+build --host_action_env=PATH=/usr/local/bin:/usr/bin:/bin
+# The FreeBSD sysroot repository rule may reuse a local, already verified
+# base.txz (build.sh passes --repo_env=VOP_FREEBSD_BASE_TXZ=...). Its SHA-256 is
+# always checked against bazel/dependencies/toolchains.MODULE.bazel.
+
+build --incompatible_default_to_explicit_init_py
+build --verbose_failures
+build --show_timestamps=false
+
+# Rust: release-quality optimisation for //:release builds via --config=release.
+build:release --compilation_mode=opt
+build:release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+
+# Lints as in [workspace.lints] + `cargo clippy -- -D warnings`.
+build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:clippy --output_groups=+clippy_checks
+build:clippy --@rules_rust//rust/settings:clippy_flag=-Dwarnings
+
+# Tests: show failing output; hermetic temp dirs are provided by Bazel.
+test --test_output=errors
+
+# Reproducible mode (build.sh --locked): lock files must not change and
+# frontends install with --frozen-lockfile. build.sh unsets CARGO_BAZEL_REPIN
+# and REPIN so crate_universe never re-pins. (They are not passed as
+# --repo_env=...=0: crate_universe records these variables as inputs in
+# MODULE.bazel.lock, as <unset>, so any value, even 0, is a lock mismatch.)
+common:locked --lockfile_mode=error
+common:locked --define=vop_locked=1
+
+# Developer overrides, never committed.
+try-import %workspace%/.bazelrc.user

@@ -1,0 +1,21 @@
+# Requirements: DEV-005
+# Reusable build/test/package definitions for vOPNsense.
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "req_header_check.sh",
+    "vop_rust.bzl",
+    "workspace_info.bzl",
+    "guest_bundle.bzl",
+    "build_web_ui.sh",
+    "guest_bundle.sh",
+    "file_modes.bzl",
+    "tar_tree.bzl",
+])
+
+filegroup(
+    name = "skeleton",
+    srcs = glob(["README.md", "*.bzl", "*.sh"]),
+    visibility = ["//bazel:__pkg__"],
+)

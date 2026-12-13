@@ -1,0 +1,76 @@
+# Requirements: DEV-005
+# FreeBSD cross C toolchain (host clang/lld + official base.txz sysroot) used by
+# rules_rust when building for //bazel/platforms:freebsd_x86_64.
+
+load("@host_clang//:defs.bzl", "AR", "CLANG", "LLD", "NM", "OBJCOPY", "RESOURCE_DIR", "STRIP")
+load("@rules_cc//cc:defs.bzl", "cc_toolchain")
+load("//bazel/dependencies:versions.bzl", "FREEBSD_MAJOR")
+load(":freebsd_cc_toolchain_config.bzl", "freebsd_cc_toolchain_config")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "x86_64-unknown-freebsd-cc.sh",
+    "freebsd_sysroot.bzl",
+    "host_clang.bzl",
+])
+
+# FREEBSD_MAJOR (clang --target=x86_64-unknown-freebsd<major>) comes from the
+# single version record, so it always matches the pinned sysroot release.
+
+freebsd_cc_toolchain_config(
+    name = "freebsd_x86_64_cc_config",
+    ar = AR,
+    clang = CLANG,
+    freebsd_major = FREEBSD_MAJOR,
+    lld = LLD,
+    nm = NM,
+    objcopy = OBJCOPY,
+    resource_dir = RESOURCE_DIR,
+    strip = STRIP,
+    sysroot_marker = "@freebsd_sysroot//:SYSROOT",
+)
+
+filegroup(
+    name = "empty",
+    srcs = [],
+)
+
+filegroup(
+    name = "freebsd_sysroot_files",
+    srcs = ["@freebsd_sysroot//:sysroot"],
+)
+
+cc_toolchain(
+    name = "freebsd_x86_64_cc",
+    all_files = ":freebsd_sysroot_files",
+    ar_files = ":empty",
+    as_files = ":freebsd_sysroot_files",
+    compiler_files = ":freebsd_sysroot_files",
+    dwp_files = ":empty",
+    linker_files = ":freebsd_sysroot_files",
+    objcopy_files = ":empty",
+    strip_files = ":empty",
+    supports_param_files = 1,
+    toolchain_config = ":freebsd_x86_64_cc_config",
+)
+
+toolchain(
+    name = "freebsd_x86_64_cc_toolchain",
+    exec_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    target_compatible_with = [
+        "@platforms//os:freebsd",
+        "@platforms//cpu:x86_64",
+    ],
+    toolchain = ":freebsd_x86_64_cc",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+)
+
+filegroup(
+    name = "skeleton",
+    srcs = glob(["README.md", "*.bzl", "*.sh"]),
+    visibility = ["//bazel:__pkg__"],
+)

@@ -1,6 +1,18 @@
-# Structural target only. Replace or extend with implementation targets.
+# Requirements: DEV-005
+# Bazel support packages: platforms, toolchains, rules, dependency records, config.
+
+exports_files(["README.md"])
+
+# Structural target kept for //:skeleton.
 filegroup(
     name = "skeleton",
-    srcs = glob(["README.md", "toolchains/**", "dependencies/**", "rules/**"], exclude = ["BUILD.bazel"]),
+    srcs = [
+        "README.md",
+        "//bazel/config:skeleton",
+        "//bazel/dependencies:skeleton",
+        "//bazel/rules:skeleton",
+        "//bazel/tests:skeleton",
+        "//bazel/toolchains:skeleton",
+    ],
     visibility = ["//:__pkg__"],
 )

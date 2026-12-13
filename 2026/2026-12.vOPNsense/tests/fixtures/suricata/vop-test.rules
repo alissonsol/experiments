@@ -1,0 +1,44 @@
+# vOPNsense benign test signatures (SEC-001, SEC-003, AT-11, AT-12).
+#
+# These rules match synthetic marker strings only. They never match real
+# traffic and carry no threat intelligence. Use them for the payload-Suricata
+# integration test (decrypted content replayed by vop-icapd) and for AT-12 on
+# the qualification network. SID range 9900001-9900099 is reserved for them.
+#
+#   9900001-9900009  request body   VOPNSENSE-TEST-REQ-<n>   (client sends, e.g. POST to vop-origin /upload)
+#   9900011-9900019  response body  VOPNSENSE-TEST-RESP-<n>  (vop-origin /marker/<n>)
+#   9900021-9900029  request URI    VOPNSENSE-TEST-URI-<n>   (any path or query on vop-origin)
+#
+# In IDS mode these alert. In IPS mode the approved policy converts the
+# action to drop; the rules themselves stay 'alert' so the same file serves
+# both modes (the mode is a policy decision, SEC-002).
+
+alert http any any -> any any (msg:"VOPNSENSE TEST request body marker 1"; flow:established,to_server; http.request_body; content:"VOPNSENSE-TEST-REQ-1"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test request_body; sid:9900001; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST request body marker 2"; flow:established,to_server; http.request_body; content:"VOPNSENSE-TEST-REQ-2"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test request_body; sid:9900002; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST request body marker 3"; flow:established,to_server; http.request_body; content:"VOPNSENSE-TEST-REQ-3"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test request_body; sid:9900003; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST request body marker 4"; flow:established,to_server; http.request_body; content:"VOPNSENSE-TEST-REQ-4"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test request_body; sid:9900004; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST request body marker 5"; flow:established,to_server; http.request_body; content:"VOPNSENSE-TEST-REQ-5"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test request_body; sid:9900005; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST request body marker 6"; flow:established,to_server; http.request_body; content:"VOPNSENSE-TEST-REQ-6"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test request_body; sid:9900006; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST request body marker 7"; flow:established,to_server; http.request_body; content:"VOPNSENSE-TEST-REQ-7"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test request_body; sid:9900007; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST request body marker 8"; flow:established,to_server; http.request_body; content:"VOPNSENSE-TEST-REQ-8"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test request_body; sid:9900008; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST request body marker 9"; flow:established,to_server; http.request_body; content:"VOPNSENSE-TEST-REQ-9"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test request_body; sid:9900009; rev:1;)
+
+alert http any any -> any any (msg:"VOPNSENSE TEST response body marker 1"; flow:established,to_client; http.response_body; content:"VOPNSENSE-TEST-RESP-1"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test response_body; sid:9900011; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST response body marker 2"; flow:established,to_client; http.response_body; content:"VOPNSENSE-TEST-RESP-2"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test response_body; sid:9900012; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST response body marker 3"; flow:established,to_client; http.response_body; content:"VOPNSENSE-TEST-RESP-3"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test response_body; sid:9900013; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST response body marker 4"; flow:established,to_client; http.response_body; content:"VOPNSENSE-TEST-RESP-4"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test response_body; sid:9900014; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST response body marker 5"; flow:established,to_client; http.response_body; content:"VOPNSENSE-TEST-RESP-5"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test response_body; sid:9900015; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST response body marker 6"; flow:established,to_client; http.response_body; content:"VOPNSENSE-TEST-RESP-6"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test response_body; sid:9900016; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST response body marker 7"; flow:established,to_client; http.response_body; content:"VOPNSENSE-TEST-RESP-7"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test response_body; sid:9900017; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST response body marker 8"; flow:established,to_client; http.response_body; content:"VOPNSENSE-TEST-RESP-8"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test response_body; sid:9900018; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST response body marker 9"; flow:established,to_client; http.response_body; content:"VOPNSENSE-TEST-RESP-9"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test response_body; sid:9900019; rev:1;)
+
+alert http any any -> any any (msg:"VOPNSENSE TEST URI marker 1"; flow:established,to_server; http.uri; content:"VOPNSENSE-TEST-URI-1"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test uri; sid:9900021; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST URI marker 2"; flow:established,to_server; http.uri; content:"VOPNSENSE-TEST-URI-2"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test uri; sid:9900022; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST URI marker 3"; flow:established,to_server; http.uri; content:"VOPNSENSE-TEST-URI-3"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test uri; sid:9900023; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST URI marker 4"; flow:established,to_server; http.uri; content:"VOPNSENSE-TEST-URI-4"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test uri; sid:9900024; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST URI marker 5"; flow:established,to_server; http.uri; content:"VOPNSENSE-TEST-URI-5"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test uri; sid:9900025; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST URI marker 6"; flow:established,to_server; http.uri; content:"VOPNSENSE-TEST-URI-6"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test uri; sid:9900026; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST URI marker 7"; flow:established,to_server; http.uri; content:"VOPNSENSE-TEST-URI-7"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test uri; sid:9900027; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST URI marker 8"; flow:established,to_server; http.uri; content:"VOPNSENSE-TEST-URI-8"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test uri; sid:9900028; rev:1;)
+alert http any any -> any any (msg:"VOPNSENSE TEST URI marker 9"; flow:established,to_server; http.uri; content:"VOPNSENSE-TEST-URI-9"; fast_pattern; classtype:misc-activity; metadata:vopnsense_test uri; sid:9900029; rev:1;)

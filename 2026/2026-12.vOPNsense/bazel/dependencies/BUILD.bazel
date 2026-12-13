@@ -1,0 +1,15 @@
+# Requirements: DEV-005
+# Generated dependency/version records (written by build.sh in resolve mode).
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "toolchains.MODULE.bazel",
+    "versions.bzl",
+])
+
+filegroup(
+    name = "skeleton",
+    srcs = glob(["README.md", "*.bzl", "*.MODULE.bazel"]),
+    visibility = ["//bazel:__pkg__"],
+)

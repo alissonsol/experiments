@@ -1,0 +1,21 @@
+# Requirements: DEV-005
+# Cargo settings shared by developers and build.sh. Bazel is authoritative
+# (DEV-005); this file only makes the equivalent Cargo commands work, including
+# FreeBSD cross-compilation of the guest binaries:
+#
+#   export VOP_FREEBSD_SYSROOT=${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense/freebsd-15.2-RELEASE-amd64/sysroot
+#   cargo build --locked --release --target x86_64-unknown-freebsd -p vop-guestd -p vop-icapd
+#
+# The wrapper drives clang --target=x86_64-unknown-freebsd15 --sysroot=$VOP_FREEBSD_SYSROOT
+# with lld, both as the Rust linker and as the C compiler used by cc-rs
+# (libsqlite3-sys bundled, ring).
+
+[target.x86_64-unknown-freebsd]
+# Paths containing a slash are relative to the directory holding .cargo/.
+linker = "bazel/toolchains/x86_64-unknown-freebsd-cc.sh"
+
+[env]
+CC_x86_64_unknown_freebsd = { value = "bazel/toolchains/x86_64-unknown-freebsd-cc.sh", relative = true }
+CXX_x86_64_unknown_freebsd = { value = "bazel/toolchains/x86_64-unknown-freebsd-cc.sh", relative = true }
+# GNU ar (binutils, from build-essential) archives FreeBSD ELF objects fine.
+AR_x86_64_unknown_freebsd = "ar"
