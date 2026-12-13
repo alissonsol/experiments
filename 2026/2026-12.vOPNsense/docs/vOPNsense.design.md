@@ -1,0 +1,1392 @@
+# vOPNsense — Detailed Design
+
+**Version:** Design 1 (for specification Draft 5, Q01–Q89 and A01)
+**Date:** December 13, 2026
+**Normative input:** [vOPNsense.spec.md](vOPNsense.spec.md). If this design conflicts with the specification, the specification prevails and the conflict is a design defect.
+**Audience:** the implementer (human or agent) who will generate the complete source tree in one pass from this document.
+**Status:** Detailed design. It is not evidence of feasibility. Every item marked **[FG-nn]** depends on a feasibility gate (spec Section 21) and must be verified by the named test before any claim of conformance is made.
+
+---
+
+## 0. How to use this document
+
+1. Read Sections 1–3 for the decisions, the architecture and the final source tree.
+2. Implement in the order of Section 27. Each section names the files it creates, which match the existing scaffold folders.
+3. Every Rust module carries a `//! Requirements: ...` header listing the spec IDs it implements (see the traceability matrix in Section 26). Tests carry the same IDs.
+4. Do **not** pin guessed crate or package versions. Section 3 lists crates by name and the minimum major version the design assumes. `build.sh` resolves the latest compatible stable versions and records them (DEV-005).
+5. Where this document says **MUST**, the implementation has no latitude. Where it says **default**, the value is an operator-adjustable configuration default.
+6. Scaffold placeholders that print `NOT IMPLEMENTED` and exit 78 are replaced. The structural checker `scripts/dev/check-tree.sh` is updated with the new required files (Section 23.1). The spec file and its checksum are never modified.
+
+### 0.1 Decisions recorded for this design
+
+| ID | Decision | Source |
+|---|---|---|
+| D01 | Administration is **local-only**. The browser GUI listens only on loopback; the native GUI talks to the controller over a Unix socket. No LAN or WAN listener for administration. "Remote control" in this design means a GUI *process* separate from the controller on the same host. | Operator answer; APP-003, REQ-006 |
+| D02 | Native GUI = **Tauri 2** shell embedding the same TypeScript frontend as the browser GUI. Parity follows from sharing one codebase. | Operator answer; GUI-001 |
+| D03 | Browser frontend = **TypeScript + esbuild**, no framework (as in Ordem), with a small in-house component and store layer. | Operator answer; DEV-003 |
+| D04 | Decrypted-payload IDS/IPS, policy enforcement, oversize handling and quarantine run in a **Rust ICAP service (`vop-icapd`) inside the OPNsense guest**, cross-compiled for FreeBSD and chained with the stock c-icap/ClamAV. | Operator answer; SEC-003, AV-003–005 |
+| D05 | Controller HTTP stack: `tokio` + `axum` + `rustls`. Controller state: SQLite (`rusqlite`, bundled). | Design default (REQ-003 leaves this to design) |
+| D06 | VM management through **libvirt** (`virt` crate, `qemu:///system`). Host networking through **Linux bridges**, configured by systemd-networkd files owned by vOPNsense, so the host can take over routing for fail-open. | Design; FAIL-004, NET-002 |
+| D07 | OPNsense guest configuration: the controller renders the vOPNsense-owned sections of `config.xml`; the in-guest agent `vop-guestd` merges and applies them with `configctl`. The OPNsense REST API is used for status, firmware and service control. | Design; PRE-003 |
+| D08 | GUI authentication uses **Unix-socket peer credentials** (`SO_PEERCRED`) and membership in the Ubuntu group `vopnsense-admin`. The browser gets a one-time login link. The Ubuntu password is never requested or stored. | Design; APP-003, DAT-003 |
+| D09 | Fail-open fallback runs on the **Ubuntu host**: nftables, dnsmasq, systemd-networkd and pppd. Profiles are pre-rendered and kept current. | Design; FAIL-004/005 |
+| D11 | **Audible attention alerts**: when a long-running operation finishes (success or failure), or when a critical alarm or a required approval appears, both GUIs play a sound and **repeat it until an authorized operator acknowledges it**. Acknowledgement is shared by all sessions and GUIs. | Operator request (December 13, 2026); a design addition within GUI-001/002 that changes no spec requirement |
+| D10 | Squid cache store = **aufs with `cache_replacement_policy lru`, one Squid worker** (aufs is not SMP-shared). A multi-worker variant is a documented FG-07 fallback that needs operator approval. | Operator decision; CACHE-006 |
+
+### 0.2 Operator decisions on design choices (December 13, 2026)
+
+The operator reviewed the design choices below interactively. Each row records the option adopted and the alternatives that were offered. "Recommended" marks the option the design proposed.
+
+| ID | Topic | Adopted | Alternatives offered | Sections |
+|---|---|---|---|---|
+| D06 | How the WAN/LAN NICs attach to the VM | Linux bridges + virtio/vhost, host fail-open takeover (recommended) | PCI passthrough (no host fail-open); macvtap | 10.1, 12.1, 13.3 |
+| D07 | Guest configuration method | Vendor-owned `config.xml` sections merged by `vop-guestd` + `configctl` (recommended) | REST API only; hybrid API-first | 11.4 |
+| D10 | Squid store | One worker, aufs, LRU (recommended) | Multi-worker aufs; multi-worker rock | 18.2–18.3 |
+| D12 | Decrypted inspection of cache hits | Reuse the recorded verdict bound to the rule, signature and policy versions; purge and re-inspect when stale (recommended). **Approved as the operator's interpretation of SEC-003 for cached content.** | No HTTPS caching for enrolled clients; decide after FG-04 | 14.3 step 5, 17.4 |
+| D13 | Enrolled-client identity binding | Reserved IPv4 + MAC + DUID + NDP-learned SLAAC on the bound VLAN, conflict detection, optional managed-VLAN mode, with the strength disclosed (recommended) | Managed VLAN only; 802.1X (amendment) | 15.3 |
+| D14 | Final step to activate interception | The operator types the probe verification code into the GUI (recommended) | Automatic on probe success; probe + Approve button | 15.4–15.5 |
+| D15 | Inspection CA key default | RSA 3072 / SHA-256 (recommended) | RSA 2048; ECDSA P-256 | 16.1 |
+| D16 | Cookie cache exclusion | Exclude any request with `Cookie` and any response with `Set-Cookie` (recommended) | Session-like cookies only; operator-tunable list | 18.2 |
+| D17 | Antivirus data path | Rust `vop-icapd` → stock c-icap → clamd chain (recommended); direct clamd stays only as the reinspection path | Direct clamd (PRE-005 amendment); dual with approval fallback | 17.1 |
+| D18 | Loopback browser GUI transport | HTTPS with a separate local admin CA, trusted optionally in the operator's own browser profile only; one-time login link (recommended) | Plain HTTP on loopback; self-signed with a warning | 20.1 |
+| D19 | Enrollment package distribution | **Exported file plus an optional LAN download page** on selected protected networks (operator choice; the design had recommended the export only) | Export file only | 16.2, 16.2.1 |
+| D11 | Audible attention alerts | Long operations (> 5 s), critical alarms and pending approvals repeat every 10 s until acknowledged; 1 h mute except for critical alarms (recommended) | Critical alarms only; every operation and alarm | 21.3 |
+
+---
+
+## 1. Architecture overview
+
+### 1.1 Processes
+
+| Process | Runs on | Identity | Source | Purpose |
+|---|---|---|---|---|
+| `vopnsensed` | Ubuntu host | system user `vopnsense` (groups `libvirt`, `kvm`) under systemd | `services/controller` (links every `services/*` library) | Single controller: desired/applied state, orchestration, health, recovery, telemetry ingestion, API |
+| `vopnsense-privileged` | Ubuntu host | root, systemd, `ProtectSystem=strict` sandbox | `services/privileged` | Executes a closed set of typed privileged operations for the controller. No shell. |
+| `vopnsensectl` | Ubuntu host | invoking operator | `services/controller/src/bin/vopnsensectl.rs` | CLI used by `run.sh` and the `scripts/ops/*` wrappers |
+| `vopnsense-native` | Ubuntu desktop session | operator | `ui/native` (Tauri 2) | Native GUI |
+| Browser GUI | any local browser | operator | `ui/web` + `ui/shared` assets, served by `vopnsensed` | Browser GUI |
+| `vop-guestd` | OPNsense guest (FreeBSD) | root (rc.d) | `services/opnsense/guestd` | Guest agent: applies config, collects telemetry, cache inventory, enrollment aliases, Squid ACL helper |
+| `vop-icapd` | OPNsense guest | `squid` group, dedicated user `vopicap` | `services/proxy/icapd` | ICAP REQMOD/RESPMOD: payload Suricata replay, oversize/quarantine, policy verdicts, probe responder |
+| `suricata` (network) | guest | OPNsense-managed | stock | Routed IDS/IPS on WAN/LAN/VLANs (netmap) |
+| `suricata` (payload) | guest | started by `vop-guestd` | stock binary, vOPNsense config | Inspects synthetic plaintext flows that `vop-icapd` injects on `tap` |
+| `squid`, `c-icap`, `clamd`, `freshclam` | guest | OPNsense plugins `os-squid`, `os-c-icap`, `os-clamav` | stock | Proxy, cache, antivirus |
+| `Install-vOPNsenseCA.ps1` | client devices | client administrator | `scripts/client` | Client trust lifecycle |
+
+### 1.2 Data and control paths
+
+```text
+                    Ubuntu host                                         OPNsense guest (KVM)
+ ┌──────────────────────────────────────────────────┐       ┌─────────────────────────────────────────────┐
+ │ vopnsense-native ─┐                               │       │                                             │
+ │ browser (loopback)┼─HTTPS/UDS─► vopnsensed ───────┼─mTLS──┼─► vop-guestd ──► config.xml / configctl     │
+ │ vopnsensectl ─────┘     │  ▲        │  (mgmt net)  │  :8443│       │  ▲ telemetry stream (eve, squid,   │
+ │                         │  │        └─REST/HTTPS───┼───────┼─► OPNsense API   │   store.log, filterlog)  │
+ │       vopnsense-privileged (UDS, typed ops)        │       │                                             │
+ │            │ nft, networkd, dnsmasq, apt, libvirt  │       │  LAN/VLAN ─pf rdr(enrolled)─► squid ──ICAP──►│
+ │  br-wan ◄──┴── phys WAN NIC                        │       │      vop-icapd ─tap─► suricata(payload)     │
+ │  br-lan ◄───── phys LAN NIC (VLAN-aware)           │       │      └─chain─► c-icap ─► clamd              │
+ │    │ │  vnet taps (virtio, vhost, multiqueue)      │       │  suricata(network, netmap) on vtnet0/1      │
+ │    └─┴──────────────────────────────► vtnet0 (WAN), vtnet1 (LAN trunk), vtnet2 (mgmt)                  │
+ └──────────────────────────────────────────────────┘       └─────────────────────────────────────────────┘
+```
+
+- In normal operation the host bridges carry **no host IP addresses** on `br-wan`/`br-lan` and the host does not forward between them (`net.ipv4.ip_forward` stays as captured; nftables `bridge` family rules confine each bridge to {physical NIC ↔ VM tap}). Only the guest routes.
+- The management network `vopnsense-mgmt` is a libvirt **isolated** network (no forwarding, no NAT) between a host-only bridge `vopmgmt0` and guest `vtnet2`.
+- Packets never pass through the controller. The controller only observes and administers (source-tree design rule).
+
+### 1.3 Controller internal structure
+
+```text
+vopnsensed
+ ├── api        (axum routers: /api/v1/*, SSE /api/v1/events, static UI assets)
+ ├── auth       (UDS peercred, session store, one-time login tokens, CSRF)
+ ├── state      (AppState machine, capability registry, alarms)
+ ├── ops        (operation engine: long-running tasks with progress, cancellation, audit)
+ ├── config     (desired config store, validation, plan/diff, transactions, revisions)
+ ├── approvals  (pending approvals: config apply, updates, rules, VM shutdowns, rotation)
+ ├── modules    (host, virt, opnsense, network, recovery, filtering, proxy, malware, cache, certs, telemetry, maintenance)
+ ├── guest      (mTLS client to vop-guestd, OPNsense REST client)
+ ├── privileged (typed client of vopnsense-privileged)
+ └── bus        (tokio broadcast of DomainEvent → SSE, telemetry store, alarms)
+```
+
+---
+
+## 2. Source tree (final)
+
+The existing folders are kept. **New** marks files or folders this design adds; **replace** marks scaffold placeholders whose content is regenerated.
+
+```text
+2026/2026-12.vOPNsense/                    (installed copy: ~/git/vOPNsense, DEV-002)
+├── MODULE.bazel                 replace: rules_rust, crate_universe, aspect_rules_js, aspect_rules_esbuild, toolchains_llvm, platforms
+├── MODULE.bazel.lock            new (generated, committed)
+├── .bazelversion                new (recorded by build.sh)
+├── .bazelrc                     replace
+├── BUILD.bazel                  replace: //:all_products, //:skeleton kept
+├── Cargo.toml                   new: workspace (members below)
+├── Cargo.lock                   new (generated, committed)
+├── package.json, pnpm-lock.yaml, pnpm-workspace.yaml   new (ui/shared, ui/web, ui/native frontend)
+├── tsconfig.base.json           new
+├── build.sh, run.sh             replace
+├── bazel/
+│   ├── platforms/BUILD.bazel            new: linux_x86_64, freebsd_x86_64
+│   ├── toolchains/BUILD.bazel           new: llvm toolchain + FreeBSD sysroot
+│   ├── toolchains/freebsd_sysroot.bzl   new: repository rule (official base.txz, sha256 recorded)
+│   ├── rules/vop_rust.bzl               new: vop_rust_library/binary/test macros (lints, req-header check)
+│   ├── rules/guest_bundle.bzl           new: packages FreeBSD binaries + rc.d + configs into a tarball
+│   └── dependencies/versions.bzl        new: generated version manifest (by build.sh)
+├── shared/
+│   ├── domain/    src/{lib.rs, config.rs, state.rs, capability.rs, network.rs, policy.rs, enrollment.rs,
+│   │                   cache.rs, security.rs, events.rs, units.rs, ids.rs, validation.rs}
+│   ├── contracts/ src/{lib.rs, api.rs, privileged.rs, guest.rs, errors.rs, ts_export.rs}
+│   └── storage/   src/{lib.rs, runtime_root.rs, db.rs, migrations/*.sql, atomic.rs, secrets.rs, bootstrap.rs}
+├── services/
+│   ├── controller/ src/{main.rs, app.rs, api/*.rs, auth.rs, ops.rs, state.rs, approvals.rs, guest_client.rs,
+│   │                    opn_api.rs, privileged_client.rs, bus.rs, single_instance.rs}
+│   │               src/bin/vopnsensectl.rs                                              new
+│   ├── privileged/ src/{main.rs, ops/*.rs, allowlist.rs, journal.rs}
+│   ├── host/       src/{lib.rs, discovery.rs, cpu.rs, memory.rs, storage.rs, nics.rs, packages.rs, hypervisors.rs, prereq.rs}
+│   ├── virtualization/ src/{lib.rs, domain_xml.rs, lifecycle.rs, restart_limiter.rs, exclusivity.rs, resources.rs, console.rs}
+│   ├── opnsense/   src/{lib.rs, images.rs, verify.rs, bootstrap.rs, config_xml/*.rs, api.rs, firmware.rs, plugins.rs, compat.rs}
+│   │   └── guestd/ new crate vop-guestd (FreeBSD): src/{main.rs, apply.rs, telemetry.rs, cache_inventory.rs,
+│   │                    enrollment.rs, aclhelper.rs, health.rs, payload_suricata.rs, server.rs}
+│   ├── network/    src/{lib.rs, capture.rs, host_topology.rs, networkd.rs, nm.rs, validate.rs, wan.rs, lan.rs, vlan.rs,
+│   │                    mgmt.rs, fallback_render.rs, nft.rs, dnsmasq.rs}
+│   ├── recovery/   src/{lib.rs, health.rs, classify.rs, policy.rs, failclosed.rs, failopen.rs, timing.rs}
+│   ├── filtering/  src/{lib.rs, rules_inventory.rs, approvals.rs, exceptions.rs, ids_mode.rs, events.rs, coverage.rs}
+│   ├── proxy/      src/{lib.rs, squid_conf.rs, enrollment.rs, classification.rs, exclusions.rs, probe.rs, quic.rs}
+│   │   └── icapd/  new crate vop-icapd (FreeBSD): src/{main.rs, icap/{parser.rs, server.rs, chunked.rs},
+│   │                    replay/{tap.rs, tcp_synth.rs}, verdict.rs, oversize.rs, quarantine.rs, probe.rs, telemetry.rs}
+│   ├── malware/    src/{lib.rs, limits.rs, clamd_conf.rs, cicap_conf.rs, quarantine_policy.rs, reinspect.rs}
+│   ├── cache/      src/{lib.rs, capacity.rs, eligibility.rs, squid_store.rs, inventory.rs, metrics.rs}
+│   ├── certificates/ src/{lib.rs, ca.rs, leaf_policy.rs, fingerprint.rs, export.rs, rotation.rs, admin_tls.rs, mtls.rs}
+│   ├── telemetry/  src/{lib.rs, ingest.rs, store.rs, retention.rs, query.rs, export.rs, redact.rs, metrics.rs}
+│   └── maintenance/ src/{lib.rs, updates.rs, advisories.rs, backup.rs, restore.rs, diagnostics.rs, versions.rs}
+├── ui/
+│   ├── shared/   replace: TypeScript core (src/{api/, transport/, store/, components/, tabs/{monitoring,configuration,
+│   │             filtering,proxy}/, generated/ (ts-rs output), i18n/en.ts, styles/}); src/lib.rs removed
+│   ├── web/      src/{main.ts, transport_http.ts}, index.html, BUILD.bazel (esbuild bundle → //ui/web:dist)
+│   └── native/   Tauri 2: Cargo crate (src/{main.rs, uds_bridge.rs, tray.rs, notify.rs}), tauri.conf.json,
+│                 capabilities/default.json, frontend entry src-ui/main.ts (TauriTransport); src/tabs/*.rs removed
+├── packaging/
+│   ├── systemd/  vopnsensed.service, vopnsense-privileged.service, vopnsense-privileged.socket, vopnsense.sysusers, vopnsense.tmpfiles
+│   ├── authorization/ com.vopnsense.install.policy (polkit), README.md
+│   ├── opnsense/ rc.d/{vop_guestd, vop_icapd, vop_payload_suricata}, templates/{*.xml.tera, squid/*.conf.tera,
+│   │             suricata-payload.yaml.tera, c-icap/*.tera, clamd.conf.tera}, bootstrap/first-boot.sh.tera
+│   └── client/   enrollment-package manifest template, INSTALL.md template
+├── scripts/  (existing files, implemented; see Section 23)
+├── tests/
+│   ├── unit/README.md (unit tests live in crates)
+│   ├── integration/  Rust crate vop-itest: fake libvirt, fake guest, fake privileged, API contract tests
+│   ├── acceptance/   Rust crate vop-qual: AT-01..AT-39 procedures, evidence writer
+│   ├── feasibility/  FG-01..FG-08 procedures (in vop-qual)
+│   ├── performance/  vop-loadgen (Rust): TEST-P01..P05 driver + iperf3 wrapper
+│   ├── soak/         soak schedule definitions (TOML) consumed by vop-qual
+│   └── fixtures/     certs/, suricata/vop-test.rules, av/ (EICAR generator, not stored raw), http-origin/ (vop-origin crate)
+└── docs/  vOPNsense.spec.md (unchanged), vOPNsense.design.md (this), source-tree.md, script-inventory.md,
+           qualification.md (updated), operations.md (new), recovery.md (new), client-enrollment.md (new)
+```
+
+Cargo workspace members: `shared/domain`, `shared/contracts`, `shared/storage`, `services/*` (13 libraries plus `controller` and `privileged` binaries), `services/opnsense/guestd`, `services/proxy/icapd`, `ui/native`, `tests/integration`, `tests/acceptance`, `tests/performance`, `tests/fixtures/http-origin`. Crate names use the `vop-` prefix (`vop-domain`, `vop-contracts`, ...), except the three product binaries, which keep their spec names.
+
+---
+
+## 3. Build system (DEV-001, DEV-005, DEV-006)
+
+### 3.1 Toolchain and dependency policy
+
+- **Bazel** (through Bazelisk) is authoritative. `MODULE.bazel` declares `rules_rust`, `platforms`, `toolchains_llvm`, `aspect_rules_js`, `aspect_rules_esbuild`, `aspect_rules_ts`, `rules_pkg`. Rust crates come from the Cargo workspace through `crate_universe` (`crate.from_cargo(manifests = [...], cargo_lockfile = "//:Cargo.lock")`), the same pattern Progresso uses.
+- **Rust**: latest stable at build time, recorded in `rust-toolchain.toml` and in `rules_rust` `rust.toolchain(versions = [...])`. Edition 2024.
+- **Targets**: `x86_64-unknown-linux-gnu` (host products) and `x86_64-unknown-freebsd` (guest products). FreeBSD cross-compilation uses `toolchains_llvm` with a sysroot extracted from the official FreeBSD `base.txz` matching the guest's FreeBSD major version. The URL and SHA-256 are resolved by `build.sh` and written to `bazel/dependencies/versions.bzl`. **[FG-08]** If the guest ABI does not match, the guest bundle fails to load and `AT-06` fails; the bundle records the FreeBSD version it was built for and `vop-guestd` refuses to start on a mismatch.
+- **Frontend**: pnpm workspace (`ui/shared`, `ui/web`, `ui/native`), TypeScript strict, esbuild bundle. TypeScript API types are generated from Rust contracts with `ts-rs` (a `cargo test --features ts-export` step writes `ui/shared/src/generated/`). Bazel verifies that the committed generated files match (`//shared/contracts:ts_types_test`).
+- **Crates** (minimum major version assumed; build.sh picks the latest compatible): `tokio 1`, `axum 0.8`, `tower-http 0.6`, `hyper 1`, `rustls 0.23`, `tokio-rustls 0.26`, `rustls-pemfile 2`, `reqwest 0.12 (rustls)`, `serde 1`, `serde_json 1`, `toml 0.8`, `quick-xml 0.38`, `tera 1`, `rusqlite 0.32 (bundled)`, `rcgen 0.13`, `x509-parser 0.16`, `sha2 0.10`, `sha1 0.10` (Windows/macOS thumbprint display only), `rsa 0.9`, `ring 0.17` or `aws-lc-rs 1`, `ipnet 2`, `nix 0.29`, `virt 0.4`, `sysinfo 0.37`, `uuid 1`, `time 0.3`, `tracing 0.1`, `tracing-subscriber 0.3`, `thiserror 2`, `anyhow 1`, `clap 4`, `ts-rs 10`, `zip 2`, `bzip2 0.4`, `flate2 1`, `tempfile 3`, `proptest 1`, `tauri 2`, `tauri-build 2`, `tauri-plugin-notification 2`, `etherparse 0.16` (icapd packet synthesis), `libc 0.2`.
+- **System build prerequisites** (installed by `scripts/bootstrap/install-build-prerequisites.sh` after operator authorization): `build-essential`, `clang`, `lld`, `pkg-config`, `libvirt-dev`, `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libssl-dev`, `nodejs`, `pnpm` (via corepack), `bazelisk`, `powershell` (for script tests only; optional), `shellcheck`.
+
+### 3.2 Bazel targets
+
+| Target | Output |
+|---|---|
+| `//services/controller:vopnsensed`, `:vopnsensectl` | host binaries |
+| `//services/privileged:vopnsense-privileged` | host binary |
+| `//ui/web:dist` | `index.html`, `bundle.js`, `bundle.css`, `assets/` |
+| `//ui/native:vopnsense-native` | Tauri binary with `//ui/web:dist`-equivalent native entry embedded |
+| `//packaging/opnsense:guest_bundle` | `vop-guest-<version>-freebsd<major>-amd64.tar.zst` (guestd, icapd, rc.d, templates, SHA-256 manifest) |
+| `//packaging/client:package_template` | static parts of the client package |
+| `//:release` | `pkg_tar` of everything above plus `scripts/`, `packaging/`, `docs/`, `versions.json` |
+| `//:all_tests` | test_suite of every unit, integration and contract test; excludes the hardware-dependent `vop-qual` suites (tag `manual`) |
+| `//:skeleton` | kept (structural) |
+
+`vop_rust_*` macros apply `-D warnings`, `clippy::pedantic` (selected), `unsafe_code = "forbid"` except in `icapd/replay/tap.rs` and `privileged` netlink calls (explicit `#[allow]` with justification), and run `//bazel/rules:req_header_check`, which fails if a source file lacks `//! Requirements:`.
+
+### 3.3 `build.sh` behavior
+
+```text
+build.sh [--locked] [--skip-prereq] [--offline] [--help] [--skeleton]
+```
+
+1. Resolve `ROOT` from `BASH_SOURCE` (works from any cwd). `--skeleton` keeps the existing behavior.
+2. **Prerequisites**: run `scripts/bootstrap/install-build-prerequisites.sh --check`. If anything is missing and `--skip-prereq` is not set, run it with `--install`, which elevates with `sudo` only for `apt-get install` (APP-002) and stops if authorization is denied.
+3. **Resolve** (default mode): `cargo update` (latest semver-compatible), `pnpm update --latest` restricted to the stable dist-tag, re-pin with `CARGO_BAZEL_REPIN=1 bazel mod tidy`, resolve the latest stable Rust, the Bazel LTS and the FreeBSD base.txz for the configured guest major, then write `bazel/dependencies/versions.bzl` and `dist/staging/versions.json`. **`--locked`**: skip resolution, pass `--lockfile_mode=error` and `CARGO_BAZEL_REPIN=0`, and fail if any lock would change.
+4. **Build**: `bazel build //:release`.
+5. **Test**: `bazel test //:all_tests` and `shellcheck scripts/**/*.sh build.sh run.sh`. PowerShell Pester tests run if `pwsh` is present; otherwise they are reported as **skipped**, not passed.
+6. **Promote** atomically: extract `//:release` into `dist/releases/<UTC-timestamp>-<gitsha>/`, write `BUILD_OK`, then `ln -sfn` to `dist/current.tmp` and `mv -T` to `dist/current`. A failure at any earlier step leaves `dist/current` untouched (DEV-005).
+7. Keep the last 3 releases. Never delete the one `dist/current` points to, or the one the installed service runs from (read from `/etc/vopnsense/install.toml`).
+8. Exit 0 on success. Non-zero exit codes: 64 usage, 69 missing prerequisite, 70 build failure, 71 test failure, 75 lock mismatch in `--locked`.
+9. Never starts a VM, never touches networking, never installs the service.
+
+### 3.4 `run.sh` behavior (DEV-006, APP-004)
+
+1. Resolve `ROOT`. If `dist/current/BUILD_OK` is missing, print `No successful build. Run ./build.sh` and exit 78. Never build.
+2. Run `dist/current/bin/vopnsensectl open-gui`, which:
+   - connects to the controller endpoint `/run/vopnsense/api.sock` (installed service) or the abstract socket `@vopnsense-controller` (setup mode);
+   - if a controller answers: in a graphical session (`$WAYLAND_DISPLAY` or `$DISPLAY`) it launches `vopnsense-native` (unless `--browser`) and also prints the browser one-time login URL; without a graphical session it prints status and the URL, which works through an SSH port-forward (documented in operations.md as operator practice, not a product feature);
+   - if no controller answers and the service is not installed: it starts `vopnsensed --setup` in the operator's session (no elevation), then opens the GUI. Setup mode drives Initial Configuration and installs the system service through polkit (Section 4.3).
+   - if the service is installed but does not answer within 5 s: it reports `controller unresponsive`, shows `systemctl status` output, and does **not** start a second controller or kill the first (APP-004).
+
+---
+
+## 4. Runtime identities, process lifecycle and single instance
+
+### 4.1 Users, groups and files
+
+| Item | Value |
+|---|---|
+| System user | `vopnsense` (sysusers.d), home `/var/lib/vopnsense` (empty; bootstrap only), groups `libvirt`, `kvm` |
+| Operator group | `vopnsense-admin`. Initial setup adds the installing operator. Membership grants GUI access (APP-003). |
+| Bootstrap pointer | `/etc/vopnsense/install.toml` (root:vopnsense 0640): runtime root path, installed release path, install time. Project `.data/bootstrap.toml` mirrors the runtime root for `run.sh` convenience only (DAT-001). |
+| Sockets | `/run/vopnsense/api.sock` (vopnsense:vopnsense-admin 0660); `/run/vopnsense/privileged.sock` (root:vopnsense 0660) |
+| Browser listener | `https://127.0.0.1:47443` and `https://[::1]:47443`; port configurable. Never on any other address. |
+| Lock | `flock` on `/run/vopnsense/controller.lock`, plus the abstract socket `@vopnsense-controller` held by any controller including setup mode. Abstract sockets are host-global in the network namespace, so one instance exists regardless of user or project path (APP-004). |
+
+### 4.2 systemd units (`packaging/systemd/`)
+
+- `vopnsense-privileged.service`: `Type=notify`, root, `ProtectSystem=strict`, `ReadWritePaths=/etc/systemd/network /etc/NetworkManager/conf.d /etc/vopnsense /run/vopnsense /var/lib/vopnsense /etc/nftables.d`, `CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL`. Socket activation from `vopnsense-privileged.socket`. The `apt` operations run a transient `systemd-run --unit=vopnsense-apt-*` scope, because the sandbox makes `/usr` read-only.
+- `vopnsensed.service`: `Type=notify`, `User=vopnsense`, `After=network-pre.target libvirtd.service vopnsense-privileged.socket`, `Wants=libvirtd.service`, `Restart=on-failure`, `RestartSec=2`, `WatchdogSec=30`, `LimitNOFILE=65536`, `LoadCredentialEncrypted=vopnsense-master:/etc/vopnsense/master.cred`, `ExecStart=<release>/bin/vopnsensed --runtime-root-from /etc/vopnsense/install.toml`. Enabled by default after successful activation. The operator can disable it through Configuration ▸ Startup (APP-005).
+- Ordering for fail-closed at boot: before `vopnsensed` brings up the guest, `vopnsense-privileged` applies `vopnsense-boot-guard.nft`, which drops bridge forwarding to and from the physical NICs and keeps the NICs carrier-up but unbridged, so nothing forwards before enforcement exists (FAIL-003).
+
+### 4.3 Elevation model (APP-002)
+
+| Situation | Mechanism |
+|---|---|
+| Build prerequisites | `sudo apt-get ...` inside `install-build-prerequisites.sh`, interactive |
+| First install (setup mode) | `pkexec <release>/libexec/vopnsense-install` under polkit action `com.vopnsense.install` (auth_admin). It installs units, sysusers, tmpfiles, the polkit rule, the release copy to `/opt/vopnsense/releases/<id>`, `/etc/vopnsense/install.toml`, and the encrypted credential created with `systemd-creds encrypt --with-key=auto`. |
+| Steady state | The controller asks `vopnsense-privileged` over its socket. Each operation is in the closed list of Section 8 and its arguments are validated. Approval is enforced by the controller (an `ApprovalToken` from an authenticated operator action) and **re-checked** by the privileged helper: the token is an HMAC with a key only the helper and controller share, it is bound to the exact operation hash and expires after 5 minutes. |
+| Denied | The operation fails with `AuthorizationDenied`, nothing is modified, the affected operation is reported (APP-002, AT-02) |
+
+No passwordless sudo is ever installed. The privileged helper is not a general shell.
+
+### 4.4 Controller startup sequence (APP-005, FAIL-005 180 s objective)
+
+```text
+T0  systemd starts vopnsense-privileged (socket) and vopnsensed
+    vopnsensed: acquire single-instance lock → open runtime root (DAT-001; on failure → State::Error + selected policy)
+    load config + secrets → start API (GUI reachable while booting) → State::Starting
+T+1 PRE-001 discovery (cached facts, fast path ≤ 3 s) → State::CheckingPrerequisites
+T+3 verify persisted interface identities → apply host bridge topology (idempotent) → boot-guard on
+T+5 verify VM definition identity (UUID) → start VM (links to br-wan/br-lan administratively DOWN)
+T+5..~60  guest boots; vop-guestd heartbeat over mgmt; OPNsense API health
+    verify capabilities (routing, firewall, IDS, proxy, icapd, clamd, payload suricata, cache)
+    links UP (domif-setlink) → boot-guard off for the VM taps → State::Operational once all enabled
+    mandatory capabilities verify
+```
+
+The "Ubuntu ready" readiness signal is `vopnsensed` reaching `READY=1` (sd_notify). The "controlled WAN ready" signal is carrier up on the WAN NIC plus a reachable upstream gateway, observed by the qualification harness. Both are documented in `docs/qualification.md` (FAIL-005).
+
+---
+
+## 5. Persistent storage (DAT-001–004)
+
+### 5.1 Runtime root
+
+The operator chooses the root during Initial Configuration. Validation: absolute path, not under the project tree or `$HOME/git`, on a local persistent filesystem (`ext4`, `xfs` or `btrfs`; not `tmpfs` or a network filesystem), with free space ≥ the minimum computed in Section 18.1. If the root does not exist it is created by the privileged op `CreateRuntimeRoot` with owner `vopnsense:vopnsense` and mode `0750`.
+
+```text
+<runtime-root>/
+├── .vopnsense-root            marker: {uuid, created, schema}; its absence ⇒ "missing", never auto-recreated
+├── images/                    OPNsense images (IMG-002): <version>/{image, sha256, sig, verify.json}
+├── vm/                        system.qcow2, nvram.fd, domain.xml (last applied), seed/
+├── cache/                     cache.raw (guest cache + quarantine disk)
+├── state/                     vopnsense.db (SQLite WAL), config/revisions/*.toml
+├── telemetry/                 YYYY/MM/DD.db (daily SQLite partitions), exports/
+├── ca/                        inspection/ (ca.crt, ca.key.enc, generation.json), admin/ (admin TLS CA), mtls/
+├── secrets/                   secrets.enc (AEAD; key from the systemd credential)
+├── backups/                   YYYYMMDDThhmmssZ-<kind>.vopbak
+├── host-capture/              captured Ubuntu network configuration (NET-010)
+├── fallback/                  rendered fail-open profile (Section 13.3)
+├── guest/                     guest bundle cache, leases snapshot, last guest inventory
+└── evidence/                  qualification evidence (QUAL-003); git-ignored by location
+```
+
+- **Missing or unwritable root** (AT-30): every write goes through `vop-storage::RuntimeRoot`. It checks the marker UUID against `/etc/vopnsense/install.toml` at open and on a 10 s health tick. On mismatch, absence or `EROFS`/`EACCES`/`ENOSPC`: raise capability `runtime-storage=failed`, emit a critical alarm, classify as `FailureClass::RuntimeStorage` and apply the selected policy. The VM disks are on that storage, so the VM is presumed failed unless libvirt reports it running and the guest heartbeat continues; in that case keep forwarding and block configuration changes. Never re-create the directory or the marker automatically. The GUI offers "Retry after restore" and the explicit, confirmed "Re-initialize (destroys nothing, requires empty directory)".
+- **Atomic writes**: write a temp file in the same directory, `fsync`, `rename`, `fsync` the directory. All config and state files use this.
+
+### 5.2 Database (`state/vopnsense.db`)
+
+Migrations live in `shared/storage/src/migrations/NNNN_*.sql` and run in a transaction at startup, after a pre-migration backup copy. Tables:
+
+| Table | Key columns |
+|---|---|
+| `config_revision` | id, parent_id, created_at, author_uid, author_name, status (`draft`/`approved`/`applied`/`failed`/`rolled_back`), toml (secret-free), secret_refs, plan_json |
+| `applied_state` | component, revision_id, applied_at, outcome, detail |
+| `approval` | id, kind, subject_hash, requested_at, requested_by, decided_at, decided_by, decision, expires_at |
+| `operation` | id, kind, started_at, ended_at, state, progress_pct, message, result_json, requested_by |
+| `audit` | id, ts_utc, uid, user, action, target, before_hash, after_hash, outcome |
+| `client` | id, display_name, kind (`device`/`managed_network_member`), status (`pending`/`active`/`disabled`/`direct`), reason, policy_id, ca_generation, ca_fp_sha256, last_probe_at, last_probe_result, created_at, updated_at |
+| `client_binding` | client_id, mac, dhcp4_reservation, duid, ipv6_static, vlan_id, network_id, verified_at, conflict |
+| `client_address` | client_id, address, family, source (`dhcp4`/`dhcp6`/`ndp`/`static`), first_seen, last_seen |
+| `exception` | id, scope (domain/ip/network/client), control (`fw`/`ids_rule`/`av`/`https_inspection`/`allow`/`block`), value, author, created_at, expires_at, reason, outcome |
+| `ids_rule_policy` | source, sid, rev, reviewed (bool), action (`alert`/`drop`), approved_by, approved_at, scope |
+| `ca_generation` | gen, subject, serial, not_before, not_after, fp_sha256, state (`active`/`next`/`retired`/`compromised`), created_at |
+| `version_inventory` | component, installed, available, compatible, qualified, checked_at, source |
+| `advisory` | id, source, component, severity, cvss, applicable, affected_versions, remediation, assessed_at |
+| `restart_attempt` | ts_utc, reason, outcome |
+| `failure_event` | id, entered_at, exited_at, policy, class, absent_protections_json |
+| `image` | version, path, sha256, verified_at, provisioned_ok, retained_reason |
+| `attention` | id, kind, ref_id, severity, created_at, acknowledged_by_uid, acknowledged_by, acknowledged_at |
+| `qual_run` | id, test_id, started, ended, result, evidence_path |
+
+### 5.3 Secrets (DAT-003)
+
+- `secrets.enc` holds the OPNsense root password, API key/secret, PPPoE credentials, proxy-related secrets, the guestd mTLS client key, the session HMAC key and the approval HMAC key. Format: CBOR map, encrypted with ChaCha20-Poly1305. The 256-bit key is delivered through the systemd credential `vopnsense-master` (TPM2 sealed if available, otherwise host key), so it never appears in plain files.
+- The inspection CA private key is stored separately in `ca/inspection/ca.key.enc` (same AEAD, distinct key derived with HKDF using label `inspection-ca`), so a backup can include or exclude it explicitly.
+- `tracing` fields with secret types use the `Secret<T>` wrapper (Debug/Display print `***`). A unit test scans emitted log lines from all integration tests for known secret fixtures.
+- Exports are secret-free by default. A "protected export" requires re-approval and a passphrase-derived key (Argon2id) chosen by the operator.
+
+### 5.4 Backups (DAT-004, UPD-004, CERT-005)
+
+A `.vopbak` is a zip containing `manifest.json` (kind, created, versions, hashes), `config/` (current revision TOML plus OPNsense `config.xml` export), `db.sqlite` (online backup API), optional `ca/` (encrypted key and certificate, only with `include_ca_key=true` and a passphrase) and `secrets.enc` re-encrypted under the passphrase. Automatic backups are taken before every disruptive change (UPD-004) and keep the last 10 plus one per day for 7 days. Restore validates the manifest, versions and CA fingerprint. If the restored CA fingerprint differs from the active one, it requires explicit approval and shows it as a CA identity change (CERT-005).
+
+---
+
+## 6. Domain model (`shared/domain`)
+
+These are the key types. Generate them with `serde`, `ts-rs` and `Clone`/`PartialEq`. Units are explicit newtypes: `Bytes(u64)`, `BitsPerSecond(u64)`, `UtcTimestamp(i64 ms)`.
+
+```rust
+pub enum AppState { Starting, CheckingPrerequisites, AwaitingAuthorization, Installing, Updating,
+  ConfigurationRequired, Provisioning, Operational, Degraded, FailOpen, FailClosed, Recovering,
+  Maintenance, Stopped, Error }                                   // APP-006
+
+pub struct StateSnapshot { state: AppState, reason: String, since: UtcTimestamp,
+  activity: Option<ActivityIndicator>,           // recovery/maintenance overlay (APP-006)
+  failure_policy: FailurePolicy, capabilities: Vec<Capability>, alarms: Vec<Alarm>,
+  pending_approvals: u32, forwarding: Availability, protection: Availability }
+
+pub enum CapabilityId { RuntimeStorage, Hypervisor, Vm, GuestAgent, Routing4, Routing6, Nat4, Dhcp4, Dhcp6Ra,
+  Dns, Firewall, Vlan, Wan, Management, IdsNetwork, IdsPayload, Proxy, TlsInspection, Icap, Antivirus,
+  Cache, Telemetry, Updates, CaIdentity, Fallback, Gui }
+pub struct Capability { id: CapabilityId, enabled: bool, mandatory: bool, status: CapStatus /*Verified|Degraded|Failed|Unknown|Disabled*/,
+  detail: String, last_verified: Option<UtcTimestamp> }
+
+pub enum FailurePolicy { FailClosed /*default*/, FailOpen }
+pub enum FailureClass { GuiControlTelemetry, Cache, ProxyInspection, IdsIps, FirewallRouting, Vm, LinkLoss, RuntimeStorage } // FAIL-002
+
+pub struct DesiredConfig { revision: u64, storage: StorageCfg, startup: StartupCfg, resources: VmResources,
+  interfaces: InterfaceRoles, wan: WanCfg, lan: LanCfg, vlans: Vec<VlanCfg>, mgmt: MgmtCfg, dns: DnsCfg,
+  firewall: FirewallCfg, ids: IdsCfg, proxy: ProxyCfg, enrollment: EnrollmentCfg, exclusions: ExclusionPolicy,
+  av: AvCfg, cache: CacheCfg, telemetry: TelemetryCfg, updates: UpdateCfg, failure: FailureCfg, ca: CaCfg }
+
+pub enum WanMode { Dhcp4, Static4 { addr: Ipv4Net, gw: Ipv4Addr }, Pppoe { user: String, secret: SecretRef, service: Option<String> } }
+pub struct WanCfg { mode4: WanMode, v6: Wan6 /*None|Dhcp6Pd{prefix_len,request_na}|Static6{addr,gw,prefix}*/,
+  vlan: Option<u16>, mac: Option<MacAddr>, mtu: Option<u16> }
+pub struct LanCfg { untagged: Option<NetCfg>, preserve_existing: bool }
+pub struct NetCfg { name: String, v4: Option<Ipv4Net>, gw4: Option<Ipv4Addr>, dhcp4: Option<Dhcp4Cfg>,
+  v6: Option<V6NetCfg /* Track(pd_subnet_id) | Static(Ipv6Net) ; ra: RaMode(Slaac|Stateful|Assisted) */>,
+  dns_servers: Vec<IpAddr>, reservations: Vec<Reservation>, static_routes: Vec<StaticRoute>, managed_network: bool }
+pub struct VlanCfg { id: u16 /*1..=4094*/, net: NetCfg }
+
+pub enum ClientStatus { Pending, Active, Disabled, Direct }
+pub enum DirectReason { Unknown, Pending, OptedOut, Incompatible, ApprovedFlowExclusion, Configured(String) } // PRX-008
+pub enum FlowTreatment { TransparentInterception, ExplicitInterception, ApprovedTunnel, DirectRoute, FailureFallback } // PRX-008
+
+pub enum InspectionOutcome { Clean, MalwareDetected{name}, IpsBlocked{sid,rev}, Alerted{sid,rev}, Uninspectable{reason},
+  LimitExceededKnown, LimitExceededLate{released: Option<Bytes>}, Quarantined, ScanError{detail}, Excluded{exception_id}, NotApplicable }
+
+pub enum CacheEntryState { Reusable, Quarantined, Invalidated, Unavailable }
+pub struct CacheObject { key_hash: String, sanitized_url: String, origin_host: String, name: String, size: Bytes,
+  first_retrieved: UtcTimestamp, last_request: Option<UtcTimestamp>, last_hit: Option<UtcTimestamp>,
+  requests: u64, hits: u64, tracking_since: UtcTimestamp, freshness: Freshness, inspection: InspectionOutcome,
+  state: CacheEntryState, residency_verified_at: Option<UtcTimestamp> }
+
+pub struct SecurityEvent { id: EventId /*source-derived, dedupe key*/, source_ts: UtcTimestamp, ingest_ts: UtcTimestamp,
+  component: Component, category: EventCategory /*RoutedIds|PayloadIds|Firewall|Malware|TlsLimitation|PolicyException|
+  FailurePolicy|DirectRouting|Enrollment|Ca*/, severity: Severity, src: Option<SocketAddr>, dst: Option<SocketAddr>,
+  proto: Option<String>, iface: Option<String>, vlan: Option<u16>, rule: Option<RuleRef>, description: String,
+  action: Action /*Alerted|Blocked|Terminated|Allowed|Quarantined|Excepted*/, outcome: InspectionOutcome,
+  client_id: Option<ClientId>, request_id: Option<String>, bytes_before_action: Option<Bytes>, treatment: Option<FlowTreatment> }
+```
+
+`validation.rs` implements `DesiredConfig::validate() -> Vec<ValidationIssue{path, severity, message, req}>`. It checks: interfaces distinct and present (NET-002, AT-07); no Wi-Fi interface type; subnet overlaps across LAN, VLANs, mgmt and WAN static (`ipnet` containment, AT-07); gateway inside its subnet and not the network or broadcast address; DHCP pool inside the subnet and excluding the gateway and reservations; reservations unique by MAC and IP; VLAN IDs 1–4094 and unique; at least one route to WAN; PPPoE credentials present; cache max object ≥ 1 B; reserve ≥ the computed floor; retention days ≥ 1; telemetry ceiling ≥ 1 GiB; CA validity ≤ 3650 days and > 30 days; at least two VLANs required only when the qualification profile is on. Every check is a pure function with unit tests that carry the REQ IDs.
+
+---
+
+## 7. Controller (`services/controller`)
+
+### 7.1 State machine (APP-006)
+
+`state.rs` computes `AppState` from inputs. It is a pure function (`fn derive(inputs) -> (AppState, reason)`) with property tests. Precedence, top to bottom:
+
+1. `Error`: unrecoverable (restart limit reached, runtime root missing in fail-closed, etc.)
+2. `FailOpen` / `FailClosed`: a failure policy is active
+3. `Installing`, `Updating`, `Provisioning`, `AwaitingAuthorization`, `ConfigurationRequired`, `CheckingPrerequisites`, `Starting`: a lifecycle phase
+4. `Maintenance`: an operator-approved maintenance window is active
+5. `Recovering`: a restart or fallback exit is in progress without a failure policy (e.g., a guest service restart)
+6. `Operational`: **every** capability with `enabled && mandatory` is `Verified` and was verified within its freshness window (health tick plus 15 s)
+7. `Degraded`: otherwise
+8. `Stopped`: an explicit operator stop
+
+`activity` carries recovery/maintenance overlays so that `FailOpen` + `Recovering` can both be displayed (APP-006).
+
+### 7.2 Operation engine (`ops.rs`)
+
+Every long or external action is an `Operation { id, kind, steps: Vec<Step>, progress, cancellable }` run on a tokio task. It returns its id immediately (GUI-002: acknowledgement within 1 s) and publishes `OperationProgress` events. Operations serialize per resource domain (`vm`, `network`, `guest-config`, `updates`, `ca`) through `tokio::sync::Mutex` per domain, so unrelated navigation and reads are never blocked. Each step implements `do`, `verify` and `undo` (where possible). A failed step triggers `undo` of the completed steps in reverse; the result is recorded as `failed` with `rollback: complete|partial{details}` (NET-010, UPD-004). Idempotency: each step computes the target state, compares it with the observed state and skips when they are equal (UPD-004, AT-31).
+
+### 7.3 Configuration transactions (CFG-001, NET-010)
+
+1. Edits produce a **draft revision** keyed by `base_revision`. Concurrent edit protection: applying requires `base_revision == current_applied_revision`. Otherwise `409 Conflict` with a three-way diff, so nothing is silently overwritten.
+2. `POST /config/drafts/{id}/plan` → validation issues plus a `Plan { steps, impacts: Vec<Impact{kind: ForwardingInterruption|ProtectionReduction|ClientReconnect|None, est_seconds, description}> }` (CFG-001: show impact before apply).
+3. `POST /config/drafts/{id}/approve` (authenticated operator; disruptive plans require typed confirmation of the impact summary) → `ApprovalToken`.
+4. `POST /config/drafts/{id}/apply` → Operation. Steps run in dependency order: host topology → VM definition → guest config sections → guest service reloads → enrollment aliases → fallback profile re-render → verification. Success marks the revision `applied`; failure rolls back to the previous applied revision.
+5. Import validates through the same path. Export strips `SecretRef` values and replaces them with placeholders.
+
+### 7.4 Event bus
+
+`tokio::sync::broadcast<DomainEvent>` (capacity 65,536) feeds the SSE fan-out, the telemetry writer and the alarm evaluator. A slow SSE client that lags is sent a `resync` event and reloads its snapshot. Freshness and dedupe are covered in Section 19.
+
+---
+
+## 8. Privileged helper (`services/privileged`)
+
+Protocol: length-prefixed JSON over the `SEQPACKET` Unix socket. Each request is `{ op: PrivOp, approval: Option<ApprovalToken>, request_id }`. The helper checks the peer `uid == vopnsense` with `SO_PEERCRED`, validates the token HMAC and its binding to `sha256(canonical_json(op))` for ops marked *approval*, applies the op, and writes a journal entry (`/var/lib/vopnsense/privileged-journal.jsonl`, root 0600, shown in the GUI audit through a read op).
+
+`PrivOp` (closed enum in `shared/contracts/src/privileged.rs`):
+
+| Op | Approval | Effect / validation |
+|---|---|---|
+| `CreateRuntimeRoot{path}` | yes | mkdir, chown, chmod; refuses an existing non-empty directory without the marker |
+| `InstallPackages{names}` / `AptUpgrade{mode: Safe|Full, phased: bool}` | yes | names must match `^[a-z0-9][a-z0-9+.-]+$` and be in the allowlist (prereqs) or come from `apt list --upgradable`. `APT::Get::Always-Include-Phased-Updates` follows `phased`. Never `do-release-upgrade` (PRE-002, UPD-002) |
+| `CaptureHostNetwork` | no | copies `/etc/netplan`, `/etc/NetworkManager/system-connections`, `/etc/systemd/network`, `ip -j addr/route/link`, nft ruleset, sysctls into `<root>/host-capture/<ts>/` |
+| `ApplyHostTopology{spec}` | yes | writes `/etc/systemd/network/90-vopnsense-*.{netdev,network}`, `/etc/NetworkManager/conf.d/90-vopnsense-unmanaged.conf` (the selected NICs only), `networkctl reload` + `reconfigure` |
+| `RestoreHostNetwork{capture_id}` | yes | reverse of the above, restores the captured files, reloads NM and networkd (NET-010) |
+| `NftApply{table, ruleset}` | yes (except `boot-guard`/`failclosed`) | only tables named `vopnsense_*`; validated with `nft -c` first; atomic `nft -f` |
+| `FallbackActivate{profile_id}` / `FallbackDeactivate` | pre-approved by policy | Section 13.3 |
+| `SetLinkState{iface, up}` | no | only vOPNsense bridge ports |
+| `ServiceControl{unit, action}` | yes | units `vopnsensed`, `vopnsense-*`, `libvirtd`, `systemd-networkd`; actions enable, disable, restart |
+| `InstallRelease{release_id}` / `UninstallService{keep_data: true}` | yes | copy the verified release (SHA-256 manifest) to `/opt/vopnsense/releases`, update symlinks and units |
+| `SetSysctl{key, value}` | yes | allowlist: `net.ipv4.ip_forward`, `net.ipv6.conf.*.forwarding` (only for vOPNsense bridges), `net.bridge.bridge-nf-call-*` |
+| `ShutdownForeignVm{kind, id}` | yes (per VM) | graceful only: `virsh shutdown`, `VBoxManage controlvm acpipowerbutton`, `vmrun stop soft`, `lxc stop` (no `--force`), `multipass stop`; never deletes (VM-002) |
+| `ReadJournal{since}` | no | |
+
+---
+
+## 9. Host discovery and prerequisites (`services/host`; PRE-001/002, DEV-001)
+
+- **OS gate**: `/etc/os-release` must report `ID=ubuntu` and `VERSION_ID="26.04"`, with arch `x86_64`. CPU flags `vmx` or `svm` must be present, plus `/dev/kvm` and the `kvm_intel`/`kvm_amd` module (`/sys/module`). On failure: `ConfigurationRequired` with a non-actionable reason, and no modifications are made (DEV-001).
+- **Inventory**: CPU model and core/thread counts (`/proc/cpuinfo`, `raw-cpuid`), memory (`/proc/meminfo`), block devices and filesystems (`/sys/block`, `statvfs`, `/proc/self/mountinfo`), NICs (`/sys/class/net/*`: type, `device/` presence meaning physical, `wireless/` or `phy80211` meaning Wi-Fi, permanent MAC through the `ethtool` ioctl `ETHTOOL_GPERMADDR`, PCI path `device` → stable identity `pci:<domain:bus:dev.fn>+permaddr`, speed, supported link modes through the ethtool netlink `LINKMODES_GET`, MTU, addresses through rtnetlink), packages (`dpkg-query -W`), services (systemd D-Bus through `zbus` or `systemctl show`), persisted config and guest versions.
+- **Required packages**: `qemu-system-x86`, `qemu-utils`, `libvirt-daemon-system`, `libvirt-clients`, `ovmf`, `nftables`, `dnsmasq-base`, `ppp`, `systemd-networkd` (part of systemd), `iproute2`, `ethtool`, `bridge-utils` (optional), `zstd`, `ca-certificates`, `libwebkit2gtk-4.1-0` (native GUI runtime). The prerequisite workflow (PRE-002) shows the missing and outdated items. On approval, the privileged op installs them while progress and elapsed time stream to the GUI. A mandatory failure blocks activation. A failure to reach update servers is reported but does not disable an existing qualified installation.
+- **Foreign hypervisor detection** (`hypervisors.rs`, VM-002): libvirt (all URIs: `qemu:///system`, `qemu:///session` of each logged-in user through `loginctl`; best-effort, otherwise disclosed), VirtualBox (`VBoxManage list runningvms` as each user, best-effort), VMware (`vmrun list`), LXD/Incus VMs (`lxc list type=virtual-machine status=running,frozen`), Multipass, GNOME Boxes (libvirt session), and raw `qemu-system-*` processes not owned by libvirt (scan `/proc/*/cmdline`). Containers are excluded. Each detector reports `Detected{list}`, `NotPresent` or `Inaccessible{reason}`. `Inaccessible` blocks the "exclusivity verified" claim and is shown as a limitation (VM-002).
+
+---
+
+## 10. Virtualization (`services/virtualization`; VM-001–005)
+
+### 10.1 Domain definition
+
+`domain_xml.rs` renders libvirt XML with:
+
+- name `vOPNsense`, a fixed UUID generated once and stored in the DB, and `<metadata><vop:identity xmlns:vop="urn:vopnsense" id="<uuid>" install="<root-uuid>"/></metadata>`. Adoption requires the UUID **and** metadata to match. A same-named domain without them is reported as a conflict and never modified (VM-001).
+- machine `q35`, `kvm` type, `host-passthrough` CPU, vCPU count and pinning from the approved resources, UEFI OVMF with persistent NVRAM in `vm/nvram.fd`.
+- disks: `vda` = `vm/system.qcow2` (virtio-blk, `cache=none`, `io=native`, `discard=unmap`); `vdb` = `cache/cache.raw` (virtio-blk, raw, `cache=none`, `io=native`, preallocated with `fallocate`).
+- NICs (virtio, `driver name='vhost' queues='<min(vcpus,8)>'`): `vtnet0` on `br-wan` with MAC = the configured WAN MAC or a generated locally-administered MAC; `vtnet1` on `br-lan` (trunk; VLAN filtering on the bridge passes all configured VLAN IDs plus untagged); `vtnet2` on network `vopnsense-mgmt`.
+- serial console `<serial type='unix'><source mode='bind' path='/run/vopnsense/console.sock'/></serial>` and `<console>` (used by bootstrap and diagnostics).
+- `on_crash=destroy`, `on_poweroff=destroy`, `on_reboot=restart`, autostart **off** (the controller owns restarts), plus a `<watchdog model='i6300esb' action='none'/>` whose expiry is reported as an event.
+- `<memballoon model='none'/>` and optional hugepages if the host has them configured.
+
+### 10.2 Resources (VM-004)
+
+The recommendation is computed from inventory:
+
+- vCPU = `max(4, min(cores-2, 12))`, keeping at least 2 host cores (fallback, GUI, telemetry).
+- RAM = `clamp(total-6 GiB, 8 GiB, 32 GiB)`, keeping at least 4 GiB plus fallback and GUI headroom for the host.
+- system disk = 40 GiB.
+- cache disk = from Section 18.1.
+
+The operator approves or edits the values; anything above what is available is rejected. The UI shows each formula. The design floor for proxy profiles is 4 vCPU / 8 GiB; whether that is enough is established only by FG-07.
+
+### 10.3 Lifecycle and restart limits (VM-005, FAIL-006)
+
+- Controls: start, graceful shutdown (ACPI, 120 s, then the operator may confirm a forced destroy), restart, health and diagnostics (console tail, guest service list, `virsh dominfo`). Any of them that interrupts forwarding shows the expected interruption and requires confirmation.
+- Unexpected termination (libvirt lifecycle event `Stopped/Crashed/Failed` not initiated by an operation) → `restart_limiter.rs`: a sliding window of 10 minutes stored in the `restart_attempt` table, max 3 attempts. The 4th failure within the window sets `AppState::Error`, raises an alarm requesting operator intervention, and keeps the failure policy (fail-closed: nothing forwards; fail-open: the fallback stays). An attempt counts as successful only when the guest becomes healthy within 300 s.
+- A foreign VM starting after activation (VM-003): detectors poll every 30 s and subscribe to libvirt events → critical alarm, with no action against the foreign VM or vOPNsense.
+
+### 10.4 Exclusivity at activation (VM-002)
+
+The activation plan includes the step `EnsureExclusivity`. It lists running or paused foreign VMs, asks for one approval per VM to shut it down gracefully, waits up to 180 s per VM and re-checks. It aborts activation if any VM remains, was denied, or a detector is `Inaccessible` (unless the operator acknowledges that specific limitation; the qualification profile never allows this acknowledgement).
+
+---
+
+## 11. OPNsense image, provisioning and guest agent (`services/opnsense`; IMG-001–003, PRE-003–005)
+
+### 11.1 Image discovery and verification
+
+- Source: the official OPNsense mirror list (configurable; default the primary `pkg.opnsense.org` mirror and its documented mirrors), directory `releases/<major>/`. Discovery parses the directory listing for `OPNsense-<ver>-nano-amd64.img.bz2` plus the matching `OPNsense-<ver>-checksums-amd64.sha256` and `.sig`. Versions with `-r`, `-b`, `devel` or `.rc` suffixes are rejected (IMG-001). The **nano** image is chosen because it is a preinstalled bootable disk image and allows unattended provisioning without the interactive installer. **[FG-01/FG-08]** Confirm that a nano image exists for the selected release; if not, use the `dvd` image plus the scripted installer over the serial console (`bootstrap.rs` supports both paths, selected by `ImageKind`).
+- Verification: (1) SHA-256 of the downloaded `.bz2` matches the checksum file; (2) the checksum file's signature verifies with the OPNsense release public key (`openssl dgst -sha256 -verify` equivalent via `rsa`/`ring`). The key fingerprint is shipped in `packaging/opnsense/opnsense-release-keys.pem` and pinned per major version; a key rotation needs operator approval. A failure deletes the partial file (`.partial` suffix until verified), records the error and never exposes the file as an installable image (IMG-002, AT-06).
+- Retention: keep `latest_verified` and `previous_known_good` (`provisioned_ok=true`). Never delete an image referenced by an active operation. Report it if storage safety prevents retention.
+- Separate tracking (IMG-001): latest installer image, latest firmware (`/api/core/firmware/status` on the guest), latest **qualified** combination (from `version_inventory.qualified`).
+
+### 11.2 Unattended provisioning (PRE-003)
+
+```text
+1. Decompress the verified image → convert to qcow2 → resize to the approved system disk size.
+2. Create cache.raw (fallocate) and define the domain with the WAN/LAN links DOWN.
+3. Boot. Attach to console.sock with the console automaton (bootstrap.rs):
+   - wait for "login:", log in as root with the documented default password,
+   - check the shell prompt marker, run `opnsense-version -v`, check the FreeBSD major against the guest bundle,
+   - stream first-boot.sh rendered from packaging/opnsense/bootstrap/first-boot.sh.tera as base64 in 4 KiB
+     chunks with a sha256 check, then run it. The script:
+       a. writes /conf/config.xml rendered by the controller (interfaces vtnet0/1/2, VLANs, mgmt IP,
+          web GUI bound to the mgmt interface only, ssh disabled, new root password hash, API key for the
+          `vopnsense` user with a privileges list, and the tunables needed by netmap and Suricata),
+       b. installs the guest bundle: the tarball is delivered over the mgmt network from a one-shot
+          HTTPS server on the host bound only to vopmgmt0, with a cert pinned by SHA-256 in the script;
+          files go to /usr/local/vopnsense/, rc.d files to /usr/local/etc/rc.d/,
+       c. enables vop_guestd, installs the mgmt-only mTLS server certificate for guestd,
+       d. reboots.
+4. After reboot: guestd answers over mTLS on 10.x mgmt:8443. The controller calls the OPNsense API on mgmt:443
+   (pinned web GUI cert, which the bootstrap generated and whose fingerprint was returned over the console).
+5. Install plugins through the API: `os-squid`, `os-c-icap`, `os-clamav` (`/api/core/firmware/install/<pkg>`),
+   poll until done. Suricata is in core. Install no other plugins.
+6. guestd applies the full vOPNsense-owned configuration (11.4), starts services, then the controller verifies
+   every capability and brings the WAN/LAN links UP.
+```
+
+- The default credentials are replaced at step 3a and never stored after use (APP-003). The console automaton times out at 600 s per stage and records the transcript with secrets redacted (`<redacted>` in place of the password and API secrets).
+- **Before replacing the existing router** (PRE-003): Initial Configuration includes a `Preflight` step that downloads and verifies the image, guest plugins and signature sources through the host's **current** uplink (the existing router), then pre-fetches the plugin packages into a local package cache (`<root>/guest/pkgcache/`, served on mgmt to the guest's `pkg` with a mirror override during provisioning). Provisioning therefore does not depend on Internet access while the cables are moved.
+- **Unchanged upstream code**: vOPNsense adds its own files under `/usr/local/vopnsense` plus rc.d scripts, and uses the documented `config.xml`, `configctl`, plugin and Squid custom include mechanisms (`/usr/local/etc/squid/pre-auth/*.conf`, `post-auth/*.conf`). It does not patch OPNsense or plugin files. This addition is listed for operator visibility on the Configuration ▸ Components page (REQ-005).
+
+### 11.3 Component compatibility and security baseline (PRE-004/005, FG-03)
+
+`compat.rs` keeps a **qualification matrix** record per candidate `{opnsense, freebsd, squid, suricata, clamav, c_icap, guest_bundle}`. Statuses: `candidate` → `functionally_verified` (FG-03 and the relevant ATs pass) → `security_assessed` → `qualified`.
+
+`advisories.rs` (Section 22) assesses each component version against these sources:
+
+- OPNsense security advisories (changelog and `security` feed),
+- FreeBSD SAs (`https://www.freebsd.org/security/advisories/`),
+- VuXML for packages (`pkg audit -F` run by guestd and returned as JSON),
+- OSV.dev for Rust crates and npm packages (`osv.dev/v1/querybatch`, sending only package names and versions; no host-identifying data, consistent with the privacy rule),
+- Ubuntu USN through `pro security-status --format json` or `ubuntu-security-status`.
+
+Rules:
+- Critical = vendor critical or applicable CVSS ≥ 9.0.
+- Missing evidence ⇒ `unassessed` (shown as a warning; it blocks `qualified`).
+- An unresolved critical issue on a live installation shows a critical alarm with remediation status and removes the `qualified` badge (PRE-004).
+
+The OPNsense plugin catalog flags Squid as unmaintained; that is a standing visible risk on the Components page.
+
+### 11.4 Guest configuration model (D07)
+
+- `config_xml/` renders **only vOPNsense-owned paths**. Each one maps to a typed renderer with a unit-tested golden file:
+
+| Path | Content |
+|---|---|
+| `interfaces/{wan,lan,opt*}` | WAN, LAN, VLANs |
+| `vlans` | VLAN definitions |
+| `dhcpd`/`dhcpdv6` **or** `dnsmasq`/`Kea` | whichever DHCP backend the qualified release uses, chosen by `compat.rs` from the release capability table |
+| `unbound` | resolver |
+| `filter/rule` | rules with `<descr>` prefixed `vop:` |
+| `nat/outbound` | NAT (hybrid, with vop rules) |
+| `nat/rule` | port forwards and transparent rdr |
+| `OPNsense/Firewall/Alias` | the `vop_*` aliases |
+| `OPNsense/IDS` | network Suricata |
+| `OPNsense/proxy` | Squid general settings, through its MVC model |
+| `OPNsense/cicap` | c-icap |
+| `OPNsense/clamav` | ClamAV |
+| `system/webgui` | mgmt bind |
+| `system/ssh` | disabled |
+
+- `vop-guestd /v1/config/apply` receives `{sections: [{xpath, xml}], reloads: [ConfigctlAction]}`. It:
+  1. takes `/conf/config.xml` under OPNsense's config lock (`flock` on `/conf/config.xml`, which the `Config` class honours),
+  2. backs it up with OPNsense's own backup rotation (`/conf/backup/config-<ts>.xml`),
+  3. replaces the matching subtrees, removes `vop:`-tagged items absent from the new set and **keeps everything else**,
+  4. writes atomically,
+  5. runs the listed reload actions (`configctl interface reconfigure <if>`, `configctl filter reload`, `configctl dhcpd restart` or the backend equivalent, `configctl unbound restart`, `configctl ids restart`, `configctl proxy reconfigure`, `configctl cicap restart`, `configctl clamav restart`),
+  6. verifies each with a status command.
+  On failure it restores the backup and re-runs the reloads (UPD-004). **[FG-08]** The exact `configctl` action names are read from `/usr/local/opnsense/service/conf/actions.d/` at runtime. guestd refuses an action absent from that list and reports a compatibility conflict (REQ-005).
+- Aliases that change often (enrolled clients, no-inspect destinations) are **not** written through `config.xml`. guestd updates them live with `pfctl -t <table> -T replace -f -` and also persists them in the alias content through `configctl` so they survive a filter reload. The OPNsense alias type `external` (pf table managed by external process) is used for `vop_enrolled4/6` and `vop_trustfail4/6`.
+
+### 11.5 `vop-guestd` API (mTLS, mgmt interface only)
+
+The server certificate is issued by the vOPNsense mgmt CA (`ca/mtls/`). The client certificate is held only by the controller. `pf` permits port 8443 only on the mgmt interface.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /v1/health` | services running (squid, c-icap, clamd, suricata×2, icapd, unbound, DHCP backend, pf), pf states count, interface carriers, disk use |
+| `POST /v1/config/apply` | above |
+| `PUT /v1/aliases/{name}` | live pf table replace |
+| `GET /v1/stream` | long-lived NDJSON stream: eve events (both Suricata instances, distinguished by `vop_source`), filterlog, Squid access log (custom `logformat vop`), store.log, icapd events, clamd verdicts, DHCP lease changes, NDP table deltas; each record carries `(source, inode, offset)` for dedupe and resume |
+| `GET /v1/cache/inventory?cursor=` | parsed `squidclient mgr:objects` enriched with icapd metadata (Section 18.4) |
+| `POST /v1/cache/{purge,remove}` | `squidclient -m PURGE <url>` for selected objects (PURGE allowed only from localhost); full purge: stop squid → `squid -z` on a fresh `cache_dir` → start |
+| `GET /v1/quarantine`, `POST /v1/quarantine/{id}/reinspect`, `DELETE /v1/quarantine/{id}` | |
+| `GET /v1/limits` | effective AV limits probe (Section 17.2) |
+| `POST /v1/pkg/audit` | `pkg audit -F --raw=json` |
+| `GET /v1/leases` | DHCPv4/v6 leases and static maps (for the fallback profile and client binding) |
+| `POST /v1/probe/arm` | arms one enrollment probe (Section 15.5) |
+| `PUT /v1/enroll-page` | enables or disables the LAN enrollment download page and replaces its content (Section 16.2.1) |
+
+---
+
+## 12. Routed network services (`services/network`; NET-001–010)
+
+### 12.1 Host topology (D06)
+
+- `br-wan`: ports = physical WAN NIC and VM `vtnet0` tap. `br-lan`: ports = physical LAN NIC and VM `vtnet1` tap, `vlan_filtering=1`, every configured VLAN ID tagged on both ports, PVID 1 untagged only if the untagged LAN is enabled. `vopmgmt0`: libvirt isolated network.
+- systemd-networkd files are prefixed `90-vopnsense-`. NetworkManager is told `unmanaged-devices=interface-name:<wan>;interface-name:<lan>;interface-name:br-wan;interface-name:br-lan`. The bridges have `LinkLocalAddressing=no`, `IPv6AcceptRA=no`, no DHCP, `ConfigureWithoutCarrier=yes`. Hardware offloads stay at driver defaults; GRO/GSO/TSO settings are recorded in the qualification inventory (QUAL-001).
+- nftables table `bridge vopnsense_bridge`: in `forward`, allow only {phys-WAN ↔ vnet-wan} on br-wan and {phys-LAN ↔ vnet-lan} on br-lan, and drop everything else. That covers any host-originated traffic or mis-bridging. `br_netfilter` is not loaded (`bridge-nf-call-*=0`) so host `inet` rules don't affect bridged traffic.
+- Management (NET-009): proposal = the first /30 (IPv4) and /64 ULA (IPv6) from the candidate list `10.255.253.0/30, 172.31.253.0/30, 192.168.253.0/30` that does not overlap any discovered host route, address, LAN, VLAN or WAN subnet. The host is `.1` on `vopmgmt0`, the guest `.2` on `vtnet2`. Guest pf on vtnet2: allow 443 (web GUI/API) and 8443 (guestd) only from the host IP, block everything else, **no forwarding** to or from mgmt (pf rule `block quick on vtnet2 from any to !(self)`). The host does not route mgmt anywhere. Result: local diagnostics stay available while forwarding is down (NET-009).
+- Capture before change (NET-010): `CaptureHostNetwork` always runs first, and its ID is stored with the applied revision. **Deactivate-and-restore**: stop the VM (confirmed), `FallbackDeactivate`, remove the vOPNsense nft tables, `RestoreHostNetwork`, disable `vopnsensed` autostart only if the operator chose to. VM, cache and telemetry are kept. The GUI states that the cables must be moved back to the old router by hand.
+
+### 12.2 WAN (NET-003)
+
+Rendered into guest `interfaces/wan`:
+- IPv4 `dhcp`, `static`, or `pppoe` (with `ppp` section + credentials from secrets);
+- IPv6 `dhcp6` with `dhcp6-ia-pd-len` and the option to request a non-temporary address, or `staticv6` with gateway;
+- WAN VLAN: when set, `vtnet0_vlanN` becomes the WAN interface;
+- WAN MAC: `spoofmac` in the guest **and** the same MAC on the libvirt NIC (so the fallback can reuse it).
+
+The GUI collects only the fields relevant to each mode. ISP-specific options that the guest model does not support (e.g., DHCP option 60/77 needs) are captured as a `custom_dhcp_options` free field, validated against the OPNsense model. Anything unsupported is reported, not silently dropped.
+
+### 12.3 LAN, VLANs, DHCP, DNS, RA (NET-004/005/006/008)
+
+- **Preserve-existing mode**: the operator enters the existing subnet, gateway, pool and reservations (no automatic import, per REQ-006). The UI pre-fills from the host's current DHCP lease and route and lets the operator paste reservations (CSV `mac,ip,hostname`).
+- **Rogue DHCP check** (NET-004): before enabling DHCP on any network, the controller asks guestd to send DHCPDISCOVER on that interface (or VLAN) with the links up but forwarding blocked (`dhcping`-equivalent, implemented in guestd with raw BPF) and listens 5 s. Any offer from a server other than the appliance blocks DHCP enablement with an alarm, until the operator confirms the server has been removed.
+- DHCPv6 and RA per network: `RaMode::Slaac` (default) or `Stateful`/`Assisted`, delegated prefix subnets with `track6` and per-network subnet IDs. NAT66 is off (no `nat/npt` rules generated) (NET-005).
+- DNS: Unbound resolver, listening on LAN/VLAN interfaces and localhost; upstream mode `recursive` (default) or `forward` to the configured servers (optionally DoT). Local hostnames come from DHCP registrations and static maps. WAN access is blocked by pf (`block in on wan proto {tcp,udp} to self port 53`). Clients may use any DNS (no forced redirect), per NET-006. The initial resolver config is part of the Initial Configuration approval.
+- Every VLAN is an independent OPNsense interface with its own addressing, DHCP, DNS ACL, RA and rule set.
+
+### 12.4 Firewall and NAT (NET-007)
+
+Rules are generated per protected network N, in order:
+
+1. `pass` DHCP/DNS/NTP/ICMPv6-ND/RA to `(self)` on N.
+2. `block` N → `vop_admin_ports` on `(self)` (OPNsense GUI/API/guestd only on mgmt).
+3. Transparent proxy `rdr` and QUIC block for enrolled clients (Section 15).
+4. `block` N → other protected networks unless an `InterVlanException{src_net, dst_net, proto, ports}` exists (`pass` with `vop:exc:<id>` descr).
+5. `pass` N → any (IPv4 and IPv6, stateful).
+
+On WAN: default deny inbound (OPNsense default), allow ICMPv6 types required for PD and PMTU, allow `PortForward{proto, wan_port, dst, dst_port, src_restrict}` (each generates a `nat/rule` plus an associated filter rule). Outbound NAT is hybrid: automatic for RFC1918 LAN/VLAN subnets to the WAN address.
+
+These are pf rules and are unaffected by the IDS mode (NET-007). Admin protection does not depend on Suricata.
+
+### 12.5 Interface identity persistence (NET-002)
+
+Roles are persisted by the stable identity (`pci path + permanent MAC`). At startup, if a configured identity is missing: capability `Wan`/`Lan` → `Failed`, a critical alarm, no substitution, and the selected failure policy (a link-loss class; it does not trigger fail-open fallback by itself, since fallback needs the link).
+
+---
+
+## 13. Failure behavior and recovery (`services/recovery`; FAIL-001–006)
+
+### 13.1 Health model
+
+| Probe | Interval | Failure detection |
+|---|---|---|
+| libvirt lifecycle events | event-driven | immediate VM failure |
+| guestd heartbeat (`GET /v1/health`, 1 s timeout) | 1 s | 3 consecutive misses ⇒ suspect; with a libvirt state ≠ running ⇒ VM failure; with VM running ⇒ guest-agent fault (class GUI/control/telemetry; no forwarding action) |
+| ARP/ND probe of the guest LAN gateway address from the host (`vopnsense-probe` netns attached to br-lan through a veth that is blocked from forwarding) | 1 s | 3 misses + VM not running ⇒ VM failure; 5 misses + VM running ⇒ routing fault |
+| service health per capability (from guestd) | 2 s | class mapping table below |
+
+Class mapping (FAIL-002):
+
+| Failure | Class | Action |
+|---|---|---|
+| GUI, controller, telemetry, guestd only | GuiControlTelemetry | report only; forwarding continues |
+| Squid cache_dir error | Cache | cache disabled for admission (`cache deny all` via reconfigure), proxied traffic continues with all inspection on |
+| Squid down, icapd down, c-icap or clamd down, payload Suricata down | ProxyInspection | service-wide inspection outage ⇒ policy (13.2) |
+| network Suricata down in IPS mode | IdsIps | policy (13.2). In IDS mode: degraded alert only, since detection-only does not gate forwarding (SEC-001) |
+| pf or routing failure in the guest | FirewallRouting | policy |
+| VM | Vm | policy + restart limiter |
+| physical carrier loss | LinkLoss | report; no fallback |
+| runtime storage | RuntimeStorage | Section 5.1 |
+
+A single-object scan failure, a malware block or an IPS drop is **never** a failure class (FAIL-002, SEC-005).
+
+### 13.2 Policy for in-guest inspection outages (VM alive)
+
+- **Fail-closed**: guestd puts every enrolled client address into the pf table `vop_inspect_down`. A quick block rule for that table on all protected interfaces is pre-installed, so the table update takes effect at once and `pfctl -k` kills existing states from those sources. Non-enrolled (direct) clients keep working: they are independently protected and outside the mandatory inspection scope (FAIL-003). Result: enrolled clients cannot forward at all until inspection recovers.
+- **Fail-open**: guestd empties `vop_enrolled4/6` (the transparent rdr stops matching, so enrolled clients route directly) and adds those clients to `vop_failopen` for reporting. QUIC block stays as configured. Explicit-proxy clients may lose access (Q89-A, disclosed). Entry and exit events record the exact absent protections (`[TlsInspection, IdsPayload, Antivirus, Cache]`).
+- Recovery: when all inspection capabilities verify for 10 s in a row, restore the tables (reverse operation) and emit an exit event.
+
+### 13.3 Fail-open fallback for VM failure (FAIL-004/005, FG-06)
+
+**Pre-rendered profile** (`fallback_render.rs`), regenerated on every config apply and every 60 s from guest lease snapshots. Stored in `<root>/fallback/<rev>/`:
+
+- `networkd/`: br-wan gets the WAN MAC (identical to the guest's vtnet0 MAC) and WAN addressing per mode:
+  - DHCPv4 with the same client-id as the guest's (recorded from guest lease),
+  - static,
+  - PPPoE through `pppd` with `ppp0`, credentials written at activation to a root-only tmpfs file and removed on deactivation,
+  - DHCPv6-PD with the same DUID (the guest's DUID is copied to the host's `DUIDRawData` setting).
+
+  br-lan per network (untagged and `br-lan.<vid>` VLAN devices) gets the **same gateway IPv4/IPv6 addresses** as the guest, and its MAC is set to the guest vtnet1 MAC, so client ARP/ND caches remain valid ("gateway identity").
+- `dnsmasq.conf`: DHCPv4 pools and reservations per network, current leases imported (`dhcp-leasefile` seeded from the guest snapshot), DHCPv6 and RA (`enable-ra`, `dhcp-range=::,constructor:br-lan.<vid>,ra-stateless` or stateful per network), DNS forwarding to the configured upstream (or the ISP DNS learned on WAN), local names from reservations. Listens only on protected networks.
+- `nft` table `inet vopnsense_fallback`: forward policy drop; allow established/related; allow protected network → WAN; deny inter-VLAN except approved exceptions; deny unsolicited WAN inbound except configured port forwards (DNAT); input allows DHCP, DNS, ICMP/ICMPv6-ND from protected networks only; IPv4 masquerade to WAN; MSS clamping for PPPoE. Admin ports are closed on all non-mgmt interfaces.
+- `sysctl`: `ip_forward=1` and IPv6 forwarding on the vOPNsense bridges only (`net.ipv6.conf.<br>.forwarding`), applied at activation and reverted at deactivation.
+
+**Activation** (privileged `FallbackActivate`, pre-authorized by the operator's fail-open selection, which includes the disclosure of absent protections and the Q89-A explicit-proxy limitation):
+
+```text
+t0   VM failure detected (≤3 s after injection: libvirt event or 3×1 s misses)
+t0+  remove VM taps from bridges if present; nft load (atomic); set bridge MACs; networkctl reload;
+     add LAN/VLAN addresses (nodad); send gratuitous ARP + unsolicited NA (arping / ndisc6 equivalents in Rust raw socket)
+     start dnsmasq (transient unit vopnsense-fallback-dnsmasq); bring up WAN (DHCP/PPPoE/static)
+≤ t0+30 s  verification: WAN has an address, upstream gateway answers, LAN addresses present, dnsmasq running
+emit FailOpen entered {absent: [IdsNetwork, IdsPayload, TlsInspection, Antivirus, Proxy, Cache]}
+```
+
+The objective is ≤ 60 s from injection (FAIL-005). PPPoE and DHCP servers outside our control may take longer, which is a disclosed WAN-mode limitation and must be measured in AT-26.
+
+**Exit** (VM restarted by the restart limiter with its links **DOWN**):
+1. Wait until guest health is verified *independently*: guestd health OK + pf enabled + all mandatory capabilities verified over mgmt.
+2. `FallbackDeactivate`: stop dnsmasq and copy its leases to the guest (`guestd /v1/leases/import`), remove host addresses, restore bridge MACs, unload the nft fallback table, revert the sysctls.
+3. Set the VM links UP. The guest sends gratuitous ARP/NA (guestd triggers `arping`/`ndp` updates).
+4. Verify routing through the probe netns.
+
+Target ≤ 120 s from the health verification timestamp (FAIL-005). Health is not defined by step 4.
+
+**Fail-closed VM failure**: nothing on the host forwards (bridges without VM taps, nft bridge drop). The state shows `FailClosed` with reason and timestamps. FAIL-003 holds by construction, because the host has no route between the bridges and forwarding stays disabled on them.
+
+### 13.4 Timing instrumentation
+
+Every transition writes `failure_event` rows with monotonic and UTC timestamps for: detection, activation start/end, verification, and exit start/end. `vop-qual` correlates them with externally injected events (AT-25/26/28).
+
+---
+
+## 14. Intrusion detection and prevention (`services/filtering`; SEC-001–005)
+
+### 14.1 Network Suricata (routed traffic)
+
+The OPNsense IDS model is set to:
+- interfaces = WAN + LAN parent (`vtnet1`), so tagged VLAN traffic is seen; VLAN tracking is on so events carry the VLAN ID;
+- `IPS mode` = on only when the operator selects IPS, with netmap inline on the same interfaces;
+- pattern matcher Hyperscan when the CPU supports it; `home_net` = every protected subnet (v4 and v6);
+- rule sets: ET Open and abuse.ch (SSL Blacklist, URLhaus, ThreatFox Suricata formats) through OPNsense's rule download list.
+
+**[FG-07]** Netmap IPS on virtio interfaces costs performance; this is measured.
+
+### 14.2 Rule inventory and approval (SEC-002, AT-11)
+
+- After each rule update, guestd returns the rule metadata (`sid`, `rev`, `msg`, `classtype`, source, default action). The controller builds a **versioned inventory** (`ids_inventory_<ts>.json` in state) and diffs it against `ids_rule_policy`.
+- Effective action per rule:
+  - unreviewed ⇒ `alert`;
+  - reviewed and approved `drop` ⇒ `drop` only when `(source, sid)` matches and `rev` differs by at most a content-only update and the policy scope still applies;
+  - a reviewed rule whose `classtype` or `msg` changed with its `rev` reverts to `alert` and goes to the review queue.
+- The OPNsense IDS policy is generated as an explicit list of `sid` → `drop` (user rule overrides), never "all drop". Switching to IPS applies only to the approved drop set (SEC-002).
+- Exceptions (SEC-004): per-scope suppressions (`threshold.config` `suppress gen_id, sig_id, track by_src|by_dst, ip`) and rule disables, all with author, time and reason.
+- Initial activation shows the inventory review (sources, counts by classtype, proposed drop set = empty by default) as a mandatory approval step.
+
+### 14.3 Payload Suricata over decrypted content (SEC-003, D04) **[FG-04]**
+
+**Design** (`services/proxy/icapd/replay`):
+
+1. A second Suricata instance (`vop_payload_suricata` rc.d) runs in **IDS capture mode on `tap0`**, a dedicated FreeBSD `tap(4)` device with no IP address, `up`, not attached to any bridge, and not reachable by pf rules (`set skip on tap0`). Its config `suricata-payload.yaml` uses:
+   - the same approved rule inventory (rendered by the controller with the same approval semantics),
+   - `HOME_NET` = protected networks,
+   - `app-layer.protocols.http.libhtp` with `request-body-limit`/`response-body-limit` = 0 (unlimited) and the decompression limits set from the AV effective limits,
+   - `stream.reassembly.depth: 0` (unlimited),
+   - `eve-log` to unix stream socket `/var/run/vopnsense/payload-eve.sock` (read by icapd) and a file (read by guestd for telemetry).
+2. For every ICAP transaction (REQMOD and RESPMOD for the same HTTP exchange, correlated by Squid's `X-Client-IP`, `X-Vop-Txid` header added through `adaptation_meta`), icapd synthesizes **one TCP connection** on `tap0`:
+   - L2: fixed locally-administered MACs; L3: src = **real client IP**, dst = **real origin IP** (from Squid `%<a`, passed through `adaptation_meta X-Vop-Server-IP`), ports = real client source port and real server port (443/80) so Suricata matching on `$HOME_NET`/`$EXTERNAL_NET`/port and attribution work; IPv4 or IPv6 according to the client;
+   - a three-way handshake, then the **plaintext HTTP/1.1 request** (request line, headers and body as received by icapd), then the plaintext response (status line, headers, body chunks in the original Content-Encoding so libhtp decompresses gzip/deflate/br as it supports), ACKs, then FIN;
+   - segments of ≤ 1460 bytes (IPv4) or 1440 bytes (IPv6), correct seq/ack, checksums computed (`etherparse`).
+   HTTP/2 from clients: Squid speaks HTTP/1.1 to ICAP, so the replay is always HTTP/1.1. This is disclosed as "normalised representation".
+3. **Verdicts**: icapd reads the payload eve socket. Alerts are correlated to the synthetic flow by the 5-tuple plus a per-transaction synthetic flow marker: the synthetic client ISN is derived from the txid, and eve reports `flow_id`, which icapd maps by recording the tuple → txid table, with a uniqueness guard (if the same 5-tuple is in use by a concurrent transaction, icapd waits for the earlier synthetic flow to close).
+   - IDS mode: an alert ⇒ `SecurityEvent{category: PayloadIds, action: Alerted}`; delivery continues.
+   - IPS mode: an alert whose `(source, sid)` is in the approved **drop** set ⇒ verdict `Block`: icapd aborts the ICAP response (closes the encapsulated body without the final chunk), Squid aborts the client connection (`icap_service ... bypass=off on-overload=block`), the event records `bytes_before_action` (AV-003 applies equally to IPS), and REQMOD blocks return a 403 block page before anything reaches the origin.
+4. **Tail-hold for completion integrity**: icapd forwards body bytes to Squid as they are replayed, except the last `hold_window` bytes (default 256 KiB). On origin EOF it sends the FIN to Suricata, waits for the payload Suricata `flow` eve event (`state: closed`) for that flow, or a 2 s deadline, whichever comes first. With no block verdict it releases the tail and the ICAP final chunk. Hitting the deadline without the flow event counts as `ScanError` ⇒ terminate under mandatory scope (SEC-005). A client therefore never receives a complete body before the payload IPS verdict, and AV-003 "never report complete/clean merely because a prefix was delivered" holds.
+5. **Cache hits** (SEC-003 "content returned from cache"): Squid RESPMOD vectoring point `respmod_precache` is used for misses. For hits, Squid `adaptation_access` on the `respmod_precache` point does not see cache hits, so a second service on the **`respmod_postcache`** vectoring point is required. **[FG-04/FG-05 risk]** Squid documents `respmod_postcache` as not implemented, so hits cannot be replayed live through ICAP. Forcing every hit to revalidate is not acceptable either: it would override origin freshness (CACHE-003). **Chosen design**: the payload Suricata verdict is bound to the object and the rule-inventory version (AV-006). On a cache hit, icapd (called at `reqmod_precache` with `X-Vop-Cache-Lookup`) checks the object's recorded verdict `(object_hash, payload_rules_version, av_sig_version)`. If the versions are current, the hit is served with the recorded verdict and the event shows `outcome: CachedVerdict{versions}`. If not, guestd forces revalidation by purging the entry (`PURGE`) and the request becomes a miss that is fully re-inspected. AT-12 tests "applicable cached response content": an IPS rule added *after* caching must fire on the next request, which the version check guarantees. This **interpretation of SEC-003 for cached content was approved by the operator (D12)**. AT-12 must still demonstrate it, and the evidence for each cache hit records which verdict versions were used. It remains Risk R-02 until FG-04/FG-05 pass.
+6. Unsupported encodings and protocols (e.g., `Content-Encoding: zstd` if libhtp lacks it, WebSocket upgrades, `CONNECT` inside bumped HTTPS, gRPC streaming) ⇒ `Uninspectable{reason}` ⇒ block under mandatory scope (SEC-005), unless an approved exception exists.
+
+### 14.4 Coverage reporting (SEC-005, FLT-002)
+
+`coverage.rs` produces the per-scope statement shown on the Filtering tab:
+- mandatory scope = enrolled clients' HTTP/HTTPS (excluding approved exclusions);
+- network IDS scope = all routed interfaces, v4/v6, VLAN;
+- direct-routed traffic = network IDS only;
+- tunnels and exclusions = metadata only.
+
+Counters are kept separately for each treatment (FLT-002).
+
+---
+
+## 15. Proxy, TLS inspection and client enrollment (`services/proxy`; PRX-001–008)
+
+### 15.1 Squid configuration (`squid_conf.rs` → OPNsense proxy model + include files)
+
+The OPNsense proxy MVC model sets: forward proxy enabled, interfaces = protected networks, explicit port 3128, transparent HTTP port 3129, transparent HTTPS port 3130, SSL inspection on with `sslcrtd` and the CA imported into OPNsense's trust store as `vOPNsense Inspection CA <gen>`, ICAP enabled, local cache enabled (memory 256 MB default; disk via include), and access log in our format.
+
+vOPNsense include files (`/usr/local/etc/squid/pre-auth/50-vopnsense.conf`, rendered from `packaging/opnsense/templates/squid/*.tera`):
+
+```squid
+# identity & scope
+external_acl_type vop_enrolled ttl=5 negative_ttl=5 children-max=16 %SRC /usr/local/vopnsense/bin/vop-guestd aclhelper enrolled
+acl vop_enrolled external vop_enrolled
+acl vop_noinspect_sni ssl::server_name_regex -i "/usr/local/etc/squid/vop_noinspect_sni.txt"
+acl vop_probe dstdomain enroll-probe.vopnsense.internal
+http_access deny !vop_enrolled                     # explicit proxy: only enrolled clients (PRX-002, PRX-006)
+# TLS
+acl step1 at_step SslBump1
+ssl_bump peek step1
+ssl_bump splice vop_noinspect_sni                  # explicit-proxy CONNECT to excluded SNI = disclosed tunnel
+ssl_bump bump all
+sslproxy_cert_error deny all                       # never mask origin errors (PRX-004)
+tls_outgoing_options cafile=/usr/local/share/certs/ca-root-nss.crt min-version=1.2
+sslcrtd_children 32 startup=8 idle=4
+sslcrtd_program /usr/local/libexec/squid/security_file_certgen -s /var/squid/ssl_db -M 64MB
+# leaf: generated by Squid's certgen from the inspection CA; validity bounded by origin validity (Squid default mimics origin notAfter)
+# ICAP chain (D04)
+icap_enable on
+icap_preview_enable on
+icap_send_client_ip on
+icap_client_username_header X-Vop-User
+adaptation_meta X-Vop-Txid "%{X-Vop-Txid}>h"       # set by request_header_add below
+request_header_add X-Vop-Txid "%ts.%tu-%lp-%>p" all
+adaptation_meta X-Vop-Server-IP "%<a"
+icap_service vop_req  reqmod_precache  bypass=off on-overload=block icap://127.0.0.1:1345/req
+icap_service vop_resp respmod_precache bypass=off on-overload=block icap://127.0.0.1:1345/resp
+icap_service cicap_av respmod_precache bypass=off on-overload=block icap://127.0.0.1:1344/virus_scan
+adaptation_service_chain vop_resp_chain vop_resp cicap_av
+adaptation_access vop_req allow all
+adaptation_access vop_resp_chain allow all
+# caching (Section 18)
+include /usr/local/etc/squid/vop_cache.conf
+```
+
+- The `request_header_add X-Vop-Txid` header is removed before forwarding to the origin with `request_header_access X-Vop-Txid deny all`. **[FG-04]** The exact Squid version determines whether `%{...}>h` in `adaptation_meta` sees headers added by `request_header_add`. If it does not, icapd derives the txid from `X-Client-IP` plus the request line plus a Squid-provided `X-Squid-Txn` (`adaptation_meta X-Vop-Txid "%{note}..."`). Pick the variant supported by the qualified Squid; unit-test both parsers.
+- Recursion guard: pf rdr excludes traffic sourced from the guest itself, and Squid `via on` plus `acl loop` rejects re-entry (PRX-002).
+
+### 15.2 Transparent interception rules (pf) (PRX-002, PRX-005)
+
+Per protected network N, generated in `nat/rule` and `filter/rule`:
+
+```text
+rdr on N inet  proto tcp from <vop_enrolled4> to !<vop_noinspect_dst4> port 80  -> 127.0.0.1 port 3129
+rdr on N inet  proto tcp from <vop_enrolled4> to !<vop_noinspect_dst4> port 443 -> 127.0.0.1 port 3130
+rdr on N inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 80  -> ::1 port 3129
+rdr on N inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 443 -> ::1 port 3130
+block quick on N proto udp from <vop_enrolled4|6> to !<vop_quic_except> port {443, 80}   # QUIC on mandatory scope
+block quick on N from <vop_inspect_down4|6>                                              # fail-closed table (13.2)
+```
+
+**[FG-04]** IPv6 transparent interception with Squid on FreeBSD/pf must be shown working; the OPNsense documentation example is IPv4 only. If the rdr-to-`::1` path fails, the alternative is `route-to (lo0 ::1)` with Squid `intercept` on an IPv6 listener; both rule forms are kept in the renderer behind a `compat.rs` capability flag.
+
+- `vop_noinspect_dst4/6` = IP aliases from approved exclusions: CIDRs as given, FQDNs resolved by the OPNsense alias resolver (type `host`, refresh 300 s). Domain exclusions that share CDN IPs are disclosed as approximate. Squid SNI splice is defense in depth and is counted as `ApprovedTunnel` when hit.
+- Non-enrolled clients never match the rdr; their traffic is plain routed traffic (PRX-006). Nothing in the pf rules restricts QUIC, size or content for them.
+
+### 15.3 Client classification and identity binding (PRX-003, AT-38)
+
+**Per-device enrollment binding** (default):
+- the MAC (from the reservation the operator selects or from current leases);
+- a DHCPv4 static mapping (reserved IPv4);
+- a DHCPv6 static mapping by DUID if the client uses DHCPv6;
+- SLAAC addresses learned from guest NDP entries whose link-layer address equals the bound MAC **and** which appear on the bound VLAN.
+
+`vop_enrolled4/6` contains only the addresses currently held by active, bound, probe-verified clients. Rules (`classification.rs`, pure functions, property-tested):
+- an address seen with two different MACs within 10 min ⇒ conflict ⇒ removed from the table, alarm;
+- a MAC appearing on a different VLAN than bound ⇒ not enrolled there;
+- stale address (no NDP/lease for 15 min) ⇒ removed;
+- unknown ⇒ never in the table, so it is direct-routed.
+
+Strength disclosure: the GUI states "binding = reserved address + MAC on a specific VLAN; MAC can be spoofed on the same segment; use a managed network VLAN with switch-port admission for stronger control" (PRX-003: a claimed MAC alone is not strong identity).
+
+**Managed-network mode**: the operator flags VLAN X as `managed_network` and attests that admission is controlled (switch port or VLAN assignment). Members still each need a probe-verified enrollment record before their addresses enter the table, but any device on X whose MAC is in the enrolled set is accepted without a per-device DHCP reservation. Non-enrolled devices on X stay direct-routed.
+
+**Trust failure on enrolled clients** (PRX-007): icapd and guestd detect TLS handshake failures from enrolled clients (Squid `cache.log` lines `SSL_accept`/`unknown ca` or `%err_code=ERR_SECURE_ACCEPT_FAIL` in the access log). After 3 failures in 5 min from one client: status `trust_failed`, alarm with corrective steps ("re-run Install-vOPNsenseCA.ps1 -Action Verify", or de-enroll). The client stays in `vop_enrolled` (still intercepted, so its connections fail rather than bypass). It is never silently downgraded.
+
+### 15.4 Enrollment workflow (PRX-007, CERT-004)
+
+```text
+pending  ──(operator: authorize device/binding)──► authorized_unverified
+authorized_unverified ──(probe armed for this client only; client runs script Install → probe OK)──► active
+active ──(trust failure)──► active+trust_failed (still intercepted, connections fail; alarm)
+active ──(operator de-enroll)──► direct (reason OptedOut/Incompatible/Configured); states killed for its addresses
+any ──(operator disable)──► disabled (direct-routed; explicit proxy denied)
+```
+
+De-enrollment and disable take effect on new connections at once and on existing intercepted connections by killing Squid sessions for those addresses: `squidclient mgr:active_requests` plus `pfctl -k` on the rdr states (PRX-007). The GUI shows the note "the client's local trust anchor is not removed by this; run the script with -Action Remove on the client".
+
+### 15.5 Controlled trust probe (CERT-004)
+
+- `enroll-probe.vopnsense.internal` is answered by Unbound as a local override with the guest's LAN/VLAN address for that network (A and AAAA).
+- **Arming**: the operator presses "Start verification" for a client in `authorized_unverified`. The controller generates `nonce` (128-bit) and calls `guestd /v1/probe/arm {client_addrs, nonce, ttl: 15 min}`. guestd adds the client addresses to the pf table `vop_probe_clients` (narrow rdr: **only** dst = probe address, port 443 → Squid 3130). Unrelated traffic from the pending client stays direct (CERT-004: no unrelated decryption).
+- Squid bumps the probe connection (leaf for `enroll-probe.vopnsense.internal` signed by the inspection CA). REQMOD to icapd for `vop_probe` → icapd answers the request **itself** (ICAP REQMOD can return an HTTP response) with JSON `{"vop_probe":1,"nonce":"<nonce>","ca_fp":"<sha256>","inspected":true,"client":"<ip>"}` and header `X-Vop-Probe: <HMAC(nonce‖client‖ca_fp)>`. **[FG-04]** If Squid in bump mode insists on connecting upstream before REQMOD, guestd also runs a TLS origin on `127.0.0.2:8444` (cert from a private "probe origin CA" added to Squid's `tls_outgoing_options cafile`), and the probe address is DNAT'd to it inside Squid with `cache_peer` for the probe domain.
+- The client script fetches `https://enroll-probe.vopnsense.internal/probe?nonce=<n>` with normal validation, checks that the chain's root SHA-256 equals the expected fingerprint and the JSON nonce matches, and prints a one-line **verification code** (first 8 hex characters of the HMAC). The operator types that code into the GUI. The controller verifies the HMAC, then sets the client `active` and records `last_probe_at`, `ca_generation`, `ca_fp`.
+- A direct origin connection cannot produce a valid result: the probe hostname exists only in appliance DNS, it is only reachable through Squid's bump, and the HMAC key is known only to the controller and icapd.
+
+### 15.6 Exclusions and sensitive destinations (PRX-005)
+
+Before broad interception is enabled, the Configuration ▸ Inspection page requires approval of an **exclusion policy**. The pre-filled proposal is a category list with editable entries: banking/finance, healthcare, government ID, password managers, OS update channels that pin certificates, known pinned/mTLS apps (Apple push and services, Microsoft Intune and Windows Update delivery, Google Play services, Dropbox, Signal, WhatsApp...). The list ships as `packaging/opnsense/templates/exclusions.default.toml` with a version, and the operator owns the final approved copy (SEC-004 exception records). Excluded flows are reported as `ApprovedTunnel` or `DirectRoute` with the reason "approved flow exclusion".
+
+### 15.7 Non-proxied clients (PRX-006, A01)
+
+There is no proxy, certificate or agent requirement, and no Squid involvement (they are not in any `vop_*` table). The QUIC, size and content-category restrictions above apply only to enrolled clients. Explicit-proxy attempts from them get `403` from Squid (`http_access deny !vop_enrolled`) and are logged as `DirectRouting` events with action `Blocked` (proxy request only). Their routed traffic is unaffected. Direct routing is never a degraded or fail-open state: the state machine ignores it.
+
+---
+
+## 16. Certificates (`services/certificates`; CERT-001–006) and the PowerShell utility
+
+### 16.1 Inspection CA
+
+- Generation (`ca.rs`, `rcgen`):
+  - key: RSA 3072 (default, operator decision D15; configurable RSA 2048/3072/4096 or ECDSA P-256/P-384, with a client-compatibility note);
+  - signature: SHA-256;
+  - subject: `CN=vOPNsense Inspection CA <gen> (<appliance-short-id>), O=vOPNsense appliance <root-uuid-prefix>`;
+  - serial: 128-bit random;
+  - validity: 5 years by default (configurable 1–10), `notBefore = now - 1h`;
+  - extensions: `basicConstraints critical CA:TRUE, pathlen:0`, `keyUsage critical keyCertSign, cRLSign`, SKI, and **no** EKU.
+- Persistence: `ca/inspection/gen-<n>/ca.crt` and `ca.key.enc`, plus `generation.json` and a DB row. At every start and before use, `validate_pair()` checks the key matches the certificate (public key equality), validity (alarm at ≤ 30 days, critical once expired), constraints and fingerprint = DB fingerprint. A missing or mismatched key while clients are enrolled ⇒ `CaIdentity=Failed`, critical alarm, interception disabled under the failure policy, **no regeneration**. Regeneration with no enrolled clients still needs operator approval (CERT-001, AT-34).
+- Guest provisioning: the CA certificate and key are pushed to OPNsense's trust store (`config.xml` `ca` entry with `prv`) over the mgmt mTLS channel, because os-squid reads them from there. The key lives in the guest `config.xml` (root-only); it is the least that Squid needs. Guest config backups exported by vOPNsense strip `ca/prv` unless the CA backup option is chosen. Reprovisioning re-pushes the **same** pair (CERT-001: no rotation).
+- Leaves: Squid's certgen mimics origin attributes (SAN from the origin certificate, `serverAuth`), and the validity is bounded by the origin's (Squid default). **[FG-04]** Verify that `notAfter` ≤ min(origin notAfter, CA notAfter) and add `sslproxy_cert_adapt setValidAfter`/`setValidBefore` ACLs if needed.
+- Separate keys: the admin TLS CA (`ca/admin`, used for the loopback GUI certificate), the mgmt mTLS CA (`ca/mtls`) and the probe-origin CA are distinct and never reuse the inspection key (CERT-001).
+
+### 16.2 Client enrollment package (CERT-002)
+
+`export.rs` builds `vOPNsense-enrollment-<gen>-<fp8>.zip` containing:
+- `vOPNsense-CA-<gen>.crt` (PEM) and `.cer` (DER);
+- `Install-vOPNsenseCA.ps1`, `Remove-vOPNsenseCA.ps1` (companion);
+- `INSTALL.md` (rendered with the subject, serial, validity, SHA-256, probe hostname and per-OS instructions);
+- `fingerprint.txt`;
+- optional `proxy.txt` (explicit proxy host and port);
+- `SHA256SUMS` over all files.
+
+Every file is checked for a private-key PEM header and fails the build of the package if one is found (AT-34). Both GUIs display the fingerprint in grouped hex (`AB:CD:...`) and also as a 4-word checksum phrase for verbal confirmation. The GUI instructions say: "transfer this file by USB or another trusted channel, or download it from the LAN enrollment page; in both cases verify the fingerprint on the target against this screen". The GUI also shows the SHA-256 of the whole zip and of `Install-vOPNsenseCA.ps1`, so that a downloaded package can be authenticated before the script is run (CERT-002).
+
+#### 16.2.1 LAN enrollment download page (D19; CERT-002 optional endpoint)
+
+- **Server**: `vop-guestd` serves a static, read-only page and the current package files over plain HTTP on the gateway address of each **operator-selected** protected network, port `8089` (configurable), path `/enroll/`. Default state: off. The operator enables it per network, with an optional automatic switch-off (default 24 h). Enabling it is a configuration change with its own approval.
+- **Exposure limits**:
+  - pf passes TCP/8089 only on the selected LAN/VLAN interfaces, only to that network's gateway address;
+  - it is explicitly blocked on WAN, on mgmt, and on networks that were not selected (rules `vop:enroll-page`);
+  - it is never published through port forwards;
+  - Unbound adds `enroll.vopnsense.internal` for the selected networks only.
+  It is not an administrative interface: there are no forms, no state changes, no authentication and no privileged data (APP-003).
+- **Content**: only the files of the active enrollment package (Section 16.2), plus the `next` generation's package during a rotation, regenerated when the CA changes. guestd receives them from the controller over mTLS, checks that every file is free of private-key material (same check as the export), and serves them from `/usr/local/vopnsense/www/enroll/` (read-only, owner root, served by a dedicated unprivileged listener thread with chroot-like path confinement, no directory listing outside that folder, `Content-Disposition: attachment` for `.ps1`, `.crt`, `.cer` and `.zip`).
+- **No trust bootstrap from the page** (CERT-002): the page deliberately shows **no fingerprint and no hash as an authority**. Its text says: "These files are not trusted until you compare their SHA-256 with the value shown on the vOPNsense administrator's screen." The instructions on the page are:
+  1. `Get-FileHash -Algorithm SHA256 vOPNsense-enrollment-*.zip` and compare it with the GUI;
+  2. extract the zip;
+  3. run `Install-vOPNsenseCA.ps1 -ExpectedSha256 <value read from the GUI>`.
+
+  The script refuses to install without `-ExpectedSha256`, so a tampered page cannot supply its own fingerprint. Plain HTTP is used intentionally: TLS here would need a certificate the client doesn't yet trust, and authenticity comes from the out-of-band hash, not from the transport.
+- **Telemetry**: every download is logged as an `Enrollment` event (client address, file, size) and shown on the Proxy ▸ Clients view. Downloading has no effect on enrollment state (trust installation and download are not device authorization, PRX-003).
+- **API**: `GET/PUT /api/v1/ca/download-page {enabled_networks, port, auto_disable_after}`. guestd: `PUT /v1/enroll-page` (content + enablement).
+- **Tests**: unit tests for the pf rule rendering (WAN and mgmt are never included); integration test checking that the served files equal the export byte for byte and contain no private key; AT-34 adds a check that the page is unreachable from the WAN side and from non-selected VLANs, and AT-35 adds a case where the package is tampered on the page and the script, given the GUI fingerprint, rejects it.
+
+### 16.3 `Install-vOPNsenseCA.ps1` (CERT-003/004/005)
+
+```text
+Install-vOPNsenseCA.ps1 -Action Install  -CertificatePath <crt|cer> -ExpectedSha256 <hex> [-ProbeHost enroll-probe.vopnsense.internal] [-SkipProbe] [-NonInteractive -Consent]
+Install-vOPNsenseCA.ps1 -Action Verify   -ExpectedSha256 <hex> [-ProbeHost ...]
+Install-vOPNsenseCA.ps1 -Action Status   [-ExpectedSha256 <hex>]
+Install-vOPNsenseCA.ps1 -Action Remove   -ExpectedSha256 <hex>
+```
+
+- `#Requires -Version 7.2`. OS detection: `$IsWindows`/`$IsLinux`/`$IsMacOS`; Linux supports Ubuntu and Debian family (`/usr/local/share/ca-certificates`); other distros fail with a clear "unsupported" message.
+- **Validation** (`System.Security.Cryptography.X509Certificates.X509Certificate2`):
+  - the file parses as a certificate (PEM or DER) and is not a PKCS#12 and has no private key (`HasPrivateKey -eq $false`);
+  - SHA-256 over `RawData` equals the normalised `-ExpectedSha256` (case and colon insensitive);
+  - BasicConstraints CA=true, critical; KeyUsage includes KeyCertSign;
+  - self-signed: subject equals issuer, and the signature verifies against its own key through an `X509Chain` with `CustomTrustStore` = itself, `TrustMode=CustomRootTrust`, `RevocationMode=NoCheck`;
+  - `NotBefore ≤ now < NotAfter`.
+  Any failure: exit 2, no changes.
+- **Consent**: shows subject, serial, validity, SHA-256, scope "system-wide trusted root", and the consequence text ("This appliance will be able to decrypt HTTPS traffic from this device once the device is enrolled by the operator"), then requires typing `YES` (or `-NonInteractive -Consent` for scripted use by a client administrator).
+- **Install**:
+
+  | OS | Method |
+  |---|---|
+  | Windows | must run elevated (`[Security.Principal.WindowsPrincipal]` check; otherwise exit 5 "Run from an elevated PowerShell 7"). `Import-Certificate -FilePath -CertStoreLocation Cert:\LocalMachine\Root`. |
+  | Ubuntu | `sudo install -m 0644 <tmp.crt> /usr/local/share/ca-certificates/vopnsense-<fp16>.crt` then `sudo update-ca-certificates`. sudo prompts as needed; a refusal gives exit 5 with no changes. |
+  | macOS | `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain <file>` |
+
+  Idempotent: if the exact fingerprint is already present in the target store, report "already installed" and continue to verification.
+- **Verify store**:
+
+  | OS | Check |
+  |---|---|
+  | Windows | `Get-ChildItem Cert:\LocalMachine\Root` has an entry with matching SHA-256 of `RawData` |
+  | Ubuntu | the file exists and `/etc/ssl/certs/ca-certificates.crt` contains a cert with that SHA-256 (parse the bundle) |
+  | macOS | `security find-certificate -a -Z -p /Library/Keychains/System.keychain` contains it, and `security verify-cert -c <file> -p ssl` / `security dump-trust-settings -d` shows trustRoot |
+
+- **Probe**: `System.Net.Http.HttpClient` with a `SocketsHttpHandler` whose `SslOptions.RemoteCertificateValidationCallback` **returns `errors -eq None` only** (validation stays on), while capturing the chain. Pass requires the chain root SHA-256 to equal the expected value, HTTP 200, JSON `vop_probe=1`, a matching nonce (the script generates the nonce request: `GET /probe?nonce=<random>`; icapd echoes it with the HMAC), and the `X-Vop-Probe` header present. It prints `Verification code: XXXX-XXXX` for the operator and exits 0. Failures: exit 3 (store OK, probe failed: "not enrolled yet, or not routed through the appliance") or exit 4 (TLS validation failed).
+- **Rollback**: if Install changed the store and the store verification then fails, the script removes only what it added (tracked in the session) and reports a partial-change result.
+- **Remove**: removes only entries whose SHA-256 equals `-ExpectedSha256` (Windows `Remove-Item Cert:\LocalMachine\Root\<thumbprint>`; Ubuntu delete `vopnsense-<fp16>.crt` + `update-ca-certificates --fresh`; macOS `security delete-certificate -Z <sha1> -t /Library/Keychains/System.keychain`), then verifies absence. Other roots are never touched. Exit 0 on success, 6 if not found.
+- **Status**: lists installed vOPNsense entries (subject prefix `vOPNsense Inspection CA` plus a fingerprint match if given), their expiry and store, and probe reachability (without enrolling).
+- The script never changes execution policy, proxy settings, browser policies or TLS settings. It notes that Firefox needs `security.enterprise_roots.enabled` (Windows/macOS) or NSS import on Linux, and reports that as an optional step without performing it (CERT-004). It makes no network calls besides the probe.
+- **Authenticity of the script** (CERT-002): its SHA-256 is in `SHA256SUMS`, which is displayed in the GUI along with the CA fingerprint. A signature with an operator-provided code-signing certificate is optional (`-SignWith` export option); vOPNsense never generates a code-signing key from the inspection CA.
+- Tests: Pester tests in `scripts/client/tests/*.Tests.ps1` mock store operations. They run in `build.sh` when `pwsh` is present and in the AT-35 matrix on real Windows, Ubuntu and macOS.
+
+### 16.4 Rotation, expiry, compromise (CERT-005, AT-39)
+
+- **Rotation** (operator-approved operation):
+  1. create gen n+1 with state `next`;
+  2. export its package;
+  3. push both CAs to the guest trust store (Squid keeps signing with gen n);
+  4. each client installs n+1 and verifies with a probe against `next` (the probe responder can sign with `next` when the probe is armed with `gen=n+1`; the leaf for the probe host is minted by a separate Squid `https_port` for probe-next, or icapd's origin) — the per-client status matrix shows `gen n trusted / gen n+1 verified`;
+  5. once the operator confirms (the GUI shows how many clients are not yet verified), switch signing to n+1. Clients not yet verified then fail closed for mandatory traffic (no silent downgrade) and are listed with corrective steps;
+  6. retire gen n after a configurable overlap, and instruct removal of the old anchor through the script `-Action Remove -ExpectedSha256 <old>`.
+- **Expiry**: warning at 30 days (configurable) and critical once expired; with an expired CA, interception for enrolled clients fails (deny) until rotation, following the failure policy for service-wide unavailability.
+- **Compromise** (operator marks it, or the key file is detected changed): immediately remove the CA key from the guest, stop interception (fail-closed: enrolled clients blocked; fail-open: enrolled clients direct-routed, reported), set state `compromised`, show a critical alarm instructing removal from every client, and start a new rotation.
+
+---
+
+## 17. Malware inspection (`services/malware`; AV-001–006)
+
+### 17.1 Pipeline
+
+`RESPMOD` chain: `vop-icapd` (oversize, quarantine, payload IDS/IPS, policy) → `c-icap virus_scan` with `clamd_mod` → client. c-icap config: `virus_scan.ScanFileTypes` = all, `virus_scan.SendPercentData 0` with `StartSendPercentDataAfter` set, and `virus_scan.MaxObjectSize` = effective limit + 1 MiB. **[FG-04]** c-icap's trickling options decide whether data streams while scanning. vOPNsense relies on c-icap holding the final part of the body until the clamd verdict, so the "complete" signal waits for the verdict; this must be demonstrated in AT-15 (bytes before detection recorded).
+
+clamd settings: `StreamMaxLength`, `MaxScanSize`, `MaxFileSize`, `MaxRecursion`, `MaxFiles`, `MaxEmbeddedPE`, `MaxScanTime`, and `AlertExceedsMax yes` (so limit violations become a `Heuristics.Limits.Exceeded` detection instead of a silent clean).
+
+### 17.2 Effective limits (AV-002, AT-16)
+
+`limits.rs` computes `effective = min(component maxima, resource budget)`:
+- `StreamMaxLength` ≤ 4 GiB (the clamd hard maximum);
+- resource budget = `(guest RAM − reserved) / (expected concurrent scans × 2)`, with expected concurrency = max(8, ICAP children);
+- default proposal = `max(64 MiB, budget)`, capped by the component maxima.
+
+The value is shown with its derivation and the operator approves it during configuration. Then `guestd /v1/limits` **probes** the real behavior with generated fixtures (random-incompressible at `limit−1`, `limit`, `limit+1`, plus an archive nesting depth `MaxRecursion+1`) through icapd's internal clamd client, and records `verified_effective_limits{...}` with timestamp and versions. A mismatch between configured and observed limits is reported and blocks qualification. The 32 MiB performance fixture must be below the verified limit: if the effective limit is < 32 MiB the proxy profiles are blocked and the operator is told (AV-002).
+
+### 17.3 Oversize handling (AV-005, Q88-A) in icapd
+
+| Case | Behavior |
+|---|---|
+| `Content-Length` known and > effective limit | **Known oversized**: send the client a `403` block page (`X-Vop-Reason: oversize-quarantine`) and release no body bytes. If the response is cache-eligible (Section 18.2), continue reading the origin body into `quarantine/<id>.body` plus `meta.json` (headers, URL key, validators) up to the cache ceiling and the quarantine quota; otherwise drop the connection. |
+| Length unknown (chunked) and streamed bytes exceed the limit | **Late discovery**: abort the ICAP response, so Squid aborts the client and does not store it (an aborted response is never a complete cache object); record `bytes_before_action`. If eligible, keep reading into quarantine. |
+| Range request for a known quarantined object | icapd at `reqmod_precache` looks up the quarantine index by cache key and returns `403` with zero body (AV-005 "including range responses"). |
+| Reinspection | `POST /v1/quarantine/{id}/reinspect` scans the stored file with clamd using the **current** limits (`clamdscan --stream` equivalent through `INSTREAM`; only valid if the size is now within `verified_effective_limits`), plus a payload Suricata replay. Clean ⇒ mark `clean_verified` with versions; the next client request is allowed through as a normal miss (re-download, streamed, scanned again) and becomes a normal cache entry. A quarantined file is never served directly. Malware ⇒ delete and log. Still impossible ⇒ stays quarantined until evicted. |
+
+There is no automatic release by age or demand (AV-005).
+
+### 17.4 Reuse (AV-006)
+
+icapd stores `verdict(object_key, etag/last-modified, body_sha256, av_sig_version, payload_rules_version, policy_version)` in `/var/db/vopnsense/verdicts.sqlite` (rusqlite builds for FreeBSD). On `reqmod_precache` for enrolled clients, if Squid indicates a likely hit (unknown to icapd; icapd checks the verdict store by URL key), stale versions cause a `PURGE` of the entry (guestd local) before Squid serves it, which turns the request into a miss. Malware detections invalidate the matching cache entry (PURGE) and verdict at once (AV-003: never a malicious hit). Signature updates (freshclam, rules) bump versions, which **lazily** invalidates verdicts. The stats UI shows "cache hits served under verdict vX". Whether this lazy check happens before Squid serves a hit for every hit is an **[FG-05]** verification item (Squid calls REQMOD before cache lookup on `reqmod_precache`, which is the reason for choosing that vectoring point).
+
+---
+
+## 18. Cache (`services/cache`; CACHE-001–008, PXY-001–003)
+
+### 18.1 Capacity (CACHE-005)
+
+```text
+host_fs_total, host_fs_free           (statvfs of runtime root filesystem)
+reserve      = max(20 GiB, 10% × host_fs_total, operator_override)
+committed    = vm/system.qcow2 virtual size + images + telemetry ceiling (20 GiB) + backups budget + temp (2 GiB)
+               + fallback/evidence budget; each counted once (actual allocated where known)
+cache_disk   = min(operator_ceiling, host_fs_total − reserve − committed)   (≥ 2 × max_object + quarantine quota, else warning)
+inside guest: UFS on vdb; squid cache_dir aufs size = cache_disk_fs_usable × 0.90 − quarantine_quota (default 10% of cache_disk)
+binding constraint = whichever term is minimal; shown in GUI
+```
+
+Every 60 s the host checks `host_fs_free`. If free space falls below the reserve because of other writers: alarm, and guestd sets `store_miss deny all` (stop admission) through a `squid -k reconfigure`-free mechanism (an external ACL `vop_admission` that the aclhelper answers dynamically). Space is reclaimed by lowering `cache_swap_low/high` through the same include and reconfigure (scheduled, not immediate) and by deleting quarantine objects in LRU order. Admission resumes when free space ≥ reserve + 5% hysteresis. Cache disk growth: the operator approves a resize; `qemu-img resize`/`fallocate` while the VM runs, `growfs` in the guest.
+
+### 18.2 Eligibility and privacy (CACHE-001/002/003) — `vop_cache.conf`
+
+```squid
+cache_dir aufs /var/squid/cache <size_mb> 64 256
+cache_replacement_policy lru
+memory_replacement_policy lru
+maximum_object_size 34359738368 bytes        # 32 GiB inclusive default; operator value rendered exactly in bytes
+minimum_object_size 0 bytes
+maximum_object_size_in_memory 1 MB
+range_offset_limit none !all                 # i.e. 0: don't fetch whole object for ranges (CACHE-004)
+quick_abort_min 0 KB
+quick_abort_max 0 KB                         # never complete aborted downloads speculatively
+acl vop_cred req_header Authorization .
+acl vop_cred req_header Proxy-Authorization .
+acl vop_cookie req_header Cookie .
+acl vop_setcookie rep_header Set-Cookie .
+acl vop_signed url_regex -i "/usr/local/etc/squid/vop_signed_url.txt"   # X-Amz-Signature=, X-Goog-Signature=, Signature=&Expires=, sig=&se=, token=, Policy=&Key-Pair-Id=
+acl vop_enrolled_only external vop_enrolled
+cache deny vop_cred
+cache deny vop_cookie
+cache deny vop_signed
+store_miss deny vop_setcookie
+store_miss deny vop_cred
+store_miss deny vop_cookie
+store_miss deny vop_signed
+store_miss deny !vop_admission
+send_hit deny !vop_enrolled_only            # only enrolled (proxied) clients get hits; defence in depth
+refresh_all_ims off
+reload_into_ims off
+# no refresh_pattern overrides (no override-expire, ignore-no-store, etc.) — CACHE-003
+```
+
+- Cookie exclusion is broad by design: any request with a `Cookie` header is not cached (session-bound content). This is the documented recognition policy; a narrower policy is a possible future operator option.
+- `no-cache` ⇒ revalidation and `no-store` ⇒ not stored: Squid's RFC 9111 behavior, checked by AT-18.
+- Cache key = Squid's store key (method plus the full URL including the query). Sanitized URLs (query removed) are only for display (CACHE-003).
+- **[FG-05]** 32 GiB objects in aufs: Squid supports 64-bit object sizes on aufs; verify with AT-17 on the real storage. The quarantine path covers objects that exceed scan limits.
+
+### 18.3 Eviction (CACHE-006)
+
+Squid aufs with `lru` evicts the least recently referenced first; expiration and invalidation are handled before replacement. Active transfers are protected: Squid does not evict locked (in-transit) entries. AT-20 verifies the order with a small `cache_dir` quota (test profile renders `cache_dir aufs ... 256`).
+
+### 18.4 Verified inventory (PXY-001/002, AT-22)
+
+`guestd cache_inventory.rs`:
+
+1. **Event stream**: `store.log` (`SWAPOUT` = resident, `RELEASE` = gone, with file number, key and size) is tailed continuously, giving low-latency updates (< 5 s typical).
+2. **Verification**: an object enters the controller inventory as `Reusable` only after guestd confirms residency through the Squid cache manager (`squidclient mgr:objects` filtered or, for single entries, `mgr:store_check`/`mgr:store_entry <key>` if available) **or** by checking that the swap file exists with the expected size and header key. The verification timestamp is set. Full reconciliation: at guest start, after any controller reconnect, and every 15 min; it dumps `mgr:objects` (paged by the guestd parser, streamed), compares with the inventory and drops entries not confirmed (they become `Unavailable` and are never listed as resident).
+3. **Enrichment**: icapd logs per transaction `(key, url_sanitized, origin_host, filename (Content-Disposition or last path segment), size, verdict)`, and the access log gives hits, misses and last request. Per-object counters come from access-log aggregation since `tracking_since` (the time guestd started counting for that key).
+4. Display latency: insert/evict events reach the controller in < 10 s; the 60 s requirement is covered by the 15 s verification batch (PXY-001).
+
+Quarantine entries are listed separately with state `Quarantined` (AT-22).
+
+### 18.5 Metrics (PXY-003)
+
+From the access log with `logformat vop %ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm "%ru" %mt %{X-Vop-Txid}>h %<bs %>bs %err_code %ssl::bump_mode %Sh`:
+
+- request hit ratio = `TCP_HIT/TCP_MEM_HIT/TCP_REFRESH_UNMODIFIED(served-from-cache) completed / completed eligible` (eligible = not denied by the privacy ACLs, method GET/HEAD, status cacheable);
+- byte hit ratio = `body bytes served from cache / body bytes of completed eligible responses`;
+- bandwidth saving estimate = hit body bytes (labelled "estimate");
+- revalidation traffic counted separately (`TCP_REFRESH_*`).
+
+Direct and tunneled traffic never appears in Squid logs except `CONNECT` splice records, which are counted only in the tunnel bucket. A zero denominator gives `null`, displayed as "unavailable".
+
+### 18.6 Administration (CACHE-008)
+
+Enable or disable caching (`cache deny all` + `store_miss deny all` without stopping the proxy); max object size; capacity and reserve; inventory search and sort; remove selected (PURGE); purge all (typed confirmation; guestd stops squid, swaps `cache_dir` to a new directory, runs `squid -z`, starts squid and deletes the old directory in the background). The proxy and inspection keep running whenever caching is disabled.
+
+---
+
+## 19. Telemetry (`services/telemetry`; LOG-001–003, MON-001, FLT-001/002)
+
+- **Ingest**:
+  - the guestd stream (NDJSON, resumable by `(source,inode,offset)` checkpoint stored in the controller);
+  - host sources: libvirt events, privileged journal, host metrics through `sysinfo` and `/sys/class/net/*/statistics` every 2 s;
+  - controller events.
+
+  Normalisation turns each record into `SecurityEvent`, `ProxyTransaction`, `OperationalEvent` or `MetricSample`. Dedupe key: `(source, source_event_id)` where `source_event_id` = eve `flow_id+event_type+timestamp+sid`, the access-log txid, or the filterlog rule+tracker+timestamp. A unique index rejects duplicates (LOG-003).
+- **Store**: daily partition files `telemetry/YYYY/MM/DD.db` (SQLite WAL), with tables `security_event`, `proxy_tx`, `op_event`, `metric_1s` (rolled into `metric_1m` after 1 h), plus FTS5 for searchable descriptions. Timestamps are UTC milliseconds. Retention task (hourly): delete whole partitions older than the retention window (default 30 days), then, while total size > ceiling (default 20 GiB, counted as the sum of file sizes including WAL), delete the oldest partition, splitting the oldest day by rows if a single day exceeds the ceiling (LOG-001, AT-24).
+- **Redaction** (`redact.rs`, LOG-002):
+  - URLs: strip the query and fragment, and replace path segments matching token patterns (≥ 24 base64url characters, JWT shape, hex ≥ 32) with `{redacted}`;
+  - headers: never stored except an allowlist (Host, Content-Type, Content-Length, User-Agent);
+  - TLS plaintext bodies are never stored (Suricata payload logging off: `payload: no`, `http-body: no` in eve config for the payload instance);
+  - credentials, tokens and auth headers are never stored.
+
+  Property tests generate URLs with secrets and assert removal.
+- **Freshness** (LOG-003): the pipeline target is ≤ 3 s at p99 from source timestamp to SSE delivery. The SSE `events` channel batches every 250 ms. A full reconciliation (`GET /api/v1/events?since=`) catches gaps.
+- **Export** (LOG-002): CSV and JSON via `POST /api/v1/telemetry/export {filters, format}` → Operation → file in `telemetry/exports/` downloadable through the authenticated API. Exports apply the same redaction. Nothing is sent externally; there is no code path that uploads telemetry (enforced by the integration test `no_outbound_telemetry`, which runs the controller in a netns that allows only the mgmt and vendor endpoints).
+- **Monitoring metrics** (MON-001): CPU, RAM and disk per host and guest; VM allocated vs actual (libvirt `domstats`); NIC counters and rates, errors, link speed; firewall states and blocks; IDS alert and block counts per mode; payload IDS coverage counters; AV scans, detections and incomplete scans; rule and signature freshness (age of last successful update); proxy, cache, hit ratios; savings estimate; uptime and version.
+
+---
+
+## 20. Administrative API (`shared/contracts/api.rs`; APP-003, GUI-001/002)
+
+### 20.1 Transport and authentication (D01, D08)
+
+- **Unix socket** `/run/vopnsense/api.sock` (setup mode: abstract `@vopnsense-controller`): HTTP/1.1. The peer UID comes from `SO_PEERCRED`; authorized if the user is a member of `vopnsense-admin` (checked live through `getgrouplist`). Used by `vopnsensectl` and the Tauri native shell.
+- **Loopback HTTPS** `127.0.0.1:47443` / `[::1]:47443`. The certificate is issued by the admin TLS CA. That CA is installed **only for the operator's local browser** through an explicit GUI action ("Trust local admin certificate"), which runs `certutil` into the user's NSS DB and Chrome's NSS store via `vopnsensectl trust-admin-cert` as the user, with no system trust change. Without that trust the browser shows the standard warning; the login page shows the expected certificate fingerprint so the operator can verify it.
+- **Login**: `vopnsensectl login-url` (over UDS, peer-authenticated) returns `https://127.0.0.1:47443/login#ott=<256-bit one-time token, 60 s TTL>`. The browser posts the token and receives cookie `vop_session` (HttpOnly, Secure, SameSite=Strict, 12 h idle / 7 d absolute, bound to the uid). Sessions re-check group membership every 60 s.
+- **Request checks**: CSRF via a double-submit token header `X-Vop-CSRF` on mutations; `Host` header must be `127.0.0.1:<port>` or `[::1]:<port>` (DNS-rebinding defence); `Origin` must match; CSP `default-src 'self'`; no CORS.
+- An unauthenticated request gets `401` with no state leak. Per-UID audit attribution goes into `audit`.
+
+### 20.2 Endpoints (all under `/api/v1`, JSON; long-running → `202 {operation_id}`)
+
+| Area | Endpoints |
+|---|---|
+| Session | `POST /session/login`, `POST /session/logout`, `GET /session` |
+| State | `GET /state` (StateSnapshot), `GET /capabilities`, `GET /alarms`, `POST /alarms/{id}/ack` |
+| Events | `GET /events/stream` (SSE: `state`, `capability`, `alarm`, `operation`, `security_event`, `proxy_tx`, `metric`, `cache_object`, `client`, `config`, `resync`), `GET /events?since=&kind=` |
+| Operations | `GET /operations`, `GET /operations/{id}`, `POST /operations/{id}/cancel` |
+| Attention (D11) | `GET /attention` (unacknowledged items), `POST /attention/{id}/ack`, `POST /attention/ack-all`, `PUT /attention/preferences` (per-user: sound choice, volume, repeat interval) |
+| Approvals | `GET /approvals`, `POST /approvals/{id}/{approve|deny}` |
+| Discovery | `GET /host/inventory`, `POST /host/rediscover`, `GET /host/prerequisites`, `POST /host/prerequisites/install` |
+| Config | `GET /config` (applied), `GET /config/revisions`, `POST /config/drafts`, `PATCH /config/drafts/{id}`, `POST /config/drafts/{id}/{validate|plan|approve|apply|discard}`, `POST /config/import`, `GET /config/export?secrets=false` |
+| Setup | `GET /setup/status`, `POST /setup/runtime-root`, `POST /setup/activate` (runs the activation plan) |
+| VM | `GET /vm`, `POST /vm/{start|stop|restart|force-stop}`, `GET /vm/console-tail`, `GET /vm/foreign` |
+| Network | `GET /network/interfaces`, `GET /network/mgmt-proposal`, `POST /network/deactivate-restore`, `GET /network/host-captures` |
+| Failure | `GET /failure`, `PUT /failure/policy` (with disclosure acknowledgement), `GET /failure/events` |
+| Filtering | `GET /filtering/events?filters`, `GET /filtering/stats`, `GET /filtering/coverage`, `GET /ids/inventory`, `POST /ids/rules/review`, `PUT /ids/mode`, `GET/POST/DELETE /exceptions` |
+| Proxy/clients | `GET /clients`, `POST /clients` (authorize binding), `POST /clients/{id}/{probe-arm|verify-code|de-enroll|disable|enable}`, `GET /proxy/transactions`, `GET /proxy/metrics`, `GET/PUT /proxy/exclusions` |
+| CA | `GET /ca`, `GET /ca/package` (zip), `GET/PUT /ca/download-page`, `POST /ca/rotate`, `POST /ca/rotation/{commit|abort}`, `POST /ca/compromised` |
+| Cache | `GET /cache/inventory?q=&sort=&state=`, `DELETE /cache/objects/{key}`, `POST /cache/purge`, `GET /cache/capacity`, `GET /cache/quarantine`, `POST /cache/quarantine/{id}/reinspect` |
+| AV | `GET /av/limits`, `POST /av/limits/verify` |
+| Maintenance | `GET /updates`, `POST /updates/check`, `POST /updates/apply {items}`, `GET /versions`, `GET /advisories`, `POST /backups`, `GET /backups`, `POST /backups/{id}/restore`, `POST /diagnostics` |
+| Telemetry | `POST /telemetry/export`, `GET /telemetry/exports/{id}` |
+| Startup | `PUT /startup {autostart}` |
+
+An OpenAPI document is generated with `utoipa` at `/api/v1/openapi.json` (authenticated) and committed as `docs/api/openapi.json`. A contract test fails on drift.
+
+---
+
+## 21. GUI (`ui/shared`, `ui/web`, `ui/native`; GUI-001/002, MON/CFG/FLT/PXY)
+
+### 21.1 Structure
+
+- `ui/shared/src/transport/Transport.ts`: interface `{ request<T>(method, path, body?): Promise<T>; subscribe(onEvent): Unsubscribe; download(path): Promise<Blob> }`.
+  - `ui/web/src/transport_http.ts`: `fetch` + `EventSource`.
+  - `ui/native/src-ui/transport_tauri.ts`: Tauri `invoke('api', {...})` and `listen('vop-event')`. The Rust side (`uds_bridge.rs`) forwards requests to `/run/vopnsense/api.sock` over a `hyper` UDS client and relays the SSE stream. **No network listener is used by the native GUI.**
+- `store/`: a minimal reactive store (signals) holding `StateSnapshot`, entity maps, and per-view queries with `lastUpdated`. Values carry `{value, collectedAt, status: fresh|stale|unavailable}`. Stale means older than 2× the refresh interval (GUI-002). Unknown values render as "—" with a tooltip "unavailable", never 0.
+- `components/`: header status bar (overall state badge; failure-policy badge visually distinct (red for FailClosed, amber for FailOpen); forwarding and protection availability; alarms count; pending approvals; operation progress), table (virtualised, sortable, filterable, CSV/JSON export through the API), forms with validation messages mapped from `ValidationIssue.path`, confirm dialog with typed confirmation, diff viewer, charts (inline SVG sparklines, no chart library).
+- `tabs/` in fixed order **Monitoring, Configuration, Filtering, Proxy**. The same modules are imported by both entries, so tab parity is structural (GUI-001). A parity test (`ui/shared/test/parity.test.ts`) asserts that both entry bundles register the identical route table.
+- Responsiveness: every action button sets a pending state immediately and receives `202` within 1 s. Navigation never awaits operations (GUI-002). Live metrics come from SSE `metric` every 2 s, so updates arrive in well under 5 s.
+
+### 21.2 Tab content
+
+| Tab | Sub-views |
+|---|---|
+| **Monitoring** (MON-001) | Overview (state, reason, uptime, version, capability grid with last-verified timestamps, failure policy), Host (CPU/RAM/disk), VM (status, allocated vs actual), OPNsense (installed/available/qualified versions, service health), Interfaces (link, speed, errors, counters, rates per NIC/VLAN), Security health (firewall, network IDS, payload IDS, AV: freshness, alert/block counts), Proxy & cache health (utilization, hit ratios, savings estimate), Operations & events timeline (timestamp, component, severity, description, outcome) |
+| **Configuration** (CFG-001/002) | Setup wizard (when unconfigured: runtime root → prerequisites → interfaces & roles → WAN → LAN/VLANs → management → resources → DNS → firewall/port-forwards → failure policy (+disclosures) → IDS inventory approval → exclusions approval → CA creation → cache/AV → telemetry → startup → review plan → activate). Afterwards, sections: Network, Firewall & Segmentation, Inspection & Exclusions, Clients & Enrollment, CA (identity, fingerprint, package export, rotation, removal instructions), Proxy & Cache, Antivirus limits, Storage & Retention, Updates & Advisories, Backups & Restore, VM & Resources, Startup, Failure behavior, Diagnostics, Deactivate & Restore, Components & Compatibility. Every page: current vs proposed, Validate, Plan (impact), Apply, Discard, revision history |
+| **Filtering** (FLT-001/002) | Events (searchable, sortable, exportable, with every field from FLT-001; distinct badges for RoutedIds, PayloadIds, Firewall, Malware, TLS limitation, Exception, Failure policy, Direct routing; "alert" vs "blocked" vs "terminated (N bytes delivered)"), Statistics (by bytes/packets/flows/requests/events, separate counters per treatment, top rules/categories/clients, filters), Coverage (the scope statement from 14.4, known gaps), Rules (inventory, review queue, mode switch), Exceptions |
+| **Proxy** (PXY-001–003, PRX-008) | Clients (enrolled vs direct, status, reason, binding, CA generation, last probe, actions), Cache inventory (verified residents with all PXY-002 fields, verification time, uncertainty banner), Quarantine, Transactions (hits/misses/exclusions/rejections/incomplete/quarantine, with reasons), Metrics (capacity, effective vs configured, binding constraint, resident count, ratios with denominators, savings estimate, evictions, reclaimed bytes), Direct/tunnel traffic summary (separately labelled) |
+
+### 21.3 Audible attention alerts (D11)
+
+- **Model**: the controller creates an `AttentionItem { id, kind: OperationCompleted{operation_id, outcome} | CriticalAlarm{alarm_id} | ApprovalRequired{approval_id}, severity, created_at, acknowledged_by: Option<(uid, user)>, acknowledged_at }` and persists it in the `attention` table, so it survives GUI and controller restarts. It is created when any operation started from a GUI or `vopnsensectl` reaches a terminal state (`succeeded`, `failed`, `rolled_back`, `cancelled`), and for every critical alarm and pending approval. Short operations that finish within 5 s of their request are excluded, since the operator is still watching them. The SSE event is `attention`.
+- **Sound**: `ui/shared/src/components/attention.ts` plays a bundled sound with the Web Audio API in both entries: one tone for success, another for failure or critical. While any unacknowledged item exists, it repeats every 10 s (configurable 5–60 s) in every open GUI session of a `vopnsense-admin` user, and a persistent banner shows the item with an **Acknowledge** button (keyboard: `Enter` when focused). The native shell also raises a desktop notification and keeps the tray icon flashing until acknowledged.
+- **Acknowledgement**: `POST /attention/{id}/ack` records the operator and time in `attention` and `audit`, and broadcasts it so every GUI stops at once (parity, GUI-001). Acknowledging an attention item does not resolve the underlying alarm or approval: those keep their own state and displays.
+- **Browser autoplay**: browsers block audio until the user interacts with the page, so the login click unlocks the audio context. If audio is still blocked, the banner shows "Sound blocked by browser — click to enable" and the visual alert stays on.
+- **Preferences**: per user, a sound choice and volume can be set. Repetition can be muted for 1 h, but a mute never hides the banner, and critical alarms always sound.
+- **No GUI open**: the item stays pending and plays as soon as any GUI connects. `vopnsensectl status` lists pending attention items. No host speaker or other output is used.
+- **Tests**: integration test (operation completes → item created → SSE → ack → broadcast); UI test with a fake `AudioContext` asserting repetition until ack, and that ack in one session stops the other.
+
+### 21.4 Native shell (`ui/native`)
+
+- Tauri 2 with `tauri.conf.json`: identifier `org.vopnsense.native`, CSP `default-src 'self'`, no remote URLs, capability file allowing only `core:event`, `core:window`, `notification`, and the custom `api` command.
+- Tray icon with the state color; desktop notifications for critical alarms; the window closes to the tray. Closing does nothing to the controller (APP-005).
+- `.desktop` file installed by the service installer for members of `vopnsense-admin`.
+
+---
+
+## 22. Updates and maintenance (`services/maintenance`; UPD-001–004, CFG-002)
+
+- **Discovery** (UPD-001) at startup and every 24 h (jittered ±30 min), plus on demand:
+  - Ubuntu: `apt-get update` (privileged) + `apt list --upgradable` (all packages offered; phased updates per configuration);
+  - virtualization packages flagged;
+  - OPNsense firmware and plugins via `/api/core/firmware/status` and `.../upgradestatus`;
+  - IDS rules (`/api/ids/service/...` update check);
+  - ClamAV freshclam status;
+  - advisories (Section 11.3);
+  - the guest bundle (from the current vOPNsense release).
+
+  Results go into `version_inventory` with `checked_at`. Network failures are recorded as `check_failed` with the last success time, and do not affect operation.
+- **Automatic** (UPD-002): IDS rule updates (daily, through the OPNsense schedule) and ClamAV signatures (freshclam). After each rule update the inventory diff (14.2) runs; new rules alert only.
+- **Approval-required**: Ubuntu packages, OPNsense firmware and plugins, guest bundle, vOPNsense release. Each item shows whether it is disruptive and its expected interruption. Before applying: compatibility check against the qualification matrix (`compat.rs`); an incompatible candidate gets status `incompatible`, the current combination is kept and nothing is substituted (UPD-003); then an automatic backup and a guest `config.xml` backup and VM snapshot (`virsh snapshot-create-as --disk-only` external qcow2 overlay for system.qcow2 only; the cache disk is excluded).
+- **Rollback**: on a failed guest firmware update, revert to the snapshot (`blockcommit`/overlay discard), restore config and report. On a failed host package update, report the failed packages (apt cannot roll back generally); the service keeps running if possible.
+- **No release upgrades**: the privileged helper rejects `do-release-upgrade` and the `dist-upgrade` path to another release (sources pinned to the 26.04 codename) (PRE-002).
+- **Diagnostics** (CFG-002): a zip with redacted logs, state snapshot, versions, inventory, guest health, privileged journal tail and console tail (redacted). No secrets; a secret scanner runs over the zip before it is offered.
+- **vOPNsense self-update**: `build.sh` produces a release; installing it is an approved operation (`InstallRelease`) followed by a controller restart. Forwarding is unaffected (the VM keeps running; the controller re-attaches).
+
+---
+
+## 23. Scripts (`scripts/`, root) — final behavior
+
+All shell scripts: `set -euo pipefail`, resolve `ROOT` from `BASH_SOURCE`, delegate logic to `vopnsensectl` (no policy logic in shell), use exit codes 0/64/69/70/75/77 (permission)/78 (not configured).
+
+| Script | Behavior |
+|---|---|
+| `build.sh`, `run.sh` | Section 3.3/3.4 |
+| `scripts/bootstrap/install-build-prerequisites.sh [--check|--install]` | `--check` lists missing build tools; `--install` uses `sudo apt-get install` for the list in 3.1, installs Bazelisk from the GitHub release with SHA-256 verified against the published checksum, enables corepack pnpm, and installs rustup if absent (user scope). Never activates anything. |
+| `scripts/host/check-prerequisites.sh` | `vopnsensectl host check --json` (read-only, works without a controller) |
+| `scripts/host/install-prerequisites.sh` | `vopnsensectl host install-prereqs`: through the controller if it is running (approval in GUI), else `pkexec` |
+| `scripts/host/install-service.sh` | `pkexec <dist>/libexec/vopnsense-install` (4.3) |
+| `scripts/host/uninstall-service.sh [--deactivate]` | removes units, polkit rule and release copies through pkexec; preserves the runtime root and `/etc/vopnsense/install.toml` (renamed `.removed`); with `--deactivate`, runs deactivate-and-restore first |
+| `scripts/ops/status.sh` | `vopnsensectl status [--json]` |
+| `scripts/ops/backup.sh [--include-ca-key]` | `vopnsensectl backup create ...` (prompts for a passphrase if the key is included) |
+| `scripts/ops/restore.sh <file>` | `vopnsensectl backup restore <file>` (approval prompt; shows a CA identity change) |
+| `scripts/ops/deactivate.sh` | `vopnsensectl network deactivate-restore` (typed confirmation) |
+| `scripts/ops/check-updates.sh` | `vopnsensectl updates check --wait` |
+| `scripts/ops/collect-diagnostics.sh [-o path]` | `vopnsensectl diagnostics --output` |
+| `scripts/qualification/*.sh` | `vop-qual <suite> --env <file.toml>`; refuse to run without `--authorized-test-environment` and an env file declaring the controlled endpoints (Section 24) |
+| `scripts/client/Install-vOPNsenseCA.ps1` (+ `Remove-vOPNsenseCA.ps1`) | Section 16.3 |
+| `scripts/dev/check-tree.sh` | updated `required` list (23.1) |
+
+### 23.1 `check-tree.sh` updates
+
+Remove from `required`: `ui/native/src/tabs/*.rs` and `ui/shared/src/lib.rs` (replaced by TypeScript). Add: `Cargo.toml`, `package.json`, `docs/vOPNsense.design.md`, `docs/operations.md`, `docs/recovery.md`, `docs/client-enrollment.md`, `services/opnsense/guestd/Cargo.toml`, `services/proxy/icapd/Cargo.toml`, `ui/native/tauri.conf.json`, `ui/shared/src/tabs/{monitoring,configuration,filtering,proxy}/index.ts`, `packaging/systemd/vopnsensed.service`, `packaging/systemd/vopnsense-privileged.service`, `scripts/client/Remove-vOPNsenseCA.ps1`. Keep the spec checksum verification unchanged.
+
+---
+
+## 24. Tests and qualification harness (QUAL-001–004, Sections 18–21 of the spec)
+
+### 24.1 Automated tests run by `build.sh` (no hardware, no root)
+
+- **Unit**: every pure function: validation, state derivation, restart limiter, capacity math, classification, redaction, config.xml renderers (golden files in `services/opnsense/src/config_xml/testdata/`), Squid include renderers (golden), nftables/dnsmasq/networkd renderers (golden + `nft -c` syntax check when available in a user netns, else skipped and reported), CA generation and validation (rcgen + x509-parser round-trip, tamper tests), package export (no private key), ICAP parser (RFC 3507 vectors, chunked, preview, `ieof`), TCP synthesizer (pcap output re-parsed by `etherparse` and checked for seq/ack continuity), dedupe, retention math, hit-ratio math with zero denominators.
+- **Integration** (`tests/integration`, crate `vop-itest`):
+  - the controller against a **fake libvirt** (trait `Hypervisor` with an in-memory implementation), a **fake guestd** (axum server emulating `/v1/*`, scripted failures), and a **fake privileged** helper (records ops);
+  - scenarios: activation plan with rollback, concurrent config edit conflict, VM crash ×4 within 10 min ⇒ Error, fail-open entry and exit sequencing, runtime root removal, SSE fan-out and resync, auth (peercred allowed or denied, CSRF, Host header), single-instance lock contention, no-outbound-telemetry;
+  - icapd tested end to end against a scripted Squid-like ICAP client, real `clamd` if installed (else skipped, reported), and a **pcap sink** in place of `tap0`. Suricata payload tests need FreeBSD or Linux Suricata; on Linux the replay layer writes to a Linux `tap` in a user+net namespace, and Suricata (if installed) runs against it with `tests/fixtures/suricata/vop-test.rules`. If Suricata is not installed the test reports `skipped`.
+- **UI**: TypeScript type check, unit tests (vitest), and the parity test. Playwright smoke tests against the controller in fake mode, if browsers are available (else skipped and reported).
+- **PowerShell**: Pester tests with mocked stores (if `pwsh` is present).
+
+### 24.2 Qualification suites (`vop-qual`, hardware, explicitly authorized)
+
+- The environment file `qual-env.toml` declares: appliance host, WAN-side origin server(s) (`vop-origin`: an HTTP/HTTPS origin that serves deterministic incompressible fixtures named by SHA-256, logs every request with body bytes sent, supports range requests, cookies, signed-URL patterns, Cache-Control variants, chunked or unknown lengths and slow drip), WAN-side DHCP/DHCPv6-PD/PPPoE/static server configuration (e.g., a Linux box running `kea`, `accel-ppp` and `radvd`), LAN clients (Ubuntu, Windows, macOS through SSH/WinRM; client versions recorded), switch VLAN layout, and the authorization flag.
+- Each AT-xx and FG-xx is a module with `requirements: &[...]`, `procedure`, `expected`, `observe()` and `verdict() -> Pass|Fail|Blocked{reason}`. Evidence goes to `<runtime-root>/evidence/<run-id>/<test-id>/` (configuration snapshot, versions, raw measurements, hashes, logs, timestamps). `Blocked` and `Skipped` are never `Pass` (QUAL-003).
+- **Performance** (`vop-loadgen`): TEST-P01 wraps `iperf3 -P 8 -t 330 --omit 30 -J` on both families and directions; TEST-P02–P04 use the Rust HTTP(S) client in 8 flows downloading unique (miss) or prepopulated (hit) 32 MiB objects. Every body is SHA-256 verified; only bytes of verified completed responses within the 300 s window count; origin logs confirm misses and hits. Results are computed exactly per TEST-P05, every trial is reported, and there is no averaging.
+- **Soak**: `tests/soak/mix.toml` describes the 24 h schedule (per-service load rates, IDS→IPS mode change at hour 12, periodic GUI API activity), and the evidence collector records resources every 10 s.
+- `docs/qualification.md` keeps the index and links to the evidence of the latest run.
+
+---
+
+## 25. Risks, feasibility gates and fallbacks
+
+| ID | Risk | Gate | Design response | If the gate fails |
+|---|---|---|---|---|
+| R-01 | os-squid availability, maintenance, security status | FG-03 | `compat.rs` matrix; advisories; visible risk | Report the conflict; operator decides on an amendment (REQ-005) |
+| R-02 | Payload Suricata on **cache hits** (Squid has no `respmod_postcache`) | FG-04/05 | Verdict versioning plus purge-on-stale (14.3 step 5), approved by the operator as D12 | If version-bound reuse can't be shown to be safe (e.g., Squid serves a hit before REQMOD can purge it), present the alternative from D12 (no HTTPS caching for enrolled clients) for operator decision |
+| R-03 | ICAP replay throughput and latency at 1 Gbps | FG-07 | Zero-copy chunk forwarding, per-core icapd workers, Suricata `autofp` runmode on tap, hold window tuning | Report measured goodput; amendment |
+| R-04 | IPv6 transparent interception with Squid on pf | FG-04 | Two rdr forms behind a capability flag | Report |
+| R-05 | c-icap streaming semantics vs AV-003 | FG-04 | Configuration options, AT-15 measurement | icapd calls clamd directly (INSTREAM) as a second implementation already present for reinspection; switching needs approval because PRE-005 lists C-ICAP |
+| R-06 | Single-worker Squid with aufs throughput | FG-07 | Tuning (`aufs` threads, `cache_mem`) | Multi-worker per-worker aufs (LRU per worker); needs approval because it changes the cache semantics evidence |
+| R-07 | Fail-open WAN reacquisition (PPPoE/DHCP) within 60 s | FG-06 | Same MAC, DUID and client-id; pre-rendered profile | Measured per mode; report |
+| R-08 | Netmap inline IPS on virtio | FG-07 | multiqueue, vhost | Consider PCI passthrough: **conflicts with host fallback** (FAIL-004); amendment needed |
+| R-09 | FreeBSD cross-compile ABI | FG-08 | Sysroot pinned to guest major; startup check | Build guest binaries inside a FreeBSD build VM (documented alternative) |
+| R-10 | Nano image availability for unattended install | FG-01/08 | DVD + console installer automaton | — |
+| R-11 | Client binding strength (MAC/IP) | AT-38 | Disclosure; managed-network mode | — |
+
+---
+
+## 26. Requirements traceability (module ownership)
+
+| Spec IDs | Primary implementation | Tests |
+|---|---|---|
+| REQ-001–006 | whole system; REQ-005 → `opnsense/compat.rs`, alarms | AT-06, AT-29 |
+| DEV-001–006 | `build.sh`, `run.sh`, `bazel/`, `host/prereq.rs`, `controller/single_instance.rs` | AT-01, AT-03, AT-31 |
+| DAT-001–004 | `shared/storage`, `maintenance/backup.rs` | AT-30, AT-31, AT-34 |
+| APP-001–006 | `controller/{auth,state,single_instance}.rs`, `privileged`, `packaging/systemd` | AT-02, AT-03, AT-28 |
+| PRE-001–005 | `host/*`, `opnsense/{compat,bootstrap,plugins}.rs`, `maintenance/advisories.rs` | AT-04, AT-06, AT-29 |
+| VM-001–005 | `virtualization/*` | AT-05, AT-27 |
+| IMG-001–003 | `opnsense/{images,verify,firmware}.rs` | AT-06, AT-29 |
+| NET-001–010 | `network/*`, `opnsense/config_xml/*` | AT-07–10, AT-31 |
+| FAIL-001–006 | `recovery/*`, `network/fallback_render.rs`, privileged fallback ops | AT-25–28, AT-30 |
+| SEC-001–005 | `filtering/*`, `icapd/{replay,verdict}`, guestd payload Suricata | AT-11, AT-12, AT-14 |
+| PRX-001–008 | `proxy/*`, `icapd/probe.rs`, guestd aclhelper/enrollment | AT-13, AT-14, AT-36–38 |
+| CERT-001–006 | `certificates/*`, `scripts/client/*.ps1` | AT-34–39 |
+| AV-001–006 | `malware/*`, `icapd/{oversize,quarantine}` | AT-15, AT-16 |
+| CACHE-001–008 | `cache/*`, guestd `cache_inventory.rs` | AT-17–22 |
+| GUI-001–002, MON, CFG, FLT, PXY | `ui/*`, `controller/api/*` | AT-02, AT-22, AT-23 |
+| LOG-001–003 | `telemetry/*` | AT-23, AT-24 |
+| UPD-001–004 | `maintenance/updates.rs`, `opnsense/firmware.rs` | AT-29, AT-31 |
+| PERF, TEST-P01–05 | `tests/performance` | AT-32 |
+| QUAL, REL | `tests/acceptance`, `tests/soak` | AT-33 |
+
+---
+
+## 27. One-shot implementation order
+
+Generate the files in this order. Each step must compile and pass its tests before the next one is considered done; when generating in one pass, keep this order so later modules depend only on earlier ones.
+
+1. **Build skeleton**: `Cargo.toml` workspace, `MODULE.bazel`, `.bazelrc`, `bazel/{platforms,toolchains,rules}`, `package.json`/pnpm workspace, the `BUILD.bazel` per package, updated `check-tree.sh`.
+2. **shared/domain, shared/contracts** (including `ts-rs` export and OpenAPI), **shared/storage** (runtime root, DB migrations, secrets, atomic I/O).
+3. **services/certificates** (CA, admin TLS, mTLS, export package).
+4. **services/host**, **services/virtualization** (with the `Hypervisor` trait plus the libvirt and fake implementations).
+5. **services/network** (renderers and validation) and **services/privileged** (ops, journal, socket server).
+6. **services/opnsense** (images, verify, config_xml renderers, API client, console automaton, compat) and **packaging/opnsense** templates.
+7. **guestd** and **icapd** crates (FreeBSD targets; also built for Linux for tests behind `cfg(test)`-friendly abstractions: the tap device and pf calls sit behind traits).
+8. **services/filtering, proxy, malware, cache** (policy, renderers, classification, limits, capacity, inventory).
+9. **services/telemetry**, **services/recovery**, **services/maintenance**.
+10. **services/controller** (state, ops engine, approvals, API, auth, setup mode, `vopnsensectl`).
+11. **ui/shared**, **ui/web**, **ui/native** (Tauri).
+12. **packaging/systemd, authorization, client**; `libexec/vopnsense-install`.
+13. **scripts/** (all wrappers, PowerShell utility and Pester tests), `build.sh`, `run.sh`.
+14. **tests/** (`vop-itest`, `vop-qual`, `vop-loadgen`, `vop-origin`, fixtures, soak mix).
+15. **docs/**: update `README.md`, `source-tree.md`, `script-inventory.md`, `qualification.md`; add `operations.md`, `recovery.md`, `client-enrollment.md`. Keep the honest status statements: implementation complete ≠ feasibility demonstrated ≠ qualified.
+
+**Done criteria for the one-shot**: `./build.sh` succeeds on Ubuntu 26.04 with all automated tests passing or explicitly reported as skipped with their reason; `./run.sh` starts setup mode and shows both GUIs with the four tabs; the qualification runners execute and report `Blocked` without an authorized environment. No document claims FG-01–08 or AT-01–39 pass until `vop-qual` evidence says so.

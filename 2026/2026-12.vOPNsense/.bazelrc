@@ -1,0 +1,3 @@
+# Reserved repository-wide Bazel settings.
+# Keep the structural target independent of external Rust/toolchain rules.
+# Record the verified Bazel version in .bazelversion at implementation time.

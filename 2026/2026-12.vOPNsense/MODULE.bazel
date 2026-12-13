@@ -1,0 +1,7 @@
+# Initial Bzlmod module. No external dependency or toolchain is selected yet.
+# Add versioned Rust/Bazel dependencies and commit the generated lockfile
+# when the implementation baseline has been qualified.
+module(
+    name = "vopnsense",
+    version = "0.0.0",
+)

@@ -1,0 +1,3 @@
+# Client trust enrollment
+
+`Install-vOPNsenseCA.ps1` is the required reserved filename. The proposed interface accepts `-Action Install|Verify|Status|Remove`, `-CertificatePath`, and `-ExpectedSha256`. Parameters and validation are subject to detailed design; no operation is implemented. Do not distribute this stub as a working client enrollment utility. The final utility must support system trust on Windows, Ubuntu and macOS, verify public CA material and independent fingerprint, preserve other roots, and never contain CA private keys. Enrollment authorization and trust installation are separate. Direct-routed clients need no script or certificate.

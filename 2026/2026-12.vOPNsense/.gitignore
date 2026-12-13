@@ -1,0 +1,31 @@
+# Bazel output links, local build artifacts, and developer caches.
+/bazel-*
+/target/
+/dist/
+/.cache/
+/.idea/
+/.vscode/
+*.swp
+*~
+.DS_Store
+
+# Never check in deployment state, logs, qualification runs or guest images.
+/.data/
+/runtime/
+/.local/
+/tests/evidence/
+*.log
+*.qcow2
+*.vmdk
+*.raw
+*.iso
+
+# Protect secret material. Runtime CA keys belong outside the source tree.
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+# Do not ignore MODULE.bazel.lock or reviewed dependency lock files.

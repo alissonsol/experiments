@@ -1,0 +1,6 @@
+# Structural target only. Replace or extend with implementation targets.
+filegroup(
+    name = "skeleton",
+    srcs = glob(["README.md", "**/*.sh", "**/*.ps1", "**/*.md"], exclude = ["BUILD.bazel"]),
+    visibility = ["//:__pkg__"],
+)
