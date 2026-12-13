@@ -29,3 +29,9 @@
 *.pfx
 *.jks
 # Do not ignore MODULE.bazel.lock or reviewed dependency lock files.
+
+# Rust/Node build outputs
+/target/
+node_modules/
+/coverage/
+/ui/native/gen/
