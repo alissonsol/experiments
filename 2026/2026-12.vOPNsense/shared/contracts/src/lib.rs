@@ -11,6 +11,8 @@
 //! * [`openapi`] — the OpenAPI document of the API (design 20.2) and its
 //!   drift test against the committed `openapi.json`;
 //! * [`guest`] — the `vop-guestd` protocol (design 11.5, 16.2.1);
+//! * [`probe`] — enrollment trust-probe MAC/code protocol and the typed
+//!   `vop-icapd` stream envelope ([`probe::IcapdEvent`]);
 //! * [`ts_export`] — writes TypeScript bindings for every API type into
 //!   `ui/shared/src/generated/`.
 
@@ -19,6 +21,7 @@ pub mod errors;
 pub mod guest;
 pub mod openapi;
 pub mod privileged;
+pub mod probe;
 pub mod ts_export;
 
 /// Contract version announced by the controller and guest agent. Bumped on

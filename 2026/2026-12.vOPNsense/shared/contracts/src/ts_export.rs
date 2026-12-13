@@ -365,6 +365,10 @@ pub fn render_bindings() -> Result<Vec<Rendered>, ExportError> {
         crate::guest::Lease6,
         crate::guest::StaticMap,
         crate::guest::Leases,
+        crate::probe::ProbeResponse,
+        crate::probe::ProbeCompleted,
+        crate::probe::ObjectVerdict,
+        crate::probe::IcapdEvent,
         crate::privileged::AptMode,
         crate::privileged::ServiceAction,
         crate::privileged::ForeignVmKind,
@@ -492,6 +496,7 @@ mod tests {
             include_str!("errors.rs"),
             include_str!("guest.rs"),
             include_str!("privileged.rs"),
+            include_str!("probe.rs"),
             include_str!("lib.rs"),
         ];
         let marker = ["#[ts(", "export"].concat();
