@@ -6,10 +6,11 @@
 //! * DHCPv4 with the guest's client identifier (recorded from the guest
 //!   lease snapshot) so the ISP sees the same client;
 //! * static IPv4/IPv6;
-//! * PPPoE through `pppd` (`ppp/vopnsense.peer`); the password is never in
-//!   the peer file: the peer file references a root-only option file on
-//!   tmpfs that the privileged helper writes at activation
-//!   ([`render_pppoe_secret_options`]) and removes at deactivation;
+//! * PPPoE through `pppd`, which the privileged helper runs from its own
+//!   root-only options file (user, `nic-`, service and MTU come from
+//!   `profile.json`, see [`crate::helper_profile::helper_wan`]; the
+//!   password from the profile's `pppoe.secret`); the layer-3 link
+//!   [`crate::model::PPP_IFNAME`] only gets the DHCPv6 settings here;
 //! * DHCPv6 prefix delegation with the guest's DUID
 //!   (`DUIDType=`/`DUIDRawData=`) and IAID ([`GUEST_DHCP6_IAID`]), so the
 //!   ISP sees the same (DUID, IAID) binding and keeps the prefix.
@@ -18,14 +19,12 @@
 
 use crate::dnsmasq::normalize_hex_id;
 use crate::error::{NetworkError, Result};
-use crate::files::{GENERATED_HEADER, RenderedFile};
+use crate::files::RenderedFile;
 use crate::host_topology::networkd_file;
-use crate::model::{BR_WAN, PPP_IFNAME, PPP_PEER_PATH, PPP_SECRET_OPTS_PATH, WanIfaces, wan_ifaces};
+use crate::model::{BR_WAN, WanIfaces, wan_ifaces};
 use crate::networkd::UnitFile;
 use crate::vlan::vlan_netdev;
-use std::path::PathBuf;
 use vop_contracts::guest::Leases;
-use vop_domain::Secret;
 use vop_domain::config::{DesiredConfig, Wan6, WanMode};
 use vop_domain::network::MacAddr;
 
@@ -288,54 +287,6 @@ pub fn render_wan_networkd(
     Ok(files)
 }
 
-fn quote_ppp(field: &str, s: &str) -> Result<String> {
-    if s.is_empty() || s.len() > 255 || s.chars().any(char::is_control) {
-        return Err(NetworkError::invalid(field, "must be 1-255 characters without control characters"));
-    }
-    Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-}
-
-/// The pppd peer file (`/etc/ppp/peers/vopnsense`). The password is not
-/// in it: `file` points at [`PPP_SECRET_OPTS_PATH`].
-pub fn render_ppp_peer(cfg: &DesiredConfig) -> Result<Option<RenderedFile>> {
-    let WanMode::Pppoe { user, service, .. } = &cfg.wan.mode4 else {
-        return Ok(None);
-    };
-    let w = wan_ifaces(cfg);
-    let mtu = cfg.wan.mtu.unwrap_or(PPPOE_MTU).min(PPPOE_MTU);
-    let mut o = String::new();
-    o.push_str(GENERATED_HEADER);
-    o.push_str("\n# Fail-open PPPoE session (design 13.3). The password is read from a root-only tmpfs file.\n");
-    o.push_str("plugin pppoe.so\n");
-    o.push_str(&format!("nic-{}\n", w.link));
-    if let Some(svc) = service {
-        o.push_str(&format!("rp_pppoe_service {}\n", quote_ppp("wan.mode4.service", svc)?));
-    }
-    o.push_str(&format!("ifname {PPP_IFNAME}\n"));
-    o.push_str(&format!("user {}\n", quote_ppp("wan.mode4.user", user)?));
-    o.push_str(&format!("file {PPP_SECRET_OPTS_PATH}\n"));
-    // `replacedefaultroute`: the WAN default route must win even when the
-    // host already has one (e.g. a separate admin NIC); pppd restores the
-    // previous route when the link goes down.
-    o.push_str("noauth\nhide-password\nnoipdefault\ndefaultroute\nreplacedefaultroute\nusepeerdns\n");
-    if !matches!(cfg.wan.v6, Wan6::None) {
-        o.push_str("+ipv6\n");
-    }
-    o.push_str("persist\nmaxfail 0\nholdoff 5\nlcp-echo-interval 10\nlcp-echo-failure 3\n");
-    o.push_str(&format!("mtu {mtu}\nmru {mtu}\n"));
-    Ok(Some(RenderedFile::new("ppp/vopnsense.peer", Some(PathBuf::from(PPP_PEER_PATH)), 0o644, o)))
-}
-
-/// The root-only option file holding the PPPoE password, written by the
-/// privileged helper at activation to [`PPP_SECRET_OPTS_PATH`] (mode
-/// 0600) and removed at deactivation. The result stays wrapped in
-/// [`Secret`] so it is never logged.
-pub fn render_pppoe_secret_options(password: &Secret<String>) -> Result<Secret<String>> {
-    let quoted = quote_ppp("pppoe password", password.expose())
-        .map_err(|_| NetworkError::invalid("pppoe password", "must be 1-255 characters without control characters"))?;
-    Ok(Secret::new(format!("password {quoted}\n")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,24 +393,6 @@ mod tests {
         assert_eq!(ppp.get("Network", "DHCP"), Some("ipv6"));
         assert_eq!(ppp.get("Network", "KeepConfiguration"), Some("yes"));
         assert_eq!(ppp.get("DHCPv6", "UseAddress"), Some("no"));
-        let peer = render_ppp_peer(&cfg).expect("peer").expect("some");
-        assert!(peer.content.contains("nic-br-wan.7\n"));
-        assert!(peer.content.contains("user \"user@isp.example\"\n"));
-        assert!(peer.content.contains(&format!("file {PPP_SECRET_OPTS_PATH}\n")));
-        assert!(!peer.content.lines().any(|l| l.starts_with("password")));
-        let lines: Vec<&str> = peer.content.lines().collect();
-        assert!(lines.contains(&"defaultroute") && lines.contains(&"replacedefaultroute"));
-        assert!(render_ppp_peer(&dual_stack()).expect("none").is_none());
-        let mut bad = pppoe();
-        if let WanMode::Pppoe { user, .. } = &mut bad.wan.mode4 {
-            *user = "a\nplugin evil.so".into();
-        }
-        assert!(render_ppp_peer(&bad).is_err());
-        let s = render_pppoe_secret_options(&Secret::new("p\"w\\d".into())).expect("secret");
-        assert_eq!(s.expose(), "password \"p\\\"w\\\\d\"\n");
-        assert_eq!(format!("{s:?}"), "***");
-        assert!(render_pppoe_secret_options(&Secret::new("a\nb".into())).is_err());
-        assert!(render_pppoe_secret_options(&Secret::new(String::new())).is_err());
         // PPPoE without a WAN VLAN and without IPv6.
         let mut c = pppoe();
         c.wan.vlan = None;
@@ -467,9 +400,6 @@ mod tests {
         let files = render_wan_networkd(&c, &wan_identity(&c, &leases(), guest_wan_mac()), guest_wan_mac(), &mut lim)
             .expect("render");
         assert_eq!(files.len(), 2);
-        let peer = render_ppp_peer(&c).expect("peer").expect("some");
-        assert!(peer.content.contains("nic-br-wan\n"));
-        assert!(!peer.content.contains("+ipv6"));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! LAN enrollment download page exposure (design 16.2.1, D19):
 //!
-//! * pf group `EnrollPage`: pass TCP/<port> only on the selected protected
+//! * pf group `EnrollPage`: pass TCP/`<port>` only on the selected protected
 //!   networks, only from that network to its own gateway address; explicit
 //!   blocks to `(self)` on WAN, management, the non-selected networks and
 //!   (after the pass) on the selected networks for other appliance

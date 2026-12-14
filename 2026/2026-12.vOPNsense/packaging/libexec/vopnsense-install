@@ -1,0 +1,595 @@
+#!/usr/bin/env bash
+# Requirements: APP-002, APP-005, DAT-001, DAT-003, DEV-006
+# vOPNsense system-service installer (design 4.1-4.3).
+#
+# Run only through polkit (pkexec). polkit matches an action by the exact
+# program path: once a release is installed, scripts/host/install-service.sh
+# and the controller run /opt/vopnsense/current/libexec/vopnsense-install,
+# which is governed by the action com.vopnsense.install (auth_admin). The
+# very first install runs <dist release>/libexec/vopnsense-install, which no
+# shipped action names yet, so polkit applies its generic
+# org.freedesktop.policykit.exec action (auth_admin on Ubuntu). Either way
+# fresh administrator authentication is required. It installs, upgrades or
+# removes the system integration of one verified release:
+#
+#   * verifies the release manifest (SHA256SUMS: every file listed and
+#     matching, no symlinks, nothing unlisted);
+#   * copies the release to /opt/vopnsense/releases/<id> and points
+#     /opt/vopnsense/current at it;
+#   * installs the systemd units, sysusers.d, tmpfiles.d, polkit action and
+#     rules, and the desktop entry; creates the accounts and directories;
+#   * prepares the runtime root (marker), writes /etc/vopnsense/install.toml,
+#     the approval key and the encrypted master credential
+#     (systemd-creds encrypt --with-key=auto);
+#   * adds the invoking operator (PKEXEC_UID) to vopnsense-admin;
+#   * enables vopnsense-boot-guard.service, vopnsense-privileged.socket and
+#     vopnsensed.service.
+#
+# After the verified copy in /opt/vopnsense/releases/<id> exists, an installer
+# that differs from the copy's libexec/vopnsense-install hands off to that
+# root-owned, verified copy (exec), so an upgrade always runs the installer
+# logic of the release being installed. A release built with --skip-tests
+# (BUILD_INFO "tests":"skipped") is refused unless --allow-untested is given.
+#
+# It never changes host networking, never starts the VM and never installs
+# passwordless elevation. --dry-run --root DIR performs every file operation
+# below DIR without privileges and only records the privileged commands
+# (used by the tests).
+#
+# Exit codes: 0 success, 64 usage, 69 missing tool, 70 verification or
+# installation failure, 77 not authorized (not root through pkexec),
+# 78 not configured (no runtime root known, release not a successful build,
+# untested build without --allow-untested, uninstall while the network is
+# still activated without --keep-network-guard).
+set -euo pipefail
+umask 022
+
+readonly EX_USAGE=64
+readonly EX_UNAVAILABLE=69
+readonly EX_SOFTWARE=70
+readonly EX_NOPERM=77
+readonly EX_CONFIG=78
+
+SELF_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SELF_DIR
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+readonly OPT_DIR="/opt/vopnsense"
+readonly ETC_DIR="/etc/vopnsense"
+readonly INSTALL_TOML="$ETC_DIR/install.toml"
+readonly UNIT_DIR="/etc/systemd/system"
+readonly SYSUSERS_CONF="/etc/sysusers.d/vopnsense.conf"
+readonly TMPFILES_CONF="/etc/tmpfiles.d/vopnsense.conf"
+readonly POLKIT_ACTION="/usr/share/polkit-1/actions/com.vopnsense.install.policy"
+readonly POLKIT_RULES="/etc/polkit-1/rules.d/00-vopnsense.rules"
+# Persisted fail-closed boot guard, written by the privileged helper when the
+# network is activated and removed by deactivate-and-restore (NET-010).
+readonly BOOT_GUARD_NFT="/etc/nftables.d/vopnsense_boot_guard.nft"
+readonly DESKTOP_FILE="/usr/local/share/applications/vopnsense.desktop"
+readonly RUNTIME_DROPIN="50-vopnsense-runtime-root.conf"
+readonly MARKER_FILE=".vopnsense-root"
+readonly UNITS=(vopnsense-boot-guard.service vopnsense-privileged.socket vopnsense-privileged.service vopnsensed.service)
+readonly ENABLE_UNITS=(vopnsense-boot-guard.service vopnsense-privileged.socket vopnsensed.service)
+readonly REQUIRED_RELEASE_FILES=(
+  bin/vopnsensed bin/vopnsensectl bin/vopnsense-privileged libexec/vopnsense-install
+  packaging/systemd/vopnsensed.service packaging/systemd/vopnsense-privileged.service
+  packaging/systemd/vopnsense-privileged.socket packaging/systemd/vopnsense-boot-guard.service
+  packaging/systemd/vopnsense.sysusers packaging/systemd/vopnsense.tmpfiles
+  packaging/authorization/com.vopnsense.install.policy packaging/authorization/00-vopnsense.rules
+  packaging/client/vopnsense.desktop
+)
+
+usage() {
+  cat <<'EOF'
+Usage: pkexec vopnsense-install [--release DIR] [--runtime-root PATH] [--start] [--allow-untested]
+       pkexec vopnsense-install --uninstall [--keep-network-guard]
+       vopnsense-install --dry-run --root DIR [OPTIONS...]
+
+Installs (or with --uninstall removes) the vOPNsense system service. Must run
+as root through pkexec (polkit action com.vopnsense.install).
+
+  --release DIR        Release to install (default: the release containing this
+                       script). Its SHA256SUMS manifest is verified first.
+  --runtime-root PATH  Runtime root selected in Initial Configuration. Required
+                       on first install; later installs reuse install.toml.
+  --start              Also start vopnsensed.service now (the setup-mode
+                       controller passes this after releasing its lock).
+  --allow-untested     Install a release built with --skip-tests (refused
+                       otherwise, exit 78).
+  --uninstall          Disable and remove units, polkit files, the desktop entry
+                       and the release copies. Keeps the runtime root, accounts,
+                       credentials and /var/lib/vopnsense; renames install.toml
+                       to install.toml.removed. Refused (exit 78) while the
+                       network is still activated (persisted boot guard
+                       present): run deactivate-and-restore first.
+  --keep-network-guard With --uninstall while the network is activated: remove
+                       everything else but keep the boot guard unit and its
+                       nftables file, so bridged forwarding through the
+                       physical NICs stays blocked (fail-closed) until
+                       deactivate-and-restore. Never lifts the guard.
+  --dry-run            Do not run privileged commands; record them instead.
+  --root DIR           With --dry-run: install below DIR instead of /.
+  -h, --help           Show this help.
+
+Never changes host networking, never starts the VM.
+Exit codes: 0 ok, 64 usage, 69 missing tool, 70 failure, 77 not authorized,
+78 not configured.
+EOF
+}
+
+log() { printf '[vopnsense-install] %s\n' "$*" >&2; }
+die() {
+  local code="$1"
+  shift
+  log "ERROR: $*"
+  exit "$code"
+}
+
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+RELEASE=""
+RUNTIME_ROOT=""
+START=0
+UNINSTALL=0
+DRY_RUN=0
+DEST=""
+DEST_SET=0
+ALLOW_UNTESTED=0
+KEEP_GUARD=0
+
+need_value() {
+  [[ $# -ge 2 && -n "$2" ]] || die "$EX_USAGE" "$1 needs a value"
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --release) need_value "$@"; RELEASE="$2"; shift ;;
+      --runtime-root) need_value "$@"; RUNTIME_ROOT="$2"; shift ;;
+      --start) START=1 ;;
+      --uninstall) UNINSTALL=1 ;;
+      --allow-untested) ALLOW_UNTESTED=1 ;;
+      --keep-network-guard) KEEP_GUARD=1 ;;
+      --dry-run) DRY_RUN=1 ;;
+      --root) need_value "$@"; DEST="$2"; DEST_SET=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "$EX_USAGE" "unknown argument: $1 (see --help)" ;;
+    esac
+    shift
+  done
+  if [[ $DEST_SET -eq 1 && $DRY_RUN -eq 0 ]]; then
+    die "$EX_USAGE" "--root is only valid with --dry-run"
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    [[ $DEST_SET -eq 1 ]] || die "$EX_USAGE" "--dry-run needs --root DIR"
+    [[ -d "$DEST" ]] || die "$EX_USAGE" "--root $DEST is not a directory"
+    DEST="$(cd -- "$DEST" && pwd -P)"
+    [[ "$DEST" != "/" ]] || die "$EX_USAGE" "--root must not be /"
+  fi
+  if [[ $UNINSTALL -eq 1 && ( -n "$RUNTIME_ROOT" || $START -eq 1 || $ALLOW_UNTESTED -eq 1 || -n "$RELEASE" ) ]]; then
+    die "$EX_USAGE" "--uninstall takes no --release, --runtime-root, --start or --allow-untested"
+  fi
+  if [[ $UNINSTALL -eq 0 && $KEEP_GUARD -eq 1 ]]; then
+    die "$EX_USAGE" "--keep-network-guard is only valid with --uninstall"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Privilege boundary: privileged commands run only here.
+# ---------------------------------------------------------------------------
+PLAN_FILE=""
+
+# priv CMD...: run a privileged system command (or record it in dry-run).
+priv() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '%s\n' "$*" >> "$PLAN_FILE"
+    log "dry-run: $*"
+    return 0
+  fi
+  "$@"
+}
+
+# p PATH: the target path of an absolute system path.
+p() { printf '%s%s' "$DEST" "$1"; }
+
+check_identity() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    PLAN_FILE="$DEST/.vopnsense-install-plan"
+    : > "$PLAN_FILE"
+    return 0
+  fi
+  [[ ${EUID:-$(id -u)} -eq 0 ]] \
+    || die "$EX_NOPERM" "must run as root through pkexec (polkit action com.vopnsense.install); nothing was changed"
+  [[ -n "${PKEXEC_UID:-}" ]] \
+    || die "$EX_NOPERM" "must be started through pkexec (PKEXEC_UID is not set); nothing was changed"
+  local tool
+  for tool in systemctl systemd-sysusers systemd-tmpfiles systemd-creds gpasswd sha256sum getent install cmp; do
+    command -v "$tool" >/dev/null 2>&1 || die "$EX_UNAVAILABLE" "required tool missing: $tool"
+  done
+}
+
+# Sets OPERATOR_USER from PKEXEC_UID (dry-run: the current user if unset).
+OPERATOR_USER=""
+resolve_operator() {
+  local uid="${PKEXEC_UID:-}"
+  if [[ -z "$uid" && $DRY_RUN -eq 1 ]]; then
+    uid="$(id -u)"
+  fi
+  [[ "$uid" =~ ^[0-9]+$ ]] || die "$EX_NOPERM" "invalid PKEXEC_UID '$uid'"
+  if [[ "$uid" -eq 0 ]]; then
+    log "invoked by root; no operator is added to vopnsense-admin"
+    return 0
+  fi
+  OPERATOR_USER="$(getent passwd "$uid" | cut -d: -f1)"
+  [[ "$OPERATOR_USER" =~ ^[a-z_][a-z0-9_.-]*[$]?$ ]] \
+    || die "$EX_NOPERM" "cannot resolve the invoking user (uid $uid)"
+}
+
+# ---------------------------------------------------------------------------
+# Release verification
+# ---------------------------------------------------------------------------
+RELEASE_ID=""
+
+# verify_release DIR: manifest complete and matching, no symlinks or special
+# files, required files present. Prints nothing on success.
+verify_release() {
+  local dir="$1" listed present bad
+  [[ -f "$dir/SHA256SUMS" ]] || die "$EX_SOFTWARE" "release $dir has no SHA256SUMS manifest"
+  [[ -f "$dir/BUILD_OK" ]] || die "$EX_CONFIG" "release $dir is not a successful build (BUILD_OK missing)"
+  bad="$(find "$dir" -mindepth 1 ! -type f ! -type d -print -quit)"
+  [[ -z "$bad" ]] || die "$EX_SOFTWARE" "release contains a symlink or special file: ${bad#"$dir"/}"
+  if grep -qvE '^[0-9a-fA-F]{64} [ *](\./)?[A-Za-z0-9._+@/-]+$' "$dir/SHA256SUMS"; then
+    die "$EX_SOFTWARE" "SHA256SUMS contains a malformed line"
+  fi
+  if grep -qE ' [ *](\./)?([^/]*/)*\.\.(/|$)' "$dir/SHA256SUMS"; then
+    die "$EX_SOFTWARE" "SHA256SUMS contains an unsafe path"
+  fi
+  listed="$(sed -E 's/^[0-9a-fA-F]{64} [ *](\.\/)?//' "$dir/SHA256SUMS" | LC_ALL=C sort)"
+  present="$(cd -- "$dir" && find . -type f ! -path ./SHA256SUMS | sed 's#^\./##' | LC_ALL=C sort)"
+  if [[ "$listed" != "$present" ]]; then
+    local diffs
+    diffs="$(diff <(printf '%s\n' "$listed") <(printf '%s\n' "$present") | grep -E '^[<>]' | head -n 5 || true)"
+    die "$EX_SOFTWARE" "release files and SHA256SUMS differ (< listed only, > unlisted): ${diffs//$'\n'/; }"
+  fi
+  if ! (cd -- "$dir" && sha256sum --check --strict --quiet SHA256SUMS >/dev/null 2>&1); then
+    die "$EX_SOFTWARE" "SHA-256 verification of release $dir failed"
+  fi
+  local f
+  for f in "${REQUIRED_RELEASE_FILES[@]}"; do
+    [[ -f "$dir/$f" ]] || die "$EX_SOFTWARE" "release is incomplete: $f missing"
+  done
+}
+
+resolve_release() {
+  if [[ -z "$RELEASE" ]]; then
+    RELEASE="$SELF_DIR/.."
+  fi
+  [[ -d "$RELEASE" ]] || die "$EX_USAGE" "release directory $RELEASE does not exist"
+  RELEASE="$(cd -- "$RELEASE" && pwd -P)"
+  RELEASE_ID="$(basename -- "$RELEASE")"
+  [[ "$RELEASE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] \
+    || die "$EX_USAGE" "release directory name '$RELEASE_ID' is not a valid release id"
+  verify_release "$RELEASE"
+  if [[ -f "$RELEASE/BUILD_INFO" ]] && grep -q '"tests":"skipped"' "$RELEASE/BUILD_INFO"; then
+    if [[ $ALLOW_UNTESTED -eq 1 ]]; then
+      log "WARNING: release $RELEASE_ID was built with --skip-tests; installing it because --allow-untested was given"
+    else
+      die "$EX_CONFIG" "release $RELEASE_ID was built with --skip-tests (untested); rebuild with ./build.sh or pass --allow-untested"
+    fi
+  fi
+  log "release $RELEASE_ID verified ($(wc -l < "$RELEASE/SHA256SUMS") files)"
+}
+
+# ---------------------------------------------------------------------------
+# File installation helpers
+# ---------------------------------------------------------------------------
+# put SRC DST MODE OWNER:GROUP: install one file atomically.
+put() {
+  local src="$1" dst="$2" mode="$3" owner="$4" target tmp
+  target="$(p "$dst")"
+  mkdir -p -- "$(dirname -- "$target")"
+  tmp="$(mktemp -- "$target.XXXXXX")"
+  cat -- "$src" > "$tmp"
+  chmod "$mode" -- "$tmp"
+  mv -f -- "$tmp" "$target"
+  priv chown -- "$owner" "$target"
+}
+
+# write_file DST MODE OWNER:GROUP < content
+write_file() {
+  local dst="$1" mode="$2" owner="$3" target tmp
+  target="$(p "$dst")"
+  mkdir -p -- "$(dirname -- "$target")"
+  tmp="$(mktemp -- "$target.XXXXXX")"
+  chmod 0600 -- "$tmp"
+  cat > "$tmp"
+  chmod "$mode" -- "$tmp"
+  mv -f -- "$tmp" "$target"
+  priv chown -- "$owner" "$target"
+}
+
+utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# ---------------------------------------------------------------------------
+# Install steps
+# ---------------------------------------------------------------------------
+copy_release() {
+  local releases target partial
+  releases="$(p "$OPT_DIR/releases")"
+  target="$releases/$RELEASE_ID"
+  mkdir -p -- "$releases"
+  if [[ "$RELEASE" == "$target" ]]; then
+    log "release already in place at $OPT_DIR/releases/$RELEASE_ID"
+  else
+    partial="$releases/.$RELEASE_ID.partial.$$"
+    rm -rf -- "$partial"
+    cp -R --no-preserve=ownership -- "$RELEASE" "$partial"
+    # Same modes as the helper's InstallRelease: bin/ and libexec/ 0755.
+    find "$partial" -type d -exec chmod 0755 {} +
+    find "$partial" -type f -exec chmod 0644 {} +
+    find "$partial/bin" "$partial/libexec" -type f -exec chmod 0755 {} +
+    verify_release "$partial"
+    priv chown -R --no-dereference -- root:root "$partial"
+    rm -rf -- "$target"
+    mv -T -- "$partial" "$target"
+  fi
+  ln -sfn -- "releases/$RELEASE_ID" "$(p "$OPT_DIR/current.tmp")"
+  mv -T -- "$(p "$OPT_DIR/current.tmp")" "$(p "$OPT_DIR/current")"
+  log "installed release $OPT_DIR/releases/$RELEASE_ID (current)"
+}
+
+# handoff_if_newer: when the verified copy's installer differs from this one
+# (an upgrade started by the previously installed installer), continue with
+# the copy's installer so the release's own installation logic runs. The copy
+# is root-owned and was verified against its manifest.
+handoff_if_newer() {
+  local copy
+  copy="$(p "$OPT_DIR/releases/$RELEASE_ID")/libexec/vopnsense-install"
+  if [[ -n "${VOP_INSTALL_HANDOFF:-}" ]] || cmp -s -- "$SELF_DIR/vopnsense-install" "$copy"; then
+    return 0
+  fi
+  local args=(--release "$(p "$OPT_DIR/releases/$RELEASE_ID")")
+  [[ $DRY_RUN -eq 1 ]] && args+=(--dry-run --root "$DEST")
+  [[ -n "$RUNTIME_ROOT" ]] && args+=(--runtime-root "$RUNTIME_ROOT")
+  [[ $START -eq 1 ]] && args+=(--start)
+  [[ $ALLOW_UNTESTED -eq 1 ]] && args+=(--allow-untested)
+  log "handing off to the installer of release $RELEASE_ID ($OPT_DIR/releases/$RELEASE_ID/libexec/vopnsense-install)"
+  export VOP_INSTALL_HANDOFF=1
+  exec "$copy" "${args[@]}"
+}
+
+install_integration_files() {
+  local u
+  for u in "${UNITS[@]}"; do
+    put "$RELEASE/packaging/systemd/$u" "$UNIT_DIR/$u" 0644 root:root
+  done
+  put "$RELEASE/packaging/systemd/vopnsense.sysusers" "$SYSUSERS_CONF" 0644 root:root
+  put "$RELEASE/packaging/systemd/vopnsense.tmpfiles" "$TMPFILES_CONF" 0644 root:root
+  put "$RELEASE/packaging/authorization/com.vopnsense.install.policy" "$POLKIT_ACTION" 0644 root:root
+  put "$RELEASE/packaging/authorization/00-vopnsense.rules" "$POLKIT_RULES" 0644 root:root
+  put "$RELEASE/packaging/client/vopnsense.desktop" "$DESKTOP_FILE" 0644 root:root
+}
+
+# dry-run stand-in for systemd-tmpfiles: create the "d" directories.
+emulate_tmpfiles() {
+  local type path mode _rest
+  while read -r type path mode _rest; do
+    [[ "$type" == "d" ]] || continue
+    mkdir -p -- "$(p "$path")"
+    chmod "$mode" -- "$(p "$path")"
+  done < "$(p "$TMPFILES_CONF")"
+}
+
+create_accounts_and_dirs() {
+  priv systemd-sysusers "$(p "$SYSUSERS_CONF")"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '%s\n' "systemd-tmpfiles --create $(p "$TMPFILES_CONF")" >> "$PLAN_FILE"
+    emulate_tmpfiles
+  else
+    systemd-tmpfiles --create "$TMPFILES_CONF"
+  fi
+}
+
+# Keys are created once and never rotated by a reinstall: the master key
+# protects secrets.enc and the approval key is shared with the helper.
+create_keys() {
+  local key cred hex
+  key="$(p "$ETC_DIR/approval.key")"
+  if [[ -f "$key" ]]; then
+    log "approval key exists; kept"
+  else
+    hex="$(od -An -v -tx1 -N64 /dev/urandom | tr -d ' \n')"
+    [[ ${#hex} -eq 128 ]] || die "$EX_SOFTWARE" "could not read random bytes for the approval key"
+    printf '%s\n' "$hex" | write_file "$ETC_DIR/approval.key" 0600 root:root
+    hex=""
+    log "approval key created ($ETC_DIR/approval.key, root 0600)"
+  fi
+  cred="$(p "$ETC_DIR/master.cred")"
+  if [[ -f "$cred" ]]; then
+    log "master credential exists; kept"
+    return 0
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '%s\n' "systemd-creds encrypt --with-key=auto --name=vopnsense-master - $cred" >> "$PLAN_FILE"
+    printf '%s\n' "dry-run placeholder; no key material" | write_file "$ETC_DIR/master.cred" 0600 root:root
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp -- "$cred.XXXXXX")"
+  chmod 0600 -- "$tmp"
+  # The key goes from the kernel RNG through a pipe into systemd-creds; it is
+  # never written in plain text or logged.
+  if ! head -c 32 /dev/urandom | systemd-creds encrypt --with-key=auto --name=vopnsense-master - "$tmp"; then
+    rm -f -- "$tmp"
+    die "$EX_SOFTWARE" "systemd-creds encrypt failed; nothing else was changed for the credential"
+  fi
+  chmod 0600 -- "$tmp"
+  mv -f -- "$tmp" "$cred"
+  log "master credential created ($ETC_DIR/master.cred, systemd-creds --with-key=auto)"
+}
+
+# Reads a quoted string value from install.toml.
+toml_value() {
+  local file="$1" key="$2"
+  sed -n "s/^${key} *= *\"\\(.*\\)\" *\$/\\1/p" "$file" | sed -n 1p
+}
+
+# validate_runtime_root PATH: shape checks only (the controller validated the
+# filesystem type and free space in Initial Configuration).
+validate_runtime_root() {
+  local rr="$1" home
+  [[ "$rr" == /* ]] || die "$EX_USAGE" "runtime root must be an absolute path: $rr"
+  [[ "$rr" =~ ^(/[A-Za-z0-9._-]+)+$ ]] \
+    || die "$EX_USAGE" "runtime root may contain only letters, digits, '.', '_', '-' and '/': $rr"
+  [[ "/$rr/" != *"/../"* && "/$rr/" != *"/./"* ]] || die "$EX_USAGE" "runtime root must be a normalized path: $rr"
+  case "$rr" in
+    /bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/run|/run/*|\
+    /sbin|/sbin/*|/sys|/sys/*|/tmp|/tmp/*|/usr|/usr/*|/var/tmp|/var/tmp/*|/opt/vopnsense|/opt/vopnsense/*|\
+    /var/lib/vopnsense|/var/lib/vopnsense/*)
+      die "$EX_USAGE" "runtime root $rr is inside a system or vOPNsense-managed directory" ;;
+    *) ;;
+  esac
+  if [[ -n "$OPERATOR_USER" ]]; then
+    home="$(getent passwd "$OPERATOR_USER" | cut -d: -f6)"
+    if [[ -n "$home" && ( "$rr" == "$home/git" || "$rr" == "$home/git/"* ) ]]; then
+      die "$EX_USAGE" "runtime root must not be inside the project tree ($home/git)"
+    fi
+  fi
+}
+
+RUNTIME_UUID=""
+prepare_runtime_root() {
+  local toml rr dir marker
+  toml="$(p "$INSTALL_TOML")"
+  rr="$RUNTIME_ROOT"
+  if [[ -z "$rr" && -f "$toml" ]]; then
+    rr="$(toml_value "$toml" runtime_root)"
+    log "reusing runtime root $rr from $INSTALL_TOML"
+  fi
+  [[ -n "$rr" ]] || die "$EX_CONFIG" "no runtime root: pass --runtime-root (chosen in Initial Configuration)"
+  validate_runtime_root "$rr"
+  RUNTIME_ROOT="$rr"
+  dir="$(p "$rr")"
+  marker="$dir/$MARKER_FILE"
+  if [[ -L "$dir" ]]; then
+    die "$EX_SOFTWARE" "runtime root $rr is a symlink"
+  fi
+  if [[ -f "$marker" ]]; then
+    RUNTIME_UUID="$(sed -n 's/.*"uuid"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F-]\{36\}\)".*/\1/p' "$marker" | sed -n 1p)"
+    [[ -n "$RUNTIME_UUID" ]] || die "$EX_SOFTWARE" "runtime root marker $rr/$MARKER_FILE is unreadable"
+    log "runtime root $rr has marker $RUNTIME_UUID"
+  else
+    if [[ -e "$dir" ]]; then
+      [[ -d "$dir" ]] || die "$EX_SOFTWARE" "runtime root $rr exists and is not a directory"
+      [[ -z "$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit)" ]] \
+        || die "$EX_SOFTWARE" "runtime root $rr is not empty and has no $MARKER_FILE marker; refusing to adopt it"
+    fi
+    mkdir -p -- "$dir"
+    RUNTIME_UUID="$(tr -d '\n' < /proc/sys/kernel/random/uuid)"
+    printf '{"uuid":"%s","created":"%s","schema":1}\n' "$RUNTIME_UUID" "$(utc_now)" \
+      | write_file "$rr/$MARKER_FILE" 0640 vopnsense:vopnsense
+    log "runtime root $rr created with marker $RUNTIME_UUID"
+  fi
+  chmod 0750 -- "$dir"
+  priv chown --no-dereference -- vopnsense:vopnsense "$dir"
+  # Sandbox drop-ins: both services may write the runtime root.
+  local svc
+  for svc in vopnsensed.service vopnsense-privileged.service; do
+    printf '# Generated by vopnsense-install. Requirements: DAT-001\n[Service]\nReadWritePaths=%s\n' "$rr" \
+      | write_file "$UNIT_DIR/$svc.d/$RUNTIME_DROPIN" 0644 root:root
+  done
+}
+
+write_install_toml() {
+  write_file "$INSTALL_TOML" 0640 root:vopnsense <<EOF
+schema = 1
+runtime_root = "$RUNTIME_ROOT"
+runtime_root_uuid = "$RUNTIME_UUID"
+release_path = "$OPT_DIR/releases/$RELEASE_ID"
+installed_at = "$(utc_now)"
+EOF
+  log "wrote $INSTALL_TOML"
+}
+
+add_operator() {
+  if [[ -z "$OPERATOR_USER" ]]; then
+    return 0
+  fi
+  priv gpasswd -a "$OPERATOR_USER" vopnsense-admin
+  log "operator $OPERATOR_USER is a member of vopnsense-admin (effective at the next login)"
+}
+
+enable_units() {
+  priv systemctl daemon-reload
+  priv systemctl enable "${ENABLE_UNITS[@]}"
+  priv systemctl restart vopnsense-privileged.socket
+  if [[ $START -eq 1 ]]; then
+    priv systemctl start vopnsensed.service
+  else
+    log "vopnsensed.service is enabled and starts at boot (or: systemctl start vopnsensed.service)"
+  fi
+}
+
+do_install() {
+  resolve_release
+  resolve_operator
+  copy_release
+  handoff_if_newer
+  install_integration_files
+  create_accounts_and_dirs
+  create_keys
+  prepare_runtime_root
+  write_install_toml
+  add_operator
+  enable_units
+  log "installation of release $RELEASE_ID complete"
+}
+
+# ---------------------------------------------------------------------------
+# Uninstall (keeps data)
+# ---------------------------------------------------------------------------
+# The boot guard unit has no ExecStop on purpose: stopping or disabling it
+# never lifts the guard (FAIL-003). Only deactivate-and-restore removes the
+# nftables table and BOOT_GUARD_NFT. The installer never changes networking,
+# so uninstalling while the network is activated is refused unless the guard
+# is explicitly kept.
+do_uninstall() {
+  local u toml keep=() disable=(vopnsensed.service vopnsense-privileged.socket vopnsense-privileged.service)
+  if [[ -e "$(p "$BOOT_GUARD_NFT")" ]]; then
+    if [[ $KEEP_GUARD -eq 0 ]]; then
+      die "$EX_CONFIG" "the network is still activated ($BOOT_GUARD_NFT exists): run deactivate-and-restore first (scripts/host/uninstall-service.sh --deactivate), or pass --keep-network-guard to keep bridged forwarding blocked; nothing was changed"
+    fi
+    keep=(vopnsense-boot-guard.service)
+    log "keeping vopnsense-boot-guard.service and $BOOT_GUARD_NFT: bridged forwarding through the physical NICs stays blocked (fail-closed) until deactivate-and-restore"
+  else
+    disable+=(vopnsense-boot-guard.service)
+  fi
+  priv systemctl disable --now "${disable[@]}"
+  for u in "${UNITS[@]}"; do
+    [[ " ${keep[*]} " == *" $u "* ]] && continue
+    rm -f -- "$(p "$UNIT_DIR/$u")"
+    rm -rf -- "$(p "$UNIT_DIR/$u.d")"
+  done
+  rm -f -- "$(p "$POLKIT_ACTION")" "$(p "$POLKIT_RULES")" "$(p "$DESKTOP_FILE")"
+  rm -f -- "$(p "$OPT_DIR/current")"
+  rm -rf -- "$(p "$OPT_DIR/releases")"
+  toml="$(p "$INSTALL_TOML")"
+  if [[ -f "$toml" ]]; then
+    mv -f -- "$toml" "$toml.removed"
+  fi
+  priv systemctl daemon-reload
+  log "vOPNsense service removed; runtime root, accounts, credentials and /var/lib/vopnsense were kept"
+}
+
+main() {
+  parse_args "$@"
+  check_identity
+  if [[ $UNINSTALL -eq 1 ]]; then
+    do_uninstall
+  else
+    do_install
+  fi
+}
+
+main "$@"

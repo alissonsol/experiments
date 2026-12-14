@@ -90,8 +90,12 @@ impl DropPolicy {
         }
     }
 
-    /// Decision for one alert under `mode`.
+    /// Decision for one alert under `mode`. An alert with untrusted rule
+    /// metadata ([`EveAlert::metadata_error`]) never blocks.
     pub fn decide(&self, mode: IdsMode, alert: &EveAlert) -> AlertDecision {
+        if alert.metadata_error.is_some() {
+            return AlertDecision::Alert;
+        }
         match (mode, self.source_of(alert)) {
             (IdsMode::Ips, Some(src)) if self.is_drop(&src, alert.sid) => AlertDecision::Block,
             _ => AlertDecision::Alert,
@@ -194,8 +198,23 @@ mod tests {
             category: Some("c".into()),
             severity: 1,
             source: source.map(str::to_owned),
+            metadata_error: None,
             timestamp: None,
         }
+    }
+
+    #[test]
+    fn untrusted_metadata_never_drops() {
+        let p: DropPolicy = serde_json::from_str::<DropPolicyFile>(
+            r#"{"version":"p7","drop":[{"source":"et-open","sid":100}],"sid_sources":{"100":"et-open"}}"#,
+        )
+        .unwrap()
+        .into();
+        let mut a = alert(100, Some("et-open"));
+        assert_eq!(p.decide(IdsMode::Ips, &a), AlertDecision::Block);
+        a.metadata_error = Some("vop_source has 2 values".into());
+        a.source = None;
+        assert_eq!(p.decide(IdsMode::Ips, &a), AlertDecision::Alert, "sid map fallback must not drop either");
     }
 
     fn policy() -> DropPolicy {

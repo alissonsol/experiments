@@ -1,0 +1,21 @@
+# Requirements: APP-002, APP-005
+# Socket of the vOPNsense privileged helper (design 4.1, 4.2, 8).
+# SOCK_SEQPACKET; only root and the group "vopnsense" (the controller user)
+# may connect. The helper re-checks the peer UID with SO_PEERCRED.
+[Unit]
+Description=vOPNsense privileged helper socket
+Documentation=file:///opt/vopnsense/current/packaging/README.md
+After=systemd-tmpfiles-setup.service
+
+[Socket]
+ListenSequentialPacket=/run/vopnsense/privileged.sock
+SocketUser=root
+SocketGroup=vopnsense
+SocketMode=0660
+DirectoryMode=0750
+Accept=no
+Service=vopnsense-privileged.service
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

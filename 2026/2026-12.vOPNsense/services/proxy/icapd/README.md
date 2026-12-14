@@ -53,10 +53,16 @@ vop-icapd [--config /usr/local/vopnsense/etc/icapd.toml] [run|check-config]
 | `/var/run/vopnsense/probe-arm.json` | guestd `POST /v1/probe/arm` | `vop_guestd::probe_arm::ArmState` (mirrored as `probe::ArmStateFile`) |
 | `/usr/local/vopnsense/etc/probe.key` | controller | probe MAC key: ≥ 64 hex characters or ≥ 32 raw bytes. Never logged |
 | `/usr/local/vopnsense/etc/inspection-ca.sha256` | controller | active inspection CA SHA-256 fingerprint (hex, colons allowed) |
-| `/var/run/vopnsense/payload-eve.sock` | icapd listens; the payload Suricata connects (`eve-log: filetype: unix_stream`) | eve JSON lines (`alert`, `flow`, `http`). Rules should carry `metadata: vop_source <source>`. Otherwise `sid_sources` in the drop policy maps sids to sources. See "Payload Suricata requirements" |
+| `/var/run/vopnsense/payload-eve.sock` | icapd listens; the payload Suricata connects (`eve-log: filetype: unix_stream`) | eve JSON lines (`alert`, `flow`, `http`). Rules should carry `metadata: vop_source <source>`. An alert whose `vop_action` or `vop_source` metadata has more than one value is untrusted: it never drops (also in IPS mode), and an extra `PayloadIds` security event with outcome `ScanError` ("untrusted rule metadata") and action `Allowed` is recorded. Otherwise `sid_sources` in the drop policy maps sids to sources. See "Payload Suricata requirements" |
 | `/var/run/clamav/clamd.sock` | clamd | `zINSTREAM`, `zVERSION` |
 
-Squid (rendered by `vop-proxy`, `50-vopnsense.conf`) must send `X-Client-IP` (`icap_send_client_ip on`), `X-Vop-Txid` and `X-Vop-Server-IP` (`adaptation_meta ... "%<a"`), and accept `PURGE` from localhost on `[squid] purge_addr`. It should also send `adaptation_meta X-Vop-Orig-Dst "%>la" <transparent-ports-acl>` (only on intercepting ports: on the explicit port `%>la` is Squid's own address). See "Replay addresses".
+Squid (rendered by `vop-proxy`, `50-vopnsense.conf`) must send `X-Client-IP` (`icap_send_client_ip on`), `X-Vop-Txid` and `X-Vop-Server-IP` (`adaptation_meta ... "%<a"`), and accept `PURGE` from localhost on `[squid] purge_addr`. It should also send these Squid-generated values (not yet rendered by `vop-proxy`; open issue):
+
+- `adaptation_meta X-Vop-Orig-Dst "%>la" <transparent-ports-acl>`, only on intercepting ports (on the explicit port `%>la` is Squid's own address). It supplies the REQMOD origin address and marks the flow as transparent.
+- `adaptation_meta X-Vop-Local-Port "%lp"`. If it equals `[squid] explicit_port` (and no `X-Vop-Orig-Dst` is present), the flow treatment is explicit interception.
+- `adaptation_meta X-Vop-Client-Port "%>p"`. This is the independent client port for the txid trust check and the replay.
+
+See "Replay addresses".
 
 ### Payload Suricata requirements
 
@@ -76,9 +82,12 @@ At `reqmod_precache` Squid has not connected upstream, so `%<a` is empty or `-`.
 
 The rules match `vop_proxy::squid_conf::Txid::is_trusted_for`:
 
-- The default variant, `%>a-%>p-%master_xaction`, is used as the key when its address equals `X-Client-IP`.
-- The `request_header_add` variant, `%ts.%tu-%lp-%>p`, may be client-supplied (FG-04). It is never used directly as the key. The key is derived from the Squid-provided client address, the request line, `X-Squid-Txn` and the value.
+- The default variant, `%>a-%>p-%master_xaction`, is used as the key only if `X-Client-IP` is present and equals its `%>a`, and, when Squid sends `X-Vop-Client-Port`, that port equals its `%>p`. Without `X-Client-IP` the id cannot be checked and is not trusted. An embedded address is never adopted as the client address.
+- The `request_header_add` variant, `%ts.%tu-%lp-%>p`, may be client-supplied (FG-04), so it is never trusted. It is never used as the key, and its embedded ports are not used for the replay tuple or the treatment. The key is derived from the Squid-provided client address, the request line, `X-Squid-Txn` and the value.
 - An `X-Vop-Txid` header inside the HTTP request is ignored.
+- Untrusted ids still correlate REQMOD and RESPMOD through the derived key (`TxidSource::RequestHeader` / `Derived`).
+- The replay client port is, in order: the trusted id's `%>p`, `X-Vop-Client-Port`, or a stable value derived from the txid.
+- The treatment is taken only from `X-Vop-Local-Port` and `X-Vop-Orig-Dst` (see above). Without them it defaults to transparent.
 
 ## Control API (guestd → icapd)
 
@@ -140,8 +149,8 @@ HTTP/1.1 over `/var/run/vopnsense/icapd-control.sock` (mode 0660), JSON bodies. 
 
 - **[FG-04] c-icap trickling.** c-icap trickling and the Squid `adaptation_meta` variant must be qualified.
 - **[FG-05] REQMOD before hits.** The REQMOD-before-hit ordering that verdict reuse relies on needs verification.
-- **Explicit vs transparent treatment.** It is derived only from `%lp` in the `request_header_add` txid variant. With the default variant every flow is reported as transparent.
+- **Explicit vs transparent treatment.** It comes from the Squid-generated `X-Vop-Local-Port` / `X-Vop-Orig-Dst` headers. Until `vop-proxy` renders them, every flow is reported as transparent and the replay client port is derived unless the trusted txid carries it.
 - **CA generation.** `ca_generation` of an arm is accepted, but the MAC always binds the active CA fingerprint file.
 - **Payload Suricata settings.** The eve types, `metadata: yes` and flow timeouts listed above must be enforced by the payload `suricata.yaml` renderer and validator (not in this crate).
 - **Replay destination.** The REQMOD replay uses a placeholder origin for explicit-proxy requests (see "Replay addresses"; FG-04).
-- **Cache key hash.** `verdicts::cache_key_hash` (`sha256("<METHOD> <url>")`, `HEAD` → `GET`) must match the key used by `vop-cache` inventory enrichment.
+- **Cache key hash.** `verdicts::cache_key_hash` (lowercase hex `sha256("<METHOD> <url>")`, method trimmed and uppercased, `HEAD` → `GET`, URL trimmed) is byte-identical to `vop_cache::store_key::key_hash` and guestd's `store_key_hash`. A shared known-answer vector is pinned in both crates' tests. It moves to `vop_contracts` together with `ArmState` and the shared path constants once those contract types exist. Until then `probe::ArmStateFile` stays a lenient mirror of guestd's `ArmState`.

@@ -54,6 +54,32 @@ rm -f /tmp/config.cache
 step root-password
 printf '%s\n' '{{ root_hash }}' | pw usermod root -H 0
 
+# Service accounts and the shared directory layout (guestd README). The
+# plugin accounts (group squid of os-squid, the clamd socket group clamav and
+# user c_icap of os-clamav / os-c-icap) only exist after the plugins are
+# installed (design 11.2 step 5); the vop_icapd rc.d precmd repeats the
+# membership steps on every start, so both orders converge.
+step accounts
+if ! pw groupshow vopicap > /dev/null 2>&1; then
+    pw groupadd vopicap
+fi
+if ! id vopicap > /dev/null 2>&1; then
+    pw useradd vopicap -g vopicap -d /nonexistent -s /usr/sbin/nologin -c 'vOPNsense ICAP service'
+fi
+# add_member <group> <user>: idempotent; skipped while either is missing.
+add_member() {
+    if pw groupshow "$1" > /dev/null 2>&1 && id "$2" > /dev/null 2>&1; then
+        if ! id -Gn "$2" | tr ' ' '\n' | grep -qx "$1"; then
+            pw groupmod "$1" -m "$2"
+        fi
+    fi
+}
+add_member squid vopicap
+add_member clamav vopicap
+add_member clamav c_icap
+install -d -m 1775 -o root -g vopicap /var/db/vopnsense /var/log/vopnsense /var/run/vopnsense
+install -d -m 0700 -o root -g wheel /var/db/vopnsense/guestd /var/log/vopnsense/guestd
+
 # 3b: guest bundle from the one-shot HTTPS server on the management network.
 step bundle
 curl --fail --silent --show-error --insecure \

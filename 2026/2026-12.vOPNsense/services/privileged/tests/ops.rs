@@ -297,6 +297,7 @@ async fn capture_apply_restore_cycle() {
         h.argvs(),
         vec![
             v(&[NETWORKCTL, "delete", "br-wan", "br-lan"]),
+            v(&[NETPLAN, "generate"]),
             v(&[NETWORKCTL, "reload"]),
             v(&[NETWORKCTL, "reconfigure", "enp1s0", "enp2s0"]),
             v(&[NMCLI, "general", "reload"]),

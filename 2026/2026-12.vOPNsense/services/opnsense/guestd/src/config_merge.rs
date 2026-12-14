@@ -14,6 +14,11 @@
 //!   and the new set is inserted as one block at the position of the first
 //!   old one (or before the first user item, so `vop:` block rules keep
 //!   precedence), which also removes items absent from the new set.
+//! * Interface tombstones: an `interfaces/optN` section whose body is
+//!   exactly the empty element `<optN/>` (what `vop_opnsense::config_xml::
+//!   tombstone` renders for a removed VLAN child) deletes that interface
+//!   element instead of replacing it with an empty one ([`tombstone_key`]).
+//!   `opt1` is the management interface and is never deleted.
 //! * Every byte outside the edited spans is preserved: the merge splices
 //!   text into the original document using the element spans of
 //!   [`crate::xml_dom`].
@@ -138,6 +143,10 @@ pub enum SectionAction {
     Replaced,
     /// The element did not exist and was inserted.
     Inserted,
+    /// An interface tombstone deleted the existing element.
+    Deleted,
+    /// An interface tombstone named an element that does not exist.
+    AlreadyAbsent,
     /// Shared-list merge.
     ItemsMerged {
         /// vOPNsense items removed (replaced or dropped).
@@ -303,6 +312,41 @@ fn ensure_path(mut doc: String, path: &[&str]) -> Result<String, XmlError> {
         let sk = skeleton(&path[i..], &format!("{pi}{unit}"), &unit);
         let edit = insert_end_edit(&doc, parent, &[sk.as_str()]);
         doc = xml_dom::apply_edits(&doc, vec![edit])?;
+    }
+}
+
+/// Interface key of a tombstone section: `interfaces/optN` (N >= 2) whose
+/// trimmed body is exactly `<optN/>`. `Ok(None)` for every other section;
+/// an error for a tombstone of a protected interface (`wan`, `lan`, the
+/// management interface `opt1`).
+pub fn tombstone_key(section: &XmlSection) -> Result<Option<&str>, XmlError> {
+    let Some(key) = section.xpath.strip_prefix("interfaces/") else {
+        return Ok(None);
+    };
+    let body = section.xml.trim();
+    if body.strip_prefix('<').and_then(|b| b.strip_suffix("/>")).map(str::trim_end) != Some(key) {
+        return Ok(None);
+    }
+    match key.strip_prefix("opt").and_then(|n| n.parse::<u32>().ok()) {
+        Some(n) if n >= 2 => Ok(Some(key)),
+        _ => Err(structure(format!("interface {key} cannot be deleted"))),
+    }
+}
+
+fn merge_tombstone(doc: String, key: &str) -> Result<(String, SectionAction), XmlError> {
+    let root = parse_root(&doc)?;
+    let Some(ifaces) = root.child("interfaces") else {
+        return Ok((doc, SectionAction::AlreadyAbsent));
+    };
+    if ifaces.count_named(key) > 1 {
+        return Err(structure(format!("interfaces/{key} is ambiguous: several <{key}> elements")));
+    }
+    match ifaces.child(key) {
+        Some(existing) => {
+            let edit = removal_edit(&doc, existing);
+            Ok((xml_dom::apply_edits(&doc, vec![edit])?, SectionAction::Deleted))
+        }
+        None => Ok((doc, SectionAction::AlreadyAbsent)),
     }
 }
 
@@ -496,9 +540,10 @@ pub fn merge_sections(original: &str, sections: &[XmlSection]) -> Result<MergeOu
     let mut doc = original.to_owned();
     let mut changes = Vec::with_capacity(sections.len());
     for s in sections {
-        let (next, action) = match merge_mode(&s.xpath) {
-            MergeMode::Replace => merge_replace(doc, s)?,
-            MergeMode::Items(spec) => merge_items(doc, s, &spec)?,
+        let (next, action) = match (tombstone_key(s)?, merge_mode(&s.xpath)) {
+            (Some(key), _) => merge_tombstone(doc, key)?,
+            (None, MergeMode::Replace) => merge_replace(doc, s)?,
+            (None, MergeMode::Items(spec)) => merge_items(doc, s, &spec)?,
         };
         doc = next;
         changes.push(SectionChange { xpath: s.xpath.clone(), action });
@@ -724,5 +769,66 @@ mod tests {
         assert_eq!(ItemKey::NamePrefix.field(), "name");
         assert_eq!(ItemKey::DescrPrefix.prefix(), "vop:");
         assert_eq!(skeleton(&[], "", "  "), "");
+    }
+
+    #[test]
+    fn tombstone_deletes_the_interface_element() {
+        let out = merge_sections(FIXTURE, &[sec("interfaces/opt9", "<opt9/>")]).expect("merge");
+        assert_eq!(out.changes[0].action, SectionAction::Deleted);
+        let root = parse_root(&out.xml).expect("parse");
+        let ifaces = root.child("interfaces").expect("interfaces");
+        assert!(ifaces.child("opt9").is_none());
+        assert!(ifaces.child("opt1").is_some() && ifaces.child("lo0").is_some());
+        assert!(out.xml.contains("    </opt1>\n    <lo0>"), "no blank line left behind");
+        // References elsewhere (e.g. a user rule naming opt9) are untouched.
+        assert!(out.xml.contains("<interfaces>opt9</interfaces>"));
+
+        let again = merge_sections(&out.xml, &[sec("interfaces/opt9", " <opt9 /> ")]).expect("idempotent");
+        assert_eq!(again.changes[0].action, SectionAction::AlreadyAbsent);
+        assert_eq!(again.xml, out.xml);
+        let bare = merge_sections("<opnsense/>", &[sec("interfaces/opt4", "<opt4/>")]).expect("no interfaces");
+        assert_eq!(bare.changes[0].action, SectionAction::AlreadyAbsent);
+    }
+
+    #[test]
+    fn tombstone_rules() {
+        let k = |x: &str, b: &str| tombstone_key(&sec(x, b)).map(|o| o.map(str::to_owned));
+        assert_eq!(k("interfaces/opt2", "<opt2/>").expect("ok"), Some("opt2".to_owned()));
+        // A non-empty body is a replacement, not a deletion.
+        assert_eq!(k("interfaces/opt2", "<opt2><if>x</if></opt2>").expect("ok"), None);
+        assert_eq!(k("interfaces/opt2", "<opt2></opt2>").expect("ok"), None);
+        assert_eq!(k("interfaces/opt2", "<opt3/>").expect("ok"), None);
+        assert_eq!(k("vlans", "<vlans/>").expect("ok"), None);
+        for (x, b) in [("interfaces/wan", "<wan/>"), ("interfaces/lan", "<lan/>"), ("interfaces/opt1", "<opt1/>")] {
+            assert!(k(x, b).is_err(), "{x} must not be deletable");
+            assert!(merge_sections(FIXTURE, &[sec(x, b)]).is_err());
+        }
+        let dup = "<opnsense><interfaces><opt5/><opt5/></interfaces></opnsense>";
+        assert!(merge_sections(dup, &[sec("interfaces/opt5", "<opt5/>")]).is_err());
+        // Replacing with an empty-but-open element still replaces.
+        let out = merge_sections(FIXTURE, &[sec("interfaces/opt9", "<opt9></opt9>")]).expect("merge");
+        assert_eq!(out.changes[0].action, SectionAction::Replaced);
+    }
+
+    #[test]
+    fn renderer_wrapper_with_uuid_attributes_replaces_only_vop_rules() {
+        // Shape rendered by vop_opnsense::config_xml::firewall.
+        let filter = "<filter>\n  <rule uuid=\"0f6c1d3e-0000-5000-8000-000000000001\">\n    <type>block</type>\n    <interface>lan</interface>\n    <floating>yes</floating>\n    <descr>vop:admin:block</descr>\n  </rule>\n  <rule uuid=\"0f6c1d3e-0000-5000-8000-000000000002\">\n    <type>pass</type>\n    <floating>yes</floating>\n    <descr>vop:infra:dns:lan</descr>\n  </rule>\n</filter>";
+        let nat = "<nat>\n  <rule uuid=\"0f6c1d3e-0000-5000-8000-000000000003\">\n    <target>127.0.0.1</target>\n    <descr>vop:rdr:http</descr>\n  </rule>\n</nat>";
+        let out = merge_sections(FIXTURE, &[sec("filter/rule", filter), sec("nat/rule", nat)]).expect("merge");
+        let root = parse_root(&out.xml).expect("parse");
+        let descrs: Vec<String> = root
+            .child("filter")
+            .expect("filter")
+            .children_named("rule")
+            .filter_map(|r| r.child_text("descr"))
+            .collect();
+        let vop: Vec<&String> = descrs.iter().filter(|d| d.starts_with("vop:")).collect();
+        assert_eq!(vop, ["vop:admin:block", "vop:infra:dns:lan"]);
+        assert!(descrs.iter().any(|d| d == "Default allow LAN to any rule"), "user rules preserved");
+        assert!(out.xml.contains("uuid=\"0f6c1d3e-0000-5000-8000-000000000002\""));
+        let nat_descrs: Vec<String> =
+            root.child("nat").expect("nat").children_named("rule").filter_map(|r| r.child_text("descr")).collect();
+        assert!(nat_descrs.contains(&"vop:rdr:http".to_owned()));
     }
 }

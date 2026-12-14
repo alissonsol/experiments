@@ -1,7 +1,28 @@
 #!/usr/bin/env bash
-# Reserved entry point: host/check-prerequisites.sh
-# Read-only host, virtualization and package compatibility inventory.
-# Specification: PRE-001–002
+# Requirements: PRE-001, PRE-002, DEV-001
+# Read-only host, virtualization and package compatibility inventory (design 9, 23).
+# Delegates to `vopnsensectl host check --json`, which works without a
+# running controller and never changes the host.
 set -euo pipefail
-printf '%s\n' 'NOT IMPLEMENTED: host/check-prerequisites.sh. No operational changes performed.' >&2
-exit 78
+VOP_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+VOP_SCRIPT_NAME="check-prerequisites"
+# shellcheck source=SCRIPTDIR/../lib/common.sh
+. "$VOP_ROOT/scripts/lib/common.sh"
+
+usage() {
+  cat <<'USAGE'
+Usage: scripts/host/check-prerequisites.sh [--help]
+
+Prints the read-only host inventory and prerequisite verdicts as JSON
+(vopnsensectl host check --json). Changes nothing.
+Exit codes: 0 all prerequisites met, 69 missing prerequisite, 64 usage,
+70 failure, 78 not built.
+USAGE
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  "") ;;
+  *) vop_die "$VOP_EX_USAGE" "unknown argument: $1 (see --help)" ;;
+esac
+vop_ctl host check --json

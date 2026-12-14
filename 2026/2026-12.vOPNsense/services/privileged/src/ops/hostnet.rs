@@ -495,6 +495,9 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
         .and_then(|b| serde_json::from_slice(&b).ok());
     ctx.run_tolerant(commands::networkctl_delete(&["br-wan", "br-lan"]), &["delete"], &mut w)
         .await;
+    // the restored /etc/netplan must be rendered again before networkd
+    // reloads (skipped on hosts without netplan)
+    ctx.run_optional(commands::netplan_generate(), &[], &mut w).await;
     ctx.run(commands::networkctl_reload(), &[]).await?;
     if let Some(t) = &topo {
         ctx.run_tolerant(

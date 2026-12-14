@@ -1,27 +1,76 @@
 # Script inventory
 
-All shell scripts are executable. Except for the structural checks, these are reserved entry points, not working administrative utilities. A stub exits 78 rather than claim success. No script elevates privileges, installs prerequisites, starts a VM, changes network settings or alters certificate trust. The final implementation must honor the specification's approval, idempotency, rollback and authentication requirements.
+Every shell script uses `set -euo pipefail`, resolves the project root from
+`BASH_SOURCE` (works from any directory), and contains no policy logic: the
+operational wrappers delegate to `vopnsensectl` (or `vop-qual`, `pkexec`) and
+map its exit status onto the documented set (design 23):
 
-| Script | Responsibility | Specification | Current status |
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 64 | usage error |
+| 69 | unavailable (missing tool or prerequisite, controller unreachable) |
+| 70 | software failure (any undocumented status of the delegate) |
+| 75 | temporary failure (`build.sh`: lock mismatch in `--locked`) |
+| 77 | permission denied (authorization dismissed or denied, not authorized) |
+| 78 | not configured (no successful build, nothing installed, refused configuration) |
+
+`build.sh` adds 71 (test failure). The wrappers map a delegate's 126 to 77
+and 127 to 69. The pkexec-based scripts map pkexec's 126 and 127
+(authorization dismissed, denied or failed) to 77.
+
+`vopnsensectl` is located in this order: `$VOPNSENSECTL`,
+`dist/current/bin/vopnsensectl` (only with `dist/current/BUILD_OK`),
+`/opt/vopnsense/current/bin/vopnsensectl`, `vopnsensectl` on `PATH`; none
+found is exit 78. No script uses `sudo` except
+`install-build-prerequisites.sh --install` (interactive `apt-get install`,
+design 4.3), and none changes network settings or certificate trust by
+itself.
+
+| Script | Delegates to | Specification | Exit codes |
 |---|---|---|---|
-| `build.sh` | Authoritative Bazel build, prerequisites, version resolution/locking, tests and artifact promotion. | DEV-005 | `--skeleton` only; normal build blocked |
-| `run.sh` | Launch last successful application build; no implicit rebuild. | DEV-006 | Stub |
-| `scripts/dev/check-tree.sh` | Verify normative spec checksum, shell syntax and required scaffold files. | Repository-only check | Implemented |
-| `scripts/bootstrap/install-build-prerequisites.sh` | Install/update authorized Bazel/Rust/build tool prerequisites only; never activate network protection. | DEV-005 | Stub |
-| `scripts/host/check-prerequisites.sh` | Read-only host, virtualization and package compatibility inventory. | PRE-001–002 | Stub |
-| `scripts/host/install-prerequisites.sh` | Authorized host package and KVM installation/update. | PRE-002 | Stub |
-| `scripts/host/install-service.sh` | Authorized boot-service and least-privilege integration setup after configuration. | APP-002, APP-005 | Stub |
-| `scripts/host/uninstall-service.sh` | Authorized removal of application-owned startup integration; preserve runtime data and honor deactivation policy. | APP-005, DAT-004, NET-010 | Stub |
-| `scripts/ops/status.sh` | Query authenticated controller state and capability health. | APP-006, MON-001 | Stub |
-| `scripts/ops/backup.sh` | Create protected configuration and CA backup via authorized controller. | DAT-003–004, CERT-005, UPD-004 | Stub |
-| `scripts/ops/restore.sh` | Validate and restore approved backup without silently replacing CA identity. | DAT-004, CERT-005, UPD-004 | Stub |
-| `scripts/ops/deactivate.sh` | Explicitly deactivate protection and restore captured Ubuntu network configuration. | NET-010, FAIL-006 | Stub |
-| `scripts/ops/check-updates.sh` | Query candidate versions, compatibility and security advisory status. | UPD-001–003, PRE-004 | Stub |
-| `scripts/ops/collect-diagnostics.sh` | Export authorized redacted diagnostics locally, without secrets or upload. | DAT-003, LOG-002, CFG-002 | Stub |
-| `scripts/qualification/check-feasibility.sh` | Run selected FG-01–08 controlled qualification checks; record blocked/not-run honestly. | QUAL, FG-01–08 | Stub |
-| `scripts/qualification/run-acceptance.sh` | Run selected AT-01–39 against an explicitly authorized controlled test environment. | QUAL, AT-01–39 | Stub |
-| `scripts/qualification/run-performance.sh` | Execute section 18 trial matrix on controlled physical WAN/LAN endpoints, with no Internet-speed substitution. | PERF, QUAL, Section 18 | Stub |
-| `scripts/qualification/run-soak.sh` | Execute approved 24-hour controlled mixed-traffic soak and record evidence. | REL-001–003 | Stub |
-| `scripts/client/Install-vOPNsenseCA.ps1` | Install, verify/status and remove the selected appliance CA, after independently verified trust and consent. | CERT-003–005 | Stub |
+| `build.sh [--locked] [--skip-prereq] [--offline] [--skip-tests] [--no-native] [--jobs N] [--bazel] [--skeleton]` | Cargo/pnpm pipeline (default) or Bazel (`--bazel`); see design 3.3 and `./build.sh --help` | DEV-001, DEV-005 | 0, 64, 69, 70, 71, 75 |
+| `run.sh [--native \| --browser] [--skeleton] [-- ARGS]` | `dist/current/bin/vopnsensectl open-gui [--native\|--browser]` (design 3.4); warns for an untested build | DEV-006, APP-004 | 0, 64, 78; otherwise the `vopnsensectl` status |
+| `scripts/dev/check-tree.sh` | none: required files (design 23.1), specification checksum, shell syntax, executable flags | DEV-002 | 0, 1 (structure), 2 (syntax), 69 (`sha256sum` missing) |
+| `scripts/bootstrap/install-build-prerequisites.sh --check \| --install` | `sudo apt-get install` for missing packages; user-scope rustup, cargo-llvm-cov, Bazelisk, Node.js, pnpm (checksums verified) | DEV-005, APP-002 | 0, 64, 69 |
+| `scripts/host/check-prerequisites.sh` | `vopnsensectl host check --json` (read-only) | PRE-001, PRE-002 | 0, 64, 69, 70, 78 |
+| `scripts/host/install-prerequisites.sh` | `vopnsensectl host install-prereqs` (controller approval, else pkexec) | PRE-002 | 0, 64, 69, 70, 77, 78 |
+| `scripts/host/install-service.sh [--runtime-root PATH] [--start] [--allow-untested]` | `pkexec <installer> --release <dist/current release> ...`; `<installer>` is `/opt/vopnsense/current/libexec/vopnsense-install` when installed, else the build's (first install) | APP-002, APP-005 | 0, 64, 69 (no pkexec), 70, 77, 78 (no build, untested build) |
+| `scripts/host/uninstall-service.sh [--deactivate \| --keep-network-guard]` | optional `vopnsensectl network deactivate-restore`, then `pkexec vopnsense-install --uninstall [--keep-network-guard]`; keeps the runtime root and data | APP-005, DAT-004, NET-010 | 0, 64, 69, 70, 77, 78 (nothing installed, network still activated) |
+| `scripts/ops/status.sh [--json]` | `vopnsensectl status [--json]` | APP-006, MON-001 | 0, 64, 69, 70, 77, 78 |
+| `scripts/ops/backup.sh [--include-ca-key] [--output PATH]` | `vopnsensectl backup create ...` | DAT-003, DAT-004, CERT-005 | 0, 64, 69, 70, 77, 78 |
+| `scripts/ops/restore.sh FILE` | `vopnsensectl backup restore <absolute FILE>` | DAT-004, CERT-005, UPD-004 | 0, 64, 69, 70, 77, 78 |
+| `scripts/ops/deactivate.sh` | `vopnsensectl network deactivate-restore` (typed confirmation) | NET-010, FAIL-006 | 0, 64, 69, 70, 77, 78 |
+| `scripts/ops/check-updates.sh` | `vopnsensectl updates check --wait` | UPD-001–003, PRE-004 | 0, 64, 69, 70, 75, 77, 78 |
+| `scripts/ops/collect-diagnostics.sh [-o PATH]` | `vopnsensectl diagnostics --output PATH` | DAT-003, LOG-002 | 0, 64, 69, 70, 77, 78 |
+| `scripts/qualification/check-feasibility.sh` | `vop-qual feasibility --env FILE --authorized-test-environment [--only IDS]` | QUAL, FG-01–08 | 0, 64, 69, 70, 77, 78 |
+| `scripts/qualification/run-acceptance.sh` | `vop-qual acceptance ...` | QUAL, AT-01–39 | 0, 64, 69, 70, 77, 78 |
+| `scripts/qualification/run-performance.sh` | `vop-qual performance ...` | PERF, QUAL, spec section 18 | 0, 64, 69, 70, 77, 78 |
+| `scripts/qualification/run-soak.sh` | `vop-qual soak ...` | REL-001–003 | 0, 64, 69, 70, 77, 78 |
+| `scripts/client/Install-vOPNsenseCA.ps1`, `Remove-vOPNsenseCA.ps1` | Windows certificate store (design 16.3); Pester tests in `scripts/client/tests/` run by `build.sh` when `pwsh` and Pester 5 are present | CERT-003–005 | see `scripts/client/README.md` |
+| `packaging/libexec/vopnsense-install` | the pkexec installer (design 4.3); see `packaging/README.md` | APP-002, APP-005, DAT-001, DAT-003 | 0, 64, 69, 70, 77, 78 |
 
-All qualification runners must eventually require an explicitly authorized controlled test environment and produce honest pass/fail/blocked evidence. Never interpret scaffold validation as AT-01 or production qualification.
+The qualification runners refuse to run (exit 77) without
+`--authorized-test-environment`, and (exit 78) without `--env FILE`, when the
+file is unreadable, or when it does not declare the top-level line
+`authorized_test_environment = true`. `vop-qual` validates the rest of the
+file. Results are Pass, Fail or Blocked with evidence; Blocked or Skipped is
+never reported as Pass.
+
+## Support files
+
+| File | Purpose |
+|---|---|
+| `scripts/lib/common.sh` | Shared helpers sourced by the wrappers: `vop_find_ctl`, `vop_ctl`, `vop_map_status`, `vop_pkexec_status`, `vop_qual_run` |
+| `scripts/tests/run-shell-tests.sh [REGEX]` | Plain bash (no bats) TAP runner for `scripts/tests/*_test.sh`; run by `build.sh` (step "shell tests"). Hermetic: no root, no network, temporary directories only |
+| `scripts/tests/lib.sh` | Assertions and fixtures (`assert_rc`, `fake_cmd`, `make_release`, `fake_tree`) |
+| `scripts/tests/build_test.sh` | `build.sh` options and exit codes, step bookkeeping and summary, `final_status`, prerequisites and tree steps, lock-error detection, vitest gate, manifest, release assembly verified by the installer, promotion and retention |
+| `scripts/tests/run_test.sh` | `run.sh` options, exit 78, delegation, untested warning, `--skeleton` |
+| `scripts/tests/wrappers_test.sh` | argv forwarding and exit-code mapping of every `scripts/{ops,host,qualification}` wrapper, the `vopnsensectl` lookup order and the qualification refusals |
+| `scripts/tests/install_test.sh` | `vopnsense-install` refusal without pkexec, manifest verification, `--dry-run --root` install, reinstall, upgrade handoff, untested builds, uninstall with and without the network guard |
+| `scripts/tests/packaging_test.sh` | Unit, socket, sysusers, tmpfiles, polkit and desktop contents; `systemd-analyze verify`, `desktop-file-validate`, `xmllint` when installed |
+| `scripts/tests/check_tree_test.sh` | `check-tree.sh` on a scratch tree: pass, missing file, changed specification, executable flags, syntax error |
+| `bazel/tests/*_test.sh` | Bazel `sh_test`s of the build tooling (prerequisite checksum, file modes, tar layout) |
+
+Never interpret the structural check or the automated tests as AT-01 or as
+production qualification.

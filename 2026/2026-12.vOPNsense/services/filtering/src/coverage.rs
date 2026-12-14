@@ -443,7 +443,8 @@ impl CoverageCounters {
 
     /// Counters of traffic handled under an active failure fallback
     /// (FLT-002 keeps them separate). `api::FilteringStats` has no field
-    /// for them yet, so the controller reads them here.
+    /// for them yet; [`CoverageCounters::to_filtering_stats_report`]
+    /// carries them next to the contract body.
     pub fn failure_fallback(&self) -> TreatmentCounters {
         self.get(FlowTreatment::FailureFallback)
     }
@@ -475,6 +476,28 @@ impl CoverageCounters {
             top_categories: Self::top(&self.categories, top_n),
             top_clients: Self::top(&self.clients, top_n),
         }
+    }
+}
+
+/// `GET /filtering/stats` body with the failure-fallback counters
+/// (FLT-002). Serialises as the contract's `FilteringStats` fields plus
+/// `failure_fallback` (routed traffic under an active fallback), so
+/// clients reading only the contract fields are unaffected. Replace by the
+/// contract field once `api::FilteringStats` has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilteringStatsReport {
+    /// Contract body.
+    #[serde(flatten)]
+    pub stats: FilteringStats,
+    /// Traffic routed while a failure fallback was active.
+    pub failure_fallback: TrafficCounters,
+}
+
+impl CoverageCounters {
+    /// [`CoverageCounters::to_filtering_stats`] plus the failure-fallback
+    /// routed counters.
+    pub fn to_filtering_stats_report(&self, from: UtcTimestamp, to: UtcTimestamp, top_n: usize) -> FilteringStatsReport {
+        FilteringStatsReport { stats: self.to_filtering_stats(from, to, top_n), failure_fallback: self.failure_fallback().routed }
     }
 }
 
@@ -654,6 +677,14 @@ mod tests {
         assert_eq!(c.get(FlowTreatment::FailureFallback), TreatmentCounters::default());
         c.record_flow(&flow(EveInstance::Network, Some(FlowTreatment::FailureFallback)));
         assert_eq!(c.failure_fallback().routed.flows, 1);
+        let report = c.to_filtering_stats_report(ts(), ts(), 5);
+        assert_eq!(report.failure_fallback.flows, 1);
+        assert_eq!(report.stats.direct.flows, 1);
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["failure_fallback"]["flows"], 1);
+        assert!(json.get("enrolled").is_some() && json.get("stats").is_none(), "contract fields are flattened");
+        let back: FilteringStatsReport = serde_json::from_value(json).expect("back");
+        assert_eq!(back, report);
     }
 
     #[test]

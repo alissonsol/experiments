@@ -1,0 +1,35 @@
+# Requirements: FAIL-003, APP-005
+# Fail-closed boot guard (design 4.2): before any host network configuration
+# is brought up, load the persisted nftables table "bridge
+# vopnsense_boot_guard", which drops bridged frames to and from the physical
+# NICs, so nothing forwards before enforcement exists. The privileged helper
+# writes /etc/nftables.d/vopnsense_boot_guard.nft (NftApply) and re-applies it
+# when it starts; vopnsensed lifts the guard only for the VM taps once the
+# guest enforces policy. Ordered like nftables.service.
+# There is deliberately no ExecStop: stopping or disabling this unit never
+# lifts the guard (fail-closed). Only deactivate-and-restore (NET-010) deletes
+# the table and the persisted file; vopnsense-install --uninstall refuses to
+# run while the file exists unless --keep-network-guard keeps this unit.
+[Unit]
+Description=vOPNsense fail-closed boot guard (nftables)
+Documentation=file:///opt/vopnsense/current/packaging/README.md
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+After=local-fs.target
+Conflicts=shutdown.target
+ConditionPathExists=/etc/nftables.d/vopnsense_boot_guard.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nftables.d/vopnsense_boot_guard.nft
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+
+[Install]
+WantedBy=sysinit.target

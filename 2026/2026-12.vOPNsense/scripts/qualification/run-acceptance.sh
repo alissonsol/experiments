@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Reserved entry point: qualification/run-acceptance.sh
-# Run selected AT-01–39 against an explicitly authorized controlled test environment.
-# Specification: QUAL, AT-01–39
+# Requirements: QUAL-001, QUAL-002, QUAL-003, AT-01, AT-39
+# Run selected AT-01..AT-39 acceptance tests against an authorized controlled environment (design 23, 24.2).
+# Delegates to `vop-qual acceptance --env FILE`; refuses to run without
+# --authorized-test-environment and an environment file.
 set -euo pipefail
-printf '%s\n' 'NOT IMPLEMENTED: qualification/run-acceptance.sh. No operational changes performed.' >&2
-exit 78
+VOP_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+VOP_SCRIPT_NAME="run-acceptance"
+# shellcheck source=SCRIPTDIR/../lib/common.sh
+. "$VOP_ROOT/scripts/lib/common.sh"
+
+vop_qual_run acceptance "Run selected AT-01..AT-39 acceptance tests against an authorized controlled environment." "$@"

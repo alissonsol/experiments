@@ -70,24 +70,50 @@ still has to be shown by AT-17 to AT-22.
   `external_acl_type vop_admission concurrency=50 ... %SRC /usr/local/vopnsense/bin/vop-guestd aclhelper vop_admission`
   (`ADMISSION_HELPER`, `HELPER_CONCURRENCY`, `GUESTD_PATH`). guestd's
   `helper_tables` accepts only `vop_enrolled` or a valid `vop_*` name.
+* **Location and load order.** The file has one canonical location,
+  `CONF_PATH = /usr/local/etc/squid/vop_cache.conf`. That path is outside
+  the `pre-auth/` and `post-auth/` directories that os-squid includes by glob
+  (`SQUID_GLOB_DIRS`). Its only loader is the last line of the proxy include
+  `pre-auth/50-vopnsense.conf` (`vop_proxy::squid_conf::CACHE_INCLUDE_PATH`),
+  so it is loaded once. It also comes after what it relies on from that
+  include: the `vop_enrolled` external ACL type, `acl vop_purge method PURGE`
+  (which enables PURGE) with the localhost-only `manager`/PURGE `http_access`
+  rules, and the non-intercept `http_port 127.0.0.1:3128` (`DEFAULT_MANAGER_PORT`).
+  The test `proxy_include_provides_the_prerequisites` checks these against
+  the proxy template.
+* **Directives this file owns** (the OPNsense proxy model disables its own):
+  the single `cache_dir`, because `general/cache/local/enabled = 0` makes
+  os-squid render none; `cache_store_log daemon:/var/log/squid/store.log`
+  (`STORE_LOG`; Squid's default is `none`, and guestd's inventory needs the
+  SWAPOUT/RELEASE events), with `storeLog = 0` in the model;
+  `maximum_object_size`, now rendered before the `cache_dir`; and the
+  `cache`/`store_miss`/`send_hit` lists. In the enabled variant the `cache`
+  list ends with `cache allow all`, so a `cache deny all` rendered later by
+  another template never applies.
 * After `configctl proxy reconfigure`, guestd should run
   `squid_cache_conf::check_effective_config(effective, &input)`. `effective`
   is the `squid -k parse` output, or `squid.conf` with its includes expanded
   in order. The result is a list of `EffectiveConfIssue`s:
-  `ForeignCacheDir` (for example OPNsense's local on-disk cache),
-  `DuplicateCacheDirPath`, `CacheDirMissing`, and
-  `MaximumObjectSizeOverridden` (a later `maximum_object_size` silently
-  overriding the configured maximum, a CACHE-002 violation). Report any issue
-  as a cache configuration fault.
-* **Required proxy-model settings (vop-proxy / OPNsense):** the OPNsense
-  local cache must be memory-only. OPNsense must emit no `cache_dir` of its
-  own, and its `maximum_object_size` must come *before* the `vop_cache.conf`
-  include. The proxy include must also contain, before
-  `http_access deny !vop_enrolled` and `deny vop_loop`:
-  `http_access allow localhost manager` and
-  `http_access allow localhost vop_purge` (or an equivalent localhost
-  exemption), plus a non-intercept `http_port 127.0.0.1:3128` (the manager
-  port). Otherwise mgr:objects and PURGE receive `403`.
+  * `ForeignCacheDir`: for example OPNsense's local on-disk cache.
+  * `DuplicateCacheDirPath`: among other causes, the include loaded twice.
+  * `CacheDirMissing`.
+  * `MaximumObjectSizeOverridden`: a later `maximum_object_size` silently
+    overriding the configured maximum, a CACHE-002 violation.
+  * `StoreLogOverridden`: a later `cache_store_log` that is not ours.
+  * `ForeignRuleFirst`: a foreign `cache`/`store_miss`/`send_hit` rule that
+    precedes ours and wins on first match.
+
+  Report any issue as a cache configuration fault. Together with
+  `vop_proxy::squid_conf::check_effective_config`, this check covers the
+  residual FG-03 questions about what os-squid renders for the disabled
+  model fields.
+* Ready guest file writes: `squid_cache_conf::conf_file(&input)` returns
+  `(GuestFileWrite, warnings)` for `vop_cache.conf`, and
+  `signed_url::signed_url_file()` returns the `GuestFileWrite` for
+  `vop_signed_url.txt`. `GuestFileWrite` (`guest_files`, re-exported from
+  `admin`) has the same JSON shape (`{"path", "content"}`) as
+  `vop_proxy::guest_files::GuestFileWrite`. The frozen guest contract has no
+  file-write payload, so guestd still needs an endpoint for these files.
 * `admin::plan_conf_update(&input) -> ConfUpdatePlan`. Its steps are: write
   `vop_signed_url.txt`, write `vop_cache.conf`, then
   `configctl proxy reconfigure`. Use it for enable/disable, maximum object
@@ -143,9 +169,13 @@ the resident totals. `view()` returns a `MetricsView` with the
 `CacheMetricsReport` (ratios are `None` when the denominator is zero), a
 `savings_label` that marks savings as an estimate, and a `TrafficSummary`
 (tunnels, denials, errors, incomplete transfers, revalidations, exclusions by
-reason). Records with no logged body byte count (`%>bs` = `-`) are counted in
-the request ratio and in `bytes_unknown`. They are left out of both sides of
-the byte ratio.
+reason). The body bytes sent to the client are `%<st - %<sh`
+(`AccessRecord::body_to_client`). Design 18.5's `%>bs` is not a Squid
+logformat code: Squid has `%<bs` (body bytes from the next hop),
+`%>st`/`%<st` and `%>sh`/`%<sh`, and it refuses unknown codes, so the proxy
+include logs `%<sh` in that field. Records where `%<st` or `%<sh` is `-` have
+no known body byte count. They are counted in the request ratio and in
+`bytes_unknown`, and left out of both sides of the byte ratio.
 
 ### 5. Administration
 
@@ -181,6 +211,7 @@ userinfo, query or fragment) is for display only.
 
 * `packaging/opnsense/templates/squid-cache/vop_cache.conf.tera` (`include_str!`)
 * `packaging/opnsense/templates/squid-cache/vop_signed_url.txt` (`include_str!`)
+* `packaging/opnsense/templates/squid/50-vopnsense.conf.tera` (`include_str!` in a unit test that checks the proxy include against this file)
 * `tests/golden/*.conf` (golden outputs), `tests/samples/access_vop.log` (`include_str!` in tests)
 
 To regenerate the golden files, run `VOP_UPDATE_GOLDEN=1 cargo test -p vop-cache`.

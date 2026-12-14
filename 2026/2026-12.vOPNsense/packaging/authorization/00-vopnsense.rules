@@ -1,0 +1,20 @@
+// Requirements: APP-002
+// polkit rules for vOPNsense (design 4.3). Installed as
+// /etc/polkit-1/rules.d/00-vopnsense.rules by libexec/vopnsense-install.
+//
+// The install/remove action needs fresh administrator authentication
+// (APP-002: no passwordless administrative access). polkit evaluates the
+// rules files of /etc/polkit-1/rules.d and /usr/share/polkit-1/rules.d in
+// lexical order of their file names and the first result other than
+// NOT_HANDLED wins, so this rule overrides every rule in a file that sorts
+// after "00-vopnsense.rules" (all distribution defaults and the usual
+// 10-..99- local rules). A local rule in a file that sorts before it (for
+// example "00-a.rules") is evaluated first and is the administrator's
+// explicit decision. Membership in vopnsense-admin grants GUI access only,
+// never this action.
+polkit.addRule(function (action, subject) {
+    if (action.id === "com.vopnsense.install") {
+        return polkit.Result.AUTH_ADMIN;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

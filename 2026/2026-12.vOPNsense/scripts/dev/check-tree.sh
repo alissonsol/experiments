@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Repository structure validation only. No package installation or network changes.
+# Requirements: DEV-002, DEV-005
+# Repository structure validation only (design 23.1). No package installation
+# or network changes. Verifies the required files, the specification checksum
+# (unchanged), shell syntax and executable flags.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd -- "$ROOT"
@@ -8,6 +11,7 @@ required=(
   '.gitattributes'
   '.gitignore'
   'BUILD.bazel'
+  'Cargo.toml'
   'MODULE.bazel'
   'README.md'
   'bazel/BUILD.bazel'
@@ -18,23 +22,34 @@ required=(
   'build.sh'
   'docs/BUILD.bazel'
   'docs/README.md'
+  'docs/client-enrollment.md'
+  'docs/operations.md'
   'docs/qualification.md'
+  'docs/recovery.md'
   'docs/script-inventory.md'
   'docs/source-tree.md'
+  'docs/vOPNsense.design.md'
   'docs/vOPNsense.spec.md'
   'docs/vOPNsense.spec.sha256'
+  'package.json'
   'packaging/BUILD.bazel'
   'packaging/README.md'
   'packaging/authorization/README.md'
+  'packaging/authorization/com.vopnsense.install.policy'
   'packaging/client/README.md'
+  'packaging/libexec/vopnsense-install'
   'packaging/opnsense/README.md'
   'packaging/systemd/README.md'
+  'packaging/systemd/vopnsense-privileged.service'
+  'packaging/systemd/vopnsense-privileged.socket'
+  'packaging/systemd/vopnsensed.service'
   'run.sh'
   'scripts/BUILD.bazel'
   'scripts/README.md'
   'scripts/bootstrap/install-build-prerequisites.sh'
   'scripts/client/Install-vOPNsenseCA.ps1'
   'scripts/client/README.md'
+  'scripts/client/Remove-vOPNsenseCA.ps1'
   'scripts/dev/check-tree.sh'
   'scripts/host/check-prerequisites.sh'
   'scripts/host/install-prerequisites.sh'
@@ -76,12 +91,14 @@ required=(
   'services/network/src/lib.rs'
   'services/opnsense/BUILD.bazel'
   'services/opnsense/README.md'
+  'services/opnsense/guestd/Cargo.toml'
   'services/opnsense/src/lib.rs'
   'services/privileged/BUILD.bazel'
   'services/privileged/README.md'
   'services/privileged/src/main.rs'
   'services/proxy/BUILD.bazel'
   'services/proxy/README.md'
+  'services/proxy/icapd/Cargo.toml'
   'services/proxy/src/lib.rs'
   'services/recovery/BUILD.bazel'
   'services/recovery/README.md'
@@ -113,14 +130,13 @@ required=(
   'ui/native/BUILD.bazel'
   'ui/native/README.md'
   'ui/native/src/main.rs'
-  'ui/native/src/tabs/configuration.rs'
-  'ui/native/src/tabs/filtering.rs'
-  'ui/native/src/tabs/mod.rs'
-  'ui/native/src/tabs/monitoring.rs'
-  'ui/native/src/tabs/proxy.rs'
+  'ui/native/tauri.conf.json'
   'ui/shared/BUILD.bazel'
   'ui/shared/README.md'
-  'ui/shared/src/lib.rs'
+  'ui/shared/src/tabs/configuration/index.ts'
+  'ui/shared/src/tabs/filtering/index.ts'
+  'ui/shared/src/tabs/monitoring/index.ts'
+  'ui/shared/src/tabs/proxy/index.ts'
   'ui/web/BUILD.bazel'
   'ui/web/README.md'
   'ui/web/src/tabs/configuration/README.md'
@@ -128,9 +144,14 @@ required=(
   'ui/web/src/tabs/monitoring/README.md'
   'ui/web/src/tabs/proxy/README.md'
 )
+missing=0
 for f in "${required[@]}"; do
-  if [[ ! -f "$f" ]]; then printf 'Missing scaffold file: %s\n' "$f" >&2; exit 1; fi
+  if [[ ! -f "$f" ]]; then printf 'Missing required file: %s\n' "$f" >&2; missing=$((missing + 1)); fi
 done
+if [[ $missing -gt 0 ]]; then
+  printf '%s required file(s) missing.\n' "$missing" >&2
+  exit 1
+fi
 if ! command -v sha256sum >/dev/null 2>&1; then
   printf '%s\n' 'sha256sum is required for the Ubuntu scaffold check.' >&2; exit 69
 fi
@@ -143,5 +164,8 @@ for f in build.sh run.sh; do
   [[ -x "$f" ]] || { printf 'Script not executable: %s\n' "$f" >&2; exit 1; }
   bash -n "$f"
 done
-[[ -x scripts/client/Install-vOPNsenseCA.ps1 ]] || { printf '%s\n' 'Client script executable flag missing.' >&2; exit 1; }
-printf '%s\n' 'Scaffold structure, specification checksum and shell syntax verified. No appliance implementation, Bazel compilation, PowerShell execution or qualification was tested.'
+for f in scripts/client/Install-vOPNsenseCA.ps1 packaging/libexec/vopnsense-install; do
+  [[ -x "$f" ]] || { printf 'Executable flag missing: %s\n' "$f" >&2; exit 1; }
+done
+bash -n packaging/libexec/vopnsense-install
+printf '%s\n' 'Tree structure, specification checksum, shell syntax and executable flags verified. This is a structural check only: nothing was compiled, tested or qualified.'

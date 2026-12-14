@@ -5,7 +5,7 @@
     <logging>
       <enable>
         <accessLog>1</accessLog>
-        <storeLog>1</storeLog>
+        <storeLog>0</storeLog>
       </enable>
     </logging>
     <useViaHeader>1</useViaHeader>
@@ -13,7 +13,7 @@
     <forwardedForHandling>delete</forwardedForHandling>
     <cache>
       <local>
-        <enabled>1</enabled>
+        <enabled>0</enabled>
         <cache_mem>256</cache_mem>
       </local>
     </cache>
@@ -30,9 +30,7 @@
     <sslcrtd_children>32</sslcrtd_children>
     <addACLforInterfaceSubnets>1</addACLforInterfaceSubnets>
     <icap>
-      <enable>1</enable>
-      <SendClientIP>1</SendClientIP>
-      <EnablePreview>1</EnablePreview>
+      <enable>0</enable>
     </icap>
   </forward>
 </proxy>

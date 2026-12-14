@@ -3,30 +3,37 @@
 //! Fail-open fallback profile (design 13.3): every file the host needs to
 //! take over routing when the VM fails, pre-rendered from the desired
 //! configuration and the latest guest lease snapshot, with SHA-256
-//! checksums and the ordered activation and deactivation steps the
-//! privileged helper executes (`FallbackActivate{profile_id}` /
-//! `FallbackDeactivate`). The controller regenerates it on every config
-//! apply and every 60 s; an unchanged input renders a byte-identical
-//! profile with the same `profile_id`.
+//! checksums. The files use the profile-directory layout that
+//! `vopnsense-privileged` validates and applies
+//! (`FallbackActivate{profile_id}` / `FallbackDeactivate`, see
+//! [`crate::helper_profile`]). The helper's order is fixed; the
+//! [`ActivationStep`] / [`DeactivationStep`] lists describe it for the
+//! controller, the GUI and the tests. The controller regenerates the
+//! profile on every config apply and every 60 s; an unchanged input
+//! renders a byte-identical profile with the same `profile_id`.
 //!
 //! The profile contains no secret: the PPPoE password is referenced by its
-//! [`SecretRef`] and written by the helper to a root-only tmpfs file at
-//! activation.
+//! [`SecretRef`]; the controller writes it into the profile directory
+//! (`pppoe.secret`, 0600) with
+//! [`crate::sys::ProfileStore::write_pppoe_secret`] before activation.
 
 use crate::dnsmasq::render_dnsmasq;
 use crate::error::{NetworkError, Result};
 use crate::files::{RenderedFile, manifest, sha256_hex};
-use crate::host_topology::HostTopology;
+use crate::helper_profile::{
+    BRIDGE_NFT_FILE, BRIDGE_RESTORE_NFT_FILE, EXPORTED_LEASES_FILE, HelperProfile, NFT_FILE, PPPOE_SECRET_FILE, PROFILE_JSON,
+    helper_profile, map_networkd,
+};
 use crate::lan::render_lan_networkd;
 use crate::model::{
-    BR_LAN, BR_WAN, DNSMASQ_CONF_PATH, DNSMASQ_LEASEFILE, DNSMASQ_UNIT, HostNics, PPP_PEER_NAME, PPP_SECRET_OPTS_PATH,
-    PPP_UNIT, TAP_LAN, TAP_WAN, protected_nets, wan_ifaces,
+    BR_LAN, BR_WAN, DNSMASQ_CONF_PATH, DNSMASQ_LEASEFILE, DNSMASQ_PIDFILE, DNSMASQ_UNIT, HostNics, PPP_OPTIONS_PATH, PPP_UNIT,
+    protected_nets, wan_ifaces,
 };
 use crate::nft::{NftFamily, NftTable, TABLE_FALLBACK, bridge_table, bridge_table_fallback, fallback_table};
 use crate::sysctl::{SysctlSetting, fallback_activation, fallback_deactivation, fallback_sysctl_limitations};
-use crate::wan::{render_ppp_peer, render_wan_networkd, wan_identity};
+use crate::wan::{render_wan_networkd, wan_identity};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use vop_contracts::guest::Leases;
@@ -149,10 +156,12 @@ pub enum ActivationStep {
         /// announced by the helper once assigned).
         addrs: Vec<IpAddr>,
     },
-    /// Write the PPPoE password (from the secret store) to a root-only
-    /// tmpfs file.
+    /// The controller resolves the secret and writes the password into the
+    /// profile directory before `FallbackActivate`
+    /// ([`crate::sys::ProfileStore::write_pppoe_secret`]); the helper reads
+    /// it and renders its root-only pppd options file.
     WritePppoeSecret {
-        /// Destination.
+        /// Destination, relative to the profile directory.
         path: PathBuf,
         /// Secret reference.
         secret: SecretRef,
@@ -182,7 +191,8 @@ pub enum DeactivationStep {
     StopUnit {
         /// Unit.
         unit: String,
-        /// Lease file to export before removal.
+        /// Where the helper exports the final leases, relative to the
+        /// profile directory (`dnsmasq.leases.final`).
         export_leases: Option<PathBuf>,
     },
     /// Remove files.
@@ -190,17 +200,13 @@ pub enum DeactivationStep {
         /// Absolute paths.
         paths: Vec<PathBuf>,
     },
-    /// Re-install the normal-topology files.
-    InstallFiles {
-        /// Profile-relative paths.
-        rel_paths: Vec<String>,
-    },
     /// Delete links created for the fallback.
     DeleteLinks {
         /// Interfaces.
         names: Vec<String>,
     },
-    /// Remove every address from the interfaces.
+    /// Remove the gateway addresses added at activation from these
+    /// interfaces.
     FlushAddresses {
         /// Interfaces.
         ifaces: Vec<String>,
@@ -212,11 +218,6 @@ pub enum DeactivationStep {
     },
     /// `networkctl reload`.
     ReloadNetworkd,
-    /// `networkctl reconfigure <ifaces>`.
-    Reconfigure {
-        /// Interfaces.
-        ifaces: Vec<String>,
-    },
     /// Restore the values recorded by [`ActivationStep::CaptureSysctls`]
     /// for each key of `defaults`, in this order. `defaults` (value `0`)
     /// is used only for a key without a recorded value (capture lost, e.g.
@@ -242,7 +243,11 @@ pub struct FallbackProfile {
     pub revision: RevisionId,
     /// Render time.
     pub generated_at: UtcTimestamp,
-    /// Every file (networkd, dnsmasq, ppp, nft, restore copies).
+    /// `profile.json` as the helper reads it (also in [`Self::files`]).
+    pub helper: HelperProfile,
+    /// Every file of the profile directory at its helper-layout path
+    /// (`profile.json`, nft rulesets, dnsmasq, networkd drop-ins and VLAN
+    /// files).
     pub files: Vec<RenderedFile>,
     /// `rel_path -> sha256`.
     pub checksums: BTreeMap<String, String>,
@@ -317,23 +322,26 @@ pub fn render_fallback_profile(cfg: &DesiredConfig, leases: &Leases, ctx: &Fallb
     let lan_mac = ctx.guest_lan_mac;
     let wan = wan_ifaces(cfg);
     let nets = protected_nets(cfg);
+    // The role NICs must be known: the normal bridge table restored at
+    // deactivation names them.
+    let _ = HostNics::new(ctx.nics.wan.clone(), ctx.nics.lan.clone())?;
+    if cfg.interfaces.wan.is_none() || cfg.interfaces.lan.is_none() {
+        return Err(NetworkError::MissingRole(if cfg.interfaces.wan.is_none() { "wan" } else { "lan" }));
+    }
     let mut limitations: Vec<String> = vec![
         "inspection (network and payload IDS/IPS, TLS inspection, antivirus, proxy, cache) is absent while failed open".into(),
         "explicit-proxy clients may be unavailable until the proxy returns (Q89-A)".into(),
         "existing connections may reset on entry and exit".into(),
     ];
 
-    // Normal topology (restored at deactivation).
-    let topology = HostTopology::from_config(cfg, &ctx.nics)?.render()?;
-    let normal_names: BTreeSet<String> = topology.networkd.iter().map(|f| f.file_name().to_owned()).collect();
-
-    // Fallback networkd files.
+    // networkd: bridge drop-ins and VLAN/PPPoE link files.
     let id = wan_identity(cfg, leases, wan_mac);
     push_unique(&mut limitations, id.limitations.clone());
     let mut lim = Vec::new();
-    let mut networkd = render_wan_networkd(cfg, &id, wan_mac, &mut lim)?;
-    networkd.extend(render_lan_networkd(cfg, lan_mac, &mut lim)?);
+    let mut rendered = render_wan_networkd(cfg, &id, wan_mac, &mut lim)?;
+    rendered.extend(render_lan_networkd(cfg, lan_mac, &mut lim)?);
     push_unique(&mut limitations, lim);
+    let networkd = map_networkd(&rendered)?;
     if nets.iter().any(|n| matches!(n.net.v6.as_ref().map(|v| &v.addressing), Some(V6Addressing::Track { .. }))) {
         push_unique(
             &mut limitations,
@@ -344,7 +352,6 @@ pub fn render_fallback_profile(cfg: &DesiredConfig, leases: &Leases, ctx: &Fallb
 
     let dns = render_dnsmasq(cfg, leases, ctx.now)?;
     push_unique(&mut limitations, dns.limitations.clone());
-    let peer = render_ppp_peer(cfg)?;
 
     // nft.
     let bridge_fb = bridge_table_fallback()?;
@@ -352,98 +359,91 @@ pub fn render_fallback_profile(cfg: &DesiredConfig, leases: &Leases, ctx: &Fallb
     let fb_remove = NftTable::removal(NftFamily::Inet, TABLE_FALLBACK)?;
     let bridge_normal = bridge_table(&ctx.nics, ctx.probe_port.as_deref())?;
 
-    let mut files: Vec<RenderedFile> = networkd.clone();
-    files.push(dns.conf.clone());
-    files.push(dns.leases.clone());
-    files.extend(peer.iter().cloned());
-    files.push(nft_file("nft/activate-10-bridge.nft", &bridge_fb));
-    files.push(nft_file("nft/activate-20-fallback.nft", &fb));
-    files.push(nft_file("nft/deactivate-10-fallback.nft", &fb_remove));
-    files.push(nft_file("nft/deactivate-20-bridge.nft", &bridge_normal));
-    let restore: Vec<RenderedFile> = topology
-        .networkd
-        .iter()
-        .map(|f| RenderedFile { rel_path: format!("restore/{}", f.rel_path), ..f.clone() })
-        .collect();
-    files.extend(restore.iter().cloned());
-
-    // Activation steps.
-    let mut install: Vec<String> = networkd.iter().map(|f| f.rel_path.clone()).collect();
-    install.push(dns.conf.rel_path.clone());
-    install.push(dns.leases.rel_path.clone());
-    install.extend(peer.iter().map(|p| p.rel_path.clone()));
-    let mut reconf = vec![BR_WAN.to_owned(), BR_LAN.to_owned()];
-    push_unique(&mut reconf, nets.iter().map(|n| n.host_if.clone()));
-    push_unique(&mut reconf, [wan.link.clone()]);
+    // profile.json in the helper's schema.
     let sysctls = fallback_activation(cfg)?;
-    let mut activation = vec![
-        ActivationStep::DetachVmTaps { taps: vec![TAP_WAN.into(), TAP_LAN.into()] },
-        ActivationStep::LoadNft { tables: vec![bridge_fb, fb] },
+    let helper = helper_profile(cfg, wan_mac, lan_mac, sysctls.clone())?;
+    let mut helper_json =
+        serde_json::to_string_pretty(&helper).map_err(|e| NetworkError::invalid("profile.json", e.to_string()))?;
+    helper_json.push('\n');
+
+    let mut files: Vec<RenderedFile> = vec![
+        RenderedFile::new(PROFILE_JSON, None, 0o600, helper_json),
+        nft_file(NFT_FILE, &fb),
+        nft_file(BRIDGE_NFT_FILE, &bridge_fb),
+        nft_file(BRIDGE_RESTORE_NFT_FILE, &bridge_normal),
+        dns.conf.clone(),
+        dns.leases.clone(),
+    ];
+    files.extend(networkd.iter().cloned());
+
+    // Activation steps, in the helper's order (`FallbackActivate`).
+    let mut activation = Vec::new();
+    if let WanMode::Pppoe { secret, .. } = &cfg.wan.mode4 {
+        activation.push(ActivationStep::WritePppoeSecret { path: PathBuf::from(PPPOE_SECRET_FILE), secret: secret.clone() });
+    }
+    activation.extend([
         ActivationStep::CaptureSysctls { keys: sysctls.iter().map(|s| s.key.clone()).collect() },
-        ActivationStep::ApplySysctls { settings: sysctls },
-        ActivationStep::InstallFiles { rel_paths: install },
+        ActivationStep::DetachVmTaps { taps: helper.vm_taps.clone() },
+        ActivationStep::LoadNft { tables: vec![fb, bridge_fb] },
         ActivationStep::SetMac { iface: BR_WAN.into(), mac: wan_mac },
         ActivationStep::SetMac { iface: BR_LAN.into(), mac: lan_mac },
+        ActivationStep::InstallFiles { rel_paths: networkd.iter().map(|f| f.rel_path.clone()).collect() },
         ActivationStep::ReloadNetworkd,
-        ActivationStep::Reconfigure { ifaces: reconf.clone() },
-    ];
+    ]);
     let mut checks = vec![
         VerifyCheck::WanAddress { iface: wan.l3.clone() },
         VerifyCheck::UpstreamGateway { iface: wan.l3.clone() },
     ];
     for n in &nets {
-        let mut addrs: Vec<IpAddr> = n.net.gw4.into_iter().map(IpAddr::V4).collect();
-        if let Some(V6Addressing::Static { gateway, .. }) = n.net.v6.as_ref().map(|v| &v.addressing) {
-            addrs.push(IpAddr::V6(*gateway));
-        }
+        let addrs: Vec<IpAddr> =
+            helper.addresses.iter().filter(|a| a.iface == n.host_if).map(|a| a.cidr.addr()).collect();
         checks.extend(addrs.iter().map(|a| VerifyCheck::LanAddress { iface: n.host_if.clone(), addr: *a }));
         activation.push(ActivationStep::AnnounceGateway { iface: n.host_if.clone(), addrs });
     }
     activation.push(ActivationStep::StartUnit {
         unit: DNSMASQ_UNIT.into(),
-        argv: vec!["dnsmasq".into(), "--keep-in-foreground".into(), format!("--conf-file={DNSMASQ_CONF_PATH}")],
+        argv: vec![
+            "dnsmasq".into(),
+            "--keep-in-foreground".into(),
+            format!("--conf-file={DNSMASQ_CONF_PATH}"),
+            format!("--dhcp-leasefile={DNSMASQ_LEASEFILE}"),
+            format!("--pid-file={DNSMASQ_PIDFILE}"),
+        ],
     });
     checks.push(VerifyCheck::UnitActive { unit: DNSMASQ_UNIT.into() });
-    if let WanMode::Pppoe { secret, .. } = &cfg.wan.mode4 {
-        activation.push(ActivationStep::WritePppoeSecret { path: PathBuf::from(PPP_SECRET_OPTS_PATH), secret: secret.clone() });
+    if wan.pppoe {
         activation.push(ActivationStep::StartUnit {
             unit: PPP_UNIT.into(),
-            argv: vec!["pppd".into(), "call".into(), PPP_PEER_NAME.into(), "nodetach".into()],
+            argv: vec!["pppd".into(), "file".into(), PPP_OPTIONS_PATH.into(), "nodetach".into()],
         });
         checks.push(VerifyCheck::UnitActive { unit: PPP_UNIT.into() });
+    } else {
+        activation.push(ActivationStep::Reconfigure { ifaces: vec![BR_WAN.into()] });
     }
+    activation.push(ActivationStep::ApplySysctls { settings: sysctls });
     activation.push(ActivationStep::Verify { deadline_secs: VERIFY_DEADLINE_SECS, checks });
 
-    // Deactivation steps.
+    // Deactivation steps, in the helper's order (`FallbackDeactivate`).
     let mut deactivation = vec![DeactivationStep::StopUnit {
         unit: DNSMASQ_UNIT.into(),
-        export_leases: Some(PathBuf::from(DNSMASQ_LEASEFILE)),
+        export_leases: Some(PathBuf::from(EXPORTED_LEASES_FILE)),
     }];
-    let mut remove: Vec<PathBuf> = networkd
-        .iter()
-        .filter(|f| !normal_names.contains(f.file_name()))
-        .filter_map(|f| f.install_path.clone())
-        .collect();
     if wan.pppoe {
         deactivation.push(DeactivationStep::StopUnit { unit: PPP_UNIT.into(), export_leases: None });
-        remove.push(PathBuf::from(PPP_SECRET_OPTS_PATH));
     }
-    remove.extend(peer.iter().filter_map(|p| p.install_path.clone()));
-    remove.push(PathBuf::from(DNSMASQ_CONF_PATH));
-    remove.push(PathBuf::from(DNSMASQ_LEASEFILE));
-    deactivation.push(DeactivationStep::RemoveFiles { paths: remove });
-    deactivation.push(DeactivationStep::InstallFiles { rel_paths: restore.iter().map(|f| f.rel_path.clone()).collect() });
+    let mut addr_ifaces = Vec::new();
+    push_unique(&mut addr_ifaces, helper.addresses.iter().map(|a| a.iface.clone()));
+    deactivation.push(DeactivationStep::FlushAddresses { ifaces: addr_ifaces });
+    deactivation.push(DeactivationStep::RestoreMac { ifaces: vec![BR_WAN.into(), BR_LAN.into()] });
+    deactivation.push(DeactivationStep::RemoveFiles { paths: networkd.iter().filter_map(|f| f.install_path.clone()).collect() });
+    deactivation.push(DeactivationStep::ReloadNetworkd);
     let mut links: Vec<String> = nets.iter().filter(|n| n.vlan.is_some()).map(|n| n.host_if.clone()).collect();
     if wan.link != BR_WAN {
         links.push(wan.link.clone());
     }
     deactivation.push(DeactivationStep::DeleteLinks { names: links });
-    deactivation.push(DeactivationStep::FlushAddresses { ifaces: vec![BR_WAN.into(), BR_LAN.into()] });
-    deactivation.push(DeactivationStep::RestoreMac { ifaces: vec![BR_WAN.into(), BR_LAN.into()] });
-    deactivation.push(DeactivationStep::ReloadNetworkd);
-    deactivation.push(DeactivationStep::Reconfigure { ifaces: vec![BR_WAN.into(), BR_LAN.into()] });
-    deactivation.push(DeactivationStep::RevertSysctls { defaults: fallback_deactivation(cfg, &BTreeMap::new())? });
     deactivation.push(DeactivationStep::LoadNft { tables: vec![fb_remove, bridge_normal] });
+    deactivation.push(DeactivationStep::RevertSysctls { defaults: fallback_deactivation(cfg, &BTreeMap::new())? });
 
     let checksums: BTreeMap<String, String> = files.iter().map(|f| (f.rel_path.clone(), f.sha256())).collect();
     if checksums.len() != files.len() {
@@ -456,6 +456,7 @@ pub fn render_fallback_profile(cfg: &DesiredConfig, leases: &Leases, ctx: &Fallb
         profile_id,
         revision: cfg.revision,
         generated_at: ctx.now,
+        helper,
         files,
         checksums,
         manifest_sha256,
@@ -502,8 +503,22 @@ mod tests {
         }
         // Gateway identity: MACs and addresses.
         assert!(p.activation.contains(&ActivationStep::SetMac { iface: "br-lan".into(), mac: guest_lan_mac() }));
-        let br = UnitFile::parse(&p.file("networkd/90-vopnsense-br-lan.network").expect("br-lan").content).expect("parse");
+        let dropin = "networkd/90-vopnsense-br-lan.network.d/50-vopnsense-fallback.conf";
+        let br = UnitFile::parse(&p.file(dropin).expect("br-lan").content).expect("parse");
         assert_eq!(br.get("Link", "MACAddress"), Some("52:54:00:aa:00:02"));
+        assert!(br.sections_named("Match").is_empty(), "drop-ins never change the match");
+        // Helper layout: no competing bridge .network files.
+        assert!(p.file("networkd/90-vopnsense-br-lan.network").is_none());
+        assert!(p.file("networkd/90-vopnsense-fallback-br-lan.20.netdev").is_some());
+        let json: crate::helper_profile::HelperProfile =
+            serde_json::from_str(&p.file("profile.json").expect("profile.json").content).expect("helper json");
+        assert_eq!(json, p.helper);
+        assert_eq!(json.sysctls.first().map(|s| s.key.as_str()), Some("net.ipv4.ip_forward"));
+        for f in ["nftables.nft", "bridge.nft", "bridge-restore.nft", "dnsmasq.conf", "dnsmasq.leases"] {
+            assert!(p.file(f).is_some(), "{f}");
+        }
+        assert!(p.file("nftables.nft").expect("nft").content.contains("table inet vopnsense_fallback"));
+        assert!(!p.file("dnsmasq.conf").expect("conf").content.contains("leasefile"));
         // Secret-free.
         let json = serde_json::to_string(&p).expect("json");
         assert!(!json.contains("password"));
@@ -521,7 +536,7 @@ mod tests {
         // to the captured values (defaults are only a last resort).
         let cap = p.activation.iter().position(|s| matches!(s, ActivationStep::CaptureSysctls { .. })).expect("capture");
         let apply = p.activation.iter().position(|s| matches!(s, ActivationStep::ApplySysctls { .. })).expect("apply");
-        assert_eq!(cap + 1, apply);
+        assert!(cap < apply);
         let (ActivationStep::CaptureSysctls { keys }, ActivationStep::ApplySysctls { settings }) =
             (&p.activation[cap], &p.activation[apply])
         else {
@@ -538,26 +553,28 @@ mod tests {
         assert_eq!(&rev, keys, "every captured key is reverted");
         assert!(p.limitations.iter().any(|l| l == crate::sysctl::IPV6_FORWARDING_LIMITATION));
         // Taps match the virtualization crate's names.
-        assert_eq!(p.activation[0], ActivationStep::DetachVmTaps { taps: vec!["vop-wan".into(), "vop-lan".into()] });
+        assert_eq!(p.activation[1], ActivationStep::DetachVmTaps { taps: vec!["vop-wan".into(), "vop-lan".into()] });
         // Deactivation removes the VLAN devices and restores normal files.
         assert!(p.deactivation.contains(&DeactivationStep::DeleteLinks { names: vec!["br-lan.20".into(), "br-lan.30".into()] }));
-        let restore = p.files.iter().filter(|f| f.rel_path.starts_with("restore/")).count();
-        assert_eq!(restore, 8);
         assert!(p.manifest().lines().count() == p.files.len());
     }
 
     #[test]
     fn pppoe_and_static_profiles() {
         let p = render_fallback_profile(&pppoe(), &leases(), &ctx()).expect("pppoe");
-        assert!(p.file("ppp/vopnsense.peer").is_some());
+        assert!(p.file("networkd/90-vopnsense-fallback-vop-ppp0.network").is_some());
+        assert!(matches!(&p.helper.wan, crate::helper_profile::HelperWan::Pppoe { nic: Some(n), .. } if n == "br-wan.7"));
         assert!(p.activation.iter().any(|s| matches!(s, ActivationStep::WritePppoeSecret { secret, .. } if secret.as_str() == "wan-pppoe")));
         assert!(p.deactivation.contains(&DeactivationStep::DeleteLinks {
             names: vec!["br-lan.20".into(), "br-lan.30".into(), "br-wan.7".into()]
         }));
-        let fb = p.file("nft/activate-20-fallback.nft").expect("nft");
+        let fb = p.file("nftables.nft").expect("nft");
         assert!(fb.content.contains("maxseg size set rt mtu"));
         let s = render_fallback_profile(&static_wan(), &leases(), &ctx()).expect("static");
-        let br = UnitFile::parse(&s.file("networkd/90-vopnsense-br-wan.network").expect("br-wan").content).expect("p");
+        let br = UnitFile::parse(
+            &s.file("networkd/90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf").expect("br-wan").content,
+        )
+        .expect("p");
         assert_eq!(br.get("Link", "MACAddress"), Some("02:aa:bb:cc:dd:01"), "configured WAN MAC wins");
         assert!(s.activation.iter().any(|x| matches!(x, ActivationStep::AnnounceGateway { addrs, .. } if addrs.len() == 2)));
     }
@@ -574,6 +591,9 @@ mod tests {
         assert!(p.verify_checksums().is_err());
         let mut c = dual_stack();
         c.interfaces.wan = None;
+        assert!(render_fallback_profile(&c, &leases(), &ctx()).is_err());
+        let mut c = dual_stack();
+        c.interfaces.lan = None;
         assert!(render_fallback_profile(&c, &leases(), &ctx()).is_err());
     }
 }

@@ -229,10 +229,10 @@ with `cert_pem()` / `key_pem()`). PEM helpers are in `keys`
 
 ## Open issues
 
-- `scripts/client/Install-vOPNsenseCA.ps1` (outside this crate) spells the
-  marker `'PRIVATE KEY-----'` literally (line 329). Because of that,
-  `build_package` and guestd's `EnrollPageFile::decode_checked` refuse the
-  shipped script. The script should build the string from parts, e.g.
-  `$pkMarker = 'PRIVATE' + ' KEY-----'`. The full check
-  `export::tests::real_client_scripts_package_cleanly` is `#[ignore]`d
-  until then. Remove the ignore once the script is fixed.
+- Resolved: `scripts/client/Install-vOPNsenseCA.ps1` now builds the PEM
+  private-key marker from parts (`'PRIVATE' + ' KEY-----'`), so
+  `build_package` accepts the shipped scripts. The test
+  `export::tests::real_client_scripts_package_cleanly` reads the real
+  scripts from `scripts/client/` and runs in every test run (no longer
+  ignored); it fails if either script spells a `PRIVATE_KEY_MARKERS`
+  entry literally again.

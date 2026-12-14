@@ -72,6 +72,8 @@ pub struct FakeSuricata {
     pub stray_alerts: AtomicU64,
     /// Emit an eve `http` record when the server side closes.
     pub http_record: AtomicBool,
+    /// Tag alerts with two `vop_source` values (untrusted metadata).
+    pub ambiguous_metadata: AtomicBool,
 }
 
 impl FakeSuricata {
@@ -82,6 +84,7 @@ impl FakeSuricata {
             flow_end_delay_ms: AtomicU64::new(0),
             stray_alerts: AtomicU64::new(0),
             http_record: AtomicBool::new(false),
+            ambiguous_metadata: AtomicBool::new(false),
         })
     }
 
@@ -100,7 +103,8 @@ impl FakeSuricata {
             tokio::time::sleep(Duration::from_millis(5)).await;
             if self.stray_alerts.swap(0, Ordering::SeqCst) > 0 {
                 let k = FlowKey { client: "10.66.0.1:1".parse().unwrap(), server: "10.66.0.2:2".parse().unwrap() };
-                let _ = conn.write_all(format!("{}\n", alert_line(1, k, SID_SOFT, 1, Some(SOURCE))).as_bytes()).await;
+                let source = if self.ambiguous_metadata.load(Ordering::SeqCst) { format!("{SOURCE}\",\"x") } else { SOURCE.to_owned() };
+                let _ = conn.write_all(format!("{}\n", alert_line(1, k, SID_SOFT, 1, Some(&source))).as_bytes()).await;
             }
             let frames = self.mem.frames();
             let mut out = String::new();
@@ -139,7 +143,12 @@ impl FakeSuricata {
                     if hit && !st.alerted.contains(&sid) {
                         st.alerted.push(sid);
                         let k = if to_server { key } else { key.reversed() };
-                        out.push_str(&alert_line(st.id, k, sid, 1, Some(SOURCE)));
+                        let source = if self.ambiguous_metadata.load(Ordering::SeqCst) {
+                            format!("{SOURCE}\",\"other-source")
+                        } else {
+                            SOURCE.to_owned()
+                        };
+                        out.push_str(&alert_line(st.id, k, sid, 1, Some(&source)));
                         out.push('\n');
                     }
                 }

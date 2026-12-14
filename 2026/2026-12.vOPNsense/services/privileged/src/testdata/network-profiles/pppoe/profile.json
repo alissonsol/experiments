@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "vm_taps": [
+    "vop-wan",
+    "vop-lan"
+  ],
+  "bridge_macs": [
+    {
+      "iface": "br-wan",
+      "mac": "52:54:00:aa:00:01"
+    },
+    {
+      "iface": "br-lan",
+      "mac": "52:54:00:aa:00:02"
+    }
+  ],
+  "addresses": [
+    {
+      "iface": "br-lan",
+      "cidr": "192.168.1.1/24"
+    },
+    {
+      "iface": "br-lan.20",
+      "cidr": "192.168.20.1/24"
+    },
+    {
+      "iface": "br-lan.30",
+      "cidr": "192.168.30.1/24"
+    }
+  ],
+  "announce": [
+    {
+      "iface": "br-lan",
+      "ip": "192.168.1.1",
+      "mac": "52:54:00:aa:00:02"
+    },
+    {
+      "iface": "br-lan.20",
+      "ip": "192.168.20.1",
+      "mac": "52:54:00:aa:00:02"
+    },
+    {
+      "iface": "br-lan.30",
+      "ip": "192.168.30.1",
+      "mac": "52:54:00:aa:00:02"
+    }
+  ],
+  "wan": {
+    "mode": "pppoe",
+    "user": "user@isp.example",
+    "mtu": 1492,
+    "nic": "br-wan.7",
+    "service": "internet"
+  },
+  "sysctls": [
+    {
+      "key": "net.ipv4.ip_forward",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-wan.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-wan.7.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.20.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.30.forwarding",
+      "value": "1"
+    }
+  ]
+}

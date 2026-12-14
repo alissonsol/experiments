@@ -15,6 +15,7 @@
 //! the zone leaks to upstream resolvers.
 
 use crate::error::ProxyError;
+use crate::guest_files::GuestFileWrite;
 use crate::topology::FirewallTopology;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -163,10 +164,31 @@ pub fn render_unbound_views(overrides: &[HostOverride]) -> Result<String, ProxyE
     Ok(out)
 }
 
+/// The rendered views as a ready guest file write for
+/// [`UNBOUND_INCLUDE_PATH`].
+pub fn unbound_overrides_file(overrides: &[HostOverride]) -> Result<GuestFileWrite, ProxyError> {
+    Ok(GuestFileWrite::new(
+        UNBOUND_INCLUDE_PATH,
+        render_unbound_views(overrides)?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::topology::tests::topo;
+
+    #[test]
+    fn overrides_file_targets_the_unbound_include() {
+        let t = topo();
+        let o = probe_overrides(&t, "enroll-probe.vopnsense.internal").expect("p");
+        let f = unbound_overrides_file(&o).expect("file");
+        assert_eq!(f.path, UNBOUND_INCLUDE_PATH);
+        assert_eq!(f.content, render_unbound_views(&o).expect("r"));
+        let mut bad = o.clone();
+        bad[0].fqdn = "bad host".into();
+        assert!(unbound_overrides_file(&bad).is_err());
+    }
 
     #[test]
     fn probe_and_page_overrides() {

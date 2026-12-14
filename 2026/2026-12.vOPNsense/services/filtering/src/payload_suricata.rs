@@ -504,6 +504,28 @@ alert http any any -> any any (msg:"E"; content:"e"; sid:5; rev:1;)
     }
 
     #[test]
+    fn every_payload_rule_has_one_vop_source_and_action() {
+        // Pre-tagged rules, several metadata options and rules without
+        // metadata all end up with exactly one pair of each.
+        let text = r#"alert http any any -> any any (msg:"A"; content:"a"; metadata:vop_action drop, vop_source et_open; metadata:vop_source x, other y; sid:1; rev:1;)
+alert http any any -> any any (msg:"B"; content:"b"; sid:2; rev:1;)
+alert http any any -> any any (msg:"C"; content:"c"; metadata:VOP_ACTION drop; sid:3; rev:1;)
+alert http any any -> any any (msg:"D"; content:"d"; sid:4; rev:1; metadata:a b;)
+"#;
+        let f = parse_rules(text, "local.rules");
+        let inv = Inventory::from_rule_files(std::slice::from_ref(&f), ts());
+        let d = decide_all(&inv, &[], PolicyContext { mode: IdsMode::Ips, scope: PolicyScope::Payload }, &BTreeSet::new());
+        let out = render_payload_rules(&inv, &d, &f.rules);
+        assert_eq!(out.included, 4);
+        crate::guest_files::check_payload_rule_metadata(&out.text).expect("exactly one vop_source and vop_action");
+        let back = parse_rules(&out.text, PAYLOAD_RULES_FILE);
+        assert_eq!(back.rules.len(), 4);
+        for (_, r) in &back.rules {
+            assert_eq!(r.metadata.iter().filter(|(k, _)| k.to_ascii_lowercase().starts_with("vop_")).count(), 2, "sid {}", r.sid);
+        }
+    }
+
+    #[test]
     fn forged_vop_metadata_is_stripped() {
         // An unapproved rule pre-tagged `vop_action drop` renders as alert only.
         let text = r#"alert http any any -> any any (msg:"F"; content:"f"; metadata:vop_action drop, vop_source et_open; sid:42; rev:1;)

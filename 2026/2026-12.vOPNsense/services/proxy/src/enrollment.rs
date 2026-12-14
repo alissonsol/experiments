@@ -256,18 +256,25 @@ pub struct GuestCommand {
     pub args: Vec<String>,
 }
 
-/// `squidclient` binary in the guest.
-pub const SQUIDCLIENT: &str = "/usr/local/sbin/squidclient";
+/// `squidclient` binary in the guest (the FreeBSD squid package installs
+/// it in `bin/`, the same path as `vop_cache::admin::SQUIDCLIENT`).
+pub const SQUIDCLIENT: &str = "/usr/local/bin/squidclient";
 /// `pfctl` binary in the guest.
 pub const PFCTL: &str = "/sbin/pfctl";
 
-/// `squidclient -h 127.0.0.1 mgr:active_requests`.
+/// `squidclient -h 127.0.0.1 -p 3128 -T 30 mgr:active_requests`, against
+/// the loopback manager port of the include
+/// ([`crate::squid_conf::MANAGER_PORT`]).
 pub fn active_requests_command() -> GuestCommand {
     GuestCommand {
         program: SQUIDCLIENT.into(),
         args: vec![
             "-h".into(),
             "127.0.0.1".into(),
+            "-p".into(),
+            crate::squid_conf::MANAGER_PORT.to_string(),
+            "-T".into(),
+            "30".into(),
             "mgr:active_requests".into(),
         ],
     }

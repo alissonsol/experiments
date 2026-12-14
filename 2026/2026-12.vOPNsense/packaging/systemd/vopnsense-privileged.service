@@ -1,0 +1,58 @@
+# Requirements: APP-002, APP-005, FAIL-003, FAIL-004, NET-010
+# vOPNsense privileged helper (design 4.2, 8). Root, sandboxed; it executes
+# only the closed, typed operation list of vop_contracts::privileged::PrivOp
+# with fixed argv. Socket-activated from vopnsense-privileged.socket.
+# The installer adds a drop-in (50-vopnsense-runtime-root.conf) that makes the
+# operator-selected runtime root writable.
+[Unit]
+Description=vOPNsense privileged helper
+Documentation=file:///opt/vopnsense/current/packaging/README.md
+Requires=vopnsense-privileged.socket
+After=vopnsense-privileged.socket vopnsense-boot-guard.service local-fs.target
+ConditionPathExists=/etc/vopnsense/approval.key
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/opt/vopnsense/current/bin/vopnsense-privileged --state-dir /var/lib/vopnsense --approval-key /etc/vopnsense/approval.key
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=45
+KillMode=mixed
+# Private runtime directory for fallback dnsmasq/pppd files
+# (/run/vopnsense-privileged/fallback, root 0700).
+RuntimeDirectory=vopnsense-privileged
+RuntimeDirectoryMode=0700
+UMask=0077
+
+# Sandbox: the root file system is read-only except for the files the closed
+# operation list manages. "-" marks paths that may be absent on a host.
+# Design 4.2 list:
+ProtectSystem=strict
+ReadWritePaths=/etc/systemd/network /etc/vopnsense /run/vopnsense /var/lib/vopnsense /etc/nftables.d
+ReadWritePaths=-/etc/NetworkManager/conf.d
+# Additions (recorded in packaging/README.md, "Deviations"):
+#  /opt/vopnsense            InstallRelease (releases/<id>, current symlink)
+#  /etc/systemd/system       runtime-root sandbox drop-ins of both services
+#  NetworkManager/system-connections, /etc/netplan
+#                            RestoreHostNetwork writes the captured originals
+#                            back (NET-010); never written otherwise
+#  /etc/ppp                  FallbackActivate PPPoE peer file (peers/vopnsense)
+ReadWritePaths=/opt/vopnsense /etc/systemd/system
+ReadWritePaths=-/etc/NetworkManager/system-connections -/etc/netplan -/etc/ppp
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6 AF_PACKET
+# CAP_NET_RAW in addition to the design 4.2 list: the fail-open path sends
+# gratuitous ARP / unsolicited NA frames on AF_PACKET sockets.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL

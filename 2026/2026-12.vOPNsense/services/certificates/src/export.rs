@@ -883,13 +883,11 @@ mod tests {
         ensure_public(REMOVE_SCRIPT, &s.remove).expect("remove script is public");
     }
 
-    /// Full check: the shipped scripts must pass `build_package` (and with
-    /// it guestd's enroll-page check). Ignored until
-    /// `scripts/client/Install-vOPNsenseCA.ps1` (outside this crate) stops
-    /// spelling the `PRIVATE KEY-----` marker literally; see the crate
-    /// README "Open issues". Run with `cargo test -- --ignored`.
+    /// Full check: the shipped scripts in `scripts/client/` must pass
+    /// `build_package` (and with it guestd's enroll-page check, which uses
+    /// the same `PRIVATE_KEY_MARKERS`). Guards against a regression such as
+    /// the literal `PRIVATE KEY-----` marker the install script once had.
     #[test]
-    #[ignore = "blocked: Install-vOPNsenseCA.ps1 contains the literal PEM private-key marker"]
     fn real_client_scripts_package_cleanly() {
         let Some(dir) = real_scripts_dir() else {
             return;
@@ -908,6 +906,10 @@ mod tests {
             scripts: &s,
         };
         build_package(&req, OffsetDateTime::now_utc()).expect("package with the real scripts");
+        for marker in vop_contracts::guest::PRIVATE_KEY_MARKERS {
+            assert!(!String::from_utf8_lossy(&s.install).contains(marker), "install script spells {marker:?} literally");
+            assert!(!String::from_utf8_lossy(&s.remove).contains(marker), "remove script spells {marker:?} literally");
+        }
     }
 
     #[test]

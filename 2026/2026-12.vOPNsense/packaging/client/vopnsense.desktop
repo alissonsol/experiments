@@ -1,0 +1,15 @@
+# Requirements: GUI-001, DEV-006, APP-003
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=vOPNsense
+GenericName=Firewall Appliance Administration
+Comment=Administer the vOPNsense appliance (native GUI; the browser GUI is offered too)
+Exec=/opt/vopnsense/current/bin/vopnsensectl open-gui --native
+TryExec=/opt/vopnsense/current/bin/vopnsensectl
+Icon=security-high
+Terminal=false
+Categories=System;Security;
+Keywords=firewall;opnsense;proxy;ids;
+StartupNotify=true
+StartupWMClass=vopnsense-native

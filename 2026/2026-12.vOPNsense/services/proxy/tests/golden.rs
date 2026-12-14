@@ -158,7 +158,7 @@ fn check_squid_semantics(conf: &str) {
         for tok in l.split_whitespace().skip(2) {
             let name = tok.trim_start_matches('!');
             assert!(
-                name == "all" || defined.contains(&name),
+                ["all", "localhost", "manager"].contains(&name) || defined.contains(&name),
                 "undefined acl {name} in {l}"
             );
         }
@@ -219,6 +219,8 @@ struct Req<'a> {
     /// CONNECT of an intercepted TLS connection).
     host: Option<&'a str>,
     dst: IpAddr,
+    /// A cache manager request (Squid's predefined `manager` ACL).
+    manager: bool,
 }
 
 fn in_net(ip: IpAddr, spec: &str) -> bool {
@@ -243,8 +245,12 @@ fn http_access(conf: &str, r: &Req) -> Option<(bool, String)> {
             .extend(t.filter(|v| !v.starts_with('-')));
     }
     let matches = |name: &str| -> bool {
-        if name == "all" {
-            return true;
+        match name {
+            "all" => return true,
+            // Squid's predefined ACLs.
+            "localhost" => return r.src.is_loopback(),
+            "manager" => return r.manager,
+            _ => {}
         }
         let (ty, vals) = acls
             .get(name)
@@ -313,14 +319,17 @@ fn squid_http_access_semantics() {
     let client: IpAddr = "192.168.1.10".parse().expect("a");
     let gw: IpAddr = "192.168.1.1".parse().expect("a");
     let origin: IpAddr = "93.184.216.34".parse().expect("a");
+    // Intercepted connections: Squid reports the NAT original destination
+    // (address and port 80/443) as localip/localport.
     let base = Req {
         src: client,
         enrolled: true,
-        localport: 3129,
+        localport: 80,
         localip: origin,
         method: "GET",
         host: Some("example.org"),
         dst: origin,
+        manager: false,
     };
     let verdict = |r: &Req| http_access(&conf, r).expect("some rule matches");
 
@@ -356,7 +365,7 @@ fn squid_http_access_semantics() {
     // only the original destination (gateway IP), no host name.
     let probe_connect = Req {
         enrolled: false,
-        localport: 3130,
+        localport: 443,
         localip: gw,
         method: "CONNECT",
         host: None,
@@ -365,6 +374,12 @@ fn squid_http_access_semantics() {
     };
     let (ok, rule) = verdict(&probe_connect);
     assert!(ok, "probe CONNECT denied by {rule}");
+    // Also if the qualified Squid reports the listening port [FG-04].
+    let probe_listen_port = Req {
+        localport: 3130,
+        ..probe_connect
+    };
+    assert!(verdict(&probe_listen_port).0);
     assert!(
         rule.contains("vop_probe_dst"),
         "address-based allow: {rule}"
@@ -401,6 +416,61 @@ fn squid_http_access_semantics() {
             "{d}"
         );
     }
+
+    // Cache manager and PURGE from the guest itself pass before the identity
+    // and loop guards (loopback is neither enrolled nor outside vop_loop).
+    let local = Req {
+        src: "127.0.0.1".parse().expect("a"),
+        enrolled: false,
+        localport: 3128,
+        localip: "127.0.0.1".parse().expect("a"),
+        dst: "127.0.0.1".parse().expect("a"),
+        host: Some("127.0.0.1"),
+        ..base
+    };
+    let mgr = Req {
+        manager: true,
+        ..local
+    };
+    assert_eq!(
+        verdict(&mgr),
+        (true, "http_access allow localhost manager".to_owned())
+    );
+    let purge = Req {
+        method: "PURGE",
+        host: Some("example.org"),
+        dst: origin,
+        ..local
+    };
+    assert_eq!(
+        verdict(&purge),
+        (true, "http_access allow localhost vop_purge".to_owned())
+    );
+    // Any other source gets neither, enrolled or not.
+    let client_purge = Req {
+        method: "PURGE",
+        ..base
+    };
+    assert_eq!(
+        verdict(&client_purge),
+        (false, "http_access deny vop_purge".to_owned())
+    );
+    let client_mgr = Req {
+        manager: true,
+        ..base
+    };
+    assert_eq!(
+        verdict(&client_mgr),
+        (false, "http_access deny manager".to_owned())
+    );
+    // Other loopback requests are still refused.
+    assert!(
+        !verdict(&Req {
+            manager: false,
+            ..local
+        })
+        .0
+    );
 
     // Without the interface-subnet ACL nothing would allow enrolled clients.
     let no_subnets = format!("{include}http_access deny all\n");

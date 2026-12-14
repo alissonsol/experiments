@@ -13,8 +13,26 @@
 //!   (`OPNsense/proxy`) as an [`XmlSection`].
 //! * [`Txid`] and [`VopAccessLine`] parse the two transaction-id variants
 //!   and the `logformat vop` access-log lines.
+//! * [`check_effective_config`] checks the effective Squid configuration
+//!   (`squid -k parse` output) for the conflicts with os-squid's own
+//!   template that the include cannot rule out by itself ([FG-03]).
+//!
+//! Include layout (one canonical location per file, each loaded once):
+//! os-squid loads [`INCLUDE_PATH`] through its `pre-auth/*.conf` glob, and
+//! the include loads the cache include of `vop-cache`
+//! ([`CACHE_INCLUDE_PATH`], outside the `pre-auth/` and `post-auth/` globs)
+//! once, as its last line. The cache include references the `vop_enrolled`
+//! helper defined here, so it must come after this file.
+//!
+//! `logformat vop` (design 18.5, corrected): field 14 is `%<sh` (reply
+//! header bytes sent to the client), not `%>bs`. Squid's logformat has
+//! `%<bs` (body bytes received from the next hop) but no `%>bs` code;
+//! Squid refuses unknown `%` codes at parse time, so the design's line
+//! would stop Squid. The body bytes sent to the client are derived as
+//! `%<st - %<sh` ([`VopAccessLine::body_to_client`]).
 
 use crate::error::ProxyError;
+use crate::guest_files::GuestFileWrite;
 use crate::topology::{FirewallTopology, iface_token_ok};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -30,10 +48,29 @@ pub const INCLUDE_TEMPLATE: &str =
 pub const INCLUDE_PATH: &str = "/usr/local/etc/squid/pre-auth/50-vopnsense.conf";
 /// Guest path of the SNI no-inspection regex list.
 pub const NOINSPECT_SNI_PATH: &str = "/usr/local/etc/squid/vop_noinspect_sni.txt";
-/// Guest path of the cache include rendered by `vop-cache`.
+/// Guest path of the cache include rendered by `vop-cache`
+/// (`vop_cache::squid_cache_conf::CONF_PATH`). This is its only location:
+/// it lies outside the directories os-squid includes by glob
+/// ([`SQUID_GLOB_DIRS`]), so the `include` line at the end of
+/// [`INCLUDE_PATH`] is the only place that loads it.
 pub const CACHE_INCLUDE_PATH: &str = "/usr/local/etc/squid/vop_cache.conf";
-/// Squid external ACL helper (`vop-guestd aclhelper enrolled`).
+/// Directories whose `*.conf` files os-squid includes by glob.
+pub const SQUID_GLOB_DIRS: [&str; 2] = [
+    "/usr/local/etc/squid/pre-auth/",
+    "/usr/local/etc/squid/post-auth/",
+];
+/// Squid external ACL helper binary (`vop-guestd aclhelper vop_enrolled`).
 pub const ACL_HELPER_PATH: &str = "/usr/local/vopnsense/bin/vop-guestd";
+/// Helper name passed to `vop-guestd aclhelper`; guestd's `helper_tables`
+/// maps it to the tables `vop_enrolled4` and `vop_enrolled6`.
+pub const ENROLLED_HELPER: &str = "vop_enrolled";
+/// `concurrency=` of the external ACL helper. guestd's aclhelper speaks
+/// the concurrent protocol (`<channel-id> %SRC` in, `<channel-id> OK|ERR`
+/// out), the same value as `vop_cache::squid_cache_conf::HELPER_CONCURRENCY`.
+pub const HELPER_CONCURRENCY: u32 = 50;
+/// Non-intercept loopback port for the cache manager and PURGE
+/// (`vop_cache::admin::DEFAULT_MANAGER_PORT`, icapd `[squid] purge_addr`).
+pub const MANAGER_PORT: u16 = 3128;
 /// Access log written in `logformat vop`.
 pub const ACCESS_LOG_PATH: &str = "/var/log/squid/vop_access.log";
 /// `vop-icapd` port on loopback.
@@ -90,8 +127,12 @@ pub struct SquidIncludeParams {
     pub noinspect_sni_file: String,
     /// Probe host name.
     pub probe_host: String,
+    /// Transparent HTTP port (3129).
+    pub http_port: u16,
     /// Transparent HTTPS port (probe connections arrive here).
     pub https_port: u16,
+    /// Loopback cache manager / PURGE port (`http_port 127.0.0.1:<port>`).
+    pub manager_port: u16,
     /// Gateway addresses of every protected network. They are the NAT
     /// original destination (`localip`) of probe connections, which
     /// lets the probe's fake CONNECT pass before `deny !vop_enrolled`, and
@@ -109,6 +150,8 @@ pub struct SquidIncludeParams {
     /// Access log path.
     pub access_log: String,
     /// Cache include rendered by `vop-cache` (`None` = no include line).
+    /// When set it must be [`CACHE_INCLUDE_PATH`], its single canonical
+    /// location.
     pub cache_include: Option<String>,
 }
 
@@ -118,7 +161,9 @@ impl Default for SquidIncludeParams {
             helper_path: ACL_HELPER_PATH.into(),
             noinspect_sni_file: NOINSPECT_SNI_PATH.into(),
             probe_host: vop_domain::config::DEFAULT_PROBE_HOST.into(),
+            http_port: 3129,
             https_port: 3130,
+            manager_port: MANAGER_PORT,
             gateway_addrs: Vec::new(),
             tls_cafile: "/usr/local/share/certs/ca-root-nss.crt".into(),
             icapd_port: ICAPD_PORT,
@@ -140,6 +185,7 @@ impl SquidIncludeParams {
     ) -> SquidIncludeParams {
         SquidIncludeParams {
             probe_host: probe_host.to_owned(),
+            http_port: proxy.transparent_http_port,
             https_port: proxy.transparent_https_port,
             gateway_addrs: topo.gateway_addrs(),
             ..SquidIncludeParams::default()
@@ -158,6 +204,12 @@ impl SquidIncludeParams {
         }
         if let Some(c) = &self.cache_include {
             check_path("cache_include", c)?;
+            if c != CACHE_INCLUDE_PATH {
+                return Err(invalid(
+                    "cache_include",
+                    "the cache include has one canonical location (CACHE_INCLUDE_PATH)",
+                ));
+            }
         }
         if !is_valid_hostname(&self.probe_host) {
             return Err(invalid("probe_host", "not a host name"));
@@ -166,13 +218,21 @@ impl SquidIncludeParams {
             return Err(invalid("cicap_service", "not a service token"));
         }
         for (field, port) in [
+            ("http_port", self.http_port),
             ("https_port", self.https_port),
+            ("manager_port", self.manager_port),
             ("icapd_port", self.icapd_port),
             ("cicap_port", self.cicap_port),
         ] {
             if port == 0 {
                 return Err(invalid(field, "port 0"));
             }
+        }
+        if [80, 443, self.http_port, self.https_port].contains(&self.manager_port) {
+            return Err(invalid(
+                "manager_port",
+                "collides with an intercepted or intercept listening port",
+            ));
         }
         if self.icapd_port == self.cicap_port {
             return Err(invalid("icapd_port", "same port as c-icap"));
@@ -230,10 +290,33 @@ pub fn render_include(
     let gws: Vec<String> = gws.iter().map(ToString::to_string).collect();
     ctx.insert("has_gateways", &!gws.is_empty());
     ctx.insert("gateway_addrs", &gws);
+    ctx.insert("helper_concurrency", &HELPER_CONCURRENCY);
     ctx.insert("txid_variant", variant);
     ctx.insert("txid_log_code", log_code);
     tera.render("50-vopnsense.conf", &ctx)
         .map_err(|e| ProxyError::Template(e.to_string()))
+}
+
+/// The rendered include as a ready guest file write for [`INCLUDE_PATH`].
+pub fn include_file(
+    params: &SquidIncludeParams,
+    caps: &SquidCapabilities,
+) -> Result<GuestFileWrite, ProxyError> {
+    Ok(GuestFileWrite::new(
+        INCLUDE_PATH,
+        render_include(params, caps)?,
+    ))
+}
+
+/// The SNI regex list as a ready guest file write for [`NOINSPECT_SNI_PATH`].
+pub fn noinspect_sni_file(
+    regexes: &[String],
+    policy_version: &str,
+) -> Result<GuestFileWrite, ProxyError> {
+    Ok(GuestFileWrite::new(
+        NOINSPECT_SNI_PATH,
+        render_noinspect_sni(regexes, policy_version)?,
+    ))
 }
 
 /// Renders the SNI regex list file (one regex per line). An empty list
@@ -311,6 +394,17 @@ impl ProxyModelParams {
 
 /// `OPNsense/proxy` model body; `{name}` placeholders are replaced with
 /// validated values (digits, interface tokens, alphanumeric refid).
+///
+/// Ownership split with os-squid (single owner per directive):
+/// * `general/cache/local/enabled` is `0`: os-squid renders no `cache_dir`
+///   of its own; the only store is the one in `vop_cache.conf`
+///   (`vop-cache`). `cache_mem` still carries the memory cache size.
+/// * `general/logging/enable/storeLog` is `0`: `cache_store_log` is owned
+///   by `vop_cache.conf` (`daemon:/var/log/squid/store.log`).
+/// * `forward/icap/enable` is `0`: os-squid renders none of its own
+///   `icap_service`/`adaptation_access` lines; the include owns the
+///   complete `vop_*` ICAP chain (`icap_enable on`, preview, client IP),
+///   so nothing is adapted twice.
 const PROXY_MODEL_TEMPLATE: &str = "<proxy>
   <general>
     <enabled>1</enabled>
@@ -318,7 +412,7 @@ const PROXY_MODEL_TEMPLATE: &str = "<proxy>
     <logging>
       <enable>
         <accessLog>1</accessLog>
-        <storeLog>1</storeLog>
+        <storeLog>0</storeLog>
       </enable>
     </logging>
     <useViaHeader>1</useViaHeader>
@@ -326,7 +420,7 @@ const PROXY_MODEL_TEMPLATE: &str = "<proxy>
     <forwardedForHandling>delete</forwardedForHandling>
     <cache>
       <local>
-        <enabled>1</enabled>
+        <enabled>0</enabled>
         <cache_mem>{mem}</cache_mem>
       </local>
     </cache>
@@ -343,9 +437,7 @@ const PROXY_MODEL_TEMPLATE: &str = "<proxy>
     <sslcrtd_children>{children}</sslcrtd_children>
     <addACLforInterfaceSubnets>1</addACLforInterfaceSubnets>
     <icap>
-      <enable>1</enable>
-      <SendClientIP>1</SendClientIP>
-      <EnablePreview>1</EnablePreview>
+      <enable>0</enable>
     </icap>
   </forward>
 </proxy>
@@ -353,8 +445,10 @@ const PROXY_MODEL_TEMPLATE: &str = "<proxy>
 
 /// Renders the `OPNsense/proxy` section: forward proxy on the protected
 /// interfaces, explicit 3128, transparent HTTP 3129 and HTTPS 3130, SSL
-/// inspection with the inspection CA, ICAP on, local memory cache, access
-/// log on. Interfaces equal to `wan_key` or `mgmt_key` are rejected
+/// inspection with the inspection CA, memory cache size, access log on.
+/// os-squid's own ICAP services, on-disk cache and store log are disabled
+/// (see the model template above): the include and `vop_cache.conf` own
+/// them. Interfaces equal to `wan_key` or `mgmt_key` are rejected
 /// (PRX-002: no WAN proxy access).
 ///
 /// `addACLforInterfaceSubnets` is `1` **[FG-03]**: os-squid ends its
@@ -366,6 +460,10 @@ const PROXY_MODEL_TEMPLATE: &str = "<proxy>
 /// This section is the single owner of `sslcrtd_program` /
 /// `sslcrtd_children` (os-squid renders them with its plugin-initialised
 /// certificate database).
+///
+/// The field names follow os-squid and are unverified against OPNsense
+/// 26.7 **[FG-03]**; [`check_effective_config`] detects at run time when
+/// the rendered `squid.conf` does not honour the split.
 pub fn proxy_model_section(
     p: &ProxyModelParams,
     wan_key: &str,
@@ -500,8 +598,13 @@ impl Txid {
     }
 }
 
+/// The `logformat vop` field list after the transaction-id code; Squid
+/// knows `%<bs` and `%<sh`, but has no `%>bs` code (see the module
+/// documentation).
+pub const LOGFORMAT_TAIL: &str = "%<bs %<sh %err_code %ssl::bump_mode %Sh";
+
 /// One `logformat vop` access-log line:
-/// `%ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm "%ru" %mt <txid> %<bs %>bs %err_code %ssl::bump_mode %Sh`.
+/// `%ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm "%ru" %mt <txid> %<bs %<sh %err_code %ssl::bump_mode %Sh`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VopAccessLine {
     /// Timestamp in milliseconds since the epoch.
@@ -518,9 +621,9 @@ pub struct VopAccessLine {
     pub squid_status: String,
     /// HTTP status.
     pub http_status: u16,
-    /// Bytes sent to the client.
+    /// Bytes sent to the client, headers included (`%<st`).
     pub reply_bytes: u64,
-    /// Bytes received from the client.
+    /// Bytes received from the client, headers included (`%>st`).
     pub request_bytes: u64,
     /// Method.
     pub method: String,
@@ -530,6 +633,10 @@ pub struct VopAccessLine {
     pub mime: String,
     /// Raw transaction id field.
     pub txid: String,
+    /// Body bytes received from the next hop (`%<bs`; `None` for `-`).
+    pub origin_body_bytes: Option<u64>,
+    /// Reply header bytes sent to the client (`%<sh`; `None` for `-`).
+    pub reply_header_bytes: Option<u64>,
     /// Squid error code (`-` when none).
     pub err_code: String,
     /// SSL bump mode (`-`, `peek`, `splice`, `bump`).
@@ -594,6 +701,8 @@ impl VopAccessLine {
             url: f[9].clone(),
             mime: f[10].clone(),
             txid: f[11].clone(),
+            origin_body_bytes: opt_num(&f[12])?,
+            reply_header_bytes: opt_num(&f[13])?,
             err_code: f[14].clone(),
             bump_mode: f[15].clone(),
             hierarchy: f[16].clone(),
@@ -607,6 +716,14 @@ impl VopAccessLine {
         Txid::parse(variant, &self.txid).filter(|t| t.is_trusted_for(self.client, self.client_port))
     }
 
+    /// Body bytes sent to the client, `%<st - %<sh` (`None` when `%<sh`
+    /// was not logged). Includes any chunked transfer-coding framing
+    /// Squid added towards the client.
+    pub fn body_to_client(&self) -> Option<u64> {
+        self.reply_header_bytes
+            .map(|h| self.reply_bytes.saturating_sub(h))
+    }
+
     /// True when Squid recorded a client-side TLS accept failure
     /// (`ERR_SECURE_ACCEPT_FAIL`, design 15.3).
     pub fn is_tls_accept_failure(&self) -> bool {
@@ -617,6 +734,123 @@ impl VopAccessLine {
     pub fn is_spliced(&self) -> bool {
         self.bump_mode == "splice"
     }
+}
+
+/// A conflict between the include and the rest of the effective Squid
+/// configuration (os-squid's template, other includes) that the include
+/// cannot rule out by itself ([FG-03]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EffectiveSquidIssue {
+    /// The include is not part of the configuration (no
+    /// `external_acl_type vop_enrolled`): Squid runs without the identity
+    /// guard.
+    IncludeMissing,
+    /// The include is loaded more than once.
+    IncludeLoadedTwice {
+        /// Occurrences of `external_acl_type vop_enrolled`.
+        count: usize,
+    },
+    /// An `icap_service` other than the `vop_*` chain is configured (e.g.
+    /// os-squid's own `request_mod`/`response_mod`): double adaptation.
+    ForeignIcapService {
+        /// Service name.
+        name: String,
+    },
+    /// The last `icap_enable` is not `on` (a later directive switched the
+    /// inspection chain off).
+    IcapDisabled,
+    /// The manager port is bound more than once, or on a wildcard address
+    /// (it would collide with `http_port 127.0.0.1:<port>`).
+    ManagerPortConflict {
+        /// The conflicting `http_port` arguments.
+        line: String,
+    },
+    /// `logformat vop` is defined more than once (another include or the
+    /// os-squid template redefines the format the parsers rely on).
+    LogformatRedefined,
+}
+
+/// Directive text of an effective-configuration line: plain lines or
+/// `squid -k parse` diagnostics (`...| Processing: <directive>`).
+fn effective_directive(line: &str) -> Option<&str> {
+    let l = match line.find("Processing: ") {
+        Some(i) => &line[i + "Processing: ".len()..],
+        None => line,
+    };
+    let l = l.trim();
+    (!l.is_empty() && !l.starts_with('#')).then_some(l)
+}
+
+/// Checks the effective Squid configuration — `squid -k parse` output, or
+/// `squid.conf` with every include expanded in order — for conflicts with
+/// the include rendered from `params`. guestd runs it after every
+/// `configctl proxy reconfigure` together with
+/// `vop_cache::squid_cache_conf::check_effective_config`; any issue is an
+/// inspection configuration fault. An empty result means no conflict.
+pub fn check_effective_config(
+    effective: &str,
+    params: &SquidIncludeParams,
+) -> Vec<EffectiveSquidIssue> {
+    const OURS: [&str; 3] = ["vop_req", "vop_resp", "cicap_av"];
+    let mut issues = Vec::new();
+    let mut helper_defs = 0usize;
+    let mut foreign: Vec<String> = Vec::new();
+    let mut icap_on: Option<bool> = None;
+    let mut logformats = 0usize;
+    let manager = format!("127.0.0.1:{}", params.manager_port);
+    let port = params.manager_port.to_string();
+    let mut manager_binds = 0usize;
+    for line in effective.lines().filter_map(effective_directive) {
+        let mut it = line.split_whitespace();
+        let directive = it.next().unwrap_or_default();
+        let first = it.next().unwrap_or_default();
+        match directive {
+            "external_acl_type" if first == ENROLLED_HELPER => helper_defs += 1,
+            "icap_service" if !OURS.contains(&first) => foreign.push(first.to_owned()),
+            "icap_enable" => icap_on = Some(first == "on"),
+            "logformat" if first == "vop" => logformats += 1,
+            "http_port" => {
+                let wildcard = [
+                    port.clone(),
+                    format!("0.0.0.0:{port}"),
+                    format!("[::]:{port}"),
+                ];
+                if first == manager {
+                    manager_binds += 1;
+                    if manager_binds > 1 {
+                        issues.push(EffectiveSquidIssue::ManagerPortConflict {
+                            line: line.to_owned(),
+                        });
+                    }
+                } else if wildcard.contains(&first.to_owned()) {
+                    issues.push(EffectiveSquidIssue::ManagerPortConflict {
+                        line: line.to_owned(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    match helper_defs {
+        0 => issues.insert(0, EffectiveSquidIssue::IncludeMissing),
+        1 => {}
+        n => issues.insert(0, EffectiveSquidIssue::IncludeLoadedTwice { count: n }),
+    }
+    foreign.sort();
+    foreign.dedup();
+    issues.extend(
+        foreign
+            .into_iter()
+            .map(|name| EffectiveSquidIssue::ForeignIcapService { name }),
+    );
+    if icap_on != Some(true) {
+        issues.push(EffectiveSquidIssue::IcapDisabled);
+    }
+    if logformats > 1 {
+        issues.push(EffectiveSquidIssue::LogformatRedefined);
+    }
+    issues
 }
 
 #[cfg(test)]
@@ -653,7 +887,16 @@ mod tests {
         };
         let s = render_include(&params(), &caps).expect("render");
         for d in [
-            "external_acl_type vop_enrolled ttl=5 negative_ttl=5 children-max=16 %SRC /usr/local/vopnsense/bin/vop-guestd aclhelper enrolled",
+            "http_port 127.0.0.1:3128",
+            "external_acl_type vop_enrolled concurrency=50 ttl=5 negative_ttl=5 children-max=16 %SRC /usr/local/vopnsense/bin/vop-guestd aclhelper vop_enrolled",
+            "acl vop_purge method PURGE",
+            "acl vop_transparent localport 80 443 3129 3130",
+            "acl vop_tls_intercept localport 443 3130",
+            "http_access allow localhost manager",
+            "http_access allow localhost vop_purge",
+            "http_access deny manager",
+            "http_access deny vop_purge",
+            "adaptation_meta X-Vop-Orig-Dst \"%>la\" vop_transparent",
             "http_access deny !vop_enrolled",
             "ssl_bump peek step1",
             "ssl_bump splice vop_noinspect_sni",
@@ -691,6 +934,33 @@ mod tests {
         assert!(!s.contains("{{") && !s.contains("{%"));
         // order: deny !enrolled precedes the bump decision.
         let pos = |d: &str| s.find(d).expect("present");
+        // Localhost administration precedes the identity and loop guards.
+        for admin in [
+            "http_access allow localhost manager",
+            "http_access allow localhost vop_purge",
+            "http_access deny vop_purge",
+        ] {
+            assert!(
+                pos(admin) < pos("http_access deny !vop_enrolled"),
+                "{admin}"
+            );
+            assert!(pos(admin) < pos("http_access deny vop_loop"), "{admin}");
+        }
+        assert!(pos("acl vop_transparent") < pos("adaptation_meta X-Vop-Orig-Dst"));
+        // The original destination is sent only for intercepted ports.
+        let orig: Vec<&str> = s.lines().filter(|l| l.contains("X-Vop-Orig-Dst")).collect();
+        assert_eq!(orig.len(), 1);
+        assert!(orig[0].ends_with(" vop_transparent"));
+        assert!(
+            !s.contains("localport 3128"),
+            "explicit port is never transparent"
+        );
+        // The cache include is loaded exactly once, as the last directive.
+        assert_eq!(s.lines().filter(|l| l.starts_with("include ")).count(), 1);
+        assert_eq!(
+            s.lines().rfind(|l| !l.starts_with('#')),
+            Some("include /usr/local/etc/squid/vop_cache.conf")
+        );
         assert!(pos("http_access allow vop_tls_intercept") < pos("http_access deny !vop_enrolled"));
         // Non-enrolled clients are refused before the DNS-resolving loop guard.
         assert!(pos("http_access deny !vop_enrolled") < pos("http_access deny vop_loop"));
@@ -714,7 +984,9 @@ mod tests {
         assert!(s.contains("adaptation_meta X-Vop-Txid \"%>a-%>p-%master_xaction\""));
         assert!(!s.contains("request_header_add"));
         assert!(!s.contains("include /"));
-        assert!(s.contains(" %master_xaction %<bs"));
+        assert!(s.contains(" %master_xaction %<bs %<sh %err_code"));
+        assert!(!s.contains("%>bs"), "Squid has no %>bs logformat code");
+        assert!(s.contains(&format!(" %master_xaction {LOGFORMAT_TAIL}\n")));
         assert!(s.contains("request_header_access X-Vop-Txid deny all"));
     }
 
@@ -755,6 +1027,26 @@ mod tests {
             },
             SquidIncludeParams {
                 gateway_addrs: vec!["127.0.0.1".parse().expect("a")],
+                ..Default::default()
+            },
+            SquidIncludeParams {
+                cache_include: Some("/usr/local/etc/squid/pre-auth/60-vop_cache.conf".into()),
+                ..Default::default()
+            },
+            SquidIncludeParams {
+                manager_port: 3130,
+                ..Default::default()
+            },
+            SquidIncludeParams {
+                manager_port: 443,
+                ..Default::default()
+            },
+            SquidIncludeParams {
+                manager_port: 0,
+                ..Default::default()
+            },
+            SquidIncludeParams {
+                http_port: 0,
                 ..Default::default()
             },
             SquidIncludeParams {
@@ -818,7 +1110,14 @@ mod tests {
         ] {
             assert!(s.xml.contains(frag), "{frag}");
         }
-        assert!(s.xml.contains("<icap>\n      <enable>1</enable>"));
+        // os-squid's own ICAP, disk cache and store log are off (single owner).
+        assert!(
+            s.xml
+                .contains("<icap>\n      <enable>0</enable>\n    </icap>")
+        );
+        assert!(s.xml.contains("<local>\n        <enabled>0</enabled>"));
+        assert!(s.xml.contains("<storeLog>0</storeLog>"));
+        assert!(!s.xml.contains("RequestURL") && !s.xml.contains("ResponseURL"));
         let wan = ProxyModelParams {
             interfaces: vec!["wan".into()],
             ..p.clone()
@@ -961,7 +1260,7 @@ mod tests {
 
     #[test]
     fn access_lines() {
-        let l = "1765612800.123 192.168.1.10 51234 93.184.216.34 443 TCP_MISS/200 5120 380 GET \"https://example.org/a?b\" text/html 1765612800.120-3130-51234 4800 0 - bump HIER_DIRECT";
+        let l = "1765612800.123 192.168.1.10 51234 93.184.216.34 443 TCP_MISS/200 5120 380 GET \"https://example.org/a?b\" text/html 1765612800.120-3130-51234 4800 320 - bump HIER_DIRECT";
         let a = VopAccessLine::parse(l).expect("parse");
         assert_eq!(a.ts_ms, 1_765_612_800_123);
         assert_eq!(a.client, "192.168.1.10".parse::<IpAddr>().expect("a"));
@@ -970,11 +1269,15 @@ mod tests {
         assert_eq!(a.url, "https://example.org/a?b");
         assert!(!a.is_tls_accept_failure());
         assert!(!a.is_spliced());
+        assert_eq!(a.origin_body_bytes, Some(4800));
+        assert_eq!(a.reply_header_bytes, Some(320));
+        assert_eq!(a.body_to_client(), Some(4800));
         let f = "1765612801.000 192.168.1.10 51235 - - NONE_NONE/000 0 0 NONE \"error:transaction-end-before-headers\" - - - - ERR_SECURE_ACCEPT_FAIL bump HIER_NONE";
         let a = VopAccessLine::parse(f).expect("parse");
         assert!(a.is_tls_accept_failure());
         assert_eq!(a.server, None);
         assert_eq!(a.server_port, None);
+        assert_eq!((a.origin_body_bytes, a.body_to_client()), (None, None));
         let s = "1765612802.5 fd00::10 1 1.1.1.1 443 TCP_TUNNEL/200 10 10 CONNECT \"bank.example:443\" - - 0 0 - splice HIER_DIRECT";
         assert!(VopAccessLine::parse(s).expect("p").is_spliced());
         for bad in [
@@ -982,8 +1285,117 @@ mod tests {
             "a b c",
             "x.1 192.168.1.10 1 - - A/1 0 0 G \"u\" - - 0 0 - - H",
             "1.1 192.168.1.10 1 - - A/1 0 0 G \"u - - 0 0 - - H",
+            "1.1 192.168.1.10 1 - - A/1 0 0 G \"u\" - - x 0 - - H",
+            "1.1 192.168.1.10 1 - - A/1 0 0 G \"u\" - - 0 y - - H",
         ] {
             assert!(VopAccessLine::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn file_writes_target_the_canonical_paths() {
+        let f = include_file(&params(), &SquidCapabilities::default()).expect("f");
+        assert_eq!(f.path, INCLUDE_PATH);
+        assert!(f.path.starts_with(SQUID_GLOB_DIRS[0]));
+        assert!(
+            f.content
+                .ends_with("include /usr/local/etc/squid/vop_cache.conf\n")
+        );
+        let n = noinspect_sni_file(&[], "1").expect("n");
+        assert_eq!(n.path, NOINSPECT_SNI_PATH);
+        assert!(noinspect_sni_file(&["(".into()], "1").is_err());
+        assert!(
+            include_file(
+                &SquidIncludeParams {
+                    https_port: 0,
+                    ..params()
+                },
+                &SquidCapabilities::default()
+            )
+            .is_err()
+        );
+        // The cache include lies outside every glob-included directory, so
+        // the include line is the only place that loads it.
+        for d in SQUID_GLOB_DIRS {
+            assert!(!CACHE_INCLUDE_PATH.starts_with(d));
+        }
+        assert_eq!(ENROLLED_HELPER, "vop_enrolled");
+        assert!(vop_contracts::guest::validate_alias_name(ENROLLED_HELPER).is_ok());
+    }
+
+    fn effective(extra: &str) -> String {
+        let include = render_include(&params(), &SquidCapabilities::default()).expect("r");
+        format!("http_port 192.168.1.1:3128\nhttp_port 127.0.0.1:3129 intercept\n{include}{extra}")
+    }
+
+    #[test]
+    fn effective_config_clean() {
+        let p = params();
+        assert_eq!(check_effective_config(&effective(""), &p), vec![]);
+        let parse_out: String = effective("")
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .map(|l| format!("2026/12/14 10:00:00| Processing: {l}\n"))
+            .collect();
+        assert_eq!(check_effective_config(&parse_out, &p), vec![]);
+    }
+
+    #[test]
+    fn effective_config_conflicts() {
+        let p = params();
+        // os-squid's own ICAP block rendered next to the vop chain.
+        let eff = effective(
+            "icap_enable on\nicap_service response_mod respmod_precache routing=on bypass=off icap://127.0.0.1:1344/avscan\nicap_service request_mod reqmod_precache routing=on bypass=off icap://127.0.0.1:1344/req\n",
+        );
+        assert_eq!(
+            check_effective_config(&eff, &p),
+            vec![
+                EffectiveSquidIssue::ForeignIcapService {
+                    name: "request_mod".into()
+                },
+                EffectiveSquidIssue::ForeignIcapService {
+                    name: "response_mod".into()
+                },
+            ]
+        );
+        // A later `icap_enable off` switches inspection off.
+        assert_eq!(
+            check_effective_config(&effective("icap_enable off\n"), &p),
+            vec![EffectiveSquidIssue::IcapDisabled]
+        );
+        // Wildcard or duplicate binding of the manager port.
+        assert_eq!(
+            check_effective_config(&effective("http_port 3128\nhttp_port 127.0.0.1:3128\n"), &p),
+            vec![
+                EffectiveSquidIssue::ManagerPortConflict {
+                    line: "http_port 3128".into()
+                },
+                EffectiveSquidIssue::ManagerPortConflict {
+                    line: "http_port 127.0.0.1:3128".into()
+                },
+            ]
+        );
+        assert_eq!(
+            check_effective_config(&effective("http_port [::]:3128 ssl-bump\n"), &p).len(),
+            1
+        );
+        // Loaded twice (e.g. a copy in post-auth/) or not at all.
+        let include = render_include(&params(), &SquidCapabilities::default()).expect("r");
+        let twice = format!("{include}{include}");
+        let issues = check_effective_config(&twice, &p);
+        assert_eq!(
+            issues[0],
+            EffectiveSquidIssue::IncludeLoadedTwice { count: 2 }
+        );
+        assert!(issues.contains(&EffectiveSquidIssue::LogformatRedefined));
+        assert_eq!(
+            check_effective_config("http_port 3129\n", &p),
+            vec![
+                EffectiveSquidIssue::IncludeMissing,
+                EffectiveSquidIssue::IcapDisabled
+            ]
+        );
+        let j = serde_json::to_string(&EffectiveSquidIssue::IcapDisabled).expect("j");
+        assert_eq!(j, r#"{"kind":"icap_disabled"}"#);
     }
 }

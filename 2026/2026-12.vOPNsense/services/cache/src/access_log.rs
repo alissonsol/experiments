@@ -4,8 +4,20 @@
 //! (design 18.5), field order exactly:
 //!
 //! ```text
-//! %ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm "%ru" %mt %{X-Vop-Txid}>h %<bs %>bs %err_code %ssl::bump_mode %Sh
+//! %ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm "%ru" %mt %{X-Vop-Txid}>h %<bs %<sh %err_code %ssl::bump_mode %Sh
 //! ```
+//!
+//! (The transaction-id field is opaque here; `vop-proxy` renders
+//! `%master_xaction` in its default variant.)
+//!
+//! Field 14 is `%<sh`, the reply header bytes sent to the client. Design
+//! 18.5 listed `%>bs`, but Squid has no such logformat code: its byte codes
+//! are `%>st`/`%<st` (request/reply totals), `%>sh`/`%<sh` (request/reply
+//! header sizes) and `%<bs` (body bytes received from the next hop), and
+//! Squid refuses an unknown `%` code when it parses the configuration. The
+//! body bytes sent to the client are therefore derived as `%<st - %<sh`
+//! ([`AccessRecord::body_to_client`]); they include any chunked
+//! transfer-coding framing Squid adds towards the client.
 //!
 //! plus [`AccessRecord::class`], the cache classification of a record
 //! (hit, revalidation, miss, denial, incomplete, tunnel, ...). Squid 6/7
@@ -23,7 +35,7 @@ use vop_domain::units::UtcTimestamp;
 const KIND: &str = "access.log";
 
 /// The `logformat` line installed by the proxy include.
-pub const LOGFORMAT_VOP: &str = "logformat vop %ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm \"%ru\" %mt %{X-Vop-Txid}>h %<bs %>bs %err_code %ssl::bump_mode %Sh";
+pub const LOGFORMAT_VOP: &str = "logformat vop %ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm \"%ru\" %mt %{X-Vop-Txid}>h %<bs %<sh %err_code %ssl::bump_mode %Sh";
 
 /// A parsed `%Ss` Squid result tag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +104,10 @@ pub struct AccessRecord {
     pub txid: Option<String>,
     /// Body bytes received from the next hop (`%<bs`).
     pub body_from_origin: Option<u64>,
-    /// Body bytes sent to the client (`%>bs`).
+    /// Reply header bytes sent to the client (`%<sh`).
+    pub reply_header_size: Option<u64>,
+    /// Body bytes sent to the client, `%<st - %<sh`; `None` when either
+    /// was not logged (`-`).
     pub body_to_client: Option<u64>,
     /// Squid error page code.
     pub err_code: Option<String>,
@@ -218,6 +233,8 @@ pub fn parse_line(line: &str) -> Result<AccessRecord, ParseError> {
     let ts = parse_epoch(head[0], KIND)?;
     let client_ip: IpAddr = num(head[1], "client address")?;
     let (tag, status) = head[5].split_once('/').ok_or_else(|| ParseError::new(KIND, format!("bad result {:?}", head[5])))?;
+    let reply_total: Option<u64> = opt_num(head[6]);
+    let reply_header_size: Option<u64> = opt_num(tail[3]);
     Ok(AccessRecord {
         ts,
         client_ip,
@@ -226,14 +243,15 @@ pub fn parse_line(line: &str) -> Result<AccessRecord, ParseError> {
         server_port: opt_num::<u16>(head[4]).filter(|p| *p != 0),
         tag: SquidTag::parse(tag),
         status: num(status, "status")?,
-        reply_size: opt_num(head[6]).unwrap_or(0),
+        reply_size: reply_total.unwrap_or(0),
         request_size: opt_num(head[7]).unwrap_or(0),
         method: head[8].to_owned(),
         url: line[q1 + 1..q2].to_owned(),
         mime: opt(tail[0]).map(str::to_owned),
         txid: opt(tail[1]).map(str::to_owned),
         body_from_origin: opt_num(tail[2]),
-        body_to_client: opt_num(tail[3]),
+        reply_header_size,
+        body_to_client: reply_total.zip(reply_header_size).map(|(t, h)| t.saturating_sub(h)),
         err_code: opt(tail[4]).map(str::to_owned),
         bump_mode: opt(tail[5]).map(str::to_owned),
         hierarchy: opt(tail[6]).map(str::to_owned),
@@ -275,6 +293,7 @@ pub(crate) mod tests {
         assert_eq!(first.mime.as_deref(), Some("application/gzip"));
         assert_eq!(first.txid.as_deref(), Some("1765584000.123456-3130-51514"));
         assert_eq!((first.body_from_origin, first.body_to_client), (Some(1_048_576), Some(1_048_576)));
+        assert_eq!(first.reply_header_size, Some(400));
         assert_eq!(first.err_code, None);
         assert_eq!(first.bump_mode.as_deref(), Some("bump"));
         assert_eq!(first.hierarchy.as_deref(), Some("HIER_DIRECT"));
@@ -323,7 +342,7 @@ pub(crate) mod tests {
     }
 
     fn base_line() -> String {
-        "1765584000.123 192.168.1.20 51514 93.184.215.14 443 TCP_MISS/200 1100 300 GET \"http://ex.com/a\" text/plain - 1000 1000 - - HIER_DIRECT".to_owned()
+        "1765584000.123 192.168.1.20 51514 93.184.215.14 443 TCP_MISS/200 1100 300 GET \"http://ex.com/a\" text/plain - 1000 100 - - HIER_DIRECT".to_owned()
     }
 
     #[test]
@@ -344,6 +363,14 @@ pub(crate) mod tests {
         assert_eq!(r.url, "http://ex.com/a b\"c");
         let r = parse_line(&base_line().replace("1100 300", "- -")).expect("p");
         assert_eq!((r.reply_size, r.request_size), (0, 0));
+        assert_eq!(r.body_to_client, None, "no reply total logged: body unknown");
+        // body = %<st - %<sh
+        let r = parse_line(&base_line()).expect("p");
+        assert_eq!((r.reply_header_size, r.body_to_client), (Some(100), Some(1000)));
+        let r = parse_line(&base_line().replace(" 1000 100 ", " 1000 - ")).expect("p");
+        assert_eq!((r.reply_header_size, r.body_to_client), (None, None));
+        let r = parse_line(&base_line().replace(" 1000 100 ", " 1000 5000 ")).expect("p");
+        assert_eq!(r.body_to_client, Some(0), "inconsistent sizes never underflow");
     }
 
     #[test]
@@ -358,6 +385,7 @@ pub(crate) mod tests {
         assert!(parse_line(&base_line().replace("1765584000.123", "now")).is_err());
         let v: Vec<_> = parse_stream(format!("{}\nbroken\n", base_line()).as_bytes()).collect();
         assert!(v[0].1.is_ok() && v[1].1.is_err());
-        assert!(LOGFORMAT_VOP.ends_with("%ssl::bump_mode %Sh"));
+        assert!(LOGFORMAT_VOP.ends_with("%<bs %<sh %err_code %ssl::bump_mode %Sh"));
+        assert!(!LOGFORMAT_VOP.contains("%>bs"), "not a Squid logformat code");
     }
 }

@@ -4,8 +4,9 @@
 #
 # vop-icapd: vOPNsense ICAP service (oversize, quarantine, payload IDS/IPS,
 # probe responder). Runs as the dedicated user "vopicap" (primary group
-# squid, supplementary group vopicap; both created by the precmd when
-# missing) under daemon(8) supervision (restart after 5 s on exit).
+# vopicap, supplementary groups squid and the clamd socket group; created
+# by first-boot.sh, re-checked by the precmd) under daemon(8) supervision
+# (restart after 5 s on exit).
 #
 # PROVIDE: vop_icapd
 # REQUIRE: NETWORKING syslogd vop_payload_suricata
@@ -16,6 +17,11 @@
 #   vop_icapd_enable  (bool)  YES to start (default NO)
 #   vop_icapd_config  (path)  default /usr/local/vopnsense/etc/icapd.toml
 #   vop_icapd_user    (str)   default vopicap
+#   vop_icapd_squid_group  (str)  default squid (os-squid)
+#   vop_icapd_clamd_group  (str)  clamd LocalSocketGroup, default clamav
+#   vop_icapd_cicap_user   (str)  c-icap service user, default c_icap;
+#                                 added to the clamd group (c-icap must be
+#                                 restarted to pick up a new membership)
 #   vop_icapd_args    (str)   extra arguments after "run" (default empty;
 #                             not _flags, which rc.subr would put before
 #                             the daemon(8) options)
@@ -30,6 +36,9 @@ load_rc_config "$name"
 : "${vop_icapd_enable:=NO}"
 : "${vop_icapd_config:=/usr/local/vopnsense/etc/icapd.toml}"
 : "${vop_icapd_user:=vopicap}"
+: "${vop_icapd_squid_group:=squid}"
+: "${vop_icapd_clamd_group:=clamav}"
+: "${vop_icapd_cicap_user:=c_icap}"
 : "${vop_icapd_args:=}"
 
 vop_icapd_bin="/usr/local/vopnsense/bin/vop-icapd"
@@ -43,9 +52,12 @@ start_precmd="vop_icapd_precmd"
 extra_commands="configtest"
 configtest_cmd="vop_icapd_configtest"
 
-# Shared directory layout (identical in vop_guestd and vop_icapd, so the
-# two scripts never fight over modes). vop-icapd runs as user vopicap
-# (primary group squid, supplementary group vopicap) and creates its
+# Shared accounts and directory layout (identical in vop_guestd and
+# vop_icapd, so the two scripts never fight over modes; first-boot.sh
+# creates the same accounts and directories centrally). vop-icapd runs as
+# user vopicap (primary group vopicap, supplementary groups squid and the
+# clamd socket group, set by daemon(8) -u through the login class) and
+# creates its
 # verdict database (+ SQLite journal), verdict versions, event log (+
 # rotations) and Unix sockets directly in these directories, so they are
 # group-writable for the dedicated group vopicap (no other member) and
@@ -62,17 +74,33 @@ vop_ensure_icapd_group()
 	fi
 }
 
+# vop_add_member <group> <user>: idempotent; returns 1 if the group or the
+# user does not exist.
+vop_add_member()
+{
+	pw groupshow "$1" >/dev/null 2>&1 || return 1
+	id "$2" >/dev/null 2>&1 || return 1
+	if ! id -Gn "$2" | tr ' ' '\n' | grep -qx "$1"; then
+		pw groupmod "$1" -m "$2" || err 1 "cannot add $2 to group $1"
+	fi
+	return 0
+}
+
+# vop_ensure_icapd_user <user> <squid group> <clamd socket group> <c-icap user>
 vop_ensure_icapd_user()
 {
 	_user="$1"
 	vop_ensure_icapd_group
 	if ! id "${_user}" >/dev/null 2>&1; then
-		pw groupshow squid >/dev/null 2>&1 || err 1 "group squid does not exist (install Squid first)"
-		pw useradd "${_user}" -g squid -G vopicap -d /nonexistent -s /usr/sbin/nologin \
+		pw useradd "${_user}" -g vopicap -d /nonexistent -s /usr/sbin/nologin \
 		    -c "vOPNsense ICAP service" || err 1 "cannot create user ${_user}"
-	elif ! id -Gn "${_user}" | tr ' ' '\n' | grep -qx vopicap; then
-		pw groupmod vopicap -m "${_user}" || err 1 "cannot add ${_user} to group vopicap"
 	fi
+	vop_add_member vopicap "${_user}" || err 1 "cannot add ${_user} to group vopicap"
+	vop_add_member "$2" "${_user}" || err 1 "group $2 does not exist (install os-squid first)"
+	# clamd's LocalSocketGroup: icapd scans through clamd.sock, c-icap's
+	# virus_scan module too. Missing before os-clamav / os-c-icap.
+	vop_add_member "$3" "${_user}" || warn "group $3 does not exist: clamd socket not reachable"
+	vop_add_member "$3" "$4" || warn "user $4 or group $3 does not exist (os-c-icap / os-clamav)"
 }
 
 vop_install_dirs()
@@ -95,9 +123,10 @@ vop_icapd_precmd()
 	if [ ! -x "${vop_icapd_bin}" ]; then
 		err 1 "${vop_icapd_bin} is missing or not executable"
 	fi
-	vop_ensure_icapd_user "${vop_icapd_user}"
+	vop_ensure_icapd_user "${vop_icapd_user}" "${vop_icapd_squid_group}" \
+	    "${vop_icapd_clamd_group}" "${vop_icapd_cicap_user}"
 	vop_install_dirs
-	install -d -m 0750 -o "${vop_icapd_user}" -g squid /var/db/vopnsense/quarantine
+	install -d -m 0750 -o "${vop_icapd_user}" -g "${vop_icapd_squid_group}" /var/db/vopnsense/quarantine
 	vop_icapd_configtest
 }
 

@@ -1,0 +1,57 @@
+# Requirements: APP-002, APP-004, APP-005, DAT-001, DAT-003
+# vOPNsense controller (design 4.2, 4.4). Runs as the unprivileged system user
+# "vopnsense" (groups libvirt, kvm); privileged work goes through
+# vopnsense-privileged. Enabled after successful activation; the operator can
+# disable it in Configuration > Startup (APP-005). Closing a GUI never stops
+# this service. The installer adds a drop-in (50-vopnsense-runtime-root.conf)
+# that makes the operator-selected runtime root writable.
+[Unit]
+Description=vOPNsense controller
+Documentation=file:///opt/vopnsense/current/packaging/README.md
+Wants=libvirtd.service vopnsense-privileged.socket vopnsense-boot-guard.service
+After=network-pre.target libvirtd.service vopnsense-privileged.socket vopnsense-boot-guard.service
+ConditionPathExists=/etc/vopnsense/install.toml
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=vopnsense
+Group=vopnsense
+ExecStart=/opt/vopnsense/current/bin/vopnsensed --runtime-root-from /etc/vopnsense/install.toml
+Restart=on-failure
+RestartSec=2
+WatchdogSec=30
+TimeoutStartSec=180
+TimeoutStopSec=90
+LimitNOFILE=65536
+# Master key of secrets.enc (DAT-003): systemd decrypts the credential
+# (TPM2-sealed when available, else the host key) into
+# $CREDENTIALS_DIRECTORY/vopnsense-master. It never appears in plain files.
+LoadCredentialEncrypted=vopnsense-master:/etc/vopnsense/master.cred
+# HMAC key shared with the privileged helper (approval tokens, design 4.3).
+# The file stays root-only; the controller reads the credential copy.
+LoadCredential=vopnsense-approval:/etc/vopnsense/approval.key
+UMask=0027
+
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/vopnsense /var/lib/vopnsense/staged-releases
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

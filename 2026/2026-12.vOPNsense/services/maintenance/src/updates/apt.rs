@@ -17,6 +17,9 @@ pub struct UbuntuRelease {
     pub version: String,
 }
 
+/// The release the appliance targets (Ubuntu 26.04 `resolute`). Production
+/// code builds the value from the host instead
+/// ([`crate::sys::host_ubuntu_release`] / [`UbuntuRelease::from_os_release`]).
 impl Default for UbuntuRelease {
     fn default() -> Self {
         Self {
@@ -49,6 +52,48 @@ pub enum SuiteClass {
 }
 
 impl UbuntuRelease {
+    /// Builds the pinned release from `os-release` text (`/etc/os-release`,
+    /// discovered on the host): `ID` must be `ubuntu`, the codename comes
+    /// from `VERSION_CODENAME` (or `UBUNTU_CODENAME`) and the version from
+    /// `VERSION_ID`. Values may be quoted (`"..."` or `'...'`).
+    pub fn from_os_release(text: &str) -> MaintenanceResult<Self> {
+        let parse_err = |detail: String| MaintenanceError::Parse { what: "os-release", detail };
+        let mut fields: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(parse_err(format!("line without '=': {line:?}")));
+            };
+            let v = v.trim();
+            let unquoted = ['"', '\'']
+                .iter()
+                .find_map(|q| v.strip_prefix(*q).and_then(|x| x.strip_suffix(*q)))
+                .unwrap_or(v);
+            fields.insert(k.trim(), unquoted.to_owned());
+        }
+        if fields.get("ID").map(String::as_str) != Some("ubuntu") {
+            return Err(parse_err(format!("ID is {:?}, expected \"ubuntu\"", fields.get("ID"))));
+        }
+        let codename = fields
+            .get("VERSION_CODENAME")
+            .or_else(|| fields.get("UBUNTU_CODENAME"))
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| parse_err("VERSION_CODENAME missing".into()))?;
+        if !codename.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Err(parse_err(format!("invalid codename {codename:?}")));
+        }
+        let version = fields.get("VERSION_ID").ok_or_else(|| parse_err("VERSION_ID missing".into()))?;
+        let valid_version = version
+            .split_once('.')
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()));
+        if !valid_version {
+            return Err(parse_err(format!("invalid VERSION_ID {version:?}")));
+        }
+        Ok(Self { codename: codename.clone(), version: version.clone() })
+    }
+
     /// Classifies an archive suite such as `resolute-security`.
     pub fn classify_suite(&self, suite: &str) -> SuiteClass {
         let base = POCKETS
@@ -380,6 +425,30 @@ mod tests {
         assert_eq!(r.classify_suite("noble-updates"), SuiteClass::OtherRelease);
         assert_eq!(r.classify_suite("zesty-security"), SuiteClass::OtherRelease);
         assert_eq!(r.classify_suite("questing"), SuiteClass::OtherRelease);
+    }
+
+    #[test]
+    fn release_from_os_release() {
+        let text = "PRETTY_NAME=\"Ubuntu 26.04 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\nVERSION=\"26.04 LTS (Resolute Raccoon)\"\nVERSION_CODENAME=resolute\nID=ubuntu\nID_LIKE=debian\nUBUNTU_CODENAME=resolute\n# comment\n\n";
+        let r = UbuntuRelease::from_os_release(text).unwrap();
+        assert_eq!(r, UbuntuRelease { codename: "resolute".into(), version: "26.04".into() });
+        let r = UbuntuRelease::from_os_release("ID='ubuntu'\nUBUNTU_CODENAME=noble\nVERSION_ID='24.04'\n").unwrap();
+        assert_eq!((r.codename.as_str(), r.version.as_str()), ("noble", "24.04"));
+        assert_eq!(r.classify_suite("noble-security"), SuiteClass::PinnedRelease);
+        assert_eq!(r.classify_suite("resolute"), SuiteClass::OtherRelease);
+        for bad in [
+            "ID=debian\nVERSION_CODENAME=trixie\nVERSION_ID=13.0\n",
+            "ID=ubuntu\nVERSION_ID=26.04\n",
+            "ID=ubuntu\nVERSION_CODENAME=\nVERSION_ID=26.04\n",
+            "ID=ubuntu\nVERSION_CODENAME=Res0lute\nVERSION_ID=26.04\n",
+            "ID=ubuntu\nVERSION_CODENAME=resolute\n",
+            "ID=ubuntu\nVERSION_CODENAME=resolute\nVERSION_ID=26\n",
+            "ID=ubuntu\nVERSION_CODENAME=resolute\nVERSION_ID=26.x4\n",
+            "ID=ubuntu\ngarbage\n",
+        ] {
+            let e = UbuntuRelease::from_os_release(bad).unwrap_err();
+            assert!(matches!(e, MaintenanceError::Parse { what: "os-release", .. }), "{bad:?}: {e}");
+        }
     }
 
     #[test]

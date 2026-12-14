@@ -28,7 +28,11 @@ string); tests use `sys::FakeCommandRunner`.
    injected RNG) or `record_failure(now, &mut rng)` (retry in ~1 h).
    `request_now(now)` for on-demand checks; `is_stale(now)` for the UI warning.
 2. Ubuntu: run the privileged `AptUpdate` first, then
-   `updates::discovery::discover_ubuntu(&runner, &UbuntuRelease::default(), include_phased, now)`.
+   `updates::discovery::discover_ubuntu(&runner, &release, include_phased, now)` with
+   `release = sys::host_ubuntu_release()?` (reads `/etc/os-release`, falling back to `/usr/lib/os-release`, and
+   parses it with `UbuntuRelease::from_os_release`: `ID=ubuntu`, `VERSION_CODENAME`/`UBUNTU_CODENAME`,
+   `VERSION_ID`). Discover it once at startup and keep it; do not use `UbuntuRelease::default()` (the build
+   target, `resolute` / `26.04`) outside tests.
    It runs `apt list --upgradable` and `apt-get -s upgrade`, rejects any
    candidate from another Ubuntu release (`MaintenanceError::ReleaseUpgrade`)
    and returns `UbuntuDiscovery` with the `UpdateItem`s (`ubuntu:<pkg>`).
@@ -109,9 +113,12 @@ unassessed findings and components without recent evidence. On a live
 installation raise a critical alarm for each `advisories::live_alerts(&advisories)`
 entry. The badge is `versions::running_qualification(running_record, &gate)`:
 the matrix status, capped at `functionally_verified` whenever the gate does
-not pass. Use this function (not `vop_domain::versions::effective_qualification`,
-which ignores unassessed findings and missing evidence) so badge and gate
-never disagree.
+not pass. It is a thin wrapper: `advisories::blocking_reason` contains the
+shared domain rule (`Advisory::blocks_qualification`), so the badge is never
+above `vop_domain::versions::effective_qualification` for the same advisories
+(property-tested), and the gate adds the evidence checks (missing or stale
+source checks) and the stricter unknown-severity rule. Use this function so
+badge and gate never disagree.
 Operator assessments are applied with `advisories::apply_assessment`.
 
 ### 4. Version inventory

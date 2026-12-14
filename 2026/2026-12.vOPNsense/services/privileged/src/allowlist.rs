@@ -206,8 +206,14 @@ pub const DNSMASQ_ALLOWED_OPTIONS: [&str; 34] = [
     "dns-forward-max",
 ];
 
+/// Upstream resolver lists `resolv-file=` may name: systemd-resolved's
+/// upstream list (DHCP/static WAN) and the list pppd writes with
+/// `usepeerdns` (PPPoE WAN). Both contain only `nameserver` lines.
+pub const DNSMASQ_RESOLV_FILES: [&str; 2] = ["/run/systemd/resolve/resolv.conf", "/etc/ppp/resolv.conf"];
+
 /// Validates a dnsmasq configuration text line by line against
-/// [`DNSMASQ_ALLOWED_OPTIONS`]; returns the normalized text.
+/// [`DNSMASQ_ALLOWED_OPTIONS`] (plus `resolv-file=` with one of
+/// [`DNSMASQ_RESOLV_FILES`]); returns the normalized text.
 pub fn check_dnsmasq_conf(text: &str) -> Result<String, OpError> {
     let mut out = String::new();
     for (n, raw) in text.lines().enumerate() {
@@ -218,8 +224,15 @@ pub fn check_dnsmasq_conf(text: &str) -> Result<String, OpError> {
         if line.chars().any(char::is_control) {
             return Err(OpError::Invalid(format!("dnsmasq.conf line {}: control characters", n + 1)));
         }
-        let key = line.split_once('=').map_or(line, |(k, _)| k).trim();
-        if !DNSMASQ_ALLOWED_OPTIONS.contains(&key) {
+        let (key, value) = line.split_once('=').map_or((line, ""), |(k, v)| (k.trim(), v.trim()));
+        if key == "resolv-file" {
+            if !DNSMASQ_RESOLV_FILES.contains(&value) {
+                return Err(OpError::Invalid(format!(
+                    "dnsmasq.conf line {}: resolv-file {value:?} is not allowed",
+                    n + 1
+                )));
+            }
+        } else if !DNSMASQ_ALLOWED_OPTIONS.contains(&key) {
             return Err(OpError::Invalid(format!(
                 "dnsmasq.conf line {}: option {key:?} is not allowed",
                 n + 1
@@ -334,6 +347,9 @@ mod tests {
         assert!(check_dnsmasq_conf("dhcp-leasefile=/etc/shadow").is_err());
         assert!(check_dnsmasq_conf("# only comments\n").is_err());
         assert!(check_dnsmasq_conf("interface=br-lan\u{7}").is_err());
+        assert!(check_dnsmasq_conf("resolv-file=/etc/ppp/resolv.conf\n").is_ok());
+        assert!(check_dnsmasq_conf("resolv-file = /run/systemd/resolve/resolv.conf\n").is_ok());
+        assert!(check_dnsmasq_conf("resolv-file=/etc/shadow\n").is_err());
     }
 
     #[test]

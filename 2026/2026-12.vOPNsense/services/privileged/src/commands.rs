@@ -35,6 +35,8 @@ pub const SYSCTL: &str = "/usr/sbin/sysctl";
 pub const NETWORKCTL: &str = "/usr/bin/networkctl";
 /// `nmcli`.
 pub const NMCLI: &str = "/usr/bin/nmcli";
+/// netplan.
+pub const NETPLAN: &str = "/usr/sbin/netplan";
 /// `virsh`.
 pub const VIRSH: &str = "/usr/bin/virsh";
 /// `VBoxManage`.
@@ -200,6 +202,13 @@ pub fn sysctl_read(key: &str) -> CommandSpec {
 /// `sysctl -w <key/in/slash/form>=<value>`.
 pub fn sysctl_write(key: &str, value: &str) -> CommandSpec {
     CommandSpec::new(SYSCTL, ["-w".to_owned(), format!("{}={value}", sysctl_path(key))])
+}
+
+/// `netplan generate`: regenerates `/run/systemd/network/10-netplan-*`
+/// from the restored `/etc/netplan` (no apply; networkd is reloaded
+/// separately).
+pub fn netplan_generate() -> CommandSpec {
+    CommandSpec::new(NETPLAN, ["generate"])
 }
 
 /// `networkctl reload`.

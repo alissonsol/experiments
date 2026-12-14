@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Requirements: APP-002, APP-005 -->
+<!-- polkit action for installing, upgrading or removing the vOPNsense system
+     service (design 4.3). Always requires administrator authentication;
+     never "yes" and never a retained ("keep") authorization. -->
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>vOPNsense</vendor>
+  <action id="com.vopnsense.install">
+    <description>Install or remove the vOPNsense system service</description>
+    <message>Authentication is required to install, upgrade or remove the vOPNsense system service (systemd units, service accounts, polkit policy and the release in /opt/vopnsense).</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/vopnsense/current/libexec/vopnsense-install</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Reserved entry point: qualification/run-performance.sh
-# Execute section 18 trial matrix on controlled physical WAN/LAN endpoints, with no Internet-speed substitution.
-# Specification: PERF, QUAL, Section 18
+# Requirements: PERF-001, QUAL-001, TEST-P01, TEST-P05
+# Run the section 18 performance trial matrix on controlled physical WAN/LAN endpoints (design 23, 24.2).
+# Delegates to `vop-qual performance --env FILE`; refuses to run without
+# --authorized-test-environment and an environment file.
 set -euo pipefail
-printf '%s\n' 'NOT IMPLEMENTED: qualification/run-performance.sh. No operational changes performed.' >&2
-exit 78
+VOP_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+VOP_SCRIPT_NAME="run-performance"
+# shellcheck source=SCRIPTDIR/../lib/common.sh
+. "$VOP_ROOT/scripts/lib/common.sh"
+
+vop_qual_run performance "Run the section 18 performance trial matrix on controlled physical WAN/LAN endpoints." "$@"

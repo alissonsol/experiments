@@ -7,7 +7,11 @@
 //! synthetic flows (and so to ICAP transactions) by the
 //! [`FlowTable`](crate::replay::FlowTable). Rule sources come from the
 //! `vop_source` rule metadata rendered by the controller, else from the
-//! drop policy's sid → source map.
+//! drop policy's sid → source map. The controller renders exactly one
+//! `vop_action` and one `vop_source` per rule; an alert carrying more than
+//! one value for either key was not produced by that renderer, so it is
+//! marked untrusted ([`EveAlert::metadata_error`]): it never drops and the
+//! engine records an error.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -98,8 +102,12 @@ pub struct EveAlert {
     pub category: Option<String>,
     /// Priority (1 = highest).
     pub severity: u8,
-    /// Rule source from `metadata: vop_source <name>`, if rendered.
+    /// Rule source from `metadata: vop_source <name>`, if rendered (never
+    /// set when the metadata is untrusted).
     pub source: Option<String>,
+    /// Why the rule metadata is untrusted (more than one `vop_action` or
+    /// `vop_source` value), if it is.
+    pub metadata_error: Option<String>,
     /// Source timestamp text.
     pub timestamp: Option<String>,
 }
@@ -167,13 +175,28 @@ impl EveEvent {
     }
 }
 
-fn metadata_source(meta: Option<&serde_json::Value>) -> Option<String> {
-    let v = meta?.get("vop_source")?;
-    match v {
-        serde_json::Value::Array(a) => a.first()?.as_str().map(str::to_owned),
-        serde_json::Value::String(s) => Some(s.clone()),
-        _ => None,
+/// Rule metadata keys of which the controller renders exactly one value.
+pub const SINGLE_VALUED_METADATA: [&str; 2] = ["vop_action", "vop_source"];
+
+/// Source and trust of the rule metadata: `(source, error)`.
+fn metadata_source(meta: Option<&serde_json::Value>) -> (Option<String>, Option<String>) {
+    let Some(meta) = meta else { return (None, None) };
+    let errors: Vec<String> = SINGLE_VALUED_METADATA
+        .iter()
+        .filter_map(|k| match meta.get(*k) {
+            Some(serde_json::Value::Array(a)) if a.len() > 1 => Some(format!("{k} has {} values", a.len())),
+            _ => None,
+        })
+        .collect();
+    if !errors.is_empty() {
+        return (None, Some(errors.join(", ")));
     }
+    let source = match meta.get("vop_source") {
+        Some(serde_json::Value::Array(a)) => a.first().and_then(|v| v.as_str()).map(str::to_owned),
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    (source, None)
 }
 
 /// Parses one eve JSON line.
@@ -190,6 +213,7 @@ pub fn parse_eve_line(line: &str) -> Result<EveEvent, EveError> {
     }
     if raw.event_type == "alert" {
         let a = raw.alert.ok_or(EveError::Missing("alert"))?;
+        let (source, metadata_error) = metadata_source(a.metadata.as_ref());
         Ok(EveEvent::Alert(EveAlert {
             flow_id: raw.flow_id,
             src,
@@ -199,7 +223,8 @@ pub fn parse_eve_line(line: &str) -> Result<EveEvent, EveError> {
             msg: a.signature,
             category: a.category,
             severity: a.severity.unwrap_or(3),
-            source: metadata_source(a.metadata.as_ref()),
+            source,
+            metadata_error,
             timestamp: raw.timestamp,
         }))
     } else {
@@ -362,7 +387,29 @@ mod tests {
         let meta_str = r#"{"event_type":"alert","src_ip":"1.1.1.1","src_port":1,"dest_ip":"2.2.2.2","dest_port":2,"alert":{"signature_id":5,"metadata":{"vop_source":"abuse.ch"}}}"#;
         let EveEvent::Alert(m) = parse_eve_line(meta_str).unwrap() else { panic!("alert") };
         assert_eq!((m.source.as_deref(), m.rev, m.severity), (Some("abuse.ch"), 0, 3));
-        assert_eq!(metadata_source(Some(&serde_json::json!({"vop_source": 1}))), None);
+        assert_eq!(metadata_source(Some(&serde_json::json!({"vop_source": 1}))), (None, None));
+        assert_eq!(metadata_source(None), (None, None));
+    }
+
+    #[test]
+    fn multi_valued_vop_metadata_is_untrusted() {
+        let line = |meta: &str| {
+            format!(r#"{{"event_type":"alert","src_ip":"1.1.1.1","src_port":1,"dest_ip":"2.2.2.2","dest_port":2,"alert":{{"signature_id":5,"metadata":{meta}}}}}"#)
+        };
+        let parse = |meta: &str| match parse_eve_line(&line(meta)).unwrap() {
+            EveEvent::Alert(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let ok = parse(r#"{"vop_action":["drop"],"vop_source":["et_open"],"other":["a","b"]}"#);
+        assert_eq!((ok.source.as_deref(), ok.metadata_error), (Some("et_open"), None));
+        let two_sources = parse(r#"{"vop_action":["drop"],"vop_source":["et_open","custom"]}"#);
+        assert_eq!(two_sources.source, None);
+        assert_eq!(two_sources.metadata_error.as_deref(), Some("vop_source has 2 values"));
+        let two_actions = parse(r#"{"vop_action":["alert","drop"],"vop_source":["et_open"]}"#);
+        assert_eq!(two_actions.source, None, "an untrusted rule has no trusted source");
+        assert_eq!(two_actions.metadata_error.as_deref(), Some("vop_action has 2 values"));
+        let both = parse(r#"{"vop_action":["a","b","c"],"vop_source":["x","y"]}"#);
+        assert_eq!(both.metadata_error.as_deref(), Some("vop_action has 3 values, vop_source has 2 values"));
     }
 
     #[tokio::test]

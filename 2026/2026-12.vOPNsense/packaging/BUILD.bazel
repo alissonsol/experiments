@@ -1,6 +1,65 @@
-# Structural target only. Replace or extend with implementation targets.
+# Requirements: APP-002, APP-005, DEV-005
+# Packaging files shipped in the release (design 4.1-4.3). README.md and
+# BUILD.bazel files are documentation and build metadata, not release payload.
+
+_EXCLUDE = [
+    "**/README.md",
+    "**/BUILD.bazel",
+]
+
+# systemd units, sysusers.d and tmpfiles.d (installed by libexec/vopnsense-install).
+filegroup(
+    name = "systemd",
+    srcs = glob(["systemd/**"], exclude = _EXCLUDE),
+    visibility = ["//visibility:public"],
+)
+
+# polkit action com.vopnsense.install and its rules file.
+filegroup(
+    name = "authorization",
+    srcs = glob(["authorization/**"], exclude = _EXCLUDE),
+    visibility = ["//visibility:public"],
+)
+
+# Desktop entry of the native GUI.
+filegroup(
+    name = "client",
+    srcs = glob(["client/**"], exclude = _EXCLUDE),
+    visibility = ["//visibility:public"],
+)
+
+# The pkexec installer (release path libexec/vopnsense-install, mode 0755).
+filegroup(
+    name = "installer",
+    srcs = ["libexec/vopnsense-install"],
+    visibility = ["//visibility:public"],
+)
+
+# Everything above, for //:release.
+filegroup(
+    name = "release_files",
+    srcs = [
+        ":authorization",
+        ":client",
+        ":installer",
+        ":systemd",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Structural target: every packaging source including the documentation.
 filegroup(
     name = "skeleton",
-    srcs = glob(["README.md", "systemd/**", "authorization/**", "opnsense/**", "client/**"], exclude = ["BUILD.bazel"]),
+    srcs = glob(
+        [
+            "README.md",
+            "systemd/**",
+            "authorization/**",
+            "opnsense/**",
+            "client/**",
+            "libexec/**",
+        ],
+        exclude = ["BUILD.bazel"],
+    ),
     visibility = ["//:__pkg__"],
 )

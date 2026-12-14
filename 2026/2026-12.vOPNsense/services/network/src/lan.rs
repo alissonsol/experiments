@@ -19,7 +19,7 @@ use crate::host_topology::networkd_file;
 use crate::model::{BR_LAN, ProtectedNet, protected_nets, wan_ifaces};
 use crate::networkd::UnitFile;
 use crate::vlan::{add_bridge_vlans, vlan_ids, vlan_netdev};
-use ipnet::Ipv6Net;
+use ipnet::{IpNet, Ipv6Net};
 use std::net::Ipv6Addr;
 use vop_domain::config::{DesiredConfig, V6Addressing, Wan6};
 use vop_domain::network::MacAddr;
@@ -40,6 +40,27 @@ pub fn tracked_static_prefix(routed: Ipv6Net, subnet_id: u16) -> Option<Ipv6Net>
     }
     let base = u128::from(routed.trunc().network()) | (u128::from(subnet_id) << 64);
     Ipv6Net::new(Ipv6Addr::from(base), 64).ok()
+}
+
+/// Gateway addresses of a protected network known at render time: the
+/// IPv4 gateway, a static IPv6 gateway, or `::1` in the /64 tracked from a
+/// static routed WAN prefix. Delegated (DHCPv6-PD) prefixes are only known
+/// once assigned and are not included.
+pub fn gateway_cidrs(cfg: &DesiredConfig, n: &ProtectedNet<'_>) -> Vec<IpNet> {
+    let mut out: Vec<IpNet> = n.gw4_cidr().map(IpNet::V4).into_iter().collect();
+    match (n.net.v6.as_ref().map(|x| &x.addressing), &cfg.wan.v6) {
+        (Some(V6Addressing::Static { prefix, gateway }), _) => {
+            out.extend(Ipv6Net::new(*gateway, prefix.prefix_len()).ok().map(IpNet::V6));
+        }
+        (Some(V6Addressing::Track { pd_subnet_id }), Wan6::Static6 { prefix: Some(routed), .. }) => {
+            if let Some(p) = tracked_static_prefix(*routed, *pd_subnet_id) {
+                let gw = Ipv6Addr::from(u128::from(p.network()) | TRACK_GATEWAY_IID);
+                out.extend(Ipv6Net::new(gw, 64).ok().map(IpNet::V6));
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn add_address(u: &mut UnitFile, addr: String) {

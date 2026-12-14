@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Requirements: DEV-005, DEV-001
-# vOPNsense build entry point (design section 3.3).
+# Requirements: DEV-001, DEV-005, DEV-006, APP-002
+# vOPNsense build entry point (design 3.3, 23, 24.1).
 #
-#   build.sh [--locked] [--skip-prereq] [--offline] [--help] [--skeleton]
+#   build.sh [--locked] [--skip-prereq] [--offline] [--skip-tests] [--no-native]
+#            [--jobs N] [--bazel] [--skeleton] [--help]
 #
-# Checks/installs build prerequisites, resolves the latest compatible stable
-# dependencies (or, with --locked, uses exactly the recorded ones), builds every
-# product with Bazel (//:release), runs the automated tests and coverage gates,
-# and atomically promotes the result to dist/current. A failed build never
+# Checks (and, if authorized, installs) the build prerequisites, resolves the
+# latest compatible stable dependencies (or, with --locked, uses exactly the
+# recorded ones), checks formatting and lints, runs every automated test with
+# coverage gates, builds every product (host binaries, FreeBSD guest binaries,
+# browser and native GUIs), assembles a verified release with a SHA256SUMS
+# manifest and atomically promotes it to dist/current. A failed build never
 # replaces dist/current. Building never starts a VM, never touches networking
 # and never installs the service.
 #
@@ -26,8 +29,15 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly ROOT
 readonly KEEP_RELEASES=3
 readonly COVERAGE_MIN_LINES=90
-readonly COVERAGE_IGNORE_REGEX='(/sys/|/main\.rs$|/bin/)'
-readonly INSTALL_TOML="/etc/vopnsense/install.toml"
+# Files excluded from the Rust line-coverage gate: OS adapters (src/sys/),
+# binary entry points, third-party and standard-library sources, and the
+# Tauri application shell (exercised only with a display).
+readonly COVERAGE_IGNORE_REGEX='(/sys/|/main\.rs$|/bin/|/\.cargo/registry/|/rustc/|ui/native/src/app\.rs)'
+# Bootstrap pointer of the installed service (retention never deletes the
+# release it names). Overridable for the shell tests only.
+INSTALL_TOML="${VOP_INSTALL_TOML:-/etc/vopnsense/install.toml}"
+readonly INSTALL_TOML
+readonly FREEBSD_TARGET="x86_64-unknown-freebsd"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense"
 readonly CACHE_DIR
 
@@ -36,29 +46,37 @@ export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
 
 usage() {
   cat <<'EOF'
-Usage: build.sh [--locked] [--skip-prereq] [--offline] [--help] [--skeleton]
+Usage: build.sh [--locked] [--skip-prereq] [--offline] [--skip-tests]
+                [--no-native] [--jobs N] [--bazel] [--skeleton] [--help]
 
-Builds and tests every vOPNsense component with Bazel and, on success,
-promotes the result to dist/current (dist/releases/<UTC>-<gitsha>/).
+Builds and tests every vOPNsense component and, on success, promotes the
+release to dist/current (dist/releases/<UTC>-<gitsha>/, also reachable as
+dist/vopnsense-<version>).
 
   (default)      Resolve mode: update dependencies to the latest compatible
-                 stable versions (Cargo, pnpm, Rust toolchain, Bazel within its
-                 LTS major), re-pin Bazel's crate lock, and record the exact
-                 versions (Cargo.lock, MODULE.bazel.lock, rust-toolchain.toml,
-                 .bazelversion, bazel/dependencies/*).
+                 stable versions and record them (Cargo.lock, pnpm-lock.yaml,
+                 rust-toolchain.toml, .bazelversion, bazel/dependencies/*,
+                 MODULE.bazel.lock when Bazel is installed).
   --locked       Reproducible mode: build exactly the recorded versions. Fails
                  with exit 75 if any lock file would change.
   --skip-prereq  Do not install missing prerequisites (only check them).
-  --offline      Do not download anything (implies no resolution); every
-                 dependency must already be cached.
+  --offline      Do not download anything; every dependency must be cached.
+  --skip-tests   Skip the test and coverage steps (cargo test, coverage, UI
+                 tests, Pester, shell tests). Reported as SKIPPED and recorded
+                 in BUILD_INFO; lints and the release build still run.
+  --no-native    Do not build the native GUI (Tauri); reported as SKIPPED.
+  --jobs N       Parallel build jobs (default: $CARGO_BUILD_JOBS, else nproc).
+  --bazel        Use the Bazel pipeline (bazel build //:release,
+                 bazel test //:all_tests) instead of the Cargo/pnpm pipeline.
   --skeleton     Validate the repository structure and build //:skeleton only.
   -h, --help     Show this help.
 
-Steps: prerequisites -> resolve (or --locked) -> FreeBSD sysroot fetch/verify
--> bazel build //:release -> clippy (-D warnings) -> bazel test //:all_tests -> coverage gates
-(cargo llvm-cov >= 90% lines; pnpm test:coverage and Pester when present)
--> shellcheck -> atomic promotion to dist/current (last 3 releases kept).
-Suites that cannot run are reported as SKIPPED, never as PASSED.
+Default steps: prerequisites -> tree check -> resolve (or --locked) -> cargo fmt
+-> clippy -D warnings -> cargo test -> coverage (>= 90% lines) -> UI (install,
+typecheck, test, coverage, build) -> release build (host) -> FreeBSD sysroot +
+guest build -> native GUI -> Pester -> shellcheck -> shell tests -> release
+assembly (SHA256SUMS) -> promotion (last 3 releases kept). Every step is shown
+in a final table as PASS, FAIL or SKIPPED (reason); SKIPPED is never PASS.
 
 Exit codes: 0 success, 64 usage, 69 missing prerequisite, 70 build failure,
             71 test failure, 75 lock mismatch (--locked).
@@ -67,7 +85,63 @@ EOF
 }
 
 say() { printf '[build] %s\n' "$*" >&2; }
-die() { local code="$1"; shift; say "ERROR: $*"; exit "$code"; }
+die() {
+  local code="$1"
+  shift
+  say "ERROR: $*"
+  exit "$code"
+}
+
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+LOCKED=0
+SKIP_PREREQ=0
+OFFLINE=0
+SKELETON=0
+SKIP_TESTS=0
+NO_NATIVE=0
+USE_BAZEL=0
+JOBS=""
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --locked) LOCKED=1 ;;
+      --skip-prereq) SKIP_PREREQ=1 ;;
+      --offline) OFFLINE=1 ;;
+      --skeleton) SKELETON=1 ;;
+      --skip-tests) SKIP_TESTS=1 ;;
+      --no-native) NO_NATIVE=1 ;;
+      --bazel) USE_BAZEL=1 ;;
+      --jobs|-j)
+        [[ $# -ge 2 ]] || { printf '%s needs a value. Use build.sh --help.\n' "$1" >&2; exit "$EX_USAGE"; }
+        JOBS="$2"
+        shift ;;
+      --jobs=*) JOBS="${1#--jobs=}" ;;
+      -h|--help) usage; exit "$EX_OK" ;;
+      *) printf 'Unknown option: %s. Use build.sh --help.\n' "$1" >&2; exit "$EX_USAGE" ;;
+    esac
+    shift
+  done
+  if [[ -n "$JOBS" && ! "$JOBS" =~ ^[1-9][0-9]{0,3}$ ]]; then
+    printf 'Invalid --jobs value: %s (expected a positive integer).\n' "$JOBS" >&2
+    exit "$EX_USAGE"
+  fi
+  if [[ $SKELETON -eq 1 ]] && [[ $LOCKED -eq 1 || $SKIP_PREREQ -eq 1 || $OFFLINE -eq 1 || $SKIP_TESTS -eq 1 \
+      || $NO_NATIVE -eq 1 || $USE_BAZEL -eq 1 || -n "$JOBS" ]]; then
+    printf '%s\n' 'Usage: build.sh --skeleton (no other options)' >&2
+    exit "$EX_USAGE"
+  fi
+  if [[ -z "$JOBS" ]]; then
+    if [[ "${CARGO_BUILD_JOBS:-}" =~ ^[1-9][0-9]*$ ]]; then
+      JOBS="$CARGO_BUILD_JOBS"
+    else
+      JOBS="$(nproc 2>/dev/null || echo 4)"
+    fi
+  fi
+  export CARGO_BUILD_JOBS="$JOBS"
+}
 
 # ---------------------------------------------------------------------------
 # --skeleton (unchanged structural behavior)
@@ -87,46 +161,74 @@ skeleton() {
 }
 
 # ---------------------------------------------------------------------------
-# Options
-# ---------------------------------------------------------------------------
-LOCKED=0
-SKIP_PREREQ=0
-OFFLINE=0
-SKELETON=0
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --locked) LOCKED=1 ;;
-    --skip-prereq) SKIP_PREREQ=1 ;;
-    --offline) OFFLINE=1 ;;
-    --skeleton) SKELETON=1 ;;
-    -h|--help) usage; exit "$EX_OK" ;;
-    *) printf 'Unknown option: %s. Use build.sh --help.\n' "$1" >&2; exit "$EX_USAGE" ;;
-  esac
-  shift
-done
-if [[ $SKELETON -eq 1 ]]; then
-  if [[ $LOCKED -eq 1 || $SKIP_PREREQ -eq 1 || $OFFLINE -eq 1 ]]; then
-    printf '%s\n' 'Usage: build.sh --skeleton (no other options)' >&2
-    exit "$EX_USAGE"
-  fi
-  skeleton
-  exit "$EX_OK"
-fi
-
-cd -- "$ROOT"
-
-# ---------------------------------------------------------------------------
-# Step result bookkeeping (printed at the end; SKIPPED is never PASSED).
+# Step result bookkeeping (printed at the end; SKIPPED is never PASS).
 # ---------------------------------------------------------------------------
 STEP_NAMES=()
 STEP_RESULTS=()
-record() { STEP_NAMES+=("$1"); STEP_RESULTS+=("$2"); say "$1: $2"; }
+TEST_FAILED=0
+BUILD_FAILED=0
+LOCK_FAILED=0
+
+record() {
+  STEP_NAMES+=("$1")
+  STEP_RESULTS+=("$2")
+  say "$1: $2"
+}
+
 summary() {
-  local i
-  printf '\n%-44s %s\n' 'STEP' 'RESULT' >&2
-  for i in "${!STEP_NAMES[@]}"; do
-    printf '%-44s %s\n' "${STEP_NAMES[$i]}" "${STEP_RESULTS[$i]}" >&2
+  local i width=10 name
+  for name in "${STEP_NAMES[@]}"; do
+    [[ ${#name} -gt $width ]] && width=${#name}
   done
+  printf '\n%-*s  %s\n' "$width" 'STEP' 'RESULT' >&2
+  printf '%-*s  %s\n' "$width" "$(printf '%*s' "$width" '' | tr ' ' '-')" '------' >&2
+  for i in "${!STEP_NAMES[@]}"; do
+    printf '%-*s  %s\n' "$width" "${STEP_NAMES[$i]}" "${STEP_RESULTS[$i]}" >&2
+  done
+}
+
+# fail_build|fail_test STEP DETAIL: record a failure and remember its class.
+fail_build() { record "$1" "FAIL${2:+ ($2)}"; BUILD_FAILED=1; }
+fail_test() { record "$1" "FAIL${2:+ ($2)}"; TEST_FAILED=1; }
+
+# Exit status for the recorded failures: lock > build > test.
+final_status() {
+  if [[ $LOCK_FAILED -eq 1 ]]; then
+    printf '%s\n' "$EX_LOCK"
+  elif [[ $BUILD_FAILED -eq 1 ]]; then
+    printf '%s\n' "$EX_BUILD"
+  elif [[ $TEST_FAILED -eq 1 ]]; then
+    printf '%s\n' "$EX_TEST"
+  else
+    printf '%s\n' "$EX_OK"
+  fi
+}
+
+# Only the messages Bazel (--lockfile_mode=error), crate_universe (repin
+# needed), Cargo (--locked) and pnpm (--frozen-lockfile) print for an
+# out-of-date lock file; a compile error that merely mentions a "lockfile"
+# stays a build/test failure (70/71).
+is_lock_error() {
+  # shellcheck disable=SC2016  # backticks are literal text in Bazel's message
+  grep -qE 'MODULE\.bazel\.lock is no longer up-to-date|--lockfile_mode=error|The current `lockfile` is out of date|CARGO_BAZEL_REPIN=true|lock file .* needs to be updated but --locked was passed|cannot update the lock file .* because --locked was passed|ERR_PNPM_OUTDATED_LOCKFILE|ERR_PNPM_LOCKFILE_CONFIG_MISMATCH' "$1"
+}
+
+# run_logged LOGFILE CMD...: tee output to the terminal and LOGFILE.
+run_logged() {
+  local log="$1" rc
+  shift
+  set +e
+  "$@" 2>&1 | tee "$log"
+  rc=${PIPESTATUS[0]}
+  set -e
+  return "$rc"
+}
+
+# note_lock LOG: in --locked mode a lock-file complaint is a lock failure.
+note_lock() {
+  if [[ $LOCKED -eq 1 ]] && is_lock_error "$1"; then
+    LOCK_FAILED=1
+  fi
 }
 
 STAGE_DIR=""
@@ -141,7 +243,6 @@ cleanup() {
     rm -rf -- "$LOCK_DIR"
   fi
 }
-trap cleanup EXIT
 
 # Serialize concurrent build.sh runs on the same tree. A lock directory (not
 # flock on an inherited fd: the Bazel server daemon would keep that open).
@@ -164,7 +265,6 @@ acquire_lock() {
   printf '%s\n' "$$" > "$LOCK_DIR/pid"
   LOCK_HELD=1
 }
-acquire_lock
 
 # ---------------------------------------------------------------------------
 # Recorded versions (bazel/dependencies/versions.bzl is the single record).
@@ -173,31 +273,46 @@ bzl_value() {
   sed -n "s/^$1 = \"\(.*\)\"$/\1/p" "$ROOT/bazel/dependencies/versions.bzl" | sed -n 1p
 }
 
+vop_version() {
+  sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' "$ROOT/Cargo.toml" | sed -n 1p
+}
+
 # ---------------------------------------------------------------------------
 # 1. Prerequisites
 # ---------------------------------------------------------------------------
 PREREQ="$ROOT/scripts/bootstrap/install-build-prerequisites.sh"
 step_prereq() {
   if "$PREREQ" --check; then
-    record "prerequisites" "PASSED"
+    record "prerequisites" "PASS"
     return 0
   fi
   if [[ $SKIP_PREREQ -eq 1 || $OFFLINE -eq 1 ]]; then
-    record "prerequisites" "FAILED (missing; --skip-prereq/--offline set)"
+    record "prerequisites" "FAIL (missing; --skip-prereq/--offline set)"
     summary
     exit "$EX_UNAVAILABLE"
   fi
   say "installing missing prerequisites"
   if ! "$PREREQ" --install; then
-    record "prerequisites" "FAILED (installation incomplete or not authorized)"
+    record "prerequisites" "FAIL (installation incomplete or not authorized)"
     summary
     exit "$EX_UNAVAILABLE"
   fi
-  record "prerequisites" "PASSED (installed)"
+  record "prerequisites" "PASS (installed)"
 }
 
 # ---------------------------------------------------------------------------
-# 2. Resolution (default) / lock snapshot (--locked)
+# 2. Tree check (design 23.1)
+# ---------------------------------------------------------------------------
+step_tree() {
+  if run_logged "$LOG_DIR/check-tree.log" "$ROOT/scripts/dev/check-tree.sh"; then
+    record "tree check" "PASS"
+  else
+    fail_build "tree check" "see ${LOG_DIR#"$ROOT"/}/check-tree.log"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 3. Resolution (default) / lock snapshot (--locked)
 # ---------------------------------------------------------------------------
 LOCK_FILES=(Cargo.lock MODULE.bazel.lock pnpm-lock.yaml rust-toolchain.toml .bazelversion
   bazel/dependencies/toolchains.MODULE.bazel bazel/dependencies/versions.bzl)
@@ -215,7 +330,7 @@ lock_snapshot() {
 fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$@"; }
 
 resolve_rust() {
-  local manifest version tool file sums=""
+  local manifest version tool file sums="" sum
   manifest="$(fetch https://static.rust-lang.org/dist/channel-rust-stable.toml)" \
     || { say "could not reach static.rust-lang.org; keeping Rust $(bzl_value RUST_VERSION)"; return 0; }
   version="$(awk '/^\[pkg\.rust\]$/{f=1;next} f&&/^version = /&&!v{v=$3} END{print v}' <<<"$manifest" | tr -d '"')"
@@ -225,7 +340,6 @@ resolve_rust() {
       llvm-tools-VER-x86_64-unknown-linux-gnu rust-std-VER-x86_64-unknown-linux-gnu \
       rust-std-VER-x86_64-unknown-freebsd rust-src-VER; do
     file="${tool//VER/$version}.tar.xz"
-    local sum
     sum="$(fetch "https://static.rust-lang.org/dist/${file}.sha256" | cut -d' ' -f1)" \
       || { say "missing checksum for $file; keeping current Rust"; return 0; }
     sums+="        \"${file}\": \"${sum}\",
@@ -236,12 +350,11 @@ resolve_rust() {
 }
 
 resolve_bazel() {
-  local current major latest=""
+  local current major latest="" releases
   current="$(tr -d '[:space:]' < "$ROOT/.bazelversion")"
   major="${current%%.*}"
   # Latest stable release of the recorded LTS major (a new major is reported,
   # not adopted: rule sets must be re-qualified for it).
-  local releases
   releases="$(fetch "https://api.github.com/repos/bazelbuild/bazel/releases?per_page=60")" || releases=""
   latest="$(grep -o '"tag_name": *"[0-9]*\.[0-9]*\.[0-9]*"' <<<"$releases" | grep -o '[0-9]*\.[0-9]*\.[0-9]*' \
     | sort -V | awk -F. -v m="$major" '$1 == m { v = $0 } END { print v }')" || latest=""
@@ -266,7 +379,7 @@ resolve_freebsd() {
   manifest_sha="$(fetch "https://download.freebsd.org/releases/amd64/${release}/MANIFEST" \
     | awk '$1 == "base.txz" { print $2 }')" || manifest_sha=""
   if [[ -n "$manifest_sha" && "$manifest_sha" != "$sha" ]]; then
-    record "resolve" "FAILED (FreeBSD ${release} MANIFEST base.txz sha256 ${manifest_sha} != pinned ${sha})"
+    record "resolve" "FAIL (FreeBSD ${release} MANIFEST base.txz sha256 ${manifest_sha} != pinned ${sha})"
     summary
     die "$EX_UNAVAILABLE" "FreeBSD ${release} base.txz checksum served by download.freebsd.org differs from the pinned value; refusing to continue (possible tampering or corruption)"
   fi
@@ -276,8 +389,7 @@ resolve_freebsd() {
 }
 
 write_records() {
-  local vop_version major
-  vop_version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' "$ROOT/Cargo.toml" | sed -n 1p)"
+  local major
   major="${RESOLVED_FREEBSD_RELEASE%%.*}"
   printf '%s\n' "$RESOLVED_BAZEL" > "$ROOT/.bazelversion"
 
@@ -298,7 +410,7 @@ EOF
 # GENERATED by build.sh (resolve mode). Exact versions this tree builds with.
 # --locked builds use this file unchanged.
 
-VOP_VERSION = "${vop_version}"
+VOP_VERSION = "$(vop_version)"
 
 BAZEL_VERSION = "${RESOLVED_BAZEL}"
 
@@ -372,20 +484,28 @@ step_resolve() {
   if [[ -f "$ROOT/package.json" ]]; then
     pnpm -C "$ROOT" update --latest || die "$EX_BUILD" "pnpm update failed"
   fi
-  # Re-pin crate_universe and tidy MODULE.bazel/MODULE.bazel.lock.
-  CARGO_BAZEL_REPIN=1 bazel mod tidy --repo_env=CARGO_BAZEL_REPIN=1 \
-    || die "$EX_BUILD" "bazel mod tidy (crate re-pin) failed"
-  record "resolve" "PASSED (Rust ${RESOLVED_RUST}, Bazel ${RESOLVED_BAZEL}, FreeBSD ${RESOLVED_FREEBSD_RELEASE})"
+  local repin="Bazel lock re-pinned"
+  if command -v bazel >/dev/null 2>&1; then
+    # Re-pin crate_universe and tidy MODULE.bazel/MODULE.bazel.lock.
+    CARGO_BAZEL_REPIN=1 bazel mod tidy --repo_env=CARGO_BAZEL_REPIN=1 \
+      || die "$EX_BUILD" "bazel mod tidy (crate re-pin) failed"
+  else
+    repin="Bazel not installed: MODULE.bazel.lock not re-pinned"
+  fi
+  record "resolve" "PASS (Rust ${RESOLVED_RUST}, Bazel ${RESOLVED_BAZEL}, FreeBSD ${RESOLVED_FREEBSD_RELEASE}; ${repin})"
 }
 
 # ---------------------------------------------------------------------------
-# 3. FreeBSD sysroot (official base.txz, sha256 verified) in the user cache.
-#    Bazel re-verifies it; Cargo cross builds use the extracted copy through
-#    VOP_FREEBSD_SYSROOT (.cargo/config.toml).
+# FreeBSD sysroot (official base.txz, sha256 verified) in the user cache.
+# Bazel re-verifies it; Cargo cross builds use the extracted copy through
+# VOP_FREEBSD_SYSROOT (.cargo/config.toml). A local copy of base.txz can be
+# offered through VOP_FREEBSD_BASE_TXZ; it is used only if its SHA-256
+# matches the pinned value.
 # ---------------------------------------------------------------------------
 BAZEL_REPO_FLAGS=()
+SYSROOT_OK=0
 step_sysroot() {
-  local release url sha dir txz
+  local release url sha dir txz seed="${VOP_FREEBSD_BASE_TXZ:-}"
   release="$(bzl_value FREEBSD_RELEASE)"
   url="$(bzl_value FREEBSD_BASE_TXZ_URL)"
   sha="$(bzl_value FREEBSD_BASE_TXZ_SHA256)"
@@ -393,23 +513,25 @@ step_sysroot() {
   txz="$dir/base.txz"
   mkdir -p "$dir"
   if [[ ! -f "$txz" ]] || [[ "$(sha256sum -- "$txz" | cut -d' ' -f1)" != "$sha" ]]; then
-    if [[ $OFFLINE -eq 1 ]]; then
-      record "freebsd sysroot" "FAILED (not cached; --offline)"
-      summary
-      exit "$EX_UNAVAILABLE"
-    fi
-    say "downloading FreeBSD ${release} base.txz"
     rm -f -- "$txz.part"
-    if ! fetch -o "$txz.part" "$url"; then
-      record "freebsd sysroot" "FAILED (download)"
-      summary
-      exit "$EX_UNAVAILABLE"
+    if [[ -n "$seed" && -f "$seed" ]] && [[ "$(sha256sum -- "$seed" | cut -d' ' -f1)" == "$sha" ]]; then
+      say "using local FreeBSD ${release} base.txz from VOP_FREEBSD_BASE_TXZ"
+      cp -- "$seed" "$txz.part"
+    elif [[ $OFFLINE -eq 1 ]]; then
+      fail_build "freebsd sysroot" "base.txz not cached; --offline"
+      return 0
+    else
+      say "downloading FreeBSD ${release} base.txz"
+      if ! fetch -o "$txz.part" "$url"; then
+        rm -f -- "$txz.part"
+        fail_build "freebsd sysroot" "download failed"
+        return 0
+      fi
     fi
     if [[ "$(sha256sum -- "$txz.part" | cut -d' ' -f1)" != "$sha" ]]; then
       rm -f -- "$txz.part"
-      record "freebsd sysroot" "FAILED (sha256 mismatch)"
-      summary
-      exit "$EX_UNAVAILABLE"
+      fail_build "freebsd sysroot" "sha256 mismatch"
+      return 0
     fi
     mv -f -- "$txz.part" "$txz"
     rm -rf -- "$dir/sysroot"
@@ -417,212 +539,519 @@ step_sysroot() {
   if [[ ! -f "$dir/sysroot/.sha256" ]] || [[ "$(cat -- "$dir/sysroot/.sha256")" != "$sha" ]]; then
     rm -rf -- "$dir/sysroot" "$dir/sysroot.part"
     mkdir -p "$dir/sysroot.part"
-    tar -xJf "$txz" -C "$dir/sysroot.part" --no-same-owner ./lib ./usr/lib ./usr/include \
-      || { record "freebsd sysroot" "FAILED (extract)"; summary; exit "$EX_UNAVAILABLE"; }
+    if ! tar -xJf "$txz" -C "$dir/sysroot.part" --no-same-owner ./lib ./usr/lib ./usr/include; then
+      rm -rf -- "$dir/sysroot.part"
+      fail_build "freebsd sysroot" "extract failed"
+      return 0
+    fi
     printf '%s' "$sha" > "$dir/sysroot.part/.sha256"
     mv -T -- "$dir/sysroot.part" "$dir/sysroot"
   fi
   export VOP_FREEBSD_SYSROOT="$dir/sysroot"
   BAZEL_REPO_FLAGS=("--repo_env=VOP_FREEBSD_BASE_TXZ=$txz")
-  record "freebsd sysroot" "PASSED (${release}, sha256 verified)"
+  SYSROOT_OK=1
+  record "freebsd sysroot" "PASS (${release}, sha256 verified)"
 }
 
 # ---------------------------------------------------------------------------
-# 4. Build
+# Cargo / pnpm pipeline (default)
 # ---------------------------------------------------------------------------
-BAZEL_COMMON=()
-PRODUCT_FLAGS=()
-# Opt-in ("manual") targets that join clippy and the tests when their product
-# is built (step_build fills these).
-CLIPPY_EXTRA_TARGETS=()
-TEST_EXTRA_TARGETS=()
-RELEASE_TAR=""
-# Only the messages Bazel (--lockfile_mode=error), crate_universe (repin needed)
-# and Cargo (--locked) print for an out-of-date lock file; a compile error that
-# merely mentions a "lockfile" must stay a build/test failure (70/71).
-is_lock_error() {
-  # shellcheck disable=SC2016  # backticks are literal text in Bazel's message
-  grep -qE 'MODULE\.bazel\.lock is no longer up-to-date|--lockfile_mode=error|The current `lockfile` is out of date|CARGO_BAZEL_REPIN=true|lock file .* needs to be updated but --locked was passed|cannot update the lock file .* because --locked was passed' "$1"
+CARGO_ARGS=(--locked)
+CARGO_EXCLUDES=()
+cargo_target_dir() {
+  local t="${CARGO_TARGET_DIR:-$ROOT/target}"
+  [[ "$t" == /* ]] || t="$ROOT/$t"
+  printf '%s\n' "$t"
 }
 
-run_logged() {
-  # run_logged LOGFILE CMD... ; tee output to the terminal and LOGFILE.
-  local log="$1"; shift
-  set +e
-  "$@" 2>&1 | tee "$log"
-  local rc=${PIPESTATUS[0]}
-  set -e
-  return "$rc"
+setup_cargo() {
+  CARGO_ARGS=(--locked)
+  [[ $OFFLINE -eq 1 ]] && CARGO_ARGS+=(--offline)
+  CARGO_EXCLUDES=()
+  if [[ $NO_NATIVE -eq 1 ]]; then
+    CARGO_EXCLUDES=(--exclude vopnsense-native)
+  fi
 }
 
-step_build() {
-  BAZEL_COMMON=("${BAZEL_REPO_FLAGS[@]}")
-  [[ $LOCKED -eq 1 ]] && BAZEL_COMMON+=("--config=locked")
-  [[ $OFFLINE -eq 1 ]] && BAZEL_COMMON+=("--repository_disable_download")
-  # Product flags are decided once and shared by build, clippy and test so the
-  # Bazel analysis cache is reused. Once a GUI package exists its toolchain is
-  # a hard prerequisite (DEV-006): a release is never promoted without it.
-  PRODUCT_FLAGS=()
-  if [[ -f "$ROOT/ui/web/package.json" ]]; then
-    if ! command -v pnpm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
-      record "bazel build //:release" "FAILED (ui/web exists but node/pnpm are missing)"
-      summary
-      die "$EX_UNAVAILABLE" "browser GUI prerequisites missing; run scripts/bootstrap/install-build-prerequisites.sh --install"
-    fi
-    PRODUCT_FLAGS+=("--//bazel/config:web_ui=true")
-  fi
-  if [[ -f "$ROOT/ui/native/tauri.conf.json" ]]; then
-    if ! pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
-      record "bazel build //:release" "FAILED (ui/native exists but WebKitGTK 4.1 development packages are missing)"
-      summary
-      die "$EX_UNAVAILABLE" "native GUI prerequisites missing (libwebkit2gtk-4.1-dev ...); run scripts/bootstrap/install-build-prerequisites.sh --install"
-    fi
-    PRODUCT_FLAGS+=("--//bazel/config:native_gui=true")
-    CLIPPY_EXTRA_TARGETS+=("//ui/native:vopnsense-native")
-    TEST_EXTRA_TARGETS+=("//ui/native:gui_tests")
-  fi
-  local product_flags=("${PRODUCT_FLAGS[@]}")
-  local log="$LOG_DIR/bazel-build.log"
-  if ! run_logged "$log" bazel build --config=release "${BAZEL_COMMON[@]}" "${product_flags[@]}" //:release; then
-    if [[ $LOCKED -eq 1 ]] && is_lock_error "$log"; then
-      record "bazel build //:release" "FAILED (lock mismatch)"
-      summary
-      exit "$EX_LOCK"
-    fi
-    record "bazel build //:release" "FAILED"
-    summary
-    exit "$EX_BUILD"
-  fi
-  RELEASE_TAR="$(bazel cquery --config=release "${BAZEL_COMMON[@]}" "${product_flags[@]}" \
-    --output=files //:release 2>/dev/null | sed -n 1p)"
-  [[ -n "$RELEASE_TAR" && -f "$ROOT/$RELEASE_TAR" ]] || die "$EX_BUILD" "release archive not found"
-  # Stage now: later test runs change the bazel-bin configuration.
-  STAGE_DIR="$ROOT/dist/staging/${RELEASE_ID}.partial"
-  rm -rf -- "$STAGE_DIR"
-  mkdir -p "$STAGE_DIR"
-  tar -xf "$ROOT/$RELEASE_TAR" -C "$STAGE_DIR"
-  local notes=()
-  [[ " ${product_flags[*]} " == *web_ui=true* ]] \
-    || notes+=("browser UI not built: ui/web/package.json absent")
-  [[ " ${product_flags[*]} " == *native_gui=true* ]] \
-    || notes+=("native GUI not built: ui/native/tauri.conf.json absent")
-  local joined=""
-  if [[ ${#notes[@]} -gt 0 ]]; then
-    joined="$(printf '%s; ' "${notes[@]}")"
-    joined=" (${joined%; })"
-  fi
-  record "bazel build //:release" "PASSED${joined}"
-}
-
-# ---------------------------------------------------------------------------
-# 5. Tests and gates
-# ---------------------------------------------------------------------------
-TEST_FAILED=0
-LOCK_FAILED=0
-
-# Clippy over every Rust target (design 3.2: lints enforced; -D warnings).
-step_clippy() {
-  local log="$LOG_DIR/bazel-clippy.log"
-  if run_logged "$log" bazel build --config=clippy "${BAZEL_COMMON[@]}" "${PRODUCT_FLAGS[@]}" -- //... \
-      "${CLIPPY_EXTRA_TARGETS[@]}"; then
-    record "clippy (bazel --config=clippy, -D warnings)" "PASSED"
+step_fmt() {
+  local log="$LOG_DIR/cargo-fmt.log"
+  if run_logged "$log" cargo fmt --manifest-path "$ROOT/Cargo.toml" --all --check; then
+    record "cargo fmt --check" "PASS"
   else
-    if [[ $LOCKED -eq 1 ]] && is_lock_error "$log"; then LOCK_FAILED=1; fi
-    record "clippy (bazel --config=clippy, -D warnings)" "FAILED"
-    TEST_FAILED=1
+    fail_test "cargo fmt --check" "run cargo fmt --all"
   fi
 }
 
-step_bazel_tests() {
-  local log="$LOG_DIR/bazel-test.log"
-  if run_logged "$log" bazel test "${BAZEL_COMMON[@]}" "${PRODUCT_FLAGS[@]}" -- //:all_tests \
-      "${TEST_EXTRA_TARGETS[@]}"; then
-    record "bazel test //:all_tests${TEST_EXTRA_TARGETS[*]:+ ${TEST_EXTRA_TARGETS[*]}}" "PASSED"
+step_cargo_clippy() {
+  local log="$LOG_DIR/cargo-clippy.log" name="cargo clippy (-D warnings)"
+  if run_logged "$log" cargo clippy --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --workspace \
+      "${CARGO_EXCLUDES[@]}" --all-targets -- -D warnings; then
+    record "$name" "PASS"
   else
-    if [[ $LOCKED -eq 1 ]] && is_lock_error "$log"; then LOCK_FAILED=1; fi
-    record "bazel test //:all_tests${TEST_EXTRA_TARGETS[*]:+ ${TEST_EXTRA_TARGETS[*]}}" "FAILED"
-    TEST_FAILED=1
+    note_lock "$log"
+    fail_test "$name"
+  fi
+}
+
+step_cargo_test() {
+  local name="cargo test --workspace"
+  if [[ $SKIP_TESTS -eq 1 ]]; then
+    record "$name" "SKIPPED (--skip-tests)"
+    return 0
+  fi
+  local log="$LOG_DIR/cargo-test.log"
+  if run_logged "$log" cargo test --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --workspace \
+      "${CARGO_EXCLUDES[@]}"; then
+    record "$name" "PASS"
+  else
+    note_lock "$log"
+    fail_test "$name"
   fi
 }
 
 step_rust_coverage() {
-  local log="$LOG_DIR/cargo-llvm-cov.log" args=()
-  [[ $LOCKED -eq 1 ]] && args+=(--locked)
-  [[ $OFFLINE -eq 1 ]] && args+=(--offline)
-  if run_logged "$log" cargo llvm-cov --manifest-path "$ROOT/Cargo.toml" --workspace \
-      --exclude vopnsense-native "${args[@]}" --summary-only \
+  local name="rust coverage (>= ${COVERAGE_MIN_LINES}% lines)"
+  if [[ $SKIP_TESTS -eq 1 ]]; then
+    record "$name" "SKIPPED (--skip-tests)"
+    return 0
+  fi
+  local log="$LOG_DIR/cargo-llvm-cov.log"
+  if run_logged "$log" cargo llvm-cov --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --workspace \
+      "${CARGO_EXCLUDES[@]}" --summary-only --no-default-ignore-filename-regex \
       --ignore-filename-regex "$COVERAGE_IGNORE_REGEX" --fail-under-lines "$COVERAGE_MIN_LINES"; then
     local total
     total="$(awk '$1 == "TOTAL" { print $10 }' "$log" | tail -n1)"
-    record "rust coverage (>= ${COVERAGE_MIN_LINES}% lines)" "PASSED${total:+ (${total})}"
+    record "$name" "PASS${total:+ (${total})}"
   else
-    if [[ $LOCKED -eq 1 ]] && is_lock_error "$log"; then LOCK_FAILED=1; fi
-    record "rust coverage (>= ${COVERAGE_MIN_LINES}% lines)" "FAILED"
-    TEST_FAILED=1
+    note_lock "$log"
+    local total
+    total="$(awk '$1 == "TOTAL" { print $10 }' "$log" | tail -n1)"
+    fail_test "$name" "${total:+lines ${total}}"
   fi
 }
 
-step_ui_coverage() {
-  local dir=""
-  if [[ -f "$ROOT/package.json" ]] && grep -q '"test:coverage"' "$ROOT/package.json"; then
-    dir="$ROOT"
-  elif [[ -f "$ROOT/ui/package.json" ]] && grep -q '"test:coverage"' "$ROOT/ui/package.json"; then
-    dir="$ROOT/ui"
+# check_vitest_summaries: every coverage-summary.json under ui/ meets the
+# line threshold (the vitest config enforces it too; this is the gate).
+check_vitest_summaries() {
+  local f pct ok=0 low=""
+  while IFS= read -r -d '' f; do
+    pct="$(grep -oE '"total":[[:space:]]*\{[[:space:]]*"lines":[[:space:]]*\{[^}]*"pct":[[:space:]]*[0-9.]+' "$f" \
+      | grep -oE '[0-9.]+$' | sed -n 1p)"
+    [[ -n "$pct" ]] || continue
+    ok=1
+    if ! awk -v p="$pct" -v m="$COVERAGE_MIN_LINES" 'BEGIN { exit !(p >= m) }'; then
+      low+="${f#"$ROOT"/}=${pct}% "
+    fi
+  done < <(find "$ROOT/ui" "$ROOT/coverage" -name coverage-summary.json -not -path '*/node_modules/*' -print0 2>/dev/null)
+  if [[ -n "$low" ]]; then
+    printf 'below %s%%: %s\n' "$COVERAGE_MIN_LINES" "$low"
+    return 1
   fi
-  if [[ -z "$dir" ]]; then
-    record "ui tests + coverage (pnpm test:coverage)" "SKIPPED (no UI package with a test:coverage script)"
+  [[ $ok -eq 1 ]] || printf 'no coverage-summary.json found (vitest thresholds enforced by the config only)\n'
+  return 0
+}
+
+# has_root_script NAME: the root package.json defines the script NAME.
+has_root_script() { grep -q "\"$1\"[[:space:]]*:" "$ROOT/package.json"; }
+
+UI_BUILT=0
+step_ui() {
+  if [[ ! -f "$ROOT/package.json" ]]; then
+    record "ui install (pnpm --frozen-lockfile)" "SKIPPED (no package.json)"
+    record "ui typecheck" "SKIPPED (no package.json)"
+    record "ui test + coverage (>= ${COVERAGE_MIN_LINES}% lines)" "SKIPPED (no package.json)"
+    record "ui build" "SKIPPED (no package.json)"
     return 0
   fi
-  local install=(install)
-  [[ $LOCKED -eq 1 ]] && install+=(--frozen-lockfile)
+  local install=(install --frozen-lockfile)
   [[ $OFFLINE -eq 1 ]] && install+=(--offline)
-  if pnpm -C "$dir" "${install[@]}" && pnpm -C "$dir" run test:coverage; then
-    record "ui tests + coverage (pnpm test:coverage)" "PASSED"
+  local log="$LOG_DIR/pnpm-install.log"
+  if ! run_logged "$log" pnpm -C "$ROOT" "${install[@]}"; then
+    note_lock "$log"
+    fail_build "ui install (pnpm --frozen-lockfile)"
+    record "ui typecheck" "SKIPPED (install failed)"
+    record "ui test + coverage (>= ${COVERAGE_MIN_LINES}% lines)" "SKIPPED (install failed)"
+    record "ui build" "SKIPPED (install failed)"
+    return 0
+  fi
+  record "ui install (pnpm --frozen-lockfile)" "PASS"
+  if run_logged "$LOG_DIR/pnpm-typecheck.log" pnpm -C "$ROOT" -r --if-present run typecheck; then
+    record "ui typecheck" "PASS"
   else
-    record "ui tests + coverage (pnpm test:coverage)" "FAILED"
-    TEST_FAILED=1
+    fail_test "ui typecheck"
+  fi
+  local name="ui test + coverage (>= ${COVERAGE_MIN_LINES}% lines)"
+  if [[ $SKIP_TESTS -eq 1 ]]; then
+    record "$name" "SKIPPED (--skip-tests)"
+  else
+    local test_cmd=(pnpm -C "$ROOT" -r --if-present run test) cov_cmd=(pnpm -C "$ROOT" -r --if-present run coverage) msg
+    has_root_script test && test_cmd=(pnpm -C "$ROOT" run test)
+    has_root_script coverage && cov_cmd=(pnpm -C "$ROOT" run coverage)
+    if ! run_logged "$LOG_DIR/pnpm-test.log" "${test_cmd[@]}"; then
+      fail_test "$name" "tests failed"
+    elif ! run_logged "$LOG_DIR/pnpm-coverage.log" "${cov_cmd[@]}"; then
+      fail_test "$name" "coverage below threshold or failed"
+    elif ! msg="$(check_vitest_summaries)"; then
+      fail_test "$name" "$msg"
+    else
+      record "$name" "PASS${msg:+ ($msg)}"
+    fi
+  fi
+  if run_logged "$LOG_DIR/pnpm-build.log" pnpm -C "$ROOT" -r --if-present run build; then
+    UI_BUILT=1
+    record "ui build" "PASS"
+  else
+    fail_build "ui build"
+  fi
+}
+
+readonly HOST_PACKAGES=(vopnsensed vopnsense-privileged vop-qual vop-loadgen)
+readonly HOST_BINARIES=(vopnsensed vopnsensectl vopnsense-privileged)
+readonly OPTIONAL_HOST_BINARIES=(vop-qual vop-loadgen)
+step_host_build() {
+  local log="$LOG_DIR/cargo-build-release.log" pkgs=() p
+  for p in "${HOST_PACKAGES[@]}"; do pkgs+=(-p "$p"); done
+  if run_logged "$log" cargo build --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --release --bins "${pkgs[@]}"; then
+    record "release build (host binaries)" "PASS"
+  else
+    note_lock "$log"
+    fail_build "release build (host binaries)"
+  fi
+}
+
+GUEST_BUILT=0
+step_guest_build() {
+  local name="FreeBSD guest build (vop-guestd, vop-icapd)"
+  if [[ $SYSROOT_OK -ne 1 ]]; then
+    fail_build "$name" "no FreeBSD sysroot"
+    return 0
+  fi
+  local log="$LOG_DIR/cargo-build-freebsd.log"
+  if run_logged "$log" cargo build --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --release \
+      --target "$FREEBSD_TARGET" -p vop-guestd -p vop-icapd; then
+    GUEST_BUILT=1
+    record "$name" "PASS"
+  else
+    note_lock "$log"
+    fail_build "$name"
+  fi
+}
+
+NATIVE_BUILT=0
+step_native() {
+  local name="native GUI build (Tauri)"
+  if [[ $NO_NATIVE -eq 1 ]]; then
+    record "$name" "SKIPPED (--no-native)"
+    return 0
+  fi
+  if ! pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
+    fail_build "$name" "WebKitGTK 4.1 development packages missing"
+    return 0
+  fi
+  if [[ ! -f "$ROOT/ui/native/tauri.conf.json" ]]; then
+    fail_build "$name" "ui/native/tauri.conf.json missing"
+    return 0
+  fi
+  local log="$LOG_DIR/cargo-build-native.log"
+  if run_logged "$log" cargo build --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --release -p vopnsense-native; then
+    NATIVE_BUILT=1
+    record "$name" "PASS"
+  else
+    note_lock "$log"
+    fail_build "$name"
   fi
 }
 
 step_pester() {
+  local name="powershell tests (Pester)"
+  if [[ $SKIP_TESTS -eq 1 ]]; then
+    record "$name" "SKIPPED (--skip-tests)"
+    return 0
+  fi
   if ! command -v pwsh >/dev/null 2>&1; then
-    record "powershell tests (Pester)" "SKIPPED (pwsh not installed)"
+    record "$name" "SKIPPED (pwsh not installed)"
     return 0
   fi
   local tests
   tests="$(find "$ROOT/scripts" "$ROOT/tests" -name '*.Tests.ps1' -type f 2>/dev/null | sed -n 1p)"
   if [[ -z "$tests" ]]; then
-    record "powershell tests (Pester)" "SKIPPED (no *.Tests.ps1 files)"
+    record "$name" "SKIPPED (no *.Tests.ps1 files)"
     return 0
   fi
   if ! pwsh -NoProfile -NonInteractive -Command \
       'if (Get-Module -ListAvailable Pester | Where-Object Version -ge "5.0.0") { exit 0 } else { exit 1 }'; then
-    record "powershell tests (Pester)" "SKIPPED (Pester 5 module not installed)"
+    record "$name" "SKIPPED (Pester 5 module not installed)"
     return 0
   fi
-  if pwsh -NoProfile -NonInteractive -Command \
-      "\$c = New-PesterConfiguration; \$c.Run.Path = @('$ROOT/scripts', '$ROOT/tests'); \$c.Run.Exit = \$true; \$c.Output.Verbosity = 'Detailed'; Invoke-Pester -Configuration \$c"; then
-    record "powershell tests (Pester)" "PASSED"
+  # The paths travel through the environment, never spliced into PowerShell
+  # source, so any character in the project path is safe.
+  # shellcheck disable=SC2016  # $c and $env: are PowerShell, not shell
+  if VOP_PESTER_PATHS="$ROOT/scripts"$'\n'"$ROOT/tests" run_logged "$LOG_DIR/pester.log" pwsh -NoProfile -NonInteractive -Command \
+      '$c = New-PesterConfiguration; $c.Run.Path = [string[]]($env:VOP_PESTER_PATHS -split "`n"); $c.Run.Exit = $true; $c.Output.Verbosity = "Normal"; Invoke-Pester -Configuration $c'; then
+    record "$name" "PASS"
   else
-    record "powershell tests (Pester)" "FAILED"
-    TEST_FAILED=1
+    fail_test "$name"
   fi
+}
+
+# Every shell script of the project: *.sh under scripts/, bazel/, packaging/,
+# the installer, build.sh and run.sh.
+shell_files() {
+  find "$ROOT/scripts" "$ROOT/bazel" "$ROOT/packaging" -type f -name '*.sh' -print0 2>/dev/null
+  printf '%s\0' "$ROOT/packaging/libexec/vopnsense-install" "$ROOT/build.sh" "$ROOT/run.sh"
 }
 
 step_shellcheck() {
   local files=()
-  mapfile -d '' files < <(find "$ROOT/scripts" "$ROOT/bazel" "$ROOT/packaging" -type f -name '*.sh' -print0 2>/dev/null)
-  files+=("$ROOT/build.sh" "$ROOT/run.sh")
-  if shellcheck -x "${files[@]}"; then
-    record "shellcheck (${#files[@]} scripts)" "PASSED"
+  mapfile -d '' files < <(shell_files)
+  if ! command -v shellcheck >/dev/null 2>&1; then
+    fail_test "shellcheck" "shellcheck not installed"
+    return 0
+  fi
+  if run_logged "$LOG_DIR/shellcheck.log" shellcheck -x "${files[@]}"; then
+    record "shellcheck (${#files[@]} scripts)" "PASS"
   else
-    record "shellcheck (${#files[@]} scripts)" "FAILED"
-    TEST_FAILED=1
+    fail_test "shellcheck (${#files[@]} scripts)"
+  fi
+}
+
+step_shell_tests() {
+  local name="shell tests (scripts/tests)"
+  if [[ $SKIP_TESTS -eq 1 ]]; then
+    record "$name" "SKIPPED (--skip-tests)"
+    return 0
+  fi
+  if run_logged "$LOG_DIR/shell-tests.log" "$ROOT/scripts/tests/run-shell-tests.sh"; then
+    record "$name" "PASS ($(grep -c '^ok ' "$LOG_DIR/shell-tests.log" || true) tests)"
+  else
+    fail_test "$name"
   fi
 }
 
 # ---------------------------------------------------------------------------
-# 6./7. Promotion and retention
+# Release assembly
+# ---------------------------------------------------------------------------
+# write_manifest DIR: SHA256SUMS over every regular file (sha256sum format,
+# sorted), as verified by vopnsense-install and the helper's InstallRelease.
+write_manifest() {
+  local dir="$1"
+  rm -f -- "$dir/SHA256SUMS"
+  (cd -- "$dir" && find . -type f ! -path ./SHA256SUMS ! -path ./SHA256SUMS.tmp -print0 | sed -z 's#^\./##' | LC_ALL=C sort -z \
+    | xargs -0 -r sha256sum --) > "$dir/SHA256SUMS.tmp"
+  mv -f -- "$dir/SHA256SUMS.tmp" "$dir/SHA256SUMS"
+}
+
+# finalize_stage DIR: BUILD_INFO, versions.json, BUILD_OK, then SHA256SUMS.
+finalize_stage() {
+  local dir="$1" git_dirty="false" tests="run"
+  if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 \
+      && [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+    git_dirty="true"
+  fi
+  [[ $SKIP_TESTS -eq 1 ]] && tests="skipped"
+  cat > "$dir/versions.json" <<EOF
+{"vopnsense":"$(vop_version)","rust":"$(bzl_value RUST_VERSION)","bazel":"$(tr -d '[:space:]' < "$ROOT/.bazelversion")","freebsd_release":"$(bzl_value FREEBSD_RELEASE)","freebsd_major":"$(bzl_value FREEBSD_MAJOR)"}
+EOF
+  cat > "$dir/BUILD_INFO" <<EOF
+{"release":"${RELEASE_ID}","version":"$(vop_version)","built_at":"${BUILD_TS}","git_commit":"${GIT_SHA}","git_dirty":${git_dirty},"mode":"${MODE}","pipeline":"${PIPELINE}","tests":"${tests}","native_gui":$([[ $NATIVE_BUILT -eq 1 ]] && echo true || echo false)}
+EOF
+  : > "$dir/BUILD_OK"
+  # Same modes as an installed release: bin/ and libexec/ executable.
+  find "$dir" -type d -exec chmod 0755 {} +
+  find "$dir" -type f -exec chmod 0644 {} +
+  local x
+  for x in bin libexec; do
+    [[ -d "$dir/$x" ]] && find "$dir/$x" -type f -exec chmod 0755 {} +
+  done
+  write_manifest "$dir"
+}
+
+# copy_packaging DIR: systemd, authorization, client files and the installer.
+copy_packaging() {
+  local dir="$1" sub f
+  install -d -m 0755 "$dir/libexec" "$dir/packaging"
+  install -m 0755 "$ROOT/packaging/libexec/vopnsense-install" "$dir/libexec/vopnsense-install"
+  install -m 0644 "$ROOT/packaging/README.md" "$dir/packaging/README.md"
+  for sub in systemd authorization client; do
+    install -d -m 0755 "$dir/packaging/$sub"
+    for f in "$ROOT/packaging/$sub"/*; do
+      [[ -f "$f" ]] || continue
+      case "$(basename -- "$f")" in BUILD.bazel|README.md) continue ;; *) ;; esac
+      install -m 0644 "$f" "$dir/packaging/$sub/"
+    done
+  done
+}
+
+# build_guest_bundle DIR BINDIR: vop-guest-<v>-freebsd<major>-amd64.tar.zst
+# (bin/, rc.d/, templates/, BUNDLE_INFO, SHA256SUMS) via the Bazel action
+# script, so both pipelines produce the same bundle.
+build_guest_bundle() {
+  local dir="$1" bindir="$2" version major release out pkg=()
+  version="$(vop_version)"
+  major="$(bzl_value FREEBSD_MAJOR)"
+  release="$(bzl_value FREEBSD_RELEASE)"
+  out="$dir/share/guest/vop-guest-${version}-freebsd${major}-amd64.tar.zst"
+  install -d -m 0755 "$dir/share/guest"
+  mapfile -d '' pkg < <(find "$ROOT/packaging/opnsense" -type f ! -name README.md ! -name BUILD.bazel -print0 | LC_ALL=C sort -z)
+  bash "$ROOT/bazel/rules/guest_bundle.sh" "$out" "$version" "$release" "$major" -- \
+    "$bindir/vop-guestd" "$bindir/vop-icapd" -- "${pkg[@]}"
+}
+
+step_assemble() {
+  local name="release assembly (SHA256SUMS)"
+  if [[ $BUILD_FAILED -eq 1 || $TEST_FAILED -eq 1 || $LOCK_FAILED -eq 1 ]]; then
+    record "$name" "SKIPPED (earlier step failed)"
+    return 0
+  fi
+  local target bin missing=()
+  target="$(cargo_target_dir)"
+  STAGE_DIR="$ROOT/dist/staging/${RELEASE_ID}.partial"
+  rm -rf -- "$STAGE_DIR"
+  install -d -m 0755 "$STAGE_DIR/bin" "$STAGE_DIR/share"
+  for bin in "${HOST_BINARIES[@]}"; do
+    if [[ -f "$target/release/$bin" ]]; then
+      install -m 0755 "$target/release/$bin" "$STAGE_DIR/bin/$bin"
+    else
+      missing+=("bin/$bin")
+    fi
+  done
+  for bin in "${OPTIONAL_HOST_BINARIES[@]}"; do
+    [[ -f "$target/release/$bin" ]] && install -m 0755 "$target/release/$bin" "$STAGE_DIR/bin/$bin"
+  done
+  if [[ $NATIVE_BUILT -eq 1 ]]; then
+    if [[ -f "$target/release/vopnsense-native" ]]; then
+      install -m 0755 "$target/release/vopnsense-native" "$STAGE_DIR/bin/vopnsense-native"
+    else
+      missing+=("bin/vopnsense-native")
+    fi
+  fi
+  if [[ $UI_BUILT -eq 1 ]]; then
+    if [[ -f "$ROOT/ui/web/dist/index.html" ]]; then
+      install -d -m 0755 "$STAGE_DIR/share/ui"
+      cp -R -- "$ROOT/ui/web/dist" "$STAGE_DIR/share/ui/web"
+    else
+      missing+=("share/ui/web (ui/web/dist/index.html not produced)")
+    fi
+  fi
+  copy_packaging "$STAGE_DIR"
+  install -d -m 0755 "$STAGE_DIR/share/client" "$STAGE_DIR/share/doc"
+  local f
+  for f in "$ROOT"/scripts/client/*.ps1; do
+    [[ -f "$f" ]] && install -m 0644 "$f" "$STAGE_DIR/share/client/"
+  done
+  for f in "$ROOT"/docs/*.md "$ROOT/docs/vOPNsense.spec.sha256"; do
+    [[ -f "$f" ]] && install -m 0644 "$f" "$STAGE_DIR/share/doc/"
+  done
+  if [[ $GUEST_BUILT -eq 1 ]]; then
+    if ! build_guest_bundle "$STAGE_DIR" "$target/$FREEBSD_TARGET/release" >"$LOG_DIR/guest-bundle.log" 2>&1; then
+      missing+=("share/guest bundle (see ${LOG_DIR#"$ROOT"/}/guest-bundle.log)")
+    fi
+  else
+    missing+=("share/guest bundle (FreeBSD binaries not built)")
+  fi
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    fail_build "$name" "missing: ${missing[*]}"
+    return 0
+  fi
+  finalize_stage "$STAGE_DIR"
+  record "$name" "PASS ($(wc -l < "$STAGE_DIR/SHA256SUMS") files)"
+}
+
+# ---------------------------------------------------------------------------
+# Bazel pipeline (--bazel)
+# ---------------------------------------------------------------------------
+BAZEL_COMMON=()
+PRODUCT_FLAGS=()
+CLIPPY_EXTRA_TARGETS=()
+TEST_EXTRA_TARGETS=()
+RELEASE_TAR=""
+
+step_bazel_build() {
+  BAZEL_COMMON=("${BAZEL_REPO_FLAGS[@]}" "--jobs=$JOBS")
+  [[ $LOCKED -eq 1 ]] && BAZEL_COMMON+=("--config=locked")
+  [[ $OFFLINE -eq 1 ]] && BAZEL_COMMON+=("--repository_disable_download")
+  # Product flags are decided once and shared by build, clippy and test so the
+  # Bazel analysis cache is reused.
+  PRODUCT_FLAGS=()
+  if [[ -f "$ROOT/ui/web/package.json" ]]; then
+    if ! command -v pnpm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
+      fail_build "bazel build //:release" "ui/web exists but node/pnpm are missing"
+      return 0
+    fi
+    PRODUCT_FLAGS+=("--//bazel/config:web_ui=true")
+  fi
+  if [[ $NO_NATIVE -eq 0 && -f "$ROOT/ui/native/tauri.conf.json" ]]; then
+    if ! pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
+      fail_build "bazel build //:release" "WebKitGTK 4.1 development packages missing"
+      return 0
+    fi
+    PRODUCT_FLAGS+=("--//bazel/config:native_gui=true")
+    CLIPPY_EXTRA_TARGETS+=("//ui/native:vopnsense-native")
+    TEST_EXTRA_TARGETS+=("//ui/native:gui_tests")
+    NATIVE_BUILT=1
+  fi
+  local log="$LOG_DIR/bazel-build.log"
+  if ! run_logged "$log" bazel build --config=release "${BAZEL_COMMON[@]}" "${PRODUCT_FLAGS[@]}" //:release; then
+    note_lock "$log"
+    fail_build "bazel build //:release"
+    return 0
+  fi
+  RELEASE_TAR="$(bazel cquery --config=release "${BAZEL_COMMON[@]}" "${PRODUCT_FLAGS[@]}" \
+    --output=files //:release 2>/dev/null | sed -n 1p)"
+  if [[ -z "$RELEASE_TAR" || ! -f "$ROOT/$RELEASE_TAR" ]]; then
+    fail_build "bazel build //:release" "release archive not found"
+    return 0
+  fi
+  # Stage now: later test runs change the bazel-bin configuration.
+  STAGE_DIR="$ROOT/dist/staging/${RELEASE_ID}.partial"
+  rm -rf -- "$STAGE_DIR"
+  mkdir -p "$STAGE_DIR"
+  tar -xf "$ROOT/$RELEASE_TAR" -C "$STAGE_DIR"
+  local notes=""
+  [[ " ${PRODUCT_FLAGS[*]} " == *web_ui=true* ]] || notes+="browser UI not built: ui/web/package.json absent; "
+  [[ " ${PRODUCT_FLAGS[*]} " == *native_gui=true* ]] || notes+="native GUI not built; "
+  record "bazel build //:release" "PASS${notes:+ (${notes%; })}"
+}
+
+step_bazel_clippy() {
+  local log="$LOG_DIR/bazel-clippy.log" name="clippy (bazel --config=clippy, -D warnings)"
+  if run_logged "$log" bazel build --config=clippy "${BAZEL_COMMON[@]}" "${PRODUCT_FLAGS[@]}" -- //... \
+      "${CLIPPY_EXTRA_TARGETS[@]}"; then
+    record "$name" "PASS"
+  else
+    note_lock "$log"
+    fail_test "$name"
+  fi
+}
+
+step_bazel_tests() {
+  local log="$LOG_DIR/bazel-test.log" name="bazel test //:all_tests${TEST_EXTRA_TARGETS[*]:+ ${TEST_EXTRA_TARGETS[*]}}"
+  if [[ $SKIP_TESTS -eq 1 ]]; then
+    record "$name" "SKIPPED (--skip-tests)"
+    return 0
+  fi
+  if run_logged "$log" bazel test "${BAZEL_COMMON[@]}" "${PRODUCT_FLAGS[@]}" -- //:all_tests \
+      "${TEST_EXTRA_TARGETS[@]}"; then
+    record "$name" "PASS"
+  else
+    note_lock "$log"
+    fail_test "$name"
+  fi
+}
+
+step_bazel_finalize() {
+  local name="release assembly (SHA256SUMS)"
+  if [[ $BUILD_FAILED -eq 1 || $TEST_FAILED -eq 1 || $LOCK_FAILED -eq 1 || -z "$STAGE_DIR" ]]; then
+    record "$name" "SKIPPED (earlier step failed)"
+    return 0
+  fi
+  [[ -f "$STAGE_DIR/libexec/vopnsense-install" ]] || copy_packaging "$STAGE_DIR"
+  finalize_stage "$STAGE_DIR"
+  record "$name" "PASS ($(wc -l < "$STAGE_DIR/SHA256SUMS") files)"
+}
+
+# ---------------------------------------------------------------------------
+# Promotion and retention
 # ---------------------------------------------------------------------------
 protected_releases() {
   # The release dist/current points to and the one the installed service runs
@@ -636,32 +1065,29 @@ protected_releases() {
   fi
 }
 
+# atomic_link TARGET LINK: point LINK at TARGET with rename(2).
+atomic_link() {
+  ln -sfn -- "$1" "$2.tmp"
+  mv -T -- "$2.tmp" "$2"
+}
+
 step_promote() {
-  local final="$ROOT/dist/releases/${RELEASE_ID}" git_dirty="false"
-  if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 \
-      && [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
-    git_dirty="true"
-  fi
-  cat > "$STAGE_DIR/BUILD_INFO" <<EOF
-{"release":"${RELEASE_ID}","built_at":"${BUILD_TS}","git_commit":"${GIT_SHA}","git_dirty":${git_dirty},"mode":"${MODE}","bazel":"$(tr -d '[:space:]' < "$ROOT/.bazelversion")","rust":"$(bzl_value RUST_VERSION)","freebsd_sysroot":"$(bzl_value FREEBSD_RELEASE)"}
-EOF
-  : > "$STAGE_DIR/BUILD_OK"
+  local final="$ROOT/dist/releases/${RELEASE_ID}"
   mkdir -p "$ROOT/dist/releases"
   rm -rf -- "$final"
   mv -T -- "$STAGE_DIR" "$final"
   STAGE_DIR=""
-  ln -sfn "releases/${RELEASE_ID}" "$ROOT/dist/current.tmp"
-  mv -T -- "$ROOT/dist/current.tmp" "$ROOT/dist/current"
-  record "promote" "PASSED (dist/current -> releases/${RELEASE_ID})"
+  atomic_link "releases/${RELEASE_ID}" "$ROOT/dist/current"
+  atomic_link "releases/${RELEASE_ID}" "$ROOT/dist/vopnsense-$(vop_version)"
+  record "promote" "PASS (dist/current -> releases/${RELEASE_ID})"
 
   # Keep the newest releases; never delete protected ones.
-  local keep protected all=() r i=0
+  local protected all=() r i=0
   protected="$(protected_releases)"
   mapfile -t all < <(find "$ROOT/dist/releases" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | LC_ALL=C sort -r)
-  keep=$KEEP_RELEASES
   for r in "${all[@]}"; do
     i=$((i + 1))
-    if [[ $i -le $keep ]] || grep -qxF -- "$r" <<<"$protected"; then
+    if [[ $i -le $KEEP_RELEASES ]] || grep -qxF -- "$r" <<<"$protected"; then
       continue
     fi
     rm -rf -- "${ROOT:?}/dist/releases/${r:?}"
@@ -672,59 +1098,112 @@ EOF
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-BUILD_TS="$(date -u +%Y%m%dT%H%M%SZ)"
-GIT_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo nogit)"
-RELEASE_ID="${BUILD_TS}-${GIT_SHA}"
-if [[ $LOCKED -eq 1 ]]; then
-  MODE=locked
-elif [[ $OFFLINE -eq 1 ]]; then
-  MODE=offline
-else
-  MODE=resolve
-fi
-if [[ $LOCKED -eq 1 ]]; then
-  # Design 3.3: reproducible builds never re-pin crate_universe, whatever the
-  # caller's shell still has from a resolve session. The variables are unset
-  # rather than set to 0: crate_universe records them in MODULE.bazel.lock as
-  # extension inputs (<unset>), so CARGO_BAZEL_REPIN=0 would itself be reported
-  # as a lock mismatch under --lockfile_mode=error.
-  unset CARGO_BAZEL_REPIN REPIN CARGO_BAZEL_REPIN_ONLY
-fi
-# Guest FreeBSD major for the Cargo cross wrapper (bazel/toolchains/*-cc.sh).
-VOP_FREEBSD_MAJOR="$(bzl_value FREEBSD_MAJOR)"
-export VOP_FREEBSD_MAJOR
-LOG_DIR="$ROOT/dist/logs/${RELEASE_ID}"
-mkdir -p "$LOG_DIR"
-say "vOPNsense build ${RELEASE_ID} (mode: ${MODE}); logs in ${LOG_DIR#"$ROOT"/}"
+run_cargo_pipeline() {
+  setup_cargo
+  step_fmt
+  step_cargo_clippy
+  step_cargo_test
+  step_rust_coverage
+  step_ui
+  step_host_build
+  step_sysroot
+  step_guest_build
+  step_native
+  step_pester
+  step_shellcheck
+  step_shell_tests
+  step_assemble
+}
 
-step_prereq
-LOCK_BEFORE="$(lock_snapshot)"
-step_resolve
-step_sysroot
-step_build
-step_clippy
-step_bazel_tests
-step_rust_coverage
-step_ui_coverage
-step_pester
-step_shellcheck
-
-if [[ $LOCKED -eq 1 ]]; then
-  if [[ "$(lock_snapshot)" != "$LOCK_BEFORE" || $LOCK_FAILED -eq 1 ]]; then
-    record "lock check (--locked)" "FAILED (a lock file changed or would change)"
-    summary
-    exit "$EX_LOCK"
+run_bazel_pipeline() {
+  step_sysroot
+  if [[ $SYSROOT_OK -eq 1 ]]; then
+    step_bazel_build
+  else
+    record "bazel build //:release" "SKIPPED (no FreeBSD sysroot)"
   fi
-  record "lock check (--locked)" "PASSED"
-fi
+  if [[ $BUILD_FAILED -eq 0 ]]; then
+    step_bazel_clippy
+    step_bazel_tests
+  fi
+  setup_cargo
+  step_rust_coverage
+  step_ui
+  step_pester
+  step_shellcheck
+  step_shell_tests
+  step_bazel_finalize
+}
 
-if [[ $TEST_FAILED -ne 0 ]]; then
-  record "promote" "SKIPPED (tests failed; dist/current unchanged)"
+main() {
+  parse_args "$@"
+  if [[ $SKELETON -eq 1 ]]; then
+    skeleton
+    exit "$EX_OK"
+  fi
+  cd -- "$ROOT"
+  trap cleanup EXIT
+  acquire_lock
+
+  BUILD_TS="$(date -u +%Y%m%dT%H%M%SZ)"
+  GIT_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo nogit)"
+  RELEASE_ID="${BUILD_TS}-${GIT_SHA}"
+  if [[ $LOCKED -eq 1 ]]; then
+    MODE=locked
+    # Design 3.3: reproducible builds never re-pin crate_universe, whatever
+    # the caller's shell still has from a resolve session. Unset rather than
+    # 0: crate_universe records them in MODULE.bazel.lock as extension inputs.
+    unset CARGO_BAZEL_REPIN REPIN CARGO_BAZEL_REPIN_ONLY
+  elif [[ $OFFLINE -eq 1 ]]; then
+    MODE=offline
+  else
+    MODE=resolve
+  fi
+  if [[ $USE_BAZEL -eq 1 ]]; then PIPELINE=bazel; else PIPELINE=cargo; fi
+  # Guest FreeBSD major for the Cargo cross wrapper (bazel/toolchains/*-cc.sh).
+  VOP_FREEBSD_MAJOR="$(bzl_value FREEBSD_MAJOR)"
+  export VOP_FREEBSD_MAJOR
+  LOG_DIR="$ROOT/dist/logs/${RELEASE_ID}"
+  mkdir -p "$LOG_DIR"
+  say "vOPNsense build ${RELEASE_ID} (mode: ${MODE}, pipeline: ${PIPELINE}, jobs: ${JOBS}); logs in ${LOG_DIR#"$ROOT"/}"
+
+  step_prereq
+  step_tree
+  LOCK_BEFORE="$(lock_snapshot)"
+  step_resolve
+  if [[ $USE_BAZEL -eq 1 ]]; then
+    run_bazel_pipeline
+  else
+    run_cargo_pipeline
+  fi
+
+  if [[ $LOCKED -eq 1 ]]; then
+    if [[ "$(lock_snapshot)" != "$LOCK_BEFORE" || $LOCK_FAILED -eq 1 ]]; then
+      LOCK_FAILED=1
+      record "lock check (--locked)" "FAIL (a lock file changed or would change)"
+    else
+      record "lock check (--locked)" "PASS"
+    fi
+  fi
+
+  local status
+  status="$(final_status)"
+  if [[ "$status" -ne 0 ]]; then
+    record "promote" "SKIPPED (build failed; dist/current unchanged)"
+    summary
+    say "build failed (exit $status); dist/current unchanged"
+    exit "$status"
+  fi
+  step_promote
   summary
-  exit "$EX_TEST"
-fi
+  if [[ $SKIP_TESTS -eq 1 ]]; then
+    say "WARNING: built with --skip-tests: this release is UNTESTED (BUILD_INFO \"tests\":\"skipped\"); vopnsense-install refuses it unless --allow-untested is given"
+  fi
+  say "build succeeded: $ROOT/dist/current"
+  exit "$EX_OK"
+}
 
-step_promote
-summary
-say "build succeeded: $ROOT/dist/current"
-exit "$EX_OK"
+# Sourcing build.sh (tests) defines the functions without running a build.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

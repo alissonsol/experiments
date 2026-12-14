@@ -130,6 +130,7 @@ async fn activate_and_deactivate_exact_sequence() {
         v(&[IP, "link", "set", "dev", "br-wan", "address", "02:00:00:00:00:01"]),
         v(&[IP, "link", "set", "dev", "br-lan", "address", "02:00:00:00:00:02"]),
         v(&[NETWORKCTL, "reload"]),
+        v(&[IP, "-j", "link", "show", "dev", "br-lan.20"]),
         v(&[IP, "addr", "replace", "192.168.1.1/24", "dev", "br-lan"]),
         v(&[IP, "addr", "replace", "fd00:1::1/64", "dev", "br-lan", "nodad"]),
         v(&[IP, "addr", "replace", "10.0.20.1/24", "dev", "br-lan.20"]),

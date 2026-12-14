@@ -1,0 +1,87 @@
+# Requirements: REL-001, REL-002, REL-003, QUAL-001, QUAL-003
+#
+# 24-hour controlled mixed-traffic soak (spec section 20, design 24.2),
+# consumed by `vop-qual soak` through `tools.soak_mix` in the qualification
+# environment file. Every `action` below is a lab action that the
+# environment file must declare (`[[action]] id = "soak.…"`, a fixed argv on
+# a declared endpoint). Load actions run for the whole window from their
+# start offset and must exit 0 when the window ends (exit 4 = blocked).
+# Missing actions block the soak; nothing here is ever reported as passed
+# unless it was executed and observed.
+
+schema = "vop-qual/soak-mix/v1"
+
+# 24 h (REL-001). Shorter values are rejected by vop-qual.
+duration_secs = 86400
+
+# Resource sampling every 10 s (design 24.2): GET /state plus the endpoints
+# below, appended to logs/soak-samples.jsonl.
+sample_interval_secs = 10
+sample_paths = [
+  "/host/inventory",
+  "/cache/capacity",
+  "/proxy/metrics",
+  "/filtering/stats",
+  "/failure",
+  "/operations",
+]
+
+# Periodic GUI activity through the same API both GUIs use.
+gui_activity_interval_secs = 60
+gui_activity_paths = [
+  "/state",
+  "/capabilities",
+  "/alarms",
+  "/attention",
+  "/filtering/events",
+  "/filtering/coverage",
+  "/proxy/transactions",
+  "/cache/inventory",
+  "/clients",
+]
+
+# --- Loads (per-service rates) -------------------------------------------
+
+[[load]]
+action = "soak.routed-bulk"
+start_secs = 0
+rate = "200 Mbit/s each direction, IPv4 and IPv6, iperf3 -P 4 between a LAN client and the WAN server"
+description = "Routed, NATed (IPv4) and firewalled bulk traffic with network IDS active"
+
+[[load]]
+action = "soak.enrolled-https-mix"
+start_secs = 0
+rate = "8 concurrent clients, 20 requests/s: 70 % cacheable vop-origin /obj objects (1 KiB-256 MiB), 20 % private/no-store, 10 % range requests"
+description = "Enrolled client through transparent and explicit HTTPS interception with payload IDS, malware scanning and cache"
+
+[[load]]
+action = "soak.direct-clients"
+start_secs = 0
+rate = "4 concurrent flows: HTTPS downloads, QUIC and a continuous 25 Mbit/s media stream"
+description = "Unenrolled/incompatible client on direct routing (no Squid transaction expected)"
+
+[[load]]
+action = "soak.malware-fixtures"
+start_secs = 600
+rate = "1 EICAR request per minute over HTTP and intercepted HTTPS, interleaved with clean fixtures"
+description = "Malware detection and termination remain effective throughout"
+
+[[load]]
+action = "soak.dns-dhcp-churn"
+start_secs = 0
+rate = "50 DNS queries/s; a DHCPv4/DHCPv6 renew every 5 minutes on two VLANs"
+description = "Gateway services under sustained use"
+
+# --- Events ----------------------------------------------------------------
+
+[[event]]
+action = "soak.ids-to-ips"
+at_secs = 43200
+grace_secs = 300
+description = "Approved IDS to IPS mode change at hour 12 (configuration transaction through the API)"
+
+[[event]]
+action = "soak.evidence-checkpoint"
+at_secs = 86000
+grace_secs = 0
+description = "Collect diagnostics, cache residency and telemetry counters before the window closes"

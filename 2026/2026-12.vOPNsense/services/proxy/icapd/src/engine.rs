@@ -44,7 +44,7 @@ use vop_domain::cache::{QuarantineItem, QuarantineReason, QuarantineState};
 use vop_domain::config::IdsMode;
 use vop_domain::events::{ProxyResult, ProxyTransaction};
 use vop_domain::ids::QuarantineId;
-use vop_domain::security::{Action, Component, EventCategory, InspectionOutcome, RuleRef, Severity, VerdictVersions};
+use vop_domain::security::{Action, Component, EventCategory, InspectionOutcome, RuleRef, SecurityEvent, Severity, VerdictVersions};
 use vop_domain::units::{Bytes, UtcTimestamp};
 
 use crate::clamd::AvScanner;
@@ -445,11 +445,36 @@ impl Engine {
         })));
     }
 
+    /// Error event for an alert whose rule metadata is untrusted (it was
+    /// reported as an alert and did not drop).
+    fn untrusted_metadata_event(&self, ctx: Option<&TxnContext>, policy: &DropPolicy, a: &crate::eve::EveAlert, why: &str) -> SecurityEvent {
+        tracing::error!(sid = a.sid, rev = a.rev, problem = why, "payload alert with untrusted rule metadata: not enforced");
+        let mut ev = security_event(SecurityParams {
+            ctx,
+            component: Component::PayloadSuricata,
+            category: EventCategory::PayloadIds,
+            severity: Severity::High,
+            rule: Some(policy.rule_ref(a)),
+            description: format!("untrusted rule metadata on payload signature {} ({why}); not enforced", a.sid),
+            action: Action::Allowed,
+            outcome: InspectionOutcome::ScanError { detail: format!("untrusted rule metadata: {why}") },
+            bytes_before_action: None,
+            now: self.clock.now(),
+        });
+        ev.src = Some(a.src);
+        ev.dst = Some(a.dst);
+        ev
+    }
+
     /// Reports alerts that did not block.
     fn emit_alerts(&self, ctx: &TxnContext, policy: &DropPolicy, obs: &FlowObservation, skip_sid: Option<u32>) {
         for a in &obs.alerts {
             if Some(a.sid) == skip_sid {
                 continue;
+            }
+            if let Some(why) = &a.metadata_error {
+                let ev = self.untrusted_metadata_event(Some(ctx), policy, a, why);
+                self.emit(IcapdEvent::Security(ev));
             }
             let rule = policy.rule_ref(a);
             self.emit_security(
@@ -1336,6 +1361,10 @@ impl Engine {
         ev.src = Some(a.src);
         ev.dst = Some(a.dst);
         self.emit(IcapdEvent::Security(ev));
+        if let Some(why) = &a.metadata_error {
+            let err = self.untrusted_metadata_event(None, &policy, a, why);
+            self.emit(IcapdEvent::Security(err));
+        }
     }
 
     /// Service ISTag: prefix plus the policy version, at most

@@ -14,6 +14,7 @@
 //! case-insensitive and only on query parameters. Other proprietary
 //! signing schemes are not detected.
 
+use crate::guest_files::GuestFileWrite;
 use once_cell::sync::Lazy;
 use regex::{Regex, RegexBuilder};
 
@@ -23,6 +24,12 @@ pub const SIGNED_URL_PATTERNS_FILE: &str =
 
 /// Guest path of the pattern file.
 pub const SIGNED_URL_FILE_PATH: &str = "/usr/local/etc/squid/vop_signed_url.txt";
+
+/// The pattern list as a ready guest file write for
+/// [`SIGNED_URL_FILE_PATH`].
+pub fn signed_url_file() -> GuestFileWrite {
+    GuestFileWrite::new(SIGNED_URL_FILE_PATH, SIGNED_URL_PATTERNS_FILE.to_owned())
+}
 
 /// The individual patterns.
 pub fn patterns() -> impl Iterator<Item = &'static str> {
@@ -58,6 +65,8 @@ mod tests {
         }
         assert!(SIGNED_URL_PATTERNS_FILE.ends_with('\n'));
         assert!(!SIGNED_URL_PATTERNS_FILE.contains('#'), "Squid acl files must not carry comments here");
+        let f = signed_url_file();
+        assert_eq!((f.path.as_str(), f.content.as_str()), (SIGNED_URL_FILE_PATH, SIGNED_URL_PATTERNS_FILE));
     }
 
     #[test]

@@ -6,7 +6,9 @@
 //! upstreams (or the resolvers learned on WAN), local names from
 //! reservations, listening only on protected interfaces; plus the lease
 //! file seeded from the guest lease snapshot so clients keep their
-//! addresses.
+//! addresses. The lease and PID file locations are not in the
+//! configuration: the privileged helper passes them on the command line
+//! (its option allowlist rejects them in the file).
 //!
 //! Every value taken from the guest snapshot (host names, client IDs,
 //! DUIDs) is validated; invalid values are replaced by `*` or the entry is
@@ -14,10 +16,8 @@
 
 use crate::error::{NetworkError, Result};
 use crate::files::{GENERATED_HEADER, RenderedFile};
-use crate::model::{
-    DNSMASQ_CONF_PATH, DNSMASQ_LEASEFILE, DNSMASQ_PIDFILE, PPP_RESOLV_PATH, ProtectedNet, RESOLVED_UPSTREAM_PATH,
-    protected_nets,
-};
+use crate::helper_profile::{DNSMASQ_CONF_FILE, DNSMASQ_LEASES_FILE};
+use crate::model::{DNSMASQ_CONF_PATH, DNSMASQ_LEASEFILE, PPP_RESOLV_PATH, ProtectedNet, RESOLVED_UPSTREAM_PATH, protected_nets};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -168,8 +168,6 @@ pub fn render_conf(cfg: &DesiredConfig, leases: &Leases) -> Result<(String, Vec<
         let _ = writeln!(o, "interface={}", n.host_if);
     }
     o.push_str("no-hosts\ndomain-needed\nbogus-priv\ncache-size=1000\ndhcp-authoritative\n");
-    let _ = writeln!(o, "dhcp-leasefile={DNSMASQ_LEASEFILE}");
-    let _ = writeln!(o, "pid-file={DNSMASQ_PIDFILE}");
     let _ = writeln!(o, "domain={domain}");
     let _ = writeln!(o, "local=/{domain}/");
     upstream_lines(cfg, &mut o, &mut notes);
@@ -285,11 +283,11 @@ pub fn render_leasefile(cfg: &DesiredConfig, leases: &Leases, now: UtcTimestamp)
 pub fn render_dnsmasq(cfg: &DesiredConfig, leases: &Leases, now: UtcTimestamp) -> Result<DnsmasqFiles> {
     let (conf, limitations) = render_conf(cfg, leases)?;
     Ok(DnsmasqFiles {
-        conf: RenderedFile::new("dnsmasq/dnsmasq.conf", Some(PathBuf::from(DNSMASQ_CONF_PATH)), 0o600, conf),
+        conf: RenderedFile::new(DNSMASQ_CONF_FILE, Some(PathBuf::from(DNSMASQ_CONF_PATH)), 0o600, conf),
         leases: RenderedFile::new(
-            "dnsmasq/dnsmasq.leases",
+            DNSMASQ_LEASES_FILE,
             Some(PathBuf::from(DNSMASQ_LEASEFILE)),
-            0o644,
+            0o600,
             render_leasefile(cfg, leases, now),
         ),
         limitations,

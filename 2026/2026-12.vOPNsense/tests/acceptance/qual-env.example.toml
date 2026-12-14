@@ -1,0 +1,127 @@
+# Requirements: QUAL-001, QUAL-002, QUAL-003
+#
+# Example qualification environment for `vop-qual` (design 24.2). Copy it,
+# describe the real controlled lab, and only then set
+# authorized_test_environment = true with an approver and a statement.
+# vop-qual rejects unknown keys and reports every validation problem at once.
+# Secrets never go in this file: the vop-origin admin token is read from the
+# environment variable named by admin_token_env.
+
+schema = "vop-qual/env/v1"
+# Evidence root; each run writes <evidence_dir>/<run-id>/. Default when
+# absent: <appliance.runtime_root>/evidence.
+evidence_dir = "/srv/vopnsense/evidence"
+
+[authorization]
+# Both this flag and the --authorized-test-environment command-line option
+# are required; otherwise every test is reported Blocked.
+authorized_test_environment = false
+approved_by = "name of the approving operator"
+statement = "Isolated qualification lab; no production traffic; date and scope"
+
+[appliance]
+name = "appliance-01"
+# The controller API Unix socket (peer-credential authorized; the harness
+# user must be in vopnsense-admin). Setup mode uses "@vopnsense-controller".
+api_socket = "/run/vopnsense/api.sock"
+runtime_root = "/srv/vopnsense"
+# Without [appliance.ssh], appliance lab actions run locally on this host.
+# [appliance.ssh]
+# host = "192.0.2.1"
+# user = "qual"
+# identity_file = "/home/qual/.ssh/id_ed25519"
+# known_hosts = "/home/qual/.ssh/known_hosts"
+
+# WAN-side vop-origin fixture server(s).
+[[origin]]
+name = "origin-a"
+base_url = "http://198.51.100.10:8080"
+https_base_url = "https://origin.qual.test:8443"
+admin_url = "http://198.51.100.10:9090"
+admin_token_env = "VOP_ORIGIN_ADMIN_TOKEN"
+family = "dual"
+
+# WAN-side upstream: DHCPv4, DHCPv6-PD, PPPoE and static addressing
+# (e.g. kea, accel-ppp and radvd on one Linux host).
+[wan_server]
+name = "wan-1"
+dhcp4 = true
+dhcp6_pd = true
+pppoe = true
+static4 = true
+static6 = true
+vlan_tag = 7
+[wan_server.ssh]
+host = "198.51.100.2"
+user = "qual"
+identity_file = "/home/qual/.ssh/id_ed25519"
+known_hosts = "/home/qual/.ssh/known_hosts"
+
+# LAN clients. Actions run over OpenSSH only (Windows: OpenSSH server with
+# PowerShell as the default shell); WinRM endpoints are inventory only.
+[[client]]
+name = "ubuntu-enrolled"
+os = "ubuntu"
+role = "enrolled"
+transport = "ssh"
+vlan = 10
+access = { host = "192.0.2.50", user = "qual", known_hosts = "/home/qual/.ssh/known_hosts" }
+versions = { os = "Ubuntu 26.04", firefox = "record exact version", pwsh = "record exact version" }
+
+[[client]]
+name = "windows-enrolled"
+os = "windows"
+role = "enrolled"
+transport = "ssh"
+vlan = 10
+access = { host = "192.0.2.51", user = "qual", known_hosts = "/home/qual/.ssh/known_hosts" }
+versions = { os = "record exact build", edge = "record exact version", pwsh = "record exact version" }
+
+[[client]]
+name = "direct-device"
+os = "other"
+role = "incompatible"
+transport = "ssh"
+vlan = 20
+access = { host = "192.0.2.60", user = "qual", known_hosts = "/home/qual/.ssh/known_hosts" }
+
+[switch]
+description = "lab switch model and firmware"
+[[switch.vlan]]
+id = 10
+name = "lan-a"
+ports = ["1", "2"]
+tagged = true
+[[switch.vlan]]
+id = 20
+name = "lan-b"
+ports = ["3"]
+tagged = true
+
+[tools]
+ssh = "/usr/bin/ssh"
+loadgen = "/opt/vopnsense/dist/current/bin/vop-loadgen"
+# Recorded TEST-P01..P04 trials evaluated by `vop-loadgen matrix` (AT-32, FG-07).
+loadgen_evidence_root = "/srv/vopnsense/evidence/performance"
+loadgen_run_id = "perf-1"
+soak_mix = "/opt/vopnsense/tests/soak/mix.toml"
+
+# Lab actions: fixed argv per endpoint (no shell on the harness side; each
+# word is quoted for the remote shell). Exit 0 = pass, 4 = blocked, anything
+# else = fail. `vop-qual list --json` prints every action id a test needs.
+[[action]]
+id = "at28.reboot-host"
+endpoint = "appliance"
+argv = ["sudo", "-n", "/usr/local/libexec/qual/reboot-and-record"]
+timeout_secs = 120
+
+[[action]]
+id = "at28.wait-ready"
+endpoint = "wan-server"
+argv = ["/opt/qual/wait-appliance-ready", "--record"]
+timeout_secs = 900
+
+[[action]]
+id = "at28.no-login-data-persisted"
+endpoint = "appliance"
+argv = ["/usr/local/libexec/qual/check-runtime-hashes"]

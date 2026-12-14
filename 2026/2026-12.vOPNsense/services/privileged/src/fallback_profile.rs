@@ -7,10 +7,15 @@
 //! ```text
 //! profile.json        FallbackProfile (this module)
 //! nftables.nft        table inet vopnsense_fallback { ... }
+//! bridge.nft          optional: table bridge vopnsense_bridge, fail-open
+//!                     variant (host may send/receive on the bridges)
+//! bridge-restore.nft  optional (required with bridge.nft): table bridge
+//!                     vopnsense_bridge, normal variant, loaded at deactivation
 //! dnsmasq.conf        DHCP/RA/DNS for the protected networks (allowlisted options)
 //! dnsmasq.leases      optional lease seed from the guest snapshot
 //! networkd/90-vopnsense-fallback-*.{netdev,network}
-//!                     VLAN devices br-lan.<vid> / br-wan.<vid> only
+//!                     VLAN devices br-lan.<vid> / br-wan.<vid> and the
+//!                     PPPoE link vop-ppp0 only
 //! networkd/90-vopnsense-br-{wan,lan}.network.d/50-vopnsense-fallback.conf
 //!                     drop-ins for the topology bridge files (WAN addressing,
 //!                     DHCP client identity / DUID, `VLAN=` lists)
@@ -50,12 +55,18 @@ use vop_domain::secret::Secret;
 pub const PROFILE_SCHEMA: u32 = 1;
 /// nftables table of the fallback.
 pub const FALLBACK_TABLE: &str = "vopnsense_fallback";
+/// Bridge confinement table replaced during fail-open.
+pub const BRIDGE_TABLE: &str = "vopnsense_bridge";
+/// Interface name of the fallback pppd session (`ifname`). The
+/// `inet vopnsense_fallback` ruleset rendered by `vop-network` refers to it.
+pub const PPP_IFNAME: &str = "vop-ppp0";
 /// Maximum size of one profile file.
 const MAX_FILE: u64 = 1024 * 1024;
 /// Maximum number of networkd files.
 const MAX_NETWORKD_FILES: usize = 64;
 
 static PPPOE_USER_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9@._+-]{1,128}$").ok());
+static PPPOE_SERVICE_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9@._+-]{1,64}$").ok());
 
 /// Bridge MAC to set ("gateway identity").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,13 +105,20 @@ pub enum FallbackWan {
     Dhcp,
     /// Static addressing through the networkd files.
     Static,
-    /// PPPoE through pppd on `br-wan`; the password is in `pppoe.secret`.
+    /// PPPoE through pppd on `nic`; the password is in `pppoe.secret`.
     Pppoe {
         /// PPPoE user name.
         user: String,
         /// MTU/MRU (default 1492).
         #[serde(default)]
         mtu: Option<u16>,
+        /// Link carrying the session: `br-wan` (default) or a WAN VLAN
+        /// device `br-wan.<vid>`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nic: Option<String>,
+        /// PPPoE service name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
     },
 }
 
@@ -148,6 +166,8 @@ pub struct LoadedProfile {
     pub profile: FallbackProfile,
     /// `nftables.nft`.
     pub nft: String,
+    /// `bridge.nft` and `bridge-restore.nft` (both or neither).
+    pub bridge: Option<(String, String)>,
     /// Normalized `dnsmasq.conf`.
     pub dnsmasq: String,
     /// Lease seed.
@@ -236,9 +256,15 @@ pub fn validate_profile(p: &FallbackProfile) -> Result<(), OpError> {
     for s in &p.sysctls {
         check_sysctl(&s.key, &s.value)?;
     }
-    if let FallbackWan::Pppoe { user, mtu } = &p.wan {
+    if let FallbackWan::Pppoe { user, mtu, nic, service } = &p.wan {
         if !PPPOE_USER_RE.as_ref().is_some_and(|r| r.is_match(user)) {
             return Err(invalid("invalid PPPoE user name"));
+        }
+        if nic.as_deref().is_some_and(|n| n != "br-wan" && !(is_fallback_vlan(n) && n.starts_with("br-wan."))) {
+            return Err(invalid("the PPPoE link must be br-wan or a WAN VLAN device br-wan.<vid>"));
+        }
+        if service.as_deref().is_some_and(|s| !PPPOE_SERVICE_RE.as_ref().is_some_and(|r| r.is_match(s))) {
+            return Err(invalid("invalid PPPoE service name"));
         }
         if mtu.is_some_and(|m| !(576..=1500).contains(&m)) {
             return Err(invalid("PPPoE MTU must be between 576 and 1500"));
@@ -260,6 +286,15 @@ pub fn load_profile(runtime_root: &Path, id: &str) -> Result<LoadedProfile, OpEr
     validate_profile(&profile)?;
     let nft = read_file(&dir, "nftables.nft")?;
     validate_ruleset(FALLBACK_TABLE, &nft).map_err(|e| invalid(format!("nftables.nft: {e}")))?;
+    let bridge = match (read_optional(&dir, "bridge.nft")?, read_optional(&dir, "bridge-restore.nft")?) {
+        (None, None) => None,
+        (Some(on), Some(restore)) => {
+            validate_ruleset(BRIDGE_TABLE, &on).map_err(|e| invalid(format!("bridge.nft: {e}")))?;
+            validate_ruleset(BRIDGE_TABLE, &restore).map_err(|e| invalid(format!("bridge-restore.nft: {e}")))?;
+            Some((on, restore))
+        }
+        _ => return Err(invalid("bridge.nft and bridge-restore.nft must be provided together")),
+    };
     let dnsmasq = check_dnsmasq_conf(&read_file(&dir, "dnsmasq.conf")?)?;
     let leases = read_optional(&dir, "dnsmasq.leases")?;
     if let Some(l) = &leases {
@@ -315,6 +350,7 @@ pub fn load_profile(runtime_root: &Path, id: &str) -> Result<LoadedProfile, OpEr
         dir,
         profile,
         nft,
+        bridge,
         dnsmasq,
         leases,
         networkd,
@@ -324,8 +360,11 @@ pub fn load_profile(runtime_root: &Path, id: &str) -> Result<LoadedProfile, OpEr
 }
 
 /// Sections a bridge drop-in may contain (no `[Match]`: a drop-in must
-/// not change which link the topology file applies to).
-const DROPIN_SECTIONS: [&str; 9] = [
+/// not change which link the topology file applies to). `[BridgeVLAN]`
+/// gives the bridge device itself membership in the fallback VLANs so the
+/// host can terminate `br-lan.<vid>`.
+const DROPIN_SECTIONS: [&str; 10] = [
+    "BridgeVLAN",
     "Network",
     "Address",
     "Route",
@@ -345,7 +384,8 @@ const DROPIN_SECTIONS: [&str; 9] = [
 ///   VLAN devices;
 /// * `.netdev`: `[NetDev] Name=<br-lan.vid|br-wan.vid>`, `Kind=vlan`;
 /// * `.network`: `[Match]` with `Name=` only, every name a fallback VLAN
-///   device (so the file never competes with a topology file for a link).
+///   device or the fallback PPPoE link [`PPP_IFNAME`] (so the file never
+///   competes with a topology file for a link).
 pub fn validate_networkd_file(rel: &str, content: &str) -> Result<Option<String>, OpError> {
     let entries = parse_ini(content);
     let bad = |m: String| invalid(format!("networkd/{rel}: {m}"));
@@ -386,33 +426,59 @@ pub fn validate_networkd_file(rel: &str, content: &str) -> Result<Option<String>
             return Err(bad("[NetDev] in a .network file".into()));
         }
     }
-    if names.is_empty() || !names.iter().all(|n| is_fallback_vlan(n)) {
-        return Err(bad("a fallback .network file may only match VLAN devices br-<wan|lan>.<vid>".into()));
+    if names.is_empty() || !names.iter().all(|n| is_fallback_vlan(n) || n == PPP_IFNAME) {
+        return Err(bad(format!(
+            "a fallback .network file may only match VLAN devices br-<wan|lan>.<vid> or {PPP_IFNAME}"
+        )));
     }
     Ok(None)
 }
 
-/// Renders the root-only pppd options file (PPPoE on `br-wan`).
-pub fn pppd_options(user: &str, password: &Secret<String>, mtu: Option<u16>) -> Secret<String> {
-    let mtu = mtu.unwrap_or(1492);
+/// Options of the fallback PPPoE session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PppoeOptions<'a> {
+    /// User name (validated).
+    pub user: &'a str,
+    /// MTU/MRU (default 1492).
+    pub mtu: Option<u16>,
+    /// Link carrying the session (default `br-wan`).
+    pub nic: Option<&'a str>,
+    /// Service name (validated).
+    pub service: Option<&'a str>,
+}
+
+/// Renders the root-only pppd options file. `replacedefaultroute` makes the
+/// WAN default route win over an existing one (pppd restores it when the
+/// link goes down); `usepeerdns` writes `/etc/ppp/resolv.conf`, which the
+/// fallback dnsmasq uses as its upstream list.
+pub fn pppd_options(o: PppoeOptions<'_>, password: &Secret<String>) -> Secret<String> {
+    let mtu = o.mtu.unwrap_or(1492);
+    let service = o.service.map(|s| format!("rp_pppoe_service \"{s}\"\n")).unwrap_or_default();
     Secret::new(format!(
         "# Managed by vOPNsense fallback. Root only; removed on deactivation.\n\
          plugin pppoe.so\n\
-         nic-br-wan\n\
-         ifname ppp0\n\
+         nic-{nic}\n\
+         {service}\
+         ifname {PPP_IFNAME}\n\
          user \"{user}\"\n\
          password \"{}\"\n\
          hide-password\n\
          noauth\n\
          noipdefault\n\
          defaultroute\n\
+         replacedefaultroute\n\
+         usepeerdns\n\
          +ipv6\n\
          persist\n\
          maxfail 0\n\
          holdoff 5\n\
+         lcp-echo-interval 10\n\
+         lcp-echo-failure 3\n\
          mtu {mtu}\n\
          mru {mtu}\n",
-        password.expose()
+        password.expose(),
+        nic = o.nic.unwrap_or("br-wan"),
+        user = o.user,
     ))
 }
 
@@ -437,6 +503,10 @@ pub struct ActiveFallback {
     /// Every activation step succeeded.
     #[serde(default)]
     pub complete: bool,
+    /// Normal bridge table to load at deactivation (the profile replaced
+    /// it with its fail-open variant).
+    #[serde(default)]
+    pub bridge_restore: Option<String>,
 }
 
 impl ActiveFallback {
@@ -462,6 +532,9 @@ impl ActiveFallback {
             if !is_fallback_vlan(d) {
                 return Err(invalid(format!("fallback record: {d:?} is not a fallback VLAN device")));
             }
+        }
+        if let Some(r) = &self.bridge_restore {
+            validate_ruleset(BRIDGE_TABLE, r).map_err(|e| invalid(format!("fallback record: bridge table: {e}")))?;
         }
         Ok(())
     }
@@ -527,12 +600,28 @@ mod tests {
         p.sysctls[0].key = "kernel.core_pattern".into();
         assert!(validate_profile(&p).is_err());
         let mut p = base();
-        p.wan = FallbackWan::Pppoe { user: "a b".into(), mtu: None };
+        let pppoe = |user: &str, mtu, nic: Option<&str>, service: Option<&str>| FallbackWan::Pppoe {
+            user: user.into(),
+            mtu,
+            nic: nic.map(str::to_owned),
+            service: service.map(str::to_owned),
+        };
+        p.wan = pppoe("a b", None, None, None);
         assert!(validate_profile(&p).is_err());
-        p.wan = FallbackWan::Pppoe { user: "ab@isp".into(), mtu: Some(9000) };
+        p.wan = pppoe("ab@isp", Some(9000), None, None);
         assert!(validate_profile(&p).is_err());
-        p.wan = FallbackWan::Pppoe { user: "ab@isp".into(), mtu: Some(1492) };
+        p.wan = pppoe("ab@isp", Some(1492), None, None);
         assert!(validate_profile(&p).is_ok());
+        p.wan = pppoe("ab@isp", None, Some("br-wan.7"), Some("isp-1"));
+        assert!(validate_profile(&p).is_ok());
+        p.wan = pppoe("ab@isp", None, Some("br-wan"), None);
+        assert!(validate_profile(&p).is_ok());
+        p.wan = pppoe("ab@isp", None, Some("br-lan.7"), None);
+        assert!(validate_profile(&p).is_err());
+        p.wan = pppoe("ab@isp", None, Some("eth0"), None);
+        assert!(validate_profile(&p).is_err());
+        p.wan = pppoe("ab@isp", None, None, Some("a\"b"));
+        assert!(validate_profile(&p).is_err());
         assert!(check_pppoe_password("ok-pw").is_ok());
         assert!(check_pppoe_password("").is_err());
         assert!(check_pppoe_password("a\"b").is_err());
@@ -565,6 +654,10 @@ mod tests {
         assert!(validate_networkd_file(nw, "[Match]\nMACAddress=02:00:00:00:00:01\n").is_err());
         assert!(validate_networkd_file(nw, "[Network]\nDHCP=yes\n").is_err());
         assert!(validate_networkd_file(nw, "[Match]\nName=br-lan.20\n[NetDev]\nKind=vlan\n").is_err());
+        let ppp = "90-vopnsense-fallback-vop-ppp0.network";
+        assert!(validate_networkd_file(ppp, "[Match]\nName=vop-ppp0\n[Network]\nDHCP=ipv6\n").is_ok());
+        assert!(validate_networkd_file(ppp, "[Match]\nName=ppp0\n").is_err());
+        assert!(validate_networkd_file(lan, "[BridgeVLAN]\nVLAN=20\n").is_ok());
     }
 
     #[test]
@@ -578,6 +671,7 @@ mod tests {
             pppoe: false,
             vlan_devices: vec!["br-lan.20".into()],
             complete: true,
+            bridge_restore: Some("table bridge vopnsense_bridge {\n}\n".into()),
         };
         assert!(ok.validate().is_ok());
         let mut b = ok.clone();
@@ -595,19 +689,29 @@ mod tests {
         let mut b = ok.clone();
         b.networkd_files[0] = "../x".into();
         assert!(b.validate().is_err());
-        let mut b = ok;
+        let mut b = ok.clone();
         b.vlan_devices[0] = "br-lan".into();
+        assert!(b.validate().is_err());
+        let mut b = ok;
+        b.bridge_restore = Some("table inet filter {\n}\n".into());
         assert!(b.validate().is_err());
     }
 
     #[test]
     fn pppd_options_golden() {
-        let o = pppd_options("user@isp", &Secret::new("PW-EXAMPLE".into()), None);
+        let base = PppoeOptions { user: "user@isp", mtu: None, nic: None, service: None };
+        let o = pppd_options(base, &Secret::new("PW-EXAMPLE".into()));
         assert_eq!(o.expose(), include_str!("testdata/pppoe.options.golden"));
         assert!(o.expose().contains("mtu 1492\n"));
         assert!(o.expose().contains("hide-password\n"));
+        assert!(o.expose().contains("ifname vop-ppp0\n"));
+        assert!(!o.expose().contains("rp_pppoe_service"));
         assert_eq!(format!("{o:?}"), "***");
-        let o = pppd_options("u", &Secret::new("p".into()), Some(1480));
+        let o = pppd_options(
+            PppoeOptions { user: "u", mtu: Some(1480), nic: Some("br-wan.7"), service: Some("isp") },
+            &Secret::new("p".into()),
+        );
         assert!(o.expose().contains("mru 1480\n"));
+        assert!(o.expose().contains("nic-br-wan.7\nrp_pppoe_service \"isp\"\nifname vop-ppp0\n"));
     }
 }

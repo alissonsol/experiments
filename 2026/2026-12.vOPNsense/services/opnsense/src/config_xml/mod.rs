@@ -15,11 +15,19 @@
 //! component (`interfaces/opt2` → `<opt2>`), except for the list paths
 //! `filter/rule` and `nat/rule`, whose body is the parent element
 //! (`<filter>` / `<nat>`) holding the complete ordered set of `vop:` rules.
-//! Sections needed by the release but not (yet) owned by the guest
-//! contract (`gateways`, `ppps`, `staticroutes`, `OPNsense/unboundplus`)
-//! are returned separately in `extra`: they are part of the initial
-//! document, and [`RenderedSections::to_config_apply_checked`] refuses a
-//! runtime apply that would leave a change to them behind.
+//! Sections the release needs on paths that the guest contract does not
+//! own (`vop_contracts::guest::is_owned_xpath` is false; today
+//! `gateways`, `ppps`, `staticroutes`, `OPNsense/unboundplus` unless the
+//! contract lists them) are returned separately in `extra`: they are part
+//! of the initial document, and [`RenderedSections::to_config_apply_checked`]
+//! refuses a runtime apply that would leave a change to them behind. The
+//! classification is made per section against the contract at render
+//! time, so as soon as `OWNED_XPATHS` contains a path its section moves to
+//! `owned` and is applied (no code change here).
+//!
+//! [`InterfaceMap`] is the public mapping from protected network name to
+//! OPNsense interface key and guest device; the controller persists it
+//! and passes it to `vop-proxy` (`FirewallTopology`) and `vop-network`.
 //!
 //! Every renderer is pure; golden files live in `config_xml/testdata/`.
 
@@ -34,7 +42,8 @@ pub mod xml;
 use crate::compat::{DhcpBackend, ReleaseCapabilities};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vop_contracts::guest::{ConfigApply, ConfigctlAction, XmlSection};
+use firewall::RouteToRule;
+use vop_contracts::guest::{ConfigApply, ConfigctlAction, XmlSection, is_owned_xpath};
 use vop_contracts::pfrules::RuleSet;
 use vop_domain::Secret;
 use vop_domain::config::DesiredConfig;
@@ -192,13 +201,37 @@ impl InterfaceMap {
 
     /// OPNsense key of a protected network (`LAN` untagged → `lan`).
     pub fn key_for_network(&self, cfg: &DesiredConfig, name: &str) -> Option<String> {
+        self.assignment_for_network(cfg, name).map(|a| a.key.clone())
+    }
+
+    /// Interface assignment (key and guest device) of a protected network.
+    pub fn assignment_for_network(&self, cfg: &DesiredConfig, name: &str) -> Option<&IfAssignment> {
         if cfg.lan.untagged.as_ref().is_some_and(|n| n.name == name) {
-            return Some(self.lan.key.clone());
+            return Some(&self.lan);
         }
-        self.vlans
+        self.vlans.iter().find(|v| v.network.as_deref() == Some(name)).map(|v| &v.iface)
+    }
+
+    /// Guest device of a protected network (`vtnet1`, `vtnet1_vlan20`).
+    pub fn device_for_network(&self, cfg: &DesiredConfig, name: &str) -> Option<String> {
+        self.assignment_for_network(cfg, name).map(|a| a.device.clone())
+    }
+
+    /// `(network name, assignment)` for every enabled protected network,
+    /// LAN first, in configuration order.
+    pub fn protected_assignments<'a>(&'a self, cfg: &DesiredConfig) -> Vec<(String, &'a IfAssignment)> {
+        cfg.protected_networks()
             .iter()
-            .find(|v| v.network.as_deref() == Some(name))
-            .map(|v| v.iface.key.clone())
+            .filter_map(|n| self.assignment_for_network(cfg, &n.name).map(|a| (n.name.clone(), a)))
+            .collect()
+    }
+
+    /// Assignment by OPNsense key (`wan`, `lan`, `opt1`, `optN`).
+    pub fn by_key(&self, key: &str) -> Option<&IfAssignment> {
+        [&self.wan, &self.lan, &self.mgmt]
+            .into_iter()
+            .chain(self.vlans.iter().map(|v| &v.iface))
+            .find(|a| a.key == key)
     }
 
     /// Keys of every enabled protected network, LAN first.
@@ -231,6 +264,9 @@ pub struct RenderContext<'a> {
     /// document). VLAN interfaces it has and `map` lacks are deleted with
     /// tombstone sections.
     pub previous_map: Option<&'a InterfaceMap>,
+    /// Policy-routing rules (IPv6 `RouteToLoopback` interception form);
+    /// empty with the rdr form.
+    pub route_to: &'a [RouteToRule],
 }
 
 /// Rendered sections.
@@ -239,9 +275,10 @@ pub struct RenderedSections {
     /// Sections on contract-owned xpaths, in apply order.
     pub owned: Vec<XmlSection>,
     /// Sections the release needs on paths the guest contract does not own
-    /// yet (`gateways`, `ppps`, `staticroutes`, `OPNsense/unboundplus`).
-    /// They are part of the initial document; runtime changes need the
-    /// contract extension listed in the README.
+    /// (`is_owned_xpath` false: `gateways`, `ppps`, `staticroutes`,
+    /// `OPNsense/unboundplus` until the contract lists them). They are part
+    /// of the initial document; runtime changes to them are refused by
+    /// [`Self::to_config_apply_checked`].
     pub extra: Vec<XmlSection>,
     /// Reload actions for the owned sections.
     pub reloads: Vec<ConfigctlAction>,
@@ -270,8 +307,8 @@ pub enum ApplyError {
     /// The apply body violates the guest contract.
     #[error("guest contract: {0}")]
     Contract(#[from] vop_contracts::guest::GuestContractError),
-    /// Sections the guest contract cannot apply yet changed since the last
-    /// applied revision; applying only the owned sections would leave the
+    /// Sections on paths the guest contract does not own changed since the
+    /// last applied revision; applying only the owned sections would leave the
     /// guest inconsistent (e.g. a new VLAN without DNS service).
     #[error("changes to {0:?} cannot be applied through the guest contract yet")]
     Unapplied(Vec<String>),
@@ -301,7 +338,9 @@ impl RenderedSections {
     /// Xpaths of `extra` sections that differ from (or were added to or
     /// removed from) the last applied revision. A non-empty result means
     /// the change cannot be completed through `POST /v1/config/apply`
-    /// until the guest contract owns those paths.
+    /// until the guest contract owns those paths. Entries of `applied` on
+    /// paths the contract now owns are ignored: those sections are in
+    /// `owned` and applied normally.
     pub fn unapplied_changes(&self, applied: &ExtraFingerprint) -> Vec<String> {
         let now = self.extra_fingerprint();
         let mut out: Vec<String> = now
@@ -310,15 +349,18 @@ impl RenderedSections {
             .filter(|(k, v)| applied.0.get(*k) != Some(*v))
             .map(|(k, _)| k.clone())
             .collect();
-        out.extend(applied.0.keys().filter(|k| !now.0.contains_key(*k)).cloned());
+        out.extend(applied.0.keys().filter(|k| !now.0.contains_key(*k) && !is_owned_xpath(k)).cloned());
         out.sort();
         out
     }
 
     /// Like [`Self::to_config_apply`], but fails with
-    /// [`ApplyError::Unapplied`] when an `extra` section changed since the
-    /// revision described by `applied`, so the controller blocks (or warns
-    /// and keeps the change pending) instead of reporting success.
+    /// [`ApplyError::Unapplied`] when an `extra` (not contract-owned)
+    /// section changed since the revision described by `applied`, so the
+    /// controller blocks (or warns and keeps the change pending) instead of
+    /// reporting success. Sections on owned paths, including `gateways`,
+    /// `staticroutes`, `ppps` and `OPNsense/unboundplus` once the contract
+    /// lists them, are always part of the returned body.
     pub fn to_config_apply_checked(&self, applied: &ExtraFingerprint) -> Result<ConfigApply, ApplyError> {
         let gaps = self.unapplied_changes(applied);
         if !gaps.is_empty() {
@@ -330,6 +372,18 @@ impl RenderedSections {
     /// Section by xpath (owned or extra).
     pub fn get(&self, xpath: &str) -> Option<&XmlSection> {
         self.owned.iter().chain(self.extra.iter()).find(|s| s.xpath == xpath)
+    }
+}
+
+impl RenderedSections {
+    /// Adds a section to `owned` if the guest contract owns its path,
+    /// otherwise to `extra`.
+    fn push(&mut self, s: XmlSection) {
+        if is_owned_xpath(&s.xpath) {
+            self.owned.push(s);
+        } else {
+            self.extra.push(s);
+        }
     }
 }
 
@@ -362,12 +416,14 @@ pub fn render_sections(ctx: &RenderContext<'_>) -> Result<RenderedSections, Rend
         out.owned.push(tombstone(key));
     }
     out.owned.push(section("vlans", &ifs.vlans));
-    out.extra.extend(ifs.extra.iter().map(|(p, el)| section(p, el)));
+    for (p, el) in &ifs.extra {
+        out.push(section(p, el));
+    }
     for (path, el) in dhcp::render(ctx)? {
         out.owned.push(section(&path, &el));
     }
     let (path, el) = dns::render(ctx)?;
-    out.extra.push(section(&path, &el));
+    out.push(section(&path, &el));
     let fw = firewall::render(ctx)?;
     out.owned.push(section("OPNsense/Firewall/Alias", &fw.aliases));
     out.owned.push(section("filter/rule", &fw.filter));
@@ -376,6 +432,12 @@ pub fn render_sections(ctx: &RenderContext<'_>) -> Result<RenderedSections, Rend
     out.owned.push(section("system/webgui", &system::webgui(ctx)));
     out.owned.push(section("system/ssh", &system::ssh()));
     out.reloads = reloads(ctx);
+    if out.owned.iter().any(|s| s.xpath == "staticroutes" || s.xpath == "gateways") {
+        // Gateway and static-route changes take effect on a routing
+        // reconfigure (rc.routing_configure).
+        let pos = out.reloads.iter().position(|a| a.service == "filter").unwrap_or(out.reloads.len());
+        out.reloads.insert(pos, ConfigctlAction::new("interface", "routes", &["configure"]));
+    }
     Ok(out)
 }
 
@@ -459,15 +521,18 @@ mod tests {
         let r = render_sections(&ctx).expect("render");
         let apply = r.to_config_apply().expect("valid apply");
         let paths: Vec<_> = apply.sections.iter().map(|s| s.xpath.as_str()).collect();
-        assert_eq!(
-            paths,
-            vec![
-                "interfaces/wan", "interfaces/lan", "interfaces/opt1", "interfaces/opt2", "interfaces/opt3", "vlans", "dnsmasq",
-                "OPNsense/Firewall/Alias", "filter/rule", "nat/rule", "nat/outbound", "system/webgui", "system/ssh"
-            ]
-        );
+        // Release-needed paths are applied when the contract owns them and
+        // are `extra` otherwise; the order stays the dependency order.
+        let all = [
+            "interfaces/wan", "interfaces/lan", "interfaces/opt1", "interfaces/opt2", "interfaces/opt3", "vlans", "gateways", "staticroutes",
+            "dnsmasq", "OPNsense/unboundplus", "OPNsense/Firewall/Alias", "filter/rule", "nat/rule", "nat/outbound", "system/webgui", "system/ssh",
+        ];
+        let expect_owned: Vec<_> = all.iter().copied().filter(|p| is_owned_xpath(p)).collect();
+        let expect_extra: Vec<_> = all.iter().copied().filter(|p| !is_owned_xpath(p)).collect();
+        assert_eq!(paths, expect_owned);
         let extra: Vec<_> = r.extra.iter().map(|s| s.xpath.as_str()).collect();
-        assert_eq!(extra, vec!["gateways", "staticroutes", "OPNsense/unboundplus"]);
+        assert_eq!(extra, expect_extra);
+        assert!(r.owned.iter().all(|s| is_owned_xpath(&s.xpath)) && r.extra.iter().all(|s| !is_owned_xpath(&s.xpath)));
         for s in r.owned.iter().chain(&r.extra) {
             xml::parse(&s.xml, false).unwrap_or_else(|e| panic!("{}: {e}", s.xpath));
         }
@@ -519,12 +584,29 @@ mod tests {
         f2.cfg.vlans.push(lab);
         f2.map = InterfaceMap::assign(&f2.cfg, Some(&f.map)).expect("map");
         let r = render_sections(&RenderContext { previous_map: Some(&f.map), ..f2.ctx() }).expect("render");
-        assert_eq!(r.unapplied_changes(&fp), vec!["OPNsense/unboundplus"]);
-        assert!(matches!(r.to_config_apply_checked(&fp), Err(ApplyError::Unapplied(ref v)) if v == &vec!["OPNsense/unboundplus".to_owned()]));
-        // A section that disappears also counts.
+        let unbound = "OPNsense/unboundplus";
+        if is_owned_xpath(unbound) {
+            // Contract owns the resolver section: the change is applied.
+            assert!(r.unapplied_changes(&fp).is_empty());
+            let apply = r.to_config_apply_checked(&fp).expect("applied");
+            assert!(apply.sections.iter().any(|s| s.xpath == unbound && s.xml.contains("opt4")));
+        } else {
+            // Not owned: the apply is refused instead of silently leaving
+            // the resolver behind.
+            assert_eq!(r.unapplied_changes(&fp), vec![unbound]);
+            assert!(matches!(r.to_config_apply_checked(&fp), Err(ApplyError::Unapplied(ref v)) if v == &vec![unbound.to_owned()]));
+        }
+        // An unowned section that disappears also counts; an owned one in an
+        // old fingerprint is ignored (it is applied through `owned`).
         let mut gone = fp.clone();
-        gone.0.insert("ppps".into(), "00".into());
-        assert!(applied.unapplied_changes(&gone).contains(&"ppps".to_owned()));
+        gone.0.insert("system/notowned".into(), "00".into());
+        gone.0.insert("vlans".into(), "00".into());
+        assert_eq!(applied.unapplied_changes(&gone), vec!["system/notowned".to_owned()]);
+        // A changed unowned section is reported.
+        let mut changed = applied.clone();
+        changed.extra.push(XmlSection { xpath: "system/notowned".into(), xml: "<notowned/>".into() });
+        assert_eq!(changed.unapplied_changes(&fp), vec!["system/notowned".to_owned()]);
+        assert!(matches!(changed.to_config_apply_checked(&fp), Err(ApplyError::Unapplied(_))));
         // Contract errors are still reported.
         let mut bad = applied.clone();
         bad.owned.push(XmlSection { xpath: "system/user".into(), xml: "<user/>".into() });
@@ -546,5 +628,70 @@ mod tests {
         let apply = r.to_config_apply().expect("valid");
         assert!(apply.sections.iter().any(is_tombstone));
         assert!(!r.get("vlans").expect("vlans").xml.contains("vtnet1_vlan20"));
+    }
+
+    #[test]
+    fn push_classifies_by_contract_ownership() {
+        let mut r = RenderedSections::default();
+        r.push(XmlSection { xpath: "vlans".into(), xml: "<vlans/>".into() });
+        r.push(XmlSection { xpath: "system/notowned".into(), xml: "<notowned/>".into() });
+        assert_eq!(r.owned.len(), 1);
+        assert_eq!(r.extra.len(), 1);
+    }
+
+    #[test]
+    fn routing_reload_follows_owned_routes() {
+        let f = Fixture::new();
+        let r = render_sections(&f.ctx()).expect("render");
+        let cmds: Vec<_> = r.reloads.iter().map(ConfigctlAction::command_line).collect();
+        let routes = "configctl interface routes configure".to_owned();
+        assert_eq!(cmds.contains(&routes), is_owned_xpath("staticroutes") || is_owned_xpath("gateways"));
+        if let Some(i) = cmds.iter().position(|c| *c == routes) {
+            assert_eq!(cmds[i + 1], "configctl filter reload");
+        }
+    }
+
+    #[test]
+    fn route_to_adds_unmonitored_gateway() {
+        let mut f = Fixture::new();
+        let rt = firewall::RouteToRule {
+            descr: "vop:prx:rt".into(),
+            interface: "lan".into(),
+            family: vop_contracts::pfrules::IpFamily::Inet6,
+            proto: vop_contracts::pfrules::RuleProto::Tcp,
+            source: vop_contracts::pfrules::RuleEndpoint::Any,
+            destination: vop_contracts::pfrules::RuleEndpoint::Any,
+            destination_port: vop_contracts::pfrules::PortSpec::Port { port: 443 },
+            gateway_interface: "lo0".into(),
+            gateway: "::1".parse().expect("a"),
+        };
+        let mut other = rt.clone();
+        other.descr = "vop:prx:rt2".into();
+        f.route_to = vec![rt, other];
+        let r = render_sections(&f.ctx()).expect("render");
+        let gw = xml::parse(&r.get("gateways").expect("gateways").xml, false).expect("xml");
+        let items: Vec<_> = gw.all("gateway_item").filter(|g| g.text_at("name") == Some("VOP_RT_LO0_6")).collect();
+        assert_eq!(items.len(), 1, "one item per distinct next hop");
+        assert_eq!(
+            (items[0].text_at("interface"), items[0].text_at("gateway"), items[0].text_at("ipprotocol"), items[0].text_at("monitor_disable")),
+            (Some("lo0"), Some("::1"), Some("inet6"), Some("1"))
+        );
+        assert!(items[0].path("defaultgw").is_none());
+    }
+
+    #[test]
+    fn interface_map_lookup_helpers() {
+        let cfg = realistic_config();
+        let m = InterfaceMap::assign(&cfg, None).expect("map");
+        assert_eq!(m.device_for_network(&cfg, "LAN").as_deref(), Some("vtnet1"));
+        assert_eq!(m.device_for_network(&cfg, "Guest").as_deref(), Some("vtnet1_vlan30"));
+        assert_eq!(m.device_for_network(&cfg, "nope"), None);
+        let pa: Vec<_> = m.protected_assignments(&cfg).into_iter().map(|(n, a)| (n, a.key.clone(), a.device.clone())).collect();
+        assert_eq!(pa[0], ("LAN".to_owned(), "lan".to_owned(), "vtnet1".to_owned()));
+        assert_eq!(pa.len(), 3);
+        assert_eq!(m.by_key("wan").map(|a| a.device.as_str()), Some("vtnet0_vlan7"));
+        assert_eq!(m.by_key("opt1").map(|a| a.device.as_str()), Some("vtnet2"));
+        assert_eq!(m.by_key("opt3").map(|a| a.device.as_str()), Some("vtnet1_vlan30"));
+        assert!(m.by_key("opt9").is_none());
     }
 }

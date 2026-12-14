@@ -5,9 +5,12 @@
 //!
 //! Activation applies a validated pre-rendered profile
 //! ([`crate::fallback_profile`]) in this order: detach VM taps, load the
-//! `inet vopnsense_fallback` table (`nft -c` then `nft -f`), set the bridge
+//! `inet vopnsense_fallback` table (`nft -c` then `nft -f`) and the
+//! fail-open variant of `bridge vopnsense_bridge` (when the profile has
+//! one; the normal variant is restored at deactivation), set the bridge
 //! MACs to the guest's, install the networkd files (bridge drop-ins and
-//! VLAN device files) and `networkctl reload`, add the gateway addresses
+//! VLAN device files) and `networkctl reload`, wait for the VLAN devices,
+//! add the gateway addresses
 //! (`nodad` for IPv6), send gratuitous ARP / unsolicited NA, start dnsmasq
 //! as the transient unit `vopnsense-fallback-dnsmasq`, bring up the WAN
 //! (`networkctl reconfigure br-wan`, plus pppd as `vopnsense-fallback-pppd`
@@ -33,7 +36,9 @@ use super::system::link_master;
 use super::{OpContext, Warnings, done};
 use crate::commands::{self, FALLBACK_DNSMASQ_UNIT, FALLBACK_PPPD_UNIT};
 use crate::error::OpError;
-use crate::fallback_profile::{ActiveFallback, FALLBACK_TABLE, FallbackWan, LoadedProfile, load_profile, pppd_options};
+use crate::fallback_profile::{
+    ActiveFallback, BRIDGE_TABLE, FALLBACK_TABLE, FallbackWan, LoadedProfile, PppoeOptions, load_profile, pppd_options,
+};
 use crate::fsutil::{EntryKind, list_dir, read_no_follow, read_text_no_follow};
 use crate::journal::Redactor;
 use crate::render::shadowed;
@@ -181,6 +186,7 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
     st.networkd_files = prof.networkd.iter().map(|(n, _)| n.clone()).collect();
     st.vlan_devices = prof.vlan_devices.clone();
     st.pppoe = matches!(p.wan, FallbackWan::Pppoe { .. });
+    st.bridge_restore = prof.bridge.as_ref().map(|(_, restore)| restore.clone());
     save_state(ctx, &st)?;
 
     // 2. detach VM taps (absent taps are fine)
@@ -191,8 +197,13 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
             ctx.run(commands::ip_link_nomaster(tap), &[]).await?;
         }
     }
-    // 3. firewall first, so nothing forwards unfiltered
+    // 3. firewall first, so nothing forwards unfiltered; then the bridge
+    //    table's fail-open variant (the normal one drops host traffic on
+    //    the bridges)
     check_and_load(ctx, FALLBACK_TABLE, &prof.nft).await?;
+    if let Some((on, _)) = &prof.bridge {
+        check_and_load(ctx, BRIDGE_TABLE, on).await?;
+    }
     // 4. gateway identity: bridge MACs
     for b in &p.bridge_macs {
         ctx.run(commands::ip_link_address(&b.iface, b.mac), &[]).await?;
@@ -204,6 +215,11 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
     }
     if !prof.networkd.is_empty() {
         ctx.run(commands::networkctl_reload(), &[]).await?;
+    }
+    // networkd creates the VLAN devices asynchronously; addresses and
+    // sysctls need them
+    for dev in &prof.vlan_devices {
+        wait_for_link(ctx, dev, &mut w).await;
     }
     // 6. gateway addresses
     for a in &p.addresses {
@@ -227,9 +243,15 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
     ctx.run(commands::fallback_dnsmasq(&conf, &leases, &run.join("dnsmasq.pid")), &[])
         .await?;
     // 9. WAN
-    if let (FallbackWan::Pppoe { user, mtu }, Some(pw)) = (&p.wan, &prof.pppoe_password) {
+    if let (FallbackWan::Pppoe { user, mtu, nic, service }, Some(pw)) = (&p.wan, &prof.pppoe_password) {
         let opts = run.join("pppoe.options");
-        ctx.write_file(&opts, pppd_options(user, pw, *mtu).expose().as_bytes(), 0o600)?;
+        let o = PppoeOptions {
+            user,
+            mtu: *mtu,
+            nic: nic.as_deref(),
+            service: service.as_deref(),
+        };
+        ctx.write_file(&opts, pppd_options(o, pw).expose().as_bytes(), 0o600)?;
         clear_unit(ctx, FALLBACK_PPPD_UNIT).await;
         ctx.run(commands::fallback_pppd(&opts), &[]).await?;
     } else {
@@ -242,6 +264,23 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
     st.complete = true;
     save_state(ctx, &st)?;
     Ok(done(format!("fallback profile {profile_id} active{}", w.suffix())))
+}
+
+/// Polls `ip -j link show dev <dev>` until the device exists
+/// (`link_verify_attempts` x `link_verify_interval`); a device that does
+/// not appear is reported as a warning (the following address step then
+/// fails with the real error).
+async fn wait_for_link(ctx: &OpContext, dev: &str, w: &mut Warnings) {
+    let attempts = ctx.cfg.link_verify_attempts.max(1);
+    for i in 0..attempts {
+        if i > 0 {
+            tokio::time::sleep(ctx.cfg.link_verify_interval).await;
+        }
+        if ctx.run(commands::ip_link_show(dev), &[]).await.is_ok() {
+            return;
+        }
+    }
+    w.push(format!("{dev} did not appear after networkctl reload"));
 }
 
 /// Copies the final leases into `<runtime-root>/fallback/<id>/` for the
@@ -306,6 +345,11 @@ async fn undo(ctx: &OpContext, st: &ActiveFallback, export: bool, w: &mut Warnin
     if !st.vlan_devices.is_empty() {
         let devs: Vec<&str> = st.vlan_devices.iter().map(String::as_str).collect();
         ctx.run_tolerant(commands::networkctl_delete(&devs), &["delete"], w).await;
+    }
+    if let Some(restore) = &st.bridge_restore
+        && let Err(e) = check_and_load(ctx, BRIDGE_TABLE, restore).await
+    {
+        w.push(format!("normal bridge table not restored: {e}"));
     }
     ctx.run_tolerant(commands::nft_delete_table("inet", FALLBACK_TABLE), &["delete"], w)
         .await;

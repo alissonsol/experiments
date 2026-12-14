@@ -1,0 +1,214 @@
+<filter>
+  <rule uuid="0b4bce68-3418-427a-8d3f-710f8493a7cf">
+    <type>reject</type>
+    <interface/>
+    <floating>yes</floating>
+    <direction>any</direction>
+    <quick>1</quick>
+    <ipprotocol>inet</ipprotocol>
+    <protocol>tcp</protocol>
+    <source>
+      <address>vop_enrolled4</address>
+    </source>
+    <destination>
+      <any>1</any>
+      <port>80-443</port>
+    </destination>
+    <descr>vop:fail:inspect-down</descr>
+  </rule>
+  <rule uuid="ab000f4f-8aa6-44c2-9771-f270d243c364">
+    <type>pass</type>
+    <interface>lan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet46</ipprotocol>
+    <statetype>keep state</statetype>
+    <protocol>tcp/udp</protocol>
+    <source>
+      <network>lan</network>
+    </source>
+    <destination>
+      <network>(self)</network>
+      <port>53</port>
+    </destination>
+    <descr>vop:infra:dns:lan</descr>
+  </rule>
+  <rule uuid="957fce55-2e05-4222-80a4-8abeff95276a">
+    <type>pass</type>
+    <interface>lan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet</ipprotocol>
+    <statetype>keep state</statetype>
+    <protocol>tcp</protocol>
+    <source>
+      <address>vop_enrolled4</address>
+    </source>
+    <destination>
+      <address>127.0.0.1</address>
+      <port>3130</port>
+    </destination>
+    <descr>vop:prx:pass:lan:inet:3130</descr>
+  </rule>
+  <rule uuid="2bc45572-adcd-4bb8-b26c-1427e80a6971">
+    <type>pass</type>
+    <interface>lan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet6</ipprotocol>
+    <statetype>keep state</statetype>
+    <protocol>tcp</protocol>
+    <source>
+      <address>vop_enrolled6</address>
+    </source>
+    <destination>
+      <address>::1</address>
+      <port>3130</port>
+    </destination>
+    <descr>vop:prx:pass:lan:inet6:3130</descr>
+  </rule>
+  <rule uuid="7c86593e-ebdc-4ea6-9295-c43c70b2916b">
+    <type>block</type>
+    <interface>lan,opt2,opt3</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet46</ipprotocol>
+    <protocol>tcp</protocol>
+    <source>
+      <any>1</any>
+    </source>
+    <destination>
+      <network>(self)</network>
+      <port>vop_admin_ports</port>
+    </destination>
+    <log>1</log>
+    <descr>vop:admin:block</descr>
+  </rule>
+  <rule uuid="e3454961-840a-4344-b5df-78dece5e62d7">
+    <type>block</type>
+    <interface>lan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <ipprotocol>inet</ipprotocol>
+    <protocol>udp</protocol>
+    <source>
+      <address>vop_enrolled4</address>
+    </source>
+    <destination>
+      <any>1</any>
+      <port>443</port>
+    </destination>
+    <descr>vop:quic:block</descr>
+  </rule>
+  <rule uuid="8f9c425c-8769-4efc-b5cd-a4d60067dc27">
+    <type>pass</type>
+    <interface>lan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet6</ipprotocol>
+    <statetype>keep state</statetype>
+    <protocol>tcp</protocol>
+    <source>
+      <address>vop_enrolled6</address>
+    </source>
+    <destination>
+      <address>vop_noinspect6</address>
+      <not>1</not>
+      <port>443</port>
+    </destination>
+    <gateway>VOP_RT_LO0_6</gateway>
+    <descr>vop:prx:rt:lan:443</descr>
+  </rule>
+  <rule uuid="aa786a34-ffd1-4cd1-8198-776a05247176">
+    <type>pass</type>
+    <interface>opt2</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet6</ipprotocol>
+    <statetype>keep state</statetype>
+    <protocol>tcp</protocol>
+    <source>
+      <address>vop_enrolled6</address>
+    </source>
+    <destination>
+      <address>vop_noinspect6</address>
+      <not>1</not>
+      <port>80</port>
+    </destination>
+    <gateway>VOP_RT_LO0_6</gateway>
+    <descr>vop:prx:rt:opt2:80</descr>
+  </rule>
+  <rule uuid="8d067325-a696-484f-a8c9-546c81ab9d5a">
+    <type>pass</type>
+    <interface>opt2</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet</ipprotocol>
+    <statetype>keep state</statetype>
+    <protocol>tcp</protocol>
+    <source>
+      <network>opt2</network>
+    </source>
+    <destination>
+      <address>192.168.1.20</address>
+      <port>631</port>
+    </destination>
+    <descr>vop:exc:printer</descr>
+  </rule>
+  <rule uuid="4b40aafb-fdbe-4670-93c3-6fb0242e0aed">
+    <type>block</type>
+    <interface>opt2</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet46</ipprotocol>
+    <source>
+      <network>opt2</network>
+    </source>
+    <destination>
+      <network>opt2</network>
+      <not>1</not>
+    </destination>
+    <descr>vop:iso:opt2</descr>
+  </rule>
+  <rule uuid="e6eabb92-8ec0-4c09-9390-03f600b9d9ac">
+    <type>pass</type>
+    <interface>wan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet6</ipprotocol>
+    <statetype>keep state</statetype>
+    <protocol>ipv6-icmp</protocol>
+    <source>
+      <any>1</any>
+    </source>
+    <destination>
+      <any>1</any>
+    </destination>
+    <descr>vop:wan:icmp6</descr>
+  </rule>
+  <rule uuid="92168eaf-cfd8-4d80-b427-9bf60949caf1">
+    <type>pass</type>
+    <interface>lan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet46</ipprotocol>
+    <statetype>keep state</statetype>
+    <source>
+      <network>lan</network>
+    </source>
+    <destination>
+      <any>1</any>
+    </destination>
+    <descr>vop:pass:lan</descr>
+  </rule>
+</filter>

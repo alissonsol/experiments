@@ -1,0 +1,23 @@
+{
+  "name": "vopnsense-ui-workspace",
+  "private": true,
+  "description": "vOPNsense GUI workspace (ui/shared, ui/web, ui/native/src-ui). Requirements: DEV-005, GUI-001, GUI-002.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run --config ui/web/vitest.config.ts",
+    "coverage": "vitest run --config ui/web/vitest.config.ts --coverage"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "@vitest/coverage-v8": "5.1.2",
+    "esbuild": "0.28.2",
+    "happy-dom": "21.0.4",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

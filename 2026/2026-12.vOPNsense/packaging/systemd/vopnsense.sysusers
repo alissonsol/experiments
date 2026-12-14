@@ -1,0 +1,13 @@
+# Requirements: APP-002, APP-003, APP-005
+# sysusers.d(5) for vOPNsense (design 4.1). Installed as
+# /etc/sysusers.d/vopnsense.conf by libexec/vopnsense-install.
+#
+# Controller system user (and its primary group "vopnsense", which may connect
+# to /run/vopnsense/privileged.sock). Home holds bootstrap data only.
+u vopnsense - "vOPNsense controller" /var/lib/vopnsense /usr/sbin/nologin
+# Operators allowed to use the GUIs (APP-003, SO_PEERCRED check). The
+# installer adds the installing operator.
+g vopnsense-admin -
+# libvirt (qemu:///system) and KVM access for the controller.
+m vopnsense libvirt
+m vopnsense kvm

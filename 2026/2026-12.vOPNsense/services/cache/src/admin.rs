@@ -19,8 +19,8 @@
 
 use crate::error::CacheError;
 use crate::inventory::Inventory;
-use crate::signed_url::{SIGNED_URL_FILE_PATH, SIGNED_URL_PATTERNS_FILE};
-use crate::squid_cache_conf::{CACHE_DIR_PARENT, CACHE_MOUNT, CONF_PATH, CacheConfInput, ConfWarning, render, validate_cache_dir_path};
+use crate::signed_url::signed_url_file;
+use crate::squid_cache_conf::{CACHE_DIR_PARENT, CACHE_MOUNT, CacheConfInput, ConfWarning, conf_file, validate_cache_dir_path};
 use crate::store_key::is_key_hash;
 use serde::{Deserialize, Serialize};
 use vop_contracts::guest::{CachePurgeAll, CacheRemove, ConfigctlAction};
@@ -41,14 +41,7 @@ pub const DEFAULT_MANAGER_PORT: u16 = 3128;
 /// `squidclient -T` I/O timeout in seconds for PURGE and manager requests.
 pub const SQUIDCLIENT_TIMEOUT_SECS: u32 = 30;
 
-/// A file guestd writes atomically (mode `0644`, owner `root:squid`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GuestFileWrite {
-    /// Absolute guest path.
-    pub path: String,
-    /// Content.
-    pub content: String,
-}
+pub use crate::guest_files::GuestFileWrite;
 
 /// One guest step of a plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,14 +129,14 @@ fn reconfigure() -> ConfigctlAction {
 /// proxy. Used for enable/disable, maximum object size, store size and
 /// reclamation watermarks (CACHE-008: the proxy is never stopped).
 pub fn plan_conf_update(input: &CacheConfInput) -> Result<ConfUpdatePlan, CacheError> {
-    let r = render(input)?;
+    let (conf, warnings) = conf_file(input)?;
     Ok(ConfUpdatePlan {
         steps: vec![
-            GuestStep::WriteFile(GuestFileWrite { path: SIGNED_URL_FILE_PATH.to_owned(), content: SIGNED_URL_PATTERNS_FILE.to_owned() }),
-            GuestStep::WriteFile(GuestFileWrite { path: CONF_PATH.to_owned(), content: r.content }),
+            GuestStep::WriteFile(signed_url_file()),
+            GuestStep::WriteFile(conf),
             GuestStep::Configctl(reconfigure()),
         ],
-        warnings: r.warnings,
+        warnings,
     })
 }
 
@@ -261,12 +254,12 @@ pub fn plan_purge_all(confirmation: &str, current: &CacheConfInput, generation: 
     }
     let mut new_conf = current.clone();
     new_conf.cache_dir_path = new_dir.clone();
-    let conf = render(&new_conf)?;
+    let (conf, _warnings) = conf_file(&new_conf)?;
     let exec = |a: &[&str]| GuestStep::Exec { argv: a.iter().map(|s| (*s).to_owned()).collect() };
     let mut steps = vec![
         GuestStep::Configctl(ConfigctlAction::new("proxy", "stop", &[])),
         exec(&["/usr/bin/install", "-d", "-o", "squid", "-g", "squid", "-m", "0750", new_dir.as_str()]),
-        GuestStep::WriteFile(GuestFileWrite { path: CONF_PATH.to_owned(), content: conf.content }),
+        GuestStep::WriteFile(conf),
         exec(&[SQUID, "-z", "-N", "-f", SQUID_CONF]),
         GuestStep::Configctl(ConfigctlAction::new("proxy", "start", &[])),
     ];
@@ -291,6 +284,8 @@ mod tests {
     use crate::inventory::{Evidence, InventoryConfig};
     use crate::mgr_objects::{MgrObject, parse_entries};
     use crate::store_key::key_hash;
+    use crate::signed_url::{SIGNED_URL_FILE_PATH, SIGNED_URL_PATTERNS_FILE};
+    use crate::squid_cache_conf::CONF_PATH;
     use crate::store_log::parse_line;
     use vop_domain::units::UtcTimestamp;
 
@@ -314,7 +309,7 @@ mod tests {
         i.enabled = false;
         let p = plan_conf_update(&i).expect("plan");
         assert_eq!(p.steps.len(), 3);
-        assert!(matches!(&p.steps[0], GuestStep::WriteFile(f) if f.path == SIGNED_URL_FILE_PATH));
+        assert!(matches!(&p.steps[0], GuestStep::WriteFile(f) if f.path == SIGNED_URL_FILE_PATH && f.content == SIGNED_URL_PATTERNS_FILE));
         assert!(matches!(&p.steps[1], GuestStep::WriteFile(f) if f.path == CONF_PATH && f.content.contains("cache deny all")));
         assert!(matches!(&p.steps[2], GuestStep::Configctl(a) if a.command_line() == "configctl proxy reconfigure"));
         for s in &p.steps {
@@ -387,7 +382,7 @@ mod tests {
         }
         assert!(matches!(&p.steps[0], GuestStep::Configctl(a) if a.action == "stop"));
         assert!(matches!(&p.steps[1], GuestStep::Exec { argv } if argv.last().map(String::as_str) == Some("/var/squid/cache/g7")));
-        assert!(matches!(&p.steps[2], GuestStep::WriteFile(f) if f.content.contains("cache_dir aufs /var/squid/cache/g7 2048 64 256")));
+        assert!(matches!(&p.steps[2], GuestStep::WriteFile(f) if f.path == CONF_PATH && f.content.contains("cache_dir aufs /var/squid/cache/g7 2048 64 256")));
         assert!(matches!(&p.steps[3], GuestStep::Exec { argv } if argv[0] == SQUID && argv[1] == "-z"));
         assert!(matches!(&p.steps[4], GuestStep::Configctl(a) if a.action == "start"));
         assert!(matches!(&p.steps[5], GuestStep::RemoveTreeBackground { path } if path == "/var/squid/cache/g0"));

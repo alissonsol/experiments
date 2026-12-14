@@ -22,12 +22,15 @@
 //! 5. [`ids_policy::render_ids_section`] (network Suricata),
 //!    [`exceptions::render_threshold_config`],
 //!    [`payload_suricata::render_payload_yaml`] and
-//!    [`payload_suricata::render_payload_rules`] (payload Suricata).
+//!    [`payload_suricata::render_payload_rules`] (payload Suricata);
+//! 6. [`guest_files::ids_guest_files`] turns the threshold file, the payload
+//!    configuration and the payload rules into guest file writes.
 
 pub mod approvals;
 pub mod coverage;
 pub mod events;
 pub mod exceptions;
+pub mod guest_files;
 pub mod ids_policy;
 pub mod inventory;
 pub mod net;

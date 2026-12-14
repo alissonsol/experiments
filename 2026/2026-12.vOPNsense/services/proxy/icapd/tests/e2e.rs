@@ -172,6 +172,36 @@ async fn ips_mode_terminates_response_without_final_chunk() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ips_mode_never_drops_on_untrusted_rule_metadata() {
+    let h = harness(IdsMode::Ips, |_| {}).await;
+    h.suricata.ambiguous_metadata.store(true, Ordering::SeqCst);
+    let mut c = h.client().await;
+    let x = Exchange::get(4, "http://plain.example/ambiguous");
+    c.send(&x.reqmod("")).await;
+    assert_eq!(c.read_resp().await.status, 204);
+    let data = body(20_000, Some(SIG_BODY));
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&chunks(&data, 2000)).await;
+    c.send(b"0\r\n\r\n").await;
+    let r = c.read_resp().await;
+    assert!(r.complete, "untrusted metadata must not drop");
+    assert_eq!(r.body, data);
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::Security(s) if matches!(&s.outcome, InspectionOutcome::ScanError { detail } if detail.contains("untrusted rule metadata"))))
+        .await;
+    let IcapdEvent::Security(s) = ev else { unreachable!() };
+    assert_eq!(s.action, Action::Allowed);
+    assert_eq!(s.request_id.as_deref(), Some(x.txid.as_str()));
+    assert!(h.security().iter().all(|e| e.action != Action::Terminated));
+    assert!(h.security().iter().all(|e| !matches!(e.outcome, InspectionOutcome::IpsBlocked { .. })));
+    // Unmatched alerts with untrusted metadata are recorded too.
+    h.suricata.stray_alerts.store(1, Ordering::SeqCst);
+    h.wait_event(|e| matches!(e, IcapdEvent::Security(s) if s.request_id.is_none() && matches!(s.outcome, InspectionOutcome::ScanError { .. })))
+        .await;
+    h.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ips_request_block_returns_403_before_origin() {
     let h = harness(IdsMode::Ips, |_| {}).await;
     let mut c = h.client().await;
@@ -490,7 +520,7 @@ async fn verdict_reuse_purges_stale_and_reports_cached_hits() {
     let mut c = h.client().await;
     c.send(&Exchange::get(50, url).reqmod("")).await;
     assert_eq!(c.read_resp().await.status, 204);
-    assert!(h.purger.urls().is_empty());
+    assert!(h.purger.urls().is_empty(), "{:?}", h.purger.urls());
     let ev = h.wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.result == ProxyResult::Hit)).await;
     let IcapdEvent::Transaction(t) = ev else { unreachable!() };
     assert!(matches!(t.outcome, InspectionOutcome::CachedVerdict { .. }));
@@ -637,7 +667,7 @@ async fn scan_error_outside_mandatory_scope_is_delivered_but_never_clean() {
     // Without mandatory scope a key without a verdict is not purged.
     c.send(&Exchange::get(92, "http://plain.example/other").reqmod("")).await;
     assert_eq!(c.read_resp().await.status, 204);
-    assert!(h.purger.urls().is_empty());
+    assert!(h.purger.urls().is_empty(), "{:?}", h.purger.urls());
     h.running.shutdown().await;
 }
 

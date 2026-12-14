@@ -13,7 +13,8 @@
 //! * [`inventory`] — the verified inventory engine (18.4);
 //! * [`metrics`] — hit ratios and traffic buckets (18.5);
 //! * [`admin`] — enable/disable, removal and purge plans (18.6);
-//! * [`store_key`] — identity and display helpers.
+//! * [`store_key`] — identity and display helpers;
+//! * [`guest_files`] — the guest file writes this crate produces.
 //!
 //! Side effects: [`verify`] drives verification through traits whose real
 //! implementations live in [`sys`].
@@ -23,6 +24,7 @@ pub mod admin;
 pub mod capacity;
 pub mod eligibility;
 pub mod error;
+pub mod guest_files;
 pub mod inventory;
 pub mod metrics;
 pub mod mgr_objects;

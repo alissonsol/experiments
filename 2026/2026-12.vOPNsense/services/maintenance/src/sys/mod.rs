@@ -101,6 +101,24 @@ impl CommandRunner for TokioCommandRunner {
     }
 }
 
+/// Standard locations of `os-release`, in lookup order.
+pub const OS_RELEASE_PATHS: [&str; 2] = ["/etc/os-release", "/usr/lib/os-release"];
+
+/// Reads the host's `os-release` (first of [`OS_RELEASE_PATHS`] that
+/// exists) and builds the pinned [`crate::updates::apt::UbuntuRelease`]
+/// from it. Use this instead of `UbuntuRelease::default()` in production.
+pub fn host_ubuntu_release() -> MaintenanceResult<crate::updates::apt::UbuntuRelease> {
+    let mut last = None;
+    for p in OS_RELEASE_PATHS {
+        match std::fs::read_to_string(p) {
+            Ok(text) => return crate::updates::apt::UbuntuRelease::from_os_release(&text),
+            Err(e) => last = Some((p, e)),
+        }
+    }
+    let (p, e) = last.unwrap_or_else(|| (OS_RELEASE_PATHS[0], std::io::Error::from(std::io::ErrorKind::NotFound)));
+    Err(MaintenanceError::Io { path: p.into(), source: e })
+}
+
 /// In-memory fake: answers by argv; records every call.
 #[derive(Debug, Default)]
 pub struct FakeCommandRunner {

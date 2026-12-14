@@ -217,17 +217,18 @@ fn swap_meta_size_rules() {
     // Neither a HEAD hit (empty body), nor a miss (possibly a replacing
     // representation), nor a partial response sizes the stored object.
     for l in [
-        format!("1765584010.000 192.168.1.2 1 - - TCP_HIT/200 300 100 HEAD \"{U2}\" text/javascript - 0 0 - bump HIER_NONE"),
-        format!("1765584010.000 192.168.1.2 1 - - TCP_MISS/200 900 100 GET \"{U2}\" text/javascript - 555 555 - bump HIER_DIRECT"),
-        format!("1765584010.000 192.168.1.2 1 - - TCP_HIT/206 300 100 GET \"{U2}\" text/javascript - 0 10 - bump HIER_NONE"),
-        format!("1765584010.000 192.168.1.2 1 - - TCP_HIT_ABORTED/200 300 100 GET \"{U2}\" text/javascript - 0 10 - bump HIER_NONE"),
+        format!("1765584010.000 192.168.1.2 1 - - TCP_HIT/200 300 100 HEAD \"{U2}\" text/javascript - 0 300 - bump HIER_NONE"),
+        format!("1765584010.000 192.168.1.2 1 - - TCP_MISS/200 900 100 GET \"{U2}\" text/javascript - 555 345 - bump HIER_DIRECT"),
+        format!("1765584010.000 192.168.1.2 1 - - TCP_HIT/206 300 100 GET \"{U2}\" text/javascript - 0 290 - bump HIER_NONE"),
+        format!("1765584010.000 192.168.1.2 1 - - TCP_HIT_ABORTED/200 300 100 GET \"{U2}\" text/javascript - 0 290 - bump HIER_NONE"),
     ] {
         assert!(matches!(inv.apply_access(&access(&l).expect("rec")), Attribution::Counted(_)));
         assert_eq!(inv.stats(t(3)).resident_objects, 0, "{l}");
     }
-    // Size arrives from a complete 200 GET hit in the access log.
+    // Size arrives from a complete 200 GET hit in the access log
+    // (body = %<st - %<sh = 900 - 123).
     let rec = access(&format!(
-        "1765584010.000 192.168.1.2 1 - - TCP_HIT/200 900 100 GET \"{U2}\" text/javascript - 0 777 - bump HIER_NONE"
+        "1765584010.000 192.168.1.2 1 - - TCP_HIT/200 900 100 GET \"{U2}\" text/javascript - 0 123 - bump HIER_NONE"
     ))
     .expect("rec");
     assert!(matches!(inv.apply_access(&rec), Attribution::Counted(_)));
@@ -267,7 +268,7 @@ fn full_reconciliation_drops_confirms_and_discovers() {
 
     // K3 is verified but unidentified until its swap header is read.
     assert_eq!(inv.stats(t(101)).unidentified, 1);
-    let rec = access(&format!("1765584103.000 192.168.1.2 1 - - TCP_HIT/200 300 100 GET \"{U3}\" application/x-iso9660-image - 0 64 - - HIER_NONE"))
+    let rec = access(&format!("1765584103.000 192.168.1.2 1 - - TCP_HIT/200 300 100 GET \"{U3}\" application/x-iso9660-image - 0 236 - - HIER_NONE"))
         .expect("rec");
     assert!(matches!(inv.apply_access(&rec), Attribution::Counted(_)));
     assert_eq!(inv.stats(t(101)).unidentified, 1, "a hit for an unidentified entry sets nothing");
@@ -325,7 +326,7 @@ fn restart_requires_reconciliation_before_listing() {
     files.put(0, 2, swap_file(K2, U2, 20));
     verify_pending(&mut inv, &files, t(2));
     inv.apply_verdict(&verdict(U1, InspectionOutcome::Clean), t(3));
-    let rec = access(&format!("1765584004.000 192.168.1.2 1 - - TCP_HIT/200 300 100 GET \"{U1}\" x - 0 10 - - HIER_NONE")).expect("r");
+    let rec = access(&format!("1765584004.000 192.168.1.2 1 - - TCP_HIT/200 300 100 GET \"{U1}\" x - 0 290 - - HIER_NONE")).expect("r");
     inv.apply_access(&rec);
     let mgr = FakeManager { dump: dump(&[(K1, 1), (K2, 2)]), fail_after: None, unavailable: false };
     full_reconcile(&mut inv, &mgr, t(5)).expect("ok");
@@ -498,7 +499,7 @@ fn access_counters_and_stripped_urls() {
     files.put(0, 2, swap_file(K2, U2, 10));
     verify_pending(&mut inv, &files, t(2));
     let line = |tag: &str, method: &str, url: &str, at: i64| {
-        access(&format!("{}.000 192.168.1.2 1 - - {tag} 300 100 {method} \"{url}\" x - 0 10 - - HIER_NONE", 1_765_584_000 + at))
+        access(&format!("{}.000 192.168.1.2 1 - - {tag} 300 100 {method} \"{url}\" x - 0 290 - - HIER_NONE", 1_765_584_000 + at))
             .expect("rec")
     };
     let k1 = key_hash("GET", U1);

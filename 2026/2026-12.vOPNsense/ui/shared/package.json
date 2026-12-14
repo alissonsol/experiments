@@ -1,0 +1,13 @@
+{
+  "name": "@vopnsense/shared",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shared TypeScript GUI core: transport interface, store, components, tabs and routes (GUI-001).",
+  "type": "module",
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}

@@ -243,6 +243,19 @@ pub fn render(ctx: &RenderContext<'_>) -> Result<InterfaceSections, RenderError>
             );
         }
     }
+    // Next hops of the policy-routing rules (`route-to (lo0 ::1)`), one
+    // item per distinct (interface, address); never monitored.
+    let mut hops: Vec<(&str, IpAddr)> = Vec::new();
+    for r in ctx.route_to {
+        if !hops.contains(&(r.gateway_interface.as_str(), r.gateway)) {
+            hops.push((r.gateway_interface.as_str(), r.gateway));
+        }
+    }
+    for (iface, addr) in hops {
+        let name = super::firewall::route_to_gateway_name(iface, &addr);
+        let proto = if addr.is_ipv4() { "inet" } else { "inet6" };
+        gateways.push(gateway(&name, iface, &addr, proto, false).text("monitor_disable", "1"));
+    }
     let mut extra = Vec::new();
     if !gateways.is_empty() {
         extra.push(("gateways".to_owned(), El::new("gateways").children(gateways)));

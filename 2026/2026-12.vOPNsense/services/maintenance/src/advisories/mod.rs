@@ -154,16 +154,30 @@ impl GateResult {
 pub const DEFAULT_MAX_EVIDENCE_AGE_MS: i64 = 7 * 24 * 3_600_000;
 
 /// Returns the blocking reason of one advisory, if any.
+///
+/// The shared domain rule ([`Advisory::blocks_qualification`], used by
+/// `vop_domain::versions::effective_qualification`) is part of this rule:
+/// every advisory it blocks is blocked here as well. On top of it this
+/// crate blocks applicable unresolved findings of unknown severity whose
+/// applicability was assessed, and non-critical findings never assessed.
 pub fn blocking_reason(a: &Advisory) -> Option<BlockingReason> {
-    if a.applicable == Applicability::NotApplicable || !unresolved(a) {
-        return None;
-    }
-    match severity_class(a) {
-        SeverityClass::Critical => Some(BlockingReason::UnresolvedCritical),
-        SeverityClass::Unassessed => Some(BlockingReason::Unassessed),
-        SeverityClass::NonCritical if a.assessed_at.is_none() => Some(BlockingReason::Unassessed),
-        SeverityClass::NonCritical => None,
-    }
+    let own = if a.applicable == Applicability::NotApplicable || !unresolved(a) {
+        None
+    } else {
+        match severity_class(a) {
+            SeverityClass::Critical => Some(BlockingReason::UnresolvedCritical),
+            SeverityClass::Unassessed => Some(BlockingReason::Unassessed),
+            SeverityClass::NonCritical if a.assessed_at.is_none() => Some(BlockingReason::Unassessed),
+            SeverityClass::NonCritical => None,
+        }
+    };
+    own.or_else(|| {
+        a.blocks_qualification().then_some(if a.is_critical() {
+            BlockingReason::UnresolvedCritical
+        } else {
+            BlockingReason::Unassessed
+        })
+    })
 }
 
 /// The qualification gate (PRE-004, UPD-003): returns every blocking

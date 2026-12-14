@@ -44,24 +44,24 @@ pub const FILE_PREFIX: &str = "90-vopnsense-";
 pub const NETWORKD_DIR: &str = "/etc/systemd/network";
 /// NetworkManager drop-in that marks the vOPNsense devices unmanaged.
 pub const NM_CONF_PATH: &str = "/etc/NetworkManager/conf.d/90-vopnsense-unmanaged.conf";
-/// Root-only tmpfs directory of the active fallback (dnsmasq, PPPoE
-/// secret).
-pub const FALLBACK_RUN_DIR: &str = "/run/vopnsense/fallback";
-/// dnsmasq configuration installed at activation.
-pub const DNSMASQ_CONF_PATH: &str = "/run/vopnsense/fallback/dnsmasq.conf";
-/// dnsmasq lease file (seeded from the guest snapshot).
-pub const DNSMASQ_LEASEFILE: &str = "/run/vopnsense/fallback/dnsmasq.leases";
+/// Helper-private runtime directory of the active fallback (root 0700,
+/// tmpfs): `vopnsense-privileged` copies `dnsmasq.conf` and the lease seed
+/// there and renders the pppd options file (with the PPPoE password) there.
+/// Nothing in this crate writes it; it is documented here because the
+/// transient units' argv in the step lists refers to it.
+pub const HELPER_FALLBACK_RUN_DIR: &str = "/run/vopnsense-privileged/fallback";
+/// dnsmasq configuration used by the running fallback.
+pub const DNSMASQ_CONF_PATH: &str = "/run/vopnsense-privileged/fallback/dnsmasq.conf";
+/// dnsmasq lease file used by the running fallback (seeded from the
+/// profile's `dnsmasq.leases`).
+pub const DNSMASQ_LEASEFILE: &str = "/run/vopnsense-privileged/fallback/dnsmasq.leases";
 /// dnsmasq PID file.
-pub const DNSMASQ_PIDFILE: &str = "/run/vopnsense/fallback/dnsmasq.pid";
+pub const DNSMASQ_PIDFILE: &str = "/run/vopnsense-privileged/fallback/dnsmasq.pid";
 /// Transient unit running dnsmasq during fail-open.
 pub const DNSMASQ_UNIT: &str = "vopnsense-fallback-dnsmasq";
-/// pppd peer name (`pppd call vopnsense`).
-pub const PPP_PEER_NAME: &str = "vopnsense";
-/// pppd peer file install path.
-pub const PPP_PEER_PATH: &str = "/etc/ppp/peers/vopnsense";
-/// Root-only option file holding the PPPoE password while the fallback is
-/// active (written at activation, removed at deactivation).
-pub const PPP_SECRET_OPTS_PATH: &str = "/run/vopnsense/fallback/pppoe-secret.opts";
+/// Root-only pppd options file rendered by the helper (contains the
+/// password; removed at deactivation).
+pub const PPP_OPTIONS_PATH: &str = "/run/vopnsense-privileged/fallback/pppoe.options";
 /// Transient unit running pppd during fail-open.
 pub const PPP_UNIT: &str = "vopnsense-fallback-pppd";
 /// DNS servers file written by `pppd usepeerdns`.

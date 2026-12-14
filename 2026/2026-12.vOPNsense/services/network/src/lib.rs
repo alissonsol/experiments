@@ -21,7 +21,8 @@
 //!   [`vop_contracts::pfrules::RuleSet`] with an [`firewall::InterfaceMap`]
 //!   (NET-007, design 12.4);
 //! * [`wan`], [`lan`], [`dnsmasq`], [`sysctl`], [`fallback_render`] — the
-//!   fail-open fallback profile (design 13.3, FAIL-004).
+//!   fail-open fallback profile (design 13.3, FAIL-004), laid out by
+//!   [`helper_profile`] exactly as `vopnsense-privileged` consumes it.
 
 pub mod capture;
 pub mod dnsmasq;
@@ -29,6 +30,7 @@ pub mod error;
 pub mod fallback_render;
 pub mod files;
 pub mod firewall;
+pub mod helper_profile;
 pub mod host_topology;
 pub mod lan;
 pub mod mgmt;

@@ -445,9 +445,11 @@ pub fn record_check_failure(
 /// Qualification status of the running combination after advisories:
 /// the matrix status capped at `functionally_verified` whenever the
 /// qualification gate ([`crate::advisories::qualification_gate`]) does not
-/// pass (PRE-004). This is the single rule for the `qualified` badge: it
-/// also caps on unassessed findings and missing/stale evidence, which
-/// `vop_domain::versions::effective_qualification` does not consider.
+/// pass (PRE-004). A thin wrapper: the gate contains the shared domain rule
+/// (`Advisory::blocks_qualification`, so the result is never above
+/// `vop_domain::versions::effective_qualification` for the same
+/// advisories) plus the evidence checks (missing or stale source checks)
+/// the domain rule has no input for.
 pub fn running_qualification(
     record: Option<&QualificationRecord>,
     gate: &GateResult,
@@ -640,17 +642,94 @@ mod tests {
             remediation: RemediationStatus::UpdateAvailable,
             assessed_at: Some(now),
         };
-        // The shared-domain rule does not block this finding...
-        assert!(!a.blocks_qualification());
         let comps = [ComponentEvidence {
             component: "guest:squid".into(),
             version: "7.1".into(),
             checked: vec![(AdvisorySource::Vuxml, now)],
         }];
         let gate = qualification_gate(&comps, std::slice::from_ref(&a), now, crate::advisories::DEFAULT_MAX_EVIDENCE_AGE_MS);
-        // ...but the crate rule does, and the badge follows the gate.
+        // The gate blocks it and the badge follows the gate.
         assert!(!gate.passes());
         let r = record("26.7.1", QualificationStatus::Qualified);
         assert_ne!(running_qualification(Some(&r), &gate), QualificationStatus::Qualified);
+    }
+
+    mod domain_rule {
+        use super::super::*;
+        use super::record;
+        use crate::advisories::{ComponentEvidence, DEFAULT_MAX_EVIDENCE_AGE_MS, qualification_gate};
+        use proptest::prelude::*;
+        use vop_domain::versions::{
+            Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus, effective_qualification,
+        };
+
+        fn advisory() -> impl Strategy<Value = Advisory> {
+            let sev = prop_oneof![
+                Just(AdvisorySeverity::Unknown),
+                Just(AdvisorySeverity::Low),
+                Just(AdvisorySeverity::Medium),
+                Just(AdvisorySeverity::High),
+                Just(AdvisorySeverity::Critical),
+            ];
+            let app = prop_oneof![Just(Applicability::Applicable), Just(Applicability::NotApplicable), Just(Applicability::Unassessed)];
+            let rem = prop_oneof![
+                Just(RemediationStatus::Unresolved),
+                Just(RemediationStatus::UpdateAvailable),
+                Just(RemediationStatus::Mitigated),
+                Just(RemediationStatus::Resolved),
+            ];
+            (sev, proptest::option::of(0.0f32..10.0), app, rem, any::<bool>()).prop_map(|(severity, cvss, applicable, remediation, assessed)| Advisory {
+                id: "CVE-2026-0001".into(),
+                source: AdvisorySource::Osv,
+                component: "squid".into(),
+                severity,
+                cvss,
+                applicable,
+                affected_versions: "< 7.1".into(),
+                remediation,
+                assessed_at: assessed.then_some(UtcTimestamp(1)),
+            })
+        }
+
+        proptest! {
+            /// The badge is never above the shared domain rule.
+            #[test]
+            fn badge_never_above_domain_rule(advs in proptest::collection::vec(advisory(), 0..4)) {
+                let now = UtcTimestamp(1);
+                let comps = [ComponentEvidence {
+                    component: "squid".into(),
+                    version: "7.0".into(),
+                    checked: vec![(AdvisorySource::Osv, now)],
+                }];
+                let gate = qualification_gate(&comps, &advs, now, DEFAULT_MAX_EVIDENCE_AGE_MS);
+                let r = record("26.7.1", QualificationStatus::Qualified);
+                let badge = running_qualification(Some(&r), &gate);
+                prop_assert!(badge <= effective_qualification(QualificationStatus::Qualified, &advs));
+                for a in &advs {
+                    if a.blocks_qualification() {
+                        prop_assert!(crate::advisories::blocking_reason(a).is_some());
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn resolved_unassessed_unknown_blocks_like_domain() {
+            let a = Advisory {
+                id: "X-1".into(),
+                source: AdvisorySource::Osv,
+                component: "squid".into(),
+                severity: AdvisorySeverity::Unknown,
+                cvss: None,
+                applicable: Applicability::Unassessed,
+                affected_versions: String::new(),
+                remediation: RemediationStatus::Resolved,
+                assessed_at: None,
+            };
+            assert_eq!(a.blocks_qualification(), crate::advisories::blocking_reason(&a).is_some());
+            if a.blocks_qualification() {
+                assert_eq!(crate::advisories::blocking_reason(&a), Some(crate::advisories::BlockingReason::Unassessed));
+            }
+        }
     }
 }

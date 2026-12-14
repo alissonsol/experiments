@@ -118,11 +118,23 @@ the result has `rolled_back: true`.
 Shared lists are merged item by item:
 
 * Firewall rules, NAT rules and outbound NAT are keyed by a `<descr>`
-  starting with `vop:`.
+  starting with `vop:`. The `filter/rule` and `nat/rule` sections may be a
+  `<filter>` / `<nat>` wrapper holding the complete ordered set of `vop:`
+  rules (what `vop_opnsense::config_xml` renders, `uuid` attributes
+  included) or a bare sequence of `<rule>`s. Only existing `vop:` rules
+  are replaced; user rules keep their position.
 * `OPNsense/Firewall/Alias` aliases are keyed by a `<name>` starting with
   `vop_`.
 
 User items are never touched.
+
+Interface tombstones: an `interfaces/optN` section whose body is exactly
+the empty element `<optN/>` (`vop_opnsense::config_xml::tombstone`, a
+removed VLAN child) deletes that interface element instead of replacing it
+(`SectionAction::Deleted`, or `AlreadyAbsent` when it is gone already, so
+re-applying is idempotent). `<optN></optN>` or a body with children is a
+normal replacement. Tombstones for `wan`, `lan` and the management
+interface `opt1` are refused.
 
 ### pf tables
 
@@ -313,12 +325,29 @@ Directory layout (identical function in `vop_guestd` and `vop_icapd`):
 
 | Path | Owner, mode | Why |
 |---|---|---|
-| `/var/db/vopnsense`, `/var/log/vopnsense`, `/var/run/vopnsense` | `root:vopicap 1775` | vop-icapd (user `vopicap`, primary group `squid`, supplementary group `vopicap`) creates its SQLite verdict DB + journal, verdict versions, event log + rotations and its Unix sockets here. Sticky: icapd cannot remove or rename root's files. Others can traverse (Squid's ACL helper reads `acl-tables.json`). |
+| `/var/db/vopnsense`, `/var/log/vopnsense`, `/var/run/vopnsense` | `root:vopicap 1775` | vop-icapd (user `vopicap`, primary group `vopicap`, supplementary groups `squid` and the clamd socket group `clamav`) creates its SQLite verdict DB + journal, verdict versions, event log + rotations and its Unix sockets here. Sticky: icapd cannot remove or rename root's files. Others can traverse (Squid's ACL helper reads `acl-tables.json`). |
 | `/var/db/vopnsense/guestd`, `/var/log/vopnsense/guestd` | `root:wheel 0700` | guestd's own state (`tables/`, `enroll-page.json`) and synthetic logs, out of icapd's reach. |
 | `/var/db/vopnsense/quarantine` | `vopicap:squid 0750` | icapd quarantine. |
 
-The `vop_icapd` precmd creates group `vopicap` and user `vopicap`
-(`-g squid -G vopicap`, no shell) when missing; `vop_guestd` creates the
+Accounts are created centrally by `first-boot.sh` (step `accounts`):
+group `vopicap`, and user `vopicap` (primary group `vopicap`,
+`/nonexistent`, `nologin`). It also creates the directory layout above.
+The plugin accounts do not exist yet at first boot. `os-squid`,
+`os-clamav` and `os-c-icap` are installed afterwards (design 11.2 step 5),
+which brings group `squid`, the clamd socket group `clamav` and user
+`c_icap`. So the memberships `squid ∋ vopicap`, `clamav ∋ vopicap` and
+`clamav ∋ c_icap` are added by first-boot only when those accounts already
+exist. The `vop_icapd` precmd repeats every step idempotently on each
+start:
+
+* it creates the account if it is still missing;
+* a missing `squid` group is fatal;
+* a missing clamd group or `c_icap` user is a warning.
+
+The group and user names are set by `vop_icapd_squid_group`,
+`vop_icapd_clamd_group` and `vop_icapd_cicap_user`. c-icap must be
+restarted to pick up a membership added after it started. `vop_guestd`
+creates the
 group. Files guestd publishes into `/var/run/vopnsense` are written with an
 exclusive (`O_EXCL`) temporary file and a rename, so a file or symlink
 planted there cannot redirect the write.

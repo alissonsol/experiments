@@ -15,6 +15,7 @@ pub mod enroll_page;
 pub mod enrollment;
 pub mod error;
 pub mod exclusions;
+pub mod guest_files;
 pub mod interception;
 pub mod pfpreview;
 pub mod probe;

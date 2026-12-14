@@ -80,10 +80,10 @@ the runtime root defaults to `runtime_root` from `/etc/vopnsense/install.toml`.
 | `AptUpgrade{mode,phased}` | update, then `apt-get -y -o APT::Get::Always-Include-Phased-Updates=<phased> … upgrade|dist-upgrade` in the same transient-unit form; `do-release-upgrade` is refused by the argv guard |
 | `CaptureHostNetwork` | copies `/etc/netplan`, `/etc/NetworkManager/system-connections`, `/etc/NetworkManager/conf.d`, `/etc/systemd/network`; `ip -j addr/link/route` (v4 and v6, all tables), `nft list ruleset`, forwarding/bridge sysctls → `<root>/host-capture/<id>/` (root 0700, files 0600, `manifest.json`). Returns `PrivOutput::Captured{capture_id, path}`; `<id>` = `YYYYMMDDThhmmssmmmZ[-n]` |
 | `ApplyHostTopology{spec}` | writes `90-vopnsense-{br-wan,br-lan}.{netdev,network}`, `00-vopnsense-port-<nic>.network` (sorts before netplan's `/run/systemd/network/10-netplan-*`, see Deviations), `NetworkManager/conf.d/90-vopnsense-unmanaged.conf`; removes stale `90-vopnsense-*`/`00-vopnsense-port-*` files (not `90-vopnsense-fallback-*`); `networkctl reload`, `networkctl reconfigure <wan> <lan>`, `nmcli general reload conf` (skipped if absent); then `ip -j link show dev <nic>` until both NICs have their bridge as `master` (`link_verify_attempts` × `link_verify_interval`, default 20 × 250 ms), otherwise `ExecutionFailed` naming the NIC. Unchanged files with both NICs enslaved run only the two `ip -j link show` checks. `spec.wan_mac` is for the VM NIC and is not used here |
-| `RestoreHostNetwork{capture_id}` | `host-capture` and the capture dir must be helper-owned and not group/world-writable (opened by descriptor, no symlinks); the whole manifest is validated first; restores captured files (modes, symlinks) into the configured sources only, removes vOPNsense files (bridge, port, fallback files and the fallback drop-ins), `networkctl delete br-wan br-lan`, `networkctl reload`, `networkctl reconfigure <nics>`, `nmcli general reload`, `sysctl -w` captured values |
+| `RestoreHostNetwork{capture_id}` | `host-capture` and the capture dir must be helper-owned and not group/world-writable (opened by descriptor, no symlinks); the whole manifest is validated first; restores captured files (modes, symlinks) into the configured sources only, removes vOPNsense files (bridge, port, fallback files and the fallback drop-ins), `networkctl delete br-wan br-lan`, `netplan generate` (skipped if absent), `networkctl reload`, `networkctl reconfigure <nics>`, `nmcli general reload`, `sysctl -w` captured values |
 | `NftApply{table,ruleset}` | contract grammar check, scratch file 0600, `nft -c -f`, `nft -f`; persisted to `/etc/nftables.d/<table>.nft` only when the script leaves the table declared (`table … { … }` after any delete). A flush/delete-only script never replaces the persisted `vopnsense_boot_guard` definition (a guard exists at every boot); for other tables it removes the persisted file |
 | `FallbackActivate{profile_id}` | see below |
-| `FallbackDeactivate` | re-validates `privileged-fallback.json`; stop `vopnsense-fallback-dnsmasq.service` (and `-pppd`), export leases to `<root>/fallback/<id>/dnsmasq.leases.final` (0640, owner controller; written through descriptors opened with `O_NOFOLLOW` from the runtime root, owner set with `fchown` before `renameat`, so a planted symlink is replaced, never followed), `ip addr del`, restore MACs, remove fallback networkd files/drop-ins + `networkctl reload`, `networkctl delete <vlan devices>`, `nft delete table inet vopnsense_fallback`, restore sysctls. No-op when inactive |
+| `FallbackDeactivate` | re-validates `privileged-fallback.json`; stop `vopnsense-fallback-dnsmasq.service` (and `-pppd`), export leases to `<root>/fallback/<id>/dnsmasq.leases.final` (0640, owner controller; written through descriptors opened with `O_NOFOLLOW` from the runtime root, owner set with `fchown` before `renameat`, so a planted symlink is replaced, never followed), `ip addr del`, restore MACs, remove fallback networkd files/drop-ins + `networkctl reload`, `networkctl delete <vlan devices>`, `nft -f` of the recorded normal bridge table (when the profile had `bridge.nft`), `nft delete table inet vopnsense_fallback`, restore sysctls. No-op when inactive |
 | `SetLinkState{iface,up}` | `br-wan`, `br-lan`, `vopmgmtN`, or a port whose `ip -j link` master is one of them; `ip link set dev <iface> up|down` |
 | `ServiceControl{unit,action}` | `systemctl --no-ask-password enable|disable|restart -- <unit>` (contract allowlist) |
 | `InstallRelease{release_id}` | source `/var/lib/vopnsense/staged-releases/<id>/` with `SHA256SUMS`; every file hashed while copying to `/opt/vopnsense/releases/<id>` (unlisted files, symlinks and mismatches refused), `current` symlink re-pointed atomically, `packaging/systemd/vopnsense*.{service,socket,timer}` → `/etc/systemd/system`, `systemctl daemon-reload` |
@@ -100,10 +100,17 @@ The controller renders (design 13.3) and the helper validates
 ```text
 profile.json      FallbackProfile { schema: 1, vm_taps, bridge_macs[{iface,mac}],
                   addresses[{iface,cidr}], announce[{iface,ip,mac}],
-                  wan: {mode: dhcp|static|pppoe(user, mtu?)}, sysctls[{key,value}] }
+                  wan: {mode: dhcp|static|pppoe(user, mtu?, nic?, service?)},
+                  sysctls[{key,value}] }
 nftables.nft      only `table inet vopnsense_fallback`
-dnsmasq.conf      allowlisted options only (allowlist::DNSMASQ_ALLOWED_OPTIONS);
-                  the helper sets dhcp-leasefile and pid-file itself
+bridge.nft        optional, with bridge-restore.nft: `table bridge vopnsense_bridge`
+                  fail-open variant (loaded after nftables.nft)
+bridge-restore.nft normal `vopnsense_bridge`, kept in the fallback record and
+                  loaded at deactivation
+dnsmasq.conf      allowlisted options only (allowlist::DNSMASQ_ALLOWED_OPTIONS,
+                  plus resolv-file= /run/systemd/resolve/resolv.conf or
+                  /etc/ppp/resolv.conf); the helper sets dhcp-leasefile and
+                  pid-file itself
 dnsmasq.leases    optional lease seed
 networkd/90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf
 networkd/90-vopnsense-br-lan.network.d/50-vopnsense-fallback.conf
@@ -111,11 +118,13 @@ networkd/90-vopnsense-br-lan.network.d/50-vopnsense-fallback.conf
                   (DHCP=, Address=, Gateway=), [DHCPv4]/[DHCPv6] client
                   identity and DUID, VLAN=br-lan.<vid>; sections Network,
                   Address, Route, DHCPv4, DHCPv6, IPv6AcceptRA,
-                  DHCPPrefixDelegation, IPv6SendRA, Link only (no [Match])
+                  DHCPPrefixDelegation, IPv6SendRA, Link, BridgeVLAN only
+                  (no [Match])
 networkd/90-vopnsense-fallback-*.netdev
                   [NetDev] Name=br-<wan|lan>.<vid>, Kind=vlan ([VLAN] Id=)
 networkd/90-vopnsense-fallback-*.network
-                  [Match] Name= VLAN devices br-<wan|lan>.<vid> only
+                  [Match] Name= VLAN devices br-<wan|lan>.<vid> or the
+                  PPPoE link vop-ppp0 only
 pppoe.secret      PPPoE password (PPPoE only; redacted from every message)
 ```
 
@@ -128,17 +137,26 @@ that each fallback `.network` file would be the first match for its links
 among the files in `/etc/systemd/network` (`render::shadowed`); otherwise
 the activation is refused (`AuthorizationDenied`).
 
+`vop-network` renders exactly this layout (`vop_network::helper_profile`,
+`FsProfileStore`); `tests/network_profiles.rs` activates and deactivates
+its dual-stack, PPPoE and static fixtures
+(`src/testdata/network-profiles/`, regenerated by `vop-network`).
+
 Activation order: record previous MACs/sysctls in
-`privileged-fallback.json`, detach `vm_taps`, `nft -c -f` + `nft -f`, `ip link
+`privileged-fallback.json`, detach `vm_taps`, `nft -c -f` + `nft -f`
+(fallback table, then `bridge.nft`), `ip link
 set dev <br> address <mac>`, networkd drop-ins/VLAN files + `networkctl
-reload`, `ip addr replace <cidr> dev <if> [nodad]`, gratuitous ARP /
+reload`, `ip -j link show dev <vlan>` until each VLAN device exists,
+`ip addr replace <cidr> dev <if> [nodad]`, gratuitous ARP /
 unsolicited NA (`NeighborAnnouncer`), `systemctl stop` + `reset-failed` of
 `vopnsense-fallback-dnsmasq`, `systemd-run --unit=vopnsense-fallback-dnsmasq …
 dnsmasq --keep-in-foreground --conf-file=… --dhcp-leasefile=… --pid-file=…`
 (files in the private `/run/vopnsense-privileged/fallback`, 0600; the
 directory and its ancestors are verified like the state directory), WAN
 (`networkctl reconfigure br-wan`, or stop/reset + `systemd-run
---unit=vopnsense-fallback-pppd … pppd file <options> nodetach`), `sysctl -w`.
+--unit=vopnsense-fallback-pppd … pppd file <options> nodetach`; the options
+use `ifname vop-ppp0`, `nic-<br-wan|br-wan.vid>`, `usepeerdns`,
+`replacedefaultroute`), `sysctl -w`.
 An interrupted activation of the same profile is resumed with the originally
 recorded state (units are stopped and reset before being started again,
 leases already handed out are kept); an interrupted activation of another
@@ -194,6 +212,9 @@ hold, so `packaging/systemd` must provide them:
 * `vopnsense-privileged.service`: `RuntimeDirectory=vopnsense-privileged`,
   `RuntimeDirectoryMode=0700` (and the path in `ReadWritePaths` if needed).
   `/run/vopnsense` stays the controller's socket directory.
+* The full list (tmpfiles, `ReadWritePaths`, capabilities) is in
+  `services/network/README.md` "Packaging contract";
+  `tests/packaging_contract.rs` checks `packaging/systemd` against it.
 
 ## Deviations from the design
 

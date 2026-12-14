@@ -1,0 +1,11 @@
+// Requirements: GUI-001
+// Tab modules in the fixed order Monitoring, Configuration, Filtering,
+// Proxy. Both entries import this list, so tab parity is structural.
+import type { TabModule } from '../view';
+import { configurationTab } from './configuration/index';
+import { filteringTab } from './filtering/index';
+import { monitoringTab } from './monitoring/index';
+import { proxyTab } from './proxy/index';
+
+/** Tab modules in order. */
+export const TABS: readonly TabModule[] = Object.freeze([monitoringTab, configurationTab, filteringTab, proxyTab]);

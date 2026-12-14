@@ -2,13 +2,17 @@
 //!
 //! [`ProfileStore`]: persistence of [`FallbackProfile`]s.
 //! [`FsProfileStore`] writes `<root>/fallback/<profile_id>/` (every file
-//! at its profile-relative path plus `profile.json` and `SHA256SUMS`)
+//! at its profile-relative path, i.e. the layout `vopnsense-privileged`
+//! reads, plus the store's own `bundle.json` and `SHA256SUMS`, which the
+//! helper ignores)
 //! through a temporary directory and an atomic rename, then points
 //! `<root>/fallback/current` at it. Saving an existing profile is a no-op
 //! (idempotent). [`MemProfileStore`] is the in-memory fake for tests.
 
 use crate::error::{NetworkError, Result};
 use crate::fallback_render::FallbackProfile;
+use crate::helper_profile::{PPPOE_SECRET_FILE, pppoe_secret_content};
+use vop_domain::Secret;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
@@ -26,6 +30,8 @@ pub const DIR_MODE: u32 = 0o700;
 /// rendered file, including client MACs and host names).
 pub const META_MODE: u32 = 0o600;
 const TMP_PREFIX: &str = ".tmp-";
+/// The store's metadata file (the whole [`FallbackProfile`]).
+pub const BUNDLE_JSON: &str = "bundle.json";
 
 /// Persistence of fallback profiles.
 pub trait ProfileStore {
@@ -36,6 +42,10 @@ pub trait ProfileStore {
     fn load(&self, profile_id: &str) -> Result<FallbackProfile>;
     /// Identifier of the current profile.
     fn current(&self) -> Result<Option<String>>;
+    /// Writes the PPPoE password into a stored profile
+    /// ([`PPPOE_SECRET_FILE`], mode 0600) for the helper to read at
+    /// activation. The content is validated against the helper's rules.
+    fn write_pppoe_secret(&self, profile_id: &str, password: &Secret<String>) -> Result<()>;
 }
 
 fn io_err(path: &Path, e: &std::io::Error) -> NetworkError {
@@ -128,7 +138,7 @@ impl FsProfileStore {
         let mut v = Vec::new();
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let meta = entry.path().join("profile.json");
+            let meta = entry.path().join(BUNDLE_JSON);
             if name.starts_with('.') || !entry.path().is_dir() || self.dir(&name).is_err() {
                 continue;
             }
@@ -157,14 +167,14 @@ impl ProfileStore for FsProfileStore {
         let dir = self.dir(&profile.profile_id)?;
         make_dir(&self.base)?;
         self.remove_temporaries()?;
-        if !dir.join("profile.json").exists() {
+        if !dir.join(BUNDLE_JSON).exists() {
             let tmp = self.base.join(format!("{TMP_PREFIX}{}-{}", profile.profile_id, std::process::id()));
             make_dir(&tmp)?;
             for f in &profile.files {
                 write_file(&tmp.join(safe_rel(&f.rel_path)?), f.content.as_bytes(), f.mode)?;
             }
             let json = serde_json::to_vec_pretty(profile).map_err(|e| NetworkError::invalid("profile", e.to_string()))?;
-            write_file(&tmp.join("profile.json"), &json, META_MODE)?;
+            write_file(&tmp.join(BUNDLE_JSON), &json, META_MODE)?;
             write_file(&tmp.join("SHA256SUMS"), profile.manifest().as_bytes(), META_MODE)?;
             if dir.exists() {
                 fs::remove_dir_all(&dir).map_err(|e| io_err(&dir, &e))?;
@@ -181,10 +191,10 @@ impl ProfileStore for FsProfileStore {
     }
 
     fn load(&self, profile_id: &str) -> Result<FallbackProfile> {
-        let path = self.dir(profile_id)?.join("profile.json");
+        let path = self.dir(profile_id)?.join(BUNDLE_JSON);
         let bytes = fs::read(&path).map_err(|e| io_err(&path, &e))?;
         let p: FallbackProfile =
-            serde_json::from_slice(&bytes).map_err(|e| NetworkError::invalid("profile.json", e.to_string()))?;
+            serde_json::from_slice(&bytes).map_err(|e| NetworkError::invalid(BUNDLE_JSON, e.to_string()))?;
         p.verify_checksums()?;
         Ok(p)
     }
@@ -197,12 +207,33 @@ impl ProfileStore for FsProfileStore {
             Err(e) => Err(io_err(&cur, &e)),
         }
     }
+
+    fn write_pppoe_secret(&self, profile_id: &str, password: &Secret<String>) -> Result<()> {
+        let dir = self.dir(profile_id)?;
+        if !dir.join(BUNDLE_JSON).is_file() {
+            return Err(NetworkError::invalid("profile_id", "unknown profile"));
+        }
+        let content = pppoe_secret_content(password)?;
+        let tmp = dir.join(format!("{TMP_PREFIX}{PPPOE_SECRET_FILE}"));
+        write_file(&tmp, content.expose().as_bytes(), META_MODE)?;
+        let dest = dir.join(PPPOE_SECRET_FILE);
+        fs::rename(&tmp, &dest).map_err(|e| io_err(&dest, &e))?;
+        sync_dir(&dir)
+    }
 }
 
 /// In-memory fake.
 #[derive(Debug, Default)]
 pub struct MemProfileStore {
     inner: Mutex<(BTreeMap<String, FallbackProfile>, Option<String>)>,
+    secrets: Mutex<BTreeMap<String, Secret<String>>>,
+}
+
+impl MemProfileStore {
+    /// The `pppoe.secret` content written for `profile_id`, if any.
+    pub fn pppoe_secret(&self, profile_id: &str) -> Option<Secret<String>> {
+        self.secrets.lock().ok().and_then(|g| g.get(profile_id).cloned())
+    }
 }
 
 impl ProfileStore for MemProfileStore {
@@ -222,6 +253,14 @@ impl ProfileStore for MemProfileStore {
     fn current(&self) -> Result<Option<String>> {
         let g = self.inner.lock().map_err(|_| NetworkError::invalid("store", "poisoned"))?;
         Ok(g.1.clone())
+    }
+
+    fn write_pppoe_secret(&self, profile_id: &str, password: &Secret<String>) -> Result<()> {
+        self.load(profile_id)?;
+        let content = pppoe_secret_content(password)?;
+        let mut g = self.secrets.lock().map_err(|_| NetworkError::invalid("store", "poisoned"))?;
+        g.insert(profile_id.to_owned(), content);
+        Ok(())
     }
 }
 
@@ -250,7 +289,8 @@ mod tests {
         assert_eq!(store.current().expect("cur"), None);
         let p = profile();
         let at = store.save(&p).expect("save");
-        assert!(at.join("networkd/90-vopnsense-br-lan.network").is_file());
+        assert!(at.join("networkd/90-vopnsense-br-lan.network.d/50-vopnsense-fallback.conf").is_file());
+        assert!(at.join("profile.json").is_file());
         assert!(at.join("SHA256SUMS").is_file());
         assert_eq!(store.save(&p).expect("again"), at);
         assert_eq!(store.current().expect("cur"), Some(p.profile_id.clone()));
@@ -268,8 +308,16 @@ mod tests {
         for f in &p.files {
             assert_eq!(mode(&at.join(&f.rel_path)), f.mode & 0o777, "{}", f.rel_path);
         }
+        assert_eq!(mode(&at.join(BUNDLE_JSON)), 0o600);
         assert_eq!(mode(&at.join("profile.json")), 0o600);
         assert_eq!(mode(&dir.path().join("fallback/current")), 0o600);
+        // PPPoE secret: validated, 0600, only for stored profiles.
+        store.write_pppoe_secret(&p.profile_id, &Secret::new("pw-1".into())).expect("secret");
+        assert_eq!(fs::read_to_string(at.join("pppoe.secret")).expect("read"), "pw-1\n");
+        assert_eq!(mode(&at.join("pppoe.secret")), 0o600);
+        assert!(store.write_pppoe_secret(&p.profile_id, &Secret::new("a\"b".into())).is_err());
+        assert!(store.write_pppoe_secret("r1-missing", &Secret::new("pw".into())).is_err());
+        assert!(store.write_pppoe_secret("../x", &Secret::new("pw".into())).is_err());
         assert!(safe_rel("../x").is_err());
         assert!(safe_rel("/etc/x").is_err());
         assert!(safe_rel("").is_err());
@@ -313,5 +361,9 @@ mod tests {
         assert_eq!(s.current().expect("cur"), Some(p.profile_id.clone()));
         assert_eq!(s.load(&p.profile_id).expect("load"), p);
         assert!(s.load("x").is_err());
+        s.write_pppoe_secret(&p.profile_id, &Secret::new("pw".into())).expect("secret");
+        assert_eq!(s.pppoe_secret(&p.profile_id).map(|x| x.expose().clone()), Some("pw\n".to_owned()));
+        assert!(s.write_pppoe_secret("x", &Secret::new("pw".into())).is_err());
+        assert!(s.write_pppoe_secret(&p.profile_id, &Secret::new(String::new())).is_err());
     }
 }

@@ -36,11 +36,16 @@ pub enum VerdictError {
     Io(#[from] std::io::Error),
 }
 
-/// Cache key hash: SHA-256 of `"<method> <absolute URL>"`, with `HEAD`
-/// sharing the `GET` entry like Squid's store.
+/// Cache key hash: lowercase hex SHA-256 of `"<METHOD> <absolute URL>"`
+/// (method trimmed and uppercased, `HEAD` sharing the `GET` entry like
+/// Squid's store, URL trimmed). Byte-identical to
+/// `vop_cache::store_key::key_hash` and guestd's `store_key_hash`, so
+/// verdict enrichment and purge joins match; to be replaced by the shared
+/// contracts function once it exists.
 pub fn cache_key_hash(method: &str, url: &str) -> String {
-    let m = if method.eq_ignore_ascii_case("HEAD") { "GET" } else { method };
-    hex::encode(Sha256::digest(format!("{} {url}", m.to_ascii_uppercase()).as_bytes()))
+    let m = method.trim().to_ascii_uppercase();
+    let m = if m == "HEAD" { "GET" } else { m.as_str() };
+    hex::encode(Sha256::digest(format!("{m} {}", url.trim()).as_bytes()))
 }
 
 /// Versions of a recorded verdict.
@@ -251,6 +256,17 @@ pub async fn apply_reuse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_key_hash_matches_the_shared_definition() {
+        // sha256("GET http://example.com/a?b"), computed independently; the
+        // same vector is pinned in vop-guestd's cache_inventory tests.
+        let kat = "d8c6a88164582bea352e30e0ee1ceeaaffa97c018779ead5eb67f51c2bcd5369";
+        assert_eq!(cache_key_hash("GET", "http://example.com/a?b"), kat);
+        assert_eq!(cache_key_hash("head", "http://example.com/a?b"), kat);
+        assert_eq!(cache_key_hash(" get ", " http://example.com/a?b\n"), kat);
+        assert_ne!(cache_key_hash("POST", "http://example.com/a?b"), kat);
+    }
     use vop_domain::units::{Bytes, UtcTimestamp};
 
     fn ver(r: &str) -> VerdictVersions {

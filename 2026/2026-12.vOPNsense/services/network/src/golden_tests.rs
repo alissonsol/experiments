@@ -237,3 +237,63 @@ fn dnsmasq_syntax_check() {
         );
     }
 }
+
+/// Directory with the profiles `vopnsense-privileged`'s end-to-end test
+/// (`tests/network_profiles.rs`) activates through its fake executor.
+fn privileged_fixture_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../privileged/src/testdata/network-profiles")
+}
+
+/// Every regular file below `dir` as `(relative path, content)`, sorted.
+fn tree(dir: &std::path::Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).expect("read_dir").flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p.strip_prefix(dir).expect("rel").to_string_lossy().into_owned();
+                out.push((rel, std::fs::read_to_string(&p).expect("read")));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Cross-crate contract: the profile directory the store writes for each
+/// fixture is exactly what the privileged helper's end-to-end test
+/// activates. The helper-consumed files are pinned in the helper's
+/// testdata; set `VOP_UPDATE_GOLDEN=1` to rewrite them after a deliberate
+/// change (then run `cargo test -p vopnsense-privileged`).
+#[test]
+fn helper_profile_directories_match_privileged_fixtures() {
+    use crate::sys::{FsProfileStore, ProfileStore, profile_store::BUNDLE_JSON};
+    let update = std::env::var_os("VOP_UPDATE_GOLDEN").is_some();
+    for (name, cfg) in [("dual_stack", dual_stack()), ("pppoe", pppoe()), ("static", static_wan())] {
+        let p = render_fallback_profile(&cfg, &leases(), &ctx()).expect(name);
+        let root = tempfile::tempdir().expect("tmp");
+        let at = FsProfileStore::new(root.path()).save(&p).expect("save");
+        std::fs::remove_file(at.join(BUNDLE_JSON)).expect("bundle");
+        std::fs::remove_file(at.join("SHA256SUMS")).expect("sums");
+        let actual = tree(&at);
+        let fixture = privileged_fixture_dir().join(name);
+        if update {
+            let _ = std::fs::remove_dir_all(&fixture);
+            for (rel, content) in &actual {
+                let path = fixture.join(rel);
+                std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+                std::fs::write(&path, content).expect("write");
+            }
+            continue;
+        }
+        let expected = tree(&fixture);
+        let names = |v: &[(String, String)]| v.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&actual), names(&expected), "{name}: file list; rerun with VOP_UPDATE_GOLDEN=1");
+        for ((rel, a), (_, e)) in actual.iter().zip(&expected) {
+            assert!(a == e, "{name}/{rel} differs from the privileged fixture; rerun with VOP_UPDATE_GOLDEN=1\n{a}");
+        }
+    }
+}

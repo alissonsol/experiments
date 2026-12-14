@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "vm_taps": [
+    "vop-wan",
+    "vop-lan"
+  ],
+  "bridge_macs": [
+    {
+      "iface": "br-wan",
+      "mac": "02:aa:bb:cc:dd:01"
+    },
+    {
+      "iface": "br-lan",
+      "mac": "52:54:00:aa:00:02"
+    }
+  ],
+  "addresses": [
+    {
+      "iface": "br-lan",
+      "cidr": "192.168.1.1/24"
+    },
+    {
+      "iface": "br-lan",
+      "cidr": "2001:db8:100:1::1/64"
+    },
+    {
+      "iface": "br-lan.10",
+      "cidr": "198.51.100.1/28"
+    },
+    {
+      "iface": "br-lan.10",
+      "cidr": "2001:db8:100:10::1/64"
+    }
+  ],
+  "announce": [
+    {
+      "iface": "br-lan",
+      "ip": "192.168.1.1",
+      "mac": "52:54:00:aa:00:02"
+    },
+    {
+      "iface": "br-lan",
+      "ip": "2001:db8:100:1::1",
+      "mac": "52:54:00:aa:00:02"
+    },
+    {
+      "iface": "br-lan.10",
+      "ip": "198.51.100.1",
+      "mac": "52:54:00:aa:00:02"
+    },
+    {
+      "iface": "br-lan.10",
+      "ip": "2001:db8:100:10::1",
+      "mac": "52:54:00:aa:00:02"
+    }
+  ],
+  "wan": {
+    "mode": "static"
+  },
+  "sysctls": [
+    {
+      "key": "net.ipv4.ip_forward",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-wan.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.10.forwarding",
+      "value": "1"
+    }
+  ]
+}

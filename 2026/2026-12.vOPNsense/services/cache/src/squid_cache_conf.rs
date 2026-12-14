@@ -14,9 +14,21 @@
 //! The maximum object size is always rendered exactly in bytes. A ceiling
 //! larger than the store is reported as a warning, never silently
 //! truncated (CACHE-002).
+//!
+//! Location and load order: the file has one canonical location,
+//! [`CONF_PATH`], outside the `pre-auth/` and `post-auth/` directories that
+//! os-squid includes by glob ([`SQUID_GLOB_DIRS`]). Its only loader is the
+//! last line of the proxy include `pre-auth/50-vopnsense.conf`
+//! (`vop_proxy::squid_conf::CACHE_INCLUDE_PATH`), so it is loaded once and
+//! after the `vop_enrolled` helper and the localhost-only PURGE / cache
+//! manager rules it relies on (the `vop_purge` ACL is defined there, not
+//! here). The OPNsense proxy model renders no `cache_dir` and no
+//! `cache_store_log` of its own; this file owns both.
+//! [`check_effective_config`] verifies that on the running guest.
 
 use crate::capacity::{SQUID_MB, SwapWatermarks};
 use crate::error::CacheError;
+use crate::guest_files::GuestFileWrite;
 use crate::signed_url::SIGNED_URL_FILE_PATH;
 use serde::{Deserialize, Serialize};
 use vop_domain::config::DEFAULT_CACHE_MAX_OBJECT;
@@ -24,8 +36,13 @@ use vop_domain::units::Bytes;
 
 /// The template source.
 pub const TEMPLATE: &str = include_str!("../../../packaging/opnsense/templates/squid-cache/vop_cache.conf.tera");
-/// Guest path of the rendered file.
+/// Guest path of the rendered file (its single canonical location).
 pub const CONF_PATH: &str = "/usr/local/etc/squid/vop_cache.conf";
+/// Directories whose `*.conf` files os-squid includes by glob; the cache
+/// include must never be placed in one of them (it would load twice).
+pub const SQUID_GLOB_DIRS: [&str; 2] = ["/usr/local/etc/squid/pre-auth/", "/usr/local/etc/squid/post-auth/"];
+/// `cache_store_log` destination (guestd tails `/var/log/squid/store.log`).
+pub const STORE_LOG: &str = "daemon:/var/log/squid/store.log";
 /// Mount point of the dedicated cache disk (`vdb`, UFS) in the guest
 /// (design 18.1). Never a `cache_dir` itself and never deleted: every
 /// `cache_dir` generation is a subdirectory of it, so the store always
@@ -181,12 +198,20 @@ pub fn render(input: &CacheConfInput) -> Result<RenderedCacheConf, CacheError> {
     ctx.insert("admission_helper", ADMISSION_HELPER);
     ctx.insert("helper_concurrency", &HELPER_CONCURRENCY.to_string());
     ctx.insert("guestd_path", GUESTD_PATH);
+    ctx.insert("store_log", STORE_LOG);
 
     let mut t = tera::Tera::new();
     t.autoescape_on(Vec::<&str>::new());
     t.add_raw_template("vop_cache.conf", TEMPLATE).map_err(|e| CacheError::Template(e.to_string()))?;
     let content = t.render("vop_cache.conf", &ctx).map_err(|e| CacheError::Template(e.to_string()))?;
     Ok(RenderedCacheConf { content, warnings })
+}
+
+/// Renders `vop_cache.conf` as a ready guest file write for [`CONF_PATH`],
+/// with the renderer warnings.
+pub fn conf_file(input: &CacheConfInput) -> Result<(GuestFileWrite, Vec<ConfWarning>), CacheError> {
+    let r = render(input)?;
+    Ok((GuestFileWrite::new(CONF_PATH, r.content), r.warnings))
 }
 
 /// A parsed directive line (`name args...`), comments and blanks removed.
@@ -236,6 +261,23 @@ pub enum EffectiveConfIssue {
         /// Rendered value.
         expected: String,
     },
+    /// The effective `cache_store_log` is not [`STORE_LOG`] (e.g. a later
+    /// `cache_store_log none`): the inventory gets no SWAPOUT/RELEASE
+    /// events.
+    StoreLogOverridden {
+        /// Effective value (`none` when never set: Squid's default).
+        effective: String,
+    },
+    /// The first rule of an access list this file owns (`cache`,
+    /// `store_miss`, `send_hit`) comes from elsewhere and precedes ours
+    /// (first match wins), e.g. a `cache deny all` of the OPNsense
+    /// template rendered before the include.
+    ForeignRuleFirst {
+        /// Directive name.
+        directive: String,
+        /// The foreign rule's arguments.
+        rule: String,
+    },
 }
 
 /// Extracts the directive text of one effective-configuration line. Accepts
@@ -256,14 +298,26 @@ fn effective_directive(line: &str) -> Option<&str> {
 /// and reports any issue as a cache configuration fault (the proxy keeps
 /// running). An empty result means no conflict was found.
 pub fn check_effective_config(effective: &str, input: &CacheConfInput) -> Vec<EffectiveConfIssue> {
+    const OWNED_LISTS: [&str; 3] = ["cache", "store_miss", "send_hit"];
     let mut issues = Vec::new();
     let mut ours = 0usize;
     let mut foreign: Vec<String> = Vec::new();
     let mut last_max: Option<String> = None;
+    let mut store_log: Option<String> = None;
+    let mut first_rule: Vec<(String, String)> = Vec::new();
     let expected_max = format!("{} bytes", input.max_object.get());
+    // The first rendered rule of each owned list (when rendering fails no
+    // ordering check is possible; the other checks still run).
+    let rendered = render(input).map(|r| directives(&r.content)).unwrap_or_default();
+    let expected_first = |name: &str| rendered.iter().find(|(n, _)| n == name).map(|(_, a)| a.join(" "));
     for line in effective.lines().filter_map(effective_directive) {
         let mut it = line.split_whitespace();
+        let name = it.clone().next().unwrap_or_default();
+        if OWNED_LISTS.contains(&name) && !first_rule.iter().any(|(n, _)| n == name) {
+            first_rule.push((name.to_owned(), it.clone().skip(1).collect::<Vec<_>>().join(" ")));
+        }
         match it.next() {
+            Some("cache_store_log") => store_log = Some(it.collect::<Vec<_>>().join(" ")),
             Some("cache_dir") => {
                 let _type = it.next();
                 let Some(path) = it.next() else { continue };
@@ -288,6 +342,15 @@ pub fn check_effective_config(effective: &str, input: &CacheConfInput) -> Vec<Ef
     let effective_max = last_max.unwrap_or_else(|| "(Squid default)".to_owned());
     if effective_max != expected_max {
         issues.push(EffectiveConfIssue::MaximumObjectSizeOverridden { effective: effective_max, expected: expected_max });
+    }
+    let store_log = store_log.unwrap_or_else(|| "none".to_owned());
+    if store_log != STORE_LOG {
+        issues.push(EffectiveConfIssue::StoreLogOverridden { effective: store_log });
+    }
+    for (directive, rule) in first_rule {
+        if expected_first(&directive).is_some_and(|e| e != rule) {
+            issues.push(EffectiveConfIssue::ForeignRuleFirst { directive, rule });
+        }
     }
     issues
 }
@@ -324,7 +387,12 @@ mod tests {
         assert_eq!(lines_of(&d, "quick_abort_min"), vec!["0 KB"]);
         assert_eq!(lines_of(&d, "quick_abort_max"), vec!["0 KB"]);
         assert_eq!(lines_of(&d, "range_offset_limit"), vec!["none !all"]);
-        assert_eq!(lines_of(&d, "cache"), vec!["deny vop_cred", "deny vop_cookie", "deny vop_signed"]);
+        assert_eq!(lines_of(&d, "cache"), vec!["deny vop_cred", "deny vop_cookie", "deny vop_signed", "allow all"]);
+        assert_eq!(lines_of(&d, "cache_store_log"), vec![STORE_LOG]);
+        let pos = |n: &str| d.iter().position(|(x, _)| x == n).expect(n);
+        assert!(pos("maximum_object_size") < pos("cache_dir"), "global maximum precedes the store");
+        // PURGE/manager rules and the vop_purge ACL live in the proxy include.
+        assert!(!r.content.contains("vop_purge"));
         assert_eq!(
             lines_of(&d, "store_miss"),
             vec!["deny vop_setcookie", "deny vop_cred", "deny vop_cookie", "deny vop_signed", "deny !vop_admission"]
@@ -485,6 +553,7 @@ mod tests {
                     effective: "(Squid default)".into(),
                     expected: "34359738368 bytes".into()
                 },
+                EffectiveConfIssue::StoreLogOverridden { effective: "none".into() },
             ]
         );
         let j = serde_json::to_string(&issues[0]).expect("json");
@@ -523,5 +592,79 @@ mod tests {
         i.cache_dir_path = "/var/squid/cache/cache.g3_x-1".into();
         assert!(render(&i).is_ok());
         assert_eq!(directives("# c\n\n  a b  c\n"), vec![("a".to_owned(), vec!["b".to_owned(), "c".to_owned()])]);
+    }
+
+    #[test]
+    fn effective_config_store_log_and_rule_order() {
+        // A later `cache_store_log none` (e.g. OPNsense's storeLog off).
+        let (eff, input) = effective_with("", "cache_store_log none");
+        assert_eq!(
+            check_effective_config(&eff, &input),
+            vec![EffectiveConfIssue::StoreLogOverridden { effective: "none".into() }]
+        );
+        // A foreign `cache deny all` before the include wins (first match).
+        let (eff, input) = effective_with("cache deny all", "");
+        assert_eq!(
+            check_effective_config(&eff, &input),
+            vec![EffectiveConfIssue::ForeignRuleFirst { directive: "cache".into(), rule: "deny all".into() }]
+        );
+        // After the include it never applies: our list ends with `allow all`.
+        let (eff, input) = effective_with("", "cache deny all\nsend_hit deny all");
+        assert_eq!(check_effective_config(&eff, &input), vec![]);
+        // Disabled caching renders its own `cache deny all` first: clean.
+        let mut off = CacheConfInput::normal(2048);
+        off.enabled = false;
+        let conf = render(&off).expect("r").content;
+        assert_eq!(check_effective_config(&conf, &off), vec![]);
+        // Unrenderable input: ordering not checked, other checks still run.
+        let mut bad = CacheConfInput::normal(2048);
+        bad.cache_dir_path = "/tmp/x".into();
+        let issues = check_effective_config("cache deny all\n", &bad);
+        assert!(issues.iter().all(|i| !matches!(i, EffectiveConfIssue::ForeignRuleFirst { .. })));
+    }
+
+    #[test]
+    fn canonical_location_and_file_write() {
+        for d in SQUID_GLOB_DIRS {
+            assert!(!CONF_PATH.starts_with(d), "a glob-included copy would load twice");
+        }
+        let input = CacheConfInput::normal(1024);
+        let (f, w) = conf_file(&input).expect("file");
+        assert_eq!(f.path, CONF_PATH);
+        assert_eq!(f.content, render(&input).expect("r").content);
+        assert_eq!(w, render(&input).expect("r").warnings, "32 GiB maximum > 1 GiB store is reported");
+        assert!(conf_file(&CacheConfInput::normal(0)).is_err());
+        // Loaded twice: the store appears twice in the effective config.
+        let twice = format!("{0}{0}", f.content);
+        assert!(
+            check_effective_config(&twice, &input)
+                .contains(&EffectiveConfIssue::DuplicateCacheDirPath { path: DEFAULT_CACHE_DIR.into(), count: 2 })
+        );
+    }
+
+    /// The proxy include (vop-proxy's template) is the single loader of
+    /// this file and provides what it relies on.
+    #[test]
+    fn proxy_include_provides_the_prerequisites() {
+        const PROXY: &str = include_str!("../../../packaging/opnsense/templates/squid/50-vopnsense.conf.tera");
+        let lines: Vec<&str> = PROXY.lines().filter(|l| !l.starts_with('#')).collect();
+        // Loads this file exactly once, as its last directive.
+        let includes: Vec<&&str> = lines.iter().filter(|l| l.starts_with("include ")).collect();
+        assert_eq!(includes, vec![&"include {{ cache_include }}"]);
+        assert!(PROXY.contains("\ninclude {{ cache_include }}\n{% endif -%}\n"));
+        // Defines the vop_enrolled helper (same concurrency as ours) and the
+        // localhost-only PURGE / manager access before the identity guard.
+        let helper = lines.iter().find(|l| l.starts_with("external_acl_type vop_enrolled ")).expect("helper");
+        assert!(helper.contains(" concurrency={{ helper_concurrency }} "));
+        assert!(helper.ends_with(" aclhelper vop_enrolled"));
+        let at = |d: &str| lines.iter().position(|l| *l == d).unwrap_or_else(|| panic!("missing {d}"));
+        assert!(at("acl vop_purge method PURGE") < at("http_access allow localhost vop_purge"));
+        assert!(at("http_access allow localhost manager") < at("http_access deny !vop_enrolled"));
+        assert!(at("http_access allow localhost vop_purge") < at("http_access deny !vop_enrolled"));
+        assert!(at("http_access deny vop_purge") < at("http_access deny !vop_enrolled"));
+        assert!(lines.contains(&"http_port 127.0.0.1:{{ manager_port }}"));
+        // Same logformat as the access-log parser (txid code is opaque).
+        let lf = lines.iter().find(|l| l.starts_with("logformat vop ")).expect("logformat");
+        assert_eq!(lf.replace("{{ txid_log_code }}", "%{X-Vop-Txid}>h"), crate::access_log::LOGFORMAT_VOP);
     }
 }

@@ -1,0 +1,20 @@
+# Requirements: APP-002, APP-004, DAT-001, UPD-002
+# tmpfiles.d(5) for vOPNsense (design 4.1, services/privileged/README.md
+# "Packaging requirements"). Installed as /etc/tmpfiles.d/vopnsense.conf.
+#
+# Type Path                                  Mode User      Group           Age
+# Bootstrap pointer, credentials and approval key (root-owned).
+d     /etc/vopnsense                         0750 root      vopnsense       -
+# Persisted nftables tables (boot guard) written by the privileged helper.
+d     /etc/nftables.d                        0755 root      root            -
+# Helper base directory: root-owned, not group/other-writable (the helper
+# refuses to start otherwise).
+d     /var/lib/vopnsense                     0755 root      vopnsense       -
+d     /var/lib/vopnsense/privileged          0700 root      root            -
+d     /var/lib/vopnsense/staged-releases     0750 vopnsense vopnsense       -
+# Sockets: api.sock (vopnsense:vopnsense-admin 0660), privileged.sock
+# (root:vopnsense 0660), controller.lock. Operators may traverse.
+d     /run/vopnsense                         0750 vopnsense vopnsense-admin -
+# Installed releases (InstallRelease; /opt/vopnsense/current -> releases/<id>).
+d     /opt/vopnsense                         0755 root      root            -
+d     /opt/vopnsense/releases                0755 root      root            -

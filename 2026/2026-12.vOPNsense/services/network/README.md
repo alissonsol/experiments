@@ -69,31 +69,60 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
    `render_fallback_profile(&cfg, &leases, &FallbackContext { nics, guest_wan_mac, guest_lan_mac, probe_port, now })? -> FallbackProfile`.
    Then call `FsProfileStore::new(root).save(&profile)`. This is idempotent;
    the profile is stored at `<root>/fallback/<profile_id>/` (directories
-   0700, files with their `RenderedFile.mode`, metadata 0600) and `current`
-   is updated. Each save keeps only `current` plus the `KEEP_PREVIOUS` (2)
-   most recent other profiles and removes `.tmp-*` crash leftovers.
+   0700, files with their `RenderedFile.mode`, the store's own
+   `bundle.json`/`SHA256SUMS` 0600) and `current` is updated. Each save
+   keeps only `current` plus the `KEEP_PREVIOUS` (2) most recent other
+   profiles and removes `.tmp-*` crash leftovers.
+   - **Layout = the helper's** (`helper_profile`; `vopnsense-privileged`'s
+     `fallback_profile` module is authoritative): `profile.json`
+     (`HelperProfile`, schema 1: `vm_taps` `vop-wan`/`vop-lan`,
+     `bridge_macs`, gateway `addresses`, `announce`, `wan`
+     `{mode: dhcp|static|pppoe(user, mtu, nic, service)}`, `sysctls`),
+     `nftables.nft` (`inet vopnsense_fallback`), `bridge.nft` /
+     `bridge-restore.nft` (fail-open and normal `bridge vopnsense_bridge`),
+     `dnsmasq.conf` (no lease/PID file; `resolv-file` only
+     `/run/systemd/resolve/resolv.conf` or `/etc/ppp/resolv.conf`),
+     `dnsmasq.leases`, `networkd/90-vopnsense-br-{wan,lan}.network.d/50-vopnsense-fallback.conf`
+     (drop-ins without `[Match]`; no competing `90-vopnsense-br-*.network`
+     files) and `networkd/90-vopnsense-fallback-<dev>.{netdev,network}`
+     for `br-<wan|lan>.<vid>` and the PPPoE link `vop-ppp0`. The helper
+     exports the final leases to `dnsmasq.leases.final` in the same
+     directory at deactivation (`helper_profile::EXPORTED_LEASES_FILE`).
+     The test `helper_profile_directories_match_privileged_fixtures` pins
+     these directories in `services/privileged/src/testdata/network-profiles/`,
+     which the helper's `tests/network_profiles.rs` activates and
+     deactivates through its fake executor.
    - `profile_id` = `r<revision>-<manifest hash>`. It changes only when the
      content changes, which `content_differs` also reports.
    - `activate_op()` gives `PrivOp::FallbackActivate { profile_id }`. The
-     helper runs `activation: Vec<ActivationStep>` in order (detach taps,
-     load nft, **capture the current sysctl values** (`CaptureSysctls`),
-     apply sysctls, install files, set MACs, networkd reload/reconfigure,
-     announce gateways, start dnsmasq, PPPoE secret + pppd, verify ≤ 30 s)
-     and `deactivation: Vec<DeactivationStep>` for `FallbackDeactivate`.
-     `RevertSysctls` restores the values recorded by `CaptureSysctls`; its
-     `defaults` (0) are only a last resort when no value was recorded, so
-     host forwarding that was on before stays on.
+     helper's order is fixed; `activation: Vec<ActivationStep>` describes
+     it (capture sysctls, detach taps, load the fallback and bridge
+     tables, set MACs, install the networkd files, reload, announce
+     gateways, dnsmasq, WAN (`networkctl reconfigure br-wan` or pppd),
+     apply sysctls, verify ≤ 30 s, the verification being the
+     controller's job), and `deactivation: Vec<DeactivationStep>`
+     describes `FallbackDeactivate`. `RevertSysctls` restores the values
+     recorded by `CaptureSysctls`; its `defaults` (0) are only a last
+     resort when no value was recorded, so host forwarding that was on
+     before stays on.
    - **IPv6 is not routed in fail-open yet** (integrator blocker): the
      kernel forwards IPv6 only with `net.ipv6.conf.all.forwarding=1` or the
      per-interface `force_forwarding=1` (kernel ≥ 6.17), and neither is in
-     the privileged sysctl allowlist. Every profile with IPv6 carries
-     `sysctl::IPV6_FORWARDING_LIMITATION` in `limitations`.
+     the privileged sysctl allowlist (`vop_contracts::privileged::validate_sysctl`,
+     not changed yet). Every profile with IPv6 carries
+     `sysctl::IPV6_FORWARDING_LIMITATION` in `limitations`. Once the
+     contract allows a key, `sysctl::fallback_activation` emits it per
+     bridge and it flows into `CaptureSysctls`/`RevertSysctls` and
+     `profile.json` unchanged.
    - `absent_protections` and `limitations` are the FAIL-004 disclosures
      for the entry event and the GUI.
-   - PPPoE: the profile holds only the `SecretRef`. At activation the
-     helper writes `wan::render_pppoe_secret_options(&Secret<String>)` to
-     `model::PPP_SECRET_OPTS_PATH` (0600, tmpfs) and removes it at
-     deactivation.
+   - PPPoE: the profile holds only the `SecretRef`. Before
+     `FallbackActivate` the controller resolves it and calls
+     `ProfileStore::write_pppoe_secret(profile_id, &password)`, which
+     writes `pppoe.secret` (0600; 1–256 characters, no control characters,
+     `"` or `\`). The helper renders its own root-only pppd options file
+     (`ifname vop-ppp0`, `nic-<br-wan|br-wan.vid>`, `rp_pppoe_service`,
+     `usepeerdns`, `replacedefaultroute`) in `/run/vopnsense-privileged/fallback`.
 7. **Deactivate and restore** (NET-010):
    `capture::restore_plan(capture_id, &topology_files, &nics, &captured_sysctls, disable_autostart)? -> RestorePlan`.
    Step order: stop VM, deactivate fallback, remove the nft tables, remove
@@ -141,3 +170,26 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
   compiled directive table). Both are skipped when the tool is absent.
 
 All templates are inline. The crate includes no files outside `src/`.
+
+## Packaging contract
+
+The helper, not this crate, writes system paths. `packaging/systemd`
+(units, `vopnsense.tmpfiles`, `vopnsense.sysusers`, written by the
+packaging owner) must provide exactly these; `packaging/host/README.md`
+lists the same set and `vopnsense-privileged`'s
+`packaging_contract_is_met` test checks the tmpfiles/unit lines:
+
+| Item | Where | Why |
+|---|---|---|
+| `d /var/lib/vopnsense 0755 root vopnsense -` | `vopnsense.tmpfiles` | helper base directory: root-owned, not group/other-writable (helper refuses to start otherwise) |
+| `d /var/lib/vopnsense/privileged 0700 root root -` | `vopnsense.tmpfiles` | helper state, journal, fallback record |
+| `d /var/lib/vopnsense/staged-releases 0750 vopnsense vopnsense -` | `vopnsense.tmpfiles` | `InstallRelease` sources |
+| `d /etc/nftables.d 0755 root root -` | `vopnsense.tmpfiles` | persisted boot guard |
+| `RuntimeDirectory=vopnsense-privileged`, `RuntimeDirectoryMode=0700` | `vopnsense-privileged.service` | `/run/vopnsense-privileged/fallback` (dnsmasq.conf, leases, pid, pppoe.options) |
+| `ReadWritePaths=/etc/systemd/network /var/lib/vopnsense /etc/nftables.d` | `vopnsense-privileged.service` | topology files, fallback drop-ins/VLAN files, state |
+| `ReadWritePaths=-/etc/NetworkManager/conf.d -/etc/NetworkManager/system-connections -/etc/netplan -/etc/ppp` (or `-/etc/NetworkManager`) | `vopnsense-privileged.service` | NM drop-in, restore of netplan, `usepeerdns` (`/etc/ppp/resolv.conf`, written by pppd in its transient unit) |
+| `CAP_NET_ADMIN CAP_NET_RAW` | `vopnsense-privileged.service` | links/addresses/nft; gratuitous ARP / unsolicited NA |
+| user/group `vopnsense` | `vopnsense.sysusers` | controller UID (peer check) and owner of the runtime root and the fallback profiles |
+
+No `/etc/ppp/peers/vopnsense` file exists any more: pppd runs with
+`pppd file /run/vopnsense-privileged/fallback/pppoe.options nodetach`.
