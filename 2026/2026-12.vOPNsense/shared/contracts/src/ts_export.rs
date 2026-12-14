@@ -359,6 +359,8 @@ pub fn render_bindings() -> Result<Vec<Rendered>, ExportError> {
         crate::guest::QuarantineList,
         crate::guest::LimitMismatch,
         crate::guest::EffectiveLimits,
+        crate::guest::LimitProvenance,
+        crate::guest::AvLimitsProvenance,
         crate::guest::PkgVulnerability,
         crate::guest::PkgAuditReport,
         crate::guest::Lease4,
@@ -377,6 +379,7 @@ pub fn render_bindings() -> Result<Vec<Rendered>, ExportError> {
         crate::pfrules::AliasKind,
         crate::pfrules::AliasSpec,
         crate::pfrules::RuleSet,
+        crate::pfrules::RouteToRule,
         crate::probe::ProbeResponse,
         crate::probe::ProbeCompleted,
         crate::probe::ObjectVerdict,
@@ -511,6 +514,7 @@ mod tests {
             include_str!("probe.rs"),
             include_str!("pfrules.rs"),
             include_str!("lib.rs"),
+            include_str!("names.rs"),
         ];
         let marker = ["#[ts(", "export"].concat();
         let invocation = ["\nuuid_id!", "("].concat();

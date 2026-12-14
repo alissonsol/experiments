@@ -5,9 +5,13 @@
 //! plan and guestd runs each step with a fixed argv.
 //!
 //! * [`plan_conf_update`] — enable/disable, maximum object size, capacity
-//!   and watermark changes: write `vop_cache.conf` and
-//!   `configctl proxy reconfigure` (the proxy keeps running);
-//! * [`plan_remove`] — selected objects → `squidclient -m PURGE <url>`;
+//!   and watermark changes: one `POST /v1/files`
+//!   ([`GuestFileWriteRequest`]) writing `vop_signed_url.txt` and
+//!   `vop_cache.conf`, then `configctl proxy reconfigure` (the proxy keeps
+//!   running);
+//! * [`plan_remove`] — selected objects → the contract purge body
+//!   ([`CachePurgeRequest::Targets`]) and the equivalent
+//!   `squidclient -m PURGE <url>` commands;
 //! * [`plan_purge_all`] — typed confirmation, stop squid, new `cache_dir`
 //!   generation inside the cache mount, `squid -z`, start squid, delete the
 //!   old generation directory (never the mount point) in the background.
@@ -20,10 +24,15 @@
 use crate::error::CacheError;
 use crate::inventory::Inventory;
 use crate::signed_url::signed_url_file;
-use crate::squid_cache_conf::{CACHE_DIR_PARENT, CACHE_MOUNT, CacheConfInput, ConfWarning, conf_file, validate_cache_dir_path};
-use crate::store_key::is_key_hash;
+use crate::squid_cache_conf::{
+    CACHE_DIR_PARENT, CACHE_MOUNT, CacheConfInput, ConfWarning, conf_file, validate_cache_dir_path,
+};
+use crate::store_key::is_cache_key_hash;
 use serde::{Deserialize, Serialize};
-use vop_contracts::guest::{CachePurgeAll, CacheRemove, ConfigctlAction};
+use vop_contracts::guest::{
+    CachePurgeRequest, CacheRemove, ConfigctlAction, GuestFileWrite, GuestFileWriteRequest,
+    PurgeOutcome, PurgeTarget,
+};
 
 /// Phrase the operator must type to purge the whole cache.
 pub const PURGE_CONFIRMATION: &str = "PURGE CACHE";
@@ -41,15 +50,13 @@ pub const DEFAULT_MANAGER_PORT: u16 = 3128;
 /// `squidclient -T` I/O timeout in seconds for PURGE and manager requests.
 pub const SQUIDCLIENT_TIMEOUT_SECS: u32 = 30;
 
-pub use crate::guest_files::GuestFileWrite;
-
 /// One guest step of a plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum GuestStep {
     /// Run a `configctl` action.
     Configctl(ConfigctlAction),
-    /// Write a file atomically.
+    /// Write a contract file atomically (`POST /v1/files`).
     WriteFile(GuestFileWrite),
     /// Run a program with a fixed argv (no shell).
     Exec {
@@ -76,47 +83,40 @@ pub enum PostStep {
     FullReconcile,
 }
 
-/// Outcome of one `squidclient -m PURGE` run, from the HTTP status line of
-/// its output (squidclient exits 0 on HTTP error replies, so the status
-/// must be checked).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum PurgeOutcome {
-    /// `200`: the object was purged.
-    Purged,
-    /// `404`: the object was already gone.
-    AlreadyGone,
-    /// Any other status (e.g. `403` when the PURGE access rules are not in
-    /// place) or no status line: the purge failed.
-    Failed {
-        /// Why.
-        reason: String,
-    },
-}
-
-impl PurgeOutcome {
-    /// True when the object is no longer in the store.
-    pub fn is_success(&self) -> bool {
-        matches!(self, PurgeOutcome::Purged | PurgeOutcome::AlreadyGone)
-    }
-}
-
-/// Classifies the output of a PURGE run by its first HTTP status line.
+/// Classifies the output of one `squidclient -m PURGE` run by its first
+/// HTTP status line (squidclient exits 0 on HTTP error replies, so the
+/// status must be checked) into the contract [`PurgeOutcome`]: `200`
+/// purged, `404` not (or no longer) cached, anything else (e.g. `403` when
+/// the localhost PURGE access rules are not in place) failed.
 pub fn purge_outcome(output: &str) -> PurgeOutcome {
-    let status = output.lines().map(str::trim).find(|l| l.starts_with("HTTP/")).and_then(|l| l.split_whitespace().nth(1));
+    let status = output
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("HTTP/"))
+        .and_then(|l| l.split_whitespace().nth(1));
     match status {
         Some("200") => PurgeOutcome::Purged,
-        Some("404") => PurgeOutcome::AlreadyGone,
-        Some(s) => PurgeOutcome::Failed { reason: format!("HTTP status {s}") },
-        None => PurgeOutcome::Failed { reason: "no HTTP status line in squidclient output".to_owned() },
+        Some("404") => PurgeOutcome::NotFound,
+        Some(s) => PurgeOutcome::Failed {
+            detail: format!("HTTP status {s}"),
+        },
+        None => PurgeOutcome::Failed {
+            detail: "no HTTP status line in squidclient output".to_owned(),
+        },
     }
+}
+
+/// True when the object is no longer in the store after the purge.
+pub fn purge_succeeded(outcome: &PurgeOutcome) -> bool {
+    matches!(outcome, PurgeOutcome::Purged | PurgeOutcome::NotFound)
 }
 
 /// Configuration update plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfUpdatePlan {
-    /// Steps in order.
-    pub steps: Vec<GuestStep>,
+    /// Body for `POST /v1/files`: the signed-URL list and `vop_cache.conf`,
+    /// then `configctl proxy reconfigure`.
+    pub request: GuestFileWriteRequest,
     /// Renderer warnings (e.g. maximum larger than the store).
     pub warnings: Vec<ConfWarning>,
 }
@@ -130,23 +130,23 @@ fn reconfigure() -> ConfigctlAction {
 /// reclamation watermarks (CACHE-008: the proxy is never stopped).
 pub fn plan_conf_update(input: &CacheConfInput) -> Result<ConfUpdatePlan, CacheError> {
     let (conf, warnings) = conf_file(input)?;
-    Ok(ConfUpdatePlan {
-        steps: vec![
-            GuestStep::WriteFile(signed_url_file()),
-            GuestStep::WriteFile(conf),
-            GuestStep::Configctl(reconfigure()),
-        ],
-        warnings,
-    })
+    let request = GuestFileWriteRequest {
+        files: vec![signed_url_file(), conf],
+        reloads: vec![reconfigure()],
+    };
+    request
+        .validate()
+        .map_err(|e| CacheError::InvalidConfig(e.to_string()))?;
+    Ok(ConfUpdatePlan { request, warnings })
 }
 
-/// A selected object to purge. guestd runs `argv`, classifies its output
-/// with [`purge_outcome`] (`200` purged, `404` already gone, anything else
-/// failed) and reports failures; the inventory entry leaves the reusable
-/// list only through a `store.log` `RELEASE` or re-verification
-/// ([`RemovePlan::post`]).
+/// The PURGE command for one selected object (what guestd runs for a
+/// contract [`PurgeTarget`]). guestd runs `argv`, classifies its output
+/// with [`purge_outcome`] and reports failures; the inventory entry leaves
+/// the reusable list only through a `store.log` `RELEASE` or
+/// re-verification ([`RemovePlan::post`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PurgeTarget {
+pub struct PurgeCommand {
     /// Key hash.
     pub key_hash: String,
     /// `squidclient` argv (the URL is the last element).
@@ -156,10 +156,13 @@ pub struct PurgeTarget {
 /// Selected-removal plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovePlan {
-    /// Body for `POST /v1/cache/remove`.
+    /// Body for `POST /v1/cache/remove` (by key).
     pub request: CacheRemove,
-    /// PURGE commands guestd runs.
-    pub targets: Vec<PurgeTarget>,
+    /// Body for `POST /v1/cache/purge` (by method and URL); `None` when no
+    /// selected key is in the inventory.
+    pub purge: Option<CachePurgeRequest>,
+    /// PURGE commands guestd runs, one per purge target.
+    pub targets: Vec<PurgeCommand>,
     /// Keys not (or no longer) in the inventory.
     pub unknown: Vec<String>,
     /// Controller steps after the PURGEs ran.
@@ -180,14 +183,27 @@ pub fn purge_argv(port: u16, method: &str, url: &str) -> Result<Vec<String>, Cac
         return Err(CacheError::InvalidArgument("URL not purgeable".into()));
     }
     if !method.eq_ignore_ascii_case("GET") {
-        return Err(CacheError::InvalidArgument(format!("only GET entries are purged, got {method}")));
+        return Err(CacheError::InvalidArgument(format!(
+            "only GET entries are purged, got {method}"
+        )));
     }
     let port = port.to_string();
     let timeout = SQUIDCLIENT_TIMEOUT_SECS.to_string();
-    Ok([SQUIDCLIENT, "-h", "127.0.0.1", "-p", &port, "-T", &timeout, "-m", "PURGE", url]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect())
+    Ok([
+        SQUIDCLIENT,
+        "-h",
+        "127.0.0.1",
+        "-p",
+        &port,
+        "-T",
+        &timeout,
+        "-m",
+        "PURGE",
+        url,
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect())
 }
 
 /// Plans removal of the selected objects; `port` is the manager port on
@@ -197,26 +213,43 @@ pub fn plan_remove(inv: &Inventory, keys: &[String], port: u16) -> Result<Remove
         return Err(CacheError::InvalidArgument("no objects selected".into()));
     }
     let mut seen = std::collections::BTreeSet::new();
+    let mut purge: Vec<PurgeTarget> = Vec::new();
     let mut plan = RemovePlan {
         request: CacheRemove { keys: Vec::new() },
+        purge: None,
         targets: Vec::new(),
         unknown: Vec::new(),
         post: vec![PostStep::RequireReverification, PostStep::FullReconcile],
     };
     for k in keys {
-        if !is_key_hash(k) {
-            return Err(CacheError::InvalidArgument(format!("not a key hash: {k:?}")));
+        if !is_cache_key_hash(k) {
+            return Err(CacheError::InvalidArgument(format!(
+                "not a key hash: {k:?}"
+            )));
         }
         if !seen.insert(k.clone()) {
             continue;
         }
         match inv.purge_target(k) {
             Some((m, u)) => {
-                plan.targets.push(PurgeTarget { key_hash: k.clone(), argv: purge_argv(port, &m, &u)? });
+                plan.targets.push(PurgeCommand {
+                    key_hash: k.clone(),
+                    argv: purge_argv(port, &m, &u)?,
+                });
+                purge.push(PurgeTarget {
+                    method: m.to_ascii_uppercase(),
+                    url: u,
+                });
                 plan.request.keys.push(k.clone());
             }
             None => plan.unknown.push(k.clone()),
         }
+    }
+    if !purge.is_empty() {
+        let req = CachePurgeRequest::Targets { targets: purge };
+        req.validate()
+            .map_err(|e| CacheError::InvalidArgument(e.to_string()))?;
+        plan.purge = Some(req);
     }
     Ok(plan)
 }
@@ -224,8 +257,8 @@ pub fn plan_remove(inv: &Inventory, keys: &[String], port: u16) -> Result<Remove
 /// Whole-cache purge plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgeAllPlan {
-    /// Body for `POST /v1/cache/purge`.
-    pub request: CachePurgeAll,
+    /// Body for `POST /v1/cache/purge` (`{"kind":"all","confirm":true}`).
+    pub request: CachePurgeRequest,
     /// Directory being retired.
     pub old_dir: String,
     /// New `cache_dir`.
@@ -243,22 +276,40 @@ pub struct PurgeAllPlan {
 /// (`/var/squid/cache/g<generation>`, on the cache disk). The old
 /// generation directory is deleted afterwards; the mount point
 /// [`CACHE_MOUNT`] is never deleted.
-pub fn plan_purge_all(confirmation: &str, current: &CacheConfInput, generation: u64) -> Result<PurgeAllPlan, CacheError> {
+pub fn plan_purge_all(
+    confirmation: &str,
+    current: &CacheConfInput,
+    generation: u64,
+) -> Result<PurgeAllPlan, CacheError> {
     if confirmation.trim() != PURGE_CONFIRMATION {
         return Err(CacheError::ConfirmationMismatch);
     }
     validate_cache_dir_path(&current.cache_dir_path)?;
     let new_dir = format!("{CACHE_DIR_PARENT}g{generation}");
     if new_dir == current.cache_dir_path {
-        return Err(CacheError::InvalidArgument("new cache_dir generation equals the current one".into()));
+        return Err(CacheError::InvalidArgument(
+            "new cache_dir generation equals the current one".into(),
+        ));
     }
     let mut new_conf = current.clone();
     new_conf.cache_dir_path = new_dir.clone();
     let (conf, _warnings) = conf_file(&new_conf)?;
-    let exec = |a: &[&str]| GuestStep::Exec { argv: a.iter().map(|s| (*s).to_owned()).collect() };
+    let exec = |a: &[&str]| GuestStep::Exec {
+        argv: a.iter().map(|s| (*s).to_owned()).collect(),
+    };
     let mut steps = vec![
         GuestStep::Configctl(ConfigctlAction::new("proxy", "stop", &[])),
-        exec(&["/usr/bin/install", "-d", "-o", "squid", "-g", "squid", "-m", "0750", new_dir.as_str()]),
+        exec(&[
+            "/usr/bin/install",
+            "-d",
+            "-o",
+            "squid",
+            "-g",
+            "squid",
+            "-m",
+            "0750",
+            new_dir.as_str(),
+        ]),
         GuestStep::WriteFile(conf),
         exec(&[SQUID, "-z", "-N", "-f", SQUID_CONF]),
         GuestStep::Configctl(ConfigctlAction::new("proxy", "start", &[])),
@@ -266,10 +317,12 @@ pub fn plan_purge_all(confirmation: &str, current: &CacheConfInput, generation: 
     // validate_cache_dir_path guarantees a subdirectory of the mount; the
     // explicit check keeps the mount point safe even if that changes.
     if current.cache_dir_path.trim_end_matches('/') != CACHE_MOUNT {
-        steps.push(GuestStep::RemoveTreeBackground { path: current.cache_dir_path.clone() });
+        steps.push(GuestStep::RemoveTreeBackground {
+            path: current.cache_dir_path.clone(),
+        });
     }
     Ok(PurgeAllPlan {
-        request: CachePurgeAll { confirm: true },
+        request: CachePurgeRequest::All { confirm: true },
         old_dir: current.cache_dir_path.clone(),
         new_dir,
         new_conf,
@@ -283,15 +336,18 @@ mod tests {
     use super::*;
     use crate::inventory::{Evidence, InventoryConfig};
     use crate::mgr_objects::{MgrObject, parse_entries};
-    use crate::store_key::key_hash;
     use crate::signed_url::{SIGNED_URL_FILE_PATH, SIGNED_URL_PATTERNS_FILE};
     use crate::squid_cache_conf::CONF_PATH;
+    use crate::store_key::cache_key_hash;
     use crate::store_log::parse_line;
+    use vop_contracts::guest::GuestFileTarget;
     use vop_domain::units::UtcTimestamp;
 
     fn inv_with(url: &str) -> (Inventory, String) {
         let mut inv = Inventory::new(InventoryConfig::default(), UtcTimestamp(0));
-        let l = format!("1765584000.000 SWAPOUT 00 00000001 4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C 200 1765583999 -1 -1 text/plain 10/10 GET {url}");
+        let l = format!(
+            "1765584000.000 SWAPOUT 00 00000001 4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C 200 1765583999 -1 -1 text/plain 10/10 GET {url}"
+        );
         inv.apply_store(&parse_line(&l).expect("p"), UtcTimestamp(1));
         let o: MgrObject = parse_entries(
             "KEY 4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C\n\tSTORE_OK NOT_IN_MEMORY SWAPOUT_DONE\n\tSwap Dir 0, File 0X1\n".as_bytes(),
@@ -299,8 +355,12 @@ mod tests {
         .next()
         .expect("one")
         .expect("ok");
-        inv.apply_evidence("4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C", Evidence::Manager(o), UtcTimestamp(2));
-        (inv, key_hash("GET", url))
+        inv.apply_evidence(
+            "4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C",
+            Evidence::Manager(o),
+            UtcTimestamp(2),
+        );
+        (inv, cache_key_hash("GET", url))
     }
 
     #[test]
@@ -308,18 +368,27 @@ mod tests {
         let mut i = CacheConfInput::normal(1000);
         i.enabled = false;
         let p = plan_conf_update(&i).expect("plan");
-        assert_eq!(p.steps.len(), 3);
-        assert!(matches!(&p.steps[0], GuestStep::WriteFile(f) if f.path == SIGNED_URL_FILE_PATH && f.content == SIGNED_URL_PATTERNS_FILE));
-        assert!(matches!(&p.steps[1], GuestStep::WriteFile(f) if f.path == CONF_PATH && f.content.contains("cache deny all")));
-        assert!(matches!(&p.steps[2], GuestStep::Configctl(a) if a.command_line() == "configctl proxy reconfigure"));
-        for s in &p.steps {
-            if let GuestStep::Configctl(a) = s {
-                assert!(a.validate().is_ok());
-                assert_ne!(a.action, "stop");
-            }
-        }
+        p.request.validate().expect("valid POST /v1/files body");
+        let files = &p.request.files;
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].target, GuestFileTarget::SquidSignedUrlList);
+        assert_eq!(
+            (files[0].path(), files[0].content.as_slice()),
+            (SIGNED_URL_FILE_PATH, SIGNED_URL_PATTERNS_FILE.as_bytes())
+        );
+        assert_eq!(
+            (files[1].target, files[1].path()),
+            (GuestFileTarget::SquidCacheInclude, CONF_PATH)
+        );
+        assert!(String::from_utf8_lossy(&files[1].content).contains("cache deny all"));
+        assert_eq!(p.request.reloads.len(), 1);
+        assert_eq!(
+            p.request.reloads[0].command_line(),
+            "configctl proxy reconfigure"
+        );
+        assert!(p.request.reloads.iter().all(|a| a.action != "stop"));
         assert!(plan_conf_update(&CacheConfInput::normal(0)).is_err());
-        let j = serde_json::to_string(&p.steps[2]).expect("json");
+        let j = serde_json::to_string(&GuestStep::Configctl(reconfigure())).expect("json");
         assert!(j.contains("\"step\":\"configctl\""), "{j}");
     }
 
@@ -327,12 +396,46 @@ mod tests {
     fn selected_removal() {
         let url = "https://ex.com/a.iso";
         let (inv, k) = inv_with(url);
-        let other = key_hash("GET", "https://ex.com/none");
+        let other = cache_key_hash("GET", "https://ex.com/none");
         let p = plan_remove(&inv, &[k.clone(), k.clone(), other.clone()], 3128).expect("plan");
         assert_eq!(p.request.keys, vec![k.clone()]);
+        let Some(CachePurgeRequest::Targets { targets }) = &p.purge else {
+            panic!("purge body")
+        };
+        assert_eq!(
+            targets,
+            &vec![PurgeTarget {
+                method: "GET".into(),
+                url: url.into()
+            }]
+        );
+        assert_eq!(
+            targets[0].key_hash(),
+            k,
+            "contract key matches the inventory key"
+        );
+        let unknown_only = plan_remove(&inv, std::slice::from_ref(&other), 3128).expect("plan");
+        assert_eq!(unknown_only.purge, None);
         assert_eq!(p.unknown, vec![other]);
-        assert_eq!(p.targets[0].argv, vec![SQUIDCLIENT, "-h", "127.0.0.1", "-p", "3128", "-T", "30", "-m", "PURGE", url]);
-        assert_eq!(p.post, vec![PostStep::RequireReverification, PostStep::FullReconcile]);
+        assert_eq!(
+            p.targets[0].argv,
+            vec![
+                SQUIDCLIENT,
+                "-h",
+                "127.0.0.1",
+                "-p",
+                "3128",
+                "-T",
+                "30",
+                "-m",
+                "PURGE",
+                url
+            ]
+        );
+        assert_eq!(
+            p.post,
+            vec![PostStep::RequireReverification, PostStep::FullReconcile]
+        );
         let p = plan_remove(&inv, std::slice::from_ref(&k), 3999).expect("plan");
         assert_eq!(p.targets[0].argv[4], "3999", "configurable manager port");
         assert!(plan_remove(&inv, &[], 3128).is_err());
@@ -346,7 +449,14 @@ mod tests {
         assert!(purge_argv(p, "GET", "ftp://x/").is_err());
         assert!(purge_argv(p, "GET", "https://x/a b").is_err());
         assert!(purge_argv(p, "GET", "https://x/\n").is_err());
-        assert!(purge_argv(p, "GET", &format!("https://x/{}", "a".repeat(MAX_PURGE_URL))).is_err());
+        assert!(
+            purge_argv(
+                p,
+                "GET",
+                &format!("https://x/{}", "a".repeat(MAX_PURGE_URL))
+            )
+            .is_err()
+        );
         assert!(purge_argv(p, "POST", "https://x/").is_err());
         assert!(purge_argv(p, "get", "HTTPS://x/").is_ok());
         assert!(purge_argv(0, "GET", "https://x/").is_err());
@@ -356,22 +466,40 @@ mod tests {
 
     #[test]
     fn purge_outcomes_from_status_line() {
-        assert_eq!(purge_outcome("HTTP/1.1 200 OK\r\nServer: squid\r\n\r\n"), PurgeOutcome::Purged);
-        assert_eq!(purge_outcome("HTTP/1.1 404 Not Found\r\n"), PurgeOutcome::AlreadyGone);
+        assert_eq!(
+            purge_outcome("HTTP/1.1 200 OK\r\nServer: squid\r\n\r\n"),
+            PurgeOutcome::Purged
+        );
+        assert_eq!(
+            purge_outcome("HTTP/1.1 404 Not Found\r\n"),
+            PurgeOutcome::NotFound
+        );
         let f = purge_outcome("HTTP/1.1 403 Forbidden\r\n\r\n<html>denied</html>");
-        assert_eq!(f, PurgeOutcome::Failed { reason: "HTTP status 403".into() });
-        assert!(!f.is_success());
-        assert!(PurgeOutcome::Purged.is_success() && PurgeOutcome::AlreadyGone.is_success());
+        assert_eq!(
+            f,
+            PurgeOutcome::Failed {
+                detail: "HTTP status 403".into()
+            }
+        );
+        assert!(!purge_succeeded(&f));
+        assert!(purge_succeeded(&PurgeOutcome::Purged) && purge_succeeded(&PurgeOutcome::NotFound));
         assert!(matches!(purge_outcome(""), PurgeOutcome::Failed { .. }));
-        assert!(matches!(purge_outcome("ERROR: connect refused"), PurgeOutcome::Failed { .. }));
+        assert!(matches!(
+            purge_outcome("ERROR: connect refused"),
+            PurgeOutcome::Failed { .. }
+        ));
     }
 
     #[test]
     fn purge_all() {
         let cur = CacheConfInput::normal(2048);
-        assert!(matches!(plan_purge_all("purge", &cur, 1), Err(CacheError::ConfirmationMismatch)));
+        assert!(matches!(
+            plan_purge_all("purge", &cur, 1),
+            Err(CacheError::ConfirmationMismatch)
+        ));
         let p = plan_purge_all(" PURGE CACHE ", &cur, 7).expect("plan");
-        assert!(p.request.confirm);
+        assert_eq!(p.request, CachePurgeRequest::All { confirm: true });
+        p.request.validate().expect("valid purge body");
         assert_eq!(p.old_dir, "/var/squid/cache/g0");
         assert_eq!(p.new_dir, "/var/squid/cache/g7");
         assert_eq!(p.new_conf.cache_dir_path, "/var/squid/cache/g7");
@@ -381,24 +509,42 @@ mod tests {
             assert_ne!(d.trim_end_matches('/'), CACHE_MOUNT);
         }
         assert!(matches!(&p.steps[0], GuestStep::Configctl(a) if a.action == "stop"));
-        assert!(matches!(&p.steps[1], GuestStep::Exec { argv } if argv.last().map(String::as_str) == Some("/var/squid/cache/g7")));
-        assert!(matches!(&p.steps[2], GuestStep::WriteFile(f) if f.path == CONF_PATH && f.content.contains("cache_dir aufs /var/squid/cache/g7 2048 64 256")));
-        assert!(matches!(&p.steps[3], GuestStep::Exec { argv } if argv[0] == SQUID && argv[1] == "-z"));
+        assert!(
+            matches!(&p.steps[1], GuestStep::Exec { argv } if argv.last().map(String::as_str) == Some("/var/squid/cache/g7"))
+        );
+        assert!(
+            matches!(&p.steps[2], GuestStep::WriteFile(f) if f.path() == CONF_PATH && String::from_utf8_lossy(&f.content).contains("cache_dir aufs /var/squid/cache/g7 2048 64 256"))
+        );
+        assert!(
+            matches!(&p.steps[3], GuestStep::Exec { argv } if argv[0] == SQUID && argv[1] == "-z")
+        );
         assert!(matches!(&p.steps[4], GuestStep::Configctl(a) if a.action == "start"));
-        assert!(matches!(&p.steps[5], GuestStep::RemoveTreeBackground { path } if path == "/var/squid/cache/g0"));
+        assert!(
+            matches!(&p.steps[5], GuestStep::RemoveTreeBackground { path } if path == "/var/squid/cache/g0")
+        );
         for s in &p.steps {
             if let GuestStep::RemoveTreeBackground { path } = s {
-                assert_ne!(path.trim_end_matches('/'), CACHE_MOUNT, "the mount point is never deleted");
+                assert_ne!(
+                    path.trim_end_matches('/'),
+                    CACHE_MOUNT,
+                    "the mount point is never deleted"
+                );
             }
         }
-        assert_eq!(p.post, vec![PostStep::RequireReverification, PostStep::FullReconcile]);
+        assert_eq!(
+            p.post,
+            vec![PostStep::RequireReverification, PostStep::FullReconcile]
+        );
         let mut same = cur.clone();
         same.cache_dir_path = "/var/squid/cache/g7".into();
         assert!(plan_purge_all(PURGE_CONFIRMATION, &same, 7).is_err());
         same.cache_dir_path = "/tmp/x".into();
         assert!(plan_purge_all(PURGE_CONFIRMATION, &same, 8).is_err());
         same.cache_dir_path = CACHE_MOUNT.into();
-        assert!(plan_purge_all(PURGE_CONFIRMATION, &same, 8).is_err(), "the mount point is not a cache_dir");
+        assert!(
+            plan_purge_all(PURGE_CONFIRMATION, &same, 8).is_err(),
+            "the mount point is not a cache_dir"
+        );
         let zero = CacheConfInput::normal(0);
         assert!(plan_purge_all(PURGE_CONFIRMATION, &zero, 9).is_err());
     }

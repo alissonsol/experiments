@@ -8,7 +8,7 @@
 use crate::exec::{APT_TIMEOUT, CommandSpec};
 use std::path::Path;
 use std::time::Duration;
-use vop_contracts::privileged::{AptMode, ForeignVmKind, ServiceAction};
+use vop_contracts::privileged::{AptMode, ForeignVmKind, ServiceAction, sysctl_proc_path};
 use vop_domain::network::MacAddr;
 
 /// `mkdir`.
@@ -47,12 +47,16 @@ pub const VMRUN: &str = "/usr/bin/vmrun";
 pub const LXC: &str = "/snap/bin/lxc";
 /// `multipass` (snap).
 pub const MULTIPASS: &str = "/snap/bin/multipass";
+/// `incus`.
+pub const INCUS: &str = "/usr/bin/incus";
 /// `runuser`.
 pub const RUNUSER: &str = "/usr/sbin/runuser";
 /// `dnsmasq`.
 pub const DNSMASQ: &str = "/usr/sbin/dnsmasq";
 /// `pppd`.
 pub const PPPD: &str = "/usr/sbin/pppd";
+/// `udevadm`.
+pub const UDEVADM: &str = "/usr/bin/udevadm";
 
 /// Transient unit of the fallback dnsmasq (design 13.3).
 pub const FALLBACK_DNSMASQ_UNIT: &str = "vopnsense-fallback-dnsmasq";
@@ -168,6 +172,33 @@ pub fn nft_apply(file: &Path) -> CommandSpec {
     CommandSpec::new(NFT, ["-f".into(), p(file)])
 }
 
+/// `nft list table <family> <table>` (exit status 0 when it is loaded).
+pub fn nft_list_table(family: &str, table: &str) -> CommandSpec {
+    CommandSpec::new(NFT, ["list", "table", family, table])
+}
+
+/// `ip -j addr show dev <iface>`.
+pub fn ip_addr_show(iface: &str) -> CommandSpec {
+    CommandSpec::new(IP, ["-j", "addr", "show", "dev", iface])
+}
+
+/// `ip -j -4|-6 route show default`.
+pub fn ip_route_default(v6: bool) -> CommandSpec {
+    CommandSpec::new(IP, ["-j", if v6 { "-6" } else { "-4" }, "route", "show", "default"])
+}
+
+/// `systemctl is-active -- <unit>` (prints the state; non-zero unless
+/// active).
+pub fn systemctl_is_active(unit: &str) -> CommandSpec {
+    CommandSpec::new(SYSTEMCTL, ["--no-ask-password", "is-active", "--", unit])
+}
+
+/// `udevadm info --query=property /sys/class/net/<iface>` (udev
+/// properties such as `ID_PATH`, which networkd's `Path=` matches).
+pub fn udevadm_net_properties(iface: &str) -> CommandSpec {
+    CommandSpec::new(UDEVADM, ["info".to_owned(), "--query=property".into(), format!("/sys/class/net/{iface}")])
+}
+
 /// `nft delete table <family> <table>`.
 pub fn nft_delete_table(family: &str, table: &str) -> CommandSpec {
     CommandSpec::new(NFT, ["delete", "table", family, table])
@@ -181,8 +212,15 @@ const IFACE_SYSCTL_PREFIXES: [&str; 4] = ["net.ipv4.conf.", "net.ipv6.conf.", "n
 /// `sysctl` without any dot/slash swapping: `net.ipv6.conf.br-lan.20.forwarding`
 /// becomes `net/ipv6/conf/br-lan.20/forwarding` (procps only swaps when the
 /// first separator is a dot, which would turn the VLAN device into a
-/// directory `br-lan/20`).
+/// directory `br-lan/20`). Allowlisted keys use the contract mapping
+/// ([`sysctl_proc_path`], the single definition of the dotted VLAN key
+/// spelling); other keys read by the capture use the same rule lexically.
 pub fn sysctl_path(key: &str) -> String {
+    if let Ok(p) = sysctl_proc_path(key)
+        && let Ok(rel) = p.strip_prefix("/proc/sys")
+    {
+        return rel.to_string_lossy().into_owned();
+    }
     for prefix in IFACE_SYSCTL_PREFIXES {
         if let Some(rest) = key.strip_prefix(prefix)
             && let Some((iface, leaf)) = rest.rsplit_once('.')
@@ -343,13 +381,24 @@ pub fn fallback_pppd(options: &Path) -> CommandSpec {
 
 /// Graceful shutdown of one foreign VM (VM-002): never forced, never
 /// deleting. `owner_uid` is the UID of `owner` (for the per-user session
-/// runtime directory).
+/// runtime directory); `project` selects the LXD/Incus project
+/// (`stop --project <p> <id>`).
 pub fn shutdown_foreign_vm(
     kind: ForeignVmKind,
     id: &str,
     uri: Option<&str>,
     owner: Option<(&str, u32)>,
+    project: Option<&str>,
 ) -> CommandSpec {
+    let stop = |id: &str| -> Vec<String> {
+        let mut v = vec!["stop".to_owned()];
+        if let Some(p) = project {
+            v.push("--project".into());
+            v.push(p.into());
+        }
+        v.push(id.into());
+        v
+    };
     let (program, args): (&'static str, Vec<String>) = match kind {
         ForeignVmKind::Libvirt => (
             VIRSH,
@@ -369,8 +418,9 @@ pub fn shutdown_foreign_vm(
             VMRUN,
             vec!["-T".into(), "ws".into(), "stop".into(), id.into(), "soft".into()],
         ),
-        ForeignVmKind::Lxd => (LXC, vec!["stop".into(), id.into()]),
+        ForeignVmKind::Lxd => (LXC, stop(id)),
         ForeignVmKind::Multipass => (MULTIPASS, vec!["stop".into(), id.into()]),
+        ForeignVmKind::Incus => (INCUS, stop(id)),
     };
     match owner {
         Some((user, uid)) => {
@@ -426,26 +476,34 @@ mod tests {
     #[test]
     fn foreign_vm_argv() {
         assert_eq!(
-            shutdown_foreign_vm(ForeignVmKind::Libvirt, "win11", Some("qemu:///system"), None).argv(),
+            shutdown_foreign_vm(ForeignVmKind::Libvirt, "win11", Some("qemu:///system"), None, None).argv(),
             vec![VIRSH, "-c", "qemu:///system", "shutdown", "--domain", "win11"]
         );
-        let s = shutdown_foreign_vm(ForeignVmKind::Libvirt, "x", Some("qemu:///session"), Some(("alice", 1001)));
+        let s = shutdown_foreign_vm(ForeignVmKind::Libvirt, "x", Some("qemu:///session"), Some(("alice", 1001)), None);
         assert_eq!(
             s.argv(),
             vec![RUNUSER, "-u", "alice", "--", VIRSH, "-c", "qemu:///session", "shutdown", "--domain", "x"]
         );
         assert_eq!(s.env, vec![("XDG_RUNTIME_DIR".to_owned(), "/run/user/1001".to_owned())]);
         assert_eq!(
-            shutdown_foreign_vm(ForeignVmKind::Virtualbox, "vb", None, None).argv(),
+            shutdown_foreign_vm(ForeignVmKind::Virtualbox, "vb", None, None, None).argv(),
             vec![VBOXMANAGE, "controlvm", "vb", "acpipowerbutton"]
         );
         assert_eq!(
-            shutdown_foreign_vm(ForeignVmKind::Vmware, "/home/a/x.vmx", None, None).argv(),
+            shutdown_foreign_vm(ForeignVmKind::Vmware, "/home/a/x.vmx", None, None, None).argv(),
             vec![VMRUN, "-T", "ws", "stop", "/home/a/x.vmx", "soft"]
         );
-        assert_eq!(shutdown_foreign_vm(ForeignVmKind::Lxd, "c1", None, None).argv(), vec![LXC, "stop", "c1"]);
+        assert_eq!(shutdown_foreign_vm(ForeignVmKind::Lxd, "c1", None, None, None).argv(), vec![LXC, "stop", "c1"]);
         assert_eq!(
-            shutdown_foreign_vm(ForeignVmKind::Multipass, "m", None, None).argv(),
+            shutdown_foreign_vm(ForeignVmKind::Lxd, "c1", None, None, Some("ci")).argv(),
+            vec![LXC, "stop", "--project", "ci", "c1"]
+        );
+        assert_eq!(
+            shutdown_foreign_vm(ForeignVmKind::Incus, "v", None, None, Some("default")).argv(),
+            vec![INCUS, "stop", "--project", "default", "v"]
+        );
+        assert_eq!(
+            shutdown_foreign_vm(ForeignVmKind::Multipass, "m", None, None, None).argv(),
             vec![MULTIPASS, "stop", "m"]
         );
     }
@@ -482,7 +540,15 @@ mod tests {
             "net/bridge/bridge-nf-call-iptables"
         );
         assert_eq!(sysctl_path("net.ipv6.conf.forwarding"), "net/ipv6/conf/forwarding");
+        assert_eq!(sysctl_path("net.ipv6.conf.br-lan.4094.force_forwarding"), "net/ipv6/conf/br-lan.4094/force_forwarding");
+        assert_eq!(sysctl_path("net.ipv6.conf.default.forwarding"), "net/ipv6/conf/default/forwarding");
         assert_eq!(nft_delete_table("inet", "vopnsense_x").argv().len(), 5);
+        assert_eq!(nft_list_table("bridge", "t").argv(), vec![NFT, "list", "table", "bridge", "t"]);
+        assert_eq!(ip_addr_show("br-wan").argv(), vec![IP, "-j", "addr", "show", "dev", "br-wan"]);
+        assert_eq!(ip_route_default(true).argv(), vec![IP, "-j", "-6", "route", "show", "default"]);
+        assert_eq!(ip_route_default(false).argv()[2], "-4");
+        assert_eq!(systemctl_is_active("u.service").argv(), vec![SYSTEMCTL, "--no-ask-password", "is-active", "--", "u.service"]);
+        assert_eq!(udevadm_net_properties("enp1s0").argv(), vec![UDEVADM, "info", "--query=property", "/sys/class/net/enp1s0"]);
         assert_eq!(networkctl_delete(&["br-wan"]).argv(), vec![NETWORKCTL, "delete", "br-wan"]);
         assert_eq!(chmod_0750(Path::new("/x")).argv(), vec![CHMOD, "0750", "--", "/x"]);
     }

@@ -518,7 +518,7 @@ fn interception_rdr_loopback() {
     let params =
         InterceptionParams::from_config(&ProxyCfg::default(), InterceptionCapabilities::default());
     let r = interception_rules(&topo(), &params, &artifacts()).expect("rules");
-    let text = pfpreview::render(&r.rules);
+    let text = pfpreview::render(&r);
     assert!(text.contains("rdr on lan inet proto tcp from <vop_enrolled4> to !<vop_noinspect_dst4> port 443 -> 127.0.0.1 port 3130"));
     assert!(text.contains("rdr on opt1 inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 80 -> ::1 port 3129"));
     assert!(text.contains("rdr on lan inet proto tcp from <vop_probe_clients> to (lan) port 443 -> 127.0.0.1 port 3130"));
@@ -538,22 +538,9 @@ fn interception_route_to() {
         },
     );
     let r = interception_rules(&topo(), &params, &artifacts()).expect("rules");
-    let mut text = pfpreview::render(&r.rules);
-    for rt in &r.route_to {
-        text.push_str(&format!(
-            "pass in quick on {} inet6 proto tcp from {} to {}{} route-to ({} {})  # {}\n",
-            rt.interface,
-            pfpreview::endpoint(&rt.source),
-            pfpreview::endpoint(&rt.destination),
-            match rt.destination_port {
-                vop_contracts::pfrules::PortSpec::Port { port } => format!(" port {port}"),
-                _ => String::new(),
-            },
-            rt.gateway_interface,
-            rt.gateway,
-            rt.descr
-        ));
-    }
+    assert_eq!(r.route_to.len(), 6);
+    let text = pfpreview::render(&r);
+    assert!(text.contains("pass in quick on lan inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 443 route-to (lo0 ::1)"));
     golden("interception.route_to.pf", &text);
 }
 

@@ -1,0 +1,800 @@
+//! Requirements: FAIL-001, FAIL-002, FAIL-003, FAIL-004, FAIL-005, FAIL-006, VM-005, APP-006, NET-010
+//!
+//! The `vop-recovery` runtime wired into the controller (design 13):
+//!
+//! * ports: the privileged helper (boot guard/bridge tables, fallback
+//!   activate/verify/deactivate with a policy grant of the applied
+//!   revision, forwarding status), the guestd link (aliases, state kills,
+//!   lease import, cache admission), the hypervisor (restart with links
+//!   down, `domif-setlink`, routing verification), the VM-005 restart
+//!   limiter over the `restart_attempt` table and the event sink (alarms,
+//!   `failure_event` rows, configuration change block);
+//! * inputs: the libvirt event pump, the guestd heartbeat and health feed
+//!   (which also verifies capabilities) and the fallback profile renderer;
+//! * outputs: the status watcher drives the state service (unrecoverable,
+//!   active failure, recovering, selected policy, the `Starting` phase) and
+//!   the `owns_enrolled_tables` flag the proxy area reads.
+//!
+//! Adapters hold the application weakly so a stopped controller is never
+//! kept alive by its own runtime.
+
+use super::capabilities;
+use super::store;
+use super::support;
+use crate::app::{AppContext, AppState};
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use reqwest::Method;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use uuid::Uuid;
+use vop_contracts::guest::{
+    AliasUpdate, CacheAdmission, CacheAdmissionState, Leases, PfKillStates, PfKillStatesResult,
+    paths as gpaths,
+};
+use vop_contracts::privileged::{PrivOp, PrivOutput, PrivRequest};
+use vop_domain::config::DesiredConfig;
+use vop_domain::policy::FailurePolicy;
+use vop_domain::state::LifecyclePhase;
+use vop_domain::UtcTimestamp;
+use vop_network::HostNics;
+use vop_recovery::events::NftTable;
+use vop_recovery::health::{LibvirtEvent, VmRunState};
+use vop_recovery::ports::{
+    EventSink, FallbackVerifyReport, GuestPort, HostForwardingStatus, PortError, PrivilegedPort,
+    RestartLimiter, RestartPermit, VmPort,
+};
+use vop_recovery::policy::RecoveryPhase;
+use vop_recovery::timing::FailureEventRecord;
+use vop_recovery::{
+    Clock, Event, Ports, RecoveryConfig, RecoveryEngine, RecoveryEvent, RecoveryRuntime,
+    RecoveryStatus, RuntimeOptions,
+};
+use vop_storage::db::Database;
+use vop_virt::domain_xml::{LinkState, TAP_LAN, TAP_WAN};
+use vop_virt::events::ObservedTransition;
+use vop_virt::restart_limiter::{RestartDecision, RestartStore};
+use vop_virt::{DomainState, StopAuthorization, VirtResult};
+
+fn up(ctx: &Weak<AppContext>) -> Result<AppState, PortError> {
+    ctx.upgrade()
+        .ok_or_else(|| PortError::Unavailable("controller stopped".into()))
+}
+
+fn failed(e: impl std::fmt::Display) -> PortError {
+    PortError::Failed(e.to_string())
+}
+
+/// Privileged port of the runtime.
+#[derive(Debug, Clone)]
+pub struct HelperPort {
+    ctx: Weak<AppContext>,
+}
+
+impl HelperPort {
+    async fn call(&self, op: PrivOp, grant: bool) -> Result<PrivOutput, PortError> {
+        let ctx = up(&self.ctx)?;
+        let mut req = PrivRequest::new(op, None);
+        if grant {
+            let rev = support::applied(&ctx)
+                .map(|(id, _)| id.0)
+                .ok_or_else(|| PortError::Unavailable("no applied configuration".into()))?;
+            req = req.with_policy_grant(ctx.approvals.policy_grant(rev).map_err(|e| failed(e.message))?);
+        }
+        ctx.ports.privileged.call(req).await.map_err(|e| match e {
+            crate::privileged_client::PrivError::Unavailable(m) => PortError::Unavailable(m),
+            other => failed(other),
+        })
+    }
+}
+
+fn unexpected(op: &str, out: &PrivOutput) -> PortError {
+    PortError::Failed(format!("unexpected answer to {op}: {out:?}"))
+}
+
+#[async_trait]
+impl PrivilegedPort for HelperPort {
+    async fn fallback_activate(&self, profile_id: &str) -> Result<(), PortError> {
+        self.call(
+            PrivOp::FallbackActivate {
+                profile_id: profile_id.to_owned(),
+            },
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn fallback_verify(&self) -> Result<FallbackVerifyReport, PortError> {
+        match self.call(PrivOp::FallbackVerify, false).await? {
+            PrivOutput::FallbackChecks { report } => Ok(report),
+            other => Err(unexpected("fallback_verify", &other)),
+        }
+    }
+
+    async fn fallback_deactivate(&self) -> Result<Option<Leases>, PortError> {
+        match self.call(PrivOp::FallbackDeactivate, true).await? {
+            PrivOutput::FallbackDeactivated { leases, .. } => Ok(leases),
+            PrivOutput::Done { .. } => Ok(None),
+            other => Err(unexpected("fallback_deactivate", &other)),
+        }
+    }
+
+    async fn nft_apply(&self, table: &str, ruleset: &str) -> Result<(), PortError> {
+        let op = PrivOp::NftApply {
+            table: table.to_owned(),
+            ruleset: ruleset.to_owned(),
+        };
+        if op.approval_required() {
+            return Err(failed(format!("table {table} is not approval-exempt")));
+        }
+        self.call(op, false).await.map(|_| ())
+    }
+
+    async fn host_forwarding_status(&self) -> Result<HostForwardingStatus, PortError> {
+        match self.call(PrivOp::HostForwardingStatus, false).await? {
+            PrivOutput::ForwardingStatus { status } => Ok(status),
+            other => Err(unexpected("host_forwarding_status", &other)),
+        }
+    }
+}
+
+/// Guest port of the runtime.
+#[derive(Debug, Clone)]
+pub struct GuestAdapter {
+    ctx: Weak<AppContext>,
+}
+
+fn guest_err(e: impl std::fmt::Display) -> PortError {
+    PortError::Unavailable(e.to_string())
+}
+
+#[async_trait]
+impl GuestPort for GuestAdapter {
+    async fn update_alias(&self, update: &AliasUpdate) -> Result<(), PortError> {
+        let ctx = up(&self.ctx)?;
+        let c = ctx.ports.guest.client().map_err(guest_err)?;
+        c.put_alias(update).await.map_err(failed)
+    }
+
+    async fn kill_states(&self, request: &PfKillStates) -> Result<u64, PortError> {
+        let ctx = up(&self.ctx)?;
+        let body = serde_json::to_value(request).map_err(failed)?;
+        let v = ctx
+            .ports
+            .guest
+            .call_json(Method::POST, gpaths::PF_KILL_STATES, Some(&body))
+            .await
+            .map_err(failed)?;
+        let r: PfKillStatesResult = serde_json::from_value(v).map_err(failed)?;
+        Ok(r.killed)
+    }
+
+    async fn import_leases(&self, leases: &Leases) -> Result<(), PortError> {
+        let ctx = up(&self.ctx)?;
+        let c = ctx.ports.guest.client().map_err(guest_err)?;
+        c.import_leases(leases).await.map_err(failed)
+    }
+
+    async fn set_cache_admission(&self, enabled: bool) -> Result<(), PortError> {
+        let ctx = up(&self.ctx)?;
+        let body = serde_json::to_value(CacheAdmission {
+            state: if enabled {
+                CacheAdmissionState::Allow
+            } else {
+                CacheAdmissionState::Stop
+            },
+            since: ctx.clock.now(),
+        })
+        .map_err(failed)?;
+        ctx.ports
+            .guest
+            .call_json(Method::POST, gpaths::CACHE_ADMISSION, Some(&body))
+            .await
+            .map(|_| ())
+            .map_err(failed)
+    }
+}
+
+/// Sets the WAN and LAN links of the managed domain.
+pub async fn set_links(ctx: &AppState, uuid: Uuid, up: bool) -> Result<(), String> {
+    let st = if up { LinkState::Up } else { LinkState::Down };
+    for tap in [TAP_WAN, TAP_LAN] {
+        ctx.ports
+            .hypervisor
+            .set_link_state(uuid, tap, st)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// True when both forwarding links of a running domain are up.
+pub async fn links_up(ctx: &AppState, uuid: Uuid) -> bool {
+    let hv = &ctx.ports.hypervisor;
+    for tap in [TAP_WAN, TAP_LAN] {
+        if !matches!(hv.link_state(uuid, tap).await, Ok(LinkState::Up)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Starts the managed domain (its definition keeps the forwarding links
+/// down) after force-stopping it when it is still active.
+pub async fn restart_links_down(ctx: &AppState, uuid: Uuid, attempt: u32) -> Result<(), String> {
+    let hv = &ctx.ports.hypervisor;
+    let state = hv.domain_state(uuid).await.map_err(|e| e.to_string())?;
+    if state.is_active() {
+        ctx.areas.lifecycle.expect_stop();
+        hv.destroy(uuid, &StopAuthorization::AutomaticRecovery { attempt })
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    hv.start(uuid).await.map_err(|e| e.to_string())?;
+    if let Err(e) = set_links(ctx, uuid, false).await {
+        tracing::warn!(error = %e, "links could not be confirmed down after start");
+    }
+    Ok(())
+}
+
+/// VM port of the runtime.
+#[derive(Debug, Clone)]
+pub struct VmAdapter {
+    ctx: Weak<AppContext>,
+}
+
+impl VmAdapter {
+    fn target(&self) -> Result<(AppState, Uuid), PortError> {
+        let ctx = up(&self.ctx)?;
+        let uuid = support::vm_uuid(&ctx)
+            .ok_or_else(|| PortError::Unavailable("the VM is not defined".into()))?;
+        Ok((ctx, uuid))
+    }
+}
+
+#[async_trait]
+impl VmPort for VmAdapter {
+    async fn restart_links_down(&self) -> Result<(), PortError> {
+        let (ctx, uuid) = self.target()?;
+        capabilities::guest_lost(&ctx, "VM restarting");
+        restart_links_down(&ctx, uuid, 0).await.map_err(failed)
+    }
+
+    async fn set_links(&self, up: bool) -> Result<(), PortError> {
+        let (ctx, uuid) = self.target()?;
+        let state = ctx
+            .ports
+            .hypervisor
+            .domain_state(uuid)
+            .await
+            .map_err(failed)?;
+        if !state.is_active() {
+            // A stopped domain forwards nothing; links come up with the
+            // next start, always down.
+            return if up {
+                Err(PortError::Failed("the VM is not running".into()))
+            } else {
+                Ok(())
+            };
+        }
+        set_links(&ctx, uuid, up).await.map_err(failed)
+    }
+
+    async fn verify_routing(&self) -> Result<bool, PortError> {
+        let (ctx, uuid) = self.target()?;
+        if !links_up(&ctx, uuid).await {
+            return Ok(false);
+        }
+        let c = ctx.ports.guest.client().map_err(guest_err)?;
+        let h = c.health().await.map_err(failed)?;
+        Ok(h.pf_enabled)
+    }
+}
+
+/// The `restart_attempt` table through the shared database handle.
+#[derive(Debug, Clone)]
+pub struct DbRestartStore(pub crate::db::Db);
+
+impl RestartStore for DbRestartStore {
+    fn record_attempt(&mut self, at: UtcTimestamp, reason: &str) -> VirtResult<()> {
+        self.0.with(|d| RestartStore::record_attempt(d, at, reason))
+    }
+    fn count_attempts(&self, now: UtcTimestamp, window: Duration) -> VirtResult<u32> {
+        self.0.with(|d: &mut Database| RestartStore::count_attempts(d, now, window))
+    }
+    fn mark_open_failed(&mut self) -> VirtResult<()> {
+        self.0.with(RestartStore::mark_open_failed)
+    }
+    fn mark_healthy(&mut self) -> VirtResult<()> {
+        self.0.with(RestartStore::mark_healthy)
+    }
+    fn unsuccessful_streak(&self) -> VirtResult<u32> {
+        self.0.with(|d: &mut Database| RestartStore::unsuccessful_streak(d))
+    }
+    fn prune(&mut self, before: UtcTimestamp) -> VirtResult<()> {
+        self.0.with(|d| RestartStore::prune(d, before))
+    }
+    fn clear(&mut self) -> VirtResult<()> {
+        self.0.with(RestartStore::clear)
+    }
+}
+
+/// VM-005 limiter port.
+#[derive(Debug)]
+pub struct Limiter {
+    inner: Mutex<vop_virt::restart_limiter::RestartLimiter<DbRestartStore>>,
+}
+
+impl Limiter {
+    /// A limiter over the controller database.
+    pub fn new(db: crate::db::Db) -> Self {
+        Limiter {
+            inner: Mutex::new(vop_virt::restart_limiter::RestartLimiter::new(DbRestartStore(db))),
+        }
+    }
+
+    /// True when the persisted streak requires an operator restart.
+    pub fn requires_intervention(&self) -> Result<bool, String> {
+        self.inner.lock().requires_intervention().map_err(|e| e.to_string())
+    }
+
+    /// Clears the attempt history (operator restart after the limit).
+    pub fn reset(&self) -> Result<(), String> {
+        self.inner.lock().operator_reset().map_err(|e| e.to_string())
+    }
+}
+
+#[async_trait]
+impl RestartLimiter for Limiter {
+    async fn try_begin(&self, now: UtcTimestamp, reason: &str) -> Result<RestartPermit, PortError> {
+        match self.inner.lock().on_failure(now, reason).map_err(failed)? {
+            RestartDecision::Restart { attempt } => Ok(RestartPermit::Allowed { attempt }),
+            RestartDecision::Exhausted { .. } => Ok(RestartPermit::LimitReached),
+        }
+    }
+
+    async fn record_outcome(&self, _now: UtcTimestamp, success: bool) -> Result<(), PortError> {
+        if success {
+            self.inner.lock().on_healthy().map_err(failed)?;
+        }
+        Ok(())
+    }
+}
+
+/// Event sink of the runtime.
+#[derive(Debug, Clone)]
+pub struct Sink {
+    ctx: Weak<AppContext>,
+}
+
+#[async_trait]
+impl EventSink for Sink {
+    async fn emit(&self, event: &RecoveryEvent) -> Result<(), PortError> {
+        let ctx = up(&self.ctx)?;
+        match event {
+            RecoveryEvent::Alarm(a) => {
+                ctx.state
+                    .raise_alarm(&a.code, a.severity, a.component, &a.message);
+            }
+            RecoveryEvent::AlarmCleared { code } => {
+                ctx.state.clear_alarm(code);
+            }
+            other => tracing::info!(event = ?other, "recovery"),
+        }
+        Ok(())
+    }
+
+    async fn record_failure_event(&self, record: &FailureEventRecord) -> Result<(), PortError> {
+        let ctx = up(&self.ctx)?;
+        store::upsert_failure_event(&ctx.db, &record.to_row()).map_err(|e| failed(e.message))
+    }
+
+    async fn set_config_changes_blocked(&self, blocked: bool, reason: &str) -> Result<(), PortError> {
+        let ctx = up(&self.ctx)?;
+        *ctx.areas.lifecycle.config_block.write() = blocked.then(|| reason.to_owned());
+        Ok(())
+    }
+}
+
+fn table(t: &vop_network::NftTable) -> NftTable {
+    NftTable {
+        table: t.name.clone(),
+        ruleset: t.ruleset.clone(),
+    }
+}
+
+/// The boot guard and its release for `nics`.
+pub fn guard_tables(nics: &HostNics) -> Result<(NftTable, NftTable), String> {
+    let on = vop_network::nft::boot_guard_on(nics).map_err(|e| e.to_string())?;
+    let off = vop_network::nft::boot_guard_off().map_err(|e| e.to_string())?;
+    Ok((table(&on), table(&off)))
+}
+
+/// Loads the boot guard (approval-exempt, design 4.4).
+pub async fn boot_guard_on(ctx: &AppState, nics: &HostNics) -> Result<(), String> {
+    let (on, _) = guard_tables(nics)?;
+    support::priv_call(
+        ctx,
+        PrivOp::NftApply {
+            table: on.table,
+            ruleset: on.ruleset,
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Removes the boot guard.
+pub async fn boot_guard_off(ctx: &AppState) -> Result<(), String> {
+    let off = vop_network::nft::boot_guard_off().map_err(|e| e.to_string())?;
+    support::priv_call(ctx, off.priv_op()).await.map(|_| ())
+}
+
+fn recovery_config(ctx: &AppState, cfg: &DesiredConfig, nics: &HostNics, boot: bool) -> Result<RecoveryConfig, String> {
+    let (bg, bn) = guard_tables(nics)?;
+    let t = ctx.areas.lifecycle.tuning().recovery;
+    let mut rc = RecoveryConfig::from_desired(cfg, bg, bn);
+    rc.retry_backoff_ms = t.retry_backoff_ms;
+    rc.inspection_recovery_hold_ms = t.inspection_recovery_hold_ms;
+    rc.restart_success_window_ms = t.restart_success_window_ms;
+    rc.boot_health_timeout_ms = t.boot_health_timeout_ms;
+    rc.inspection_grace_ms = t.inspection_grace_ms;
+    rc.exit_verify_deadline_ms = t.exit_verify_deadline_ms;
+    rc.start_in_boot = boot;
+    rc.validate().map_err(|e| e.to_string())?;
+    Ok(rc)
+}
+
+fn libvirt_state(s: DomainState) -> VmRunState {
+    match s {
+        DomainState::Running | DomainState::Blocked => VmRunState::Running,
+        DomainState::Paused | DomainState::PmSuspended => VmRunState::Paused,
+        DomainState::ShutOff | DomainState::NoState | DomainState::ShuttingDown => VmRunState::ShutOff,
+        DomainState::Crashed => VmRunState::Crashed,
+        DomainState::Unknown => VmRunState::Unknown,
+    }
+}
+
+/// Applies a recovery status to the state service and the area flags.
+pub fn apply_status(ctx: &AppState, s: &RecoveryStatus) {
+    let l = &ctx.areas.lifecycle;
+    *l.status.write() = Some(s.clone());
+    l.owns_enrolled
+        .store(s.owns_enrolled_tables, std::sync::atomic::Ordering::SeqCst);
+    ctx.state.set_unrecoverable(s.unrecoverable.clone());
+    ctx.state.set_failure(s.active_failure.clone());
+    ctx.state.set_recovering(s.recovering.clone());
+    ctx.state.set_failure_policy(s.selected_policy);
+    if s.phase != RecoveryPhase::Boot {
+        ctx.state.set_phase(LifecyclePhase::Starting, None);
+    }
+}
+
+/// Starts (or restarts) the recovery runtime for `cfg`. `boot`: the VM was
+/// just started with its links down and the boot guard is on; recovery
+/// raises the links and releases the guard once the guest is verified.
+pub async fn start(ctx: &AppState, cfg: &DesiredConfig, boot: bool) -> Result<(), String> {
+    stop(ctx);
+    let nics = support::host_nics(ctx, cfg).await?;
+    let rc = recovery_config(ctx, cfg, &nics, boot)?;
+    let tuning = ctx.areas.lifecycle.tuning();
+    let clock: Arc<dyn Clock> = tuning
+        .recovery_clock
+        .clone()
+        .unwrap_or_else(|| Arc::new(vop_recovery::sys::TokioClock::new()));
+    let engine = RecoveryEngine::new(rc, clock.now());
+    let weak = Arc::downgrade(ctx);
+    let ports = Ports {
+        privileged: Arc::new(HelperPort { ctx: weak.clone() }),
+        guest: Arc::new(GuestAdapter { ctx: weak.clone() }),
+        vm: Arc::new(VmAdapter { ctx: weak.clone() }),
+        limiter: ctx.areas.lifecycle.limiter(ctx),
+        sink: Arc::new(Sink { ctx: weak.clone() }),
+    };
+    let opts = RuntimeOptions {
+        tick: tuning.recovery.tick,
+        action_timeout: tuning.recovery.action_timeout,
+        ..RuntimeOptions::default()
+    };
+    let (handle, join) = RecoveryRuntime::new(engine, ports, clock, opts).spawn();
+    let mut rx = handle.status.clone();
+    let events = handle.events.clone();
+    apply_status(ctx, &rx.borrow());
+    *ctx.areas.lifecycle.recovery.write() = Some(handle);
+    let w = weak.clone();
+    let watcher = tokio::spawn(async move {
+        while rx.changed().await.is_ok() {
+            let s = rx.borrow_and_update().clone();
+            let Some(ctx) = w.upgrade() else { break };
+            apply_status(&ctx, &s);
+        }
+    });
+    let runtime = tokio::spawn(async move {
+        let summary = join.await;
+        tracing::info!(?summary, "recovery runtime ended");
+    });
+    ctx.areas.lifecycle.spawn_task(watcher);
+    ctx.areas.lifecycle.spawn_task(runtime);
+    // Initial libvirt state (the pump reports only transitions).
+    if let Some(uuid) = support::vm_uuid(ctx) {
+        let st = ctx
+            .ports
+            .hypervisor
+            .domain_state(uuid)
+            .await
+            .unwrap_or(DomainState::Unknown);
+        let _ = events
+            .send(Event::Libvirt(LibvirtEvent {
+                state: libvirt_state(st),
+                expected: true,
+                detail: "initial state".into(),
+            }))
+            .await;
+    }
+    if cfg.failure.policy == FailurePolicy::FailOpen {
+        render_fallback(ctx, cfg).await;
+    }
+    Ok(())
+}
+
+/// Stops the recovery runtime (the background feeders keep running and
+/// find no runtime).
+pub fn stop(ctx: &AppState) {
+    *ctx.areas.lifecycle.recovery.write() = None;
+    *ctx.areas.lifecycle.status.write() = None;
+    ctx.areas
+        .lifecycle
+        .owns_enrolled
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Renders and stores the fail-open fallback profile and announces it to
+/// recovery (design 13.3: pre-rendered, refreshed periodically).
+pub async fn render_fallback(ctx: &AppState, cfg: &DesiredConfig) -> Option<String> {
+    let root = ctx.runtime_root()?;
+    let uuid = support::vm_uuid(ctx)?;
+    let nics = match support::host_nics(ctx, cfg).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, "fallback profile not rendered");
+            return None;
+        }
+    };
+    let leases = match ctx.ports.guest.client() {
+        Ok(c) => c.leases().await.unwrap_or_default(),
+        Err(_) => Leases::default(),
+    };
+    let macs = vop_virt::domain_xml::NicMacs::generated(uuid, cfg.wan.mac);
+    let fctx = vop_network::FallbackContext {
+        nics,
+        guest_wan_mac: macs.wan,
+        guest_lan_mac: macs.lan,
+        probe_port: None,
+        now: ctx.clock.now(),
+    };
+    let profile = match vop_network::render_fallback_profile(cfg, &leases, &fctx) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, "fallback profile rendering failed");
+            ctx.state.raise_alarm(
+                "fallback-profile",
+                vop_domain::alarm::AlarmSeverity::Warning,
+                vop_domain::security::Component::Fallback,
+                &format!("the fail-open fallback profile could not be rendered: {e}"),
+            );
+            return None;
+        }
+    };
+    use vop_network::sys::profile_store::ProfileStore;
+    let store = vop_network::sys::profile_store::FsProfileStore::new(root.path());
+    if let Err(e) = store.save(&profile) {
+        tracing::warn!(error = %e, "fallback profile not stored");
+        return None;
+    }
+    ctx.state.clear_alarm("fallback-profile");
+    let id = profile.profile_id.clone();
+    *ctx.areas.lifecycle.fallback_profile.write() = Some(id.clone());
+    capabilities::mark(ctx, vop_domain::capability::CapabilityId::Fallback, true, "fallback profile rendered");
+    ctx.areas
+        .lifecycle
+        .send(Event::FallbackProfileReady { profile_id: id.clone() })
+        .await;
+    Some(id)
+}
+
+/// libvirt event pump: forwards transitions of the managed domain.
+pub async fn libvirt_pump(ctx: Weak<AppContext>) {
+    loop {
+        let Some(c) = ctx.upgrade() else { return };
+        let resub = c.areas.lifecycle.tuning().libvirt_resubscribe;
+        let stream = c.ports.hypervisor.events().await;
+        drop(c);
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "libvirt events unavailable");
+                tokio::time::sleep(resub).await;
+                continue;
+            }
+        };
+        while let Some(ev) = stream.next().await {
+            let Some(c) = ctx.upgrade() else { return };
+            if ev.domain != vop_virt::domain_xml::DOMAIN_NAME {
+                continue;
+            }
+            let Some(t) = ev.transition() else { continue };
+            let lev = match t {
+                ObservedTransition::Started | ObservedTransition::Resumed => LibvirtEvent {
+                    state: VmRunState::Running,
+                    expected: true,
+                    detail: format!("{t:?}"),
+                },
+                ObservedTransition::Stopped { crashed } => {
+                    let expected = !crashed && c.areas.lifecycle.take_expected_stop();
+                    if !expected {
+                        capabilities::guest_lost(&c, "VM stopped");
+                    }
+                    LibvirtEvent {
+                        state: if crashed { VmRunState::Crashed } else { VmRunState::ShutOff },
+                        expected,
+                        detail: if crashed { "crashed".into() } else { "stopped".into() },
+                    }
+                }
+                ObservedTransition::Paused => LibvirtEvent {
+                    state: VmRunState::Paused,
+                    expected: false,
+                    detail: "paused".into(),
+                },
+                ObservedTransition::WatchdogFired | ObservedTransition::Rebooted => continue,
+            };
+            capabilities::mark(
+                &c,
+                vop_domain::capability::CapabilityId::Vm,
+                lev.state == VmRunState::Running,
+                &lev.detail,
+            );
+            c.areas.lifecycle.send(Event::Libvirt(lev)).await;
+        }
+        tokio::time::sleep(resub).await;
+    }
+}
+
+/// Heartbeat and health feeder (design 13.1): every heartbeat interval a
+/// `/v1/health` call with the heartbeat timeout; every `health_every`
+/// heartbeats the service health is forwarded too. Capabilities are
+/// verified from the same observations.
+pub async fn health_feeder(ctx: Weak<AppContext>) {
+    let mut n: u32 = 0;
+    loop {
+        let Some(c) = ctx.upgrade() else { return };
+        let t = c.areas.lifecycle.tuning();
+        if c.areas.lifecycle.recovery.read().is_some() {
+            n = n.wrapping_add(1);
+            feed_once(&c, &t, n).await;
+        }
+        drop(c);
+        tokio::time::sleep(t.heartbeat).await;
+    }
+}
+
+async fn feed_once(c: &AppState, t: &super::Tuning, n: u32) {
+    let health = match c.ports.guest.client() {
+        Ok(client) => match tokio::time::timeout(t.heartbeat_timeout, client.health()).await {
+            Ok(Ok(h)) => Some(h),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    let l = &c.areas.lifecycle;
+    l.send(Event::Heartbeat { ok: health.is_some() }).await;
+    match health {
+        Some(h) => {
+            capabilities::heartbeat(c, true);
+            let links = match support::vm_uuid(c) {
+                Some(u) => links_up(c, u).await,
+                None => false,
+            };
+            capabilities::from_guest_health(c, &h, links);
+            capabilities::mark(c, vop_domain::capability::CapabilityId::Wan, links, if links { "WAN link up" } else { "WAN link down" });
+            capabilities::mark(c, vop_domain::capability::CapabilityId::Lan, links, if links { "LAN link up" } else { "LAN link down" });
+            if n.is_multiple_of(t.health_every.max(1)) {
+                l.send(Event::GuestHealth(Box::new(h))).await;
+            }
+        }
+        None => capabilities::heartbeat(c, false),
+    }
+}
+
+/// Periodic fallback profile refresh while fail-open is selected.
+pub async fn fallback_renderer(ctx: Weak<AppContext>) {
+    loop {
+        let Some(c) = ctx.upgrade() else { return };
+        let every = c.areas.lifecycle.tuning().fallback_render;
+        if c.areas.lifecycle.recovery.read().is_some()
+            && let Some((_, cfg)) = support::applied(&c)
+            && cfg.failure.policy == FailurePolicy::FailOpen
+        {
+            render_fallback(&c, &cfg).await;
+        }
+        drop(c);
+        tokio::time::sleep(every).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::AppContext;
+    use crate::areas::lifecycle::fakes;
+    use crate::areas::lifecycle::ports::Provisioner;
+
+    #[tokio::test]
+    async fn adapters_without_runtime() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let ctx = app.ctx.clone();
+        let f = fakes::install(&ctx).await.expect("fakes");
+        let w = Arc::downgrade(&ctx);
+        let helper = HelperPort { ctx: w.clone() };
+        // No applied revision: no policy grant.
+        assert!(matches!(helper.fallback_activate("p").await, Err(PortError::Unavailable(_))));
+        assert!(helper.fallback_verify().await.is_err(), "unscripted answer is not a report");
+        fakes::script_helper_queries(&app.privileged, 1);
+        assert!(helper.fallback_verify().await.expect("verify").passed());
+        assert!(helper.host_forwarding_status().await.expect("status").forwarding_disabled());
+        assert!(helper.nft_apply("vopnsense_fallback", "x").await.is_err());
+        let off = vop_network::nft::boot_guard_off().expect("off");
+        helper.nft_apply(&off.name, &off.ruleset).await.expect("exempt");
+        let guest = GuestAdapter { ctx: w.clone() };
+        assert!(guest.import_leases(&Leases::default()).await.is_err());
+        let p = crate::areas::lifecycle::fakes::FakeProvisioner::new(Some(&f.guest));
+        p.reconnect(dir.path(), &crate::testkit::valid_config(), &ctx.ports.guest).await.expect("connect");
+        guest.import_leases(&Leases::default()).await.expect("import");
+        guest.set_cache_admission(false).await.expect("admission");
+        assert_eq!(guest.kill_states(&PfKillStates { addrs: vec!["10.0.0.0/24".parse().expect("net")] }).await.expect("kill"), 1);
+        guest
+            .update_alias(&AliasUpdate { name: "vop_enrolled4".into(), entries: vec![], persist: true, kill_removed_states: false })
+            .await
+            .expect("alias");
+        assert_eq!(f.guest.admission().len(), 1);
+        let vm = VmAdapter { ctx: w.clone() };
+        assert!(matches!(vm.set_links(true).await, Err(PortError::Unavailable(_))));
+        let sink = Sink { ctx: w.clone() };
+        sink.set_config_changes_blocked(true, "storage").await.expect("block");
+        assert_eq!(ctx.areas.lifecycle.config_changes_blocked().as_deref(), Some("storage"));
+        sink.emit(&RecoveryEvent::Alarm(vop_recovery::events::AlarmRequest::new(
+            "x",
+            vop_domain::alarm::AlarmSeverity::Warning,
+            vop_domain::security::Component::Fallback,
+            "m",
+        )))
+        .await
+        .expect("alarm");
+        assert!(ctx.state.alarms().iter().any(|a| a.code == "x"));
+        sink.emit(&RecoveryEvent::AlarmCleared { code: "x".into() }).await.expect("clear");
+        sink.emit(&RecoveryEvent::RestartRequested { automatic: true, reason: "x".into() }).await.expect("other");
+        let lim = Limiter::new(ctx.db.clone());
+        let now = UtcTimestamp::now();
+        for i in 1..=3 {
+            assert_eq!(lim.try_begin(now, "crash").await.expect("begin"), RestartPermit::Allowed { attempt: i });
+        }
+        assert_eq!(lim.try_begin(now, "crash").await.expect("begin"), RestartPermit::LimitReached);
+        lim.record_outcome(now, true).await.expect("healthy");
+        lim.record_outcome(now, false).await.expect("noop");
+        lim.reset().expect("reset");
+        assert_eq!(lim.try_begin(now, "crash").await.expect("begin"), RestartPermit::Allowed { attempt: 1 });
+        for s in [
+            DomainState::Running,
+            DomainState::Paused,
+            DomainState::ShutOff,
+            DomainState::Crashed,
+            DomainState::Unknown,
+        ] {
+            let _ = libvirt_state(s);
+        }
+        drop(ctx);
+        drop(app);
+        assert!(matches!(helper.fallback_verify().await, Err(PortError::Unavailable(_))));
+    }
+}

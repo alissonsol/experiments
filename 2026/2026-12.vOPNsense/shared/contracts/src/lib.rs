@@ -10,7 +10,10 @@
 //!   bound to the canonical operation hash) and length-prefixed framing;
 //! * [`openapi`] — the OpenAPI document of the API (design 20.2) and its
 //!   drift test against the committed `openapi.json`;
-//! * [`guest`] — the `vop-guestd` protocol (design 11.5, 16.2.1);
+//! * [`guest`] — the `vop-guestd` protocol (design 11.5, 16.2.1),
+//!   including the single cache key definition [`cache_key_hash`];
+//! * [`names`] — pf table, interface and guest path names shared by
+//!   several crates;
 //! * [`pfrules`] — neutral firewall/NAT/alias model produced by policy
 //!   crates and rendered into `config.xml` by `vop-opnsense`;
 //! * [`probe`] — enrollment trust-probe MAC/code protocol and the typed
@@ -21,11 +24,14 @@
 pub mod api;
 pub mod errors;
 pub mod guest;
+pub mod names;
 pub mod openapi;
 pub mod pfrules;
 pub mod privileged;
 pub mod probe;
 pub mod ts_export;
+
+pub use guest::cache_key_hash;
 
 /// Contract version announced by the controller and guest agent. Bumped on
 /// any incompatible wire change.

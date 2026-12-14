@@ -134,8 +134,134 @@ test_rejects_bad_runtime_roots() {
   for bad in relative/path /etc/vopnsense-rt "/srv/with space" /srv/../etc /opt/vopnsense/rt /tmp/x /; do
     assert_rc 64 dry_install --runtime-root "$bad"
   done
-  assert_rc 64 dry_install --runtime-root "$HOME/git/vOPNsense/.data"
   assert_no_path "$DEST/etc/vopnsense/install.toml"
+}
+
+# DAT-001: the project tree is derived from <project>/dist/releases/<id>,
+# wherever the project is checked out (not a $HOME/git heuristic).
+test_rejects_runtime_root_inside_the_project_tree() {
+  setup_release
+  local proj="$TEST_TMP"
+  assert_rc 64 dry_install --runtime-root "$proj/.data"
+  assert_contains "$OUT" "must not be inside the project tree ($proj)"
+  assert_rc 64 dry_install --runtime-root "$proj"
+  assert_contains "$OUT" "project tree"
+  assert_no_path "$DEST/etc/vopnsense/install.toml"
+  assert_no_path "$DEST/opt/vopnsense/current"
+  # A release outside a dist/releases layout has no project tree to protect.
+  local other="$TEST_TMP/elsewhere/20261214T000000Z-abc123"
+  make_release "$other"
+  assert_rc 0 "$INSTALLER" --dry-run --root "$DEST" --release "$other" --runtime-root "$RR"
+}
+
+# The handed-off installer (running from the installed copy) inherits the
+# project tree of the build release.
+test_handoff_keeps_project_tree_check() {
+  setup_release
+  printf '# newer installer revision\n' >> "$REL/libexec/vopnsense-install"
+  rehash "$REL"
+  assert_rc 64 dry_install --runtime-root "$TEST_TMP/.data"
+  assert_contains "$OUT" "handing off"
+  assert_contains "$OUT" "project tree"
+}
+
+# A pre-existing empty runtime root owned by the operator: taken over
+# (root-owned 0700 while the marker is written, chown -h only, cwd-relative),
+# then handed to vopnsense 0750. A symlink is refused.
+test_user_owned_existing_root_is_taken_over_safely() {
+  setup_release
+  mkdir -p "$DEST$RR"
+  chmod 0777 "$DEST$RR"
+  assert_rc 0 dry_install --runtime-root "$RR"
+  assert_mode "$DEST$RR" 750
+  assert_mode "$DEST$RR/.vopnsense-root" 640
+  local plan="$DEST/.vopnsense-install-plan" n_root n_marker n_dir
+  assert_line "$plan" "[in $RR] chown -h -- root:root ."
+  assert_line "$plan" "[in $RR] chown -h -- vopnsense:vopnsense ."
+  grep -qE "^\[in $RR\] chown -h -- vopnsense:vopnsense \./\.vopnsense-root\.[A-Za-z0-9]{6}\$" "$plan" \
+    || fail "marker not chowned cwd-relative"
+  n_root="$(grep -n -F "[in $RR] chown -h -- root:root ." "$plan" | cut -d: -f1)"
+  n_marker="$(grep -n -F "[in $RR] chown -h -- vopnsense:vopnsense ./" "$plan" | cut -d: -f1)"
+  n_dir="$(grep -n -xF "[in $RR] chown -h -- vopnsense:vopnsense ." "$plan" | cut -d: -f1)"
+  [[ $n_root -lt $n_marker && $n_marker -lt $n_dir ]] || fail "order: take over ($n_root), marker ($n_marker), hand over ($n_dir)"
+  if grep -E '^chown ' "$plan" | grep -v -- ' -h ' | grep -v -- '--no-dereference'; then
+    fail "a chown may follow symlinks"
+  fi
+  # A symlinked runtime root is refused before anything is changed in it.
+  local rr2="/srv/vopnsense-link" target="$TEST_TMP/victim"
+  mkdir -p "$target"
+  chmod 0755 "$target"
+  ln -s "$target" "$DEST$rr2"
+  assert_rc 70 dry_install --runtime-root "$rr2"
+  assert_contains "$OUT" "is a symlink"
+  assert_mode "$target" 755
+  assert_no_path "$target/.vopnsense-root"
+}
+
+# Nothing the running service depends on switches before the integration is
+# in place: current/install.toml come last; a failure leaves them unchanged.
+test_current_and_install_toml_switch_last() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR"
+  local id1 toml1 rel2="$TEST_TMP/dist/releases/20261215T000000Z-def456"
+  id1="$(basename -- "$REL")"
+  toml1="$(cat "$DEST/etc/vopnsense/install.toml")"
+  make_release "$rel2"
+  # Force a failure after the copy: the runtime root is now not a directory.
+  rm -rf "${DEST:?}$RR"
+  printf 'file\n' > "$DEST$RR"
+  assert_rc 70 "$INSTALLER" --dry-run --root "$DEST" --release "$rel2"
+  assert_eq "$(readlink "$DEST/opt/vopnsense/current")" "releases/$id1" "current unchanged"
+  assert_eq "$(cat "$DEST/etc/vopnsense/install.toml")" "$toml1" "install.toml unchanged"
+  assert_file "$DEST/opt/vopnsense/releases/$(basename -- "$rel2")/SHA256SUMS"
+  # The plan orders enable < restart socket; current is switched in between.
+  rm -f "$DEST$RR"
+  assert_rc 0 "$INSTALLER" --dry-run --root "$DEST" --release "$rel2" --start
+  local plan="$DEST/.vopnsense-install-plan" ne nr
+  ne="$(grep -n '^systemctl enable ' "$plan" | cut -d: -f1)"
+  nr="$(grep -n '^systemctl restart vopnsense-privileged.socket$' "$plan" | cut -d: -f1)"
+  [[ $ne -lt $nr ]] || fail "enable must precede the restart"
+  local log_current log_toml log_enable
+  log_enable="$(printf '%s\n' "$OUT" | grep -n 'dry-run: systemctl enable' | cut -d: -f1)"
+  log_current="$(printf '%s\n' "$OUT" | grep -n '/opt/vopnsense/current -> releases/' | cut -d: -f1)"
+  log_toml="$(printf '%s\n' "$OUT" | grep -n 'wrote /etc/vopnsense/install.toml' | cut -d: -f1)"
+  [[ $log_enable -lt $log_current && $log_current -lt $log_toml ]] \
+    || fail "order: enable ($log_enable) < current ($log_current) < install.toml ($log_toml)"
+}
+
+# Reinstalling the same release id keeps the verified copy in place (never
+# rm -rf of the directory a running service executes from).
+test_reinstall_same_id_keeps_verified_copy() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR"
+  local copy ino
+  copy="$DEST/opt/vopnsense/releases/$(basename -- "$REL")"
+  ino="$(stat -c %i "$copy/bin/vopnsensed")"
+  assert_rc 0 dry_install
+  assert_contains "$OUT" "already installed and verifies; kept"
+  assert_eq "$(stat -c %i "$copy/bin/vopnsensed")" "$ino" "copy untouched"
+  # A tampered copy of the same id is replaced by a verified one.
+  printf 'evil\n' >> "$copy/bin/vopnsensed"
+  assert_rc 0 dry_install
+  (cd "$copy" && sha256sum --check --quiet SHA256SUMS) || fail "replaced copy does not verify"
+  [[ -z "$(find "$DEST/opt/vopnsense/releases" -maxdepth 1 -name '.*')" ]] || fail "leftover partial/old copies"
+}
+
+# After --uninstall --keep-network-guard, a reinstall reuses the runtime root
+# recorded in install.toml.removed (the documented recovery path).
+test_reinstall_after_uninstall_reuses_removed_toml() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR"
+  mkdir -p "$DEST/etc/nftables.d"
+  printf 'table bridge vopnsense_boot_guard {}\n' > "$DEST/etc/nftables.d/vopnsense_boot_guard.nft"
+  assert_rc 0 "$INSTALLER" --dry-run --root "$DEST" --uninstall --keep-network-guard
+  assert_contains "$OUT" "reinstall"
+  assert_rc 0 "$INSTALLER" --help
+  assert_contains "$OUT" "REQUIRES REINSTALLING"
+  assert_rc 0 dry_install
+  assert_contains "$OUT" "reusing runtime root $RR"
+  assert_file "$DEST/etc/vopnsense/install.toml"
+  assert_no_path "$DEST/etc/vopnsense/install.toml.removed"
 }
 
 test_refuses_to_adopt_non_empty_root_without_marker() {

@@ -13,7 +13,7 @@ operations), MON-001 (domstats), NET-009 (isolated management network).
 
 | Module | Purpose |
 |---|---|
-| `domain_xml` | `render_domain_xml(&DomainSpec)`, `parse_domain_xml`, `render_mgmt_network_xml(&MgmtNetworkSpec)`, `parse_network_xml`; constants (`DOMAIN_NAME`, `MGMT_NETWORK_NAME`, `TAP_WAN/LAN/MGMT`, `CONSOLE_SOCKET`, OVMF paths) |
+| `domain_xml` | `render_domain_xml(&DomainSpec)`, `parse_domain_xml`, `render_mgmt_network_xml(&MgmtNetworkSpec)`, `parse_network_xml`; constants (`DOMAIN_NAME`, `MGMT_NETWORK_NAME`, `TAP_WAN/LAN/MGMT` and the bridge names re-exported from `vop_contracts::names` (shared with `vop-network`), `CONSOLE_SOCKET`, OVMF paths) |
 | `hypervisor` | `trait Hypervisor`, `DomainState`, `DomainSummary`, `ConfirmableAction`, `OperatorConfirmation`, `StopAuthorization`, `ShutdownOutcome`, `ensure_mgmt_network`, `update_mgmt_network` |
 | `sys::VirshHypervisor` | production `Hypervisor` over a `CommandRunner` (`sys::TokioCommandRunner`) |
 | `fake` | `FakeHypervisor` (in-memory libvirt) and `ScriptedRunner` (scripted argv/output); public for integration tests |

@@ -28,19 +28,24 @@
 
 use crate::capacity::{SQUID_MB, SwapWatermarks};
 use crate::error::CacheError;
-use crate::guest_files::GuestFileWrite;
 use crate::signed_url::SIGNED_URL_FILE_PATH;
 use serde::{Deserialize, Serialize};
+use vop_contracts::guest::{GuestFileTarget, GuestFileWrite};
 use vop_domain::config::DEFAULT_CACHE_MAX_OBJECT;
 use vop_domain::units::Bytes;
 
 /// The template source.
-pub const TEMPLATE: &str = include_str!("../../../packaging/opnsense/templates/squid-cache/vop_cache.conf.tera");
-/// Guest path of the rendered file (its single canonical location).
+pub const TEMPLATE: &str =
+    include_str!("../../../packaging/opnsense/templates/squid-cache/vop_cache.conf.tera");
+/// Guest path of the rendered file (its single canonical location,
+/// [`GuestFileTarget::SquidCacheInclude`]).
 pub const CONF_PATH: &str = "/usr/local/etc/squid/vop_cache.conf";
 /// Directories whose `*.conf` files os-squid includes by glob; the cache
 /// include must never be placed in one of them (it would load twice).
-pub const SQUID_GLOB_DIRS: [&str; 2] = ["/usr/local/etc/squid/pre-auth/", "/usr/local/etc/squid/post-auth/"];
+pub const SQUID_GLOB_DIRS: [&str; 2] = [
+    "/usr/local/etc/squid/pre-auth/",
+    "/usr/local/etc/squid/post-auth/",
+];
 /// `cache_store_log` destination (guestd tails `/var/log/squid/store.log`).
 pub const STORE_LOG: &str = "daemon:/var/log/squid/store.log";
 /// Mount point of the dedicated cache disk (`vdb`, UFS) in the guest
@@ -155,14 +160,22 @@ pub struct RenderedCacheConf {
 /// below [`CACHE_MOUNT`], on the cache disk) with `[A-Za-z0-9._-]`. The
 /// mount point itself is rejected.
 pub fn validate_cache_dir_path(path: &str) -> Result<(), CacheError> {
-    let name = path
-        .strip_prefix(CACHE_DIR_PARENT)
-        .ok_or_else(|| CacheError::InvalidConfig(format!("cache_dir must be under {CACHE_DIR_PARENT}")))?;
+    let name = path.strip_prefix(CACHE_DIR_PARENT).ok_or_else(|| {
+        CacheError::InvalidConfig(format!("cache_dir must be under {CACHE_DIR_PARENT}"))
+    })?;
     let ok = !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('.')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if ok { Ok(()) } else { Err(CacheError::InvalidConfig(format!("invalid cache_dir path {path:?}"))) }
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(CacheError::InvalidConfig(format!(
+            "invalid cache_dir path {path:?}"
+        )))
+    }
 }
 
 /// Renders `vop_cache.conf`.
@@ -170,19 +183,29 @@ pub fn render(input: &CacheConfInput) -> Result<RenderedCacheConf, CacheError> {
     validate_cache_dir_path(&input.cache_dir_path)?;
     let mb = input.effective_cache_dir_mb();
     if mb == 0 {
-        return Err(CacheError::InvalidConfig("cache_dir size is 0 MB; no capacity for a cache store".into()));
+        return Err(CacheError::InvalidConfig(
+            "cache_dir size is 0 MB; no capacity for a cache store".into(),
+        ));
     }
     if input.max_object == Bytes::ZERO {
-        return Err(CacheError::InvalidConfig("maximum object size must be at least 1 byte".into()));
+        return Err(CacheError::InvalidConfig(
+            "maximum object size must be at least 1 byte".into(),
+        ));
     }
     let w = input.watermarks;
     if !(w.low < w.high && w.high <= 100 && w.low > 0) {
-        return Err(CacheError::InvalidConfig(format!("invalid swap watermarks {}/{}", w.low, w.high)));
+        return Err(CacheError::InvalidConfig(format!(
+            "invalid swap watermarks {}/{}",
+            w.low, w.high
+        )));
     }
     let store = Bytes(mb.saturating_mul(SQUID_MB));
     let mut warnings = Vec::new();
     if input.max_object > store {
-        warnings.push(ConfWarning::MaxObjectExceedsStore { max_object: input.max_object, store });
+        warnings.push(ConfWarning::MaxObjectExceedsStore {
+            max_object: input.max_object,
+            store,
+        });
     }
 
     let mut ctx = tera::Context::new();
@@ -202,16 +225,23 @@ pub fn render(input: &CacheConfInput) -> Result<RenderedCacheConf, CacheError> {
 
     let mut t = tera::Tera::new();
     t.autoescape_on(Vec::<&str>::new());
-    t.add_raw_template("vop_cache.conf", TEMPLATE).map_err(|e| CacheError::Template(e.to_string()))?;
-    let content = t.render("vop_cache.conf", &ctx).map_err(|e| CacheError::Template(e.to_string()))?;
+    t.add_raw_template("vop_cache.conf", TEMPLATE)
+        .map_err(|e| CacheError::Template(e.to_string()))?;
+    let content = t
+        .render("vop_cache.conf", &ctx)
+        .map_err(|e| CacheError::Template(e.to_string()))?;
     Ok(RenderedCacheConf { content, warnings })
 }
 
-/// Renders `vop_cache.conf` as a ready guest file write for [`CONF_PATH`],
-/// with the renderer warnings.
+/// Renders `vop_cache.conf` as a ready, validated guest file write for
+/// [`GuestFileTarget::SquidCacheInclude`] ([`CONF_PATH`]), with the
+/// renderer warnings.
 pub fn conf_file(input: &CacheConfInput) -> Result<(GuestFileWrite, Vec<ConfWarning>), CacheError> {
     let r = render(input)?;
-    Ok((GuestFileWrite::new(CONF_PATH, r.content), r.warnings))
+    let f = GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, r.content);
+    f.validate()
+        .map_err(|e| CacheError::InvalidConfig(e.to_string()))?;
+    Ok((f, r.warnings))
 }
 
 /// A parsed directive line (`name args...`), comments and blanks removed.
@@ -222,7 +252,8 @@ pub fn directives(conf: &str) -> Vec<(String, Vec<String>)> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| {
             let mut it = l.split_whitespace();
-            it.next().map(|n| (n.to_owned(), it.map(str::to_owned).collect()))
+            it.next()
+                .map(|n| (n.to_owned(), it.map(str::to_owned).collect()))
         })
         .collect()
 }
@@ -308,13 +339,23 @@ pub fn check_effective_config(effective: &str, input: &CacheConfInput) -> Vec<Ef
     let expected_max = format!("{} bytes", input.max_object.get());
     // The first rendered rule of each owned list (when rendering fails no
     // ordering check is possible; the other checks still run).
-    let rendered = render(input).map(|r| directives(&r.content)).unwrap_or_default();
-    let expected_first = |name: &str| rendered.iter().find(|(n, _)| n == name).map(|(_, a)| a.join(" "));
+    let rendered = render(input)
+        .map(|r| directives(&r.content))
+        .unwrap_or_default();
+    let expected_first = |name: &str| {
+        rendered
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, a)| a.join(" "))
+    };
     for line in effective.lines().filter_map(effective_directive) {
         let mut it = line.split_whitespace();
         let name = it.clone().next().unwrap_or_default();
         if OWNED_LISTS.contains(&name) && !first_rule.iter().any(|(n, _)| n == name) {
-            first_rule.push((name.to_owned(), it.clone().skip(1).collect::<Vec<_>>().join(" ")));
+            first_rule.push((
+                name.to_owned(),
+                it.clone().skip(1).collect::<Vec<_>>().join(" "),
+            ));
         }
         match it.next() {
             Some("cache_store_log") => store_log = Some(it.collect::<Vec<_>>().join(" ")),
@@ -332,20 +373,34 @@ pub fn check_effective_config(effective: &str, input: &CacheConfInput) -> Vec<Ef
         }
     }
     match ours {
-        0 => issues.push(EffectiveConfIssue::CacheDirMissing { path: input.cache_dir_path.clone() }),
+        0 => issues.push(EffectiveConfIssue::CacheDirMissing {
+            path: input.cache_dir_path.clone(),
+        }),
         1 => {}
-        n => issues.push(EffectiveConfIssue::DuplicateCacheDirPath { path: input.cache_dir_path.clone(), count: n }),
+        n => issues.push(EffectiveConfIssue::DuplicateCacheDirPath {
+            path: input.cache_dir_path.clone(),
+            count: n,
+        }),
     }
     foreign.sort();
     foreign.dedup();
-    issues.extend(foreign.into_iter().map(|path| EffectiveConfIssue::ForeignCacheDir { path }));
+    issues.extend(
+        foreign
+            .into_iter()
+            .map(|path| EffectiveConfIssue::ForeignCacheDir { path }),
+    );
     let effective_max = last_max.unwrap_or_else(|| "(Squid default)".to_owned());
     if effective_max != expected_max {
-        issues.push(EffectiveConfIssue::MaximumObjectSizeOverridden { effective: effective_max, expected: expected_max });
+        issues.push(EffectiveConfIssue::MaximumObjectSizeOverridden {
+            effective: effective_max,
+            expected: expected_max,
+        });
     }
     let store_log = store_log.unwrap_or_else(|| "none".to_owned());
     if store_log != STORE_LOG {
-        issues.push(EffectiveConfIssue::StoreLogOverridden { effective: store_log });
+        issues.push(EffectiveConfIssue::StoreLogOverridden {
+            effective: store_log,
+        });
     }
     for (directive, rule) in first_rule {
         if expected_first(&directive).is_some_and(|e| e != rule) {
@@ -361,16 +416,25 @@ mod tests {
     use std::path::PathBuf;
 
     fn golden(name: &str, actual: &str) {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(name);
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(name);
         if std::env::var_os("VOP_UPDATE_GOLDEN").is_some() {
             std::fs::write(&path, actual).expect("write golden");
         }
-        let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        assert_eq!(actual, expected, "golden mismatch for {name}; set VOP_UPDATE_GOLDEN=1 to regenerate");
+        let expected =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(
+            actual, expected,
+            "golden mismatch for {name}; set VOP_UPDATE_GOLDEN=1 to regenerate"
+        );
     }
 
     fn lines_of(d: &[(String, Vec<String>)], name: &str) -> Vec<String> {
-        d.iter().filter(|(n, _)| n == name).map(|(_, a)| a.join(" ")).collect()
+        d.iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, a)| a.join(" "))
+            .collect()
     }
 
     #[test]
@@ -379,28 +443,67 @@ mod tests {
         assert!(r.warnings.is_empty());
         golden("vop_cache.default.conf", &r.content);
         let d = directives(&r.content);
-        assert_eq!(lines_of(&d, "cache_dir"), vec!["aufs /var/squid/cache/g0 756000 64 256"]);
-        assert_eq!(lines_of(&d, "maximum_object_size"), vec!["34359738368 bytes"]);
+        assert_eq!(
+            lines_of(&d, "cache_dir"),
+            vec!["aufs /var/squid/cache/g0 756000 64 256"]
+        );
+        assert_eq!(
+            lines_of(&d, "maximum_object_size"),
+            vec!["34359738368 bytes"]
+        );
         assert_eq!(lines_of(&d, "minimum_object_size"), vec!["0 bytes"]);
         assert_eq!(lines_of(&d, "cache_replacement_policy"), vec!["lru"]);
         assert_eq!(lines_of(&d, "memory_replacement_policy"), vec!["lru"]);
         assert_eq!(lines_of(&d, "quick_abort_min"), vec!["0 KB"]);
         assert_eq!(lines_of(&d, "quick_abort_max"), vec!["0 KB"]);
-        assert_eq!(lines_of(&d, "range_offset_limit"), vec!["none !all"]);
-        assert_eq!(lines_of(&d, "cache"), vec!["deny vop_cred", "deny vop_cookie", "deny vop_signed", "allow all"]);
+        assert_eq!(lines_of(&d, "range_offset_limit"), vec!["0"]);
+        assert!(
+            r.content.lines().any(|l| l == "range_offset_limit 0"),
+            "explicit 0, never `none`"
+        );
+        assert_eq!(
+            lines_of(&d, "cache"),
+            vec![
+                "deny vop_cred",
+                "deny vop_cookie",
+                "deny vop_signed",
+                "allow all"
+            ]
+        );
         assert_eq!(lines_of(&d, "cache_store_log"), vec![STORE_LOG]);
         let pos = |n: &str| d.iter().position(|(x, _)| x == n).expect(n);
-        assert!(pos("maximum_object_size") < pos("cache_dir"), "global maximum precedes the store");
+        assert!(
+            pos("maximum_object_size") < pos("cache_dir"),
+            "global maximum precedes the store"
+        );
         // PURGE/manager rules and the vop_purge ACL live in the proxy include.
         assert!(!r.content.contains("vop_purge"));
         assert_eq!(
             lines_of(&d, "store_miss"),
-            vec!["deny vop_setcookie", "deny vop_cred", "deny vop_cookie", "deny vop_signed", "deny !vop_admission"]
+            vec![
+                "deny vop_setcookie",
+                "deny vop_cred",
+                "deny vop_cookie",
+                "deny vop_signed",
+                "deny !vop_admission"
+            ]
         );
         assert_eq!(lines_of(&d, "send_hit"), vec!["deny !vop_enrolled_only"]);
-        assert!(lines_of(&d, "refresh_pattern").is_empty(), "no refresh_pattern overrides (CACHE-003)");
-        for banned in ["override-expire", "ignore-no-store", "ignore-private", "ignore-reload", "override-lastmod"] {
-            assert!(!d.iter().any(|(_, a)| a.iter().any(|x| x == banned)), "{banned}");
+        assert!(
+            lines_of(&d, "refresh_pattern").is_empty(),
+            "no refresh_pattern overrides (CACHE-003)"
+        );
+        for banned in [
+            "override-expire",
+            "ignore-no-store",
+            "ignore-private",
+            "ignore-reload",
+            "override-lastmod",
+        ] {
+            assert!(
+                !d.iter().any(|(_, a)| a.iter().any(|x| x == banned)),
+                "{banned}"
+            );
         }
         let acls = lines_of(&d, "acl");
         for needed in [
@@ -419,15 +522,27 @@ mod tests {
         let ext: Vec<&str> = ext[0].split_whitespace().collect();
         assert_eq!(ext[0], "vop_admission");
         assert!(ext.contains(&"concurrency=50"));
-        assert_eq!(&ext[ext.len() - 4..], ["%SRC", GUESTD_PATH, "aclhelper", ADMISSION_HELPER]);
+        assert_eq!(
+            &ext[ext.len() - 4..],
+            ["%SRC", GUESTD_PATH, "aclhelper", ADMISSION_HELPER]
+        );
         // Every ACL used by an access rule is defined in this file or is a
         // Squid built-in / defined by the proxy include.
-        let defined: Vec<&str> = acls.iter().filter_map(|a| a.split_whitespace().next()).collect();
+        let defined: Vec<&str> = acls
+            .iter()
+            .filter_map(|a| a.split_whitespace().next())
+            .collect();
         for (n, args) in &d {
-            if matches!(n.as_str(), "cache" | "store_miss" | "send_hit" | "http_access") {
+            if matches!(
+                n.as_str(),
+                "cache" | "store_miss" | "send_hit" | "http_access"
+            ) {
                 for a in &args[1..] {
                     let name = a.trim_start_matches('!');
-                    assert!(defined.contains(&name) || ["all", "localhost"].contains(&name), "undefined acl {name}");
+                    assert!(
+                        defined.contains(&name) || ["all", "localhost"].contains(&name),
+                        "undefined acl {name}"
+                    );
                 }
             }
         }
@@ -446,7 +561,11 @@ mod tests {
         assert_eq!(lines_of(&d, "cache"), vec!["deny all"]);
         assert_eq!(lines_of(&d, "store_miss"), vec!["deny all"]);
         assert_eq!(lines_of(&d, "send_hit"), vec!["deny all"]);
-        assert_eq!(lines_of(&d, "cache_dir").len(), 1, "store kept for persistence");
+        assert_eq!(
+            lines_of(&d, "cache_dir").len(),
+            1,
+            "store kept for persistence"
+        );
     }
 
     #[test]
@@ -458,7 +577,10 @@ mod tests {
         let r = render(&i).expect("render");
         golden("vop_cache.small_quota.conf", &r.content);
         let d = directives(&r.content);
-        assert_eq!(lines_of(&d, "cache_dir"), vec!["aufs /var/squid/cache/g0 256 64 256"]);
+        assert_eq!(
+            lines_of(&d, "cache_dir"),
+            vec!["aufs /var/squid/cache/g0 256 64 256"]
+        );
         assert_eq!(lines_of(&d, "maximum_object_size"), vec!["67108864 bytes"]);
         assert_eq!(lines_of(&d, "cache_swap_low"), vec!["80"]);
         assert!(r.content.contains("# profile: small_quota_test"));
@@ -471,14 +593,25 @@ mod tests {
         i.cache_dir_path = "/var/squid/cache/g2".into();
         let r = render(&i).expect("render");
         assert!(r.content.contains("maximum_object_size 1073741825 bytes\n"));
-        assert!(r.content.contains("cache_dir aufs /var/squid/cache/g2 1024 64 256\n"));
+        assert!(
+            r.content
+                .contains("cache_dir aufs /var/squid/cache/g2 1024 64 256\n")
+        );
         assert_eq!(
             r.warnings,
-            vec![ConfWarning::MaxObjectExceedsStore { max_object: Bytes(1_073_741_825), store: Bytes::from_gib(1) }]
+            vec![ConfWarning::MaxObjectExceedsStore {
+                max_object: Bytes(1_073_741_825),
+                store: Bytes::from_gib(1)
+            }]
         );
         // One byte is a valid maximum (no minimum size, CACHE-002).
         i.max_object = Bytes(1);
-        assert!(render(&i).expect("r").content.contains("maximum_object_size 1 bytes\n"));
+        assert!(
+            render(&i)
+                .expect("r")
+                .content
+                .contains("maximum_object_size 1 bytes\n")
+        );
     }
 
     /// The helper argument must be a name guestd's `helper_tables` accepts:
@@ -488,7 +621,10 @@ mod tests {
     fn admission_helper_name_is_accepted_by_guestd() {
         assert_eq!(ADMISSION_HELPER, "vop_admission");
         assert!(vop_contracts::guest::validate_alias_name(ADMISSION_HELPER).is_ok());
-        assert!(vop_contracts::guest::validate_alias_name("admission").is_err(), "the old, broken argument");
+        assert!(
+            vop_contracts::guest::validate_alias_name("admission").is_err(),
+            "the old, broken argument"
+        );
         let r = render(&CacheConfInput::normal(10)).expect("render");
         assert!(r.content.contains(" aclhelper vop_admission\n"));
         assert!(!r.content.contains(" aclhelper admission"));
@@ -506,7 +642,10 @@ mod tests {
     fn effective_with(extra_before: &str, extra_after: &str) -> (String, CacheConfInput) {
         let input = CacheConfInput::normal(2048);
         let conf = render(&input).expect("render").content;
-        (format!("http_port 3128\n{extra_before}\n{conf}\n{extra_after}\n"), input)
+        (
+            format!("http_port 3128\n{extra_before}\n{conf}\n{extra_after}\n"),
+            input,
+        )
     }
 
     #[test]
@@ -525,11 +664,16 @@ mod tests {
     #[test]
     fn effective_config_conflicts_detected() {
         // OPNsense local cache on disk emitted after the include.
-        let (eff, input) = effective_with("", "cache_dir ufs /var/squid/cache 100 16 256\nmaximum_object_size 4 MB");
+        let (eff, input) = effective_with(
+            "",
+            "cache_dir ufs /var/squid/cache 100 16 256\nmaximum_object_size 4 MB",
+        );
         assert_eq!(
             check_effective_config(&eff, &input),
             vec![
-                EffectiveConfIssue::ForeignCacheDir { path: "/var/squid/cache".into() },
+                EffectiveConfIssue::ForeignCacheDir {
+                    path: "/var/squid/cache".into()
+                },
                 EffectiveConfIssue::MaximumObjectSizeOverridden {
                     effective: "4 MB".into(),
                     expected: "34359738368 bytes".into()
@@ -540,7 +684,10 @@ mod tests {
         let (eff, input) = effective_with("cache_dir aufs /var/squid/cache/g0/ 100 16 256", "");
         assert_eq!(
             check_effective_config(&eff, &input),
-            vec![EffectiveConfIssue::DuplicateCacheDirPath { path: DEFAULT_CACHE_DIR.into(), count: 2 }]
+            vec![EffectiveConfIssue::DuplicateCacheDirPath {
+                path: DEFAULT_CACHE_DIR.into(),
+                count: 2
+            }]
         );
         // Include not reached at all.
         let input = CacheConfInput::normal(2048);
@@ -548,12 +695,16 @@ mod tests {
         assert_eq!(
             issues,
             vec![
-                EffectiveConfIssue::CacheDirMissing { path: DEFAULT_CACHE_DIR.into() },
+                EffectiveConfIssue::CacheDirMissing {
+                    path: DEFAULT_CACHE_DIR.into()
+                },
                 EffectiveConfIssue::MaximumObjectSizeOverridden {
                     effective: "(Squid default)".into(),
                     expected: "34359738368 bytes".into()
                 },
-                EffectiveConfIssue::StoreLogOverridden { effective: "none".into() },
+                EffectiveConfIssue::StoreLogOverridden {
+                    effective: "none".into()
+                },
             ]
         );
         let j = serde_json::to_string(&issues[0]).expect("json");
@@ -591,7 +742,10 @@ mod tests {
         }
         i.cache_dir_path = "/var/squid/cache/cache.g3_x-1".into();
         assert!(render(&i).is_ok());
-        assert_eq!(directives("# c\n\n  a b  c\n"), vec![("a".to_owned(), vec!["b".to_owned(), "c".to_owned()])]);
+        assert_eq!(
+            directives("# c\n\n  a b  c\n"),
+            vec![("a".to_owned(), vec!["b".to_owned(), "c".to_owned()])]
+        );
     }
 
     #[test]
@@ -600,13 +754,18 @@ mod tests {
         let (eff, input) = effective_with("", "cache_store_log none");
         assert_eq!(
             check_effective_config(&eff, &input),
-            vec![EffectiveConfIssue::StoreLogOverridden { effective: "none".into() }]
+            vec![EffectiveConfIssue::StoreLogOverridden {
+                effective: "none".into()
+            }]
         );
         // A foreign `cache deny all` before the include wins (first match).
         let (eff, input) = effective_with("cache deny all", "");
         assert_eq!(
             check_effective_config(&eff, &input),
-            vec![EffectiveConfIssue::ForeignRuleFirst { directive: "cache".into(), rule: "deny all".into() }]
+            vec![EffectiveConfIssue::ForeignRuleFirst {
+                directive: "cache".into(),
+                rule: "deny all".into()
+            }]
         );
         // After the include it never applies: our list ends with `allow all`.
         let (eff, input) = effective_with("", "cache deny all\nsend_hit deny all");
@@ -620,33 +779,51 @@ mod tests {
         let mut bad = CacheConfInput::normal(2048);
         bad.cache_dir_path = "/tmp/x".into();
         let issues = check_effective_config("cache deny all\n", &bad);
-        assert!(issues.iter().all(|i| !matches!(i, EffectiveConfIssue::ForeignRuleFirst { .. })));
+        assert!(
+            issues
+                .iter()
+                .all(|i| !matches!(i, EffectiveConfIssue::ForeignRuleFirst { .. }))
+        );
     }
 
     #[test]
     fn canonical_location_and_file_write() {
         for d in SQUID_GLOB_DIRS {
-            assert!(!CONF_PATH.starts_with(d), "a glob-included copy would load twice");
+            assert!(
+                !CONF_PATH.starts_with(d),
+                "a glob-included copy would load twice"
+            );
         }
         let input = CacheConfInput::normal(1024);
         let (f, w) = conf_file(&input).expect("file");
-        assert_eq!(f.path, CONF_PATH);
-        assert_eq!(f.content, render(&input).expect("r").content);
-        assert_eq!(w, render(&input).expect("r").warnings, "32 GiB maximum > 1 GiB store is reported");
+        assert_eq!(f.target, GuestFileTarget::SquidCacheInclude);
+        assert_eq!(f.path(), CONF_PATH);
+        assert_eq!(CONF_PATH, GuestFileTarget::SquidCacheInclude.path());
+        f.validate().expect("valid contract file write");
+        assert_eq!(f.content, render(&input).expect("r").content.into_bytes());
+        assert_eq!(
+            w,
+            render(&input).expect("r").warnings,
+            "32 GiB maximum > 1 GiB store is reported"
+        );
         assert!(conf_file(&CacheConfInput::normal(0)).is_err());
         // Loaded twice: the store appears twice in the effective config.
-        let twice = format!("{0}{0}", f.content);
-        assert!(
-            check_effective_config(&twice, &input)
-                .contains(&EffectiveConfIssue::DuplicateCacheDirPath { path: DEFAULT_CACHE_DIR.into(), count: 2 })
-        );
+        let text = String::from_utf8(f.content).expect("utf-8");
+        let twice = format!("{text}{text}");
+        assert!(check_effective_config(&twice, &input).contains(
+            &EffectiveConfIssue::DuplicateCacheDirPath {
+                path: DEFAULT_CACHE_DIR.into(),
+                count: 2
+            }
+        ));
     }
 
     /// The proxy include (vop-proxy's template) is the single loader of
     /// this file and provides what it relies on.
     #[test]
     fn proxy_include_provides_the_prerequisites() {
-        const PROXY: &str = include_str!("../../../packaging/opnsense/templates/squid/50-vopnsense.conf.tera");
+        const PROXY: &str =
+            include_str!("../../../packaging/opnsense/templates/squid/50-vopnsense.conf.tera");
         let lines: Vec<&str> = PROXY.lines().filter(|l| !l.starts_with('#')).collect();
         // Loads this file exactly once, as its last directive.
         let includes: Vec<&&str> = lines.iter().filter(|l| l.starts_with("include ")).collect();
@@ -654,17 +831,37 @@ mod tests {
         assert!(PROXY.contains("\ninclude {{ cache_include }}\n{% endif -%}\n"));
         // Defines the vop_enrolled helper (same concurrency as ours) and the
         // localhost-only PURGE / manager access before the identity guard.
-        let helper = lines.iter().find(|l| l.starts_with("external_acl_type vop_enrolled ")).expect("helper");
+        let helper = lines
+            .iter()
+            .find(|l| l.starts_with("external_acl_type vop_enrolled "))
+            .expect("helper");
         assert!(helper.contains(" concurrency={{ helper_concurrency }} "));
         assert!(helper.ends_with(" aclhelper vop_enrolled"));
-        let at = |d: &str| lines.iter().position(|l| *l == d).unwrap_or_else(|| panic!("missing {d}"));
+        let at = |d: &str| {
+            lines
+                .iter()
+                .position(|l| *l == d)
+                .unwrap_or_else(|| panic!("missing {d}"))
+        };
         assert!(at("acl vop_purge method PURGE") < at("http_access allow localhost vop_purge"));
         assert!(at("http_access allow localhost manager") < at("http_access deny !vop_enrolled"));
         assert!(at("http_access allow localhost vop_purge") < at("http_access deny !vop_enrolled"));
         assert!(at("http_access deny vop_purge") < at("http_access deny !vop_enrolled"));
         assert!(lines.contains(&"http_port 127.0.0.1:{{ manager_port }}"));
-        // Same logformat as the access-log parser (txid code is opaque).
-        let lf = lines.iter().find(|l| l.starts_with("logformat vop ")).expect("logformat");
-        assert_eq!(lf.replace("{{ txid_log_code }}", "%{X-Vop-Txid}>h"), crate::access_log::LOGFORMAT_VOP);
+        // Same logformat as the access-log parser, in both txid variants
+        // (the default MasterXaction one first).
+        let lf = lines
+            .iter()
+            .find(|l| l.starts_with("logformat vop "))
+            .expect("logformat");
+        for code in [
+            crate::access_log::TXID_CODE_MASTER_XACTION,
+            crate::access_log::TXID_CODE_REQUEST_HEADER,
+        ] {
+            assert_eq!(
+                lf.replace("{{ txid_log_code }}", code),
+                crate::access_log::logformat_vop(code)
+            );
+        }
     }
 }

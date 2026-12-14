@@ -54,8 +54,13 @@ fn main() -> std::process::ExitCode {
 fn aclhelper(config: PathBuf, name: String, snapshot: Option<PathBuf>) -> std::process::ExitCode {
     let snapshot = match snapshot {
         Some(p) => p,
-        None => match GuestdConfig::load(&config) {
-            Ok(c) => c.paths.acl_snapshot(),
+        None => match vop_guestd::aclhelper::resolve_snapshot(&config) {
+            Ok((p, note)) => {
+                if let Some(note) = note {
+                    eprintln!("vop-guestd aclhelper: {note}");
+                }
+                p
+            }
             Err(e) => {
                 eprintln!("vop-guestd aclhelper: {e}");
                 return std::process::ExitCode::from(2);
@@ -107,6 +112,9 @@ fn serve(config: PathBuf) -> std::process::ExitCode {
 
 async fn run(config: PathBuf) -> anyhow::Result<()> {
     let cfg = GuestdConfig::load(&config)?;
+    for w in cfg.warnings() {
+        tracing::warn!("{w}");
+    }
     let tls = server::tls_config(&cfg.server.ca_file, &cfg.server.cert_file, &cfg.server.key_file)?;
     let listener = tokio::net::TcpListener::bind(cfg.server.listen).await?;
     tracing::info!(listen = %cfg.server.listen, "guest API listening (mTLS)");

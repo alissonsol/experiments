@@ -21,9 +21,9 @@ here; the replay that feeds it lives in `vop-icapd`.
 | `exceptions` | `compile` (SEC-004 exceptions → suppressions, thresholds, disabled rules, outcomes, rejections) and `render_threshold_config`. |
 | `ids_policy` | `render_ids_section` → `XmlSection` for `OPNsense/IDS`. |
 | `payload_suricata` | `render_payload_yaml` (from `packaging/opnsense/templates/suricata/suricata-payload.yaml.tera`), `render_payload_rules` (`vop-payload.rules`) and `payload_supports` (can the HTTP/1.1 replay match this rule). |
-| `guest_files` | `ids_guest_files(&paths, &threshold, &yaml, &rules)` → `Vec<GuestFileWrite>` for the network and payload `threshold.config`, `vop-payload.rules` and `suricata-payload.yaml`; `check_payload_rule_metadata` (exactly one `vop_source` and one `vop_action` per rule). `GuestFileWrite` is local (`{path, content}`, same form as `vop_cache::admin::GuestFileWrite`) until the guest contract has a file-delivery type. |
+| `guest_files` | `ids_guest_files(&paths, &threshold, &yaml, &rules)` → `Vec<vop_contracts::guest::GuestFileWrite>` (targets `SuricataThreshold`, `PayloadSuricataThreshold`, `PayloadSuricataRules`, `PayloadSuricataYaml`, in that order, each validated against the contract) for guestd's `POST /v1/files`; `check_payload_paths` (the payload YAML must reference the contract's threshold and rule paths); `check_payload_rule_metadata` (no malformed active line, exactly one `vop_source` and one `vop_action` per active rule, keys compared case-insensitively). |
 | `events` | `eve::normalize_eve_line`, `filterlog::normalize_filterlog_line`, `normalize_stream_record` → `Normalized::{Security, Observation, DropDetail, Flow, Ignored}`; `EventContext` hook for attribution; `StreamPosition` dedupe key for lines without a timestamp. |
-| `coverage` | `build_statement` (scope statement, `to_report` → `CoverageReport`) and `CoverageCounters` (per-treatment counters: `record(&Normalized)`, `to_filtering_stats` → `FilteringStats`, `failure_fallback()`, `to_filtering_stats_report` → `FilteringStatsReport` = `FilteringStats` fields (flattened) + `failure_fallback`). |
+| `coverage` | `build_statement` (scope statement, `to_report` → `CoverageReport`) and `CoverageCounters` (per-treatment counters: `record(&Normalized)`, `to_filtering_stats` → `FilteringStats` including `failure_fallback` (routed counters) and `failure_fallback_blocks`, `failure_fallback()`). |
 | `net` | `Cidr`, `home_net_from_config`, `vlan_from_iface`. |
 | `sys` | `InventoryStore` trait with `FsInventoryStore` (atomic write) and `MemoryInventoryStore` (fake). |
 
@@ -73,12 +73,15 @@ let rules = payload_suricata::render_payload_rules(&inv, &pay, &parsed_rules);  
 let files = guest_files::ids_guest_files(&PayloadPaths::default(), &threshold, &yaml, &rules)?; // → guest file writes
 ```
 
-`files` holds, in order: `/usr/local/etc/suricata/threshold.config` (network instance),
-`<payload>/threshold.config`, `<payload rule_path>/vop-payload.rules` and
-`/usr/local/vopnsense/etc/suricata-payload.yaml` (guestd's `paths.payload_suricata_conf`). It fails if a
-payload rule does not carry exactly one `vop_source` and one `vop_action`, or a path is not absolute and
-normalised. Deliver them before `POST /v1/config/apply` of the IDS section, then restart the payload instance
-(guestd payload deploy). The guest contract has no file-write endpoint yet (open issue).
+`files` holds contract `GuestFileWrite`s, in order: `SuricataThreshold`
+(`/usr/local/etc/suricata/threshold.config`, network instance), `PayloadSuricataThreshold`,
+`PayloadSuricataRules` (`vop-payload.rules`) and `PayloadSuricataYaml` (`suricata-payload.yaml`, guestd's
+`paths.payload_suricata_conf`). The guest paths are fixed by the contract, so `PayloadPaths` must keep the
+default threshold file and rule directory (`GuestFileError::PathMismatch` otherwise). It also fails if an
+active payload rule line is malformed or does not carry exactly one `vop_source` and one `vop_action`, or a
+file violates the contract (size, NUL, key material). Send them as `GuestFileWriteRequest { files, reloads }`
+to guestd's `POST /v1/files` before `POST /v1/config/apply` of the IDS section, then restart the payload
+instance (guestd payload deploy).
 
 - Store each `excs.applied[i].outcome` in `exception.outcome`, and show `excs.rejected` to the operator.
   `excs.other_controls` lists non-IDS exceptions, which this crate leaves untouched.
@@ -132,10 +135,13 @@ For each guestd `StreamRecord` of source `eve_network`, `eve_payload` or `filter
 `coverage::build_statement(&CoverageInputs { .. }).to_report(now)` → `GET /filtering/coverage`.
 `counters.to_filtering_stats(from, to, top_n)` → `GET /filtering/stats`. `enrolled` is the content inspected for
 transparent and explicit interception (payload replays and proxy requests); routed counters of enrolled clients
-are not added. `direct` and `excluded` are routed counters. `api::FilteringStats` has no failure-fallback field
-(contracts change requested), so serve `counters.to_filtering_stats_report(from, to, top_n)` instead: it
-serialises as the contract fields plus `failure_fallback` (routed traffic under an active fallback).
-`counters.failure_fallback()` returns the full `TreatmentCounters`.
+are not added. `direct` and `excluded` are routed counters. `failure_fallback` (routed traffic under an active
+failure fallback, FLT-002) is reported separately; `counters.failure_fallback()` returns the full
+`TreatmentCounters`. `failure_fallback_blocks` is `counters.fail_closed_blocks`: pf blocks by the fail-closed
+failure-policy rules (`events::is_fail_closed_block`: a firewall block whose `RuleRef::msg` is a `vop:` descr
+containing `inspect-down`), matching the contract ("flows blocked by the failure policy"). For the filterlog
+tracker (pf rule label) to resolve to that descr, the controller's `EventContext` implements `pf_rule_descr`
+(`StaticContext::with_pf_rule` for a table); vop-telemetry counts the same events in SQL.
 The mandatory-scope sentence lists only the layers in force; when payload IDS or antivirus is unavailable or
 not configured it says so and states the consequence (blocked, or forwarded without them under an active
 fail-open fallback). The statement always says that a no-alert status does not establish the absence of threats.
@@ -162,10 +168,6 @@ it is accepted only as an explicitly global noise-control exception with scope `
 
 ## Open issues
 
-- **Contract:** `vop_contracts::api::FilteringStats` has no `failure_fallback` field and the guest contract has no
-  file-write type or endpoint. `FilteringStatsReport` and the local `GuestFileWrite` bridge both until the shared
-  contract is extended; then fill the contract field from `CoverageCounters::failure_fallback()` and map
-  `GuestFileWrite` one to one.
 - **FG-08:** whether OPNsense regenerates `/usr/local/etc/suricata/threshold.config` from its own template on an
   IDS reload (which would overwrite the delivered file) must be checked on 26.7.
 - `Cargo.toml` lists `async-trait` and `tokio`, which the crate does not use. Removing them changes `Cargo.lock`

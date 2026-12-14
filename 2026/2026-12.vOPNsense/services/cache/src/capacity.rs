@@ -15,13 +15,14 @@
 //! * [`plan_quarantine_reclaim`] picks quarantine items in LRU order.
 
 use serde::{Deserialize, Serialize};
+use vop_contracts::guest::{CacheAdmission, CacheAdmissionState};
 use vop_domain::cache::{
-    BindingConstraint, CapacityInputs, CapacityReport, QuarantineItem, QuarantineState, admission_allowed,
-    compute_capacity, resume_threshold,
+    BindingConstraint, CapacityInputs, CapacityReport, QuarantineItem, QuarantineState,
+    admission_allowed, compute_capacity, resume_threshold,
 };
 use vop_domain::config::{CacheCfg, TelemetryCfg};
 use vop_domain::ids::QuarantineId;
-use vop_domain::units::Bytes;
+use vop_domain::units::{Bytes, UtcTimestamp};
 
 /// Temporary space budget (design 18.1: 2 GiB).
 pub const TEMP_BUDGET: Bytes = Bytes::from_gib(2);
@@ -56,7 +57,11 @@ pub struct HostStorageFacts {
 }
 
 /// Builds the domain capacity inputs from configuration and host facts.
-pub fn capacity_inputs(cache: &CacheCfg, telemetry: &TelemetryCfg, host: &HostStorageFacts) -> CapacityInputs {
+pub fn capacity_inputs(
+    cache: &CacheCfg,
+    telemetry: &TelemetryCfg,
+    host: &HostStorageFacts,
+) -> CapacityInputs {
     CapacityInputs {
         host_fs_total: host.fs_total,
         host_fs_free: host.fs_free,
@@ -97,13 +102,19 @@ pub struct GuestStoreSizing {
 /// `cache_dir = fs_usable × 0.90 − quarantine_quota`, quarantine quota =
 /// `pct` of the cache disk. Without a measured guest filesystem the cache
 /// disk itself is the basis (same formula as the domain report).
-pub fn guest_store_sizing(cache_disk: Bytes, guest_fs_usable: Option<Bytes>, quarantine_quota_pct: u8) -> GuestStoreSizing {
+pub fn guest_store_sizing(
+    cache_disk: Bytes,
+    guest_fs_usable: Option<Bytes>,
+    quarantine_quota_pct: u8,
+) -> GuestStoreSizing {
     let quarantine_quota = cache_disk.percent(u64::from(quarantine_quota_pct.min(100)));
     let (basis, measured) = match guest_fs_usable {
         Some(u) => (u.min(cache_disk), true),
         None => (cache_disk, false),
     };
-    let cache_dir_bytes = basis.percent(STORE_FS_SHARE_PCT).saturating_sub(quarantine_quota);
+    let cache_dir_bytes = basis
+        .percent(STORE_FS_SHARE_PCT)
+        .saturating_sub(quarantine_quota);
     GuestStoreSizing {
         basis,
         measured,
@@ -138,7 +149,11 @@ pub struct CapacityExplanation {
 /// Explains which term binds the cache allocation. The guest filesystem
 /// term is included when measured and it limits the store below the
 /// host-side estimate.
-pub fn explain(report: &CapacityReport, ceiling: Option<Bytes>, sizing: &GuestStoreSizing) -> CapacityExplanation {
+pub fn explain(
+    report: &CapacityReport,
+    ceiling: Option<Bytes>,
+    sizing: &GuestStoreSizing,
+) -> CapacityExplanation {
     let mut terms = Vec::new();
     let guest_binds = sizing.measured && sizing.basis < report.cache_disk;
     if let Some(c) = ceiling {
@@ -198,6 +213,33 @@ pub struct AdmissionDecision {
     pub resume_threshold: Bytes,
 }
 
+impl AdmissionDecision {
+    /// The contract state answered by the `vop_admission` helper.
+    pub fn state(&self) -> CacheAdmissionState {
+        if self.allowed {
+            CacheAdmissionState::Allow
+        } else {
+            CacheAdmissionState::Stop
+        }
+    }
+
+    /// The `POST /v1/cache/admission` body to push for this observation:
+    /// `Some` on a transition, `None` when nothing changed. (On controller
+    /// start the caller pushes [`AdmissionDecision::push_body`] once
+    /// regardless.)
+    pub fn transition_push(&self, at: UtcTimestamp) -> Option<CacheAdmission> {
+        self.transition.map(|_| self.push_body(at))
+    }
+
+    /// The `POST /v1/cache/admission` body for the current state.
+    pub fn push_body(&self, at: UtcTimestamp) -> CacheAdmission {
+        CacheAdmission {
+            state: self.state(),
+            since: at,
+        }
+    }
+}
+
 /// Stop/resume state machine for cache admission (design 18.1, checked
 /// every 60 s by the controller; the result is pushed to the guest
 /// aclhelper that answers `vop_admission`).
@@ -236,7 +278,11 @@ impl AdmissionMonitor {
         AdmissionDecision {
             allowed: self.allowed,
             transition,
-            reclaim_needed: if self.allowed { Bytes::ZERO } else { threshold.saturating_sub(host_fs_free) },
+            reclaim_needed: if self.allowed {
+                Bytes::ZERO
+            } else {
+                threshold.saturating_sub(host_fs_free)
+            },
             resume_threshold: threshold,
         }
     }
@@ -253,7 +299,10 @@ pub struct SwapWatermarks {
 
 impl Default for SwapWatermarks {
     fn default() -> Self {
-        SwapWatermarks { low: DEFAULT_SWAP_LOW, high: DEFAULT_SWAP_HIGH }
+        SwapWatermarks {
+            low: DEFAULT_SWAP_LOW,
+            high: DEFAULT_SWAP_HIGH,
+        }
     }
 }
 
@@ -287,15 +336,25 @@ impl ReclaimWatermarks {
 /// achievable reclaim and any shortfall.
 pub fn reclaim_watermarks(cache_dir: Bytes, used: Bytes, reclaim: Bytes) -> ReclaimWatermarks {
     if reclaim == Bytes::ZERO || cache_dir == Bytes::ZERO {
-        return ReclaimWatermarks { watermarks: SwapWatermarks::default(), achievable: Bytes::ZERO, shortfall: reclaim };
+        return ReclaimWatermarks {
+            watermarks: SwapWatermarks::default(),
+            achievable: Bytes::ZERO,
+            shortfall: reclaim,
+        };
     }
     let target = used.saturating_sub(reclaim);
     let pct = u128::from(target.get()) * 100 / u128::from(cache_dir.get());
-    let low = u8::try_from(pct.min(u128::from(DEFAULT_SWAP_LOW))).unwrap_or(DEFAULT_SWAP_LOW).max(MIN_SWAP_LOW);
-    let low_bytes = u64::try_from(u128::from(cache_dir.get()) * u128::from(low) / 100).unwrap_or(u64::MAX);
+    let low = u8::try_from(pct.min(u128::from(DEFAULT_SWAP_LOW)))
+        .unwrap_or(DEFAULT_SWAP_LOW)
+        .max(MIN_SWAP_LOW);
+    let low_bytes =
+        u64::try_from(u128::from(cache_dir.get()) * u128::from(low) / 100).unwrap_or(u64::MAX);
     let achievable = used.saturating_sub(Bytes(low_bytes));
     ReclaimWatermarks {
-        watermarks: SwapWatermarks { low, high: (low + 5).min(DEFAULT_SWAP_HIGH) },
+        watermarks: SwapWatermarks {
+            low,
+            high: (low + 5).min(DEFAULT_SWAP_HIGH),
+        },
         achievable,
         shortfall: reclaim.saturating_sub(achievable),
     }
@@ -304,12 +363,25 @@ pub fn reclaim_watermarks(cache_dir: Bytes, used: Bytes, reclaim: Bytes) -> Recl
 /// Quarantine items to delete, oldest use first (LRU by last reinspection
 /// or storage time), until `needed` bytes are freed. Items being
 /// reinspected are never selected (active work is protected).
-pub fn plan_quarantine_reclaim(items: &[QuarantineItem], needed: Bytes) -> (Vec<QuarantineId>, Bytes) {
+pub fn plan_quarantine_reclaim(
+    items: &[QuarantineItem],
+    needed: Bytes,
+) -> (Vec<QuarantineId>, Bytes) {
     let mut candidates: Vec<&QuarantineItem> = items
         .iter()
-        .filter(|i| !matches!(i.state, QuarantineState::Reinspecting | QuarantineState::MalwareDeleted))
+        .filter(|i| {
+            !matches!(
+                i.state,
+                QuarantineState::Reinspecting | QuarantineState::MalwareDeleted
+            )
+        })
         .collect();
-    candidates.sort_by_key(|i| (i.last_reinspect_at.unwrap_or(i.stored_at).max(i.stored_at), i.stored_at));
+    candidates.sort_by_key(|i| {
+        (
+            i.last_reinspect_at.unwrap_or(i.stored_at).max(i.stored_at),
+            i.stored_at,
+        )
+    });
     let mut freed = Bytes::ZERO;
     let mut out = Vec::new();
     for i in candidates {
@@ -327,7 +399,6 @@ mod tests {
     use super::*;
     use vop_domain::cache::{CapacityWarning, QuarantineReason};
     use vop_domain::config::MIN_HOST_RESERVE;
-    use vop_domain::units::UtcTimestamp;
 
     fn host(total_gib: u64, free_gib: u64) -> HostStorageFacts {
         HostStorageFacts {
@@ -342,19 +413,31 @@ mod tests {
 
     #[test]
     fn inputs_count_each_commitment_once() {
-        let r = plan(&CacheCfg::default(), &TelemetryCfg::default(), &host(1000, 600));
+        let r = plan(
+            &CacheCfg::default(),
+            &TelemetryCfg::default(),
+            &host(1000, 600),
+        );
         // 40 + 4 + 20 (telemetry) + 10 + 2 (temp) + 4 = 80 GiB.
         assert_eq!(r.committed, Bytes::from_gib(80));
         assert_eq!(r.reserve, Bytes::from_gib(100));
         assert_eq!(r.cache_disk, Bytes::from_gib(820));
-        let i = capacity_inputs(&CacheCfg::default(), &TelemetryCfg::default(), &host(1000, 600));
+        let i = capacity_inputs(
+            &CacheCfg::default(),
+            &TelemetryCfg::default(),
+            &host(1000, 600),
+        );
         assert_eq!(i.temp, TEMP_BUDGET);
         assert_eq!(i.max_object.get(), 34_359_738_368);
     }
 
     #[test]
     fn small_host_uses_20gib_floor() {
-        let r = plan(&CacheCfg::default(), &TelemetryCfg::default(), &host(150, 100));
+        let r = plan(
+            &CacheCfg::default(),
+            &TelemetryCfg::default(),
+            &host(150, 100),
+        );
         assert_eq!(r.reserve, MIN_HOST_RESERVE);
         assert_eq!(r.cache_disk, Bytes::from_gib(150 - 20 - 80));
         assert!(r.warnings.contains(&CapacityWarning::BelowTwiceMaxObject));
@@ -371,9 +454,17 @@ mod tests {
         // UFS overhead: usable 96 GiB → 86.4 − 10 GiB.
         let m = guest_store_sizing(disk, Some(Bytes::from_gib(96)), 10);
         assert!(m.measured);
-        assert_eq!(m.cache_dir_bytes, Bytes::from_gib(96).percent(90).saturating_sub(Bytes::from_gib(10)));
+        assert_eq!(
+            m.cache_dir_bytes,
+            Bytes::from_gib(96)
+                .percent(90)
+                .saturating_sub(Bytes::from_gib(10))
+        );
         // Usable larger than the disk is capped at the disk.
-        assert_eq!(guest_store_sizing(disk, Some(Bytes::from_gib(200)), 10).basis, disk);
+        assert_eq!(
+            guest_store_sizing(disk, Some(Bytes::from_gib(200)), 10).basis,
+            disk
+        );
         // Quota over 100 % clamps; nothing left for the store.
         assert_eq!(guest_store_sizing(disk, None, 250).cache_dir_mb, 0);
     }
@@ -395,14 +486,27 @@ mod tests {
         let s = guest_store_sizing(r.cache_disk, Some(Bytes::from_gib(95)), 10);
         let e = explain(&r, cfg.ceiling, &s);
         assert_eq!(e.terms.len(), 3);
-        let binding: Vec<_> = e.terms.iter().filter(|t| t.binding).map(|t| t.id.as_str()).collect();
+        let binding: Vec<_> = e
+            .terms
+            .iter()
+            .filter(|t| t.binding)
+            .map(|t| t.id.as_str())
+            .collect();
         assert_eq!(binding, vec!["guest_filesystem"]);
 
         let s = guest_store_sizing(r.cache_disk, Some(Bytes::from_gib(100)), 10);
         let e = explain(&r, cfg.ceiling, &s);
-        let binding: Vec<_> = e.terms.iter().filter(|t| t.binding).map(|t| t.id.as_str()).collect();
+        let binding: Vec<_> = e
+            .terms
+            .iter()
+            .filter(|t| t.binding)
+            .map(|t| t.id.as_str())
+            .collect();
         assert_eq!(binding, vec!["operator_ceiling"]);
-        assert!(e.summary.starts_with("cache allocation limited by operator cache ceiling"));
+        assert!(
+            e.summary
+                .starts_with("cache allocation limited by operator cache ceiling")
+        );
 
         // No binding term can only happen with a contradictory report.
         let mut odd = r.clone();
@@ -420,14 +524,35 @@ mod tests {
         assert_eq!((d.allowed, d.transition), (true, None));
         assert_eq!(d.reclaim_needed, Bytes::ZERO);
         let d = m.observe(Bytes::from_gib(99), reserve);
-        assert_eq!((d.allowed, d.transition), (false, Some(AdmissionTransition::Stopped)));
+        assert_eq!(
+            (d.allowed, d.transition),
+            (false, Some(AdmissionTransition::Stopped))
+        );
         assert_eq!(d.reclaim_needed, Bytes::from_gib(6));
         assert_eq!(d.resume_threshold, Bytes::from_gib(105));
         // Back above the reserve but inside the 5 % band: still stopped.
         let d = m.observe(Bytes::from_gib(103), reserve);
         assert_eq!((d.allowed, d.transition), (false, None));
+        assert_eq!(d.transition_push(UtcTimestamp(5)), None);
+        assert_eq!(
+            d.push_body(UtcTimestamp(5)),
+            CacheAdmission {
+                state: CacheAdmissionState::Stop,
+                since: UtcTimestamp(5)
+            }
+        );
         let d = m.observe(Bytes::from_gib(105), reserve);
-        assert_eq!((d.allowed, d.transition), (true, Some(AdmissionTransition::Resumed)));
+        assert_eq!(
+            (d.allowed, d.transition),
+            (true, Some(AdmissionTransition::Resumed))
+        );
+        assert_eq!(
+            d.transition_push(UtcTimestamp(6)),
+            Some(CacheAdmission {
+                state: CacheAdmissionState::Allow,
+                since: UtcTimestamp(6)
+            })
+        );
         assert!(!AdmissionMonitor::new(false).allowed());
     }
 
@@ -437,25 +562,62 @@ mod tests {
         assert_eq!(none.watermarks, SwapWatermarks::default());
         assert!(!none.clamped());
         let zero = reclaim_watermarks(Bytes::ZERO, Bytes::ZERO, Bytes(5));
-        assert_eq!((zero.watermarks, zero.achievable, zero.shortfall), (SwapWatermarks::default(), Bytes::ZERO, Bytes(5)));
+        assert_eq!(
+            (zero.watermarks, zero.achievable, zero.shortfall),
+            (SwapWatermarks::default(), Bytes::ZERO, Bytes(5))
+        );
         assert!(zero.clamped());
-        let w = reclaim_watermarks(Bytes::from_gib(100), Bytes::from_gib(90), Bytes::from_gib(20));
+        let w = reclaim_watermarks(
+            Bytes::from_gib(100),
+            Bytes::from_gib(90),
+            Bytes::from_gib(20),
+        );
         assert_eq!(w.watermarks, SwapWatermarks { low: 70, high: 75 });
-        assert_eq!((w.achievable, w.shortfall), (Bytes::from_gib(20), Bytes::ZERO));
+        assert_eq!(
+            (w.achievable, w.shortfall),
+            (Bytes::from_gib(20), Bytes::ZERO)
+        );
         assert!(!w.clamped());
         // Clamped at 50 %: only 40 GiB of the 80 GiB need is achievable.
-        let w = reclaim_watermarks(Bytes::from_gib(100), Bytes::from_gib(90), Bytes::from_gib(80));
-        assert_eq!(w.watermarks, SwapWatermarks { low: MIN_SWAP_LOW, high: 55 });
-        assert_eq!((w.achievable, w.shortfall), (Bytes::from_gib(40), Bytes::from_gib(40)));
+        let w = reclaim_watermarks(
+            Bytes::from_gib(100),
+            Bytes::from_gib(90),
+            Bytes::from_gib(80),
+        );
+        assert_eq!(
+            w.watermarks,
+            SwapWatermarks {
+                low: MIN_SWAP_LOW,
+                high: 55
+            }
+        );
+        assert_eq!(
+            (w.achievable, w.shortfall),
+            (Bytes::from_gib(40), Bytes::from_gib(40))
+        );
         assert!(w.clamped());
         // Store holds less than the need.
-        let w = reclaim_watermarks(Bytes::from_gib(100), Bytes::from_gib(10), Bytes::from_gib(30));
-        assert_eq!((w.achievable, w.shortfall), (Bytes::ZERO, Bytes::from_gib(30)));
+        let w = reclaim_watermarks(
+            Bytes::from_gib(100),
+            Bytes::from_gib(10),
+            Bytes::from_gib(30),
+        );
+        assert_eq!(
+            (w.achievable, w.shortfall),
+            (Bytes::ZERO, Bytes::from_gib(30))
+        );
         // Small need on a full store keeps the defaults' ceiling and
         // over-achieves (usage drops to 90 %).
-        let w = reclaim_watermarks(Bytes::from_gib(100), Bytes::from_gib(99), Bytes::from_gib(1));
+        let w = reclaim_watermarks(
+            Bytes::from_gib(100),
+            Bytes::from_gib(99),
+            Bytes::from_gib(1),
+        );
         assert_eq!(w.watermarks, SwapWatermarks { low: 90, high: 95 });
-        assert_eq!((w.achievable, w.shortfall), (Bytes::from_gib(9), Bytes::ZERO));
+        assert_eq!(
+            (w.achievable, w.shortfall),
+            (Bytes::from_gib(9), Bytes::ZERO)
+        );
     }
 
     fn q(id_n: i64, size: u64, state: QuarantineState, reinspect: Option<i64>) -> QuarantineItem {

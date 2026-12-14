@@ -36,14 +36,17 @@ use crate::configctl::Configctl;
 use crate::error::GuestdError;
 use crate::sys::{Clock, Cmd, CommandRunner, HostOps};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use vop_contracts::guest::{CacheInventoryPage, CachePurgeAll, CacheRemove, ConfigctlAction};
+pub use vop_contracts::cache_key_hash;
+use vop_contracts::guest::{
+    CacheInventoryPage, CachePurgeAll, CachePurgeRequest, CachePurgeResult, CacheRemove, ConfigctlAction, PurgeOutcome,
+    PurgeTargetResult,
+};
 use vop_contracts::probe::{IcapdEvent, ObjectVerdict};
 use vop_domain::cache::{CacheEntryState, CacheObject, Freshness};
 use vop_domain::security::{InspectionOutcome, VerdictVersions};
@@ -51,18 +54,27 @@ use vop_domain::units::{Bytes, UtcTimestamp};
 
 /// Objects per inventory page.
 pub const PAGE_SIZE: usize = 500;
+/// Timeout of one `squidclient -m PURGE`.
+pub const PURGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Classifies `squidclient -m PURGE` output by the HTTP status line Squid
+/// answered: `200` purged, `404` not (or no longer) cached, anything else
+/// (403 without the localhost PURGE ACL, no status line because Squid is
+/// unreachable, a non-zero exit) failed. Same rule as
+/// `vop_cache::admin::purge_outcome`.
+pub fn purge_outcome(out: &crate::sys::CmdOutput) -> PurgeOutcome {
+    let status_line = out.stdout.lines().map(str::trim).find(|l| l.starts_with("HTTP/"));
+    match status_line.and_then(|l| l.split_whitespace().nth(1)) {
+        Some("200") => PurgeOutcome::Purged,
+        Some("404") => PurgeOutcome::NotFound,
+        Some(_) => PurgeOutcome::Failed { detail: status_line.unwrap_or_default().to_owned() },
+        None if !out.success() => PurgeOutcome::Failed { detail: format!("squidclient failed: {}", out.detail()) },
+        None => PurgeOutcome::Failed { detail: "no HTTP status line in squidclient output".into() },
+    }
+}
 /// Bytes read from the end of each log for enrichment.
 pub const ENRICH_TAIL: u64 = 64 * 1024 * 1024;
 
-/// Store key hash: lowercase hex SHA-256 of `"<METHOD> <url>"` (method
-/// trimmed and uppercased, HEAD → GET, URL trimmed). Byte-identical to
-/// `vop_cache::store_key::key_hash` and icapd's `cache_key_hash`; to be
-/// replaced by the shared contracts function once it exists.
-pub fn store_key_hash(method: &str, url: &str) -> String {
-    let m = method.trim().to_ascii_uppercase();
-    let m = if m == "HEAD" { "GET" } else { m.as_str() };
-    hex::encode(Sha256::digest(format!("{m} {}", url.trim()).as_bytes()))
-}
 
 fn split_url(url: &str) -> Option<(&str, &str, &str)> {
     let (scheme, rest) = url.split_once("://")?;
@@ -309,7 +321,7 @@ impl Enrichment {
     /// Adds `store.log` content.
     pub fn add_store_log(&mut self, text: &str) {
         for l in text.lines().filter_map(parse_store_line) {
-            let key = store_key_hash(&l.method, &l.url);
+            let key = cache_key_hash(&l.method, &l.url);
             match l.action.as_str() {
                 "SWAPOUT" => {
                     let e = self.stored.entry(key.clone()).or_insert((l.ts, l.size, l.method.clone(), l.url.clone()));
@@ -334,7 +346,7 @@ impl Enrichment {
             if l.ts < self.tracking_since || !(l.method == "GET" || l.method == "HEAD") {
                 continue;
             }
-            let s = self.access.entry(store_key_hash(&l.method, &l.url)).or_default();
+            let s = self.access.entry(cache_key_hash(&l.method, &l.url)).or_default();
             s.requests += 1;
             s.last_request = s.last_request.max(Some(l.ts));
             if is_hit(&l.code) {
@@ -416,7 +428,7 @@ pub fn reconcile(objs: &[MgrObject], e: &Enrichment, now: UtcTimestamp) -> Vec<C
         if !o.store_ok || !(o.swapped || o.in_memory) || o.flags.iter().any(|f| f == "SPECIAL" || f == "PRIVATE") {
             continue;
         }
-        let key = store_key_hash(method, url);
+        let key = cache_key_hash(method, url);
         let stored = e.stored.get(&key);
         let first = stored
             .map(|s| s.0)
@@ -560,7 +572,7 @@ impl CacheInventory {
             enrichment.stored.iter().map(|(k, v)| (k.clone(), v.3.clone())).collect();
         for o in &objs {
             if let (Some(m), Some(u)) = (&o.method, &o.url) {
-                urls.insert(store_key_hash(m, u), u.clone());
+                urls.insert(cache_key_hash(m, u), u.clone());
             }
         }
         objects.sort_by(|a, b| a.key_hash.cmp(&b.key_hash));
@@ -606,22 +618,54 @@ impl CacheInventory {
         })
     }
 
+    /// Sends one `PURGE <url>` to Squid on the manager address
+    /// (`squidclient -h <host> -p <port> -m PURGE <url>`, fixed argv) and
+    /// classifies the answer with [`purge_outcome`].
+    pub async fn purge_target(&self, url: &str) -> PurgeOutcome {
+        if !(url.starts_with("http://") || url.starts_with("https://")) || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return PurgeOutcome::Failed { detail: "invalid URL for PURGE".into() };
+        }
+        match self.squidclient(&["-m", "PURGE", url], PURGE_TIMEOUT).await {
+            Ok(out) => purge_outcome(&out),
+            Err(e) => PurgeOutcome::Failed { detail: e.to_string() },
+        }
+    }
+
     /// Purges one URL; `Ok(true)` if purged, `Ok(false)` if not cached.
     pub async fn purge_url(&self, url: &str) -> Result<bool, GuestdError> {
-        if !(url.starts_with("http://") || url.starts_with("https://")) || url.chars().any(char::is_whitespace) {
-            return Err(GuestdError::BadRequest("invalid URL for PURGE".into()));
+        match self.purge_target(url).await {
+            PurgeOutcome::Purged => Ok(true),
+            PurgeOutcome::NotFound => Ok(false),
+            PurgeOutcome::Failed { detail } => Err(GuestdError::Command { program: "squidclient -m PURGE".into(), detail }),
         }
-        let out = self.squidclient(&["-m", "PURGE", url], Duration::from_secs(30)).await?;
-        let status = out
-            .stdout
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok());
-        match status {
-            Some(200) => Ok(true),
-            Some(404) => Ok(false),
-            _ => Err(GuestdError::Command { program: "squidclient -m PURGE".into(), detail: out.detail() }),
+    }
+
+    /// `POST /v1/cache/purge`: selected objects by method and URL (one
+    /// outcome per target; a failed target does not stop the others) or
+    /// the whole cache ([`CacheInventory::purge_all`]).
+    pub async fn purge(&self, req: &CachePurgeRequest) -> Result<CachePurgeResult, GuestdError> {
+        req.validate()?;
+        match req {
+            CachePurgeRequest::All { confirm } => {
+                self.purge_all(&CachePurgeAll { confirm: *confirm }).await?;
+                Ok(CachePurgeResult { all: true, targets: Vec::new() })
+            }
+            CachePurgeRequest::Targets { targets } => {
+                let mut out = Vec::with_capacity(targets.len());
+                for t in targets {
+                    let outcome = self.purge_target(&t.url).await;
+                    if let PurgeOutcome::Failed { detail } = &outcome {
+                        tracing::warn!(key = %t.key_hash(), %detail, "PURGE failed");
+                    }
+                    out.push(PurgeTargetResult { key_hash: t.key_hash(), target: t.clone(), outcome });
+                }
+                if out.iter().any(|r| r.outcome != PurgeOutcome::NotFound) {
+                    // Residency changed: the next page starts from a fresh
+                    // reconciliation.
+                    *self.snapshot.lock().await = None;
+                }
+                Ok(CachePurgeResult { all: false, targets: out })
+            }
         }
     }
 
@@ -722,13 +766,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn store_key_hash_matches_the_shared_definition() {
+    fn cache_key_hash_matches_the_shared_definition() {
         // sha256("GET http://example.com/a?b"), computed independently; the
         // same vector is pinned in vop-icapd's verdicts tests.
         let kat = "d8c6a88164582bea352e30e0ee1ceeaaffa97c018779ead5eb67f51c2bcd5369";
-        assert_eq!(store_key_hash("GET", "http://example.com/a?b"), kat);
-        assert_eq!(store_key_hash("head", "http://example.com/a?b"), kat);
-        assert_eq!(store_key_hash(" get ", " http://example.com/a?b\n"), kat);
+        assert_eq!(cache_key_hash("GET", "http://example.com/a?b"), kat);
+        assert_eq!(cache_key_hash("head", "http://example.com/a?b"), kat);
+        assert_eq!(cache_key_hash(" get ", " http://example.com/a?b\n"), kat);
     }
     use crate::configctl::Allowlist;
     use crate::sys::CmdOutput;
@@ -794,7 +838,7 @@ garbage\n";
 
     fn verdict_line() -> String {
         let v = ObjectVerdict {
-            key_hash: store_key_hash("GET", "http://downloads.example.com/iso/os.iso?token=secret"),
+            key_hash: cache_key_hash("GET", "http://downloads.example.com/iso/os.iso?token=secret"),
             sanitized_url: "http://downloads.example.com/iso/os.iso".into(),
             origin_host: "downloads.example.com".into(),
             filename: "os-26.7.iso".into(),
@@ -820,8 +864,8 @@ garbage\n";
         assert_eq!(origin_host("nope"), "");
         assert_eq!(name_from_url("http://h/a/b.iso?x=1"), "b.iso");
         assert_eq!(name_from_url("http://h/"), "h");
-        assert_eq!(store_key_hash("HEAD", "http://h/"), store_key_hash("get", "http://h/"));
-        assert_eq!(store_key_hash("GET", "http://h/").len(), 64);
+        assert_eq!(cache_key_hash("HEAD", "http://h/"), cache_key_hash("get", "http://h/"));
+        assert_eq!(cache_key_hash("GET", "http://h/").len(), 64);
         assert!(is_hit("TCP_REFRESH_UNMODIFIED") && !is_hit("TCP_MISS"));
         assert_eq!(parse_ts("12.5"), Some(UtcTimestamp(12_500)));
         assert_eq!(parse_ts("12"), Some(UtcTimestamp(12_000)));
@@ -885,7 +929,7 @@ garbage\n";
         assert!(pkg.is_verified_resident(), "{pkg:?}");
         assert_eq!(pkg.name, "big.pkg");
         assert_eq!(pkg.size, Bytes(5000));
-        assert_eq!(pkg.key_hash, store_key_hash("GET", "http://mirror.example.com/pkg/big.pkg"));
+        assert_eq!(pkg.key_hash, cache_key_hash("GET", "http://mirror.example.com/pkg/big.pkg"));
         // A URL-less entry whose store.log key was RELEASEd is not
         // confirmed, and an unknown key is skipped entirely.
         assert!(!gone.is_verified_resident());
@@ -934,9 +978,9 @@ garbage\n";
         assert!(matches!(inv.page(Some("x")).await, Err(GuestdError::BadRequest(_))));
         assert!(matches!(inv.page(Some("1.999")).await, Ok(pg) if pg.objects.is_empty() && pg.complete));
 
-        let iso = store_key_hash("GET", "http://downloads.example.com/iso/os.iso?token=secret");
-        let cdn = store_key_hash("GET", "https://cdn.example.net/");
-        let old = store_key_hash("GET", "http://user:pw@old.example.org:8080/a/b.tar.gz#frag");
+        let iso = cache_key_hash("GET", "http://downloads.example.com/iso/os.iso?token=secret");
+        let cdn = cache_key_hash("GET", "https://cdn.example.net/");
+        let old = cache_key_hash("GET", "http://user:pw@old.example.org:8080/a/b.tar.gz#frag");
         runner.on(&[SC, "-h", "127.0.0.1", "-p", "3128", "-m", "PURGE", "http://downloads.example.com/iso/os.iso?token=secret"], CmdOutput::ok("HTTP/1.1 200 OK\r\n\r\n"));
         runner.on(&[SC, "-h", "127.0.0.1", "-p", "3128", "-m", "PURGE", "https://cdn.example.net/"], CmdOutput::ok("HTTP/1.1 404 Not Found\r\n"));
         runner.on(&[SC, "-h", "127.0.0.1", "-p", "3128", "-m", "PURGE", "http://user:pw@old.example.org:8080/a/b.tar.gz#frag"], CmdOutput::failed(1, "connection refused"));
@@ -959,7 +1003,7 @@ garbage\n";
         runner.on(&[SC, "-h", "127.0.0.1", "-p", "3128", "mgr:objects"], CmdOutput::ok(MGR));
         runner.on(&[SC, "-h", "127.0.0.1", "-p", "3128", "-m", "PURGE"], CmdOutput::ok("HTTP/1.1 200 OK\n"));
         let (inv, _) = service(dir.path(), runner.clone(), Allowlist::default());
-        let gone = store_key_hash("GET", "http://gone.example.com/x.txt");
+        let gone = cache_key_hash("GET", "http://gone.example.com/x.txt");
         let r = inv.remove(&CacheRemove { keys: vec![gone.clone()] }).await.expect("remove");
         assert_eq!(r.purged, vec![gone]);
     }
@@ -992,5 +1036,57 @@ garbage\n";
         // Without proxy stop/start actions nothing is touched.
         let (inv2, _) = service(dir.path(), runner, Allowlist::default());
         assert!(matches!(inv2.purge_all(&CachePurgeAll { confirm: true }).await, Err(GuestdError::ActionRefused(_))));
+    }
+
+    #[test]
+    fn purge_outcomes() {
+        assert_eq!(purge_outcome(&CmdOutput::ok("HTTP/1.1 200 OK\r\nServer: squid\r\n\r\n")), PurgeOutcome::Purged);
+        assert_eq!(purge_outcome(&CmdOutput::ok("HTTP/1.1 404 Not Found\r\n")), PurgeOutcome::NotFound);
+        assert_eq!(
+            purge_outcome(&CmdOutput::ok("HTTP/1.1 403 Forbidden\r\n\r\n<html>denied</html>")),
+            PurgeOutcome::Failed { detail: "HTTP/1.1 403 Forbidden".into() }
+        );
+        assert!(matches!(purge_outcome(&CmdOutput::ok("")), PurgeOutcome::Failed { detail } if detail.contains("no HTTP status")));
+        assert!(matches!(purge_outcome(&CmdOutput::failed(1, "ERROR: connect refused")), PurgeOutcome::Failed { detail } if detail.contains("connect refused")));
+    }
+
+    #[tokio::test]
+    async fn purge_request_targets_and_all() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(&[SC, "-h", "127.0.0.1", "-p", "3128", "mgr:objects"], CmdOutput::ok(MGR));
+        let purge = |u: &str| [SC, "-h", "127.0.0.1", "-p", "3128", "-m", "PURGE", u].map(str::to_owned);
+        let a = "http://a.example/x.iso";
+        let b = "https://b.example/y.bin";
+        let c = "https://c.example/z";
+        runner.on(&purge(a).iter().map(String::as_str).collect::<Vec<_>>(), CmdOutput::ok("HTTP/1.1 200 OK\r\n"));
+        runner.on(&purge(b).iter().map(String::as_str).collect::<Vec<_>>(), CmdOutput::ok("HTTP/1.1 404 Not Found\r\n"));
+        runner.on_seq(&purge(c).iter().map(String::as_str).collect::<Vec<_>>(), vec![crate::sys::fake::FakeReply::Timeout]);
+        let mut al = Allowlist::default();
+        al.parse_file("proxy", "[stop]\n[start]\n");
+        runner.on(&[CC], CmdOutput::ok("OK"));
+        runner.on(&["/usr/local/sbin/squid", "-z", "-N"], CmdOutput::ok(""));
+        let (inv, _) = service(dir.path(), runner.clone(), al);
+        inv.page(None).await.expect("snapshot");
+        let t = |m: &str, u: &str| vop_contracts::guest::PurgeTarget { method: m.into(), url: u.into() };
+        let req = CachePurgeRequest::Targets { targets: vec![t("GET", a), t("HEAD", b), t("GET", c)] };
+        let r = inv.purge(&req).await.expect("purge");
+        assert!(!r.all);
+        let outcomes: Vec<&PurgeOutcome> = r.targets.iter().map(|x| &x.outcome).collect();
+        assert_eq!(outcomes[..2], [&PurgeOutcome::Purged, &PurgeOutcome::NotFound]);
+        assert!(matches!(outcomes[2], PurgeOutcome::Failed { detail } if detail.contains("timed out")));
+        assert_eq!(r.targets[1].key_hash, cache_key_hash("GET", b), "HEAD shares the GET object");
+        assert_eq!(r.failures().count(), 1);
+        assert!(matches!(inv.page(Some("1.0")).await, Err(GuestdError::Conflict(_))), "snapshot dropped after a purge");
+        // Invalid targets are refused before anything runs.
+        runner.clear_calls();
+        assert!(matches!(inv.purge(&CachePurgeRequest::Targets { targets: vec![t("get", a)] }).await, Err(GuestdError::Contract(_))));
+        assert!(matches!(inv.purge(&CachePurgeRequest::All { confirm: false }).await, Err(GuestdError::Contract(_))));
+        assert!(runner.calls().is_empty());
+        assert!(matches!(inv.purge_target("http://a b").await, PurgeOutcome::Failed { .. }));
+        // Whole cache.
+        let r = inv.purge(&CachePurgeRequest::All { confirm: true }).await.expect("all");
+        assert!(r.all && r.targets.is_empty());
+        assert!(runner.call_lines().contains(&format!("{CC} proxy stop")));
     }
 }

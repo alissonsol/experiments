@@ -78,6 +78,13 @@ guest build -> native GUI -> Pester -> shellcheck -> shell tests -> release
 assembly (SHA256SUMS) -> promotion (last 3 releases kept). Every step is shown
 in a final table as PASS, FAIL or SKIPPED (reason); SKIPPED is never PASS.
 
+Environment:
+  CARGO_TARGET_DIR      Cargo output directory (default: <project>/target).
+  CARGO_BUILD_JOBS      Default for --jobs when it is not given.
+  VOP_FREEBSD_SYSROOT   An extracted FreeBSD base.txz sysroot to use as is.
+  VOP_FREEBSD_BASE_TXZ  A local FreeBSD base.txz; used only if its SHA-256
+                        matches bazel/dependencies/versions.bzl.
+
 Exit codes: 0 success, 64 usage, 69 missing prerequisite, 70 build failure,
             71 test failure, 75 lock mismatch (--locked).
 Building never starts a VM, changes network settings or installs the service.
@@ -498,24 +505,55 @@ step_resolve() {
 # ---------------------------------------------------------------------------
 # FreeBSD sysroot (official base.txz, sha256 verified) in the user cache.
 # Bazel re-verifies it; Cargo cross builds use the extracted copy through
-# VOP_FREEBSD_SYSROOT (.cargo/config.toml). A local copy of base.txz can be
-# offered through VOP_FREEBSD_BASE_TXZ; it is used only if its SHA-256
-# matches the pinned value.
+# VOP_FREEBSD_SYSROOT (.cargo/config.toml and
+# bazel/toolchains/x86_64-unknown-freebsd-cc.sh). Sources, in order:
+#   1. VOP_FREEBSD_SYSROOT already set by the caller to an extracted sysroot
+#      (usr/lib/crt1.o present): used as is (reported as caller-provided);
+#   2. the cached, verified extraction under $CACHE_DIR;
+#   3. a local base.txz: VOP_FREEBSD_BASE_TXZ, else the developer cache
+#      ~/.cache/vopnsense-dev/base.txz; used only if its SHA-256 matches the
+#      pinned value;
+#   4. download from download.freebsd.org (not with --offline).
 # ---------------------------------------------------------------------------
 BAZEL_REPO_FLAGS=()
 SYSROOT_OK=0
+DEV_CACHE_BASE_TXZ="${HOME}/.cache/vopnsense-dev/base.txz"
+
+# local_base_txz SHA: prints the first local base.txz candidate whose SHA-256
+# is SHA, or fails.
+local_base_txz() {
+  local want="$1" c
+  for c in "${VOP_FREEBSD_BASE_TXZ:-}" "$DEV_CACHE_BASE_TXZ"; do
+    [[ -n "$c" && -f "$c" ]] || continue
+    if [[ "$(sha256sum -- "$c" | cut -d' ' -f1)" == "$want" ]]; then
+      printf '%s\n' "$c"
+      return 0
+    fi
+    say "ignoring $c: SHA-256 differs from the pinned FreeBSD base.txz"
+  done
+  return 1
+}
+
 step_sysroot() {
-  local release url sha dir txz seed="${VOP_FREEBSD_BASE_TXZ:-}"
+  local release url sha dir txz seed
   release="$(bzl_value FREEBSD_RELEASE)"
   url="$(bzl_value FREEBSD_BASE_TXZ_URL)"
   sha="$(bzl_value FREEBSD_BASE_TXZ_SHA256)"
+  if [[ -n "${VOP_FREEBSD_SYSROOT:-}" && -f "${VOP_FREEBSD_SYSROOT}/usr/lib/crt1.o" ]]; then
+    export VOP_FREEBSD_SYSROOT
+    seed="$(local_base_txz "$sha" || true)"
+    [[ -n "$seed" ]] && BAZEL_REPO_FLAGS=("--repo_env=VOP_FREEBSD_BASE_TXZ=$seed")
+    SYSROOT_OK=1
+    record "freebsd sysroot" "PASS (${release}; caller-provided VOP_FREEBSD_SYSROOT, not re-extracted)"
+    return 0
+  fi
   dir="$CACHE_DIR/freebsd-${release}-amd64"
   txz="$dir/base.txz"
   mkdir -p "$dir"
   if [[ ! -f "$txz" ]] || [[ "$(sha256sum -- "$txz" | cut -d' ' -f1)" != "$sha" ]]; then
     rm -f -- "$txz.part"
-    if [[ -n "$seed" && -f "$seed" ]] && [[ "$(sha256sum -- "$seed" | cut -d' ' -f1)" == "$sha" ]]; then
-      say "using local FreeBSD ${release} base.txz from VOP_FREEBSD_BASE_TXZ"
+    if seed="$(local_base_txz "$sha")"; then
+      say "using local FreeBSD ${release} base.txz from $seed"
       cp -- "$seed" "$txz.part"
     elif [[ $OFFLINE -eq 1 ]]; then
       fail_build "freebsd sysroot" "base.txz not cached; --offline"
@@ -630,24 +668,51 @@ step_rust_coverage() {
   fi
 }
 
-# check_vitest_summaries: every coverage-summary.json under ui/ meets the
-# line threshold (the vitest config enforces it too; this is the gate).
+# The coverage summary vitest writes (reportsDirectory of
+# ui/web/vitest.config.ts); build.sh asks for the json-summary reporter.
+readonly VITEST_SUMMARY_DIRS=(ui coverage)
+VITEST_COVERAGE_ARGS=(--coverage.reporter=json-summary --coverage.reporter=text-summary)
+
+# clear_vitest_summaries: remove stale summaries so only this run counts.
+clear_vitest_summaries() {
+  local d
+  for d in "${VITEST_SUMMARY_DIRS[@]}"; do
+    [[ -d "$ROOT/$d" ]] || continue
+    find "$ROOT/$d" -name coverage-summary.json -not -path '*/node_modules/*' -type f -delete 2>/dev/null || true
+  done
+}
+
+# check_vitest_summaries: every coverage-summary.json under ui/ (or coverage/)
+# meets the line threshold. No summary is a failure: the gate must not
+# silently depend on the vitest config alone.
 check_vitest_summaries() {
-  local f pct ok=0 low=""
-  while IFS= read -r -d '' f; do
-    pct="$(grep -oE '"total":[[:space:]]*\{[[:space:]]*"lines":[[:space:]]*\{[^}]*"pct":[[:space:]]*[0-9.]+' "$f" \
-      | grep -oE '[0-9.]+$' | sed -n 1p)"
-    [[ -n "$pct" ]] || continue
-    ok=1
-    if ! awk -v p="$pct" -v m="$COVERAGE_MIN_LINES" 'BEGIN { exit !(p >= m) }'; then
-      low+="${f#"$ROOT"/}=${pct}% "
-    fi
-  done < <(find "$ROOT/ui" "$ROOT/coverage" -name coverage-summary.json -not -path '*/node_modules/*' -print0 2>/dev/null)
+  local f pct ok=0 low="" d dirs=()
+  for d in "${VITEST_SUMMARY_DIRS[@]}"; do
+    [[ -d "$ROOT/$d" ]] && dirs+=("$ROOT/$d")
+  done
+  if [[ ${#dirs[@]} -gt 0 ]]; then
+    while IFS= read -r -d '' f; do
+      pct="$(grep -oE '"total":[[:space:]]*\{[[:space:]]*"lines":[[:space:]]*\{[^}]*"pct":[[:space:]]*[0-9.]+' "$f" \
+        | grep -oE '[0-9.]+$' | sed -n 1p)"
+      if [[ -z "$pct" ]]; then
+        low+="${f#"$ROOT"/}=unreadable "
+        continue
+      fi
+      ok=1
+      if ! awk -v p="$pct" -v m="$COVERAGE_MIN_LINES" 'BEGIN { exit !(p >= m) }'; then
+        low+="${f#"$ROOT"/}=${pct}% "
+      fi
+    done < <(find "${dirs[@]}" -name coverage-summary.json -not -path '*/node_modules/*' -print0 2>/dev/null)
+  fi
   if [[ -n "$low" ]]; then
     printf 'below %s%%: %s\n' "$COVERAGE_MIN_LINES" "$low"
     return 1
   fi
-  [[ $ok -eq 1 ]] || printf 'no coverage-summary.json found (vitest thresholds enforced by the config only)\n'
+  if [[ $ok -eq 0 ]]; then
+    printf 'no coverage-summary.json produced (json-summary reporter missing)\n'
+    return 1
+  fi
+  printf 'lines %s%%\n' "$pct"
   return 0
 }
 
@@ -687,6 +752,10 @@ step_ui() {
     local test_cmd=(pnpm -C "$ROOT" -r --if-present run test) cov_cmd=(pnpm -C "$ROOT" -r --if-present run coverage) msg
     has_root_script test && test_cmd=(pnpm -C "$ROOT" run test)
     has_root_script coverage && cov_cmd=(pnpm -C "$ROOT" run coverage)
+    # The summary reporter feeds check_vitest_summaries (pnpm passes the
+    # extra arguments to the vitest command of the script).
+    cov_cmd+=("${VITEST_COVERAGE_ARGS[@]}")
+    clear_vitest_summaries
     if ! run_logged "$LOG_DIR/pnpm-test.log" "${test_cmd[@]}"; then
       fail_test "$name" "tests failed"
     elif ! run_logged "$LOG_DIR/pnpm-coverage.log" "${cov_cmd[@]}"; then
@@ -738,6 +807,7 @@ step_guest_build() {
 }
 
 NATIVE_BUILT=0
+readonly NATIVE_FEATURES="tauri/custom-protocol"
 step_native() {
   local name="native GUI build (Tauri)"
   if [[ $NO_NATIVE -eq 1 ]]; then
@@ -753,7 +823,11 @@ step_native() {
     return 0
   fi
   local log="$LOG_DIR/cargo-build-native.log"
-  if run_logged "$log" cargo build --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --release -p vopnsense-native; then
+  # tauri/custom-protocol is what `tauri build` enables: without it tauri's
+  # build script sets cfg(dev) and the binary would load build.devUrl instead
+  # of the embedded frontend.
+  if run_logged "$log" cargo build --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --release \
+      -p vopnsense-native --features "$NATIVE_FEATURES"; then
     NATIVE_BUILT=1
     record "$name" "PASS"
   else

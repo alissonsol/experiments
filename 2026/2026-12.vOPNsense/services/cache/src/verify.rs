@@ -24,7 +24,8 @@ pub trait SwapFiles {
     /// Reads up to `max` bytes from the start of swap file `file` in cache
     /// directory `dir`, with the file's size. `Ok(None)` if it does not
     /// exist.
-    fn read_head(&self, dir: i32, file: u32, max: usize) -> std::io::Result<Option<(Vec<u8>, u64)>>;
+    fn read_head(&self, dir: i32, file: u32, max: usize)
+    -> std::io::Result<Option<(Vec<u8>, u64)>>;
 }
 
 /// Squid cache manager access.
@@ -45,19 +46,33 @@ pub struct BatchOutcome {
     pub without_location: u64,
 }
 
-fn evidence_for(files: &dyn SwapFiles, req: &VerifyRequest) -> Result<Option<Evidence>, std::io::Error> {
-    let Some((dir, file)) = req.swap else { return Ok(None) };
+fn evidence_for(
+    files: &dyn SwapFiles,
+    req: &VerifyRequest,
+) -> Result<Option<Evidence>, std::io::Error> {
+    let Some((dir, file)) = req.swap else {
+        return Ok(None);
+    };
     Ok(Some(match files.read_head(dir, file, MAX_HEADER)? {
         None => Evidence::Missing,
         Some((head, file_size)) => match parse(&head) {
-            Ok(meta) => Evidence::SwapFile { body_size: body_size(&meta, &head), meta, file_size },
+            Ok(meta) => Evidence::SwapFile {
+                body_size: body_size(&meta, &head),
+                meta,
+                file_size,
+            },
             // The slot holds something that is not this object.
             Err(_) => Evidence::Missing,
         },
     }))
 }
 
-fn run(inv: &mut Inventory, files: &dyn SwapFiles, reqs: Vec<VerifyRequest>, now: UtcTimestamp) -> BatchOutcome {
+fn run(
+    inv: &mut Inventory,
+    files: &dyn SwapFiles,
+    reqs: Vec<VerifyRequest>,
+    now: UtcTimestamp,
+) -> BatchOutcome {
     let mut out = BatchOutcome::default();
     for req in reqs {
         match evidence_for(files, &req) {
@@ -73,13 +88,21 @@ fn run(inv: &mut Inventory, files: &dyn SwapFiles, reqs: Vec<VerifyRequest>, now
 }
 
 /// Verifies every pending entry from its swap file.
-pub fn verify_pending(inv: &mut Inventory, files: &dyn SwapFiles, now: UtcTimestamp) -> BatchOutcome {
+pub fn verify_pending(
+    inv: &mut Inventory,
+    files: &dyn SwapFiles,
+    now: UtcTimestamp,
+) -> BatchOutcome {
     let reqs = inv.verification_requests();
     run(inv, files, reqs, now)
 }
 
 /// Identifies verified entries whose URL is unknown from the swap header.
-pub fn identify_unknown(inv: &mut Inventory, files: &dyn SwapFiles, now: UtcTimestamp) -> BatchOutcome {
+pub fn identify_unknown(
+    inv: &mut Inventory,
+    files: &dyn SwapFiles,
+    now: UtcTimestamp,
+) -> BatchOutcome {
     let reqs = inv.identification_requests();
     run(inv, files, reqs, now)
 }
@@ -96,7 +119,8 @@ pub fn full_reconcile(
     for item in parse_stream(reader) {
         rec.observe(item);
     }
-    inv.finish_reconciliation(rec, now).map_err(|e| CacheError::Command(e.to_string()))
+    inv.finish_reconciliation(rec, now)
+        .map_err(|e| CacheError::Command(e.to_string()))
 }
 
 #[cfg(test)]
@@ -114,7 +138,10 @@ pub(crate) mod fakes {
 
     impl FakeSwapFiles {
         pub fn put(&self, dir: i32, file: u32, content: Vec<u8>) {
-            self.files.lock().expect("lock").insert((dir, file), content);
+            self.files
+                .lock()
+                .expect("lock")
+                .insert((dir, file), content);
         }
         pub fn remove(&self, dir: i32, file: u32) {
             self.files.lock().expect("lock").remove(&(dir, file));
@@ -122,11 +149,21 @@ pub(crate) mod fakes {
     }
 
     impl SwapFiles for FakeSwapFiles {
-        fn read_head(&self, dir: i32, file: u32, max: usize) -> std::io::Result<Option<(Vec<u8>, u64)>> {
+        fn read_head(
+            &self,
+            dir: i32,
+            file: u32,
+            max: usize,
+        ) -> std::io::Result<Option<(Vec<u8>, u64)>> {
             if *self.fail.lock().expect("lock") {
                 return Err(std::io::Error::other("EIO"));
             }
-            Ok(self.files.lock().expect("lock").get(&(dir, file)).map(|c| (c[..c.len().min(max)].to_vec(), c.len() as u64)))
+            Ok(self
+                .files
+                .lock()
+                .expect("lock")
+                .get(&(dir, file))
+                .map(|c| (c[..c.len().min(max)].to_vec(), c.len() as u64)))
         }
     }
 
@@ -151,12 +188,17 @@ pub(crate) mod fakes {
     impl CacheManager for FakeManager {
         fn objects(&self) -> Result<Box<dyn BufRead + Send>, CacheError> {
             if self.unavailable {
-                return Err(CacheError::Command("squidclient: connection refused".into()));
+                return Err(CacheError::Command(
+                    "squidclient: connection refused".into(),
+                ));
             }
             let bytes = self.dump.clone().into_bytes();
             Ok(match self.fail_after {
                 None => Box::new(std::io::Cursor::new(bytes)),
-                Some(n) => Box::new(std::io::BufReader::new(Truncated(std::io::Cursor::new(bytes), n))),
+                Some(n) => Box::new(std::io::BufReader::new(Truncated(
+                    std::io::Cursor::new(bytes),
+                    n,
+                ))),
             })
         }
     }

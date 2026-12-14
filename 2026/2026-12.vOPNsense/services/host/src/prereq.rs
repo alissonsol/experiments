@@ -224,14 +224,13 @@ pub fn evaluate(i: &PrereqInputs<'_>) -> PrerequisiteReport {
     match i.services {
         Some(s) => {
             if s.libvirt_installed && !s.libvirt_active {
-                let ops = if s.libvirt_unit == "libvirtd.service" {
-                    vec![
-                        PrivOp::ServiceControl { unit: s.libvirt_unit.clone(), action: ServiceAction::Enable },
-                        PrivOp::ServiceControl { unit: s.libvirt_unit.clone(), action: ServiceAction::Restart },
-                    ]
-                } else {
-                    Vec::new()
-                };
+                // `libvirtd.service` or the modular `virtqemud.socket`; both
+                // are on the helper's ServiceControl allowlist.
+                let ops: Vec<PrivOp> = [ServiceAction::Enable, ServiceAction::Restart]
+                    .into_iter()
+                    .map(|action| PrivOp::ServiceControl { unit: s.libvirt_unit.clone(), action })
+                    .filter(|op| op.validate().is_ok())
+                    .collect();
                 conditions.push(Condition {
                     id: "service.libvirt".into(),
                     blocking: true,
@@ -506,7 +505,17 @@ mod tests {
         assert_eq!(r.notes.len(), 2);
         assert!(r.packages.iter().all(|p| p.state == PackageState::Missing));
         let lv = r.conditions.iter().find(|c| c.id == "service.libvirt").unwrap();
-        assert!(lv.remedy_ops.is_empty() && lv.message.contains("virtqemud.socket"));
+        assert!(lv.message.contains("virtqemud.socket"));
+        assert_eq!(
+            lv.remedy_ops,
+            vec![
+                PrivOp::ServiceControl { unit: "virtqemud.socket".into(), action: ServiceAction::Enable },
+                PrivOp::ServiceControl { unit: "virtqemud.socket".into(), action: ServiceAction::Restart },
+            ]
+        );
+        let bogus = ServiceReadiness { libvirt_active: false, libvirt_unit: "not a unit".into(), ..svc.clone() };
+        let r = evaluate(&PrereqInputs { required: &req, installed: None, candidates: None, gate: None, services: Some(&bogus) });
+        assert!(r.conditions.iter().find(|c| c.id == "service.libvirt").unwrap().remedy_ops.is_empty());
         let r = evaluate(&PrereqInputs { required: &req, installed: None, candidates: None, gate: None, services: None });
         assert!(r.notes.iter().any(|n| n.contains("systemd unit state")));
         assert!(r.conditions.is_empty());

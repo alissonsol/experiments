@@ -72,7 +72,7 @@ These files are compiled into the crate with `include_str!`, so Bazel needs them
 1. `config_xml::InterfaceMap::assign(&desired, previous)` sets the interface layout:
    - `wan` = vtnet0, `lan` = vtnet1, `opt1` = mgmt (vtnet2).
    - VLAN networks become `opt2..`. Their keys are stable by tag when `previous` is passed.
-2. Build a `RenderContext { cfg, map, caps, dhcp: caps.dhcp_backend(pref), rules, pppoe_password, webgui_certref, previous_map: None, route_to }`. `route_to` is `&[]` with the rdr IPv6 interception form, or the proxy's route-to rules (`vop_proxy::interception::InterceptionRules::route_to`, copied into `vop_opnsense::RouteToRule`, same fields and serde form) with `Ipv6InterceptForm::RouteToLoopback`.
+2. Build a `RenderContext { cfg, map, caps, dhcp: caps.dhcp_backend(pref), rules, pppoe_password, webgui_certref, previous_map: None }`. Policy-routing rules travel in the merged contract `RuleSet::route_to` (`vop_contracts::pfrules::RouteToRule`, re-exported as `vop_opnsense::RouteToRule`): empty with the rdr IPv6 interception form, the proxy's route-to rules with `Ipv6InterceptForm::RouteToLoopback`. The local route-to type of earlier revisions is gone; `RuleSet::validate` and `firewall::render` validate the rules.
 3. `config_xml::document::render_document(&ctx, &BootstrapIdentity{..})` returns a `Secret<String>` with the full document. The identity provides:
    - the hostname and time zone,
    - the root password hash (`$2y$`/`$2b$`/`$6$`),
@@ -152,10 +152,8 @@ You can read these markers yourself with `first_boot::parse_markers`.
   1. Call `config_xml::render_sections(&ctx)?` with `ctx.previous_map = Some(&applied_map)` to get `RenderedSections`.
   2. Call `.to_config_apply_checked(&applied_fingerprint)` to get the validated `ConfigApply` for `GuestClient::apply_config`.
   3. After a successful apply, persist the new `InterfaceMap` and `rendered.extra_fingerprint()`. Persist the initial document's fingerprint after bootstrap.
-  - Every section is classified against the guest contract when it is rendered: sections on paths for which `vop_contracts::guest::is_owned_xpath` is true go to `owned` and are applied; the rest go to `extra`. When the contract lists `OPNsense/unboundplus`, `gateways`, `staticroutes` and `ppps`, their changes are applied by `to_config_apply_checked` with no change in this crate, and `configctl interface routes configure` is added before `filter reload` whenever `gateways` or `staticroutes` is applied.
-  - `to_config_apply_checked` fails with `ApplyError::Unapplied(xpaths)` only when an `extra` (not contract-owned) section changed. With today's contract these are `OPNsense/unboundplus`, `gateways`, `staticroutes` and `ppps` (see open issues).
-    - Example: adding a VLAN changes Unbound's `active_interface`, so the apply is refused instead of reporting success while the new VLAN gets no DNS.
-    - The controller must block the change or keep it pending and warn. `unapplied_changes(&fp)` lists the paths.
+  - Every section is classified against the guest contract when it is rendered: sections on paths for which `vop_contracts::guest::is_owned_xpath` is true go to `owned` and are applied; the rest go to `extra`. The contract owns `OPNsense/unboundplus`, `gateways`, `staticroutes` and `ppps`, so DNS, gateway, static-route, route-to next-hop and PPPoE changes (for example a new VLAN, which changes Unbound's `active_interface`) are applied by `to_config_apply_checked`. `gateways`, `ppps` and `staticroutes` are always rendered, as empty elements when unused, so switching PPPoE off or removing the last route also clears the guest copy. `configctl interface routes configure` runs before `filter reload`.
+  - `extra` is empty with the current contract. `to_config_apply_checked` fails with `ApplyError::Unapplied(xpaths)` only if a future release needs a section on a path the contract does not own and that section changed. Fingerprints persisted before the contract extension (listing the four paths) do not block an apply.
   - `to_config_apply()` skips this check. Use it only when you have just applied the full document.
 
 ### 6. Firmware updates (UPD-003)
@@ -169,9 +167,9 @@ You can read these markers yourself with `first_boot::parse_markers`.
 - Each `XmlSection.xml` element is named after the last component of its xpath. For example, `interfaces` holds `<interfaces><wan>…`, and `OPNsense/Firewall/Alias` holds `<Alias>…`.
 - `filter/rule` is a `<filter>` element that wraps the ordered `<rule>` items. `nat/rule` is a `<nat>` element that wraps the ordered port-forward `<rule>` items. Every rendered `<rule>` has a `<descr>` that starts with `vop:`. guestd is expected to replace only those rules (see open issues).
 - All vOPNsense filter rules are rendered as floating rules, with `quick` preserved. This keeps group order independent of OPNsense's interface-tab order.
-- `RenderedSections::extra` holds sections that the release needs on paths the guest contract does not own (with today's contract: `gateways`, `ppps`, `staticroutes` and `OPNsense/unboundplus`). The initial document includes them. `to_config_apply_checked` reports runtime changes to them as `ApplyError::Unapplied`; once the contract owns a path its section is in `owned` and applied.
-- Policy routing (`RouteToRule`, IPv6 `RouteToLoopback` interception, FG-04): each rule is rendered as a floating `pass in quick` rule on its protected interface with `<gateway>VOP_RT_<IF>_<4|6></gateway>`, right after the `Quic` group (after the fail-closed blocks, before inter-VLAN exceptions and isolation). `interfaces::render` adds one unmonitored `gateway_item` per distinct next hop (`lo0` / `::1`) to `gateways`. Whether OPNsense 26.7 accepts a gateway on the `lo0` interface is part of FG-04.
-- Loopback infrastructure passes (`RuleGroup::Infrastructure`, destination `RuleEndpoint::Addr` `127.0.0.1` / `::1`, e.g. the proxy's pass rules for redirected traffic) render as ordinary interface-bound `direction in` rules with an `<address>` destination, in group order (golden `firewall_route_to.xml`).
+- `RenderedSections::extra` holds sections that the release needs on paths the guest contract does not own (none with the current contract). The initial document includes them. `to_config_apply_checked` reports runtime changes to them as `ApplyError::Unapplied`.
+- Policy routing (`RuleSet::route_to`, contract `RouteToRule`, IPv6 `RouteToLoopback` interception, FG-04): each rule is rendered as a floating `pass in quick` rule on its protected interface with `<gateway>VOP_RT_<IF>_<4|6></gateway>`, at the position given by `RuleSet::ordered_filter` (right after the `Quic` group: after the fail-closed blocks, before inter-VLAN exceptions and isolation). `interfaces::render` adds one unmonitored `gateway_item` per distinct next hop (`lo0` / `::1`) to `gateways`. Whether OPNsense 26.7 accepts a gateway on the `lo0` interface is part of FG-04.
+- Loopback infrastructure passes (`RuleGroup::Infrastructure`, destination `RuleEndpoint::Addr` `127.0.0.1` / `::1`, e.g. the proxy's pass rules for redirected traffic) render as ordinary interface-bound `direction in` rules with an `<address>` destination, in group order (golden `firewall_route_to.xml`). A pass rule to a loopback destination with an empty interface list is refused (`RenderError::Invalid`): it would float on every interface, WAN included.
 
 ## Interface map (public API)
 
@@ -179,7 +177,7 @@ You can read these markers yourself with `first_boot::parse_markers`.
 
 - `InterfaceMap::assign(&cfg, previous)`: stable assignment (`wan`, `lan`, `opt1` = management, `optN` = VLANs, stable by tag).
 - `wan`, `lan`, `mgmt`: `IfAssignment { key, device }`; `vlans: Vec<VlanAssignment { iface, parent, tag, network }>`; `wan_vlan`.
-- `key_for_network(&cfg, name)`, `device_for_network(&cfg, name)`, `assignment_for_network(&cfg, name)`, `protected_assignments(&cfg)` (LAN first), `protected_keys(&cfg)`, `by_key(key)`.
+- `key_for_network(&cfg, name)`, `device_for_network(&cfg, name)`, `assignment_for_network(&cfg, name)`, `protected_assignments(&cfg)` (LAN first), `protected_keys(&cfg)`, `by_key(key)`, `network_for_interface(&cfg, key_or_device)` (reverse lookup for guest records that name an interface).
 - For `vop_proxy::topology::FirewallTopology`: `wan = map.wan.key`, `wan_device = map.wan.device`, `mgmt = map.mgmt.key`, `mgmt_device = map.mgmt.device`, and one `ProtectedInterface::from_net(net, &a.key, &a.device, ..)` per `protected_assignments` entry.
 - Non-quick rules have no `<quick>` element. This matches how the GUI stores an unchecked box, because legacy code tests the field with `isset()`.
 - Local names (NET-006) depend on the DHCP backend:
@@ -201,7 +199,7 @@ You can read these markers yourself with `first_boot::parse_markers`.
 ## Known gaps and open issues
 
 - **FG-01:** the DVD/installer path is not implemented. Releases without a nano image are flagged with `requires_installer`, and provisioning them fails closed.
-- **Guest contract (BLOCKING for runtime DNS/gateway/route/PPP changes):** `OPNsense/unboundplus`, `gateways`, `staticroutes` and `ppps` are still not in `vop_contracts::guest::OWNED_XPATHS` (shared/contracts, not owned by this crate). This crate is ready: it classifies sections by `is_owned_xpath`, so adding the four paths to the contract (and to guestd's merge) makes `to_config_apply_checked` apply them. Until then runtime changes to them are refused with `ApplyError::Unapplied`.
+- **guestd:** the contract now owns `OPNsense/unboundplus`, `gateways`, `staticroutes` and `ppps`. Every item vop-opnsense renders in the three routing sections carries a `vop:` descr (`gateway_item` `vop:gw:*`, `route` `vop:route:*`, `ppp` `vop:wan-pppoe`; pinned by `interfaces::tests::routing_items_are_vop_tagged`). guestd's `config_merge::merge_mode` should merge them item by item keyed on that prefix (`gateways` -> `gateway_item`, `staticroutes` -> `route` keeping the `version` attribute, `ppps` -> `ppp`), so an apply, including one with an empty element (`<ppps/>`, `<gateways/>`, `<staticroutes version="1.0.0"/>`), removes only `vop:` items and keeps operator-created ones (design 11.4 step 3). Until guestd does so, these paths fall through to `MergeMode::Replace`, which also deletes non-vOPNsense gateways, routes and PPP links.
 - **guestd:** an `interfaces/optN` section whose body is the empty element `<optN/>` must delete that interface.
 - **FG-08:** to confirm on 26.7:
   - `POST /api/core/firmware/set {"mirror": ""}`,

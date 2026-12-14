@@ -8,9 +8,15 @@
 //! * a finding without severity evidence (no vendor severity, no score) is
 //!   **Unassessed**, and so is a component without any successful, recent
 //!   source check: missing evidence is never proof of safety;
-//! * unresolved applicable Critical and unresolved Unassessed findings
-//!   block qualification ([`qualification_gate`]) and, on a live
-//!   installation, raise a critical alert ([`live_alerts`]).
+//! * whether a finding blocks qualification is the shared domain rule
+//!   `vop_domain::versions::Advisory::blocks_qualification_at` (unresolved
+//!   applicable critical or unknown-severity findings, critical or
+//!   unknown-severity findings whose applicability is unassessed, and any
+//!   unresolved finding whose assessment evidence is missing or older than
+//!   the evidence window); [`qualification_gate`] applies it to every
+//!   advisory and adds the per-component source-check evidence; unresolved
+//!   applicable critical findings on a live installation raise a critical
+//!   alert ([`live_alerts`]).
 //!
 //! Sources: [`osv`] (OSV.dev querybatch, names and versions only),
 //! [`ubuntu`] (`pro security-status --format json`), [`opnsense`]
@@ -94,10 +100,6 @@ pub fn severity_class(a: &Advisory) -> SeverityClass {
     }
 }
 
-fn unresolved(a: &Advisory) -> bool {
-    !matches!(a.remediation, RemediationStatus::Resolved | RemediationStatus::Mitigated)
-}
-
 /// Why a finding blocks qualification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,33 +152,23 @@ impl GateResult {
     }
 }
 
-/// Default maximum age of advisory evidence: 7 days.
-pub const DEFAULT_MAX_EVIDENCE_AGE_MS: i64 = 7 * 24 * 3_600_000;
+/// Default maximum age of advisory evidence: 7 days (the shared domain
+/// window).
+pub use vop_domain::versions::DEFAULT_MAX_EVIDENCE_AGE_MS;
 
-/// Returns the blocking reason of one advisory, if any.
+/// Returns the blocking reason of one advisory at `now`, if any.
 ///
-/// The shared domain rule ([`Advisory::blocks_qualification`], used by
-/// `vop_domain::versions::effective_qualification`) is part of this rule:
-/// every advisory it blocks is blocked here as well. On top of it this
-/// crate blocks applicable unresolved findings of unknown severity whose
-/// applicability was assessed, and non-critical findings never assessed.
-pub fn blocking_reason(a: &Advisory) -> Option<BlockingReason> {
-    let own = if a.applicable == Applicability::NotApplicable || !unresolved(a) {
-        None
+/// Whether it blocks is exactly the shared domain rule
+/// [`Advisory::blocks_qualification_at`] (assessment evidence older than
+/// `max_evidence_age_ms` counts as missing); this function only names the
+/// reason: [`BlockingReason::UnresolvedCritical`] for an unresolved
+/// critical finding, [`BlockingReason::Unassessed`] otherwise (unknown
+/// severity, unassessed applicability or missing/stale evidence).
+pub fn blocking_reason(a: &Advisory, now: UtcTimestamp, max_evidence_age_ms: i64) -> Option<BlockingReason> {
+    a.blocks_qualification_at(now, max_evidence_age_ms).then_some(if a.is_critical() && a.is_unresolved() {
+        BlockingReason::UnresolvedCritical
     } else {
-        match severity_class(a) {
-            SeverityClass::Critical => Some(BlockingReason::UnresolvedCritical),
-            SeverityClass::Unassessed => Some(BlockingReason::Unassessed),
-            SeverityClass::NonCritical if a.assessed_at.is_none() => Some(BlockingReason::Unassessed),
-            SeverityClass::NonCritical => None,
-        }
-    };
-    own.or_else(|| {
-        a.blocks_qualification().then_some(if a.is_critical() {
-            BlockingReason::UnresolvedCritical
-        } else {
-            BlockingReason::Unassessed
-        })
+        BlockingReason::Unassessed
     })
 }
 
@@ -205,7 +197,7 @@ pub fn qualification_gate(
     }
     let mut non_blocking = Vec::new();
     for a in advisories {
-        match blocking_reason(a) {
+        match blocking_reason(a, now, max_evidence_age_ms) {
             Some(reason) => blocking.push(BlockingFinding {
                 component: a.component.clone(),
                 advisory_id: Some(a.id.clone()),
@@ -213,7 +205,7 @@ pub fn qualification_gate(
                 remediation: Some(a.remediation),
             }),
             None => {
-                if a.applicable != Applicability::NotApplicable && unresolved(a) {
+                if a.applicable != Applicability::NotApplicable && a.is_unresolved() {
                     non_blocking.push(a.id.clone());
                 }
             }
@@ -235,12 +227,14 @@ pub struct CriticalAlert {
     pub remediation: RemediationStatus,
 }
 
-/// Critical alerts for unresolved applicable critical findings on a live
-/// installation; any alert removes the `qualified` badge.
+/// Critical alerts for unresolved critical findings that are applicable,
+/// or not shown to be inapplicable, on a live installation (blocking under
+/// the domain rule [`Advisory::blocks_qualification`]); any alert removes
+/// the `qualified` badge.
 pub fn live_alerts(advisories: &[Advisory]) -> Vec<CriticalAlert> {
     advisories
         .iter()
-        .filter(|a| blocking_reason(a) == Some(BlockingReason::UnresolvedCritical))
+        .filter(|a| a.is_critical() && a.is_unresolved() && a.blocks_qualification())
         .map(|a| CriticalAlert {
             advisory_id: a.id.clone(),
             component: a.component.clone(),
@@ -329,7 +323,7 @@ mod tests {
             },
             ComponentEvidence { component: "guest:none".into(), version: "1".into(), checked: vec![] },
         ];
-        let advs = vec![
+        let mut advs = vec![
             adv("crit", S::Critical, None, A::Applicable, R::UpdateAvailable),
             adv("crit-na", S::Critical, None, A::NotApplicable, R::Unresolved),
             adv("crit-fixed", S::Low, Some(9.8), A::Applicable, R::Resolved),
@@ -343,6 +337,13 @@ mod tests {
                 a
             },
         ];
+        // Assessed an hour ago (within the evidence window) ...
+        let fresh = UtcTimestamp(now.as_millis() - 3_600_000);
+        advs.iter_mut().filter(|a| a.assessed_at.is_some()).for_each(|a| a.assessed_at = Some(fresh));
+        // ... except one whose "not applicable" assessment is stale.
+        let mut stale = adv("stale-na", S::Low, None, A::NotApplicable, R::Unresolved);
+        stale.assessed_at = Some(UtcTimestamp(now.as_millis() - DEFAULT_MAX_EVIDENCE_AGE_MS - 1));
+        advs.push(stale);
         let g = qualification_gate(&comps, &advs, now, DEFAULT_MAX_EVIDENCE_AGE_MS);
         assert!(!g.passes());
         let ids: Vec<(Option<&str>, BlockingReason)> =
@@ -351,6 +352,7 @@ mod tests {
         assert!(ids.contains(&(Some("crit-unassessed-app"), BlockingReason::UnresolvedCritical)));
         assert!(ids.contains(&(Some("unknown"), BlockingReason::Unassessed)));
         assert!(ids.contains(&(Some("no-time"), BlockingReason::Unassessed)));
+        assert!(ids.contains(&(Some("stale-na"), BlockingReason::Unassessed)), "stale evidence is missing evidence");
         assert!(!ids.iter().any(|(id, _)| matches!(id, Some("crit-na" | "crit-fixed" | "medium" | "mitigated"))));
         let no_ev: Vec<&str> = g
             .blocking
@@ -391,7 +393,10 @@ mod tests {
             UtcTimestamp(99),
         );
         assert_eq!((a.applicable, a.severity, a.cvss, a.assessed_at), (A::NotApplicable, S::Low, Some(3.0), Some(UtcTimestamp(99))));
-        assert_eq!(blocking_reason(&a), None);
+        assert_eq!(blocking_reason(&a, UtcTimestamp(100), DEFAULT_MAX_EVIDENCE_AGE_MS), None);
+        // The same assessment, once older than the evidence window, blocks.
+        let late = UtcTimestamp(100 + DEFAULT_MAX_EVIDENCE_AGE_MS);
+        assert_eq!(blocking_reason(&a, late, DEFAULT_MAX_EVIDENCE_AGE_MS), Some(BlockingReason::Unassessed));
         apply_assessment(
             &mut a,
             &OperatorAssessment { applicable: A::Applicable, severity: Some(S::Unknown), cvss: Some(1.0), remediation: Some(R::Mitigated) },

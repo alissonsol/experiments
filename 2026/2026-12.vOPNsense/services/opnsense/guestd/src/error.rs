@@ -88,7 +88,9 @@ impl GuestdError {
             GuestdError::NotFound(_) => ApiErrorCode::NotFound,
             GuestdError::Sys(SysError::Timeout { .. }) => ApiErrorCode::Timeout,
             GuestdError::Sys(SysError::LockTimeout(_)) => ApiErrorCode::OperationInProgress,
-            GuestdError::Unavailable(_) | GuestdError::Sys(SysError::Peer(_)) => ApiErrorCode::ServiceUnavailable,
+            GuestdError::Unavailable(_) | GuestdError::Sys(SysError::Peer(_) | SysError::NotRunning(_)) => {
+                ApiErrorCode::ServiceUnavailable
+            }
             GuestdError::Conflict(_) => ApiErrorCode::Conflict,
             GuestdError::Command { .. } | GuestdError::Sys(_) | GuestdError::Io { .. } | GuestdError::Parse { .. } => {
                 ApiErrorCode::Internal
@@ -116,6 +118,7 @@ mod tests {
             (GuestdError::Sys(SysError::Timeout { program: "p".into(), secs: 1 }), ApiErrorCode::Timeout.http_status()),
             (GuestdError::Sys(SysError::LockTimeout("x".into())), ApiErrorCode::OperationInProgress.http_status()),
             (GuestdError::Sys(SysError::Peer("x".into())), 503),
+            (GuestdError::Sys(SysError::NotRunning("x".into())), 503),
             (GuestdError::Unavailable("x".into()), 503),
             (GuestdError::Conflict("x".into()), 409),
             (GuestdError::Command { program: "p".into(), detail: "d".into() }, 500),

@@ -5,11 +5,11 @@
 // overlays, forwarding and protection availability, degraded services,
 // alarms, pending approvals, operation progress and stream freshness.
 import { h } from '../dom';
-import { fmtAgo, fmtTs } from '../format';
+import { fmtTs } from '../format';
 import type { StateSnapshot } from '../generated/index';
 import { AVAILABILITY_LABEL, capabilityLabel, POLICY_LABEL, STATE_LABEL } from '../i18n/en';
 import { reactive, type ViewContext } from '../view';
-import { badge, val } from './value';
+import { agoText, badge, val } from './value';
 
 /** Enabled capabilities that are not verified. */
 export function degradedServices(s: StateSnapshot): string[] {
@@ -26,10 +26,9 @@ export function statusBar(ctx: ViewContext, onApprovals: () => void): HTMLElemen
   const { store } = ctx;
   return reactive(
     ctx.scope,
-    () => {
+    (scope) => {
       const snap = store.snapshot.get();
       const conn = store.connection.get();
-      const now = store.clock.get();
       const ops = [...store.operations.get().values()].filter((o) => o.state === 'running' || o.state === 'queued');
       const s = snap.value;
       const live =
@@ -84,7 +83,7 @@ export function statusBar(ctx: ViewContext, onApprovals: () => void): HTMLElemen
             )
           : null,
         live,
-        stale ? h('span', { class: 'muted' }, `last update ${fmtAgo(snap.collectedAt, now) ?? ''}`) : null,
+        stale ? h('span', { class: 'muted' }, agoText(scope, store, snap.collectedAt, (a) => `last update ${a}`)) : null,
       ];
     },
     { class: 'status-bar', role: 'status', 'aria-label': 'Appliance status' },

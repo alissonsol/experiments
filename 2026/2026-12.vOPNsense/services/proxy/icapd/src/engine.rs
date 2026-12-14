@@ -49,7 +49,7 @@ use vop_domain::units::{Bytes, UtcTimestamp};
 
 use crate::clamd::AvScanner;
 use crate::config::IcapdConfig;
-use crate::control::{ControlBackend, ControlError, Fixture, ScanResult, probe_limits};
+use crate::control::{ControlBackend, ControlError, Fixture, ReloadReport, ScanResult, probe_limits};
 use vop_contracts::guest::EffectiveLimits;
 use crate::files::{FileError, JsonFile, load_ca_fp, load_probe_key};
 use crate::icap::chunked::encode_chunk;
@@ -59,7 +59,7 @@ use crate::oversize::{
     BlockReason, block_page, cache_eligible, complete_length, exceeds_late, is_known_oversize, is_known_oversize_range, uninspectable_request,
     uninspectable_response,
 };
-use crate::probe::{ArmStateFile, ProbeAnswer, ProbeInputs};
+use crate::probe::{ArmState, ProbeAnswer, ProbeInputs};
 use crate::quarantine::{NewObject, PayloadReplayer, QuarantineError, QuarantineMeta, QuarantineStore, QuarantineWriter};
 use crate::replay::{FlowLease, FlowObservation, FlowTable, FrameSink, TcpSynth};
 use crate::telemetry::{EventSink, SecurityParams, security_event};
@@ -166,7 +166,7 @@ pub struct Engine {
     clock: Arc<dyn Clock>,
     policy: JsonFile<DropPolicyFile>,
     versions: JsonFile<VerdictVersions>,
-    arms: JsonFile<ArmStateFile>,
+    arms: JsonFile<ArmState>,
     health: Health,
     verified_limits: Mutex<Option<EffectiveLimits>>,
 }
@@ -288,6 +288,62 @@ impl Engine {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Re-reads and validates every state file delivered by guestd
+    /// (`POST /v1/reload` on the control socket, SIGHUP). Missing files are
+    /// not errors; present but invalid ones are listed (key material is
+    /// never included).
+    pub fn reload_files(&self) -> ReloadReport {
+        self.policy.invalidate();
+        self.versions.invalidate();
+        self.arms.invalidate();
+        let mut errors = Vec::new();
+        let missing = |e: &FileError| matches!(e, FileError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
+        let policy_version = match self.policy() {
+            Ok(p) if self.policy.path().exists() => Some(p.version.clone()),
+            Ok(_) => None,
+            Err(e) => {
+                errors.push(e.to_string());
+                None
+            }
+        };
+        let versions = match self.versions.get() {
+            Ok(v) => Some((*v).clone()),
+            Err(e) if missing(&e) => None,
+            Err(e) => {
+                errors.push(e.to_string());
+                None
+            }
+        };
+        if let Err(e) = self.arms.get()
+            && !missing(&e)
+        {
+            errors.push(e.to_string());
+        }
+        let probe_key = match load_probe_key(&self.cfg.paths.probe_key) {
+            Ok(_) => true,
+            Err(e) if missing(&e) => false,
+            Err(e) => {
+                errors.push(e.to_string());
+                false
+            }
+        };
+        let ca_fingerprint = match load_ca_fp(&self.cfg.paths.ca_fingerprint) {
+            Ok(_) => true,
+            Err(e) if missing(&e) => false,
+            Err(e) => {
+                errors.push(e.to_string());
+                false
+            }
+        };
+        let report = ReloadReport { ok: errors.is_empty(), errors, policy_version, versions, probe_key, ca_fingerprint };
+        if report.ok {
+            tracing::info!(policy = ?report.policy_version, versions = report.versions.is_some(), probe_key, ca_fingerprint, "state files reloaded");
+        } else {
+            tracing::warn!(errors = ?report.errors, "state files reloaded with errors");
+        }
+        report
     }
 
     /// True while IPS mode runs without a drop policy file.
@@ -1415,6 +1471,10 @@ impl PayloadReplayer for Engine {
 
 #[async_trait]
 impl ControlBackend for Engine {
+    fn reload(&self) -> ReloadReport {
+        self.reload_files()
+    }
+
     async fn status(&self) -> serde_json::Value {
         let policy = self.policy();
         let versions = self.current_versions();

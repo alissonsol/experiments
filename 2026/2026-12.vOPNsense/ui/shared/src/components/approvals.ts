@@ -1,17 +1,18 @@
 // Requirements: CFG-001, CFG-002, GUI-002
 // Pending approvals (header "Pending approvals" button): approve or deny;
 // disruptive approvals require a typed confirmation of their impact.
+import { CONFIRM } from '../confirmations';
 import { h } from '../dom';
 import { fmtTs, humanize } from '../format';
 import type { Approval } from '../generated/index';
 import { resource } from '../store/resource';
-import { panel, reactive, toolbar, type ViewContext } from '../view';
+import { keyedList, panel, reactive, toolbar, type ViewContext } from '../view';
 import { actionButton } from './action';
 import { confirmDialog, formDialog } from './dialog';
 import { val } from './value';
 
 /** Typed confirmation phrase of disruptive approvals. */
-export const APPROVE_PHRASE = 'APPROVE';
+export const APPROVE_PHRASE = CONFIRM.approve;
 
 /** The approvals panel. */
 export function approvalsPanel(ctx: ViewContext): HTMLElement {
@@ -40,29 +41,34 @@ export function approvalsPanel(ctx: ViewContext): HTMLElement {
         return r.operation_id ? { operation_id: r.operation_id } : r;
       },
     });
-  return panel(
-    'Pending approvals',
-    reactive(ctx.scope, () => {
-      const t = list.current();
-      if (t.value === null) return val(null, t.error ?? 'loading');
-      const pending = t.value.approvals.filter((a) => a.decision === null);
-      if (pending.length === 0) return h('p', { class: 'muted' }, 'No pending approvals.');
-      return h(
-        'ul',
-        { class: 'approvals-list' },
-        pending.map((a) =>
-          h(
-            'li',
-            { class: a.disruptive ? 'disruptive' : undefined },
-            h('strong', null, humanize(a.kind)),
-            a.disruptive ? h('span', { class: 'badge badge-disruptive' }, 'disruptive') : null,
-            h('p', null, a.summary),
-            a.impact ? h('p', { class: 'impact' }, `Impact: ${a.impact}`) : null,
-            h('p', { class: 'muted' }, `Requested ${fmtTs(a.requested_at) ?? ''} by ${a.requested_by?.user ?? 'system'}; expires ${fmtTs(a.expires_at) ?? ''}`),
-            toolbar(decide(a, true), decide(a, false)),
-          ),
-        ),
-      );
-    }),
+  // The list is keyed by approval id: periodic reloads, state invalidations
+  // and clock ticks keep the Approve/Deny buttons (and their pending state)
+  // of unchanged approvals in place, so a decision cannot be submitted twice.
+  const pending = (): readonly Approval[] => (list.data.get()?.approvals ?? []).filter((a) => a.decision === null);
+  const items = keyedList(
+    ctx.scope,
+    pending,
+    (a) => a.id,
+    (a) =>
+      h(
+        'li',
+        { class: a.disruptive ? 'disruptive' : undefined, dataset: { id: a.id } },
+        h('strong', null, humanize(a.kind)),
+        a.disruptive ? h('span', { class: 'badge badge-disruptive' }, 'disruptive') : null,
+        h('p', null, a.summary),
+        a.impact ? h('p', { class: 'impact' }, `Impact: ${a.impact}`) : null,
+        h('p', { class: 'muted' }, `Requested ${fmtTs(a.requested_at) ?? ''} by ${a.requested_by?.user ?? 'system'}; expires ${fmtTs(a.expires_at) ?? ''}`),
+        toolbar(decide(a, true), decide(a, false)),
+      ),
+    { class: 'approvals-list' },
   );
+  const summary = reactive(ctx.scope, () => {
+    const data = list.data.get();
+    if (data === null) {
+      const t = list.state.get();
+      return val(null, t.error ?? 'loading');
+    }
+    return pending().length === 0 ? h('p', { class: 'muted' }, 'No pending approvals.') : null;
+  });
+  return panel('Pending approvals', summary, items);
 }

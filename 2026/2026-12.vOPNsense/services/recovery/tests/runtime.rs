@@ -15,7 +15,7 @@ use vop_domain::UtcTimestamp;
 use vop_domain::policy::{FailurePolicy, ObservedFailure};
 use vop_recovery::health::{LibvirtEvent, VmRunState};
 use vop_recovery::policy::RecoveryPhase;
-use vop_recovery::ports::{FallbackCheck, HostForwardingStatus, PortError, PrivilegedPort};
+use vop_recovery::ports::{FallbackVerifyReport, HostForwardingStatus, PortError, PrivilegedPort};
 use vop_recovery::sys::TokioClock;
 use vop_recovery::sys::fake::FakePorts;
 use vop_recovery::{Clock, Event, ManualClock, Ports, RecoveryEngine, RecoveryEvent, RecoveryRuntime, RuntimeOptions, Stamp};
@@ -180,7 +180,7 @@ impl PrivilegedPort for Hanging {
     async fn fallback_activate(&self, _profile_id: &str) -> Result<(), PortError> {
         std::future::pending().await
     }
-    async fn fallback_verify(&self) -> Result<FallbackCheck, PortError> {
+    async fn fallback_verify(&self) -> Result<FallbackVerifyReport, PortError> {
         std::future::pending().await
     }
     async fn fallback_deactivate(&self) -> Result<Option<Leases>, PortError> {

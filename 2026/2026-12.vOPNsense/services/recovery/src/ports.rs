@@ -12,9 +12,8 @@
 //! result is fed back into the engine as an [`crate::events::ActionResult`].
 
 use async_trait::async_trait;
-use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use vop_contracts::guest::{AliasUpdate, Leases};
+use vop_contracts::guest::{AliasUpdate, Leases, PfKillStates};
 use vop_domain::UtcTimestamp;
 
 use crate::events::RecoveryEvent;
@@ -34,46 +33,62 @@ pub enum PortError {
     Timeout,
 }
 
-/// Host forwarding state as reported by the privileged helper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct HostForwardingStatus {
-    /// The boot-guard bridge table (drop between physical NICs and the
-    /// bridges) is loaded.
-    pub boot_guard_loaded: bool,
-    /// IPv4/IPv6 forwarding is enabled on a vOPNsense bridge.
-    pub bridge_forwarding_enabled: bool,
-    /// The `inet vopnsense_fallback` table is loaded.
-    pub fallback_loaded: bool,
+/// Host forwarding state as reported by the privileged helper
+/// (`PrivOp::HostForwardingStatus`, contract type).
+pub use vop_contracts::privileged::HostForwardingStatus;
+/// Fallback verification report (`PrivOp::FallbackVerify`, contract type;
+/// design 13.3 `≤ t0+30 s` checks).
+pub use vop_contracts::privileged::FallbackVerifyReport;
+use vop_contracts::privileged::{FallbackCheckKind, SysctlReading};
+
+/// A forwarding status in the helper's shape: guard and fallback table
+/// state plus `net.ipv4.ip_forward`, `net.ipv6.conf.all.forwarding` and
+/// the per-bridge IPv4/IPv6 `forwarding` keys all set to
+/// `bridge_forwarding` (for fakes and tests).
+pub fn forwarding_status(boot_guard_loaded: bool, bridge_forwarding: bool, fallback_loaded: bool) -> HostForwardingStatus {
+    let v = if bridge_forwarding { "1" } else { "0" };
+    let forwarding = [
+        "net.ipv4.ip_forward",
+        "net.ipv6.conf.all.forwarding",
+        "net.ipv4.conf.br-wan.forwarding",
+        "net.ipv4.conf.br-lan.forwarding",
+        "net.ipv6.conf.br-wan.forwarding",
+        "net.ipv6.conf.br-lan.forwarding",
+    ]
+    .into_iter()
+    .map(|k| SysctlReading { key: k.to_owned(), value: Some(v.to_owned()) })
+    .collect();
+    HostForwardingStatus { boot_guard_loaded, bridge_table_loaded: true, fallback_loaded, forwarding }
 }
 
-impl HostForwardingStatus {
-    /// True when nothing on the host forwards between protected networks
-    /// and the WAN (fail-closed VM failure, design 13.3).
-    pub fn forwarding_disabled(&self) -> bool {
-        self.boot_guard_loaded && !self.bridge_forwarding_enabled && !self.fallback_loaded
+/// A report with every required check (and the forwarding check) set to
+/// `passed` (for fakes and tests).
+pub fn fallback_report(passed: bool, detail: &str) -> FallbackVerifyReport {
+    let mut checks: Vec<_> = vop_contracts::privileged::REQUIRED_FALLBACK_CHECKS.to_vec();
+    checks.push(FallbackCheckKind::Forwarding);
+    FallbackVerifyReport {
+        checked_at: UtcTimestamp::default(),
+        checks: checks
+            .into_iter()
+            .map(|check| vop_contracts::privileged::FallbackCheckResult { check, passed, detail: detail.to_owned() })
+            .collect(),
     }
 }
 
-/// Fallback verification (design 13.3, `≤ t0+30 s` checks).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct FallbackCheck {
-    /// WAN has an address.
-    pub wan_address: bool,
-    /// Upstream gateway answers.
-    pub upstream_gateway: bool,
-    /// LAN/VLAN gateway addresses present on the host bridges.
-    pub lan_addresses: bool,
-    /// dnsmasq running.
-    pub dnsmasq_running: bool,
-    /// Detail for the operator.
-    pub detail: String,
-}
-
-impl FallbackCheck {
-    /// True if every check passed.
-    pub fn passed(&self) -> bool {
-        self.wan_address && self.upstream_gateway && self.lan_addresses && self.dnsmasq_running
+/// Operator summary of the failed and missing checks of a report.
+pub fn report_failures(r: &FallbackVerifyReport) -> String {
+    let name = |k: FallbackCheckKind| serde_json::to_value(k).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let mut parts: Vec<String> = r
+        .checks
+        .iter()
+        .filter(|c| !c.passed)
+        .map(|c| if c.detail.is_empty() { name(c.check) } else { format!("{}: {}", name(c.check), c.detail) })
+        .collect();
+    parts.extend(r.missing().into_iter().map(|k| format!("{}: not run", name(k))));
+    if parts.is_empty() && !r.passed() {
+        parts.push("duplicate checks".into());
     }
+    parts.join("; ")
 }
 
 /// Result of asking the restart limiter for an attempt.
@@ -95,14 +110,14 @@ pub trait PrivilegedPort: Send + Sync {
     /// `FallbackActivate { profile_id }` (pre-approved by the operator's
     /// fail-open selection).
     async fn fallback_activate(&self, profile_id: &str) -> Result<(), PortError>;
-    /// Runs the fallback verification checks.
-    async fn fallback_verify(&self) -> Result<FallbackCheck, PortError>;
+    /// `FallbackVerify`: runs the fallback verification checks.
+    async fn fallback_verify(&self) -> Result<FallbackVerifyReport, PortError>;
     /// `FallbackDeactivate`; returns the dnsmasq leases to copy to the
     /// guest, if any.
     async fn fallback_deactivate(&self) -> Result<Option<Leases>, PortError>;
     /// `NftApply { table, ruleset }` (atomic).
     async fn nft_apply(&self, table: &str, ruleset: &str) -> Result<(), PortError>;
-    /// Reads the host forwarding state.
+    /// `HostForwardingStatus`: reads the host forwarding state.
     async fn host_forwarding_status(&self) -> Result<HostForwardingStatus, PortError>;
 }
 
@@ -111,8 +126,10 @@ pub trait PrivilegedPort: Send + Sync {
 pub trait GuestPort: Send + Sync {
     /// `PUT /v1/aliases/{name}`.
     async fn update_alias(&self, update: &AliasUpdate) -> Result<(), PortError>;
-    /// Kills pf states whose source is one of `sources` (`pfctl -k`).
-    async fn kill_states(&self, sources: &[IpNet]) -> Result<(), PortError>;
+    /// `POST /v1/pf/kill-states`: kills pf states whose source is one of
+    /// the request's entries (`pfctl -k`); returns the number killed. The
+    /// request has passed [`PfKillStates::validate`].
+    async fn kill_states(&self, request: &PfKillStates) -> Result<u64, PortError>;
     /// `POST /v1/leases/import`.
     async fn import_leases(&self, leases: &Leases) -> Result<(), PortError>;
     /// Enables or disables cache admission (`cache deny all` through a
@@ -164,22 +181,31 @@ mod tests {
 
     #[test]
     fn forwarding_disabled_requires_guard_and_no_forwarding() {
-        let mut s = HostForwardingStatus { boot_guard_loaded: true, ..Default::default() };
-        assert!(s.forwarding_disabled());
-        s.bridge_forwarding_enabled = true;
-        assert!(!s.forwarding_disabled());
-        s.bridge_forwarding_enabled = false;
-        s.fallback_loaded = true;
-        assert!(!s.forwarding_disabled());
-        assert!(!HostForwardingStatus::default().forwarding_disabled());
+        let s = forwarding_status(true, false, false);
+        assert!(s.forwarding_disabled() && !s.forwarding_unknown());
+        assert!(!forwarding_status(true, true, false).forwarding_disabled());
+        assert!(!forwarding_status(true, false, true).forwarding_disabled());
+        assert!(!forwarding_status(false, false, false).forwarding_disabled());
+        assert!(!HostForwardingStatus::default().forwarding_disabled(), "unknown forwarding is not disabled");
     }
 
     #[test]
-    fn fallback_check() {
-        let mut c = FallbackCheck { wan_address: true, upstream_gateway: true, lan_addresses: true, dnsmasq_running: true, detail: String::new() };
-        assert!(c.passed());
-        c.dnsmasq_running = false;
-        assert!(!c.passed());
+    fn fallback_report_summary() {
+        let ok = fallback_report(true, "");
+        assert!(ok.passed());
+        assert_eq!(report_failures(&ok), "");
+        let bad = fallback_report(false, "no upstream");
+        assert!(!bad.passed());
+        assert!(report_failures(&bad).contains("upstream_gateway: no upstream"));
+        let mut partial = fallback_report(true, "");
+        partial.checks.retain(|c| c.check != FallbackCheckKind::DnsmasqRunning);
+        assert_eq!(report_failures(&partial), "dnsmasq_running: not run");
+        let mut dup = fallback_report(true, "");
+        dup.checks.push(dup.checks[0].clone());
+        assert_eq!(report_failures(&dup), "duplicate checks");
+        let mut silent = fallback_report(true, "");
+        silent.checks[0].passed = false;
+        assert_eq!(report_failures(&silent), "wan_address");
         assert_eq!(PortError::Timeout.to_string(), "timed out");
         assert_eq!(PortError::Failed("x".into()).to_string(), "operation failed: x");
         assert_eq!(PortError::Unavailable("y".into()).to_string(), "unavailable: y");

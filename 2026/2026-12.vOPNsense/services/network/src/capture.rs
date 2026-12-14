@@ -302,7 +302,9 @@ mod tests {
         assert!(ops.iter().all(|o| o.validate().is_ok()), "{ops:#?}");
         assert!(ops.contains(&PrivOp::RestoreHostNetwork { capture_id: "cap-1".into() }));
         assert_eq!(ops.iter().filter(|o| matches!(o, PrivOp::NftApply { .. })).count(), 3);
-        assert_eq!(ops.iter().filter(|o| matches!(o, PrivOp::SetSysctl { .. })).count(), 1);
+        // Both captured keys are on the helper allowlist (`all.forwarding`
+        // since the IPv6 fallback routing extension).
+        assert_eq!(ops.iter().filter(|o| matches!(o, PrivOp::SetSysctl { .. })).count(), 2);
         assert!(p.disclosures[0].contains("cables"));
         let RestoreStep::RemoveFiles { paths } = &p.steps[5] else { panic!("remove files") };
         assert_eq!(paths.len(), 9);

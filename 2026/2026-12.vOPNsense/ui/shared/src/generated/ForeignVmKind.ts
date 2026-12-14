@@ -3,4 +3,4 @@
 /**
  * Foreign hypervisor kind (VM-002).
  */
-export type ForeignVmKind = "libvirt" | "virtualbox" | "vmware" | "lxd" | "multipass";
+export type ForeignVmKind = "libvirt" | "virtualbox" | "vmware" | "lxd" | "multipass" | "incus";

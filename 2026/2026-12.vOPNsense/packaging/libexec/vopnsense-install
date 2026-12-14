@@ -14,16 +14,19 @@
 #
 #   * verifies the release manifest (SHA256SUMS: every file listed and
 #     matching, no symlinks, nothing unlisted);
-#   * copies the release to /opt/vopnsense/releases/<id> and points
-#     /opt/vopnsense/current at it;
+#   * copies and verifies the release into /opt/vopnsense/releases/<id>
+#     (an identical, verifying copy of the same id is kept as is);
 #   * installs the systemd units, sysusers.d, tmpfiles.d, polkit action and
 #     rules, and the desktop entry; creates the accounts and directories;
-#   * prepares the runtime root (marker), writes /etc/vopnsense/install.toml,
-#     the approval key and the encrypted master credential
-#     (systemd-creds encrypt --with-key=auto);
-#   * adds the invoking operator (PKEXEC_UID) to vopnsense-admin;
+#   * creates the approval key and the encrypted master credential
+#     (systemd-creds encrypt --with-key=auto), prepares the runtime root
+#     (marker) and adds the invoking operator (PKEXEC_UID) to vopnsense-admin;
 #   * enables vopnsense-boot-guard.service, vopnsense-privileged.socket and
-#     vopnsensed.service.
+#     vopnsensed.service;
+#   * only then, as the last steps, points /opt/vopnsense/current at the new
+#     release, writes /etc/vopnsense/install.toml and (re)starts the units.
+#     A failure in any earlier step leaves `current` and install.toml on the
+#     previous release.
 #
 # After the verified copy in /opt/vopnsense/releases/<id> exists, an installer
 # that differs from the copy's libexec/vopnsense-install hands off to that
@@ -42,6 +45,7 @@
 # untested build without --allow-untested, uninstall while the network is
 # still activated without --keep-network-guard).
 set -euo pipefail
+shopt -s inherit_errexit
 umask 022
 
 readonly EX_USAGE=64
@@ -105,8 +109,12 @@ as root through pkexec (polkit action com.vopnsense.install).
   --keep-network-guard With --uninstall while the network is activated: remove
                        everything else but keep the boot guard unit and its
                        nftables file, so bridged forwarding through the
-                       physical NICs stays blocked (fail-closed) until
-                       deactivate-and-restore. Never lifts the guard.
+                       physical NICs stays blocked (fail-closed). Never lifts
+                       the guard. The controller and helper are removed too,
+                       so lifting the guard later REQUIRES REINSTALLING
+                       (scripts/host/install-service.sh; the runtime root is
+                       taken from install.toml.removed) and then running
+                       deactivate-and-restore.
   --dry-run            Do not run privileged commands; record them instead.
   --root DIR           With --dry-run: install below DIR instead of /.
   -h, --help           Show this help.
@@ -179,12 +187,15 @@ parse_args() {
 # Privilege boundary: privileged commands run only here.
 # ---------------------------------------------------------------------------
 PLAN_FILE=""
+# Set while commands run inside a directory with cwd-relative paths ("."),
+# so the dry-run plan names the directory.
+PRIV_IN=""
 
 # priv CMD...: run a privileged system command (or record it in dry-run).
 priv() {
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '%s\n' "$*" >> "$PLAN_FILE"
-    log "dry-run: $*"
+    printf '%s%s\n' "${PRIV_IN:+[in $PRIV_IN] }" "$*" >> "$PLAN_FILE"
+    log "dry-run: ${PRIV_IN:+[in $PRIV_IN] }$*"
     return 0
   fi
   "$@"
@@ -261,6 +272,19 @@ verify_release() {
   done
 }
 
+# The project tree a build release came from (DAT-001: the runtime root must
+# not be inside it). A build release is <project>/dist/releases/<id>; after a
+# handoff the installed copy's installer inherits it from the first one.
+PROJECT_DIR="${VOP_INSTALL_PROJECT_DIR:-}"
+resolve_project_dir() {
+  local parent grand
+  parent="$(dirname -- "$RELEASE")"
+  grand="$(dirname -- "$parent")"
+  if [[ "$(basename -- "$parent")" == "releases" && "$(basename -- "$grand")" == "dist" ]]; then
+    PROJECT_DIR="$(dirname -- "$grand")"
+  fi
+}
+
 resolve_release() {
   if [[ -z "$RELEASE" ]]; then
     RELEASE="$SELF_DIR/.."
@@ -271,6 +295,7 @@ resolve_release() {
   [[ "$RELEASE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] \
     || die "$EX_USAGE" "release directory name '$RELEASE_ID' is not a valid release id"
   verify_release "$RELEASE"
+  resolve_project_dir
   if [[ -f "$RELEASE/BUILD_INFO" ]] && grep -q '"tests":"skipped"' "$RELEASE/BUILD_INFO"; then
     if [[ $ALLOW_UNTESTED -eq 1 ]]; then
       log "WARNING: release $RELEASE_ID was built with --skip-tests; installing it because --allow-untested was given"
@@ -284,7 +309,9 @@ resolve_release() {
 # ---------------------------------------------------------------------------
 # File installation helpers
 # ---------------------------------------------------------------------------
-# put SRC DST MODE OWNER:GROUP: install one file atomically.
+# put SRC DST MODE OWNER:GROUP: install one file atomically. Targets are in
+# root-owned system directories only (never the runtime root, see
+# prepare_runtime_root); chown -h never follows a symlink.
 put() {
   local src="$1" dst="$2" mode="$3" owner="$4" target tmp
   target="$(p "$dst")"
@@ -293,7 +320,7 @@ put() {
   cat -- "$src" > "$tmp"
   chmod "$mode" -- "$tmp"
   mv -f -- "$tmp" "$target"
-  priv chown -- "$owner" "$target"
+  priv chown -h -- "$owner" "$target"
 }
 
 # write_file DST MODE OWNER:GROUP < content
@@ -306,7 +333,7 @@ write_file() {
   cat > "$tmp"
   chmod "$mode" -- "$tmp"
   mv -f -- "$tmp" "$target"
-  priv chown -- "$owner" "$target"
+  priv chown -h -- "$owner" "$target"
 }
 
 utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
@@ -314,29 +341,55 @@ utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 # ---------------------------------------------------------------------------
 # Install steps
 # ---------------------------------------------------------------------------
+# release_verifies DIR: verify_release without exiting (for an existing copy).
+release_verifies() { ( verify_release "$1" ) >/dev/null 2>&1; }
+
+# copy_release: copy and verify the release into releases/<id>. Does not
+# switch `current` (switch_current runs last). An existing copy of the same id
+# that verifies against an identical manifest is kept, so a reinstall never
+# deletes the directory a running service executes from.
 copy_release() {
-  local releases target partial
+  local releases target partial old
   releases="$(p "$OPT_DIR/releases")"
   target="$releases/$RELEASE_ID"
   mkdir -p -- "$releases"
   if [[ "$RELEASE" == "$target" ]]; then
     log "release already in place at $OPT_DIR/releases/$RELEASE_ID"
+    return 0
+  fi
+  if [[ -d "$target" && ! -L "$target" ]] && cmp -s -- "$RELEASE/SHA256SUMS" "$target/SHA256SUMS" \
+      && release_verifies "$target"; then
+    log "release $RELEASE_ID is already installed and verifies; kept"
+    return 0
+  fi
+  partial="$releases/.$RELEASE_ID.partial.$$"
+  rm -rf -- "$partial"
+  cp -R --no-preserve=ownership -- "$RELEASE" "$partial"
+  # Same modes as the helper's InstallRelease: bin/ and libexec/ 0755.
+  find "$partial" -type d -exec chmod 0755 {} +
+  find "$partial" -type f -exec chmod 0644 {} +
+  find "$partial/bin" "$partial/libexec" -type f -exec chmod 0755 {} +
+  verify_release "$partial"
+  priv chown -R --no-dereference -- root:root "$partial"
+  if [[ -e "$target" || -L "$target" ]]; then
+    # Same id, different content: swap, then delete the old copy (running
+    # processes keep their open files).
+    old="$releases/.$RELEASE_ID.old.$$"
+    mv -T -- "$target" "$old"
+    mv -T -- "$partial" "$target"
+    rm -rf -- "$old"
   else
-    partial="$releases/.$RELEASE_ID.partial.$$"
-    rm -rf -- "$partial"
-    cp -R --no-preserve=ownership -- "$RELEASE" "$partial"
-    # Same modes as the helper's InstallRelease: bin/ and libexec/ 0755.
-    find "$partial" -type d -exec chmod 0755 {} +
-    find "$partial" -type f -exec chmod 0644 {} +
-    find "$partial/bin" "$partial/libexec" -type f -exec chmod 0755 {} +
-    verify_release "$partial"
-    priv chown -R --no-dereference -- root:root "$partial"
-    rm -rf -- "$target"
     mv -T -- "$partial" "$target"
   fi
+  log "copied and verified release $OPT_DIR/releases/$RELEASE_ID"
+}
+
+# switch_current: point /opt/vopnsense/current at the new release (atomic
+# rename). Runs after units, accounts, keys and the runtime root are in place.
+switch_current() {
   ln -sfn -- "releases/$RELEASE_ID" "$(p "$OPT_DIR/current.tmp")"
   mv -T -- "$(p "$OPT_DIR/current.tmp")" "$(p "$OPT_DIR/current")"
-  log "installed release $OPT_DIR/releases/$RELEASE_ID (current)"
+  log "$OPT_DIR/current -> releases/$RELEASE_ID"
 }
 
 # handoff_if_newer: when the verified copy's installer differs from this one
@@ -356,6 +409,7 @@ handoff_if_newer() {
   [[ $ALLOW_UNTESTED -eq 1 ]] && args+=(--allow-untested)
   log "handing off to the installer of release $RELEASE_ID ($OPT_DIR/releases/$RELEASE_ID/libexec/vopnsense-install)"
   export VOP_INSTALL_HANDOFF=1
+  export VOP_INSTALL_PROJECT_DIR="$PROJECT_DIR"
   exec "$copy" "${args[@]}"
 }
 
@@ -438,11 +492,15 @@ toml_value() {
 # validate_runtime_root PATH: shape checks only (the controller validated the
 # filesystem type and free space in Initial Configuration).
 validate_runtime_root() {
-  local rr="$1" home
+  local rr="$1"
   [[ "$rr" == /* ]] || die "$EX_USAGE" "runtime root must be an absolute path: $rr"
   [[ "$rr" =~ ^(/[A-Za-z0-9._-]+)+$ ]] \
     || die "$EX_USAGE" "runtime root may contain only letters, digits, '.', '_', '-' and '/': $rr"
   [[ "/$rr/" != *"/../"* && "/$rr/" != *"/./"* ]] || die "$EX_USAGE" "runtime root must be a normalized path: $rr"
+  # DAT-001: never inside the project tree the build came from.
+  if [[ -n "$PROJECT_DIR" && ( "$rr" == "$PROJECT_DIR" || "$rr" == "$PROJECT_DIR/"* ) ]]; then
+    die "$EX_USAGE" "runtime root $rr must not be inside the project tree ($PROJECT_DIR)"
+  fi
   case "$rr" in
     /bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/run|/run/*|\
     /sbin|/sbin/*|/sys|/sys/*|/tmp|/tmp/*|/usr|/usr/*|/var/tmp|/var/tmp/*|/opt/vopnsense|/opt/vopnsense/*|\
@@ -450,49 +508,84 @@ validate_runtime_root() {
       die "$EX_USAGE" "runtime root $rr is inside a system or vOPNsense-managed directory" ;;
     *) ;;
   esac
-  if [[ -n "$OPERATOR_USER" ]]; then
-    home="$(getent passwd "$OPERATOR_USER" | cut -d: -f6)"
-    if [[ -n "$home" && ( "$rr" == "$home/git" || "$rr" == "$home/git/"* ) ]]; then
-      die "$EX_USAGE" "runtime root must not be inside the project tree ($home/git)"
-    fi
-  fi
 }
 
+# The runtime root from a previous install: install.toml, or the
+# install.toml.removed an earlier --uninstall left behind.
+previous_runtime_root() {
+  local toml
+  for toml in "$(p "$INSTALL_TOML")" "$(p "$INSTALL_TOML").removed"; do
+    if [[ -f "$toml" && ! -L "$toml" ]]; then
+      toml_value "$toml" runtime_root
+      return 0
+    fi
+  done
+  return 0
+}
+
+# dir_id PATH: device:inode of PATH itself (lstat), empty if absent.
+dir_id() { stat -c '%d:%i' -- "$1" 2>/dev/null || true; }
+
 RUNTIME_UUID=""
+# prepare_runtime_root: create or adopt the runtime root and write its marker.
+#
+# The directory may be an existing (empty) directory owned by an unprivileged
+# user, whose parent that user may also control. To rule out symlink races,
+# every change runs with the directory as the working directory of a subshell
+# (verified to be the lstat'ed directory by device and inode), using only
+# cwd-relative paths: first the directory is taken over (root:root 0700), so
+# nobody else can create or swap entries in it, then the marker is written,
+# and only at the end is it handed to vopnsense:vopnsense 0750. No path that
+# an unprivileged user can rename is ever followed by chown or chmod.
 prepare_runtime_root() {
-  local toml rr dir marker
-  toml="$(p "$INSTALL_TOML")"
+  local rr dir id before
   rr="$RUNTIME_ROOT"
-  if [[ -z "$rr" && -f "$toml" ]]; then
-    rr="$(toml_value "$toml" runtime_root)"
-    log "reusing runtime root $rr from $INSTALL_TOML"
+  if [[ -z "$rr" ]]; then
+    rr="$(previous_runtime_root)"
+    [[ -z "$rr" ]] || log "reusing runtime root $rr from the previous installation ($INSTALL_TOML)"
   fi
   [[ -n "$rr" ]] || die "$EX_CONFIG" "no runtime root: pass --runtime-root (chosen in Initial Configuration)"
   validate_runtime_root "$rr"
   RUNTIME_ROOT="$rr"
   dir="$(p "$rr")"
-  marker="$dir/$MARKER_FILE"
   if [[ -L "$dir" ]]; then
     die "$EX_SOFTWARE" "runtime root $rr is a symlink"
   fi
-  if [[ -f "$marker" ]]; then
-    RUNTIME_UUID="$(sed -n 's/.*"uuid"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F-]\{36\}\)".*/\1/p' "$marker" | sed -n 1p)"
-    [[ -n "$RUNTIME_UUID" ]] || die "$EX_SOFTWARE" "runtime root marker $rr/$MARKER_FILE is unreadable"
-    log "runtime root $rr has marker $RUNTIME_UUID"
-  else
-    if [[ -e "$dir" ]]; then
-      [[ -d "$dir" ]] || die "$EX_SOFTWARE" "runtime root $rr exists and is not a directory"
-      [[ -z "$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit)" ]] \
-        || die "$EX_SOFTWARE" "runtime root $rr is not empty and has no $MARKER_FILE marker; refusing to adopt it"
-    fi
-    mkdir -p -- "$dir"
-    RUNTIME_UUID="$(tr -d '\n' < /proc/sys/kernel/random/uuid)"
-    printf '{"uuid":"%s","created":"%s","schema":1}\n' "$RUNTIME_UUID" "$(utc_now)" \
-      | write_file "$rr/$MARKER_FILE" 0640 vopnsense:vopnsense
-    log "runtime root $rr created with marker $RUNTIME_UUID"
+  if [[ ! -e "$dir" ]]; then
+    mkdir -p -- "$(dirname -- "$dir")"
+    mkdir -m 0700 -- "$dir" || die "$EX_SOFTWARE" "cannot create runtime root $rr"
   fi
-  chmod 0750 -- "$dir"
-  priv chown --no-dereference -- vopnsense:vopnsense "$dir"
+  [[ -d "$dir" && ! -L "$dir" ]] || die "$EX_SOFTWARE" "runtime root $rr exists and is not a directory"
+  before="$(dir_id "$dir")"
+  [[ -n "$before" ]] || die "$EX_SOFTWARE" "cannot stat runtime root $rr"
+  RUNTIME_UUID="$(
+    cd -P -- "$dir" || exit "$EX_SOFTWARE"
+    [[ "$(dir_id .)" == "$before" ]] || die "$EX_SOFTWARE" "runtime root $rr changed while it was being prepared"
+    PRIV_IN="$rr"
+    priv chown -h -- root:root .
+    chmod 0700 .
+    if [[ -f "$MARKER_FILE" && ! -L "$MARKER_FILE" ]]; then
+      id="$(sed -n 's/.*"uuid"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F-]\{36\}\)".*/\1/p' "$MARKER_FILE" | sed -n 1p)"
+      [[ -n "$id" ]] || die "$EX_SOFTWARE" "runtime root marker $rr/$MARKER_FILE is unreadable"
+      log "runtime root $rr has marker $id"
+    else
+      if [[ -n "$(find . -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+        die "$EX_SOFTWARE" "runtime root $rr is not empty and has no $MARKER_FILE marker; refusing to adopt it"
+      fi
+      id="$(tr -d '\n' < /proc/sys/kernel/random/uuid)"
+      local tmp
+      tmp="$(mktemp -- "./$MARKER_FILE.XXXXXX")"
+      printf '{"uuid":"%s","created":"%s","schema":1}\n' "$id" "$(utc_now)" > "$tmp"
+      chmod 0640 -- "$tmp"
+      priv chown -h -- vopnsense:vopnsense "$tmp"
+      mv -f -- "$tmp" "$MARKER_FILE"
+      log "runtime root $rr created with marker $id"
+    fi
+    priv chown -h -- vopnsense:vopnsense .
+    chmod 0750 .
+    printf '%s\n' "$id"
+  )" || exit $?
+  [[ "$RUNTIME_UUID" =~ ^[0-9a-fA-F-]{36}$ ]] || die "$EX_SOFTWARE" "runtime root $rr: no marker UUID"
   # Sandbox drop-ins: both services may write the runtime root.
   local svc
   for svc in vopnsensed.service vopnsense-privileged.service; do
@@ -502,13 +595,14 @@ prepare_runtime_root() {
 }
 
 write_install_toml() {
-  write_file "$INSTALL_TOML" 0640 root:vopnsense <<EOF
+  write_file "$INSTALL_TOML" 0640 root:vopnsense <<TOML
 schema = 1
 runtime_root = "$RUNTIME_ROOT"
 runtime_root_uuid = "$RUNTIME_UUID"
 release_path = "$OPT_DIR/releases/$RELEASE_ID"
 installed_at = "$(utc_now)"
-EOF
+TOML
+  rm -f -- "$(p "$INSTALL_TOML").removed"
   log "wrote $INSTALL_TOML"
 }
 
@@ -523,6 +617,10 @@ add_operator() {
 enable_units() {
   priv systemctl daemon-reload
   priv systemctl enable "${ENABLE_UNITS[@]}"
+}
+
+# start_units: the last step, after `current` and install.toml are switched.
+start_units() {
   priv systemctl restart vopnsense-privileged.socket
   if [[ $START -eq 1 ]]; then
     priv systemctl start vopnsensed.service
@@ -531,6 +629,10 @@ enable_units() {
   fi
 }
 
+# Order (design 4.3): nothing the running service depends on changes until
+# the new release is verified and every integration file, account, key and
+# the runtime root are in place; `current`, install.toml and the unit
+# (re)start come last.
 do_install() {
   resolve_release
   resolve_operator
@@ -540,9 +642,11 @@ do_install() {
   create_accounts_and_dirs
   create_keys
   prepare_runtime_root
-  write_install_toml
   add_operator
   enable_units
+  switch_current
+  write_install_toml
+  start_units
   log "installation of release $RELEASE_ID complete"
 }
 
@@ -562,6 +666,7 @@ do_uninstall() {
     fi
     keep=(vopnsense-boot-guard.service)
     log "keeping vopnsense-boot-guard.service and $BOOT_GUARD_NFT: bridged forwarding through the physical NICs stays blocked (fail-closed) until deactivate-and-restore"
+    log "to lift the guard later: reinstall (scripts/host/install-service.sh reuses the runtime root from install.toml.removed), then run deactivate-and-restore"
   else
     disable+=(vopnsense-boot-guard.service)
   fi

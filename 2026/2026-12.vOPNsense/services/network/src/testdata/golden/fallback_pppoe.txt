@@ -63,7 +63,15 @@
       "value": "1"
     },
     {
+      "key": "net.ipv6.conf.br-wan.force_forwarding",
+      "value": "1"
+    },
+    {
       "key": "net.ipv6.conf.br-wan.7.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-wan.7.force_forwarding",
       "value": "1"
     },
     {
@@ -71,12 +79,42 @@
       "value": "1"
     },
     {
+      "key": "net.ipv6.conf.br-lan.force_forwarding",
+      "value": "1"
+    },
+    {
       "key": "net.ipv6.conf.br-lan.20.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.20.force_forwarding",
       "value": "1"
     },
     {
       "key": "net.ipv6.conf.br-lan.30.forwarding",
       "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.30.force_forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.all.forwarding",
+      "value": "1"
+    }
+  ],
+  "networks": [
+    {
+      "iface": "br-lan",
+      "name": "LAN"
+    },
+    {
+      "iface": "br-lan.20",
+      "name": "IoT"
+    },
+    {
+      "iface": "br-lan.30",
+      "name": "Guest"
     }
   ]
 }
@@ -465,10 +503,16 @@ Token=::1
       "keys": [
         "net.ipv4.ip_forward",
         "net.ipv6.conf.br-wan.forwarding",
+        "net.ipv6.conf.br-wan.force_forwarding",
         "net.ipv6.conf.br-wan.7.forwarding",
+        "net.ipv6.conf.br-wan.7.force_forwarding",
         "net.ipv6.conf.br-lan.forwarding",
+        "net.ipv6.conf.br-lan.force_forwarding",
         "net.ipv6.conf.br-lan.20.forwarding",
-        "net.ipv6.conf.br-lan.30.forwarding"
+        "net.ipv6.conf.br-lan.20.force_forwarding",
+        "net.ipv6.conf.br-lan.30.forwarding",
+        "net.ipv6.conf.br-lan.30.force_forwarding",
+        "net.ipv6.conf.all.forwarding"
       ],
       "step": "capture_sysctls"
     },
@@ -574,7 +618,15 @@ Token=::1
           "value": "1"
         },
         {
+          "key": "net.ipv6.conf.br-wan.force_forwarding",
+          "value": "1"
+        },
+        {
           "key": "net.ipv6.conf.br-wan.7.forwarding",
+          "value": "1"
+        },
+        {
+          "key": "net.ipv6.conf.br-wan.7.force_forwarding",
           "value": "1"
         },
         {
@@ -582,11 +634,27 @@ Token=::1
           "value": "1"
         },
         {
+          "key": "net.ipv6.conf.br-lan.force_forwarding",
+          "value": "1"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.20.forwarding",
           "value": "1"
         },
         {
+          "key": "net.ipv6.conf.br-lan.20.force_forwarding",
+          "value": "1"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.30.forwarding",
+          "value": "1"
+        },
+        {
+          "key": "net.ipv6.conf.br-lan.30.force_forwarding",
+          "value": "1"
+        },
+        {
+          "key": "net.ipv6.conf.all.forwarding",
           "value": "1"
         }
       ],
@@ -645,7 +713,7 @@ Token=::1
     "networkd/90-vopnsense-fallback-br-wan.7.network": "60d2c8a6e4d4c1b7dcaf509a53638cca2c877a668cc0ac4e532ddbf35ffbe99f",
     "networkd/90-vopnsense-fallback-vop-ppp0.network": "5d6f9a14f19f41fd9ce83c060d6fcdaad69e76c784f34ebcb00e1930445dc5fd",
     "nftables.nft": "f050f955a7a59a415a566aacb0f89a18a7752e9cbe1da42940c157db09161c01",
-    "profile.json": "db1bf2a05cb12b8ebe78e8606607735a97b0df801fba65a3ab06217a0b6a2e66"
+    "profile.json": "c807990ab7c11bc131be356f92421bed5c273c9665df9660d8c5253d69c8da0e"
   },
   "deactivation": [
     {
@@ -716,7 +784,19 @@ Token=::1
     {
       "defaults": [
         {
+          "key": "net.ipv6.conf.all.forwarding",
+          "value": "0"
+        },
+        {
+          "key": "net.ipv6.conf.br-lan.30.force_forwarding",
+          "value": "0"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.30.forwarding",
+          "value": "0"
+        },
+        {
+          "key": "net.ipv6.conf.br-lan.20.force_forwarding",
           "value": "0"
         },
         {
@@ -724,11 +804,23 @@ Token=::1
           "value": "0"
         },
         {
+          "key": "net.ipv6.conf.br-lan.force_forwarding",
+          "value": "0"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.forwarding",
           "value": "0"
         },
         {
+          "key": "net.ipv6.conf.br-wan.7.force_forwarding",
+          "value": "0"
+        },
+        {
           "key": "net.ipv6.conf.br-wan.7.forwarding",
+          "value": "0"
+        },
+        {
+          "key": "net.ipv6.conf.br-wan.force_forwarding",
           "value": "0"
         },
         {
@@ -748,8 +840,6 @@ Token=::1
     "explicit-proxy clients may be unavailable until the proxy returns (Q89-A)",
     "existing connections may reset on entry and exit",
     "tracked IPv6 prefixes use ::1 as the fallback gateway address; the router link-local address (EUI-64 of the guest MAC) is preserved",
-    "IPv6 forwarding requires net.ipv6.conf.all.forwarding (or the per-interface force_forwarding), which the privileged sysctl allowlist lacks; IPv6 is not routed in fail-open",
-    "IPv6 forwarding on the PPPoE link vop-ppp0 is not in the privileged sysctl allowlist",
     "the fallback forwards DNS to upstream resolvers instead of resolving recursively",
     "DHCPv6 leases are not imported; stateful DHCPv6 clients re-request their addresses"
   ]

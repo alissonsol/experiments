@@ -16,25 +16,25 @@ use vop_domain::policy::{FailureAction, FailureClass, FailurePolicy, ObservedFai
 use vop_domain::security::Component;
 
 use crate::classify::Signal;
+use vop_contracts::names;
 use crate::health::LibvirtEvent;
-use crate::ports::{FallbackCheck, HostForwardingStatus, PortError, RestartPermit};
+use crate::ports::{FallbackVerifyReport, HostForwardingStatus, PortError, RestartPermit};
 use crate::timing::{BootTiming, FailureEventRecord};
 
 /// pf table holding IPv4 sources blocked during a fail-closed inspection
 /// outage (pre-installed `block quick on N from <vop_inspect_down4>` rule,
-/// design 13.2/15.2). Must equal `vop_proxy::interception::INSPECT_DOWN4`
-/// and guestd's `KILL_ON_ADD` (guestd kills the states of added entries).
-pub const ALIAS_INSPECT_DOWN4: &str = "vop_inspect_down4";
-/// IPv6 counterpart of [`ALIAS_INSPECT_DOWN4`]
-/// (`vop_proxy::interception::INSPECT_DOWN6`).
-pub const ALIAS_INSPECT_DOWN6: &str = "vop_inspect_down6";
+/// design 13.2/15.2): `vop_contracts::names::VOP_INSPECT_DOWN4`, shared
+/// with `vop-proxy` and `vop-guestd`.
+pub const ALIAS_INSPECT_DOWN4: &str = names::VOP_INSPECT_DOWN4;
+/// IPv6 counterpart of [`ALIAS_INSPECT_DOWN4`].
+pub const ALIAS_INSPECT_DOWN6: &str = names::VOP_INSPECT_DOWN6;
 /// Enrolled IPv4 clients (transparent rdr source table).
-pub const ALIAS_ENROLLED4: &str = "vop_enrolled4";
+pub const ALIAS_ENROLLED4: &str = names::VOP_ENROLLED4;
 /// Enrolled IPv6 clients (transparent rdr source table).
-pub const ALIAS_ENROLLED6: &str = "vop_enrolled6";
+pub const ALIAS_ENROLLED6: &str = names::VOP_ENROLLED6;
 /// Enrolled clients routed directly during a fail-open inspection outage
 /// (reporting only).
-pub const ALIAS_FAILOPEN: &str = "vop_failopen";
+pub const ALIAS_FAILOPEN: &str = names::VOP_FAILOPEN;
 
 /// Enrolled client addresses (from the enrollment module).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -100,7 +100,7 @@ pub enum ActionResult {
     /// [`Action::FallbackActivate`].
     FallbackActivated(Result<(), PortError>),
     /// [`Action::FallbackVerify`].
-    FallbackVerified(Result<FallbackCheck, PortError>),
+    FallbackVerified(Result<FallbackVerifyReport, PortError>),
     /// [`Action::FallbackDeactivate`].
     FallbackDeactivated(Result<Option<Leases>, PortError>),
     /// [`Action::NftApply`].

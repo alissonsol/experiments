@@ -162,10 +162,15 @@ Side effects are avoided:
 - `VBoxManage` runs only when a `VBoxSVC` of the controller user already exists; otherwise it would
   start one and create `~/.config/VirtualBox`.
 
-LXD/Incus VMs outside the `default` project, and LXD VMs seen only by the scan, get no
-`ShutdownForeignVm` op (the contract op has no project field); `manual_shutdown_hint()` gives the
-operator command (`lxc stop --project <p> <name>`). LXD names the QEMU process of a project instance
-`<project>_<name>`; the scan entry is deduplicated against the CLI entry.
+LXD and Incus VMs found by the CLI get a `ShutdownForeignVm` op with `kind` `Lxd`/`Incus` and their
+`project` (`default` when the CLI reports none); the helper runs `lxc|incus stop --project <p> <name>`.
+LXD/Incus VMs seen only by the scan, raw VMM processes and identifiers the helper rejects (for
+example libvirt names with spaces) get no op; `manual_shutdown_hint()` gives the operator command.
+LXD names the QEMU process of a project instance `<project>_<name>`; the scan entry is deduplicated
+against the CLI entry.
+
+An inactive libvirt gets `ServiceControl` Enable + Restart remedy ops for the detected unit
+(`libvirtd.service`, or `virtqemud.socket` on modular hosts; both are on the helper allowlist).
 
 Containers are excluded. `OwnVm` excludes the vOPNsense domain: by UUID when it is known, otherwise
 by name.

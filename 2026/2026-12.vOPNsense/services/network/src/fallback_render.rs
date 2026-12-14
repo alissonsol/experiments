@@ -551,7 +551,9 @@ mod tests {
         let mut rev: Vec<String> = defaults.iter().map(|s| s.key.clone()).collect();
         rev.reverse();
         assert_eq!(&rev, keys, "every captured key is reverted");
-        assert!(p.limitations.iter().any(|l| l == crate::sysctl::IPV6_FORWARDING_LIMITATION));
+        // IPv6 is routed in fail-open: force_forwarding per interface.
+        assert!(keys.iter().any(|k| k == "net.ipv6.conf.br-lan.20.force_forwarding"));
+        assert!(!p.limitations.iter().any(|l| l.contains("IPv6 is not routed")));
         // Taps match the virtualization crate's names.
         assert_eq!(p.activation[1], ActivationStep::DetachVmTaps { taps: vec!["vop-wan".into(), "vop-lan".into()] });
         // Deactivation removes the VLAN devices and restores normal files.

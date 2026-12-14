@@ -67,12 +67,34 @@
       "value": "1"
     },
     {
+      "key": "net.ipv6.conf.br-wan.force_forwarding",
+      "value": "1"
+    },
+    {
       "key": "net.ipv6.conf.br-lan.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.force_forwarding",
       "value": "1"
     },
     {
       "key": "net.ipv6.conf.br-lan.10.forwarding",
       "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.10.force_forwarding",
+      "value": "1"
+    }
+  ],
+  "networks": [
+    {
+      "iface": "br-lan",
+      "name": "LAN"
+    },
+    {
+      "iface": "br-lan.10",
+      "name": "Lab"
     }
   ]
 }

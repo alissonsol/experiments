@@ -15,6 +15,7 @@ pub mod env;
 pub mod evidence;
 #[cfg(test)]
 mod harness_tests;
+pub mod inventory;
 pub mod loadgen;
 pub mod model;
 pub mod origin;

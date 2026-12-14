@@ -1,0 +1,155 @@
+//! Requirements: AV-002, AV-005
+//!
+//! AV limits (design 17.2): the configured limits (operator-approved, or
+//! the derivation proposal before approval), the resource budget, and
+//! the effective limits verified by the guest's fixture probe
+//! (`GET /v1/limits`). A mismatch between configured and observed limits,
+//! or between the controller's configuration and the limits the guest
+//! reports as configured, is reported and raises an alarm.
+
+use super::{applied_or_default, step};
+use crate::api::accepted;
+use crate::api::extract::Operator;
+use crate::app::AppState;
+use crate::error::{ApiFailure, ApiResult};
+use crate::ops::{OpSpec, StepError};
+use axum::extract::State;
+use axum::response::Response;
+use vop_contracts::api::AvLimitsReport;
+use vop_contracts::errors::{ApiError, ApiErrorCode};
+use vop_contracts::guest::{EffectiveLimits, LimitMismatch};
+use vop_domain::Bytes;
+use vop_domain::alarm::AlarmSeverity;
+use vop_domain::capability::{CapStatus, Capability, CapabilityId};
+use vop_domain::config::{AvLimits, DesiredConfig};
+use vop_domain::operation::ResourceDomain;
+use vop_domain::security::Component;
+use vop_malware::limits::{ComponentMaxima, ResourceInputs, derive_limits};
+
+/// Alarm raised when the verified limits do not match the configuration.
+pub const MISMATCH_ALARM: &str = "av-limits-mismatch";
+
+/// AV state of the area.
+#[derive(Debug, Default)]
+pub struct AvState {
+    verified: Option<EffectiveLimits>,
+}
+
+impl AvState {
+    /// The last verification result.
+    pub fn verified(&self) -> Option<EffectiveLimits> {
+        self.verified.clone()
+    }
+
+    /// Records a verification result.
+    pub fn set_verified(&mut self, limits: EffectiveLimits) {
+        self.verified = Some(limits);
+    }
+}
+
+/// The configured limits and the resource budget.
+pub fn configured(cfg: &DesiredConfig) -> Result<(AvLimits, Bytes), ApiError> {
+    let children = vop_malware::cicap_conf::CicapSettings::default().icap_children();
+    let d = derive_limits(
+        &ResourceInputs::from_config(cfg, children),
+        &ComponentMaxima::stock(),
+    )
+    .map_err(|e| ApiError::new(ApiErrorCode::ValidationFailed, e.to_string()))?;
+    let limits = cfg.av.approved_limits.clone().unwrap_or(d.proposal);
+    Ok((limits, d.budget))
+}
+
+/// Adds a mismatch when the guest runs with other configured limits than
+/// the controller's configuration.
+pub fn check_configured(expected: &AvLimits, mut got: EffectiveLimits) -> EffectiveLimits {
+    if got.configured != *expected {
+        got.mismatches.push(LimitMismatch {
+            field: "configured".into(),
+            configured: format!("{expected:?}"),
+            observed: format!("{:?}", got.configured),
+        });
+    }
+    got
+}
+
+/// `GET /av/limits`.
+pub async fn limits(State(ctx): State<AppState>) -> ApiResult<axum::Json<AvLimitsReport>> {
+    let cfg = applied_or_default(&ctx)?;
+    let (limits, budget) = configured(&cfg).map_err(ApiFailure)?;
+    let verified = ctx.areas.proxy_ca_cache.av.lock().verified();
+    Ok(axum::Json(vop_malware::limits::limits_report(
+        &limits,
+        verified.as_ref(),
+        budget,
+    )))
+}
+
+/// Records a verification result: capability, alarm and stored limits.
+pub fn record(ctx: &AppState, expected: &AvLimits, got: EffectiveLimits) -> EffectiveLimits {
+    let got = check_configured(expected, got);
+    if ctx.state.capability(CapabilityId::Antivirus).is_none() {
+        ctx.state
+            .register_capability(Capability::unknown(CapabilityId::Antivirus, true, true));
+    }
+    if got.verified() {
+        ctx.state.clear_alarm(MISMATCH_ALARM);
+        ctx.state.update_capability(CapabilityId::Antivirus, |c| {
+            c.mark_verified(got.verified_at, "effective AV limits verified");
+        });
+    } else {
+        let list: Vec<String> = got
+            .mismatches
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} (configured {}, observed {})",
+                    m.field, m.configured, m.observed
+                )
+            })
+            .collect();
+        let text = if list.is_empty() {
+            "observed limits differ from the configured limits".to_owned()
+        } else {
+            list.join("; ")
+        };
+        ctx.state.raise_alarm(
+            MISMATCH_ALARM,
+            AlarmSeverity::Critical,
+            Component::Antivirus,
+            &format!("effective AV limits do not match the configuration: {text}"),
+        );
+        ctx.state.update_capability(CapabilityId::Antivirus, |c| {
+            c.mark(CapStatus::Degraded, format!("AV limit mismatch: {text}"));
+        });
+    }
+    ctx.areas.proxy_ca_cache.av.lock().set_verified(got.clone());
+    got
+}
+
+/// `POST /av/limits/verify` (202): runs the guest limits probe.
+pub async fn verify(State(ctx): State<AppState>, op: Operator) -> ApiResult<Response> {
+    let cfg = applied_or_default(&ctx)?;
+    let (expected, _) = configured(&cfg).map_err(ApiFailure)?;
+    let c2 = ctx.clone();
+    let spec = OpSpec::new("av.limits.verify", ResourceDomain::Independent)
+        .step(step("Probe the effective AV limits", move |cx| {
+            let ctx = c2.clone();
+            let expected = expected.clone();
+            async move {
+                let guest = ctx.ports.guest.client().map_err(ApiError::from)?;
+                let got = guest.limits().await.map_err(|e| super::guest_failure(&e))?;
+                let got = record(&ctx, &expected, got);
+                if got.verified() {
+                    cx.report("effective AV limits match the configuration");
+                    Ok(())
+                } else {
+                    Err(StepError::new(format!(
+                        "{} AV limit mismatch(es) reported",
+                        got.mismatches.len().max(1)
+                    )))
+                }
+            }
+        }))
+        .by(Some(op.actor), op.origin);
+    Ok(accepted(ctx.ops.submit(spec)?))
+}

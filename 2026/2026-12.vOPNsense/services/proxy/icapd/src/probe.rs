@@ -11,7 +11,6 @@
 
 use std::net::IpAddr;
 
-use serde::{Deserialize, Serialize};
 use vop_contracts::probe::{
     PROBE_HEADER, PROBE_PATH, ProbeCompleted, ProbeResponse, normalize_fp, probe_mac, validate_nonce, verification_code,
 };
@@ -19,38 +18,12 @@ use vop_domain::units::UtcTimestamp;
 
 use crate::icap::{HttpRequestHead, HttpResponseHead};
 
-/// One arming written by guestd for `POST /v1/probe/arm`. Field names and
-/// types mirror `vop_guestd::probe_arm::ArmEntry` (the writer); unknown
-/// fields are ignored so the writer may add fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArmEntry {
-    /// Arm nonce (32 lowercase hex).
-    pub nonce: String,
-    /// Armed client addresses.
-    pub client_addrs: Vec<IpAddr>,
-    /// Arm time.
-    #[serde(default)]
-    pub armed_at: Option<UtcTimestamp>,
-    /// Expiry.
-    pub expires_at: UtcTimestamp,
-    /// CA generation requested for the probe leaf (`None` = active). The
-    /// MAC always binds the active CA fingerprint file, which is what the
-    /// controller verifies against.
-    #[serde(default)]
-    pub ca_generation: Option<u32>,
-}
-
-/// The arm state file (`/var/run/vopnsense/probe-arm.json`, mirrors
-/// `vop_guestd::probe_arm::ArmState`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArmStateFile {
-    /// Format version (guestd writes 1).
-    #[serde(default)]
-    pub version: u32,
-    /// Active armings.
-    #[serde(default)]
-    pub arms: Vec<ArmEntry>,
-}
+/// The arm state file written by `vop-guestd` (`POST /v1/probe/arm`) at
+/// `vop_contracts::names::PROBE_ARM_STATE_PATH`: the shared contract type,
+/// parsed leniently (missing `version`, `armed_at` and `ca_generation`
+/// default; unknown fields are ignored). The MAC always binds the active
+/// CA fingerprint file, whatever `ca_generation` an arm requested.
+pub use vop_contracts::probe::{ArmEntry, ArmState};
 
 /// Why a probe was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +53,7 @@ impl ProbeReject {
 /// Inputs available to the responder.
 pub struct ProbeInputs<'a> {
     /// Arm state.
-    pub arms: Option<&'a ArmStateFile>,
+    pub arms: Option<&'a ArmState>,
     /// MAC key (exposed only here).
     pub key: Option<&'a [u8]>,
     /// Active CA fingerprint.
@@ -184,13 +157,13 @@ mod tests {
         "ab".repeat(32)
     }
 
-    fn arms(expires: i64) -> ArmStateFile {
-        ArmStateFile {
+    fn arms(expires: i64) -> ArmState {
+        ArmState {
             version: 1,
             arms: vec![ArmEntry {
                 client_addrs: vec!["192.168.1.20".parse().unwrap()],
                 nonce: ARM.into(),
-                armed_at: None,
+                armed_at: UtcTimestamp::default(),
                 expires_at: UtcTimestamp(expires),
                 ca_generation: None,
             }],
@@ -201,7 +174,7 @@ mod tests {
         HttpRequestHead::parse(format!("GET {target} HTTP/1.1\r\nHost: {DEFAULT_PROBE_HOST}\r\n\r\n").as_bytes()).unwrap()
     }
 
-    fn run(target: &str, client: &str, now: i64, a: &ArmStateFile) -> ProbeAnswer {
+    fn run(target: &str, client: &str, now: i64, a: &ArmState) -> ProbeAnswer {
         let f = fp();
         answer(
             DEFAULT_PROBE_HOST,
@@ -280,7 +253,10 @@ mod tests {
         assert_eq!(completed.ca_fp, "cd".repeat(32), "the active fingerprint, normalized");
         // Exactly what vop-guestd's ArmState serializes.
         let guestd = r#"{"version":1,"arms":[{"nonce":"n","client_addrs":["::1"],"armed_at":1,"expires_at":5,"ca_generation":null,"future":true}]}"#;
-        let parsed: ArmStateFile = serde_json::from_str(guestd).unwrap();
-        assert_eq!((parsed.version, parsed.arms[0].armed_at, parsed.arms[0].ca_generation), (1, Some(UtcTimestamp(1)), None));
+        let parsed: ArmState = serde_json::from_str(guestd).unwrap();
+        assert_eq!((parsed.version, parsed.arms[0].armed_at, parsed.arms[0].ca_generation), (1, UtcTimestamp(1), None));
+        // Files of older writers without version, armed_at or ca_generation.
+        let old: ArmState = serde_json::from_str(r#"{"arms":[{"nonce":"n","client_addrs":["::1"],"expires_at":5}]}"#).unwrap();
+        assert_eq!((old.version, old.arms[0].armed_at, old.arms[0].ca_generation), (0, UtcTimestamp::default(), None));
     }
 }

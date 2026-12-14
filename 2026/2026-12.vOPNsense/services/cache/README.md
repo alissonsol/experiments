@@ -22,8 +22,8 @@ still has to be shown by AT-17 to AT-22.
 | `store_log`, `access_log`, `mgr_objects`, `swap_meta` | Parsers for `store.log`, `logformat vop`, `squidclient mgr:objects`, and swap file headers | none |
 | `inventory` | Verified-inventory reconciliation engine | none |
 | `metrics` | Request and byte hit ratios, revalidations, tunnel bucket | none |
-| `admin` | Plans for enable/disable, removal and purge, sent as guest steps | none |
-| `store_key` | `key_hash` identity, sanitized display URL, origin host, filename | none |
+| `admin` | Plans for enable/disable (`POST /v1/files` body), removal and purge (contract purge bodies plus guest steps) | none |
+| `store_key` | `cache_key_hash` identity (re-exported from `vop_contracts::guest`), sanitized display URL, origin host, filename | none |
 | `verify` | Verification drivers built on the `SwapFiles` and `CacheManager` traits | through traits |
 | `sys` | `FsSwapFiles` (reads swap files), `SquidclientManager` (fixed argv `squidclient -h 127.0.0.1 -p <port> -T 30 mgr:objects`, default port 3128) | yes (guest) |
 
@@ -40,9 +40,11 @@ still has to be shown by AT-17 to AT-22.
 3. `capacity::explain(&report, cfg.cache.ceiling, &sizing)` returns the terms
    and the binding constraint for the GUI.
 4. Keep one `capacity::AdmissionMonitor` and call `observe(host_fs_free, report.reserve)`
-   on every check. On `Some(Stopped)`, raise the alarm and tell the guest
-   aclhelper to answer `vop_admission` with "stop". On `Some(Resumed)`, tell it
-   to answer "allow".
+   on every check. On `Some(Stopped)`, raise the alarm. Push
+   `decision.transition_push(now)` (a contract `CacheAdmission`, `Some` only
+   on a transition) to `POST /v1/cache/admission`, and `push_body(now)` once
+   on controller start; guestd's aclhelper then answers `vop_admission`
+   with the new state.
 5. For a reclaim need, `capacity::reclaim_watermarks(cache_dir, used, reclaim)`
    returns `ReclaimWatermarks { watermarks, achievable, shortfall }`. Render
    `watermarks` with a scheduled reconfigure. If `shortfall` is non-zero
@@ -71,7 +73,8 @@ still has to be shown by AT-17 to AT-22.
   (`ADMISSION_HELPER`, `HELPER_CONCURRENCY`, `GUESTD_PATH`). guestd's
   `helper_tables` accepts only `vop_enrolled` or a valid `vop_*` name.
 * **Location and load order.** The file has one canonical location,
-  `CONF_PATH = /usr/local/etc/squid/vop_cache.conf`. That path is outside
+  `CONF_PATH = /usr/local/etc/squid/vop_cache.conf` (the contract path of
+  `GuestFileTarget::SquidCacheInclude`). That path is outside
   the `pre-auth/` and `post-auth/` directories that os-squid includes by glob
   (`SQUID_GLOB_DIRS`). Its only loader is the last line of the proxy include
   `pre-auth/50-vopnsense.conf` (`vop_proxy::squid_conf::CACHE_INCLUDE_PATH`),
@@ -90,6 +93,11 @@ still has to be shown by AT-17 to AT-22.
   `cache`/`store_miss`/`send_hit` lists. In the enabled variant the `cache`
   list ends with `cache allow all`, so a `cache deny all` rendered later by
   another template never applies.
+* **Range requests (CACHE-004).** The include renders `range_offset_limit 0`
+  explicitly: never fetch beyond the requested range. Design 18.1's
+  `range_offset_limit none !all` relied on a never-matching ACL so that the
+  built-in default (0) applied; `none` itself means "always fetch the whole
+  object", so dropping `!all` would have inverted the intent.
 * After `configctl proxy reconfigure`, guestd should run
   `squid_cache_conf::check_effective_config(effective, &input)`. `effective`
   is the `squid -k parse` output, or `squid.conf` with its includes expanded
@@ -107,15 +115,15 @@ still has to be shown by AT-17 to AT-22.
   `vop_proxy::squid_conf::check_effective_config`, this check covers the
   residual FG-03 questions about what os-squid renders for the disabled
   model fields.
-* Ready guest file writes: `squid_cache_conf::conf_file(&input)` returns
-  `(GuestFileWrite, warnings)` for `vop_cache.conf`, and
-  `signed_url::signed_url_file()` returns the `GuestFileWrite` for
-  `vop_signed_url.txt`. `GuestFileWrite` (`guest_files`, re-exported from
-  `admin`) has the same JSON shape (`{"path", "content"}`) as
-  `vop_proxy::guest_files::GuestFileWrite`. The frozen guest contract has no
-  file-write payload, so guestd still needs an endpoint for these files.
-* `admin::plan_conf_update(&input) -> ConfUpdatePlan`. Its steps are: write
-  `vop_signed_url.txt`, write `vop_cache.conf`, then
+* Ready guest file writes (`vop_contracts::guest::GuestFileWrite`, validated):
+  `squid_cache_conf::conf_file(&input)` returns `(GuestFileWrite, warnings)`
+  for target `SquidCacheInclude` (`vop_cache.conf`), and
+  `signed_url::signed_url_file()` returns the `GuestFileWrite` for target
+  `SquidSignedUrlList` (`vop_signed_url.txt`). The local `guest_files`
+  module was removed.
+* `admin::plan_conf_update(&input) -> ConfUpdatePlan { request, warnings }`.
+  `request` is the validated `GuestFileWriteRequest` for `POST /v1/files`:
+  `vop_signed_url.txt` and `vop_cache.conf`, then the reload
   `configctl proxy reconfigure`. Use it for enable/disable, maximum object
   size, store size and watermark changes. The proxy is never stopped.
 
@@ -177,19 +185,31 @@ include logs `%<sh` in that field. Records where `%<st` or `%<sh` is `-` have
 no known body byte count. They are counted in the request ratio and in
 `bytes_unknown`, and left out of both sides of the byte ratio.
 
+The transaction-id field (12) depends on the proxy include's variant:
+`access_log::logformat_vop(code)` builds the `logformat vop` line for
+`TXID_CODE_MASTER_XACTION` (`%>a-%>p-%master_xaction`, the default, equal to
+the ICAP `X-Vop-Txid`) or `TXID_CODE_REQUEST_HEADER` (`%{X-Vop-Txid}>h`). The
+parser treats the field as one opaque token; a test checks both variants
+against the proxy template and the 17-field layout (field 14 = `%<sh`).
+
 ### 5. Administration
 
 * `admin::plan_remove(&inv, &keys, port) -> RemovePlan`. The plan holds a
-  `CacheRemove` body plus one
+  `CacheRemove` body (by key), the contract body
+  `purge: Some(CachePurgeRequest::Targets { targets })` (method and URL per
+  known key, `PurgeTarget::key_hash()` equal to the inventory key) and one
+  `PurgeCommand` with the
   `squidclient -h 127.0.0.1 -p <port> -T 30 -m PURGE <url>` argv per known
   key. Use the same port as `SquidclientManager`; the default is
   `DEFAULT_MANAGER_PORT`. Keys that are not in the inventory are listed in
   `unknown`. guestd must classify each run's output with
-  `admin::purge_outcome(stdout)`: `Purged` (200), `AlreadyGone` (404), or
-  `Failed` (anything else, e.g. 403). squidclient exits 0 on HTTP errors, so
-  the exit code alone is not enough.
+  `admin::purge_outcome(stdout)`, which returns the contract `PurgeOutcome`:
+  `Purged` (200), `NotFound` (404), or `Failed { detail }` (anything else,
+  e.g. 403); `admin::purge_succeeded` is true for the first two. squidclient
+  exits 0 on HTTP errors, so the exit code alone is not enough.
 * `admin::plan_purge_all(confirmation, &current_input, generation) -> PurgeAllPlan`.
-  `confirmation` must be exactly `"PURGE CACHE"`. The steps are: stop proxy,
+  `confirmation` must be exactly `"PURGE CACHE"`. `request` is the contract
+  body `CachePurgeRequest::All { confirm: true }`. The steps are: stop proxy,
   create `/var/squid/cache/g<N>` on the cache disk, write the conf,
   `squid -z`, start proxy, then delete the old generation directory in the
   background. The mount point is never deleted.
@@ -202,9 +222,12 @@ no known body byte count. They are counted in the request ratio and in
 
 ### Identity
 
-`store_key::key_hash(method, url)` is lowercase hex SHA-256 of
-`"<METHOD> <full URL>"`, with HEAD mapped to GET. icapd must compute
-`ObjectVerdict::key_hash` with the same function. The sanitized URL (no
+`vop_contracts::guest::cache_key_hash(method, url)` (re-exported as
+`store_key::cache_key_hash`) is lowercase hex SHA-256 of
+`"<METHOD> <full URL>"`, with HEAD mapped to GET. It is the single shared
+definition: icapd and guestd compute `ObjectVerdict::key_hash` with it, so
+verdict enrichment and the purge-on-stale-verdict join match. The local
+`key_hash`/`is_key_hash` copies were removed. The sanitized URL (no
 userinfo, query or fragment) is for display only.
 
 ## Files outside `src/`

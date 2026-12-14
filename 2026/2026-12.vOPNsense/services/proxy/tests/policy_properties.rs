@@ -102,33 +102,33 @@ proptest! {
             [(ENROLLED4, e4), (ENROLLED6, e6), (PROBE_CLIENTS, probing.clone())].into_iter().collect();
 
         for ip in others.iter().filter(|ip| !enrolled.contains(ip) && !probing.contains(ip)) {
-            for x in &r.rules.rdr {
+            for x in &r.rdr {
                 prop_assert!(!source_matches(&x.source, &tables, *ip), "rdr {} matched non-enrolled {}", x.descr, ip);
             }
             for x in &r.route_to {
                 prop_assert!(!source_matches(&x.source, &tables, *ip), "route-to {} matched {}", x.descr, ip);
             }
-            for f in r.rules.filter.iter().filter(|f| f.group == RuleGroup::Quic) {
+            for f in r.filter.iter().filter(|f| f.group == RuleGroup::Quic) {
                 prop_assert!(!source_matches(&f.source, &tables, *ip), "QUIC block {} matched {}", f.descr, ip);
             }
             // Pass rules for the redirected traffic never admit non-enrolled clients.
-            for f in r.rules.filter.iter().filter(|f| f.action == RuleAction::Pass && f.descr.starts_with("vop:prx:")) {
+            for f in r.filter.iter().filter(|f| f.action == RuleAction::Pass && f.descr.starts_with("vop:prx:")) {
                 prop_assert!(!source_matches(&f.source, &tables, *ip), "pass {} matched {}", f.descr, ip);
             }
         }
         // Probe-only clients: redirected only to the gateway on 443.
         for ip in probing.iter().filter(|ip| !enrolled.contains(ip)) {
-            for x in r.rules.rdr.iter().filter(|x| source_matches(&x.source, &tables, *ip)) {
+            for x in r.rdr.iter().filter(|x| source_matches(&x.source, &tables, *ip)) {
                 prop_assert_eq!(&x.destination_port, &PortSpec::Port { port: 443 });
                 let narrow = matches!(x.destination, RuleEndpoint::InterfaceAddr { .. }) || x.interface == "lo0";
                 prop_assert!(narrow);
             }
-            for f in r.rules.filter.iter().filter(|f| f.group == RuleGroup::Quic) {
+            for f in r.filter.iter().filter(|f| f.group == RuleGroup::Quic) {
                 prop_assert!(!source_matches(&f.source, &tables, *ip));
             }
         }
         // QUIC block only for enrolled sources, only UDP, only when enabled.
-        let quic: Vec<_> = r.rules.filter.iter().filter(|f| f.group == RuleGroup::Quic).collect();
+        let quic: Vec<_> = r.filter.iter().filter(|f| f.group == RuleGroup::Quic).collect();
         prop_assert_eq!(quic.is_empty(), !block_quic);
         for f in quic {
             prop_assert_eq!(f.proto, RuleProto::Udp);

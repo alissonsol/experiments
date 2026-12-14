@@ -59,7 +59,15 @@
       "value": "1"
     },
     {
+      "key": "net.ipv6.conf.br-wan.force_forwarding",
+      "value": "1"
+    },
+    {
       "key": "net.ipv6.conf.br-lan.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.force_forwarding",
       "value": "1"
     },
     {
@@ -67,8 +75,30 @@
       "value": "1"
     },
     {
+      "key": "net.ipv6.conf.br-lan.20.force_forwarding",
+      "value": "1"
+    },
+    {
       "key": "net.ipv6.conf.br-lan.30.forwarding",
       "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.30.force_forwarding",
+      "value": "1"
+    }
+  ],
+  "networks": [
+    {
+      "iface": "br-lan",
+      "name": "LAN"
+    },
+    {
+      "iface": "br-lan.20",
+      "name": "IoT"
+    },
+    {
+      "iface": "br-lan.30",
+      "name": "Guest"
     }
   ]
 }
@@ -407,9 +437,13 @@ Token=::1
       "keys": [
         "net.ipv4.ip_forward",
         "net.ipv6.conf.br-wan.forwarding",
+        "net.ipv6.conf.br-wan.force_forwarding",
         "net.ipv6.conf.br-lan.forwarding",
+        "net.ipv6.conf.br-lan.force_forwarding",
         "net.ipv6.conf.br-lan.20.forwarding",
-        "net.ipv6.conf.br-lan.30.forwarding"
+        "net.ipv6.conf.br-lan.20.force_forwarding",
+        "net.ipv6.conf.br-lan.30.forwarding",
+        "net.ipv6.conf.br-lan.30.force_forwarding"
       ],
       "step": "capture_sysctls"
     },
@@ -508,7 +542,15 @@ Token=::1
           "value": "1"
         },
         {
+          "key": "net.ipv6.conf.br-wan.force_forwarding",
+          "value": "1"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.forwarding",
+          "value": "1"
+        },
+        {
+          "key": "net.ipv6.conf.br-lan.force_forwarding",
           "value": "1"
         },
         {
@@ -516,7 +558,15 @@ Token=::1
           "value": "1"
         },
         {
+          "key": "net.ipv6.conf.br-lan.20.force_forwarding",
+          "value": "1"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.30.forwarding",
+          "value": "1"
+        },
+        {
+          "key": "net.ipv6.conf.br-lan.30.force_forwarding",
           "value": "1"
         }
       ],
@@ -568,7 +618,7 @@ Token=::1
     "networkd/90-vopnsense-fallback-br-lan.30.netdev": "f3bf9651fda2a863e8e1a49315cc899f421876d5ce82062539603c2d0e04cad3",
     "networkd/90-vopnsense-fallback-br-lan.30.network": "de75be07b906b05a7f4f704852c192a250fff5e6d549c4711a480f650d052599",
     "nftables.nft": "8d44cd53c804fcf14736457fc70c1da328ca2b12ae0ab9309334e5112e7ff00a",
-    "profile.json": "1c75243b85e6fe555296045244547abea5a65435dbe164519380823c828aec4d"
+    "profile.json": "5d321ba1f47dfcda83f4c76312714449fc569a118b416faa7e58d84b99b77b9e"
   },
   "deactivation": [
     {
@@ -630,7 +680,15 @@ Token=::1
     {
       "defaults": [
         {
+          "key": "net.ipv6.conf.br-lan.30.force_forwarding",
+          "value": "0"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.30.forwarding",
+          "value": "0"
+        },
+        {
+          "key": "net.ipv6.conf.br-lan.20.force_forwarding",
           "value": "0"
         },
         {
@@ -638,7 +696,15 @@ Token=::1
           "value": "0"
         },
         {
+          "key": "net.ipv6.conf.br-lan.force_forwarding",
+          "value": "0"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.forwarding",
+          "value": "0"
+        },
+        {
+          "key": "net.ipv6.conf.br-wan.force_forwarding",
           "value": "0"
         },
         {
@@ -658,7 +724,6 @@ Token=::1
     "explicit-proxy clients may be unavailable until the proxy returns (Q89-A)",
     "existing connections may reset on entry and exit",
     "tracked IPv6 prefixes use ::1 as the fallback gateway address; the router link-local address (EUI-64 of the guest MAC) is preserved",
-    "IPv6 forwarding requires net.ipv6.conf.all.forwarding (or the per-interface force_forwarding), which the privileged sysctl allowlist lacks; IPv6 is not routed in fail-open",
     "the fallback forwards DNS to upstream resolvers instead of resolving recursively",
     "DHCPv6 leases are not imported; stateful DHCPv6 clients re-request their addresses"
   ]

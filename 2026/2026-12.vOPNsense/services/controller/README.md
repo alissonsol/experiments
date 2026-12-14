@@ -1,7 +1,177 @@
-# services/controller
+# vopnsensed: the vOPNsense controller
 
-Single controlling appliance process: desired-state orchestration, startup/provisioning/reconciliation, capability health, operation authorization and administrative API. Delegate domain operations; no GUI-owned lifecycle.
+Requirements: APP-001..006, GUI-001, GUI-002, DAT-001..004, CFG-001
 
-**Requirements:** APP, PRE, VM-005, NET-010, FAIL, UPD.
+`vopnsensed` is the single controlling process of the appliance (design 1.3,
+4). It runs as the unprivileged `vopnsense` user. It holds the state, runs
+long operations, enforces approvals and serves the administrative API to the
+native GUI, the browser GUI and `vopnsensectl`. Privileged work goes through
+`vopnsense-privileged`, over a `SOCK_SEQPACKET` socket, with approval tokens.
 
-**Status:** Reserved source boundary; no operational implementation or qualification. See [`vOPNsense.spec.md`](../../docs/vOPNsense.spec.md) and `docs/source-tree.md` for the normative requirements and design boundaries.
+This crate builds two binaries:
+
+* `vopnsensed` (`src/main.rs`, logic in `src/daemon.rs`)
+* `vopnsensectl` (`src/bin/vopnsensectl.rs`, logic in `src/ctl/`)
+
+## Modes
+
+| Mode | Started by | State | API |
+|------|------------|-------|-----|
+| normal | systemd: `--runtime-root-from /etc/vopnsense/install.toml` | `<runtime root>/state/vopnsense.db`, admin CA in `<root>/ca/admin/` | `/run/vopnsense/api.sock` (0660, group `vopnsense-admin`) and `https://127.0.0.1:47443` / `[::1]:47443` |
+| setup | `run.sh` → `vopnsensectl open-gui` → `vopnsensed --setup` | ephemeral, in `$XDG_RUNTIME_DIR/vopnsense-setup` | abstract `@vopnsense-controller` and loopback HTTPS; setup subset only (other endpoints answer 503) |
+
+Only one instance runs at a time (APP-004). Before touching any state,
+every controller (setup mode included) binds the abstract socket
+`@vopnsense-controller`; abstract names are host-global in the network
+namespace, so this holds across users, project paths and state directories.
+The controller serves its API on that socket too (in setup mode it is the API
+socket). Normal mode also holds an exclusive `flock` on
+`/run/vopnsense/controller.lock` (systemd `RuntimeDirectory=vopnsense`) and
+on `<root>/state/controller.lock`. Setup mode holds `controller.lock` in its
+private state directory. That directory is created with mode 0700, and an
+existing one must be a real directory owned by the user with no group or
+other access; otherwise the controller exits 78. A second instance exits
+with code 75. The hidden options `--instance-socket @name` and `--lock-dir`
+exist only so tests can use private names. Exit codes: 0 clean stop,
+69 unavailable, 70 internal, 75 another instance, 78 configuration.
+The daemon sends `READY=1`, `WATCHDOG=1` (when `WatchdogSec=` is set) and
+`STOPPING=1`. SIGTERM stops accepting connections, drains open ones (10 s) and
+removes the socket.
+
+The approval key is read from the systemd credential `vopnsense-approval`
+(`$CREDENTIALS_DIRECTORY`), or from `--approval-key`. If it is missing in
+normal mode, the controller still starts but raises the critical alarm
+`approval_key_missing`, and the helper refuses every privileged operation.
+
+## Architecture (`src/`)
+
+| Module | Role |
+|--------|------|
+| `app.rs` | `AppContext` (shared as `AppState = Arc<AppContext>`): settings, clock, `db`, event `bus`, `state`, `attention`, `ops`, `approvals`, `config_txn`, `auth`, admin TLS, runtime root, `ports`, `areas`, `setup` progress, `shutdown` token. `AppContext::build` wires the core. `AppContext::fake(dir)` / `fake_with(dir, mode)` build a fully in-memory app for tests. |
+| `state.rs` | Inputs to `vop_domain::state::derive_state`, capabilities and alarms. Publishes `State`/`Capability`/`Alarm` events. Critical alarms become attention items. |
+| `events.rs` | Event bus with sequence numbers and history (`GET /events`) and SSE streams with `resync` on lag. |
+| `ops.rs` | Operation engine: per-domain serialization (VM, network, guest config, updates, CA), idempotent steps (`satisfied`), verify, reverse-order undo (complete or partial rollback), cancellation, persistence, restart recovery. Attention items for operator operations longer than 5 s. |
+| `approvals.rs` | Approval requests and decisions. Tokens are bound to the exact operation/plan hash, valid for 5 minutes and single-use. Operator actions are recorded as approvals (`authorize_action`). Pending requests left by a previous run are expired at start (their continuations are gone). Lapsed requests are marked expired by pruning; in the `approval` table, an undecided row past `expires_at` counts as expired. |
+| `attention.rs` | Attention items, acknowledgement and per-user preferences (`attention-prefs.json` next to the DB). |
+| `config_txn.rs` | Configuration transactions: drafts with optimistic concurrency (409 with a three-way diff), validation, plan with hash, approval (typed `APPLY` when disruptive), apply as an operation through the `ApplyPipeline`, import/export. One apply at a time: approve/apply answer 409 while a revision is being applied or another `guest-config` operation runs, and the first step of every apply (`check-base`) re-checks the base once the operation holds the domain lock. |
+| `auth.rs` | Peer-credential checks (live group lookup), one-time login tokens, sessions (12 h idle / 7 d absolute, membership re-checked every 60 s), CSRF double submit, Host/Origin checks. Each session has a revocation token. A browser event stream ends at once on logout, and within one re-check interval after expiry or loss of membership. |
+| `api/` | Axum router under `/api/v1`, plus middleware (security headers, loopback guard, authentication, setup gate, audit), core handlers, config handlers, web UI (SPA fallback). |
+| `server.rs` | Unix socket and loopback HTTPS transports. Non-loopback binds are refused. Each connection carries a `ConnInfo` (peer uid or addresses). |
+| `privileged_client.rs` | `PrivilegedPort` trait, framing over `SOCK_SEQPACKET` (≤ 32 KiB packets), `run_approved`, `FakePrivileged` (enforces helper admission). |
+| `guest.rs` | `GuestLink` (mTLS to `vop-guestd`: typed `GuestClient` plus `call_json` for untyped endpoints) and `OpnApiLink` slots. |
+| `admin_tls.rs` | Local admin CA and server certificate: load or create, reissue near expiry (`renew_if_due`). |
+| `ticks.rs` | State tick, runtime-root health check every 10 s on the blocking pool with a 5 s limit (`RuntimeStorage` capability plus critical alarm; a hung device counts as failed and never stalls the watchdog), approval pruning, daily admin certificate renewal while running, watchdog. |
+| `instance.rs` | Single instance: the abstract instance socket (`InstanceGuard`) and the `flock` (`InstanceLock`). |
+| `daemon.rs` | Command line, mode selection, production ports, serving, shutdown. |
+| `ctl/` | `vopnsensectl` commands: HTTP over the Unix socket. `VOPNSENSE_API_SOCK` (a path or `@name`) overrides the default socket. |
+| `sys/` | OS adapters (excluded from unit coverage): account lookups, the SEQPACKET socket, sd_notify, `vopnsensectl` process/terminal effects. |
+| `areas/` | The four functional areas (see below). |
+
+## The area contract
+
+Each area is a directory under `src/areas/` with its own state and routes. An
+area changes only its own files. Every `mod.rs` provides:
+
+* **`pub struct <Area>`**: the area's state, created with `Default` in
+  `areas::Areas`. Reach it as `ctx.areas.lifecycle`,
+  `ctx.areas.config_security`, `ctx.areas.proxy_ca_cache` or
+  `ctx.areas.maintenance`. Keep mutable state behind its own locks.
+* **`pub fn routes() -> Router<AppState>`**: the area's design-20.2
+  endpoints. Paths come from `vop_contracts::api::paths` and are relative to
+  `/api/v1`. The core router merges them behind authentication, CSRF, the
+  setup gate and auditing. Handlers get the context with `State(ctx):
+  State<AppState>` and the authenticated operator with
+  `api::extract::Operator`. Use `api::extract::{Json, Path, Query}` so that
+  bad input gets the contract error body. Return
+  `error::ApiResult<T>`. A long-running endpoint answers with
+  `api::accepted(operation_id)` (202). Each endpoint is a 501 stub
+  (`areas::not_implemented`) until the area implements it.
+* **`pub async fn start(ctx: AppState)`**: background work, spawned once in
+  normal mode after the core is up. Stop when `ctx.shutdown` is cancelled.
+* **Hooks used by the core**: `config_security::apply_pipeline(&ctx)`
+  returns the `config_txn::ApplyPipeline` that turns a configuration plan
+  into steps. It is installed with `ctx.config_txn.set_pipeline`. A hook
+  that keeps the context must hold `Weak<AppContext>` (`Arc::downgrade`),
+  not an `Arc`.
+
+Area responsibilities:
+
+| Area | Owns |
+|------|------|
+| `lifecycle` | setup runtime root and activation, the startup sequence (moves the state out of `Starting`), host inventory and prerequisites, VM, network, failure handling and recovery wiring, `ctx.setup` progress, filling `ctx.ports.guest` / `ctx.ports.opn_api` after enrollment |
+| `config_security` | apply pipeline, filtering, IDS, exceptions, guest stream ingestion, security events, protected export (`POST /config/export`) |
+| `proxy_ca_cache` | clients, enrollment and probes, proxy, inspection CA (package, download page, rotation), cache, quarantine, AV limits |
+| `maintenance` | updates, versions, advisories, backups and restore, diagnostics, telemetry export |
+
+### Adding an operation
+
+```rust
+use crate::ops::{FnStep, OpSpec, StepError};
+let step = FnStep::new("Start the VM", Arc::new(move |cx| Box::pin(async move {
+    cx.report("starting");
+    // ... side effect through ctx.ports ...
+    Ok::<(), StepError>(())
+})))
+.with_check(/* already satisfied? */)
+.with_verify(/* post-condition */)
+.with_undo(/* reverse action */);
+let id = ctx.ops.submit(
+    OpSpec::new("vm.start", ResourceDomain::Vm).step(step).by(Some(op.actor), op.origin),
+)?;
+Ok(api::accepted(id))
+```
+
+Steps that are already satisfied are skipped. If a step fails or the
+operation is cancelled, the completed steps are undone in reverse order. The
+result is `RolledBack` + `Complete`, or `Failed` + `Partial` when some step
+cannot be undone. Operations of the same `ResourceDomain` run one at a time.
+A step that panics counts as a failed step: rollback and the terminal state
+happen as usual. The panic text is logged, and operators see a generic
+message. A panicking finish hook is logged as well.
+
+### Privileged operations
+
+Call `privileged_client::run_approved(port, &ctx.approvals, &actor, kind,
+op, summary)`. It records the operator action as an approval, mints a token
+bound to the exact `PrivOp` and sends it. The helper checks the token again.
+When an operation needs a separate approval, use `ctx.approvals.request(req,
+Some(continuation))`; the continuation runs with a fresh token once the
+operator approves.
+
+### Typed confirmations
+
+Disruptive actions are confirmed with the fixed phrases in `src/confirm.rs`,
+which match `ui/shared/src/confirmations.ts`: `APPLY` for a disruptive
+configuration plan, `APPROVE` for a disruptive approval request, and so on.
+For approval requests, `vop_domain::approval::Approval::decide` expects the
+impact text itself. The controller accepts either the impact text (checked
+exactly as the domain checks it) or the phrase `APPROVE`. The phrase stands
+for the impact text that the GUI shows next to the input field. This is a
+recorded deviation from design 7.3 step 3, which has the operator type the
+impact summary.
+
+## Non-contract endpoints
+
+`vopnsensectl` uses three endpoints that are not in
+`vop_contracts::api::ENDPOINTS`:
+
+* `POST /api/v1/session/login-token` (Unix socket only): the one-time
+  browser URL `https://127.0.0.1:47443/login#ott=…`.
+* `GET /api/v1/session/admin-ca`: the admin CA certificate (PEM), used by
+  `vopnsensectl trust-admin-cert`.
+* `GET /api/v1/config/drafts/{id}`: reads a single draft.
+
+## Tests
+
+```sh
+export CARGO_TARGET_DIR=$HOME/.cache/vopnsense-dev/targets/controller
+cargo test -p vopnsensed --locked
+cargo clippy -p vopnsensed --locked --all-targets
+cargo llvm-cov -p vopnsensed --locked --summary-only \
+  --ignore-filename-regex '(/sys/|/main\.rs$|/bin/|shared/|services/(certificates|host|virtualization|network|opnsense|recovery|filtering|proxy|malware|cache|telemetry|maintenance|privileged)/|/\.cargo/registry/|/rustc/)'
+```
+
+All tests are hermetic: temporary directories, fake ports, and only servers
+the tests start themselves on `127.0.0.1` and Unix sockets.
+`tests/process_e2e.rs` runs the real binaries in setup mode inside a
+temporary directory.

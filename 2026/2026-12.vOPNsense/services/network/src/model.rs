@@ -10,23 +10,19 @@
 use crate::error::{NetworkError, Result};
 use ipnet::{IpNet, Ipv4Net};
 use std::net::{IpAddr, Ipv4Addr};
+use vop_contracts::names;
 use vop_contracts::privileged::validate_ifname;
 use vop_domain::config::{DesiredConfig, NetCfg, Wan6, WanMode};
 
-/// WAN bridge.
-pub const BR_WAN: &str = "br-wan";
-/// LAN bridge (VLAN-aware trunk).
-pub const BR_LAN: &str = "br-lan";
-/// VM WAN tap (libvirt `<target dev='vop-wan'/>`, guest `vtnet0`). Must
-/// equal `vop_virtualization::domain_xml::TAP_WAN`; libvirt ignores
-/// target names with its reserved prefixes ([`LIBVIRT_RESERVED_TAP_PREFIXES`]).
-pub const TAP_WAN: &str = "vop-wan";
-/// VM LAN tap (libvirt `<target dev='vop-lan'/>`, guest `vtnet1`). Must
-/// equal `vop_virtualization::domain_xml::TAP_LAN`.
-pub const TAP_LAN: &str = "vop-lan";
-/// VM management tap (guest `vtnet2`, on [`MGMT_BRIDGE`]). Must equal
-/// `vop_virtualization::domain_xml::TAP_MGMT`.
-pub const TAP_MGMT: &str = "vop-mgmt";
+/// WAN bridge (`vop_contracts::names::BRIDGE_WAN`).
+pub const BR_WAN: &str = names::BRIDGE_WAN;
+/// LAN bridge (VLAN-aware trunk, `vop_contracts::names::BRIDGE_LAN`).
+pub const BR_LAN: &str = names::BRIDGE_LAN;
+/// VM taps (libvirt `<target dev=.../>`, guest `vtnet0`/`vtnet1`/`vtnet2`):
+/// the single definitions in `vop_contracts::names`, shared with
+/// `vop-virtualization`'s domain XML. libvirt ignores target names with
+/// its reserved prefixes ([`LIBVIRT_RESERVED_TAP_PREFIXES`]).
+pub use vop_contracts::names::{TAP_LAN, TAP_MGMT, TAP_WAN};
 /// Every VM tap, in guest NIC order.
 pub const VM_TAPS: [&str; 3] = [TAP_WAN, TAP_LAN, TAP_MGMT];
 /// Prefixes libvirt reserves for generated device names; a
@@ -34,9 +30,9 @@ pub const VM_TAPS: [&str; 3] = [TAP_WAN, TAP_LAN, TAP_MGMT];
 /// a generated name, so no fixed tap name may use them.
 pub const LIBVIRT_RESERVED_TAP_PREFIXES: [&str; 3] = ["vnet", "vif", "macvtap"];
 /// Host side of the isolated management network (NET-009).
-pub const MGMT_BRIDGE: &str = "vopmgmt0";
+pub const MGMT_BRIDGE: &str = names::BRIDGE_MGMT;
 /// PPPoE interface name used by the fallback `pppd` (`ifname`).
-pub const PPP_IFNAME: &str = "vop-ppp0";
+pub const PPP_IFNAME: &str = names::FALLBACK_PPP_IFACE;
 /// Prefix of every file vOPNsense owns under `/etc/systemd/network` and
 /// `/etc/NetworkManager/conf.d`.
 pub const FILE_PREFIX: &str = "90-vopnsense-";

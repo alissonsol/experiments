@@ -1,0 +1,415 @@
+//! Requirements: APP-001, APP-005, APP-006, PRE-001, PRE-002, PRE-003, VM-001, VM-002, VM-003, VM-004, VM-005, NET-001, NET-002, NET-009, NET-010, FAIL-001, FAIL-002, FAIL-003, FAIL-004, FAIL-005, FAIL-006, IMG-001, IMG-002, DAT-001
+//!
+//! Lifecycle area (design 4.4, 5.1, 9–13, D09): everything that brings the
+//! appliance up, keeps it up and takes it down again.
+//!
+//! * [`host`]: discovery and prerequisites (`/host/*`, design 9);
+//! * [`activation`]: runtime root and the activation plan, an operation
+//!   with rollback (`/setup/runtime-root`, `/setup/activate`, D09);
+//! * [`exclusivity`]: the VM-002 approval flow (one approval per foreign
+//!   VM, graceful shutdown, re-check);
+//! * [`vm`]: VM controls with confirmations, console tail, foreign VMs,
+//!   the shared bring-up sequence and VM-003 detection (`/vm/*`, design 10);
+//! * [`network`]: interfaces, management proposal, captures and
+//!   deactivate-and-restore (`/network/*`, design 12);
+//! * [`failure`]: failure policy and events (`/failure/*`, design 13);
+//! * [`recovery`]: the `vop-recovery` runtime and its ports (health
+//!   trackers, policy, fallback, restart limiter), the state inputs it
+//!   drives, the libvirt event pump, the heartbeat/health feeder and the
+//!   `owns_enrolled_tables` coordination flag for the proxy area;
+//! * [`startup`]: the startup sequence (design 4.4: prerequisites →
+//!   identities → boot guard → VM with links down → guest health → links
+//!   up) and the supervision tasks;
+//! * [`capabilities`]: the capability set and its verification;
+//! * [`store`], [`support`]: persisted lifecycle facts and shared helpers;
+//! * [`ports`], [`fakes`], `sys`: side-effect ports, fakes (and the
+//!   integration-test [`fakes::Harness`]) and production adapters.
+//!
+//! `GET /setup/status` and `PUT /startup` are served by the core
+//! (`api::core`); this area maintains `ctx.setup`, which the former reads.
+
+pub mod activation;
+pub mod capabilities;
+pub mod exclusivity;
+pub mod failure;
+pub mod fakes;
+pub mod host;
+pub mod network;
+pub mod ports;
+pub mod recovery;
+pub mod startup;
+pub mod store;
+pub mod support;
+pub mod sys;
+pub mod vm;
+
+use crate::app::AppState;
+use axum::Router;
+use axum::routing::{get, post, put};
+use parking_lot::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use vop_contracts::api::paths;
+use vop_recovery::{EnrolledSet, Event, RecoveryHandle, RecoveryStatus};
+
+pub use ports::LifecyclePorts;
+
+/// Timings of `vop-recovery` the controller passes through (design 13;
+/// defaults are the design values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryTimings {
+    /// Wait before an automatic restart.
+    pub retry_backoff_ms: u64,
+    /// Continuous verification before an inspection outage ends.
+    pub inspection_recovery_hold_ms: u64,
+    /// Restart attempt success window (VM-005: 300 s).
+    pub restart_success_window_ms: u64,
+    /// Boot health timeout.
+    pub boot_health_timeout_ms: u64,
+    /// Grace for inspection services at boot.
+    pub inspection_grace_ms: u64,
+    /// Exit verification deadline.
+    pub exit_verify_deadline_ms: u64,
+    /// Engine tick.
+    pub tick: Duration,
+    /// Timeout of one port call.
+    pub action_timeout: Duration,
+}
+
+impl Default for RecoveryTimings {
+    fn default() -> Self {
+        let c = vop_recovery::RecoveryConfig::default();
+        let o = vop_recovery::RuntimeOptions::default();
+        RecoveryTimings {
+            retry_backoff_ms: c.retry_backoff_ms,
+            inspection_recovery_hold_ms: c.inspection_recovery_hold_ms,
+            restart_success_window_ms: c.restart_success_window_ms,
+            boot_health_timeout_ms: c.boot_health_timeout_ms,
+            inspection_grace_ms: c.inspection_grace_ms,
+            exit_verify_deadline_ms: c.exit_verify_deadline_ms,
+            tick: o.tick,
+            action_timeout: o.action_timeout,
+        }
+    }
+}
+
+/// Intervals and limits of the area (design values by default; tests
+/// shorten them).
+#[derive(Clone)]
+pub struct Tuning {
+    /// guestd heartbeat interval (design 13.1: 1 s).
+    pub heartbeat: Duration,
+    /// Heartbeat timeout (1 s).
+    pub heartbeat_timeout: Duration,
+    /// Guest service health every n heartbeats (2 s).
+    pub health_every: u32,
+    /// Foreign VM detection interval (VM-003: 30 s).
+    pub foreign_poll: Duration,
+    /// Fallback profile re-render interval (design 13.3: 60 s).
+    pub fallback_render: Duration,
+    /// Wait per foreign VM after its shutdown (VM-002: 180 s).
+    pub exclusivity_vm_timeout: Duration,
+    /// Re-check interval while waiting for a foreign VM.
+    pub exclusivity_recheck: Duration,
+    /// How long activation waits for an operator decision per approval.
+    pub approval_wait: Duration,
+    /// Poll interval while waiting for approvals and operations.
+    pub poll: Duration,
+    /// Graceful VM shutdown timeout (design 10.3: 120 s).
+    pub shutdown_timeout: Duration,
+    /// Guest health wait during activation (design 11.2: 600 s per stage).
+    pub activation_health_timeout: Duration,
+    /// Delay before re-subscribing to libvirt events.
+    pub libvirt_resubscribe: Duration,
+    /// Window in which libvirt transitions count as initiated by the
+    /// controller.
+    pub expected_window: Duration,
+    /// Recovery timings.
+    pub recovery: RecoveryTimings,
+    /// Recovery clock (default: tokio monotonic clock anchored at the
+    /// controller clock).
+    pub recovery_clock: Option<Arc<dyn vop_recovery::Clock>>,
+}
+
+impl std::fmt::Debug for Tuning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tuning")
+            .field("heartbeat", &self.heartbeat)
+            .field("recovery", &self.recovery)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            heartbeat: Duration::from_secs(1),
+            heartbeat_timeout: Duration::from_secs(1),
+            health_every: 2,
+            foreign_poll: Duration::from_secs(30),
+            fallback_render: Duration::from_secs(60),
+            exclusivity_vm_timeout: Duration::from_secs(180),
+            exclusivity_recheck: Duration::from_secs(2),
+            approval_wait: Duration::from_secs(300),
+            poll: Duration::from_millis(500),
+            shutdown_timeout: Duration::from_secs(120),
+            activation_health_timeout: Duration::from_secs(600),
+            libvirt_resubscribe: Duration::from_secs(2),
+            expected_window: Duration::from_secs(60),
+            recovery: RecoveryTimings::default(),
+            recovery_clock: None,
+        }
+    }
+}
+
+impl Tuning {
+    /// Short intervals for tests (milliseconds instead of seconds).
+    pub fn fast() -> Self {
+        Tuning {
+            heartbeat: Duration::from_millis(20),
+            heartbeat_timeout: Duration::from_millis(500),
+            health_every: 1,
+            foreign_poll: Duration::from_millis(50),
+            fallback_render: Duration::from_millis(200),
+            exclusivity_vm_timeout: Duration::from_millis(500),
+            exclusivity_recheck: Duration::from_millis(10),
+            approval_wait: Duration::from_secs(5),
+            poll: Duration::from_millis(10),
+            shutdown_timeout: Duration::from_millis(200),
+            activation_health_timeout: Duration::from_secs(10),
+            libvirt_resubscribe: Duration::from_millis(20),
+            expected_window: Duration::from_millis(500),
+            recovery: RecoveryTimings {
+                retry_backoff_ms: 10,
+                inspection_recovery_hold_ms: 50,
+                restart_success_window_ms: 300_000,
+                boot_health_timeout_ms: 300_000,
+                inspection_grace_ms: 200,
+                exit_verify_deadline_ms: 120_000,
+                tick: Duration::from_millis(20),
+                action_timeout: Duration::from_secs(5),
+            },
+            recovery_clock: None,
+        }
+    }
+}
+
+/// Lifecycle area state.
+#[derive(Default)]
+pub struct Lifecycle {
+    ports: RwLock<Option<LifecyclePorts>>,
+    tuning: RwLock<Tuning>,
+    store: OnceLock<store::Store>,
+    host: Mutex<host::HostCache>,
+    recovery: RwLock<Option<RecoveryHandle>>,
+    status: RwLock<Option<RecoveryStatus>>,
+    owns_enrolled: AtomicBool,
+    config_block: RwLock<Option<String>>,
+    expected_stops: Mutex<Vec<std::time::Instant>>,
+    fallback_profile: RwLock<Option<String>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    limiter: OnceLock<Arc<recovery::Limiter>>,
+    supervising: AtomicBool,
+}
+
+impl std::fmt::Debug for Lifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lifecycle")
+            .field("recovery_running", &self.recovery.read().is_some())
+            .field("owns_enrolled_tables", &self.owns_enrolled_tables())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Lifecycle {
+    /// Installs the ports (tests install fakes before using the area).
+    pub fn install_ports(&self, ports: LifecyclePorts) {
+        *self.ports.write() = Some(ports);
+    }
+
+    /// The installed ports, or the production adapters (installed on first
+    /// use).
+    pub fn ports(&self, ctx: &AppState) -> LifecyclePorts {
+        if let Some(p) = self.ports.read().clone() {
+            return p;
+        }
+        let p = sys::production_ports(ctx);
+        *self.ports.write() = Some(p.clone());
+        p
+    }
+
+    /// Replaces the timings.
+    pub fn set_tuning(&self, tuning: Tuning) {
+        *self.tuning.write() = tuning;
+    }
+
+    /// Current timings.
+    pub fn tuning(&self) -> Tuning {
+        self.tuning.read().clone()
+    }
+
+    /// The persisted lifecycle facts (next to the state database).
+    pub fn store(&self, ctx: &AppState) -> &store::Store {
+        self.store.get_or_init(|| {
+            let dir = ctx
+                .settings
+                .db_path
+                .parent()
+                .map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
+            store::Store::in_dir(&dir)
+        })
+    }
+
+    /// True while recovery owns the `vop_enrolled4/6` tables (an inspection
+    /// outage is active or suspended). The proxy area must not push its own
+    /// enrolled-table updates meanwhile; it forwards the enrolled set with
+    /// [`Lifecycle::enrolled_changed`] instead and pushes its tables once
+    /// when this turns false.
+    pub fn owns_enrolled_tables(&self) -> bool {
+        self.owns_enrolled.load(Ordering::SeqCst)
+    }
+
+    /// The latest recovery status, once the runtime runs.
+    pub fn recovery_status(&self) -> Option<RecoveryStatus> {
+        self.status.read().clone()
+    }
+
+    /// A receiver of recovery status changes, once the runtime runs.
+    pub fn subscribe_recovery(&self) -> Option<watch::Receiver<RecoveryStatus>> {
+        self.recovery.read().as_ref().map(|h| h.status.clone())
+    }
+
+    /// Why configuration changes are blocked by recovery (runtime storage
+    /// failure, design 5.1), if they are.
+    pub fn config_changes_blocked(&self) -> Option<String> {
+        self.config_block.read().clone()
+    }
+
+    /// Forwards the enrolled client set to recovery (always, so an outage
+    /// started later uses the current set). Returns false when recovery is
+    /// not running.
+    pub async fn enrolled_changed(&self, set: EnrolledSet) -> bool {
+        self.send(Event::EnrolledChanged(set)).await
+    }
+
+    /// Sends one input to the recovery runtime.
+    pub async fn send(&self, ev: Event) -> bool {
+        let tx = self.recovery.read().as_ref().map(|h| h.events.clone());
+        match tx {
+            Some(tx) => tx.send(ev).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// Announces a stop of the managed domain initiated by the controller
+    /// (operator stop, automatic restart, deactivation): the next
+    /// non-crash `Stopped` event within the expected window is reported to
+    /// recovery as expected. Crashes are never expected.
+    pub fn expect_stop(&self) {
+        let w = self.tuning.read().expected_window;
+        self.expected_stops.lock().push(std::time::Instant::now() + w);
+    }
+
+    /// Consumes one announced stop, if any is still pending.
+    fn take_expected_stop(&self) -> bool {
+        let now = std::time::Instant::now();
+        let mut v = self.expected_stops.lock();
+        v.retain(|t| *t >= now);
+        if v.is_empty() {
+            false
+        } else {
+            v.remove(0);
+            true
+        }
+    }
+
+    /// The VM-005 restart limiter over the controller database.
+    pub fn limiter(&self, ctx: &AppState) -> Arc<recovery::Limiter> {
+        self.limiter
+            .get_or_init(|| Arc::new(recovery::Limiter::new(ctx.db.clone())))
+            .clone()
+    }
+
+    fn spawn_task(&self, t: JoinHandle<()>) {
+        let mut tasks = self.tasks.lock();
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(t);
+    }
+
+    /// Stops the background tasks and the recovery runtime (tests and
+    /// shutdown).
+    pub fn stop(&self) {
+        for t in self.tasks.lock().drain(..) {
+            t.abort();
+        }
+        self.supervising.store(false, Ordering::SeqCst);
+        self.owns_enrolled.store(false, Ordering::SeqCst);
+        *self.status.write() = None;
+        *self.recovery.write() = None;
+    }
+}
+
+/// Lifecycle endpoints.
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(paths::HOST_INVENTORY, get(host::inventory))
+        .route(paths::HOST_REDISCOVER, post(host::rediscover))
+        .route(paths::HOST_PREREQUISITES, get(host::prerequisites))
+        .route(paths::HOST_PREREQUISITES_INSTALL, post(host::install_prerequisites))
+        .route(paths::SETUP_RUNTIME_ROOT, post(activation::runtime_root))
+        .route(paths::SETUP_ACTIVATE, post(activation::activate))
+        .route(paths::VM, get(vm::status))
+        .route(paths::VM_START, post(vm::start))
+        .route(paths::VM_STOP, post(vm::stop))
+        .route(paths::VM_RESTART, post(vm::restart))
+        .route(paths::VM_FORCE_STOP, post(vm::force_stop))
+        .route(paths::VM_CONSOLE_TAIL, get(vm::console_tail))
+        .route(paths::VM_FOREIGN, get(vm::foreign))
+        .route(paths::NETWORK_INTERFACES, get(network::interfaces))
+        .route(paths::NETWORK_MGMT_PROPOSAL, get(network::mgmt_proposal))
+        .route(paths::NETWORK_DEACTIVATE_RESTORE, post(network::deactivate_restore))
+        .route(paths::NETWORK_HOST_CAPTURES, get(network::host_captures))
+        .route(paths::FAILURE, get(failure::status))
+        .route(paths::FAILURE_POLICY, put(failure::set_policy))
+        .route(paths::FAILURE_EVENTS, get(failure::events))
+}
+
+/// Starts the lifecycle background work (normal mode): the startup
+/// sequence, VM and network supervision. The core has already moved the
+/// state to `Starting`; the area drives it from here.
+pub async fn start(ctx: AppState) {
+    let c = ctx.clone();
+    let t = tokio::spawn(async move { startup::run(c).await });
+    ctx.areas.lifecycle.spawn_task(t);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn defaults_and_flags() {
+        let t = Tuning::default();
+        assert_eq!(t.heartbeat, Duration::from_secs(1));
+        assert!(format!("{t:?}").contains("Tuning"));
+        assert_eq!(Tuning::fast().health_every, 1);
+        let l = Lifecycle::default();
+        assert!(!l.owns_enrolled_tables());
+        assert!(l.recovery_status().is_none());
+        assert!(l.subscribe_recovery().is_none());
+        assert!(l.config_changes_blocked().is_none());
+        assert!(!l.enrolled_changed(EnrolledSet::default()).await);
+        assert!(!l.take_expected_stop());
+        l.set_tuning(Tuning::fast());
+        l.expect_stop();
+        assert!(l.take_expected_stop());
+        assert!(!l.take_expected_stop(), "consumed");
+        assert!(format!("{l:?}").contains("Lifecycle"));
+        l.spawn_task(tokio::spawn(async {}));
+        l.stop();
+        assert_eq!(RecoveryTimings::default().retry_backoff_ms, 5_000);
+    }
+}

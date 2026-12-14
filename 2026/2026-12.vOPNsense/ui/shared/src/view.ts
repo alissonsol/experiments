@@ -14,7 +14,8 @@ import type { ConfigSession } from './tabs/configuration/session';
 import type { SaveFn } from './components/exporter';
 import { freshnessLine, val } from './components/value';
 import type { Tracked } from './store/freshness';
-import type { Resource } from './store/resource';
+import { sameData, type Resource } from './store/resource';
+import { untracked } from './store/signal';
 
 /** Everything a view needs. */
 export interface ViewContext {
@@ -92,6 +93,11 @@ export function grid(headers: readonly string[], rows: readonly (readonly Child[
 /**
  * Renders a resource: "—" with the error as tooltip while unavailable,
  * otherwise the content plus its last successful collection time.
+ *
+ * The content re-renders only when the data changes (`res.data`), never on
+ * clock ticks or identical periodic reloads, so inputs and action buttons
+ * inside it keep their focus and pending state. The freshness line is a
+ * separate element that follows status transitions.
  */
 export function loaded<T>(
   ctx: ViewContext,
@@ -99,9 +105,73 @@ export function loaded<T>(
   render: (value: T, t: Tracked<T>) => Child,
   intervalLabel?: string,
 ): HTMLElement {
-  return reactive(ctx.scope, () => {
-    const t = res.current();
-    if (t.value === null) return [val(null, t.error ? `unavailable: ${t.error}` : 'unavailable'), t.error ? h('span', { class: 'error-text' }, ` ${t.error}`) : null];
-    return [render(t.value, t), freshnessLine(t, intervalLabel)];
+  const content = reactive(ctx.scope, () => {
+    const v = res.data.get();
+    if (v === null) {
+      const t = res.state.get();
+      return [val(null, t.error ? `unavailable: ${t.error}` : 'unavailable'), t.error ? h('span', { class: 'error-text' }, ` ${t.error}`) : null];
+    }
+    return render(v, untracked(() => res.current()));
   });
+  const fresh = reactive(ctx.scope, () => {
+    const t = res.current();
+    return t.value === null ? null : freshnessLine(t, intervalLabel);
+  });
+  return h('div', null, content, fresh);
+}
+
+/**
+ * A list whose items are kept in place, keyed by `key`: an update adds new
+ * items, removes vanished ones and re-renders only items whose data
+ * changed, so focus and pending state of unchanged items survive. Each
+ * item owns a scope disposed when it is removed.
+ */
+export function keyedList<T>(
+  scope: Scope,
+  items: () => readonly T[],
+  key: (item: T) => string,
+  render: (item: T, s: Scope) => HTMLElement,
+  attrs?: Record<string, unknown>,
+): HTMLElement {
+  const el = h('ul', attrs ?? null);
+  const nodes = new Map<string, { node: HTMLElement; item: T; scope: Scope }>();
+  scope.add(() => {
+    for (const n of nodes.values()) n.scope.dispose();
+    nodes.clear();
+  });
+  scope.effect(() => {
+    const list = items();
+    untracked(() => {
+      const wanted = new Set(list.map(key));
+      for (const [k, n] of nodes) {
+        if (!wanted.has(k)) {
+          n.scope.dispose();
+          n.node.remove();
+          nodes.delete(k);
+        }
+      }
+      let prev: Node | null = null;
+      for (const item of list) {
+        const k = key(item);
+        let n = nodes.get(k);
+        if (n && !sameData(n.item, item)) {
+          n.scope.dispose();
+          const s = new Scope();
+          const node = render(item, s);
+          n.node.replaceWith(node);
+          n = { node, item, scope: s };
+          nodes.set(k, n);
+        } else if (!n) {
+          const s = new Scope();
+          n = { node: render(item, s), item, scope: s };
+          nodes.set(k, n);
+        }
+        const expected: Node | null = prev === null ? el.firstChild : prev.nextSibling;
+        // Only move a node when it is out of order (moving blurs focus).
+        if (expected !== n.node) el.insertBefore(n.node, expected);
+        prev = n.node;
+      }
+    });
+  });
+  return el;
 }

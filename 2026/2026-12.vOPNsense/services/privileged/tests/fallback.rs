@@ -407,6 +407,8 @@ async fn fallback_files_apply_next_to_the_topology() {
         vlan_ids: vec![20],
         lan_untagged: true,
         wan_mac: None,
+        wan_identity: None,
+        lan_identity: None,
     };
     let r = h.approved(PrivOp::ApplyHostTopology { spec }).await;
     assert!(ok_message(&r).starts_with("host topology applied"));
@@ -444,6 +446,8 @@ async fn fallback_files_apply_next_to_the_topology() {
                 vlan_ids: vec![20],
                 lan_untagged: true,
                 wan_mac: None,
+                wan_identity: None,
+                lan_identity: None,
             },
         })
         .await;
@@ -602,4 +606,62 @@ async fn insecure_run_directory_is_refused() {
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
     assert!(err_message(&r).contains("not a safe helper directory"));
     assert!(h.argvs().is_empty());
+}
+
+/// Adds `key=1` to the profile's sysctls.
+fn add_sysctl(dir: &std::path::Path, key: &str) {
+    let path = dir.join("profile.json");
+    let mut p: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+    p["sysctls"]
+        .as_array_mut()
+        .expect("sysctls")
+        .push(serde_json::json!({"key": key, "value": "1"}));
+    fs::write(&path, p.to_string()).expect("write");
+}
+
+#[tokio::test]
+async fn kernel_without_force_forwarding_is_refused_before_any_change() {
+    let h = Harness::new();
+    let dir = write_profile(&h, "r1", false);
+    add_sysctl(&dir, "net.ipv6.conf.br-lan.force_forwarding");
+    // `sysctl -e -n` of a missing key succeeds with empty output
+    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv6/conf/br-lan/force_forwarding"], CommandOutput::ok(""));
+    script_host(&h);
+    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
+    let msg = err_message(&r);
+    assert!(msg.contains("needs Linux >= 6.17"), "{msg}");
+    assert!(msg.contains("net.ipv6.conf.br-lan.force_forwarding"), "{msg}");
+    // only reads happened: no tap detached, no table loaded, no MAC changed
+    for argv in h.argvs() {
+        assert!(
+            argv.windows(2).any(|w| w == ["-j", "link"]) || argv.iter().any(|a| a == "-e"),
+            "unexpected host change {argv:?}"
+        );
+    }
+    assert!(!h.paths.fallback_state_file().exists());
+}
+
+#[tokio::test]
+async fn missing_global_sysctl_is_refused_but_vlan_keys_may_be_absent() {
+    let h = Harness::new();
+    let dir = write_profile(&h, "r1", false);
+    add_sysctl(&dir, "net.ipv6.conf.br-lan.20.force_forwarding");
+    // the VLAN device does not exist before activation: its keys are empty
+    for leaf in ["forwarding", "force_forwarding"] {
+        let key = format!("net/ipv6/conf/br-lan.20/{leaf}");
+        h.exec.on(&[SYSCTL, "-e", "-n", &key], CommandOutput::ok(""));
+    }
+    script_host(&h);
+    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    assert_eq!(ok_message(&r), "fallback profile r1 active");
+
+    let h = Harness::new();
+    write_profile(&h, "r2", false);
+    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"], CommandOutput::ok("\n"));
+    script_host(&h);
+    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r2".into() }, 1).await;
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
+    assert!(err_message(&r).contains("sysctl net.ipv4.ip_forward does not exist"), "{}", err_message(&r));
+    assert!(!h.paths.fallback_state_file().exists());
 }

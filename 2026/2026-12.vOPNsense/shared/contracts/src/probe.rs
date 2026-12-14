@@ -20,6 +20,9 @@
 //!    fingerprint, and activates the client only when the code matches and
 //!    the address belongs to the client being enrolled.
 //!
+//! [`ArmState`] is the arm state file shared by `vop-guestd` (writer) and
+//! `vop-icapd` (reader).
+//!
 //! The MAC key is the HKDF subkey with label [`PROBE_KEY_LABEL`]; it is known
 //! only to the controller and `vop-icapd`, so neither a direct (uninspected)
 //! origin connection nor a forged page can produce a valid code.
@@ -221,6 +224,85 @@ impl IcapdEvent {
     }
 }
 
+// ------------------------------------------------------------ arm state
+
+/// Version of the arm state file format.
+pub const ARM_FILE_VERSION: u32 = 1;
+
+/// One active probe arm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmEntry {
+    /// Controller arm nonce (32 lowercase hex).
+    pub nonce: String,
+    /// Client addresses.
+    pub client_addrs: Vec<IpAddr>,
+    /// Arm time (absent in files written by older guests).
+    #[serde(default)]
+    pub armed_at: UtcTimestamp,
+    /// Expiry.
+    pub expires_at: UtcTimestamp,
+    /// CA generation for the probe leaf (`None` = active).
+    #[serde(default)]
+    pub ca_generation: Option<u32>,
+}
+
+/// Arm state file ([`crate::names::PROBE_ARM_STATE_PATH`]): written by
+/// `vop-guestd` on every arm and expiry, read by `vop-icapd` to answer
+/// probes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ArmState {
+    /// Format version ([`ARM_FILE_VERSION`]).
+    #[serde(default)]
+    pub version: u32,
+    /// Active arms.
+    #[serde(default)]
+    pub arms: Vec<ArmEntry>,
+}
+
+impl ArmState {
+    /// Adds an arm for a validated request; addresses already armed move to
+    /// the new arm, and an arm with the same nonce is replaced.
+    pub fn arm(&mut self, req: &crate::guest::ProbeArm, now: UtcTimestamp) -> ArmEntry {
+        self.version = ARM_FILE_VERSION;
+        for a in &mut self.arms {
+            a.client_addrs.retain(|ip| !req.client_addrs.contains(ip));
+        }
+        self.arms.retain(|a| !a.client_addrs.is_empty() && a.nonce != req.nonce);
+        let mut addrs = req.client_addrs.clone();
+        addrs.sort();
+        addrs.dedup();
+        let entry = ArmEntry {
+            nonce: req.nonce.clone(),
+            client_addrs: addrs,
+            armed_at: now,
+            expires_at: now.plus_secs(i64::from(req.ttl_secs)),
+            ca_generation: req.ca_generation,
+        };
+        self.arms.push(entry.clone());
+        entry
+    }
+
+    /// Drops expired arms; returns true if anything changed.
+    pub fn expire(&mut self, now: UtcTimestamp) -> bool {
+        let before = self.arms.len();
+        self.arms.retain(|a| a.expires_at > now);
+        before != self.arms.len()
+    }
+
+    /// Sorted, deduplicated entries for the `vop_probe_clients` table.
+    pub fn table_entries(&self) -> Vec<IpAddr> {
+        let mut v: Vec<IpAddr> = self.arms.iter().flat_map(|a| a.client_addrs.iter().copied()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// The unexpired arm for a client address.
+    pub fn active_for(&self, ip: IpAddr, now: UtcTimestamp) -> Option<&ArmEntry> {
+        self.arms.iter().find(|a| a.expires_at > now && a.client_addrs.contains(&ip))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +384,53 @@ mod tests {
         let r = ProbeResponse { vop_probe: 1, nonce: CLI.into(), ca_fp: "a".into(), inspected: true, client: ip() };
         let back: ProbeResponse = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
+    }
+}
+
+#[cfg(test)]
+mod arm_tests {
+    use super::*;
+    use crate::guest::ProbeArm;
+
+    fn req(nonce: &str, addrs: &[&str], ttl: u32) -> ProbeArm {
+        ProbeArm { client_addrs: addrs.iter().map(|a| a.parse().expect("a")).collect(), nonce: nonce.into(), ttl_secs: ttl, ca_generation: Some(2) }
+    }
+
+    #[test]
+    fn arm_expire_and_lookup() {
+        let n1 = "0".repeat(32);
+        let n2 = "1".repeat(32);
+        let mut s = ArmState::default();
+        let e = s.arm(&req(&n1, &["192.168.1.20", "192.168.1.20", "fd00::20"], 60), UtcTimestamp(1_000));
+        assert_eq!(s.version, ARM_FILE_VERSION);
+        assert_eq!(e.client_addrs.len(), 2);
+        assert_eq!(e.expires_at, UtcTimestamp(61_000));
+        // Re-arming one address moves it to the new arm.
+        s.arm(&req(&n2, &["192.168.1.20"], 120), UtcTimestamp(2_000));
+        assert_eq!(s.arms.len(), 2);
+        let ip: IpAddr = "192.168.1.20".parse().expect("a");
+        assert_eq!(s.active_for(ip, UtcTimestamp(3_000)).map(|a| a.nonce.as_str()), Some(n2.as_str()));
+        assert_eq!(s.table_entries().len(), 2);
+        // Re-arming every address of an arm removes it; same nonce replaces.
+        s.arm(&req(&n1, &["fd00::20"], 10), UtcTimestamp(3_000));
+        assert_eq!(s.arms.len(), 2);
+        assert!(!s.expire(UtcTimestamp(4_000)));
+        assert!(s.expire(UtcTimestamp(13_000)));
+        assert_eq!(s.arms.len(), 1);
+        assert!(s.active_for(ip, UtcTimestamp(200_000)).is_none());
+        assert!(s.active_for("10.0.0.1".parse().expect("a"), UtcTimestamp(3_000)).is_none());
+        let back: ArmState = serde_json::from_str(&serde_json::to_string(&s).expect("s")).expect("d");
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn tolerant_file_parsing() {
+        // The icapd reader accepts files without version, armed_at or
+        // ca_generation.
+        let s: ArmState = serde_json::from_str(r#"{"arms":[{"nonce":"ab","client_addrs":["10.0.0.1"],"expires_at":5}]}"#).expect("d");
+        assert_eq!(s.version, 0);
+        assert_eq!(s.arms[0].armed_at, UtcTimestamp::default());
+        assert_eq!(s.arms[0].ca_generation, None);
+        assert_eq!(serde_json::from_str::<ArmState>("{}").expect("d"), ArmState::default());
     }
 }

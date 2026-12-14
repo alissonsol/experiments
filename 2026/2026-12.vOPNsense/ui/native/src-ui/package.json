@@ -1,0 +1,17 @@
+{
+  "name": "@vopnsense/native-ui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Frontend entry of the native GUI (Tauri 2 shell, GUI-001 parity with ui/web).",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --config vitest.config.ts",
+    "coverage": "vitest run --config vitest.config.ts --coverage"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "@vopnsense/shared": "workspace:*"
+  }
+}

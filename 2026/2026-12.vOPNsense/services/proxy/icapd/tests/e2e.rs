@@ -626,6 +626,41 @@ async fn untrusted_txid_variant_still_correlates_without_being_the_key() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shipped_include_header_set_replays_the_real_client_port() {
+    let h = harness(IdsMode::Ids, |_| {}).await;
+    let mut c = h.client().await;
+    let mut x = Exchange::get(81, "http://plain.example/inc");
+    x.include_meta = true;
+    c.send(&x.reqmod("")).await;
+    assert_eq!(c.read_resp().await.status, 204);
+    assert_eq!(h.running.engine.pending(), 1);
+    let data = body(2000, None);
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&chunks(&data, 1000)).await;
+    c.send(b"0\r\n\r\n").await;
+    let r = c.read_resp().await;
+    assert!(r.complete);
+    assert_eq!(h.running.engine.pending(), 0, "RESPMOD found the REQMOD state");
+    let t = h.transactions();
+    let t = t.last().unwrap();
+    // Without Squid's own %>p the id is not trusted as the key ...
+    assert!(t.txid.starts_with("d-") && t.txid != x.txid, "{}", t.txid);
+    assert_eq!(t.client_addr.unwrap().to_string(), "192.168.1.20");
+    assert_eq!(t.treatment, vop_domain::enrollment::FlowTreatment::ExplicitInterception);
+    // ... but the replay carries the real client port 40081, not a hash.
+    let frames = read_pcap(&std::fs::read(&h.pcap).unwrap()).unwrap();
+    let ports: Vec<(u16, u16)> = frames
+        .iter()
+        .filter_map(|f| match SlicedPacket::from_ethernet(f).unwrap().transport {
+            Some(TransportSlice::Tcp(tcp)) if tcp.syn() && !tcp.ack() => Some((tcp.source_port(), tcp.destination_port())),
+            _ => None,
+        })
+        .collect();
+    assert!(ports.contains(&(40081, 80)), "{ports:?}");
+    h.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scan_error_outside_mandatory_scope_is_delivered_but_never_clean() {
     let h = harness(IdsMode::Ids, |c| {
         c.mandatory_scope = false;
@@ -815,5 +850,38 @@ async fn missing_ips_policy_is_reported_once_per_transition() {
     assert_eq!(status["verdict_versions_missing"], true);
     assert_eq!(h.security().iter().filter(|e| e.category == EventCategory::FailurePolicy && e.description.contains("versions")).count(), 1);
     assert!(!h.events().iter().any(|e| matches!(e, IcapdEvent::Verdict(_))));
+    h.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reload_revalidates_the_state_files() {
+    let h = harness(IdsMode::Ips, |_| {}).await;
+    let (st, r) = h.control("POST", "/v1/reload", "").await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["policy_version"], "p1");
+    assert_eq!(r["versions"]["payload_rules_version"], "r1");
+    assert_eq!((r["probe_key"].as_bool(), r["ca_fingerprint"].as_bool()), (Some(true), Some(true)));
+    // Invalid files are reported (key material never is); a valid policy
+    // written by guestd takes effect at once.
+    std::fs::write(&h.cfg.paths.drop_policy, r#"{"version":"p2","drop":[]}"#).unwrap();
+    std::fs::write(&h.cfg.paths.versions, "garbage").unwrap();
+    std::fs::write(&h.cfg.paths.probe_key, "deadbeef").unwrap();
+    std::fs::write(&h.cfg.paths.ca_fingerprint, "nope").unwrap();
+    std::fs::write(&h.cfg.paths.probe_arm, "nope").unwrap();
+    let (_, r) = h.control("POST", "/v1/reload", "").await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["policy_version"], "p2");
+    assert_eq!(r["errors"].as_array().unwrap().len(), 4, "{r}");
+    assert!(!r.to_string().contains("deadbeef"), "no key material in the report");
+    // Missing files are not errors.
+    for p in [&h.cfg.paths.drop_policy, &h.cfg.paths.versions, &h.cfg.paths.probe_key, &h.cfg.paths.ca_fingerprint, &h.cfg.paths.probe_arm] {
+        std::fs::remove_file(p).unwrap();
+    }
+    let report = h.running.engine.reload_files();
+    assert!(report.ok, "{report:?}");
+    assert_eq!((report.policy_version, report.versions, report.probe_key, report.ca_fingerprint), (None, None, false, false));
+    std::fs::write(&h.cfg.paths.drop_policy, "{").unwrap();
+    assert!(!h.running.engine.reload_files().ok);
     h.running.shutdown().await;
 }

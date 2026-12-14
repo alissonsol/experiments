@@ -114,21 +114,26 @@ that inline (deterministic tests); production uses `spawn`/`run`.
 
 Every alias update recovery sends is persisted (`persist: true`) so that a
 filter reload, a guestd restart or a guest reboot during an episode keeps the
-policy (and the restore) in effect. guestd kills the states of entries added
-to `vop_inspect_down4/6` itself; recovery only sends `KillStates` for sources
-returned to `vop_enrolled4/6` (existing direct flows must re-establish through
-the proxy).
+policy (and the restore) in effect. Once an update is in place, recovery
+sends `KillStates` for the entries added to `vop_inspect_down4/6` (newly
+blocked sources lose their established flows) and to `vop_enrolled4/6`
+(existing direct flows must re-establish through the proxy). The runtime turns
+it into guestd `POST /v1/pf/kill-states` requests (`PfKillStates`, at most
+`KILL_STATES_MAX` entries each); entries the contract refuses (`/0`,
+too-short prefixes, e.g. `::/0` while tracked IPv6 prefixes are unknown) are
+logged and not sent (`tables::kill_requests`). The table names are the
+`vop_contracts::names` constants.
 
 ### Port contracts
 
 | Port | Method | Expected behavior |
 |---|---|---|
 | `PrivilegedPort` | `fallback_activate(profile)` | privileged `FallbackActivate` (pre-approved by the fail-open selection); must remove VM taps and replace the bridge confinement as needed |
-| | `fallback_verify()` | WAN address, upstream gateway, LAN addresses, dnsmasq |
-| | `fallback_deactivate()` | `FallbackDeactivate`; returns dnsmasq leases |
+| | `fallback_verify()` | privileged `FallbackVerify` → contract `FallbackVerifyReport` (WAN address, upstream gateway, LAN addresses, dnsmasq; fallback table and forwarding when run); `passed()` requires every required check |
+| | `fallback_deactivate()` | `FallbackDeactivate`; returns the dnsmasq leases (`PrivOutput::FallbackDeactivated { leases }`) |
 | | `nft_apply(table, ruleset)` | `NftApply` (atomic) |
-| | `host_forwarding_status()` | boot guard loaded, bridge forwarding, fallback table |
-| `GuestPort` | `update_alias` / `kill_states` / `import_leases` / `set_cache_admission` | guestd `/v1/aliases/{name}`, `pfctl -k`, `/v1/leases/import`, Squid `cache deny all` reconfigure |
+| | `host_forwarding_status()` | privileged `HostForwardingStatus` → contract `HostForwardingStatus` (tables loaded, forwarding sysctls; `forwarding_disabled()` is false when any relevant reading is unknown) |
+| `GuestPort` | `update_alias` / `kill_states(&PfKillStates) -> killed` / `import_leases` / `set_cache_admission` | guestd `/v1/aliases/{name}`, `POST /v1/pf/kill-states`, `/v1/leases/import`, Squid `cache deny all` reconfigure |
 | `VmPort` | `restart_links_down` / `set_links` / `verify_routing` | libvirt restart with links DOWN, `domif-setlink`, probe netns routing check |
 | `RestartLimiter` | `try_begin` / `record_outcome` | VM-005 sliding window (3 per 10 min, `restart_attempt` table); never reimplemented here |
 | `EventSink` | `emit` / `record_failure_event` / `set_config_changes_blocked` | event bus + alarms (`RecoveryEvent::Alarm(AlarmRequest)` → `AlarmRequest::into_alarm`), `failure_event` upsert (`FailureEventRecord::to_row`) |
@@ -137,7 +142,7 @@ the proxy).
 
 | Situation | Fail-closed | Fail-open |
 |---|---|---|
-| Squid / icapd / c-icap / clamd / payload Suricata down (confirmed) | enrolled IPv4 → `vop_inspect_down4`, IPv6 → `vop_inspect_down6` (guestd kills their states) | `vop_enrolled4/6` emptied, `vop_failopen` filled; absent `[TlsInspection, IdsPayload, Antivirus, Cache]` |
+| Squid / icapd / c-icap / clamd / payload Suricata down (confirmed) | enrolled IPv4 → `vop_inspect_down4`, IPv6 → `vop_inspect_down6` (their states are killed) | `vop_enrolled4/6` emptied, `vop_failopen` filled; absent `[TlsInspection, IdsPayload, Antivirus, Cache]` |
 | Network Suricata down, IPS mode | protected prefixes (+ enrolled) → `vop_inspect_down4/6`; a family without known prefixes: `0.0.0.0/0` / `::/0` | reported, absent `[IdsNetwork]` |
 | Inspection recovered | tables restored after 10 s of continuous verification | same, plus state kill for re-enrolled sources |
 | VM failure | links cut (best effort when the domain is not running) + boot guard + verified no host forwarding; restart (links down) via limiter | links cut (best effort) + `FallbackActivate` + verify (absent: 6 protections); restart via limiter |

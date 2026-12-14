@@ -24,7 +24,7 @@ use std::time::Duration;
 /// rc.d script name.
 pub const RC_NAME: &str = "vop_payload_suricata";
 /// eve unix socket read by `vop-icapd`.
-pub const EVE_SOCKET: &str = "/var/run/vopnsense/payload-eve.sock";
+pub const EVE_SOCKET: &str = vop_contracts::names::PAYLOAD_EVE_SOCKET;
 
 /// rc actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

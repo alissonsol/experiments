@@ -8,7 +8,8 @@
 //!
 //! ```text
 //! profile.json        HelperProfile (schema 1: taps, bridge MACs, gateway
-//!                     addresses, announcements, WAN mode, sysctls)
+//!                     addresses, announcements, WAN mode, sysctls,
+//!                     network names per interface)
 //! nftables.nft        table inet vopnsense_fallback
 //! bridge.nft          table bridge vopnsense_bridge, fail-open variant
 //! bridge-restore.nft  table bridge vopnsense_bridge, normal variant
@@ -100,6 +101,16 @@ pub struct Announce {
     pub mac: MacAddr,
 }
 
+/// Protected network name of a fallback interface; the helper labels the
+/// leases it returns from `FallbackDeactivate` with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkIface {
+    /// `br-lan` or `br-lan.<vid>`.
+    pub iface: String,
+    /// Network name (`LAN`, `IoT`, ...).
+    pub name: String,
+}
+
 /// WAN bring-up mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -141,6 +152,8 @@ pub struct HelperProfile {
     pub wan: HelperWan,
     /// Sysctls set at activation (recorded first, reverted at deactivation).
     pub sysctls: Vec<SysctlSetting>,
+    /// Network name of every protected interface.
+    pub networks: Vec<NetworkIface>,
 }
 
 fn valid_token(s: &str, max: usize) -> bool {
@@ -183,7 +196,9 @@ pub fn helper_profile(
     lan_mac: MacAddr,
     sysctls: Vec<SysctlSetting>,
 ) -> Result<HelperProfile> {
-    let addresses: Vec<IfaceAddr> = protected_nets(cfg)
+    let nets = protected_nets(cfg);
+    let networks = nets.iter().map(|n| NetworkIface { iface: n.host_if.clone(), name: n.name.to_owned() }).collect();
+    let addresses: Vec<IfaceAddr> = nets
         .iter()
         .flat_map(|n| gateway_cidrs(cfg, n).into_iter().map(|cidr| IfaceAddr { iface: n.host_if.clone(), cidr }))
         .collect();
@@ -202,6 +217,7 @@ pub fn helper_profile(
         announce,
         wan: helper_wan(cfg)?,
         sysctls,
+        networks,
     })
 }
 
@@ -297,6 +313,8 @@ mod tests {
         assert_eq!(p.vm_taps, vec!["vop-wan", "vop-lan"]);
         assert!(p.addresses.iter().any(|a| a.cidr.to_string() == "2001:db8:100:1::1/64"));
         assert_eq!(p.announce.len(), p.addresses.len());
+        assert!(p.networks.iter().any(|n| n.iface == "br-lan" && !n.name.is_empty()));
+        assert!(p.addresses.iter().all(|a| p.networks.iter().any(|n| n.iface == a.iface)));
         assert!(p.announce.iter().all(|a| p.addresses.iter().any(|x| x.iface == a.iface && x.cidr.addr() == a.ip)));
     }
 

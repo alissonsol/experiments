@@ -2,7 +2,8 @@
 //!
 //! `ShutdownForeignVm` (design 8, 10.4): graceful shutdown only, per
 //! hypervisor kind (`virsh shutdown`, `VBoxManage controlvm acpipowerbutton`,
-//! `vmrun stop soft`, `lxc stop` without `--force`, `multipass stop`). Per-user
+//! `vmrun stop soft`, `lxc|incus stop [--project <p>]` without `--force`,
+//! `multipass stop`). Per-user
 //! hypervisors run as the owning user through `runuser`. Definitions, disks
 //! and snapshots are never touched; the argv guard refuses forced or
 //! destructive arguments.
@@ -18,6 +19,7 @@ pub(super) async fn shutdown(
     id: &str,
     uri: Option<&str>,
     owner: Option<&str>,
+    project: Option<&str>,
 ) -> Result<PrivOutput, OpError> {
     let session = kind == ForeignVmKind::Libvirt && uri == Some("qemu:///session");
     if session && owner.is_none() {
@@ -37,6 +39,7 @@ pub(super) async fn shutdown(
         }
         None => None,
     };
-    ctx.run(commands::shutdown_foreign_vm(kind, id, uri, owner), &[]).await?;
-    Ok(done(format!("graceful shutdown requested for {kind:?} VM {id}")))
+    ctx.run(commands::shutdown_foreign_vm(kind, id, uri, owner, project), &[]).await?;
+    let scope = project.map(|p| format!(" in project {p}")).unwrap_or_default();
+    Ok(done(format!("graceful shutdown requested for {kind:?} VM {id}{scope}")))
 }

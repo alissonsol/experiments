@@ -1,0 +1,1288 @@
+//! Requirements: CERT-001, CERT-002, CERT-004, CERT-005, PRX-005
+//!
+//! The inspection CA (design 16): start-up validation and first
+//! provisioning (never an implicit regeneration), the client enrollment
+//! package (`GET /ca/package`, refused when any file holds private key
+//! material), the LAN enrollment download page (16.2.1, served by
+//! `vop-guestd` through `PUT /v1/enroll-page`), rotation (start, commit,
+//! abort, retirement after the overlap) and compromise handling (16.4).
+//!
+//! `vop_certs::rotation` decides; this module executes the returned
+//! [`RotationAction`]s in order. Pushing CA material into the guest trust
+//! store goes through the [`TrustStorePort`] installed by the integrator
+//! (the guest contract has no `config.xml` `ca` section); the active
+//! fingerprint read by `vop-icapd` is written with `POST /v1/files`.
+
+use super::{applied_config, applied_or_default, conflict, invalid_state, step, unavailable};
+use crate::api::accepted;
+use crate::api::extract::{Json, Operator, Query};
+use crate::app::AppState;
+use crate::approvals::ApprovalSubject;
+use crate::clock::to_odt;
+use crate::error::{ApiFailure, ApiResult, internal};
+use crate::ops::{OpSpec, StepCx, StepError};
+use async_trait::async_trait;
+use axum::body::Bytes as BodyBytes;
+use axum::extract::State;
+use axum::http::{HeaderValue, header};
+use axum::response::{IntoResponse, Response};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use vop_certs::ca::{
+    ApplianceIdentity, CaStore, GenerationRecord, OperatorApproval, StartupOutcome, find_state,
+};
+use vop_certs::error::CertError;
+use vop_certs::export::{ClientScripts, EnrollmentPackage, PackageRequest, build_package};
+use vop_certs::keys::{KeyGenerator, cert_to_pem, key_to_pem};
+use vop_certs::rotation::{Rotation, RotationAction, RotationPhase, RotationReason, RotationStart};
+use vop_contracts::api::{
+    CaGenerationState, CaStatus, CreateDraft, EnrollPageStatus, MarkCompromised, SetEnrollPage,
+};
+use vop_contracts::errors::{ApiError, ApiErrorCode};
+use vop_contracts::guest::{
+    EnrollPageUpdate, GuestFileTarget, GuestFileWrite, GuestFileWriteRequest, paths as gpaths,
+};
+use vop_domain::alarm::AlarmSeverity;
+use vop_domain::approval::ApprovalKind;
+use vop_domain::capability::{CapStatus, Capability, CapabilityId};
+use vop_domain::config::{DesiredConfig, EnrollPageCfg};
+use vop_domain::enrollment::ClientStatus;
+use vop_domain::ids::{ApprovalId, ClientId};
+use vop_domain::operation::ResourceDomain;
+use vop_domain::security::Component;
+use vop_domain::{Secret, UtcTimestamp};
+use vop_proxy::topology::{FirewallTopology, ProtectedInterface};
+
+/// Longest automatic switch-off of the download page (7 days).
+pub const MAX_PAGE_HOURS: u32 = 168;
+
+/// The inspection CA backend installed by the lifecycle area.
+pub struct CaBackend {
+    /// Generation store (`DbCaStore` in production).
+    pub store: Box<dyn CaStore + Send>,
+    /// Key generator (RSA through `openssl genpkey`, ECDSA in process).
+    pub keygen: KeyGenerator,
+    /// Appliance identity shown in the CA subject.
+    pub identity: ApplianceIdentity,
+    /// Client utility scripts packaged with the certificate.
+    pub scripts: Option<ClientScripts>,
+    /// Where the in-flight rotation is persisted (JSON).
+    pub rotation_file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for CaBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaBackend")
+            .field("identity", &self.identity)
+            .field("scripts", &self.scripts.is_some())
+            .field("rotation_file", &self.rotation_file)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A CA certificate distributed to the guest trust store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrustedCa {
+    /// Generation.
+    pub generation: u32,
+    /// Certificate (PEM).
+    pub cert_pem: String,
+}
+
+/// The signing CA with its key (only the signing generation's key ever
+/// reaches the guest; design 16.1).
+#[derive(Debug, Clone)]
+pub struct SigningCa {
+    /// Generation.
+    pub generation: u32,
+    /// PKCS#8 key (PEM), secret.
+    pub key_pem: Secret<String>,
+}
+
+/// Complete desired guest trust-store content.
+#[derive(Debug, Clone)]
+pub struct TrustStoreUpdate {
+    /// Distributed generations.
+    pub trusted: Vec<TrustedCa>,
+    /// Signing generation (`None`: interception has no signing CA and the
+    /// guest must hold no inspection key).
+    pub signing: Option<SigningCa>,
+}
+
+/// Pushes CA material into the guest trust store (os-squid reads it from
+/// `config.xml`).
+#[async_trait]
+pub trait TrustStorePort: Send + Sync {
+    /// Replaces the vOPNsense inspection CA entries with `update`.
+    async fn apply(&self, update: &TrustStoreUpdate) -> Result<(), String>;
+}
+
+#[derive(Default)]
+struct CaRuntime {
+    rotation: Option<Rotation>,
+    packages: BTreeMap<u32, Arc<EnrollmentPackage>>,
+    guest_trust: Option<(Vec<u32>, Option<u32>)>,
+    instructions: Vec<String>,
+    page_enabled: Option<(Vec<String>, UtcTimestamp)>,
+    page_pushed: Option<EnrollPageUpdate>,
+    downloads: u32,
+}
+
+/// CA state of the area.
+#[derive(Default)]
+pub struct CaState {
+    backend: Mutex<Option<CaBackend>>,
+    trust: RwLock<Option<Arc<dyn TrustStorePort>>>,
+    rt: Mutex<CaRuntime>,
+}
+
+impl CaState {
+    pub(crate) fn is_installed(&self) -> bool {
+        self.backend.lock().is_some()
+    }
+
+    pub(crate) fn install(&self, backend: CaBackend) -> Result<(), ApiError> {
+        let rotation = match &backend.rotation_file {
+            Some(p) if p.exists() => Some(
+                vop_storage::atomic::read_json::<Rotation>(p)
+                    .map_err(|e| internal(format!("rotation state {}: {e}", p.display())))?,
+            ),
+            _ => None,
+        };
+        *self.backend.lock() = Some(backend);
+        let mut rt = self.rt.lock();
+        rt.rotation = rotation;
+        rt.packages.clear();
+        Ok(())
+    }
+
+    pub(crate) fn set_trust_store(&self, port: Arc<dyn TrustStorePort>) {
+        *self.trust.write() = Some(port);
+    }
+
+    pub(crate) fn record_download(&self) {
+        let mut rt = self.rt.lock();
+        rt.downloads = rt.downloads.saturating_add(1);
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut CaBackend) -> R) -> ApiResult<R> {
+        let mut g = self.backend.lock();
+        let b = g
+            .as_mut()
+            .ok_or_else(|| unavailable("the inspection CA is not available yet"))?;
+        Ok(f(b))
+    }
+
+    /// Removal instructions issued so far (old anchors to remove).
+    pub fn instructions(&self) -> Vec<String> {
+        self.rt.lock().instructions.clone()
+    }
+
+    /// The in-flight or last rotation.
+    pub fn rotation(&self) -> Option<Rotation> {
+        self.rt.lock().rotation.clone()
+    }
+}
+
+fn cert_failure(e: &CertError) -> ApiFailure {
+    match e {
+        CertError::Rotation(_) | CertError::RegenerationRefused(_) => invalid_state(e.to_string()),
+        CertError::PrivateKeyMaterial { .. } => {
+            ApiFailure::new(ApiErrorCode::Internal, e.to_string())
+        }
+        CertError::InvalidParameter { .. } => {
+            ApiFailure::new(ApiErrorCode::ValidationFailed, e.to_string())
+        }
+        other => ApiFailure(internal(other)),
+    }
+}
+
+fn step_err(e: &CertError) -> StepError {
+    StepError::new(e.to_string())
+}
+
+fn records(ctx: &AppState) -> ApiResult<Vec<GenerationRecord>> {
+    ctx.areas
+        .proxy_ca_cache
+        .ca
+        .with(|b| b.store.records())?
+        .map_err(|e| cert_failure(&e))
+}
+
+fn active_clients(ctx: &AppState) -> ApiResult<Vec<(ClientId, Option<u32>)>> {
+    Ok(super::store::list(&ctx.db)?
+        .into_iter()
+        .filter(|(c, _)| c.status == ClientStatus::Active)
+        .map(|(c, _)| (c.id, c.ca_generation))
+        .collect())
+}
+
+/// The generation and fingerprint used for a probe: `generation` (must be
+/// `active` or `next`) or, when `None`, the active one.
+pub fn generation_fp(ctx: &AppState, generation: Option<u32>) -> ApiResult<(u32, String)> {
+    let recs = records(ctx)?;
+    let rec = match generation {
+        Some(g) => recs.iter().find(|r| {
+            r.generation == g
+                && matches!(r.state, CaGenerationState::Active | CaGenerationState::Next)
+        }),
+        None => find_state(&recs, CaGenerationState::Active),
+    }
+    .ok_or_else(|| invalid_state("no usable inspection CA generation"))?;
+    Ok((rec.generation, rec.fp_sha256.clone()))
+}
+
+/// The `next` generation while a rotation awaits client verification.
+pub fn rotation_target(ctx: &AppState) -> Option<u32> {
+    let rt = ctx.areas.proxy_ca_cache.ca.rt.lock();
+    rt.rotation
+        .as_ref()
+        .filter(|r| r.phase == RotationPhase::Verifying)
+        .map(|r| r.to_generation)
+}
+
+fn persist_rotation(ctx: &AppState) -> Result<(), ApiError> {
+    let path = ctx
+        .areas
+        .proxy_ca_cache
+        .ca
+        .backend
+        .lock()
+        .as_ref()
+        .and_then(|b| b.rotation_file.clone());
+    let Some(path) = path else { return Ok(()) };
+    let rotation = ctx.areas.proxy_ca_cache.ca.rotation();
+    match rotation {
+        Some(r) => vop_storage::atomic::atomic_write_json(&path, &r, 0o640)
+            .map_err(|e| internal(format!("persist rotation: {e}"))),
+        None => Ok(()),
+    }
+}
+
+/// Records a verified probe against the rotation's `next` generation.
+pub fn record_rotation_probe(ctx: &AppState, client: ClientId, generation: u32, at: UtcTimestamp) {
+    let changed = {
+        let mut rt = ctx.areas.proxy_ca_cache.ca.rt.lock();
+        match rt.rotation.as_mut() {
+            Some(r) if r.phase == RotationPhase::Verifying && r.to_generation == generation => {
+                r.record_probe(client, generation, at).is_ok()
+            }
+            _ => false,
+        }
+    };
+    if changed && let Err(e) = persist_rotation(ctx) {
+        tracing::warn!(error = %e, "rotation state not persisted");
+    }
+}
+
+fn ensure_capability(ctx: &AppState, id: CapabilityId) {
+    if ctx.state.capability(id).is_none() {
+        ctx.state
+            .register_capability(Capability::unknown(id, true, true));
+    }
+}
+
+/// Start-up and before-use check of the inspection CA (design 16.1):
+/// first provisioning when no generation was ever recorded, otherwise
+/// validation only. A failed pair sets `CaIdentity=Failed` and raises a
+/// critical alarm; it is never regenerated here.
+pub async fn startup_check(ctx: &AppState) -> Result<(), ApiError> {
+    if !ctx.areas.proxy_ca_cache.ca.is_installed() {
+        return Ok(());
+    }
+    let cfg = applied_or_default(ctx).map_err(|f| f.0)?;
+    let enrolled = u32::try_from(active_clients(ctx).map_err(|f| f.0)?.len()).unwrap_or(u32::MAX);
+    let now = ctx.clock.now();
+    let c2 = ctx.clone();
+    let ca_cfg = cfg.ca.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        c2.areas.proxy_ca_cache.ca.with(|b| {
+            let out = vop_certs::ca::startup_check(
+                &*b.store,
+                to_odt(now),
+                ca_cfg.expiry_warning_days,
+                enrolled,
+            )?;
+            if out == StartupOutcome::NeedsInitialGeneration {
+                vop_certs::ca::provision_initial(
+                    &mut *b.store,
+                    &b.keygen,
+                    &ca_cfg,
+                    &b.identity,
+                    to_odt(now),
+                )?;
+                return vop_certs::ca::startup_check(
+                    &*b.store,
+                    to_odt(now),
+                    ca_cfg.expiry_warning_days,
+                    enrolled,
+                );
+            }
+            Ok(out)
+        })
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|f| f.0)?
+    .map_err(|e: CertError| cert_failure(&e).0)?;
+    ensure_capability(ctx, CapabilityId::CaIdentity);
+    match outcome {
+        StartupOutcome::Ready { generation, report } => {
+            let level = report.expiry.level;
+            ctx.state.update_capability(CapabilityId::CaIdentity, |c| {
+                c.mark_verified(now, format!("inspection CA generation {generation} valid"));
+            });
+            ctx.state.clear_alarm("ca-identity-failed");
+            match level {
+                vop_certs::ca::ExpiryLevel::Ok => {
+                    ctx.state.clear_alarm("ca-expiry");
+                }
+                vop_certs::ca::ExpiryLevel::Warning => {
+                    ctx.state.raise_alarm(
+                        "ca-expiry",
+                        AlarmSeverity::Warning,
+                        Component::Certificates,
+                        &format!(
+                            "inspection CA generation {generation} expires in {} day(s); rotate it",
+                            report.expiry.days_left
+                        ),
+                    );
+                }
+                vop_certs::ca::ExpiryLevel::Expired => {
+                    ctx.state.raise_alarm(
+                        "ca-expiry",
+                        AlarmSeverity::Critical,
+                        Component::Certificates,
+                        &format!("inspection CA generation {generation} has expired; interception for enrolled clients fails until it is rotated"),
+                    );
+                }
+            }
+        }
+        StartupOutcome::Failed { error, .. } => {
+            ctx.state.update_capability(CapabilityId::CaIdentity, |c| {
+                c.mark(CapStatus::Failed, format!("inspection CA invalid: {error}"));
+            });
+            ctx.state.raise_alarm(
+                "ca-identity-failed",
+                AlarmSeverity::Critical,
+                Component::Certificates,
+                &format!("the inspection CA is not usable ({error}); interception is disabled under the failure policy. It is never regenerated automatically: restore the authorized pair from a backup, or rotate."),
+            );
+        }
+        StartupOutcome::NeedsInitialGeneration => {}
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------- GET /ca
+
+/// `GET /ca`.
+pub async fn status(State(ctx): State<AppState>) -> ApiResult<axum::Json<CaStatus>> {
+    let recs = if ctx.areas.proxy_ca_cache.ca.is_installed() {
+        records(&ctx)?
+    } else {
+        Vec::new()
+    };
+    let clients = active_clients(&ctx)?;
+    let generations = recs
+        .iter()
+        .map(|r| {
+            let n = clients
+                .iter()
+                .filter(|(_, g)| *g == Some(r.generation))
+                .count();
+            r.to_view(u32::try_from(n).unwrap_or(u32::MAX))
+        })
+        .collect();
+    let rotation = ctx
+        .areas
+        .proxy_ca_cache
+        .ca
+        .rotation()
+        .filter(|r| matches!(r.phase, RotationPhase::Verifying | RotationPhase::Overlap))
+        .map(|r| r.id);
+    Ok(axum::Json(CaStatus {
+        generations,
+        rotation,
+        enroll_page: page_status(&ctx)?,
+    }))
+}
+
+// ------------------------------------------------------------ package
+
+/// The enrollment package of `generation` (cached per fingerprint).
+pub fn package(ctx: &AppState, generation: u32) -> ApiResult<Arc<EnrollmentPackage>> {
+    let recs = records(ctx)?;
+    let rec = recs
+        .iter()
+        .find(|r| r.generation == generation)
+        .ok_or_else(|| crate::error::not_found(format!("CA generation {generation}")))?;
+    if !matches!(
+        rec.state,
+        CaGenerationState::Active | CaGenerationState::Next
+    ) {
+        return Err(invalid_state(format!(
+            "generation {generation} is {:?}; only active or next generations are distributed",
+            rec.state
+        )));
+    }
+    let area = &ctx.areas.proxy_ca_cache;
+    if let Some(p) = area.ca.rt.lock().packages.get(&generation)
+        && p.facts.fingerprint.hex() == rec.fp_sha256
+    {
+        return Ok(p.clone());
+    }
+    let cfg = applied_or_default(ctx)?;
+    let now = to_odt(ctx.clock.now());
+    let built = area.ca.with(|b| {
+        let scripts = b
+            .scripts
+            .as_ref()
+            .ok_or_else(|| unavailable("the client utility scripts are not installed"))?;
+        let stored = b
+            .store
+            .load(generation)
+            .map_err(|e| cert_failure(&e))?
+            .and_then(|s| s.cert_der)
+            .ok_or_else(|| {
+                invalid_state(format!("certificate of generation {generation} is missing"))
+            })?;
+        build_package(
+            &PackageRequest {
+                generation,
+                cert_der: &stored,
+                expected_fp: &rec.fp_sha256,
+                probe_host: &cfg.enrollment.probe_host,
+                proxy: None,
+                scripts,
+            },
+            now,
+        )
+        .map_err(|e| cert_failure(&e))
+    })??;
+    let pkg = Arc::new(built);
+    area.ca.rt.lock().packages.insert(generation, pkg.clone());
+    Ok(pkg)
+}
+
+/// `GET /ca/package` query.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PackageQuery {
+    /// Generation (default: active).
+    pub generation: Option<u32>,
+}
+
+/// `GET /ca/package`: the zip, with its SHA-256, the script's SHA-256 and
+/// the CA fingerprint in headers (CERT-002: authenticate the download
+/// against the GUI before running the script).
+pub async fn package_handler(ctx: &AppState, q: PackageQuery) -> ApiResult<Response> {
+    let generation = match q.generation {
+        Some(g) => g,
+        None => generation_fp(ctx, None)?.0,
+    };
+    let pkg = package(ctx, generation)?;
+    let summary = pkg.summary();
+    let mut resp = ([(header::CONTENT_TYPE, "application/zip")], pkg.zip.clone()).into_response();
+    let h = resp.headers_mut();
+    let hv = |s: String| HeaderValue::from_str(&s).map_err(internal);
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        hv(format!("attachment; filename=\"{}\"", summary.file_name))?,
+    );
+    h.insert("x-vop-zip-sha256", hv(summary.zip_sha256)?);
+    h.insert(
+        "x-vop-install-script-sha256",
+        hv(summary.install_script_sha256)?,
+    );
+    h.insert("x-vop-ca-fingerprint", hv(summary.fingerprint_grouped)?);
+    h.insert("x-vop-ca-phrase", hv(summary.fingerprint_phrase)?);
+    Ok(resp)
+}
+
+/// Axum handler of `GET /ca/package`.
+pub async fn package_route(
+    State(ctx): State<AppState>,
+    Query(q): Query<PackageQuery>,
+) -> ApiResult<Response> {
+    package_handler(&ctx, q).await
+}
+
+// ------------------------------------------------------ download page
+
+/// The guest firewall topology derived from the configuration (keys and
+/// devices from the `vop-opnsense` interface map).
+pub fn topology(cfg: &DesiredConfig) -> Result<FirewallTopology, ApiError> {
+    let map = vop_opnsense::config_xml::InterfaceMap::assign(cfg, None)
+        .map_err(|e| ApiError::new(ApiErrorCode::ValidationFailed, e.to_string()))?;
+    let mut protected = Vec::new();
+    if let Some(net) = &cfg.lan.untagged {
+        protected.push(ProtectedInterface::from_net(
+            net,
+            &map.lan.key,
+            &map.lan.device,
+            None,
+        ));
+    }
+    for v in &map.vlans {
+        if let Some(net) = v.network.as_deref().and_then(|n| cfg.network(n)) {
+            protected.push(ProtectedInterface::from_net(
+                net,
+                &v.iface.key,
+                &v.iface.device,
+                None,
+            ));
+        }
+    }
+    Ok(FirewallTopology {
+        wan: map.wan.key,
+        mgmt: map.mgmt.key,
+        wan_device: map.wan.device,
+        mgmt_device: map.mgmt.device,
+        protected,
+    })
+}
+
+fn page_enabled_at(ctx: &AppState, cfg: &EnrollPageCfg, now: UtcTimestamp) -> UtcTimestamp {
+    let mut rt = ctx.areas.proxy_ca_cache.ca.rt.lock();
+    if !cfg.is_enabled() {
+        rt.page_enabled = None;
+        return now;
+    }
+    match &rt.page_enabled {
+        Some((nets, at)) if *nets == cfg.enabled_networks => *at,
+        _ => {
+            rt.page_enabled = Some((cfg.enabled_networks.clone(), now));
+            rt.downloads = 0;
+            now
+        }
+    }
+}
+
+fn page_status(ctx: &AppState) -> ApiResult<EnrollPageStatus> {
+    let cfg = applied_or_default(ctx)?;
+    let now = ctx.clock.now();
+    let page = &cfg.enroll_page;
+    let enabled_at = page_enabled_at(ctx, page, now);
+    let eff = vop_proxy::enroll_page::effective_config(page, enabled_at, now);
+    let urls = topology(&cfg)
+        .ok()
+        .and_then(|t| vop_proxy::enroll_page::page_urls(&t, &eff).ok())
+        .unwrap_or_default();
+    Ok(EnrollPageStatus {
+        enabled: eff.is_enabled(),
+        networks: page.enabled_networks.clone(),
+        port: page.port,
+        urls,
+        disable_at: if eff.is_enabled() {
+            vop_proxy::enroll_page::disable_deadline(page, enabled_at)
+        } else {
+            None
+        },
+        downloads: ctx.areas.proxy_ca_cache.ca.rt.lock().downloads,
+    })
+}
+
+/// `GET /ca/download-page`.
+pub async fn get_download_page(
+    State(ctx): State<AppState>,
+) -> ApiResult<axum::Json<EnrollPageStatus>> {
+    Ok(axum::Json(page_status(&ctx)?))
+}
+
+/// `PUT /ca/download-page` (202): the page is a configuration change with
+/// its own approval (design 16.2.1); the operation records a draft with
+/// the new settings, validated, for the operator to plan and apply.
+pub async fn put_download_page(
+    State(ctx): State<AppState>,
+    op: Operator,
+    Json(req): Json<SetEnrollPage>,
+) -> ApiResult<Response> {
+    let (base, mut cfg, _) = ctx
+        .config_txn
+        .applied()?
+        .ok_or_else(|| invalid_state("no configuration has been applied yet"))?;
+    if req.enabled && req.networks.is_empty() {
+        return Err(ApiFailure::new(
+            ApiErrorCode::ValidationFailed,
+            "select at least one protected network",
+        ));
+    }
+    for n in &req.networks {
+        if cfg.network(n).is_none() {
+            return Err(ApiFailure::new(
+                ApiErrorCode::ValidationFailed,
+                format!(
+                    "{n:?} is not a protected network (the page is never served on WAN or management)"
+                ),
+            ));
+        }
+    }
+    if let Some(h) = req.auto_disable_hours
+        && !(1..=MAX_PAGE_HOURS).contains(&h)
+    {
+        return Err(ApiFailure::new(
+            ApiErrorCode::ValidationFailed,
+            format!("auto_disable_hours must be 1-{MAX_PAGE_HOURS}"),
+        ));
+    }
+    cfg.enroll_page.enabled_networks = if req.enabled {
+        req.networks.clone()
+    } else {
+        Vec::new()
+    };
+    cfg.enroll_page.auto_disable_after_hours = req.auto_disable_hours;
+    let topo = topology(&cfg)?;
+    vop_proxy::enroll_page::validate(&topo, &cfg.enroll_page)
+        .map_err(|e| ApiFailure::new(ApiErrorCode::ValidationFailed, e.to_string()))?;
+    let c2 = ctx.clone();
+    let actor = op.actor.clone();
+    let spec = OpSpec::new("ca.download_page", ResourceDomain::Independent)
+        .step(step(
+            "Record the enrollment page change as a configuration draft",
+            move |cx| {
+                let ctx = c2.clone();
+                let cfg = cfg.clone();
+                let actor = actor.clone();
+                async move {
+                    let d = ctx.config_txn.create_draft(
+                        &actor,
+                        CreateDraft {
+                            base: Some(base),
+                            config: Some(cfg),
+                            secrets: BTreeMap::new(),
+                        },
+                    )?;
+                    let report = ctx.config_txn.validate(d.id)?;
+                    cx.report(format!(
+                    "draft {} created ({} issue(s)); plan, approve and apply it in Configuration",
+                    d.id,
+                    report.issues.len()
+                ));
+                    Ok(())
+                }
+            },
+        ))
+        .by(Some(op.actor), op.origin);
+    Ok(accepted(ctx.ops.submit(spec)?))
+}
+
+/// Brings the guest's enrollment page in line with the applied
+/// configuration, the active (and `next`) package and the switch-off
+/// deadline. Pushes only on change.
+pub async fn sync_enroll_page(ctx: &AppState) -> Result<(), ApiError> {
+    let Some((_, cfg, _)) = ctx.config_txn.applied()? else {
+        return Ok(());
+    };
+    let now = ctx.clock.now();
+    let page = cfg.enroll_page.clone();
+    let enabled_at = page_enabled_at(ctx, &page, now);
+    let eff = vop_proxy::enroll_page::effective_config(&page, enabled_at, now);
+    let files = if eff.is_enabled() {
+        let mut gens = vec![generation_fp(ctx, None).map_err(|f| f.0)?.0];
+        gens.extend(rotation_target(ctx));
+        let mut files = Vec::new();
+        for g in gens {
+            files.extend(package(ctx, g).map_err(|f| f.0)?.enroll_page_files());
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        files.dedup_by(|a, b| a.name == b.name);
+        files
+    } else {
+        Vec::new()
+    };
+    let topo = topology(&cfg)?;
+    let plan = vop_proxy::enroll_page::plan(&topo, &page, files, enabled_at, now)
+        .map_err(|e| ApiError::new(ApiErrorCode::ValidationFailed, e.to_string()))?;
+    if ctx.areas.proxy_ca_cache.ca.rt.lock().page_pushed.as_ref() == Some(&plan.update) {
+        return Ok(());
+    }
+    let Ok(guest) = ctx.ports.guest.client() else {
+        return Ok(());
+    };
+    guest
+        .enroll_page(&plan.update)
+        .await
+        .map_err(|e| super::guest_failure(&e))?;
+    ctx.areas.proxy_ca_cache.ca.rt.lock().page_pushed = Some(plan.update);
+    Ok(())
+}
+
+/// Periodic CA work: enrollment page sync and retirement of the previous
+/// generation once the rotation overlap has ended.
+pub async fn periodic(ctx: &AppState) -> Result<(), ApiError> {
+    let due = {
+        let rt = ctx.areas.proxy_ca_cache.ca.rt.lock();
+        rt.rotation.as_ref().is_some_and(|r| {
+            r.phase == RotationPhase::Overlap
+                && r.retire_after.is_some_and(|t| ctx.clock.now() >= t)
+        })
+    };
+    if due && ctx.ops.busy(ResourceDomain::Ca).is_none() {
+        let c2 = ctx.clone();
+        let spec = OpSpec::new("ca.rotation.retire", ResourceDomain::Ca).step(step(
+            "Retire the previous CA generation",
+            move |cx| {
+                let ctx = c2.clone();
+                async move {
+                    let actions = rotation_call(&ctx, |r, store, now| r.retire(store, false, now))?;
+                    run_actions(&ctx, &cx, actions, None).await
+                }
+            },
+        ));
+        ctx.ops.submit(spec)?;
+    }
+    sync_enroll_page(ctx).await
+}
+
+// ----------------------------------------------------------- rotation
+
+fn approve(
+    ctx: &AppState,
+    op: &Operator,
+    what: serde_json::Value,
+    summary: &str,
+) -> ApiResult<OperatorApproval> {
+    let subject = ApprovalSubject::Other {
+        kind: ApprovalKind::CaRotation,
+        value: what,
+    };
+    let token =
+        ctx.approvals
+            .authorize_action(&op.actor, ApprovalKind::CaRotation, &subject, summary)?;
+    ctx.approvals.verify(&token, &subject)?;
+    Ok(OperatorApproval {
+        approval_id: ApprovalId::new(),
+        approved_by: op.actor.user.clone(),
+    })
+}
+
+fn rotation_call(
+    ctx: &AppState,
+    f: impl FnOnce(
+        &mut Rotation,
+        &mut dyn CaStore,
+        time::OffsetDateTime,
+    ) -> Result<Vec<RotationAction>, CertError>,
+) -> Result<Vec<RotationAction>, StepError> {
+    let area = &ctx.areas.proxy_ca_cache;
+    let now = to_odt(ctx.clock.now());
+    let mut rotation = area
+        .ca
+        .rotation()
+        .ok_or_else(|| StepError::new("no rotation is in progress"))?;
+    let actions = area
+        .ca
+        .with(|b| f(&mut rotation, &mut *b.store, now))
+        .map_err(|f| StepError::from(f.0))?
+        .map_err(|e| step_err(&e))?;
+    area.ca.rt.lock().rotation = Some(rotation);
+    persist_rotation(ctx)?;
+    Ok(actions)
+}
+
+fn start_rotation(
+    ctx: &AppState,
+    reason: RotationReason,
+    approval: &OperatorApproval,
+) -> Result<Vec<RotationAction>, StepError> {
+    let cfg = applied_or_default(ctx).map_err(|f| StepError::from(f.0))?;
+    let enrolled: Vec<ClientId> = active_clients(ctx)
+        .map_err(|f| StepError::from(f.0))?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let now = to_odt(ctx.clock.now());
+    let area = &ctx.areas.proxy_ca_cache;
+    let (rotation, _ca, actions) = area
+        .ca
+        .with(|b| {
+            Rotation::start(
+                &mut *b.store,
+                &b.keygen,
+                &RotationStart {
+                    cfg: &cfg.ca,
+                    identity: &b.identity,
+                    approval,
+                    enrolled_clients: &enrolled,
+                    reason,
+                },
+                now,
+            )
+        })
+        .map_err(|f| StepError::from(f.0))?
+        .map_err(|e| step_err(&e))?;
+    area.ca.rt.lock().rotation = Some(rotation);
+    persist_rotation(ctx)?;
+    Ok(actions)
+}
+
+/// Builds the full trust-store update for `trusted` / `signing`.
+fn trust_update(
+    ctx: &AppState,
+    trusted: &[u32],
+    signing: Option<u32>,
+) -> Result<TrustStoreUpdate, StepError> {
+    ctx.areas
+        .proxy_ca_cache
+        .ca
+        .with(|b| {
+            let mut out = TrustStoreUpdate {
+                trusted: Vec::new(),
+                signing: None,
+            };
+            for g in trusted {
+                let stored = b
+                    .store
+                    .load(*g)
+                    .map_err(|e| step_err(&e))?
+                    .ok_or_else(|| StepError::new(format!("generation {g} is unknown")))?;
+                let der = stored.cert_der.ok_or_else(|| {
+                    StepError::new(format!("certificate of generation {g} is missing"))
+                })?;
+                out.trusted.push(TrustedCa {
+                    generation: *g,
+                    cert_pem: cert_to_pem(&der),
+                });
+                if signing == Some(*g) {
+                    let key = stored.key.ok_or_else(|| {
+                        StepError::new(format!("the key of generation {g} is missing"))
+                    })?;
+                    out.signing = Some(SigningCa {
+                        generation: *g,
+                        key_pem: key_to_pem(&key),
+                    });
+                }
+            }
+            if signing.is_some() && out.signing.is_none() {
+                return Err(StepError::new("the signing generation is not distributed"));
+            }
+            Ok(out)
+        })
+        .map_err(|f| StepError::from(f.0))?
+}
+
+async fn push_trust(
+    ctx: &AppState,
+    cx: &StepCx,
+    trusted: Vec<u32>,
+    signing: Option<u32>,
+) -> Result<(), StepError> {
+    let update = trust_update(ctx, &trusted, signing)?;
+    let port = ctx
+        .areas
+        .proxy_ca_cache
+        .ca
+        .trust
+        .read()
+        .clone()
+        .ok_or_else(|| StepError::new("the guest trust-store port is not available"))?;
+    port.apply(&update)
+        .await
+        .map_err(|e| StepError::new(format!("guest trust store: {e}")))?;
+    if let Some(g) = signing {
+        let (_, fp) = generation_fp(ctx, Some(g)).map_err(|f| StepError::from(f.0))?;
+        let req = GuestFileWriteRequest {
+            files: vec![GuestFileWrite::new(GuestFileTarget::CaFingerprint, fp)],
+            reloads: Vec::new(),
+        };
+        req.validate().map_err(|e| StepError::new(e.to_string()))?;
+        let body = serde_json::to_value(&req).map_err(|e| StepError::new(e.to_string()))?;
+        ctx.ports
+            .guest
+            .call_json(
+                reqwest::Method::POST,
+                gpaths::FILES.trim_start_matches('/'),
+                Some(&body),
+            )
+            .await
+            .map_err(|e| StepError::from(ApiError::from(e)))?;
+    }
+    cx.report(format!(
+        "guest trust store: generations {trusted:?}, signing {}",
+        signing.map_or_else(|| "none".to_owned(), |g| g.to_string())
+    ));
+    ctx.areas.proxy_ca_cache.ca.rt.lock().guest_trust = Some((trusted, signing));
+    Ok(())
+}
+
+fn alarm_code(message: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "ca-critical-{}",
+        &hex::encode(Sha256::digest(message.as_bytes()))[..8]
+    )
+}
+
+/// Executes rotation actions in order (design 16.4). `approval` allows a
+/// compromise to start its replacement rotation in the same operation.
+pub async fn run_actions(
+    ctx: &AppState,
+    cx: &StepCx,
+    actions: Vec<RotationAction>,
+    approval: Option<&OperatorApproval>,
+) -> Result<(), StepError> {
+    let mut queue: VecDeque<RotationAction> = actions.into();
+    while let Some(a) = queue.pop_front() {
+        match a {
+            RotationAction::ExportPackage { generation } => match package(ctx, generation) {
+                Ok(p) => cx.report(format!(
+                    "enrollment package {} (SHA-256 {})",
+                    p.file_name, p.zip_sha256
+                )),
+                Err(e) => {
+                    ctx.state.raise_alarm(
+                        "ca-package-unavailable",
+                        AlarmSeverity::Warning,
+                        Component::Certificates,
+                        &format!("the enrollment package of generation {generation} could not be built: {}", e.0.message),
+                    );
+                }
+            },
+            RotationAction::PushGuestTrustStore { trusted, signing } => {
+                push_trust(ctx, cx, trusted, signing).await?;
+            }
+            RotationAction::SwitchSigning { generation } => {
+                cx.report(format!("Squid now signs with generation {generation}"));
+            }
+            RotationAction::NotifyUnverifiedClients {
+                generation,
+                clients,
+            } => super::clients::raise_unverified_alarm(ctx, clients.len(), generation),
+            RotationAction::RemoveFromGuestTrustStore { generation }
+            | RotationAction::RemoveCaKeyFromGuest { generation } => {
+                let current = ctx.areas.proxy_ca_cache.ca.rt.lock().guest_trust.clone();
+                if let Some((trusted, signing)) = current {
+                    let remove_cert =
+                        matches!(a, RotationAction::RemoveFromGuestTrustStore { .. });
+                    let trusted: Vec<u32> = trusted
+                        .into_iter()
+                        .filter(|g| !remove_cert || *g != generation)
+                        .collect();
+                    let signing = signing.filter(|g| *g != generation);
+                    push_trust(ctx, cx, trusted, signing).await?;
+                } else {
+                    push_trust(ctx, cx, Vec::new(), None).await?;
+                }
+            }
+            RotationAction::InstructClientRemoval {
+                generation,
+                command,
+                ..
+            } => {
+                let text = format!(
+                    "Remove the generation {generation} anchor from every client: {command}"
+                );
+                ctx.areas
+                    .proxy_ca_cache
+                    .ca
+                    .rt
+                    .lock()
+                    .instructions
+                    .push(text.clone());
+                ctx.state.raise_alarm(
+                    &format!("ca-remove-anchor-{generation}"),
+                    AlarmSeverity::Warning,
+                    Component::Certificates,
+                    &text,
+                );
+                cx.report(text);
+            }
+            RotationAction::StopInterception { policy } => {
+                ensure_capability(ctx, CapabilityId::TlsInspection);
+                ctx.state.update_capability(CapabilityId::TlsInspection, |c| {
+                    c.mark(
+                        CapStatus::Failed,
+                        "interception stopped: the signing CA is compromised",
+                    );
+                });
+                ctx.state.raise_alarm(
+                    "ca-interception-stopped",
+                    AlarmSeverity::Critical,
+                    Component::Certificates,
+                    &format!("TLS interception stopped under the {policy:?} failure policy until a new CA generation is committed"),
+                );
+            }
+            RotationAction::RaiseCriticalAlarm { message } => {
+                ctx.state.raise_alarm(
+                    &alarm_code(&message),
+                    AlarmSeverity::Critical,
+                    Component::Certificates,
+                    &message,
+                );
+            }
+            RotationAction::StartRotation { reason } => {
+                let Some(approval) = approval else {
+                    cx.report(format!(
+                        "a {reason:?} rotation is required; start it from the CA page"
+                    ));
+                    continue;
+                };
+                let more = start_rotation(ctx, reason, approval)?;
+                for m in more.into_iter().rev() {
+                    queue.push_front(m);
+                }
+            }
+            RotationAction::ContinueRotation { generation } => cx.report(format!(
+                "a rotation to generation {generation} is in progress: verify the clients and commit it"
+            )),
+            RotationAction::AbortRotation { generation } => {
+                let in_flight = rotation_target(ctx) == Some(generation);
+                if in_flight {
+                    let more = rotation_call(ctx, |r, store, _| r.abort(store))?;
+                    for m in more.into_iter().rev() {
+                        queue.push_front(m);
+                    }
+                }
+            }
+        }
+    }
+    ctx.areas.proxy_ca_cache.ca.rt.lock().page_pushed = None;
+    Ok(())
+}
+
+/// `POST /ca/rotate` (202): operator-approved rotation (CERT-005).
+pub async fn rotate(State(ctx): State<AppState>, op: Operator) -> ApiResult<Response> {
+    let (active, _) = generation_fp(&ctx, None)?;
+    if rotation_target(&ctx).is_some() {
+        return Err(conflict("a rotation is already in progress"));
+    }
+    let approval = approve(
+        &ctx,
+        &op,
+        serde_json::json!({"rotate_from": active}),
+        &format!("rotate the inspection CA (generation {active})"),
+    )?;
+    let c2 = ctx.clone();
+    let c3 = ctx.clone();
+    let pending: Arc<Mutex<Vec<RotationAction>>> = Arc::default();
+    let p2 = pending.clone();
+    let p3 = pending.clone();
+    let spec = OpSpec::new("ca.rotate", ResourceDomain::Ca)
+        .step(
+            step("Create the next CA generation", move |cx| {
+                let ctx = c2.clone();
+                let approval = approval.clone();
+                let pending = p2.clone();
+                async move {
+                    let c = ctx.clone();
+                    let actions = tokio::task::spawn_blocking(move || {
+                        start_rotation(&c, RotationReason::Operator, &approval)
+                    })
+                    .await
+                    .map_err(|e| StepError::new(e.to_string()))??;
+                    if let Some(r) = ctx.areas.proxy_ca_cache.ca.rotation() {
+                        cx.report(format!("generation {} created as next", r.to_generation));
+                    }
+                    *pending.lock() = actions;
+                    Ok(())
+                }
+            })
+            .with_undo({
+                let c = ctx.clone();
+                Arc::new(move |cx| {
+                    let ctx = c.clone();
+                    Box::pin(async move {
+                        let actions = rotation_call(&ctx, |r, store, _| r.abort(store))?;
+                        run_actions(&ctx, &cx, actions, None).await
+                    })
+                })
+            }),
+        )
+        .step(step("Distribute the new generation", move |cx| {
+            let ctx = c3.clone();
+            let pending = p3.clone();
+            async move {
+                let actions = std::mem::take(&mut *pending.lock());
+                run_actions(&ctx, &cx, actions, None).await
+            }
+        }))
+        .by(Some(op.actor), op.origin);
+    Ok(accepted(ctx.ops.submit(spec)?))
+}
+
+/// Optional body of `POST /ca/rotation/commit`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommitRotation {
+    /// Number of unverified clients the operator confirmed (defaults to
+    /// the current number).
+    #[serde(default)]
+    pub confirmed_unverified: Option<usize>,
+}
+
+/// `POST /ca/rotation/commit` (202): switches signing to `next`.
+pub async fn rotation_commit(
+    State(ctx): State<AppState>,
+    op: Operator,
+    body: BodyBytes,
+) -> ApiResult<Response> {
+    let req: CommitRotation = if body.iter().all(u8::is_ascii_whitespace) {
+        CommitRotation::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiFailure::new(ApiErrorCode::BadRequest, e.to_string()))?
+    };
+    let rotation = ctx
+        .areas
+        .proxy_ca_cache
+        .ca
+        .rotation()
+        .filter(|r| r.phase == RotationPhase::Verifying)
+        .ok_or_else(|| invalid_state("no rotation awaits a commit"))?;
+    let confirmed = req
+        .confirmed_unverified
+        .unwrap_or_else(|| rotation.unverified().len());
+    approve(
+        &ctx,
+        &op,
+        serde_json::json!({"commit": rotation.to_generation, "unverified": confirmed}),
+        &format!(
+            "switch signing to CA generation {} ({confirmed} unverified client(s))",
+            rotation.to_generation
+        ),
+    )?;
+    let cfg = applied_or_default(&ctx)?;
+    let overlap = cfg.ca.rotation_overlap_days;
+    let c2 = ctx.clone();
+    let spec = OpSpec::new("ca.rotation.commit", ResourceDomain::Ca)
+        .step(step("Switch signing to the new generation", move |cx| {
+            let ctx = c2.clone();
+            async move {
+                let actions = rotation_call(&ctx, |r, store, now| {
+                    r.commit(store, confirmed, overlap, now)
+                })?;
+                run_actions(&ctx, &cx, actions, None).await?;
+                ctx.state.clear_alarm("ca-interception-stopped");
+                Ok(())
+            }
+        }))
+        .by(Some(op.actor), op.origin);
+    Ok(accepted(ctx.ops.submit(spec)?))
+}
+
+/// `POST /ca/rotation/abort` (202).
+pub async fn rotation_abort(State(ctx): State<AppState>, op: Operator) -> ApiResult<Response> {
+    let to = rotation_target(&ctx).ok_or_else(|| invalid_state("no rotation can be aborted"))?;
+    approve(
+        &ctx,
+        &op,
+        serde_json::json!({"abort": to}),
+        &format!("abort the rotation to CA generation {to}"),
+    )?;
+    let c2 = ctx.clone();
+    let spec = OpSpec::new("ca.rotation.abort", ResourceDomain::Ca)
+        .step(step("Abort the CA rotation", move |cx| {
+            let ctx = c2.clone();
+            async move {
+                let actions = rotation_call(&ctx, |r, store, _| r.abort(store))?;
+                run_actions(&ctx, &cx, actions, None).await
+            }
+        }))
+        .by(Some(op.actor), op.origin);
+    Ok(accepted(ctx.ops.submit(spec)?))
+}
+
+/// `POST /ca/compromised` (202): typed confirmation `COMPROMISED`.
+pub async fn compromised(
+    State(ctx): State<AppState>,
+    op: Operator,
+    Json(req): Json<MarkCompromised>,
+) -> ApiResult<Response> {
+    if !crate::confirm::matches(Some(&req.confirmation), crate::confirm::COMPROMISED) {
+        return Err(ApiFailure::new(
+            ApiErrorCode::ValidationFailed,
+            format!("type {} to confirm", crate::confirm::COMPROMISED),
+        ));
+    }
+    let recs = records(&ctx)?;
+    let rec = recs
+        .iter()
+        .find(|r| r.generation == req.generation)
+        .ok_or_else(|| crate::error::not_found(format!("CA generation {}", req.generation)))?;
+    if rec.state == CaGenerationState::Compromised {
+        return Err(conflict("the generation is already marked compromised"));
+    }
+    let approval = approve(
+        &ctx,
+        &op,
+        serde_json::json!({"compromised": req.generation}),
+        &format!("mark CA generation {} compromised", req.generation),
+    )?;
+    let policy = applied_config(&ctx)
+        .map(|c| c.failure.policy)
+        .unwrap_or_default();
+    let generation = req.generation;
+    let c2 = ctx.clone();
+    let spec = OpSpec::new("ca.compromised", ResourceDomain::Ca)
+        .not_cancellable()
+        .step(step("Withdraw the compromised generation", move |cx| {
+            let ctx = c2.clone();
+            let approval = approval.clone();
+            async move {
+                let c = ctx.clone();
+                let actions = tokio::task::spawn_blocking(move || {
+                    c.areas.proxy_ca_cache.ca.with(|b| {
+                        vop_certs::rotation::compromise(&mut *b.store, generation, policy)
+                    })
+                })
+                .await
+                .map_err(|e| StepError::new(e.to_string()))?
+                .map_err(|f| StepError::from(f.0))?
+                .map_err(|e| step_err(&e))?;
+                ctx.areas
+                    .proxy_ca_cache
+                    .ca
+                    .rt
+                    .lock()
+                    .packages
+                    .remove(&generation);
+                run_actions(&ctx, &cx, actions, Some(&approval)).await
+            }
+        }))
+        .by(Some(op.actor), op.origin);
+    Ok(accepted(ctx.ops.submit(spec)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers() {
+        assert!(alarm_code("x").starts_with("ca-critical-"));
+        assert_ne!(alarm_code("x"), alarm_code("y"));
+        assert_eq!(
+            cert_failure(&CertError::Rotation("r".into())).code(),
+            ApiErrorCode::InvalidState
+        );
+        assert_eq!(
+            cert_failure(&CertError::InvalidParameter {
+                field: "f",
+                reason: "r".into()
+            })
+            .code(),
+            ApiErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            cert_failure(&CertError::PrivateKeyMaterial {
+                file: "f".into(),
+                detail: "d".into()
+            })
+            .code(),
+            ApiErrorCode::Internal
+        );
+        assert_eq!(
+            cert_failure(&CertError::Store("s".into())).code(),
+            ApiErrorCode::Internal
+        );
+        let st = CaState::default();
+        assert!(!st.is_installed());
+        assert!(st.instructions().is_empty());
+        assert!(st.rotation().is_none());
+        let t = topology(&crate::testkit::valid_config()).expect("topo");
+        assert_eq!(t.protected.len(), 2);
+        assert!(t.validate().is_ok());
+    }
+}

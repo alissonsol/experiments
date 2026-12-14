@@ -29,7 +29,8 @@
 //! (`/run/vopnsense-privileged/fallback`), whose ownership is verified
 //! before use: dnsmasq and pppd run as root and read their configuration
 //! from there. The leases are handed back to the controller through a
-//! descriptor-pinned profile directory ([`DirHandle`]).
+//! descriptor-pinned profile directory ([`DirHandle`]) and returned parsed
+//! in `PrivOutput::FallbackDeactivated` ([`crate::leases`]).
 
 use super::nft::check_and_load;
 use super::system::link_master;
@@ -37,13 +38,16 @@ use super::{OpContext, Warnings, done};
 use crate::commands::{self, FALLBACK_DNSMASQ_UNIT, FALLBACK_PPPD_UNIT};
 use crate::error::OpError;
 use crate::fallback_profile::{
-    ActiveFallback, BRIDGE_TABLE, FALLBACK_TABLE, FallbackWan, LoadedProfile, PppoeOptions, load_profile, pppd_options,
+    ActiveFallback, BRIDGE_TABLE, FALLBACK_TABLE, FallbackWan, LoadedProfile, PPP_IFNAME, PppoeOptions, load_profile,
+    pppd_options,
 };
 use crate::fsutil::{EntryKind, list_dir, read_no_follow, read_text_no_follow};
 use crate::journal::Redactor;
+use crate::leases::parse_dnsmasq_leases;
 use crate::render::shadowed;
 use crate::safedir::{DirHandle, ensure_private_dir};
 use std::path::{Path, PathBuf};
+use vop_contracts::guest::Leases;
 use vop_contracts::privileged::PrivOutput;
 use vop_domain::network::MacAddr;
 
@@ -63,7 +67,7 @@ fn save_state(ctx: &OpContext, st: &ActiveFallback) -> Result<(), OpError> {
 }
 
 /// Loads and re-validates the helper's fallback record.
-fn load_state(ctx: &OpContext) -> Result<Option<ActiveFallback>, OpError> {
+pub(super) fn load_state(ctx: &OpContext) -> Result<Option<ActiveFallback>, OpError> {
     let p = ctx.cfg.paths.fallback_state_file();
     match read_no_follow(&p, 1024 * 1024) {
         Ok(b) => {
@@ -175,6 +179,10 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
             for s in &p.sysctls {
                 let out = ctx.run(commands::sysctl_read(&s.key), &[]).await?;
                 let prev = out.stdout_text().trim().to_owned();
+                if prev.is_empty() && !created_by_fallback(&prof, &s.key) {
+                    // nothing has been changed yet: refuse before step 2
+                    return Err(OpError::Refused(missing_sysctl(&s.key)));
+                }
                 if prev == "0" || prev == "1" {
                     st.prev_sysctls.push((s.key.clone(), prev));
                 }
@@ -187,6 +195,8 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
     st.vlan_devices = prof.vlan_devices.clone();
     st.pppoe = matches!(p.wan, FallbackWan::Pppoe { .. });
     st.bridge_restore = prof.bridge.as_ref().map(|(_, restore)| restore.clone());
+    st.sysctls = p.sysctls.iter().map(|s| (s.key.clone(), s.value.clone())).collect();
+    st.networks = p.networks.iter().map(|n| (n.iface.clone(), n.name.clone())).collect();
     save_state(ctx, &st)?;
 
     // 2. detach VM taps (absent taps are fine)
@@ -266,6 +276,34 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
     Ok(done(format!("fallback profile {profile_id} active{}", w.suffix())))
 }
 
+/// The interface of a per-interface key `net.ipv{4,6}.conf.<iface>.<leaf>`
+/// (interface names may contain dots: `br-lan.20`).
+fn sysctl_iface(key: &str) -> Option<&str> {
+    let rest = key
+        .strip_prefix("net.ipv4.conf.")
+        .or_else(|| key.strip_prefix("net.ipv6.conf."))?;
+    rest.rsplit_once('.').map(|(iface, _)| iface)
+}
+
+/// True if `key` belongs to a device the fallback itself creates (its VLAN
+/// devices, `vop-ppp0`): such a key cannot be read before activation and is
+/// removed with the device at deactivation.
+fn created_by_fallback(prof: &LoadedProfile, key: &str) -> bool {
+    sysctl_iface(key).is_some_and(|i| i == PPP_IFNAME || prof.vlan_devices.iter().any(|d| d == i))
+}
+
+/// Refusal text for a sysctl that does not exist on this host.
+fn missing_sysctl(key: &str) -> String {
+    if key.ends_with(".force_forwarding") {
+        format!(
+            "sysctl {key} does not exist: the kernel lacks net.ipv6.conf.*.force_forwarding \
+             (needs Linux >= 6.17); no host change was made"
+        )
+    } else {
+        format!("sysctl {key} does not exist on this host; no host change was made")
+    }
+}
+
 /// Polls `ip -j link show dev <dev>` until the device exists
 /// (`link_verify_attempts` x `link_verify_interval`); a device that does
 /// not appear is reported as a warning (the following address step then
@@ -310,11 +348,14 @@ fn remove_networkd_file(ctx: &OpContext, rel: &str) -> Result<(), OpError> {
     Ok(())
 }
 
-/// Reverses every step recorded in `st` and removes the record.
-async fn undo(ctx: &OpContext, st: &ActiveFallback, export: bool, w: &mut Warnings) -> Result<(), OpError> {
+/// Reverses every step recorded in `st` and removes the record. With
+/// `export`, the final dnsmasq leases are written to the profile directory
+/// and returned parsed.
+async fn undo(ctx: &OpContext, st: &ActiveFallback, export: bool, w: &mut Warnings) -> Result<Option<Leases>, OpError> {
     let run = ctx.cfg.paths.fallback_run_dir();
     ctx.run_tolerant(commands::systemctl_stop(&format!("{FALLBACK_DNSMASQ_UNIT}.service")), &[], w)
         .await;
+    let mut leases = None;
     if export {
         // hand the leases to the controller (it imports them into the guest)
         match read_no_follow(&run.join("dnsmasq.leases"), 16 * 1024 * 1024) {
@@ -322,6 +363,11 @@ async fn undo(ctx: &OpContext, st: &ActiveFallback, export: bool, w: &mut Warnin
                 if let Err(e) = export_leases(ctx, &st.profile_id, &bytes) {
                     w.push(format!("leases not exported: {e}"));
                 }
+                let (parsed, skipped) = parse_dnsmasq_leases(&String::from_utf8_lossy(&bytes), st, (ctx.clock)());
+                if skipped > 0 {
+                    w.push(format!("{skipped} lease lines skipped"));
+                }
+                leases = Some(parsed);
             }
             Err(e) => w.push(format!("leases not exported: {e}")),
         }
@@ -360,16 +406,22 @@ async fn undo(ctx: &OpContext, st: &ActiveFallback, export: bool, w: &mut Warnin
         ctx.remove_file(&run.join(f))?;
     }
     ctx.remove_file(&ctx.cfg.paths.fallback_state_file())?;
-    Ok(())
+    Ok(leases)
 }
 
 pub(super) async fn deactivate(ctx: &OpContext) -> Result<PrivOutput, OpError> {
     let Some(st) = load_state(ctx)? else {
-        return Ok(done("fallback not active"));
+        return Ok(PrivOutput::FallbackDeactivated {
+            message: "fallback not active".into(),
+            leases: None,
+        });
     };
     let mut w = Warnings::default();
-    undo(ctx, &st, true, &mut w).await?;
-    Ok(done(format!("fallback profile {} deactivated{}", st.profile_id, w.suffix())))
+    let leases = undo(ctx, &st, true, &mut w).await?;
+    Ok(PrivOutput::FallbackDeactivated {
+        message: format!("fallback profile {} deactivated{}", st.profile_id, w.suffix()),
+        leases,
+    })
 }
 
 #[cfg(test)]

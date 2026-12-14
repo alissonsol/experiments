@@ -22,6 +22,14 @@
 //!   including the package allowlist.
 //! * [`encode_frame`]/[`FrameDecoder`] implement the length-prefixed JSON
 //!   framing (4-byte big-endian length, then JSON).
+//! * [`sysctl_proc_path`] maps an allowlisted sysctl key to its
+//!   `/proc/sys` file. Keys of VLAN devices contain the device's own dot
+//!   (`net.ipv6.conf.br-lan.20.forwarding`): every *separator* dot becomes
+//!   `/` while the dot inside the interface name is kept, giving
+//!   `/proc/sys/net/ipv6/conf/br-lan.20/forwarding`. In sysctl(8) notation
+//!   the same key is `net.ipv6.conf.br-lan/20.forwarding`
+//!   ([`sysctl_cli_key`]): there the roles of `.` and `/` are swapped
+//!   inside the interface name.
 
 use hmac::{Hmac, KeyInit, Mac};
 use once_cell::sync::Lazy;
@@ -31,7 +39,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use ts_rs::TS;
-use vop_domain::network::MacAddr;
+use crate::guest::Leases;
+use crate::names;
+use vop_domain::network::{MacAddr, NicIdentity};
 use vop_domain::secret::Secret;
 use vop_domain::units::UtcTimestamp;
 
@@ -71,7 +81,7 @@ static TABLE_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^vopnsense_[a-z
 static IFNAME_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$").ok());
 static UNIT_RE: Lazy<Option<Regex>> = Lazy::new(|| {
-    Regex::new(r"^(vopnsensed|vopnsense-[a-z0-9][a-z0-9-]*|libvirtd|systemd-networkd)(\.service|\.socket)?$").ok()
+    Regex::new(r"^(vopnsensed|vopnsense-[a-z0-9][a-z0-9-]*|libvirtd|virtqemud|systemd-networkd)(\.service|\.socket)?$").ok()
 });
 static IDENT_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$").ok());
@@ -86,8 +96,11 @@ static VM_ID_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9._:@+-]{0,127}$").ok());
 /// Local user name owning a per-user hypervisor.
 static USER_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[a-z_][a-z0-9_-]{0,31}$").ok());
-static SYSCTL_FWD6_RE: Lazy<Option<Regex>> =
-    Lazy::new(|| Regex::new(r"^net\.ipv6\.conf\.br-(wan|lan)(\.[0-9]{1,4})?\.forwarding$").ok());
+/// LXD/Incus project name.
+static PROJECT_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$").ok());
+/// PCI path `dddd:bb:dd.f` of a NIC identity.
+static PCI_PATH_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$").ok());
 
 fn re_match(re: &Lazy<Option<Regex>>, s: &str) -> bool {
     re.as_ref().is_some_and(|r| r.is_match(s))
@@ -178,10 +191,19 @@ pub enum ForeignVmKind {
     Virtualbox,
     /// VMware (`vmrun stop soft`).
     Vmware,
-    /// LXD/Incus VM (`lxc stop`, never `--force`).
+    /// LXD VM (`lxc stop`, never `--force`).
     Lxd,
     /// Multipass.
     Multipass,
+    /// Incus VM (`incus stop`, never `--force`).
+    Incus,
+}
+
+impl ForeignVmKind {
+    /// True for hypervisors with projects (`--project`).
+    pub fn has_projects(self) -> bool {
+        matches!(self, ForeignVmKind::Lxd | ForeignVmKind::Incus)
+    }
 }
 
 /// Host bridge topology to apply (design 12.1).
@@ -197,6 +219,26 @@ pub struct HostTopologySpec {
     pub lan_untagged: bool,
     /// WAN MAC for the VM NIC (also reused by the fallback).
     pub wan_mac: Option<MacAddr>,
+    /// Stable identity (PCI path + permanent MAC) of the WAN NIC; the
+    /// helper matches the NIC by it instead of by name when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wan_identity: Option<NicIdentity>,
+    /// Stable identity of the LAN NIC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_identity: Option<NicIdentity>,
+}
+
+fn validate_nic_identity(field: &'static str, id: &NicIdentity) -> Result<(), PrivArgError> {
+    if !re_match(&PCI_PATH_RE, &id.pci_path) || !id.perm_mac.is_valid_unicast() {
+        return Err(PrivArgError::InvalidIdentifier {
+            field,
+            value: id.stable_id(),
+        });
+    }
+    if !id.name.is_empty() {
+        validate_ifname(&id.name)?;
+    }
+    Ok(())
 }
 
 /// A privileged operation (closed set, design 8).
@@ -287,12 +329,22 @@ pub enum PrivOp {
         uri: Option<String>,
         /// Owning user for per-user hypervisors.
         owner: Option<String>,
+        /// LXD/Incus project (`None` = the default project).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// Read the privileged journal.
     ReadJournal {
         /// Entries since.
         since: Option<UtcTimestamp>,
     },
+    /// Read-only: host forwarding state ([`HostForwardingStatus`]: boot
+    /// guard, bridge and fallback tables loaded, forwarding sysctls). Also
+    /// the boot-guard status query.
+    HostForwardingStatus,
+    /// Read-only: run the fallback verification checks (design 13.3,
+    /// [`FallbackVerifyReport`]).
+    FallbackVerify,
 }
 
 /// Approval column of the design table.
@@ -548,23 +600,116 @@ pub fn validate_ruleset(table: &str, ruleset: &str) -> Result<(), PrivArgError> 
     Ok(())
 }
 
-/// Validates a sysctl key/value against the allowlist (design 8).
-pub fn validate_sysctl(key: &str, value: &str) -> Result<(), PrivArgError> {
-    let allowed = key == "net.ipv4.ip_forward"
-        || re_match(&SYSCTL_FWD6_RE, key)
-        || matches!(
-            key,
-            "net.bridge.bridge-nf-call-iptables"
-                | "net.bridge.bridge-nf-call-ip6tables"
-                | "net.bridge.bridge-nf-call-arptables"
-        );
-    if !allowed {
-        return Err(PrivArgError::SysctlNotAllowed(key.to_owned()));
+/// Global sysctl keys of the allowlist.
+pub const SYSCTL_GLOBAL_KEYS: [&str; 5] = [
+    "net.ipv4.ip_forward",
+    "net.ipv6.conf.all.forwarding",
+    "net.bridge.bridge-nf-call-iptables",
+    "net.bridge.bridge-nf-call-ip6tables",
+    "net.bridge.bridge-nf-call-arptables",
+];
+
+/// True for the interfaces whose forwarding sysctls the helper may set:
+/// `br-wan`, `br-lan`, their VLAN devices `br-<wan|lan>.<vid>` (VID
+/// 1–4094, no leading zero) and the fallback PPPoE link `vop-ppp0`.
+pub fn is_vop_forwarding_iface(name: &str) -> bool {
+    if name == names::FALLBACK_PPP_IFACE {
+        return true;
     }
+    let (base, vid) = match name.split_once('.') {
+        Some((b, v)) => (b, Some(v)),
+        None => (name, None),
+    };
+    if base != names::BRIDGE_WAN && base != names::BRIDGE_LAN {
+        return false;
+    }
+    match vid {
+        None => true,
+        Some(v) => {
+            !v.starts_with('0')
+                && v.len() <= 4
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && v.parse::<u16>().is_ok_and(|n| (1..=4094).contains(&n))
+        }
+    }
+}
+
+/// An allowlisted sysctl key, parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SysctlKey<'a> {
+    /// One of [`SYSCTL_GLOBAL_KEYS`].
+    Global(&'a str),
+    /// `net.<family>.conf.<iface>.<leaf>`.
+    Iface {
+        /// `ipv4` or `ipv6`.
+        family: &'static str,
+        /// Interface name (may contain a VLAN dot).
+        iface: &'a str,
+        /// `forwarding` or `force_forwarding`.
+        leaf: &'a str,
+    },
+}
+
+fn parse_sysctl_key(key: &str) -> Option<SysctlKey<'_>> {
+    if SYSCTL_GLOBAL_KEYS.contains(&key) {
+        return Some(SysctlKey::Global(key));
+    }
+    for (family, leaves) in [("ipv6", &["forwarding", "force_forwarding"][..]), ("ipv4", &["forwarding"][..])] {
+        let Some(rest) = key.strip_prefix("net.").and_then(|r| r.strip_prefix(family)).and_then(|r| r.strip_prefix(".conf.")) else {
+            continue;
+        };
+        let (iface, leaf) = rest.rsplit_once('.')?;
+        return (leaves.contains(&leaf) && is_vop_forwarding_iface(iface)).then_some(SysctlKey::Iface { family, iface, leaf });
+    }
+    None
+}
+
+/// Validates a sysctl key against the allowlist (design 8):
+/// [`SYSCTL_GLOBAL_KEYS`], `net.ipv6.conf.<if>.forwarding`,
+/// `net.ipv6.conf.<if>.force_forwarding` (kernel ≥ 6.17) and
+/// `net.ipv4.conf.<if>.forwarding` for the interfaces of
+/// [`is_vop_forwarding_iface`].
+pub fn validate_sysctl_key(key: &str) -> Result<(), PrivArgError> {
+    parse_sysctl_key(key)
+        .map(|_| ())
+        .ok_or_else(|| PrivArgError::SysctlNotAllowed(key.to_owned()))
+}
+
+/// Validates a sysctl key/value against the allowlist (design 8); values
+/// are `0` or `1`.
+pub fn validate_sysctl(key: &str, value: &str) -> Result<(), PrivArgError> {
+    validate_sysctl_key(key)?;
     if value != "0" && value != "1" {
         return Err(PrivArgError::InvalidSysctlValue(value.to_owned()));
     }
     Ok(())
+}
+
+/// The `/proc/sys` file of an allowlisted sysctl key. Separator dots
+/// become `/`; the dot of a VLAN device name is kept
+/// (`net.ipv6.conf.br-lan.20.forwarding` →
+/// `/proc/sys/net/ipv6/conf/br-lan.20/forwarding`). Keys outside the
+/// allowlist are rejected, so the result never leaves the allowlisted
+/// files (no traversal).
+pub fn sysctl_proc_path(key: &str) -> Result<PathBuf, PrivArgError> {
+    let mut p = PathBuf::from("/proc/sys");
+    match parse_sysctl_key(key).ok_or_else(|| PrivArgError::SysctlNotAllowed(key.to_owned()))? {
+        SysctlKey::Global(k) => p.extend(k.split('.')),
+        SysctlKey::Iface { family, iface, leaf } => p.extend(["net", family, "conf", iface, leaf]),
+    }
+    if p.components().any(|c| !matches!(c, Component::RootDir | Component::Normal(_))) {
+        return Err(PrivArgError::InvalidPath(key.to_owned()));
+    }
+    Ok(p)
+}
+
+/// The sysctl(8) spelling of an allowlisted key: inside the interface
+/// name `.` becomes `/` (`net.ipv6.conf.br-lan/20.forwarding`).
+pub fn sysctl_cli_key(key: &str) -> Result<String, PrivArgError> {
+    match parse_sysctl_key(key).ok_or_else(|| PrivArgError::SysctlNotAllowed(key.to_owned()))? {
+        SysctlKey::Global(k) => Ok(k.to_owned()),
+        SysctlKey::Iface { family, iface, leaf } => Ok(format!("net.{family}.conf.{}.{leaf}", iface.replace('.', "/"))),
+    }
 }
 
 const SYSTEM_TOP_DIRS: [&str; 15] = [
@@ -706,6 +851,8 @@ impl PrivOp {
             PrivOp::SetSysctl { .. } => "set_sysctl",
             PrivOp::ShutdownForeignVm { .. } => "shutdown_foreign_vm",
             PrivOp::ReadJournal { .. } => "read_journal",
+            PrivOp::HostForwardingStatus => "host_forwarding_status",
+            PrivOp::FallbackVerify => "fallback_verify",
         }
     }
 
@@ -713,7 +860,11 @@ impl PrivOp {
     pub fn approval_requirement(&self) -> ApprovalRequirement {
         use ApprovalRequirement::*;
         match self {
-            PrivOp::CaptureHostNetwork | PrivOp::SetLinkState { .. } | PrivOp::ReadJournal { .. } => NotRequired,
+            PrivOp::CaptureHostNetwork
+            | PrivOp::SetLinkState { .. }
+            | PrivOp::ReadJournal { .. }
+            | PrivOp::HostForwardingStatus
+            | PrivOp::FallbackVerify => NotRequired,
             PrivOp::NftApply { table, .. } if NFT_APPROVAL_EXEMPT_TABLES.contains(&table.as_str()) => NotRequired,
             PrivOp::FallbackActivate { .. } | PrivOp::FallbackDeactivate => PreApprovedByPolicy,
             _ => Required,
@@ -744,7 +895,9 @@ impl PrivOp {
             PrivOp::AptUpgrade { .. }
             | PrivOp::CaptureHostNetwork
             | PrivOp::FallbackDeactivate
-            | PrivOp::ReadJournal { .. } => Ok(()),
+            | PrivOp::ReadJournal { .. }
+            | PrivOp::HostForwardingStatus
+            | PrivOp::FallbackVerify => Ok(()),
             PrivOp::ApplyHostTopology { spec } => {
                 validate_ifname(&spec.wan_nic)?;
                 validate_ifname(&spec.lan_nic)?;
@@ -763,6 +916,20 @@ impl PrivOp {
                         value: spec.wan_mac.map(|m| m.to_string()).unwrap_or_default(),
                     });
                 }
+                if let Some(id) = &spec.wan_identity {
+                    validate_nic_identity("wan_identity", id)?;
+                }
+                if let Some(id) = &spec.lan_identity {
+                    validate_nic_identity("lan_identity", id)?;
+                }
+                if let (Some(w), Some(l)) = (&spec.wan_identity, &spec.lan_identity)
+                    && w.same_device(l)
+                {
+                    return Err(PrivArgError::InvalidIdentifier {
+                        field: "lan_identity",
+                        value: l.stable_id(),
+                    });
+                }
                 Ok(())
             }
             PrivOp::RestoreHostNetwork { capture_id } => validate_ident("capture_id", capture_id),
@@ -779,8 +946,16 @@ impl PrivOp {
                 }
             }
             PrivOp::SetSysctl { key, value } => validate_sysctl(key, value),
-            PrivOp::ShutdownForeignVm { kind, id, uri, owner } => {
+            PrivOp::ShutdownForeignVm { kind, id, uri, owner, project } => {
                 validate_foreign_vm_id(*kind, id)?;
+                if let Some(p) = project
+                    && (!kind.has_projects() || !re_match(&PROJECT_RE, p) || p.contains(".."))
+                {
+                    return Err(PrivArgError::InvalidIdentifier {
+                        field: "project",
+                        value: p.clone(),
+                    });
+                }
                 match (kind, uri.as_deref()) {
                     (ForeignVmKind::Libvirt, Some("qemu:///system" | "qemu:///session")) => {}
                     (ForeignVmKind::Libvirt, other) => {
@@ -1353,6 +1528,174 @@ pub enum PrivOutput {
         /// Entries.
         entries: Vec<JournalEntry>,
     },
+    /// Answer to [`PrivOp::HostForwardingStatus`].
+    ForwardingStatus {
+        /// Status.
+        status: HostForwardingStatus,
+    },
+    /// Answer to [`PrivOp::FallbackVerify`].
+    FallbackChecks {
+        /// Report.
+        report: FallbackVerifyReport,
+    },
+    /// Answer to [`PrivOp::FallbackDeactivate`]: the fallback is down and
+    /// the final dnsmasq leases are handed to the controller (it imports
+    /// them into the guest with `POST /v1/leases/import`).
+    FallbackDeactivated {
+        /// Message.
+        message: String,
+        /// Exported leases (`None` if none could be read).
+        leases: Option<Leases>,
+    },
+}
+
+/// One sysctl value read by the helper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SysctlReading {
+    /// Key (allowlisted form).
+    pub key: String,
+    /// Value, `None` if the key does not exist (e.g. the bridge is absent).
+    pub value: Option<String>,
+}
+
+/// Host forwarding state (answer to [`PrivOp::HostForwardingStatus`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HostForwardingStatus {
+    /// The boot-guard table (`vopnsense_boot_guard`) is loaded.
+    pub boot_guard_loaded: bool,
+    /// The normal bridge table (`bridge vopnsense_bridge`) is loaded.
+    #[serde(default)]
+    pub bridge_table_loaded: bool,
+    /// The fallback table (`inet vopnsense_fallback`) is loaded.
+    pub fallback_loaded: bool,
+    /// Forwarding sysctls of the vOPNsense interfaces and the globals.
+    #[serde(default)]
+    pub forwarding: Vec<SysctlReading>,
+}
+
+impl HostForwardingStatus {
+    /// True if any reading proves that the host may forward between the
+    /// protected networks and the WAN. Conservative (any value other than
+    /// `0` counts as enabled):
+    ///
+    /// * `net.ipv6.conf.all.forwarding` — Linux `ip6_forward()` routes
+    ///   whenever it is set; the per-device IPv6 `forwarding` value does
+    ///   not gate routing;
+    /// * `force_forwarding` (kernel ≥ 6.17) on any vOPNsense interface;
+    /// * the per-interface `forwarding` of a vOPNsense bridge or its VLAN
+    ///   device (IPv4 and IPv6);
+    /// * `net.ipv4.ip_forward` when no per-bridge IPv4 reading is present
+    ///   (the per-ingress-device value cannot be checked).
+    pub fn bridge_forwarding_enabled(&self) -> bool {
+        let readings = || self.forwarding.iter().filter_map(|r| Some((parse_sysctl_key(&r.key)?, r.value.as_deref()?)));
+        let on = |v: &str| v.trim() != "0";
+        let per_bridge_v4 = readings().any(|(k, _)| {
+            matches!(k, SysctlKey::Iface { family: "ipv4", iface, leaf: "forwarding" } if iface.starts_with("br-"))
+        });
+        readings().any(|(k, v)| {
+            on(v)
+                && match k {
+                    SysctlKey::Global("net.ipv6.conf.all.forwarding") => true,
+                    SysctlKey::Global("net.ipv4.ip_forward") => !per_bridge_v4,
+                    SysctlKey::Global(_) => false,
+                    SysctlKey::Iface { leaf: "force_forwarding", .. } => true,
+                    SysctlKey::Iface { iface, .. } => iface.starts_with("br-"),
+                }
+        })
+    }
+
+    /// True if the forwarding state cannot be established: no forwarding
+    /// reading at all, or a forwarding-relevant key was unreadable
+    /// (`value: None`).
+    pub fn forwarding_unknown(&self) -> bool {
+        let relevant = |key: &str| match parse_sysctl_key(key) {
+            Some(SysctlKey::Global(g)) => g == "net.ipv4.ip_forward" || g == "net.ipv6.conf.all.forwarding",
+            Some(SysctlKey::Iface { .. }) => true,
+            None => false,
+        };
+        !self.forwarding.iter().any(|r| relevant(&r.key)) || self.forwarding.iter().any(|r| r.value.is_none() && relevant(&r.key))
+    }
+
+    /// True only when it is established that nothing on the host forwards
+    /// between the protected networks and the WAN (fail-closed VM failure,
+    /// design 13.3): the boot guard is loaded, the fallback is not, every
+    /// forwarding reading is known and none enables forwarding. An unknown
+    /// state is never reported as disabled.
+    pub fn forwarding_disabled(&self) -> bool {
+        self.boot_guard_loaded && !self.fallback_loaded && !self.forwarding_unknown() && !self.bridge_forwarding_enabled()
+    }
+}
+
+/// One fallback verification check (design 13.3, `≤ t0+30 s`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackCheckKind {
+    /// The WAN has an address.
+    WanAddress,
+    /// The upstream gateway answers.
+    UpstreamGateway,
+    /// The LAN/VLAN gateway addresses are present on the host bridges.
+    LanAddresses,
+    /// dnsmasq is running.
+    DnsmasqRunning,
+    /// The fallback nft table is loaded.
+    FallbackTable,
+    /// Forwarding is enabled on the bridges.
+    Forwarding,
+}
+
+/// Result of one check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FallbackCheckResult {
+    /// Check.
+    pub check: FallbackCheckKind,
+    /// Passed.
+    pub passed: bool,
+    /// Detail for the operator (secret-free).
+    pub detail: String,
+}
+
+/// Answer to [`PrivOp::FallbackVerify`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FallbackVerifyReport {
+    /// Check time.
+    pub checked_at: UtcTimestamp,
+    /// Results.
+    pub checks: Vec<FallbackCheckResult>,
+}
+
+/// Checks every fallback verification must contain and pass (design
+/// 13.3, `≤ t0+30 s`: WAN address, upstream gateway, LAN addresses,
+/// dnsmasq). [`FallbackCheckKind::FallbackTable`] and
+/// [`FallbackCheckKind::Forwarding`] are optional; when reported they
+/// must pass as well.
+pub const REQUIRED_FALLBACK_CHECKS: [FallbackCheckKind; 4] = [
+    FallbackCheckKind::WanAddress,
+    FallbackCheckKind::UpstreamGateway,
+    FallbackCheckKind::LanAddresses,
+    FallbackCheckKind::DnsmasqRunning,
+];
+
+impl FallbackVerifyReport {
+    /// True if every check of [`REQUIRED_FALLBACK_CHECKS`] is present,
+    /// every reported check passed and no check is reported twice. A
+    /// partial or ambiguous report never passes.
+    pub fn passed(&self) -> bool {
+        let unique: std::collections::HashSet<_> = self.checks.iter().map(|c| c.check).collect();
+        unique.len() == self.checks.len()
+            && REQUIRED_FALLBACK_CHECKS.iter().all(|k| unique.contains(k))
+            && self.checks.iter().all(|c| c.passed)
+    }
+
+    /// Required checks that are missing from the report.
+    pub fn missing(&self) -> Vec<FallbackCheckKind> {
+        REQUIRED_FALLBACK_CHECKS.into_iter().filter(|k| self.get(*k).is_none()).collect()
+    }
+
+    /// Result of `check`, if it ran.
+    pub fn get(&self, check: FallbackCheckKind) -> Option<&FallbackCheckResult> {
+        self.checks.iter().find(|c| c.check == check)
+    }
 }
 
 /// Result of a request.
@@ -1492,6 +1835,8 @@ mod tests {
                     vlan_ids: vec![20, 30],
                     lan_untagged: true,
                     wan_mac: Some("02:00:00:00:00:01".parse().expect("mac")),
+                    wan_identity: Some(nic("0000:01:00.0", "02:00:00:00:00:11", "enp1s0")),
+                    lan_identity: Some(nic("0000:02:00.0", "02:00:00:00:00:12", "enp2s0")),
                 },
             },
             PrivOp::RestoreHostNetwork { capture_id: "20261213T101500Z".into() },
@@ -1503,9 +1848,15 @@ mod tests {
             PrivOp::InstallRelease { release_id: "20261213T101500Z-abc1234".into() },
             PrivOp::UninstallService { keep_data: true },
             PrivOp::SetSysctl { key: "net.ipv4.ip_forward".into(), value: "1".into() },
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "win11".into(), uri: Some("qemu:///session".into()), owner: Some("alice".into()) },
+            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "win11".into(), uri: Some("qemu:///session".into()), owner: Some("alice".into()), project: None },
             PrivOp::ReadJournal { since: Some(UtcTimestamp(5)) },
+            PrivOp::HostForwardingStatus,
+            PrivOp::FallbackVerify,
         ]
+    }
+
+    fn nic(pci: &str, mac: &str, name: &str) -> NicIdentity {
+        NicIdentity { pci_path: pci.into(), perm_mac: mac.parse().expect("mac"), name: name.into(), kind: vop_domain::network::NicKind::Ethernet }
     }
 
     #[test]
@@ -1520,7 +1871,7 @@ mod tests {
             assert_eq!(v["op"], op.name());
             assert!(names.insert(op.name()));
         }
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 18);
     }
 
     #[test]
@@ -1544,6 +1895,8 @@ mod tests {
             ("set_sysctl", Required),
             ("shutdown_foreign_vm", Required),
             ("read_journal", NotRequired),
+            ("host_forwarding_status", NotRequired),
+            ("fallback_verify", NotRequired),
         ];
         assert_eq!(req, expect.to_vec());
         for t in NFT_APPROVAL_EXEMPT_TABLES {
@@ -1658,10 +2011,172 @@ mod tests {
         ] {
             validate_sysctl(ok, "0").expect(ok);
         }
-        for bad in ["net.ipv6.conf.all.forwarding", "net.ipv6.conf.eth0.forwarding", "kernel.panic", "net.ipv4.conf.all.rp_filter"] {
-            assert_eq!(validate_sysctl(bad, "1"), Err(PrivArgError::SysctlNotAllowed(bad.into())));
+        for bad in [
+            "net.ipv6.conf.eth0.forwarding",
+            "kernel.panic",
+            "net.ipv4.conf.all.rp_filter",
+            "net.ipv4.conf.all.forwarding",
+            "net.ipv6.conf.br-lan.0.forwarding",
+            "net.ipv6.conf.br-lan.020.forwarding",
+            "net.ipv6.conf.br-lan.4095.forwarding",
+            "net.ipv6.conf.br-lan.x.forwarding",
+            "net.ipv6.conf.br-lan..forwarding",
+            "net.ipv6.conf.br-lan.20.accept_ra",
+            "net.ipv4.conf.br-lan.force_forwarding",
+            "net.ipv6.conf.br-lan",
+            "net.ipv6.conf.vop-ppp1.forwarding",
+            "net.ipv6.conf.../forwarding",
+            "net.ipv4.conf.br-lan.20.forwarding.x",
+            "net.ipv6.confbr-lan.forwarding",
+            "",
+        ] {
+            assert_eq!(validate_sysctl(bad, "1"), Err(PrivArgError::SysctlNotAllowed(bad.into())), "{bad}");
+            assert!(sysctl_proc_path(bad).is_err(), "{bad}");
+            assert!(sysctl_cli_key(bad).is_err(), "{bad}");
         }
         assert_eq!(validate_sysctl("net.ipv4.ip_forward", "2"), Err(PrivArgError::InvalidSysctlValue("2".into())));
+    }
+
+    #[test]
+    fn sysctl_forwarding_keys_and_proc_paths() {
+        let cases = [
+            ("net.ipv4.ip_forward", "/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward"),
+            ("net.ipv6.conf.all.forwarding", "/proc/sys/net/ipv6/conf/all/forwarding", "net.ipv6.conf.all.forwarding"),
+            ("net.ipv6.conf.br-wan.forwarding", "/proc/sys/net/ipv6/conf/br-wan/forwarding", "net.ipv6.conf.br-wan.forwarding"),
+            ("net.ipv6.conf.br-lan.force_forwarding", "/proc/sys/net/ipv6/conf/br-lan/force_forwarding", "net.ipv6.conf.br-lan.force_forwarding"),
+            ("net.ipv6.conf.br-lan.20.forwarding", "/proc/sys/net/ipv6/conf/br-lan.20/forwarding", "net.ipv6.conf.br-lan/20.forwarding"),
+            ("net.ipv6.conf.br-lan.4094.force_forwarding", "/proc/sys/net/ipv6/conf/br-lan.4094/force_forwarding", "net.ipv6.conf.br-lan/4094.force_forwarding"),
+            ("net.ipv4.conf.br-lan.30.forwarding", "/proc/sys/net/ipv4/conf/br-lan.30/forwarding", "net.ipv4.conf.br-lan/30.forwarding"),
+            ("net.ipv4.conf.vop-ppp0.forwarding", "/proc/sys/net/ipv4/conf/vop-ppp0/forwarding", "net.ipv4.conf.vop-ppp0.forwarding"),
+            ("net.ipv6.conf.vop-ppp0.forwarding", "/proc/sys/net/ipv6/conf/vop-ppp0/forwarding", "net.ipv6.conf.vop-ppp0.forwarding"),
+            ("net.bridge.bridge-nf-call-iptables", "/proc/sys/net/bridge/bridge-nf-call-iptables", "net.bridge.bridge-nf-call-iptables"),
+        ];
+        for (key, path, cli) in cases {
+            validate_sysctl(key, "1").expect(key);
+            PrivOp::SetSysctl { key: key.into(), value: "0".into() }.validate().expect(key);
+            assert_eq!(sysctl_proc_path(key).expect(key), PathBuf::from(path), "{key}");
+            assert_eq!(sysctl_cli_key(key).expect(key), cli, "{key}");
+        }
+        assert!(is_vop_forwarding_iface("br-wan.7"));
+        assert!(!is_vop_forwarding_iface("br-lan."));
+        assert!(!is_vop_forwarding_iface("br-lan.12345"));
+    }
+
+    #[test]
+    fn forwarding_status_and_fallback_report() {
+        let r = |key: &str, value: Option<&str>| SysctlReading { key: key.into(), value: value.map(str::to_owned) };
+        let base = |forwarding: Vec<SysctlReading>| HostForwardingStatus {
+            boot_guard_loaded: true,
+            bridge_table_loaded: false,
+            fallback_loaded: false,
+            forwarding,
+        };
+        let off = vec![
+            r("net.ipv4.ip_forward", Some("1")),
+            r("net.ipv4.conf.br-lan.forwarding", Some("0")),
+            r("net.ipv4.conf.br-wan.forwarding", Some("0")),
+            r("net.ipv6.conf.all.forwarding", Some("0")),
+            r("net.ipv6.conf.br-lan.20.forwarding", Some("0")),
+            r("net.ipv6.conf.vop-ppp0.forwarding", Some("1")),
+            r("net.bridge.bridge-nf-call-iptables", None),
+            r("not.allowlisted", None),
+        ];
+        let st = base(off.clone());
+        assert!(!st.forwarding_unknown(), "irrelevant unreadable keys do not matter");
+        assert!(!st.bridge_forwarding_enabled(), "ip_forward is gated by the per-bridge IPv4 values; ppp IPv6 per-device does not route");
+        assert!(st.forwarding_disabled());
+        assert!(!HostForwardingStatus { boot_guard_loaded: false, ..st.clone() }.forwarding_disabled());
+        assert!(!HostForwardingStatus { fallback_loaded: true, ..st.clone() }.forwarding_disabled());
+        // Each of these alone enables forwarding.
+        for (key, why) in [
+            ("net.ipv6.conf.all.forwarding", "ip6_forward routes on all.forwarding"),
+            ("net.ipv6.conf.vop-ppp0.force_forwarding", "force_forwarding on a vop interface"),
+            ("net.ipv6.conf.br-lan.20.force_forwarding", "force_forwarding on a VLAN device"),
+            ("net.ipv4.conf.br-lan.forwarding", "per-bridge IPv4"),
+            ("net.ipv6.conf.br-wan.forwarding", "per-bridge IPv6"),
+        ] {
+            let mut f = off.clone();
+            f.retain(|x| x.key != key);
+            f.push(r(key, Some("1")));
+            let s = base(f);
+            assert!(s.bridge_forwarding_enabled() && !s.forwarding_disabled(), "{why}");
+        }
+        // ip_forward=1 without any per-bridge IPv4 reading counts as enabled.
+        let s = base(vec![r("net.ipv4.ip_forward", Some("1")), r("net.ipv6.conf.all.forwarding", Some("0"))]);
+        assert!(s.bridge_forwarding_enabled() && !s.forwarding_disabled());
+        let s = base(vec![r("net.ipv4.ip_forward", Some("0")), r("net.ipv6.conf.all.forwarding", Some("0"))]);
+        assert!(s.forwarding_disabled());
+        // Unreadable forwarding keys make the state unknown, never disabled.
+        for key in ["net.ipv6.conf.all.forwarding", "net.ipv4.ip_forward", "net.ipv6.conf.br-wan.forwarding"] {
+            let mut f = off.clone();
+            f.retain(|x| x.key != key);
+            f.push(r(key, None));
+            let s = base(f);
+            assert!(s.forwarding_unknown() && !s.forwarding_disabled(), "{key} unreadable");
+        }
+        assert!(base(vec![]).forwarding_unknown() && !base(vec![]).forwarding_disabled());
+        assert!(!base(vec![r("net.bridge.bridge-nf-call-iptables", Some("0"))]).forwarding_disabled(), "no forwarding reading");
+        let old: HostForwardingStatus = serde_json::from_str(r#"{"boot_guard_loaded":true,"fallback_loaded":true}"#).expect("d");
+        assert!(old.forwarding.is_empty() && !old.forwarding_disabled());
+        assert!(!HostForwardingStatus::default().forwarding_disabled());
+
+        let ok = |check| FallbackCheckResult { check, passed: true, detail: String::new() };
+        let mut rep = FallbackVerifyReport::default();
+        assert!(!rep.passed(), "no checks is not a pass");
+        assert_eq!(rep.missing(), REQUIRED_FALLBACK_CHECKS.to_vec());
+        rep.checks = vec![
+            FallbackCheckResult { check: FallbackCheckKind::WanAddress, passed: true, detail: "203.0.113.5/24".into() },
+            FallbackCheckResult { check: FallbackCheckKind::DnsmasqRunning, passed: false, detail: "inactive".into() },
+        ];
+        assert!(!rep.passed());
+        assert!(rep.get(FallbackCheckKind::WanAddress).is_some_and(|c| c.passed));
+        assert!(rep.get(FallbackCheckKind::Forwarding).is_none());
+        rep.checks[1].passed = true;
+        assert!(!rep.passed(), "partial report (upstream gateway, LAN addresses missing)");
+        assert_eq!(rep.missing(), vec![FallbackCheckKind::UpstreamGateway, FallbackCheckKind::LanAddresses]);
+        rep.checks.push(ok(FallbackCheckKind::UpstreamGateway));
+        rep.checks.push(ok(FallbackCheckKind::LanAddresses));
+        assert!(rep.passed() && rep.missing().is_empty());
+        rep.checks.push(FallbackCheckResult { check: FallbackCheckKind::FallbackTable, passed: false, detail: "absent".into() });
+        assert!(!rep.passed(), "an optional check that ran must pass");
+        rep.checks.pop();
+        rep.checks.push(ok(FallbackCheckKind::Forwarding));
+        assert!(rep.passed());
+        rep.checks.push(ok(FallbackCheckKind::WanAddress));
+        assert!(!rep.passed(), "duplicate kinds are rejected");
+        rep.checks.pop();
+        assert_eq!(serde_json::to_value(FallbackCheckKind::UpstreamGateway).expect("v"), "upstream_gateway");
+        let st = base(off);
+
+        let leases = Leases { collected_at: UtcTimestamp(3), wan_duid: Some("0001".into()), ..Leases::default() };
+        for output in [
+            PrivOutput::ForwardingStatus { status: st },
+            PrivOutput::FallbackChecks { report: rep },
+            PrivOutput::FallbackDeactivated { message: "ok".into(), leases: Some(leases) },
+            PrivOutput::FallbackDeactivated { message: "no leases".into(), leases: None },
+        ] {
+            let resp = PrivResponse { request_id: "r".into(), outcome: PrivOutcome::Ok { output } };
+            let back: PrivResponse = serde_json::from_str(&serde_json::to_string(&resp).expect("s")).expect("d");
+            assert_eq!(back, resp);
+        }
+    }
+
+    #[test]
+    fn additive_fields_keep_op_hashes() {
+        // Optional fields added later are omitted when unset, so tokens
+        // issued by an older controller still bind to the same hash.
+        let vm = PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "c1".into(), uri: None, owner: None, project: None };
+        assert_eq!(
+            canonical_json(&vm).expect("c"),
+            r#"{"args":{"id":"c1","kind":"lxd","owner":null,"uri":null},"op":"shutdown_foreign_vm"}"#
+        );
+        let old: PrivOp = serde_json::from_str(r#"{"op":"shutdown_foreign_vm","args":{"id":"c1","kind":"lxd","owner":null,"uri":null}}"#).expect("d");
+        assert_eq!(old, vm);
+        let spec = HostTopologySpec { wan_nic: "a".into(), lan_nic: "b".into(), vlan_ids: vec![], lan_untagged: true, wan_mac: None, wan_identity: None, lan_identity: None };
+        let json = canonical_json(&spec).expect("c");
+        assert!(!json.contains("identity"), "{json}");
+        let back: HostTopologySpec = serde_json::from_str(&json).expect("d");
+        assert_eq!(back, spec);
     }
 
     #[test]
@@ -1684,10 +2199,10 @@ mod tests {
 
     #[test]
     fn unit_ifname_ident_rules() {
-        for ok in ["vopnsensed", "vopnsense-privileged.socket", "libvirtd.service", "systemd-networkd"] {
+        for ok in ["vopnsensed", "vopnsense-privileged.socket", "libvirtd.service", "systemd-networkd", "virtqemud.socket", "virtqemud.service", "virtqemud"] {
             validate_unit(ok).expect(ok);
         }
-        for bad in ["sshd", "vopnsense-", "libvirtd.timer", "systemd-resolved", "vopnsensed; rm"] {
+        for bad in ["sshd", "vopnsense-", "libvirtd.timer", "systemd-resolved", "vopnsensed; rm", "virtqemud.timer", "virtqemud-ro.socket"] {
             assert!(validate_unit(bad).is_err(), "{bad}");
         }
         validate_ifname("br-lan.20").expect("vlan dev");
@@ -1709,7 +2224,22 @@ mod tests {
 
     #[test]
     fn op_specific_rejections() {
-        let base = HostTopologySpec { wan_nic: "a".into(), lan_nic: "a".into(), vlan_ids: vec![], lan_untagged: false, wan_mac: None };
+        let base = HostTopologySpec { wan_nic: "a".into(), lan_nic: "a".into(), vlan_ids: vec![], lan_untagged: false, wan_mac: None, wan_identity: None, lan_identity: None };
+        let ok = HostTopologySpec { lan_nic: "b".into(), ..base.clone() };
+        PrivOp::ApplyHostTopology { spec: ok.clone() }.validate().expect("ok");
+        let wan = nic("0000:01:00.0", "02:00:00:00:00:11", "a");
+        PrivOp::ApplyHostTopology { spec: HostTopologySpec { wan_identity: Some(wan.clone()), ..ok.clone() } }.validate().expect("identity");
+        for bad in [
+            nic("0000:01:00", "02:00:00:00:00:11", "a"),
+            nic("0000:01:00.0", "01:00:5e:00:00:01", "a"),
+            nic("0000:01:00.0", "02:00:00:00:00:11", "a/b"),
+        ] {
+            assert!(PrivOp::ApplyHostTopology { spec: HostTopologySpec { wan_identity: Some(bad.clone()), ..ok.clone() } }.validate().is_err(), "{bad:?}");
+            assert!(PrivOp::ApplyHostTopology { spec: HostTopologySpec { lan_identity: Some(bad), ..ok.clone() } }.validate().is_err());
+        }
+        // The same physical device cannot be both roles.
+        let same = HostTopologySpec { wan_identity: Some(wan.clone()), lan_identity: Some(nic("0000:01:00.0", "02:00:00:00:00:12", "b")), ..ok.clone() };
+        assert!(PrivOp::ApplyHostTopology { spec: same }.validate().is_err());
         assert!(PrivOp::ApplyHostTopology { spec: base.clone() }.validate().is_err());
         let s = HostTopologySpec { lan_nic: "b".into(), vlan_ids: vec![0], ..base.clone() };
         assert!(PrivOp::ApplyHostTopology { spec: s }.validate().is_err());
@@ -1723,7 +2253,17 @@ mod tests {
             id: id.into(),
             uri: uri.map(str::to_owned),
             owner: owner.map(str::to_owned),
+            project: None,
         };
+        let in_project = |kind, project: &str| PrivOp::ShutdownForeignVm { kind, id: "vm1".into(), uri: None, owner: None, project: Some(project.into()) };
+        in_project(ForeignVmKind::Incus, "default").validate().expect("incus project");
+        in_project(ForeignVmKind::Lxd, "lab-2").validate().expect("lxd project");
+        for bad in ["", "-x", "a b", "a/b", "a..b", &"p".repeat(64)] {
+            assert!(in_project(ForeignVmKind::Incus, bad).validate().is_err(), "{bad:?}");
+        }
+        assert!(in_project(ForeignVmKind::Multipass, "default").validate().is_err(), "multipass has no projects");
+        vm(ForeignVmKind::Incus, "win11", None, None).validate().expect("incus");
+        assert!(vm(ForeignVmKind::Incus, "--force", None, None).validate().is_err());
         assert!(vm(ForeignVmKind::Libvirt, "x", None, None).validate().is_err());
         assert!(vm(ForeignVmKind::Libvirt, "x", Some("qemu+ssh://h/system"), None).validate().is_err());
         assert!(vm(ForeignVmKind::Virtualbox, "x", Some("qemu:///system"), None).validate().is_err());

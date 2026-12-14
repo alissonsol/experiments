@@ -58,7 +58,15 @@
       "value": "1"
     },
     {
+      "key": "net.ipv6.conf.br-wan.force_forwarding",
+      "value": "1"
+    },
+    {
       "key": "net.ipv6.conf.br-lan.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.force_forwarding",
       "value": "1"
     },
     {
@@ -66,8 +74,30 @@
       "value": "1"
     },
     {
+      "key": "net.ipv6.conf.br-lan.20.force_forwarding",
+      "value": "1"
+    },
+    {
       "key": "net.ipv6.conf.br-lan.30.forwarding",
       "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.30.force_forwarding",
+      "value": "1"
+    }
+  ],
+  "networks": [
+    {
+      "iface": "br-lan",
+      "name": "LAN"
+    },
+    {
+      "iface": "br-lan.20",
+      "name": "IoT"
+    },
+    {
+      "iface": "br-lan.30",
+      "name": "Guest"
     }
   ]
 }

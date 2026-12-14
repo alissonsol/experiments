@@ -11,7 +11,8 @@
 //!   root is owned by the controller, so every write below it goes through
 //!   a descriptor-pinned [`DirHandle`] (no path re-resolution, no symlinks);
 //!   `host-capture` itself must be owned by the helper.
-//! * `ApplyHostTopology` writes the `90-vopnsense-*` bridge files, the
+//! * `ApplyHostTopology` first checks the NIC identities the spec carries
+//!   (udev `ID_PATH` and permanent MAC of each named NIC), then writes the `90-vopnsense-*` bridge files, the
 //!   `00-vopnsense-port-*` port files and the NetworkManager unmanaged
 //!   drop-in atomically, removes stale vOPNsense files, then `networkctl
 //!   reload` + `reconfigure`, and verifies with `ip -j link show dev <nic>`
@@ -41,6 +42,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use vop_contracts::privileged::{HostTopologySpec, PrivOutput};
+use vop_domain::network::MacAddr;
 use vop_domain::units::UtcTimestamp;
 
 /// Manifest schema.
@@ -339,7 +341,51 @@ async fn verify_ports(ctx: &OpContext, spec: &HostTopologySpec) -> Result<(), Op
     )))
 }
 
+/// `ID_PATH` from `udevadm info --query=property` output.
+fn udev_id_path(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("ID_PATH="))
+        .map(|v| v.trim().to_owned())
+}
+
+/// Permanent MAC from `ip -j link show` output: `permaddr` when the
+/// current address differs from it, otherwise `address`.
+fn link_perm_mac(json: &str) -> Option<MacAddr> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let link = v.as_array()?.first()?;
+    link.get("permaddr")
+        .or_else(|| link.get("address"))?
+        .as_str()?
+        .parse()
+        .ok()
+}
+
+/// Checks that each NIC named by the spec is the device of its persisted
+/// identity (PCI path from udev `ID_PATH`, permanent MAC from `ip -j
+/// link`). A renamed or replaced NIC is refused before anything is written
+/// (NET-002: no substitution).
+async fn verify_identities(ctx: &OpContext, spec: &HostTopologySpec) -> Result<(), OpError> {
+    for (nic, id) in [(&spec.wan_nic, &spec.wan_identity), (&spec.lan_nic, &spec.lan_identity)] {
+        let Some(id) = id else { continue };
+        let udev = ctx.run(commands::udevadm_net_properties(nic), &[]).await?;
+        let path = udev_id_path(&udev.stdout_text());
+        let link = ctx.run(commands::ip_link_show(nic), &[]).await?;
+        let mac = link_perm_mac(&link.stdout_text());
+        let want_path = format!("pci-{}", id.pci_path);
+        if path.as_deref() != Some(want_path.as_str()) || mac != Some(id.perm_mac) {
+            return Err(OpError::Refused(format!(
+                "{nic} is not the selected NIC {} (found {} / {})",
+                id.stable_id(),
+                path.as_deref().unwrap_or("no ID_PATH"),
+                mac.map_or_else(|| "no MAC".to_owned(), |m| m.to_string())
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn apply_topology(ctx: &OpContext, spec: &HostTopologySpec) -> Result<PrivOutput, OpError> {
+    verify_identities(ctx, spec).await?;
     let paths = &ctx.cfg.paths;
     let files = networkd_files(spec);
     let mut changed = false;
@@ -533,5 +579,11 @@ mod tests {
         assert!(safe_rel("/etc/x").is_none());
         assert!(safe_rel("").is_none());
         assert!(safe_rel("a/./b").is_some_and(|p| p == Path::new("a/b")));
+        assert_eq!(udev_id_path("ID_NET_NAME=x\nID_PATH=pci-0000:01:00.0\n").as_deref(), Some("pci-0000:01:00.0"));
+        assert_eq!(udev_id_path("X=1\n"), None);
+        let m = |s: &str| s.parse::<MacAddr>().ok();
+        assert_eq!(link_perm_mac(r#"[{"address":"02:00:00:00:00:01","permaddr":"00:11:22:33:44:55"}]"#), m("00:11:22:33:44:55"));
+        assert_eq!(link_perm_mac(r#"[{"address":"00:11:22:33:44:56"}]"#), m("00:11:22:33:44:56"));
+        assert_eq!(link_perm_mac("[]"), None);
     }
 }

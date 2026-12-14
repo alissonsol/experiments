@@ -76,6 +76,35 @@ pub trait EventContext {
     fn request_for_flow(&self, _instance: EveInstance, _flow_id: u64) -> Option<String> {
         None
     }
+
+    /// Description (`vop:` descr) of the pf rule a filterlog `tracker`
+    /// (rule label) belongs to, from the rendered rule set. Recorded as
+    /// the event's `RuleRef::msg`; without it the tracker itself is.
+    fn pf_rule_descr(&self, _tracker: &str) -> Option<String> {
+        None
+    }
+}
+
+/// Marker in the descr of the fail-closed failure-policy block rules
+/// (`RuleGroup::FailurePolicy`, the `vop_inspect_down*` tables, design
+/// 13.2), e.g. `vop:prx:inspect-down:lan:inet`.
+pub const FAIL_CLOSED_DESCR_MARKER: &str = "inspect-down";
+
+/// True if `descr` is the description of a fail-closed failure-policy
+/// rule: a `vop:` rule whose descr contains [`FAIL_CLOSED_DESCR_MARKER`].
+/// Blocks by such a rule are `FilteringStats::failure_fallback_blocks`
+/// (FLT-002). The SQL producer in vop-telemetry uses the same rule
+/// (`rule_msg LIKE 'vop:%inspect-down%'`).
+pub fn is_fail_closed_descr(descr: &str) -> bool {
+    descr.starts_with("vop:") && descr.contains(FAIL_CLOSED_DESCR_MARKER)
+}
+
+/// True if `e` is a pf block by a fail-closed failure-policy rule
+/// ([`is_fail_closed_descr`] on the rule message).
+pub fn is_fail_closed_block(e: &SecurityEvent) -> bool {
+    e.component == vop_domain::security::Component::Firewall
+        && e.action.is_blocking()
+        && e.rule.as_ref().and_then(|r| r.msg.as_deref()).is_some_and(is_fail_closed_descr)
 }
 
 /// Context without attribution or lookup.
@@ -90,6 +119,7 @@ impl EventContext for NoContext {}
 pub struct StaticContext {
     sids: BTreeMap<u32, RuleOrigin>,
     clients: Vec<(Cidr, Attribution)>,
+    pf_rules: BTreeMap<String, String>,
 }
 
 impl StaticContext {
@@ -105,7 +135,14 @@ impl StaticContext {
         StaticContext {
             sids: sids.into_iter().filter_map(|(k, v)| v.map(|o| (k, o))).collect(),
             clients: Vec::new(),
+            pf_rules: BTreeMap::new(),
         }
+    }
+
+    /// Maps a pf rule label (filterlog tracker) to its `vop:` descr.
+    pub fn with_pf_rule(mut self, tracker: impl Into<String>, descr: impl Into<String>) -> StaticContext {
+        self.pf_rules.insert(tracker.into(), descr.into());
+        self
     }
 
     /// Adds an attribution for every address in `net` (first match wins).
@@ -122,6 +159,10 @@ impl EventContext for StaticContext {
 
     fn rule_source(&self, _gid: u32, sid: u32) -> Option<RuleOrigin> {
         self.sids.get(&sid).cloned()
+    }
+
+    fn pf_rule_descr(&self, tracker: &str) -> Option<String> {
+        self.pf_rules.get(tracker).cloned()
     }
 }
 

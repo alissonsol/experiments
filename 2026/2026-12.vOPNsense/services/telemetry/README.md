@@ -146,7 +146,12 @@ All routed metrics carry the label `treatment=<snake_case FlowTreatment>` and
 hold per-interval deltas. A producer of routed counters (for example the
 filtering module reading pf and Suricata stats) must emit these metrics.
 Measurements with no source appear in `FilterStatistics::unavailable`.
-Failure-fallback traffic is reported separately in `failure_fallback`.
+Failure-fallback traffic is reported separately in `stats.failure_fallback`. `stats.failure_fallback_blocks`
+counts the flows blocked *by* the failure policy, as the contract defines it: firewall block events whose
+`rule_msg` is a fail-closed rule descr (`vop:` prefix, contains `inspect-down`, e.g.
+`vop:prx:inspect-down:lan:inet`). The filterlog normaliser (vop-filtering, `EventContext::pf_rule_descr`)
+must record the rule descr as `RuleRef::msg` for these to be counted; vop-filtering's
+`CoverageCounters::fail_closed_blocks` uses the same rule.
 
 ### PXY-003 ratios
 

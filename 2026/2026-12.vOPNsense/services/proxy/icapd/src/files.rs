@@ -103,6 +103,12 @@ impl<T: DeserializeOwned> JsonFile<T> {
         &self.path
     }
 
+    /// Forgets the cached content: the next [`JsonFile::get`] reads and
+    /// parses the file again (explicit reload, SIGHUP).
+    pub fn invalidate(&self) {
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Current content (re-read if changed).
     pub fn get(&self) -> Result<Arc<T>, FileError> {
         let io = |source| FileError::Io { path: self.path.clone(), source };
@@ -189,6 +195,11 @@ mod tests {
         std::fs::write(&p, "nope").unwrap();
         assert!(matches!(f.get(), Err(FileError::Json { .. })));
         assert_eq!(f.path(), p.as_path());
+        std::fs::write(&p, r#"{"payload_rules_version":"r9","av_sig_version":"a","policy_version":"p"}"#).unwrap();
+        let a = f.get().unwrap();
+        f.invalidate();
+        let b = f.get().unwrap();
+        assert!(!Arc::ptr_eq(&a, &b), "re-parsed after invalidate");
     }
 
     #[test]

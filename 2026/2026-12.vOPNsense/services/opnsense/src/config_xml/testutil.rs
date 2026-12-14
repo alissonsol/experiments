@@ -165,6 +165,7 @@ pub fn realistic_rules() -> RuleSet {
             OutboundNatRule { descr: "vop:nat:lan".into(), interface: "wan".into(), source: "192.168.1.0/24".parse().expect("n"), to_interface_address: true },
             OutboundNatRule { descr: "vop:nat:opt2".into(), interface: "wan".into(), source: "192.168.20.0/24".parse().expect("n"), to_interface_address: true },
         ],
+        route_to: vec![],
     }
 }
 
@@ -178,8 +179,6 @@ pub struct Fixture {
     pub rules: RuleSet,
     /// PPPoE secret.
     pub pppoe: Secret<String>,
-    /// Route-to rules (empty: rdr interception form).
-    pub route_to: Vec<firewall::RouteToRule>,
 }
 
 impl Fixture {
@@ -187,7 +186,7 @@ impl Fixture {
     pub fn new() -> Fixture {
         let cfg = realistic_config();
         let map = InterfaceMap::assign(&cfg, None).expect("map");
-        Fixture { cfg, map, rules: realistic_rules(), pppoe: Secret::new("pppoe-pass".into()), route_to: Vec::new() }
+        Fixture { cfg, map, rules: realistic_rules(), pppoe: Secret::new("pppoe-pass".into()) }
     }
 
     /// Context on 26.7 with the default backend.
@@ -202,7 +201,6 @@ impl Fixture {
             pppoe_password: Some(&self.pppoe),
             webgui_certref: "vopwebgui0001",
             previous_map: None,
-            route_to: &self.route_to,
         }
     }
 }

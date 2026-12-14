@@ -378,6 +378,10 @@ pub struct Exchange {
     pub client: String,
     pub server: String,
     pub request: String,
+    /// Send exactly the header set the shipped proxy include renders today
+    /// for the explicit port (`X-Squid-Txn`, `X-Vop-Txid`, `X-Vop-Server-IP`,
+    /// `X-Client-IP`; no `X-Vop-Client-Port`/`X-Vop-Local-Port`).
+    pub include_meta: bool,
 }
 
 impl Exchange {
@@ -388,6 +392,7 @@ impl Exchange {
             client: "192.168.1.20".into(),
             server: "93.184.216.34".into(),
             request: format!("GET {url} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: t\r\n\r\n"),
+            include_meta: false,
         }
     }
 
@@ -399,7 +404,22 @@ impl Exchange {
     }
 
     fn meta(&self) -> String {
-        format!("X-Vop-Txid: {}\r\nX-Client-IP: {}\r\nX-Vop-Server-IP: {}\r\n", self.txid, self.client, self.server)
+        if self.include_meta {
+            let xaction = self.txid.rsplit('-').next().unwrap_or("0");
+            return format!(
+                "X-Client-IP: {}\r\nX-Squid-Txn: {xaction}\r\nX-Vop-Txid: {}\r\nX-Vop-Server-IP: {}\r\n",
+                self.client, self.txid, self.server
+            );
+        }
+        // Squid's own %>p alongside a `%>a-%>p-%master_xaction` id, as the
+        // proxy include renders it (`adaptation_meta X-Vop-Client-Port`).
+        let port = self
+            .txid
+            .strip_prefix(&format!("{}-", self.client))
+            .and_then(|rest| rest.split('-').next())
+            .map(|p| format!("X-Vop-Client-Port: {p}\r\n"))
+            .unwrap_or_default();
+        format!("X-Vop-Txid: {}\r\nX-Client-IP: {}\r\nX-Vop-Server-IP: {}\r\n{port}", self.txid, self.client, self.server)
     }
 
     /// REQMOD without body.

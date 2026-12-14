@@ -17,9 +17,12 @@ pub struct UbuntuRelease {
     pub version: String,
 }
 
-/// The release the appliance targets (Ubuntu 26.04 `resolute`). Production
-/// code builds the value from the host instead
-/// ([`crate::sys::host_ubuntu_release`] / [`UbuntuRelease::from_os_release`]).
+/// The release the appliance targets (Ubuntu 26.04 `resolute`), for tests
+/// only. Production code always builds the value from the discovered host
+/// `os-release` ([`crate::sys::host_ubuntu_release`],
+/// [`UbuntuRelease::from_os_release`] or [`UbuntuRelease::from_fields`]),
+/// so there is no hard-coded default outside tests.
+#[cfg(test)]
 impl Default for UbuntuRelease {
     fn default() -> Self {
         Self {
@@ -73,25 +76,43 @@ impl UbuntuRelease {
                 .unwrap_or(v);
             fields.insert(k.trim(), unquoted.to_owned());
         }
-        if fields.get("ID").map(String::as_str) != Some("ubuntu") {
-            return Err(parse_err(format!("ID is {:?}, expected \"ubuntu\"", fields.get("ID"))));
-        }
         let codename = fields
             .get("VERSION_CODENAME")
+            .filter(|c| !c.is_empty())
             .or_else(|| fields.get("UBUNTU_CODENAME"))
+            .map(String::as_str);
+        Self::from_fields(
+            fields.get("ID").map_or("", String::as_str),
+            codename,
+            fields.get("VERSION_ID").map(String::as_str),
+        )
+    }
+
+    /// Builds the pinned release from already parsed `os-release` fields,
+    /// e.g. `vop_host::os::OsRelease { id, codename, version_id, .. }` as
+    /// discovered by `vop-host` (`HostDiscovery::os_release`), so the host
+    /// file is read once. Same checks as [`UbuntuRelease::from_os_release`]:
+    /// `id` must be `ubuntu`, the codename lowercase ASCII letters and the
+    /// version `<digits>.<digits>`.
+    pub fn from_fields(id: &str, codename: Option<&str>, version_id: Option<&str>) -> MaintenanceResult<Self> {
+        let parse_err = |detail: String| MaintenanceError::Parse { what: "os-release", detail };
+        if id != "ubuntu" {
+            return Err(parse_err(format!("ID is {id:?}, expected \"ubuntu\"")));
+        }
+        let codename = codename
             .filter(|c| !c.is_empty())
             .ok_or_else(|| parse_err("VERSION_CODENAME missing".into()))?;
         if !codename.bytes().all(|b| b.is_ascii_lowercase()) {
             return Err(parse_err(format!("invalid codename {codename:?}")));
         }
-        let version = fields.get("VERSION_ID").ok_or_else(|| parse_err("VERSION_ID missing".into()))?;
+        let version = version_id.ok_or_else(|| parse_err("VERSION_ID missing".into()))?;
         let valid_version = version
             .split_once('.')
             .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()));
         if !valid_version {
             return Err(parse_err(format!("invalid VERSION_ID {version:?}")));
         }
-        Ok(Self { codename: codename.clone(), version: version.clone() })
+        Ok(Self { codename: codename.to_owned(), version: version.to_owned() })
     }
 
     /// Classifies an archive suite such as `resolute-security`.
@@ -432,6 +453,15 @@ mod tests {
         let text = "PRETTY_NAME=\"Ubuntu 26.04 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\nVERSION=\"26.04 LTS (Resolute Raccoon)\"\nVERSION_CODENAME=resolute\nID=ubuntu\nID_LIKE=debian\nUBUNTU_CODENAME=resolute\n# comment\n\n";
         let r = UbuntuRelease::from_os_release(text).unwrap();
         assert_eq!(r, UbuntuRelease { codename: "resolute".into(), version: "26.04".into() });
+        assert_eq!(r, UbuntuRelease::default(), "the test default is the discovered 26.04 host");
+        // Parsed fields (as vop-host discovers them) give the same value.
+        assert_eq!(UbuntuRelease::from_fields("ubuntu", Some("resolute"), Some("26.04")).unwrap(), r);
+        for (id, c, v) in [("debian", Some("trixie"), Some("13.0")), ("ubuntu", None, Some("26.04")), ("ubuntu", Some("resolute"), None)] {
+            assert!(UbuntuRelease::from_fields(id, c, v).is_err(), "{id} {c:?} {v:?}");
+        }
+        // An empty VERSION_CODENAME falls back to UBUNTU_CODENAME.
+        let r2 = UbuntuRelease::from_os_release("ID=ubuntu\nVERSION_CODENAME=\nUBUNTU_CODENAME=resolute\nVERSION_ID=26.04\n").unwrap();
+        assert_eq!(r2.codename, "resolute");
         let r = UbuntuRelease::from_os_release("ID='ubuntu'\nUBUNTU_CODENAME=noble\nVERSION_ID='24.04'\n").unwrap();
         assert_eq!((r.codename.as_str(), r.version.as_str()), ("noble", "24.04"));
         assert_eq!(r.classify_suite("noble-security"), SuiteClass::PinnedRelease);
@@ -440,6 +470,7 @@ mod tests {
             "ID=debian\nVERSION_CODENAME=trixie\nVERSION_ID=13.0\n",
             "ID=ubuntu\nVERSION_ID=26.04\n",
             "ID=ubuntu\nVERSION_CODENAME=\nVERSION_ID=26.04\n",
+            "VERSION_CODENAME=resolute\nVERSION_ID=26.04\n",
             "ID=ubuntu\nVERSION_CODENAME=Res0lute\nVERSION_ID=26.04\n",
             "ID=ubuntu\nVERSION_CODENAME=resolute\n",
             "ID=ubuntu\nVERSION_CODENAME=resolute\nVERSION_ID=26\n",

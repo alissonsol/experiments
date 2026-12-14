@@ -15,7 +15,7 @@ mod common;
 use common::*;
 use std::fs;
 use std::path::{Path, PathBuf};
-use vop_contracts::privileged::PrivOp;
+use vop_contracts::privileged::{FallbackCheckKind, PrivOp, PrivOutcome, PrivOutput, REQUIRED_FALLBACK_CHECKS};
 use vopnsense_privileged::CommandOutput;
 use vopnsense_privileged::commands::*;
 
@@ -161,10 +161,19 @@ async fn activate_and_deactivate(case: &str) {
         assert!(read < fb && write > reload, "{case}: {k}");
     }
 
+    // read-only status and verification of the active profile
+    query_status(&h, case, &profile).await;
+
     // deactivation restores the normal bridge table, removes every file
     // and reverts the captured sysctls
     h.exec.clear_calls();
     let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
+    let leases = deactivated_leases(&r).expect("leases returned");
+    let seed = fs::read_to_string(dir.join("dnsmasq.leases")).unwrap_or_default();
+    assert_eq!(leases.dhcp4.len() + leases.dhcp6.len(), seed.lines().filter(|l| !l.trim().is_empty()).count(), "{case}");
+    let names = strings(&profile["networks"], "name");
+    assert!(!names.is_empty(), "{case}: profile names its networks");
+    assert!(leases.dhcp4.iter().all(|l| names.contains(&l.network)), "{case}: {:?}", leases.dhcp4);
     assert_eq!(ok_message(&r), format!("fallback profile {id} deactivated"), "{case}");
     let argvs = h.argvs();
     let pos = |argv: &[String]| argvs.iter().position(|a| a == argv);
@@ -177,6 +186,63 @@ async fn activate_and_deactivate(case: &str) {
     assert!(walk(&nd).is_empty(), "{case}: {:?}", walk(&nd));
     assert!(dir.join("dnsmasq.leases.final").is_file());
     assert!(!h.paths.fallback_state_file().exists());
+}
+
+/// `HostForwardingStatus` and `FallbackVerify` against the active profile:
+/// addresses, routes and the dnsmasq unit are scripted as healthy, the
+/// fake `sysctl` still reads `0`, so only the forwarding check fails.
+async fn query_status(h: &Harness, case: &str, profile: &serde_json::Value) {
+    // no fixture has a WAN VLAN without PPPoE
+    let wan = if profile["wan"]["mode"] == "pppoe" { "vop-ppp0" } else { "br-wan" }.to_owned();
+    h.exec.on(
+        &[IP, "-j", "addr", "show", "dev", &wan],
+        CommandOutput::ok(r#"[{"addr_info":[{"local":"203.0.113.5","prefixlen":24,"scope":"global"}]}]"#),
+    );
+    let mut by_iface: std::collections::BTreeMap<String, Vec<serde_json::Value>> = Default::default();
+    for a in profile["addresses"].as_array().expect("addresses") {
+        let (addr, prefix) = a["cidr"].as_str().expect("cidr").split_once('/').expect("prefix");
+        by_iface.entry(a["iface"].as_str().expect("iface").to_owned()).or_default().push(serde_json::json!({
+            "local": addr, "prefixlen": prefix.parse::<u8>().expect("len"), "scope": "global"
+        }));
+    }
+    for (iface, info) in &by_iface {
+        h.exec.on(
+            &[IP, "-j", "addr", "show", "dev", iface],
+            CommandOutput::ok(serde_json::json!([{ "addr_info": info }]).to_string()),
+        );
+    }
+    h.exec.on(
+        &[IP, "-j", "-4", "route", "show", "default"],
+        CommandOutput::ok(format!(r#"[{{"dst":"default","gateway":"203.0.113.1","dev":"{wan}"}}]"#)),
+    );
+    h.exec.on(&[SYSTEMCTL, "--no-ask-password", "is-active"], CommandOutput::ok("active\n"));
+
+    let r = h.unapproved(PrivOp::FallbackVerify).await;
+    let PrivOutcome::Ok { output: PrivOutput::FallbackChecks { report } } = &r.outcome else {
+        panic!("{case}: {r:?}")
+    };
+    for k in REQUIRED_FALLBACK_CHECKS {
+        let c = report.get(k).unwrap_or_else(|| panic!("{case}: {k:?} missing"));
+        assert!(c.passed, "{case}: {c:?}");
+    }
+    assert!(report.get(FallbackCheckKind::FallbackTable).is_some_and(|c| c.passed));
+    let fwd = report.get(FallbackCheckKind::Forwarding).expect("forwarding check");
+    assert!(!fwd.passed && fwd.detail.contains("expected 1"), "{case}: {fwd:?}");
+    assert!(!report.passed());
+
+    let r = h.unapproved(PrivOp::HostForwardingStatus).await;
+    let PrivOutcome::Ok { output: PrivOutput::ForwardingStatus { status } } = &r.outcome else {
+        panic!("{case}: {r:?}")
+    };
+    assert!(status.boot_guard_loaded && status.fallback_loaded && status.bridge_table_loaded);
+    assert!(!status.forwarding_disabled(), "the fallback table is loaded");
+    let keys: Vec<&str> = status.forwarding.iter().map(|r| r.key.as_str()).collect();
+    assert!(keys.contains(&"net.ipv6.conf.all.forwarding") && keys.contains(&"net.ipv6.conf.br-lan.force_forwarding"), "{keys:?}");
+    for vlan in by_iface.keys().filter(|i| i.contains('.')) {
+        let k = format!("net.ipv6.conf.{vlan}.force_forwarding");
+        assert!(keys.contains(&k.as_str()), "{case}: {k}");
+        assert!(h.argvs().contains(&v(&[SYSCTL, "-e", "-n", &format!("net/ipv6/conf/{vlan}/force_forwarding")])));
+    }
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {

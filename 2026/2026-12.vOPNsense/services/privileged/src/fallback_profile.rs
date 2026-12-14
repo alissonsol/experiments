@@ -58,8 +58,11 @@ pub const FALLBACK_TABLE: &str = "vopnsense_fallback";
 /// Bridge confinement table replaced during fail-open.
 pub const BRIDGE_TABLE: &str = "vopnsense_bridge";
 /// Interface name of the fallback pppd session (`ifname`). The
-/// `inet vopnsense_fallback` ruleset rendered by `vop-network` refers to it.
-pub const PPP_IFNAME: &str = "vop-ppp0";
+/// `inet vopnsense_fallback` ruleset rendered by `vop-network` refers to it
+/// (`vop_contracts::names::FALLBACK_PPP_IFACE`).
+pub const PPP_IFNAME: &str = vop_contracts::names::FALLBACK_PPP_IFACE;
+/// Maximum length of a network name in [`NetworkIface`].
+const MAX_NETWORK_NAME: usize = 64;
 /// Maximum size of one profile file.
 const MAX_FILE: u64 = 1024 * 1024;
 /// Maximum number of networkd files.
@@ -95,6 +98,16 @@ pub struct Announce {
     pub ip: IpAddr,
     /// Gateway MAC.
     pub mac: MacAddr,
+}
+
+/// Protected network name of a fallback interface (labels the leases
+/// returned by `FallbackDeactivate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkIface {
+    /// `br-lan`, `br-lan.<vid>` (any fallback interface).
+    pub iface: String,
+    /// Network name (1–64 characters, no control characters).
+    pub name: String,
 }
 
 /// WAN bring-up mode.
@@ -153,6 +166,10 @@ pub struct FallbackProfile {
     /// Sysctls applied at activation and reverted at deactivation.
     #[serde(default)]
     pub sysctls: Vec<SysctlSetting>,
+    /// Network names of the protected interfaces (optional; leases of an
+    /// interface without a name are labelled with the interface).
+    #[serde(default)]
+    pub networks: Vec<NetworkIface>,
 }
 
 /// A validated profile with its files.
@@ -222,6 +239,15 @@ pub fn check_pppoe_password(pw: &str) -> Result<(), OpError> {
     Ok(())
 }
 
+/// Validates one interface/network-name pair.
+fn check_network_iface(iface: &str, name: &str) -> Result<(), OpError> {
+    check_fallback_iface(iface)?;
+    if name.trim().is_empty() || name.chars().count() > MAX_NETWORK_NAME || name.chars().any(char::is_control) {
+        return Err(invalid(format!("invalid network name for {iface}")));
+    }
+    Ok(())
+}
+
 /// Validates the parsed profile.
 pub fn validate_profile(p: &FallbackProfile) -> Result<(), OpError> {
     if p.schema != PROFILE_SCHEMA {
@@ -255,6 +281,12 @@ pub fn validate_profile(p: &FallbackProfile) -> Result<(), OpError> {
     }
     for s in &p.sysctls {
         check_sysctl(&s.key, &s.value)?;
+    }
+    for (i, n) in p.networks.iter().enumerate() {
+        check_network_iface(&n.iface, &n.name)?;
+        if p.networks[..i].iter().any(|x| x.iface == n.iface) {
+            return Err(invalid(format!("network of {} named twice", n.iface)));
+        }
     }
     if let FallbackWan::Pppoe { user, mtu, nic, service } = &p.wan {
         if !PPPOE_USER_RE.as_ref().is_some_and(|r| r.is_match(user)) {
@@ -507,6 +539,12 @@ pub struct ActiveFallback {
     /// it with its fail-open variant).
     #[serde(default)]
     pub bridge_restore: Option<String>,
+    /// Sysctls the activation sets (checked by `FallbackVerify`).
+    #[serde(default)]
+    pub sysctls: Vec<(String, String)>,
+    /// Network names of the protected interfaces (`(iface, name)`).
+    #[serde(default)]
+    pub networks: Vec<(String, String)>,
 }
 
 impl ActiveFallback {
@@ -536,7 +574,35 @@ impl ActiveFallback {
         if let Some(r) = &self.bridge_restore {
             validate_ruleset(BRIDGE_TABLE, r).map_err(|e| invalid(format!("fallback record: bridge table: {e}")))?;
         }
+        for (k, v) in &self.sysctls {
+            check_sysctl(k, v)?;
+        }
+        for (iface, name) in &self.networks {
+            check_network_iface(iface, name)?;
+        }
         Ok(())
+    }
+
+    /// The layer-3 WAN interface of the fallback: [`PPP_IFNAME`] for
+    /// PPPoE, otherwise the WAN VLAN device `br-wan.<vid>` when the profile
+    /// created one, else `br-wan`.
+    pub fn wan_l3(&self) -> String {
+        if self.pppoe {
+            return PPP_IFNAME.to_owned();
+        }
+        self.vlan_devices
+            .iter()
+            .find(|d| d.starts_with("br-wan."))
+            .cloned()
+            .unwrap_or_else(|| "br-wan".to_owned())
+    }
+
+    /// Network name of `iface` (the interface itself when unnamed).
+    pub fn network_of(&self, iface: &str) -> String {
+        self.networks
+            .iter()
+            .find(|(i, _)| i == iface)
+            .map_or_else(|| iface.to_owned(), |(_, n)| n.clone())
     }
 }
 
@@ -566,6 +632,7 @@ mod tests {
                 key: "net.ipv4.ip_forward".into(),
                 value: "1".into(),
             }],
+            networks: vec![NetworkIface { iface: "br-lan".into(), name: "LAN".into() }],
         }
     }
 
@@ -599,6 +666,17 @@ mod tests {
         let mut p = base();
         p.sysctls[0].key = "kernel.core_pattern".into();
         assert!(validate_profile(&p).is_err());
+        let long = "n".repeat(65);
+        for (iface, name) in [("eth0", "LAN"), ("br-lan", ""), ("br-lan", "a\nb"), ("br-lan", long.as_str())] {
+            let mut p = base();
+            p.networks = vec![NetworkIface { iface: iface.into(), name: name.into() }];
+            assert!(validate_profile(&p).is_err(), "{iface} {name:?}");
+        }
+        let mut p = base();
+        p.networks.push(p.networks[0].clone());
+        assert!(validate_profile(&p).is_err(), "duplicate interface");
+        let old: FallbackProfile = serde_json::from_str(r#"{"schema":1,"wan":{"mode":"dhcp"}}"#).expect("older profile");
+        assert!(old.networks.is_empty() && validate_profile(&old).is_ok());
         let mut p = base();
         let pppoe = |user: &str, mtu, nic: Option<&str>, service: Option<&str>| FallbackWan::Pppoe {
             user: user.into(),
@@ -672,8 +750,22 @@ mod tests {
             vlan_devices: vec!["br-lan.20".into()],
             complete: true,
             bridge_restore: Some("table bridge vopnsense_bridge {\n}\n".into()),
+            sysctls: vec![("net.ipv6.conf.br-lan.20.force_forwarding".into(), "1".into())],
+            networks: vec![("br-lan.20".into(), "IoT".into())],
         };
         assert!(ok.validate().is_ok());
+        assert_eq!(ok.wan_l3(), "br-wan");
+        assert_eq!(ok.network_of("br-lan.20"), "IoT");
+        assert_eq!(ok.network_of("br-lan"), "br-lan");
+        let wan_vlan = ActiveFallback { vlan_devices: vec!["br-wan.7".into()], ..ok.clone() };
+        assert_eq!(wan_vlan.wan_l3(), "br-wan.7");
+        assert_eq!(ActiveFallback { pppoe: true, ..wan_vlan }.wan_l3(), "vop-ppp0");
+        let mut b = ok.clone();
+        b.sysctls[0].0 = "kernel.panic".into();
+        assert!(b.validate().is_err());
+        let mut b = ok.clone();
+        b.networks[0].0 = "eth0".into();
+        assert!(b.validate().is_err());
         let mut b = ok.clone();
         b.profile_id = "../../etc".into();
         assert!(b.validate().is_err());

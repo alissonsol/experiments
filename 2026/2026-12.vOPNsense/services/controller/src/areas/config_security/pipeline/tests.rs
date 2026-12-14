@@ -1,0 +1,111 @@
+//! Requirements: CFG-001, NET-010
+//!
+//! Unit tests of the diff classification and the planned steps.
+
+use super::*;
+
+fn d(path: &str, before: Option<&str>, after: Option<&str>) -> ConfigDiff {
+    ConfigDiff {
+        path: path.to_owned(),
+        before: before.map(str::to_owned),
+        after: after.map(str::to_owned),
+    }
+}
+
+#[test]
+fn diffs_map_to_stages() {
+    assert_eq!(stages(&[]), Stages::default());
+    let s = stages(&[d("dns.local_domain", Some("a"), Some("b"))]);
+    assert_eq!((s.host, s.vm, s.guest, s.guest_impact), (false, false, true, Some(ImpactKind::Reload)));
+    let s = stages(&[d("lan.untagged", Some("null"), Some("{}")), d("dns.dot", None, None)]);
+    assert!(s.host && s.guest);
+    assert_eq!(s.guest_impact, Some(ImpactKind::BriefInterruption));
+    let s = stages(&[d("lan.untagged.v4", Some("a"), Some("b"))]);
+    assert!(!s.host && s.guest);
+    let s = stages(&[d("resources.memory", Some("1"), Some("2"))]);
+    assert_eq!((s.host, s.vm, s.guest), (false, true, false));
+    let s = stages(&[d("vlans", None, Some("[]")), d("interfaces.wan", None, None)]);
+    assert_eq!(s.guest_impact, Some(ImpactKind::ForwardingInterruption));
+    let s = stages(&[d("wan.mode4", None, None)]);
+    assert_eq!(s.guest_impact, Some(ImpactKind::BriefInterruption));
+    assert_eq!(stages(&[d("telemetry.retention_days", None, None)]), Stages::default());
+}
+
+#[test]
+fn planned_steps_follow_the_stages() {
+    let all = Stages {
+        host: true,
+        vm: true,
+        guest: true,
+        guest_impact: Some(ImpactKind::ForwardingInterruption),
+    };
+    let steps = plan_steps(all, 3, &["note one".to_owned()]);
+    let names: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "host-topology",
+            "vm-definition",
+            "guest-config",
+            "guest-files",
+            "service-reloads",
+            "enrollment-aliases",
+            "fallback-profile",
+            "verify"
+        ]
+    );
+    assert!(steps[0].privileged);
+    assert!(steps[2].description.contains("note one"));
+    assert_eq!(steps[2].expected_interruption_ms, Some(10_000));
+    let brief = Stages {
+        guest: true,
+        guest_impact: Some(ImpactKind::BriefInterruption),
+        ..Stages::default()
+    };
+    assert_eq!(plan_steps(brief, 1, &[])[0].expected_interruption_ms, Some(3_000));
+    let record = plan_steps(Stages::default(), 1, &[]);
+    assert_eq!(record.len(), 1);
+    assert_eq!(record[0].name, "record");
+    assert!(plan_steps(Stages::default(), 0, &[]).is_empty());
+}
+
+#[test]
+fn failed_applies_name_the_failed_reloads() {
+    let r = ConfigApplyResult {
+        applied: false,
+        backup: String::new(),
+        reloads: vec![vop_contracts::guest::ReloadResult {
+            action: "filter reload".into(),
+            ok: false,
+            detail: "exit 1".into(),
+        }],
+        rolled_back: false,
+    };
+    let e = check_apply("service reload", &r).expect_err("failed");
+    assert_eq!(e.to_string(), "service reload failed: filter reload (exit 1)");
+}
+
+#[tokio::test]
+async fn a_dropped_context_is_unavailable() {
+    let p = VopPipeline::new(Weak::new());
+    let cfg = crate::testkit::valid_config();
+    let e = p
+        .plan(PlanInput {
+            draft: RevisionId(1),
+            applied: None,
+            proposed: &cfg,
+            diff: &[],
+        })
+        .await
+        .expect_err("gone");
+    assert_eq!(e.code, ApiErrorCode::ServiceUnavailable);
+}
+
+#[test]
+fn render_failures_are_validation_errors() {
+    let e = render_error(&render::RenderFailure {
+        producer: "firewall",
+        reason: "bad".into(),
+    });
+    assert_eq!(e.code, ApiErrorCode::ValidationFailed);
+}

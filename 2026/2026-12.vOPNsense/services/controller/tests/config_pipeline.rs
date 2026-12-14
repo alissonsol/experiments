@@ -1,0 +1,235 @@
+//! Requirements: CFG-001, NET-010, FAIL-004, VM-004, PRX-005, SEC-004
+//!
+//! Apply pipeline paths beyond the basic flow: proxy, cache and IDS
+//! producers with their guest files, enrollment tables from the client
+//! records, VM redefinition, the fail-open fallback profile, rejected
+//! guest writes and unresolved host NICs, each with its rollback.
+
+use std::sync::Arc;
+use vop_contracts::guest::{GuestFileTarget, GuestServiceName};
+use vop_domain::config::{ExclusionCategory, ExclusionEntry, ExclusionTarget};
+use vop_domain::operation::OperationState;
+use vop_domain::units::Bytes;
+use vop_filtering::rules::parse_rules;
+use vopnsensed::areas::config_security::testing::{Harness, healthy};
+use vopnsensed::areas::config_security::{client_addrs, enrolled_aliases};
+use vopnsensed::testkit::valid_config;
+
+const RULES: &str = "\
+alert tcp any any -> any 80 (msg:\"ET TEST one\"; sid:2000001; rev:1; classtype:trojan-activity;)
+alert tcp any any -> any 443 (msg:\"ET TEST two\"; sid:2000002; rev:3; classtype:policy-violation;)
+";
+
+fn load_rules(h: &Harness) {
+    let ctx = h.ctx();
+    ctx.areas
+        .config_security
+        .ids
+        .update_rules(&ctx.db, &[parse_rules(RULES, "emerging-test.rules")], ctx.clock.now())
+        .expect("rules");
+}
+
+fn add_client(h: &Harness, status: &str, addrs: &[&str], conflict: Option<&str>) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    h.ctx()
+        .db
+        .with(|d| -> rusqlite::Result<()> {
+            let c = d.conn();
+            c.execute(
+                "INSERT INTO client (id, display_name, kind, status, created_at, updated_at) VALUES (?1, 'pc', 'device', ?2, 0, 0)",
+                rusqlite::params![id, status],
+            )?;
+            for a in addrs {
+                let fam = if a.contains(':') { "ipv6" } else { "ipv4" };
+                c.execute(
+                    "INSERT INTO client_address (client_id, address, family, source, first_seen, last_seen) VALUES (?1, ?2, ?3, 'static', 0, 0)",
+                    rusqlite::params![id, a, fam],
+                )?;
+            }
+            if let Some(x) = conflict {
+                c.execute(
+                    "INSERT INTO client_binding (client_id, conflict) VALUES (?1, ?2)",
+                    rusqlite::params![id, x],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("client");
+    id
+}
+
+fn approved_exclusions() -> vop_domain::config::ExclusionPolicy {
+    vop_domain::config::ExclusionPolicy {
+        version: "2026.12".into(),
+        entries: vec![ExclusionEntry {
+            category: ExclusionCategory::BankingFinance,
+            target: ExclusionTarget::Domain {
+                name: "bank.example.com".into(),
+            },
+            reason: "banking".into(),
+        }],
+        approved_at: Some(vop_domain::UtcTimestamp::from_millis(1)),
+        approved_by: Some("operator".into()),
+    }
+}
+
+#[tokio::test]
+async fn proxy_cache_and_ids_producers_write_their_files() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    let area = &h.ctx().areas.config_security;
+    area.set_ca_refid(Some("5f0000000001".into()));
+    area.set_cache_dir_mb(Some(4096));
+    area.set_webgui_certref("vopwebgui0002");
+    assert_eq!(area.external_facts().cache_dir_mb, Some(4096));
+    load_rules(&h);
+    let client = add_client(&h, "active", &["192.168.20.50", "2001:db8:20::50"], None);
+    add_client(&h, "active", &["192.168.20.51"], Some("mac moved"));
+    add_client(&h, "direct", &["192.168.20.52"], None);
+    let mut cfg = valid_config();
+    cfg.exclusions = approved_exclusions();
+    cfg.av.approved_limits = Some(vop_domain::config::AvLimits::proposal(Bytes(1 << 30)));
+    h.ports.set_health(Ok(healthy(&[
+        GuestServiceName::Unbound,
+        GuestServiceName::Dhcp,
+        GuestServiceName::Squid,
+        GuestServiceName::SuricataNetwork,
+    ])));
+    // A client-scoped IDS exception (compiled with the client addresses).
+    let ex = h
+        .call(
+            "POST",
+            "/exceptions",
+            Some(serde_json::json!({"scope": {"kind": "client", "client_id": client}, "control": "ids_rule",
+                                    "value": "sid:2000001", "reason": "lab", "expires_at": null})),
+        )
+        .await;
+    assert_eq!(h.wait(&ex).await.state, OperationState::Succeeded);
+    let (_, op) = h.apply(cfg).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let rec = h.ports.rec.lock();
+    let targets: Vec<GuestFileTarget> = rec.files.iter().flat_map(|f| f.files.iter().map(|x| x.target)).collect();
+    for t in [GuestFileTarget::SuricataThreshold, GuestFileTarget::IcapdDropPolicy] {
+        assert!(targets.contains(&t), "{t:?} missing in {targets:?}");
+    }
+    assert!(targets.len() >= 6, "{targets:?}");
+    let sections: Vec<&str> = rec.applies[0].sections.iter().map(|s| s.xpath.as_str()).collect();
+    assert!(sections.contains(&"OPNsense/IDS"), "{sections:?}");
+    assert!(sections.iter().any(|s| s.contains("proxy")), "{sections:?}");
+    let reloads: Vec<String> = rec.applies[1].reloads.iter().map(|r| format!("{} {}", r.service, r.action)).collect();
+    assert!(reloads.contains(&"proxy reconfigure".to_owned()), "{reloads:?}");
+    assert!(reloads.contains(&"ids restart".to_owned()), "{reloads:?}");
+    let v4 = rec.aliases.iter().find(|a| a.name == "vop_enrolled4").expect("v4");
+    assert_eq!(v4.entries.iter().map(ToString::to_string).collect::<Vec<_>>(), ["192.168.20.50/32"]);
+    let v6 = rec.aliases.iter().find(|a| a.name == "vop_enrolled6").expect("v6");
+    assert_eq!(v6.entries.len(), 1);
+    drop(rec);
+    let addrs = client_addrs(&h.ctx().db).expect("addrs");
+    assert_eq!(addrs.len(), 2, "active clients only");
+    assert_eq!(enrolled_aliases(&h.ctx().db).expect("aliases")[0].entries.len(), 1);
+    let list = h.call("GET", "/exceptions", None).await;
+    assert!(list.body["exceptions"][0]["outcome"].as_str().is_some_and(|o| !o.is_empty()), "{}", list.text);
+    let cov = h.call("GET", "/filtering/coverage", None).await;
+    assert_eq!(cov.status, 200, "{}", cov.text);
+
+    // Squid not running after a change fails the verification.
+    h.ports.reset();
+    let mut down = healthy(&[GuestServiceName::Unbound, GuestServiceName::Dhcp, GuestServiceName::Squid]);
+    down.services[2].running = false;
+    h.ports.set_health(Ok(down));
+    let mut cfg = valid_config();
+    cfg.exclusions = approved_exclusions();
+    cfg.dns.local_domain = "other.example".into();
+    let (_, op) = h.apply(cfg).await;
+    assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
+    assert!(op.message.as_deref().is_some_and(|m| m.contains("Squid")), "{op:?}");
+}
+
+#[tokio::test]
+async fn vm_resources_and_fallback_profile() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    h.ports.set_macs(Some(("52:54:00:00:00:01".parse().expect("mac"), "52:54:00:00:00:02".parse().expect("mac"))));
+    h.ports.fail("leases");
+    let (_, op) = h.apply(valid_config()).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert_eq!(h.ports.rec.lock().fallbacks.len(), 1, "{:?}", h.ports.calls());
+    h.ports.clear_failures();
+    h.ports.reset();
+    let mut cfg = valid_config();
+    cfg.resources.memory = Bytes(cfg.resources.memory.0 * 2);
+    let (_, op) = h.apply(cfg.clone()).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(op.steps.iter().any(|s| s.name == "vm-definition"));
+    assert_eq!(h.ports.rec.lock().vms.len(), 1);
+
+    // A failing guest step after a VM change restores the VM definition.
+    h.ports.reset();
+    let mut cfg2 = cfg.clone();
+    cfg2.resources.vcpus += 1;
+    cfg2.dns.local_domain = "x.example".into();
+    h.ports.reject_once("guest-reload");
+    let (_, op) = h.apply(cfg2).await;
+    assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
+    assert!(op.message.as_deref().is_some_and(|m| m.contains("restored its backup")), "{op:?}");
+    let rec = h.ports.rec.lock();
+    assert_eq!(rec.vms.len(), 2, "defined, then restored");
+    assert_eq!(rec.vms[1], cfg.resources);
+    assert_eq!(rec.fallbacks.len(), 0, "the fallback step never ran");
+}
+
+#[tokio::test]
+async fn rejected_file_writes_restore_the_previous_files() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    load_rules(&h);
+    let (_, op) = h.apply(valid_config()).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let first = h.ports.rec.lock().files.clone();
+    assert!(!first.is_empty());
+    h.ports.reset();
+    // The cache store size becomes known: the cache files are added.
+    h.ctx().areas.config_security.set_cache_dir_mb(Some(2048));
+    h.ports.reject_once("guest-files");
+    let mut cfg = valid_config();
+    cfg.dns.local_domain = "y.example".into();
+    let (_, op) = h.apply(cfg).await;
+    assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
+    assert!(op.message.as_deref().is_some_and(|m| m.contains("guest file write failed")), "{op:?}");
+    let calls = h.ports.calls();
+    assert_eq!(calls, ["guest-config", "guest-files", "guest-config"], "the guest restored the files itself: {calls:?}");
+
+    // A later failure restores the previous files.
+    h.ports.reset();
+    h.ports.reject_once("guest-reload");
+    let mut cfg = valid_config();
+    cfg.dns.local_domain = "z.example".into();
+    let (_, op) = h.apply(cfg).await;
+    assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
+    let calls = h.ports.calls();
+    assert_eq!(calls, ["guest-config", "guest-files", "guest-reload", "guest-files", "guest-config"], "{calls:?}");
+    assert_eq!(first.len(), 1);
+}
+
+#[tokio::test]
+async fn unresolved_host_nics_fail_the_host_stage() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    h.ports.set_nics(None);
+    let (_, op) = h.apply(valid_config()).await;
+    assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
+    assert!(op.message.as_deref().is_some_and(|m| m.contains("not resolved")), "{op:?}");
+    assert!(h.ports.calls().is_empty(), "{:?}", h.ports.calls());
+}
+
+#[tokio::test]
+async fn a_rejected_section_write_is_reported_and_nothing_follows() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    h.ports.reject_once("guest-config");
+    let (_, op) = h.apply(valid_config()).await;
+    assert_eq!(op.state, OperationState::Failed, "{op:?}");
+    assert!(op.message.as_deref().is_some_and(|m| m.contains("config.xml apply failed")), "{op:?}");
+    assert_eq!(h.ports.calls(), ["host-topology", "guest-config"], "no previous revision to restore");
+    let _ = Arc::clone(&h.ports);
+}

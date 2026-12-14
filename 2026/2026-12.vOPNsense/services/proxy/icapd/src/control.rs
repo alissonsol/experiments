@@ -12,6 +12,7 @@
 //! | `DELETE /v1/quarantine/{id}` | `204` |
 //! | `GET /v1/status` | status document (mode, limits, versions, counters) |
 //! | `POST /v1/scan-fixture` | [`ScanResult`] for one [`Fixture`] (diagnostics) |
+//! | `POST /v1/reload` | [`ReloadReport`]: re-reads and validates the state files guestd delivers (drop policy, verdict versions, probe arms, probe key, CA fingerprint); the same as SIGHUP |
 //!
 //! Errors are `{"error": "..."}` with 400, 404, 405, 409, 413 or 503.
 
@@ -113,9 +114,30 @@ impl ControlError {
     }
 }
 
+/// Result of re-reading the state files (`POST /v1/reload`, SIGHUP).
+/// Missing files are not errors (they are reported as health flags in
+/// `/v1/status`); present but invalid ones are.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReloadReport {
+    /// Every present file is valid.
+    pub ok: bool,
+    /// Problems (never key material).
+    pub errors: Vec<String>,
+    /// Version of the drop policy in force (`None`: no policy file).
+    pub policy_version: Option<String>,
+    /// Current verdict versions (`None`: no versions file).
+    pub versions: Option<vop_domain::security::VerdictVersions>,
+    /// A valid probe key is present.
+    pub probe_key: bool,
+    /// A valid CA fingerprint is present.
+    pub ca_fingerprint: bool,
+}
+
 /// What the control endpoint drives.
 #[async_trait]
 pub trait ControlBackend: Send + Sync {
+    /// Re-reads and validates the state files.
+    fn reload(&self) -> ReloadReport;
     /// Status document.
     async fn status(&self) -> serde_json::Value;
     /// Scans one fixture through clamd.
@@ -201,6 +223,7 @@ pub async fn route(backend: &dyn ControlBackend, method: &str, path: &str, body:
     let id = |s: &str| s.parse::<QuarantineId>().map_err(|_| ControlError::BadRequest("invalid quarantine id".into()));
     match (method, segs.as_slice()) {
         ("GET", ["v1", "status"]) => Reply::json(200, &backend.status().await),
+        ("POST", ["v1", "reload"]) => Reply::json(200, &backend.reload()),
         ("POST", ["v1", "limits", "probe"]) => Reply::result(backend.limits_probe().await),
         ("POST", ["v1", "scan-fixture"]) => match serde_json::from_slice::<Fixture>(body) {
             Err(e) => Reply::from_err(&ControlError::BadRequest(e.to_string())),
@@ -218,7 +241,7 @@ pub async fn route(backend: &dyn ControlBackend, method: &str, path: &str, body:
             Ok(()) => Reply { status: 204, body: Vec::new() },
             Err(e) => Reply::from_err(&e),
         },
-        (_, ["v1", "status"] | ["v1", "limits", "probe"] | ["v1", "scan-fixture"] | ["v1", "quarantine"])
+        (_, ["v1", "status"] | ["v1", "reload"] | ["v1", "limits", "probe"] | ["v1", "scan-fixture"] | ["v1", "quarantine"])
         | (_, ["v1", "quarantine", _] | ["v1", "quarantine", _, "reinspect"]) => Reply::error(405, "method not allowed"),
         _ => Reply::error(404, "no such endpoint"),
     }
@@ -316,7 +339,16 @@ pub async fn probe_limits(scanner: &dyn AvScanner, configured: &AvLimits, now: U
         observed.max_recursion = value;
         mismatches.push(LimitMismatch { field: "max_recursion".into(), configured: depth.to_string(), observed: text });
     }
-    Ok(EffectiveLimits { configured: configured.clone(), observed, verified_at: now, clamav_version, signature_version, mismatches })
+    Ok(EffectiveLimits {
+        configured: configured.clone(),
+        observed,
+        verified_at: now,
+        clamav_version,
+        signature_version,
+        mismatches,
+        provenance: Default::default(),
+        supported_formats: Vec::new(),
+    })
 }
 
 /// Validates fixture parameters.
@@ -577,6 +609,9 @@ mod tests {
 
     #[async_trait]
     impl ControlBackend for Fake {
+        fn reload(&self) -> ReloadReport {
+            ReloadReport { ok: false, errors: vec!["bad policy".into()], ..ReloadReport::default() }
+        }
         async fn status(&self) -> serde_json::Value {
             serde_json::json!({"mode":"ids"})
         }
@@ -618,6 +653,11 @@ mod tests {
         assert_eq!(route(&f, "PUT", "/v1/quarantine", b"").await.status, 405);
         assert_eq!(route(&f, "GET", &format!("/v1/quarantine/{id}"), b"").await.status, 405);
         assert_eq!(route(&f, "GET", "/v2/x", b"").await.status, 404);
+        let r = route(&f, "POST", "/v1/reload", b"").await;
+        assert_eq!(r.status, 200);
+        let rep: ReloadReport = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!((rep.ok, rep.errors.len()), (false, 1));
+        assert_eq!(route(&f, "GET", "/v1/reload", b"").await.status, 405);
         assert_eq!(ControlError::Conflict("x".into()).status(), 409);
         assert_eq!(ControlError::Unavailable("x".into()).status(), 503);
         assert!(String::from_utf8(Reply::error(503, "x").to_bytes(true)).unwrap().contains("Connection: close"));

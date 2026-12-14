@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use vop_contracts::guest::GuestFileTarget;
+use vop_contracts::names;
 use vop_domain::config::{AvLimits, DEFAULT_PROBE_HOST, IdsMode};
 use vop_domain::units::Bytes;
 
@@ -17,7 +19,7 @@ use crate::icap::ServerLimits;
 use crate::tomlish;
 
 /// Default configuration file.
-pub const DEFAULT_CONFIG_PATH: &str = "/usr/local/vopnsense/etc/icapd.toml";
+pub const DEFAULT_CONFIG_PATH: &str = names::ICAPD_CONFIG_PATH;
 
 /// Configuration errors.
 #[derive(Debug, thiserror::Error)]
@@ -141,14 +143,14 @@ impl Default for PathsCfg {
         PathsCfg {
             quarantine_dir: "/var/db/vopnsense/quarantine".into(),
             verdicts_db: "/var/db/vopnsense/verdicts.sqlite".into(),
-            events_log: "/var/log/vopnsense/icapd.events".into(),
-            eve_socket: "/var/run/vopnsense/payload-eve.sock".into(),
-            control_socket: "/var/run/vopnsense/icapd-control.sock".into(),
-            drop_policy: "/usr/local/vopnsense/etc/payload-drop-policy.json".into(),
-            versions: "/var/db/vopnsense/verdict-versions.json".into(),
-            probe_arm: "/var/run/vopnsense/probe-arm.json".into(),
-            probe_key: "/usr/local/vopnsense/etc/probe.key".into(),
-            ca_fingerprint: "/usr/local/vopnsense/etc/inspection-ca.sha256".into(),
+            events_log: names::ICAPD_EVENTS_PATH.into(),
+            eve_socket: names::PAYLOAD_EVE_SOCKET.into(),
+            control_socket: names::ICAPD_CONTROL_SOCKET.into(),
+            drop_policy: GuestFileTarget::IcapdDropPolicy.path().into(),
+            versions: GuestFileTarget::VerdictVersions.path().into(),
+            probe_arm: names::PROBE_ARM_STATE_PATH.into(),
+            probe_key: GuestFileTarget::ProbeKey.path().into(),
+            ca_fingerprint: GuestFileTarget::CaFingerprint.path().into(),
             clamd_socket: "/var/run/clamav/clamd.sock".into(),
         }
     }
@@ -394,6 +396,22 @@ fn nets_overlap(a: &ipnet::IpNet, b: &ipnet::IpNet) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_paths_are_the_shared_names() {
+        let p = PathsCfg::default();
+        assert_eq!(p.events_log, Path::new("/var/log/vopnsense/icapd.events"));
+        assert_eq!(p.events_log, Path::new(names::ICAPD_EVENTS_PATH));
+        assert_eq!(p.control_socket, Path::new(names::ICAPD_CONTROL_SOCKET));
+        assert_eq!(p.eve_socket, Path::new(names::PAYLOAD_EVE_SOCKET));
+        assert_eq!(p.probe_arm, Path::new(names::PROBE_ARM_STATE_PATH));
+        // Files the controller delivers through guestd's POST /v1/files.
+        assert_eq!(GuestFileTarget::from_path(&p.drop_policy.to_string_lossy()), Some(GuestFileTarget::IcapdDropPolicy));
+        assert_eq!(GuestFileTarget::from_path(&p.versions.to_string_lossy()), Some(GuestFileTarget::VerdictVersions));
+        assert_eq!(GuestFileTarget::from_path(&p.probe_key.to_string_lossy()), Some(GuestFileTarget::ProbeKey));
+        assert_eq!(GuestFileTarget::from_path(&p.ca_fingerprint.to_string_lossy()), Some(GuestFileTarget::CaFingerprint));
+        assert_eq!(GuestFileTarget::from_path(DEFAULT_CONFIG_PATH), Some(GuestFileTarget::IcapdConfig));
+    }
 
     #[test]
     fn defaults_and_shipped_example_parse() {

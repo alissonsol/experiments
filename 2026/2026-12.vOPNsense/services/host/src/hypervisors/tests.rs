@@ -87,20 +87,26 @@ async fn busy_host_reports_every_foreign_vm() {
     let op_for = |name: &str| plan.iter().find(|(v, _)| v.name == name).and_then(|(_, op)| op.clone());
     assert_eq!(
         op_for("win11"),
-        Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "win11".into(), uri: Some("qemu:///system".into()), owner: None })
+        Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "win11".into(), uri: Some("qemu:///system".into()), owner: None, project: None })
     );
     assert_eq!(
         op_for("fedora"),
-        Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "fedora".into(), uri: Some("qemu:///session".into()), owner: Some("alice".into()) })
+        Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "fedora".into(), uri: Some("qemu:///session".into()), owner: Some("alice".into()), project: None })
     );
     assert_eq!(
         op_for("win10"),
-        Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Virtualbox, id: "7c1e2d3f-1111-4222-8333-444455556666".into(), uri: None, owner: Some("alice".into()) })
+        Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Virtualbox, id: "7c1e2d3f-1111-4222-8333-444455556666".into(), uri: None, owner: Some("alice".into()), project: None })
     );
     assert!(matches!(op_for("/home/alice/vmware/Win 11/Win 11.vmx"), Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Vmware, .. })));
-    assert!(matches!(op_for("web1"), Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, .. })));
-    // LXD VM outside the default project: no op (the contract has no project)
-    assert_eq!(op_for("ci-runner (project ci)"), None);
+    assert_eq!(
+        op_for("web1"),
+        Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "web1".into(), uri: None, owner: None, project: Some("default".into()) })
+    );
+    // LXD VM outside the default project: stopped in its project
+    assert_eq!(
+        op_for("ci-runner (project ci)"),
+        Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "ci-runner".into(), uri: None, owner: None, project: Some("ci".into()) })
+    );
     let ci = r.conflicts.iter().find(|v| v.name == "ci-runner (project ci)").unwrap();
     assert_eq!(ci.manual_shutdown_hint(), "shut it down manually: lxc stop --project ci ci-runner");
     let raw = r.conflicts.iter().find(|v| v.name == "pid 4200").unwrap();
@@ -330,8 +336,15 @@ fn kinds_and_labels() {
         source: EvidenceSource::Cli,
         project: Some("default".into()),
     };
-    assert_eq!(e.shutdown_op(), None);
+    assert_eq!(
+        e.shutdown_op(),
+        Some(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Incus, id: "x".into(), uri: None, owner: None, project: Some("default".into()) })
+    );
     assert_eq!(e.manual_shutdown_hint(), "shut it down manually: incus stop --project default x");
+    let no_project = ForeignVmEntry { project: None, ..e.clone() };
+    assert!(matches!(no_project.shutdown_op(), Some(PrivOp::ShutdownForeignVm { project: Some(p), .. }) if p == "default"));
+    let bad_project = ForeignVmEntry { project: Some("a b".into()), ..e.clone() };
+    assert_eq!(bad_project.shutdown_op(), None, "a project the helper rejects gets no op");
     let lxd_scan = ForeignVmEntry { kind: HypervisorKind::Lxd, source: EvidenceSource::ProcessScan, project: None, ..e.clone() };
     assert_eq!(lxd_scan.shutdown_op(), None, "the QEMU name is not the instance name");
     assert_eq!(lxd_scan.manual_shutdown_hint(), "shut down x manually with LXD");

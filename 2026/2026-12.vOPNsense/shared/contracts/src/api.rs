@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use ts_rs::TS;
+use crate::guest::AvLimitsProvenance;
 use vop_domain::alarm::Alarm;
 use vop_domain::approval::{Approval, ApprovalDecision};
 use vop_domain::attention::AttentionItem;
@@ -1476,6 +1477,15 @@ pub struct FilteringStats {
     /// Blocks.
     #[ts(type = "number")]
     pub blocks: u64,
+    /// Traffic passed uninspected by the failure policy (fail-open
+    /// fallback or inspection-outage fail-open), counted separately
+    /// (FLT-002).
+    #[serde(default)]
+    pub failure_fallback: TrafficCounters,
+    /// Flows blocked by the failure policy (fail-closed tables).
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub failure_fallback_blocks: u64,
     /// Top rules.
     pub top_rules: Vec<CountRow>,
     /// Top categories.
@@ -1957,6 +1967,13 @@ pub struct AvLimitsReport {
     /// Memory budget.
     #[schema(value_type = u64)]
     pub budget: Bytes,
+    /// How each effective limit was established (`None` before the first
+    /// probe).
+    #[serde(default)]
+    pub provenance: Option<AvLimitsProvenance>,
+    /// Formats the scanner reports as supported (AV-002).
+    #[serde(default)]
+    pub supported_formats: Vec<String>,
 }
 
 // ----------------------------------------------------------- maintenance
@@ -2524,10 +2541,35 @@ mod tests {
             excluded: TrafficCounters::default(),
             alerts: 1,
             blocks: 2,
+            failure_fallback: TrafficCounters { bytes: Bytes(10), packets: 1, flows: 1, requests: 0 },
+            failure_fallback_blocks: 4,
             top_rules: vec![CountRow { key: "sid:1".into(), count: 3 }],
             top_categories: vec![],
             top_clients: vec![],
         });
+        let old: FilteringStats = serde_json::from_value(serde_json::json!({
+            "from": 0, "to": 1,
+            "enrolled": TrafficCounters::default(), "direct": TrafficCounters::default(), "excluded": TrafficCounters::default(),
+            "alerts": 0, "blocks": 0, "top_rules": [], "top_categories": [], "top_clients": []
+        }))
+        .expect("older body");
+        assert_eq!((old.failure_fallback, old.failure_fallback_blocks), (TrafficCounters::default(), 0));
+        let report = AvLimitsReport {
+            configured: vop_domain::config::AvLimits::proposal(Bytes::from_mib(64)),
+            effective: None,
+            verified_at: None,
+            mismatches: vec![],
+            budget: Bytes::from_mib(64),
+            provenance: Some(AvLimitsProvenance::uniform(crate::guest::LimitProvenance::Configured)),
+            supported_formats: vec!["zip".into()],
+        };
+        json_round_trip(&report);
+        let mut v = serde_json::to_value(&report).expect("v");
+        let obj = v.as_object_mut().expect("o");
+        obj.remove("provenance");
+        obj.remove("supported_formats");
+        let old: AvLimitsReport = serde_json::from_value(v).expect("older report");
+        assert!(old.provenance.is_none() && old.supported_formats.is_empty());
         json_round_trip(&TelemetryExportRequest { dataset: ExportDataset::SecurityEvents, format: ExportFormat::Csv, from: None, to: None });
         json_round_trip(&IdsRuleReview { version: "v".into(), decisions: vec![IdsRuleDecision { sid: 1, action: IdsRuleAction::Drop }] });
         json_round_trip(&MgmtProposal { proposal: Some(MgmtCfg::default()), rejected: vec!["10.255.253.0/30 overlaps".into()] });

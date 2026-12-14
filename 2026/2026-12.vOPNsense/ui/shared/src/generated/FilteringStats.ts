@@ -36,6 +36,16 @@ alerts: number,
  */
 blocks: number, 
 /**
+ * Traffic passed uninspected by the failure policy (fail-open
+ * fallback or inspection-outage fail-open), counted separately
+ * (FLT-002).
+ */
+failure_fallback: TrafficCounters, 
+/**
+ * Flows blocked by the failure policy (fail-closed tables).
+ */
+failure_fallback_blocks: number, 
+/**
  * Top rules.
  */
 top_rules: Array<CountRow>, 

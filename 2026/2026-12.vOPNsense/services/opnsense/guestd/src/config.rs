@@ -13,13 +13,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 /// Default configuration file.
-pub const DEFAULT_CONFIG_PATH: &str = "/usr/local/vopnsense/etc/guestd.toml";
+pub const DEFAULT_CONFIG_PATH: &str = vop_contracts::names::GUESTD_CONFIG_PATH;
 
 /// Squid `logformat vop` access log written by the proxy include
 /// (`vop_proxy::squid_conf::ACCESS_LOG_PATH`).
 pub const DEFAULT_SQUID_ACCESS: &str = "/var/log/squid/vop_access.log";
-/// `vop-icapd` event stream (`vop_icapd` `paths.events_log` default).
-pub const DEFAULT_ICAPD_EVENTS: &str = "/var/log/vopnsense/icapd.events";
+/// `vop-icapd` event stream (`vop_icapd` `paths.events_log` default; the
+/// shared constant both crates use).
+pub const DEFAULT_ICAPD_EVENTS: &str = vop_contracts::names::ICAPD_EVENTS_PATH;
 /// Payload Suricata eve file (`vop_filtering::payload_suricata` default
 /// `eve_file`).
 pub const DEFAULT_EVE_PAYLOAD: &str = "/var/log/vopnsense/payload-suricata/eve.json";
@@ -123,6 +124,10 @@ pub struct Paths {
     pub squid_cache_dir: PathBuf,
     /// Payload Suricata configuration.
     pub payload_suricata_conf: PathBuf,
+    /// Root under which the absolute paths of the allowlisted guest files
+    /// (`vop_contracts::guest::GuestFileTarget::path`) are resolved; `/` in
+    /// production (a test or staging root otherwise).
+    pub files_root: PathBuf,
 }
 
 impl Paths {
@@ -159,6 +164,16 @@ impl Paths {
     /// Enrollment download log.
     pub fn enroll_log(&self) -> PathBuf {
         self.log_dir.join("enroll-downloads.ndjson")
+    }
+
+    /// Last pushed cache admission state.
+    pub fn admission_state(&self) -> PathBuf {
+        self.state_dir.join("cache-admission.json")
+    }
+
+    /// Where an allowlisted guest file lives on this system.
+    pub fn guest_file(&self, target: vop_contracts::guest::GuestFileTarget) -> PathBuf {
+        self.files_root.join(target.path().trim_start_matches('/'))
     }
 }
 
@@ -283,6 +298,13 @@ pub struct GuestdConfig {
     pub bins: Bins,
 }
 
+/// Default request body limit: the largest `POST /v1/files` the contract
+/// accepts (`GUEST_FILES_TOTAL_MAX_LEN` decoded bytes, base64 in JSON, so
+/// 4/3 of it) plus 1 MiB for the JSON around it, so a request within the
+/// contract never fails with 413 before its own validation.
+pub const DEFAULT_MAX_BODY_BYTES: usize =
+    vop_contracts::guest::GUEST_FILES_TOTAL_MAX_LEN.div_ceil(3) * 4 + 1024 * 1024;
+
 impl Default for GuestdConfig {
     fn default() -> Self {
         let etc = PathBuf::from("/usr/local/vopnsense/etc");
@@ -293,7 +315,7 @@ impl Default for GuestdConfig {
                 ca_file: etc.join("mtls/ca.pem"),
                 cert_file: etc.join("mtls/server.pem"),
                 key_file: etc.join("mtls/server.key"),
-                max_body_bytes: 64 * 1024 * 1024,
+                max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             },
             paths: Paths {
                 config_xml: "/conf/config.xml".into(),
@@ -304,9 +326,10 @@ impl Default for GuestdConfig {
                 run_dir: "/var/run/vopnsense".into(),
                 log_dir: "/var/log/vopnsense/guestd".into(),
                 enroll_www: "/usr/local/vopnsense/www/enroll".into(),
-                icapd_control: "/var/run/vopnsense/icapd-control.sock".into(),
+                icapd_control: vop_contracts::names::ICAPD_CONTROL_SOCKET.into(),
                 squid_cache_dir: "/var/squid/cache".into(),
-                payload_suricata_conf: etc.join("suricata-payload.yaml"),
+                payload_suricata_conf: vop_contracts::guest::GuestFileTarget::PayloadSuricataYaml.path().into(),
+                files_root: "/".into(),
             },
             logs: LogPaths {
                 eve_network: "/var/log/suricata/eve.json".into(),
@@ -475,6 +498,7 @@ impl GuestdConfig {
         p.path("icapd_control", &mut paths.icapd_control)?;
         p.path("squid_cache_dir", &mut paths.squid_cache_dir)?;
         p.path("payload_suricata_conf", &mut paths.payload_suricata_conf)?;
+        p.path("files_root", &mut paths.files_root)?;
         p.finish()?;
 
         let mut l = sec("logs");
@@ -584,6 +608,25 @@ impl GuestdConfig {
         Ok(c)
     }
 
+    /// Startup warnings about settings other components cannot follow:
+    /// Squid's ACL helpers run as `squid` and cannot read this root-only
+    /// file, so a changed `run_dir` reaches them only through `--snapshot`
+    /// on their command line.
+    pub fn warnings(&self) -> Vec<String> {
+        let default = GuestdConfig::default();
+        let mut w = Vec::new();
+        if self.paths.files_root == default.paths.files_root && self.paths.run_dir != default.paths.run_dir {
+            w.push(format!(
+                "run_dir {} differs from {}: the Squid ACL helpers read {} unless their command line passes --snapshot {}",
+                self.paths.run_dir.display(),
+                default.paths.run_dir.display(),
+                default.paths.acl_snapshot().display(),
+                self.paths.acl_snapshot().display()
+            ));
+        }
+        w
+    }
+
     /// Network name for an address (`"unknown"` when no subnet matches).
     pub fn network_of(&self, ip: std::net::IpAddr) -> String {
         self.networks
@@ -608,6 +651,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn warns_about_a_run_dir_the_helpers_cannot_learn() {
+        assert!(GuestdConfig::default().warnings().is_empty());
+        let mut c = GuestdConfig::default();
+        c.paths.run_dir = "/var/run/other".into();
+        let w = c.warnings();
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("--snapshot /var/run/other/acl-tables.json"), "{w:?}");
+        // A staged tree (tests, image builds) is not production.
+        c.paths.files_root = "/stage".into();
+        assert!(c.warnings().is_empty());
+    }
+
+    #[test]
+    fn default_body_limit_admits_the_largest_valid_file_write() {
+        use vop_contracts::guest::{
+            GUEST_FILE_MAX_LEN, GUEST_FILES_TOTAL_MAX_LEN, GUEST_RULES_FILE_MAX_LEN, GuestFileTarget as T, GuestFileWrite,
+            GuestFileWriteRequest,
+        };
+        let mut files = vec![GuestFileWrite::new(T::PayloadSuricataRules, vec![b'a'; GUEST_RULES_FILE_MAX_LEN])];
+        let mut left = GUEST_FILES_TOTAL_MAX_LEN - GUEST_RULES_FILE_MAX_LEN;
+        for t in [T::SquidCacheInclude, T::SquidVopInclude, T::IcapdConfig, T::UnboundOverrides, T::SquidNoInspectSni] {
+            let n = left.min(GUEST_FILE_MAX_LEN);
+            if n == 0 {
+                break;
+            }
+            files.push(GuestFileWrite::new(t, vec![b'a'; n]));
+            left -= n;
+        }
+        let req = GuestFileWriteRequest { files, reloads: vec![] };
+        req.validate().expect("at the contract limit");
+        assert_eq!(req.files.iter().map(|f| f.content.len()).sum::<usize>(), GUEST_FILES_TOTAL_MAX_LEN);
+        let body = serde_json::to_vec(&req).expect("json");
+        assert!(body.len() <= GuestdConfig::default().server.max_body_bytes, "{} bytes", body.len());
+        const { assert!(DEFAULT_MAX_BODY_BYTES < 72 * 1024 * 1024) };
+    }
+
+    #[test]
     fn defaults_and_overrides() {
         let c = GuestdConfig::from_toml("").expect("empty");
         assert_eq!(c, GuestdConfig::default());
@@ -618,6 +698,13 @@ mod tests {
         assert!(c.paths.ndp_log().ends_with("ndp-events.ndjson"));
         assert!(c.paths.lease_log().ends_with("lease-events.ndjson"));
         assert!(c.paths.enroll_log().ends_with("enroll-downloads.ndjson"));
+        assert_eq!(c.paths.admission_state(), PathBuf::from("/var/db/vopnsense/guestd/cache-admission.json"));
+        assert_eq!(c.paths.files_root, PathBuf::from("/"));
+        assert_eq!(
+            c.paths.guest_file(vop_contracts::guest::GuestFileTarget::SquidCacheInclude),
+            PathBuf::from("/usr/local/etc/squid/vop_cache.conf")
+        );
+        assert_eq!(c.paths.payload_suricata_conf, c.paths.guest_file(vop_contracts::guest::GuestFileTarget::PayloadSuricataYaml));
         let c = GuestdConfig::from_toml(
             r#"
 bundle_version = "1.2.3"
@@ -639,6 +726,7 @@ enroll_www = "/w"
 icapd_control = "/r/c.sock"
 squid_cache_dir = "/c"
 payload_suricata_conf = "/p.yaml"
+files_root = "/stage"
 [logs]
 eve_network = "/1"
 eve_payload = "/2"
@@ -685,6 +773,10 @@ interface = "opt1"
         assert_eq!(c.server.listen.port(), 9443);
         assert_eq!(c.server.max_body_bytes, 4096);
         assert_eq!(c.paths.backup_keep, 5);
+        assert_eq!(
+            c.paths.guest_file(vop_contracts::guest::GuestFileTarget::ProbeKey),
+            PathBuf::from("/stage/usr/local/vopnsense/etc/probe.key")
+        );
         assert_eq!(c.dhcp.backend, DhcpBackend::Kea);
         assert_eq!(c.squid.port, 3129);
         assert_eq!(c.health.interfaces.len(), 2);
@@ -711,12 +803,13 @@ interface = "opt1"
         assert_eq!(c.paths.icapd_control, PathBuf::from("/var/run/vopnsense/icapd-control.sock"));
         assert_eq!(c.paths.probe_arm(), PathBuf::from("/var/run/vopnsense/probe-arm.json"));
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let producers: [(&str, &[&str]); 4] = [
+        // vop-icapd takes the same paths from the shared constants.
+        assert_eq!(c.logs.icapd_events, PathBuf::from(vop_contracts::names::ICAPD_EVENTS_PATH));
+        assert_eq!(c.paths.icapd_control, PathBuf::from(vop_contracts::names::ICAPD_CONTROL_SOCKET));
+        assert_eq!(c.paths.probe_arm(), PathBuf::from(vop_contracts::names::PROBE_ARM_STATE_PATH));
+        assert_eq!(DEFAULT_CONFIG_PATH, "/usr/local/vopnsense/etc/guestd.toml");
+        let producers: [(&str, &[&str]); 3] = [
             ("services/proxy/src/squid_conf.rs", &[DEFAULT_SQUID_ACCESS]),
-            (
-                "services/proxy/icapd/src/config.rs",
-                &[DEFAULT_ICAPD_EVENTS, "/var/run/vopnsense/icapd-control.sock", "/var/run/vopnsense/probe-arm.json"],
-            ),
             ("services/filtering/src/payload_suricata.rs", &[DEFAULT_EVE_PAYLOAD]),
             ("services/malware/src/clamd_conf.rs", &[DEFAULT_CLAMD_LOG]),
         ];

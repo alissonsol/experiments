@@ -68,12 +68,34 @@
       "value": "1"
     },
     {
+      "key": "net.ipv6.conf.br-wan.force_forwarding",
+      "value": "1"
+    },
+    {
       "key": "net.ipv6.conf.br-lan.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.force_forwarding",
       "value": "1"
     },
     {
       "key": "net.ipv6.conf.br-lan.10.forwarding",
       "value": "1"
+    },
+    {
+      "key": "net.ipv6.conf.br-lan.10.force_forwarding",
+      "value": "1"
+    }
+  ],
+  "networks": [
+    {
+      "iface": "br-lan",
+      "name": "LAN"
+    },
+    {
+      "iface": "br-lan.10",
+      "name": "Lab"
     }
   ]
 }
@@ -318,8 +340,11 @@ DuplicateAddressDetection=none
       "keys": [
         "net.ipv4.ip_forward",
         "net.ipv6.conf.br-wan.forwarding",
+        "net.ipv6.conf.br-wan.force_forwarding",
         "net.ipv6.conf.br-lan.forwarding",
-        "net.ipv6.conf.br-lan.10.forwarding"
+        "net.ipv6.conf.br-lan.force_forwarding",
+        "net.ipv6.conf.br-lan.10.forwarding",
+        "net.ipv6.conf.br-lan.10.force_forwarding"
       ],
       "step": "capture_sysctls"
     },
@@ -411,11 +436,23 @@ DuplicateAddressDetection=none
           "value": "1"
         },
         {
+          "key": "net.ipv6.conf.br-wan.force_forwarding",
+          "value": "1"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.forwarding",
           "value": "1"
         },
         {
+          "key": "net.ipv6.conf.br-lan.force_forwarding",
+          "value": "1"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.10.forwarding",
+          "value": "1"
+        },
+        {
+          "key": "net.ipv6.conf.br-lan.10.force_forwarding",
           "value": "1"
         }
       ],
@@ -470,7 +507,7 @@ DuplicateAddressDetection=none
     "networkd/90-vopnsense-fallback-br-lan.10.netdev": "688b3d3c29a712af87e3ccb2d7af2ce108b3f962e9dc68c886eb486cd3228ab8",
     "networkd/90-vopnsense-fallback-br-lan.10.network": "abd6426f2b51b358e792d6ab3067f9fb908aeb5ab3f860d9e15e88433b9fe86b",
     "nftables.nft": "ead08576d80ca8806158b1f777da2a0f36c353c15308ca6d2048cf729d95c2f3",
-    "profile.json": "01af525eac6747f917d64fd58439a860c8c166cb4d344eace2e7d4cb72d09285"
+    "profile.json": "31b8f87286fe3e443696ba50d149c8ba80ce0e6774ff1497b6af2471abf8d202"
   },
   "deactivation": [
     {
@@ -528,11 +565,23 @@ DuplicateAddressDetection=none
     {
       "defaults": [
         {
+          "key": "net.ipv6.conf.br-lan.10.force_forwarding",
+          "value": "0"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.10.forwarding",
           "value": "0"
         },
         {
+          "key": "net.ipv6.conf.br-lan.force_forwarding",
+          "value": "0"
+        },
+        {
           "key": "net.ipv6.conf.br-lan.forwarding",
+          "value": "0"
+        },
+        {
+          "key": "net.ipv6.conf.br-wan.force_forwarding",
           "value": "0"
         },
         {
@@ -552,7 +601,6 @@ DuplicateAddressDetection=none
     "explicit-proxy clients may be unavailable until the proxy returns (Q89-A)",
     "existing connections may reset on entry and exit",
     "tracked IPv6 prefixes use ::1 as the fallback gateway address; the router link-local address (EUI-64 of the guest MAC) is preserved",
-    "IPv6 forwarding requires net.ipv6.conf.all.forwarding (or the per-interface force_forwarding), which the privileged sysctl allowlist lacks; IPv6 is not routed in fail-open",
     "DHCPv6 leases are not imported; stateful DHCPv6 clients re-request their addresses"
   ]
 }

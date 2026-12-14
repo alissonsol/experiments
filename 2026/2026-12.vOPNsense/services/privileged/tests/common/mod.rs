@@ -139,12 +139,23 @@ pub fn v(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// The message of a `Done` (or `FallbackDeactivated`) output.
 pub fn ok_message(r: &PrivResponse) -> String {
     match &r.outcome {
         PrivOutcome::Ok {
-            output: PrivOutput::Done { message },
+            output: PrivOutput::Done { message } | PrivOutput::FallbackDeactivated { message, .. },
         } => message.clone(),
         other => panic!("expected Done, got {other:?}"),
+    }
+}
+
+/// The leases returned by `FallbackDeactivate`.
+pub fn deactivated_leases(r: &PrivResponse) -> Option<vop_contracts::guest::Leases> {
+    match &r.outcome {
+        PrivOutcome::Ok {
+            output: PrivOutput::FallbackDeactivated { leases, .. },
+        } => leases.clone(),
+        other => panic!("expected FallbackDeactivated, got {other:?}"),
     }
 }
 

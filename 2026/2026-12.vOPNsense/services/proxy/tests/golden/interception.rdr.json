@@ -1,1055 +1,1052 @@
 {
-  "rules": {
-    "aliases": [
-      {
-        "name": "vop_enrolled4",
-        "kind": "external",
-        "content": [],
-        "descr": "vop:enrolled clients IPv4",
-        "refresh_secs": null
+  "aliases": [
+    {
+      "name": "vop_enrolled4",
+      "kind": "external",
+      "content": [],
+      "descr": "vop:enrolled clients IPv4",
+      "refresh_secs": null
+    },
+    {
+      "name": "vop_enrolled6",
+      "kind": "external",
+      "content": [],
+      "descr": "vop:enrolled clients IPv6",
+      "refresh_secs": null
+    },
+    {
+      "name": "vop_probe_clients",
+      "kind": "external",
+      "content": [],
+      "descr": "vop:armed enrollment probe clients",
+      "refresh_secs": null
+    },
+    {
+      "name": "vop_inspect_down4",
+      "kind": "external",
+      "content": [],
+      "descr": "vop:inspection down fail-closed IPv4",
+      "refresh_secs": null
+    },
+    {
+      "name": "vop_inspect_down6",
+      "kind": "external",
+      "content": [],
+      "descr": "vop:inspection down fail-closed IPv6",
+      "refresh_secs": null
+    },
+    {
+      "name": "vop_quic_except",
+      "kind": "network",
+      "content": [],
+      "descr": "vop:QUIC exceptions",
+      "refresh_secs": null
+    },
+    {
+      "name": "vop_noinspect_fqdn",
+      "kind": "host",
+      "content": [
+        "1password.com",
+        "1password.eu",
+        "americanexpress.com",
+        "android.clients.google.com",
+        "bitwarden.com",
+        "bitwarden.eu",
+        "dashlane.com",
+        "delivery.mp.microsoft.com",
+        "dropbox.com",
+        "dropboxapi.com",
+        "gdmf.apple.com",
+        "healthvault.com",
+        "id.me",
+        "irs.gov",
+        "keepersecurity.com",
+        "lastpass.com",
+        "login.gov",
+        "manage.microsoft.com",
+        "mastercard.com",
+        "mesu.apple.com",
+        "mychart.com",
+        "paypal.com",
+        "play.googleapis.com",
+        "push.apple.com",
+        "revolut.com",
+        "signal.org",
+        "stripe.com",
+        "swscan.apple.com",
+        "update.microsoft.com",
+        "visa.com",
+        "whatsapp.com",
+        "whatsapp.net",
+        "windowsupdate.com",
+        "wise.com"
+      ],
+      "descr": "vop:noinspect fqdn (policy 2026.12.1)",
+      "refresh_secs": 300
+    },
+    {
+      "name": "vop_noinspect_dst4",
+      "kind": "network",
+      "content": [
+        "17.0.0.0/8",
+        "vop_noinspect_fqdn"
+      ],
+      "descr": "vop:noinspect destinations (policy 2026.12.1)",
+      "refresh_secs": null
+    },
+    {
+      "name": "vop_noinspect_dst6",
+      "kind": "network",
+      "content": [
+        "vop_noinspect_fqdn"
+      ],
+      "descr": "vop:noinspect destinations (policy 2026.12.1)",
+      "refresh_secs": null
+    }
+  ],
+  "filter": [
+    {
+      "group": "failure_policy",
+      "descr": "vop:prx:inspect-down:LAN:inet",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet",
+      "proto": "any",
+      "source": {
+        "kind": "alias",
+        "name": "vop_inspect_down4"
       },
-      {
-        "name": "vop_enrolled6",
-        "kind": "external",
-        "content": [],
-        "descr": "vop:enrolled clients IPv6",
-        "refresh_secs": null
+      "source_port": {
+        "kind": "any"
       },
-      {
-        "name": "vop_probe_clients",
-        "kind": "external",
-        "content": [],
-        "descr": "vop:armed enrollment probe clients",
-        "refresh_secs": null
+      "destination": {
+        "kind": "any"
       },
-      {
-        "name": "vop_inspect_down4",
-        "kind": "external",
-        "content": [],
-        "descr": "vop:inspection down fail-closed IPv4",
-        "refresh_secs": null
+      "destination_port": {
+        "kind": "any"
       },
-      {
-        "name": "vop_inspect_down6",
-        "kind": "external",
-        "content": [],
-        "descr": "vop:inspection down fail-closed IPv6",
-        "refresh_secs": null
+      "log": true
+    },
+    {
+      "group": "failure_policy",
+      "descr": "vop:prx:inspect-down:LAN:inet6",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet6",
+      "proto": "any",
+      "source": {
+        "kind": "alias",
+        "name": "vop_inspect_down6"
       },
-      {
-        "name": "vop_quic_except",
-        "kind": "network",
-        "content": [],
-        "descr": "vop:QUIC exceptions",
-        "refresh_secs": null
+      "source_port": {
+        "kind": "any"
       },
-      {
-        "name": "vop_noinspect_fqdn",
-        "kind": "host",
-        "content": [
-          "1password.com",
-          "1password.eu",
-          "americanexpress.com",
-          "android.clients.google.com",
-          "bitwarden.com",
-          "bitwarden.eu",
-          "dashlane.com",
-          "delivery.mp.microsoft.com",
-          "dropbox.com",
-          "dropboxapi.com",
-          "gdmf.apple.com",
-          "healthvault.com",
-          "id.me",
-          "irs.gov",
-          "keepersecurity.com",
-          "lastpass.com",
-          "login.gov",
-          "manage.microsoft.com",
-          "mastercard.com",
-          "mesu.apple.com",
-          "mychart.com",
-          "paypal.com",
-          "play.googleapis.com",
-          "push.apple.com",
-          "revolut.com",
-          "signal.org",
-          "stripe.com",
-          "swscan.apple.com",
-          "update.microsoft.com",
-          "visa.com",
-          "whatsapp.com",
-          "whatsapp.net",
-          "windowsupdate.com",
-          "wise.com"
-        ],
-        "descr": "vop:noinspect fqdn (policy 2026.12.1)",
-        "refresh_secs": 300
+      "destination": {
+        "kind": "any"
       },
-      {
-        "name": "vop_noinspect_dst4",
-        "kind": "network",
-        "content": [
-          "17.0.0.0/8",
-          "vop_noinspect_fqdn"
-        ],
-        "descr": "vop:noinspect destinations (policy 2026.12.1)",
-        "refresh_secs": null
+      "destination_port": {
+        "kind": "any"
       },
-      {
-        "name": "vop_noinspect_dst6",
-        "kind": "network",
-        "content": [
-          "vop_noinspect_fqdn"
-        ],
-        "descr": "vop:noinspect destinations (policy 2026.12.1)",
-        "refresh_secs": null
-      }
-    ],
-    "filter": [
-      {
-        "group": "failure_policy",
-        "descr": "vop:prx:inspect-down:LAN:inet",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet",
-        "proto": "any",
-        "source": {
+      "log": true
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:LAN:inet:3129",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "addr",
+        "addr": "127.0.0.1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 3129
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:LAN:inet:3130",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "addr",
+        "addr": "127.0.0.1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 3130
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:probe:LAN:inet",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_probe_clients"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "addr",
+        "addr": "127.0.0.1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 3130
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:LAN:inet6:3129",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "addr",
+        "addr": "::1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 3129
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:LAN:inet6:3130",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "addr",
+        "addr": "::1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 3130
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:probe:LAN:inet6",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_probe_clients"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "addr",
+        "addr": "::1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 3130
+      },
+      "log": false
+    },
+    {
+      "group": "quic",
+      "descr": "vop:prx:quic:LAN:inet:443",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet",
+      "proto": "udp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
           "kind": "alias",
-          "name": "vop_inspect_down4"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "any"
-        },
-        "destination_port": {
-          "kind": "any"
-        },
-        "log": true
+          "name": "vop_quic_except"
+        }
       },
-      {
-        "group": "failure_policy",
-        "descr": "vop:prx:inspect-down:LAN:inet6",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet6",
-        "proto": "any",
-        "source": {
-          "kind": "alias",
-          "name": "vop_inspect_down6"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "any"
-        },
-        "destination_port": {
-          "kind": "any"
-        },
-        "log": true
+      "destination_port": {
+        "kind": "port",
+        "port": 443
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:LAN:inet:3129",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "127.0.0.1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3129
-        },
-        "log": false
+      "log": true
+    },
+    {
+      "group": "quic",
+      "descr": "vop:prx:quic:LAN:inet:80",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet",
+      "proto": "udp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:LAN:inet:3130",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "127.0.0.1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3130
-        },
-        "log": false
+      "source_port": {
+        "kind": "any"
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:probe:LAN:inet",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
+      "destination": {
+        "kind": "not",
+        "inner": {
           "kind": "alias",
-          "name": "vop_probe_clients"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "127.0.0.1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3130
-        },
-        "log": false
+          "name": "vop_quic_except"
+        }
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:LAN:inet6:3129",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "::1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3129
-        },
-        "log": false
+      "destination_port": {
+        "kind": "port",
+        "port": 80
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:LAN:inet6:3130",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "::1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3130
-        },
-        "log": false
+      "log": true
+    },
+    {
+      "group": "quic",
+      "descr": "vop:prx:quic:LAN:inet6:443",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet6",
+      "proto": "udp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:probe:LAN:inet6",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_probe_clients"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "::1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3130
-        },
-        "log": false
+      "source_port": {
+        "kind": "any"
       },
-      {
-        "group": "quic",
-        "descr": "vop:prx:quic:LAN:inet:443",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet",
-        "proto": "udp",
-        "source": {
+      "destination": {
+        "kind": "not",
+        "inner": {
           "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_quic_except"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "log": true
+          "name": "vop_quic_except"
+        }
       },
-      {
-        "group": "quic",
-        "descr": "vop:prx:quic:LAN:inet:80",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet",
-        "proto": "udp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_quic_except"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 80
-        },
-        "log": true
+      "destination_port": {
+        "kind": "port",
+        "port": 443
       },
-      {
-        "group": "quic",
-        "descr": "vop:prx:quic:LAN:inet6:443",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet6",
-        "proto": "udp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_quic_except"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "log": true
+      "log": true
+    },
+    {
+      "group": "quic",
+      "descr": "vop:prx:quic:LAN:inet6:80",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet6",
+      "proto": "udp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
       },
-      {
-        "group": "quic",
-        "descr": "vop:prx:quic:LAN:inet6:80",
-        "interfaces": [
-          "lan"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet6",
-        "proto": "udp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_quic_except"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 80
-        },
-        "log": true
+      "source_port": {
+        "kind": "any"
       },
-      {
-        "group": "failure_policy",
-        "descr": "vop:prx:inspect-down:IoT:inet",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet",
-        "proto": "any",
-        "source": {
+      "destination": {
+        "kind": "not",
+        "inner": {
           "kind": "alias",
-          "name": "vop_inspect_down4"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "any"
-        },
-        "destination_port": {
-          "kind": "any"
-        },
-        "log": true
+          "name": "vop_quic_except"
+        }
       },
-      {
-        "group": "failure_policy",
-        "descr": "vop:prx:inspect-down:IoT:inet6",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet6",
-        "proto": "any",
-        "source": {
-          "kind": "alias",
-          "name": "vop_inspect_down6"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "any"
-        },
-        "destination_port": {
-          "kind": "any"
-        },
-        "log": true
+      "destination_port": {
+        "kind": "port",
+        "port": 80
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:IoT:inet:3129",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "127.0.0.1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3129
-        },
-        "log": false
+      "log": true
+    },
+    {
+      "group": "failure_policy",
+      "descr": "vop:prx:inspect-down:IoT:inet",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet",
+      "proto": "any",
+      "source": {
+        "kind": "alias",
+        "name": "vop_inspect_down4"
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:IoT:inet:3130",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "127.0.0.1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3130
-        },
-        "log": false
+      "source_port": {
+        "kind": "any"
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:probe:IoT:inet",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_probe_clients"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "127.0.0.1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3130
-        },
-        "log": false
+      "destination": {
+        "kind": "any"
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:IoT:inet6:3129",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "::1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3129
-        },
-        "log": false
+      "destination_port": {
+        "kind": "any"
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:IoT:inet6:3130",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "::1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3130
-        },
-        "log": false
+      "log": true
+    },
+    {
+      "group": "failure_policy",
+      "descr": "vop:prx:inspect-down:IoT:inet6",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet6",
+      "proto": "any",
+      "source": {
+        "kind": "alias",
+        "name": "vop_inspect_down6"
       },
-      {
-        "group": "infrastructure",
-        "descr": "vop:prx:pass:probe:IoT:inet6",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "pass",
-        "quick": true,
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_probe_clients"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "addr",
-          "addr": "::1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 3130
-        },
-        "log": false
+      "source_port": {
+        "kind": "any"
       },
-      {
-        "group": "quic",
-        "descr": "vop:prx:quic:IoT:inet:443",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet",
-        "proto": "udp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_quic_except"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "log": true
+      "destination": {
+        "kind": "any"
       },
-      {
-        "group": "quic",
-        "descr": "vop:prx:quic:IoT:inet:80",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet",
-        "proto": "udp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_quic_except"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 80
-        },
-        "log": true
+      "destination_port": {
+        "kind": "any"
       },
-      {
-        "group": "quic",
-        "descr": "vop:prx:quic:IoT:inet6:443",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet6",
-        "proto": "udp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_quic_except"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "log": true
+      "log": true
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:IoT:inet:3129",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
       },
-      {
-        "group": "quic",
-        "descr": "vop:prx:quic:IoT:inet6:80",
-        "interfaces": [
-          "opt1"
-        ],
-        "action": "block",
-        "quick": true,
-        "family": "inet6",
-        "proto": "udp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "source_port": {
-          "kind": "any"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_quic_except"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 80
-        },
-        "log": true
-      }
-    ],
-    "rdr": [
-      {
-        "descr": "vop:prx:probe:LAN:inet",
-        "interface": "lan",
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_probe_clients"
-        },
-        "destination": {
-          "kind": "interface_addr",
-          "interface": "lan"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "target": "127.0.0.1",
-        "target_port": 3130,
-        "associated_pass": false
+      "source_port": {
+        "kind": "any"
       },
-      {
-        "descr": "vop:prx:rdr:LAN:inet:80",
-        "interface": "lan",
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_noinspect_dst4"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 80
-        },
-        "target": "127.0.0.1",
-        "target_port": 3129,
-        "associated_pass": false
+      "destination": {
+        "kind": "addr",
+        "addr": "127.0.0.1"
       },
-      {
-        "descr": "vop:prx:rdr:LAN:inet:443",
-        "interface": "lan",
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_noinspect_dst4"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "target": "127.0.0.1",
-        "target_port": 3130,
-        "associated_pass": false
+      "destination_port": {
+        "kind": "port",
+        "port": 3129
       },
-      {
-        "descr": "vop:prx:probe:LAN:inet6",
-        "interface": "lan",
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_probe_clients"
-        },
-        "destination": {
-          "kind": "interface_addr",
-          "interface": "lan"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "target": "::1",
-        "target_port": 3130,
-        "associated_pass": false
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:IoT:inet:3130",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
       },
-      {
-        "descr": "vop:prx:rdr:LAN:inet6:80",
-        "interface": "lan",
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_noinspect_dst6"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 80
-        },
-        "target": "::1",
-        "target_port": 3129,
-        "associated_pass": false
+      "source_port": {
+        "kind": "any"
       },
-      {
-        "descr": "vop:prx:rdr:LAN:inet6:443",
-        "interface": "lan",
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_noinspect_dst6"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "target": "::1",
-        "target_port": 3130,
-        "associated_pass": false
+      "destination": {
+        "kind": "addr",
+        "addr": "127.0.0.1"
       },
-      {
-        "descr": "vop:prx:probe:IoT:inet",
-        "interface": "opt1",
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_probe_clients"
-        },
-        "destination": {
-          "kind": "interface_addr",
-          "interface": "opt1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "target": "127.0.0.1",
-        "target_port": 3130,
-        "associated_pass": false
+      "destination_port": {
+        "kind": "port",
+        "port": 3130
       },
-      {
-        "descr": "vop:prx:rdr:IoT:inet:80",
-        "interface": "opt1",
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_noinspect_dst4"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 80
-        },
-        "target": "127.0.0.1",
-        "target_port": 3129,
-        "associated_pass": false
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:probe:IoT:inet",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_probe_clients"
       },
-      {
-        "descr": "vop:prx:rdr:IoT:inet:443",
-        "interface": "opt1",
-        "family": "inet",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled4"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_noinspect_dst4"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "target": "127.0.0.1",
-        "target_port": 3130,
-        "associated_pass": false
+      "source_port": {
+        "kind": "any"
       },
-      {
-        "descr": "vop:prx:probe:IoT:inet6",
-        "interface": "opt1",
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_probe_clients"
-        },
-        "destination": {
-          "kind": "interface_addr",
-          "interface": "opt1"
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "target": "::1",
-        "target_port": 3130,
-        "associated_pass": false
+      "destination": {
+        "kind": "addr",
+        "addr": "127.0.0.1"
       },
-      {
-        "descr": "vop:prx:rdr:IoT:inet6:80",
-        "interface": "opt1",
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
-          "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_noinspect_dst6"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 80
-        },
-        "target": "::1",
-        "target_port": 3129,
-        "associated_pass": false
+      "destination_port": {
+        "kind": "port",
+        "port": 3130
       },
-      {
-        "descr": "vop:prx:rdr:IoT:inet6:443",
-        "interface": "opt1",
-        "family": "inet6",
-        "proto": "tcp",
-        "source": {
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:IoT:inet6:3129",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "addr",
+        "addr": "::1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 3129
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:IoT:inet6:3130",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "addr",
+        "addr": "::1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 3130
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:prx:pass:probe:IoT:inet6",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_probe_clients"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "addr",
+        "addr": "::1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 3130
+      },
+      "log": false
+    },
+    {
+      "group": "quic",
+      "descr": "vop:prx:quic:IoT:inet:443",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet",
+      "proto": "udp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
           "kind": "alias",
-          "name": "vop_enrolled6"
-        },
-        "destination": {
-          "kind": "not",
-          "inner": {
-            "kind": "alias",
-            "name": "vop_noinspect_dst6"
-          }
-        },
-        "destination_port": {
-          "kind": "port",
-          "port": 443
-        },
-        "target": "::1",
-        "target_port": 3130,
-        "associated_pass": false
-      }
-    ],
-    "outbound_nat": []
-  },
-  "route_to": []
+          "name": "vop_quic_except"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "log": true
+    },
+    {
+      "group": "quic",
+      "descr": "vop:prx:quic:IoT:inet:80",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet",
+      "proto": "udp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_quic_except"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 80
+      },
+      "log": true
+    },
+    {
+      "group": "quic",
+      "descr": "vop:prx:quic:IoT:inet6:443",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet6",
+      "proto": "udp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_quic_except"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "log": true
+    },
+    {
+      "group": "quic",
+      "descr": "vop:prx:quic:IoT:inet6:80",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet6",
+      "proto": "udp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_quic_except"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 80
+      },
+      "log": true
+    }
+  ],
+  "rdr": [
+    {
+      "descr": "vop:prx:probe:LAN:inet",
+      "interface": "lan",
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_probe_clients"
+      },
+      "destination": {
+        "kind": "interface_addr",
+        "interface": "lan"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "target": "127.0.0.1",
+      "target_port": 3130,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:rdr:LAN:inet:80",
+      "interface": "lan",
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst4"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 80
+      },
+      "target": "127.0.0.1",
+      "target_port": 3129,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:rdr:LAN:inet:443",
+      "interface": "lan",
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst4"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "target": "127.0.0.1",
+      "target_port": 3130,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:probe:LAN:inet6",
+      "interface": "lan",
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_probe_clients"
+      },
+      "destination": {
+        "kind": "interface_addr",
+        "interface": "lan"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "target": "::1",
+      "target_port": 3130,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:rdr:LAN:inet6:80",
+      "interface": "lan",
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst6"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 80
+      },
+      "target": "::1",
+      "target_port": 3129,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:rdr:LAN:inet6:443",
+      "interface": "lan",
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst6"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "target": "::1",
+      "target_port": 3130,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:probe:IoT:inet",
+      "interface": "opt1",
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_probe_clients"
+      },
+      "destination": {
+        "kind": "interface_addr",
+        "interface": "opt1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "target": "127.0.0.1",
+      "target_port": 3130,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:rdr:IoT:inet:80",
+      "interface": "opt1",
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst4"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 80
+      },
+      "target": "127.0.0.1",
+      "target_port": 3129,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:rdr:IoT:inet:443",
+      "interface": "opt1",
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled4"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst4"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "target": "127.0.0.1",
+      "target_port": 3130,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:probe:IoT:inet6",
+      "interface": "opt1",
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_probe_clients"
+      },
+      "destination": {
+        "kind": "interface_addr",
+        "interface": "opt1"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "target": "::1",
+      "target_port": 3130,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:rdr:IoT:inet6:80",
+      "interface": "opt1",
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst6"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 80
+      },
+      "target": "::1",
+      "target_port": 3129,
+      "associated_pass": false
+    },
+    {
+      "descr": "vop:prx:rdr:IoT:inet6:443",
+      "interface": "opt1",
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "alias",
+        "name": "vop_enrolled6"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst6"
+        }
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "target": "::1",
+      "target_port": 3130,
+      "associated_pass": false
+    }
+  ],
+  "outbound_nat": []
 }

@@ -113,7 +113,10 @@ impl MgrObject {
             && self.swap_status == SwapStatus::Done
             && self.swap_dir >= 0
             && self.swap_file.is_some()
-            && !self.flags.iter().any(|f| f == "RELEASE_REQUEST" || f == "ABORTED" || f == "BAD_LENGTH")
+            && !self
+                .flags
+                .iter()
+                .any(|f| f == "RELEASE_REQUEST" || f == "ABORTED" || f == "BAD_LENGTH")
     }
 
     fn apply_line(&mut self, line: &str) {
@@ -135,7 +138,9 @@ impl MgrObject {
             }
         } else if t.starts_with("LV:") {
             for tok in t.split_whitespace() {
-                let Some((k, v)) = tok.split_once(':') else { continue };
+                let Some((k, v)) = tok.split_once(':') else {
+                    continue;
+                };
                 let v = v.parse::<i64>().ok().filter(|v| *v >= 0);
                 match k {
                     "LV" => self.timestamp = v,
@@ -155,14 +160,25 @@ impl MgrObject {
             if let Some((d, f)) = rest.split_once(", File ") {
                 self.swap_dir = d.trim().parse().unwrap_or(-1);
                 let f = f.trim();
-                let hex = f.strip_prefix("0X").or_else(|| f.strip_prefix("0x")).unwrap_or(f);
+                let hex = f
+                    .strip_prefix("0X")
+                    .or_else(|| f.strip_prefix("0x"))
+                    .unwrap_or(f);
                 self.swap_file = u32::from_str_radix(hex, 16).ok().filter(|v| *v != u32::MAX);
             }
         } else if let Some(v) = t.strip_prefix("inmem_hi:") {
             self.inmem_hi = v.trim().parse().ok();
-        } else if !t.contains(':') && first.bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b == b',') {
+        } else if !t.contains(':')
+            && first
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b'_' || b == b',')
+        {
             if t.split_whitespace().count() == 1 {
-                self.flags = first.split(',').filter(|f| !f.is_empty()).map(str::to_owned).collect();
+                self.flags = first
+                    .split(',')
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_owned)
+                    .collect();
             }
         } else if self.url.is_none()
             && !first.is_empty()
@@ -190,7 +206,9 @@ fn check_status_line(line: &str) -> Result<(), String> {
     let mut it = line.split_whitespace();
     match (it.next(), it.next()) {
         (Some(v), Some("200")) if v.starts_with("HTTP/1.") => Ok(()),
-        (Some(v), Some(code)) if v.starts_with("HTTP/") => Err(format!("cache manager answered HTTP status {code}")),
+        (Some(v), Some(code)) if v.starts_with("HTTP/") => {
+            Err(format!("cache manager answered HTTP status {code}"))
+        }
         _ => Err("missing HTTP status line (not a cache manager reply)".to_owned()),
     }
 }
@@ -199,13 +217,29 @@ fn check_status_line(line: &str) -> Result<(), String> {
 /// body) from a reader. A status other than `200`, a missing status line
 /// or a read failure yields a [`ParseError::fatal`] item and ends the
 /// stream; the partially read entry is discarded.
-pub fn parse_stream<R: BufRead>(reader: R) -> MgrObjectsParser<impl Iterator<Item = (usize, std::io::Result<String>)>> {
-    MgrObjectsParser { lines: numbered_lines(reader), current: None, queued: None, done: false, expect_status: true }
+pub fn parse_stream<R: BufRead>(
+    reader: R,
+) -> MgrObjectsParser<impl Iterator<Item = (usize, std::io::Result<String>)>> {
+    MgrObjectsParser {
+        lines: numbered_lines(reader),
+        current: None,
+        queued: None,
+        done: false,
+        expect_status: true,
+    }
 }
 
 /// Parses a bare `mgr:objects` body (no HTTP status line or headers).
-pub fn parse_entries<R: BufRead>(reader: R) -> MgrObjectsParser<impl Iterator<Item = (usize, std::io::Result<String>)>> {
-    MgrObjectsParser { lines: numbered_lines(reader), current: None, queued: None, done: false, expect_status: false }
+pub fn parse_entries<R: BufRead>(
+    reader: R,
+) -> MgrObjectsParser<impl Iterator<Item = (usize, std::io::Result<String>)>> {
+    MgrObjectsParser {
+        lines: numbered_lines(reader),
+        current: None,
+        queued: None,
+        done: false,
+        expect_status: false,
+    }
 }
 
 impl<I: Iterator<Item = (usize, std::io::Result<String>)>> Iterator for MgrObjectsParser<I> {
@@ -222,7 +256,10 @@ impl<I: Iterator<Item = (usize, std::io::Result<String>)>> Iterator for MgrObjec
             match self.lines.next() {
                 None if self.expect_status => {
                     self.done = true;
-                    return Some(Err(ParseError::fatal(KIND, "empty output: missing HTTP status line")));
+                    return Some(Err(ParseError::fatal(
+                        KIND,
+                        "empty output: missing HTTP status line",
+                    )));
                 }
                 None => {
                     self.done = true;
@@ -231,7 +268,10 @@ impl<I: Iterator<Item = (usize, std::io::Result<String>)>> Iterator for MgrObjec
                 Some((n, Err(e))) => {
                     self.done = true;
                     self.current = None;
-                    return Some(Err(ParseError::fatal(KIND, format!("line {n}: read error: {e}"))));
+                    return Some(Err(ParseError::fatal(
+                        KIND,
+                        format!("line {n}: read error: {e}"),
+                    )));
                 }
                 Some((n, Ok(line))) if self.expect_status => {
                     self.expect_status = false;
@@ -305,14 +345,24 @@ KEY AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n\
 
     #[test]
     fn parses_realistic_dump() {
-        let v: Vec<MgrObject> = parse_stream(SAMPLE.as_bytes()).map(|r| r.expect("ok")).collect();
+        let v: Vec<MgrObject> = parse_stream(SAMPLE.as_bytes())
+            .map(|r| r.expect("ok"))
+            .collect();
         assert_eq!(v.len(), 3);
         let a = &v[0];
         assert_eq!(a.md5, "4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C");
         assert!(a.store_ok && !a.in_memory);
         assert_eq!(a.swap_status, SwapStatus::Done);
         assert_eq!(a.flags, vec!["VALIDATED"]);
-        assert_eq!((a.timestamp, a.last_ref, a.last_modified, a.expires), (Some(1_765_583_999), Some(1_765_584_000), Some(1_700_000_000), None));
+        assert_eq!(
+            (a.timestamp, a.last_ref, a.last_modified, a.expires),
+            (
+                Some(1_765_583_999),
+                Some(1_765_584_000),
+                Some(1_700_000_000),
+                None
+            )
+        );
         assert_eq!((a.locks, a.refs), (0, 2));
         assert_eq!((a.swap_dir, a.swap_file), (0, Some(0x1a)));
         assert_eq!(a.url, None);
@@ -333,14 +383,19 @@ KEY AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n\
         assert_eq!(c.swap_status, SwapStatus::None);
         assert_eq!((c.swap_dir, c.swap_file), (-1, None));
         assert!(c.flags.is_empty());
-        assert!(!c.is_disk_resident(), "memory-only entries are not persistent residents");
+        assert!(
+            !c.is_disk_resident(),
+            "memory-only entries are not persistent residents"
+        );
     }
 
     #[test]
     fn release_request_and_failed_are_not_resident() {
         let t = "KEY 4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C\n\tSTORE_OK NOT_IN_MEMORY SWAPOUT_DONE PING_NONE\n\tRELEASE_REQUEST,VALIDATED\n\tSwap Dir 0, File 0x00000001\n\
 KEY 4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0D\n\tSTORE_OK NOT_IN_MEMORY SWAPOUT_FAILED PING_NONE\n\tSwap Dir 0, File 0X2\n";
-        let v: Vec<MgrObject> = parse_entries(t.as_bytes()).map(|r| r.expect("ok")).collect();
+        let v: Vec<MgrObject> = parse_entries(t.as_bytes())
+            .map(|r| r.expect("ok"))
+            .collect();
         assert_eq!(v[0].swap_file, Some(1));
         assert!(!v[0].is_disk_resident());
         assert_eq!(v[1].swap_status, SwapStatus::Failed);
@@ -394,7 +449,10 @@ KEY 4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0D\n\tSTORE_OK NOT_IN_MEMORY SWAPOUT_FAILED PI
         let v: Vec<_> = parse_stream("HTTP/1.1 403 Forbidden\r\n".as_bytes()).collect();
         assert!(v[0].as_ref().is_err_and(|e| e.reason.contains("403")));
         // A 200 reply with an empty store is a valid empty dump.
-        assert_eq!(parse_stream("HTTP/1.0 200 OK\r\n\r\n".as_bytes()).count(), 0);
+        assert_eq!(
+            parse_stream("HTTP/1.0 200 OK\r\n\r\n".as_bytes()).count(),
+            0
+        );
     }
 
     struct FailAfter(Vec<u8>, usize);
@@ -405,7 +463,11 @@ KEY 4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0D\n\tSTORE_OK NOT_IN_MEMORY SWAPOUT_FAILED PI
     }
     impl BufRead for FailAfter {
         fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-            if self.1 < self.0.len() { Ok(&self.0[self.1..]) } else { Err(std::io::Error::other("reset")) }
+            if self.1 < self.0.len() {
+                Ok(&self.0[self.1..])
+            } else {
+                Err(std::io::Error::other("reset"))
+            }
         }
         fn consume(&mut self, n: usize) {
             self.1 += n;
@@ -417,6 +479,9 @@ KEY 4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0D\n\tSTORE_OK NOT_IN_MEMORY SWAPOUT_FAILED PI
         let r = FailAfter(b"KEY 4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C\n".to_vec(), 0);
         let v: Vec<_> = parse_entries(r).collect();
         assert_eq!(v.len(), 1);
-        assert!(v[0].as_ref().is_err_and(|e| e.fatal), "a truncated dump must not confirm the partial entry");
+        assert!(
+            v[0].as_ref().is_err_and(|e| e.fatal),
+            "a truncated dump must not confirm the partial entry"
+        );
     }
 }

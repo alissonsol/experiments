@@ -6,8 +6,8 @@
 //! `config.xml` from the neutral model.
 
 use vop_contracts::pfrules::{
-    AliasKind, FilterRule, IpFamily, PortSpec, RdrRule, RuleAction, RuleEndpoint, RuleProto,
-    RuleSet,
+    AliasKind, FilterRule, IpFamily, OrderedRule, PortSpec, RdrRule, RouteToRule, RuleAction,
+    RuleEndpoint, RuleProto, RuleSet,
 };
 
 fn family(f: IpFamily) -> &'static str {
@@ -95,7 +95,25 @@ pub fn rdr_line(r: &RdrRule) -> String {
     )
 }
 
-/// The whole rule set as text: aliases, rdr, then filter rules in order.
+/// One policy-routing rule as text.
+pub fn route_to_line(r: &RouteToRule) -> String {
+    format!(
+        "pass in quick on {if_} {fam} proto {pr} from {src} to {dst}{dp} route-to ({gif} {gw})  # {descr}",
+        if_ = r.interface,
+        fam = family(r.family),
+        pr = proto(r.proto),
+        src = endpoint(&r.source),
+        dst = endpoint(&r.destination),
+        dp = port(&r.destination_port),
+        gif = r.gateway_interface,
+        gw = r.gateway,
+        descr = r.descr,
+    )
+}
+
+/// The whole rule set as text: aliases, rdr, then the filter section in pf
+/// evaluation order ([`RuleSet::ordered_filter`]: filter rules by group,
+/// route-to rules after [`vop_contracts::pfrules::ROUTE_TO_AFTER`]).
 pub fn render(set: &RuleSet) -> String {
     let mut out = String::new();
     for a in &set.aliases {
@@ -120,8 +138,11 @@ pub fn render(set: &RuleSet) -> String {
         out.push_str(&rdr_line(r));
         out.push('\n');
     }
-    for r in &set.filter {
-        out.push_str(&filter_line(r));
+    for r in set.ordered_filter() {
+        out.push_str(&match r {
+            OrderedRule::Filter(f) => filter_line(f),
+            OrderedRule::RouteTo(x) => route_to_line(x),
+        });
         out.push('\n');
     }
     for n in &set.outbound_nat {
@@ -177,6 +198,7 @@ mod tests {
                 source: "10.0.0.0/8".parse().expect("n"),
                 to_interface_address: true,
             }],
+            route_to: vec![],
         };
         let s = render(&set);
         assert!(s.contains("table <vop_x> host refresh 300s { a.example }"));

@@ -33,26 +33,27 @@ use crate::topology::FirewallTopology;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use vop_contracts::names;
 use vop_contracts::pfrules::{
-    AliasKind, AliasSpec, FilterRule, IpFamily, PortSpec, RdrRule, RuleAction, RuleEndpoint,
-    RuleGroup, RuleProto, RuleSet,
+    AliasKind, AliasSpec, FilterRule, IpFamily, LOOPBACK_IFACE, PortSpec, RdrRule, RouteToRule,
+    RuleAction, RuleEndpoint, RuleGroup, RuleProto, RuleSet,
 };
 use vop_domain::config::ProxyCfg;
 
 /// Active, probe-verified IPv4 client addresses.
-pub const ENROLLED4: &str = "vop_enrolled4";
+pub const ENROLLED4: &str = names::VOP_ENROLLED4;
 /// Active, probe-verified IPv6 client addresses.
-pub const ENROLLED6: &str = "vop_enrolled6";
+pub const ENROLLED6: &str = names::VOP_ENROLLED6;
 /// Addresses of clients with an armed enrollment probe.
-pub const PROBE_CLIENTS: &str = "vop_probe_clients";
+pub const PROBE_CLIENTS: &str = names::VOP_PROBE_CLIENTS;
 /// Fail-closed table (IPv4), filled by `vop-guestd` (design 13.2).
-pub const INSPECT_DOWN4: &str = "vop_inspect_down4";
+pub const INSPECT_DOWN4: &str = names::VOP_INSPECT_DOWN4;
 /// Fail-closed table (IPv6).
-pub const INSPECT_DOWN6: &str = "vop_inspect_down6";
+pub const INSPECT_DOWN6: &str = names::VOP_INSPECT_DOWN6;
 /// QUIC exception destinations.
-pub const QUIC_EXCEPT: &str = "vop_quic_except";
+pub const QUIC_EXCEPT: &str = names::VOP_QUIC_EXCEPT;
 /// Loopback interface used by the IPv6 route-to form.
-pub const LOOPBACK_IF: &str = "lo0";
+pub const LOOPBACK_IF: &str = LOOPBACK_IFACE;
 
 /// The tables whose members may be intercepted. Any interception rule
 /// sourced from something else violates PRX-006.
@@ -102,40 +103,6 @@ impl InterceptionParams {
             caps,
         }
     }
-}
-
-/// A policy-routing rule (`pass in quick on N route-to (lo0 ::1)`), which
-/// the shared rule model cannot express. Defined locally; see the crate
-/// README (open issue for the `vop-opnsense` renderer).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RouteToRule {
-    /// Description (`vop:` prefix).
-    pub descr: String,
-    /// Inbound interface key.
-    pub interface: String,
-    /// Family (always `Inet6` today).
-    pub family: IpFamily,
-    /// Protocol.
-    pub proto: RuleProto,
-    /// Source.
-    pub source: RuleEndpoint,
-    /// Destination.
-    pub destination: RuleEndpoint,
-    /// Destination port.
-    pub destination_port: PortSpec,
-    /// Route-to interface.
-    pub gateway_interface: String,
-    /// Route-to next hop.
-    pub gateway: IpAddr,
-}
-
-/// Interception output.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct InterceptionRules {
-    /// Aliases, rdr and filter rules.
-    pub rules: RuleSet,
-    /// Route-to rules (only with [`Ipv6InterceptForm::RouteToLoopback`]).
-    pub route_to: Vec<RouteToRule>,
 }
 
 fn alias(name: &str) -> RuleEndpoint {
@@ -264,11 +231,17 @@ fn block(
 /// Builds the interception rule set. The exclusion artifacts can only be
 /// built from an approved policy, so broad interception is impossible
 /// before the operator approves the exclusions (PRX-005).
+///
+/// With [`Ipv6InterceptForm::RouteToLoopback`] the IPv6 policy-routing
+/// rules are in [`RuleSet::route_to`] (shared
+/// [`vop_contracts::pfrules::RouteToRule`], rendered by `vop-opnsense`
+/// after the filter groups up to
+/// [`vop_contracts::pfrules::ROUTE_TO_AFTER`]).
 pub fn interception_rules(
     topo: &FirewallTopology,
     params: &InterceptionParams,
     exclusions: &ExclusionArtifacts,
-) -> Result<InterceptionRules, ProxyError> {
+) -> Result<RuleSet, ProxyError> {
     topo.validate()?;
     if params.http_port == 0 || params.https_port == 0 || params.http_port == params.https_port {
         return Err(ProxyError::InvalidValue {
@@ -276,9 +249,11 @@ pub fn interception_rules(
             reason: "invalid transparent ports".into(),
         });
     }
-    let mut out = InterceptionRules::default();
-    out.rules.aliases = table_aliases(&params.quic_exceptions);
-    out.rules.aliases.extend(exclusions.aliases());
+    let mut out = RuleSet {
+        aliases: table_aliases(&params.quic_exceptions),
+        ..RuleSet::default()
+    };
+    out.aliases.extend(exclusions.aliases());
     let lo4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let lo6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
     let ports = [(80u16, params.http_port), (443u16, params.https_port)];
@@ -287,7 +262,7 @@ pub fn interception_rules(
         let k = n.key.as_str();
         let net = &n.network;
         // Probe: narrow rdr, only to the gateway address on 443 (CERT-004).
-        out.rules.rdr.push(rdr(
+        out.rdr.push(rdr(
             format!("vop:prx:probe:{net}:inet"),
             k,
             IpFamily::Inet,
@@ -300,7 +275,7 @@ pub fn interception_rules(
             params.https_port,
         ));
         for (dport, tport) in ports {
-            out.rules.rdr.push(rdr(
+            out.rdr.push(rdr(
                 format!("vop:prx:rdr:{net}:inet:{dport}"),
                 k,
                 IpFamily::Inet,
@@ -313,7 +288,7 @@ pub fn interception_rules(
         }
         match params.caps.ipv6 {
             Ipv6InterceptForm::RdrLoopback => {
-                out.rules.rdr.push(rdr(
+                out.rdr.push(rdr(
                     format!("vop:prx:probe:{net}:inet6"),
                     k,
                     IpFamily::Inet6,
@@ -326,7 +301,7 @@ pub fn interception_rules(
                     params.https_port,
                 ));
                 for (dport, tport) in ports {
-                    out.rules.rdr.push(rdr(
+                    out.rdr.push(rdr(
                         format!("vop:prx:rdr:{net}:inet6:{dport}"),
                         k,
                         IpFamily::Inet6,
@@ -339,30 +314,20 @@ pub fn interception_rules(
                 }
             }
             Ipv6InterceptForm::RouteToLoopback => {
-                let route =
-                    |descr: String, src: RuleEndpoint, dst: RuleEndpoint, port: u16| RouteToRule {
-                        descr,
-                        interface: k.to_owned(),
-                        family: IpFamily::Inet6,
-                        proto: RuleProto::Tcp,
-                        source: src,
-                        destination: dst,
-                        destination_port: PortSpec::Port { port },
-                        gateway_interface: LOOPBACK_IF.into(),
-                        gateway: lo6,
-                    };
-                out.route_to.push(route(
-                    format!("vop:prx:probe:{net}:inet6:route-to"),
-                    alias(PROBE_CLIENTS),
+                out.route_to.push(RouteToRule::loopback6(
+                    &format!("vop:prx:probe:{net}:inet6:route-to"),
+                    k,
+                    PROBE_CLIENTS,
                     RuleEndpoint::InterfaceAddr {
                         interface: k.to_owned(),
                     },
                     443,
                 ));
                 for (dport, _) in ports {
-                    out.route_to.push(route(
-                        format!("vop:prx:rdr:{net}:inet6:{dport}:route-to"),
-                        alias(ENROLLED6),
+                    out.route_to.push(RouteToRule::loopback6(
+                        &format!("vop:prx:rdr:{net}:inet6:{dport}:route-to"),
+                        k,
+                        ENROLLED6,
                         not_alias(NOINSPECT_DST6),
                         dport,
                     ));
@@ -374,7 +339,7 @@ pub fn interception_rules(
             (IpFamily::Inet, INSPECT_DOWN4),
             (IpFamily::Inet6, INSPECT_DOWN6),
         ] {
-            out.rules.filter.push(block(
+            out.filter.push(block(
                 RuleGroup::FailurePolicy,
                 format!("vop:prx:inspect-down:{net}:{}", fam_tag(fam)),
                 k,
@@ -394,7 +359,7 @@ pub fn interception_rules(
         for (fam, table, target) in fams {
             let tag = fam_tag(fam);
             for (_, tport) in ports {
-                out.rules.filter.push(pass_to_squid(
+                out.filter.push(pass_to_squid(
                     format!("vop:prx:pass:{net}:{tag}:{tport}"),
                     k,
                     fam,
@@ -403,7 +368,7 @@ pub fn interception_rules(
                     tport,
                 ));
             }
-            out.rules.filter.push(pass_to_squid(
+            out.filter.push(pass_to_squid(
                 format!("vop:prx:pass:probe:{net}:{tag}"),
                 k,
                 fam,
@@ -415,7 +380,7 @@ pub fn interception_rules(
         if params.block_quic {
             for (fam, table) in [(IpFamily::Inet, ENROLLED4), (IpFamily::Inet6, ENROLLED6)] {
                 for port in [443u16, 80] {
-                    out.rules.filter.push(block(
+                    out.filter.push(block(
                         RuleGroup::Quic,
                         format!("vop:prx:quic:{net}:{}:{port}", fam_tag(fam)),
                         k,
@@ -431,7 +396,7 @@ pub fn interception_rules(
     }
     if params.caps.ipv6 == Ipv6InterceptForm::RouteToLoopback {
         // Traffic routed to lo0 is redirected to the Squid IPv6 listeners.
-        out.rules.rdr.push(rdr(
+        out.rdr.push(rdr(
             "vop:prx:probe:lo0:inet6".into(),
             LOOPBACK_IF,
             IpFamily::Inet6,
@@ -442,7 +407,7 @@ pub fn interception_rules(
             params.https_port,
         ));
         for (dport, tport) in ports {
-            out.rules.rdr.push(rdr(
+            out.rdr.push(rdr(
                 format!("vop:prx:rdr:lo0:inet6:{dport}"),
                 LOOPBACK_IF,
                 IpFamily::Inet6,
@@ -454,7 +419,7 @@ pub fn interception_rules(
             ));
         }
     }
-    out.rules.validate()?;
+    out.validate()?;
     check_invariants(&out)?;
     Ok(out)
 }
@@ -477,13 +442,13 @@ fn source_is_client_table(e: &RuleEndpoint) -> bool {
 /// * every QUIC block is sourced from an enrolled table;
 /// * every pass rule is sourced from a client table and only admits a
 ///   loopback Squid listener port that an rdr of the same table targets.
-pub fn check_invariants(r: &InterceptionRules) -> Result<(), ProxyError> {
+pub fn check_invariants(r: &RuleSet) -> Result<(), ProxyError> {
     let bad = |what: &str, descr: &str| {
         Err(ProxyError::Rule(vop_contracts::pfrules::RuleError::Descr(
             format!("{what}: {descr}"),
         )))
     };
-    for x in &r.rules.rdr {
+    for x in &r.rdr {
         if !source_is_client_table(&x.source) {
             return bad("rdr not sourced from a client table", &x.descr);
         }
@@ -500,7 +465,7 @@ pub fn check_invariants(r: &InterceptionRules) -> Result<(), ProxyError> {
             return bad("route-to not sourced from a client table", &x.descr);
         }
     }
-    for f in r.rules.filter.iter().filter(|f| f.group == RuleGroup::Quic) {
+    for f in r.filter.iter().filter(|f| f.group == RuleGroup::Quic) {
         if !matches!(&f.source, RuleEndpoint::Alias { name } if name == ENROLLED4 || name == ENROLLED6)
         {
             return bad("QUIC block not limited to enrolled clients", &f.descr);
@@ -508,12 +473,7 @@ pub fn check_invariants(r: &InterceptionRules) -> Result<(), ProxyError> {
     }
     // Pass rules: only client tables, only to a Squid listener on loopback
     // that some rdr of the same source table targets.
-    for f in r
-        .rules
-        .filter
-        .iter()
-        .filter(|f| f.action == RuleAction::Pass)
-    {
+    for f in r.filter.iter().filter(|f| f.action == RuleAction::Pass) {
         if !source_is_client_table(&f.source) {
             return bad("pass not sourced from a client table", &f.descr);
         }
@@ -523,8 +483,7 @@ pub fn check_invariants(r: &InterceptionRules) -> Result<(), ProxyError> {
             return bad("pass wider than a Squid listener", &f.descr);
         };
         let targeted = addr.is_loopback()
-            && r.rules
-                .rdr
+            && r.rdr
                 .iter()
                 .any(|x| x.source == f.source && x.target_port == *port);
         if !targeted {
@@ -570,11 +529,10 @@ pub(crate) mod tests {
         .expect("rules");
         assert!(r.route_to.is_empty());
         // 2 networks × (probe4 + 2 rdr4 + probe6 + 2 rdr6)
-        assert_eq!(r.rules.rdr.len(), 12);
-        assert!(r.rules.rdr.iter().all(|x| !x.associated_pass));
+        assert_eq!(r.rdr.len(), 12);
+        assert!(r.rdr.iter().all(|x| !x.associated_pass));
         // 2 networks × 2 families × (3129 + 3130 + probe 3130)
         let pass: Vec<&FilterRule> = r
-            .rules
             .filter
             .iter()
             .filter(|f| f.action == RuleAction::Pass)
@@ -590,29 +548,21 @@ pub(crate) mod tests {
         assert!(!pass.iter().any(|f| f.source == alias(PROBE_CLIENTS)
             && f.destination_port == PortSpec::Port { port: 3129 }));
         let quic = r
-            .rules
             .filter
             .iter()
             .filter(|f| f.group == RuleGroup::Quic)
             .count();
         assert_eq!(quic, 8);
         let down = r
-            .rules
             .filter
             .iter()
             .filter(|f| f.group == RuleGroup::FailurePolicy)
             .count();
         assert_eq!(down, 4);
-        let q = r
-            .rules
-            .aliases
-            .iter()
-            .find(|a| a.name == QUIC_EXCEPT)
-            .expect("q");
+        let q = r.aliases.iter().find(|a| a.name == QUIC_EXCEPT).expect("q");
         assert_eq!(q.content, vec!["192.0.2.0/24".to_owned()]);
         assert!(
-            r.rules
-                .aliases
+            r.aliases
                 .iter()
                 .filter(|a| a.kind == AliasKind::External)
                 .count()
@@ -631,8 +581,7 @@ pub(crate) mod tests {
         assert_eq!(r.route_to.len(), 6);
         // Only IPv4 pass rules; IPv6 passes are the route-to rules.
         assert!(
-            r.rules
-                .filter
+            r.filter
                 .iter()
                 .filter(|f| f.action == RuleAction::Pass)
                 .all(|f| f.family == IpFamily::Inet)
@@ -643,10 +592,9 @@ pub(crate) mod tests {
                 .all(|x| x.gateway == IpAddr::V6(Ipv6Addr::LOCALHOST)
                     && x.gateway_interface == "lo0")
         );
-        assert!(r.rules.rdr.iter().any(|x| x.interface == "lo0"));
+        assert!(r.rdr.iter().any(|x| x.interface == "lo0"));
         assert!(
-            !r.rules
-                .rdr
+            !r.rdr
                 .iter()
                 .any(|x| x.interface != "lo0" && x.family == IpFamily::Inet6)
         );
@@ -657,7 +605,7 @@ pub(crate) mod tests {
         let mut p = params(Ipv6InterceptForm::RdrLoopback);
         p.block_quic = false;
         let r = interception_rules(&topo(), &p, &artifacts()).expect("rules");
-        assert!(!r.rules.filter.iter().any(|f| f.group == RuleGroup::Quic));
+        assert!(!r.filter.iter().any(|f| f.group == RuleGroup::Quic));
         p.https_port = p.http_port;
         assert!(interception_rules(&topo(), &p, &artifacts()).is_err());
         let mut t = topo();
@@ -676,16 +624,15 @@ pub(crate) mod tests {
         )
         .expect("r");
         let mut r = good.clone();
-        r.rules.rdr[0].source = RuleEndpoint::InterfaceNet {
+        r.rdr[0].source = RuleEndpoint::InterfaceNet {
             interface: "lan".into(),
         };
         assert!(check_invariants(&r).is_err());
         let mut r = good.clone();
-        r.rules.rdr[0].destination = RuleEndpoint::Any;
+        r.rdr[0].destination = RuleEndpoint::Any;
         assert!(check_invariants(&r).is_err());
         let mut r = good.clone();
         let q = r
-            .rules
             .filter
             .iter_mut()
             .find(|f| f.group == RuleGroup::Quic)
@@ -701,29 +648,27 @@ pub(crate) mod tests {
         r.route_to[0].source = RuleEndpoint::Any;
         assert!(check_invariants(&r).is_err());
         let pass_idx = good
-            .rules
             .filter
             .iter()
             .position(|f| f.action == RuleAction::Pass)
             .expect("pass");
         let mut r = good.clone();
-        r.rules.filter[pass_idx].source = RuleEndpoint::Any;
+        r.filter[pass_idx].source = RuleEndpoint::Any;
         assert!(check_invariants(&r).is_err());
         let mut r = good.clone();
-        r.rules.filter[pass_idx].destination = RuleEndpoint::Any;
+        r.filter[pass_idx].destination = RuleEndpoint::Any;
         assert!(check_invariants(&r).is_err());
         let mut r = good.clone();
-        r.rules.filter[pass_idx].destination = RuleEndpoint::Addr {
+        r.filter[pass_idx].destination = RuleEndpoint::Addr {
             addr: "192.0.2.1".parse().expect("a"),
         };
         assert!(check_invariants(&r).is_err());
         let mut r = good.clone();
-        r.rules.filter[pass_idx].destination_port = PortSpec::Port { port: 22 };
+        r.filter[pass_idx].destination_port = PortSpec::Port { port: 22 };
         assert!(check_invariants(&r).is_err());
         // Probe clients may only pass to the HTTPS listener.
         let mut r = good.clone();
         let probe = r
-            .rules
             .filter
             .iter_mut()
             .find(|f| f.action == RuleAction::Pass && f.source == alias(PROBE_CLIENTS))

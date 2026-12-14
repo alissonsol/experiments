@@ -31,7 +31,7 @@ itself.
 |---|---|---|---|
 | `build.sh [--locked] [--skip-prereq] [--offline] [--skip-tests] [--no-native] [--jobs N] [--bazel] [--skeleton]` | Cargo/pnpm pipeline (default) or Bazel (`--bazel`); see design 3.3 and `./build.sh --help` | DEV-001, DEV-005 | 0, 64, 69, 70, 71, 75 |
 | `run.sh [--native \| --browser] [--skeleton] [-- ARGS]` | `dist/current/bin/vopnsensectl open-gui [--native\|--browser]` (design 3.4); warns for an untested build | DEV-006, APP-004 | 0, 64, 78; otherwise the `vopnsensectl` status |
-| `scripts/dev/check-tree.sh` | none: required files (design 23.1), specification checksum, shell syntax, executable flags | DEV-002 | 0, 1 (structure), 2 (syntax), 69 (`sha256sum` missing) |
+| `scripts/dev/check-tree.sh` | none: required files (design 23.1), specification checksum, shell syntax, executable flags | DEV-002 | 0, 64, 69 (`sha256sum` missing), 70 (any structural problem; all are reported) |
 | `scripts/bootstrap/install-build-prerequisites.sh --check \| --install` | `sudo apt-get install` for missing packages; user-scope rustup, cargo-llvm-cov, Bazelisk, Node.js, pnpm (checksums verified) | DEV-005, APP-002 | 0, 64, 69 |
 | `scripts/host/check-prerequisites.sh` | `vopnsensectl host check --json` (read-only) | PRE-001, PRE-002 | 0, 64, 69, 70, 78 |
 | `scripts/host/install-prerequisites.sh` | `vopnsensectl host install-prereqs` (controller approval, else pkexec) | PRE-002 | 0, 64, 69, 70, 77, 78 |
@@ -48,7 +48,7 @@ itself.
 | `scripts/qualification/run-performance.sh` | `vop-qual performance ...` | PERF, QUAL, spec section 18 | 0, 64, 69, 70, 77, 78 |
 | `scripts/qualification/run-soak.sh` | `vop-qual soak ...` | REL-001–003 | 0, 64, 69, 70, 77, 78 |
 | `scripts/client/Install-vOPNsenseCA.ps1`, `Remove-vOPNsenseCA.ps1` | Windows certificate store (design 16.3); Pester tests in `scripts/client/tests/` run by `build.sh` when `pwsh` and Pester 5 are present | CERT-003–005 | see `scripts/client/README.md` |
-| `packaging/libexec/vopnsense-install` | the pkexec installer (design 4.3); see `packaging/README.md` | APP-002, APP-005, DAT-001, DAT-003 | 0, 64, 69, 70, 77, 78 |
+| `packaging/libexec/vopnsense-install` | the pkexec installer (design 4.3; the first install is authorized by polkit's generic `org.freedesktop.policykit.exec` action, see the deviations in `packaging/README.md`) | APP-002, APP-005, DAT-001, DAT-003 | 0, 64, 69, 70, 77, 78 |
 
 The qualification runners refuse to run (exit 77) without
 `--authorized-test-environment`, and (exit 78) without `--env FILE`, when the
@@ -64,12 +64,12 @@ never reported as Pass.
 | `scripts/lib/common.sh` | Shared helpers sourced by the wrappers: `vop_find_ctl`, `vop_ctl`, `vop_map_status`, `vop_pkexec_status`, `vop_qual_run` |
 | `scripts/tests/run-shell-tests.sh [REGEX]` | Plain bash (no bats) TAP runner for `scripts/tests/*_test.sh`; run by `build.sh` (step "shell tests"). Hermetic: no root, no network, temporary directories only |
 | `scripts/tests/lib.sh` | Assertions and fixtures (`assert_rc`, `fake_cmd`, `make_release`, `fake_tree`) |
-| `scripts/tests/build_test.sh` | `build.sh` options and exit codes, step bookkeeping and summary, `final_status`, prerequisites and tree steps, lock-error detection, vitest gate, manifest, release assembly verified by the installer, promotion and retention |
+| `scripts/tests/build_test.sh` | `build.sh` options and exit codes, step bookkeeping and summary, `final_status`, prerequisites and tree steps, lock-error detection, vitest gate (json-summary reporter requested, a missing or low summary fails), native build with `tauri/custom-protocol`, FreeBSD sysroot sources (caller-provided, verified local `base.txz`, mismatch refused), manifest, release assembly verified by the installer, promotion and retention |
 | `scripts/tests/run_test.sh` | `run.sh` options, exit 78, delegation, untested warning, `--skeleton` |
 | `scripts/tests/wrappers_test.sh` | argv forwarding and exit-code mapping of every `scripts/{ops,host,qualification}` wrapper, the `vopnsensectl` lookup order and the qualification refusals |
-| `scripts/tests/install_test.sh` | `vopnsense-install` refusal without pkexec, manifest verification, `--dry-run --root` install, reinstall, upgrade handoff, untested builds, uninstall with and without the network guard |
+| `scripts/tests/install_test.sh` | `vopnsense-install` refusal without pkexec, manifest verification, `--dry-run --root` install, reinstall (same-id copy kept, reuse of `install.toml.removed`), upgrade handoff, untested builds, `current`/`install.toml` switched last, runtime root not in the project tree and taken over race-free (operator-owned root, symlink refused), uninstall with and without the network guard |
 | `scripts/tests/packaging_test.sh` | Unit, socket, sysusers, tmpfiles, polkit and desktop contents; `systemd-analyze verify`, `desktop-file-validate`, `xmllint` when installed |
-| `scripts/tests/check_tree_test.sh` | `check-tree.sh` on a scratch tree: pass, missing file, changed specification, executable flags, syntax error |
+| `scripts/tests/check_tree_test.sh` | `check-tree.sh` on a scratch tree: pass, missing file, changed specification, executable flags, syntax error, all problems reported (exit 70), usage; plus the real repository: no script check fails and every tracked script is (or is about to be committed as) 100755 |
 | `bazel/tests/*_test.sh` | Bazel `sh_test`s of the build tooling (prerequisite checksum, file modes, tar layout) |
 
 Never interpret the structural check or the automated tests as AT-01 or as

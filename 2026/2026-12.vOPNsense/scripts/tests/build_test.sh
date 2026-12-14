@@ -181,6 +181,80 @@ test_vitest_coverage_gate() {
   local msg
   if msg="$(check_vitest_summaries)"; then fail "89.99% must fail"; fi
   assert_contains "$msg" "ui/shared/coverage/coverage-summary.json=89.99%"
+  # No summary at all is a failure, not a silent pass.
+  rm -f "$P/ui/web/coverage/coverage-summary.json" "$P/ui/shared/coverage/coverage-summary.json"
+  if msg="$(check_vitest_summaries)"; then fail "a missing summary must fail"; fi
+  assert_contains "$msg" "no coverage-summary.json produced"
+  # An unreadable summary is a failure too.
+  printf '{"total": {}}\n' > "$P/ui/web/coverage/coverage-summary.json"
+  if msg="$(check_vitest_summaries)"; then fail "an unreadable summary must fail"; fi
+  assert_contains "$msg" "unreadable"
+}
+
+# fake_pnpm: pnpm on PATH that logs its argv; `run coverage` writes the
+# summary only when the json-summary reporter was requested.
+fake_pnpm() {
+  local bin="$TEST_TMP/bin"
+  mkdir -p "$bin"
+  cat > "$bin/pnpm" <<FAKE
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$bin/pnpm.log"
+if [[ " \$* " == *" run coverage "* && " \$* " == *" --coverage.reporter=json-summary "* ]]; then
+  mkdir -p "$P/ui/web/coverage"
+  printf '{"total": {"lines": {"total": 10, "covered": 10, "skipped": 0, "pct": ${1:-100}}}}\n' \
+    > "$P/ui/web/coverage/coverage-summary.json"
+fi
+exit 0
+FAKE
+  chmod 0755 "$bin/pnpm"
+  PATH="$bin:$PATH"
+}
+
+test_ui_step_requests_json_summary_and_gates_on_it() {
+  load_build
+  cp "$PROJECT/package.json" "$P/"
+  fake_pnpm 97.5
+  # A stale summary from an earlier run must not count.
+  mkdir -p "$P/ui/shared/coverage"
+  printf '{"total": {"lines": {"total": 10, "covered": 1, "skipped": 0, "pct": 10}}}\n' \
+    > "$P/ui/shared/coverage/coverage-summary.json"
+  step_ui >/dev/null 2>&1
+  assert_line "$TEST_TMP/bin/pnpm.log" \
+    "-C $P run coverage --coverage.reporter=json-summary --coverage.reporter=text-summary"
+  assert_no_path "$P/ui/shared/coverage/coverage-summary.json"
+  local i found=0
+  for i in "${!STEP_NAMES[@]}"; do
+    if [[ "${STEP_NAMES[$i]}" == "ui test + coverage"* ]]; then
+      found=1
+      assert_eq "${STEP_RESULTS[$i]}" "PASS (lines 97.5%)" "ui coverage"
+    fi
+  done
+  assert_eq "$found" "1" "ui coverage step recorded"
+  assert_eq "$TEST_FAILED" "0" "no test failure"
+}
+
+test_ui_step_fails_below_threshold() {
+  load_build
+  cp "$PROJECT/package.json" "$P/"
+  fake_pnpm 89.5
+  step_ui >/dev/null 2>&1
+  assert_eq "$TEST_FAILED" "1" "coverage gate failed"
+}
+
+test_native_build_enables_custom_protocol() {
+  load_build
+  local bin="$TEST_TMP/bin"
+  fake_cmd "$bin/cargo" 0
+  fake_cmd "$bin/pkg-config" 0
+  PATH="$bin:$PATH"
+  mkdir -p "$P/ui/native"
+  printf '{}\n' > "$P/ui/native/tauri.conf.json"
+  setup_cargo
+  step_native >/dev/null 2>&1
+  assert_eq "${STEP_RESULTS[-1]}" "PASS" "native"
+  assert_eq "$NATIVE_BUILT" "1" "native built"
+  assert_line "$bin/cargo.log" \
+    "build --manifest-path $P/Cargo.toml --locked --release -p vopnsense-native --features tauri/custom-protocol"
 }
 
 test_write_manifest_lists_every_file_sorted() {
@@ -303,4 +377,87 @@ test_shell_files_cover_every_script() {
   assert_contains "$files" "$P/packaging/libexec/vopnsense-install"
   assert_contains "$files" "$P/build.sh"
   assert_contains "$files" "$P/run.sh"
+}
+
+# mk_base_txz DIR: a tiny base.txz with the sysroot layout; prints its sha256.
+mk_base_txz() {
+  local d="$1"
+  mkdir -p "$d/src/lib" "$d/src/usr/lib" "$d/src/usr/include"
+  printf 'crt\n' > "$d/src/usr/lib/crt1.o"
+  printf 'libc\n' > "$d/src/lib/libc.so.7"
+  printf 'h\n' > "$d/src/usr/include/stdio.h"
+  tar -C "$d/src" -cJf "$d/base.txz" ./lib ./usr/lib ./usr/include
+  sha256sum -- "$d/base.txz" | cut -d' ' -f1
+}
+
+# pin_base_txz SHA: point the scratch project's version record at SHA.
+pin_base_txz() {
+  sed -i "s/^FREEBSD_BASE_TXZ_SHA256 = .*/FREEBSD_BASE_TXZ_SHA256 = \"$1\"/" "$P/bazel/dependencies/versions.bzl"
+}
+
+test_sysroot_uses_caller_provided_sysroot() {
+  XDG_CACHE_HOME="$TEST_TMP/xdg"
+  load_build
+  local sr="$TEST_TMP/sr"
+  mkdir -p "$sr/usr/lib"
+  : > "$sr/usr/lib/crt1.o"
+  VOP_FREEBSD_SYSROOT="$sr"
+  DEV_CACHE_BASE_TXZ="$TEST_TMP/none"
+  VOP_FREEBSD_BASE_TXZ=""
+  step_sysroot 2>/dev/null
+  assert_eq "$SYSROOT_OK" "1" "sysroot ok"
+  assert_contains "${STEP_RESULTS[-1]}" "caller-provided VOP_FREEBSD_SYSROOT"
+  assert_eq "$VOP_FREEBSD_SYSROOT" "$sr" "sysroot kept"
+  assert_no_path "$TEST_TMP/xdg/vopnsense"
+}
+
+test_sysroot_extracts_verified_local_base_txz() {
+  XDG_CACHE_HOME="$TEST_TMP/xdg"
+  load_build
+  local sha
+  sha="$(mk_base_txz "$TEST_TMP/b")"
+  pin_base_txz "$sha"
+  unset VOP_FREEBSD_SYSROOT
+  VOP_FREEBSD_BASE_TXZ=""
+  DEV_CACHE_BASE_TXZ="$TEST_TMP/b/base.txz"
+  OFFLINE=1
+  step_sysroot 2>/dev/null
+  assert_eq "$SYSROOT_OK" "1" "sysroot ok"
+  assert_contains "${STEP_RESULTS[-1]}" "sha256 verified"
+  assert_file "$VOP_FREEBSD_SYSROOT/usr/lib/crt1.o"
+  assert_file "$VOP_FREEBSD_SYSROOT/usr/include/stdio.h"
+  assert_eq "$(cat "$VOP_FREEBSD_SYSROOT/.sha256")" "$sha" "recorded sha"
+  # Second run reuses the cached extraction (no source needed any more).
+  DEV_CACHE_BASE_TXZ="$TEST_TMP/none"
+  SYSROOT_OK=0
+  step_sysroot 2>/dev/null
+  assert_eq "$SYSROOT_OK" "1" "cached sysroot ok"
+}
+
+test_sysroot_rejects_mismatching_base_txz() {
+  XDG_CACHE_HOME="$TEST_TMP/xdg"
+  load_build
+  mk_base_txz "$TEST_TMP/b" >/dev/null
+  pin_base_txz "$(printf '0%.0s' {1..64})"
+  unset VOP_FREEBSD_SYSROOT
+  VOP_FREEBSD_BASE_TXZ="$TEST_TMP/b/base.txz"
+  DEV_CACHE_BASE_TXZ="$TEST_TMP/none"
+  OFFLINE=1
+  local err
+  err="$(step_sysroot 2>&1 >/dev/null)"
+  assert_contains "$err" "SHA-256 differs"
+  step_sysroot 2>/dev/null
+  assert_eq "$SYSROOT_OK" "0" "sysroot not ok"
+  assert_eq "$BUILD_FAILED" "1" "build failure"
+  assert_contains "${STEP_RESULTS[-1]}" "base.txz not cached; --offline"
+  assert_no_path "$TEST_TMP/xdg/vopnsense/freebsd-15.2-RELEASE-amd64/sysroot"
+}
+
+test_guest_build_fails_without_sysroot() {
+  XDG_CACHE_HOME="$TEST_TMP/xdg"
+  load_build
+  SYSROOT_OK=0
+  step_guest_build 2>/dev/null
+  assert_eq "$BUILD_FAILED" "1" "build failure"
+  assert_contains "${STEP_RESULTS[-1]}" "no FreeBSD sysroot"
 }

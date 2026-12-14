@@ -4,8 +4,8 @@
 //!
 //! * in-guest inspection outage, VM alive: every enrolled client address is
 //!   put into `vop_inspect_down4` / `vop_inspect_down6` (pre-installed quick
-//!   block rule); guestd kills the pf states of added entries, so neither
-//!   new nor existing flows of enrolled clients forward until inspection
+//!   block rule); recovery then kills the pf states of the added entries
+//!   (guestd `POST /v1/pf/kill-states`), so neither new nor existing flows of enrolled clients forward until inspection
 //!   recovers. Direct (non-enrolled) clients are independently protected
 //!   and keep working. A network IPS outage (IPS mode) gates all routed
 //!   traffic, so every *protected network prefix* is blocked instead

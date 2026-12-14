@@ -12,6 +12,8 @@ import { h } from '../../dom';
 import { fmtBool, fmtBytes, fmtCount, fmtDuration, fmtMbps, fmtTs, humanize } from '../../format';
 import type {
   AvLimits,
+  AvLimitsProvenance,
+  LimitProvenance,
   ConfigFormat,
   FailOpenDisclosure,
   FailurePolicy,
@@ -19,19 +21,12 @@ import type {
   WanMode,
 } from '../../generated/index';
 import { resource } from '../../store/resource';
-import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
+import { grid, kv, loaded, panel, toolbar, type ViewContext } from '../../view';
+import { CONFIRM, MIN_PASSPHRASE_LEN } from '../../confirmations';
 import { configPage, type ConfigPageOptions } from './page';
 
 /** Typed confirmation phrases of destructive operations (CFG-002). */
-export const PHRASES = Object.freeze({
-  purge: 'PURGE',
-  forceStop: 'FORCE STOP',
-  restore: 'RESTORE',
-  deactivate: 'DEACTIVATE',
-  compromised: 'COMPROMISED',
-  update: 'UPDATE',
-  failOpen: 'FAIL OPEN',
-});
+export const PHRASES = CONFIRM;
 
 const f = (path: string, label: string, kind: FieldDef['kind'], extra: Partial<FieldDef> = {}): FieldDef => ({ path, label, kind, ...extra });
 
@@ -277,6 +272,29 @@ function caExtras(ctx: ViewContext): HTMLElement {
   );
 }
 
+/** How an effective limit was established (AV-002). */
+export function provenanceText(p: LimitProvenance | undefined): string | null {
+  if (p === undefined) return null;
+  switch (p.kind) {
+    case 'probed':
+      return `probed ${fmtTs(p.at) ?? ''}`.trim();
+    case 'configured':
+      return 'configured (not probed)';
+    case 'unverified':
+      return 'unverified';
+  }
+}
+
+const LIMIT_KEYS: readonly (keyof AvLimits & keyof AvLimitsProvenance)[] = [
+  'stream_max_length',
+  'max_scan_size',
+  'max_file_size',
+  'max_recursion',
+  'max_files',
+  'max_embedded_pe',
+  'max_scan_time_ms',
+];
+
 function limitsRows(l: AvLimits): [string, string | null][] {
   return [
     ['Stream max length', fmtBytes(l.stream_max_length)],
@@ -325,13 +343,22 @@ function antivirusExtras(ctx: ViewContext): HTMLElement {
       const eff = r.effective ? limitsRows(r.effective) : null;
       return [
         grid(
-          ['Limit', 'Configured', 'Effective (verified)'],
-          limitsRows(r.configured).map(([k, v], i) => [k, val(v), val(eff ? (eff[i]?.[1] ?? null) : null, 'not verified')]),
+          ['Limit', 'Configured', 'Effective (verified)', 'Provenance'],
+          limitsRows(r.configured).map(([k, v], i) => {
+            const key = LIMIT_KEYS[i];
+            return [
+              k,
+              val(v),
+              val(eff ? (eff[i]?.[1] ?? null) : null, 'not verified'),
+              val(r.provenance && key ? provenanceText(r.provenance[key]) : null, 'no provenance reported'),
+            ];
+          }),
           'Antivirus limits',
         ),
         kv([
           ['Verified', val(fmtTs(r.verified_at), 'never verified')],
           ['Memory budget', val(fmtBytes(r.budget))],
+          ['Supported formats', val(r.supported_formats.length ? r.supported_formats.join(', ') : null, 'not reported by the scanner')],
         ]),
         r.mismatches.length ? h('ul', { class: 'warnings' }, r.mismatches.map((m) => h('li', null, m))) : null,
       ];
@@ -438,7 +465,7 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
           const r = await formDialog({
             title: 'Create backup',
             fields: [
-              { name: 'passphrase', label: 'Passphrase (optional, encrypts secrets)', type: 'password' },
+              { name: 'passphrase', label: `Passphrase (optional, encrypts secrets; at least ${MIN_PASSPHRASE_LEN} characters)`, type: 'password', minLength: MIN_PASSPHRASE_LEN },
               { name: 'note', label: 'Note' },
             ],
           });
@@ -472,7 +499,7 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
           label: 'Protected export (with secrets)',
           notify: ctx.notify,
           run: async () => {
-            const r = await formDialog({ title: 'Protected export', fields: [{ name: 'passphrase', label: 'Passphrase', type: 'password', required: true }] });
+            const r = await formDialog({ title: 'Protected export', fields: [{ name: 'passphrase', label: `Passphrase (at least ${MIN_PASSPHRASE_LEN} characters)`, type: 'password', required: true, minLength: MIN_PASSPHRASE_LEN }] });
             if (!r) return null;
             return ctx.api.protectedExport({ format: 'toml', passphrase: r['passphrase'] ?? '' });
           },

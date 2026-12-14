@@ -17,6 +17,7 @@ mod hostnet;
 mod nft;
 mod release;
 mod runtime_root;
+mod status;
 mod system;
 
 use crate::allowlist::check_argv;
@@ -109,6 +110,14 @@ impl OpContext {
         }
     }
 
+    /// Runs `spec` after the argv guard and returns its output whatever the
+    /// exit status (for read-only probes whose status is the answer);
+    /// `None` when the program could not be run.
+    pub(crate) async fn probe(&self, spec: CommandSpec) -> Option<CommandOutput> {
+        check_argv(spec.program, &spec.args, &[]).ok()?;
+        self.exec.run(&spec).await.ok()
+    }
+
     /// Runs `spec`; failures become warnings.
     pub(crate) async fn run_tolerant(
         &self,
@@ -194,9 +203,11 @@ impl OpContext {
             PrivOp::InstallRelease { release_id } => release::install(self, release_id).await,
             PrivOp::UninstallService { keep_data } => release::uninstall(self, *keep_data).await,
             PrivOp::SetSysctl { key, value } => system::set_sysctl(self, key, value).await,
-            PrivOp::ShutdownForeignVm { kind, id, uri, owner } => {
-                foreign_vm::shutdown(self, *kind, id, uri.as_deref(), owner.as_deref()).await
+            PrivOp::ShutdownForeignVm { kind, id, uri, owner, project } => {
+                foreign_vm::shutdown(self, *kind, id, uri.as_deref(), owner.as_deref(), project.as_deref()).await
             }
+            PrivOp::HostForwardingStatus => status::forwarding_status(self).await,
+            PrivOp::FallbackVerify => status::fallback_verify(self).await,
             PrivOp::ReadJournal { since } => {
                 let entries = self
                     .journal

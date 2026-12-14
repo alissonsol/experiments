@@ -27,9 +27,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use vop_contracts::guest::{AliasUpdate, ConfigctlAction, validate_alias_name};
+use vop_contracts::guest::{AliasUpdate, ConfigctlAction, PfKillStates, PfKillStatesResult, validate_alias_name};
 
-/// Tables whose added entries get their states killed (fail-closed).
+/// Tables whose added entries get their states killed (fail-closed). The
+/// literals equal `vop_contracts::names::VOP_INSPECT_DOWN4/6` (checked by a
+/// test here) and are cross-checked verbatim by `vop-recovery`.
 pub const KILL_ON_ADD: [&str; 2] = ["vop_inspect_down4", "vop_inspect_down6"];
 /// Timeout of pfctl calls.
 pub const PFCTL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -175,6 +177,30 @@ impl PfTables {
             }
         }
         total
+    }
+
+    /// `POST /v1/pf/kill-states`: kills the states of every source in
+    /// `req.addrs` (`pfctl -k <entry>` each, fixed argv). Every entry is
+    /// attempted; any `pfctl` failure makes the request fail after the
+    /// others ran, so the controller can retry.
+    pub async fn kill_states_checked(&self, req: &PfKillStates) -> Result<PfKillStatesResult, GuestdError> {
+        req.validate()?;
+        let mut killed = 0;
+        let mut failures = Vec::new();
+        for e in &req.addrs {
+            let target = pf_entry(e);
+            match self.pfctl(&["-k", &target], None).await {
+                Ok(out) if out.success() => killed += parse_killed(&format!("{}\n{}", out.stdout, out.stderr)),
+                Ok(out) => failures.push(format!("{target}: {}", out.detail())),
+                Err(err) => failures.push(format!("{target}: {err}")),
+            }
+        }
+        tracing::info!(entries = req.addrs.len(), killed, failed = failures.len(), "pf states killed");
+        if failures.is_empty() {
+            Ok(PfKillStatesResult { killed })
+        } else {
+            Err(GuestdError::Command { program: "pfctl -k".into(), detail: failures.join("; ") })
+        }
     }
 
     fn persist_path(&self, table: &str) -> PathBuf {
@@ -462,5 +488,29 @@ mod tests {
         e.t.set_transient("vop_probe_clients", &[net("192.168.1.9/32")]).await.expect("transient");
         assert_eq!(snapshot(&e).tables.len(), 3);
         assert!(format!("{:?}", e.t).contains("pfctl"));
+    }
+
+    #[tokio::test]
+    async fn kill_states_endpoint() {
+        assert_eq!(KILL_ON_ADD, [vop_contracts::names::VOP_INSPECT_DOWN4, vop_contracts::names::VOP_INSPECT_DOWN6]);
+        let e = env();
+        e.runner.on(&[PF, "-k"], CmdOutput::ok("killed 2 states from 1 sources and 0 destinations\n"));
+        let req = PfKillStates { addrs: vec![net("192.168.1.10/32"), net("10.20.0.0/16"), net("fd00:1::/64")] };
+        let r = e.t.kill_states_checked(&req).await.expect("kill");
+        assert_eq!(r.killed, 6);
+        let lines = e.runner.call_lines();
+        for want in ["-k 192.168.1.10", "-k 10.20.0.0/16", "-k fd00:1::/64"] {
+            assert!(lines.contains(&format!("{PF} {want}")), "{want}: {lines:?}");
+        }
+        // Validation happens before any pfctl call.
+        e.runner.clear_calls();
+        let all = PfKillStates { addrs: vec![net("0.0.0.0/0")] };
+        assert!(matches!(e.t.kill_states_checked(&all).await, Err(GuestdError::Contract(_))));
+        assert!(e.runner.calls().is_empty());
+        // One failing entry fails the request after every entry ran.
+        e.runner.on(&[PF, "-k", "10.20.0.0/16"], CmdOutput::failed(1, "pfctl: invalid address"));
+        let err = e.t.kill_states_checked(&req).await.expect_err("failure");
+        assert!(err.to_string().contains("10.20.0.0/16"), "{err}");
+        assert_eq!(e.runner.calls().len(), 3);
     }
 }

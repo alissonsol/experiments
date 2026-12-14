@@ -6,8 +6,17 @@
 # environment file must declare (`[[action]] id = "soak.…"`, a fixed argv on
 # a declared endpoint). Load actions run for the whole window from their
 # start offset and must exit 0 when the window ends (exit 4 = blocked).
+# A load that exits more than 60 s before the window ends fails the soak:
+# its traffic type was not exercised throughout (REL-001).
 # Missing actions block the soak; nothing here is ever reported as passed
 # unless it was executed and observed.
+#
+# Besides the samples, vop-qual reads the history of the window at every
+# sample (GET /events since the start cursor for state/alarm/operation
+# events, GET /alarms including cleared alarms, GET /failure/events, and
+# GET /operations at the end). Any termination or restart, any critical
+# alarm raised in the window and any failed operation fails the soak, even
+# if recovery succeeded before the next sample (REL-002).
 
 schema = "vop-qual/soak-mix/v1"
 
@@ -73,12 +82,24 @@ rate = "50 DNS queries/s; a DHCPv4/DHCPv6 renew every 5 minutes on two VLANs"
 description = "Gateway services under sustained use"
 
 # --- Events ----------------------------------------------------------------
+#
+# An event's grace window excuses only what the event declares:
+#   expected_states            states the event is expected to cause
+#   expected_alarm_codes       alarm code prefixes it is expected to raise
+#   expected_failed_operations operation kind prefixes it may fail by design
+# Controller or history unavailability, terminations/restarts, other
+# critical alarms and the error state are never excused. A grace window
+# without expectations (or expectations without a window) is rejected.
 
 [[event]]
 action = "soak.ids-to-ips"
 at_secs = 43200
 grace_secs = 300
 description = "Approved IDS to IPS mode change at hour 12 (configuration transaction through the API)"
+# The configuration transaction shows the applying states while Suricata
+# is reconfigured. Add "degraded" here only with a recorded justification:
+# it would also excuse unrelated capability losses in the window.
+expected_states = ["provisioning", "maintenance"]
 
 [[event]]
 action = "soak.evidence-checkpoint"

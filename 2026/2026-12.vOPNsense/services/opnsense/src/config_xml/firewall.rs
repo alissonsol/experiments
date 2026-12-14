@@ -6,7 +6,7 @@
 //! * `OPNsense/Firewall/Alias` from [`AliasSpec`]s (`external` aliases are
 //!   pf tables that `vop-guestd` fills with `pfctl -T replace`);
 //! * `filter/rule`: every vOPNsense rule is rendered as a *floating* rule,
-//!   in [`RuleGroup`] order and then producer order, so pf evaluates them
+//!   in `RuleGroup` order and then producer order, so pf evaluates them
 //!   exactly in that order before any operator rule; interface-bound rules
 //!   keep `direction in` on their interfaces, empty interface lists apply
 //!   to all interfaces in both directions. `quick` is preserved: a quick
@@ -16,18 +16,18 @@
 //! * `nat/rule` (rdr / port forwards; `associated-rule-id = pass` adds the
 //!   pass for port forwards);
 //! * `nat/outbound` in hybrid mode;
-//! * policy-routing rules ([`RouteToRule`], `pass in quick on <if>
-//!   route-to (lo0 ::1)`, the IPv6 interception form
-//!   `RouteToLoopback`, design 15.2 **[FG-04]**), which the neutral rule
-//!   model cannot express. They are rendered right after the
-//!   [`RuleGroup::Quic`] group (after the fail-closed blocks, before
-//!   inter-VLAN isolation) as inbound pass rules on their protected
+//! * policy-routing rules (`RuleSet::route_to`, [`RouteToRule`], `pass in
+//!   quick on <if> route-to (lo0 ::1)`, the IPv6 interception form
+//!   `RouteToLoopback`, design 15.2 **[FG-04]**). They are placed by
+//!   `RuleSet::ordered_filter` right after the `RuleGroup::Quic` group
+//!   (after the fail-closed blocks, before inter-VLAN isolation) and
+//!   rendered as floating inbound quick pass rules on their protected
 //!   interface, with `<gateway>` naming a gateway item
 //!   ([`route_to_gateway_name`]) that `interfaces::render` adds to the
 //!   `gateways` section.
 //!
 //! Infrastructure pass rules to the loopback listeners (destination
-//! `127.0.0.1` / `::1`, [`RuleGroup::Infrastructure`]) need no special
+//! `127.0.0.1` / `::1`, `RuleGroup::Infrastructure`) need no special
 //! form: they are ordinary interface-bound rules and render as
 //! `direction in` on the protected interface with an `<address>`
 //! destination.
@@ -38,70 +38,19 @@
 //! following ones ([`item_keys`]).
 
 use super::xml::El;
-use super::{invalid, stable_uuid, RenderContext, RenderError};
-use serde::{Deserialize, Serialize};
+use super::{invalid, stable_uuid, InterfaceMap, RenderContext, RenderError};
 use std::net::IpAddr;
 use vop_contracts::pfrules::{
-    AliasKind, AliasSpec, FilterRule, IpFamily, OutboundNatRule, PortSpec, RdrRule, RuleAction, RuleEndpoint, RuleGroup, RuleProto, VOP_DESCR_PREFIX,
+    AliasKind, AliasSpec, FilterRule, IpFamily, OrderedRule, OutboundNatRule, PortSpec, RdrRule, RuleAction, RuleEndpoint, RuleProto,
 };
 
-/// A policy-routing pass rule: `pass in quick on <interface> route-to
-/// (<gateway_interface> <gateway>)`. Field names and serde form match
-/// `vop_proxy::interception::RouteToRule`, so the controller can pass the
-/// proxy's rules through JSON or a field-by-field copy.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RouteToRule {
-    /// Description (`vop:` prefix).
-    pub descr: String,
-    /// Inbound (protected) interface key.
-    pub interface: String,
-    /// Family; must match the gateway address family.
-    pub family: IpFamily,
-    /// Protocol.
-    pub proto: RuleProto,
-    /// Source.
-    pub source: RuleEndpoint,
-    /// Destination.
-    pub destination: RuleEndpoint,
-    /// Destination port.
-    pub destination_port: PortSpec,
-    /// Route-to interface (OPNsense key, e.g. `lo0`).
-    pub gateway_interface: String,
-    /// Route-to next hop.
-    pub gateway: IpAddr,
-}
+/// Policy-routing rule (`vop_contracts::pfrules::RouteToRule`), carried in
+/// [`vop_contracts::pfrules::RuleSet::route_to`].
+pub use vop_contracts::pfrules::RouteToRule;
 
-fn key_ok(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-impl RouteToRule {
-    /// Checks the description, interface keys and that the family matches
-    /// the next hop.
-    pub fn validate(&self) -> Result<(), RenderError> {
-        if !self.descr.starts_with(VOP_DESCR_PREFIX) || self.descr.chars().any(char::is_control) {
-            return Err(invalid("route_to.descr", format!("{:?} must start with {VOP_DESCR_PREFIX} and have no control characters", self.descr)));
-        }
-        for k in [&self.interface, &self.gateway_interface] {
-            if !key_ok(k) {
-                return Err(invalid("route_to.interface", format!("invalid interface key {k:?}")));
-            }
-        }
-        let fam_ok = match self.family {
-            IpFamily::Inet => self.gateway.is_ipv4(),
-            IpFamily::Inet6 => self.gateway.is_ipv6(),
-            IpFamily::Inet46 => false,
-        };
-        if !fam_ok {
-            return Err(invalid("route_to.family", format!("family {:?} does not match next hop {}", self.family, self.gateway)));
-        }
-        Ok(())
-    }
-
-    /// Name of the gateway item this rule routes to.
-    pub fn gateway_name(&self) -> String {
-        route_to_gateway_name(&self.gateway_interface, &self.gateway)
-    }
+/// Name of the gateway item a route-to rule routes to.
+pub fn gateway_name(r: &RouteToRule) -> String {
+    route_to_gateway_name(&r.gateway_interface, &r.gateway)
 }
 
 /// Gateway item name for a route-to next hop: `VOP_RT_<IF>_<4|6>`, e.g.
@@ -221,29 +170,14 @@ fn route_to_rule(r: &RouteToRule, key: &str) -> El {
         .opt("protocol", proto(r.proto))
         .child(endpoint("source", &r.source, &PortSpec::Any))
         .child(endpoint("destination", &r.destination, &r.destination_port))
-        .text("gateway", r.gateway_name())
+        .text("gateway", gateway_name(r))
         .text("descr", r.descr.as_str())
 }
 
-/// One rendered filter item, in pf order.
-enum FilterItem<'a> {
-    Rule(&'a FilterRule),
-    RouteTo(&'a RouteToRule),
-}
-
-impl FilterItem<'_> {
-    fn descr(&self) -> &str {
-        match self {
-            FilterItem::Rule(r) => &r.descr,
-            FilterItem::RouteTo(r) => &r.descr,
-        }
-    }
-
-    fn render(&self, key: &str) -> El {
-        match self {
-            FilterItem::Rule(r) => filter_rule(r, key),
-            FilterItem::RouteTo(r) => route_to_rule(r, key),
-        }
+fn ordered_item(item: &OrderedRule<'_>, key: &str) -> El {
+    match item {
+        OrderedRule::Filter(r) => filter_rule(r, key),
+        OrderedRule::RouteTo(r) => route_to_rule(r, key),
     }
 }
 
@@ -292,26 +226,50 @@ fn alias(a: &AliasSpec) -> El {
         .text("description", a.descr.as_str())
 }
 
+/// True if `ep` names only loopback addresses (`127.0.0.0/8`, `::1`).
+fn is_loopback(ep: &RuleEndpoint) -> bool {
+    match ep {
+        RuleEndpoint::Addr { addr } => addr.is_loopback(),
+        RuleEndpoint::Net { net } => net.network().is_loopback() && net.broadcast().is_loopback(),
+        _ => false,
+    }
+}
+
+/// A pass to a loopback listener (Squid's interception ports, design
+/// 15.2) must be bound to its protected interfaces only: rendered without
+/// an interface it would be a floating `direction any` rule that also
+/// admits the WAN, and bound to the WAN or management interface it would
+/// expose the interception listeners to inbound traffic there.
+fn check_loopback_passes(rules: &[FilterRule], map: &InterfaceMap) -> Result<(), RenderError> {
+    let unprotected = [map.wan.key.as_str(), map.mgmt.key.as_str()];
+    for r in rules.iter().filter(|r| r.action == RuleAction::Pass && is_loopback(&r.destination)) {
+        if r.interfaces.is_empty() {
+            return Err(invalid("firewall", format!("{}: loopback pass rule needs its protected interfaces", r.descr)));
+        }
+        if let Some(k) = r.interfaces.iter().find(|k| unprotected.contains(&k.as_str())) {
+            return Err(invalid("firewall", format!("{}: loopback pass rule must not be bound to the unprotected interface {k}", r.descr)));
+        }
+    }
+    Ok(())
+}
+
 /// Renders the firewall sections (rules must already be validated).
 pub fn render(ctx: &RenderContext<'_>) -> Result<FirewallSections, RenderError> {
-    ctx.route_to.iter().try_for_each(RouteToRule::validate)?;
-    let mut filter = ctx.rules.filter.clone();
-    filter.sort_by_key(|r| r.group);
-    // Route-to rules go right after the last rule of a group <= Quic.
-    let split = filter.partition_point(|r| r.group <= RuleGroup::Quic);
-    let items: Vec<FilterItem<'_>> = filter[..split]
+    ctx.rules
+        .route_to
         .iter()
-        .map(FilterItem::Rule)
-        .chain(ctx.route_to.iter().map(FilterItem::RouteTo))
-        .chain(filter[split..].iter().map(FilterItem::Rule))
-        .collect();
+        .try_for_each(RouteToRule::validate)
+        .map_err(|e| invalid("route_to", e.to_string()))?;
+    check_loopback_passes(&ctx.rules.filter, ctx.map)?;
+    // pf order: groups, with the route-to rules after `ROUTE_TO_AFTER`.
+    let items = ctx.rules.ordered_filter();
     let aliases = El::new("Alias")
         .attr("version", "1.0.1")
         .child(El::new("geoip").child(El::new("url")))
         .child(El::new("aliases").children(ctx.rules.aliases.iter().map(alias)));
     Ok(FirewallSections {
         aliases,
-        filter: El::new("filter").children(items.iter().zip(item_keys(items.iter().map(FilterItem::descr))).map(|(r, k)| r.render(&k))),
+        filter: El::new("filter").children(items.iter().zip(item_keys(items.iter().map(OrderedRule::descr))).map(|(r, k)| ordered_item(r, &k))),
         rdr: El::new("nat").children(ctx.rules.rdr.iter().zip(item_keys(ctx.rules.rdr.iter().map(|r| r.descr.as_str()))).map(|(r, k)| rdr_rule(r, &k))),
         outbound: El::new("outbound").text("mode", "hybrid").children(
             ctx.rules.outbound_nat.iter().zip(item_keys(ctx.rules.outbound_nat.iter().map(|r| r.descr.as_str()))).map(|(r, k)| outbound_rule(r, &k)),
@@ -324,6 +282,7 @@ mod tests {
     use super::super::testutil::*;
     use super::super::xml::parse;
     use super::*;
+    use vop_contracts::pfrules::RuleGroup;
 
     #[test]
     fn golden_firewall_and_order() {
@@ -449,7 +408,7 @@ mod tests {
         let mut f = Fixture::new();
         f.rules.filter.push(loopback_pass("vop:prx:pass:lan:inet:3130", "127.0.0.1", 3130));
         f.rules.filter.push(loopback_pass("vop:prx:pass:lan:inet6:3130", "::1", 3130));
-        f.route_to = vec![lo_route("vop:prx:rt:lan:443", "lan", 443), lo_route("vop:prx:rt:opt2:80", "opt2", 80)];
+        f.rules.route_to = vec![lo_route("vop:prx:rt:lan:443", "lan", 443), lo_route("vop:prx:rt:opt2:80", "opt2", 80)];
         let s = render(&f.ctx()).expect("render");
         golden("firewall_route_to.xml", &s.filter.render());
         let fl = parse(&s.filter.render(), false).expect("filter");
@@ -492,8 +451,35 @@ mod tests {
         assert_eq!(rules[7].text_at("interface"), Some("opt2"));
         let uuids: std::collections::BTreeSet<_> = rules.iter().map(|r| r.attr_value("uuid").unwrap_or_default().to_owned()).collect();
         assert_eq!(uuids.len(), rules.len());
+        // A loopback pass without interfaces would float on every
+        // interface (including WAN): refused.
+        let mut floating = f.rules.clone();
+        let mut lo = loopback_pass("vop:prx:pass:any", "127.0.0.1", 3128);
+        lo.interfaces.clear();
+        floating.filter.push(lo.clone());
+        assert!(render(&RenderContext { rules: &floating, ..f.ctx() }).is_err());
+        lo.destination = RuleEndpoint::Net { net: "127.0.0.0/8".parse().expect("n") };
+        floating.filter = vec![lo.clone()];
+        assert!(render(&RenderContext { rules: &floating, ..f.ctx() }).is_err());
+        // Bound to the WAN or management interface it would expose the
+        // interception listeners there: refused as well.
+        for key in [f.map.wan.key.clone(), f.map.mgmt.key.clone()] {
+            let mut exposed = loopback_pass("vop:prx:pass:exposed", "::1", 3128);
+            exposed.interfaces = vec!["lan".into(), key.clone()];
+            floating.filter = vec![exposed];
+            let err = render(&RenderContext { rules: &floating, ..f.ctx() }).expect_err("exposed");
+            assert!(err.to_string().contains(&key), "{err}");
+        }
+        // Non-loopback or blocking floating rules are fine.
+        lo.destination = RuleEndpoint::Net { net: "10.0.0.0/8".parse().expect("n") };
+        lo.family = IpFamily::Inet;
+        let mut blk = loopback_pass("vop:blk:lo", "::1", 1);
+        blk.interfaces.clear();
+        blk.action = RuleAction::Block;
+        floating.filter = vec![lo, blk];
+        render(&RenderContext { rules: &floating, ..f.ctx() }).expect("allowed");
         // Without route-to rules nothing route-to related is rendered.
-        f.route_to.clear();
+        f.rules.route_to.clear();
         let plain = render(&f.ctx()).expect("render").filter.render();
         assert!(!plain.contains("<gateway>"));
     }
@@ -502,7 +488,7 @@ mod tests {
     fn route_to_validation() {
         let ok = lo_route("vop:rt", "lan", 443);
         ok.validate().expect("valid");
-        assert_eq!(ok.gateway_name(), "VOP_RT_LO0_6");
+        assert_eq!(gateway_name(&ok), "VOP_RT_LO0_6");
         assert_eq!(route_to_gateway_name("lo0", &"127.0.0.1".parse().expect("a")), "VOP_RT_LO0_4");
         let mut bad = ok.clone();
         bad.descr = "rt".into();
@@ -528,7 +514,7 @@ mod tests {
         v4.validate().expect("v4 ok");
         // An invalid route-to rule fails the render.
         let mut f = Fixture::new();
-        f.route_to = vec![bad];
+        f.rules.route_to = vec![bad];
         assert!(render(&f.ctx()).is_err());
         // Serde form matches vop_proxy::interception::RouteToRule.
         let json = serde_json::to_value(&ok).expect("json");

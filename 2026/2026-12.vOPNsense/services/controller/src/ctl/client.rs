@@ -1,0 +1,234 @@
+//! Requirements: GUI-002, APP-004
+//!
+//! HTTP/1.1 client of the controller API over its Unix socket (path or
+//! abstract name). Authentication is the socket peer credential, so no
+//! cookie or CSRF token is involved; requests carry `Host: localhost` and
+//! `X-Vop-Client: vopnsensectl` (operation origin).
+
+use crate::server::{SocketName, connect};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use std::path::Path;
+use std::time::Duration;
+use vop_contracts::api::{API_PREFIX, API_SOCKET, SETUP_ABSTRACT_SOCKET};
+
+/// Environment variable overriding the endpoint (path or `@name`).
+pub const SOCKET_ENV: &str = "VOPNSENSE_API_SOCK";
+
+/// Client failure.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    /// The controller could not be reached.
+    #[error("controller unreachable at {endpoint}: {reason}")]
+    Unreachable {
+        /// Endpoint.
+        endpoint: String,
+        /// Reason.
+        reason: String,
+    },
+    /// The request timed out.
+    #[error("controller at {0} did not answer in time")]
+    Timeout(String),
+    /// Protocol failure.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+}
+
+/// A response.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    /// HTTP status.
+    pub status: u16,
+    /// JSON body (`Null` if not JSON).
+    pub json: Value,
+    /// Raw body.
+    pub raw: Bytes,
+}
+
+impl Reply {
+    /// True for 2xx.
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The contract error message, or the raw body.
+    pub fn message(&self) -> String {
+        self.json
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(
+                || String::from_utf8_lossy(&self.raw).into_owned(),
+                str::to_owned,
+            )
+    }
+}
+
+/// Resolves the endpoint: `VOPNSENSE_API_SOCK`, else the installed socket
+/// if present, else the setup-mode abstract socket.
+pub fn resolve_endpoint(env_override: Option<&str>, installed_socket: &Path) -> SocketName {
+    match env_override.filter(|s| !s.is_empty()) {
+        Some(s) => SocketName::parse(s),
+        None if installed_socket.exists() => SocketName::Path(installed_socket.to_path_buf()),
+        None => SocketName::parse(SETUP_ABSTRACT_SOCKET),
+    }
+}
+
+/// Default installed socket path.
+pub fn installed_socket() -> &'static Path {
+    Path::new(API_SOCKET)
+}
+
+/// API client.
+#[derive(Debug, Clone)]
+pub struct Client {
+    endpoint: SocketName,
+    timeout: Duration,
+}
+
+impl Client {
+    /// Client of `endpoint` with a per-request timeout.
+    pub fn new(endpoint: SocketName, timeout: Duration) -> Self {
+        Client { endpoint, timeout }
+    }
+
+    /// The endpoint.
+    pub fn endpoint(&self) -> &SocketName {
+        &self.endpoint
+    }
+
+    /// Sends `method path` (relative to `/api/v1`) with an optional JSON body.
+    pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Reply, ClientError> {
+        let endpoint = self.endpoint.to_string();
+        tokio::time::timeout(self.timeout, self.send(method, path, body))
+            .await
+            .map_err(|_| ClientError::Timeout(endpoint))?
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Reply, ClientError> {
+        let stream = connect(&self.endpoint)
+            .await
+            .map_err(|e| ClientError::Unreachable {
+                endpoint: self.endpoint.to_string(),
+                reason: e.to_string(),
+            })?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream))
+                .await
+                .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = body.map_or_else(Bytes::new, |b| Bytes::from(b.to_string()));
+        let mut req = hyper::Request::builder()
+            .method(method)
+            .uri(format!("{API_PREFIX}{path}"))
+            .header("host", "localhost")
+            .header(crate::api::extract::CLIENT_HEADER, "vopnsensectl");
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let req = req
+            .body(Full::new(payload))
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| ClientError::Protocol(e.to_string()))?
+            .to_bytes();
+        let json = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        Ok(Reply { status, json, raw })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_resolution() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let missing = dir.path().join("api.sock");
+        assert_eq!(
+            resolve_endpoint(Some("@x"), &missing),
+            SocketName::Abstract("x".into())
+        );
+        assert_eq!(
+            resolve_endpoint(Some("/p"), &missing),
+            SocketName::Path("/p".into())
+        );
+        assert_eq!(
+            resolve_endpoint(None, &missing),
+            SocketName::Abstract("vopnsense-controller".into())
+        );
+        std::fs::write(&missing, b"").expect("touch");
+        assert_eq!(
+            resolve_endpoint(Some(""), &missing),
+            SocketName::Path(missing.clone())
+        );
+        assert_eq!(installed_socket(), Path::new("/run/vopnsense/api.sock"));
+    }
+
+    #[tokio::test]
+    async fn unreachable_and_reply_helpers() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let c = Client::new(
+            SocketName::Path(dir.path().join("none.sock")),
+            Duration::from_secs(2),
+        );
+        assert!(matches!(
+            c.request("GET", "/state", None).await,
+            Err(ClientError::Unreachable { .. })
+        ));
+        assert!(c.endpoint().to_string().ends_with("none.sock"));
+        let r = Reply {
+            status: 404,
+            json: serde_json::json!({"message": "nope"}),
+            raw: Bytes::new(),
+        };
+        assert!(!r.ok());
+        assert_eq!(r.message(), "nope");
+        let r = Reply {
+            status: 200,
+            json: Value::Null,
+            raw: Bytes::from_static(b"plain"),
+        };
+        assert!(r.ok());
+        assert_eq!(r.message(), "plain");
+    }
+
+    #[tokio::test]
+    async fn silent_server_times_out() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let hold = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.expect("accept");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(s);
+        });
+        let c = Client::new(SocketName::Path(path), Duration::from_millis(200));
+        assert!(matches!(
+            c.request("GET", "/state", None).await,
+            Err(ClientError::Timeout(_))
+        ));
+        hold.abort();
+    }
+}

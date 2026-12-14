@@ -1,0 +1,438 @@
+//! Requirements: CFG-001, NET-010, FAIL-004, DAT-003
+//!
+//! Production adapter of [`super::ports::ApplyPorts`] (excluded from unit
+//! coverage like every `sys/` module): the privileged helper, the
+//! `vop-guestd` link, the secret store (master key from the systemd
+//! credential) and the fallback profile store under the runtime root.
+
+use super::ingest::{Forward, Ingestor, RECONNECT_DELAY, RecordSource, StreamPort, event_context, run_stream};
+use super::ports::{ApplyPorts, LifecycleHooks, PortError, SECRET_STORE_FILE};
+use crate::app::AppState;
+use tokio::sync::broadcast;
+use vop_contracts::guest::{Checkpoint, NdpObservation, StreamRecord};
+use vop_contracts::probe::IcapdEvent;
+use vop_domain::events::DomainEvent;
+use vop_filtering::sys::FsInventoryStore;
+use vop_telemetry::{CheckpointStore, IngestConfig, IngestHandle};
+use crate::app::AppContext;
+use crate::config_txn::SecretInputs;
+use crate::privileged_client::run_approved;
+use async_trait::async_trait;
+use parking_lot::RwLock;
+use reqwest::Method;
+use std::sync::{Arc, Weak};
+use vop_contracts::guest::{
+    AliasUpdate, ConfigApply, ConfigApplyResult, GuestFileWriteRequest, GuestFileWriteResult,
+    GuestHealth, Leases, paths as guest_paths,
+};
+use vop_contracts::privileged::{HostTopologySpec, PrivOp};
+use vop_domain::approval::ApprovalKind;
+use vop_domain::config::{DesiredConfig, VmResources};
+use vop_domain::ids::Actor;
+use vop_domain::network::MacAddr;
+use vop_domain::secret::{Secret, SecretRef};
+use vop_network::sys::{FsProfileStore, ProfileStore};
+use vop_network::{FallbackProfile, HostNics};
+use vop_storage::runtime_root::Subdir;
+use vop_storage::secrets::{MasterKey, SecretStore};
+
+/// Production ports over the application context.
+pub struct LivePorts {
+    ctx: Weak<AppContext>,
+    hooks: RwLock<Option<Arc<dyn LifecycleHooks>>>,
+}
+
+impl std::fmt::Debug for LivePorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LivePorts")
+            .field("hooks", &self.hooks.read().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LivePorts {
+    /// Ports over `ctx` (held weakly).
+    pub fn new(ctx: Weak<AppContext>) -> Self {
+        LivePorts {
+            ctx,
+            hooks: RwLock::new(None),
+        }
+    }
+
+    /// Installs the lifecycle hooks.
+    pub fn set_hooks(&self, hooks: Arc<dyn LifecycleHooks>) {
+        *self.hooks.write() = Some(hooks);
+    }
+
+    fn hooks(&self) -> Option<Arc<dyn LifecycleHooks>> {
+        self.hooks.read().clone()
+    }
+
+    fn ctx(&self) -> Result<Arc<AppContext>, PortError> {
+        self.ctx
+            .upgrade()
+            .ok_or_else(|| PortError::unavailable("the controller", "shutting down"))
+    }
+
+    fn secret_store_path(ctx: &AppContext) -> Option<std::path::PathBuf> {
+        ctx.runtime_root()
+            .map(|r| r.dir(Subdir::Secrets).join(SECRET_STORE_FILE))
+    }
+
+    async fn call<T: serde::de::DeserializeOwned, B: serde::Serialize + Sync>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &B,
+    ) -> Result<T, PortError> {
+        let ctx = self.ctx()?;
+        let value = serde_json::to_value(body).map_err(|e| PortError::Failed(e.to_string()))?;
+        let rel = path.trim_start_matches('/');
+        let out = ctx.ports.guest.call_json(method, rel, Some(&value)).await?;
+        serde_json::from_value(out).map_err(|e| {
+            PortError::Failed(format!("guest answer for {path} undecodable: {e}"))
+        })
+    }
+}
+
+#[async_trait]
+impl ApplyPorts for LivePorts {
+    async fn guest_version(&self) -> Option<String> {
+        self.guest_health()
+            .await
+            .ok()
+            .map(|h| h.opnsense_version)
+            .filter(|v| !v.is_empty())
+    }
+
+    async fn guest_health(&self) -> Result<GuestHealth, PortError> {
+        let ctx = self.ctx()?;
+        let client = ctx.ports.guest.client()?;
+        client
+            .health()
+            .await
+            .map_err(|e| PortError::Failed(e.to_string()))
+    }
+
+    async fn leases(&self) -> Result<Leases, PortError> {
+        let ctx = self.ctx()?;
+        let client = ctx.ports.guest.client()?;
+        client
+            .leases()
+            .await
+            .map_err(|e| PortError::Failed(e.to_string()))
+    }
+
+    fn host_nics(&self, cfg: &DesiredConfig) -> Result<HostNics, PortError> {
+        if let Some(n) = self.hooks().and_then(|h| h.host_nics(cfg)) {
+            return Ok(n);
+        }
+        HostNics::from_config(cfg).map_err(|e| PortError::unavailable("the host NIC roles", e.to_string()))
+    }
+
+    fn guest_macs(&self) -> Option<(MacAddr, MacAddr)> {
+        self.hooks().and_then(|h| h.guest_macs())
+    }
+
+    async fn secret(&self, r: &SecretRef) -> Option<Secret<String>> {
+        let ctx = self.ctx().ok()?;
+        let path = Self::secret_store_path(&ctx)?;
+        let id = r.as_str().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let key = MasterKey::load_from_credentials().ok()?;
+            let store = SecretStore::open(path, &key).ok()?;
+            let bytes = store.get(&id)?;
+            String::from_utf8(bytes.to_vec()).ok().map(Secret::new)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn store_secrets(&self, secrets: &SecretInputs) -> Result<(), PortError> {
+        if secrets.is_empty() {
+            return Ok(());
+        }
+        let ctx = self.ctx()?;
+        let path = Self::secret_store_path(&ctx)
+            .ok_or_else(|| PortError::unavailable("the secret store", "no runtime root"))?;
+        let items: Vec<(String, Vec<u8>)> = secrets
+            .iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v.expose().as_bytes().to_vec()))
+            .collect();
+        tokio::task::spawn_blocking(move || -> Result<(), PortError> {
+            let key = MasterKey::load_from_credentials()
+                .map_err(|e| PortError::unavailable("the master key", e.to_string()))?;
+            let mut store = if path.exists() {
+                SecretStore::open(&path, &key)
+            } else {
+                SecretStore::create(&path, &key)
+            }
+            .map_err(|e| PortError::Failed(format!("secret store: {e}")))?;
+            for (id, value) in items {
+                store
+                    .put(&id, value)
+                    .map_err(|e| PortError::Failed(format!("secret store: {e}")))?;
+            }
+            store
+                .save()
+                .map_err(|e| PortError::Failed(format!("secret store: {e}")))
+        })
+        .await
+        .map_err(|e| PortError::Failed(e.to_string()))?
+    }
+
+    async fn apply_host_topology(
+        &self,
+        actor: &Actor,
+        spec: &HostTopologySpec,
+    ) -> Result<(), PortError> {
+        let ctx = self.ctx()?;
+        run_approved(
+            ctx.ports.privileged.as_ref(),
+            &ctx.approvals,
+            actor,
+            ApprovalKind::ConfigApply,
+            PrivOp::ApplyHostTopology { spec: spec.clone() },
+            "apply the host bridge topology",
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| PortError::Failed(e.message))
+    }
+
+    async fn define_vm(&self, actor: &Actor, resources: &VmResources) -> Result<(), PortError> {
+        match self.hooks() {
+            Some(h) => h.define_vm(actor, resources).await.map_err(PortError::Failed),
+            None => Err(PortError::unavailable(
+                "VM redefinition",
+                "the lifecycle area has not registered its VM hook",
+            )),
+        }
+    }
+
+    async fn guest_apply(&self, body: &ConfigApply) -> Result<ConfigApplyResult, PortError> {
+        let ctx = self.ctx()?;
+        let client = ctx.ports.guest.client()?;
+        client
+            .apply_config(body)
+            .await
+            .map_err(|e| PortError::Failed(e.to_string()))
+    }
+
+    async fn guest_files(
+        &self,
+        body: &GuestFileWriteRequest,
+    ) -> Result<GuestFileWriteResult, PortError> {
+        self.call(Method::POST, guest_paths::FILES, body).await
+    }
+
+    async fn put_alias(&self, update: &AliasUpdate) -> Result<(), PortError> {
+        let ctx = self.ctx()?;
+        let client = ctx.ports.guest.client()?;
+        client
+            .put_alias(update)
+            .await
+            .map_err(|e| PortError::Failed(e.to_string()))
+    }
+
+    async fn save_fallback(&self, profile: &FallbackProfile) -> Result<(), PortError> {
+        let ctx = self.ctx()?;
+        let root = ctx
+            .runtime_root()
+            .ok_or_else(|| PortError::unavailable("the runtime root", "not configured"))?;
+        let profile = profile.clone();
+        let path = root.path().to_owned();
+        tokio::task::spawn_blocking(move || {
+            FsProfileStore::new(&path)
+                .save(&profile)
+                .map(|_| ())
+                .map_err(|e| PortError::Failed(format!("fallback profile: {e}")))
+        })
+        .await
+        .map_err(|e| PortError::Failed(e.to_string()))?
+    }
+}
+
+/// `GET /v1/stream` over the guest link.
+pub struct GuestStreamPort {
+    ctx: Weak<AppContext>,
+}
+
+impl GuestStreamPort {
+    /// Port over `ctx` (held weakly).
+    pub fn new(ctx: Weak<AppContext>) -> Self {
+        GuestStreamPort { ctx }
+    }
+}
+
+struct GuestRecords(vop_opnsense::guest_client::RecordStream);
+
+#[async_trait]
+impl RecordSource for GuestRecords {
+    async fn next_record(&mut self) -> Option<Result<StreamRecord, String>> {
+        self.0.next_record().await.map(|r| r.map_err(|e| e.to_string()))
+    }
+}
+
+#[async_trait]
+impl StreamPort for GuestStreamPort {
+    async fn open(&self, checkpoint: Checkpoint) -> Result<Box<dyn RecordSource>, PortError> {
+        let ctx = self
+            .ctx
+            .upgrade()
+            .ok_or_else(|| PortError::unavailable("the controller", "shutting down"))?;
+        let client = ctx.ports.guest.client()?;
+        let s = client
+            .stream(checkpoint)
+            .await
+            .map_err(|e| PortError::Failed(format!("guest stream: {e}")))?;
+        Ok(Box::new(GuestRecords(s)))
+    }
+}
+
+/// Forwards records to the proxy & CA area.
+pub struct AreaForward {
+    ctx: Weak<AppContext>,
+}
+
+impl AreaForward {
+    /// Forwarder over `ctx` (held weakly).
+    pub fn new(ctx: Weak<AppContext>) -> Self {
+        AreaForward { ctx }
+    }
+}
+
+impl Forward for AreaForward {
+    fn icapd(&self, event: &IcapdEvent) {
+        if let Some(ctx) = self.ctx.upgrade() {
+            ctx.areas.proxy_ca_cache.ingest_icapd(event);
+        }
+    }
+    fn ndp(&self, entries: &[NdpObservation]) {
+        if let Some(ctx) = self.ctx.upgrade() {
+            ctx.areas.proxy_ca_cache.ingest_ndp(entries);
+        }
+    }
+    fn enroll_download(&self) {
+        if let Some(ctx) = self.ctx.upgrade() {
+            ctx.areas.proxy_ca_cache.record_page_download();
+        }
+    }
+}
+
+/// The controller clock as a telemetry clock.
+struct TelemetryClock(Arc<dyn crate::clock::Clock>);
+
+impl std::fmt::Debug for TelemetryClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TelemetryClock")
+    }
+}
+
+impl vop_telemetry::Clock for TelemetryClock {
+    fn now(&self) -> vop_domain::UtcTimestamp {
+        self.0.now()
+    }
+}
+
+/// Directory of the versioned IDS inventories.
+pub fn ids_dir(ctx: &AppContext) -> std::path::PathBuf {
+    ctx.runtime_root().map_or_else(
+        || crate::areas::maintenance::state_dir(ctx).join("ids-inventory"),
+        |r| r.dir(Subdir::State).join("ids-inventory"),
+    )
+}
+
+/// Background work of the area (normal mode): IDS inventory store,
+/// telemetry writer, bus consumer and guest stream ingestion.
+pub async fn start(ctx: AppState) {
+    let area = &ctx.areas.config_security;
+    area.install_live_ports(&ctx);
+    if let Err(e) = area.ids.set_store(Arc::new(FsInventoryStore::new(ids_dir(&ctx)))) {
+        tracing::warn!(error = %e.message, "IDS inventory store not loaded");
+    }
+    let store = match ctx.areas.maintenance.telemetry_store(&ctx) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "telemetry store unavailable; guest stream ingestion disabled");
+            return;
+        }
+    };
+    let checkpoints = CheckpointStore::in_root(store.root());
+    let (handle, _join) = match vop_telemetry::ingest::spawn(
+        store.clone(),
+        Arc::new(TelemetryClock(ctx.clock.clone())),
+        Some(checkpoints),
+        IngestConfig::default(),
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(error = %e, "telemetry writer not started");
+            return;
+        }
+    };
+    area.install_telemetry(store, handle.clone());
+    tokio::spawn(bus_consumer(ctx.clone(), handle.clone()));
+    let weak = Arc::downgrade(&ctx);
+    let port = area
+        .stream_port()
+        .unwrap_or_else(|| Arc::new(GuestStreamPort::new(weak.clone())));
+    let forward = area
+        .forward()
+        .unwrap_or_else(|| Arc::new(AreaForward::new(weak.clone())));
+    let ing = Arc::new(
+        Ingestor::new(handle.clone(), ctx.bus.clone(), ctx.clock.clone())
+            .with_forward(Some(forward))
+            .with_fanout(area.stream_sender())
+            .with_counters(area.counters_handle()),
+    );
+    let cancel = ctx.shutdown.clone();
+    tokio::spawn(async move {
+        run_stream(ing, port, cancel, RECONNECT_DELAY, move |i| {
+            if let Some(ctx) = weak.upgrade() {
+                refresh_context(&ctx, i);
+            }
+        })
+        .await;
+        if let Err(e) = handle.shutdown().await {
+            tracing::debug!(error = %e, "telemetry writer already stopped");
+        }
+    });
+}
+
+/// Rebuilds the attribution context from the inventory and the clients.
+pub fn refresh_context(ctx: &AppContext, ing: &Ingestor) {
+    let area = &ctx.areas.config_security;
+    match super::client_addrs(&ctx.db) {
+        Ok(clients) => ing.set_context(event_context(area.ids.inventory().as_ref(), &clients)),
+        Err(e) => tracing::warn!(error = %e.message, "client attribution not refreshed"),
+    }
+}
+
+/// Stores bus events in telemetry (operations, alarms, metrics). Security
+/// events and proxy transactions are submitted by the stream ingestion
+/// with their stream position and are skipped here.
+async fn bus_consumer(ctx: AppState, handle: IngestHandle) {
+    let mut rx = ctx.bus.subscribe();
+    loop {
+        let ev = tokio::select! {
+            () = ctx.shutdown.cancelled() => return,
+            r = rx.recv() => r,
+        };
+        match ev {
+            Ok(e) => {
+                if matches!(e.event, DomainEvent::SecurityEvent(_) | DomainEvent::ProxyTx(_)) {
+                    continue;
+                }
+                if handle.submit_event(&e.event).await.is_err() {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!(skipped = n, "telemetry bus consumer lagged");
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}

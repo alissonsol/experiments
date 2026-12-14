@@ -19,7 +19,7 @@ The ICAP service in the OPNsense guest (design 14.3, 15.5, 17.3, 17.4; D04, D12,
 vop-icapd [--config /usr/local/vopnsense/etc/icapd.toml] [run|check-config]
 ```
 
-- `run` (the default) starts the service and stops cleanly on SIGTERM or Ctrl-C.
+- `run` (the default) starts the service and stops cleanly on SIGTERM or Ctrl-C. SIGHUP re-reads the state files (same as `POST /v1/reload`).
 - `check-config` validates the file and exits.
 - A configuration error exits with 78 (`EX_CONFIG`).
 - The replay output is the tap device `[replay] device` (`TapSink`, FreeBSD only). If `[replay] pcap` is set, it is a pcap file instead (diagnostics).
@@ -50,17 +50,17 @@ vop-icapd [--config /usr/local/vopnsense/etc/icapd.toml] [run|check-config]
 | `/usr/local/vopnsense/etc/icapd.toml` | controller via guestd | `IcapdConfig` |
 | `/usr/local/vopnsense/etc/payload-drop-policy.json` | controller | `verdict::DropPolicyFile` `{"version":"p7","drop":[{"source":"et-open","sid":2019401}],"sid_sources":{"2019401":"et-open"}}`. If the file is missing, the policy is empty (no IPS blocks, ISTag `vop-none`); in IPS mode this is logged at warn level, emitted once per transition as a `FailurePolicy` security event and shown as `ips_policy_missing` in `/v1/status`. If it is malformed, inspection fails closed |
 | `/var/db/vopnsense/verdict-versions.json` | guestd (after freshclam / rule updates) | `vop_domain::security::VerdictVersions` `{"av_sig_version":..,"payload_rules_version":..,"policy_version":..}`. If it is missing, no verdict is reused or recorded (one `FailurePolicy` event per transition, `verdict_versions_missing` in `/v1/status`). Guestd must replace it by atomic rename; change detection also compares contents for recently modified files |
-| `/var/run/vopnsense/probe-arm.json` | guestd `POST /v1/probe/arm` | `vop_guestd::probe_arm::ArmState` (mirrored as `probe::ArmStateFile`) |
+| `/var/run/vopnsense/probe-arm.json` | guestd `POST /v1/probe/arm` | `vop_contracts::probe::ArmState` (shared with guestd; `probe::ArmState` is a re-export) |
 | `/usr/local/vopnsense/etc/probe.key` | controller | probe MAC key: ≥ 64 hex characters or ≥ 32 raw bytes. Never logged |
 | `/usr/local/vopnsense/etc/inspection-ca.sha256` | controller | active inspection CA SHA-256 fingerprint (hex, colons allowed) |
 | `/var/run/vopnsense/payload-eve.sock` | icapd listens; the payload Suricata connects (`eve-log: filetype: unix_stream`) | eve JSON lines (`alert`, `flow`, `http`). Rules should carry `metadata: vop_source <source>`. An alert whose `vop_action` or `vop_source` metadata has more than one value is untrusted: it never drops (also in IPS mode), and an extra `PayloadIds` security event with outcome `ScanError` ("untrusted rule metadata") and action `Allowed` is recorded. Otherwise `sid_sources` in the drop policy maps sids to sources. See "Payload Suricata requirements" |
 | `/var/run/clamav/clamd.sock` | clamd | `zINSTREAM`, `zVERSION` |
 
-Squid (rendered by `vop-proxy`, `50-vopnsense.conf`) must send `X-Client-IP` (`icap_send_client_ip on`), `X-Vop-Txid` and `X-Vop-Server-IP` (`adaptation_meta ... "%<a"`), and accept `PURGE` from localhost on `[squid] purge_addr`. It should also send these Squid-generated values (not yet rendered by `vop-proxy`; open issue):
+Squid (rendered by `vop-proxy`, `50-vopnsense.conf`) must send `X-Client-IP` (`icap_send_client_ip on`), `X-Vop-Txid` and `X-Vop-Server-IP` (`adaptation_meta ... "%<a"`), and accept `PURGE` from localhost on `[squid] purge_addr`. It also sends these Squid-generated values:
 
-- `adaptation_meta X-Vop-Orig-Dst "%>la" <transparent-ports-acl>`, only on intercepting ports (on the explicit port `%>la` is Squid's own address). It supplies the REQMOD origin address and marks the flow as transparent.
-- `adaptation_meta X-Vop-Local-Port "%lp"`. If it equals `[squid] explicit_port` (and no `X-Vop-Orig-Dst` is present), the flow treatment is explicit interception.
-- `adaptation_meta X-Vop-Client-Port "%>p"`. This is the independent client port for the txid trust check and the replay.
+- `adaptation_meta X-Vop-Orig-Dst "%>la" vop_transparent`, only on intercepting ports (on the explicit port `%>la` is Squid's own address). It supplies the REQMOD origin address and marks the flow as transparent. Rendered by `vop-proxy`.
+- `adaptation_meta X-Vop-Local-Port "%lp"`. If it equals `[squid] explicit_port` (and no `X-Vop-Orig-Dst` is present), the flow treatment is explicit interception. **Not yet rendered by `vop-proxy`** (open issue); until it is, the treatment follows `X-Vop-Orig-Dst` alone (see below).
+- `adaptation_meta X-Vop-Client-Port "%>p"`. This is the independent client port for the txid trust check. **Not yet rendered by `vop-proxy`** (open issue); until it is, no MasterXaction id is trusted and every exchange is correlated through the derived key, but the replay still uses the real `%>p` embedded in the address-checked id.
 
 See "Replay addresses".
 
@@ -82,12 +82,13 @@ At `reqmod_precache` Squid has not connected upstream, so `%<a` is empty or `-`.
 
 The rules match `vop_proxy::squid_conf::Txid::is_trusted_for`:
 
-- The default variant, `%>a-%>p-%master_xaction`, is used as the key only if `X-Client-IP` is present and equals its `%>a`, and, when Squid sends `X-Vop-Client-Port`, that port equals its `%>p`. Without `X-Client-IP` the id cannot be checked and is not trusted. An embedded address is never adopted as the client address.
+- The default variant, `%>a-%>p-%master_xaction`, is used as the key only if `X-Client-IP` is present and equals its `%>a` **and** `X-Vop-Client-Port` is present and equals its `%>p` (a missing, zero or unparsable port means untrusted). Without both values the id cannot be checked and is not trusted. An embedded address is never adopted as the client address.
 - The `request_header_add` variant, `%ts.%tu-%lp-%>p`, may be client-supplied (FG-04), so it is never trusted. It is never used as the key, and its embedded ports are not used for the replay tuple or the treatment. The key is derived from the Squid-provided client address, the request line, `X-Squid-Txn` and the value.
 - An `X-Vop-Txid` header inside the HTTP request is ignored.
 - Untrusted ids still correlate REQMOD and RESPMOD through the derived key (`TxidSource::RequestHeader` / `Derived`).
-- The replay client port is, in order: the trusted id's `%>p`, `X-Vop-Client-Port`, or a stable value derived from the txid.
-- The treatment is taken only from `X-Vop-Local-Port` and `X-Vop-Orig-Dst` (see above). Without them it defaults to transparent.
+- The replay client port is, in order: the trusted id's `%>p`, `X-Vop-Client-Port`, the `%>p` of a `%>a-%>p-%master_xaction` id whose `%>a` equals `X-Client-IP` when `X-Vop-Client-Port` is absent (Squid generates that id, so the port is real; it feeds only the replay, never trust), or a stable value derived from the txid.
+- The treatment is taken only from `X-Vop-Local-Port` and `X-Vop-Orig-Dst` (see above). A sent `X-Vop-Orig-Dst` (any value) or a local port other than the explicit port means transparent. Without `X-Vop-Local-Port` and without `X-Vop-Orig-Dst` the flow is explicit: the include sends `X-Vop-Orig-Dst` only on transparent ports.
+- `txn::tests::proxy_include_header_set_end_to_end` parses the shipped `packaging/opnsense/templates/squid/50-vopnsense.conf.tera`, renders its `adaptation_meta` lines with sample values and checks the trust, port and treatment results (it is skipped when the packaging tree is absent, e.g. in a hermetic sandbox); the e2e test `shipped_include_header_set_replays_the_real_client_port` sends that header set through the ICAP server and checks the replayed SYN carries the real client port.
 
 ## Control API (guestd → icapd)
 
@@ -99,6 +100,7 @@ HTTP/1.1 over `/var/run/vopnsense/icapd-control.sock` (mode 0660), JSON bodies. 
 | `GET /v1/quarantine` | `vop_contracts::guest::QuarantineList` |
 | `POST /v1/quarantine/{id}/reinspect` | `vop_domain::cache::QuarantineItem` after INSTREAM with the running effective limit plus a payload replay. Clean ⇒ `clean_verified` (the next request is a normal miss). Malware ⇒ `malware_deleted` and PURGE. Still too large ⇒ stays `quarantined` |
 | `DELETE /v1/quarantine/{id}` | `204`, or `404` |
+| `POST /v1/reload` | `{"ok":bool,"errors":[..],"policy_version":..,"versions":..,"probe_key":bool,"ca_fingerprint":bool}`. Drops the cached drop policy, verdict versions and probe arms and validates them again together with the probe key and CA fingerprint. A missing file is not an error. guestd calls this after `POST /v1/files` changed one of those files; `service vop_icapd reload` (SIGHUP) does the same |
 | `GET /v1/status` | mode, `effective_av_limit` (in force) and `configured_av_limit`, `limits_verified`, policy and verdict versions, health flags (`ips_policy_missing`, `verdict_versions_missing`, `verdict_store_failing`), counters |
 | `POST /v1/scan-fixture` `{"kind":"random","size":N}` / `{"kind":"nested_gzip","depth":D}` | `{"verdict":"clean|found|limit_exceeded|error","detail":..,"bytes":..}` |
 
@@ -149,8 +151,14 @@ HTTP/1.1 over `/var/run/vopnsense/icapd-control.sock` (mode 0660), JSON bodies. 
 
 - **[FG-04] c-icap trickling.** c-icap trickling and the Squid `adaptation_meta` variant must be qualified.
 - **[FG-05] REQMOD before hits.** The REQMOD-before-hit ordering that verdict reuse relies on needs verification.
-- **Explicit vs transparent treatment.** It comes from the Squid-generated `X-Vop-Local-Port` / `X-Vop-Orig-Dst` headers. Until `vop-proxy` renders them, every flow is reported as transparent and the replay client port is derived unless the trusted txid carries it.
+- **Txid trust headers (vop-proxy).** `vop-proxy` must render `adaptation_meta X-Vop-Client-Port "%>p"` and `adaptation_meta X-Vop-Local-Port "%lp"` (unconditional) in `50-vopnsense.conf.tera` and `squid_conf.rs`. Until then no MasterXaction id is trusted (derived keys are used), the replay port comes from the address-checked id, and the treatment follows `X-Vop-Orig-Dst`. The template test above switches to expecting a trusted id as soon as the include sends `X-Vop-Client-Port`.
 - **CA generation.** `ca_generation` of an arm is accepted, but the MAC always binds the active CA fingerprint file.
 - **Payload Suricata settings.** The eve types, `metadata: yes` and flow timeouts listed above must be enforced by the payload `suricata.yaml` renderer and validator (not in this crate).
 - **Replay destination.** The REQMOD replay uses a placeholder origin for explicit-proxy requests (see "Replay addresses"; FG-04).
-- **Cache key hash.** `verdicts::cache_key_hash` (lowercase hex `sha256("<METHOD> <url>")`, method trimmed and uppercased, `HEAD` → `GET`, URL trimmed) is byte-identical to `vop_cache::store_key::key_hash` and guestd's `store_key_hash`. A shared known-answer vector is pinned in both crates' tests. It moves to `vop_contracts` together with `ArmState` and the shared path constants once those contract types exist. Until then `probe::ArmStateFile` stays a lenient mirror of guestd's `ArmState`.
+- **Unused dependencies.** `httpdate`, `nix` (and on FreeBSD `rand`) are declared in `Cargo.toml` but unused (cargo `unused_dependencies` warnings). Removing them was tried: `cargo --locked` then refuses because `Cargo.lock` must drop the edges, and the lockfile may not change in this round. Needs the lockfile owner: remove the three lines (and the BUILD.bazel deps), then `cargo update -w --offline`.
+
+## Shared contracts
+
+- `verdicts::cache_key_hash` is `vop_contracts::cache_key_hash` (lowercase hex `sha256("<METHOD> <url>")`, method trimmed and uppercased, `HEAD` → `GET`, URL trimmed), the same function guestd and vop-cache use. A known-answer vector stays pinned in the tests.
+- `probe::{ArmState, ArmEntry}` are `vop_contracts::probe` types.
+- The default paths (`icapd.toml`, the event log `/var/log/vopnsense/icapd.events`, the control and eve sockets, the drop policy, verdict versions, probe key and CA fingerprint) come from `vop_contracts::names` and `GuestFileTarget::path()`, so guestd writes and tails exactly the files icapd uses.

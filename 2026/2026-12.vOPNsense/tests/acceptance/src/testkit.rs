@@ -105,7 +105,15 @@ impl FakeController {
                     q.lock().unwrap().push(k.clone());
                     let (status, body) = {
                         let mut map = r.lock().unwrap();
-                        match map.get_mut(&k) {
+                        // Exact target first, then the path without its query.
+                        let route = if map.contains_key(&k) {
+                            k.clone()
+                        } else {
+                            k.split_once('?')
+                                .map(|(a, _)| a.to_owned())
+                                .unwrap_or(k.clone())
+                        };
+                        match map.get_mut(&route) {
                             Some(queue) if queue.len() > 1 => queue.pop_front().unwrap(),
                             Some(queue) if !queue.is_empty() => queue[0].clone(),
                             _ => (404, br#"{"code":"not_found"}"#.to_vec()),
@@ -213,6 +221,24 @@ pub fn alarm(code: &str, severity: AlarmSeverity) -> Alarm {
     }
 }
 
+/// A page of `GET /events`.
+pub fn events_page(events: Vec<SequencedEvent>, next_since: u64, more: bool) -> EventsPage {
+    EventsPage {
+        events,
+        next_since,
+        more,
+    }
+}
+
+/// A sequenced event stamped now.
+pub fn seq_event(seq: u64, event: vop_domain::events::DomainEvent) -> SequencedEvent {
+    SequencedEvent {
+        seq,
+        at: UtcTimestamp::now(),
+        event,
+    }
+}
+
 /// A NIC identity.
 pub fn nic(name: &str, last: u8) -> NicIdentity {
     NicIdentity {
@@ -312,6 +338,53 @@ pub fn validation(valid: bool) -> ValidationReport {
     }
 }
 
+/// Components `GET /versions` reports on the healthy fixture (each at
+/// version `1.0`).
+pub const HEALTHY_COMPONENTS: &[&str] = &[
+    "opnsense", "os-squid", "squid", "suricata", "clamav", "c-icap",
+];
+
+/// The independent guest inventory matching [`healthy`].
+pub fn healthy_inventory() -> String {
+    HEALTHY_COMPONENTS
+        .iter()
+        .map(|c| format!("{c} 1.0\n"))
+        .collect()
+}
+
+/// A trial evidence document recorded under the [`healthy`] configuration.
+pub fn bound_trial(started_at: &str) -> Value {
+    let versions: serde_json::Map<String, Value> = HEALTHY_COMPONENTS
+        .iter()
+        .map(|c| ((*c).to_owned(), Value::String("1.0".into())))
+        .collect();
+    serde_json::json!({
+        "cell": { "mode": "ids" },
+        "started_at": started_at,
+        "configuration": {
+            "declared_security_configuration": { "config_revision": 3, "versions": versions, "ids_mode": "ids" },
+        },
+    })
+}
+
+/// Writes `matrix.json` and one evidence file per trial into `run_dir`.
+pub fn write_perf_run(run_dir: &std::path::Path, trials: &[Value]) {
+    let mut summaries = Vec::new();
+    for (i, t) in trials.iter().enumerate() {
+        let rel = format!("TEST-P02/cell/trial-{}/attempt-1/evidence.json", i + 1);
+        let path = run_dir.join(&rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(t).unwrap()).unwrap();
+        summaries.push(serde_json::json!({ "trial": i + 1, "evidence": rel }));
+    }
+    let matrix = serde_json::json!({ "cells": [ { "trials": summaries } ], "report_only": [] });
+    std::fs::write(
+        run_dir.join("matrix.json"),
+        serde_json::to_vec(&matrix).unwrap(),
+    )
+    .unwrap();
+}
+
 /// Responses of a healthy, operational appliance.
 pub fn healthy() -> Vec<(&'static str, &'static str, Value)> {
     let now = UtcTimestamp::now();
@@ -333,6 +406,12 @@ pub fn healthy() -> Vec<(&'static str, &'static str, Value)> {
             }),
         ),
         ("GET", paths::ALARMS, v(&AlarmList { alarms: vec![] })),
+        ("GET", paths::EVENTS, v(&events_page(vec![], 0, false))),
+        (
+            "GET",
+            paths::FAILURE_EVENTS,
+            v(&FailureEventList { events: vec![] }),
+        ),
         (
             "GET",
             paths::HOST_PREREQUISITES,
@@ -376,10 +455,10 @@ pub fn healthy() -> Vec<(&'static str, &'static str, Value)> {
             "GET",
             paths::VERSIONS,
             v(&VersionsReport {
-                inventory: vec![
-                    version("opnsense", Some(true)),
-                    version("squid", Some(true)),
-                ],
+                inventory: HEALTHY_COMPONENTS
+                    .iter()
+                    .map(|c| version(c, Some(true)))
+                    .collect(),
                 qualification: None,
             }),
         ),
@@ -418,6 +497,8 @@ pub fn healthy() -> Vec<(&'static str, &'static str, Value)> {
                 verified_at: Some(now),
                 mismatches: vec![],
                 budget: Bytes(1 << 30),
+                provenance: None,
+                supported_formats: vec![],
             }),
         ),
         (

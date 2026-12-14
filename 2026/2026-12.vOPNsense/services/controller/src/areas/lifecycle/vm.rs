@@ -1,0 +1,412 @@
+//! Requirements: VM-001, VM-002, VM-003, VM-004, VM-005, FAIL-006, APP-004
+//!
+//! VM controls (design 10): `GET /vm`, `POST /vm/{start,stop,restart,
+//! force-stop}`, `GET /vm/console-tail`, `GET /vm/foreign`, the shared
+//! bring-up sequence (boot guard → VM with links down → guest link →
+//! recovery in boot mode, design 4.4) and the VM-003 foreign hypervisor
+//! watch.
+//!
+//! Every control is an operation in the `Vm` resource domain (APP-004: no
+//! concurrent VM transitions). Stops initiated here are announced to the
+//! libvirt pump so recovery does not treat them as failures. A forced stop
+//! requires the typed phrase `FORCE STOP`; after the VM-005 limit a
+//! restart clears the attempt history and hands the restart to recovery.
+
+use super::support::{self, invalid_state, step, step_fn};
+use super::{capabilities, recovery};
+use crate::api::{self, extract::Json as JsonBody, extract::Operator};
+use crate::app::{AppContext, AppState};
+use crate::confirm;
+use crate::error::{ApiFailure, ApiResult};
+use crate::ops::{OpSpec, StepError};
+use axum::Json;
+use axum::extract::State;
+use axum::response::Response;
+use std::sync::Weak;
+use uuid::Uuid;
+use vop_contracts::api::{ConsoleTail, ForeignVmReport, VmActionRequest, VmState, VmStatus};
+use vop_contracts::errors::ApiErrorCode;
+use vop_domain::Bytes;
+use vop_domain::alarm::AlarmSeverity;
+use vop_domain::capability::{CapStatus, CapabilityId};
+use vop_domain::config::DesiredConfig;
+use vop_domain::ids::Actor;
+use vop_domain::operation::ResourceDomain;
+use vop_domain::security::Component;
+use vop_recovery::Event;
+use vop_virt::{ConfirmableAction, OperatorConfirmation, ShutdownOutcome, StopAuthorization};
+
+/// Alarm code of a foreign running VM (VM-003).
+pub const FOREIGN_VM_ALARM: &str = "foreign-vm";
+/// Console lines returned.
+pub const CONSOLE_LINES: usize = 200;
+
+/// `GET /vm`.
+pub async fn status(State(ctx): State<AppState>) -> ApiResult<Json<VmStatus>> {
+    let autostart = support::current_config(&ctx).is_some_and(|c| c.startup.autostart);
+    let Some(uuid) = support::vm_uuid(&ctx) else {
+        return Ok(Json(VmStatus {
+            state: VmState::Undefined,
+            vcpus: 0,
+            memory: Bytes::ZERO,
+            memory_actual: None,
+            guest_agent: false,
+            uptime_secs: None,
+            autostart,
+        }));
+    };
+    let info = ctx
+        .ports
+        .hypervisor
+        .dominfo(uuid)
+        .await
+        .map_err(|e| ApiFailure::new(ApiErrorCode::ServiceUnavailable, e.to_string()))?;
+    let guest_agent = ctx
+        .state
+        .capability(CapabilityId::GuestAgent)
+        .is_some_and(|c| c.status == CapStatus::Verified);
+    Ok(Json(VmStatus {
+        state: info.state.map_or(VmState::Undefined, |s| s.to_api()),
+        vcpus: info.vcpus.unwrap_or(0),
+        memory: Bytes::from_kib(info.max_memory_kib.unwrap_or(0)),
+        memory_actual: info.used_memory_kib.map(Bytes::from_kib),
+        guest_agent,
+        uptime_secs: None,
+        autostart,
+    }))
+}
+
+fn defined(ctx: &AppState) -> Result<Uuid, ApiFailure> {
+    support::vm_uuid(ctx).ok_or_else(|| invalid_state("the VM has not been created; activate first"))
+}
+
+fn applied_config(ctx: &AppState) -> Result<DesiredConfig, ApiFailure> {
+    support::applied(ctx)
+        .map(|(_, c)| c)
+        .ok_or_else(|| invalid_state("no configuration has been applied"))
+}
+
+/// Brings the appliance up (design 4.4): boot guard on, the VM started
+/// with its forwarding links down (unless it already runs), the guest
+/// link reconnected and recovery started in boot mode; recovery raises the
+/// links and releases the guard once the guest is verified healthy. An
+/// already running VM is adopted: recovery starts in normal mode and the
+/// links are left as they are.
+pub async fn bring_up(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), String> {
+    let uuid = support::vm_uuid(ctx).ok_or("the VM is not defined")?;
+    let state = ctx
+        .ports
+        .hypervisor
+        .domain_state(uuid)
+        .await
+        .map_err(|e| e.to_string())?;
+    capabilities::mark(ctx, CapabilityId::Hypervisor, true, "libvirt answers");
+    let adopt = state.is_active();
+    if !adopt {
+        let nics = support::host_nics(ctx, cfg).await?;
+        recovery::boot_guard_on(ctx, &nics).await?;
+        ctx.ports
+            .hypervisor
+            .start(uuid)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    ctx.state.set_operator_stopped(None);
+    reconnect_guest(ctx, cfg).await;
+    recovery::start(ctx, cfg, !adopt).await
+}
+
+/// Reconnects the guest link with the stored credentials (best effort).
+pub async fn reconnect_guest(ctx: &AppState, cfg: &DesiredConfig) {
+    if ctx.ports.guest.is_connected() {
+        return;
+    }
+    let Some(root) = ctx.runtime_root() else { return };
+    let ports = ctx.areas.lifecycle.ports(ctx);
+    match ports.provisioner.reconnect(root.path(), cfg, &ctx.ports.guest).await {
+        Ok(true) => tracing::info!("guest link reconnected"),
+        Ok(false) => tracing::warn!("no stored guest credentials"),
+        Err(e) => tracing::warn!(error = %e, "guest link not reconnected"),
+    }
+}
+
+/// Stops the VM gracefully (announced, recovery stopped first so an
+/// operator stop is never a failure). Boot guard on afterwards: the host
+/// never forwards while the appliance is down.
+pub async fn stop_vm(ctx: &AppState, uuid: Uuid) -> Result<(), String> {
+    let timeout = ctx.areas.lifecycle.tuning().shutdown_timeout;
+    recovery::stop(ctx);
+    ctx.areas.lifecycle.expect_stop();
+    match ctx
+        .ports
+        .hypervisor
+        .shutdown_graceful(uuid, timeout)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        ShutdownOutcome::Stopped | ShutdownOutcome::AlreadyStopped => {
+            capabilities::guest_lost(ctx, "VM stopped by the operator");
+            ctx.ports.guest.clear();
+            Ok(())
+        }
+        ShutdownOutcome::TimedOut => Err(format!(
+            "the VM did not shut down within {} s; use force stop",
+            timeout.as_secs()
+        )),
+    }
+}
+
+async fn guard_after_stop(ctx: &AppState) {
+    if let Some((_, cfg)) = support::applied(ctx)
+        && let Ok(nics) = support::host_nics(ctx, &cfg).await
+        && let Err(e) = recovery::boot_guard_on(ctx, &nics).await
+    {
+        tracing::warn!(error = %e, "boot guard not applied after stop");
+    }
+}
+
+fn spec(kind: &str, op: &Operator) -> OpSpec {
+    OpSpec::new(kind, ResourceDomain::Vm).by(Some(op.actor.clone()), op.origin)
+}
+
+fn start_steps(ctx: &AppState, mut spec: OpSpec) -> OpSpec {
+    let c = ctx.clone();
+    spec = spec.step(step("start VM with links down", move |_| {
+        let c = c.clone();
+        async move {
+            let cfg = support::applied(&c)
+                .map(|(_, cfg)| cfg)
+                .ok_or_else(|| StepError::new("no applied configuration"))?;
+            bring_up(&c, &cfg).await.map_err(StepError::new)
+        }
+    }));
+    spec
+}
+
+fn ensure_busy_free(ctx: &AppState) -> Result<(), ApiFailure> {
+    if let Some(id) = ctx.ops.busy(ResourceDomain::Vm) {
+        return Err(ApiFailure::new(
+            ApiErrorCode::OperationInProgress,
+            format!("operation {id} is changing the VM"),
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /vm/start`.
+pub async fn start(State(ctx): State<AppState>, op: Operator, _req: JsonBody<VmActionRequest>) -> ApiResult<Response> {
+    let uuid = defined(&ctx)?;
+    applied_config(&ctx)?;
+    ensure_busy_free(&ctx)?;
+    if ctx
+        .ports
+        .hypervisor
+        .domain_state(uuid)
+        .await
+        .is_ok_and(|s| s.is_active())
+    {
+        return Err(invalid_state("the VM is already running"));
+    }
+    let s = start_steps(&ctx, spec("vm.start", &op));
+    Ok(api::accepted(ctx.ops.submit(s)?))
+}
+
+/// `POST /vm/stop`.
+pub async fn stop(State(ctx): State<AppState>, op: Operator, _req: JsonBody<VmActionRequest>) -> ApiResult<Response> {
+    let uuid = defined(&ctx)?;
+    ensure_busy_free(&ctx)?;
+    let c = ctx.clone();
+    let s = spec("vm.stop", &op).step(step("stop VM", move |_| {
+        let c = c.clone();
+        async move {
+            let r = stop_vm(&c, uuid).await;
+            if r.is_err()
+                && let Some((_, cfg)) = support::applied(&c)
+                && let Err(e) = recovery::start(&c, &cfg, false).await
+            {
+                tracing::warn!(error = %e, "recovery not restarted after a failed stop");
+            }
+            r.map_err(StepError::new)?;
+            guard_after_stop(&c).await;
+            c.state
+                .set_operator_stopped(Some("the VM was stopped by an operator".into()));
+            Ok(())
+        }
+    }));
+    Ok(api::accepted(ctx.ops.submit(s)?))
+}
+
+/// `POST /vm/restart`.
+pub async fn restart(State(ctx): State<AppState>, op: Operator, _req: JsonBody<VmActionRequest>) -> ApiResult<Response> {
+    let uuid = defined(&ctx)?;
+    applied_config(&ctx)?;
+    ensure_busy_free(&ctx)?;
+    let limit_reached = ctx
+        .areas
+        .lifecycle
+        .recovery_status()
+        .is_some_and(|s| s.unrecoverable.is_some());
+    let c = ctx.clone();
+    if limit_reached {
+        // VM-005: the operator restart clears the history and recovery
+        // restarts the VM with its links down.
+        let s = spec("vm.restart", &op).step(step("operator restart", move |_| {
+            let c = c.clone();
+            async move {
+                c.areas.lifecycle.limiter(&c).reset().map_err(StepError::new)?;
+                if !c.areas.lifecycle.send(Event::OperatorRestart).await {
+                    return Err(StepError::new("recovery is not running"));
+                }
+                Ok(())
+            }
+        }));
+        return Ok(api::accepted(ctx.ops.submit(s)?));
+    }
+    let s = spec("vm.restart", &op).step(step("stop VM", move |_| {
+        let c = c.clone();
+        async move { stop_vm(&c, uuid).await.map_err(StepError::new) }
+    }));
+    let s = start_steps(&ctx, s);
+    Ok(api::accepted(ctx.ops.submit(s)?))
+}
+
+/// The operator confirmation of a forced stop (`FORCE STOP` typed in the
+/// GUI, mapped to the hypervisor's own phrase).
+pub fn force_confirmation(actor: &Actor, typed: Option<&str>) -> Result<OperatorConfirmation, ApiFailure> {
+    if !confirm::matches(typed, confirm::FORCE_STOP) {
+        return Err(ApiFailure::new(
+            ApiErrorCode::ValidationFailed,
+            format!("type {} to force-stop the VM", confirm::FORCE_STOP),
+        ));
+    }
+    OperatorConfirmation::verify(
+        &actor.user,
+        ConfirmableAction::ForceStop,
+        ConfirmableAction::ForceStop.confirmation_phrase(),
+    )
+    .map_err(|e| ApiFailure::new(ApiErrorCode::ValidationFailed, e.to_string()))
+}
+
+/// `POST /vm/force-stop`.
+pub async fn force_stop(State(ctx): State<AppState>, op: Operator, JsonBody(req): JsonBody<VmActionRequest>) -> ApiResult<Response> {
+    let typed = req.confirmation;
+    let conf = force_confirmation(&op.actor, typed.as_deref())?;
+    let uuid = defined(&ctx)?;
+    let c = ctx.clone();
+    let s = spec("vm.force-stop", &op)
+        .not_cancellable()
+        .step(crate::ops::FnStep::new(
+            "force-stop VM",
+            step_fn(move |_| {
+                let c = c.clone();
+                let conf = conf.clone();
+                async move {
+                    recovery::stop(&c);
+                    c.areas.lifecycle.expect_stop();
+                    c.ports
+                        .hypervisor
+                        .destroy(uuid, &StopAuthorization::Operator(conf))
+                        .await
+                        .map_err(|e| StepError::new(e.to_string()))?;
+                    capabilities::guest_lost(&c, "VM force-stopped by the operator");
+                    c.ports.guest.clear();
+                    guard_after_stop(&c).await;
+                    c.state
+                        .set_operator_stopped(Some("the VM was force-stopped by an operator".into()));
+                    Ok(())
+                }
+            }),
+        ));
+    Ok(api::accepted(ctx.ops.submit(s)?))
+}
+
+/// `GET /vm/console-tail`.
+pub async fn console_tail(State(ctx): State<AppState>) -> ApiResult<Json<ConsoleTail>> {
+    let ports = ctx.areas.lifecycle.ports(&ctx);
+    ports
+        .console
+        .tail(CONSOLE_LINES)
+        .await
+        .map(Json)
+        .map_err(|e| ApiFailure::new(ApiErrorCode::ServiceUnavailable, e))
+}
+
+/// `GET /vm/foreign`.
+pub async fn foreign(State(ctx): State<AppState>) -> ApiResult<Json<ForeignVmReport>> {
+    let ports = ctx.areas.lifecycle.ports(&ctx);
+    Ok(Json(ports.host.exclusivity(support::vm_uuid(&ctx)).await.to_api()))
+}
+
+/// One VM-003 check: a running foreign VM raises an alarm (cleared when
+/// none runs any more).
+pub async fn check_foreign(ctx: &AppState) -> usize {
+    let ports = ctx.areas.lifecycle.ports(ctx);
+    let r = ports.host.exclusivity(support::vm_uuid(ctx)).await;
+    if r.conflicts.is_empty() {
+        ctx.state.clear_alarm(FOREIGN_VM_ALARM);
+    } else {
+        let names: Vec<&str> = r.conflicts.iter().map(|v| v.name.as_str()).collect();
+        ctx.state.raise_alarm(
+            FOREIGN_VM_ALARM,
+            AlarmSeverity::Critical,
+            Component::Hypervisor,
+            &format!(
+                "another VM is running and may disturb vOPNsense: {}",
+                names.join(", ")
+            ),
+        );
+    }
+    r.conflicts.len()
+}
+
+/// VM-003 watch loop.
+pub async fn foreign_watch(ctx: Weak<AppContext>) {
+    loop {
+        let Some(c) = ctx.upgrade() else { return };
+        let every = c.areas.lifecycle.tuning().foreign_poll;
+        check_foreign(&c).await;
+        drop(c);
+        tokio::time::sleep(every).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::AppContext;
+    use crate::areas::lifecycle::fakes;
+
+    #[tokio::test]
+    async fn status_console_foreign_and_confirmations() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let ctx = app.ctx.clone();
+        let f = fakes::install(&ctx).await.expect("fakes");
+        let Json(s) = status(State(ctx.clone())).await.expect("status");
+        assert_eq!(s.state, VmState::Undefined);
+        assert!(console_tail(State(ctx.clone())).await.is_err());
+        f.console.lines.lock().push("login:".into());
+        let Json(t) = console_tail(State(ctx.clone())).await.expect("tail");
+        assert_eq!(t.lines, vec!["login:"]);
+        assert_eq!(check_foreign(&ctx).await, 0);
+        f.host.queue_exclusivity(vec![fakes::exclusivity_with(vec![fakes::foreign_vm("win11")])]);
+        assert_eq!(check_foreign(&ctx).await, 1);
+        assert!(ctx.state.alarms().iter().any(|a| a.code == FOREIGN_VM_ALARM && a.is_active()));
+        let Json(r) = foreign(State(ctx.clone())).await.expect("foreign");
+        assert_eq!(r.vms.len(), 1);
+        let a = crate::testkit::operator();
+        assert!(force_confirmation(&a, None).is_err());
+        assert!(force_confirmation(&a, Some("force stop")).is_err());
+        assert!(force_confirmation(&a, Some("FORCE STOP")).is_ok());
+        let op = Operator {
+            actor: a,
+            via: crate::auth::Via::Socket,
+            origin: crate::ops::Origin::Gui,
+        };
+        assert!(start(State(ctx.clone()), op.clone(), JsonBody(VmActionRequest::default())).await.is_err(), "not defined");
+        assert!(stop(State(ctx.clone()), op.clone(), JsonBody(VmActionRequest::default())).await.is_err());
+        assert!(restart(State(ctx.clone()), op.clone(), JsonBody(VmActionRequest::default())).await.is_err());
+        let bad = JsonBody(VmActionRequest { confirmation: Some("FORCE STOP".into()) });
+        assert!(force_stop(State(ctx.clone()), op, bad).await.is_err(), "not defined");
+    }
+}

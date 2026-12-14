@@ -177,7 +177,7 @@ describe('attention sound', () => {
     await flush();
     expect(a.ctrl.blocked.peek()).toBe(false);
     expect(a.ctx.started).toBe(1);
-    expect(banner.el.querySelector('button.sound-blocked')).toBeNull();
+    expect((banner.el.querySelector('button.sound-blocked') as HTMLButtonElement).hidden).toBe(true);
     banner.dispose();
   });
 

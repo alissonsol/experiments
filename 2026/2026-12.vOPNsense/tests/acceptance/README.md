@@ -65,15 +65,55 @@ Parsing is strict, and the harness reports all validation problems together.
 - **Controller API**: HTTP/1.1 over the Unix socket, typed with the `vop-contracts` API structs.
   The checks cover state, capabilities, alarms, prerequisites, host inventory, versions,
   advisories, updates, failure policy, CA identity, scanner limits, operations, attention, and a
-  configuration draft that must be rejected.
+  configuration draft that must be rejected. Error mapping:
+  - unreachable socket: `Blocked` (nothing was observed);
+  - HTTP 401/403: `Blocked` (the harness user lacks access to the socket; it must be in
+    `vopnsense-admin`);
+  - HTTP 409/423/429: `Blocked` (a concurrent operation holds the resource);
+  - any other non-2xx status, including 5xx, or a body that does not match the contract: `Fail`,
+    with the raw body kept as evidence.
 - **Origin**: `/healthz`, plus object integrity, which compares the SHA-256 of `/obj/{size}/{seed}`
   with `/hash`. The origin request log (`/admin/stats` and `/admin/log`) supplies the hit and miss
   counts.
 - **Lab action**: a fixed argv declared in the environment file. It runs over `ssh -o BatchMode=yes
   -o StrictHostKeyChecking=yes`, or locally for the appliance when no SSH descriptor is given.
   Exit codes: 0 is pass, 4 is blocked, 255 from ssh is blocked, and any other code is a fail.
-- **LoadgenMatrix**: `vop-loadgen matrix --evidence-root R --run-id I` (TEST-P05).
-- **Soak**: the scheduled loads and events, a resource sample every 10 s, and periodic GUI-equivalent API reads.
+- **PackageInventory** (FG-03): the appliance lab action `fg03.package-inventory` prints one
+  `<name> <version>` line per installed guest package, observed independently of the controller
+  (for example `pkg query '%n %v' opnsense os-squid squid suricata clamav c-icap` in the guest
+  over its console or SSH). The harness compares each line with `GET /versions` (names are
+  compared case-insensitively, without a `guest:` prefix and with `_` as `-`). Any version
+  mismatch fails the step. So does a required component (OPNsense, os-squid, Suricata, ClamAV,
+  c-icap) that either side does not report. Unusable output is `Blocked`.
+- **LoadgenMatrix**: `vop-loadgen matrix --evidence-root R --run-id I` (TEST-P05). A passing
+  matrix then has to be bound to this run's appliance snapshot (`appliance/config.json` and
+  `appliance/versions.json`, or a live read when no snapshot was taken). Every trial evidence
+  file listed in `matrix.json` must record, in its `vop-loadgen --configuration` document
+  (`configuration.declared_security_configuration`), the following:
+  - `config_revision`: equal to the applied revision;
+  - `versions`: every installed component reported by `GET /versions`, at the same version;
+  - `ids_mode` (optional): equal to the cell's mode.
+
+  It must also have started after the revision's `applied_at`. Otherwise the step is `Blocked`,
+  and the reason names every mismatch (QUAL-001). A failing matrix stays `Fail`. Example
+  configuration document:
+
+  ```json
+  { "config_revision": 12, "ids_mode": "ips",
+    "versions": { "opnsense": "26.7", "os-squid": "1.1", "squid": "7.1", "suricata": "8.0.1",
+                  "clamav": "1.4.3", "c-icap": "0.6.2" } }
+  ```
+- **Soak**: the scheduled loads and events, a resource sample every 10 s, and periodic
+  GUI-equivalent API reads. Every sample also reads the history of the window:
+  - `GET /events` after the start cursor (state, alarm and operation kinds);
+  - `GET /alarms`, including cleared alarms;
+  - `GET /failure/events`;
+  - `GET /operations` at the end.
+
+  A crash that recovered between two samples therefore fails the soak (REL-002). Event grace
+  windows excuse only the states, alarm codes and failed-operation kinds that the event declares.
+  A load that ends more than 60 s before the window end fails, because its traffic type was
+  removed (REL-001). See `tests/soak/README.md`.
 
 Steps run in order. The first step that does not pass ends the procedure; later steps are
 recorded as not executed.

@@ -427,7 +427,7 @@ mod tests {
         Mock::given(method("POST")).and(path("/v1/probe/arm")).respond_with(ok()).mount(&server).await;
         Mock::given(method("PUT")).and(path("/v1/enroll-page")).respond_with(ok()).mount(&server).await;
         let limits = vop_domain::config::AvLimits::proposal(DBytes::from_mib(100));
-        let eff = EffectiveLimits { configured: limits.clone(), observed: limits, verified_at: UtcTimestamp(1), clamav_version: "1.5".into(), signature_version: "1".into(), mismatches: vec![] };
+        let eff = EffectiveLimits { configured: limits.clone(), observed: limits, verified_at: UtcTimestamp(1), clamav_version: "1.5".into(), signature_version: "1".into(), mismatches: vec![], provenance: Default::default(), supported_formats: vec![] };
         Mock::given(method("GET")).and(path("/v1/limits")).respond_with(ResponseTemplate::new(200).set_body_json(&eff)).mount(&server).await;
         let stream_body = ndjson(&[rec(StreamSource::Ndp, 4, 9, StreamKind::Data)]);
         Mock::given(method("GET")).and(path("/v1/stream")).and(query_param("resume", "ndp:4:1")).respond_with(ResponseTemplate::new(200).set_body_string(stream_body)).mount(&server).await;

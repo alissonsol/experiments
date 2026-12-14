@@ -19,8 +19,8 @@ use crate::interception::{ENROLLED4, ENROLLED6};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv6Addr};
-use vop_contracts::guest::{AliasUpdate, Leases};
+use std::net::IpAddr;
+use vop_contracts::guest::{AliasUpdate, Leases, NdpObservation};
 use vop_domain::UtcTimestamp;
 use vop_domain::alarm::{Alarm, AlarmSeverity};
 use vop_domain::config::{DesiredConfig, EnrollmentCfg};
@@ -44,19 +44,6 @@ pub fn strength_disclosure(managed_network: bool) -> String {
     } else {
         format!("{STRENGTH_DISCLOSURE}.")
     }
-}
-
-/// One NDP neighbor entry observed in the guest (stream source `ndp`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NdpObservation {
-    /// Network name where the entry was seen.
-    pub network: String,
-    /// IPv6 address.
-    pub address: Ipv6Addr,
-    /// Link-layer address.
-    pub mac: MacAddr,
-    /// Observation time.
-    pub seen_at: UtcTimestamp,
 }
 
 /// Networks in managed-network mode: the explicit enrollment list plus
@@ -205,7 +192,8 @@ impl Classifier {
         }
     }
 
-    /// Adds NDP entries (SLAAC addresses). Link-local addresses are ignored:
+    /// Adds NDP entries (SLAAC addresses; the shared
+    /// [`NdpObservation`] payload of the guest `ndp` stream). Link-local addresses are ignored:
     /// they are never routed through the proxy.
     pub fn ingest_ndp(&mut self, entries: &[NdpObservation]) {
         for e in entries {

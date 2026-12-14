@@ -13,6 +13,7 @@ use vop_domain::policy::{FailureClass, FailurePolicy, GuestService, ObservedFail
 use vop_domain::state::{AppState, StateInputs, derive_state};
 use vop_domain::capability::CapabilityId;
 use vop_recovery::classify::Signal;
+use vop_recovery::ports::forwarding_status;
 use vop_recovery::events::{ALIAS_ENROLLED4, ALIAS_ENROLLED6, ALIAS_FAILOPEN, ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6, NftPurpose, Readiness};
 use vop_recovery::health::VmRunState;
 use vop_recovery::failclosed::ProtectedNetworks;
@@ -81,10 +82,10 @@ fn vm_failure_fail_closed_guard_restart_and_restore() {
 #[test]
 fn fail_closed_reapplies_guard_when_forwarding_is_not_disabled() {
     let mut s = Sim::steady(FailurePolicy::FailClosed);
-    s.forwarding.bridge_forwarding_enabled = true;
+    s.forwarding = forwarding_status(true, true, false);
     s.crash();
     assert!(s.alarm_codes().contains(&"host-forwarding-not-disabled".to_owned()));
-    s.forwarding.bridge_forwarding_enabled = false;
+    s.forwarding = forwarding_status(true, false, false);
     s.run_secs(6);
     assert!(s.count(|a| matches!(a, Action::NftApply { purpose: NftPurpose::BootGuard, .. })) >= 2);
     assert!(s.events().iter().any(|e| matches!(e, RecoveryEvent::PolicyEntered { .. })));
@@ -290,7 +291,10 @@ fn inspection_outage_fail_closed_blocks_enrolled_and_recovers_after_hold() {
     s.down = vec![GuestServiceName::Clamd];
     let t = s.run_until(10, |a| alias(a, ALIAS_INSPECT_DOWN4) == Some(2)).expect("blocked");
     assert_eq!(s.tables.get(ALIAS_INSPECT_DOWN6), Some(&1), "IPv6 enrolled clients in the IPv6 table");
-    assert_eq!(s.count(|a| matches!(a, Action::KillStates { .. })), 0, "guestd kills states on add");
+    assert!(
+        s.count(|a| matches!(a, Action::KillStates { sources } if sources.len() == 3)) == 1,
+        "the states of the newly blocked sources are killed once (PfKillStates)"
+    );
     assert!(s.log.iter().all(|(_, a)| !matches!(a, Action::UpdateAlias(u) if !u.persist)), "every table persisted");
     assert!(s.count(|a| alias(a, ALIAS_ENROLLED4).is_some()) == 0, "rdr tables untouched");
     assert!(!s.log.iter().any(|(_, a)| matches!(a, Action::SetVmLinks { .. } | Action::FallbackActivate { .. })));
@@ -409,7 +413,7 @@ fn ips_outage_uses_configured_protected_networks() {
     let d4 = s.table_entries.get(ALIAS_INSPECT_DOWN4).cloned().unwrap_or_default();
     assert_eq!(d4.len(), 4, "two prefixes plus the two enrolled clients: {d4:?}");
     assert!(!d4.contains(&"0.0.0.0/0".parse().expect("n")));
-    assert_eq!(s.count(|a| matches!(a, Action::KillStates { .. })), 0);
+    assert_eq!(s.count(|a| matches!(a, Action::KillStates { .. })), 1, "newly blocked prefixes lose their states");
 }
 
 #[test]

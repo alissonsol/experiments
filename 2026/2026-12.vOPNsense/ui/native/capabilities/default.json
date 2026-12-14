@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "vOPNsense native GUI (design 21.4): events, window control, desktop notifications and the single custom command `api` (forwarded to the controller's Unix socket). Nothing else; no remote URLs.",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:default",
+    "core:window:default",
+    "notification:default",
+    "allow-api"
+  ]
+}

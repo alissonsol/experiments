@@ -22,12 +22,20 @@ pub struct ParseError {
 impl ParseError {
     /// Creates a parse error.
     pub fn new(source_kind: &'static str, reason: impl Into<String>) -> Self {
-        ParseError { source_kind, reason: reason.into(), fatal: false }
+        ParseError {
+            source_kind,
+            reason: reason.into(),
+            fatal: false,
+        }
     }
 
     /// Creates a fatal (stream-level) error.
     pub fn fatal(source_kind: &'static str, reason: impl Into<String>) -> Self {
-        ParseError { source_kind, reason: reason.into(), fatal: true }
+        ParseError {
+            source_kind,
+            reason: reason.into(),
+            fatal: true,
+        }
     }
 }
 
@@ -69,7 +77,11 @@ mod tests {
         assert!(ParseError::fatal("x", "y").fatal);
         let e: CacheError = p.into();
         assert_eq!(e.to_string(), "store.log: too few fields");
-        assert!(CacheError::ConfirmationMismatch.to_string().contains("confirmation"));
+        assert!(
+            CacheError::ConfirmationMismatch
+                .to_string()
+                .contains("confirmation")
+        );
         let io: CacheError = std::io::Error::other("x").into();
         assert!(io.to_string().contains("i/o"));
     }

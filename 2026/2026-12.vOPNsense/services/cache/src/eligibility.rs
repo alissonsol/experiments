@@ -89,7 +89,10 @@ impl ExclusionReason {
     pub fn is_privacy(self) -> bool {
         matches!(
             self,
-            ExclusionReason::Credentials | ExclusionReason::Cookie | ExclusionReason::SetCookie | ExclusionReason::SignedUrl
+            ExclusionReason::Credentials
+                | ExclusionReason::Cookie
+                | ExclusionReason::SetCookie
+                | ExclusionReason::SignedUrl
         )
     }
 }
@@ -117,7 +120,10 @@ impl CacheControl {
         let mut cc = CacheControl::default();
         for d in split_directives(value) {
             let (name, arg) = match d.split_once('=') {
-                Some((n, a)) => (n.trim().to_ascii_lowercase(), Some(a.trim().trim_matches('"'))),
+                Some((n, a)) => (
+                    n.trim().to_ascii_lowercase(),
+                    Some(a.trim().trim_matches('"')),
+                ),
                 None => (d.trim().to_ascii_lowercase(), None),
             };
             match name.as_str() {
@@ -150,7 +156,10 @@ fn split_directives(v: &str) -> Vec<&str> {
         }
     }
     out.push(&v[start..]);
-    out.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect()
+    out.into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// Request facts.
@@ -224,7 +233,8 @@ impl Eligibility {
 }
 
 /// Statuses cacheable by default (RFC 9110 §15.1 "heuristically cacheable").
-pub const HEURISTIC_STATUSES: [u16; 12] = [200, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501];
+pub const HEURISTIC_STATUSES: [u16; 12] =
+    [200, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501];
 
 /// True if the method is one Squid stores.
 pub fn method_cacheable(method: &str) -> bool {
@@ -234,7 +244,8 @@ pub fn method_cacheable(method: &str) -> bool {
 /// True if `status` may be stored given the explicit freshness info.
 pub fn status_cacheable(status: u16, cc: &CacheControl, has_expires: bool) -> bool {
     HEURISTIC_STATUSES.contains(&status)
-        || ((200..600).contains(&status) && (cc.public || cc.max_age.is_some() || cc.s_maxage.is_some() || has_expires))
+        || ((200..600).contains(&status)
+            && (cc.public || cc.max_age.is_some() || cc.s_maxage.is_some() || has_expires))
 }
 
 /// True if the body size is within the inclusive maximum (CACHE-002).
@@ -290,14 +301,25 @@ pub fn evaluate(req: &RequestFacts, resp: &ResponseFacts, ctx: &EligibilityConte
     if !resp.complete {
         push(ExclusionReason::Incomplete);
     }
-    if ctx.inspection.as_ref().is_some_and(InspectionOutcome::blocks_mandatory_delivery) {
+    if ctx
+        .inspection
+        .as_ref()
+        .is_some_and(InspectionOutcome::blocks_mandatory_delivery)
+    {
         push(ExclusionReason::Security);
     }
     if !ctx.admission_allowed {
         push(ExclusionReason::AdmissionStopped);
     }
-    let freshness = if resp.cache_control.no_cache { Freshness::RevalidationRequired } else { Freshness::Unknown };
-    Eligibility { reasons: r, freshness }
+    let freshness = if resp.cache_control.no_cache {
+        Freshness::RevalidationRequired
+    } else {
+        Freshness::Unknown
+    };
+    Eligibility {
+        reasons: r,
+        freshness,
+    }
 }
 
 #[cfg(test)]
@@ -330,7 +352,11 @@ mod tests {
     }
 
     fn ctx() -> EligibilityContext {
-        EligibilityContext { max_object: DEFAULT_CACHE_MAX_OBJECT, admission_allowed: true, inspection: Some(InspectionOutcome::Clean) }
+        EligibilityContext {
+            max_object: DEFAULT_CACHE_MAX_OBJECT,
+            admission_allowed: true,
+            inspection: Some(InspectionOutcome::Clean),
+        }
     }
 
     #[test]
@@ -338,9 +364,17 @@ mod tests {
         let e = evaluate(&req("https://ex.com/a.iso"), &resp(200, 1), &ctx());
         assert!(e.is_eligible(), "{:?}", e.reasons);
         assert_eq!(e.primary(), None);
-        let e = evaluate(&req("https://ex.com/a.iso"), &resp(200, 34_359_738_368), &ctx());
+        let e = evaluate(
+            &req("https://ex.com/a.iso"),
+            &resp(200, 34_359_738_368),
+            &ctx(),
+        );
         assert!(e.is_eligible());
-        let e = evaluate(&req("https://ex.com/a.iso"), &resp(200, 34_359_738_369), &ctx());
+        let e = evaluate(
+            &req("https://ex.com/a.iso"),
+            &resp(200, 34_359_738_369),
+            &ctx(),
+        );
         assert_eq!(e.reasons, vec![ExclusionReason::TooLarge]);
         let mut unknown = resp(200, 0);
         unknown.body_size = None;
@@ -354,17 +388,33 @@ mod tests {
     fn privacy_exclusions() {
         let mut r = req("https://ex.com/a");
         r.authorization = true;
-        assert_eq!(evaluate(&r, &resp(200, 5), &ctx()).primary(), Some(ExclusionReason::Credentials));
+        assert_eq!(
+            evaluate(&r, &resp(200, 5), &ctx()).primary(),
+            Some(ExclusionReason::Credentials)
+        );
         let mut r = req("https://ex.com/a");
         r.proxy_authorization = true;
-        assert_eq!(evaluate(&r, &resp(200, 5), &ctx()).primary(), Some(ExclusionReason::Credentials));
+        assert_eq!(
+            evaluate(&r, &resp(200, 5), &ctx()).primary(),
+            Some(ExclusionReason::Credentials)
+        );
         let mut r = req("https://ex.com/a");
         r.cookie = true;
-        assert_eq!(evaluate(&r, &resp(200, 5), &ctx()).primary(), Some(ExclusionReason::Cookie));
+        assert_eq!(
+            evaluate(&r, &resp(200, 5), &ctx()).primary(),
+            Some(ExclusionReason::Cookie)
+        );
         let mut s = resp(200, 5);
         s.set_cookie = true;
-        assert_eq!(evaluate(&req("https://ex.com/a"), &s, &ctx()).primary(), Some(ExclusionReason::SetCookie));
-        let e = evaluate(&req("https://b.s3.amazonaws.com/o?X-Amz-Signature=1"), &resp(200, 5), &ctx());
+        assert_eq!(
+            evaluate(&req("https://ex.com/a"), &s, &ctx()).primary(),
+            Some(ExclusionReason::SetCookie)
+        );
+        let e = evaluate(
+            &req("https://b.s3.amazonaws.com/o?X-Amz-Signature=1"),
+            &resp(200, 5),
+            &ctx(),
+        );
         assert_eq!(e.reasons, vec![ExclusionReason::SignedUrl]);
         assert!(e.reasons.iter().all(|x| x.is_privacy()));
         assert!(!ExclusionReason::Status.is_privacy());
@@ -374,30 +424,56 @@ mod tests {
     fn rfc9111_basics() {
         let mut s = resp(200, 5);
         s.cache_control = CacheControl::parse("private, max-age=60");
-        assert_eq!(evaluate(&req("https://ex.com/a"), &s, &ctx()).reasons, vec![ExclusionReason::Private]);
+        assert_eq!(
+            evaluate(&req("https://ex.com/a"), &s, &ctx()).reasons,
+            vec![ExclusionReason::Private]
+        );
         s.cache_control = CacheControl::parse("no-store");
-        assert_eq!(evaluate(&req("https://ex.com/a"), &s, &ctx()).reasons, vec![ExclusionReason::NoStore]);
+        assert_eq!(
+            evaluate(&req("https://ex.com/a"), &s, &ctx()).reasons,
+            vec![ExclusionReason::NoStore]
+        );
         let mut r = req("https://ex.com/a");
         r.cache_control = CacheControl::parse("no-store");
-        assert_eq!(evaluate(&r, &resp(200, 5), &ctx()).reasons, vec![ExclusionReason::NoStore]);
+        assert_eq!(
+            evaluate(&r, &resp(200, 5), &ctx()).reasons,
+            vec![ExclusionReason::NoStore]
+        );
         s.cache_control = CacheControl::parse("no-cache");
         let e = evaluate(&req("https://ex.com/a"), &s, &ctx());
         assert!(e.is_eligible());
         assert_eq!(e.freshness, Freshness::RevalidationRequired);
         let mut v = resp(200, 5);
         v.vary_star = true;
-        assert_eq!(evaluate(&req("https://ex.com/a"), &v, &ctx()).reasons, vec![ExclusionReason::VaryStar]);
-        assert_eq!(evaluate(&req("https://ex.com/a"), &resp(206, 5), &ctx()).reasons, vec![ExclusionReason::PartialContent]);
-        assert_eq!(evaluate(&req("https://ex.com/a"), &resp(302, 0), &ctx()).reasons, vec![ExclusionReason::Status]);
+        assert_eq!(
+            evaluate(&req("https://ex.com/a"), &v, &ctx()).reasons,
+            vec![ExclusionReason::VaryStar]
+        );
+        assert_eq!(
+            evaluate(&req("https://ex.com/a"), &resp(206, 5), &ctx()).reasons,
+            vec![ExclusionReason::PartialContent]
+        );
+        assert_eq!(
+            evaluate(&req("https://ex.com/a"), &resp(302, 0), &ctx()).reasons,
+            vec![ExclusionReason::Status]
+        );
         let mut p = resp(302, 0);
         p.cache_control = CacheControl::parse("public");
         assert!(evaluate(&req("https://ex.com/a"), &p, &ctx()).is_eligible());
         let mut x = resp(500, 0);
         x.has_expires = true;
         assert!(evaluate(&req("https://ex.com/a"), &x, &ctx()).is_eligible());
-        assert!(!status_cacheable(100, &CacheControl::parse("max-age=5"), false));
+        assert!(!status_cacheable(
+            100,
+            &CacheControl::parse("max-age=5"),
+            false
+        ));
         assert!(status_cacheable(404, &CacheControl::default(), false));
-        assert!(status_cacheable(307, &CacheControl::parse("s-maxage=5"), false));
+        assert!(status_cacheable(
+            307,
+            &CacheControl::parse("s-maxage=5"),
+            false
+        ));
     }
 
     #[test]
@@ -410,7 +486,9 @@ mod tests {
         let c = EligibilityContext {
             max_object: Bytes(1),
             admission_allowed: false,
-            inspection: Some(InspectionOutcome::MalwareDetected { name: "Eicar".into() }),
+            inspection: Some(InspectionOutcome::MalwareDetected {
+                name: "Eicar".into(),
+            }),
         };
         let e = evaluate(&r, &s, &c);
         assert_eq!(
@@ -440,13 +518,18 @@ mod tests {
         ] {
             assert!(!x.label().is_empty());
         }
-        let c = EligibilityContext { inspection: None, ..ctx() };
+        let c = EligibilityContext {
+            inspection: None,
+            ..ctx()
+        };
         assert!(evaluate(&req("https://ex.com/a"), &resp(200, 1), &c).is_eligible());
     }
 
     #[test]
     fn cache_control_parsing() {
-        let cc = CacheControl::parse("public, max-age=3600, s-maxage=\"60\", no-cache=\"Set-Cookie, X\", foo");
+        let cc = CacheControl::parse(
+            "public, max-age=3600, s-maxage=\"60\", no-cache=\"Set-Cookie, X\", foo",
+        );
         assert!(cc.public && cc.no_cache && !cc.no_store && !cc.private);
         assert_eq!(cc.max_age, Some(3600));
         assert_eq!(cc.s_maxage, Some(60));

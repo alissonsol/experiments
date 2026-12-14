@@ -3,4 +3,4 @@
 /**
  * Identifier of a verified capability.
  */
-export type CapabilityId = "runtime_storage" | "hypervisor" | "vm" | "guest_agent" | "routing4" | "routing6" | "nat4" | "dhcp4" | "dhcp6_ra" | "dns" | "firewall" | "vlan" | "wan" | "management" | "ids_network" | "ids_payload" | "proxy" | "tls_inspection" | "icap" | "antivirus" | "cache" | "telemetry" | "updates" | "ca_identity" | "fallback" | "gui";
+export type CapabilityId = "runtime_storage" | "hypervisor" | "vm" | "guest_agent" | "routing4" | "routing6" | "nat4" | "dhcp4" | "dhcp6_ra" | "dns" | "firewall" | "vlan" | "wan" | "lan" | "management" | "ids_network" | "ids_payload" | "proxy" | "tls_inspection" | "icap" | "antivirus" | "cache" | "telemetry" | "updates" | "ca_identity" | "fallback" | "gui";

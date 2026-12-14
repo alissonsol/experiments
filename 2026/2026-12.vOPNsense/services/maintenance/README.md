@@ -31,8 +31,9 @@ string); tests use `sys::FakeCommandRunner`.
    `updates::discovery::discover_ubuntu(&runner, &release, include_phased, now)` with
    `release = sys::host_ubuntu_release()?` (reads `/etc/os-release`, falling back to `/usr/lib/os-release`, and
    parses it with `UbuntuRelease::from_os_release`: `ID=ubuntu`, `VERSION_CODENAME`/`UBUNTU_CODENAME`,
-   `VERSION_ID`). Discover it once at startup and keep it; do not use `UbuntuRelease::default()` (the build
-   target, `resolute` / `26.04`) outside tests.
+   `VERSION_ID`), or, when `vop-host` already discovered the host, `UbuntuRelease::from_fields(&os.id,
+   os.codename.as_deref(), os.version_id.as_deref())` from its `OsRelease`. Discover it once at startup and
+   keep it. `UbuntuRelease` has no `Default` outside tests: the release is never hard-coded.
    It runs `apt list --upgradable` and `apt-get -s upgrade`, rejects any
    candidate from another Ubuntu release (`MaintenanceError::ReleaseUpgrade`)
    and returns `UbuntuDiscovery` with the `UpdateItem`s (`ubuntu:<pkg>`).
@@ -113,12 +114,16 @@ unassessed findings and components without recent evidence. On a live
 installation raise a critical alarm for each `advisories::live_alerts(&advisories)`
 entry. The badge is `versions::running_qualification(running_record, &gate)`:
 the matrix status, capped at `functionally_verified` whenever the gate does
-not pass. It is a thin wrapper: `advisories::blocking_reason` contains the
-shared domain rule (`Advisory::blocks_qualification`), so the badge is never
-above `vop_domain::versions::effective_qualification` for the same advisories
-(property-tested), and the gate adds the evidence checks (missing or stale
-source checks) and the stricter unknown-severity rule. Use this function so
-badge and gate never disagree.
+not pass. It is a thin wrapper. There is no local advisory rule any more:
+`advisories::blocking_reason(&a, now, max_age)` is exactly the shared domain
+rule `Advisory::blocks_qualification_at` (stale assessment evidence counts as
+missing) and only names the reason. With fresh component evidence the badge
+therefore equals `vop_domain::versions::effective_qualification_at` for the
+same advisories, and it is never above `effective_qualification`
+(property-tested). The gate only adds the per-component source-check evidence
+(missing or stale checks). Use this function so badge and gate never disagree.
+`blocking_reason` now takes `now` and the evidence window;
+`advisories::DEFAULT_MAX_EVIDENCE_AGE_MS` re-exports the domain constant.
 Operator assessments are applied with `advisories::apply_assessment`.
 
 ### 4. Version inventory

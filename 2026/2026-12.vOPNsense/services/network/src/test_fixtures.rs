@@ -281,6 +281,8 @@ pub fn leases() -> Leases {
         ],
         wan_client_id: Some("01:52:54:00:aa:00:01".into()),
         wan_duid: Some("00:01:00:01:2c:3d:4e:5f:52:54:00:aa:00:01".into()),
+        wan_iaid_na: 0,
+        wan_iaid_pd: 0,
     }
 }
 

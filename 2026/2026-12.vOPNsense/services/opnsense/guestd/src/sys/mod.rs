@@ -63,9 +63,14 @@ pub enum SysError {
     /// Unknown user or group.
     #[error("unknown user or group {0:?}")]
     UnknownPrincipal(String),
-    /// Socket peer unavailable or protocol failure.
+    /// Socket peer failure after the connection was established
+    /// (handshake, reset, malformed or oversized answer).
     #[error("{0}")]
     Peer(String),
+    /// The peer is not running: connecting to its socket failed with
+    /// `ENOENT` or `ECONNREFUSED`, so nothing reached it.
+    #[error("{0}")]
+    NotRunning(String),
 }
 
 /// A command with a fixed argv. Arguments are passed to `execve` as-is

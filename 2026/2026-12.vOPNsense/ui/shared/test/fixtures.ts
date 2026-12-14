@@ -173,6 +173,7 @@ export function defaultResponses(): Record<string, unknown> {
   const accepted: T.OperationAccepted = { operation_id: 'op-x' };
   return {
     'GET /session': { user: 'op', uid: 1000, csrf_token: 'tok', expires_at: NOW + 1e6, admin_cert_fp_sha256: 'AA:BB' } satisfies T.SessionInfo,
+    'POST /session/login': { user: 'op', uid: 1000, csrf_token: 'tok', expires_at: NOW + 1e6, admin_cert_fp_sha256: 'AA:BB' } satisfies T.SessionInfo,
     'GET /state': snapshot(),
     'GET /attention': { items: [] } satisfies T.AttentionList,
     'GET /attention/preferences': { uid: 1000, sound: 'chime', volume_pct: 80, repeat_interval_secs: 10, muted_until: null } satisfies T.UserAttentionPrefs,
@@ -215,6 +216,8 @@ export function defaultResponses(): Record<string, unknown> {
       excluded: traffic(1),
       alerts: 7,
       blocks: 2,
+      failure_fallback: traffic(3),
+      failure_fallback_blocks: 6,
       top_rules: [{ key: '2001', count: 4 }],
       top_categories: [{ key: 'routed_ids', count: 4 }],
       top_clients: [{ key: 'c1', count: 4 }],
@@ -283,6 +286,16 @@ export function defaultResponses(): Record<string, unknown> {
       verified_at: null,
       mismatches: ['max_scan_size differs'],
       budget: 2 ** 30,
+      provenance: {
+        stream_max_length: { kind: 'probed', at: NOW - 60_000 },
+        max_scan_size: { kind: 'configured' },
+        max_file_size: { kind: 'unverified' },
+        max_recursion: { kind: 'unverified' },
+        max_files: { kind: 'unverified' },
+        max_embedded_pe: { kind: 'unverified' },
+        max_scan_time_ms: { kind: 'unverified' },
+      },
+      supported_formats: ['zip', 'pdf'],
     } satisfies T.AvLimitsReport,
     'GET /updates': {
       checked_at: NOW - 1000,
@@ -374,7 +387,7 @@ export interface Call {
   body: unknown;
 }
 
-/** Handler result: a value, or an Error to reject with. */
+/** Handler result: a value, an Error to reject with, or a promise of either. */
 export type Responder = unknown | ((call: Call) => unknown);
 
 /** Fake transport with programmable responses and pushable stream events. */
@@ -395,6 +408,7 @@ export class FakeTransport implements Transport {
     const key = `${method} ${bare}`;
     let r: Responder = key in this.responses ? this.responses[key] : this.match(method, bare);
     if (typeof r === 'function') r = (r as (c: Call) => unknown)(call);
+    if (r instanceof Promise) r = await r;
     if (r instanceof Error) throw r;
     if (r === undefined) throw new ApiError(404, { code: 'not_found', message: `no fixture for ${key}`, request_id: null, issues: [], conflict: null, operation_id: null });
     return structuredClone(r) as R;

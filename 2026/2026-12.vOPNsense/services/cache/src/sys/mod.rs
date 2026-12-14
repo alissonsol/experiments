@@ -26,7 +26,12 @@ pub struct FsSwapFiles {
 }
 
 impl SwapFiles for FsSwapFiles {
-    fn read_head(&self, dir: i32, file: u32, max: usize) -> std::io::Result<Option<(Vec<u8>, u64)>> {
+    fn read_head(
+        &self,
+        dir: i32,
+        file: u32,
+        max: usize,
+    ) -> std::io::Result<Option<(Vec<u8>, u64)>> {
         let Some(root) = usize::try_from(dir).ok().and_then(|d| self.roots.get(d)) else {
             return Ok(None);
         };
@@ -54,7 +59,10 @@ pub struct SquidclientManager {
 
 impl Default for SquidclientManager {
     fn default() -> Self {
-        SquidclientManager { program: PathBuf::from(crate::admin::SQUIDCLIENT), port: crate::admin::DEFAULT_MANAGER_PORT }
+        SquidclientManager {
+            program: PathBuf::from(crate::admin::SQUIDCLIENT),
+            port: crate::admin::DEFAULT_MANAGER_PORT,
+        }
     }
 }
 
@@ -74,7 +82,9 @@ impl Read for ChildReader {
             self.finished = true;
             let status = self.child.wait()?;
             if !status.success() {
-                return Err(std::io::Error::other(format!("squidclient exited with {status}")));
+                return Err(std::io::Error::other(format!(
+                    "squidclient exited with {status}"
+                )));
             }
         }
         Ok(n)
@@ -107,8 +117,15 @@ impl CacheManager for SquidclientManager {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| CacheError::Command(format!("cannot run squidclient: {e}")))?;
-        let stdout = child.stdout.take().ok_or_else(|| CacheError::Command("squidclient stdout unavailable".into()))?;
-        Ok(Box::new(BufReader::new(ChildReader { child, stdout, finished: false })))
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CacheError::Command("squidclient stdout unavailable".into()))?;
+        Ok(Box::new(BufReader::new(ChildReader {
+            child,
+            stdout,
+            finished: false,
+        })))
     }
 }
 
@@ -123,7 +140,9 @@ mod tests {
         let path = dir.path().join(&rel);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(&path, vec![7u8; 100]).expect("write");
-        let fs = FsSwapFiles { roots: vec![dir.path().to_path_buf()] };
+        let fs = FsSwapFiles {
+            roots: vec![dir.path().to_path_buf()],
+        };
         let (head, size) = fs.read_head(0, 0x12345, 10).expect("read").expect("exists");
         assert_eq!((head.len(), size), (10, 100));
         assert!(fs.read_head(0, 0x1, 10).expect("read").is_none());
@@ -133,14 +152,31 @@ mod tests {
 
     #[test]
     fn squidclient_exit_status_surfaces_as_read_error() {
-        let ok = SquidclientManager { program: PathBuf::from("/bin/echo"), port: 3128 };
+        let ok = SquidclientManager {
+            program: PathBuf::from("/bin/echo"),
+            port: 3128,
+        };
         let mut out = String::new();
-        ok.objects().expect("spawn").read_to_string(&mut out).expect("read");
+        ok.objects()
+            .expect("spawn")
+            .read_to_string(&mut out)
+            .expect("read");
         assert_eq!(out.trim(), "-h 127.0.0.1 -p 3128 -T 30 mgr:objects");
-        let bad = SquidclientManager { program: PathBuf::from("/bin/false"), port: 3128 };
+        let bad = SquidclientManager {
+            program: PathBuf::from("/bin/false"),
+            port: 3128,
+        };
         let mut out = String::new();
-        assert!(bad.objects().expect("spawn").read_to_string(&mut out).is_err());
-        let missing = SquidclientManager { program: PathBuf::from("/nonexistent/squidclient"), port: 1 };
+        assert!(
+            bad.objects()
+                .expect("spawn")
+                .read_to_string(&mut out)
+                .is_err()
+        );
+        let missing = SquidclientManager {
+            program: PathBuf::from("/nonexistent/squidclient"),
+            port: 1,
+        };
         assert!(missing.objects().is_err());
         assert_eq!(SquidclientManager::default().port, 3128);
     }

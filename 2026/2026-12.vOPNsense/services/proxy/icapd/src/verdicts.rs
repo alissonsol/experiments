@@ -18,7 +18,6 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
-use sha2::{Digest, Sha256};
 use vop_contracts::probe::ObjectVerdict;
 use vop_domain::security::{InspectionOutcome, VerdictVersions};
 
@@ -36,17 +35,12 @@ pub enum VerdictError {
     Io(#[from] std::io::Error),
 }
 
-/// Cache key hash: lowercase hex SHA-256 of `"<METHOD> <absolute URL>"`
-/// (method trimmed and uppercased, `HEAD` sharing the `GET` entry like
-/// Squid's store, URL trimmed). Byte-identical to
-/// `vop_cache::store_key::key_hash` and guestd's `store_key_hash`, so
-/// verdict enrichment and purge joins match; to be replaced by the shared
-/// contracts function once it exists.
-pub fn cache_key_hash(method: &str, url: &str) -> String {
-    let m = method.trim().to_ascii_uppercase();
-    let m = if m == "HEAD" { "GET" } else { m.as_str() };
-    hex::encode(Sha256::digest(format!("{m} {}", url.trim()).as_bytes()))
-}
+/// Cache key hash: the single shared definition
+/// (`vop_contracts::cache_key_hash`: lowercase hex SHA-256 of
+/// `"<METHOD> <absolute URL>"`, method uppercased with `HEAD` sharing the
+/// `GET` entry, both trimmed), used by `vop-cache` and `vop-guestd` too, so
+/// verdict enrichment and the purge-on-stale-verdict join match.
+pub use vop_contracts::cache_key_hash;
 
 /// Versions of a recorded verdict.
 pub fn versions_of(v: &ObjectVerdict) -> VerdictVersions {

@@ -98,3 +98,4 @@
     <descr>vop:wan-pppoe</descr>
   </ppp>
 </ppps>
+<staticroutes version="1.0.0"/>

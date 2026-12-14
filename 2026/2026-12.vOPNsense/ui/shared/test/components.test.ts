@@ -168,6 +168,25 @@ describe('dialogs', () => {
     (document.querySelector('form') as HTMLFormElement).dispatchEvent(new Event('submit'));
     await expect(p3).resolves.toEqual({ a: 'v', b: 'true', c: 'text' });
   });
+
+  it('enforces a minimum length on non-empty values and explains it', async () => {
+    const p = formDialog({ title: 'pw', fields: [{ name: 'pw', label: 'Passphrase', type: 'password', minLength: 12 }] });
+    const ok = document.querySelector('button[type="submit"]') as HTMLButtonElement;
+    const pw = document.querySelector('input[name="pw"]') as HTMLInputElement;
+    const hint = document.getElementById(pw.getAttribute('aria-describedby') ?? '') as HTMLElement;
+    expect(ok.disabled).toBe(false);
+    pw.value = 'short';
+    pw.dispatchEvent(new Event('input'));
+    expect(ok.disabled).toBe(true);
+    expect(hint.textContent).toBe('At least 12 characters.');
+    expect(pw.getAttribute('aria-invalid')).toBe('true');
+    pw.value = 'twelve chars';
+    pw.dispatchEvent(new Event('input'));
+    expect(ok.disabled).toBe(false);
+    expect(hint.textContent).toBe('');
+    (document.querySelector('form') as HTMLFormElement).dispatchEvent(new Event('submit'));
+    await expect(p).resolves.toEqual({ pw: 'twelve chars' });
+  });
 });
 
 describe('forms', () => {

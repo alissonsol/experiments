@@ -14,26 +14,34 @@
 //! case-insensitive and only on query parameters. Other proprietary
 //! signing schemes are not detected.
 
-use crate::guest_files::GuestFileWrite;
 use once_cell::sync::Lazy;
 use regex::{Regex, RegexBuilder};
+use vop_contracts::guest::{GuestFileTarget, GuestFileWrite};
 
 /// File content installed as `vop_signed_url.txt` (one POSIX ERE per line).
 pub const SIGNED_URL_PATTERNS_FILE: &str =
     include_str!("../../../packaging/opnsense/templates/squid-cache/vop_signed_url.txt");
 
-/// Guest path of the pattern file.
+/// Guest path of the pattern file ([`GuestFileTarget::SquidSignedUrlList`]).
 pub const SIGNED_URL_FILE_PATH: &str = "/usr/local/etc/squid/vop_signed_url.txt";
 
 /// The pattern list as a ready guest file write for
-/// [`SIGNED_URL_FILE_PATH`].
+/// [`GuestFileTarget::SquidSignedUrlList`] ([`SIGNED_URL_FILE_PATH`]).
+/// The content is the shipped constant list, so it always passes
+/// [`GuestFileWrite::validate`] (asserted by the tests).
 pub fn signed_url_file() -> GuestFileWrite {
-    GuestFileWrite::new(SIGNED_URL_FILE_PATH, SIGNED_URL_PATTERNS_FILE.to_owned())
+    GuestFileWrite::new(
+        GuestFileTarget::SquidSignedUrlList,
+        SIGNED_URL_PATTERNS_FILE,
+    )
 }
 
 /// The individual patterns.
 pub fn patterns() -> impl Iterator<Item = &'static str> {
-    SIGNED_URL_PATTERNS_FILE.lines().map(str::trim).filter(|l| !l.is_empty())
+    SIGNED_URL_PATTERNS_FILE
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
 }
 
 static COMPILED: Lazy<Vec<Regex>> = Lazy::new(|| {
@@ -64,9 +72,18 @@ mod tests {
             assert!(p.starts_with("[?&]"), "{p}");
         }
         assert!(SIGNED_URL_PATTERNS_FILE.ends_with('\n'));
-        assert!(!SIGNED_URL_PATTERNS_FILE.contains('#'), "Squid acl files must not carry comments here");
+        assert!(
+            !SIGNED_URL_PATTERNS_FILE.contains('#'),
+            "Squid acl files must not carry comments here"
+        );
         let f = signed_url_file();
-        assert_eq!((f.path.as_str(), f.content.as_str()), (SIGNED_URL_FILE_PATH, SIGNED_URL_PATTERNS_FILE));
+        assert_eq!(f.target, GuestFileTarget::SquidSignedUrlList);
+        assert_eq!(
+            (f.path(), f.content.as_slice()),
+            (SIGNED_URL_FILE_PATH, SIGNED_URL_PATTERNS_FILE.as_bytes())
+        );
+        f.validate()
+            .expect("the shipped list is a valid guest file");
     }
 
     #[test]
@@ -96,11 +113,11 @@ mod tests {
             "https://ex.com/a?version=2&arch=amd64",
             "https://ex.com/signature.pdf",
             "https://ex.com/Expires/Signature/x",
-            "https://ex.com/x?sig=abc",            // sig alone (no se)
-            "https://ex.com/x?se=abc",             // se alone
-            "https://ex.com/x?Signature=abc",      // without Expires
-            "https://ex.com/x?mytoken=abc",        // not a token= parameter
-            "https://ex.com/x?Policy=p",           // without Key-Pair-Id
+            "https://ex.com/x?sig=abc",       // sig alone (no se)
+            "https://ex.com/x?se=abc",        // se alone
+            "https://ex.com/x?Signature=abc", // without Expires
+            "https://ex.com/x?mytoken=abc",   // not a token= parameter
+            "https://ex.com/x?Policy=p",      // without Key-Pair-Id
             "https://registry-1.docker.io/v2/library/alpine/blobs/sha256:abc",
         ];
         for u in plain {

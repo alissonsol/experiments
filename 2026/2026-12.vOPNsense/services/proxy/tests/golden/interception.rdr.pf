@@ -21,24 +21,24 @@ rdr on opt1 inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 8
 rdr on opt1 inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 443 -> ::1 port 3130  # vop:prx:rdr:IoT:inet6:443
 block quick log on lan inet proto any from <vop_inspect_down4> to any  # FailurePolicy vop:prx:inspect-down:LAN:inet
 block quick log on lan inet6 proto any from <vop_inspect_down6> to any  # FailurePolicy vop:prx:inspect-down:LAN:inet6
+block quick log on opt1 inet proto any from <vop_inspect_down4> to any  # FailurePolicy vop:prx:inspect-down:IoT:inet
+block quick log on opt1 inet6 proto any from <vop_inspect_down6> to any  # FailurePolicy vop:prx:inspect-down:IoT:inet6
 pass quick on lan inet proto tcp from <vop_enrolled4> to 127.0.0.1 port 3129  # Infrastructure vop:prx:pass:LAN:inet:3129
 pass quick on lan inet proto tcp from <vop_enrolled4> to 127.0.0.1 port 3130  # Infrastructure vop:prx:pass:LAN:inet:3130
 pass quick on lan inet proto tcp from <vop_probe_clients> to 127.0.0.1 port 3130  # Infrastructure vop:prx:pass:probe:LAN:inet
 pass quick on lan inet6 proto tcp from <vop_enrolled6> to ::1 port 3129  # Infrastructure vop:prx:pass:LAN:inet6:3129
 pass quick on lan inet6 proto tcp from <vop_enrolled6> to ::1 port 3130  # Infrastructure vop:prx:pass:LAN:inet6:3130
 pass quick on lan inet6 proto tcp from <vop_probe_clients> to ::1 port 3130  # Infrastructure vop:prx:pass:probe:LAN:inet6
-block quick log on lan inet proto udp from <vop_enrolled4> to !<vop_quic_except> port 443  # Quic vop:prx:quic:LAN:inet:443
-block quick log on lan inet proto udp from <vop_enrolled4> to !<vop_quic_except> port 80  # Quic vop:prx:quic:LAN:inet:80
-block quick log on lan inet6 proto udp from <vop_enrolled6> to !<vop_quic_except> port 443  # Quic vop:prx:quic:LAN:inet6:443
-block quick log on lan inet6 proto udp from <vop_enrolled6> to !<vop_quic_except> port 80  # Quic vop:prx:quic:LAN:inet6:80
-block quick log on opt1 inet proto any from <vop_inspect_down4> to any  # FailurePolicy vop:prx:inspect-down:IoT:inet
-block quick log on opt1 inet6 proto any from <vop_inspect_down6> to any  # FailurePolicy vop:prx:inspect-down:IoT:inet6
 pass quick on opt1 inet proto tcp from <vop_enrolled4> to 127.0.0.1 port 3129  # Infrastructure vop:prx:pass:IoT:inet:3129
 pass quick on opt1 inet proto tcp from <vop_enrolled4> to 127.0.0.1 port 3130  # Infrastructure vop:prx:pass:IoT:inet:3130
 pass quick on opt1 inet proto tcp from <vop_probe_clients> to 127.0.0.1 port 3130  # Infrastructure vop:prx:pass:probe:IoT:inet
 pass quick on opt1 inet6 proto tcp from <vop_enrolled6> to ::1 port 3129  # Infrastructure vop:prx:pass:IoT:inet6:3129
 pass quick on opt1 inet6 proto tcp from <vop_enrolled6> to ::1 port 3130  # Infrastructure vop:prx:pass:IoT:inet6:3130
 pass quick on opt1 inet6 proto tcp from <vop_probe_clients> to ::1 port 3130  # Infrastructure vop:prx:pass:probe:IoT:inet6
+block quick log on lan inet proto udp from <vop_enrolled4> to !<vop_quic_except> port 443  # Quic vop:prx:quic:LAN:inet:443
+block quick log on lan inet proto udp from <vop_enrolled4> to !<vop_quic_except> port 80  # Quic vop:prx:quic:LAN:inet:80
+block quick log on lan inet6 proto udp from <vop_enrolled6> to !<vop_quic_except> port 443  # Quic vop:prx:quic:LAN:inet6:443
+block quick log on lan inet6 proto udp from <vop_enrolled6> to !<vop_quic_except> port 80  # Quic vop:prx:quic:LAN:inet6:80
 block quick log on opt1 inet proto udp from <vop_enrolled4> to !<vop_quic_except> port 443  # Quic vop:prx:quic:IoT:inet:443
 block quick log on opt1 inet proto udp from <vop_enrolled4> to !<vop_quic_except> port 80  # Quic vop:prx:quic:IoT:inet:80
 block quick log on opt1 inet6 proto udp from <vop_enrolled6> to !<vop_quic_except> port 443  # Quic vop:prx:quic:IoT:inet6:443

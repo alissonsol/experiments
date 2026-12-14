@@ -5,6 +5,12 @@
 //! versions, advisories, updates, failure policy, CA identity, scanner
 //! limits, operations, attention and configuration validation. Every check
 //! keeps the raw response bodies as evidence.
+//!
+//! Error mapping: an unreachable socket, HTTP 401/403 (the harness user
+//! lacks access) or 409/423/429 (a concurrent operation holds the resource)
+//! is `Blocked`, because nothing was observed about the behavior under
+//! test; any other non-2xx status (including 5xx) or a body that does
+//! not match the `vop-contracts` schema is an observed defect and `Fail`.
 
 use crate::model::ApiCheck;
 use crate::results::StepOutcome;
@@ -73,9 +79,65 @@ impl StepRun {
 
 /// Why an API call did not yield a typed body.
 #[derive(Debug)]
-struct CallError {
-    message: String,
-    raw: Value,
+enum CallError {
+    /// The socket could not be reached or the exchange failed: nothing was
+    /// observed about the appliance.
+    Unreachable { message: String, raw: Value },
+    /// The controller answered with a non-2xx status.
+    Status {
+        status: u16,
+        message: String,
+        raw: Value,
+    },
+    /// The body does not match the `vop-contracts` schema.
+    Contract { message: String, raw: Value },
+}
+
+impl CallError {
+    fn message(&self) -> &str {
+        match self {
+            CallError::Unreachable { message, .. }
+            | CallError::Status { message, .. }
+            | CallError::Contract { message, .. } => message,
+        }
+    }
+
+    /// An unreachable controller or a denied socket is an evidence gap
+    /// (`Blocked`); any other error status or a contract violation is an
+    /// observed defect of the appliance (`Fail`, raw body kept).
+    fn into_run(self) -> StepRun {
+        match self {
+            CallError::Unreachable { message, raw } => {
+                StepRun::blocked(format!("controller API unavailable: {message}"), raw)
+            }
+            CallError::Status {
+                status: status @ (401 | 403),
+                message,
+                raw,
+            } => StepRun::blocked(
+                format!(
+                    "access denied (HTTP {status}): the harness user is not authorized on the controller socket (membership in vopnsense-admin required): {message}"
+                ),
+                raw,
+            ),
+            CallError::Status {
+                status: status @ (409 | 423 | 429),
+                message,
+                raw,
+            } => StepRun::blocked(
+                format!(
+                    "the controller refused the request because of concurrent activity (HTTP {status}); nothing was observed: {message}"
+                ),
+                raw,
+            ),
+            CallError::Status { message, raw, .. } => {
+                StepRun::fail(format!("controller error: {message}"), raw)
+            }
+            CallError::Contract { message, raw } => {
+                StepRun::fail(format!("contract violation: {message}"), raw)
+            }
+        }
+    }
 }
 
 fn body_value(resp: &HttpResponse) -> Value {
@@ -94,18 +156,19 @@ async fn call<T: DeserializeOwned>(
     let resp = api
         .request(method, &full, bytes.as_deref())
         .await
-        .map_err(|e| CallError {
+        .map_err(|e| CallError::Unreachable {
             message: e.to_string(),
             raw: json!({ "request": format!("{method} {full}") }),
         })?;
     let raw = json!({ "request": format!("{method} {full}"), "status": resp.status, "body": body_value(&resp) });
     if !resp.is_success() {
-        return Err(CallError {
+        return Err(CallError::Status {
+            status: resp.status,
             message: format!("{method} {full} returned HTTP {}", resp.status),
             raw,
         });
     }
-    let typed = serde_json::from_slice::<T>(&resp.body).map_err(|e| CallError {
+    let typed = serde_json::from_slice::<T>(&resp.body).map_err(|e| CallError::Contract {
         message: format!("{method} {full}: response does not match the contract: {e}"),
         raw: raw.clone(),
     })?;
@@ -150,7 +213,7 @@ pub async fn run(
 ) -> StepRun {
     match run_inner(api, check, ctx, poll).await {
         Ok(r) => r,
-        Err(e) => StepRun::blocked(format!("controller API unavailable: {}", e.message), e.raw),
+        Err(e) => e.into_run(),
     }
 }
 
@@ -467,7 +530,7 @@ async fn wait_for_state(
                 }
             }
             Err(e) => {
-                samples.push(json!({ "t_ms": elapsed.as_millis() as u64, "error": e.message }))
+                samples.push(json!({ "t_ms": elapsed.as_millis() as u64, "error": e.message() }))
             }
         }
         if start.elapsed() >= deadline {
@@ -505,10 +568,14 @@ async fn draft_rejects_duplicate(api: &dyn ApiTransport) -> Result<StepRun, Call
             Ok(d) => d,
             // A validation rejection already at draft creation is the expected
             // observation (the controller refuses the duplicate assignment).
-            Err(e) if matches!(e.raw["status"].as_u64(), Some(400 | 422)) => {
+            Err(CallError::Status {
+                status: 400 | 422,
+                raw,
+                ..
+            }) => {
                 return Ok(StepRun::pass(
                     "the draft was rejected at creation",
-                    json!({ "draft": e.raw }),
+                    json!({ "draft": raw }),
                 ));
             }
             Err(e) => return Err(e),
@@ -529,10 +596,9 @@ async fn draft_rejects_duplicate(api: &dyn ApiTransport) -> Result<StepRun, Call
     let (report, report_raw) = match validation {
         Ok(v) => v,
         Err(e) => {
-            return Ok(StepRun::blocked(
-                format!("draft validation unavailable: {}", e.message),
-                json!({ "draft": draft_raw, "validate": e.raw, "discard": discard_raw }),
-            ));
+            let mut run = e.into_run();
+            run.raw = json!({ "draft": draft_raw, "validate": run.raw, "discard": discard_raw });
+            return Ok(run);
         }
     };
     let raw = json!({ "draft": draft_raw, "validate": report_raw, "discard": discard_raw });

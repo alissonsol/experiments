@@ -3,17 +3,27 @@
 //! sysctl settings applied by the privileged helper (`SetSysctl`, design
 //! 8): bridge netfilter off for the normal topology (host `inet` rules
 //! never see bridged traffic), and for the fail-open fallback IPv4
-//! forwarding plus IPv6 forwarding on the vOPNsense bridges only (design
-//! 13.3), reverted at deactivation to the values captured before
+//! forwarding plus IPv6 forwarding on the vOPNsense interfaces only
+//! (design 13.3), reverted at deactivation to the values captured before
 //! activation (the helper records them in the `CaptureSysctls` activation
-//! step). The per-interface IPv6 `forwarding` key does not make the kernel
-//! forward IPv6; until the allowlist gains `all.forwarding` or
-//! `force_forwarding`, every profile with IPv6 discloses
-//! [`IPV6_FORWARDING_LIMITATION`]. Every setting is checked against the privileged allowlist
+//! step).
+//!
+//! IPv6: the per-interface `forwarding` key only switches router behaviour
+//! (RA handling, `IsRouter`); the kernel routes IPv6 received on an
+//! interface when `net.ipv6.conf.all.forwarding=1` or, from kernel 6.17
+//! (Ubuntu 26.04 ships 7.0), the per-interface `force_forwarding=1`. The
+//! fallback sets `force_forwarding` on the WAN link and every protected
+//! interface with IPv6, so host interfaces outside vOPNsense keep their
+//! behaviour. The PPPoE link `vop-ppp0` appears only after pppd has
+//! connected (after the sysctl step), so a PPPoE WAN with IPv6 also sets
+//! `net.ipv6.conf.all.forwarding=1` (restored at deactivation). Every
+//! setting is checked against the privileged allowlist
 //! ([`vop_contracts::privileged::validate_sysctl`]).
 //!
 //! Keys use the allowlist spelling: a VLAN device `br-lan.20` is written
-//! `net.ipv6.conf.br-lan.20.forwarding`.
+//! `net.ipv6.conf.br-lan.20.force_forwarding`; the helper maps it to
+//! `/proc/sys/net/ipv6/conf/br-lan.20/force_forwarding`
+//! (`vop_contracts::privileged::sysctl_proc_path`).
 
 use crate::error::{NetworkError, Result};
 use crate::model::{BR_LAN, BR_WAN, protected_nets, wan_has_v6, wan_ifaces};
@@ -65,14 +75,20 @@ pub fn topology_sysctls() -> Result<Vec<SysctlSetting>> {
     BRIDGE_NF_KEYS.iter().map(|k| SysctlSetting::new(*k, "0")).collect()
 }
 
+/// Global IPv6 forwarding key (PPPoE WAN with IPv6 only).
+pub const IPV6_ALL_FORWARDING: &str = "net.ipv6.conf.all.forwarding";
+
 fn fwd6(ifname: &str) -> String {
     format!("net.ipv6.conf.{ifname}.forwarding")
 }
 
-/// Interfaces whose IPv6 forwarding the fallback enables (WAN link and
-/// every protected interface that has IPv6). The PPPoE link is not in the
-/// privileged allowlist and is reported by
-/// [`fallback_sysctl_limitations`].
+fn force_fwd6(ifname: &str) -> String {
+    format!("net.ipv6.conf.{ifname}.force_forwarding")
+}
+
+/// Interfaces whose IPv6 forwarding the fallback enables: the WAN link
+/// (and `br-wan` under a WAN VLAN) when the WAN has IPv6, `br-lan` and
+/// every protected interface that has IPv6.
 fn v6_ifaces(cfg: &DesiredConfig) -> Vec<String> {
     let mut out = Vec::new();
     if wan_has_v6(cfg) {
@@ -90,11 +106,17 @@ fn v6_ifaces(cfg: &DesiredConfig) -> Vec<String> {
     out
 }
 
-/// Settings applied at fallback activation, in order.
+/// Settings applied at fallback activation, in order: IPv4 forwarding,
+/// then per IPv6 interface `forwarding` and `force_forwarding`, then
+/// `all.forwarding` for a PPPoE WAN with IPv6.
 pub fn fallback_activation(cfg: &DesiredConfig) -> Result<Vec<SysctlSetting>> {
     let mut v = vec![SysctlSetting::new(IPV4_FORWARD, "1")?];
     for i in v6_ifaces(cfg) {
         v.push(SysctlSetting::new(fwd6(&i), "1")?);
+        v.push(SysctlSetting::new(force_fwd6(&i), "1")?);
+    }
+    if wan_has_v6(cfg) && wan_ifaces(cfg).pppoe {
+        v.push(SysctlSetting::new(IPV6_ALL_FORWARDING, "1")?);
     }
     Ok(v)
 }
@@ -113,36 +135,17 @@ pub fn fallback_deactivation(cfg: &DesiredConfig, captured: &BTreeMap<String, St
         .collect()
 }
 
-/// Disclosure added whenever the fallback would have to forward IPv6.
-///
-/// Linux forwards IPv6 only with `net.ipv6.conf.all.forwarding=1` (or, from
-/// kernel 6.17, the per-interface `force_forwarding=1`); the per-interface
-/// `forwarding` key set by [`fallback_activation`] switches only
-/// host/router behaviour (RA acceptance, router advertisement). Neither
-/// key is in the privileged allowlist
-/// ([`vop_contracts::privileged::validate_sysctl`]), so IPv6 is **not**
-/// routed in fail-open until the allowlist gains one of them.
-pub const IPV6_FORWARDING_LIMITATION: &str = "IPv6 forwarding requires net.ipv6.conf.all.forwarding (or the per-interface force_forwarding), which the privileged sysctl allowlist lacks; IPv6 is not routed in fail-open";
-
-/// True if the fallback would have to forward IPv6 (WAN or any protected
-/// network has IPv6).
+/// True if the fallback forwards IPv6 (WAN or any protected network has
+/// IPv6).
 pub fn fallback_needs_ipv6_forwarding(cfg: &DesiredConfig) -> bool {
     wan_has_v6(cfg) || protected_nets(cfg).iter().any(|n| n.net.v6.is_some())
 }
 
-/// Forwarding aspects the allowlisted sysctls cannot express.
-pub fn fallback_sysctl_limitations(cfg: &DesiredConfig) -> Vec<String> {
-    let mut v = Vec::new();
-    if fallback_needs_ipv6_forwarding(cfg) {
-        v.push(IPV6_FORWARDING_LIMITATION.to_owned());
-    }
-    if wan_has_v6(cfg) && wan_ifaces(cfg).pppoe {
-        v.push(format!(
-            "IPv6 forwarding on the PPPoE link {} is not in the privileged sysctl allowlist",
-            crate::model::PPP_IFNAME
-        ));
-    }
-    v
+/// Forwarding aspects the allowlisted sysctls cannot express. Empty since
+/// the allowlist covers `force_forwarding` and `all.forwarding`; kept so
+/// the disclosure list stays the single place for such limits.
+pub fn fallback_sysctl_limitations(_cfg: &DesiredConfig) -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -165,11 +168,18 @@ mod tests {
             vec![
                 "net.ipv4.ip_forward",
                 "net.ipv6.conf.br-wan.forwarding",
+                "net.ipv6.conf.br-wan.force_forwarding",
                 "net.ipv6.conf.br-lan.forwarding",
+                "net.ipv6.conf.br-lan.force_forwarding",
                 "net.ipv6.conf.br-lan.20.forwarding",
-                "net.ipv6.conf.br-lan.30.forwarding"
+                "net.ipv6.conf.br-lan.20.force_forwarding",
+                "net.ipv6.conf.br-lan.30.forwarding",
+                "net.ipv6.conf.br-lan.30.force_forwarding",
             ]
         );
+        for s in &a {
+            vop_contracts::privileged::sysctl_proc_path(&s.key).expect(&s.key);
+        }
         let mut cap = BTreeMap::new();
         cap.insert("net.ipv4.ip_forward".to_owned(), "1".to_owned());
         cap.insert("net.ipv6.conf.br-wan.forwarding".to_owned(), "bogus".to_owned());
@@ -178,25 +188,26 @@ mod tests {
         assert!(d.iter().filter(|s| s.key != IPV4_FORWARD).all(|s| s.value == "0"));
         assert!(matches!(d[0].priv_op(), PrivOp::SetSysctl { .. }));
         let p = fallback_activation(&pppoe()).expect("pppoe");
-        assert!(keys(&p).contains(&"net.ipv6.conf.br-wan.7.forwarding"));
-        assert_eq!(fallback_sysctl_limitations(&pppoe()).len(), 2);
-        assert_eq!(fallback_sysctl_limitations(&dual_stack()), vec![IPV6_FORWARDING_LIMITATION.to_owned()]);
-        // IPv4-only: nothing to disclose.
+        assert!(keys(&p).contains(&"net.ipv6.conf.br-wan.7.force_forwarding"));
+        assert_eq!(keys(&p).last(), Some(&IPV6_ALL_FORWARDING), "PPPoE IPv6 routes through all.forwarding");
+        assert!(fallback_sysctl_limitations(&pppoe()).is_empty());
+        assert!(!keys(&a).contains(&IPV6_ALL_FORWARDING), "only PPPoE needs the global key");
+        // IPv4-only: no IPv6 key at all.
         let mut v4 = dual_stack();
         v4.wan.v6 = vop_domain::config::Wan6::None;
         v4.lan.untagged.iter_mut().for_each(|n| n.v6 = None);
         v4.vlans.iter_mut().for_each(|x| x.net.v6 = None);
         assert!(!fallback_needs_ipv6_forwarding(&v4));
-        assert!(fallback_sysctl_limitations(&v4).is_empty());
+        assert_eq!(keys(&fallback_activation(&v4).expect("v4")), vec![IPV4_FORWARD]);
         // A protected network with IPv6 alone also needs forwarding.
         let mut lan6 = v4.clone();
         lan6.vlans[0].net.v6 = dual_stack().vlans[0].net.v6.clone();
         assert!(fallback_needs_ipv6_forwarding(&lan6));
         let mut c = dual_stack();
         c.lan.untagged = None;
-        assert!(keys(&fallback_activation(&c).expect("a")).contains(&"net.ipv6.conf.br-lan.forwarding"));
+        assert!(keys(&fallback_activation(&c).expect("a")).contains(&"net.ipv6.conf.br-lan.force_forwarding"));
         let s = fallback_activation(&static_wan()).expect("static");
-        assert_eq!(s.len(), 4);
+        assert_eq!(s.len(), 7);
         assert!(SysctlSetting::new("kernel.panic", "1").is_err());
         assert!(SysctlSetting::new(IPV4_FORWARD, "2").is_err());
     }

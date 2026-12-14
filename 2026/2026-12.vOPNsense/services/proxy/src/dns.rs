@@ -15,12 +15,12 @@
 //! the zone leaks to upstream resolvers.
 
 use crate::error::ProxyError;
-use crate::guest_files::GuestFileWrite;
 use crate::topology::FirewallTopology;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use vop_contracts::guest::{GuestFileTarget, GuestFileWrite};
 use vop_domain::validation::is_valid_hostname;
 
 /// Host name of the LAN enrollment page.
@@ -30,7 +30,8 @@ pub const ENROLL_PAGE_HOST: &str = "enroll.vopnsense.internal";
 pub const INTERNAL_ZONE: &str = "vopnsense.internal";
 /// TTL of the override records (seconds).
 pub const OVERRIDE_TTL: u32 = 60;
-/// Guest path of the rendered Unbound include.
+/// Guest path of the rendered Unbound include
+/// ([`GuestFileTarget::UnboundOverrides`]).
 pub const UNBOUND_INCLUDE_PATH: &str = "/usr/local/etc/unbound.opnsense.d/vopnsense-overrides.conf";
 
 /// One per-network host override.
@@ -164,13 +165,13 @@ pub fn render_unbound_views(overrides: &[HostOverride]) -> Result<String, ProxyE
     Ok(out)
 }
 
-/// The rendered views as a ready guest file write for
-/// [`UNBOUND_INCLUDE_PATH`].
+/// The rendered views as a ready, validated guest file write for
+/// [`GuestFileTarget::UnboundOverrides`] ([`UNBOUND_INCLUDE_PATH`]).
 pub fn unbound_overrides_file(overrides: &[HostOverride]) -> Result<GuestFileWrite, ProxyError> {
-    Ok(GuestFileWrite::new(
-        UNBOUND_INCLUDE_PATH,
+    crate::guest_file(
+        GuestFileTarget::UnboundOverrides,
         render_unbound_views(overrides)?,
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -183,8 +184,10 @@ mod tests {
         let t = topo();
         let o = probe_overrides(&t, "enroll-probe.vopnsense.internal").expect("p");
         let f = unbound_overrides_file(&o).expect("file");
-        assert_eq!(f.path, UNBOUND_INCLUDE_PATH);
-        assert_eq!(f.content, render_unbound_views(&o).expect("r"));
+        assert_eq!(f.target, GuestFileTarget::UnboundOverrides);
+        assert_eq!(f.path(), UNBOUND_INCLUDE_PATH);
+        assert_eq!(f.content, render_unbound_views(&o).expect("r").into_bytes());
+        f.validate().expect("valid");
         let mut bad = o.clone();
         bad[0].fqdn = "bad host".into();
         assert!(unbound_overrides_file(&bad).is_err());

@@ -17,11 +17,23 @@ action. If one is missing, AT-33 is `Blocked`.
 
 The soak passes only if all of the following hold:
 
-- every load and event action exits 0;
-- no sample shows a non-operational state, an unreachable controller or an active critical alarm,
-  except inside an event's declared grace window;
+- every load action runs until the window ends (exiting more than 60 s early means its traffic
+  type was not exercised throughout, REL-001) and every load and event action exits 0;
+- nothing unexplained is observed. Every 10 s the harness reads `GET /state` and the history of the
+  window: `GET /events` after the cursor taken at the start (state, alarm and operation kinds),
+  `GET /alarms` including cleared alarms, and `GET /failure/events`; `GET /operations` is read
+  at the end. A non-operational state, a critical alarm raised in the window, a failure-policy
+  activation or a failed operation fails the soak, even when recovery succeeded before the next
+  sample (REL-002);
+- an event excuses only what it declares (`expected_states`, `expected_alarm_codes`,
+  `expected_failed_operations`) during its grace window. An unreachable controller or history
+  endpoint, any termination or restart evidence (alarm codes containing `restart`, `crash`,
+  `relapse`, `terminat`, `exited`, `killed`, `oom`, `watchdog` or `unexpected`) and the `error`
+  state are never excused;
 - the final state is operational.
 
-The samples go to `<run>/AT-33/logs/soak-samples.jsonl`.
+The samples, including the raw history responses that produced findings, go to
+`<run>/AT-33/logs/soak-samples.jsonl`. The step's `raw` holds the start and end of every action
+and the final `/alarms`, `/failure/events` and `/operations` responses.
 
 The soak has not been run; nothing is qualified.

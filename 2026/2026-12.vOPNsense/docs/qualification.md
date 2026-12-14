@@ -26,7 +26,13 @@ Rules enforced by the harness (QUAL-003):
   - the environment file digest and a snapshot of the appliance configuration, versions and capabilities;
   - for each test: inputs, procedure, raw measurements, logs and timestamps.
 
-Procedures that need only the controller API run automatically. The `vop-origin` fixture server provides the origin-side hit and miss counts. Steps that need hardware, clients, switches, reboots or physical actions are lab actions: fixed argv that the environment file declares for a specific endpoint, run over SSH with strict host-key checking. Without them, the test is `Blocked`.
+Procedures that need only the controller API run automatically. If the socket cannot be reached, or the harness user is denied (HTTP 401/403), the step is `Blocked`. A 5xx response or a body that violates the `vop-contracts` schema is an observed defect, and the step is `Fail`. The `vop-origin` fixture server provides the origin-side hit and miss counts. Steps that need hardware, clients, switches, reboots or physical actions are lab actions: fixed argv that the environment file declares for a specific endpoint, run over SSH with strict host-key checking. Without them, the test is `Blocked`.
+
+## Independent observations and binding (QUAL-001, QUAL-003)
+
+- **FG-03** does not pass on the controller's report about itself. The appliance lab action `fg03.package-inventory` lists the guest's installed OPNsense, os-squid, Suricata, ClamAV and c-icap versions independently, for example with `pkg query` in the guest over its console or SSH. The harness compares them with `GET /versions` and fails on any mismatch.
+- **AT-32 and FG-07** accept a passing `vop-loadgen matrix` only if every trial's recorded configuration (`vop-loadgen --configuration`) names the configuration revision and the component versions captured in this run's `appliance/` snapshot. Each trial must also have started after that revision was applied. Trials recorded under another revision or other versions are `Blocked`, and must be repeated (QUAL-001). The document format is in [`tests/acceptance/README.md`](../tests/acceptance/README.md).
+- **AT-33 (soak)** judges the whole window, not only the samples. The harness reads the event history from a cursor taken at the start, alarms including cleared ones, failure-policy events and failed operations. Any termination or restart fails the soak, even if recovery succeeded (REL-002). An event's grace window excuses only the states, alarm codes and failed-operation kinds the event declares in [`tests/soak/mix.toml`](../tests/soak/mix.toml). A load that ends early fails the soak (REL-001).
 
 ## Readiness signals (FAIL-005, AT-28)
 
@@ -41,7 +47,7 @@ The 180-second objective is measured from the later of the two signals until `GE
 |---|---|---|---|
 | FG-01 | host, virtualization, opnsense | `vop-qual feasibility --test FG-01` | Not tested |
 | FG-02 | network, opnsense | `vop-qual feasibility --test FG-02` | Not tested |
-| FG-03 | opnsense, filtering, proxy, malware, maintenance | `vop-qual feasibility --test FG-03` (API only) | Not tested |
+| FG-03 | opnsense, filtering, proxy, malware, maintenance | `vop-qual feasibility --test FG-03` (controller API plus the independent `fg03.package-inventory` lab action) | Not tested |
 | FG-04 | proxy, certificates, filtering, malware | `vop-qual feasibility --test FG-04` | Not tested |
 | FG-05 | cache, malware, telemetry | `vop-qual feasibility --test FG-05` | Not tested |
 | FG-06 | recovery, network, virtualization | `vop-qual feasibility --test FG-06` | Not tested |

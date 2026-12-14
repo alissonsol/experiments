@@ -8,6 +8,7 @@ import { actionButton } from '../../components/action';
 import { confirmDialog, formDialog } from '../../components/dialog';
 import { exportDataset } from '../../components/exporter';
 import { DataTable } from '../../components/table';
+import { timeFilter, type TimeWindow } from '../../components/timeFilter';
 import { badge, val } from '../../components/value';
 import { h } from '../../dom';
 import { fmtBytes, fmtCount, fmtTs, humanize } from '../../format';
@@ -35,14 +36,21 @@ const COMPONENTS: readonly Component[] = ['network_suricata', 'payload_suricata'
 const SEVERITIES: readonly Severity[] = ['info', 'low', 'medium', 'high', 'critical'];
 const ACTIONS: readonly Action[] = ['alerted', 'blocked', 'terminated', 'allowed', 'quarantined', 'excepted'];
 
-/** Columns of the security event table (every FLT-001 field). */
-export function eventTable(ctx: ViewContext): DataTable<SecurityEvent> {
+/**
+ * Columns of the security event table (every FLT-001 field). Exports use
+ * the current time window of the view (`window`), so an export covers the
+ * same range the operator filtered to.
+ */
+export function eventTable(ctx: ViewContext, window: () => TimeWindow = () => ({})): DataTable<SecurityEvent> {
   return new DataTable<SecurityEvent>({
     label: 'Security events',
     rowKey: (e) => e.id,
     initialSort: { id: 'ts', dir: 'desc' },
     notify: ctx.notify,
-    exporter: (format) => exportDataset(ctx.api, 'security_events', format, { save: ctx.save }),
+    exporter: (format) => {
+      const w = window();
+      return exportDataset(ctx.api, 'security_events', format, { from: w.from ?? null, to: w.to ?? null, save: ctx.save });
+    },
     rowClass: (e) => `cat-${e.category}`,
     columns: [
       { id: 'ts', label: 'Source time', value: (e) => e.source_ts, render: (e) => val(fmtTs(e.source_ts)) },
@@ -86,7 +94,7 @@ function select<T extends string>(label: string, options: readonly T[], onChange
 function events(ctx: ViewContext): HTMLElement {
   const query = signal<Partial<SecurityEventQuery>>({ sort: 'desc', limit: 1000 });
   const page = resource(ctx.scope, ctx.store, () => ctx.api.securityEvents(query.peek()), { topics: ['filtering'] });
-  const table = eventTable(ctx);
+  const table = eventTable(ctx, () => query.peek());
   const set = (patch: Partial<SecurityEventQuery>): void => {
     query.set({ ...query.peek(), ...patch });
     void page.reload();
@@ -99,8 +107,6 @@ function events(ctx: ViewContext): HTMLElement {
   });
   const text = h('input', { type: 'search', placeholder: 'Search descriptions', 'aria-label': 'Search events', onchange: (e: Event) => set({ q: (e.target as HTMLInputElement).value || null }) });
   const addr = h('input', { type: 'text', placeholder: 'Client or destination address', 'aria-label': 'Address', onchange: (e: Event) => set({ addr: (e.target as HTMLInputElement).value || null }) });
-  const time = (label: string, key: 'from' | 'to'): HTMLElement =>
-    h('span', { class: 'filter' }, h('label', null, label, h('input', { type: 'datetime-local', onchange: (e: Event) => { const v = (e.target as HTMLInputElement).value; set({ [key]: v ? Date.parse(`${v}Z`) : null }); } })));
   return h(
     'div',
     null,
@@ -113,8 +119,8 @@ function events(ctx: ViewContext): HTMLElement {
       select('Component', COMPONENTS, (v) => set({ component: v })),
       select('Severity', SEVERITIES, (v) => set({ severity: v })),
       select('Action', ACTIONS, (v) => set({ action: v })),
-      time('From (UTC)', 'from'),
-      time('To (UTC)', 'to'),
+      timeFilter('From (UTC)', (from) => set({ from })),
+      timeFilter('To (UTC)', (to) => set({ to })),
     ),
     reactive(ctx.scope, () => {
       const t = page.current();
@@ -125,8 +131,13 @@ function events(ctx: ViewContext): HTMLElement {
   );
 }
 
-function countersRow(label: string, pick: (c: TrafficCounters) => number, s: { enrolled: TrafficCounters; direct: TrafficCounters; excluded: TrafficCounters }, fmt: (n: number) => string | null): (string | HTMLElement)[] {
-  return [label, val(fmt(pick(s.enrolled))), val(fmt(pick(s.direct))), val(fmt(pick(s.excluded))), val(null, 'not reported by the statistics source')];
+function countersRow(
+  label: string,
+  pick: (c: TrafficCounters) => number,
+  s: { enrolled: TrafficCounters; direct: TrafficCounters; excluded: TrafficCounters; failure_fallback: TrafficCounters },
+  fmt: (n: number) => string | null,
+): (string | HTMLElement)[] {
+  return [label, val(fmt(pick(s.enrolled))), val(fmt(pick(s.direct))), val(fmt(pick(s.excluded))), val(fmt(pick(s.failure_fallback)))];
 }
 
 function statistics(ctx: ViewContext): HTMLElement {
@@ -146,6 +157,7 @@ function statistics(ctx: ViewContext): HTMLElement {
           ['Window', `${fmtTs(s.from) ?? ''} – ${fmtTs(s.to) ?? ''}`],
           ['Alerts (events)', val(fmtCount(s.alerts))],
           ['Actual blocks (events)', val(fmtCount(s.blocks))],
+          ['Blocked by the failure policy (flows)', val(fmtCount(s.failure_fallback_blocks))],
         ]),
         grid(
           ['Unit', 'Proxied / inspected', 'Direct-routed', 'Approved tunnels / exclusions', 'Failure fallback'],

@@ -9,7 +9,12 @@
 //! vOPNsense-owned rules and keep everything else.
 //!
 //! Ordering is explicit: rules are emitted in [`RuleGroup`] order, then in
-//! the order produced within a group.
+//! the order produced within a group. Policy-routing rules
+//! ([`RouteToRule`], the IPv6 `RouteToLoopback` interception form of
+//! design 15.2 **[FG-04]**) are not grouped: they follow the last filter
+//! rule of a group up to [`ROUTE_TO_AFTER`] (after the fail-closed blocks
+//! and the QUIC block, before inter-VLAN isolation), see
+//! [`RuleSet::ordered_filter`].
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -211,6 +216,96 @@ pub struct FilterRule {
     pub log: bool,
 }
 
+/// Route-to rules are placed after the last filter rule of every group up
+/// to and including this one.
+pub const ROUTE_TO_AFTER: RuleGroup = RuleGroup::Quic;
+/// Route-to interface of the IPv6 loopback interception form.
+pub const LOOPBACK_IFACE: &str = "lo0";
+
+/// A policy-routing pass rule: `pass in quick on <interface> <family>
+/// proto <proto> from <source> to <destination> port <port> route-to
+/// (<gateway_interface> <gateway>)`. Used for the IPv6 interception form
+/// `RouteToLoopback` (`route-to (lo0 ::1)` towards Squid's IPv6
+/// `intercept` listener).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct RouteToRule {
+    /// Description, starting with `vop:`.
+    pub descr: String,
+    /// Inbound (protected) interface key.
+    pub interface: String,
+    /// Family (`Inet` or `Inet6`, matching the gateway).
+    pub family: IpFamily,
+    /// Protocol.
+    pub proto: RuleProto,
+    /// Source (typically the enrolled-clients alias).
+    pub source: RuleEndpoint,
+    /// Destination (typically `!<vop_noinspect_dst6>`).
+    pub destination: RuleEndpoint,
+    /// Destination port.
+    pub destination_port: PortSpec,
+    /// Route-to interface (OPNsense key or `lo0`).
+    pub gateway_interface: String,
+    /// Route-to next hop (`::1` for the loopback form).
+    pub gateway: IpAddr,
+}
+
+impl RouteToRule {
+    /// The IPv6 loopback interception rule: TCP from the `source_alias`
+    /// table to `destination` port `port`, `route-to (lo0 ::1)`.
+    pub fn loopback6(descr: &str, interface: &str, source_alias: &str, destination: RuleEndpoint, port: u16) -> Self {
+        RouteToRule {
+            descr: descr.to_owned(),
+            interface: interface.to_owned(),
+            family: IpFamily::Inet6,
+            proto: RuleProto::Tcp,
+            source: RuleEndpoint::Alias { name: source_alias.to_owned() },
+            destination,
+            destination_port: PortSpec::Port { port },
+            gateway_interface: LOOPBACK_IFACE.to_owned(),
+            gateway: IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        }
+    }
+
+    /// Validates description, interface keys, endpoints, ports and that the
+    /// family is single and matches the next hop and the endpoints.
+    pub fn validate(&self) -> Result<(), RuleError> {
+        validate_descr(&self.descr)?;
+        validate_iface(&self.interface)?;
+        validate_iface(&self.gateway_interface)?;
+        self.source.validate()?;
+        self.destination.validate()?;
+        validate_port(&self.destination_port)?;
+        if self.destination_port != PortSpec::Any && !matches!(self.proto, RuleProto::Tcp | RuleProto::Udp | RuleProto::TcpUdp) {
+            return Err(RuleError::Port("ports require tcp/udp".into()));
+        }
+        let gateway_family = if self.gateway.is_ipv4() { IpFamily::Inet } else { IpFamily::Inet6 };
+        if self.family != gateway_family {
+            return Err(RuleError::Family(format!("{:?} does not match next hop {}", self.family, self.gateway)));
+        }
+        check_family(self.family, &[&self.source, &self.destination])
+    }
+}
+
+/// One filter-section item in pf evaluation order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderedRule<'a> {
+    /// A grouped filter rule.
+    Filter(&'a FilterRule),
+    /// A policy-routing rule.
+    RouteTo(&'a RouteToRule),
+}
+
+impl OrderedRule<'_> {
+    /// Description of the item.
+    pub fn descr(&self) -> &str {
+        match self {
+            OrderedRule::Filter(r) => &r.descr,
+            OrderedRule::RouteTo(r) => &r.descr,
+        }
+    }
+}
+
 /// A destination NAT (rdr / port-forward) rule.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
@@ -295,6 +390,12 @@ pub struct RuleSet {
     pub rdr: Vec<RdrRule>,
     /// Outbound NAT.
     pub outbound_nat: Vec<OutboundNatRule>,
+    /// Policy-routing rules (only with the `RouteToLoopback` IPv6
+    /// interception form), in producer order. Omitted from JSON when
+    /// empty, so documents without route-to rules are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<RouteToRule>>", optional)]
+    pub route_to: Vec<RouteToRule>,
 }
 
 /// Validates a `vop:` description.
@@ -433,10 +534,25 @@ impl RuleSet {
         }
         self.filter.iter().try_for_each(FilterRule::validate)?;
         self.rdr.iter().try_for_each(RdrRule::validate)?;
+        self.route_to.iter().try_for_each(RouteToRule::validate)?;
         self.outbound_nat.iter().try_for_each(|o| {
             validate_descr(&o.descr)?;
             validate_iface(&o.interface)
         })
+    }
+
+    /// The filter section in pf order: filter rules stably sorted by
+    /// group, with the route-to rules inserted after the last rule of a
+    /// group up to [`ROUTE_TO_AFTER`].
+    pub fn ordered_filter(&self) -> Vec<OrderedRule<'_>> {
+        let mut filter: Vec<&FilterRule> = self.filter.iter().collect();
+        filter.sort_by_key(|r| r.group);
+        let split = filter.partition_point(|r| r.group <= ROUTE_TO_AFTER);
+        let mut out: Vec<OrderedRule<'_>> = Vec::with_capacity(filter.len() + self.route_to.len());
+        out.extend(filter[..split].iter().map(|r| OrderedRule::Filter(r)));
+        out.extend(self.route_to.iter().map(OrderedRule::RouteTo));
+        out.extend(filter[split..].iter().map(|r| OrderedRule::Filter(r)));
+        out
     }
 
     /// Merges contributions; filter rules are stably sorted by group.
@@ -447,6 +563,7 @@ impl RuleSet {
             out.filter.extend(s.filter);
             out.rdr.extend(s.rdr);
             out.outbound_nat.extend(s.outbound_nat);
+            out.route_to.extend(s.route_to);
         }
         out.filter.sort_by_key(|r| r.group);
         out
@@ -560,5 +677,77 @@ mod tests {
         assert!(ok.validate().is_ok());
         let back: RuleSet = serde_json::from_str(&serde_json::to_string(&ok).unwrap()).unwrap();
         assert_eq!(back, ok);
+    }
+
+    fn rt() -> RouteToRule {
+        RouteToRule::loopback6(
+            "vop:prx:rt6:lan:443",
+            "lan",
+            "vop_enrolled6",
+            RuleEndpoint::Not { inner: Box::new(RuleEndpoint::Alias { name: "vop_noinspect_dst6".into() }) },
+            443,
+        )
+    }
+
+    #[test]
+    fn route_to_validation() {
+        let r = rt();
+        assert!(r.validate().is_ok());
+        assert_eq!(r.gateway_interface, LOOPBACK_IFACE);
+        assert_eq!(r.gateway, "::1".parse::<IpAddr>().unwrap());
+        assert!(matches!(RouteToRule { family: IpFamily::Inet, ..r.clone() }.validate(), Err(RuleError::Family(_))));
+        assert!(RouteToRule { family: IpFamily::Inet46, ..r.clone() }.validate().is_err());
+        assert!(RouteToRule { descr: "rt".into(), ..r.clone() }.validate().is_err());
+        assert!(RouteToRule { interface: "l an".into(), ..r.clone() }.validate().is_err());
+        assert!(RouteToRule { gateway_interface: String::new(), ..r.clone() }.validate().is_err());
+        assert!(RouteToRule { proto: RuleProto::Any, ..r.clone() }.validate().is_err());
+        assert!(RouteToRule { destination_port: PortSpec::Port { port: 0 }, ..r.clone() }.validate().is_err());
+        assert!(RouteToRule { source: RuleEndpoint::Alias { name: "bad".into() }, ..r.clone() }.validate().is_err());
+        assert!(RouteToRule { destination: RuleEndpoint::Net { net: "10.0.0.0/8".parse().unwrap() }, ..r.clone() }.validate().is_err());
+        let v4 = RouteToRule { family: IpFamily::Inet, gateway: "127.0.0.1".parse().unwrap(), destination: RuleEndpoint::Any, ..r.clone() };
+        assert!(v4.validate().is_ok());
+        assert!(RouteToRule { proto: RuleProto::Any, destination_port: PortSpec::Any, ..v4 }.validate().is_ok());
+        let json = serde_json::to_value(&r).unwrap();
+        for k in ["descr", "interface", "family", "proto", "source", "destination", "destination_port", "gateway_interface", "gateway"] {
+            assert!(json.get(k).is_some(), "{k}");
+        }
+        assert_eq!(serde_json::from_value::<RouteToRule>(json).unwrap(), r);
+        let bad = RuleSet { route_to: vec![RouteToRule { descr: "x".into(), ..r }], ..Default::default() };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn route_to_merge_and_order() {
+        let a = RuleSet {
+            filter: vec![rule(RuleGroup::DefaultPass), rule(RuleGroup::Quic), rule(RuleGroup::InterVlanIsolation)],
+            route_to: vec![rt()],
+            ..Default::default()
+        };
+        let b = RuleSet { filter: vec![rule(RuleGroup::FailurePolicy)], ..Default::default() };
+        let m = RuleSet::merge([a, b]);
+        assert_eq!(m.route_to.len(), 1);
+        let order: Vec<Option<RuleGroup>> = m
+            .ordered_filter()
+            .iter()
+            .map(|i| match i {
+                OrderedRule::Filter(r) => Some(r.group),
+                OrderedRule::RouteTo(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![Some(RuleGroup::FailurePolicy), Some(RuleGroup::Quic), None, Some(RuleGroup::InterVlanIsolation), Some(RuleGroup::DefaultPass)]
+        );
+        assert_eq!(m.ordered_filter()[2].descr(), "vop:prx:rt6:lan:443");
+        assert_eq!(m.ordered_filter()[0].descr(), "vop:test");
+        assert!(m.validate().is_ok());
+        // Without later groups the route-to rules come last.
+        let only = RuleSet { filter: vec![rule(RuleGroup::FailurePolicy)], route_to: vec![rt()], ..Default::default() };
+        assert!(matches!(only.ordered_filter().last(), Some(OrderedRule::RouteTo(_))));
+        // Older documents without `route_to` still parse.
+        let old: RuleSet = serde_json::from_str(r#"{"aliases":[],"filter":[],"rdr":[],"outbound_nat":[]}"#).unwrap();
+        assert!(old.route_to.is_empty());
+        let back: RuleSet = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
     }
 }

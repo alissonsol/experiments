@@ -5,9 +5,20 @@
 //!
 //! Rules implemented here:
 //! * critical = vendor-designated critical or applicable CVSS ≥ 9.0;
-//! * missing assessment evidence is `Unassessed` and blocks `Qualified`;
-//! * an unresolved applicable critical finding blocks qualification and
+//! * missing assessment evidence is `Unassessed` and blocks `Qualified`:
+//!   an advisory without an assessment time (or, with
+//!   [`Advisory::blocks_qualification_at`], one assessed longer ago than
+//!   the evidence window) is treated as `Unassessed` whatever its recorded
+//!   applicability says;
+//! * an unresolved applicable critical finding, or an unresolved
+//!   applicable finding of unknown severity (no vendor severity and no
+//!   score: criticality cannot be excluded), blocks qualification and
 //!   removes the `Qualified` badge of a live installation.
+//!
+//! This is the shared rule; `vop-maintenance`'s qualification gate
+//! (`running_qualification`) applies it to every advisory and adds the
+//! per-component evidence checks (missing or stale source checks), so the
+//! badge is never above [`effective_qualification`].
 
 use crate::units::UtcTimestamp;
 use serde::{Deserialize, Serialize};
@@ -183,38 +194,96 @@ pub struct Advisory {
     pub assessed_at: Option<UtcTimestamp>,
 }
 
+/// Default maximum age of advisory assessment evidence: 7 days (the same
+/// window as `vop-maintenance`'s source-check evidence).
+pub const DEFAULT_MAX_EVIDENCE_AGE_MS: i64 = 7 * 24 * 3_600_000;
+
 impl Advisory {
     /// Critical: vendor critical or applicable CVSS ≥ 9.0 (PRE-004).
     pub fn is_critical(&self) -> bool {
         self.severity == AdvisorySeverity::Critical || self.cvss.is_some_and(|c| c >= 9.0)
     }
 
-    /// True if this finding blocks qualification: an unresolved
-    /// applicable critical, a critical whose applicability was not
-    /// assessed, or a finding of unknown severity without assessment.
-    pub fn blocks_qualification(&self) -> bool {
-        if !self.is_critical() {
-            // Unknown severity without a score and without an assessment:
-            // criticality cannot be excluded.
-            return self.severity == AdvisorySeverity::Unknown
-                && self.cvss.is_none()
-                && self.applicable == Applicability::Unassessed;
+    /// No vendor severity and no score: criticality cannot be excluded.
+    pub fn severity_unknown(&self) -> bool {
+        self.severity == AdvisorySeverity::Unknown && self.cvss.is_none()
+    }
+
+    /// Neither resolved nor mitigated.
+    pub fn is_unresolved(&self) -> bool {
+        !matches!(self.remediation, RemediationStatus::Resolved | RemediationStatus::Mitigated)
+    }
+
+    /// Applicability backed by evidence: `Unassessed` when the assessment
+    /// time is missing, or (with `stale_at = Some((now, max_age_ms))`)
+    /// older than `max_age_ms` at `now`.
+    fn evidence_applicability(&self, stale_at: Option<(UtcTimestamp, i64)>) -> (Applicability, bool) {
+        let missing = match (self.assessed_at, stale_at) {
+            (None, _) => true,
+            (Some(t), Some((now, max_age))) => now.millis_since(t) > max_age,
+            (Some(_), None) => false,
+        };
+        if missing {
+            (Applicability::Unassessed, true)
+        } else {
+            (self.applicable, false)
         }
-        match self.applicable {
+    }
+
+    fn blocks_with(&self, stale_at: Option<(UtcTimestamp, i64)>) -> bool {
+        let (applicable, evidence_missing) = self.evidence_applicability(stale_at);
+        match applicable {
             Applicability::NotApplicable => false,
-            Applicability::Unassessed => true,
-            Applicability::Applicable => !matches!(
-                self.remediation,
-                RemediationStatus::Resolved | RemediationStatus::Mitigated
-            ),
+            Applicability::Applicable => self.is_unresolved() && (self.is_critical() || self.severity_unknown()),
+            // Not assessed: a (possibly) critical finding blocks whatever
+            // its remediation says; without any assessment evidence an
+            // unresolved finding of any severity blocks.
+            Applicability::Unassessed => {
+                self.is_critical() || self.severity_unknown() || (evidence_missing && self.is_unresolved())
+            }
         }
+    }
+
+    /// True if this finding blocks qualification (PRE-004):
+    ///
+    /// * missing assessment evidence (`assessed_at` absent) makes the
+    ///   applicability `Unassessed`;
+    /// * `NotApplicable` (with evidence) never blocks;
+    /// * `Applicable` blocks when unresolved and critical or of unknown
+    ///   severity;
+    /// * `Unassessed` blocks when critical or of unknown severity, and for
+    ///   any unresolved finding when the assessment evidence is missing.
+    pub fn blocks_qualification(&self) -> bool {
+        self.blocks_with(None)
+    }
+
+    /// [`Advisory::blocks_qualification`] with stale evidence (assessed
+    /// more than `max_age_ms` before `now`) treated like missing evidence.
+    pub fn blocks_qualification_at(&self, now: UtcTimestamp, max_age_ms: i64) -> bool {
+        self.blocks_with(Some((now, max_age_ms)))
     }
 }
 
 /// Qualification status after applying advisories: any blocking finding
-/// caps the status at `FunctionallyVerified`.
+/// ([`Advisory::blocks_qualification`]) caps the status at
+/// `FunctionallyVerified`.
 pub fn effective_qualification(status: QualificationStatus, advisories: &[Advisory]) -> QualificationStatus {
     if advisories.iter().any(Advisory::blocks_qualification) {
+        status.min(QualificationStatus::FunctionallyVerified)
+    } else {
+        status
+    }
+}
+
+/// [`effective_qualification`] with stale assessment evidence treated as
+/// missing ([`Advisory::blocks_qualification_at`]).
+pub fn effective_qualification_at(
+    status: QualificationStatus,
+    advisories: &[Advisory],
+    now: UtcTimestamp,
+    max_age_ms: i64,
+) -> QualificationStatus {
+    if advisories.iter().any(|a| a.blocks_qualification_at(now, max_age_ms)) {
         status.min(QualificationStatus::FunctionallyVerified)
     } else {
         status
@@ -259,6 +328,90 @@ mod tests {
         missing.assessed_at = None;
         assert!(missing.blocks_qualification(), "missing evidence is not proof of safety");
         json_round_trip(&missing);
+    }
+
+    #[test]
+    fn unknown_severity_and_missing_evidence_block() {
+        use AdvisorySeverity as S;
+        use Applicability as A;
+        use RemediationStatus as R;
+        // Applicable finding of unknown severity: criticality cannot be
+        // excluded, so it blocks until resolved or mitigated.
+        assert!(adv(S::Unknown, None, A::Applicable, R::Unresolved).blocks_qualification());
+        assert!(adv(S::Unknown, None, A::Applicable, R::UpdateAvailable).blocks_qualification());
+        assert!(!adv(S::Unknown, None, A::Applicable, R::Resolved).blocks_qualification());
+        assert!(!adv(S::Unknown, None, A::Applicable, R::Mitigated).blocks_qualification());
+        assert!(!adv(S::Unknown, Some(5.0), A::Applicable, R::Unresolved).blocks_qualification(), "a score is severity evidence");
+        assert!(adv(S::Unknown, None, A::Unassessed, R::Resolved).blocks_qualification());
+        assert!(!adv(S::Unknown, None, A::NotApplicable, R::Unresolved).blocks_qualification());
+        // Missing assessment evidence: recorded applicability is not trusted.
+        let mut a = adv(S::Low, None, A::NotApplicable, R::Unresolved);
+        assert!(!a.blocks_qualification());
+        a.assessed_at = None;
+        assert!(a.blocks_qualification(), "unresolved without evidence");
+        a.remediation = R::Resolved;
+        assert!(!a.blocks_qualification(), "resolved non-critical without evidence");
+        let mut c = adv(S::Critical, None, A::NotApplicable, R::Resolved);
+        c.assessed_at = None;
+        assert!(c.blocks_qualification(), "critical without evidence");
+        let mut u = adv(S::High, None, A::Unassessed, R::UpdateAvailable);
+        assert!(!u.blocks_qualification(), "assessed high, applicability open: not blocking");
+        u.assessed_at = None;
+        assert!(u.blocks_qualification());
+    }
+
+    #[test]
+    fn stale_evidence_blocks() {
+        use AdvisorySeverity as S;
+        use Applicability as A;
+        use RemediationStatus as R;
+        let a = adv(S::Critical, None, A::NotApplicable, R::Unresolved); // assessed at 1 ms
+        let fresh = UtcTimestamp(1 + DEFAULT_MAX_EVIDENCE_AGE_MS);
+        let stale = UtcTimestamp(2 + DEFAULT_MAX_EVIDENCE_AGE_MS);
+        assert!(!a.blocks_qualification_at(fresh, DEFAULT_MAX_EVIDENCE_AGE_MS));
+        assert!(a.blocks_qualification_at(stale, DEFAULT_MAX_EVIDENCE_AGE_MS));
+        assert!(!a.blocks_qualification(), "without a clock only missing evidence counts");
+        assert_eq!(effective_qualification_at(QualificationStatus::Qualified, std::slice::from_ref(&a), fresh, DEFAULT_MAX_EVIDENCE_AGE_MS), QualificationStatus::Qualified);
+        assert_eq!(effective_qualification_at(QualificationStatus::Qualified, &[a], stale, DEFAULT_MAX_EVIDENCE_AGE_MS), QualificationStatus::FunctionallyVerified);
+        let low = adv(S::Low, None, A::Applicable, R::Unresolved);
+        assert!(low.blocks_qualification_at(stale, DEFAULT_MAX_EVIDENCE_AGE_MS));
+        assert!(!adv(S::Low, None, A::Applicable, R::Resolved).blocks_qualification_at(stale, DEFAULT_MAX_EVIDENCE_AGE_MS));
+    }
+
+    #[test]
+    fn stricter_rule_contains_the_old_one() {
+        use AdvisorySeverity as S;
+        use Applicability as A;
+        use RemediationStatus as R;
+        // Everything the previous rule blocked is still blocked.
+        let old = |a: &Advisory| {
+            if !a.is_critical() {
+                return a.severity == S::Unknown && a.cvss.is_none() && a.applicable == A::Unassessed;
+            }
+            match a.applicable {
+                A::NotApplicable => false,
+                A::Unassessed => true,
+                A::Applicable => a.is_unresolved(),
+            }
+        };
+        for sev in [S::Unknown, S::Low, S::Medium, S::High, S::Critical] {
+            for cvss in [None, Some(4.0), Some(9.5)] {
+                for app in [A::Applicable, A::NotApplicable, A::Unassessed] {
+                    for rem in [R::Unresolved, R::UpdateAvailable, R::Mitigated, R::Resolved] {
+                        for assessed in [None, Some(UtcTimestamp(1))] {
+                            let mut a = adv(sev, cvss, app, rem);
+                            a.assessed_at = assessed;
+                            if old(&a) {
+                                assert!(a.blocks_qualification(), "{a:?}");
+                            }
+                            if a.blocks_qualification() {
+                                assert!(a.blocks_qualification_at(UtcTimestamp(1), DEFAULT_MAX_EVIDENCE_AGE_MS), "{a:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

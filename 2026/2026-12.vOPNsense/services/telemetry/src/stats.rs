@@ -74,9 +74,11 @@ pub struct FilterStatistics {
     /// API shape (`GET /filtering/stats`): enrolled = transparent +
     /// explicit interception, direct = direct route, excluded = approved
     /// tunnels.
+    /// Failure-fallback traffic is reported separately in
+    /// `stats.failure_fallback` (routed counters of traffic forwarded under
+    /// a failure-policy fallback); `stats.failure_fallback_blocks` counts
+    /// the flows blocked by the fail-closed failure-policy rules (FLT-002).
     pub stats: FilteringStats,
-    /// Failure-fallback traffic (separate counter, FLT-002).
-    pub failure_fallback: TrafficCounters,
     /// Counters per treatment (snake-case name).
     pub per_treatment: BTreeMap<String, TrafficCounters>,
     /// Security events matching the filter.
@@ -99,7 +101,18 @@ struct EventAgg {
     by_shape: BTreeMap<(String, String, String, Option<String>), u64>,
     rules: BTreeMap<String, u64>,
     clients: BTreeMap<String, u64>,
+    fail_closed_blocks: u64,
 }
+
+/// SQL condition selecting pf blocks by the fail-closed failure-policy
+/// rules (`RuleGroup::FailurePolicy`, the `vop_inspect_down*` tables,
+/// design 13.2): firewall events whose rule message is a `vop:` descr
+/// containing `inspect-down` (e.g. `vop:prx:inspect-down:lan:inet`).
+/// These are `FilteringStats::failure_fallback_blocks` ("flows blocked by
+/// the failure policy"); vop-filtering's `is_fail_closed_block` applies
+/// the same rule.
+const FAIL_CLOSED_BLOCK_SQL: &str = "component = 'firewall' AND action IN ('blocked', 'terminated', 'quarantined') \
+     AND rule_msg LIKE 'vop:%inspect-down%'";
 
 fn add(map: &mut BTreeMap<String, u64>, k: String, n: u64) {
     *map.entry(k).or_default() += n;
@@ -199,6 +212,10 @@ pub fn filtering_stats(
         "SELECT coalesce(client_id, src_ip), count(*) FROM security_event WHERE {} AND coalesce(client_id, src_ip) IS NOT NULL GROUP BY 1",
         w.sql()
     );
+    let q_fail_closed = format!(
+        "SELECT count(*) FROM security_event WHERE {} AND {FAIL_CLOSED_BLOCK_SQL}",
+        w.sql()
+    );
     each_partition(store, &filter.range, |_, c| {
         let p = rusqlite::params_from_iter(w.params.iter());
         let mut stmt = c.prepare(&q_shape)?;
@@ -215,6 +232,8 @@ pub fn filtering_stats(
             let (a, cat, o, t, n) = row?;
             *agg.by_shape.entry((a, cat, o, t)).or_default() += as_u64(n);
         }
+        let n: i64 = c.query_row(&q_fail_closed, rusqlite::params_from_iter(w.params.iter()), |r| r.get(0))?;
+        agg.fail_closed_blocks += as_u64(n);
         for (q, map) in [(&q_rules, &mut agg.rules), (&q_clients, &mut agg.clients)] {
             let mut stmt = c.prepare(q)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(w.params.iter()), |r| {
@@ -237,11 +256,12 @@ pub fn filtering_stats(
             excluded: TrafficCounters::default(),
             alerts: 0,
             blocks: 0,
+            failure_fallback: TrafficCounters::default(),
+            failure_fallback_blocks: agg.fail_closed_blocks,
             top_rules: top(&agg.rules, top_n),
             top_categories: Vec::new(),
             top_clients: top(&agg.clients, top_n),
         },
-        failure_fallback: TrafficCounters::default(),
         per_treatment: BTreeMap::new(),
         events: 0,
         events_by_treatment: BTreeMap::new(),
@@ -368,7 +388,7 @@ pub fn filtering_stats(
     };
     stats.stats.direct = get(FlowTreatment::DirectRoute);
     stats.stats.excluded = get(FlowTreatment::ApprovedTunnel);
-    stats.failure_fallback = get(FlowTreatment::FailureFallback);
+    stats.stats.failure_fallback = get(FlowTreatment::FailureFallback);
     Ok(stats)
 }
 
@@ -597,6 +617,48 @@ mod tests {
     }
 
     #[test]
+    fn failure_fallback_blocks_count_fail_closed_pf_blocks() {
+        use vop_domain::security::{Component, RuleRef};
+        let tmp = tempfile::tempdir().expect("tmp");
+        let store = Store::open(tmp.path()).expect("open");
+        let pf = |i: i64, action: Action, msg: Option<&str>| {
+            let mut e = security(&format!("pf:{i}"), DAY1 + i * 1000);
+            e.component = Component::Firewall;
+            e.category = EventCategory::Firewall;
+            e.action = action;
+            e.outcome = InspectionOutcome::NotApplicable;
+            e.treatment = Some(FlowTreatment::TransparentInterception);
+            e.rule = Some(RuleRef {
+                source: "pf".into(),
+                sid: 40,
+                rev: 0,
+                msg: msg.map(str::to_owned),
+                classtype: None,
+            });
+            rec(TelemetryRecord::Security(e))
+        };
+        let b = vec![
+            pf(1, Action::Blocked, Some("vop:prx:inspect-down:lan:inet")),
+            pf(2, Action::Blocked, Some("vop:prx:inspect-down:opt2:inet6")),
+            pf(3, Action::Allowed, Some("vop:prx:inspect-down:lan:inet")),
+            pf(4, Action::Blocked, Some("vop:iso:opt2")),
+            pf(5, Action::Blocked, Some("inspect-down")),
+            pf(6, Action::Blocked, None),
+        ];
+        store.write_batch(&b).expect("w");
+        let now = UtcTimestamp(DAY1 + 86_400_000);
+        let s = filtering_stats(&store, &EventFilter::default(), 10, now).expect("stats");
+        assert_eq!(s.stats.blocks, 5);
+        assert_eq!(s.stats.failure_fallback_blocks, 2);
+        // The event filter applies (here: a window holding only pf:2).
+        let mut f = EventFilter::default();
+        f.range.from = Some(UtcTimestamp(DAY1 + 1500));
+        f.range.to = Some(UtcTimestamp(DAY1 + 2500));
+        let s = filtering_stats(&store, &f, 10, now).expect("stats");
+        assert_eq!(s.stats.failure_fallback_blocks, 1);
+    }
+
+    #[test]
     fn flt002_counters_are_separate_per_treatment() {
         let tmp = tempfile::tempdir().expect("tmp");
         let store = Store::open(tmp.path()).expect("open");
@@ -654,6 +716,13 @@ mod tests {
             None,
         ));
         b.push(mk(
+            7,
+            Action::Blocked,
+            EventCategory::RoutedIds,
+            InspectionOutcome::IpsBlocked { sid: 3, rev: 1 },
+            Some(FlowTreatment::FailureFallback),
+        ));
+        b.push(mk(
             6,
             Action::Excepted,
             EventCategory::PolicyException,
@@ -701,11 +770,15 @@ mod tests {
         store.write_batch(&b).expect("w");
         let now = UtcTimestamp(DAY1 + 86_400_000);
         let s = filtering_stats(&store, &EventFilter::default(), 10, now).expect("stats");
-        assert_eq!(s.events, 6);
+        assert_eq!(s.events, 7);
         assert_eq!(s.stats.alerts, 2);
         assert_eq!(
-            s.stats.blocks, 3,
-            "terminated + quarantined + blocked; alerts are not blocks"
+            s.stats.blocks, 4,
+            "terminated + quarantined + 2 blocked; alerts are not blocks"
+        );
+        assert_eq!(
+            s.stats.failure_fallback_blocks, 0,
+            "an IDS block of fallback traffic is not a block by the failure policy"
         );
         assert_eq!(s.malware_detections, 1);
         assert_eq!(s.incomplete_scans, 1);
@@ -721,7 +794,7 @@ mod tests {
                 requests: 0
             }
         );
-        assert_eq!(s.failure_fallback.packets, 7);
+        assert_eq!(s.stats.failure_fallback.packets, 7);
         assert_eq!(s.stats.excluded, TrafficCounters::default());
         assert!(s.unavailable.contains(&"direct_route.requests".to_owned()));
         assert!(s.unavailable.contains(&"approved_tunnel.bytes".to_owned()));
@@ -735,7 +808,7 @@ mod tests {
             s.stats.top_rules[0],
             CountRow {
                 key: "et-open:2000001:2".into(),
-                count: 6
+                count: 7
             }
         );
         assert_eq!(s.stats.top_clients.len(), 2);
@@ -743,7 +816,7 @@ mod tests {
             s.stats.top_categories[0],
             CountRow {
                 key: "routed_ids".into(),
-                count: 2
+                count: 3
             }
         );
         assert_eq!(s.stats.to, now);

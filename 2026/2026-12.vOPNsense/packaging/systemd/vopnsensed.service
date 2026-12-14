@@ -1,10 +1,13 @@
 # Requirements: APP-002, APP-004, APP-005, DAT-001, DAT-003
 # vOPNsense controller (design 4.2, 4.4). Runs as the unprivileged system user
 # "vopnsense" (groups libvirt, kvm); privileged work goes through
-# vopnsense-privileged. Enabled after successful activation; the operator can
-# disable it in Configuration > Startup (APP-005). Closing a GUI never stops
-# this service. The installer adds a drop-in (50-vopnsense-runtime-root.conf)
-# that makes the operator-selected runtime root writable.
+# vopnsense-privileged. Enabled by vopnsense-install at installation (a
+# recorded deviation from design 4.2, see packaging/README.md: before network
+# activation the controller only serves setup and changes no networking); the
+# operator can disable it in Configuration > Startup (APP-005). Closing a GUI
+# never stops this service. The installer adds a drop-in
+# (50-vopnsense-runtime-root.conf) that makes the operator-selected runtime
+# root writable.
 [Unit]
 Description=vOPNsense controller
 Documentation=file:///opt/vopnsense/current/packaging/README.md

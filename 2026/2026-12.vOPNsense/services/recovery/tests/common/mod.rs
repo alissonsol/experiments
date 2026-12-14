@@ -14,7 +14,7 @@ use vop_domain::policy::FailurePolicy;
 use vop_recovery::events::{ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6, ActionResult, NftPurpose, RestartOutcome};
 use vop_recovery::policy::RecoveryPhase;
 use vop_recovery::health::{LibvirtEvent, VmRunState};
-use vop_recovery::ports::{FallbackCheck, HostForwardingStatus, PortError};
+use vop_recovery::ports::{HostForwardingStatus, PortError, fallback_report, forwarding_status};
 use vop_recovery::{Action, EnrolledSet, Event, NftTable, RecoveryConfig, RecoveryEngine, RecoveryEvent, Stamp};
 
 pub const T0_UTC: i64 = 1_765_000_000_000;
@@ -144,7 +144,7 @@ impl Sim {
             booting_until: None,
             crash_after_restart_ms: None,
             crash_at: None,
-            forwarding: HostForwardingStatus { boot_guard_loaded: true, bridge_forwarding_enabled: false, fallback_loaded: false },
+            forwarding: forwarding_status(true, false, false),
             fallback_ok: true,
             routing_ok: true,
             leases: Some(sample_leases()),
@@ -190,13 +190,7 @@ impl Sim {
                 }
                 ActionResult::FallbackActivated(r)
             }
-            Action::FallbackVerify => ActionResult::FallbackVerified(self.err("fallback_verify").map(|()| FallbackCheck {
-                wan_address: self.fallback_ok,
-                upstream_gateway: self.fallback_ok,
-                lan_addresses: true,
-                dnsmasq_running: true,
-                detail: if self.fallback_ok { String::new() } else { "no upstream".into() },
-            })),
+            Action::FallbackVerify => ActionResult::FallbackVerified(self.err("fallback_verify").map(|()| fallback_report(self.fallback_ok, if self.fallback_ok { "" } else { "no upstream" }))),
             Action::FallbackDeactivate => {
                 let r = self.err("fallback_deactivate");
                 if r.is_ok() {
@@ -214,7 +208,7 @@ impl Sim {
                 }
                 ActionResult::NftApplied { purpose: *purpose, result: r }
             }
-            Action::VerifyHostForwarding => ActionResult::HostForwarding(self.err("host_forwarding").map(|()| self.forwarding)),
+            Action::VerifyHostForwarding => ActionResult::HostForwarding(self.err("host_forwarding").map(|()| self.forwarding.clone())),
             Action::UpdateAlias(u) => {
                 let r = self.err("update_alias");
                 if r.is_ok() {

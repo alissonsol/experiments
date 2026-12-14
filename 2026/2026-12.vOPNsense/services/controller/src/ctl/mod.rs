@@ -1,0 +1,913 @@
+//! Requirements: GUI-002, APP-004, APP-005, DAT-002
+//!
+//! `vopnsensectl`: the command-line client of the controller (design 7.1,
+//! 20.1) used by the operator, `run.sh` and the `scripts/ops/` wrappers.
+//! Every command talks to the controller over its Unix socket; only
+//! `host check` also works without a controller (local, read-only
+//! discovery). Side effects outside the API (starting a setup-mode
+//! controller, opening the GUIs, `certutil`, prompts) go through
+//! [`CtlSys`] ([`crate::sys::ctl`] in production).
+//!
+//! Exit codes: 0 success, 64 usage, 69 controller unreachable or feature
+//! unavailable, 70 failure, 75 busy / temporary, 77 not authorized,
+//! 78 configuration.
+
+pub mod client;
+
+use clap::{Args as ClapArgs, Parser, Subcommand};
+use client::{Client, ClientError, Reply};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use vop_contracts::api::paths;
+
+/// Exit codes.
+pub mod exit {
+    /// Success.
+    pub const OK: i32 = 0;
+    /// Usage error.
+    pub const USAGE: i32 = 64;
+    /// Controller unreachable or feature unavailable.
+    pub const UNAVAILABLE: i32 = 69;
+    /// Failure.
+    pub const FAILURE: i32 = 70;
+    /// Busy or temporary failure.
+    pub const TEMPFAIL: i32 = 75;
+    /// Not authorized.
+    pub const NOPERM: i32 = 77;
+    /// Configuration error.
+    pub const CONFIG: i32 = 78;
+}
+
+/// Nickname of the admin CA in NSS databases.
+pub const NSS_NICKNAME: &str = "vOPNsense Local Admin CA";
+
+/// Command line.
+#[derive(Debug, Clone, Parser, PartialEq, Eq)]
+#[command(name = "vopnsensectl", version, about = "vOPNsense controller client")]
+pub struct Cli {
+    /// Command.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Commands.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum Command {
+    /// Controller state and capability health.
+    Status {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prints a one-time browser login URL (valid 60 s).
+    LoginUrl,
+    /// Trusts the local admin CA in the user's NSS databases (browsers).
+    TrustAdminCert {
+        /// Print the commands without running them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Attention items.
+    #[command(subcommand)]
+    Attention(AttentionCmd),
+    /// Approval requests.
+    #[command(subcommand)]
+    Approvals(ApprovalsCmd),
+    /// Operations.
+    #[command(subcommand)]
+    Operations(OperationsCmd),
+    /// Host checks and prerequisites.
+    #[command(subcommand)]
+    Host(HostCmd),
+    /// Backups.
+    #[command(subcommand)]
+    Backup(BackupCmd),
+    /// Updates.
+    #[command(subcommand)]
+    Updates(UpdatesCmd),
+    /// Creates a diagnostics bundle.
+    Diagnostics {
+        /// Where to copy the bundle.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Host network.
+    #[command(subcommand)]
+    Network(NetworkCmd),
+    /// Opens the GUIs (starting a setup-mode controller if none runs).
+    OpenGui(OpenGuiArgs),
+}
+
+/// `attention` subcommands.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum AttentionCmd {
+    /// Unacknowledged items.
+    List,
+    /// Acknowledges one item.
+    Ack {
+        /// Item id.
+        id: String,
+    },
+    /// Acknowledges every item.
+    AckAll,
+}
+
+/// `approvals` subcommands.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum ApprovalsCmd {
+    /// Pending approvals.
+    List,
+    /// Approves a request.
+    Approve {
+        /// Approval id.
+        id: String,
+        /// Typed confirmation for disruptive approvals (`APPROVE`).
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Denies a request.
+    Deny {
+        /// Approval id.
+        id: String,
+    },
+}
+
+/// `operations` subcommands.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum OperationsCmd {
+    /// Recent operations.
+    List,
+    /// Follows an operation until it ends.
+    Watch {
+        /// Operation id.
+        id: String,
+    },
+}
+
+/// `host` subcommands.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum HostCmd {
+    /// Host compatibility and prerequisites (works without a controller).
+    Check {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Installs missing prerequisites (through the controller and polkit).
+    InstallPrereqs,
+}
+
+/// `backup` subcommands.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum BackupCmd {
+    /// Creates a backup.
+    Create {
+        /// Where to copy the backup file.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Include the inspection CA key (asks for a passphrase).
+        #[arg(long)]
+        include_ca_key: bool,
+    },
+    /// Restores a backup (asks for the typed confirmation `RESTORE`).
+    Restore {
+        /// Backup file; its stem is the backup id.
+        file: PathBuf,
+    },
+}
+
+/// `updates` subcommands.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum UpdatesCmd {
+    /// Checks for updates (installs nothing).
+    Check {
+        /// Wait for the result.
+        #[arg(long)]
+        wait: bool,
+    },
+}
+
+/// `network` subcommands.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum NetworkCmd {
+    /// Deactivates vOPNsense and restores the captured host network.
+    DeactivateRestore,
+}
+
+/// `open-gui` options.
+#[derive(Debug, Clone, ClapArgs, PartialEq, Eq)]
+pub struct OpenGuiArgs {
+    /// Only the native GUI.
+    #[arg(long, conflicts_with = "browser")]
+    pub native: bool,
+    /// Only the browser GUI.
+    #[arg(long)]
+    pub browser: bool,
+}
+
+/// Process environment relevant to the client.
+#[derive(Debug, Clone, Default)]
+pub struct CtlEnv {
+    /// `VOPNSENSE_API_SOCK`.
+    pub api_sock: Option<String>,
+    /// Installed API socket path.
+    pub installed_socket: PathBuf,
+    /// Install pointer (service installed when present).
+    pub install_toml: PathBuf,
+    /// `VOPNSENSE_RELEASE_DIR` (or the directory above this binary).
+    pub release_dir: Option<PathBuf>,
+    /// `$HOME`.
+    pub home: Option<PathBuf>,
+    /// A graphical session is available.
+    pub graphical: bool,
+    /// Per-request timeout.
+    pub timeout: Duration,
+    /// Poll interval for watched operations and controller start.
+    pub poll: Duration,
+    /// How long to wait for a started setup controller.
+    pub start_wait: Duration,
+}
+
+/// Side effects of the client.
+pub trait CtlSys: Send + Sync {
+    /// Starts `program` detached from this process (setup controller,
+    /// native GUI).
+    fn spawn_detached(&self, program: &Path, args: &[String]) -> std::io::Result<()>;
+    /// Runs a fixed-argv command and returns its exit status and output.
+    fn run(&self, program: &str, args: &[String]) -> std::io::Result<(i32, String)>;
+    /// Reads one line from the operator (prompt on stderr).
+    fn read_line(&self, prompt: &str) -> std::io::Result<String>;
+    /// Local read-only host check (no controller).
+    fn local_host_check(&self) -> Result<Value, String>;
+}
+
+/// Output streams.
+pub struct Io<'a> {
+    /// Standard output.
+    pub out: &'a mut dyn Write,
+    /// Standard error.
+    pub err: &'a mut dyn Write,
+}
+
+fn emit(w: &mut dyn Write, text: &str) {
+    let _ = writeln!(w, "{text}");
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+}
+
+/// Exit code for an HTTP error status.
+pub fn code_for_status(status: u16) -> i32 {
+    match status {
+        200..=299 => exit::OK,
+        401 | 403 => exit::NOPERM,
+        409 | 503 | 504 => exit::TEMPFAIL,
+        400 | 422 => exit::USAGE,
+        501 => exit::UNAVAILABLE,
+        _ => exit::FAILURE,
+    }
+}
+
+fn client_error(io: &mut Io<'_>, e: &ClientError) -> i32 {
+    emit(io.err, &format!("vopnsensectl: {e}"));
+    match e {
+        ClientError::Unreachable { .. } | ClientError::Timeout(_) => exit::UNAVAILABLE,
+        ClientError::Protocol(_) => exit::FAILURE,
+    }
+}
+
+/// Runs one API call and reports errors; `Ok(reply)` only for 2xx.
+async fn call(
+    c: &Client,
+    io: &mut Io<'_>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Reply, i32> {
+    match c.request(method, path, body.as_ref()).await {
+        Ok(r) if r.ok() => Ok(r),
+        Ok(r) => {
+            emit(
+                io.err,
+                &format!(
+                    "vopnsensectl: {method} {path}: HTTP {}: {}",
+                    r.status,
+                    r.message()
+                ),
+            );
+            Err(code_for_status(r.status))
+        }
+        Err(e) => Err(client_error(io, &e)),
+    }
+}
+
+async fn watch(c: &Client, env: &CtlEnv, io: &mut Io<'_>, id: &str) -> i32 {
+    let mut last = String::new();
+    loop {
+        let r = match call(c, io, "GET", &format!("/operations/{id}"), None).await {
+            Ok(r) => r,
+            Err(code) => return code,
+        };
+        let state = r.json["state"].as_str().unwrap_or("unknown").to_owned();
+        let line = format!(
+            "{} {}% {}",
+            state,
+            r.json["progress_pct"].as_u64().unwrap_or(0),
+            r.json["message"].as_str().unwrap_or("")
+        );
+        if line != last {
+            emit(io.out, &line);
+            last = line;
+        }
+        match state.as_str() {
+            "succeeded" => return exit::OK,
+            "failed" | "cancelled" | "rolled_back" => return exit::FAILURE,
+            _ => tokio::time::sleep(env.poll).await,
+        }
+    }
+}
+
+async fn accepted_then_watch(
+    c: &Client,
+    env: &CtlEnv,
+    io: &mut Io<'_>,
+    r: Reply,
+    wait: bool,
+) -> i32 {
+    let Some(id) = r.json["operation_id"].as_str().map(str::to_owned) else {
+        emit(io.out, &pretty(&r.json));
+        return exit::OK;
+    };
+    emit(io.out, &format!("operation {id}"));
+    if wait {
+        watch(c, env, io, &id).await
+    } else {
+        exit::OK
+    }
+}
+
+fn summarize_state(state: &Value, caps: &Value) -> String {
+    let mut s = format!("state: {}", state["state"].as_str().unwrap_or("unknown"));
+    if let Some(reason) = state["reason"].as_str().filter(|r| !r.is_empty()) {
+        s.push_str(&format!(" ({reason})"));
+    }
+    if let Some(list) = caps["capabilities"].as_array() {
+        for c in list {
+            s.push_str(&format!(
+                "\n  {:<16} {}",
+                c["id"].as_str().unwrap_or("?"),
+                c["status"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    s
+}
+
+/// NSS databases of the user: `~/.pki/nssdb` and every Firefox profile
+/// with a `cert9.db`.
+pub fn nss_databases(home: &Path) -> Vec<PathBuf> {
+    let mut out = vec![home.join(".pki/nssdb")];
+    for base in [".mozilla/firefox", "snap/firefox/common/.mozilla/firefox"] {
+        if let Ok(entries) = std::fs::read_dir(home.join(base)) {
+            let mut profiles: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.join("cert9.db").is_file())
+                .collect();
+            profiles.sort();
+            out.extend(profiles);
+        }
+    }
+    out
+}
+
+async fn trust_admin_cert(
+    c: &Client,
+    env: &CtlEnv,
+    sys: &dyn CtlSys,
+    io: &mut Io<'_>,
+    dry_run: bool,
+) -> i32 {
+    let r = match call(c, io, "GET", crate::api::SESSION_ADMIN_CA, None).await {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let Some(pem) = r.json["pem"].as_str() else {
+        emit(
+            io.err,
+            "vopnsensectl: the controller returned no certificate",
+        );
+        return exit::FAILURE;
+    };
+    let Some(home) = env.home.clone() else {
+        emit(io.err, "vopnsensectl: HOME is not set");
+        return exit::CONFIG;
+    };
+    let cert_dir = home.join(".cache/vopnsense");
+    let cert_path = cert_dir.join("admin-ca.crt");
+    emit(
+        io.out,
+        &format!(
+            "admin CA fingerprint (SHA-256): {}",
+            r.json["fingerprint_sha256"].as_str().unwrap_or("?")
+        ),
+    );
+    if !dry_run
+        && let Err(e) =
+            std::fs::create_dir_all(&cert_dir).and_then(|()| std::fs::write(&cert_path, pem))
+    {
+        emit(
+            io.err,
+            &format!("vopnsensectl: {}: {e}", cert_path.display()),
+        );
+        return exit::FAILURE;
+    }
+    let mut code = exit::OK;
+    for db in nss_databases(&home) {
+        let args = vec![
+            "-A".to_owned(),
+            "-d".to_owned(),
+            format!("sql:{}", db.display()),
+            "-n".to_owned(),
+            NSS_NICKNAME.to_owned(),
+            "-t".to_owned(),
+            "C,,".to_owned(),
+            "-i".to_owned(),
+            cert_path.display().to_string(),
+        ];
+        if dry_run {
+            emit(io.out, &format!("certutil {}", args.join(" ")));
+            continue;
+        }
+        if let Err(e) = std::fs::create_dir_all(&db) {
+            emit(io.err, &format!("vopnsensectl: {}: {e}", db.display()));
+            code = exit::FAILURE;
+            continue;
+        }
+        match sys.run("certutil", &args) {
+            Ok((0, _)) => emit(io.out, &format!("trusted in {}", db.display())),
+            Ok((status, output)) => {
+                emit(
+                    io.err,
+                    &format!(
+                        "certutil failed for {} ({status}): {}",
+                        db.display(),
+                        output.trim()
+                    ),
+                );
+                code = exit::FAILURE;
+            }
+            Err(e) => {
+                emit(
+                    io.err,
+                    &format!("vopnsensectl: certutil unavailable ({e}); install libnss3-tools"),
+                );
+                return exit::UNAVAILABLE;
+            }
+        }
+    }
+    code
+}
+
+fn installed(env: &CtlEnv) -> bool {
+    env.install_toml.exists() || env.installed_socket.exists()
+}
+
+async fn ensure_controller(
+    c: &Client,
+    env: &CtlEnv,
+    sys: &dyn CtlSys,
+    io: &mut Io<'_>,
+) -> Result<(), i32> {
+    match c.request("GET", paths::STATE, None).await {
+        Ok(_) => return Ok(()),
+        Err(e) if installed(env) => {
+            emit(
+                io.err,
+                &format!("vopnsensectl: controller unresponsive ({e})"),
+            );
+            emit(
+                io.err,
+                "Check `systemctl status vopnsensed`; a second controller is never started.",
+            );
+            return Err(exit::UNAVAILABLE);
+        }
+        Err(_) => {}
+    }
+    let Some(release) = env.release_dir.clone() else {
+        emit(
+            io.err,
+            "vopnsensectl: no controller runs and VOPNSENSE_RELEASE_DIR is not set",
+        );
+        return Err(exit::CONFIG);
+    };
+    let daemon = release.join("bin/vopnsensed");
+    emit(io.out, "starting a setup-mode controller for this session");
+    let mut args = vec!["--setup".to_owned()];
+    if env.api_sock.is_some() {
+        args.push("--api-socket".to_owned());
+        args.push(c.endpoint().to_string());
+    }
+    if let Err(e) = sys.spawn_detached(&daemon, &args) {
+        emit(
+            io.err,
+            &format!("vopnsensectl: cannot start {}: {e}", daemon.display()),
+        );
+        return Err(exit::UNAVAILABLE);
+    }
+    let deadline = tokio::time::Instant::now() + env.start_wait;
+    while tokio::time::Instant::now() < deadline {
+        if c.request("GET", paths::STATE, None).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(env.poll).await;
+    }
+    emit(
+        io.err,
+        "vopnsensectl: the setup-mode controller did not come up",
+    );
+    Err(exit::UNAVAILABLE)
+}
+
+async fn open_gui(
+    c: &Client,
+    env: &CtlEnv,
+    sys: &dyn CtlSys,
+    io: &mut Io<'_>,
+    a: &OpenGuiArgs,
+) -> i32 {
+    if let Err(code) = ensure_controller(c, env, sys, io).await {
+        return code;
+    }
+    let want_native = a.native || (!a.browser && env.graphical);
+    let want_browser = a.browser || !a.native;
+    let mut code = exit::OK;
+    if want_native {
+        let native = env
+            .release_dir
+            .as_ref()
+            .map(|r| r.join("bin/vopnsense-native"));
+        match native {
+            Some(p) if p.is_file() => {
+                if let Err(e) = sys.spawn_detached(&p, &[]) {
+                    emit(
+                        io.err,
+                        &format!("vopnsensectl: cannot start the native GUI: {e}"),
+                    );
+                    code = exit::FAILURE;
+                }
+            }
+            _ => emit(
+                io.err,
+                "the native GUI is not part of this build; use the browser GUI",
+            ),
+        }
+    }
+    if want_browser {
+        let r = match call(c, io, "POST", crate::api::SESSION_LOGIN_TOKEN, None).await {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let url = r.json["url"].as_str().unwrap_or_default().to_owned();
+        if !env.graphical
+            && let Ok(s) = c.request("GET", paths::STATE, None).await
+        {
+            emit(io.out, &summarize_state(&s.json, &Value::Null));
+        }
+        emit(
+            io.out,
+            &format!("Browser login (valid 60 s, single use): {url}"),
+        );
+        if let Some(fp) = r.json["admin_cert_fp_sha256"].as_str() {
+            emit(io.out, &format!("Expected certificate fingerprint: {fp}"));
+        }
+        if env.graphical && !matches!(sys.run("xdg-open", &[url]), Ok((0, _))) {
+            emit(
+                io.err,
+                "could not open a browser; open the URL above manually",
+            );
+        }
+    }
+    code
+}
+
+fn confirm(sys: &dyn CtlSys, io: &mut Io<'_>, phrase: &str, what: &str) -> Result<String, i32> {
+    match sys.read_line(&format!("{what}\nType {phrase} to continue: ")) {
+        Ok(typed) if typed.trim() == phrase => Ok(typed.trim().to_owned()),
+        Ok(_) => {
+            emit(
+                io.err,
+                "vopnsensectl: confirmation mismatch; nothing was changed",
+            );
+            Err(exit::USAGE)
+        }
+        Err(e) => {
+            emit(
+                io.err,
+                &format!("vopnsensectl: no confirmation ({e}); nothing was changed"),
+            );
+            Err(exit::USAGE)
+        }
+    }
+}
+
+async fn backup_create(
+    c: &Client,
+    env: &CtlEnv,
+    sys: &dyn CtlSys,
+    io: &mut Io<'_>,
+    output: Option<&Path>,
+    ca_key: bool,
+) -> i32 {
+    let passphrase = if ca_key {
+        match sys.read_line("Passphrase protecting the inspection CA key: ") {
+            Ok(p) if !p.trim().is_empty() => Some(p.trim().to_owned()),
+            _ => {
+                emit(
+                    io.err,
+                    "vopnsensectl: a passphrase is required with --include-ca-key",
+                );
+                return exit::USAGE;
+            }
+        }
+    } else {
+        None
+    };
+    let r = match call(
+        c,
+        io,
+        "POST",
+        paths::BACKUPS,
+        Some(json!({"passphrase": passphrase, "note": null})),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let code = accepted_then_watch(c, env, io, r, true).await;
+    if code != exit::OK {
+        return code;
+    }
+    let list = match call(c, io, "GET", paths::BACKUPS, None).await {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let newest = list.json["backups"]
+        .as_array()
+        .and_then(|a| a.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    emit(io.out, &pretty(&newest));
+    if let Some(out) = output {
+        let Some(src) = newest["path"].as_str() else {
+            emit(
+                io.err,
+                "vopnsensectl: the controller did not report the backup file",
+            );
+            return exit::FAILURE;
+        };
+        if let Err(e) = std::fs::copy(src, out) {
+            emit(
+                io.err,
+                &format!("vopnsensectl: copying {src} to {}: {e}", out.display()),
+            );
+            return exit::FAILURE;
+        }
+        emit(io.out, &format!("written to {}", out.display()));
+    }
+    exit::OK
+}
+
+/// Runs a command; returns the exit code.
+pub async fn run(cli: Cli, env: &CtlEnv, sys: &dyn CtlSys, io: &mut Io<'_>) -> i32 {
+    let endpoint = client::resolve_endpoint(env.api_sock.as_deref(), &env.installed_socket);
+    let c = Client::new(endpoint, env.timeout);
+    match cli.command {
+        Command::Status { json } => {
+            let state = match call(&c, io, "GET", paths::STATE, None).await {
+                Ok(r) => r.json,
+                Err(e) => return e,
+            };
+            let caps = match call(&c, io, "GET", paths::CAPABILITIES, None).await {
+                Ok(r) => r.json,
+                Err(e) => return e,
+            };
+            if json {
+                emit(
+                    io.out,
+                    &pretty(&json!({"state": state, "capabilities": caps["capabilities"]})),
+                );
+            } else {
+                emit(io.out, &summarize_state(&state, &caps));
+            }
+            exit::OK
+        }
+        Command::LoginUrl => {
+            match call(&c, io, "POST", crate::api::SESSION_LOGIN_TOKEN, None).await {
+                Ok(r) => {
+                    emit(io.out, r.json["url"].as_str().unwrap_or_default());
+                    exit::OK
+                }
+                Err(e) => e,
+            }
+        }
+        Command::TrustAdminCert { dry_run } => trust_admin_cert(&c, env, sys, io, dry_run).await,
+        Command::Attention(cmd) => {
+            let (method, path) = match &cmd {
+                AttentionCmd::List => ("GET", paths::ATTENTION.to_owned()),
+                AttentionCmd::Ack { id } => ("POST", format!("/attention/{id}/ack")),
+                AttentionCmd::AckAll => ("POST", paths::ATTENTION_ACK_ALL.to_owned()),
+            };
+            print_call(&c, io, method, &path, None).await
+        }
+        Command::Approvals(cmd) => {
+            let (path, body) = match &cmd {
+                ApprovalsCmd::List => {
+                    return print_call(&c, io, "GET", paths::APPROVALS, None).await;
+                }
+                ApprovalsCmd::Approve { id, confirm } => (
+                    format!("/approvals/{id}/approve"),
+                    json!({"confirmation": confirm, "comment": null}),
+                ),
+                ApprovalsCmd::Deny { id } => (
+                    format!("/approvals/{id}/deny"),
+                    json!({"confirmation": null, "comment": null}),
+                ),
+            };
+            print_call(&c, io, "POST", &path, Some(body)).await
+        }
+        Command::Operations(OperationsCmd::List) => {
+            print_call(&c, io, "GET", paths::OPERATIONS, None).await
+        }
+        Command::Operations(OperationsCmd::Watch { id }) => watch(&c, env, io, &id).await,
+        Command::Host(HostCmd::Check { json: as_json }) => {
+            let report = match c.request("GET", paths::HOST_PREREQUISITES, None).await {
+                Ok(r) if r.ok() => Ok(r.json),
+                _ => sys.local_host_check(),
+            };
+            match report {
+                Ok(v) if as_json => {
+                    emit(io.out, &v.to_string());
+                    exit::OK
+                }
+                Ok(v) => {
+                    emit(io.out, &pretty(&v));
+                    exit::OK
+                }
+                Err(e) => {
+                    emit(io.err, &format!("vopnsensectl: host check failed: {e}"));
+                    exit::FAILURE
+                }
+            }
+        }
+        Command::Host(HostCmd::InstallPrereqs) => match call(
+            &c,
+            io,
+            "POST",
+            paths::HOST_PREREQUISITES_INSTALL,
+            Some(json!({})),
+        )
+        .await
+        {
+            Ok(r) => accepted_then_watch(&c, env, io, r, true).await,
+            Err(e) => e,
+        },
+        Command::Backup(BackupCmd::Create {
+            output,
+            include_ca_key,
+        }) => backup_create(&c, env, sys, io, output.as_deref(), include_ca_key).await,
+        Command::Backup(BackupCmd::Restore { file }) => {
+            let Some(id) = file.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+                emit(
+                    io.err,
+                    "vopnsensectl: cannot derive the backup id from the file name",
+                );
+                return exit::USAGE;
+            };
+            let typed = match confirm(
+                sys,
+                io,
+                crate::confirm::RESTORE,
+                &format!("Restore backup {id}?"),
+            ) {
+                Ok(t) => t,
+                Err(e) => return e,
+            };
+            match call(
+                &c,
+                io,
+                "POST",
+                &format!("/backups/{id}/restore"),
+                Some(json!({"passphrase": null, "confirmation": typed})),
+            )
+            .await
+            {
+                Ok(r) => accepted_then_watch(&c, env, io, r, true).await,
+                Err(e) => e,
+            }
+        }
+        Command::Updates(UpdatesCmd::Check { wait }) => {
+            let r = match call(&c, io, "POST", paths::UPDATES_CHECK, Some(json!({}))).await {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let code = accepted_then_watch(&c, env, io, r, wait).await;
+            if code != exit::OK || !wait {
+                return code;
+            }
+            print_call(&c, io, "GET", paths::UPDATES, None).await
+        }
+        Command::Diagnostics { output } => {
+            let body = json!({"console_tail": true, "privileged_journal": true, "config": true});
+            let r = match call(&c, io, "POST", paths::DIAGNOSTICS, Some(body)).await {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let id = r.json["operation_id"].as_str().map(str::to_owned);
+            let code = accepted_then_watch(&c, env, io, r, true).await;
+            if code != exit::OK {
+                return code;
+            }
+            if let (Some(out), Some(id)) = (output, id) {
+                let op = match call(&c, io, "GET", &format!("/operations/{id}"), None).await {
+                    Ok(r) => r.json,
+                    Err(e) => return e,
+                };
+                // The bundle path comes from GET /diagnostics/{id}; older
+                // controllers report it as the operation message.
+                let item = c
+                    .request("GET", &format!("{}/{id}", paths::DIAGNOSTICS), None)
+                    .await
+                    .ok()
+                    .filter(|r| r.ok())
+                    .and_then(|r| r.json["path"].as_str().map(str::to_owned));
+                let Some(src) = item
+                    .or_else(|| op["message"].as_str().map(str::to_owned))
+                    .filter(|m| Path::new(m).is_absolute())
+                else {
+                    emit(
+                        io.err,
+                        "vopnsensectl: the controller did not report the bundle file",
+                    );
+                    return exit::FAILURE;
+                };
+                if let Err(e) = std::fs::copy(&src, &out) {
+                    emit(
+                        io.err,
+                        &format!("vopnsensectl: copying {src} to {}: {e}", out.display()),
+                    );
+                    return exit::FAILURE;
+                }
+                emit(io.out, &format!("written to {}", out.display()));
+            }
+            exit::OK
+        }
+        Command::Network(NetworkCmd::DeactivateRestore) => {
+            let typed = match confirm(
+                sys,
+                io,
+                crate::confirm::DEACTIVATE,
+                "Deactivate vOPNsense and restore the captured host network?",
+            ) {
+                Ok(t) => t,
+                Err(e) => return e,
+            };
+            match call(
+                &c,
+                io,
+                "POST",
+                paths::NETWORK_DEACTIVATE_RESTORE,
+                Some(json!({"capture_id": null, "confirmation": typed})),
+            )
+            .await
+            {
+                Ok(r) => accepted_then_watch(&c, env, io, r, true).await,
+                Err(e) => e,
+            }
+        }
+        Command::OpenGui(a) => open_gui(&c, env, sys, io, &a).await,
+    }
+}
+
+async fn print_call(
+    c: &Client,
+    io: &mut Io<'_>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> i32 {
+    match call(c, io, method, path, body).await {
+        Ok(r) => {
+            emit(io.out, &pretty(&r.json));
+            exit::OK
+        }
+        Err(e) => e,
+    }
+}
+
+#[cfg(test)]
+mod tests;

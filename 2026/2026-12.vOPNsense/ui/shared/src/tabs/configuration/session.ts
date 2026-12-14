@@ -19,9 +19,10 @@ import { tracked, unavailable, type Tracked } from '../../store/freshness';
 import { signal } from '../../store/signal';
 import type { AppStore } from '../../store/store';
 import { ApiError } from '../../transport/Transport';
+import { CONFIRM } from '../../confirmations';
 
 /** Typed confirmation phrase for disruptive plans. */
-export const APPLY_PHRASE = 'APPLY';
+export const APPLY_PHRASE = CONFIRM.apply;
 
 /** True when a plan interrupts forwarding or changes host networking. */
 export function isDisruptive(plan: Plan): boolean {

@@ -46,6 +46,9 @@ pub enum CapabilityId {
     Vlan,
     /// WAN link and addressing.
     Wan,
+    /// LAN link (physical LAN NIC role, bridge port) and gateway
+    /// addressing.
+    Lan,
     /// Isolated management network.
     Management,
     /// Network (routed) IDS/IPS.
@@ -76,7 +79,7 @@ pub enum CapabilityId {
 
 impl CapabilityId {
     /// Every capability, in display order.
-    pub const ALL: [CapabilityId; 26] = [
+    pub const ALL: [CapabilityId; 27] = [
         CapabilityId::RuntimeStorage,
         CapabilityId::Hypervisor,
         CapabilityId::Vm,
@@ -90,6 +93,7 @@ impl CapabilityId {
         CapabilityId::Firewall,
         CapabilityId::Vlan,
         CapabilityId::Wan,
+        CapabilityId::Lan,
         CapabilityId::Management,
         CapabilityId::IdsNetwork,
         CapabilityId::IdsPayload,
@@ -123,6 +127,7 @@ impl CapabilityId {
             Firewall => "firewall",
             Vlan => "vlan",
             Wan => "wan",
+            Lan => "lan",
             Management => "management",
             IdsNetwork => "ids-network",
             IdsPayload => "ids-payload",
@@ -162,6 +167,7 @@ impl CapabilityId {
                 | CapabilityId::Nat4
                 | CapabilityId::Firewall
                 | CapabilityId::Wan
+                | CapabilityId::Lan
         )
     }
 }
@@ -280,6 +286,8 @@ mod tests {
         assert!(CapabilityId::Antivirus.is_inspection());
         assert!(!CapabilityId::Firewall.is_inspection());
         assert!(CapabilityId::Firewall.is_forwarding());
+        assert!(CapabilityId::Lan.is_forwarding());
+        assert_eq!(CapabilityId::Lan.as_str(), "lan");
         assert!(!CapabilityId::Cache.is_forwarding());
     }
 

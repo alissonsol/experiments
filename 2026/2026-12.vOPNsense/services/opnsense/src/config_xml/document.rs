@@ -183,7 +183,7 @@ pub fn render_document(ctx: &RenderContext<'_>, id: &BootstrapIdentity) -> Resul
         ifaces = ifaces.child(el.clone());
     }
     root = root.child(ifaces).child(ifs.vlans.clone());
-    for (_, el) in &ifs.extra {
+    for (_, el) in &ifs.routing {
         root = root.child(el.clone());
     }
     let mut opnsense_mvc = El::new("OPNsense").child(El::new("Firewall").child(fw.aliases.clone()));

@@ -39,16 +39,37 @@ pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// `/var/run/vopnsense`, writable by `vop-icapd`) cannot redirect the
 /// write.
 pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<(), GuestdError> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = path.parent().unwrap_or(Path::new("/"));
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::symlink_metadata(path)
         .ok()
         .filter(|m| m.is_file())
         .map(|m| m.permissions().mode() & 0o7777)
         .unwrap_or(mode);
+    atomic_write_exact(path, data, mode)
+}
+
+/// Like [`atomic_write`], but the file always gets exactly `mode` (the
+/// temporary file carries it before the rename, so the content is never
+/// visible with a wider mode).
+pub fn atomic_write_exact(path: &Path, data: &[u8], mode: u32) -> Result<(), GuestdError> {
+    atomic_write_exact_with(path, data, mode, &|_| Ok(()))
+}
+
+/// [`atomic_write_exact`] with a hook that runs on the temporary file
+/// while it is still `0600` (e.g. giving it its group), before it gets
+/// `mode` and is renamed into place. A secret therefore never exists at
+/// `path`, nor with group bits, under the directory's inherited group.
+pub fn atomic_write_exact_with(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    prepare: &dyn Fn(&Path) -> Result<(), GuestdError>,
+) -> Result<(), GuestdError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let mut attempt = 0u32;
     let (tmp, mut f) = loop {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -59,11 +80,14 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<(), GuestdErr
             Err(e) => return Err(GuestdError::io(path, e)),
         }
     };
-    let result = (|| -> std::io::Result<()> {
-        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
+    let result = (|| -> Result<(), GuestdError> {
+        let io = |e| GuestdError::io(path, e);
+        f.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(io)?;
+        f.write_all(data).map_err(io)?;
+        f.sync_all().map_err(io)?;
+        prepare(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(io)?;
+        std::fs::rename(&tmp, path).map_err(io)?;
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
         }
@@ -72,7 +96,7 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<(), GuestdErr
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    result.map_err(|e| GuestdError::io(path, e))
+    result
 }
 
 /// Backup file name for a time in ms (`config-<secs>.<4 digits>.xml`).

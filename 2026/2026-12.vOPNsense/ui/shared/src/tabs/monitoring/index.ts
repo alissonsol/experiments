@@ -4,18 +4,19 @@
 // timeline. Units and measurement intervals are explicit; unavailable
 // values show "—".
 import { DataTable } from '../../components/table';
-import { badge, val } from '../../components/value';
+import { agoText, badge, val } from '../../components/value';
 import { h } from '../../dom';
-import { fmtAgo, fmtBool, fmtBps, fmtBytes, fmtCount, fmtDuration, fmtMbps, fmtRatio, fmtTs, humanize } from '../../format';
+import { fmtBool, fmtBps, fmtBytes, fmtCount, fmtDuration, fmtMbps, fmtRatio, fmtTs, humanize } from '../../format';
 import type { Capability, ProxyMetrics, StateSnapshot } from '../../generated/index';
 import { CAP_STATUS_LABEL, capabilityLabel, POLICY_LABEL, STATE_LABEL } from '../../i18n/en';
 import { routeDef } from '../../routes';
 import { resource } from '../../store/resource';
+import type { Scope } from '../../store/scope';
 import { grid, kv, loaded, panel, reactive, type TabModule, type ViewContext, type ViewFactory } from '../../view';
 import { METRIC, metricsGrid } from './metrics';
 
 /** Capability grid with last-verified timestamps. */
-export function capabilityGrid(ctx: ViewContext, caps: readonly Capability[], now: number): HTMLElement {
+export function capabilityGrid(ctx: ViewContext, caps: readonly Capability[], scope: Scope = ctx.scope): HTMLElement {
   return grid(
     ['Capability', 'Status', 'Enabled', 'Mandatory', 'Detail', 'Last verified'],
     caps.map((c) => [
@@ -24,18 +25,17 @@ export function capabilityGrid(ctx: ViewContext, caps: readonly Capability[], no
       c.enabled ? 'yes' : 'no',
       c.mandatory ? 'yes' : 'no',
       c.detail,
-      c.last_verified === null ? val(null, 'never verified') : val(`${fmtTs(c.last_verified) ?? ''} (${fmtAgo(c.last_verified, now) ?? ''})`),
+      c.last_verified === null ? val(null, 'never verified') : h('span', { class: 'val' }, `${fmtTs(c.last_verified) ?? ''} (`, agoText(scope, ctx.store, c.last_verified), ')'),
     ]),
     'Capabilities',
   );
 }
 
-function snapshotOr(ctx: ViewContext, render: (s: StateSnapshot, now: number) => Node | Node[]): HTMLElement {
-  return reactive(ctx.scope, () => {
+function snapshotOr(ctx: ViewContext, render: (s: StateSnapshot, scope: Scope) => Node | Node[]): HTMLElement {
+  return reactive(ctx.scope, (scope) => {
     const t = ctx.store.snapshot.get();
-    const now = ctx.store.clock.get();
     if (t.value === null) return val(null, t.error ?? 'state not loaded');
-    return render(t.value, now);
+    return render(t.value, scope);
   });
 }
 
@@ -47,13 +47,13 @@ function overview(ctx: ViewContext): HTMLElement {
     h('h1', null, 'Overview'),
     panel(
       'State',
-      snapshotOr(ctx, (s, now) => {
-        const uptime = ctx.store.metric(METRIC.appUptime);
+      snapshotOr(ctx, (s, scope) => {
+        const uptime = ctx.store.metric(METRIC.hostUptime);
         const v = versions.state.get().value?.inventory.find((e) => e.component === 'vopnsense');
         return kv([
           ['State', badge(STATE_LABEL[s.state], `state-${s.state}`)],
           ['Reason', s.reason],
-          ['In this state since', `${fmtTs(s.since) ?? ''} (${fmtAgo(s.since, now) ?? ''})`],
+          ['In this state since', h('span', null, `${fmtTs(s.since) ?? ''} (`, agoText(scope, ctx.store, s.since), ')')],
           ['Activity', s.activity ? `${humanize(s.activity.kind)}: ${s.activity.reason}` : 'none'],
           ['Failure policy', h('span', { class: `policy policy-${s.failure_policy}` }, POLICY_LABEL[s.failure_policy])],
           ['Uptime', val(uptime === undefined || uptime.latest.value === null ? null : fmtDuration(uptime.latest.value * 1000))],
@@ -63,7 +63,7 @@ function overview(ctx: ViewContext): HTMLElement {
         ]);
       }),
     ),
-    panel('Capabilities', snapshotOr(ctx, (s, now) => capabilityGrid(ctx, s.capabilities, now))),
+    panel('Capabilities', snapshotOr(ctx, (s, scope) => capabilityGrid(ctx, s.capabilities, scope))),
     panel(
       'Recent errors and alarms',
       snapshotOr(ctx, (s) =>
@@ -99,8 +99,9 @@ function host(ctx: ViewContext): HTMLElement {
         { label: 'CPU utilization', name: METRIC.hostCpu, max: 100 },
         { label: 'Memory used', name: METRIC.hostMemUsed },
         { label: 'Memory utilization', name: METRIC.hostMemUtil, max: 100 },
-        { label: 'Disk utilization (runtime root)', name: METRIC.hostDiskUtil, max: 100 },
-        { label: 'Disk used (runtime root)', name: METRIC.hostDiskUsed },
+        { label: 'Disk utilization', name: METRIC.hostDiskUtil, max: 100, perSeries: true },
+        { label: 'Disk used', name: METRIC.hostDiskUsed, perSeries: true },
+        { label: 'Disk total', name: METRIC.hostDiskTotal, perSeries: true },
       ]),
     ),
     panel(
@@ -183,7 +184,7 @@ function opnsense(ctx: ViewContext): HTMLElement {
         r.qualification ? kv([['Qualified set status', humanize(r.qualification.status)]]) : val(null, 'no qualification record'),
       ]),
     ),
-    panel('Service health', snapshotOr(ctx, (s, now) => capabilityGrid(ctx, s.capabilities.filter((c) => GUEST_CAPS.has(c.id)), now))),
+    panel('Service health', snapshotOr(ctx, (s, scope) => capabilityGrid(ctx, s.capabilities.filter((c) => GUEST_CAPS.has(c.id)), scope))),
   );
 }
 
@@ -244,7 +245,7 @@ function security(ctx: ViewContext): HTMLElement {
     'div',
     null,
     h('h1', null, 'Security health'),
-    panel('Protection components', snapshotOr(ctx, (s, now) => capabilityGrid(ctx, s.capabilities.filter((c) => SECURITY_CAPS.has(c.id)), now))),
+    panel('Protection components', snapshotOr(ctx, (s, scope) => capabilityGrid(ctx, s.capabilities.filter((c) => SECURITY_CAPS.has(c.id)), scope))),
     panel(
       'Counters and freshness',
       metricsGrid(ctx, [
@@ -281,7 +282,7 @@ function proxyCache(ctx: ViewContext): HTMLElement {
     'div',
     null,
     h('h1', null, 'Proxy & cache health'),
-    panel('Components', snapshotOr(ctx, (s, now) => capabilityGrid(ctx, s.capabilities.filter((c) => ['proxy', 'icap', 'cache', 'tls_inspection'].includes(c.id)), now))),
+    panel('Components', snapshotOr(ctx, (s, scope) => capabilityGrid(ctx, s.capabilities.filter((c) => ['proxy', 'icap', 'cache', 'tls_inspection'].includes(c.id)), scope))),
     panel('Health', loaded(ctx, pm, (m) => proxySummary(m), '5 s')),
   );
 }

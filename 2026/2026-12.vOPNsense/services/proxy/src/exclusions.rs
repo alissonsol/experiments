@@ -32,9 +32,9 @@ pub const APPROVED_FLOW_EXCLUSION: &str = "approved flow exclusion";
 /// Refresh interval of the FQDN host alias (design 15.2).
 pub const FQDN_REFRESH_SECS: u32 = 300;
 /// pf alias with the IPv4 no-inspection destinations.
-pub const NOINSPECT_DST4: &str = "vop_noinspect_dst4";
+pub const NOINSPECT_DST4: &str = vop_contracts::names::VOP_NOINSPECT_DST4;
 /// pf alias with the IPv6 no-inspection destinations.
-pub const NOINSPECT_DST6: &str = "vop_noinspect_dst6";
+pub const NOINSPECT_DST6: &str = vop_contracts::names::VOP_NOINSPECT_DST6;
 /// Host alias with the excluded FQDNs (resolved by OPNsense).
 pub const NOINSPECT_FQDN: &str = "vop_noinspect_fqdn";
 

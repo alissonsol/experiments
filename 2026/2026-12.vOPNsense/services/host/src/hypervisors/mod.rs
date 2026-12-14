@@ -162,28 +162,30 @@ pub struct ForeignVmEntry {
 
 impl ForeignVmEntry {
     /// The privileged operation that shuts this VM down gracefully, when
-    /// vOPNsense supports one. `None` for raw processes and Incus VMs, for
-    /// LXD VMs outside the `default` project (the contract op carries no
-    /// project) or seen only by the process scan (the QEMU name is not the
-    /// instance name), and for identifiers the helper rejects; such VMs
-    /// must be shut down by the operator ([`Self::manual_shutdown_hint`]).
-    /// The returned op has passed [`PrivOp::validate`].
+    /// vOPNsense supports one. LXD and Incus VMs carry their project
+    /// (`lxc|incus stop --project <p> <name>`). `None` for raw processes,
+    /// for LXD/Incus VMs seen only by the process scan (the QEMU name is
+    /// not the instance name and the project is unknown), and for
+    /// identifiers the helper rejects; such VMs must be shut down by the
+    /// operator ([`Self::manual_shutdown_hint`]). The returned op has passed
+    /// [`PrivOp::validate`].
     pub fn shutdown_op(&self) -> Option<PrivOp> {
-        let (kind, uri, owner) = match self.kind {
-            HypervisorKind::LibvirtSystem => (ForeignVmKind::Libvirt, Some(LIBVIRT_SYSTEM_URI), None),
-            HypervisorKind::LibvirtSession => (ForeignVmKind::Libvirt, Some(LIBVIRT_SESSION_URI), self.owner.clone()),
-            HypervisorKind::VirtualBox => (ForeignVmKind::Virtualbox, None, self.owner.clone()),
-            HypervisorKind::Vmware => (ForeignVmKind::Vmware, None, self.owner.clone()),
-            HypervisorKind::Lxd => {
-                if self.source != EvidenceSource::Cli || self.project.as_deref().is_some_and(|p| p != "default") {
+        let (kind, uri, owner, project) = match self.kind {
+            HypervisorKind::LibvirtSystem => (ForeignVmKind::Libvirt, Some(LIBVIRT_SYSTEM_URI), None, None),
+            HypervisorKind::LibvirtSession => (ForeignVmKind::Libvirt, Some(LIBVIRT_SESSION_URI), self.owner.clone(), None),
+            HypervisorKind::VirtualBox => (ForeignVmKind::Virtualbox, None, self.owner.clone(), None),
+            HypervisorKind::Vmware => (ForeignVmKind::Vmware, None, self.owner.clone(), None),
+            HypervisorKind::Lxd | HypervisorKind::Incus => {
+                if self.source != EvidenceSource::Cli {
                     return None;
                 }
-                (ForeignVmKind::Lxd, None, None)
+                let kind = if self.kind == HypervisorKind::Lxd { ForeignVmKind::Lxd } else { ForeignVmKind::Incus };
+                (kind, None, None, Some(self.project.clone().unwrap_or_else(|| "default".to_owned())))
             }
-            HypervisorKind::Multipass => (ForeignVmKind::Multipass, None, None),
-            HypervisorKind::Incus | HypervisorKind::RawProcess => return None,
+            HypervisorKind::Multipass => (ForeignVmKind::Multipass, None, None, None),
+            HypervisorKind::RawProcess => return None,
         };
-        let op = PrivOp::ShutdownForeignVm { kind, id: self.id.clone(), uri: uri.map(str::to_owned), owner };
+        let op = PrivOp::ShutdownForeignVm { kind, id: self.id.clone(), uri: uri.map(str::to_owned), owner, project };
         op.validate().is_ok().then_some(op)
     }
 

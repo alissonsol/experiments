@@ -2,8 +2,26 @@
 # Requirements: DEV-002, DEV-005
 # Repository structure validation only (design 23.1). No package installation
 # or network changes. Verifies the required files, the specification checksum
-# (unchanged), shell syntax and executable flags.
+# (unchanged), shell syntax and executable flags. Every problem is reported
+# before exiting.
+#
+# Exit codes (design 23): 0 structure valid, 64 usage, 69 sha256sum missing,
+# 70 structural check failed.
 set -euo pipefail
+readonly EX_USAGE=64
+readonly EX_UNAVAILABLE=69
+readonly EX_FAILED=70
+if [[ $# -gt 0 ]]; then
+  case "$1" in
+    -h|--help)
+      printf '%s\n' 'Usage: scripts/dev/check-tree.sh' \
+        'Structural check of the vOPNsense tree (design 23.1): required files, the' \
+        'specification checksum, shell syntax and executable flags.' \
+        'Exit codes: 0 valid, 64 usage, 69 sha256sum missing, 70 check failed.'
+      exit 0 ;;
+    *) printf 'Unknown argument: %s. Use --help.\n' "$1" >&2; exit "$EX_USAGE" ;;
+  esac
+fi
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd -- "$ROOT"
 required=(
@@ -144,28 +162,47 @@ required=(
   'ui/web/src/tabs/monitoring/README.md'
   'ui/web/src/tabs/proxy/README.md'
 )
+
+problems=0
+problem() {
+  printf '%s\n' "$*" >&2
+  problems=$((problems + 1))
+}
+
 missing=0
 for f in "${required[@]}"; do
-  if [[ ! -f "$f" ]]; then printf 'Missing required file: %s\n' "$f" >&2; missing=$((missing + 1)); fi
+  if [[ ! -f "$f" ]]; then
+    problem "Missing required file: $f"
+    missing=$((missing + 1))
+  fi
 done
-if [[ $missing -gt 0 ]]; then
-  printf '%s required file(s) missing.\n' "$missing" >&2
-  exit 1
-fi
+[[ $missing -eq 0 ]] || printf '%s required file(s) missing.\n' "$missing" >&2
+
 if ! command -v sha256sum >/dev/null 2>&1; then
-  printf '%s\n' 'sha256sum is required for the Ubuntu scaffold check.' >&2; exit 69
+  printf '%s\n' 'sha256sum is required for the structural check.' >&2
+  exit "$EX_UNAVAILABLE"
 fi
-sha256sum --check docs/vOPNsense.spec.sha256
+if [[ -f docs/vOPNsense.spec.md && -f docs/vOPNsense.spec.sha256 ]]; then
+  sha256sum --check docs/vOPNsense.spec.sha256 || problem 'The specification does not match docs/vOPNsense.spec.sha256 (it must never be modified).'
+fi
+
+# check_script FILE: executable and syntactically valid bash.
+check_script() {
+  [[ -x "$1" ]] || problem "Script not executable: $1"
+  bash -n "$1" || problem "Shell syntax error: $1"
+}
 while IFS= read -r -d '' f; do
-  [[ -x "$f" ]] || { printf 'Script not executable: %s\n' "$f" >&2; exit 1; }
-  bash -n "$f"
-done < <(find scripts -type f -name '*.sh' -print0)
-for f in build.sh run.sh; do
-  [[ -x "$f" ]] || { printf 'Script not executable: %s\n' "$f" >&2; exit 1; }
-  bash -n "$f"
+  check_script "$f"
+done < <(find scripts -type f -name '*.sh' -print0 | LC_ALL=C sort -z)
+for f in build.sh run.sh packaging/libexec/vopnsense-install; do
+  [[ -f "$f" ]] && check_script "$f"
 done
-for f in scripts/client/Install-vOPNsenseCA.ps1 packaging/libexec/vopnsense-install; do
-  [[ -x "$f" ]] || { printf 'Executable flag missing: %s\n' "$f" >&2; exit 1; }
+for f in scripts/client/Install-vOPNsenseCA.ps1 scripts/client/Remove-vOPNsenseCA.ps1; do
+  [[ ! -f "$f" || -x "$f" ]] || problem "Executable flag missing: $f"
 done
-bash -n packaging/libexec/vopnsense-install
+
+if [[ $problems -gt 0 ]]; then
+  printf 'Structural check FAILED (%d problem(s)).\n' "$problems" >&2
+  exit "$EX_FAILED"
+fi
 printf '%s\n' 'Tree structure, specification checksum, shell syntax and executable flags verified. This is a structural check only: nothing was compiled, tested or qualified.'

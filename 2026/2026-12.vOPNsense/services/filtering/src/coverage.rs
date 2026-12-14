@@ -342,6 +342,10 @@ pub struct CoverageCounters {
     pub per_treatment: BTreeMap<FlowTreatment, TreatmentCounters>,
     /// Records without attribution.
     pub unattributed: TreatmentCounters,
+    /// pf blocks by the fail-closed failure-policy rules
+    /// ([`crate::events::is_fail_closed_block`]), whatever the treatment.
+    #[serde(default)]
+    pub fail_closed_blocks: u64,
     rules: BTreeMap<String, u64>,
     categories: BTreeMap<String, u64>,
     clients: BTreeMap<String, u64>,
@@ -375,6 +379,9 @@ impl CoverageCounters {
     /// Adds a security event. Alerts and blocks are counted from the
     /// action, never inferred from each other.
     pub fn record_event(&mut self, e: &SecurityEvent) {
+        if crate::events::is_fail_closed_block(e) {
+            self.fail_closed_blocks += 1;
+        }
         let b = self.bucket(e.treatment);
         match e.action {
             Action::Alerted => b.alerts += 1,
@@ -442,9 +449,9 @@ impl CoverageCounters {
     }
 
     /// Counters of traffic handled under an active failure fallback
-    /// (FLT-002 keeps them separate). `api::FilteringStats` has no field
-    /// for them yet; [`CoverageCounters::to_filtering_stats_report`]
-    /// carries them next to the contract body.
+    /// (FLT-002 keeps them separate); its routed counters are reported as
+    /// `api::FilteringStats::failure_fallback`. Blocks *by* the failure
+    /// policy (`failure_fallback_blocks`) are [`Self::fail_closed_blocks`].
     pub fn failure_fallback(&self) -> TreatmentCounters {
         self.get(FlowTreatment::FailureFallback)
     }
@@ -454,8 +461,11 @@ impl CoverageCounters {
     /// replays and proxy requests); the routed counters of enrolled
     /// clients are not added. `direct` and `excluded` are the routed
     /// counters of direct-routed and tunnelled traffic. Failure-fallback
-    /// counters are not part of the response (see
-    /// [`CoverageCounters::failure_fallback`]).
+    /// traffic is reported separately in `failure_fallback` (routed
+    /// counters, see [`CoverageCounters::failure_fallback`]);
+    /// `failure_fallback_blocks` counts the flows blocked by the
+    /// fail-closed failure-policy rules ([`Self::fail_closed_blocks`], as
+    /// the contract defines it).
     pub fn to_filtering_stats(&self, from: UtcTimestamp, to: UtcTimestamp, top_n: usize) -> FilteringStats {
         let mut enrolled = TrafficCounters::default();
         for t in [FlowTreatment::TransparentInterception, FlowTreatment::ExplicitInterception] {
@@ -472,32 +482,12 @@ impl CoverageCounters {
             excluded,
             alerts: self.total_alerts(),
             blocks: self.total_blocks(),
+            failure_fallback: self.failure_fallback().routed,
+            failure_fallback_blocks: self.fail_closed_blocks,
             top_rules: Self::top(&self.rules, top_n),
             top_categories: Self::top(&self.categories, top_n),
             top_clients: Self::top(&self.clients, top_n),
         }
-    }
-}
-
-/// `GET /filtering/stats` body with the failure-fallback counters
-/// (FLT-002). Serialises as the contract's `FilteringStats` fields plus
-/// `failure_fallback` (routed traffic under an active fallback), so
-/// clients reading only the contract fields are unaffected. Replace by the
-/// contract field once `api::FilteringStats` has it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FilteringStatsReport {
-    /// Contract body.
-    #[serde(flatten)]
-    pub stats: FilteringStats,
-    /// Traffic routed while a failure fallback was active.
-    pub failure_fallback: TrafficCounters,
-}
-
-impl CoverageCounters {
-    /// [`CoverageCounters::to_filtering_stats`] plus the failure-fallback
-    /// routed counters.
-    pub fn to_filtering_stats_report(&self, from: UtcTimestamp, to: UtcTimestamp, top_n: usize) -> FilteringStatsReport {
-        FilteringStatsReport { stats: self.to_filtering_stats(from, to, top_n), failure_fallback: self.failure_fallback().routed }
     }
 }
 
@@ -677,13 +667,32 @@ mod tests {
         assert_eq!(c.get(FlowTreatment::FailureFallback), TreatmentCounters::default());
         c.record_flow(&flow(EveInstance::Network, Some(FlowTreatment::FailureFallback)));
         assert_eq!(c.failure_fallback().routed.flows, 1);
-        let report = c.to_filtering_stats_report(ts(), ts(), 5);
+        let report = c.to_filtering_stats(ts(), ts(), 5);
         assert_eq!(report.failure_fallback.flows, 1);
-        assert_eq!(report.stats.direct.flows, 1);
+        assert_eq!(report.failure_fallback_blocks, 0, "no fail-closed block yet");
+        // A block of fallback traffic by an IDS rule is not a block *by*
+        // the failure policy.
+        c.record_event(&event(Action::Blocked, InspectionOutcome::NotApplicable, Some(FlowTreatment::FailureFallback), EventCategory::RoutedIds));
+        assert_eq!(c.to_filtering_stats(ts(), ts(), 5).failure_fallback_blocks, 0);
+        // pf blocks by the fail-closed rules count, whatever the treatment;
+        // passes and other pf rules do not.
+        let pf = |action: Action, msg: &str| SecurityEvent {
+            component: Component::Firewall,
+            category: EventCategory::Firewall,
+            rule: Some(RuleRef { source: "pf".into(), sid: 12, rev: 0, msg: Some(msg.into()), classtype: None }),
+            ..event(action, InspectionOutcome::NotApplicable, Some(FlowTreatment::TransparentInterception), EventCategory::Firewall)
+        };
+        c.record_event(&pf(Action::Blocked, "vop:prx:inspect-down:lan:inet"));
+        c.record_event(&pf(Action::Blocked, "vop:prx:inspect-down:opt2:inet6"));
+        c.record_event(&pf(Action::Allowed, "vop:prx:inspect-down:lan:inet"));
+        c.record_event(&pf(Action::Blocked, "vop:iso:opt2"));
+        c.record_event(&pf(Action::Blocked, "inspect-down without prefix"));
+        let report = c.to_filtering_stats(ts(), ts(), 5);
+        assert_eq!(report.failure_fallback_blocks, 2);
+        assert_eq!(report.direct.flows, 1);
         let json = serde_json::to_value(&report).expect("json");
         assert_eq!(json["failure_fallback"]["flows"], 1);
-        assert!(json.get("enrolled").is_some() && json.get("stats").is_none(), "contract fields are flattened");
-        let back: FilteringStatsReport = serde_json::from_value(json).expect("back");
+        let back: FilteringStats = serde_json::from_value(json).expect("back");
         assert_eq!(back, report);
     }
 

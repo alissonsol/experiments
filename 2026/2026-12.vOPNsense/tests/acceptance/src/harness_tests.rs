@@ -14,7 +14,7 @@ use crate::origin::OriginClient;
 use crate::remote::CommandRunner;
 use crate::results::{StepOutcome, TestResult, Verdict};
 use crate::runner::{Harness, HarnessConfig, Timing};
-use crate::soak::{self, PlannedAction, SoakPlan};
+use crate::soak::{self, Expectations, PlannedAction, SoakPlan};
 use crate::testkit::*;
 use crate::uds::{ApiTransport, UdsClient};
 use serde_json::{Value, json};
@@ -152,14 +152,43 @@ async fn api_failures_and_blocks() {
             .unwrap()
             .contains("503")
     );
+    // a reachable controller answering 5xx or a contract-violating body is
+    // an observed defect (Fail, raw body kept); 401/403 is an access gap
     fake.raw("GET", paths::STATE, 500, b"oops");
-    let o = check(&fake, ApiCheck::StateReadable).await;
-    assert!(is_blocked(&o), "{o:?}");
-    fake.raw("GET", paths::STATE, 200, b"{\"state\":1}");
-    let o = check(&fake, ApiCheck::StateReadable).await;
+    let mut ctx = TestCtx::default();
+    let run = api_checks::run(&client(&fake), &ApiCheck::StateReadable, &mut ctx, POLL).await;
     assert!(
-        matches!(&o, StepOutcome::Blocked { reason } if reason.contains("contract")),
-        "{o:?}"
+        matches!(&run.outcome, StepOutcome::Fail { reason } if reason.contains("controller error") && reason.contains("HTTP 500")),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.raw["body"], "oops");
+    assert_eq!(run.raw["status"], 500);
+    fake.raw("GET", paths::STATE, 404, b"{}");
+    assert!(is_fail(&check(&fake, ApiCheck::StateReadable).await));
+    for status in [401u16, 403] {
+        fake.raw("GET", paths::STATE, status, b"{}");
+        let o = check(&fake, ApiCheck::StateReadable).await;
+        assert!(
+            matches!(&o, StepOutcome::Blocked { reason } if reason.contains(&format!("access denied (HTTP {status})")) && reason.contains("vopnsense-admin")),
+            "{o:?}"
+        );
+    }
+    fake.raw("GET", paths::STATE, 200, b"{\"state\":1}");
+    let run = api_checks::run(&client(&fake), &ApiCheck::StateReadable, &mut ctx, POLL).await;
+    assert!(
+        matches!(&run.outcome, StepOutcome::Fail { reason } if reason.contains("contract violation")),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.raw["body"]["state"], 1);
+    // an unreachable socket observes nothing: Blocked
+    let gone = UdsClient::new("/nonexistent/vop-qual-test.sock", Duration::from_secs(1));
+    let run = api_checks::run(&gone, &ApiCheck::StateReadable, &mut ctx, POLL).await;
+    assert!(
+        matches!(&run.outcome, StepOutcome::Blocked { reason } if reason.contains("controller API unavailable")),
+        "{:?}",
+        run.outcome
     );
 
     // capabilities
@@ -402,9 +431,20 @@ async fn draft_check_paths() {
         "{o:?}"
     );
     fake.raw("POST", "/config/drafts/7/validate", 500, b"{}");
-    assert!(is_blocked(
-        &check(&fake, ApiCheck::DraftRejectsDuplicateWanLan).await
-    ));
+    let r = api_checks::run(
+        &client(&fake),
+        &ApiCheck::DraftRejectsDuplicateWanLan,
+        &mut TestCtx::default(),
+        POLL,
+    )
+    .await;
+    assert!(
+        matches!(&r.outcome, StepOutcome::Fail { reason } if reason.contains("HTTP 500")),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(r.raw["validate"]["status"], 500);
+    assert_eq!(r.raw["discard"]["status"], 200);
     fake.set(
         "POST",
         paths::CONFIG_DRAFTS,
@@ -421,9 +461,11 @@ async fn draft_check_paths() {
         409,
         &json!({"code": "conflict"}),
     );
-    assert!(is_blocked(
-        &check(&fake, ApiCheck::DraftRejectsDuplicateWanLan).await
-    ));
+    let o = check(&fake, ApiCheck::DraftRejectsDuplicateWanLan).await;
+    assert!(
+        matches!(&o, StepOutcome::Blocked { reason } if reason.contains("concurrent activity (HTTP 409)")),
+        "{o:?}"
+    );
     fake.set("GET", paths::CONFIG, 200, &config_view(false));
     let o = check(&fake, ApiCheck::DraftRejectsDuplicateWanLan).await;
     assert!(
@@ -728,10 +770,20 @@ async fn performance_matrix_through_loadgen_binary() {
             perf.path().display()
         ),
     );
+    let run_dir = perf.path().join("perf-1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    write_perf_run(
+        &run_dir,
+        &[
+            bound_trial("2026-12-01T00:00:00Z"),
+            bound_trial("2026-12-01T01:00:00Z"),
+        ],
+    );
     let cmds = FakeCommands::exiting(0);
     let h = harness(&fake, &env, true, Arc::clone(&cmds));
     let (r, _) = run_one(&h, "AT-32", root.path()).await;
-    assert_eq!(r.verdict, Verdict::Pass);
+    assert_eq!(r.verdict, Verdict::Pass, "{:?}", r.verdict);
+    assert_eq!(r.steps[0].raw["binding"]["trials"], 2);
     assert_eq!(
         cmds.calls()[0][..2],
         ["/opt/vop/bin/vop-loadgen".to_owned(), "matrix".to_owned()]
@@ -739,6 +791,222 @@ async fn performance_matrix_through_loadgen_binary() {
     let h = harness(&fake, &env, true, FakeCommands::exiting(3));
     let (r, _) = run_one(&h, "FG-07", root.path()).await;
     assert!(matches!(r.verdict, Verdict::Fail { .. }));
+
+    // the snapshot captured at the start of the run is the reference: a
+    // trial recorded under other component versions is not evidence for it
+    let h = harness(&fake, &env, true, FakeCommands::exiting(0));
+    let snap = EvidenceRun::create(root.path(), "snap-perf").unwrap();
+    h.snapshot(&snap).await.unwrap();
+    fake.set(
+        "GET",
+        paths::VERSIONS,
+        200,
+        &VersionsReport {
+            inventory: vec![version("opnsense", Some(true))],
+            qualification: None,
+        },
+    );
+    let (r, _) = run_one(&h, "AT-32", root.path()).await;
+    assert_eq!(
+        r.verdict,
+        Verdict::Pass,
+        "snapshot values are used: {:?}",
+        r.verdict
+    );
+    let mut stale = bound_trial("2026-12-01T00:00:00Z");
+    stale["configuration"]["declared_security_configuration"]["versions"]["suricata"] =
+        json!("0.9");
+    write_perf_run(&run_dir, &[stale]);
+    let (r, _) = run_one(&h, "AT-32", root.path()).await;
+    assert!(
+        matches!(&r.verdict, Verdict::Blocked { reason } if reason.contains("suricata 0.9 recorded, the appliance has 1.0")),
+        "{:?}",
+        r.verdict
+    );
+    // without a snapshot, the configuration is read live; a revision that
+    // was applied after the trials started blocks
+    let mut later = config_view(true);
+    later.applied_at = Some(UtcTimestamp::now());
+    fake.set("GET", paths::CONFIG, 200, &later);
+    write_perf_run(&run_dir, &[bound_trial("2026-12-01T00:00:00Z")]);
+    let h = harness(&fake, &env, true, FakeCommands::exiting(0));
+    let (r, _) = run_one(&h, "AT-32", root.path()).await;
+    assert!(
+        matches!(&r.verdict, Verdict::Blocked { reason } if reason.contains("before the configuration revision was applied")),
+        "{:?}",
+        r.verdict
+    );
+    fake.raw("GET", paths::CONFIG, 503, b"{}");
+    let (r, _) = run_one(&h, "AT-32", root.path()).await;
+    assert!(
+        matches!(&r.verdict, Verdict::Blocked { reason } if reason.contains("GET /config returned HTTP 503")),
+        "{:?}",
+        r.verdict
+    );
+    let gone = Harness::new(HarnessConfig {
+        env: QualEnv::parse(&env).unwrap(),
+        env_sha256: "0".repeat(64),
+        cli_authorized: true,
+        api: Arc::new(UdsClient::new(
+            "/nonexistent/vop-qual.sock",
+            Duration::from_millis(200),
+        )),
+        commands: FakeCommands::exiting(0),
+        timing: Timing::default(),
+        run_id: "run-gone".into(),
+    });
+    let (r, _) = run_one(&gone, "AT-32", root.path()).await;
+    assert!(
+        matches!(&r.verdict, Verdict::Blocked { reason } if reason.contains("GET /config failed")),
+        "{:?}",
+        r.verdict
+    );
+}
+
+// ----------------------------------------------------- package inventory
+
+fn inventory_cmds(stdout: String, status: i32) -> Arc<FakeCommands> {
+    FakeCommands::scripted(move |_| {
+        Ok(crate::remote::CommandOutput {
+            status: Some(status),
+            stdout: stdout.clone().into_bytes(),
+            ..Default::default()
+        })
+    })
+}
+
+#[tokio::test]
+async fn fg03_compares_an_independent_package_inventory() {
+    let fake = FakeController::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let env = env_text(fake.socket(), true, &actions(&["fg03.package-inventory"]));
+    let step = |r: &TestResult| r.steps[1].clone();
+
+    let cmds = inventory_cmds(healthy_inventory(), 0);
+    let h = harness(&fake, &env, true, Arc::clone(&cmds));
+    let (r, _) = run_one(&h, "FG-03", root.path()).await;
+    assert_eq!(r.verdict, Verdict::Pass, "{:?}", r.verdict);
+    assert_eq!(
+        cmds.calls(),
+        vec![vec!["/opt/qual/fg03.package-inventory".to_owned()]]
+    );
+    assert_eq!(step(&r).raw["guest_inventory"]["c-icap"], "1.0");
+    assert!(step(&r).log.is_some());
+
+    // the guest runs other versions than the controller claims
+    let drifted = healthy_inventory().replace("suricata 1.0", "suricata 7.0.9");
+    let h = harness(&fake, &env, true, inventory_cmds(drifted, 0));
+    let (r, _) = run_one(&h, "FG-03", root.path()).await;
+    assert!(
+        matches!(&r.verdict, Verdict::Fail { reason } if reason.contains("suricata: guest has 7.0.9, controller reports 1.0")),
+        "{:?}",
+        r.verdict
+    );
+    // a required package is missing in the guest
+    let missing = healthy_inventory().replace("clamav 1.0\n", "");
+    let h = harness(&fake, &env, true, inventory_cmds(missing, 0));
+    let (r, _) = run_one(&h, "FG-03", root.path()).await;
+    assert!(
+        matches!(&r.verdict, Verdict::Fail { reason } if reason.contains("clamav is not installed in the guest")),
+        "{:?}",
+        r.verdict
+    );
+    // unusable output, a blocked action and an unrunnable action block
+    for (cmds, needle) in [
+        (
+            inventory_cmds("garbage\n".into(), 0),
+            "unusable inventory output",
+        ),
+        (inventory_cmds(String::new(), 4), "blocked"),
+        (
+            FakeCommands::scripted(|_| Err(std::io::Error::other("no ssh"))),
+            "cannot execute `fg03.package-inventory`",
+        ),
+    ] {
+        let h = harness(&fake, &env, true, cmds);
+        let (r, _) = run_one(&h, "FG-03", root.path()).await;
+        assert!(
+            matches!(&r.verdict, Verdict::Blocked { reason } if reason.contains(needle)),
+            "{needle}: {:?}",
+            r.verdict
+        );
+    }
+    let h = harness(&fake, &env, true, inventory_cmds(healthy_inventory(), 1));
+    let (r, _) = run_one(&h, "FG-03", root.path()).await;
+    assert!(matches!(r.verdict, Verdict::Fail { .. }), "{:?}", r.verdict);
+    // controller side: an entry reported as not installed, or no entry
+    let mut report = VersionsReport {
+        inventory: HEALTHY_COMPONENTS
+            .iter()
+            .map(|c| version(c, Some(true)))
+            .collect(),
+        qualification: None,
+    };
+    report.inventory[0].installed = None;
+    report.inventory.retain(|e| e.component != "c-icap");
+    let prepared = crate::remote::prepare(
+        h.env(),
+        "fg03.package-inventory",
+        crate::model::EndpointKind::Appliance,
+    )
+    .unwrap();
+    fake.set("GET", paths::VERSIONS, 200, &report);
+    let run = crate::inventory::run(
+        &client(&fake),
+        inventory_cmds(healthy_inventory(), 0).as_ref(),
+        &prepared,
+    )
+    .await;
+    let StepOutcome::Fail { reason } = &run.outcome else {
+        panic!("{:?}", run.outcome)
+    };
+    assert!(
+        reason.contains("opnsense: guest has 1.0, controller reports it as not installed"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("the controller does not report c-icap"),
+        "{reason}"
+    );
+    fake.raw("GET", paths::VERSIONS, 500, b"{}");
+    let run = crate::inventory::run(
+        &client(&fake),
+        inventory_cmds(healthy_inventory(), 0).as_ref(),
+        &prepared,
+    )
+    .await;
+    assert!(matches!(&run.outcome, StepOutcome::Fail { reason } if reason.contains("HTTP 500")));
+    fake.raw("GET", paths::VERSIONS, 200, b"[]");
+    let run = crate::inventory::run(
+        &client(&fake),
+        inventory_cmds(healthy_inventory(), 0).as_ref(),
+        &prepared,
+    )
+    .await;
+    assert!(matches!(&run.outcome, StepOutcome::Fail { reason } if reason.contains("contract")));
+    let gone = UdsClient::new("/nonexistent/vop-qual.sock", Duration::from_millis(200));
+    let run = crate::inventory::run(
+        &gone,
+        inventory_cmds(healthy_inventory(), 0).as_ref(),
+        &prepared,
+    )
+    .await;
+    assert!(
+        matches!(&run.outcome, StepOutcome::Blocked { reason } if reason.contains("controller API unavailable"))
+    );
+    // not declared: blocked in preflight before any step
+    let h = harness(
+        &fake,
+        &env_text(fake.socket(), true, ""),
+        true,
+        FakeCommands::exiting(0),
+    );
+    let (r, _) = run_one(&h, "FG-03", root.path()).await;
+    assert!(
+        matches!(&r.verdict, Verdict::Blocked { reason } if reason.contains("fg03.package-inventory")),
+        "{:?}",
+        r.verdict
+    );
 }
 
 // --------------------------------------------------------------- origin
@@ -939,17 +1207,26 @@ fn short_plan(grace_all: bool) -> SoakPlan {
         sample_paths: vec![paths::CACHE_CAPACITY.into()],
         gui_interval: ms(100),
         gui_paths: vec![paths::ALARMS.into(), paths::CAPABILITIES.into()],
+        // the scripted runner exits at once; early-exit detection has its
+        // own test with a tight tolerance
+        load_end_tolerance: ms(10_000),
         loads: vec![PlannedAction {
             action: "soak.load".into(),
             start: ms(0),
             grace: ms(0),
             timeout: ms(1000),
+            expect: Expectations::default(),
         }],
         events: vec![PlannedAction {
             action: "soak.event".into(),
             start: if grace_all { ms(0) } else { ms(100) },
             grace: if grace_all { ms(10_000) } else { ms(50) },
             timeout: ms(1000),
+            expect: Expectations {
+                states: vec![AppState::Degraded],
+                alarm_codes: vec!["x".into()],
+                failed_operations: vec!["ids.".into()],
+            },
         }],
     }
 }
@@ -957,34 +1234,71 @@ fn short_plan(grace_all: bool) -> SoakPlan {
 async fn soak_run(
     fake: &FakeController,
     plan: &SoakPlan,
-    cmds: Arc<FakeCommands>,
+    cmds: Arc<dyn CommandRunner>,
 ) -> (crate::api_checks::StepRun, Vec<Value>) {
     let env = soak_env(fake.socket());
     let prepared = soak::prepare_all(&env, plan).unwrap();
     let mut lines = Vec::new();
     let mut sink = |b: &[u8]| lines.push(serde_json::from_slice::<Value>(b).unwrap());
     let api: Arc<dyn ApiTransport> = Arc::new(client(fake));
-    let commands: Arc<dyn CommandRunner> = cmds;
-    let r = soak::run(api, commands, plan, prepared, &mut sink).await;
+    let r = soak::run(api, cmds, plan, prepared, &mut sink).await;
     (r, lines)
+}
+
+fn fail_reason(o: &StepOutcome) -> &str {
+    match o {
+        StepOutcome::Fail { reason } => reason,
+        other => panic!("expected Fail, got {other:?}"),
+    }
+}
+
+/// Runs every action for a fixed time, then exits 0.
+struct SlowRunner(Duration);
+
+#[async_trait::async_trait]
+impl CommandRunner for SlowRunner {
+    async fn run(
+        &self,
+        _argv: &[String],
+        _timeout: Duration,
+    ) -> std::io::Result<crate::remote::CommandOutput> {
+        tokio::time::sleep(self.0).await;
+        Ok(crate::remote::CommandOutput {
+            status: Some(0),
+            ..Default::default()
+        })
+    }
 }
 
 #[tokio::test]
 async fn soak_passes_on_a_healthy_appliance() {
     let fake = FakeController::start().await;
     let cmds = FakeCommands::exiting(0);
-    let (r, lines) = soak_run(&fake, &short_plan(false), Arc::clone(&cmds)).await;
+    let (r, lines) = soak_run(&fake, &short_plan(false), cmds.clone()).await;
     assert_eq!(r.outcome, StepOutcome::Pass, "{}", r.observed);
     assert!(lines.len() >= 3, "{}", lines.len());
     assert_eq!(lines[0]["state"], "operational");
     assert_eq!(lines[0]["resources"]["/cache/capacity"]["body"]["used"], 0);
     assert_eq!(cmds.calls().len(), 2);
     assert!(r.raw["gui_reads"].as_u64().unwrap() >= 2);
+    assert_eq!(r.raw["history_start"]["start_cursor"], 0);
+    assert_eq!(r.raw["unexplained_total"], 0);
+    assert_eq!(r.raw["final_operations"]["operations"], json!([]));
+    let action = &r.raw["actions"][0];
+    assert_eq!(action["kind"], "event");
+    assert!(action["ended_ms"].as_u64().unwrap() >= action["started_ms"].as_u64().unwrap());
     assert!(
         String::from_utf8(r.log.unwrap())
             .unwrap()
             .contains("=== soak.event ===")
     );
+    let reqs = fake.requests();
+    assert!(
+        reqs.iter()
+            .any(|q| q.starts_with("GET /api/v1/events?kind=state,alarm,operation")),
+        "{reqs:?}"
+    );
+    assert!(reqs.contains(&"GET /api/v1/failure/events".to_owned()));
 }
 
 #[tokio::test]
@@ -1000,33 +1314,36 @@ async fn soak_failures() {
         ),
     );
     let (r, lines) = soak_run(&fake, &short_plan(false), FakeCommands::exiting(0)).await;
+    let reason = fail_reason(&r.outcome);
     assert!(
-        matches!(&r.outcome, StepOutcome::Fail { reason } if reason.contains("unexplained") && reason.contains("critical alarm x"))
+        reason.contains("unexplained") && reason.contains("critical alarm x"),
+        "{reason}"
     );
     assert!(
         lines
             .iter()
             .any(|l| l["problems"].as_array().is_some_and(|p| !p.is_empty()))
     );
-    // degradation fully inside an event's grace window is explained, but the
-    // final state must still be operational
+    // degradation the event declares is explained inside its grace window,
+    // but the final state must still be operational
     let (r, lines) = soak_run(&fake, &short_plan(true), FakeCommands::exiting(0)).await;
     assert!(
-        matches!(&r.outcome, StepOutcome::Fail { reason } if reason.contains("final state")),
+        fail_reason(&r.outcome).contains("final state"),
         "{:?}",
         r.outcome
     );
     assert!(lines.iter().all(|l| l["explained_by_event"] == true));
+    assert!(r.raw["explained_total"].as_u64().unwrap() >= 2);
     fake.raw("GET", paths::STATE, 200, b"{}");
     let (r, _) = soak_run(&fake, &short_plan(false), FakeCommands::exiting(0)).await;
-    assert!(matches!(&r.outcome, StepOutcome::Fail { reason } if reason.contains("contract")));
+    assert!(fail_reason(&r.outcome).contains("contract"));
     fake.raw("GET", paths::STATE, 503, b"{}");
     let (r, _) = soak_run(&fake, &short_plan(false), FakeCommands::exiting(0)).await;
-    assert!(matches!(&r.outcome, StepOutcome::Fail { reason } if reason.contains("HTTP 503")));
+    assert!(fail_reason(&r.outcome).contains("HTTP 503"));
 
     let healthy = FakeController::start().await;
     let (r, _) = soak_run(&healthy, &short_plan(false), FakeCommands::exiting(2)).await;
-    assert!(matches!(&r.outcome, StepOutcome::Fail { reason } if reason.contains("soak.load")));
+    assert!(fail_reason(&r.outcome).contains("soak.load"));
     let (r, _) = soak_run(&healthy, &short_plan(false), FakeCommands::exiting(4)).await;
     assert!(is_blocked(&r.outcome));
     let (r, _) = soak_run(
@@ -1039,6 +1356,268 @@ async fn soak_failures() {
     let env = QualEnv::parse(&env_text(healthy.socket(), true, "")).unwrap();
     let missing = soak::prepare_all(&env, &short_plan(false)).unwrap_err();
     assert_eq!(missing.len(), 2);
+}
+
+#[tokio::test]
+async fn soak_grace_excuses_only_declared_expectations() {
+    // inside the grace window: an unrelated critical alarm is not excused
+    let fake = FakeController::start().await;
+    fake.set(
+        "GET",
+        paths::STATE,
+        200,
+        &state(
+            AppState::Degraded,
+            vec![alarm("y-unrelated", AlarmSeverity::Critical)],
+        ),
+    );
+    let (r, lines) = soak_run(&fake, &short_plan(true), FakeCommands::exiting(0)).await;
+    let reason = fail_reason(&r.outcome);
+    assert!(reason.contains("critical alarm y-unrelated"), "{reason}");
+    assert!(!reason.contains("state degraded"), "{reason}");
+    assert!(lines.iter().all(|l| l["explained_by_event"] == false));
+    // an undeclared state is not excused either
+    fake.set(
+        "GET",
+        paths::STATE,
+        200,
+        &state(AppState::Recovering, vec![]),
+    );
+    let (r, _) = soak_run(&fake, &short_plan(true), FakeCommands::exiting(0)).await;
+    assert!(fail_reason(&r.outcome).contains("state recovering"));
+    // nor is an unreachable controller
+    fake.raw("GET", paths::STATE, 503, b"{}");
+    let (r, _) = soak_run(&fake, &short_plan(true), FakeCommands::exiting(0)).await;
+    assert!(fail_reason(&r.outcome).contains("controller API unavailable"));
+}
+
+#[tokio::test]
+async fn soak_detects_a_crash_that_recovered_between_samples() {
+    use vop_domain::events::DomainEvent;
+    let later = UtcTimestamp::now().plus_millis(60_000);
+    // /state stays operational throughout; only the history shows the crash
+    let fake = FakeController::start().await;
+    let mut crash = alarm("squid-restarted", AlarmSeverity::Warning);
+    crash.raised_at = later;
+    crash.cleared_at = Some(later);
+    let mut recovering = state(AppState::Recovering, vec![]);
+    recovering.reason = "squid exited".into();
+    fake.sequence(
+        "GET",
+        paths::EVENTS,
+        vec![
+            (200, json!(events_page(vec![], 5, false))),
+            (
+                200,
+                json!(events_page(
+                    vec![
+                        seq_event(4, DomainEvent::State(state(AppState::Error, vec![]))),
+                        seq_event(6, DomainEvent::State(recovering)),
+                        seq_event(7, DomainEvent::Alarm(crash.clone())),
+                        seq_event(8, DomainEvent::State(state(AppState::Operational, vec![]))),
+                    ],
+                    8,
+                    false
+                )),
+            ),
+        ],
+    );
+    let (r, lines) = soak_run(&fake, &short_plan(false), FakeCommands::exiting(0)).await;
+    let reason = fail_reason(&r.outcome);
+    assert!(
+        reason.contains("state recovering (event #6: squid exited)"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("unexpected termination or restart: alarm squid-restarted"),
+        "{reason}"
+    );
+    // event #4 is before the start cursor; seq 7's alarm is reported once
+    assert!(!reason.contains("event #4"), "{reason}");
+    assert_eq!(reason.matches("squid-restarted").count(), 1, "{reason}");
+    assert_eq!(r.raw["history_start"]["start_cursor"], 5);
+    assert_eq!(r.raw["history_end_cursor"], 8);
+    assert!(
+        lines.iter().any(|l| l["history"]["events"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty())),
+        "raw event pages are kept as evidence"
+    );
+
+    // a cleared critical alarm visible only in GET /alarms
+    let fake = FakeController::start().await;
+    let mut gone = alarm("vm-unreachable", AlarmSeverity::Critical);
+    gone.raised_at = later;
+    gone.cleared_at = Some(later);
+    let mut old = alarm("old-critical", AlarmSeverity::Critical);
+    old.raised_at = UtcTimestamp::now().plus_millis(-60_000);
+    old.cleared_at = Some(old.raised_at);
+    fake.set(
+        "GET",
+        paths::ALARMS,
+        200,
+        &AlarmList {
+            alarms: vec![gone, old],
+        },
+    );
+    let (r, lines) = soak_run(&fake, &short_plan(false), FakeCommands::exiting(0)).await;
+    let reason = fail_reason(&r.outcome);
+    assert!(reason.contains("critical alarm vm-unreachable"), "{reason}");
+    assert!(!reason.contains("old-critical"), "{reason}");
+    assert!(lines.iter().any(|l| l["history"]["alarms"].is_object()));
+
+    // a fail-open activation recorded in GET /failure/events
+    let fake = FakeController::start().await;
+    fake.set(
+        "GET",
+        paths::FAILURE_EVENTS,
+        200,
+        &FailureEventList {
+            events: vec![FailureEvent {
+                class: vop_domain::policy::FailureClass::ProxyInspection,
+                policy: vop_domain::policy::FailurePolicy::FailOpen,
+                reason: "icapd crashed".into(),
+                started_at: later,
+                ended_at: Some(later),
+                absent_protections: vec!["antivirus".into()],
+            }],
+        },
+    );
+    let (r, _) = soak_run(&fake, &short_plan(false), FakeCommands::exiting(0)).await;
+    assert!(
+        fail_reason(&r.outcome).contains("state fail_open"),
+        "{:?}",
+        r.outcome
+    );
+    assert!(r.raw["final_failure_events"]["body"]["events"].is_array());
+
+    // a failed operation found in GET /operations at the end
+    let fake = FakeController::start().await;
+    let mut op = vop_domain::operation::Operation::new(
+        "vm.start",
+        vop_domain::operation::ResourceDomain::Vm,
+        &["boot"],
+        later,
+    );
+    op.state = vop_domain::operation::OperationState::Failed;
+    op.ended_at = Some(later);
+    fake.set(
+        "GET",
+        paths::OPERATIONS,
+        200,
+        &OperationList {
+            operations: vec![op],
+        },
+    );
+    let (r, _) = soak_run(&fake, &short_plan(false), FakeCommands::exiting(0)).await;
+    assert!(fail_reason(&r.outcome).contains("failed operation vm.start"));
+
+    // history endpoints that cannot be read leave terminations undetectable
+    let fake = FakeController::start().await;
+    fake.raw("GET", paths::EVENTS, 404, b"{}");
+    let (r, _) = soak_run(&fake, &short_plan(true), FakeCommands::exiting(0)).await;
+    let reason = fail_reason(&r.outcome);
+    assert!(
+        reason.contains("history unavailable: GET /events"),
+        "{reason}"
+    );
+    let fake = FakeController::start().await;
+    fake.raw("GET", paths::FAILURE_EVENTS, 500, b"{}");
+    fake.raw("GET", paths::OPERATIONS, 200, b"[]");
+    let (r, _) = soak_run(&fake, &short_plan(false), FakeCommands::exiting(0)).await;
+    let reason = fail_reason(&r.outcome);
+    assert!(
+        reason.contains("GET /failure/events returned HTTP 500"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("GET /operations: response does not match"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn soak_history_paging_and_operation_events() {
+    use vop_domain::events::DomainEvent;
+    use vop_domain::operation::{OperationProgress, OperationState};
+    let fake = FakeController::start().await;
+    let progress = |kind: &str, state| {
+        DomainEvent::Operation(OperationProgress {
+            operation_id: vop_domain::ids::OperationId::new(),
+            kind: kind.into(),
+            state,
+            progress_pct: 100,
+            step: None,
+            message: None,
+            ts: UtcTimestamp::now(),
+        })
+    };
+    fake.sequence(
+        "GET",
+        paths::EVENTS,
+        vec![
+            // locating the start cursor pages through older events
+            (200, json!(events_page(vec![], 1000, true))),
+            (200, json!(events_page(vec![], 1500, false))),
+            (
+                200,
+                json!(events_page(
+                    vec![seq_event(
+                        1501,
+                        progress("ids.mode", OperationState::Failed)
+                    )],
+                    1501,
+                    true
+                )),
+            ),
+            (
+                200,
+                json!(events_page(
+                    vec![
+                        seq_event(1502, progress("config.apply", OperationState::RolledBack)),
+                        seq_event(1503, progress("vm.start", OperationState::Succeeded)),
+                    ],
+                    1503,
+                    false
+                )),
+            ),
+            (200, json!(events_page(vec![], 1503, false))),
+        ],
+    );
+    let (r, _) = soak_run(&fake, &short_plan(true), FakeCommands::exiting(0)).await;
+    let reason = fail_reason(&r.outcome);
+    // the event declares failed `ids.*` operations; config.apply is not
+    assert!(
+        reason.contains("failed operation config.apply (rolled_back)"),
+        "{reason}"
+    );
+    assert!(!reason.contains("ids.mode"), "{reason}");
+    assert!(!reason.contains("vm.start"), "{reason}");
+    assert_eq!(r.raw["history_start"]["start_cursor"], 1500);
+    assert_eq!(r.raw["explained_total"], 1);
+}
+
+#[tokio::test]
+async fn soak_load_that_ends_early_fails() {
+    let fake = FakeController::start().await;
+    let mut plan = short_plan(false);
+    plan.load_end_tolerance = Duration::from_millis(50);
+    let (r, _) = soak_run(&fake, &plan, FakeCommands::exiting(0)).await;
+    let reason = fail_reason(&r.outcome);
+    assert!(reason.contains("soak.load: load ended after"), "{reason}");
+    assert!(reason.contains("REL-001"), "{reason}");
+    let load = r.raw["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "load")
+        .unwrap()
+        .clone();
+    assert!(load["ended_ms"].as_u64().unwrap() < 250);
+    // a load that runs until the window end passes
+    let slow: Arc<dyn CommandRunner> = Arc::new(SlowRunner(Duration::from_millis(320)));
+    let (r, _) = soak_run(&fake, &plan, slow).await;
+    assert_eq!(r.outcome, StepOutcome::Pass, "{:?}", r.outcome);
 }
 
 // ------------------------------------------------------------------ CLI
@@ -1061,7 +1640,11 @@ impl Deps for TestDeps {
 }
 
 async fn cli(args: &[&str]) -> (u8, String, String) {
-    let deps = TestDeps(FakeCommands::exiting(0));
+    cli_with(args, FakeCommands::exiting(0)).await
+}
+
+async fn cli_with(args: &[&str], cmds: Arc<FakeCommands>) -> (u8, String, String) {
+    let deps = TestDeps(cmds);
     let mut out = Vec::new();
     let mut err = Vec::new();
     let argv: Vec<OsString> = std::iter::once("vop-qual")
@@ -1190,7 +1773,7 @@ async fn cli_authorized_feasibility_pass_fail_and_skip() {
     let fake = FakeController::start().await;
     let dir = tempfile::tempdir().unwrap();
     let env_path = dir.path().join("env.toml");
-    let text = env_text(fake.socket(), true, "").replacen(
+    let text = env_text(fake.socket(), true, &actions(&["fg03.package-inventory"])).replacen(
         "schema = \"vop-qual/env/v1\"\n",
         &format!(
             "schema = \"vop-qual/env/v1\"\nevidence_dir = \"{}\"\n",
@@ -1200,15 +1783,18 @@ async fn cli_authorized_feasibility_pass_fail_and_skip() {
     );
     std::fs::write(&env_path, text).unwrap();
     let env = env_path.to_str().unwrap();
-    let (code, out, err) = cli(&[
-        "feasibility",
-        "--env",
-        env,
-        "--authorized-test-environment",
-        "--only",
-        "FG-03",
-        "--json",
-    ])
+    let (code, out, err) = cli_with(
+        &[
+            "feasibility",
+            "--env",
+            env,
+            "--authorized-test-environment",
+            "--only",
+            "FG-03",
+            "--json",
+        ],
+        inventory_cmds(healthy_inventory(), 0),
+    )
     .await;
     assert_eq!(code, 0, "{out}{err}");
     let v: Value = serde_json::from_str(&out).unwrap();

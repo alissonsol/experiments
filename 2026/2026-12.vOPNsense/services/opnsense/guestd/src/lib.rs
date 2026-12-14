@@ -8,8 +8,11 @@
 //! (`aliases`, `aclhelper`), streams logs as NDJSON with checkpoint resume
 //! (`tailer`, `stream`, `ndp`, `leases`), reconciles the Squid cache
 //! inventory (`cache_inventory`), arms enrollment probes (`probe_arm`),
-//! serves the enrollment page (`enroll_page`), reports health (`health`)
-//! and proxies icapd limits/quarantine (`limits`).
+//! serves the enrollment page (`enroll_page`), reports health (`health`),
+//! proxies icapd limits/quarantine (`limits`), writes allowlisted guest
+//! files with their reloads (`guest_files`), kills pf states (`aliases`)
+//! and pushes the cache admission state to the Squid ACL helper
+//! (`cache_admission`).
 //!
 //! Every side effect goes through the traits in [`sys`]; `sys::fake`
 //! provides deterministic fakes for tests.
@@ -18,12 +21,14 @@ pub mod aclhelper;
 pub mod aliases;
 pub mod app;
 pub mod apply;
+pub mod cache_admission;
 pub mod cache_inventory;
 pub mod config;
 pub mod config_merge;
 pub mod configctl;
 pub mod enroll_page;
 pub mod error;
+pub mod guest_files;
 pub mod health;
 pub mod leases;
 pub mod limits;

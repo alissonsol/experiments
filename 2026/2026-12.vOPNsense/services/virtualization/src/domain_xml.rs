@@ -33,18 +33,16 @@ pub const METADATA_NS: &str = "urn:vopnsense";
 pub const METADATA_PREFIX: &str = "vop";
 /// Name of the isolated libvirt management network.
 pub const MGMT_NETWORK_NAME: &str = "vopnsense-mgmt";
-/// Host bridge of the management network.
-pub const MGMT_BRIDGE: &str = "vopmgmt0";
-/// WAN host bridge.
-pub const WAN_BRIDGE: &str = "br-wan";
-/// LAN (VLAN trunk) host bridge.
-pub const LAN_BRIDGE: &str = "br-lan";
-/// Host tap name of the WAN NIC (`vtnet0` in the guest).
-pub const TAP_WAN: &str = "vop-wan";
-/// Host tap name of the LAN NIC (`vtnet1` in the guest).
-pub const TAP_LAN: &str = "vop-lan";
-/// Host tap name of the management NIC (`vtnet2` in the guest).
-pub const TAP_MGMT: &str = "vop-mgmt";
+/// Host bridge of the management network (`vop_contracts::names`).
+pub const MGMT_BRIDGE: &str = vop_contracts::names::BRIDGE_MGMT;
+/// WAN host bridge (`vop_contracts::names`).
+pub const WAN_BRIDGE: &str = vop_contracts::names::BRIDGE_WAN;
+/// LAN (VLAN trunk) host bridge (`vop_contracts::names`).
+pub const LAN_BRIDGE: &str = vop_contracts::names::BRIDGE_LAN;
+/// Host tap names of the WAN, LAN and management NICs (`vtnet0`..`vtnet2`
+/// in the guest): the single definitions in `vop_contracts::names`, shared
+/// with `vop-network`.
+pub use vop_contracts::names::{TAP_LAN, TAP_MGMT, TAP_WAN};
 /// Serial console socket (design 10.1).
 pub const CONSOLE_SOCKET: &str = "/run/vopnsense/console.sock";
 /// Ubuntu 26.04 OVMF firmware code (4 MiB, read-only pflash).

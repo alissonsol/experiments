@@ -445,11 +445,13 @@ pub fn record_check_failure(
 /// Qualification status of the running combination after advisories:
 /// the matrix status capped at `functionally_verified` whenever the
 /// qualification gate ([`crate::advisories::qualification_gate`]) does not
-/// pass (PRE-004). A thin wrapper: the gate contains the shared domain rule
-/// (`Advisory::blocks_qualification`, so the result is never above
-/// `vop_domain::versions::effective_qualification` for the same
-/// advisories) plus the evidence checks (missing or stale source checks)
-/// the domain rule has no input for.
+/// pass (PRE-004). A thin wrapper: for the advisories the gate applies
+/// exactly the shared domain rule (`Advisory::blocks_qualification_at`),
+/// so with fresh component evidence the result equals
+/// `vop_domain::versions::effective_qualification_at` for the same
+/// advisories and is never above `effective_qualification`; the gate only
+/// adds the per-component source-check evidence (missing or stale checks),
+/// for which the domain rule has no input.
 pub fn running_qualification(
     record: Option<&QualificationRecord>,
     gate: &GateResult,
@@ -661,6 +663,7 @@ mod tests {
         use proptest::prelude::*;
         use vop_domain::versions::{
             Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus, effective_qualification,
+            effective_qualification_at,
         };
 
         fn advisory() -> impl Strategy<Value = Advisory> {
@@ -692,10 +695,13 @@ mod tests {
         }
 
         proptest! {
-            /// The badge is never above the shared domain rule.
+            /// With fresh component evidence the badge is the shared domain
+            /// rule (no divergence), and never above the clock-less rule.
             #[test]
-            fn badge_never_above_domain_rule(advs in proptest::collection::vec(advisory(), 0..4)) {
-                let now = UtcTimestamp(1);
+            fn badge_is_domain_rule(advs in proptest::collection::vec(advisory(), 0..4), late in any::<bool>()) {
+                // `late`: the assessments (at 1 ms) are past the evidence
+                // window, the component check is fresh.
+                let now = if late { UtcTimestamp(2 + DEFAULT_MAX_EVIDENCE_AGE_MS) } else { UtcTimestamp(1) };
                 let comps = [ComponentEvidence {
                     component: "squid".into(),
                     version: "7.0".into(),
@@ -704,11 +710,13 @@ mod tests {
                 let gate = qualification_gate(&comps, &advs, now, DEFAULT_MAX_EVIDENCE_AGE_MS);
                 let r = record("26.7.1", QualificationStatus::Qualified);
                 let badge = running_qualification(Some(&r), &gate);
+                prop_assert_eq!(badge, effective_qualification_at(QualificationStatus::Qualified, &advs, now, DEFAULT_MAX_EVIDENCE_AGE_MS));
                 prop_assert!(badge <= effective_qualification(QualificationStatus::Qualified, &advs));
                 for a in &advs {
-                    if a.blocks_qualification() {
-                        prop_assert!(crate::advisories::blocking_reason(a).is_some());
-                    }
+                    prop_assert_eq!(
+                        a.blocks_qualification_at(now, DEFAULT_MAX_EVIDENCE_AGE_MS),
+                        crate::advisories::blocking_reason(a, now, DEFAULT_MAX_EVIDENCE_AGE_MS).is_some()
+                    );
                 }
             }
         }
@@ -726,10 +734,18 @@ mod tests {
                 remediation: RemediationStatus::Resolved,
                 assessed_at: None,
             };
-            assert_eq!(a.blocks_qualification(), crate::advisories::blocking_reason(&a).is_some());
-            if a.blocks_qualification() {
-                assert_eq!(crate::advisories::blocking_reason(&a), Some(crate::advisories::BlockingReason::Unassessed));
-            }
+            let now = UtcTimestamp(1);
+            assert!(a.blocks_qualification());
+            assert_eq!(
+                crate::advisories::blocking_reason(&a, now, DEFAULT_MAX_EVIDENCE_AGE_MS),
+                Some(crate::advisories::BlockingReason::Unassessed)
+            );
+            // An unresolved critical one is named as such.
+            let c = Advisory { severity: AdvisorySeverity::Critical, remediation: RemediationStatus::Unresolved, ..a };
+            assert_eq!(
+                crate::advisories::blocking_reason(&c, now, DEFAULT_MAX_EVIDENCE_AGE_MS),
+                Some(crate::advisories::BlockingReason::UnresolvedCritical)
+            );
         }
     }
 }

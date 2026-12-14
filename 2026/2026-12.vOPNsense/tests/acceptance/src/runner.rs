@@ -19,15 +19,17 @@
 use crate::api_checks::{self, StepRun, TestCtx};
 use crate::env::QualEnv;
 use crate::evidence::{EvidenceError, EvidenceRun, TestDir};
+use crate::inventory;
 use crate::loadgen;
-use crate::model::{Step, TestDef, TestKind};
+use crate::model::{EndpointKind, Step, TestDef, TestKind};
 use crate::origin::OriginClient;
 use crate::remote::{self, CommandRunner};
 use crate::results::{StepOutcome, StepRecord, TestResult, Verdict, combine};
 use crate::soak::{self, SoakMix};
 use crate::uds::ApiTransport;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vop_contracts::api::{API_PREFIX, paths};
 use vop_domain::UtcTimestamp;
@@ -77,6 +79,8 @@ pub struct Harness {
     timing: Timing,
     run_id: String,
     env_sha256: String,
+    /// Raw snapshot responses captured by [`Harness::snapshot`], by name.
+    snapshot: Mutex<BTreeMap<String, Value>>,
 }
 
 impl std::fmt::Debug for Harness {
@@ -117,6 +121,7 @@ impl Harness {
             timing: cfg.timing,
             run_id: cfg.run_id,
             env_sha256: cfg.env_sha256,
+            snapshot: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -165,6 +170,11 @@ impl Harness {
                     action, endpoint, ..
                 } => {
                     if let Err(e) = remote::prepare(&self.env, action, *endpoint) {
+                        push_unique(&mut missing, e);
+                    }
+                }
+                Step::PackageInventory { action } => {
+                    if let Err(e) = remote::prepare(&self.env, action, EndpointKind::Appliance) {
                         push_unique(&mut missing, e);
                     }
                 }
@@ -225,9 +235,40 @@ impl Harness {
             };
             let rel = format!("appliance/{name}.json");
             run.write_json(&rel, &value)?;
+            if let Ok(mut cache) = self.snapshot.lock() {
+                cache.insert((*name).to_owned(), value);
+            }
             files.push(rel);
         }
         Ok(files)
+    }
+
+    /// The body of a snapshot response captured at the start of this run,
+    /// or (when no snapshot was taken) read now. `Err` explains why no
+    /// usable body exists.
+    async fn snapshot_body(&self, name: &str, path: &str) -> Result<Value, String> {
+        let cached = self.snapshot.lock().ok().and_then(|c| c.get(name).cloned());
+        let value = match cached {
+            Some(v) => v,
+            None => {
+                let full = format!("{API_PREFIX}{path}");
+                match self.api.request("GET", &full, None).await {
+                    Ok(r) => json!({
+                        "status": r.status,
+                        "body": serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null),
+                    }),
+                    Err(e) => json!({ "error": e.to_string() }),
+                }
+            }
+        };
+        match value["status"].as_u64() {
+            Some(200..=299) => Ok(value["body"].clone()),
+            Some(s) => Err(format!("GET {path} returned HTTP {s}")),
+            None => Err(format!(
+                "GET {path} failed: {}",
+                value["error"].as_str().unwrap_or("no response")
+            )),
+        }
     }
 
     /// Records an operator exclusion.
@@ -393,19 +434,28 @@ impl Harness {
                     Err(e) => blocked_run(e),
                 }
             }
+            Step::PackageInventory { action } => {
+                match remote::prepare(&self.env, action, EndpointKind::Appliance) {
+                    Ok(p) => inventory::run(self.api.as_ref(), self.commands.as_ref(), &p).await,
+                    Err(e) => blocked_run(e),
+                }
+            }
             Step::LoadgenMatrix => match (
                 &self.env.tools.loadgen_evidence_root,
                 &self.env.tools.loadgen_run_id,
             ) {
                 (Some(root), Some(id)) => {
-                    loadgen::run_matrix(
+                    let run = loadgen::run_matrix(
                         self.commands.as_ref(),
                         &self.env.tools.loadgen,
                         root,
                         id,
                         LOADGEN_TIMEOUT,
                     )
-                    .await
+                    .await;
+                    let config = self.snapshot_body("config", paths::CONFIG).await;
+                    let versions = self.snapshot_body("versions", paths::VERSIONS).await;
+                    loadgen::bind_to_appliance(run, &root.join(id), config, versions)
                 }
                 _ => blocked_run("performance evidence location not declared".into()),
             },
@@ -572,11 +622,11 @@ mod tests {
                     reason: "step 2: x".into()
                 }
             )
-            .starts_with("2 of 3 steps executed, 1 passed")
+            .starts_with("2 of 4 steps executed, 1 passed")
         );
         assert_eq!(
             observed_summary(&steps, &Verdict::Pass),
-            "all 3 steps executed and passed"
+            "all 4 steps executed and passed"
         );
         let mut v = Vec::new();
         push_unique(&mut v, "a".into());

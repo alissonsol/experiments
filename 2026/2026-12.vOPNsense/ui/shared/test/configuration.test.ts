@@ -1,0 +1,567 @@
+// Requirements: CFG-001, CFG-002, NET-010, GUI-002
+// Configuration tab: every page shows current vs proposed values with
+// Validate / Plan / Apply / Discard and the revision history; validation
+// issues map to fields by path; disruptive plans need a typed
+// confirmation; a 409 conflict shows the three-way diff and is never
+// resolved silently; the setup wizard runs while unconfigured; operational
+// panels (CA, updates, backups, VM, failure policy, diagnostics,
+// deactivate) send the right requests with typed confirmations.
+import { afterEach, describe, expect, it } from 'vitest';
+import { ApiClient } from '../src/api/client';
+import type { ConflictBody, StateSnapshot } from '../src/generated/index';
+import { routeDef } from '../src/routes';
+import { AppStore } from '../src/store/store';
+import { configurationTab } from '../src/tabs/configuration/index';
+import { confirmPlan, planView } from '../src/tabs/configuration/page';
+import { PHRASES, SECTIONS, sectionView } from '../src/tabs/configuration/sections';
+import { APPLY_PHRASE, ConfigSession, isDisruptive } from '../src/tabs/configuration/session';
+import { ACTIVATE_PHRASE, WIZARD_STEPS } from '../src/tabs/configuration/setup';
+import { ApiError } from '../src/transport/Transport';
+import { DESIRED, draftView, FakeTransport, NOW, plan } from './fixtures';
+import { answerDialog, button, click, makeCtx, mountView, openDialog, settle, text, type Mounted } from './harness';
+
+let m: Mounted | null = null;
+afterEach(() => {
+  m?.dispose();
+  m = null;
+  document.body.innerHTML = '';
+});
+
+const conflict: ConflictBody = {
+  base_revision: 3,
+  current_revision: 4,
+  diff: [
+    { path: 'dns.mode', base: '"recursive"', ours: '"forward"', theirs: '"recursive"' },
+    { path: 'dns.local_domain', base: '"lan"', ours: '"lan"', theirs: '"home"' },
+    { path: 'wan.mtu', base: '1500', ours: null, theirs: '1500' },
+  ],
+};
+const conflictError = (): ApiError =>
+  new ApiError(409, { code: 'conflict', message: 'revision conflict', request_id: null, issues: [], conflict, operation_id: null });
+
+describe('configuration session', () => {
+  it('creates a draft from the applied revision, patches, validates, plans and applies', async () => {
+    const t = new FakeTransport();
+    const cs = new ConfigSession(new ApiClient(t), new AppStore({ now: () => NOW }));
+    await cs.load();
+    expect(cs.applied.peek().value?.revision).toBe(3);
+    expect(cs.revisions.peek().value?.revisions).toHaveLength(1);
+    await cs.edit('dns.mode', 'forward');
+    expect(t.callsTo('POST', '/config/drafts')[0]?.body).toEqual({ base: 3, config: null });
+    expect(t.callsTo('PATCH', '/config/drafts/10')[0]?.body).toEqual({ expected: 10, patch: { dns: { mode: 'forward' } } });
+    await cs.patch({}, { 'secret:pppoe': 'pw' });
+    expect(t.callsTo('PATCH', '/config/drafts/10')[1]?.body).toEqual({ expected: 10, patch: {}, secrets: { 'secret:pppoe': 'pw' } });
+    expect(await cs.validate()).toBe(false);
+    expect(cs.issues.peek()).toHaveLength(2);
+    const asked: boolean[] = [];
+    const accepted = await cs.apply(async (_p, disruptive) => {
+      asked.push(disruptive);
+      return null;
+    });
+    expect(accepted).toEqual({ operation_id: 'op-x' });
+    expect(asked).toEqual([false]);
+    // Not disruptive and no approval required: no approve call.
+    expect(t.callsTo('POST', '/config/drafts/10/approve')).toHaveLength(0);
+    expect(cs.draft.peek()).toBeNull();
+  });
+
+  it('disruptive plans are approved with the typed phrase; cancel applies nothing', async () => {
+    const t = new FakeTransport({ 'POST /config/drafts/:id/plan': plan(true) });
+    const cs = new ConfigSession(new ApiClient(t), new AppStore({ now: () => NOW }));
+    expect(isDisruptive(plan(true))).toBe(true);
+    expect(await cs.apply(async () => false)).toBeNull();
+    expect(t.callsTo('POST', '/config/drafts/10/apply')).toHaveLength(0);
+    await cs.apply(async () => APPLY_PHRASE);
+    expect(t.callsTo('POST', '/config/drafts/10/approve')[0]?.body).toEqual({ plan_hash: 'ph', confirmation: APPLY_PHRASE });
+    expect(t.callsTo('POST', '/config/drafts/10/apply')[0]?.body).toEqual({ plan_hash: 'ph' });
+  });
+
+  it('captures a 409 conflict and rebases only on request', async () => {
+    const t = new FakeTransport({ 'POST /config/drafts/:id/apply': conflictError() });
+    const cs = new ConfigSession(new ApiClient(t), new AppStore({ now: () => NOW }));
+    await cs.load();
+    await cs.edit('dns.mode', 'forward');
+    await expect(cs.apply(async () => null)).rejects.toThrow('revision conflict');
+    expect(cs.conflict.peek()).toEqual(conflict);
+    // Draft kept; nothing overwritten.
+    expect(cs.draft.peek()?.id).toBe(10);
+    t.responses['POST /config/drafts'] = draftView(12);
+    t.responses['PATCH /config/drafts/:id'] = draftView(12);
+    const d = await cs.rebase();
+    expect(d.id).toBe(12);
+    expect(t.callsTo('POST', '/config/drafts/10/discard')).toHaveLength(1);
+    expect(t.calls.filter((c) => c.method === 'POST' && c.path === '/config/drafts').at(-1)?.body).toEqual({ base: 4, config: null });
+    // Only our changed paths are re-applied.
+    expect(t.callsTo('PATCH', '/config/drafts/12').at(-1)?.body).toEqual({ expected: 12, patch: { dns: { mode: 'forward' }, wan: { mtu: null } } });
+    expect(cs.conflict.peek()).toBeNull();
+    await expect(cs.rebase()).rejects.toThrow('no conflict');
+  });
+
+  it('captures validation issues from a failed plan and handles load failure', async () => {
+    const t = new FakeTransport({
+      'POST /config/drafts/:id/plan': new ApiError(422, { code: 'validation_failed', message: 'invalid', request_id: null, issues: [{ path: 'dns.mode', severity: 'error', message: 'bad', req: 'NET-008' }], conflict: null, operation_id: null }),
+      'GET /config': new Error('down'),
+    });
+    const cs = new ConfigSession(new ApiClient(t), new AppStore({ now: () => NOW }));
+    await cs.load();
+    expect(cs.applied.peek().error).toBe('down');
+    await expect(cs.makePlan()).rejects.toThrow('invalid');
+    expect(cs.issues.peek()[0]?.path).toBe('dns.mode');
+    await cs.discard();
+    expect(t.callsTo('POST', '/config/drafts/10/discard')).toHaveLength(1);
+    await cs.discard();
+    const resumed = await cs.resume(7);
+    expect(resumed.id).toBe(10);
+    cs.adopt(draftView(11));
+    expect(cs.draft.peek()?.id).toBe(11);
+  });
+});
+
+describe('configuration pages', () => {
+  it('has a view for every route, setup first', () => {
+    expect(Object.keys(configurationTab.views)).toEqual(routeDef('configuration').views.map((v) => v.id));
+    expect(routeDef('configuration').views[0]?.id).toBe('setup');
+    expect(sectionView('nope')(makeCtx().ctx).textContent).toContain('Unknown section');
+  });
+
+  it('network page: current vs proposed, field edit, issues by path, validate, plan, apply, discard, history', async () => {
+    m = await mountView('configuration', 'network');
+    let t = text(m.el);
+    expect(t).toContain('Current');
+    expect(t).toContain('Proposed');
+    expect(t).toContain('Revision history');
+    expect(t).toContain('dns');
+    const mode = m.el.querySelector('select[data-path="dns.mode"]') as HTMLSelectElement;
+    mode.value = 'forward';
+    mode.dispatchEvent(new Event('change'));
+    await settle();
+    expect(m.transport.callsTo('PATCH', '/config/drafts/10')[0]?.body).toEqual({ expected: 10, patch: { dns: { mode: 'forward' } } });
+    expect(text(m.el)).toContain('Editing draft revision 10');
+    await click(m.el, 'Validate');
+    const upstreams = m.el.querySelector('textarea[data-path="dns.upstreams"]') as HTMLElement;
+    expect(upstreams.getAttribute('aria-invalid')).toBe('true');
+    expect(text(upstreams.parentElement as HTMLElement)).toContain('bad address');
+    // Unmapped issue listed separately.
+    expect(text(m.el)).toContain('zzz: other');
+    expect(text(m.ctx.notify.el)).toContain('Validation found issues.');
+    await click(m.el, 'Plan');
+    t = text(m.el);
+    expect(t).toContain('Plan and impact');
+    expect(t).toContain('render unbound');
+    await click(m.el, 'Apply');
+    expect(openDialog()?.querySelector('input[name="confirmation"]')).toBeNull();
+    await answerDialog();
+    expect(m.transport.callsTo('POST', '/config/drafts/10/apply')).toHaveLength(1);
+    expect(text(m.ctx.notify.el)).toContain('accepted as operation op-x');
+    await click(m.el, 'Discard');
+    await answerDialog();
+    // No draft left after apply: discard sends nothing.
+    expect(m.transport.callsTo('POST', '/config/drafts/10/discard')).toHaveLength(0);
+  });
+
+  it('validation success is reported', async () => {
+    m = await mountView('configuration', 'storage', { 'POST /config/drafts/:id/validate': { valid: true, issues: [] } });
+    await click(m.el, 'Validate');
+    expect(text(m.ctx.notify.el)).toContain('Validation passed.');
+    // runtime root is read-only.
+    expect((m.el.querySelector('input[data-path="storage.runtime_root"]') as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it('disruptive apply requires typing APPLY', async () => {
+    m = await mountView('configuration', 'vm', { 'POST /config/drafts/:id/plan': plan(true) });
+    await click(m.el, 'Apply');
+    const form = openDialog() as HTMLFormElement;
+    expect(text(form)).toContain('Apply disruptive change');
+    expect((button(form, 'Apply')).disabled).toBe(true);
+    await answerDialog({ confirmation: 'APPL' });
+    expect(openDialog()).not.toBeNull();
+    await answerDialog({ confirmation: APPLY_PHRASE });
+    expect(m.transport.callsTo('POST', '/config/drafts/10/approve')[0]?.body).toEqual({ plan_hash: 'ph', confirmation: 'APPLY' });
+  });
+
+  it('a 409 conflict shows the three-way diff with rebase and discard choices', async () => {
+    m = await mountView('configuration', 'network', { 'POST /config/drafts/:id/apply': conflictError() });
+    await click(m.el, 'Apply');
+    await answerDialog();
+    const box = m.el.querySelector('.conflict') as HTMLElement;
+    expect(box).not.toBeNull();
+    expect(text(box)).toContain('revision 4 is now applied. Nothing was overwritten.');
+    expect(text(box)).toContain('dns.local_domain');
+    m.transport.responses['POST /config/drafts'] = draftView(12);
+    await click(box, 'Rebase my draft on the current revision');
+    expect(m.el.querySelector('.conflict')).toBeNull();
+    expect(m.transport.calls.filter((c) => c.method === 'POST' && c.path === '/config/drafts').at(-1)?.body).toEqual({ base: 4, config: null });
+  });
+
+  it('conflict discard drops the draft', async () => {
+    m = await mountView('configuration', 'network', { 'POST /config/drafts/:id/apply': conflictError() });
+    await m.ctx.config.edit('dns.mode', 'forward');
+    await click(m.el, 'Apply');
+    await answerDialog();
+    await click(m.el.querySelector('.conflict') as HTMLElement, 'Discard my draft');
+    expect(m.transport.callsTo('POST', '/config/drafts/10/discard')).toHaveLength(1);
+    expect(m.el.querySelector('.conflict')).toBeNull();
+  });
+
+  it('field edit errors are reported', async () => {
+    m = await mountView('configuration', 'firewall', { 'POST /config/drafts': new Error('no draft') });
+    const ta = m.el.querySelector('textarea[data-path="firewall.port_forwards"]') as HTMLTextAreaElement;
+    ta.value = '[]';
+    ta.dispatchEvent(new Event('change'));
+    await settle();
+    expect(text(m.ctx.notify.el)).toContain('no draft');
+  });
+
+  it('every section renders with fixtures and with a failing API', async () => {
+    for (const id of Object.keys(SECTIONS)) {
+      const x = await mountView('configuration', id);
+      expect(x.el.querySelector('h1')?.textContent).toBe(SECTIONS[id]?.title);
+      x.dispose();
+    }
+    const fail = new Error('down');
+    for (const id of Object.keys(SECTIONS)) {
+      const x = await mountView('configuration', id, {
+        'GET /config': fail,
+        'GET /config/revisions': fail,
+        'GET /network/interfaces': fail,
+        'GET /host/inventory': fail,
+        'GET /network/mgmt-proposal': fail,
+        'GET /proxy/exclusions': fail,
+        'GET /ca/download-page': fail,
+        'GET /ca': fail,
+        'GET /cache/capacity': fail,
+        'GET /av/limits': fail,
+        'GET /updates': fail,
+        'GET /advisories': fail,
+        'GET /backups': fail,
+        'GET /vm': fail,
+        'GET /vm/foreign': fail,
+        'GET /vm/console-tail': fail,
+        'GET /failure': fail,
+        'GET /failure/events': fail,
+        'GET /network/host-captures': fail,
+        'GET /versions': fail,
+        'GET /host/prerequisites': fail,
+        'GET /approvals': fail,
+      });
+      // Diagnostics loads nothing; every other page shows "—" for what failed.
+      if (id !== 'diagnostics') expect(x.el.querySelector('span.unknown'), id).not.toBeNull();
+      x.dispose();
+    }
+  });
+
+  it('network extras: rediscover, PPPoE secret, management proposal', async () => {
+    m = await mountView('configuration', 'network');
+    expect(text(m.el)).toContain('enp3s0');
+    expect(text(m.el)).toContain('Rejected candidates: 10.0.0.0/30');
+    await click(m.el, 'Rediscover host');
+    expect(m.transport.callsTo('POST', '/host/rediscover')).toHaveLength(1);
+    await click(m.el, 'Set PPPoE password');
+    await answerDialog({ pw: 'hunter2' });
+    expect(m.transport.callsTo('PATCH', '/config/drafts/10')[0]?.body).toEqual({ expected: 10, patch: {}, secrets: { 'secret:pppoe': 'hunter2' } });
+    await click(m.el, 'Set PPPoE password');
+    await answerDialog({}, false);
+    await click(m.el, 'Use proposal');
+    expect(m.transport.callsTo('PATCH', '/config/drafts/10').at(-1)?.body).toMatchObject({ patch: { mgmt: DESIRED.mgmt } });
+  });
+
+  it('PPPoE password requires PPPoE mode', async () => {
+    m = await mountView('configuration', 'network', { 'POST /config/drafts': draftView(10, { wan: { ...DESIRED.wan, mode4: { kind: 'dhcp4', client_id: null } } }) });
+    await click(m.el, 'Set PPPoE password');
+    expect(text(m.ctx.notify.el)).toContain('not PPPoE');
+  });
+
+  it('inspection and clients extras', async () => {
+    m = await mountView('configuration', 'inspection');
+    await click(m.el, 'Approve exclusions');
+    expect(m.transport.callsTo('PUT', '/proxy/exclusions')).toHaveLength(1);
+    m.dispose();
+    m = await mountView('configuration', 'clients');
+    expect(text(m.el)).toContain('http://192.168.1.1:8080/');
+    await click(m.el, 'Disable download page');
+    expect(m.transport.callsTo('PUT', '/ca/download-page')[0]?.body).toEqual({ enabled: false, networks: [], auto_disable_hours: null });
+  });
+
+  it('CA: package export, rotation and compromise with typed confirmation', async () => {
+    m = await mountView('configuration', 'ca');
+    expect(text(m.el)).toContain('CN=vOPNsense CA 1');
+    expect(text(m.el)).toContain('Rotation in progress (operation op-rot)');
+    expect(text(m.el)).toContain('-ExpectedSha256');
+    await click(m.el, 'Export enrollment package');
+    expect(m.transport.downloads).toEqual(['/ca/package']);
+    expect(m.saved[0]?.name).toBe('vopnsense-enrollment.zip');
+    await click(m.el, 'Start rotation');
+    await answerDialog();
+    await click(m.el, 'Commit rotation');
+    await answerDialog();
+    await click(m.el, 'Abort rotation');
+    expect(m.transport.callsTo('POST', '/ca/rotate')).toHaveLength(1);
+    expect(m.transport.callsTo('POST', '/ca/rotation/commit')).toHaveLength(1);
+    expect(m.transport.callsTo('POST', '/ca/rotation/abort')).toHaveLength(1);
+    await click(m.el, 'Mark compromised');
+    await answerDialog({ generation: '1', confirmation: PHRASES.compromised });
+    expect(m.transport.callsTo('POST', '/ca/compromised')[0]?.body).toEqual({ generation: 1, confirmation: 'COMPROMISED' });
+    await click(m.el, 'Mark compromised');
+    await answerDialog({}, false);
+    expect(m.transport.callsTo('POST', '/ca/compromised')).toHaveLength(1);
+  });
+
+  it('proxy & cache purge and antivirus verification', async () => {
+    m = await mountView('configuration', 'proxy-cache');
+    expect(text(m.el)).toContain('Below twice max object');
+    await click(m.el, 'Purge cache');
+    await answerDialog({ confirmation: PHRASES.purge });
+    expect(m.transport.callsTo('POST', '/cache/purge')[0]?.body).toEqual({ confirmation: 'PURGE' });
+    m.dispose();
+    m = await mountView('configuration', 'antivirus');
+    expect(m.el.querySelectorAll('span.unknown[title="not verified"]').length).toBe(7);
+    expect(text(m.el)).toContain('max_scan_size differs');
+    // Provenance per limit and supported formats (AV-002).
+    const t = text(m.el);
+    expect(t).toContain('probed 2026-12-14');
+    expect(t).toContain('configured (not probed)');
+    expect(t).toContain('zip, pdf');
+    await click(m.el, 'Verify limits');
+    expect(m.transport.callsTo('POST', '/av/limits/verify')).toHaveLength(1);
+  });
+
+  it('antivirus effective limits are shown once verified', async () => {
+    const lim = { stream_max_length: 1, max_scan_size: 1, max_file_size: 1, max_recursion: 1, max_files: 1, max_embedded_pe: 1, max_scan_time_ms: 1 };
+    m = await mountView('configuration', 'antivirus', { 'GET /av/limits': { configured: lim, effective: lim, verified_at: NOW, mismatches: [], budget: null, provenance: null, supported_formats: [] } });
+    expect(m.el.querySelectorAll('span.unknown[title="not verified"]').length).toBe(0);
+    expect(m.el.querySelectorAll('span.unknown[title="no provenance reported"]').length).toBe(7);
+    expect(m.el.querySelectorAll('span.unknown[title="not reported by the scanner"]').length).toBe(1);
+  });
+
+  it('updates: select, confirm disruptive with UPDATE, advisories', async () => {
+    m = await mountView('configuration', 'updates');
+    expect(text(m.el)).toContain('FreeBSD-SA-26:01');
+    await click(m.el, 'Apply selected');
+    expect(text(m.ctx.notify.el)).toContain('select at least one update');
+    const box = m.el.querySelector('input[aria-label="Select squid"]') as HTMLInputElement;
+    box.checked = true;
+    box.dispatchEvent(new Event('change'));
+    await click(m.el, 'Apply selected');
+    await answerDialog({ confirmation: PHRASES.update });
+    expect(m.transport.callsTo('POST', '/updates/apply')[0]?.body).toEqual({ items: ['u1'], confirmation: 'UPDATE' });
+    await click(m.el, 'Apply selected');
+    await answerDialog({}, false);
+    box.checked = false;
+    box.dispatchEvent(new Event('change'));
+    await click(m.el, 'Check now');
+    expect(m.transport.callsTo('POST', '/updates/check')).toHaveLength(1);
+  });
+
+  it('backups: create, restore with RESTORE, export, protected export and import', async () => {
+    m = await mountView('configuration', 'backups');
+    await click(m.el, 'Create backup');
+    await answerDialog({ passphrase: '', note: 'before update' });
+    expect(m.transport.callsTo('POST', '/backups')[0]?.body).toEqual({ passphrase: null, note: 'before update' });
+    await click(m.el, 'Create backup');
+    await answerDialog({ passphrase: 'too short' });
+    expect(openDialog()).not.toBeNull();
+    await answerDialog({}, false);
+    expect(m.transport.callsTo('POST', '/backups')).toHaveLength(1);
+    await click(m.el, 'Restore');
+    await answerDialog({ passphrase: 'pw', confirmation: PHRASES.restore });
+    expect(m.transport.callsTo('POST', '/backups/b1/restore')[0]?.body).toEqual({ passphrase: 'pw', confirmation: 'RESTORE' });
+    await click(m.el, 'Restore');
+    await answerDialog({}, false);
+    await click(m.el, 'Export TOML (secret-free)');
+    expect(m.transport.downloads).toEqual(['/config/export?format=toml']);
+    expect(m.saved[0]?.name).toBe('vopnsense-config.toml');
+    await click(m.el, 'Protected export (with secrets)');
+    // Shorter than MIN_PASSPHRASE_LEN: the dialog refuses to submit.
+    await answerDialog({ passphrase: 'short' });
+    expect(openDialog()).not.toBeNull();
+    expect(m.transport.calls.filter((c) => c.method === 'POST' && c.path === '/config/export')).toHaveLength(0);
+    await answerDialog({ passphrase: 'long passphrase' });
+    expect(m.transport.calls.find((c) => c.method === 'POST' && c.path === '/config/export')?.body).toEqual({ format: 'toml', passphrase: 'long passphrase' });
+    await click(m.el, 'Protected export (with secrets)');
+    await answerDialog({}, false);
+    await click(m.el, 'Import');
+    await answerDialog({ format: 'json', content: '{}' });
+    expect(m.transport.callsTo('POST', '/config/import')[0]?.body).toEqual({ content: '{}', format: 'json' });
+    expect(m.ctx.config.draft.peek()?.id).toBe(11);
+    expect(m.navigations).toEqual([{ tab: 'configuration', view: 'network' }]);
+    await click(m.el, 'Import');
+    await answerDialog({}, false);
+  });
+
+  it('VM lifecycle: start directly, stop confirms, force stop needs FORCE STOP', async () => {
+    m = await mountView('configuration', 'vm');
+    expect(text(m.el)).toContain('login:');
+    expect(text(m.el)).toContain('Truncated.');
+    expect(m.el.querySelector('.badge-conflict')).not.toBeNull();
+    await click(m.el, 'Start');
+    expect(m.transport.callsTo('POST', '/vm/start')[0]?.body).toEqual({ confirmation: null });
+    await click(m.el, 'Stop');
+    await answerDialog();
+    expect(m.transport.callsTo('POST', '/vm/stop')[0]?.body).toEqual({ confirmation: null });
+    await click(m.el, 'Restart');
+    await answerDialog({}, false);
+    expect(m.transport.callsTo('POST', '/vm/restart')).toHaveLength(0);
+    await click(m.el, 'Force stop');
+    await answerDialog({ confirmation: PHRASES.forceStop });
+    expect(m.transport.callsTo('POST', '/vm/force-stop')[0]?.body).toEqual({ confirmation: 'FORCE STOP' });
+  });
+
+  it('startup toggles autostart', async () => {
+    m = await mountView('configuration', 'startup');
+    await click(m.el, 'Enable');
+    await click(m.el, 'Disable');
+    expect(m.transport.callsTo('PUT', '/startup').map((c) => c.body)).toEqual([{ autostart: true }, { autostart: false }]);
+  });
+
+  it('failure policy: fail-closed directly, fail-open needs every disclosure and FAIL OPEN', async () => {
+    m = await mountView('configuration', 'failure');
+    expect(text(m.el)).toContain('Vm: VM down');
+    await click(m.el, 'Select fail-closed');
+    expect(m.transport.callsTo('PUT', '/failure/policy')[0]?.body).toEqual({ policy: 'fail_closed', acknowledged: [] });
+    await click(m.el, 'Select fail-open');
+    await answerDialog({ absent_protections: true, confirmation: PHRASES.failOpen });
+    expect(text(m.ctx.notify.el)).toContain('every disclosure must be acknowledged');
+    await click(m.el, 'Select fail-open');
+    await answerDialog({ absent_protections: true, explicit_proxy_unavailable: true, confirmation: PHRASES.failOpen });
+    expect(m.transport.callsTo('PUT', '/failure/policy')[1]?.body).toEqual({ policy: 'fail_open', acknowledged: ['absent_protections', 'explicit_proxy_unavailable'] });
+    await click(m.el, 'Select fail-open');
+    await answerDialog({}, false);
+  });
+
+  it('diagnostics and deactivate', async () => {
+    m = await mountView('configuration', 'diagnostics');
+    await click(m.el, 'Collect');
+    await answerDialog({ config: false, note: '' });
+    expect(m.transport.callsTo('POST', '/diagnostics')[0]?.body).toEqual({ console_tail: true, privileged_journal: true, config: false, events_since: null, note: null });
+    await click(m.el, 'Collect');
+    await answerDialog({}, false);
+    m.dispose();
+    m = await mountView('configuration', 'deactivate');
+    await click(m.el, 'Restore capture cap1');
+    await answerDialog({ confirmation: PHRASES.deactivate });
+    await click(m.el, 'Deactivate and restore latest capture');
+    await answerDialog({ confirmation: PHRASES.deactivate });
+    expect(m.transport.callsTo('POST', '/network/deactivate-restore').map((c) => c.body)).toEqual([
+      { capture_id: 'cap1', confirmation: 'DEACTIVATE' },
+      { capture_id: null, confirmation: 'DEACTIVATE' },
+    ]);
+  });
+
+  it('components: versions, prerequisites install and approvals', async () => {
+    m = await mountView('configuration', 'components', {
+      'GET /versions': {
+        inventory: [{ component: 'squid', installed: '6', available: null, compatible: true, qualified: true, checked_at: NOW, source: 's', status: { kind: 'check_failed', error: 'timeout' } }],
+        qualification: { status: 'qualified', opnsense: '26.7', freebsd: '15.0' },
+      },
+    });
+    const t = text(m.el);
+    expect(t).toContain('check failed: timeout');
+    expect(t).toContain('26.7');
+    expect(m.el.querySelector('.badge-missing')).not.toBeNull();
+    expect(t).toContain('KVM missing');
+    expect(t).toContain('Apply revision 4');
+    await click(m.el, 'Install missing prerequisites');
+    await answerDialog();
+    expect(m.transport.callsTo('POST', '/host/prerequisites/install')).toHaveLength(1);
+  });
+
+  it('plan view and confirmation helpers', async () => {
+    const el = planView(plan(true));
+    expect(text(el)).toContain('Host network');
+    expect(el.querySelector('span.unknown[title="none stated"]')).not.toBeNull();
+    const p = confirmPlan({ ...plan(false), steps: [] }, false);
+    await settle();
+    expect(text(openDialog() as HTMLFormElement)).toContain('No interruption expected.');
+    await answerDialog({}, false);
+    expect(await p).toBe(false);
+  });
+});
+
+describe('setup wizard', () => {
+  const unconfigured = (x: { store: AppStore }): void => {
+    const s: Partial<StateSnapshot> = { state: 'configuration_required' };
+    x.store.setSnapshot({ ...(x.store.snapshot.peek().value ?? ({} as StateSnapshot)), ...s } as StateSnapshot);
+  };
+
+  it('walks every step in the fixed order and activates with ACTIVATE', async () => {
+    m = await mountView('configuration', 'setup', { 'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: false, draft: 10, activation: null } }, unconfigured);
+    expect(WIZARD_STEPS.map((s) => s.label)).toEqual([
+      'Runtime root',
+      'Prerequisites',
+      'Interfaces & roles',
+      'WAN',
+      'LAN/VLANs',
+      'Management',
+      'Resources',
+      'DNS',
+      'Firewall/port-forwards',
+      'Failure policy',
+      'IDS inventory approval',
+      'Exclusions approval',
+      'CA creation',
+      'Cache/AV',
+      'Telemetry',
+      'Startup',
+      'Review plan & activate',
+    ]);
+    // The setup draft is resumed.
+    expect(m.transport.callsTo('PATCH', '/config/drafts/10')[0]?.body).toEqual({ expected: 10, patch: {} });
+    expect(text(m.el)).toContain('Step 1 of 17: Runtime root');
+    expect((button(m.el, 'Back')).disabled).toBe(true);
+    const root = m.el.querySelector('#runtime-root') as HTMLInputElement;
+    expect(root.value).toBe('/srv/vopnsense');
+    root.value = ' /data/vop ';
+    await click(m.el, 'Create runtime root');
+    expect(m.transport.callsTo('POST', '/setup/runtime-root')[0]?.body).toEqual({ path: '/data/vop' });
+    await click(m.el, 'Next');
+    expect(text(m.el)).toContain('qemu-kvm');
+    await click(m.el, 'Install missing prerequisites');
+    expect(m.transport.callsTo('POST', '/host/prerequisites/install')).toHaveLength(1);
+    for (let i = 2; i < WIZARD_STEPS.length; i += 1) {
+      await click(m.el, 'Next');
+      expect(text(m.el)).toContain(`Step ${i + 1} of 17: ${WIZARD_STEPS[i]?.label}`);
+      if (WIZARD_STEPS[i]?.id === 'failure') expect(text(m.el)).toContain('without IDS/IPS');
+      if (WIZARD_STEPS[i]?.id === 'ids') {
+        await click(m.el, 'Approve inventory as listed');
+        expect(m.transport.callsTo('POST', '/ids/rules/review')[0]?.body).toEqual({ version: 'v1', decisions: [{ sid: 2001, action: 'alert' }] });
+      }
+      if (WIZARD_STEPS[i]?.id === 'exclusions') {
+        await click(m.el, 'Approve exclusions');
+        expect(m.transport.callsTo('PUT', '/proxy/exclusions')).toHaveLength(1);
+      }
+    }
+    expect((button(m.el, 'Next')).disabled).toBe(true);
+    expect(text(m.el)).toContain('Create the plan to see the impact before activation.');
+    await click(m.el, 'Validate');
+    expect(text(m.el)).toContain('dns.upstreams[0]: bad address');
+    await click(m.el, 'Plan');
+    expect(text(m.el)).toContain('render unbound');
+    await click(m.el, 'Activate');
+    await answerDialog({}, false);
+    expect(m.transport.callsTo('POST', '/setup/activate')).toHaveLength(0);
+    await click(m.el, 'Activate');
+    await answerDialog({ confirmation: ACTIVATE_PHRASE });
+    expect(m.transport.callsTo('POST', '/setup/activate')[0]?.body).toEqual({ draft: 10, plan_hash: 'ph', confirmation: 'ACTIVATE' });
+    await click(m.el, 'Back');
+    expect(text(m.el)).toContain('Step 16 of 17');
+    // Jump directly to a step.
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'WAN');
+    expect(text(m.el)).toContain('Step 4 of 17: WAN');
+  });
+
+  it('shows completion once setup is complete', async () => {
+    m = await mountView('configuration', 'setup', { 'GET /setup/status': { step: 'complete', runtime_root: '/srv', prerequisites_ok: true, draft: null, activation: null } });
+    expect(text(m.el)).toContain('Setup complete');
+  });
+
+  it('reports resume failures and unavailable status', async () => {
+    m = await mountView('configuration', 'setup', {
+      'GET /setup/status': { step: 'configure', runtime_root: null, prerequisites_ok: false, draft: 5, activation: null },
+      'PATCH /config/drafts/:id': new Error('draft gone'),
+    });
+    expect(text(m.ctx.notify.el)).toContain('draft gone');
+    m.dispose();
+    m = await mountView('configuration', 'setup', { 'GET /setup/status': new Error('down') });
+    expect(m.el.querySelector('span.unknown')).not.toBeNull();
+  });
+});

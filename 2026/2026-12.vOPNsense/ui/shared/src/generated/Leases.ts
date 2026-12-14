@@ -31,4 +31,14 @@ wan_client_id: string | null,
 /**
  * WAN DHCPv6 DUID in use (reused by the fallback).
  */
-wan_duid: string | null, };
+wan_duid: string | null, 
+/**
+ * IAID of the WAN DHCPv6 IA_NA (OPNsense `dhcp6c` default 0; reused
+ * by the fallback).
+ */
+wan_iaid_na: number, 
+/**
+ * IAID of the WAN DHCPv6 IA_PD (OPNsense `dhcp6c` default 0; reused
+ * by the fallback).
+ */
+wan_iaid_pd: number, };

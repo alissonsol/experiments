@@ -11,7 +11,20 @@
 //! * `GET /v1/stream` — NDJSON [`StreamRecord`]s, resumable from a
 //!   [`Checkpoint`] of `(source, inode, offset)` positions (LOG-003);
 //! * cache inventory, purge/remove, quarantine, limits, pkg audit, leases,
-//!   probe arming and the LAN enrollment page.
+//!   probe arming and the LAN enrollment page;
+//! * `POST /v1/files` — [`GuestFileWriteRequest`]: atomic writes of
+//!   allowlisted guest files ([`GuestFileTarget`], a closed set; the
+//!   controller never names a path);
+//! * `POST /v1/pf/kill-states` — [`PfKillStates`];
+//! * `POST /v1/cache/admission` — [`CacheAdmission`] (cache admission
+//!   allow/stop pushed to the Squid ACL helper);
+//! * `POST /v1/cache/purge` — [`CachePurgeRequest`] (selected objects by
+//!   method and URL, or everything) with a per-target outcome; the legacy
+//!   [`CachePurgeAll`] body (`{"confirm":true}`) is still accepted as
+//!   [`CachePurgeRequest::All`];
+//! * [`NdpObservation`] — payload of stream source `ndp`;
+//! * [`cache_key_hash`] — the single definition of the cache object
+//!   identity shared by `vop-cache`, `vop-icapd` and `vop-guestd`.
 
 use base64::Engine;
 use ipnet::IpNet;
@@ -37,7 +50,8 @@ pub mod paths {
     pub const STREAM: &str = "/v1/stream";
     /// Cache inventory.
     pub const CACHE_INVENTORY: &str = "/v1/cache/inventory";
-    /// Purge (whole cache).
+    /// Purge ([`super::CachePurgeRequest`]: selected objects or the whole
+    /// cache; the legacy [`super::CachePurgeAll`] body is accepted too).
     pub const CACHE_PURGE: &str = "/v1/cache/purge";
     /// Remove selected objects.
     pub const CACHE_REMOVE: &str = "/v1/cache/remove";
@@ -59,6 +73,12 @@ pub mod paths {
     pub const PROBE_ARM: &str = "/v1/probe/arm";
     /// LAN enrollment page.
     pub const ENROLL_PAGE: &str = "/v1/enroll-page";
+    /// Allowlisted guest file writes ([`super::GuestFileWriteRequest`]).
+    pub const FILES: &str = "/v1/files";
+    /// pf state kill by source ([`super::PfKillStates`]).
+    pub const PF_KILL_STATES: &str = "/v1/pf/kill-states";
+    /// Cache admission push ([`super::CacheAdmission`]).
+    pub const CACHE_ADMISSION: &str = "/v1/cache/admission";
 }
 
 /// Guest protocol validation errors.
@@ -90,11 +110,29 @@ pub enum GuestContractError {
     /// Enrollment page argument invalid.
     #[error("invalid enrollment page: {0}")]
     InvalidEnrollPage(String),
+    /// Guest file write rejected.
+    #[error("guest file {target} rejected: {reason}")]
+    InvalidFileWrite {
+        /// Target name.
+        target: String,
+        /// Reason.
+        reason: String,
+    },
+    /// pf state kill request invalid.
+    #[error("invalid state kill: {0}")]
+    InvalidKillStates(String),
+    /// Cache purge request invalid.
+    #[error("invalid cache purge: {0}")]
+    InvalidPurge(String),
 }
 
 /// `config.xml` paths owned by vOPNsense (design 11.4). `interfaces/opt*`
-/// is matched as a prefix.
-pub const OWNED_XPATHS: [&str; 19] = [
+/// is matched as a prefix. `gateways`, `staticroutes`, `ppps` and
+/// `OPNsense/unboundplus` are rendered by `vop-opnsense` for OPNsense 26.x
+/// (WAN gateways, route-to gateway items, PPPoE, the Unbound MVC model)
+/// and must be replaceable at runtime (a VLAN change alters Unbound's
+/// active interfaces).
+pub const OWNED_XPATHS: [&str; 23] = [
     "interfaces/wan",
     "interfaces/lan",
     "interfaces/opt",
@@ -114,6 +152,10 @@ pub const OWNED_XPATHS: [&str; 19] = [
     "OPNsense/clamav",
     "system/webgui",
     "system/ssh",
+    "gateways",
+    "staticroutes",
+    "ppps",
+    "OPNsense/unboundplus",
 ];
 
 /// True if `xpath` is vOPNsense-owned.
@@ -556,8 +598,11 @@ pub struct CacheRemove {
     pub keys: Vec<String>,
 }
 
-/// `POST /v1/cache/purge` body (whole cache; typed confirmation is enforced
-/// by the controller).
+/// Legacy whole-cache form of the `POST /v1/cache/purge` body
+/// (`{"confirm":true}`). The endpoint's body type is
+/// [`CachePurgeRequest`], which deserializes this form as
+/// [`CachePurgeRequest::All`] (typed confirmation is enforced by the
+/// controller).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachePurgeAll {
     /// Must be `true`.
@@ -604,6 +649,14 @@ pub struct EffectiveLimits {
     pub signature_version: String,
     /// Mismatches (block qualification).
     pub mismatches: Vec<LimitMismatch>,
+    /// How each observed limit was established (AV-002). Absent in older
+    /// reports: every field is then [`LimitProvenance::Unverified`].
+    #[serde(default)]
+    pub provenance: AvLimitsProvenance,
+    /// Archive and file formats the scanner reports as supported (AV-002),
+    /// e.g. `zip`, `gzip`, `rar`, `pdf`.
+    #[serde(default)]
+    pub supported_formats: Vec<String>,
 }
 
 impl EffectiveLimits {
@@ -616,6 +669,11 @@ impl EffectiveLimits {
     /// limit for proxy profiles to be allowed.
     pub fn allows_proxy_profiles(&self) -> bool {
         self.verified() && self.observed.effective() > Bytes::from_mib(32)
+    }
+
+    /// True when every observed limit was established by a probe.
+    pub fn fully_probed(&self) -> bool {
+        self.provenance.unprobed_fields().is_empty()
     }
 }
 
@@ -705,6 +763,14 @@ pub struct Leases {
     pub wan_client_id: Option<String>,
     /// WAN DHCPv6 DUID in use (reused by the fallback).
     pub wan_duid: Option<String>,
+    /// IAID of the WAN DHCPv6 IA_NA (OPNsense `dhcp6c` default 0; reused
+    /// by the fallback).
+    #[serde(default)]
+    pub wan_iaid_na: u32,
+    /// IAID of the WAN DHCPv6 IA_PD (OPNsense `dhcp6c` default 0; reused
+    /// by the fallback).
+    #[serde(default)]
+    pub wan_iaid_pd: u32,
 }
 
 impl Leases {
@@ -867,6 +933,728 @@ impl EnrollPageUpdate {
     }
 }
 
+// ------------------------------------------------------- limit provenance
+
+/// How one effective AV limit was established (AV-002).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub enum LimitProvenance {
+    /// Confirmed by a fixture probe at `at` (limit scans, limit + 1 is
+    /// enforced).
+    Probed {
+        /// Probe time.
+        #[schema(value_type = i64)]
+        at: UtcTimestamp,
+    },
+    /// Read from the effective scanner configuration, not probed.
+    Configured,
+    /// Neither probed nor read back.
+    #[default]
+    Unverified,
+}
+
+impl LimitProvenance {
+    /// True for [`LimitProvenance::Probed`].
+    pub fn is_probed(&self) -> bool {
+        matches!(self, LimitProvenance::Probed { .. })
+    }
+}
+
+/// Per-field provenance of [`AvLimits`] (same field names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[serde(default)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct AvLimitsProvenance {
+    /// `StreamMaxLength`.
+    pub stream_max_length: LimitProvenance,
+    /// `MaxScanSize`.
+    pub max_scan_size: LimitProvenance,
+    /// `MaxFileSize`.
+    pub max_file_size: LimitProvenance,
+    /// `MaxRecursion`.
+    pub max_recursion: LimitProvenance,
+    /// `MaxFiles`.
+    pub max_files: LimitProvenance,
+    /// `MaxEmbeddedPE`.
+    pub max_embedded_pe: LimitProvenance,
+    /// `MaxScanTime`.
+    pub max_scan_time_ms: LimitProvenance,
+}
+
+impl AvLimitsProvenance {
+    /// Every field with the same provenance.
+    pub fn uniform(p: LimitProvenance) -> Self {
+        AvLimitsProvenance {
+            stream_max_length: p,
+            max_scan_size: p,
+            max_file_size: p,
+            max_recursion: p,
+            max_files: p,
+            max_embedded_pe: p,
+            max_scan_time_ms: p,
+        }
+    }
+
+    /// `(field name, provenance)` pairs in declaration order.
+    pub fn fields(&self) -> [(&'static str, LimitProvenance); 7] {
+        [
+            ("stream_max_length", self.stream_max_length),
+            ("max_scan_size", self.max_scan_size),
+            ("max_file_size", self.max_file_size),
+            ("max_recursion", self.max_recursion),
+            ("max_files", self.max_files),
+            ("max_embedded_pe", self.max_embedded_pe),
+            ("max_scan_time_ms", self.max_scan_time_ms),
+        ]
+    }
+
+    /// Names of the fields that were not probed.
+    pub fn unprobed_fields(&self) -> Vec<&'static str> {
+        self.fields().into_iter().filter(|(_, p)| !p.is_probed()).map(|(n, _)| n).collect()
+    }
+}
+
+// --------------------------------------------------------------- cache key
+
+/// The cache object identity (`CacheObject::key_hash`, `ObjectVerdict`
+/// key): lowercase hex SHA-256 of `"<METHOD> <absolute URL>"`, with the
+/// method trimmed and uppercased, `HEAD` mapped to `GET` (Squid stores both
+/// under the GET key) and the URL trimmed. `vop-cache`, `vop-icapd` and
+/// `vop-guestd` must all use this function so verdict enrichment and the
+/// purge-on-stale-verdict join match.
+pub fn cache_key_hash(method: &str, absolute_url: &str) -> String {
+    let m = method.trim().to_ascii_uppercase();
+    let m = if m == "HEAD" { "GET" } else { m.as_str() };
+    hex::encode(Sha256::digest(format!("{m} {}", absolute_url.trim()).as_bytes()))
+}
+
+/// True if `s` has the shape of a [`cache_key_hash`] (64 lowercase hex).
+pub fn is_cache_key_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// ------------------------------------------------------------------- NDP
+
+/// One NDP neighbor entry observed in the guest: the JSON payload of a
+/// [`StreamRecord`] with source [`StreamSource::Ndp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NdpObservation {
+    /// Network name where the entry was seen.
+    pub network: String,
+    /// IPv6 address.
+    pub address: Ipv6Addr,
+    /// Link-layer address.
+    pub mac: MacAddr,
+    /// Observation time (guest clock).
+    pub seen_at: UtcTimestamp,
+}
+
+// ------------------------------------------------------------ file writes
+
+/// Serde helper: bytes as standard base64 in JSON.
+mod b64 {
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(d)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(text.as_bytes())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Content check applied to a [`GuestFileTarget`] besides the generic ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentKind {
+    /// UTF-8 text.
+    Text,
+    /// A JSON object.
+    JsonObject,
+    /// Hex key material (≥ 64 hex digits, optional trailing newline).
+    HexKey,
+    /// A SHA-256 fingerprint (64 hex digits, colons allowed).
+    Fingerprint,
+}
+
+/// Allowlisted guest file destinations (closed set). The guest path is
+/// fixed by the contract ([`GuestFileTarget::path`]); a request can never
+/// name an arbitrary path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestFileTarget {
+    /// Squid include of `vop-proxy` (`pre-auth/50-vopnsense.conf`).
+    SquidVopInclude,
+    /// SNI no-inspection list of `vop-proxy`.
+    SquidNoInspectSni,
+    /// Squid cache include of `vop-cache` (`vop_cache.conf`).
+    SquidCacheInclude,
+    /// Signed-URL pattern list of `vop-cache`.
+    SquidSignedUrlList,
+    /// Network Suricata (OPNsense IDS) `threshold.config` (SEC-004).
+    SuricataThreshold,
+    /// Payload Suricata `threshold.config`.
+    PayloadSuricataThreshold,
+    /// Payload Suricata configuration (`suricata-payload.yaml`).
+    PayloadSuricataYaml,
+    /// Payload Suricata rule file (`vop-payload.rules`).
+    PayloadSuricataRules,
+    /// Approved payload drop policy read by `vop-icapd`.
+    IcapdDropPolicy,
+    /// Current verdict versions (`VerdictVersions` JSON) read by
+    /// `vop-icapd`.
+    VerdictVersions,
+    /// Probe MAC key (hex) read by `vop-icapd`; secret.
+    ProbeKey,
+    /// Active inspection CA SHA-256 fingerprint read by `vop-icapd`.
+    CaFingerprint,
+    /// Unbound per-network overrides (`unbound.opnsense.d`).
+    UnboundOverrides,
+    /// `vop-icapd` configuration.
+    IcapdConfig,
+}
+
+/// Default size limit of a guest file: 4 MiB.
+pub const GUEST_FILE_MAX_LEN: usize = 4 * 1024 * 1024;
+/// Size limit of the payload rule file: 32 MiB.
+pub const GUEST_RULES_FILE_MAX_LEN: usize = 32 * 1024 * 1024;
+/// Total size limit of one [`GuestFileWriteRequest`]: 48 MiB.
+pub const GUEST_FILES_TOTAL_MAX_LEN: usize = 48 * 1024 * 1024;
+/// Maximum number of files in one request.
+pub const GUEST_FILES_MAX_COUNT: usize = 32;
+
+impl GuestFileTarget {
+    /// Every target.
+    pub const ALL: [GuestFileTarget; 14] = [
+        GuestFileTarget::SquidVopInclude,
+        GuestFileTarget::SquidNoInspectSni,
+        GuestFileTarget::SquidCacheInclude,
+        GuestFileTarget::SquidSignedUrlList,
+        GuestFileTarget::SuricataThreshold,
+        GuestFileTarget::PayloadSuricataThreshold,
+        GuestFileTarget::PayloadSuricataYaml,
+        GuestFileTarget::PayloadSuricataRules,
+        GuestFileTarget::IcapdDropPolicy,
+        GuestFileTarget::VerdictVersions,
+        GuestFileTarget::ProbeKey,
+        GuestFileTarget::CaFingerprint,
+        GuestFileTarget::UnboundOverrides,
+        GuestFileTarget::IcapdConfig,
+    ];
+
+    /// Absolute guest path of the target.
+    pub fn path(self) -> &'static str {
+        match self {
+            GuestFileTarget::SquidVopInclude => "/usr/local/etc/squid/pre-auth/50-vopnsense.conf",
+            GuestFileTarget::SquidNoInspectSni => "/usr/local/etc/squid/vop_noinspect_sni.txt",
+            GuestFileTarget::SquidCacheInclude => "/usr/local/etc/squid/vop_cache.conf",
+            GuestFileTarget::SquidSignedUrlList => "/usr/local/etc/squid/vop_signed_url.txt",
+            GuestFileTarget::SuricataThreshold => "/usr/local/etc/suricata/threshold.config",
+            GuestFileTarget::PayloadSuricataThreshold => "/usr/local/etc/vopnsense/payload-suricata/threshold.config",
+            GuestFileTarget::PayloadSuricataYaml => "/usr/local/vopnsense/etc/suricata-payload.yaml",
+            GuestFileTarget::PayloadSuricataRules => "/usr/local/etc/vopnsense/payload-suricata/rules/vop-payload.rules",
+            GuestFileTarget::IcapdDropPolicy => "/usr/local/vopnsense/etc/payload-drop-policy.json",
+            GuestFileTarget::VerdictVersions => "/var/db/vopnsense/verdict-versions.json",
+            GuestFileTarget::ProbeKey => "/usr/local/vopnsense/etc/probe.key",
+            GuestFileTarget::CaFingerprint => "/usr/local/vopnsense/etc/inspection-ca.sha256",
+            GuestFileTarget::UnboundOverrides => "/usr/local/etc/unbound.opnsense.d/vopnsense-overrides.conf",
+            GuestFileTarget::IcapdConfig => crate::names::ICAPD_CONFIG_PATH,
+        }
+    }
+
+    /// The target whose path is `path`, if any.
+    pub fn from_path(path: &str) -> Option<GuestFileTarget> {
+        GuestFileTarget::ALL.into_iter().find(|t| t.path() == path)
+    }
+
+    /// Stable snake_case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GuestFileTarget::SquidVopInclude => "squid_vop_include",
+            GuestFileTarget::SquidNoInspectSni => "squid_no_inspect_sni",
+            GuestFileTarget::SquidCacheInclude => "squid_cache_include",
+            GuestFileTarget::SquidSignedUrlList => "squid_signed_url_list",
+            GuestFileTarget::SuricataThreshold => "suricata_threshold",
+            GuestFileTarget::PayloadSuricataThreshold => "payload_suricata_threshold",
+            GuestFileTarget::PayloadSuricataYaml => "payload_suricata_yaml",
+            GuestFileTarget::PayloadSuricataRules => "payload_suricata_rules",
+            GuestFileTarget::IcapdDropPolicy => "icapd_drop_policy",
+            GuestFileTarget::VerdictVersions => "verdict_versions",
+            GuestFileTarget::ProbeKey => "probe_key",
+            GuestFileTarget::CaFingerprint => "ca_fingerprint",
+            GuestFileTarget::UnboundOverrides => "unbound_overrides",
+            GuestFileTarget::IcapdConfig => "icapd_config",
+        }
+    }
+
+    /// True for secret content: never logged, never world-readable.
+    pub fn is_secret(self) -> bool {
+        self == GuestFileTarget::ProbeKey
+    }
+
+    /// Default file mode (`0640` for secrets, `0644` otherwise).
+    pub fn default_mode(self) -> u32 {
+        if self.is_secret() { 0o640 } else { 0o644 }
+    }
+
+    /// Maximum content length in bytes.
+    pub fn max_len(self) -> usize {
+        match self {
+            GuestFileTarget::PayloadSuricataRules => GUEST_RULES_FILE_MAX_LEN,
+            GuestFileTarget::ProbeKey | GuestFileTarget::CaFingerprint => 4096,
+            _ => GUEST_FILE_MAX_LEN,
+        }
+    }
+
+    fn content_kind(self) -> ContentKind {
+        match self {
+            GuestFileTarget::IcapdDropPolicy | GuestFileTarget::VerdictVersions => ContentKind::JsonObject,
+            GuestFileTarget::ProbeKey => ContentKind::HexKey,
+            GuestFileTarget::CaFingerprint => ContentKind::Fingerprint,
+            _ => ContentKind::Text,
+        }
+    }
+}
+
+impl std::fmt::Display for GuestFileTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One allowlisted guest file write. `content` travels as base64 in JSON;
+/// `sha256` is the lowercase hex digest of the raw content. The `Debug`
+/// form never shows the content.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestFileWrite {
+    /// Destination.
+    pub target: GuestFileTarget,
+    /// Raw content.
+    #[serde(with = "b64")]
+    pub content: Vec<u8>,
+    /// File mode (permission bits only).
+    pub mode: u32,
+    /// Hex SHA-256 of `content`.
+    pub sha256: String,
+}
+
+impl std::fmt::Debug for GuestFileWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuestFileWrite")
+            .field("target", &self.target)
+            .field("len", &self.content.len())
+            .field("mode", &format_args!("{:o}", self.mode))
+            .field("sha256", &self.sha256)
+            .finish()
+    }
+}
+
+impl GuestFileWrite {
+    /// A write of `content` to `target` with the target's default mode.
+    pub fn new(target: GuestFileTarget, content: impl Into<Vec<u8>>) -> Self {
+        let content = content.into();
+        GuestFileWrite {
+            target,
+            sha256: hex::encode(Sha256::digest(&content)),
+            content,
+            mode: target.default_mode(),
+        }
+    }
+
+    /// Guest path of the write.
+    pub fn path(&self) -> &'static str {
+        self.target.path()
+    }
+
+    /// Validates size, digest, mode and content (UTF-8 text without NUL
+    /// and without private key markers; JSON, key and fingerprint shapes
+    /// for the targets that need them).
+    pub fn validate(&self) -> Result<(), GuestContractError> {
+        let err = |reason: &str| GuestContractError::InvalidFileWrite {
+            target: self.target.as_str().to_owned(),
+            reason: reason.to_owned(),
+        };
+        if self.content.len() > self.target.max_len() {
+            return Err(err("content too large"));
+        }
+        if hex::encode(Sha256::digest(&self.content)) != self.sha256 {
+            return Err(err("SHA-256 mismatch"));
+        }
+        if self.mode & !0o777 != 0 || self.mode & 0o133 != 0 {
+            return Err(err("mode must be a non-executable mode without group/other write"));
+        }
+        if self.mode & 0o400 == 0 {
+            return Err(err("mode must be owner-readable"));
+        }
+        if self.target.is_secret() && self.mode & 0o007 != 0 {
+            return Err(err("secret file must not be world-readable"));
+        }
+        let text = std::str::from_utf8(&self.content).map_err(|_| err("content is not UTF-8"))?;
+        if text.contains('\0') {
+            return Err(err("content contains NUL"));
+        }
+        if PRIVATE_KEY_MARKERS.iter().any(|m| text.contains(m)) {
+            return Err(err("contains private key material"));
+        }
+        match self.target.content_kind() {
+            ContentKind::Text => Ok(()),
+            ContentKind::JsonObject => match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(serde_json::Value::Object(_)) => Ok(()),
+                _ => Err(err("content is not a JSON object")),
+            },
+            ContentKind::HexKey => {
+                let k = text.trim_end_matches(['\n', '\r']);
+                if k.len() >= 64 && k.len() % 2 == 0 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Ok(())
+                } else {
+                    Err(err("key must be at least 64 hex digits"))
+                }
+            }
+            ContentKind::Fingerprint => crate::probe::normalize_fp(text.trim())
+                .map(|_| ())
+                .map_err(|_| err("not a SHA-256 fingerprint")),
+        }
+    }
+}
+
+/// `POST /v1/files` body: files written atomically in order (with a
+/// backup of the previous content), then the reloads run. On a failed
+/// reload guestd restores the previous files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestFileWriteRequest {
+    /// Files (unique targets).
+    pub files: Vec<GuestFileWrite>,
+    /// Reloads to run afterwards, in order.
+    #[serde(default)]
+    pub reloads: Vec<ConfigctlAction>,
+}
+
+impl GuestFileWriteRequest {
+    /// Validates count, total size, uniqueness, every file and reload.
+    pub fn validate(&self) -> Result<(), GuestContractError> {
+        let err = |reason: String| GuestContractError::InvalidFileWrite { target: "request".into(), reason };
+        if self.files.is_empty() {
+            return Err(err("no files".into()));
+        }
+        if self.files.len() > GUEST_FILES_MAX_COUNT {
+            return Err(err(format!("more than {GUEST_FILES_MAX_COUNT} files")));
+        }
+        if self.files.iter().map(|f| f.content.len()).sum::<usize>() > GUEST_FILES_TOTAL_MAX_LEN {
+            return Err(err("total content too large".into()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for f in &self.files {
+            f.validate()?;
+            if !seen.insert(f.target) {
+                return Err(err(format!("duplicate target {}", f.target)));
+            }
+        }
+        self.reloads.iter().try_for_each(ConfigctlAction::validate)
+    }
+}
+
+/// Result for one written file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestFileWritten {
+    /// Target.
+    pub target: GuestFileTarget,
+    /// Hex SHA-256 now on disk.
+    pub sha256: String,
+    /// False if the file already had this content (nothing written).
+    pub changed: bool,
+}
+
+/// `POST /v1/files` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestFileWriteResult {
+    /// All files written and every reload verified.
+    pub applied: bool,
+    /// Per-file results.
+    pub files: Vec<GuestFileWritten>,
+    /// Per-reload results.
+    pub reloads: Vec<ReloadResult>,
+    /// The previous files were restored after a failure.
+    pub rolled_back: bool,
+}
+
+// ------------------------------------------------------------ state kill
+
+/// Maximum number of entries in one [`PfKillStates`].
+pub const KILL_STATES_MAX: usize = 4096;
+
+/// `POST /v1/pf/kill-states` body: kill pf states whose source is in one
+/// of `addrs` (`pfctl -k <net>` per entry), e.g. for sources newly added
+/// to a fail-closed table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PfKillStates {
+    /// Source networks or addresses.
+    pub addrs: Vec<IpNet>,
+}
+
+/// Shortest IPv4 prefix accepted in [`PfKillStates`] (a protected network
+/// may be as large as `10.0.0.0/8`).
+pub const KILL_STATES_MIN_PREFIX_V4: u8 = 8;
+/// Shortest IPv6 prefix accepted in [`PfKillStates`] (a delegated or ULA
+/// protected prefix is at most a `/32`).
+pub const KILL_STATES_MIN_PREFIX_V6: u8 = 32;
+
+/// Refuses kill entries that would hit more than client sources: `/0`
+/// and other too-short prefixes, unspecified, loopback and multicast
+/// networks (`pfctl -k 0.0.0.0/0` would kill every state on the
+/// firewall, including the controller's guestd session).
+fn validate_kill_entry(net: &IpNet) -> Result<(), GuestContractError> {
+    let addr = net.network();
+    let min = match net {
+        IpNet::V4(_) => KILL_STATES_MIN_PREFIX_V4,
+        IpNet::V6(_) => KILL_STATES_MIN_PREFIX_V6,
+    };
+    let reason = if net.prefix_len() < min {
+        Some("prefix too short")
+    } else if addr.is_unspecified() {
+        Some("unspecified address")
+    } else if addr.is_loopback() {
+        Some("loopback address")
+    } else if addr.is_multicast() {
+        Some("multicast address")
+    } else {
+        None
+    };
+    match reason {
+        Some(r) => Err(GuestContractError::InvalidKillStates(format!("{net}: {r}"))),
+        None => Ok(()),
+    }
+}
+
+impl PfKillStates {
+    /// At least one and at most [`KILL_STATES_MAX`] entries, no duplicates,
+    /// every entry a unicast client address or network no shorter than
+    /// [`KILL_STATES_MIN_PREFIX_V4`] / [`KILL_STATES_MIN_PREFIX_V6`] (no
+    /// `/0`, unspecified, loopback or multicast).
+    pub fn validate(&self) -> Result<(), GuestContractError> {
+        if self.addrs.is_empty() {
+            return Err(GuestContractError::InvalidKillStates("no address".into()));
+        }
+        if self.addrs.len() > KILL_STATES_MAX {
+            return Err(GuestContractError::InvalidKillStates(format!("more than {KILL_STATES_MAX} entries")));
+        }
+        let unique: std::collections::BTreeSet<_> = self.addrs.iter().collect();
+        if unique.len() != self.addrs.len() {
+            return Err(GuestContractError::InvalidKillStates("duplicate entries".into()));
+        }
+        self.addrs.iter().try_for_each(validate_kill_entry)
+    }
+}
+
+/// `POST /v1/pf/kill-states` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PfKillStatesResult {
+    /// States killed (sum of the `pfctl` reports).
+    pub killed: u64,
+}
+
+// -------------------------------------------------------- cache admission
+
+/// Cache admission state answered by the Squid ACL helper `vop_admission`
+/// (CACHE-005 capacity stop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheAdmissionState {
+    /// New objects may be stored.
+    Allow,
+    /// No new objects are stored (hits continue).
+    Stop,
+}
+
+/// `POST /v1/cache/admission` body (pushed on every transition and on
+/// controller start).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheAdmission {
+    /// New state.
+    pub state: CacheAdmissionState,
+    /// Transition time (controller clock).
+    pub since: UtcTimestamp,
+}
+
+/// `POST /v1/cache/admission` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheAdmissionStatus {
+    /// State now answered by the helper.
+    pub state: CacheAdmissionState,
+    /// Transition time recorded by the guest.
+    pub since: UtcTimestamp,
+    /// False if the state was already in effect.
+    pub changed: bool,
+}
+
+// ------------------------------------------------------------ cache purge
+
+/// Maximum number of targets in one purge.
+pub const PURGE_TARGETS_MAX: usize = 1024;
+/// Maximum URL length of a purge target.
+pub const PURGE_URL_MAX_LEN: usize = 8192;
+
+/// One object to purge, identified by method and absolute URL.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PurgeTarget {
+    /// Request method (`GET`; `HEAD` maps to the same object).
+    pub method: String,
+    /// Absolute `http`/`https` URL.
+    pub url: String,
+}
+
+impl PurgeTarget {
+    /// The object's [`cache_key_hash`].
+    pub fn key_hash(&self) -> String {
+        cache_key_hash(&self.method, &self.url)
+    }
+
+    /// Method is 1–16 uppercase letters; the URL is absolute `http(s)`,
+    /// at most [`PURGE_URL_MAX_LEN`] bytes, without whitespace or control
+    /// characters (it is passed as one argv element).
+    pub fn validate(&self) -> Result<(), GuestContractError> {
+        let m_ok = !self.method.is_empty() && self.method.len() <= 16 && self.method.bytes().all(|b| b.is_ascii_uppercase());
+        if !m_ok {
+            return Err(GuestContractError::InvalidPurge(format!("invalid method {:?}", self.method)));
+        }
+        let rest = self.url.strip_prefix("http://").or_else(|| self.url.strip_prefix("https://"));
+        let u_ok = rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
+            && self.url.len() <= PURGE_URL_MAX_LEN
+            && !self.url.chars().any(|c| c.is_whitespace() || c.is_control());
+        if !u_ok {
+            return Err(GuestContractError::InvalidPurge("invalid URL".into()));
+        }
+        Ok(())
+    }
+}
+
+/// `POST /v1/cache/purge` body. Serialized with a `kind` tag
+/// (`{"kind":"targets","targets":[..]}`, `{"kind":"all","confirm":true}`);
+/// deserialization also accepts the legacy [`CachePurgeAll`] form
+/// `{"confirm":<bool>}` (no other fields) as [`CachePurgeRequest::All`],
+/// so existing whole-cache callers keep working.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", from = "CachePurgeWire")]
+pub enum CachePurgeRequest {
+    /// Purge the listed objects (`squidclient -m PURGE <url>`).
+    Targets {
+        /// Objects.
+        targets: Vec<PurgeTarget>,
+    },
+    /// Purge the whole cache (typed confirmation is enforced by the
+    /// controller; `confirm` must be `true`).
+    All {
+        /// Must be `true`.
+        confirm: bool,
+    },
+}
+
+/// Tagged wire form of [`CachePurgeRequest`] (deserialization only).
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum CachePurgeTagged {
+    Targets { targets: Vec<PurgeTarget> },
+    All { confirm: bool },
+}
+
+/// Legacy [`CachePurgeAll`] body; unknown fields are refused so a body
+/// with an unknown `kind` is not mistaken for a full purge.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachePurgeLegacy {
+    confirm: bool,
+}
+
+/// Accepted wire forms of [`CachePurgeRequest`].
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CachePurgeWire {
+    Tagged(CachePurgeTagged),
+    Legacy(CachePurgeLegacy),
+}
+
+impl From<CachePurgeWire> for CachePurgeRequest {
+    fn from(w: CachePurgeWire) -> Self {
+        match w {
+            CachePurgeWire::Tagged(CachePurgeTagged::Targets { targets }) => CachePurgeRequest::Targets { targets },
+            CachePurgeWire::Tagged(CachePurgeTagged::All { confirm }) | CachePurgeWire::Legacy(CachePurgeLegacy { confirm }) => {
+                CachePurgeRequest::All { confirm }
+            }
+        }
+    }
+}
+
+impl From<CachePurgeAll> for CachePurgeRequest {
+    fn from(p: CachePurgeAll) -> Self {
+        CachePurgeRequest::All { confirm: p.confirm }
+    }
+}
+
+impl CachePurgeRequest {
+    /// Validates the request.
+    pub fn validate(&self) -> Result<(), GuestContractError> {
+        match self {
+            CachePurgeRequest::All { confirm: true } => Ok(()),
+            CachePurgeRequest::All { confirm: false } => Err(GuestContractError::InvalidPurge("not confirmed".into())),
+            CachePurgeRequest::Targets { targets } => {
+                if targets.is_empty() {
+                    return Err(GuestContractError::InvalidPurge("no targets".into()));
+                }
+                if targets.len() > PURGE_TARGETS_MAX {
+                    return Err(GuestContractError::InvalidPurge(format!("more than {PURGE_TARGETS_MAX} targets")));
+                }
+                targets.iter().try_for_each(PurgeTarget::validate)
+            }
+        }
+    }
+}
+
+/// Outcome of purging one target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PurgeOutcome {
+    /// Squid answered 200: the object was removed.
+    Purged,
+    /// Squid answered 404: the object was not (or no longer) cached.
+    NotFound,
+    /// Anything else.
+    Failed {
+        /// Detail (status line or error).
+        detail: String,
+    },
+}
+
+/// Result for one purge target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeTargetResult {
+    /// Target.
+    pub target: PurgeTarget,
+    /// Its [`cache_key_hash`].
+    pub key_hash: String,
+    /// Outcome.
+    pub outcome: PurgeOutcome,
+}
+
+/// `POST /v1/cache/purge` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachePurgeResult {
+    /// The whole cache was purged.
+    pub all: bool,
+    /// Per-target results (empty for a full purge).
+    pub targets: Vec<PurgeTargetResult>,
+}
+
+impl CachePurgeResult {
+    /// Targets whose purge failed (neither purged nor absent).
+    pub fn failures(&self) -> impl Iterator<Item = &PurgeTargetResult> {
+        self.targets.iter().filter(|t| matches!(t.outcome, PurgeOutcome::Failed { .. }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1014,6 +1802,8 @@ mod tests {
             clamav_version: "1.5".into(),
             signature_version: "27000".into(),
             mismatches: vec![],
+            provenance: AvLimitsProvenance::default(),
+            supported_formats: vec![],
         };
         assert!(e.verified() && e.allows_proxy_profiles());
         e.observed = AvLimits::proposal(Bytes::ZERO);
@@ -1040,6 +1830,8 @@ mod tests {
             }],
             wan_client_id: Some("01".into()),
             wan_duid: None,
+            wan_iaid_na: 0,
+            wan_iaid_pd: 0,
         };
         assert_eq!(leases.active4(UtcTimestamp(10)).count(), 1);
         json_round_trip(&leases);
@@ -1131,5 +1923,282 @@ mod tests {
             }
             prop_assert_eq!(Checkpoint::from_query(&c.to_query()), c);
         }
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    use crate::test_support::json_round_trip;
+
+    #[test]
+    fn owned_xpaths_cover_release_sections() {
+        for p in ["gateways", "staticroutes", "ppps", "OPNsense/unboundplus"] {
+            assert!(is_owned_xpath(p), "{p}");
+            XmlSection { xpath: p.into(), xml: "<x/>".into() }.validate().expect(p);
+        }
+        assert!(!is_owned_xpath("OPNsense/unboundplus/general"));
+    }
+
+    #[test]
+    fn cache_key_hash_known_answer() {
+        // sha256("GET http://example.com/a?b"), computed independently and
+        // pinned in vop-icapd and vop-guestd as well.
+        let kat = "d8c6a88164582bea352e30e0ee1ceeaaffa97c018779ead5eb67f51c2bcd5369";
+        assert_eq!(cache_key_hash("GET", "http://example.com/a?b"), kat);
+        assert_eq!(cache_key_hash("head", "http://example.com/a?b"), kat);
+        assert_eq!(cache_key_hash(" get ", " http://example.com/a?b\n"), kat);
+        assert_ne!(cache_key_hash("POST", "http://example.com/a?b"), kat);
+        assert_eq!(crate::cache_key_hash("GET", "http://example.com/a?b"), kat);
+        assert!(is_cache_key_hash(kat));
+        assert!(!is_cache_key_hash(&kat.to_uppercase()));
+        assert!(!is_cache_key_hash("abc"));
+        let t = PurgeTarget { method: "GET".into(), url: "http://example.com/a?b".into() };
+        assert_eq!(t.key_hash(), kat);
+    }
+
+    #[test]
+    fn ndp_observation_round_trip() {
+        let o = NdpObservation {
+            network: "LAN".into(),
+            address: "2001:db8::5".parse().expect("a"),
+            mac: "02:00:00:00:00:05".parse().expect("m"),
+            seen_at: UtcTimestamp(7),
+        };
+        json_round_trip(&o);
+        let rec = StreamRecord {
+            source: StreamSource::Ndp,
+            inode: 1,
+            offset: 2,
+            kind: StreamKind::Data,
+            payload: serde_json::to_string(&o).expect("s"),
+        };
+        assert_eq!(serde_json::from_str::<NdpObservation>(&rec.payload).expect("d"), o);
+    }
+
+    #[test]
+    fn file_targets_are_closed_and_absolute() {
+        let mut paths = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeSet::new();
+        for t in GuestFileTarget::ALL {
+            let p = t.path();
+            assert!(p.starts_with('/') && !p.contains("..") && !p.contains("//"), "{p}");
+            assert!(paths.insert(p), "duplicate path {p}");
+            assert!(names.insert(t.as_str()));
+            assert_eq!(GuestFileTarget::from_path(p), Some(t));
+            assert_eq!(serde_json::to_value(t).expect("v"), serde_json::json!(t.as_str()));
+            assert_eq!(t.to_string(), t.as_str());
+            assert!(t.max_len() >= 4096);
+        }
+        assert_eq!(GuestFileTarget::from_path("/etc/passwd"), None);
+        assert_eq!(GuestFileTarget::SquidCacheInclude.path(), "/usr/local/etc/squid/vop_cache.conf");
+        assert_eq!(GuestFileTarget::SuricataThreshold.path(), "/usr/local/etc/suricata/threshold.config");
+        assert_eq!(GuestFileTarget::IcapdDropPolicy.path(), "/usr/local/vopnsense/etc/payload-drop-policy.json");
+        assert_eq!(GuestFileTarget::UnboundOverrides.path(), "/usr/local/etc/unbound.opnsense.d/vopnsense-overrides.conf");
+        assert_eq!(GuestFileTarget::ProbeKey.default_mode(), 0o640);
+        assert_eq!(GuestFileTarget::SquidCacheInclude.default_mode(), 0o644);
+    }
+
+    #[test]
+    fn file_write_validation() {
+        let ok = GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, "cache_mem 256 MB\n");
+        ok.validate().expect("ok");
+        assert_eq!(ok.path(), "/usr/local/etc/squid/vop_cache.conf");
+        json_round_trip(&ok);
+        let wire = serde_json::to_value(&ok).expect("v");
+        assert_eq!(wire["content"], "Y2FjaGVfbWVtIDI1NiBNQgo=");
+        assert_eq!(wire["target"], "squid_cache_include");
+        assert!(serde_json::from_value::<GuestFileWrite>(serde_json::json!({"target": "squid_cache_include", "content": "!!", "mode": 420, "sha256": ""})).is_err());
+        assert!(serde_json::from_value::<GuestFileWrite>(serde_json::json!({"target": "etc_passwd", "content": "", "mode": 420, "sha256": ""})).is_err());
+
+        let reject = |f: &GuestFileWrite| assert!(matches!(f.validate(), Err(GuestContractError::InvalidFileWrite { .. })), "{f:?}");
+        let mut f = ok.clone();
+        f.sha256 = "00".repeat(32);
+        reject(&f);
+        for mode in [0o755, 0o666, 0o4644, 0o664, 0o044, 0o200] {
+            let mut f = ok.clone();
+            f.mode = mode;
+            reject(&f);
+        }
+        let mut f = ok.clone();
+        f.mode = 0o600;
+        f.validate().expect("0600 ok");
+        reject(&GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, vec![0xff, 0xfe]));
+        reject(&GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, "a\0b"));
+        reject(&GuestFileWrite::new(GuestFileTarget::IcapdConfig, "-----BEGIN PRIVATE KEY-----\n"));
+        reject(&GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, vec![b'a'; GUEST_FILE_MAX_LEN + 1]));
+        GuestFileWrite::new(GuestFileTarget::PayloadSuricataRules, vec![b'a'; GUEST_FILE_MAX_LEN + 1]).validate().expect("rules may be larger");
+
+        // JSON targets.
+        GuestFileWrite::new(GuestFileTarget::IcapdDropPolicy, r#"{"version":"1","drop":[]}"#).validate().expect("json");
+        reject(&GuestFileWrite::new(GuestFileTarget::IcapdDropPolicy, "[1]"));
+        reject(&GuestFileWrite::new(GuestFileTarget::VerdictVersions, "nope"));
+        // Probe key: hex, secret, never world-readable, never printed.
+        let key = GuestFileWrite::new(GuestFileTarget::ProbeKey, format!("{}\n", "ab".repeat(32)));
+        key.validate().expect("key");
+        assert!(!format!("{key:?}").contains("abab"), "content is not printed");
+        let mut world = key.clone();
+        world.mode = 0o644;
+        reject(&world);
+        reject(&GuestFileWrite::new(GuestFileTarget::ProbeKey, "ab".repeat(16)));
+        reject(&GuestFileWrite::new(GuestFileTarget::ProbeKey, format!("{}x", "ab".repeat(32))));
+        // CA fingerprint.
+        GuestFileWrite::new(GuestFileTarget::CaFingerprint, format!("{}\n", "AB:".repeat(31) + "AB")).validate().expect("fp");
+        reject(&GuestFileWrite::new(GuestFileTarget::CaFingerprint, "abc"));
+    }
+
+    #[test]
+    fn file_write_request_validation() {
+        let a = GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, "a\n");
+        let b = GuestFileWrite::new(GuestFileTarget::SquidSignedUrlList, "b\n");
+        let req = GuestFileWriteRequest { files: vec![a.clone(), b], reloads: vec![ConfigctlAction::new("proxy", "reconfigure", &[])] };
+        req.validate().expect("ok");
+        json_round_trip(&req);
+        let no_reloads: GuestFileWriteRequest = serde_json::from_value(serde_json::json!({"files": [serde_json::to_value(&a).expect("v")]})).expect("d");
+        assert!(no_reloads.reloads.is_empty());
+        let bad = |r: GuestFileWriteRequest| assert!(r.validate().is_err());
+        bad(GuestFileWriteRequest { files: vec![], reloads: vec![] });
+        bad(GuestFileWriteRequest { files: vec![a.clone(), a.clone()], reloads: vec![] });
+        bad(GuestFileWriteRequest { files: vec![a.clone(); GUEST_FILES_MAX_COUNT + 1], reloads: vec![] });
+        bad(GuestFileWriteRequest { files: vec![a.clone()], reloads: vec![ConfigctlAction::new("proxy", "x;y", &[])] });
+        let big = |t| GuestFileWrite::new(t, vec![b'a'; GUEST_RULES_FILE_MAX_LEN]);
+        bad(GuestFileWriteRequest {
+            files: vec![big(GuestFileTarget::PayloadSuricataRules), GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, vec![b'a'; GUEST_FILE_MAX_LEN]), GuestFileWrite::new(GuestFileTarget::SquidVopInclude, vec![b'a'; GUEST_FILE_MAX_LEN]), GuestFileWrite::new(GuestFileTarget::IcapdConfig, vec![b'a'; GUEST_FILE_MAX_LEN]), GuestFileWrite::new(GuestFileTarget::UnboundOverrides, vec![b'a'; GUEST_FILE_MAX_LEN]), GuestFileWrite::new(GuestFileTarget::SquidNoInspectSni, vec![b'a'; 1])],
+            reloads: vec![],
+        });
+        json_round_trip(&GuestFileWriteResult {
+            applied: true,
+            files: vec![GuestFileWritten { target: GuestFileTarget::SquidCacheInclude, sha256: a.sha256.clone(), changed: false }],
+            reloads: vec![ReloadResult { action: "configctl proxy reconfigure".into(), ok: true, detail: String::new() }],
+            rolled_back: false,
+        });
+    }
+
+    #[test]
+    fn kill_states_validation() {
+        let k = PfKillStates {
+            addrs: ["192.168.1.10/32", "10.0.0.0/8", "2001:db8::1/128", "2001:db8::/32", "fd00:1:2::/48"]
+                .iter()
+                .map(|s| s.parse().expect("n"))
+                .collect(),
+        };
+        k.validate().expect("ok");
+        json_round_trip(&k);
+        assert!(PfKillStates { addrs: vec![] }.validate().is_err());
+        assert!(PfKillStates { addrs: vec![k.addrs[0]; 2] }.validate().is_err());
+        for bad in [
+            "0.0.0.0/0",
+            "::/0",
+            "10.0.0.0/7",
+            "2001:db8::/31",
+            "0.0.0.0/32",
+            "::/128",
+            "127.0.0.1/32",
+            "::1/128",
+            "224.0.0.1/32",
+            "ff02::1/128",
+        ] {
+            let k = PfKillStates { addrs: vec![bad.parse().expect("n")] };
+            assert!(matches!(k.validate(), Err(GuestContractError::InvalidKillStates(_))), "{bad}");
+        }
+        let many: Vec<IpNet> = (0..=KILL_STATES_MAX as u32).map(|i| IpNet::from(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)))).collect();
+        assert!(matches!(PfKillStates { addrs: many }.validate(), Err(GuestContractError::InvalidKillStates(_))));
+        json_round_trip(&PfKillStatesResult { killed: 3 });
+    }
+
+    #[test]
+    fn cache_admission_round_trip() {
+        let a = CacheAdmission { state: CacheAdmissionState::Stop, since: UtcTimestamp(9) };
+        json_round_trip(&a);
+        assert_eq!(serde_json::to_value(a).expect("v"), serde_json::json!({"state": "stop", "since": 9}));
+        json_round_trip(&CacheAdmissionStatus { state: CacheAdmissionState::Allow, since: UtcTimestamp(1), changed: true });
+    }
+
+    #[test]
+    fn cache_purge_validation() {
+        let t = PurgeTarget { method: "GET".into(), url: "https://cdn.example/f.iso".into() };
+        let req = CachePurgeRequest::Targets { targets: vec![t.clone()] };
+        req.validate().expect("ok");
+        json_round_trip(&req);
+        assert_eq!(serde_json::to_value(&req).expect("v")["kind"], "targets");
+        let all: CachePurgeRequest = CachePurgeAll { confirm: true }.into();
+        all.validate().expect("confirmed");
+        json_round_trip(&all);
+        assert_eq!(serde_json::to_value(&all).expect("v"), serde_json::json!({"kind": "all", "confirm": true}));
+        // The legacy CachePurgeAll body is the same request.
+        let legacy = serde_json::to_string(&CachePurgeAll { confirm: true }).expect("s");
+        assert_eq!(serde_json::from_str::<CachePurgeRequest>(&legacy).expect("legacy"), CachePurgeRequest::All { confirm: true });
+        assert_eq!(serde_json::from_str::<CachePurgeRequest>(r#"{"confirm":false}"#).expect("legacy"), CachePurgeRequest::All { confirm: false });
+        for bad in [r#"{"kind":"bogus","confirm":true}"#, r#"{"confirm":true,"extra":1}"#, r#"{"kind":"targets"}"#, r#"{}"#, "[]"] {
+            assert!(serde_json::from_str::<CachePurgeRequest>(bad).is_err(), "{bad}");
+        }
+        assert!(CachePurgeRequest::All { confirm: false }.validate().is_err());
+        assert!(CachePurgeRequest::Targets { targets: vec![] }.validate().is_err());
+        assert!(CachePurgeRequest::Targets { targets: vec![t.clone(); PURGE_TARGETS_MAX + 1] }.validate().is_err());
+        for (m, u) in [
+            ("get", "https://x/"),
+            ("", "https://x/"),
+            ("GET", "ftp://x/"),
+            ("GET", "https://"),
+            ("GET", "https:///x"),
+            ("GET", "https://x/a b"),
+            ("GET", "https://x/\n"),
+        ] {
+            let p = PurgeTarget { method: m.into(), url: u.into() };
+            assert!(matches!(p.validate(), Err(GuestContractError::InvalidPurge(_))), "{m} {u}");
+        }
+        assert!(PurgeTarget { method: "GET".into(), url: format!("http://x/{}", "a".repeat(PURGE_URL_MAX_LEN)) }.validate().is_err());
+        let res = CachePurgeResult {
+            all: false,
+            targets: vec![
+                PurgeTargetResult { key_hash: t.key_hash(), target: t.clone(), outcome: PurgeOutcome::Purged },
+                PurgeTargetResult { key_hash: t.key_hash(), target: t.clone(), outcome: PurgeOutcome::NotFound },
+                PurgeTargetResult { key_hash: t.key_hash(), target: t, outcome: PurgeOutcome::Failed { detail: "403".into() } },
+            ],
+        };
+        assert_eq!(res.failures().count(), 1);
+        json_round_trip(&res);
+    }
+
+    #[test]
+    fn limit_provenance() {
+        let l = AvLimits::proposal(Bytes::from_mib(100));
+        let mut e = EffectiveLimits {
+            configured: l.clone(),
+            observed: l,
+            verified_at: UtcTimestamp(1),
+            clamav_version: "1.5".into(),
+            signature_version: "27000".into(),
+            mismatches: vec![],
+            provenance: AvLimitsProvenance::default(),
+            supported_formats: vec!["zip".into(), "gzip".into()],
+        };
+        assert!(!e.fully_probed());
+        assert_eq!(e.provenance.unprobed_fields().len(), 7);
+        e.provenance = AvLimitsProvenance::uniform(LimitProvenance::Probed { at: UtcTimestamp(1) });
+        assert!(e.fully_probed());
+        e.provenance.max_scan_time_ms = LimitProvenance::Configured;
+        assert_eq!(e.provenance.unprobed_fields(), vec!["max_scan_time_ms"]);
+        json_round_trip(&e);
+        assert_eq!(serde_json::to_value(LimitProvenance::Probed { at: UtcTimestamp(5) }).expect("v"), serde_json::json!({"kind": "probed", "at": 5}));
+        // Reports from older guests carry neither field.
+        let mut v = serde_json::to_value(&e).expect("v");
+        let obj = v.as_object_mut().expect("obj");
+        obj.remove("provenance");
+        obj.remove("supported_formats");
+        let old: EffectiveLimits = serde_json::from_value(v).expect("d");
+        assert_eq!(old.provenance, AvLimitsProvenance::default());
+        assert!(old.supported_formats.is_empty());
+        let partial: AvLimitsProvenance = serde_json::from_str(r#"{"max_files":{"kind":"configured"}}"#).expect("d");
+        assert_eq!(partial.max_files, LimitProvenance::Configured);
+        assert_eq!(partial.stream_max_length, LimitProvenance::Unverified);
+    }
+
+    #[test]
+    fn leases_iaid_defaults() {
+        let l: Leases = serde_json::from_str(r#"{"collected_at":0,"dhcp4":[],"dhcp6":[],"static_maps":[],"wan_client_id":null,"wan_duid":"0001"}"#).expect("d");
+        assert_eq!((l.wan_iaid_na, l.wan_iaid_pd), (0, 0));
+        let l = Leases { wan_iaid_pd: 1, ..l };
+        json_round_trip(&l);
     }
 }

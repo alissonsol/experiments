@@ -70,6 +70,7 @@ export function capabilityLabel(id: CapabilityId): string {
     dns: 'DNS',
     vlan: 'VLANs',
     wan: 'WAN',
+    lan: 'LAN',
     ids_network: 'Network IDS/IPS',
     ids_payload: 'Payload IDS/IPS',
     tls_inspection: 'TLS inspection',

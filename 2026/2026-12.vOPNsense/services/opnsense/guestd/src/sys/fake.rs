@@ -187,6 +187,7 @@ impl HostOps for FakeHost {
 #[derive(Debug, Default)]
 pub struct FakeIcapd {
     replies: Mutex<BTreeMap<String, ControlResponse>>,
+    failures: Mutex<BTreeMap<String, String>>,
     calls: Mutex<Vec<ControlRequest>>,
 }
 
@@ -202,6 +203,12 @@ impl FakeIcapd {
         );
     }
 
+    /// Makes `method path` fail after the connect (a [`SysError::Peer`],
+    /// e.g. icapd reset the connection while validating).
+    pub fn fail_after_connect(&self, method: &str, path: &str, msg: &str) {
+        lock(&self.failures).insert(format!("{method} {path}"), msg.to_owned());
+    }
+
     /// Recorded requests.
     pub fn calls(&self) -> Vec<ControlRequest> {
         lock(&self.calls).clone()
@@ -213,9 +220,12 @@ impl IcapdControl for FakeIcapd {
     async fn call(&self, req: ControlRequest) -> Result<ControlResponse, SysError> {
         let key = format!("{} {}", req.method, req.path);
         lock(&self.calls).push(req);
+        if let Some(msg) = lock(&self.failures).get(&key) {
+            return Err(SysError::Peer(format!("fake icapd: {msg}")));
+        }
         lock(&self.replies)
             .get(&key)
             .cloned()
-            .ok_or_else(|| SysError::Peer("fake icapd: connection refused".into()))
+            .ok_or_else(|| SysError::NotRunning("fake icapd: connection refused".into()))
     }
 }

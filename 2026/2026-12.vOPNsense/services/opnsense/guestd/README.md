@@ -39,6 +39,16 @@ vop-guestd [--config …] aclhelper <name> [--snapshot <path>]
   pfctl.
   * `enrolled` and `vop_enrolled` cover `vop_enrolled4` and `vop_enrolled6`.
   * Any other name `x` or `vop_x` maps to table `vop_x`.
+  * Without `--snapshot` the path is `<run_dir>/acl-tables.json` from the
+    config. Squid runs the helper as user `squid`, which cannot read the
+    root-only `guestd.toml`: an unreadable or missing config falls back to
+    the default `/var/run/vopnsense/acl-tables.json` and prints one line
+    saying so to stderr (Squid's `cache.log`). A readable but invalid
+    config exits with status 2. A changed `run_dir` therefore reaches the
+    helper only through `--snapshot <path>` on its command line (rendered
+    by vop-proxy / vop-cache); `vop-guestd serve` logs a warning at start
+    when `run_dir` differs from the default in a production tree
+    (`files_root = "/"`).
 
 ## Endpoints (`vop_contracts::guest::paths`)
 
@@ -50,11 +60,19 @@ vop-guestd [--config …] aclhelper <name> [--snapshot <path>]
 | `GET /v1/stream?resume=<Checkpoint::to_query()>` | – | `application/x-ndjson`, one `StreamRecord` per line | See "Stream" below. |
 | `GET /v1/cache/inventory?cursor=` | – | `CacheInventoryPage` | See "Cache" below. |
 | `POST /v1/cache/remove` | `CacheRemove` | `RemoveResult` (local) | See "Cache" below. |
-| `POST /v1/cache/purge` | `CachePurgeAll{confirm:true}` | `PurgeResult` (local) | See "Cache" below. |
+| `POST /v1/cache/purge` | `CachePurgeRequest` | `CachePurgeResult` | See "Cache" below. |
+| `POST /v1/cache/admission` | `CacheAdmission` | `CacheAdmissionStatus` | See "Cache admission" below. |
+| `POST /v1/files` | `GuestFileRequest` | `GuestFileResult` | See "Guest files" below. |
+| `POST /v1/pf/kill-states` | `PfKillStates` | `PfKillStatesResult` | `pfctl -k <entry>` for each entry (all are tried; any failure is a 500). |
 | `GET /v1/quarantine` | – | `QuarantineList` | Proxied to vop-icapd. |
 | `POST /v1/quarantine/{id}/reinspect` | – | `QuarantineItem` | Proxied to vop-icapd. |
 | `DELETE /v1/quarantine/{id}` | – | 204 | Proxied to vop-icapd. |
 | `GET /v1/limits` | – | `EffectiveLimits` | Proxied to vop-icapd. 503 if icapd cannot be reached. |
+
+Request bodies are limited by `[server] max_body_bytes`. The default,
+`DEFAULT_MAX_BODY_BYTES` (65 MiB), is derived from the contract:
+`GUEST_FILES_TOTAL_MAX_LEN` (48 MiB decoded) as base64 plus 1 MiB of JSON,
+so a `POST /v1/files` within the contract never fails with 413 first.
 | `POST /v1/pkg/audit` | – | `PkgAuditReport` | Runs `pkg audit -F --raw=json`. Exit codes 0 and 1 both count as success. |
 | `GET /v1/leases` | – | `Leases` | See "Leases" below. |
 | `POST /v1/leases/import` | `Leases` | `ImportResult` (local) | See "Leases" below. |
@@ -79,7 +97,6 @@ Local response types (the contract has none for these endpoints):
 * `ProbeArmed{expires_at, table_entries}`
 * `EnrollPageStatus{enabled, listening, files, disable_at, errors}`
 * `RemoveResult{purged, not_found, failed}`
-* `PurgeResult{stopped, initialized, started, old_dir}`
 * `ImportResult{backend, imported, skipped}`
 
 Error status mapping:
@@ -147,20 +164,48 @@ lose their states.
 
 `vop_admission` exists only in the ACL snapshot. It has no pf table.
 
+### Cache admission
+
 **Cache admission is off by default.** The `vop_admission` helper answers
 `OK` only when `%SRC` lies inside an entry of the snapshot table, and the
-cache include uses `store_miss deny !vop_admission`. To enable admission,
-the controller sends
+cache include uses `store_miss deny !vop_admission`.
+`POST /v1/cache/admission` with `{"state":"allow","since":<ms>}` sets the
+table to `0.0.0.0/0` and `::/0`; `"state":"stop"` empties it. The table is
+persisted (restored at startup) and re-applied on every call, so a repeated
+call repairs a lost snapshot. The state is kept in
+`<state_dir>/cache-admission.json` (mode 0600); `changed` is true when the
+state differs from the previous one, and `since` is kept when it does not.
+`PUT /v1/aliases/vop_admission` still works for the raw table. A missing
+snapshot, or a snapshot without `vop_admission`, means no admission
+(fail-safe).
 
-```
-PUT /v1/aliases/vop_admission
-{"name":"vop_admission","entries":["0.0.0.0/0","::/0"],"persist":true,"kill_removed_states":false}
-```
+### Guest files
 
-`persist: true` makes it survive a guestd restart (the table is restored
-from `<state_dir>/tables/` at startup). To stop admission, send empty
-`entries`. A missing snapshot, or a snapshot without `vop_admission`, means
-no admission (fail-safe).
+`POST /v1/files` writes only the allowlisted `GuestFileTarget` paths (the
+fixed path of each target, below `paths.files_root`, default `/`). The
+whole request is validated, and every reload is resolved and checked
+against the configd allowlist **before** anything is written. Each file is
+written with an exclusive temporary file and a rename, gets the requested
+mode, and is read back and compared with its `sha256`. A file whose content
+and mode are already right is not rewritten and triggers no reload.
+Symlinks and non-regular files at a target path are never read and are
+replaced.
+
+| Target | Group | Reload after a change |
+|---|---|---|
+| `squid_*` | – | `squid -k parse` (any `FATAL`/`ERROR:` line fails), then `squid -k reconfigure` (once per request; "No running copy" is fine) |
+| `suricata_threshold` | – | `configctl ids reload` if allowlisted, else `configctl ids restart` |
+| `payload_suricata_*` | – | `service vop_payload_suricata restart` (configtest, restart, status) if the service is enabled. The YAML is validated first (422 if invalid). |
+| `icapd_config` | – | `service vop_icapd restart` (same sequence) if enabled |
+| `icapd_drop_policy`, `icapd_verdict_versions`, `icapd_ca_fingerprint` | – | `POST /v1/reload` on the icapd control socket. Only a refused connect (socket missing, `ENOENT`, or nobody listening, `ECONNREFUSED`) counts as "icapd not running, it reads the files at start". Any failure after the connect (handshake, reset, malformed or oversized answer, timeout) and a rejected file are failures that roll back. |
+| `icapd_probe_key` | `vopicap` | same as above. The mode must include group read (`0640`, 422 otherwise) because icapd reads the key through group `vopicap`. The group is set on the `0600` temporary file before its mode and the rename (also when a rollback restores the previous key), so the key is never readable by the directory's inherited group. A missing `vopicap` group fails the write. |
+| `unbound_overrides` | – | `configctl unbound restart` |
+
+The request's own `reloads` (configd actions) run after the built-in
+reloads. On the first failed reload, every changed file is restored (or
+removed if it was new), the reloads run again, and the response has
+`applied: false, rolled_back: true` with the errors. A failed write is
+undone and returns an error.
 
 ### Stream
 
@@ -185,9 +230,14 @@ continues with the next line:
   configuration (Squid's default is `none`). Pages hold 500 objects. The cursor is `"<generation>.<offset>"`,
   and a cursor from an older generation returns 409. An object with no
   recorded verdict is reported as `Uninspectable`.
-* **Remove**: each key is the hex SHA-256 of `"METHOD url"`, with HEAD
-  counted as GET. Entries are purged through `squidclient -m PURGE`.
-* **Purge**: the full sequence is:
+* **Remove**: each key is `vop_contracts::cache_key_hash`, the hex SHA-256
+  of `"METHOD url"` with HEAD counted as GET. Entries are purged through
+  `squidclient -m PURGE`.
+* **Purge targets** (`CachePurgeRequest::Targets`): one `squidclient -m
+  PURGE` per URL, 30 s timeout. The first `HTTP/` status line decides the
+  `PurgeOutcome`: 200 `purged`, 404 `not_found`, anything else (or no
+  status line, or a failed squidclient) `failed` with the detail.
+* **Purge all** (`CachePurgeRequest::All`): the full sequence is:
   1. `configctl proxy stop`
   2. rename the cache directory to `.purge-<ms>`
   3. `squid -z -N`
@@ -240,16 +290,18 @@ The components can be used on their own. Each takes the `sys` traits.
 
 | Module | Main items |
 |---|---|
-| `config` | `GuestdConfig::load/from_toml`, `DEFAULT_CONFIG_PATH`, `Paths::{acl_snapshot, probe_arm, tables_dir, enroll_state, ndp_log, lease_log, enroll_log}` |
+| `config` | `GuestdConfig::load/from_toml`, `DEFAULT_CONFIG_PATH`, `Paths::{acl_snapshot, probe_arm, tables_dir, enroll_state, admission_state, guest_file, ndp_log, lease_log, enroll_log}` |
 | `config_merge` / `xml_dom` | `merge_sections(original, &[XmlSection]) -> MergeOutcome{xml, changes}`, `parse_document`, `apply_edits` |
 | `configctl` | `Allowlist::{parse_file, load_dir, resolve}`, `Configctl::{check, run, run_and_verify}` |
-| `apply` | `ConfigApplier::apply`, `atomic_write`, `backup_name`, `prune_backups` |
-| `aliases` | `PfTables::{update, show, replace, kill_states, set_transient, restore_persisted}` |
-| `aclhelper` | `AclSnapshot`, `AclHelper::{new, answer_line, run}`, `helper_tables`, `decide` |
-| `probe_arm` | `ProbeArming::{arm, reset, expire_tick, state}`, `ArmState`, `PROBE_TABLE` |
+| `apply` | `ConfigApplier::apply`, `atomic_write`, `atomic_write_exact`, `backup_name`, `prune_backups` |
+| `aliases` | `PfTables::{update, show, replace, kill_states, kill_states_checked, set_transient, restore_persisted}` |
+| `aclhelper` | `AclSnapshot`, `AclHelper::{new, answer_line, run}`, `helper_tables`, `decide`, `snapshot_path`, `ADMISSION_TABLE` |
+| `cache_admission` | `CacheAdmissionControl::{new, set, last}`, `admission_entries` |
+| `guest_files` | `GuestFiles::write`, `reload_for`, `ReloadStep`, `group_for` |
+| `probe_arm` | `ProbeArming::{arm, reset, expire_tick, state}`, `table_entries`, `PROBE_TABLE`; `ArmState`/`ArmEntry` are re-exported from `vop_contracts::probe` |
 | `tailer` / `stream` | `FileTailer::poll`, `StreamSession`, `ndjson_body`, `NdjsonLog` |
 | `ndp` / `leases` | `NdpWatcher::tick` (entries keyed by address **and** interface), `read_leases`, `LeaseWatcher::tick`, `import_leases`, `kea_companions`, the parsers |
-| `cache_inventory` | `CacheInventory::{reconcile_now, page, remove, purge_all}`, `store_key_hash` |
+| `cache_inventory` | `CacheInventory::{reconcile_now, page, remove, purge, purge_target, purge_all}`, `purge_outcome`; `cache_key_hash` is re-exported from `vop_contracts` |
 | `health` | `HealthCollector::collect`, `parse_ifconfig`, `parse_pf_info` |
 | `limits` | `IcapdFacade::{new, with_limits_timeout, limits, quarantine, reinspect, delete}`, `DEFAULT_LIMITS_PROBE_TIMEOUT` |
 | `pkg_audit` | `run_audit`, `parse_pkg_audit` |
@@ -270,7 +322,8 @@ These must match what vop-icapd and Squid expect.
   {"version":1,"generated_at":<ms>,"tables":{"vop_enrolled4":["192.168.1.10/32"]}}
   ```
 * **Probe arms**: `<run_dir>/probe-arm.json`, group `vopicap`, mode 0640.
-  vop-icapd reads this file:
+  The format is `vop_contracts::probe::ArmState`, shared with vop-icapd,
+  which reads this file:
   ```json
   {"version":1,"arms":[{"nonce":"<32 hex>","client_addrs":["…"],"armed_at":<ms>,"expires_at":<ms>,"ca_generation":null}]}
   ```
@@ -280,6 +333,8 @@ These must match what vop-icapd and Squid expect.
   * `GET /v1/quarantine`
   * `POST /v1/quarantine/{id}/reinspect`
   * `DELETE /v1/quarantine/{id}`
+  * `POST /v1/reload` re-reads the drop policy, verdict versions, probe
+    arms, probe key and CA fingerprint and reports `{ok, errors, ...}`
 * **Synthetic logs** under `log_dir` (default `/var/log/vopnsense/guestd`),
   as NDJSON that rotates to `.0` at 16 MiB:
   * `ndp-events.ndjson` (`NdpDelta`)
@@ -290,7 +345,9 @@ These must match what vop-icapd and Squid expect.
   `/var/run/vopnsense/payload-eve.sock` and
   `/var/log/vopnsense/payload-suricata/eve.json`.
 * **Tailed logs** (`[logs]` defaults, equal to what the producers write;
-  a unit test checks them against the producers' sources):
+  the shared ones come from `vop_contracts::names`, e.g.
+  `ICAPD_EVENTS_PATH`, and a unit test checks the rest against the
+  producers' sources):
   `/var/log/squid/vop_access.log` (proxy `logformat vop`),
   `/var/log/vopnsense/icapd.events` (vop-icapd),
   `/var/log/vopnsense/payload-suricata/eve.json` (payload Suricata),
@@ -303,7 +360,9 @@ These must match what vop-icapd and Squid expect.
 Tables: `[server]`, `[paths]`, `[logs]`, `[squid]`, `[dhcp]`, `[health]`,
 `[stream]`, `[icapd]` (`control_timeout_secs`, default 30;
 `limits_probe_timeout_secs`, default 900, for `GET /v1/limits`) and
-`[[network]]` (`name`, `interface`, `subnets`). Unknown keys
+`[[network]]` (`name`, `interface`, `subnets`). `[paths] files_root`
+(default `/`) prefixes every `POST /v1/files` target; tests point it at a
+temporary directory. Unknown keys
 are rejected. The default for every key is the OPNsense 26.x path. See
 `config.rs` for the full list.
 
@@ -328,6 +387,8 @@ Directory layout (identical function in `vop_guestd` and `vop_icapd`):
 | `/var/db/vopnsense`, `/var/log/vopnsense`, `/var/run/vopnsense` | `root:vopicap 1775` | vop-icapd (user `vopicap`, primary group `vopicap`, supplementary groups `squid` and the clamd socket group `clamav`) creates its SQLite verdict DB + journal, verdict versions, event log + rotations and its Unix sockets here. Sticky: icapd cannot remove or rename root's files. Others can traverse (Squid's ACL helper reads `acl-tables.json`). |
 | `/var/db/vopnsense/guestd`, `/var/log/vopnsense/guestd` | `root:wheel 0700` | guestd's own state (`tables/`, `enroll-page.json`) and synthetic logs, out of icapd's reach. |
 | `/var/db/vopnsense/quarantine` | `vopicap:squid 0750` | icapd quarantine. |
+| `/usr/local/vopnsense/etc` | `root:wheel 0755` | icapd (user `vopicap`) reads `icapd.toml` and the group-readable `probe.key` here. |
+| `/usr/local/vopnsense/etc/mtls` | `root:wheel 0700` | guestd's TLS material. |
 
 Accounts are created centrally by `first-boot.sh` (step `accounts`):
 group `vopicap`, and user `vopicap` (primary group `vopicap`,

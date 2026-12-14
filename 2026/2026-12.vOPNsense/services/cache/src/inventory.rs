@@ -24,14 +24,16 @@
 
 use crate::access_log::AccessRecord;
 use crate::mgr_objects::MgrObject;
-use crate::store_key::{display_name, key_hash, origin_host, sanitize_url};
+use crate::store_key::{cache_key_hash, display_name, origin_host, sanitize_url};
 use crate::store_log::{StoreAction, StoreLogEntry};
 use crate::swap_meta::SwapMeta;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use vop_contracts::api::{CacheInventoryQuery, CacheInventoryResponse, QuarantineView, SortDir};
 use vop_contracts::probe::ObjectVerdict;
-use vop_domain::cache::{CacheEntryState, CacheObject, CacheSortKey, Freshness, QuarantineItem, sort_objects};
+use vop_domain::cache::{
+    CacheEntryState, CacheObject, CacheSortKey, Freshness, QuarantineItem, sort_objects,
+};
 use vop_domain::events::{CacheObjectEvent, ChangeKind};
 use vop_domain::ids::QuarantineId;
 use vop_domain::security::{InspectionOutcome, VerdictVersions};
@@ -57,7 +59,11 @@ pub struct InventoryConfig {
 
 impl Default for InventoryConfig {
     fn default() -> Self {
-        InventoryConfig { history_limit: 10_000, counter_limit: 200_000, pending_verdict_limit: 50_000 }
+        InventoryConfig {
+            history_limit: 10_000,
+            counter_limit: 200_000,
+            pending_verdict_limit: 50_000,
+        }
     }
 }
 
@@ -80,7 +86,7 @@ pub enum Residency {
 pub struct InventoryEntry {
     /// Squid MD5 store key (uppercase hex).
     pub md5: String,
-    /// Identity ([`key_hash`]); `None` until the URL is known.
+    /// Identity ([`cache_key_hash`]); `None` until the URL is known.
     pub key_hash: Option<String>,
     /// Method.
     pub method: Option<String>,
@@ -137,7 +143,7 @@ impl InventoryEntry {
     }
 
     fn identify(&mut self, method: &str, url: &str) {
-        self.key_hash = Some(key_hash(method, url));
+        self.key_hash = Some(cache_key_hash(method, url));
         self.method = Some(method.to_ascii_uppercase());
         self.url = Some(url.to_owned());
     }
@@ -153,7 +159,8 @@ impl InventoryEntry {
 
     /// May be dropped from history.
     fn is_prunable(&self) -> bool {
-        self.residency == Residency::Unavailable || (self.residency == Residency::Invalidated && self.store_released)
+        self.residency == Residency::Unavailable
+            || (self.residency == Residency::Invalidated && self.store_released)
     }
 }
 
@@ -210,7 +217,10 @@ pub struct InventoryChange {
 impl InventoryChange {
     /// Domain event for the SSE bus.
     pub fn to_event(&self) -> CacheObjectEvent {
-        CacheObjectEvent { change: self.kind, object: self.object.clone() }
+        CacheObjectEvent {
+            change: self.kind,
+            object: self.object.clone(),
+        }
     }
 
     /// True if this change is an eviction/removal by Squid (metrics).
@@ -386,7 +396,7 @@ pub struct Inventory {
 
 fn stripped_key(method: &str, url: &str) -> Option<String> {
     let base = url.split_once('?').map(|(b, _)| b)?;
-    Some(key_hash(method, base))
+    Some(cache_key_hash(method, base))
 }
 
 impl Inventory {
@@ -432,7 +442,11 @@ impl Inventory {
         quarantine.sort_by_key(|q| (q.stored_at, q.id));
         InventoryState {
             entries,
-            counters: self.counters.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            counters: self
+                .counters
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             quarantine,
             last_reconciled: self.last_reconciled,
             tracking_since: self.tracking_since,
@@ -489,9 +503,9 @@ impl Inventory {
         let c = self.counters_for(&key);
         let freshness = match (c.and_then(|c| c.revalidated_at), e.expires) {
             (Some(at), _) => Freshness::Revalidated { at },
-            (None, Some(exp)) if exp.saturating_mul(1000) > now.as_millis() => {
-                Freshness::Fresh { until: Some(UtcTimestamp::from_secs(exp)) }
-            }
+            (None, Some(exp)) if exp.saturating_mul(1000) > now.as_millis() => Freshness::Fresh {
+                until: Some(UtcTimestamp::from_secs(exp)),
+            },
             (None, Some(_)) => Freshness::Stale,
             (None, None) => Freshness::Unknown,
         };
@@ -504,7 +518,13 @@ impl Inventory {
             key_hash: key,
             sanitized_url: sanitize_url(url),
             origin_host: origin_host(url).unwrap_or_else(|| "-".to_owned()),
-            name: display_name(url, e.filename.as_deref().map(|f| format!("attachment; filename=\"{f}\"")).as_deref()),
+            name: display_name(
+                url,
+                e.filename
+                    .as_deref()
+                    .map(|f| format!("attachment; filename=\"{f}\""))
+                    .as_deref(),
+            ),
             size,
             first_retrieved: e.first_retrieved,
             last_request: c.and_then(|c| c.last_request),
@@ -516,7 +536,9 @@ impl Inventory {
             inspection: e
                 .inspection
                 .clone()
-                .unwrap_or(InspectionOutcome::Uninspectable { reason: "no recorded verdict (unavailable)".to_owned() }),
+                .unwrap_or(InspectionOutcome::Uninspectable {
+                    reason: "no recorded verdict (unavailable)".to_owned(),
+                }),
             verdict_versions: e.verdict_versions.clone(),
             state,
             residency_verified_at: e.residency_verified_at,
@@ -524,13 +546,21 @@ impl Inventory {
     }
 
     /// Sets residency and returns the visible change, if any.
-    fn transition(&mut self, md5: &str, to: Residency, cause: ChangeCause, now: UtcTimestamp) -> Option<InventoryChange> {
+    fn transition(
+        &mut self,
+        md5: &str,
+        to: Residency,
+        cause: ChangeCause,
+        now: UtcTimestamp,
+    ) -> Option<InventoryChange> {
         let was_listed = self.is_listed(md5, now);
         self.transition_from(md5, was_listed, to, cause, now)
     }
 
     fn is_listed(&self, md5: &str, now: UtcTimestamp) -> bool {
-        self.entries.get(md5).is_some_and(|e| e.residency == Residency::Verified && self.to_object(e, now).is_some())
+        self.entries
+            .get(md5)
+            .is_some_and(|e| e.residency == Residency::Verified && self.to_object(e, now).is_some())
     }
 
     /// Like [`Self::transition`] with the listing state captured before
@@ -557,18 +587,26 @@ impl Inventory {
             (true, true) => ChangeKind::Updated,
             (false, false) => return None,
         };
-        Some(InventoryChange { cause, kind, object: obj })
+        Some(InventoryChange {
+            cause,
+            kind,
+            object: obj,
+        })
     }
 
     fn apply_pending_verdict(&mut self, md5: &str) {
-        let Some(k) = self.entries.get(md5).and_then(|e| e.key_hash.clone()) else { return };
+        let Some(k) = self.entries.get(md5).and_then(|e| e.key_hash.clone()) else {
+            return;
+        };
         if let Some(v) = self.pending_verdicts.remove(&k) {
             self.set_verdict(md5, &v);
         }
     }
 
     fn set_verdict(&mut self, md5: &str, v: &ObjectVerdict) -> bool {
-        let Some(e) = self.entries.get_mut(md5) else { return false };
+        let Some(e) = self.entries.get_mut(md5) else {
+            return false;
+        };
         if !v.filename.is_empty() {
             e.filename = Some(v.filename.clone());
         }
@@ -593,7 +631,12 @@ impl Inventory {
                     Some(old) if old.is_live() && old.swap == ev.file.map(|f| (ev.dir, f)) => old,
                     Some(old) => {
                         // Replacement or re-admission: a new representation.
-                        if let Some(c) = self.transition(&ev.md5, Residency::Unavailable, ChangeCause::Released, now) {
+                        if let Some(c) = self.transition(
+                            &ev.md5,
+                            Residency::Unavailable,
+                            ChangeCause::Released,
+                            now,
+                        ) {
                             out.push(c);
                         }
                         let mut n = InventoryEntry::new(&ev.md5, ev.ts);
@@ -616,12 +659,21 @@ impl Inventory {
                 self.apply_pending_verdict(&ev.md5);
             }
             StoreAction::Release | StoreAction::SoFail => {
-                let live = self.entries.get(&ev.md5).is_some_and(InventoryEntry::is_live);
+                let live = self
+                    .entries
+                    .get(&ev.md5)
+                    .is_some_and(InventoryEntry::is_live);
                 let same_file = self.entries.get(&ev.md5).is_some_and(|e| {
-                    !ev.has_swap_file() || e.swap.is_none() || e.swap == ev.file.map(|f| (ev.dir, f))
+                    !ev.has_swap_file()
+                        || e.swap.is_none()
+                        || e.swap == ev.file.map(|f| (ev.dir, f))
                 });
                 if live && same_file {
-                    let cause = if ev.action == StoreAction::Release { ChangeCause::Released } else { ChangeCause::SwapFailed };
+                    let cause = if ev.action == StoreAction::Release {
+                        ChangeCause::Released
+                    } else {
+                        ChangeCause::SwapFailed
+                    };
                     if let Some(c) = self.transition(&ev.md5, Residency::Unavailable, cause, now) {
                         out.push(c);
                     }
@@ -660,7 +712,11 @@ impl Inventory {
             .entries
             .values()
             .filter(|e| e.residency == Residency::Pending)
-            .map(|e| VerifyRequest { md5: e.md5.clone(), swap: e.swap, expected_size: e.size })
+            .map(|e| VerifyRequest {
+                md5: e.md5.clone(),
+                swap: e.swap,
+                expected_size: e.size,
+            })
             .collect();
         v.sort_by(|a, b| a.md5.cmp(&b.md5));
         v
@@ -673,14 +729,23 @@ impl Inventory {
             .entries
             .values()
             .filter(|e| e.residency == Residency::Verified && e.url.is_none())
-            .map(|e| VerifyRequest { md5: e.md5.clone(), swap: e.swap, expected_size: e.size })
+            .map(|e| VerifyRequest {
+                md5: e.md5.clone(),
+                swap: e.swap,
+                expected_size: e.size,
+            })
             .collect();
         v.sort_by(|a, b| a.md5.cmp(&b.md5));
         v
     }
 
     /// Applies single-entry verification evidence.
-    pub fn apply_evidence(&mut self, md5: &str, ev: Evidence, now: UtcTimestamp) -> Option<InventoryChange> {
+    pub fn apply_evidence(
+        &mut self,
+        md5: &str,
+        ev: Evidence,
+        now: UtcTimestamp,
+    ) -> Option<InventoryChange> {
         let md5 = md5.to_ascii_uppercase();
         let e = self.entries.get(&md5)?.clone();
         if !e.is_live() {
@@ -689,9 +754,15 @@ impl Inventory {
         let was_listed = self.is_listed(&md5, now);
         let ok = match &ev {
             Evidence::Manager(o) => {
-                o.md5 == md5 && o.is_disk_resident() && (e.swap.is_none() || e.swap == o.swap_file.map(|f| (o.swap_dir, f)))
+                o.md5 == md5
+                    && o.is_disk_resident()
+                    && (e.swap.is_none() || e.swap == o.swap_file.map(|f| (o.swap_dir, f)))
             }
-            Evidence::SwapFile { meta, file_size, body_size } => {
+            Evidence::SwapFile {
+                meta,
+                file_size,
+                body_size,
+            } => {
                 let key_ok = meta.md5.as_deref() == Some(md5.as_str());
                 let body_ok = match (e.size, body_size) {
                     (Some(s), Some(b)) => s.get() == *b,
@@ -699,7 +770,10 @@ impl Inventory {
                 };
                 let hdr = meta.header_len as u64;
                 let size_ok = match (e.size, meta.object_size) {
-                    (_, Some(obj)) => *file_size == hdr.saturating_add(obj) && e.size.is_none_or(|s| obj >= s.get()),
+                    (_, Some(obj)) => {
+                        *file_size == hdr.saturating_add(obj)
+                            && e.size.is_none_or(|s| obj >= s.get())
+                    }
                     (Some(s), None) => *file_size >= hdr.saturating_add(s.get()),
                     (None, None) => *file_size >= hdr,
                 };
@@ -708,9 +782,16 @@ impl Inventory {
             Evidence::Missing => false,
         };
         if !ok {
-            return self.transition(&md5, Residency::Unavailable, ChangeCause::VerificationFailed, now);
+            return self.transition(
+                &md5,
+                Residency::Unavailable,
+                ChangeCause::VerificationFailed,
+                now,
+            );
         }
-        if let Evidence::SwapFile { body_size: Some(b), .. } = &ev
+        if let Evidence::SwapFile {
+            body_size: Some(b), ..
+        } = &ev
             && let Some(x) = self.entries.get_mut(&md5)
             && x.size.is_none()
         {
@@ -730,24 +811,46 @@ impl Inventory {
             self.reindex(&md5);
             self.apply_pending_verdict(&md5);
         }
-        self.transition_from(&md5, was_listed, Residency::Verified, ChangeCause::Verified, now)
+        self.transition_from(
+            &md5,
+            was_listed,
+            Residency::Verified,
+            ChangeCause::Verified,
+            now,
+        )
     }
 
     /// Marks every verified entry as needing re-verification (guest or
     /// Squid restart, controller reconnect). Returns the removals from the
     /// resident list.
     pub fn require_reverification(&mut self, now: UtcTimestamp) -> Vec<InventoryChange> {
-        let ids: Vec<String> =
-            self.entries.values().filter(|e| e.residency == Residency::Verified).map(|e| e.md5.clone()).collect();
+        let ids: Vec<String> = self
+            .entries
+            .values()
+            .filter(|e| e.residency == Residency::Verified)
+            .map(|e| e.md5.clone())
+            .collect();
         self.last_reconciled = None;
         ids.iter()
-            .filter_map(|m| self.transition(m, Residency::Pending, ChangeCause::AwaitingReverification, now))
+            .filter_map(|m| {
+                self.transition(
+                    m,
+                    Residency::Pending,
+                    ChangeCause::AwaitingReverification,
+                    now,
+                )
+            })
             .collect()
     }
 
     /// Starts a full reconciliation.
     pub fn begin_reconciliation(&self, now: UtcTimestamp) -> Reconciliation {
-        Reconciliation { started_at: now, seen: HashMap::new(), parse_errors: 0, fatal: None }
+        Reconciliation {
+            started_at: now,
+            seen: HashMap::new(),
+            parse_errors: 0,
+            fatal: None,
+        }
     }
 
     /// Completes a full reconciliation: confirms residents seen in the
@@ -771,7 +874,12 @@ impl Inventory {
             finished_at: now,
         };
         let mut changes = Vec::new();
-        let live: Vec<InventoryEntry> = self.entries.values().filter(|e| e.is_live()).cloned().collect();
+        let live: Vec<InventoryEntry> = self
+            .entries
+            .values()
+            .filter(|e| e.is_live())
+            .cloned()
+            .collect();
         for e in live {
             if e.changed_at > rec.started_at {
                 report.changed_during_dump += 1;
@@ -793,11 +901,22 @@ impl Inventory {
                     }
                     self.reindex(&e.md5);
                     report.confirmed += 1;
-                    changes.extend(self.transition_from(&e.md5, was_listed, Residency::Verified, ChangeCause::Verified, now));
+                    changes.extend(self.transition_from(
+                        &e.md5,
+                        was_listed,
+                        Residency::Verified,
+                        ChangeCause::Verified,
+                        now,
+                    ));
                 }
                 _ => {
                     report.dropped += 1;
-                    changes.extend(self.transition(&e.md5, Residency::Unavailable, ChangeCause::ReconciliationDropped, now));
+                    changes.extend(self.transition(
+                        &e.md5,
+                        Residency::Unavailable,
+                        ChangeCause::ReconciliationDropped,
+                        now,
+                    ));
                 }
             }
         }
@@ -806,7 +925,13 @@ impl Inventory {
             .entries
             .values()
             .filter(|e| e.residency == Residency::Invalidated)
-            .map(|e| (e.md5.clone(), e.key_hash.clone(), e.changed_at > rec.started_at))
+            .map(|e| {
+                (
+                    e.md5.clone(),
+                    e.key_hash.clone(),
+                    e.changed_at > rec.started_at,
+                )
+            })
             .collect();
         for (md5, key, changed) in invalidated {
             let still = rec.seen.contains_key(&md5);
@@ -827,7 +952,9 @@ impl Inventory {
             // their verdict; entries released while the dump ran stay
             // released.
             if self.entries.get(&md5).is_some_and(|e| {
-                e.is_live() || e.residency == Residency::Invalidated || e.changed_at > rec.started_at
+                e.is_live()
+                    || e.residency == Residency::Invalidated
+                    || e.changed_at > rec.started_at
             }) {
                 continue;
             }
@@ -848,7 +975,11 @@ impl Inventory {
             self.apply_pending_verdict(&md5);
             report.discovered += 1;
             if let Some(o) = self.entries.get(&md5).and_then(|x| self.to_object(x, now)) {
-                changes.push(InventoryChange { cause: ChangeCause::Verified, kind: ChangeKind::Added, object: o });
+                changes.push(InventoryChange {
+                    cause: ChangeCause::Verified,
+                    kind: ChangeKind::Added,
+                    object: o,
+                });
             }
         }
         self.last_reconciled = Some(now);
@@ -857,9 +988,15 @@ impl Inventory {
     }
 
     /// Applies an icapd verdict (enrichment; malware invalidates).
-    pub fn apply_verdict(&mut self, v: &ObjectVerdict, now: UtcTimestamp) -> Option<InventoryChange> {
+    pub fn apply_verdict(
+        &mut self,
+        v: &ObjectVerdict,
+        now: UtcTimestamp,
+    ) -> Option<InventoryChange> {
         let Some(md5) = self.by_key.get(&v.key_hash).cloned() else {
-            if self.pending_verdicts.len() < self.cfg.pending_verdict_limit || self.pending_verdicts.contains_key(&v.key_hash) {
+            if self.pending_verdicts.len() < self.cfg.pending_verdict_limit
+                || self.pending_verdicts.contains_key(&v.key_hash)
+            {
                 self.pending_verdicts.insert(v.key_hash.clone(), v.clone());
             }
             return None;
@@ -870,18 +1007,36 @@ impl Inventory {
         if blocks && residency != Some(Residency::Invalidated) {
             // A non-live entry (released or unconfirmed) is assumed gone
             // from the store until a reconciliation sees it again.
-            let live = residency.is_some_and(|r| matches!(r, Residency::Pending | Residency::Verified));
+            let live =
+                residency.is_some_and(|r| matches!(r, Residency::Pending | Residency::Verified));
             if let Some(e) = self.entries.get_mut(&md5) {
                 e.store_released = !live;
             }
-            return self.transition_from(&md5, was_listed, Residency::Invalidated, ChangeCause::Invalidated, now);
+            return self.transition_from(
+                &md5,
+                was_listed,
+                Residency::Invalidated,
+                ChangeCause::Invalidated,
+                now,
+            );
         }
         if !self.is_listed(&md5, now) {
             return None;
         }
-        let o = self.entries.get(&md5).and_then(|e| self.to_object(e, now))?;
-        let kind = if was_listed { ChangeKind::Updated } else { ChangeKind::Added };
-        Some(InventoryChange { cause: ChangeCause::Enriched, kind, object: o })
+        let o = self
+            .entries
+            .get(&md5)
+            .and_then(|e| self.to_object(e, now))?;
+        let kind = if was_listed {
+            ChangeKind::Updated
+        } else {
+            ChangeKind::Added
+        };
+        Some(InventoryChange {
+            cause: ChangeCause::Enriched,
+            kind,
+            object: o,
+        })
     }
 
     /// Adds or replaces a quarantine item (listed separately, AV-005).
@@ -901,12 +1056,16 @@ impl Inventory {
         if matches!(class, AccessClass::Tunnel | AccessClass::ConnectSetup) || rec.url.is_empty() {
             return Attribution::Untracked;
         }
-        let exact = key_hash(&rec.method, &rec.url);
+        let exact = cache_key_hash(&rec.method, &rec.url);
         // Squid's `strip_query_terms` logs `...?` without the query: such a
         // record is attributed only when exactly one entry has that base.
         let key = match rec.url.strip_suffix('?') {
             Some(base) if !self.by_key.contains_key(&exact) => {
-                match self.by_stripped.get(&key_hash(&rec.method, base)).map(Vec::as_slice) {
+                match self
+                    .by_stripped
+                    .get(&cache_key_hash(&rec.method, base))
+                    .map(Vec::as_slice)
+                {
                     Some([only]) => only.clone(),
                     Some(_) => {
                         self.unattributed += 1;
@@ -924,15 +1083,22 @@ impl Inventory {
         }
         // Counting for a key starts with the engine unless earlier records
         // for it may have been dropped at the counter limit.
-        let since = if self.counter_limit_hit { rec.ts } else { self.tracking_since };
-        let c = self.counters.entry(key.clone()).or_insert_with(|| Counters {
-            requests: 0,
-            hits: 0,
-            last_request: None,
-            last_hit: None,
-            revalidated_at: None,
-            tracking_since: since,
-        });
+        let since = if self.counter_limit_hit {
+            rec.ts
+        } else {
+            self.tracking_since
+        };
+        let c = self
+            .counters
+            .entry(key.clone())
+            .or_insert_with(|| Counters {
+                requests: 0,
+                hits: 0,
+                last_request: None,
+                last_hit: None,
+                revalidated_at: None,
+                tracking_since: since,
+            });
         c.requests += 1;
         c.last_request = Some(c.last_request.map_or(rec.ts, |t| t.max(rec.ts)));
         if class.served_from_cache() {
@@ -967,8 +1133,12 @@ impl Inventory {
         if removed <= self.cfg.history_limit {
             return;
         }
-        let mut old: Vec<(UtcTimestamp, String)> =
-            self.entries.values().filter(|e| e.is_prunable()).map(|e| (e.changed_at, e.md5.clone())).collect();
+        let mut old: Vec<(UtcTimestamp, String)> = self
+            .entries
+            .values()
+            .filter(|e| e.is_prunable())
+            .map(|e| (e.changed_at, e.md5.clone()))
+            .collect();
         old.sort();
         for (_, md5) in old.into_iter().take(removed - self.cfg.history_limit) {
             self.remove_entry(&md5);
@@ -977,7 +1147,10 @@ impl Inventory {
 
     /// Every listable object (any state).
     pub fn objects(&self, now: UtcTimestamp) -> Vec<CacheObject> {
-        self.entries.values().filter_map(|e| self.to_object(e, now)).collect()
+        self.entries
+            .values()
+            .filter_map(|e| self.to_object(e, now))
+            .collect()
     }
 
     /// One object by key hash.
@@ -1027,21 +1200,29 @@ impl Inventory {
             None => true,
             Some(t) => {
                 now.millis_since(t) > 2 * RECONCILE_INTERVAL_MS
-                    || self.entries.values().any(|e| e.residency == Residency::Pending)
+                    || self
+                        .entries
+                        .values()
+                        .any(|e| e.residency == Residency::Pending)
             }
         }
     }
 
     /// True when a periodic full reconciliation is due.
     pub fn reconciliation_due(&self, now: UtcTimestamp) -> bool {
-        self.last_reconciled.is_none_or(|t| now.millis_since(t) >= RECONCILE_INTERVAL_MS)
+        self.last_reconciled
+            .is_none_or(|t| now.millis_since(t) >= RECONCILE_INTERVAL_MS)
     }
 
     /// Search, filter, sort and page (PXY-002, `GET /cache/inventory`).
     /// Without a state filter only verified residents are returned.
     pub fn query(&self, q: &CacheInventoryQuery, now: UtcTimestamp) -> CacheInventoryResponse {
         let want = q.state.unwrap_or(CacheEntryState::Reusable);
-        let needle = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+        let needle =
+            q.q.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase);
         let mut objs: Vec<CacheObject> = self
             .objects(now)
             .into_iter()
@@ -1055,8 +1236,16 @@ impl Inventory {
                 })
             })
             .collect();
-        sort_objects(&mut objs, q.sort.unwrap_or(CacheSortKey::LastRequest), q.dir == SortDir::Desc);
-        let offset: usize = q.cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
+        sort_objects(
+            &mut objs,
+            q.sort.unwrap_or(CacheSortKey::LastRequest),
+            q.dir == SortDir::Desc,
+        );
+        let offset: usize = q
+            .cursor
+            .as_deref()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
         let limit = q.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE) as usize;
         let total = objs.len();
         let page: Vec<CacheObject> = objs.into_iter().skip(offset).take(limit).collect();

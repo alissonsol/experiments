@@ -3,6 +3,7 @@ import type { AliasSpec } from "./AliasSpec";
 import type { FilterRule } from "./FilterRule";
 import type { OutboundNatRule } from "./OutboundNatRule";
 import type { RdrRule } from "./RdrRule";
+import type { RouteToRule } from "./RouteToRule";
 
 /**
  * A complete rule set contribution of one producer.
@@ -23,4 +24,10 @@ rdr: Array<RdrRule>,
 /**
  * Outbound NAT.
  */
-outbound_nat: Array<OutboundNatRule>, };
+outbound_nat: Array<OutboundNatRule>, 
+/**
+ * Policy-routing rules (only with the `RouteToLoopback` IPv6
+ * interception form), in producer order. Omitted from JSON when
+ * empty, so documents without route-to rules are unchanged.
+ */
+route_to?: Array<RouteToRule>, };

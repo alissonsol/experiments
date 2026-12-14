@@ -344,7 +344,9 @@ impl FilterlogEntry {
                 source: "pf".into(),
                 sid,
                 rev: 0,
-                msg: (!self.tracker.is_empty()).then(|| self.tracker.clone()),
+                msg: ctx
+                    .pf_rule_descr(&self.tracker)
+                    .or_else(|| (!self.tracker.is_empty()).then(|| self.tracker.clone())),
                 classtype: None,
             }),
             description: format!(
@@ -437,5 +439,25 @@ mod tests {
         let ev = parse_filterlog_line(no_rule).expect("p").to_event(pos, ts(), &NoContext).expect("event");
         assert!(ev.rule.is_none());
         assert!(ev.id.as_str().starts_with("filterlog:-::pos:3:9:"), "{}", ev.id.as_str());
+    }
+
+    /// The pf rule label resolves to its `vop:` descr through the context;
+    /// a block by a fail-closed rule is then a failure-policy block.
+    #[test]
+    fn rule_descr_from_context_marks_fail_closed_blocks() {
+        use crate::events::{is_fail_closed_block, StaticContext};
+        let l = "<134>1 2026-12-13T10:15:42Z fw filterlog 1 - - 82,,,abc123,vtnet1,match,block,in,4,0x0,,64,1,0,DF,6,tcp,60,192.168.1.20,203.0.113.2,44321,443,0,S";
+        let e = parse_filterlog_line(l).expect("parse");
+        let plain = e.to_event(None, ts(), &NoContext).expect("event");
+        assert_eq!(plain.rule.as_ref().and_then(|r| r.msg.as_deref()), Some("abc123"));
+        assert!(!is_fail_closed_block(&plain));
+        let ctx = StaticContext::default().with_pf_rule("abc123", "vop:prx:inspect-down:lan:inet");
+        let ev = normalize_filterlog_line(l, None, ts(), &ctx).expect("event");
+        assert_eq!(ev.rule.as_ref().and_then(|r| r.msg.as_deref()), Some("vop:prx:inspect-down:lan:inet"));
+        assert!(is_fail_closed_block(&ev));
+        let pass = l.replace(",block,", ",pass,");
+        assert!(!is_fail_closed_block(&normalize_filterlog_line(&pass, None, ts(), &ctx).expect("event")));
+        let other = StaticContext::default().with_pf_rule("abc123", "vop:iso:opt2");
+        assert!(!is_fail_closed_block(&normalize_filterlog_line(l, None, ts(), &other).expect("event")));
     }
 }

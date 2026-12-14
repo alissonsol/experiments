@@ -26,7 +26,7 @@ use crate::vlan::{add_bridge_vlans, check_vid, vlan_ids};
 use std::path::PathBuf;
 use vop_contracts::privileged::HostTopologySpec;
 use vop_domain::config::DesiredConfig;
-use vop_domain::network::{MacAddr, NicIdentity};
+use vop_domain::network::{MacAddr, NicIdentity, NicKind};
 
 /// How a physical port is matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,17 @@ impl NicMatch {
             name: name.to_owned(),
             perm_mac: Some(id.perm_mac),
             pci_path: Some(id.pci_path.clone()),
+        })
+    }
+
+    /// The stable identity, when both parts are known (role NICs are
+    /// always wired Ethernet, NET-001).
+    pub fn identity(&self) -> Option<NicIdentity> {
+        Some(NicIdentity {
+            pci_path: self.pci_path.clone()?,
+            perm_mac: self.perm_mac?,
+            name: self.name.clone(),
+            kind: NicKind::Ethernet,
         })
     }
 
@@ -131,16 +142,19 @@ fn isolated_network(u: &mut UnitFile, bridge: Option<&str>) {
 }
 
 impl HostTopology {
-    /// Topology from the privileged contract spec plus the persisted
-    /// stable identities of the two role NICs. `HostTopologySpec` carries
-    /// only kernel names, and a name-matched port file would attach
-    /// whatever NIC later takes that name (NET-002, design 12.5), so the
-    /// identities are mandatory: ports are always matched by PCI path and
-    /// permanent MAC. The controller should normally render through
-    /// [`HostTopology::from_config`] and send the rendered files or the
-    /// identities to the helper.
-    pub fn from_spec(spec: &HostTopologySpec, wan_id: &NicIdentity, lan_id: &NicIdentity) -> Result<Self> {
+    /// Topology from the privileged contract spec. The spec must carry the
+    /// stable identities of both role NICs (`wan_identity`,
+    /// `lan_identity`, filled by [`HostTopology::to_spec`]): a
+    /// name-matched port file would attach whatever NIC later takes that
+    /// name (NET-002, design 12.5), so ports are always matched by PCI path
+    /// and permanent MAC.
+    pub fn from_spec(spec: &HostTopologySpec) -> Result<Self> {
         let nics = HostNics::new(spec.wan_nic.clone(), spec.lan_nic.clone())?;
+        let missing = |role: &str| {
+            NetworkError::invalid("interfaces", format!("{role}: the spec carries no stable NIC identity; refusing a name-only match"))
+        };
+        let wan_id = spec.wan_identity.as_ref().ok_or_else(|| missing("wan"))?;
+        let lan_id = spec.lan_identity.as_ref().ok_or_else(|| missing("lan"))?;
         if wan_id.same_device(lan_id) {
             return Err(NetworkError::invalid("interfaces", "WAN and LAN identities refer to the same NIC"));
         }
@@ -172,7 +186,9 @@ impl HostTopology {
         })
     }
 
-    /// The privileged-operation spec for this topology.
+    /// The privileged-operation spec for this topology, with the stable
+    /// NIC identities (the helper verifies them against the live NICs and
+    /// matches the port files by them).
     pub fn to_spec(&self, wan_mac: Option<MacAddr>) -> HostTopologySpec {
         HostTopologySpec {
             wan_nic: self.wan.name.clone(),
@@ -180,6 +196,8 @@ impl HostTopology {
             vlan_ids: self.vlan_ids.clone(),
             lan_untagged: self.lan_untagged,
             wan_mac,
+            wan_identity: self.wan.identity(),
+            lan_identity: self.lan.identity(),
         }
     }
 
@@ -303,21 +321,32 @@ mod tests {
         assert!(!spec.lan_untagged);
         assert_eq!(spec.vlan_ids, vec![20, 30]);
         let (wid, lid) = (cfg.interfaces.wan.clone().expect("w"), cfg.interfaces.lan.clone().expect("l"));
-        let from = HostTopology::from_spec(&spec, &wid, &lid).expect("from spec");
-        assert_eq!(from, t, "spec + identities reproduce the config topology");
+        assert_eq!(spec.wan_identity.as_ref().map(NicIdentity::stable_id), Some(wid.stable_id()));
+        assert_eq!(spec.lan_identity.as_ref().map(|i| (i.perm_mac, i.name.as_str())), Some((lid.perm_mac, nics.lan.as_str())));
+        let op = vop_contracts::privileged::PrivOp::ApplyHostTopology { spec: spec.clone() };
+        op.validate().expect("the helper accepts the identities");
+        let from = HostTopology::from_spec(&spec).expect("from spec");
+        assert_eq!(from, t, "the spec with identities reproduces the config topology");
         let f2 = from.render().expect("render");
         let u = parse(&f2, "90-vopnsense-lan-port.network");
         // Never matched by kernel name alone (NET-002).
         assert_eq!(u.get("Match", "Name"), None);
         assert_eq!(u.get("Match", "PermanentMACAddress"), Some(lid.perm_mac.to_string().as_str()));
         let bad = HostTopologySpec { vlan_ids: vec![0], ..spec.clone() };
-        assert!(HostTopology::from_spec(&bad, &wid, &lid).is_err());
-        assert!(HostTopology::from_spec(&spec, &wid, &wid).is_err(), "same device twice");
+        assert!(HostTopology::from_spec(&bad).is_err());
+        let same = HostTopologySpec { lan_identity: spec.wan_identity.clone(), ..spec.clone() };
+        assert!(HostTopology::from_spec(&same).is_err(), "same device twice");
         let mut bad_id = lid.clone();
         bad_id.pci_path = "nope".into();
-        assert!(HostTopology::from_spec(&spec, &wid, &bad_id).is_err());
+        assert!(HostTopology::from_spec(&HostTopologySpec { lan_identity: Some(bad_id), ..spec.clone() }).is_err());
+        assert!(HostTopology::from_spec(&HostTopologySpec { wan_identity: None, ..spec.clone() }).is_err(), "no name-only match");
+        assert!(HostTopology::from_spec(&HostTopologySpec { lan_identity: None, ..spec.clone() }).is_err());
         let bad = HostTopologySpec { lan_nic: "enp1s0".into(), ..spec };
-        assert!(HostTopology::from_spec(&bad, &wid, &lid).is_err());
+        assert!(HostTopology::from_spec(&bad).is_err());
+        // Without a known identity the spec carries none.
+        let mut anon = t.clone();
+        anon.wan.pci_path = None;
+        assert!(anon.to_spec(None).wan_identity.is_none());
     }
 
     #[test]

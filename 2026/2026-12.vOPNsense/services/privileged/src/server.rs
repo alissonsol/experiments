@@ -87,7 +87,7 @@ impl LockClass {
             | PrivOp::InstallRelease { .. }
             | PrivOp::UninstallService { .. }
             | PrivOp::ShutdownForeignVm { .. } => LockClass::System,
-            PrivOp::ReadJournal { .. } => LockClass::None,
+            PrivOp::ReadJournal { .. } | PrivOp::HostForwardingStatus | PrivOp::FallbackVerify => LockClass::None,
         }
     }
 }
@@ -185,6 +185,9 @@ fn output_detail(out: &PrivOutput) -> String {
         PrivOutput::Done { message } => message.clone(),
         PrivOutput::Captured { capture_id, .. } => format!("captured {capture_id}"),
         PrivOutput::Journal { entries } => format!("{} entries", entries.len()),
+        PrivOutput::ForwardingStatus { .. } => "forwarding status".into(),
+        PrivOutput::FallbackChecks { report } => format!("{} checks", report.checks.len()),
+        PrivOutput::FallbackDeactivated { message, .. } => message.clone(),
     }
 }
 

@@ -454,6 +454,7 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
         filter,
         rdr,
         outbound_nat,
+        route_to: Vec::new(),
     };
     set.validate().map_err(|e| NetworkError::RuleSet(e.to_string()))?;
     Ok(set)

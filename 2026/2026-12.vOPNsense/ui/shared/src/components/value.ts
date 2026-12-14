@@ -3,9 +3,11 @@
 // "unavailable" (never 0); stale values are marked with their collection
 // time.
 import { h } from '../dom';
-import { fmtTs, UNKNOWN } from '../format';
+import { fmtAgo, fmtTs, UNKNOWN } from '../format';
 import { UNAVAILABLE_TOOLTIP } from '../i18n/en';
 import type { Tracked } from '../store/freshness';
+import type { Scope } from '../store/scope';
+import type { AppStore } from '../store/store';
 
 /** Renders formatted text, or "—" with an "unavailable" tooltip. */
 export function val(text: string | null | undefined, title?: string): HTMLSpanElement {
@@ -41,4 +43,17 @@ export function freshnessLine<T>(t: Tracked<T>, intervalLabel?: string): HTMLPar
   if (t.status === 'unavailable') parts.push(' · ', badge('unavailable', 'unavailable'));
   if (t.error) parts.push(h('span', { class: 'error-text' }, ` · ${t.error}`));
   return h('p', { class: 'freshness' }, parts);
+}
+
+/**
+ * A live "… ago" text: only this text node follows the one-second clock,
+ * so the surrounding content is not rebuilt on every tick.
+ */
+export function agoText(scope: Scope, store: AppStore, ts: number | null | undefined, fmt: (ago: string) => string = (a) => a): HTMLSpanElement {
+  const el = h('span', { class: 'ago' });
+  scope.effect(() => {
+    const ago = fmtAgo(ts, store.clock.get());
+    el.textContent = ago === null ? UNKNOWN : fmt(ago);
+  });
+  return el;
 }

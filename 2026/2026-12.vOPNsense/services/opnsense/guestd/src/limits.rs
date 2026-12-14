@@ -145,6 +145,8 @@ mod tests {
             clamav_version: "1.5".into(),
             signature_version: "27500".into(),
             mismatches: vec![],
+            provenance: Default::default(),
+            supported_formats: vec![],
         };
         fake.reply("POST", "/v1/limits/probe", 200, &serde_json::to_string(&eff).expect("json"));
         assert_eq!(f.limits().await.expect("limits"), eff);

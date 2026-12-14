@@ -15,10 +15,11 @@ import { resource } from '../../store/resource';
 import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
 import { configEditor, planView } from './page';
+import { CONFIRM } from '../../confirmations';
 import { DISCLOSURE_TEXT, FIELDS } from './sections';
 
 /** Typed confirmation of activation. */
-export const ACTIVATE_PHRASE = 'ACTIVATE';
+export const ACTIVATE_PHRASE = CONFIRM.activate;
 
 /** Kind of wizard step. */
 export type StepKind = 'runtime-root' | 'prerequisites' | 'fields' | 'ids' | 'exclusions' | 'review';

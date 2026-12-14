@@ -32,7 +32,7 @@ use vop_recovery::failclosed::all_sources;
 use vop_recovery::policy::RecoveryPhase;
 use std::collections::HashMap;
 use vop_recovery::health::{LibvirtEvent, VmRunState};
-use vop_recovery::ports::{FallbackCheck, HostForwardingStatus, PortError};
+use vop_recovery::ports::{FallbackVerifyReport, PortError, forwarding_status};
 use vop_recovery::{Action, EnrolledSet, Event, RecoveryEngine, Stamp};
 
 #[derive(Debug, Clone)]
@@ -97,10 +97,10 @@ fn err(ok: bool) -> Result<(), PortError> {
 fn result(kind: u8, ok: bool) -> ActionResult {
     match kind {
         0 => ActionResult::FallbackActivated(err(ok)),
-        1 => ActionResult::FallbackVerified(err(ok).map(|()| FallbackCheck::default())),
+        1 => ActionResult::FallbackVerified(err(ok).map(|()| FallbackVerifyReport::default())),
         2 => ActionResult::FallbackDeactivated(err(ok).map(|()| None)),
         3 => ActionResult::NftApplied { purpose: if ok { NftPurpose::BootGuard } else { NftPurpose::BridgeNormal }, result: Ok(()) },
-        4 => ActionResult::HostForwarding(Ok(HostForwardingStatus { boot_guard_loaded: ok, ..Default::default() })),
+        4 => ActionResult::HostForwarding(Ok(forwarding_status(ok, false, false))),
         5 => ActionResult::AliasUpdated { name: ALIAS_INSPECT_DOWN4.into(), result: err(ok) },
         13 => ActionResult::AliasUpdated { name: ALIAS_INSPECT_DOWN6.into(), result: err(ok) },
         14 => ActionResult::AliasUpdated { name: ALIAS_ENROLLED4.into(), result: err(ok) },

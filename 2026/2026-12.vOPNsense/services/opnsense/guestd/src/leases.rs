@@ -402,7 +402,7 @@ pub fn read_leases(cfg: &GuestdConfig, now: UtcTimestamp) -> Result<Leases, Gues
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(GuestdError::io(&d.dhcp6c_duid, e)),
     };
-    Ok(Leases { collected_at: now, dhcp4, dhcp6, static_maps, wan_client_id, wan_duid })
+    Ok(Leases { collected_at: now, dhcp4, dhcp6, static_maps, wan_client_id, wan_duid, wan_iaid_na: 0, wan_iaid_pd: 0 })
 }
 
 /// Lease change record for the stream.

@@ -9,8 +9,10 @@ use common::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use vop_contracts::privileged::{
-    AptMode, ForeignVmKind, HostTopologySpec, PrivErrorCode, PrivOp, PrivOutcome, PrivOutput, ServiceAction,
+    AptMode, ForeignVmKind, HostTopologySpec, PrivErrorCode, PrivOp, PrivOutcome, PrivOutput, REQUIRED_FALLBACK_CHECKS,
+    ServiceAction,
 };
+use vop_domain::network::{NicIdentity, NicKind};
 use vopnsense_privileged::CommandOutput;
 use vopnsense_privileged::commands::*;
 use vopnsense_privileged::server::BootGuardStatus;
@@ -22,6 +24,8 @@ fn topo() -> HostTopologySpec {
         vlan_ids: vec![20],
         lan_untagged: true,
         wan_mac: None,
+        wan_identity: None,
+        lan_identity: None,
     }
 }
 
@@ -581,27 +585,35 @@ async fn foreign_vm_graceful_only() {
     let h = Harness::new();
     let cases: Vec<(PrivOp, Vec<String>)> = vec![
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "win11".into(), uri: Some("qemu:///system".into()), owner: None },
+            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "win11".into(), uri: Some("qemu:///system".into()), owner: None, project: None },
             v(&[VIRSH, "-c", "qemu:///system", "shutdown", "--domain", "win11"]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "boxes1".into(), uri: Some("qemu:///session".into()), owner: Some("alice".into()) },
+            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "boxes1".into(), uri: Some("qemu:///session".into()), owner: Some("alice".into()), project: None },
             v(&[RUNUSER, "-u", "alice", "--", VIRSH, "-c", "qemu:///session", "shutdown", "--domain", "boxes1"]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Virtualbox, id: "vb".into(), uri: None, owner: Some("alice".into()) },
+            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Virtualbox, id: "vb".into(), uri: None, owner: Some("alice".into()), project: None },
             v(&[RUNUSER, "-u", "alice", "--", VBOXMANAGE, "controlvm", "vb", "acpipowerbutton"]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Vmware, id: "/home/alice/vm/x.vmx".into(), uri: None, owner: Some("root".into()) },
+            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Vmware, id: "/home/alice/vm/x.vmx".into(), uri: None, owner: Some("root".into()), project: None },
             v(&[VMRUN, "-T", "ws", "stop", "/home/alice/vm/x.vmx", "soft"]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "vm1".into(), uri: None, owner: None },
+            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "vm1".into(), uri: None, owner: None, project: None },
             v(&[LXC, "stop", "vm1"]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Multipass, id: "mp".into(), uri: None, owner: None },
+            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "ci-runner".into(), uri: None, owner: None, project: Some("ci".into()) },
+            v(&[LXC, "stop", "--project", "ci", "ci-runner"]),
+        ),
+        (
+            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Incus, id: "win".into(), uri: None, owner: None, project: Some("default".into()) },
+            v(&[INCUS, "stop", "--project", "default", "win"]),
+        ),
+        (
+            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Multipass, id: "mp".into(), uri: None, owner: None, project: None },
             v(&[MULTIPASS, "stop", "mp"]),
         ),
     ];
@@ -618,17 +630,19 @@ async fn foreign_vm_graceful_only() {
     );
     // invalid: option injection, missing owner for session, unknown user
     for op in [
-        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "--force".into(), uri: None, owner: None },
-        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "x".into(), uri: Some("qemu:///session".into()), owner: None },
-        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Virtualbox, id: "x".into(), uri: None, owner: Some("mallory".into()) },
-        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "x".into(), uri: Some("qemu+ssh://h/system".into()), owner: None },
+        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "--force".into(), uri: None, owner: None, project: None },
+        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "x".into(), uri: Some("qemu:///session".into()), owner: None, project: None },
+        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Virtualbox, id: "x".into(), uri: None, owner: Some("mallory".into()), project: None },
+        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "x".into(), uri: Some("qemu+ssh://h/system".into()), owner: None, project: None },
+        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Incus, id: "x".into(), uri: None, owner: None, project: Some("--force".into()) },
+        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Multipass, id: "x".into(), uri: None, owner: None, project: Some("p".into()) },
     ] {
         let r = h.approved(op).await;
         assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
     }
     // a VM shutdown without its own approval is refused
     let r = h
-        .unapproved(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "vm1".into(), uri: None, owner: None })
+        .unapproved(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "vm1".into(), uri: None, owner: None, project: None })
         .await;
     assert_eq!(err_code(&r), PrivErrorCode::ApprovalInvalid);
 }
@@ -746,4 +760,72 @@ async fn read_journal_returns_entries() {
         .unapproved(PrivOp::ReadJournal { since: Some(vop_domain::units::UtcTimestamp::from_millis(NOW_MS + 1)) })
         .await;
     assert!(matches!(r.outcome, PrivOutcome::Ok { output: PrivOutput::Journal { entries } } if entries.is_empty()));
+}
+
+fn nic(pci: &str, mac: &str, name: &str) -> NicIdentity {
+    NicIdentity { pci_path: pci.into(), perm_mac: mac.parse().expect("mac"), name: name.into(), kind: NicKind::Ethernet }
+}
+
+#[tokio::test]
+async fn topology_identities_are_verified_and_matched() {
+    let h = Harness::new();
+    let spec = HostTopologySpec {
+        wan_identity: Some(nic("0000:01:00.0", "00:11:22:33:44:01", "enp1s0")),
+        lan_identity: Some(nic("0000:02:00.0", "00:11:22:33:44:02", "enp2s0")),
+        ..topo()
+    };
+    // the LAN NIC name now belongs to another device: refused, nothing written
+    h.exec.on(&[UDEVADM, "info", "--query=property", "/sys/class/net/enp1s0"], CommandOutput::ok("ID_PATH=pci-0000:01:00.0\n"));
+    h.exec.once(&[UDEVADM, "info", "--query=property", "/sys/class/net/enp2s0"], CommandOutput::ok("ID_PATH=pci-0000:03:00.0\n"));
+    h.exec.on(&[UDEVADM, "info", "--query=property", "/sys/class/net/enp2s0"], CommandOutput::ok("ID_PATH=pci-0000:02:00.0\n"));
+    h.exec.on(
+        &[IP, "-j", "link", "show", "dev", "enp1s0"],
+        CommandOutput::ok(r#"[{"ifname":"enp1s0","address":"00:11:22:33:44:01","master":"br-wan"}]"#),
+    );
+    h.exec.on(
+        &[IP, "-j", "link", "show", "dev", "enp2s0"],
+        CommandOutput::ok(r#"[{"ifname":"enp2s0","address":"02:aa:00:00:00:02","permaddr":"00:11:22:33:44:02","master":"br-lan"}]"#),
+    );
+    let r = h.approved(PrivOp::ApplyHostTopology { spec: spec.clone() }).await;
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
+    assert!(err_message(&r).contains("enp2s0 is not the selected NIC"), "{r:?}");
+    let nd = h.root().join("etc/systemd/network");
+    assert!(!nd.join("00-vopnsense-port-enp2s0.network").exists());
+    // the right devices: applied, port files matched by identity too
+    let r = h.approved(PrivOp::ApplyHostTopology { spec }).await;
+    assert!(ok_message(&r).starts_with("host topology applied"), "{r:?}");
+    let lan = fs::read_to_string(nd.join("00-vopnsense-port-enp2s0.network")).expect("lan port");
+    assert!(lan.contains("Name=enp2s0\nPath=pci-0000:02:00.0\nPermanentMACAddress=00:11:22:33:44:02\n"), "{lan}");
+    // a wrong permanent MAC is refused as well
+    let other = HostTopologySpec { wan_identity: Some(nic("0000:01:00.0", "00:11:22:33:44:09", "enp1s0")), ..topo() };
+    let r = h.approved(PrivOp::ApplyHostTopology { spec: other }).await;
+    assert!(err_message(&r).contains("enp1s0 is not the selected NIC"), "{r:?}");
+}
+
+#[tokio::test]
+async fn status_queries_without_fallback() {
+    let h = Harness::new();
+    h.exec.on(&[NFT, "list", "table", "inet"], CommandOutput::fail(1, "No such file or directory"));
+    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"], CommandOutput::ok("1\n"));
+    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv6/conf/all/forwarding"], CommandOutput::ok("0\n"));
+    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv4/conf/br-wan/forwarding"], CommandOutput::ok("0\n"));
+    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv4/conf/br-lan/forwarding"], CommandOutput::ok("0\n"));
+    // read-only: no approval needed
+    let r = h.unapproved(PrivOp::HostForwardingStatus).await;
+    let PrivOutcome::Ok { output: PrivOutput::ForwardingStatus { status } } = &r.outcome else { panic!("{r:?}") };
+    assert!(status.boot_guard_loaded && status.bridge_table_loaded && !status.fallback_loaded);
+    assert_eq!(status.forwarding.len(), 4, "absent per-interface keys are left out: {:?}", status.forwarding);
+    assert!(!status.forwarding_unknown());
+    assert!(status.forwarding_disabled(), "ip_forward=1 but the bridges do not forward");
+    assert!(h.argvs().contains(&v(&[NFT, "list", "table", "bridge", "vopnsense_boot_guard"])));
+
+    let r = h.unapproved(PrivOp::FallbackVerify).await;
+    let PrivOutcome::Ok { output: PrivOutput::FallbackChecks { report } } = &r.outcome else { panic!("{r:?}") };
+    assert_eq!(report.checks.len(), REQUIRED_FALLBACK_CHECKS.len());
+    assert!(report.checks.iter().all(|c| !c.passed && c.detail == "fallback is not active"));
+    assert!(!report.passed());
+
+    let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
+    assert_eq!(ok_message(&r), "fallback not active");
+    assert_eq!(deactivated_leases(&r), None);
 }

@@ -40,7 +40,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use vop_contracts::guest::{
-    AliasUpdate, CachePurgeAll, CacheRemove, Checkpoint, ConfigApply, EnrollPageUpdate, Leases, ProbeArm, paths,
+    AliasUpdate, CacheAdmission, CachePurgeRequest, CacheRemove, Checkpoint, ConfigApply, EnrollPageUpdate,
+    GuestFileWriteRequest, Leases, PfKillStates, ProbeArm, paths,
 };
 
 /// TLS handshake timeout.
@@ -144,9 +145,27 @@ async fn cache_inventory(
     Ok(Json(g.cache.page(q.get("cursor").map(String::as_str)).await?))
 }
 
-async fn cache_purge(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<crate::cache_inventory::PurgeResult> {
-    let req: CachePurgeAll = parse_json(&body)?;
-    Ok(Json(g.cache.purge_all(&req).await?))
+async fn cache_purge(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<vop_contracts::guest::CachePurgeResult> {
+    let req: CachePurgeRequest = parse_json(&body)?;
+    Ok(Json(g.cache.purge(&req).await?))
+}
+
+async fn cache_admission(
+    State(g): State<Arc<Guestd>>,
+    body: Bytes,
+) -> ApiResult<vop_contracts::guest::CacheAdmissionStatus> {
+    let req: CacheAdmission = parse_json(&body)?;
+    Ok(Json(g.admission.set(&req).await?))
+}
+
+async fn files_write(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<vop_contracts::guest::GuestFileWriteResult> {
+    let req: GuestFileWriteRequest = parse_json(&body)?;
+    Ok(Json(g.files.write(&req).await?))
+}
+
+async fn pf_kill_states(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<vop_contracts::guest::PfKillStatesResult> {
+    let req: PfKillStates = parse_json(&body)?;
+    Ok(Json(g.tables.kill_states_checked(&req).await?))
 }
 
 async fn cache_remove(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<crate::cache_inventory::RemoveResult> {
@@ -217,6 +236,9 @@ pub fn router(g: Arc<Guestd>) -> Router {
         .route(paths::CACHE_INVENTORY, get(cache_inventory))
         .route(paths::CACHE_PURGE, post(cache_purge))
         .route(paths::CACHE_REMOVE, post(cache_remove))
+        .route(paths::CACHE_ADMISSION, post(cache_admission))
+        .route(paths::FILES, post(files_write))
+        .route(paths::PF_KILL_STATES, post(pf_kill_states))
         .route(paths::QUARANTINE, get(quarantine_list))
         .route(paths::QUARANTINE_REINSPECT, post(quarantine_reinspect))
         .route(paths::QUARANTINE_ITEM, axum::routing::delete(quarantine_delete))
@@ -397,7 +419,30 @@ mod tests {
         let (s, _) = call(a, "POST", "/v1/cache/remove", r#"{"keys":["abc"]}"#).await;
         assert_eq!(s, 200);
         let (s, _) = call(a, "POST", "/v1/cache/purge", r#"{"confirm":false}"#).await;
+        assert_eq!(s, 422, "legacy body, not confirmed");
+        let (s, _) = call(a, "POST", "/v1/cache/purge", r#"{"kind":"bogus"}"#).await;
         assert_eq!(s, 400);
+        e.runner.on(&["/usr/local/bin/squidclient", "-h", "127.0.0.1", "-p", "3128", "-m", "PURGE"], CmdOutput::ok("HTTP/1.1 404 Not Found\r\n\r\n"));
+        let (s, b) = call(a, "POST", "/v1/cache/purge", r#"{"kind":"targets","targets":[{"method":"GET","url":"http://h.example/a"}]}"#).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"kind\":\"not_found\"") && b.contains("\"all\":false"), "{b}");
+
+        let (s, b) = call(a, "POST", "/v1/cache/admission", r#"{"state":"allow","since":5}"#).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"changed\":true"), "{b}");
+
+        let file = vop_contracts::guest::GuestFileWrite::new(vop_contracts::guest::GuestFileTarget::UnboundOverrides, "server:\n");
+        let req = vop_contracts::guest::GuestFileWriteRequest { files: vec![file], reloads: vec![] };
+        let (s, b) = call(a, "POST", "/v1/files", &serde_json::to_string(&req).expect("json")).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"applied\":true"), "{b}");
+        let (s, _) = call(a, "POST", "/v1/files", r#"{"files":[{"target":"etc_passwd","content":"","mode":420,"sha256":""}]}"#).await;
+        assert_eq!(s, 400);
+
+        let (s, b) = call(a, "POST", "/v1/pf/kill-states", r#"{"addrs":["192.168.1.10/32"]}"#).await;
+        assert_eq!(s, 200, "{b}");
+        let (s, _) = call(a, "POST", "/v1/pf/kill-states", r#"{"addrs":["0.0.0.0/0"]}"#).await;
+        assert_eq!(s, 422);
 
         let (s, _) = call(a, "GET", "/v1/quarantine", "").await;
         assert_eq!(s, 503);

@@ -242,7 +242,32 @@ pub enum InspectionOutcome {
     NotApplicable,
 }
 
+/// Reason text of [`InspectionOutcome::no_recorded_verdict`].
+pub const NO_RECORDED_VERDICT: &str = "no recorded verdict";
+
 impl InspectionOutcome {
+    /// The outcome of an object (e.g. a cache resident) for which no
+    /// verdict was recorded. It is represented as
+    /// [`InspectionOutcome::Uninspectable`] with the reason
+    /// [`NO_RECORDED_VERDICT`] rather than a separate variant: an object
+    /// without a verdict must be treated exactly like an uninspectable one
+    /// (never reusable under mandatory scope, SEC-005), and a new variant
+    /// would change the closed outcome set shared by security events,
+    /// proxy transactions and both GUIs. `detail` is appended in
+    /// parentheses when given.
+    pub fn no_recorded_verdict(detail: Option<&str>) -> Self {
+        let reason = match detail {
+            Some(d) if !d.is_empty() => format!("{NO_RECORDED_VERDICT} ({d})"),
+            _ => NO_RECORDED_VERDICT.to_owned(),
+        };
+        InspectionOutcome::Uninspectable { reason }
+    }
+
+    /// True for outcomes built by [`InspectionOutcome::no_recorded_verdict`].
+    pub fn is_no_recorded_verdict(&self) -> bool {
+        matches!(self, InspectionOutcome::Uninspectable { reason } if reason.starts_with(NO_RECORDED_VERDICT))
+    }
+
     /// True if delivery must not complete under mandatory inspection scope
     /// (SEC-005: uninspectable and scan errors block).
     pub fn blocks_mandatory_delivery(&self) -> bool {
@@ -435,6 +460,19 @@ pub(crate) mod tests {
             let v = serde_json::to_value(o).expect("ser");
             assert_eq!(v["kind"], o.kind_name());
         }
+    }
+
+    #[test]
+    fn no_recorded_verdict_is_uninspectable() {
+        let o = InspectionOutcome::no_recorded_verdict(None);
+        assert_eq!(o, InspectionOutcome::Uninspectable { reason: NO_RECORDED_VERDICT.into() });
+        assert!(o.is_no_recorded_verdict() && o.blocks_mandatory_delivery());
+        let d = InspectionOutcome::no_recorded_verdict(Some("unavailable"));
+        assert_eq!(d, InspectionOutcome::Uninspectable { reason: "no recorded verdict (unavailable)".into() });
+        assert!(d.is_no_recorded_verdict());
+        assert_eq!(InspectionOutcome::no_recorded_verdict(Some("")), o);
+        assert!(!InspectionOutcome::Uninspectable { reason: "zstd".into() }.is_no_recorded_verdict());
+        assert!(!InspectionOutcome::Clean.is_no_recorded_verdict());
     }
 
     #[test]

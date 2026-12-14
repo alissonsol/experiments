@@ -1,0 +1,137 @@
+//! Requirements: CFG-001, CFG-002, DAT-003
+//!
+//! Configuration transaction endpoints (design 20.2 `/config/*`): the
+//! applied configuration, revisions, drafts (create, patch, validate,
+//! plan, approve, apply, discard), import and plain export. The protected
+//! export (`POST /config/export`) belongs to the configuration & security
+//! area.
+
+use super::extract::{Json, Operator, Path, Query};
+use super::{accepted, ack};
+use crate::app::AppState;
+use crate::error::ApiResult;
+use axum::Router;
+use axum::extract::State;
+use axum::http::HeaderValue;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use vop_contracts::api::{
+    ApplyDraft, ApproveDraft, ConfigFormat, ConfigView, CreateDraft, DraftView, ExportConfigQuery,
+    ImportConfig, PatchDraft, Plan, RevisionList, ValidationReport, paths,
+};
+use vop_domain::ids::RevisionId;
+
+/// Configuration routes.
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(paths::CONFIG, get(view))
+        .route(paths::CONFIG_REVISIONS, get(revisions))
+        .route(paths::CONFIG_DRAFTS, post(create))
+        .route(paths::CONFIG_DRAFT, patch(patch_draft).get(draft))
+        .route(paths::CONFIG_DRAFT_VALIDATE, post(validate))
+        .route(paths::CONFIG_DRAFT_PLAN, post(plan))
+        .route(paths::CONFIG_DRAFT_APPROVE, post(approve))
+        .route(paths::CONFIG_DRAFT_APPLY, post(apply))
+        .route(paths::CONFIG_DRAFT_DISCARD, post(discard))
+        .route(paths::CONFIG_IMPORT, post(import))
+        .route(paths::CONFIG_EXPORT, get(export))
+}
+
+async fn view(State(ctx): State<AppState>) -> ApiResult<axum::Json<ConfigView>> {
+    Ok(axum::Json(ctx.config_txn.view()?))
+}
+
+async fn revisions(State(ctx): State<AppState>) -> ApiResult<axum::Json<RevisionList>> {
+    Ok(axum::Json(ctx.config_txn.revisions()?))
+}
+
+async fn draft(
+    State(ctx): State<AppState>,
+    Path(id): Path<RevisionId>,
+) -> ApiResult<axum::Json<DraftView>> {
+    Ok(axum::Json(ctx.config_txn.draft(id)?))
+}
+
+async fn create(
+    State(ctx): State<AppState>,
+    op: Operator,
+    Json(req): Json<CreateDraft>,
+) -> ApiResult<axum::Json<DraftView>> {
+    Ok(axum::Json(ctx.config_txn.create_draft(&op.actor, req)?))
+}
+
+async fn patch_draft(
+    State(ctx): State<AppState>,
+    op: Operator,
+    Path(id): Path<RevisionId>,
+    Json(req): Json<PatchDraft>,
+) -> ApiResult<axum::Json<DraftView>> {
+    Ok(axum::Json(ctx.config_txn.patch_draft(&op.actor, id, req)?))
+}
+
+async fn validate(
+    State(ctx): State<AppState>,
+    Path(id): Path<RevisionId>,
+) -> ApiResult<axum::Json<ValidationReport>> {
+    Ok(axum::Json(ctx.config_txn.validate(id)?))
+}
+
+async fn plan(
+    State(ctx): State<AppState>,
+    Path(id): Path<RevisionId>,
+) -> ApiResult<axum::Json<Plan>> {
+    Ok(axum::Json(ctx.config_txn.plan(id).await?))
+}
+
+async fn approve(
+    State(ctx): State<AppState>,
+    op: Operator,
+    Path(id): Path<RevisionId>,
+    Json(req): Json<ApproveDraft>,
+) -> ApiResult<Response> {
+    ctx.config_txn.approve(&op.actor, id, &req)?;
+    Ok(ack())
+}
+
+async fn apply(
+    State(ctx): State<AppState>,
+    op: Operator,
+    Path(id): Path<RevisionId>,
+    Json(req): Json<ApplyDraft>,
+) -> ApiResult<Response> {
+    let opid = ctx.config_txn.apply(&op.actor, op.origin, id, &req).await?;
+    Ok(accepted(opid))
+}
+
+async fn discard(State(ctx): State<AppState>, Path(id): Path<RevisionId>) -> ApiResult<Response> {
+    ctx.config_txn.discard(id)?;
+    Ok(ack())
+}
+
+async fn import(
+    State(ctx): State<AppState>,
+    op: Operator,
+    Json(req): Json<ImportConfig>,
+) -> ApiResult<axum::Json<DraftView>> {
+    Ok(axum::Json(ctx.config_txn.import(&op.actor, &req)?))
+}
+
+async fn export(
+    State(ctx): State<AppState>,
+    Query(q): Query<ExportConfigQuery>,
+) -> ApiResult<Response> {
+    let format = q.format.unwrap_or(ConfigFormat::Toml);
+    let text = ctx.config_txn.export(format)?;
+    let (ctype, name) = match format {
+        ConfigFormat::Toml => ("application/toml", "vopnsense-config.toml"),
+        ConfigFormat::Json => ("application/json", "vopnsense-config.json"),
+    };
+    let mut resp = text.into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok(resp)
+}

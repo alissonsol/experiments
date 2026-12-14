@@ -30,8 +30,9 @@ pub struct InterfaceSections {
     pub interfaces: Vec<(String, El)>,
     /// `<vlans>`.
     pub vlans: El,
-    /// `(xpath, element)` for `gateways`, `ppps`, `staticroutes` when needed.
-    pub extra: Vec<(String, El)>,
+    /// `(xpath, element)` for `gateways`, `ppps` and `staticroutes`, in
+    /// that order; always present (an empty element when unused).
+    pub routing: Vec<(String, El)>,
     /// Interface keys of the previous map that no longer exist (removed
     /// VLANs), in key order.
     pub removed: Vec<String>,
@@ -246,7 +247,7 @@ pub fn render(ctx: &RenderContext<'_>) -> Result<InterfaceSections, RenderError>
     // Next hops of the policy-routing rules (`route-to (lo0 ::1)`), one
     // item per distinct (interface, address); never monitored.
     let mut hops: Vec<(&str, IpAddr)> = Vec::new();
-    for r in ctx.route_to {
+    for r in &ctx.rules.route_to {
         if !hops.contains(&(r.gateway_interface.as_str(), r.gateway)) {
             hops.push((r.gateway_interface.as_str(), r.gateway));
         }
@@ -256,18 +257,16 @@ pub fn render(ctx: &RenderContext<'_>) -> Result<InterfaceSections, RenderError>
         let proto = if addr.is_ipv4() { "inet" } else { "inet6" };
         gateways.push(gateway(&name, iface, &addr, proto, false).text("monitor_disable", "1"));
     }
-    let mut extra = Vec::new();
-    if !gateways.is_empty() {
-        extra.push(("gateways".to_owned(), El::new("gateways").children(gateways)));
-    }
-    if let Some(p) = ppps {
-        extra.push(("ppps".to_owned(), p));
-    }
-    if !routes.is_empty() {
-        extra.push(("staticroutes".to_owned(), El::new("staticroutes").attr("version", "1.0.0").children(routes)));
-    }
+    // Always rendered, empty when unused: a runtime apply then also clears
+    // a guest section that is no longer needed (PPPoE switched off, last
+    // static route or route-to hop removed).
+    let routing = vec![
+        ("gateways".to_owned(), El::new("gateways").children(gateways)),
+        ("ppps".to_owned(), ppps.unwrap_or_else(|| El::new("ppps"))),
+        ("staticroutes".to_owned(), El::new("staticroutes").attr("version", "1.0.0").children(routes)),
+    ];
     let removed = removed_keys(ctx);
-    Ok(InterfaceSections { interfaces, vlans, extra, removed })
+    Ok(InterfaceSections { interfaces, vlans, routing, removed })
 }
 
 /// Keys of `ctx.previous_map` VLAN interfaces that the current map no
@@ -317,7 +316,7 @@ mod tests {
             out.push_str(&e.render());
         }
         out.push_str(&s.vlans.render());
-        for (_, e) in &s.extra {
+        for (_, e) in &s.routing {
             out.push_str(&e.render());
         }
         out
@@ -344,7 +343,30 @@ mod tests {
         assert_eq!(opt3.text_at("ipaddrv6"), Some("2001:db8:30::1"));
         let mgmt = parse(&s.interfaces[2].1.render(), false).expect("mgmt");
         assert_eq!(mgmt.text_at("ipaddrv6"), Some("fd00:abcd::2"));
-        assert_eq!(s.extra.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), vec!["gateways", "staticroutes"]);
+        assert_eq!(s.routing.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), vec!["gateways", "ppps", "staticroutes"]);
+        assert_eq!(s.routing[1].1.render().trim(), "<ppps/>", "no PPPoE: empty section clears the guest copy");
+    }
+
+    /// Every item of the routing sections carries a `vop:` descr, so the
+    /// guest can merge them item by item (only `vop:` items replaced or
+    /// removed, operator items kept; design 11.4 step 3).
+    #[test]
+    fn routing_items_are_vop_tagged() {
+        let mut f = Fixture::new();
+        f.cfg.wan.mode4 = WanMode::Pppoe { user: "u".into(), secret: SecretRef::new("wan-pppoe"), service: None };
+        f.cfg.wan.custom_dhcp_options.clear();
+        let s = render_all(&f).expect("render");
+        let mut items = 0;
+        for (path, el) in &s.routing {
+            for item in &el.children {
+                let descr = item.text_at("descr").unwrap_or_default();
+                assert!(descr.starts_with("vop:"), "{path}/{}: {descr}", item.name);
+                items += 1;
+            }
+        }
+        let names: std::collections::BTreeSet<_> = s.routing.iter().flat_map(|(_, e)| e.children.iter().map(|c| c.name.as_str())).collect();
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["gateway_item", "ppp", "route"]);
+        assert!(items >= 3);
     }
 
     #[test]
@@ -356,7 +378,7 @@ mod tests {
         f.cfg.lan.untagged.as_mut().expect("lan").static_routes.clear();
         let s = render_all(&f).expect("render");
         golden("wan_pppoe.xml", &joined(&s));
-        let ppps = s.extra.iter().find(|(p, _)| p == "ppps").expect("ppps");
+        let ppps = s.routing.iter().find(|(p, _)| p == "ppps").expect("ppps");
         let p = parse(&ppps.1.render(), false).expect("ppps");
         assert_eq!(p.text_at("ppp/ports"), Some("vtnet0_vlan7"));
         assert_eq!(p.text_at("ppp/password"), Some("cHBwb2UtcGFzcw=="));

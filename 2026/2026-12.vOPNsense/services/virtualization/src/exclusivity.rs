@@ -83,6 +83,7 @@ impl ForeignVm {
             ForeignVmKind::Vmware => "VMware",
             ForeignVmKind::Lxd => "LXD/Incus",
             ForeignVmKind::Multipass => "Multipass",
+            ForeignVmKind::Incus => "Incus",
         }
     }
 
@@ -93,6 +94,7 @@ impl ForeignVm {
             id: self.id.clone(),
             uri: self.uri.clone(),
             owner: self.owner.clone(),
+            project: None,
         }
     }
 

@@ -3,7 +3,8 @@
 //! `vop-icapd` binary (rc.d `vop_icapd` in the OPNsense guest): loads
 //! `/usr/local/vopnsense/etc/icapd.toml`, opens the tap device (or a pcap
 //! file for diagnostics), connects the Squid purger and the clamd scanner
-//! and serves ICAP until SIGTERM/SIGINT.
+//! and serves ICAP until SIGTERM/SIGINT. SIGHUP re-reads the state files
+//! (drop policy, verdict versions, probe arms, probe key, CA fingerprint).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -53,10 +54,19 @@ async fn run(cfg: IcapdConfig) -> Result<(), String> {
         events: None,
     };
     let running = start(cfg, adapters).await.map_err(|e| e.to_string())?;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
+    loop {
+        tokio::select! {
+            _ = term.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
+            // SIGHUP (rc.d `reload`): re-read the state files; the result
+            // is logged by the engine.
+            _ = hup.recv() => {
+                running.engine.reload_files();
+            }
+        }
     }
     tracing::info!("shutting down");
     running.shutdown().await;

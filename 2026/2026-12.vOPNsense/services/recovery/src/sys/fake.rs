@@ -6,15 +6,15 @@
 
 use crate::events::RecoveryEvent;
 use crate::ports::{
-    EventSink, FallbackCheck, GuestPort, HostForwardingStatus, PortError, PrivilegedPort,
-    RestartLimiter, RestartPermit, VmPort,
+    EventSink, FallbackVerifyReport, GuestPort, HostForwardingStatus, PortError, PrivilegedPort,
+    RestartLimiter, RestartPermit, VmPort, fallback_report, forwarding_status,
 };
 use crate::timing::FailureEventRecord;
 use async_trait::async_trait;
 use ipnet::IpNet;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
-use vop_contracts::guest::{AliasUpdate, Leases};
+use vop_contracts::guest::{AliasUpdate, Leases, PfKillStates};
 use vop_domain::UtcTimestamp;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -30,14 +30,16 @@ pub struct FakeState {
     pub failing: HashSet<String>,
     /// Host forwarding state returned by the privileged fake.
     pub forwarding: HostForwardingStatus,
-    /// Fallback check returned by the privileged fake.
-    pub fallback_check: FallbackCheck,
+    /// Fallback report returned by the privileged fake.
+    pub fallback_check: FallbackVerifyReport,
     /// Leases returned by `fallback_deactivate`.
     pub fallback_leases: Option<Leases>,
     /// Routing verification answer.
     pub routing_ok: bool,
     /// Alias updates received.
     pub aliases: Vec<AliasUpdate>,
+    /// Sources whose states were killed.
+    pub killed: Vec<IpNet>,
     /// Events emitted.
     pub events: Vec<RecoveryEvent>,
     /// Failure records persisted.
@@ -70,14 +72,8 @@ impl FakePorts {
     /// fallback checks pass, routing verifies, 3 restarts allowed.
     pub fn new() -> Self {
         let st = FakeState {
-            forwarding: HostForwardingStatus { boot_guard_loaded: true, bridge_forwarding_enabled: false, fallback_loaded: false },
-            fallback_check: FallbackCheck {
-                wan_address: true,
-                upstream_gateway: true,
-                lan_addresses: true,
-                dnsmasq_running: true,
-                detail: String::new(),
-            },
+            forwarding: forwarding_status(true, false, false),
+            fallback_check: fallback_report(true, ""),
             routing_ok: true,
             restart_budget: 3,
             ..FakeState::default()
@@ -131,7 +127,7 @@ impl PrivilegedPort for FakePorts {
     async fn fallback_activate(&self, profile_id: &str) -> Result<(), PortError> {
         self.call("priv.fallback_activate", profile_id.to_owned())
     }
-    async fn fallback_verify(&self) -> Result<FallbackCheck, PortError> {
+    async fn fallback_verify(&self) -> Result<FallbackVerifyReport, PortError> {
         self.call("priv.fallback_verify", String::new())?;
         Ok(lock(&self.state).fallback_check.clone())
     }
@@ -144,7 +140,7 @@ impl PrivilegedPort for FakePorts {
     }
     async fn host_forwarding_status(&self) -> Result<HostForwardingStatus, PortError> {
         self.call("priv.host_forwarding_status", String::new())?;
-        Ok(lock(&self.state).forwarding)
+        Ok(lock(&self.state).forwarding.clone())
     }
 }
 
@@ -155,8 +151,10 @@ impl GuestPort for FakePorts {
         lock(&self.state).aliases.push(update.clone());
         Ok(())
     }
-    async fn kill_states(&self, sources: &[IpNet]) -> Result<(), PortError> {
-        self.call("guest.kill_states", sources.len().to_string())
+    async fn kill_states(&self, request: &PfKillStates) -> Result<u64, PortError> {
+        self.call("guest.kill_states", request.addrs.len().to_string())?;
+        lock(&self.state).killed.extend(request.addrs.iter().copied());
+        Ok(request.addrs.len() as u64)
     }
     async fn import_leases(&self, leases: &Leases) -> Result<(), PortError> {
         self.call("guest.import_leases", leases.dhcp4.len().to_string())

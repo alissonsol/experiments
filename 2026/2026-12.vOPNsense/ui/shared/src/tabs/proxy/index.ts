@@ -7,6 +7,7 @@ import { actionButton } from '../../components/action';
 import { confirmDialog, formDialog } from '../../components/dialog';
 import { exportDataset } from '../../components/exporter';
 import { DataTable } from '../../components/table';
+import { timeFilter } from '../../components/timeFilter';
 import { badge, val } from '../../components/value';
 import { h } from '../../dom';
 import { fmtBytes, fmtCount, fmtTs, humanize } from '../../format';
@@ -19,6 +20,7 @@ import type {
   Freshness,
   ProxyResult,
   ProxyTransaction,
+  ProxyTransactionQuery,
   QuarantineItem,
   TrafficCounters,
 } from '../../generated/index';
@@ -317,14 +319,23 @@ export function resultCounts(txs: readonly ProxyTransaction[]): Map<ProxyResult,
 }
 
 function transactions(ctx: ViewContext): HTMLElement {
-  const page = resource(ctx.scope, ctx.store, () => ctx.api.proxyTransactions({ limit: 1000 }), { topics: ['proxy'] });
+  const query = signal<Partial<ProxyTransactionQuery>>({ limit: 1000 });
+  const page = resource(ctx.scope, ctx.store, () => ctx.api.proxyTransactions(query.peek()), { topics: ['proxy'] });
+  const setWindow = (patch: Partial<ProxyTransactionQuery>): void => {
+    query.set({ ...query.peek(), ...patch });
+    void page.reload();
+  };
+  const inWindow = (t: ProxyTransaction): boolean => {
+    const { from, to } = query.peek();
+    return (from === null || from === undefined || t.ts >= from) && (to === null || to === undefined || t.ts <= to);
+  };
   const rows = signal<readonly ProxyTransaction[]>([]);
   const table = new DataTable<ProxyTransaction>({
     label: 'Proxy transactions',
     rowKey: (t) => t.txid,
     initialSort: { id: 'ts', dir: 'desc' },
     notify: ctx.notify,
-    exporter: (format) => exportDataset(ctx.api, 'proxy_transactions', format, { save: ctx.save }),
+    exporter: (format) => exportDataset(ctx.api, 'proxy_transactions', format, { from: query.peek().from ?? null, to: query.peek().to ?? null, save: ctx.save }),
     columns: [
       { id: 'ts', label: 'Time', value: (t) => t.ts, render: (t) => val(fmtTs(t.ts)) },
       { id: 'client', label: 'Client', value: (t) => t.client_id ?? t.client_addr },
@@ -342,7 +353,8 @@ function transactions(ctx: ViewContext): HTMLElement {
   ctx.scope.effect(() => {
     const loadedTx = page.state.get().value?.transactions ?? [];
     const ids = new Set(loadedTx.map((t) => t.txid));
-    const all = [...ctx.store.proxyTx.get().filter((t) => !ids.has(t.txid)), ...loadedTx];
+    query.get();
+    const all = [...ctx.store.proxyTx.get().filter((t) => !ids.has(t.txid) && inWindow(t)), ...loadedTx];
     rows.set(all);
     table.setRows(all);
   });
@@ -350,6 +362,7 @@ function transactions(ctx: ViewContext): HTMLElement {
     'div',
     null,
     h('h1', null, 'Transactions'),
+    h('div', { class: 'filters' }, timeFilter('From (UTC)', (from) => setWindow({ from })), timeFilter('To (UTC)', (to) => setWindow({ to }))),
     reactive(ctx.scope, () => {
       const counts = resultCounts(rows.get());
       const eligible = [...counts.values()].reduce((a, b) => a + b, 0);

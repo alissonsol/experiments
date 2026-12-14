@@ -20,10 +20,12 @@
 //! when `%SRC` lies inside an entry of the snapshot table `vop_admission`,
 //! and the cache include uses `store_miss deny !vop_admission`. Admission
 //! is therefore **off** until the controller enables it with
-//! `PUT /v1/aliases/vop_admission` and entries `["0.0.0.0/0", "::/0"]`
-//! (`persist: true`, so it survives a guestd restart); sending empty
-//! entries stops admission again. No snapshot, or no `vop_admission` table
-//! in it, means no admission (fail-safe).
+//! `POST /v1/cache/admission {"state":"allow"}` (`crate::cache_admission`;
+//! it sets the snapshot table to `["0.0.0.0/0", "::/0"]` and persists it,
+//! so it survives a guestd restart); `{"state":"stop"}` empties the table.
+//! `PUT /v1/aliases/vop_admission` remains possible for narrower entries.
+//! No snapshot, or no `vop_admission` table in it, means no admission
+//! (fail-safe).
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,7 @@ use std::io::{BufRead, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+use vop_contracts::names::{VOP_ENROLLED4, VOP_ENROLLED6};
 use vop_domain::units::UtcTimestamp;
 
 /// Snapshot format version.
@@ -39,8 +42,11 @@ pub const SNAPSHOT_VERSION: u32 = 1;
 /// How often the helper checks the snapshot for changes.
 pub const RELOAD_CHECK: Duration = Duration::from_secs(1);
 
+/// Snapshot table answered by the `vop_admission` helper (cache admission,
+/// design 18.1; set through `POST /v1/cache/admission`).
+pub const ADMISSION_TABLE: &str = "vop_admission";
 /// Tables that exist only in the snapshot (no pf table).
-pub const ACL_ONLY_TABLES: [&str; 1] = ["vop_admission"];
+pub const ACL_ONLY_TABLES: [&str; 1] = [ADMISSION_TABLE];
 
 /// Live pf table snapshot shared with the helper.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -68,7 +74,7 @@ impl AclSnapshot {
 /// prefix may be omitted (`aclhelper enrolled` in the Squid include).
 pub fn helper_tables(name: &str) -> Result<Vec<String>, String> {
     match name {
-        "vop_enrolled" | "enrolled" => Ok(vec!["vop_enrolled4".into(), "vop_enrolled6".into()]),
+        "vop_enrolled" | "enrolled" => Ok(vec![VOP_ENROLLED4.into(), VOP_ENROLLED6.into()]),
         n if vop_contracts::guest::validate_alias_name(n).is_ok() => Ok(vec![n.to_owned()]),
         n if vop_contracts::guest::validate_alias_name(&format!("vop_{n}")).is_ok() => Ok(vec![format!("vop_{n}")]),
         n => Err(format!("unknown helper {n:?}")),
@@ -101,6 +107,38 @@ pub struct AclRequest {
     pub channel: Option<String>,
     /// First argument (`%SRC`), decoded.
     pub src: Option<String>,
+}
+
+/// Snapshot the helper reads when no `--snapshot` is given:
+/// `<run_dir>/acl-tables.json` from `config`. Squid runs the helper as user
+/// `squid`, which cannot read the root-only `guestd.toml`; an unreadable
+/// or absent file therefore means the default run directory. A readable
+/// but invalid file is an error.
+pub fn snapshot_path(config: &Path) -> Result<PathBuf, String> {
+    resolve_snapshot(config).map(|(p, _)| p)
+}
+
+/// Like [`snapshot_path`], plus the diagnostic to print once (to stderr,
+/// which Squid writes to `cache.log`) when the compiled-in default is used
+/// because `config` could not be read: a changed `run_dir` then does not
+/// reach the helper unless its command line passes `--snapshot`.
+pub fn resolve_snapshot(config: &Path) -> Result<(PathBuf, Option<String>), String> {
+    use crate::config::{ConfigError, GuestdConfig};
+    match GuestdConfig::load(config) {
+        Ok(c) => Ok((c.paths.acl_snapshot(), None)),
+        Err(ConfigError::Read { source, .. })
+            if matches!(source.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound) =>
+        {
+            let p = GuestdConfig::default().paths.acl_snapshot();
+            let note = format!(
+                "{} not readable ({source}); using the default snapshot {} (pass --snapshot <path> if run_dir differs)",
+                config.display(),
+                p.display()
+            );
+            Ok((p, Some(note)))
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Parses `[channel] %SRC [...]`. A leading all-digit token is the channel.
@@ -252,6 +290,25 @@ mod tests {
         assert!(helper_tables("../x").is_err());
         assert!(helper_tables("vop_probe_clients").is_ok());
         assert_eq!(ACL_ONLY_TABLES, ["vop_admission"]);
+    }
+
+    #[test]
+    fn snapshot_path_falls_back_for_unreadable_config() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let default = PathBuf::from("/var/run/vopnsense/acl-tables.json");
+        assert_eq!(snapshot_path(&dir.path().join("missing.toml")).expect("missing"), default);
+        let (p, note) = resolve_snapshot(&dir.path().join("missing.toml")).expect("missing");
+        assert_eq!(p, default);
+        assert!(note.is_some_and(|n| n.contains("--snapshot") && n.contains("missing.toml")));
+        let cfg = dir.path().join("guestd.toml");
+        std::fs::write(&cfg, "[paths]\nrun_dir = \"/r\"\n").expect("w");
+        assert_eq!(snapshot_path(&cfg).expect("ok"), PathBuf::from("/r/acl-tables.json"));
+        assert_eq!(resolve_snapshot(&cfg).expect("ok").1, None, "no diagnostic when the config is read");
+        std::fs::write(&cfg, "[paths]\nbogus = 1\n").expect("w");
+        assert!(snapshot_path(&cfg).is_err());
+        // A directory cannot be read either, but not for a permission
+        // reason: refused.
+        assert!(snapshot_path(dir.path()).is_err());
     }
 
     #[test]

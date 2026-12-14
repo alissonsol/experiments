@@ -26,7 +26,8 @@ use vop_domain::cache::{CacheMetrics, CacheMetricsReport};
 use vop_domain::units::{Bytes, UtcTimestamp};
 
 /// Label shown next to the savings figure (PXY-003).
-pub const SAVINGS_LABEL: &str = "estimate (cache-served body bytes; not measured against origin bytes)";
+pub const SAVINGS_LABEL: &str =
+    "estimate (cache-served body bytes; not measured against origin bytes)";
 
 /// Statuses counted in the eligible denominator: the heuristically
 /// cacheable statuses plus `304` (a validation answered from cache).
@@ -84,7 +85,11 @@ impl MetricsAccumulator {
     /// New window starting at `start`.
     pub fn new(start: UtcTimestamp) -> Self {
         MetricsAccumulator {
-            m: CacheMetrics { window_start: start, window_end: start, ..CacheMetrics::default() },
+            m: CacheMetrics {
+                window_start: start,
+                window_end: start,
+                ..CacheMetrics::default()
+            },
             traffic: TrafficSummary::default(),
             seen_any: false,
         }
@@ -110,7 +115,10 @@ impl MetricsAccumulator {
             AccessClass::Tunnel => {
                 self.m.tunnel_requests += 1;
                 self.traffic.tunnel_requests += 1;
-                self.traffic.tunnel_bytes = self.traffic.tunnel_bytes.saturating_add(Bytes(rec.reply_size));
+                self.traffic.tunnel_bytes = self
+                    .traffic
+                    .tunnel_bytes
+                    .saturating_add(Bytes(rec.reply_size));
                 return;
             }
             AccessClass::Denied => {
@@ -189,7 +197,11 @@ impl MetricsAccumulator {
 
     /// Counters, ratios and the labelled traffic summary.
     pub fn view(&self) -> MetricsView {
-        MetricsView { report: self.m.report(), savings_label: SAVINGS_LABEL.to_owned(), traffic: self.traffic.clone() }
+        MetricsView {
+            report: self.m.report(),
+            savings_label: SAVINGS_LABEL.to_owned(),
+            traffic: self.traffic.clone(),
+        }
     }
 }
 
@@ -232,7 +244,10 @@ mod tests {
         assert_eq!(m.window_end, UtcTimestamp::from_millis(1_765_584_073_000));
         let v = a.view();
         assert_eq!(v.report.request_hit_ratio, Some(5.0 / 9.0));
-        assert_eq!(v.report.byte_hit_ratio, Some(hit_bytes as f64 / eligible_bytes as f64));
+        assert_eq!(
+            v.report.byte_hit_ratio,
+            Some(hit_bytes as f64 / eligible_bytes as f64)
+        );
         assert_eq!(v.report.savings_estimate, Bytes(hit_bytes));
         let t = v.traffic;
         assert_eq!(t.tunnel_requests, 1);
@@ -266,7 +281,11 @@ mod tests {
         let m = a.metrics();
         assert_eq!((m.evictions, m.reclaimed_bytes), (2, Bytes(150)));
         assert_eq!((m.resident_objects, m.resident_bytes), (3, Bytes(999)));
-        assert!(status_counts_as_eligible(304) && status_counts_as_eligible(200) && !status_counts_as_eligible(500));
+        assert!(
+            status_counts_as_eligible(304)
+                && status_counts_as_eligible(200)
+                && !status_counts_as_eligible(500)
+        );
         // Body size unknown: counted for requests, kept out of the byte
         // ratio (not added as 0 to numerator and denominator).
         let mut r = recs[1].clone();

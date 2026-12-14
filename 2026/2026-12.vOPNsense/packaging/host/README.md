@@ -25,23 +25,34 @@ original, during deactivate-and-restore (NET-010).
 ## Packaging contract (directories and sandbox)
 
 The helper refuses to start, or to activate the fallback, without these.
-They are shipped by `packaging/systemd` (one tmpfiles file for the whole
-appliance, to avoid duplicate-path warnings from `systemd-tmpfiles`), not
-duplicated here; `services/privileged/tests/packaging_contract.rs` checks
-them:
+The helper's own fragments live here and are the source of truth:
 
-* `packaging/systemd/vopnsense.tmpfiles`:
-  `d /var/lib/vopnsense 0755 root vopnsense -`,
-  `d /var/lib/vopnsense/privileged 0700 root root -`,
-  `d /var/lib/vopnsense/staged-releases 0750 vopnsense vopnsense -`,
-  `d /etc/nftables.d 0755 root root -`.
+| Fragment | Content | Carried by |
+|---|---|---|
+| `vopnsense-privileged.tmpfiles` | `d /var/lib/vopnsense 0755 root vopnsense -`, `d /var/lib/vopnsense/privileged 0700 root root -`, `d /var/lib/vopnsense/staged-releases 0750 vopnsense vopnsense -`, `d /etc/nftables.d 0755 root root -` | `packaging/systemd/vopnsense.tmpfiles` (→ `/etc/tmpfiles.d/vopnsense.conf`) |
+| `vopnsense-privileged.sysusers` | `u vopnsense - "vOPNsense controller" /var/lib/vopnsense /usr/sbin/nologin` | `packaging/systemd/vopnsense.sysusers` (→ `/etc/sysusers.d/vopnsense.conf`) |
+
+The fragments are **not installed separately**: `packaging/systemd` (one
+tmpfiles and one sysusers file for the whole appliance, so
+`systemd-tmpfiles` never sees a path twice) carries their lines verbatim,
+and `vopnsense-privileged.service` references the directories through
+`ReadWritePaths=` and `RuntimeDirectory=`.
+`services/privileged/tests/packaging_contract.rs` fails when a fragment
+line is missing from `packaging/systemd` or a sandbox exception is missing
+from the unit:
+
 * `packaging/systemd/vopnsense-privileged.service`:
   `RuntimeDirectory=vopnsense-privileged`, `RuntimeDirectoryMode=0700`,
+  `RuntimeDirectoryPreserve=yes` (the fallback dnsmasq/pppd units run from
+  `/run/vopnsense-privileged/fallback` across helper restarts, and the
+  leases are exported from there at deactivation),
   `ReadWritePaths=/etc/systemd/network /var/lib/vopnsense /etc/nftables.d …`,
   `ReadWritePaths=-/etc/NetworkManager/conf.d -/etc/NetworkManager/system-connections -/etc/netplan -/etc/ppp` (or `-/etc/NetworkManager`),
   `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW …`.
-* `packaging/systemd/vopnsense.sysusers`: user/group `vopnsense`.
 
 No `/etc/ppp/peers` file is written: pppd runs as
-`pppd file /run/vopnsense-privileged/fallback/pppoe.options nodetach`;
-`/etc/ppp` must only be writable for `usepeerdns` (`/etc/ppp/resolv.conf`).
+`pppd file /run/vopnsense-privileged/fallback/pppoe.options nodetach` in
+the transient unit `vopnsense-fallback-pppd`; `-/etc/ppp` stays writable
+only for `usepeerdns` (`/etc/ppp/resolv.conf`) and for restoring captured
+files. No tmpfiles line is needed for `/etc/ppp` (the `ppp` package owns
+it; the `-` prefix makes the path optional).

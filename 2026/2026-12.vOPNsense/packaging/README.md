@@ -47,15 +47,27 @@ Install steps: verify the release (`SHA256SUMS` lists exactly the regular
 files, every hash matches, no symlinks or special files, `BUILD_OK` present,
 required files present), refuse an untested build (`BUILD_INFO`
 `"tests":"skipped"`) unless `--allow-untested`, copy it to
-`/opt/vopnsense/releases/<id>` and verify the copy again, switch `current`,
-then (if the copy's installer differs from the running one) `exec` the copy's
+`/opt/vopnsense/releases/<id>` and verify the copy again (an existing copy of
+the same id that verifies against an identical manifest is kept, so a
+reinstall never deletes the directory a running service executes from), then
+(if the copy's installer differs from the running one) `exec` the copy's
 installer. Then install the files above, run `systemd-sysusers` and
-`systemd-tmpfiles --create`, create the keys, prepare the runtime root, write
-`install.toml`, add the invoking operator (`PKEXEC_UID`) to
-`vopnsense-admin`, and enable `vopnsense-boot-guard.service`,
-`vopnsense-privileged.socket` and `vopnsensed.service` (`--start` also
-starts the controller). It never changes host networking, never starts the VM
-and never installs passwordless elevation.
+`systemd-tmpfiles --create`, create the keys, prepare the runtime root, add
+the invoking operator (`PKEXEC_UID`) to `vopnsense-admin`, and enable
+`vopnsense-boot-guard.service`, `vopnsense-privileged.socket` and
+`vopnsensed.service`. Only as the last steps does it switch
+`/opt/vopnsense/current` to the new release, write `install.toml` and restart
+the helper socket (`--start` also starts the controller). If any earlier step
+fails, `current` and `install.toml` still name the previous release. It never
+changes host networking, never starts the VM and never installs passwordless
+elevation.
+
+The runtime root is never inside the project tree of the build (derived from
+the release path `<project>/dist/releases/<id>`, DAT-001), and it is prepared
+without symlink races: the installer works with the directory as its current
+directory (verified by device and inode), first takes it over as
+`root:root 0700`, writes the marker with cwd-relative paths, and only at the
+end hands it to `vopnsense:vopnsense 0750`. `chown` always uses `-h`.
 
 `--uninstall` disables and removes the units, polkit files, desktop entry and
 release copies and renames `install.toml` to `install.toml.removed`. It keeps
@@ -66,8 +78,12 @@ refuses (exit 78): run deactivate-and-restore first
 `--keep-network-guard` it removes everything else but keeps
 `vopnsense-boot-guard.service` and the nftables file, so bridged forwarding
 through the physical NICs stays blocked (fail-closed) across reboots until
-deactivate-and-restore runs. The boot guard unit has no `ExecStop`: stopping
-or disabling it never lifts the guard.
+deactivate-and-restore runs. The controller, the helper and the release
+copies are removed too, so lifting the guard afterwards **requires
+reinstalling** (`scripts/host/install-service.sh`; the installer reuses the
+runtime root recorded in `install.toml.removed`) and then running
+deactivate-and-restore. The boot guard unit has no `ExecStop`: stopping or
+disabling it never lifts the guard.
 
 Exit codes: 0 success, 64 usage, 69 missing tool, 70 verification or
 installation failure, 77 not authorized (not root through pkexec), 78 not
@@ -102,7 +118,15 @@ but not a local rule in a file that sorts before `00-vopnsense.rules`.
 Membership in `vopnsense-admin` grants GUI access only (APP-003), never this
 action.
 
-## Sandbox choices and deviations from design 4.2
+## Deviations from design 4.2 / 4.3
+
+| Design | Implementation | Reason |
+|---|---|---|
+| 4.3: the first install runs `pkexec <release>/libexec/vopnsense-install` under action `com.vopnsense.install` | The first install is authorized by polkit's generic `org.freedesktop.policykit.exec` action (`auth_admin` on Ubuntu); `com.vopnsense.install` governs every later run of `/opt/vopnsense/current/libexec/vopnsense-install` | No vOPNsense action is installed before the first install, and a polkit `org.freedesktop.policykit.exec.path` annotation must name one fixed path; it cannot name a per-build `dist/releases/<id>/` path in an operator-writable tree. Administrator authentication is required either way. |
+| 4.2: `vopnsensed.service` "enabled by default after successful activation" | The installer enables `vopnsensed.service` at installation | Before network activation the controller only serves Initial Configuration and changes no networking. If it were enabled only after activation, a reboot between installation and activation would leave an installed service that does not run, and `run.sh` (which never starts a second controller next to an installed one, APP-004) would have nothing to connect to. The operator can still disable it in Configuration ▸ Startup. |
+| — | `--uninstall --keep-network-guard` removes the controller and helper | Keeping a half-installed controller would leave stale units on the host; recovery is reinstall + deactivate-and-restore, stated in `--help` and above. |
+
+## Sandbox choices (additions to design 4.2)
 
 `vopnsensed.service`: `ProtectSystem=strict`, `ProtectHome=read-only`,
 writable only `/run/vopnsense`, `/var/lib/vopnsense/staged-releases` and the
@@ -120,7 +144,7 @@ these recorded additions:
 | `/opt/vopnsense` | `InstallRelease` writes `releases/<id>` and the `current` symlink (design 8, 22). |
 | `/etc/systemd/system` | The runtime-root sandbox drop-ins of both services. |
 | `-/etc/NetworkManager/system-connections`, `-/etc/netplan` | `RestoreHostNetwork` writes the captured originals back (NET-010). Nothing else writes there. |
-| `-/etc/ppp` | `FallbackActivate` with PPPoE writes `/etc/ppp/peers/vopnsense`. |
+| `-/etc/ppp` | Fail-open PPPoE: `pppd usepeerdns` writes `/etc/ppp/resolv.conf` (the pppd options file lives in `/run/vopnsense-privileged/fallback/`; no peers file is written); `RestoreHostNetwork` puts captured `/etc/ppp/peers` originals back (NET-010). |
 | `CAP_NET_RAW`, `AF_PACKET` | The fail-open path sends gratuitous ARP and unsolicited NA frames. |
 | `RuntimeDirectory=vopnsense-privileged` (0700) | Private fallback `dnsmasq`/`pppd` files. |
 

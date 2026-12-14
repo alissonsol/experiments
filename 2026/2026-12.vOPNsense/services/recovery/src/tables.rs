@@ -12,7 +12,7 @@ use crate::events::{
 };
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use vop_contracts::guest::AliasUpdate;
+use vop_contracts::guest::{AliasUpdate, KILL_STATES_MAX, PfKillStates};
 
 /// The recovery-relevant pf tables, in the order updates are sent (blocks
 /// first, so that a fail-closed block is in place before anything else
@@ -25,9 +25,12 @@ pub const TABLE_NAMES: [&str; 5] = [
     ALIAS_FAILOPEN,
 ];
 
-/// Tables whose added entries guestd itself kills the states of
-/// (`KILL_ON_ADD` in `vop-guestd`); no separate state kill is sent.
-pub const GUEST_KILLS_ON_ADD: [&str; 2] = [ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6];
+/// Tables whose added entries get their pf states killed (newly blocked
+/// sources must lose their established flows; sources returned to the rdr
+/// tables must re-establish through inspection). Recovery sends the kill
+/// itself through guestd's `POST /v1/pf/kill-states` ([`PfKillStates`])
+/// once the update is in place.
+pub const KILL_ON_ADD: [&str; 4] = [ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6, ALIAS_ENROLLED4, ALIAS_ENROLLED6];
 
 /// Contents of the recovery-relevant pf tables.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -113,10 +116,11 @@ pub fn normalized(mut v: Vec<IpNet>) -> Vec<IpNet> {
 pub struct TableChange {
     /// The alias update to send.
     pub update: AliasUpdate,
-    /// Sources whose states recovery must kill once the update is in place:
-    /// sources returned to the rdr tables (existing direct flows must
-    /// re-establish through inspection, FAIL-004 "resume"). Newly blocked
-    /// sources are killed by guestd itself ([`GUEST_KILLS_ON_ADD`]).
+    /// Sources whose states recovery must kill once the update is in place
+    /// (entries added to a [`KILL_ON_ADD`] table): newly blocked sources
+    /// (fail-closed) and sources returned to the rdr tables (existing
+    /// direct flows must re-establish through inspection, FAIL-004
+    /// "resume").
     pub kill: Vec<IpNet>,
 }
 
@@ -137,10 +141,7 @@ pub fn update_for(name: &str, entries: &[IpNet]) -> AliasUpdate {
 
 /// The change for one table from `from` to `to` (sent even if equal).
 pub fn change(name: &str, from: &TableState, to: &TableState) -> TableChange {
-    let kill = match name {
-        ALIAS_ENROLLED4 | ALIAS_ENROLLED6 => added(from.get(name), to.get(name)),
-        _ => Vec::new(),
-    };
+    let kill = if KILL_ON_ADD.contains(&name) { added(from.get(name), to.get(name)) } else { Vec::new() };
     TableChange { update: update_for(name, to.get(name)), kill }
 }
 
@@ -151,6 +152,20 @@ pub fn diff(from: &TableState, to: &TableState) -> Vec<TableChange> {
         .filter(|name| from.get(name) != to.get(name))
         .map(|name| change(name, from, to))
         .collect()
+}
+
+/// Builds the `POST /v1/pf/kill-states` requests for `sources`:
+/// de-duplicated, at most [`KILL_STATES_MAX`] entries each. Entries the
+/// contract refuses (`/0` and other too-short prefixes, unspecified,
+/// loopback or multicast networks, e.g. a fail-closed `::/0` while the
+/// tracked IPv6 prefixes are unknown) are returned separately and never
+/// sent: killing them would hit the firewall's own sessions.
+pub fn kill_requests(sources: &[IpNet]) -> (Vec<PfKillStates>, Vec<IpNet>) {
+    let (ok, rejected): (Vec<IpNet>, Vec<IpNet>) = normalized(sources.to_vec())
+        .into_iter()
+        .partition(|n| PfKillStates { addrs: vec![*n] }.validate().is_ok());
+    let requests = ok.chunks(KILL_STATES_MAX).map(|c| PfKillStates { addrs: c.to_vec() }).collect();
+    (requests, rejected)
 }
 
 #[cfg(test)]
@@ -169,40 +184,28 @@ mod tests {
         }
     }
 
-    /// The table names are shared with `vop-proxy` (pf rules) and
-    /// `vop-guestd` (kill-on-add); the crates do not depend on each other,
-    /// so the names are pinned here and cross-checked against the sibling
-    /// sources when they are available (cargo workspace checkout).
+    /// The table names are the shared contract constants (`vop-proxy`
+    /// renders the pf rules, `vop-guestd` applies the updates).
     #[test]
-    fn names_match_proxy_and_guestd() {
-        assert_eq!(ALIAS_INSPECT_DOWN4, "vop_inspect_down4");
-        assert_eq!(ALIAS_INSPECT_DOWN6, "vop_inspect_down6");
-        assert_eq!(ALIAS_ENROLLED4, "vop_enrolled4");
-        assert_eq!(ALIAS_ENROLLED6, "vop_enrolled6");
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let checks: [(&str, &[&str]); 3] = [
-            (
-                "proxy/src/interception.rs",
-                &[
-                    "INSPECT_DOWN4: &str = \"vop_inspect_down4\"",
-                    "INSPECT_DOWN6: &str = \"vop_inspect_down6\"",
-                    "ENROLLED4: &str = \"vop_enrolled4\"",
-                    "ENROLLED6: &str = \"vop_enrolled6\"",
-                ],
-            ),
-            ("opnsense/guestd/src/aliases.rs", &["KILL_ON_ADD: [&str; 2] = [\"vop_inspect_down4\", \"vop_inspect_down6\"]"]),
-            ("proxy/src/classification.rs", &["persist: true", "kill_removed_states: true"]),
-        ];
-        for (file, needles) in checks {
-            let Ok(text) = std::fs::read_to_string(root.join(file)) else {
-                eprintln!("{file} not available in this sandbox; name cross-check skipped");
-                continue;
-            };
-            for n in needles {
-                assert!(text.contains(n), "{file} no longer contains {n:?}");
-            }
-        }
-        assert_eq!(GUEST_KILLS_ON_ADD, [ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6]);
+    fn names_are_the_contract_names() {
+        use vop_contracts::names;
+        assert_eq!(
+            [ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6, ALIAS_ENROLLED4, ALIAS_ENROLLED6, ALIAS_FAILOPEN],
+            [names::VOP_INSPECT_DOWN4, names::VOP_INSPECT_DOWN6, names::VOP_ENROLLED4, names::VOP_ENROLLED6, names::VOP_FAILOPEN]
+        );
+        assert!(TABLE_NAMES.iter().all(|t| names::PF_TABLES.contains(t)));
+    }
+
+    #[test]
+    fn kill_requests_respect_the_contract() {
+        let (reqs, rejected) = kill_requests(&[net("10.0.0.5/32"), net("::/0"), net("10.0.0.5/32"), net("2001:db8::/48")]);
+        assert_eq!(reqs, vec![PfKillStates { addrs: vec![net("10.0.0.5/32"), net("2001:db8::/48")] }]);
+        assert_eq!(rejected, vec![net("::/0")]);
+        assert!(reqs.iter().all(|r| r.validate().is_ok()));
+        let many: Vec<IpNet> = (0..(KILL_STATES_MAX as u32 + 1)).map(|i| IpNet::V4(ipnet::Ipv4Net::new(std::net::Ipv4Addr::from(0x0a00_0000 + i), 32).expect("n"))).collect();
+        let (reqs, _) = kill_requests(&many);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(kill_requests(&[]), (Vec::new(), Vec::new()));
     }
 
     #[test]
@@ -236,7 +239,7 @@ mod tests {
         let d = diff(&normal, &blocked);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].update.name, ALIAS_INSPECT_DOWN4);
-        assert!(d[0].kill.is_empty(), "guestd kills on add");
+        assert_eq!(d[0].kill, vec![net("10.0.0.5/32")], "newly blocked sources lose their states");
         assert!(d[0].update.persist);
         assert!(!d[0].update.kill_removed_states);
         let back = diff(&blocked, &normal);

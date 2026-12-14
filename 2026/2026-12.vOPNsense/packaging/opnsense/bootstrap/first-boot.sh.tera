@@ -13,6 +13,7 @@ export PATH
 
 STEP=init
 WORK=""
+# shellcheck disable=SC2329 # invoked by the EXIT trap
 finish() {
     rc=$?
     if [ -n "${WORK}" ]; then
@@ -74,11 +75,18 @@ add_member() {
         fi
     fi
 }
+# vop-icapd (vopicap) and c-icap's virus_scan module (c_icap) both scan
+# through clamd's socket, owned by its LocalSocketGroup (clamav).
 add_member squid vopicap
 add_member clamav vopicap
 add_member clamav c_icap
 install -d -m 1775 -o root -g vopicap /var/db/vopnsense /var/log/vopnsense /var/run/vopnsense
 install -d -m 0700 -o root -g wheel /var/db/vopnsense/guestd /var/log/vopnsense/guestd
+# Quarantine (vopicap:squid 0750) needs group squid; otherwise the vop_icapd
+# precmd creates it once os-squid is installed.
+if pw groupshow squid > /dev/null 2>&1; then
+    install -d -m 0750 -o vopicap -g squid /var/db/vopnsense/quarantine
+fi
 
 # 3b: guest bundle from the one-shot HTTPS server on the management network.
 step bundle
@@ -104,7 +112,11 @@ fi
 
 # 3c: mgmt-only mTLS identity for vop-guestd, then enable the service.
 step mtls
-install -d -m 0700 -o root -g wheel {{ install_root }}/etc {{ install_root }}/etc/mtls
+# etc/ is traversable: vop-icapd (vopicap) reads icapd.toml, probe.key
+# (0640 root:vopicap) and the policy files guestd writes there; the mTLS
+# material and guestd.toml stay root-only.
+install -d -m 0755 -o root -g wheel {{ install_root }}/etc
+install -d -m 0700 -o root -g wheel {{ install_root }}/etc/mtls
 b64decode -r > {{ install_root }}/etc/mtls/ca.pem <<'VOP_EOF'
 {{ mtls_ca_b64 }}
 VOP_EOF

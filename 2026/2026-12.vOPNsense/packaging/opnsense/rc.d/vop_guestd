@@ -1,4 +1,7 @@
 #!/bin/sh
+# rc.subr(8) reads the variables set below (SC2034) and is sourced from
+# the guest (SC1091).
+# shellcheck disable=SC1091,SC2034
 #
 # Requirements: PRE-003, APP-003
 #

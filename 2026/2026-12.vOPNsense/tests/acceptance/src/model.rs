@@ -283,6 +283,13 @@ pub enum Step {
         /// What the action demonstrates.
         purpose: &'static str,
     },
+    /// An appliance lab action that lists the installed guest package
+    /// versions independently of the controller (`<name> <version>` per
+    /// line on stdout); the harness compares them with `GET /versions`.
+    PackageInventory {
+        /// Action id the environment must define (on the appliance).
+        action: &'static str,
+    },
     /// TEST-P05 matrix verdict computed by `vop-loadgen matrix`.
     LoadgenMatrix,
     /// The 24 h soak (REL-001..003) driven by `tests/soak/mix.toml`.
@@ -298,6 +305,9 @@ impl Step {
             Step::Remote { action, endpoint, purpose } => {
                 format!("Lab action `{action}` on the {}: {purpose}", endpoint.label())
             }
+            Step::PackageInventory { action } => format!(
+                "Lab action `{action}` on the appliance host: list the installed guest package versions (OPNsense, os-squid, Suricata, ClamAV, c-icap) independently of the controller and compare them with GET /versions; any mismatch fails"
+            ),
             Step::LoadgenMatrix => {
                 "Run `vop-loadgen matrix` over the recorded TEST-P01..P04 trials; every trial must pass (TEST-P05)"
                     .into()
@@ -341,7 +351,7 @@ impl TestDef {
         self.steps
             .iter()
             .filter_map(|s| match s {
-                Step::Remote { action, .. } => Some(*action),
+                Step::Remote { action, .. } | Step::PackageInventory { action } => Some(*action),
                 _ => None,
             })
             .collect()
@@ -398,6 +408,9 @@ mod tests {
                 action: "at01.x",
                 endpoint: EndpointKind::Appliance,
                 purpose: "p",
+            },
+            Step::PackageInventory {
+                action: "fg03.package-inventory",
             },
             Step::LoadgenMatrix,
             Step::Soak,

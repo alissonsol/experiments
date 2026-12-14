@@ -908,7 +908,7 @@ impl RecoveryEngine {
             ActionResult::FallbackVerified(r) => {
                 let (ok, detail) = match r {
                     Ok(c) if c.passed() => (true, None),
-                    Ok(c) => (false, Some(format!("fallback checks failed: {}", c.detail))),
+                    Ok(c) => (false, Some(format!("fallback checks failed: {}", crate::ports::report_failures(&c)))),
                     Err(e) => (false, Some(e.to_string())),
                 };
                 self.step_result(Step::VerifyOpen, ok, detail, now, out);

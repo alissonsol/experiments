@@ -1,0 +1,10 @@
+# Requirements: APP-002, APP-003
+# sysusers.d(5) fragment: the account vopnsense-privileged depends on.
+# --controller-uid defaults to the UID of user "vopnsense" (peer check on
+# the privileged socket); group "vopnsense" owns the socket and the
+# runtime root, including the fail-open profiles the controller renders.
+#
+# Not installed on its own: packaging/systemd/vopnsense.sysusers (installed
+# as /etc/sysusers.d/vopnsense.conf) declares this user; the helper's
+# tests/packaging_contract.rs checks it.
+u vopnsense - "vOPNsense controller" /var/lib/vopnsense /usr/sbin/nologin

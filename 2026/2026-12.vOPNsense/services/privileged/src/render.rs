@@ -21,6 +21,7 @@
 //! ([`bridge_dropin_dir`]) instead of competing `.network` files.
 
 use vop_contracts::privileged::HostTopologySpec;
+use vop_domain::network::NicIdentity;
 
 /// Prefix of the vOPNsense bridge networkd files.
 pub const NETWORKD_PREFIX: &str = "90-vopnsense-";
@@ -65,6 +66,18 @@ fn file(name: String, body: String) -> RenderedFile {
 
 const BRIDGE_NETWORK_COMMON: &str = "[Network]\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nDHCP=no\nConfigureWithoutCarrier=yes\n\n[Link]\nRequiredForOnline=no\n";
 
+/// `[Match]` of a port file: the kernel name and, when the spec carries the
+/// stable identity, also `Path=pci-<path>` and `PermanentMACAddress=`
+/// (networkd requires every condition, so a renamed or replaced NIC is
+/// never attached, NET-002).
+fn port_match(nic: &str, id: Option<&NicIdentity>) -> String {
+    let mut m = format!("[Match]\nName={nic}\n");
+    if let Some(id) = id {
+        m.push_str(&format!("Path=pci-{}\nPermanentMACAddress={}\n", id.pci_path, id.perm_mac));
+    }
+    m
+}
+
 /// Renders the networkd files for `spec`, sorted by name.
 pub fn networkd_files(spec: &HostTopologySpec) -> Vec<RenderedFile> {
     let mut out = vec![
@@ -90,14 +103,14 @@ pub fn networkd_files(spec: &HostTopologySpec) -> Vec<RenderedFile> {
         file(
             format!("{PORT_PREFIX}{}.network", spec.wan_nic),
             format!(
-                "[Match]\nName={}\n\n[Network]\nBridge=br-wan\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nConfigureWithoutCarrier=yes\n\n[Link]\nRequiredForOnline=no\n",
-                spec.wan_nic
+                "{}\n[Network]\nBridge=br-wan\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nConfigureWithoutCarrier=yes\n\n[Link]\nRequiredForOnline=no\n",
+                port_match(&spec.wan_nic, spec.wan_identity.as_ref())
             ),
         ),
     ];
     let mut lan = format!(
-        "[Match]\nName={}\n\n[Network]\nBridge=br-lan\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nConfigureWithoutCarrier=yes\n\n[Link]\nRequiredForOnline=no\n",
-        spec.lan_nic
+        "{}\n[Network]\nBridge=br-lan\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nConfigureWithoutCarrier=yes\n\n[Link]\nRequiredForOnline=no\n",
+        port_match(&spec.lan_nic, spec.lan_identity.as_ref())
     );
     let mut vids = spec.vlan_ids.clone();
     vids.sort_unstable();
@@ -224,6 +237,8 @@ mod tests {
             vlan_ids: vec![30, 20, 20],
             lan_untagged: true,
             wan_mac: None,
+            wan_identity: None,
+            lan_identity: None,
         }
     }
 
@@ -264,6 +279,22 @@ mod tests {
         assert!(!lan.content.contains("PVID=1"));
         let brl = files.iter().find(|f| f.name == "90-vopnsense-br-lan.netdev").expect("brl");
         assert!(has(brl, "Bridge", "DefaultPVID", "none"));
+        // with identities every port is also matched by PCI path and
+        // permanent MAC
+        let mut s = spec();
+        s.lan_identity = Some(NicIdentity {
+            pci_path: "0000:02:00.0".into(),
+            perm_mac: "02:00:00:00:00:12".parse().expect("mac"),
+            name: "enp2s0".into(),
+            kind: vop_domain::network::NicKind::Ethernet,
+        });
+        let files = networkd_files(&s);
+        let lan = files.iter().find(|f| f.name == "00-vopnsense-port-enp2s0.network").expect("lan");
+        assert!(has(lan, "Match", "Name", "enp2s0"));
+        assert!(has(lan, "Match", "Path", "pci-0000:02:00.0"));
+        assert!(has(lan, "Match", "PermanentMACAddress", "02:00:00:00:00:12"));
+        let wan = files.iter().find(|f| f.name == "00-vopnsense-port-enp1s0.network").expect("wan");
+        assert!(!wan.content.contains("Path="));
         let nm = nm_unmanaged(&spec());
         assert!(has(
             &nm,

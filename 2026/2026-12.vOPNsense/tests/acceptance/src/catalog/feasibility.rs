@@ -1,9 +1,10 @@
 //! Requirements: QUAL-001, QUAL-002, QUAL-003, PRE-004, PRE-005, REQ-005
 //!
 //! FG-01..FG-08 (spec section 21, design section 25) as data. A gate passes
-//! only when every step passes; FG-03 is the one gate whose demonstration is
-//! fully observable through the controller API (version inventory,
-//! advisory assessment and verified capabilities).
+//! only when every step passes. FG-03 combines the controller's version,
+//! advisory and capability reports with an independent guest package
+//! inventory (`fg03.package-inventory`), so it never passes on the
+//! controller's report about itself alone (QUAL-003).
 
 use super::spec_text::*;
 use crate::model::EndpointKind::{AnyClient, Appliance, DirectClient, EnrolledClient, WanServer};
@@ -125,6 +126,9 @@ pub(super) const GATES: [TestDef; 8] = [
         FG_03_EXPECTED,
         &[
             api(ApiCheck::VersionsCompatible),
+            Step::PackageInventory {
+                action: "fg03.package-inventory",
+            },
             api(ApiCheck::AdvisoriesClear),
             api(ApiCheck::CapabilitiesVerified {
                 ids: &[

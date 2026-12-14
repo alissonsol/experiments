@@ -240,7 +240,17 @@ impl Executor {
                 Some(ActionResult::AliasUpdated { name: u.name, result: r })
             }
             Action::KillStates { sources } => {
-                let r = timed(t, p.guest.kill_states(&sources)).await;
+                let (requests, rejected) = crate::tables::kill_requests(&sources);
+                if !rejected.is_empty() {
+                    tracing::warn!(?rejected, "state kill entries outside the contract limits were not sent");
+                }
+                let mut r = Ok(());
+                for req in requests {
+                    if let Err(e) = timed(t, p.guest.kill_states(&req)).await {
+                        r = Err(e);
+                        break;
+                    }
+                }
                 self.note_err("kill_states", &r);
                 Some(ActionResult::StatesKilled(r))
             }
@@ -536,5 +546,25 @@ mod tests {
         assert_eq!(lane_of(&Action::SetCacheAdmission { enabled: false }), Lane::Cache);
         assert_eq!(lane_of(&Action::Emit(RecoveryEvent::AlarmCleared { code: "x".into() })), Lane::Sink);
         assert_eq!(lane_of(&Action::BlockConfigChanges { blocked: true, reason: String::new() }), Lane::Sink);
+    }
+
+    #[tokio::test]
+    async fn kill_states_sends_only_contract_valid_requests() {
+        use crate::sys::fake::FakePorts;
+        let fakes = FakePorts::new();
+        let clock: Arc<dyn Clock> = Arc::new(crate::clock::ManualClock::default());
+        let mut ex = Executor::new(Ports::from_one(Arc::new(fakes.clone())), clock, RuntimeOptions::default());
+        let n = |s: &str| s.parse::<ipnet::IpNet>().expect("net");
+        let r = ex.execute(Action::KillStates { sources: vec![n("::/0"), n("10.0.0.5/32"), n("2001:db8::/48")] }).await;
+        assert_eq!(r, Some(ActionResult::StatesKilled(Ok(()))));
+        assert_eq!(fakes.with(|s| s.killed.clone()), vec![n("10.0.0.5/32"), n("2001:db8::/48")]);
+        // nothing valid: no request at all
+        let r = ex.execute(Action::KillStates { sources: vec![n("0.0.0.0/0")] }).await;
+        assert_eq!(r, Some(ActionResult::StatesKilled(Ok(()))));
+        assert_eq!(fakes.calls().iter().filter(|c| c.starts_with("guest.kill_states")).count(), 1);
+        fakes.fail("guest.kill_states");
+        let r = ex.execute(Action::KillStates { sources: vec![n("10.0.0.6/32")] }).await;
+        assert!(matches!(r, Some(ActionResult::StatesKilled(Err(_)))));
+        assert_eq!(ex.summary.port_errors, 1);
     }
 }

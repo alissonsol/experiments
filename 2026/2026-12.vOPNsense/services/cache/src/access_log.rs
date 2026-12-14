@@ -4,11 +4,12 @@
 //! (design 18.5), field order exactly:
 //!
 //! ```text
-//! %ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm "%ru" %mt %{X-Vop-Txid}>h %<bs %<sh %err_code %ssl::bump_mode %Sh
+//! %ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm "%ru" %mt <txid> %<bs %<sh %err_code %ssl::bump_mode %Sh
 //! ```
 //!
-//! (The transaction-id field is opaque here; `vop-proxy` renders
-//! `%master_xaction` in its default variant.)
+//! (The transaction-id field is one opaque token here; `vop-proxy` renders
+//! `%>a-%>p-%master_xaction` in its default variant and `%{X-Vop-Txid}>h`
+//! in the request-header variant, see [`logformat_vop`].)
 //!
 //! Field 14 is `%<sh`, the reply header bytes sent to the client. Design
 //! 18.5 listed `%>bs`, but Squid has no such logformat code: its byte codes
@@ -34,8 +35,21 @@ use vop_domain::units::UtcTimestamp;
 
 const KIND: &str = "access.log";
 
-/// The `logformat` line installed by the proxy include.
-pub const LOGFORMAT_VOP: &str = "logformat vop %ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm \"%ru\" %mt %{X-Vop-Txid}>h %<bs %<sh %err_code %ssl::bump_mode %Sh";
+/// Transaction-id code of the default (`MasterXaction`) variant of the
+/// proxy include: one token, equal to the ICAP `X-Vop-Txid` value.
+pub const TXID_CODE_MASTER_XACTION: &str = "%>a-%>p-%master_xaction";
+
+/// Transaction-id code of the `RequestHeader` variant of the proxy include.
+pub const TXID_CODE_REQUEST_HEADER: &str = "%{X-Vop-Txid}>h";
+
+/// The `logformat vop` line the proxy include installs for a transaction-id
+/// code ([`TXID_CODE_MASTER_XACTION`] by default). The parser treats the
+/// transaction-id field as one opaque token, so it accepts both variants.
+pub fn logformat_vop(txid_code: &str) -> String {
+    format!(
+        "logformat vop %ts.%03tu %>a %>p %<a %<p %Ss/%03>Hs %<st %>st %rm \"%ru\" %mt {txid_code} %<bs %<sh %err_code %ssl::bump_mode %Sh"
+    )
+}
 
 /// A parsed `%Ss` Squid result tag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,14 +76,22 @@ impl SquidTag {
             } else if let Some(b) = base.strip_suffix("_TIMEDOUT") {
                 timed_out = true;
                 base = b.to_owned();
-            } else if let Some(b) = base.strip_suffix("_IGNORED").filter(|b| *b != "TCP_REFRESH") {
+            } else if let Some(b) = base
+                .strip_suffix("_IGNORED")
+                .filter(|b| *b != "TCP_REFRESH")
+            {
                 ignored = true;
                 base = b.to_owned();
             } else {
                 break;
             }
         }
-        SquidTag { base, aborted, timed_out, ignored }
+        SquidTag {
+            base,
+            aborted,
+            timed_out,
+            ignored,
+        }
     }
 }
 
@@ -166,7 +188,10 @@ impl AccessClass {
 
     /// Origin validation traffic (`TCP_REFRESH_*`).
     pub fn is_revalidation(self) -> bool {
-        matches!(self, AccessClass::RevalidatedHit | AccessClass::RevalidatedMiss)
+        matches!(
+            self,
+            AccessClass::RevalidatedHit | AccessClass::RevalidatedMiss
+        )
     }
 }
 
@@ -188,11 +213,19 @@ impl AccessRecord {
             return AccessClass::Incomplete;
         }
         match b {
-            "TCP_HIT" | "TCP_MEM_HIT" | "TCP_IMS_HIT" | "TCP_INM_HIT" | "TCP_NEGATIVE_HIT" | "TCP_OFFLINE_HIT"
-            | "TCP_STALE_HIT" | "TCP_CF_HIT" | "UDP_HIT" => AccessClass::Hit,
-            "TCP_REFRESH_UNMODIFIED" | "TCP_REFRESH_FAIL_OLD" | "TCP_REFRESH_IGNORED" => AccessClass::RevalidatedHit,
-            "TCP_REFRESH_MODIFIED" | "TCP_REFRESH_FAIL_ERR" | "TCP_REFRESH" => AccessClass::RevalidatedMiss,
-            "TCP_MISS" | "TCP_CLIENT_REFRESH_MISS" | "TCP_SWAPFAIL_MISS" | "TCP_CF_MISS" | "TCP_REDIRECT" => AccessClass::Miss,
+            "TCP_HIT" | "TCP_MEM_HIT" | "TCP_IMS_HIT" | "TCP_INM_HIT" | "TCP_NEGATIVE_HIT"
+            | "TCP_OFFLINE_HIT" | "TCP_STALE_HIT" | "TCP_CF_HIT" | "UDP_HIT" => AccessClass::Hit,
+            "TCP_REFRESH_UNMODIFIED" | "TCP_REFRESH_FAIL_OLD" | "TCP_REFRESH_IGNORED" => {
+                AccessClass::RevalidatedHit
+            }
+            "TCP_REFRESH_MODIFIED" | "TCP_REFRESH_FAIL_ERR" | "TCP_REFRESH" => {
+                AccessClass::RevalidatedMiss
+            }
+            "TCP_MISS"
+            | "TCP_CLIENT_REFRESH_MISS"
+            | "TCP_SWAPFAIL_MISS"
+            | "TCP_CF_MISS"
+            | "TCP_REDIRECT" => AccessClass::Miss,
             "NONE" | "NONE_NONE" | "TAG_NONE" | "TAG_NONE_NONE" => {
                 if self.status == 0 || self.status >= 400 || self.err_code.is_some() {
                     AccessClass::Error
@@ -211,7 +244,8 @@ impl AccessRecord {
 }
 
 fn num<T: std::str::FromStr>(tok: &str, what: &str) -> Result<T, ParseError> {
-    tok.parse().map_err(|_| ParseError::new(KIND, format!("bad {what} {tok:?}")))
+    tok.parse()
+        .map_err(|_| ParseError::new(KIND, format!("bad {what} {tok:?}")))
 }
 
 fn opt_num<T: std::str::FromStr>(tok: &str) -> Option<T> {
@@ -220,19 +254,32 @@ fn opt_num<T: std::str::FromStr>(tok: &str) -> Option<T> {
 
 /// Parses one line.
 pub fn parse_line(line: &str) -> Result<AccessRecord, ParseError> {
-    let q1 = line.find('"').ok_or_else(|| ParseError::new(KIND, "missing quoted URL"))?;
-    let q2 = line.rfind('"').filter(|q| *q > q1).ok_or_else(|| ParseError::new(KIND, "unterminated URL"))?;
+    let q1 = line
+        .find('"')
+        .ok_or_else(|| ParseError::new(KIND, "missing quoted URL"))?;
+    let q2 = line
+        .rfind('"')
+        .filter(|q| *q > q1)
+        .ok_or_else(|| ParseError::new(KIND, "unterminated URL"))?;
     let head: Vec<&str> = line[..q1].split_whitespace().collect();
     let tail: Vec<&str> = line[q2 + 1..].split_whitespace().collect();
     if head.len() != 9 {
-        return Err(ParseError::new(KIND, format!("expected 9 fields before the URL, got {}", head.len())));
+        return Err(ParseError::new(
+            KIND,
+            format!("expected 9 fields before the URL, got {}", head.len()),
+        ));
     }
     if tail.len() != 7 {
-        return Err(ParseError::new(KIND, format!("expected 7 fields after the URL, got {}", tail.len())));
+        return Err(ParseError::new(
+            KIND,
+            format!("expected 7 fields after the URL, got {}", tail.len()),
+        ));
     }
     let ts = parse_epoch(head[0], KIND)?;
     let client_ip: IpAddr = num(head[1], "client address")?;
-    let (tag, status) = head[5].split_once('/').ok_or_else(|| ParseError::new(KIND, format!("bad result {:?}", head[5])))?;
+    let (tag, status) = head[5]
+        .split_once('/')
+        .ok_or_else(|| ParseError::new(KIND, format!("bad result {:?}", head[5])))?;
     let reply_total: Option<u64> = opt_num(head[6]);
     let reply_header_size: Option<u64> = opt_num(tail[3]);
     Ok(AccessRecord {
@@ -251,7 +298,9 @@ pub fn parse_line(line: &str) -> Result<AccessRecord, ParseError> {
         txid: opt(tail[1]).map(str::to_owned),
         body_from_origin: opt_num(tail[2]),
         reply_header_size,
-        body_to_client: reply_total.zip(reply_header_size).map(|(t, h)| t.saturating_sub(h)),
+        body_to_client: reply_total
+            .zip(reply_header_size)
+            .map(|(t, h)| t.saturating_sub(h)),
         err_code: opt(tail[4]).map(str::to_owned),
         bump_mode: opt(tail[5]).map(str::to_owned),
         hierarchy: opt(tail[6]).map(str::to_owned),
@@ -260,8 +309,16 @@ pub fn parse_line(line: &str) -> Result<AccessRecord, ParseError> {
 
 /// Streams an access log, yielding `(line_no, result)`; a read error is a
 /// fatal item that ends the stream.
-pub fn parse_stream<R: BufRead>(reader: R) -> impl Iterator<Item = (usize, Result<AccessRecord, ParseError>)> {
-    numbered_lines(reader).map(|(n, l)| (n, l.map_err(|e| ParseError::fatal(KIND, e.to_string())).and_then(|l| parse_line(&l))))
+pub fn parse_stream<R: BufRead>(
+    reader: R,
+) -> impl Iterator<Item = (usize, Result<AccessRecord, ParseError>)> {
+    numbered_lines(reader).map(|(n, l)| {
+        (
+            n,
+            l.map_err(|e| ParseError::fatal(KIND, e.to_string()))
+                .and_then(|l| parse_line(&l)),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -272,7 +329,9 @@ pub(crate) mod tests {
     pub(crate) const SAMPLE: &str = include_str!("../tests/samples/access_vop.log");
 
     pub(crate) fn sample_records() -> Vec<AccessRecord> {
-        parse_stream(SAMPLE.as_bytes()).map(|(n, r)| r.unwrap_or_else(|e| panic!("line {n}: {e}"))).collect()
+        parse_stream(SAMPLE.as_bytes())
+            .map(|(n, r)| r.unwrap_or_else(|e| panic!("line {n}: {e}")))
+            .collect()
     }
 
     #[test]
@@ -283,16 +342,25 @@ pub(crate) mod tests {
         assert_eq!(first.ts, UtcTimestamp::from_millis(1_765_584_000_123));
         assert_eq!(first.client_ip.to_string(), "192.168.1.20");
         assert_eq!(first.client_port, Some(51514));
-        assert_eq!(first.server_ip.map(|i| i.to_string()).as_deref(), Some("93.184.215.14"));
+        assert_eq!(
+            first.server_ip.map(|i| i.to_string()).as_deref(),
+            Some("93.184.215.14")
+        );
         assert_eq!(first.server_port, Some(443));
         assert_eq!(first.tag.base, "TCP_MISS");
         assert_eq!(first.status, 200);
         assert_eq!((first.reply_size, first.request_size), (1_048_976, 412));
         assert_eq!(first.method, "GET");
-        assert_eq!(first.url, "https://download.example.com/pkg/tool-1.2.3.tar.gz");
+        assert_eq!(
+            first.url,
+            "https://download.example.com/pkg/tool-1.2.3.tar.gz"
+        );
         assert_eq!(first.mime.as_deref(), Some("application/gzip"));
         assert_eq!(first.txid.as_deref(), Some("1765584000.123456-3130-51514"));
-        assert_eq!((first.body_from_origin, first.body_to_client), (Some(1_048_576), Some(1_048_576)));
+        assert_eq!(
+            (first.body_from_origin, first.body_to_client),
+            (Some(1_048_576), Some(1_048_576))
+        );
         assert_eq!(first.reply_header_size, Some(400));
         assert_eq!(first.err_code, None);
         assert_eq!(first.bump_mode.as_deref(), Some("bump"));
@@ -307,8 +375,21 @@ pub(crate) mod tests {
         assert_eq!(
             classes,
             vec![
-                Miss, Hit, Hit, RevalidatedHit, RevalidatedMiss, Miss, Incomplete, Denied, Tunnel, ConnectSetup, Hit,
-                Error, Miss, Hit, Miss
+                Miss,
+                Hit,
+                Hit,
+                RevalidatedHit,
+                RevalidatedMiss,
+                Miss,
+                Incomplete,
+                Denied,
+                Tunnel,
+                ConnectSetup,
+                Hit,
+                Error,
+                Miss,
+                Hit,
+                Miss
             ]
         );
     }
@@ -325,8 +406,14 @@ pub(crate) mod tests {
         assert_eq!(t.base, "TCP_MISS");
         for (c, r) in [
             (AccessClass::Hit, Some(ProxyResult::Hit)),
-            (AccessClass::RevalidatedHit, Some(ProxyResult::RevalidatedHit)),
-            (AccessClass::RevalidatedMiss, Some(ProxyResult::RevalidatedMiss)),
+            (
+                AccessClass::RevalidatedHit,
+                Some(ProxyResult::RevalidatedHit),
+            ),
+            (
+                AccessClass::RevalidatedMiss,
+                Some(ProxyResult::RevalidatedMiss),
+            ),
             (AccessClass::Miss, Some(ProxyResult::Miss)),
             (AccessClass::Other, Some(ProxyResult::Miss)),
             (AccessClass::Denied, Some(ProxyResult::Rejected)),
@@ -337,7 +424,10 @@ pub(crate) mod tests {
         ] {
             assert_eq!(c.proxy_result(), r);
         }
-        assert!(AccessClass::RevalidatedHit.served_from_cache() && AccessClass::RevalidatedHit.is_revalidation());
+        assert!(
+            AccessClass::RevalidatedHit.served_from_cache()
+                && AccessClass::RevalidatedHit.is_revalidation()
+        );
         assert!(!AccessClass::Miss.served_from_cache() && !AccessClass::Hit.is_revalidation());
     }
 
@@ -357,20 +447,32 @@ pub(crate) mod tests {
         assert!(!r.completed());
         let r = parse_line(&base_line().replace("TCP_MISS/200", "NONE_NONE/200")).expect("p");
         assert_eq!(r.class(), AccessClass::Other);
-        let r = parse_line(&base_line().replace("TCP_MISS/200", "TCP_SOMETHING_NEW/200")).expect("p");
+        let r =
+            parse_line(&base_line().replace("TCP_MISS/200", "TCP_SOMETHING_NEW/200")).expect("p");
         assert_eq!(r.class(), AccessClass::Other);
-        let r = parse_line(&base_line().replace("\"http://ex.com/a\"", "\"http://ex.com/a b\"c\"")).expect("p");
+        let r = parse_line(&base_line().replace("\"http://ex.com/a\"", "\"http://ex.com/a b\"c\""))
+            .expect("p");
         assert_eq!(r.url, "http://ex.com/a b\"c");
         let r = parse_line(&base_line().replace("1100 300", "- -")).expect("p");
         assert_eq!((r.reply_size, r.request_size), (0, 0));
-        assert_eq!(r.body_to_client, None, "no reply total logged: body unknown");
+        assert_eq!(
+            r.body_to_client, None,
+            "no reply total logged: body unknown"
+        );
         // body = %<st - %<sh
         let r = parse_line(&base_line()).expect("p");
-        assert_eq!((r.reply_header_size, r.body_to_client), (Some(100), Some(1000)));
+        assert_eq!(
+            (r.reply_header_size, r.body_to_client),
+            (Some(100), Some(1000))
+        );
         let r = parse_line(&base_line().replace(" 1000 100 ", " 1000 - ")).expect("p");
         assert_eq!((r.reply_header_size, r.body_to_client), (None, None));
         let r = parse_line(&base_line().replace(" 1000 100 ", " 1000 5000 ")).expect("p");
-        assert_eq!(r.body_to_client, Some(0), "inconsistent sizes never underflow");
+        assert_eq!(
+            r.body_to_client,
+            Some(0),
+            "inconsistent sizes never underflow"
+        );
     }
 
     #[test]
@@ -385,7 +487,66 @@ pub(crate) mod tests {
         assert!(parse_line(&base_line().replace("1765584000.123", "now")).is_err());
         let v: Vec<_> = parse_stream(format!("{}\nbroken\n", base_line()).as_bytes()).collect();
         assert!(v[0].1.is_ok() && v[1].1.is_err());
-        assert!(LOGFORMAT_VOP.ends_with("%<bs %<sh %err_code %ssl::bump_mode %Sh"));
-        assert!(!LOGFORMAT_VOP.contains("%>bs"), "not a Squid logformat code");
+        for code in [TXID_CODE_MASTER_XACTION, TXID_CODE_REQUEST_HEADER] {
+            let lf = logformat_vop(code);
+            assert!(lf.ends_with("%<bs %<sh %err_code %ssl::bump_mode %Sh"));
+            assert!(!lf.contains("%>bs"), "not a Squid logformat code");
+        }
+    }
+
+    /// Fills a `logformat vop` line with sample values (what Squid writes).
+    fn sample_line(logformat: &str) -> String {
+        let fields = logformat
+            .strip_prefix("logformat vop ")
+            .expect("logformat vop");
+        let values = [
+            ("%ssl::bump_mode", "bump"),
+            ("%master_xaction", "4711"),
+            ("%{X-Vop-Txid}>h", "1765584000.120-3130-51514"),
+            ("%err_code", "-"),
+            ("%03>Hs", "200"),
+            ("%03tu", "123"),
+            ("%Ss", "TCP_MISS"),
+            ("%Sh", "HIER_DIRECT"),
+            ("%<bs", "1000"),
+            ("%<sh", "100"),
+            ("%<st", "1100"),
+            ("%>st", "300"),
+            ("%<a", "93.184.215.14"),
+            ("%<p", "443"),
+            ("%>a", "192.168.1.20"),
+            ("%>p", "51514"),
+            ("%ts", "1765584000"),
+            ("%rm", "GET"),
+            ("%ru", "http://ex.com/a"),
+            ("%mt", "text/plain"),
+        ];
+        let mut line = fields.to_owned();
+        for (code, value) in values {
+            line = line.replace(code, value);
+        }
+        assert!(!line.contains('%'), "unfilled code in {line}");
+        line
+    }
+
+    #[test]
+    fn both_txid_variants_fit_the_parser_layout() {
+        for (code, txid) in [
+            (TXID_CODE_MASTER_XACTION, "192.168.1.20-51514-4711"),
+            (TXID_CODE_REQUEST_HEADER, "1765584000.120-3130-51514"),
+        ] {
+            let lf = logformat_vop(code);
+            // 17 fields (the quoted URL is one), field 14 is %<sh.
+            let fields: Vec<&str> = lf.split_whitespace().skip(2).collect();
+            assert_eq!(fields.len(), 17, "{lf}");
+            assert_eq!(fields[11], code);
+            assert_eq!(fields[13], "%<sh");
+            let r = parse_line(&sample_line(&lf)).expect("parse");
+            assert_eq!(r.txid.as_deref(), Some(txid));
+            assert_eq!(r.reply_header_size, Some(100));
+            assert_eq!(r.body_from_origin, Some(1000));
+            assert_eq!(r.body_to_client, Some(1000));
+            assert_eq!(r.bump_mode.as_deref(), Some("bump"));
+        }
     }
 }

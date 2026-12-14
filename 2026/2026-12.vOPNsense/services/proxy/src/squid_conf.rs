@@ -30,13 +30,16 @@
 //! Squid refuses unknown `%` codes at parse time, so the design's line
 //! would stop Squid. The body bytes sent to the client are derived as
 //! `%<st - %<sh` ([`VopAccessLine::body_to_client`]).
+//!
+//! The transaction-id field (12) uses [`TxidVariant::log_code`], the same
+//! expression as the ICAP `adaptation_meta X-Vop-Txid`, so the logged id
+//! equals the id icapd reports and [`VopAccessLine::trusted_txid`] parses it.
 
 use crate::error::ProxyError;
-use crate::guest_files::GuestFileWrite;
 use crate::topology::{FirewallTopology, iface_token_ok};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
-use vop_contracts::guest::XmlSection;
+use vop_contracts::guest::{GuestFileTarget, GuestFileWrite, XmlSection};
 use vop_domain::config::ProxyCfg;
 use vop_domain::validation::is_valid_hostname;
 
@@ -44,12 +47,14 @@ use vop_domain::validation::is_valid_hostname;
 pub const INCLUDE_TEMPLATE: &str =
     include_str!("../../../packaging/opnsense/templates/squid/50-vopnsense.conf.tera");
 
-/// Guest path of the rendered include.
+/// Guest path of the rendered include ([`GuestFileTarget::SquidVopInclude`]).
 pub const INCLUDE_PATH: &str = "/usr/local/etc/squid/pre-auth/50-vopnsense.conf";
-/// Guest path of the SNI no-inspection regex list.
+/// Guest path of the SNI no-inspection regex list
+/// ([`GuestFileTarget::SquidNoInspectSni`]).
 pub const NOINSPECT_SNI_PATH: &str = "/usr/local/etc/squid/vop_noinspect_sni.txt";
 /// Guest path of the cache include rendered by `vop-cache`
-/// (`vop_cache::squid_cache_conf::CONF_PATH`). This is its only location:
+/// ([`GuestFileTarget::SquidCacheInclude`],
+/// `vop_cache::squid_cache_conf::CONF_PATH`). This is its only location:
 /// it lies outside the directories os-squid includes by glob
 /// ([`SQUID_GLOB_DIRS`]), so the `include` line at the end of
 /// [`INCLUDE_PATH`] is the only place that loads it.
@@ -109,6 +114,22 @@ pub enum TxidVariant {
     /// `X-Squid-Txn` (default; generated entirely by Squid).
     #[default]
     MasterXaction,
+}
+
+impl TxidVariant {
+    /// The `logformat vop` code of the transaction-id field (field 12).
+    ///
+    /// It renders exactly the value the ICAP side receives as `X-Vop-Txid`
+    /// (`adaptation_meta`), so access-log lines and icapd events correlate
+    /// by equal ids and [`VopAccessLine::trusted_txid`] parses the logged
+    /// field. Squid's logformat allows literal text between codes inside
+    /// one field, so `%>a-%>p-%master_xaction` is one token.
+    pub fn log_code(self) -> &'static str {
+        match self {
+            TxidVariant::RequestHeader => "%{X-Vop-Txid}>h",
+            TxidVariant::MasterXaction => "%>a-%>p-%master_xaction",
+        }
+    }
 }
 
 /// Squid features of the qualified release that change the rendering.
@@ -204,7 +225,7 @@ impl SquidIncludeParams {
         }
         if let Some(c) = &self.cache_include {
             check_path("cache_include", c)?;
-            if c != CACHE_INCLUDE_PATH {
+            if c != GuestFileTarget::SquidCacheInclude.path() {
                 return Err(invalid(
                     "cache_include",
                     "the cache include has one canonical location (CACHE_INCLUDE_PATH)",
@@ -280,9 +301,9 @@ pub fn render_include(
         .map_err(|e| ProxyError::Template(e.to_string()))?;
     let mut ctx =
         tera::Context::from_serialize(params).map_err(|e| ProxyError::Template(e.to_string()))?;
-    let (variant, log_code) = match caps.txid {
-        TxidVariant::RequestHeader => ("request_header", "%{X-Vop-Txid}>h"),
-        TxidVariant::MasterXaction => ("master_xaction", "%master_xaction"),
+    let variant = match caps.txid {
+        TxidVariant::RequestHeader => "request_header",
+        TxidVariant::MasterXaction => "master_xaction",
     };
     let mut gws = params.gateway_addrs.clone();
     gws.sort();
@@ -292,31 +313,33 @@ pub fn render_include(
     ctx.insert("gateway_addrs", &gws);
     ctx.insert("helper_concurrency", &HELPER_CONCURRENCY);
     ctx.insert("txid_variant", variant);
-    ctx.insert("txid_log_code", log_code);
+    ctx.insert("txid_log_code", caps.txid.log_code());
     tera.render("50-vopnsense.conf", &ctx)
         .map_err(|e| ProxyError::Template(e.to_string()))
 }
 
-/// The rendered include as a ready guest file write for [`INCLUDE_PATH`].
+/// The rendered include as a ready, validated guest file write for
+/// [`GuestFileTarget::SquidVopInclude`] ([`INCLUDE_PATH`]).
 pub fn include_file(
     params: &SquidIncludeParams,
     caps: &SquidCapabilities,
 ) -> Result<GuestFileWrite, ProxyError> {
-    Ok(GuestFileWrite::new(
-        INCLUDE_PATH,
+    crate::guest_file(
+        GuestFileTarget::SquidVopInclude,
         render_include(params, caps)?,
-    ))
+    )
 }
 
-/// The SNI regex list as a ready guest file write for [`NOINSPECT_SNI_PATH`].
+/// The SNI regex list as a ready, validated guest file write for
+/// [`GuestFileTarget::SquidNoInspectSni`] ([`NOINSPECT_SNI_PATH`]).
 pub fn noinspect_sni_file(
     regexes: &[String],
     policy_version: &str,
 ) -> Result<GuestFileWrite, ProxyError> {
-    Ok(GuestFileWrite::new(
-        NOINSPECT_SNI_PATH,
+    crate::guest_file(
+        GuestFileTarget::SquidNoInspectSni,
         render_noinspect_sni(regexes, policy_version)?,
-    ))
+    )
 }
 
 /// Renders the SNI regex list file (one regex per line). An empty list
@@ -984,10 +1007,85 @@ mod tests {
         assert!(s.contains("adaptation_meta X-Vop-Txid \"%>a-%>p-%master_xaction\""));
         assert!(!s.contains("request_header_add"));
         assert!(!s.contains("include /"));
-        assert!(s.contains(" %master_xaction %<bs %<sh %err_code"));
+        assert!(s.contains(" %mt %>a-%>p-%master_xaction %<bs %<sh %err_code"));
         assert!(!s.contains("%>bs"), "Squid has no %>bs logformat code");
-        assert!(s.contains(&format!(" %master_xaction {LOGFORMAT_TAIL}\n")));
+        assert!(s.contains(&format!(" %>a-%>p-%master_xaction {LOGFORMAT_TAIL}\n")));
         assert!(s.contains("request_header_access X-Vop-Txid deny all"));
+    }
+
+    /// Fills the codes of a rendered `logformat vop` line with sample
+    /// values, producing the access-log line Squid would write.
+    fn sample_access_line(rendered: &str) -> String {
+        let lf = rendered
+            .lines()
+            .find_map(|l| l.strip_prefix("logformat vop "))
+            .expect("logformat vop line");
+        // Longer codes first so that no code is a prefix of a later one.
+        let values = [
+            ("%ssl::bump_mode", "bump"),
+            ("%master_xaction", "4711"),
+            ("%{X-Vop-Txid}>h", "1765612800.120-3130-51234"),
+            ("%err_code", "-"),
+            ("%03>Hs", "200"),
+            ("%03tu", "123"),
+            ("%Ss", "TCP_MISS"),
+            ("%Sh", "HIER_DIRECT"),
+            ("%<bs", "4800"),
+            ("%<sh", "320"),
+            ("%<st", "5120"),
+            ("%>st", "380"),
+            ("%<a", "93.184.216.34"),
+            ("%<p", "443"),
+            ("%>a", "192.168.1.10"),
+            ("%>p", "51234"),
+            ("%ts", "1765612800"),
+            ("%rm", "GET"),
+            ("%ru", "https://example.org/"),
+            ("%mt", "text/html"),
+        ];
+        let mut line = lf.to_owned();
+        for (code, value) in values {
+            line = line.replace(code, value);
+        }
+        assert!(!line.contains('%'), "unfilled code in {line}");
+        line
+    }
+
+    #[test]
+    fn rendered_logformat_round_trips_through_the_parser() {
+        let render = |txid| {
+            render_include(&SquidIncludeParams::default(), &SquidCapabilities { txid })
+                .expect("render")
+        };
+        // Default variant: field 12 equals the ICAP X-Vop-Txid value and is
+        // trusted for the logged client address and port.
+        let s = render(TxidVariant::MasterXaction);
+        let meta = format!(
+            "adaptation_meta X-Vop-Txid \"{}\"",
+            TxidVariant::MasterXaction.log_code()
+        );
+        assert!(
+            s.lines().any(|l| l == meta),
+            "log code differs from the ICAP id"
+        );
+        let a = VopAccessLine::parse(&sample_access_line(&s)).expect("parse");
+        assert_eq!(a.txid, "192.168.1.10-51234-4711");
+        assert_eq!(
+            a.trusted_txid(TxidVariant::MasterXaction),
+            Some(Txid::MasterXaction {
+                client: "192.168.1.10".parse().expect("ip"),
+                client_port: 51234,
+                xaction: 4711
+            })
+        );
+        assert_eq!(a.reply_header_bytes, Some(320));
+        assert_eq!(a.origin_body_bytes, Some(4800));
+        assert_eq!(a.bump_mode, "bump");
+        // Request-header variant: parses, but is never trusted.
+        let s = render(TxidVariant::RequestHeader);
+        let a = VopAccessLine::parse(&sample_access_line(&s)).expect("parse");
+        assert!(Txid::parse(TxidVariant::RequestHeader, &a.txid).is_some());
+        assert_eq!(a.trusted_txid(TxidVariant::RequestHeader), None);
     }
 
     #[test]
@@ -1295,14 +1393,21 @@ mod tests {
     #[test]
     fn file_writes_target_the_canonical_paths() {
         let f = include_file(&params(), &SquidCapabilities::default()).expect("f");
-        assert_eq!(f.path, INCLUDE_PATH);
-        assert!(f.path.starts_with(SQUID_GLOB_DIRS[0]));
+        assert_eq!(f.target, GuestFileTarget::SquidVopInclude);
+        assert_eq!(f.path(), INCLUDE_PATH);
+        assert!(f.path().starts_with(SQUID_GLOB_DIRS[0]));
         assert!(
             f.content
-                .ends_with("include /usr/local/etc/squid/vop_cache.conf\n")
+                .ends_with(b"include /usr/local/etc/squid/vop_cache.conf\n")
         );
         let n = noinspect_sni_file(&[], "1").expect("n");
-        assert_eq!(n.path, NOINSPECT_SNI_PATH);
+        assert_eq!(n.target, GuestFileTarget::SquidNoInspectSni);
+        assert_eq!(n.path(), NOINSPECT_SNI_PATH);
+        // The local path constants are the contract's paths.
+        assert_eq!(
+            CACHE_INCLUDE_PATH,
+            GuestFileTarget::SquidCacheInclude.path()
+        );
         assert!(noinspect_sni_file(&["(".into()], "1").is_err());
         assert!(
             include_file(

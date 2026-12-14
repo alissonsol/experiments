@@ -12,6 +12,8 @@ export interface DialogField {
   readonly required?: boolean;
   readonly value?: string;
   readonly placeholder?: string;
+  /** Minimum length (characters) of a non-empty value. */
+  readonly minLength?: number;
 }
 
 /** Options of a dialog. */
@@ -42,7 +44,9 @@ export function formDialog(opts: DialogOptions): Promise<Record<string, string> 
       if (phraseInput && phraseInput.value !== opts.phrase) return false;
       for (const f of opts.fields ?? []) {
         const el = inputs.get(f.name);
-        if (f.required && el && f.type !== 'checkbox' && el.value.trim() === '') return false;
+        if (!el || f.type === 'checkbox') continue;
+        if (f.required && el.value.trim() === '') return false;
+        if (f.minLength !== undefined && el.value !== '' && [...el.value].length < f.minLength) return false;
       }
       return true;
     };
@@ -70,7 +74,21 @@ export function formDialog(opts: DialogOptions): Promise<Record<string, string> 
         else el.value = f.value ?? '';
       }
       inputs.set(f.name, el);
-      rows.push(h('div', { class: 'field' }, h('label', { for: fid }, f.label), el));
+      let hint: HTMLElement | null = null;
+      if (f.minLength !== undefined) {
+        const min = f.minLength;
+        const hid = `${fid}-hint`;
+        hint = h('span', { id: hid, class: 'field-hint', 'aria-live': 'polite' });
+        el.setAttribute('aria-describedby', hid);
+        const field = el;
+        const update = (): void => {
+          const short = field.value !== '' && [...field.value].length < min;
+          (hint as HTMLElement).textContent = short ? `At least ${min} characters.` : '';
+          field.setAttribute('aria-invalid', short ? 'true' : 'false');
+        };
+        field.addEventListener('input', update);
+      }
+      rows.push(h('div', { class: 'field' }, h('label', { for: fid }, f.label), el, hint));
     }
     if (opts.phrase !== undefined) {
       const pid = `${id}-phrase`;

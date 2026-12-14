@@ -20,7 +20,7 @@ export default defineConfig({
       provider: 'v8',
       include: ['ui/shared/src/**/*.ts', 'ui/web/src/**/*.ts'],
       exclude: ['ui/shared/src/generated/**', 'ui/web/src/main.ts'],
-      reportsDirectory: 'coverage/ui',
+      reportsDirectory: 'ui/web/coverage',
       reporter: ['text-summary', 'text'],
       thresholds: { lines: 90 },
     },

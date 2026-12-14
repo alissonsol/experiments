@@ -69,3 +69,5 @@
     <defaultgw>1</defaultgw>
   </gateway_item>
 </gateways>
+<ppps/>
+<staticroutes version="1.0.0"/>

@@ -3955,6 +3955,61 @@
           }
         }
       },
+      "AvLimitsProvenance": {
+        "type": "object",
+        "description": "Per-field provenance of [`AvLimits`] (same field names).",
+        "properties": {
+          "max_embedded_pe": {
+            "$ref": "#/components/schemas/LimitProvenance",
+            "description": "`MaxEmbeddedPE`.",
+            "default": {
+              "kind": "unverified"
+            }
+          },
+          "max_file_size": {
+            "$ref": "#/components/schemas/LimitProvenance",
+            "description": "`MaxFileSize`.",
+            "default": {
+              "kind": "unverified"
+            }
+          },
+          "max_files": {
+            "$ref": "#/components/schemas/LimitProvenance",
+            "description": "`MaxFiles`.",
+            "default": {
+              "kind": "unverified"
+            }
+          },
+          "max_recursion": {
+            "$ref": "#/components/schemas/LimitProvenance",
+            "description": "`MaxRecursion`.",
+            "default": {
+              "kind": "unverified"
+            }
+          },
+          "max_scan_size": {
+            "$ref": "#/components/schemas/LimitProvenance",
+            "description": "`MaxScanSize`.",
+            "default": {
+              "kind": "unverified"
+            }
+          },
+          "max_scan_time_ms": {
+            "$ref": "#/components/schemas/LimitProvenance",
+            "description": "`MaxScanTime`.",
+            "default": {
+              "kind": "unverified"
+            }
+          },
+          "stream_max_length": {
+            "$ref": "#/components/schemas/LimitProvenance",
+            "description": "`StreamMaxLength`.",
+            "default": {
+              "kind": "unverified"
+            }
+          }
+        }
+      },
       "AvLimitsReport": {
         "type": "object",
         "description": "`GET /av/limits` response.",
@@ -3987,6 +4042,24 @@
               "type": "string"
             },
             "description": "Mismatches."
+          },
+          "provenance": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AvLimitsProvenance",
+                "description": "How each effective limit was established (`None` before the first\nprobe)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "supported_formats": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Formats the scanner reports as supported (AV-002)."
           },
           "verified_at": {
             "type": [
@@ -5101,6 +5174,16 @@
             "$ref": "#/components/schemas/TrafficCounters",
             "description": "Excluded (tunnelled) traffic."
           },
+          "failure_fallback": {
+            "$ref": "#/components/schemas/TrafficCounters",
+            "description": "Traffic passed uninspected by the failure policy (fail-open\nfallback or inspection-outage fail-open), counted separately\n(FLT-002)."
+          },
+          "failure_fallback_blocks": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flows blocked by the failure policy (fail-closed tables).",
+            "minimum": 0
+          },
           "from": {
             "type": "integer",
             "format": "int64",
@@ -5572,6 +5655,62 @@
             "minimum": 0
           }
         }
+      },
+      "LimitProvenance": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Confirmed by a fixture probe at `at` (limit scans, limit + 1 is\nenforced).",
+            "required": [
+              "at",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Probe time."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "probed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Read from the effective scanner configuration, not probed.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "configured"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Neither probed nor read back.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "unverified"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "How one effective AV limit was established (AV-002)."
       },
       "LoginRequest": {
         "type": "object",

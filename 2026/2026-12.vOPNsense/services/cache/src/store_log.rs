@@ -89,23 +89,34 @@ impl StoreLogEntry {
 }
 
 fn epoch_secs(t: &str) -> Option<i64> {
-    opt(t).and_then(|v| v.parse::<i64>().ok()).filter(|v| *v >= 0)
+    opt(t)
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v >= 0)
 }
 
 fn len(t: &str) -> Option<u64> {
-    opt(t).and_then(|v| v.parse::<i64>().ok()).and_then(|v| u64::try_from(v).ok())
+    opt(t)
+        .and_then(|v| v.parse::<i64>().ok())
+        .and_then(|v| u64::try_from(v).ok())
 }
 
 /// Parses one line.
 pub fn parse_line(line: &str) -> Result<StoreLogEntry, ParseError> {
     let toks: Vec<&str> = line.split_whitespace().collect();
     if toks.len() < 13 {
-        return Err(ParseError::new(KIND, format!("expected at least 13 fields, got {}", toks.len())));
+        return Err(ParseError::new(
+            KIND,
+            format!("expected at least 13 fields, got {}", toks.len()),
+        ));
     }
     let ts = parse_epoch(toks[0], KIND)?;
-    let action = StoreAction::parse(toks[1]).ok_or_else(|| ParseError::new(KIND, format!("unknown action {:?}", toks[1])))?;
-    let dir: i32 = toks[2].parse().map_err(|_| ParseError::new(KIND, format!("bad dir number {:?}", toks[2])))?;
-    let filen = u32::from_str_radix(toks[3], 16).map_err(|_| ParseError::new(KIND, format!("bad file number {:?}", toks[3])))?;
+    let action = StoreAction::parse(toks[1])
+        .ok_or_else(|| ParseError::new(KIND, format!("unknown action {:?}", toks[1])))?;
+    let dir: i32 = toks[2]
+        .parse()
+        .map_err(|_| ParseError::new(KIND, format!("bad dir number {:?}", toks[2])))?;
+    let filen = u32::from_str_radix(toks[3], 16)
+        .map_err(|_| ParseError::new(KIND, format!("bad file number {:?}", toks[3])))?;
     let md5 = toks[4];
     if !crate::store_key::is_md5_key(md5) {
         return Err(ParseError::new(KIND, format!("bad store key {md5:?}")));
@@ -126,7 +137,9 @@ pub fn parse_line(line: &str) -> Result<StoreLogEntry, ParseError> {
         date: epoch_secs(toks[6]),
         last_modified: epoch_secs(toks[7]),
         expires: epoch_secs(toks[8]),
-        mime: opt(toks[9]).filter(|m| *m != "?/?" && *m != "unknown").map(str::to_owned),
+        mime: opt(toks[9])
+            .filter(|m| *m != "?/?" && *m != "unknown")
+            .map(str::to_owned),
         expected_len,
         real_len,
         method: opt(toks[11]).map(str::to_owned),
@@ -136,9 +149,15 @@ pub fn parse_line(line: &str) -> Result<StoreLogEntry, ParseError> {
 
 /// Streams a `store.log`, yielding `(line_no, result)`; malformed lines are
 /// reported and skipped; a read error is a fatal item that ends the stream.
-pub fn parse_stream<R: BufRead>(reader: R) -> impl Iterator<Item = (usize, Result<StoreLogEntry, ParseError>)> {
+pub fn parse_stream<R: BufRead>(
+    reader: R,
+) -> impl Iterator<Item = (usize, Result<StoreLogEntry, ParseError>)> {
     numbered_lines(reader).map(|(n, l)| {
-        (n, l.map_err(|e| ParseError::fatal(KIND, e.to_string())).and_then(|l| parse_line(&l)))
+        (
+            n,
+            l.map_err(|e| ParseError::fatal(KIND, e.to_string()))
+                .and_then(|l| parse_line(&l)),
+        )
     })
 }
 
@@ -161,7 +180,10 @@ mod tests {
         assert_eq!(e.last_modified, Some(1_700_000_000));
         assert_eq!(e.expires, None);
         assert_eq!(e.mime.as_deref(), Some("application/octet-stream"));
-        assert_eq!((e.expected_len, e.real_len), (Some(1_048_576), Some(1_048_576)));
+        assert_eq!(
+            (e.expected_len, e.real_len),
+            (Some(1_048_576), Some(1_048_576))
+        );
         assert_eq!(e.method.as_deref(), Some("GET"));
         assert_eq!(e.url.as_deref(), Some("https://ex.com/a.iso"));
     }
@@ -172,7 +194,10 @@ mod tests {
         let e = parse_line(l).expect("parse");
         assert_eq!(e.action, StoreAction::Release);
         assert_eq!(e.file, Some(0x1a));
-        assert_eq!((e.status, e.mime.clone(), e.method.clone(), e.url.clone()), (None, None, None, None));
+        assert_eq!(
+            (e.status, e.mime.clone(), e.method.clone(), e.url.clone()),
+            (None, None, None, None)
+        );
         assert_eq!((e.expected_len, e.real_len), (None, None));
         let l = "1765584100.000 RELEASE -1 FFFFFFFF 0123456789abcdef0123456789ABCDEF  200 1765584099        -1        -1 text/html -1/5120 GET http://ex.com/";
         let e = parse_line(l).expect("parse");
@@ -180,10 +205,24 @@ mod tests {
         assert_eq!(e.file, None);
         assert_eq!(e.md5, "0123456789ABCDEF0123456789ABCDEF");
         assert_eq!((e.expected_len, e.real_len), (None, Some(5120)));
-        for (tag, a) in [("CREATE", StoreAction::Create), ("SWAPIN", StoreAction::Swapin), ("SO_FAIL", StoreAction::SoFail)] {
-            assert_eq!(parse_line(&SWAPOUT.replace("SWAPOUT", tag)).expect("p").action, a);
+        for (tag, a) in [
+            ("CREATE", StoreAction::Create),
+            ("SWAPIN", StoreAction::Swapin),
+            ("SO_FAIL", StoreAction::SoFail),
+        ] {
+            assert_eq!(
+                parse_line(&SWAPOUT.replace("SWAPOUT", tag))
+                    .expect("p")
+                    .action,
+                a
+            );
         }
-        let e = parse_line(&SWAPOUT.replace(" unknown", " x").replace("application/octet-stream", "unknown")).expect("p");
+        let e = parse_line(
+            &SWAPOUT
+                .replace(" unknown", " x")
+                .replace("application/octet-stream", "unknown"),
+        )
+        .expect("p");
         assert_eq!(e.mime, None);
     }
 
@@ -193,14 +232,19 @@ mod tests {
         assert!(parse_line(&SWAPOUT.replace("SWAPOUT", "BOGUS")).is_err());
         assert!(parse_line(&SWAPOUT.replace(" 00 ", " xx ")).is_err());
         assert!(parse_line(&SWAPOUT.replace("0000001A", "ZZZZ")).is_err());
-        assert!(parse_line(&SWAPOUT.replace("4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C", "nothex")).is_err());
+        assert!(
+            parse_line(&SWAPOUT.replace("4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C", "nothex")).is_err()
+        );
         assert!(parse_line(&SWAPOUT.replace("1048576/1048576", "1048576")).is_err());
         assert!(parse_line(&SWAPOUT.replace("1765584000.123", "x")).is_err());
     }
 
     #[test]
     fn stream_skips_bad_lines() {
-        let text = format!("{SWAPOUT}\ngarbage\n\n{}\n", SWAPOUT.replace("SWAPOUT", "RELEASE"));
+        let text = format!(
+            "{SWAPOUT}\ngarbage\n\n{}\n",
+            SWAPOUT.replace("SWAPOUT", "RELEASE")
+        );
         let v: Vec<_> = parse_stream(text.as_bytes()).collect();
         assert_eq!(v.len(), 3);
         assert_eq!(v[0].0, 1);
@@ -211,7 +255,8 @@ mod tests {
 
     #[test]
     fn url_with_space_is_joined() {
-        let e = parse_line(&SWAPOUT.replace("https://ex.com/a.iso", "https://ex.com/a b.iso")).expect("p");
+        let e = parse_line(&SWAPOUT.replace("https://ex.com/a.iso", "https://ex.com/a b.iso"))
+            .expect("p");
         assert_eq!(e.url.as_deref(), Some("https://ex.com/a b.iso"));
     }
 }

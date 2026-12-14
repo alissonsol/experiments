@@ -9,10 +9,12 @@
 
 use crate::aliases::PfTables;
 use crate::apply::ConfigApplier;
+use crate::cache_admission::CacheAdmissionControl;
 use crate::cache_inventory::CacheInventory;
 use crate::config::GuestdConfig;
 use crate::configctl::{Allowlist, Configctl};
 use crate::enroll_page::{EnrollPage, IfaceCheck};
+use crate::guest_files::GuestFiles;
 use crate::health::HealthCollector;
 use crate::leases::LeaseWatcher;
 use crate::limits::IcapdFacade;
@@ -63,6 +65,10 @@ pub struct Guestd {
     pub enroll: EnrollPage,
     /// Payload Suricata.
     pub payload: PayloadSuricata,
+    /// Allowlisted guest file writes.
+    pub files: GuestFiles,
+    /// Cache admission push.
+    pub admission: CacheAdmissionControl,
 }
 
 impl std::fmt::Debug for Guestd {
@@ -112,7 +118,9 @@ impl Guestd {
         )
         .with_iface_check(IfaceCheck::new(deps.runner.clone(), &cfg.bins.ifconfig));
         let payload = PayloadSuricata::new(deps.runner.clone(), &cfg.bins.service, &cfg.paths.payload_suricata_conf);
-        Arc::new(Guestd { cfg, deps, configctl, applier, tables, probe, health, cache, icapd, enroll, payload })
+        let files = GuestFiles::new(cfg.clone(), deps.runner.clone(), configctl.clone(), deps.host.clone(), deps.icapd.clone());
+        let admission = CacheAdmissionControl::new(tables.clone(), &cfg.paths.admission_state());
+        Arc::new(Guestd { cfg, deps, configctl, applier, tables, probe, health, cache, icapd, enroll, payload, files, admission })
     }
 
     /// Restores persisted tables, clears probe arms and restores the
@@ -262,6 +270,7 @@ pub(crate) mod tests {
         p.icapd_control = root.join("run/icapd.sock");
         p.squid_cache_dir = root.join("squid/cache");
         p.payload_suricata_conf = root.join("etc/suricata-payload.yaml");
+        p.files_root = root.join("files");
         let l = &mut c.logs;
         for (f, n) in [
             (&mut l.eve_network, "eve.json"),

@@ -1,0 +1,20 @@
+# Requirements: APP-002, FAIL-004, NET-010, UPD-002
+# tmpfiles.d(5) fragment: the directories vopnsense-privileged requires
+# (services/privileged/README.md "Packaging requirements",
+# services/network/README.md "Packaging contract").
+#
+# Not installed on its own: packaging/systemd/vopnsense.tmpfiles (installed
+# as /etc/tmpfiles.d/vopnsense.conf) carries every line below verbatim, so
+# systemd-tmpfiles never sees a path twice. The helper's
+# tests/packaging_contract.rs fails when a line is missing there.
+#
+# Type Path                                  Mode User      Group      Age
+# Helper base directory: root-owned, not group/other-writable (the helper
+# refuses to start otherwise).
+d     /var/lib/vopnsense                     0755 root      vopnsense  -
+# Helper state, journal, fallback and topology records (root only).
+d     /var/lib/vopnsense/privileged          0700 root      root       -
+# Releases staged by the controller for InstallRelease (read by the helper).
+d     /var/lib/vopnsense/staged-releases     0750 vopnsense vopnsense  -
+# Persisted boot guard (/etc/nftables.d/vopnsense_boot_guard.nft).
+d     /etc/nftables.d                        0755 root      root       -

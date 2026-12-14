@@ -29,7 +29,12 @@ pub const MAX_HEADER: usize = 64 * 1024;
 pub fn swap_file_relpath(filen: u32, l1: u32, l2: u32) -> String {
     let l1 = l1.max(1);
     let l2 = l2.max(1);
-    format!("{:02X}/{:02X}/{:08X}", (filen / l2 / l2) % l1, (filen / l2) % l2, filen)
+    format!(
+        "{:02X}/{:02X}/{:08X}",
+        (filen / l2 / l2) % l1,
+        (filen / l2) % l2,
+        filen
+    )
 }
 
 /// Parsed swap metadata.
@@ -46,7 +51,9 @@ pub struct SwapMeta {
 }
 
 fn read_i32(b: &[u8], at: usize) -> Option<i32> {
-    b.get(at..at + 4).and_then(|s| s.try_into().ok()).map(i32::from_le_bytes)
+    b.get(at..at + 4)
+        .and_then(|s| s.try_into().ok())
+        .map(i32::from_le_bytes)
 }
 
 /// Parses the header at the start of a swap file. `head` must contain at
@@ -62,7 +69,12 @@ pub fn parse(head: &[u8]) -> Result<SwapMeta, ParseError> {
     if head.len() < total {
         return Err(ParseError::new(KIND, "header truncated"));
     }
-    let mut meta = SwapMeta { header_len: total, md5: None, url: None, object_size: None };
+    let mut meta = SwapMeta {
+        header_len: total,
+        md5: None,
+        url: None,
+        object_size: None,
+    };
     let mut at = 5;
     while at < total {
         let t = head[at];
@@ -136,7 +148,10 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let key = [0x4fu8, 0x5a, 0x3c, 0x1b, 0x2d, 0x0e, 0x9f, 0x8a, 0x7b, 0x6c, 0x5d, 0x4e, 0x3f, 0x2a, 0x1b, 0x0c];
+        let key = [
+            0x4fu8, 0x5a, 0x3c, 0x1b, 0x2d, 0x0e, 0x9f, 0x8a, 0x7b, 0x6c, 0x5d, 0x4e, 0x3f, 0x2a,
+            0x1b, 0x0c,
+        ];
         let mut h = build(&key, "https://ex.com/a.iso", Some(1_048_976));
         let m = parse(&h).expect("parse");
         assert_eq!(m.md5.as_deref(), Some("4F5A3C1B2D0E9F8A7B6C5D4E3F2A1B0C"));
@@ -154,7 +169,10 @@ mod tests {
         f.extend_from_slice(reply);
         assert_eq!(body_size(&m, &f), Some(5));
         assert_eq!(body_size(&m, &f[..m.header_len + 10]), None);
-        let small = SwapMeta { object_size: Some(3), ..m.clone() };
+        let small = SwapMeta {
+            object_size: Some(3),
+            ..m.clone()
+        };
         assert_eq!(body_size(&small, &f), None);
     }
 

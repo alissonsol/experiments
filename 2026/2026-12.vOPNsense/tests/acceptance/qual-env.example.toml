@@ -109,6 +109,15 @@ soak_mix = "/opt/vopnsense/tests/soak/mix.toml"
 # Lab actions: fixed argv per endpoint (no shell on the harness side; each
 # word is quoted for the remote shell). Exit 0 = pass, 4 = blocked, anything
 # else = fail. `vop-qual list --json` prints every action id a test needs.
+# FG-03: independent guest package inventory, compared with GET /versions.
+# Prints "<name> <version>" per line, observed in the guest itself (not
+# through the controller).
+[[action]]
+id = "fg03.package-inventory"
+endpoint = "appliance"
+argv = ["/usr/local/libexec/qual/guest-pkg-query", "opnsense", "os-squid", "squid", "suricata", "clamav", "c-icap"]
+timeout_secs = 120
+
 [[action]]
 id = "at28.reboot-host"
 endpoint = "appliance"
