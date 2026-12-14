@@ -1,0 +1,71 @@
+<wan>
+  <enable>1</enable>
+  <if>vtnet0</if>
+  <descr>WAN</descr>
+  <blockpriv>1</blockpriv>
+  <blockbogons>1</blockbogons>
+  <ipaddr>203.0.113.10</ipaddr>
+  <subnet>24</subnet>
+  <gateway>WAN_GW</gateway>
+</wan>
+<lan>
+  <if>vtnet1</if>
+  <descr>LAN trunk</descr>
+</lan>
+<opt1>
+  <enable>1</enable>
+  <if>vtnet2</if>
+  <descr>MGMT</descr>
+  <ipaddr>10.255.253.2</ipaddr>
+  <subnet>30</subnet>
+  <ipaddrv6>fd00:abcd::2</ipaddrv6>
+  <subnetv6>64</subnetv6>
+</opt1>
+<opt2>
+  <enable>1</enable>
+  <if>vtnet1_vlan20</if>
+  <descr>IoT</descr>
+  <ipaddr>192.168.20.1</ipaddr>
+  <subnet>24</subnet>
+  <ipaddrv6>track6</ipaddrv6>
+  <track6-interface>wan</track6-interface>
+  <track6-prefix-id>20</track6-prefix-id>
+</opt2>
+<opt3>
+  <enable>1</enable>
+  <if>vtnet1_vlan30</if>
+  <descr>Guest</descr>
+  <ipaddr>192.168.30.1</ipaddr>
+  <subnet>24</subnet>
+  <ipaddrv6>2001:db8:30::1</ipaddrv6>
+  <subnetv6>64</subnetv6>
+</opt3>
+<vlans>
+  <vlan uuid="a47ed8fa-2308-4807-9825-3533ec7e8051">
+    <if>vtnet1</if>
+    <tag>20</tag>
+    <pcp>0</pcp>
+    <proto/>
+    <descr>vop:IoT</descr>
+    <vlanif>vtnet1_vlan20</vlanif>
+  </vlan>
+  <vlan uuid="a92ff2ba-dc90-4d10-8bc0-056bcf03c105">
+    <if>vtnet1</if>
+    <tag>30</tag>
+    <pcp>0</pcp>
+    <proto/>
+    <descr>vop:Guest</descr>
+    <vlanif>vtnet1_vlan30</vlanif>
+  </vlan>
+</vlans>
+<gateways>
+  <gateway_item uuid="9926a26d-0cf8-48b6-a0e3-7f11f3774dbe">
+    <interface>wan</interface>
+    <gateway>203.0.113.1</gateway>
+    <name>WAN_GW</name>
+    <weight>1</weight>
+    <ipprotocol>inet</ipprotocol>
+    <descr>vop:gw:WAN_GW</descr>
+    <defaultgw>1</defaultgw>
+  </gateway_item>
+</gateways>

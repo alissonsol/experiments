@@ -1,7 +1,82 @@
-# services/proxy
+# services/proxy (`vop-proxy`)
 
-Squid integration, dual-stack transparent and explicit proxy policy, managed versus non-proxied client classification, TLS origin validation, exclusions and transaction telemetry. Direct routing is a normal mode.
+Squid integration, transparent and explicit interception policy, client classification and enrollment, the controlled trust probe, no-interception exclusions and the LAN enrollment page exposure. Direct routing is a normal mode, never a failure state.
 
-**Requirements:** PRX, SEC-003, CERT, FG-03–04.
+**Requirements:** PRX-001–008, CERT-002, CERT-004, SEC-005 (design sections 15.1–15.7 and 16.2.1).
 
-**Status:** Reserved source boundary; no operational implementation or qualification. See [`vOPNsense.spec.md`](../../docs/vOPNsense.spec.md) and `docs/source-tree.md` for the normative requirements and design boundaries.
+**Status:** implemented as pure policy and rendering code with unit, golden and property tests. Nothing here has been qualified against a real OPNsense 26.7 / Squid guest. Items marked **[FG-04]** below still need the feasibility gate.
+
+The crate performs no I/O. The controller applies the outputs through `vop-guestd` (`/v1/config/apply`, `/v1/aliases/{name}`, `/v1/probe/arm`, `/v1/enroll-page`). The only system adapter is the OS CSPRNG in `sys::random::SystemRandom`.
+
+## Integration order (controller)
+
+1. **Topology.** Build a `topology::FirewallTopology { wan, mgmt, wan_device, mgmt_device, protected }`. Use `ProtectedInterface::from_net(&NetCfg, opn_key, guest_device, runtime_v6)` for each protected network. The OPNsense interface keys (`lan`, `opt1`, ...) and the WAN/management guest devices come from the `vop-opnsense` interface map; this crate hardcodes no NIC names. `validate()` rejects any protected network that uses the WAN or management key, or the WAN/management device or a VLAN on it (`<dev>_...`). `gateway_addrs()` lists the protected gateway addresses.
+2. **Exclusions (PRX-005), before any interception.**
+   - `exclusions::ExclusionCatalogue::default_catalogue()?.proposal()` gives the unapproved `ExclusionPolicy` that is shown on Configuration ▸ Inspection.
+   - After the operator edits it: `exclusions::approve(&policy, actor, now)?`, then store it in `DesiredConfig.exclusions`.
+   - `ExclusionArtifacts::from_policy(&approved)?` returns `ExclusionsNotApproved` unless the policy is approved. Its outputs:
+     - `aliases()`: `vop_noinspect_fqdn` (host alias, refresh 300 s), and `vop_noinspect_dst4/6` (network aliases holding the CIDRs and nesting the FQDN alias);
+     - `sni_file()`: the content of `/usr/local/etc/squid/vop_noinspect_sni.txt`;
+     - `approximate_domains`: domains to disclose as approximate (shared CDN addresses).
+3. **Squid.**
+   - `squid_conf::render_include(&SquidIncludeParams::from_config(&cfg.proxy, &cfg.enrollment.probe_host, &topo), &SquidCapabilities { txid })?` renders `/usr/local/etc/squid/pre-auth/50-vopnsense.conf` (`squid_conf::INCLUDE_PATH`). `from_config` fills `gateway_addrs` from the topology; with an empty list no probe allow is rendered and enrollment probes cannot complete.
+   - `http_access` order in the include: probe allows (`localip` = gateway, i.e. the NAT original destination of the intercepted TLS connection, so the fake CONNECT with an IP authority passes; the decrypted GET additionally needs `dstdomain <probe host>`), then `deny !vop_enrolled` (cheap, no DNS), then the `dst`-based recursion guard `vop_loop` (loopback plus the gateway addresses). Enrolled clients then continue to the os-squid lists, where the interface-subnet ACL (`addACLforInterfaceSubnets=1`) allows them before os-squid's final `deny all`.
+   - The c-icap service is `squid_conf::CICAP_SERVICE` = `avscan`, the same as `vop_malware::cicap_conf::AV_SERVICE_NAME` (`ServiceAlias avscan virus_scan?allow204=on`). Keep them equal.
+   - `squid_conf::proxy_model_section(&ProxyModelParams::from_config(&cfg.proxy, protected_keys, ca_refid), wan, mgmt)?` returns the `XmlSection` for `OPNsense/proxy`. The model is the single owner of `sslcrtd_program`/`sslcrtd_children` (`sslcrtd_children`, `ssl_crtd_storage_max_size`); os-squid renders them with its plugin-initialised database. The include renders no sslcrtd directives.
+   - Reload with `configctl proxy reconfigure`.
+   - Cache directives are **not** rendered here. The include ends with `include /usr/local/etc/squid/vop_cache.conf`, which `vop-cache` renders. Set `cache_include: None` if that file is placed elsewhere.
+4. **Firewall rules.**
+   - `proxy_rules(&topo, &InterceptionParams::from_config(&cfg.proxy, caps), &artifacts, &cfg.enroll_page)?` returns one validated `RuleSet` (aliases, rdr, filter rules ordered by `RuleGroup`) plus `route_to` rules when the IPv6 route-to capability is selected.
+   - Rdr rules have no associated pass (`rdr pass` would bypass the fail-closed blocks). Instead the set has explicit `pass quick` rules in the `Infrastructure` group (after `FailurePolicy`) from `vop_enrolled4/6` to `127.0.0.1`/`::1` ports 3129/3130 and from `vop_probe_clients` to port 3130 only.
+   - Merge the `RuleSet` with the other producers with `RuleSet::merge` and render it into `filter/rule`, `nat/rule` and `OPNsense/Firewall/Alias`.
+   - `pfpreview::render(&set)` gives a pf-like text for the plan/diff view.
+5. **DNS.** Pass `dns::probe_overrides(&topo, probe_host)?` (every protected network) plus `dns::enroll_page_overrides(&topo, &enabled_networks)?` to `dns::render_unbound_views(&overrides)?`. The result goes to `dns::UNBOUND_INCLUDE_PATH`: one Unbound view per network, bound by `access-control-view`, so each network gets its own gateway address. The file declares `local-zone: "vopnsense.internal." static` in `server:` scope (non-selected networks get NXDOMAIN, nothing leaks upstream) and ends by re-opening `server:`, so options after the include are not parsed as view options.
+6. **Classification loop (every lease/NDP update).**
+   - Feed the guest data into `classification::Classifier`: `ingest_leases(&leases, &bindings)` and `ingest_ndp(&[NdpObservation])` (or `observe(...)` for single observations).
+   - Then call `classify(&[(Client, ClientBinding)], &managed_networks(&cfg), &cfg.enrollment, now)`.
+   - Push `enrolled4`/`enrolled6` (`AliasUpdate`, with `kill_removed_states`) to `/v1/aliases/{name}`.
+   - Raise `alarms[i].to_alarm(now)`.
+   - `membership.owners` maps intercepted addresses to clients.
+7. **Enrollment.**
+   - `enrollment::transition(&client, &EnrollmentEvent, now)?` returns the updated client and the `EnrollmentAction`s to execute: `RefreshTables`, `DisarmProbe`, `KillSessions`, `RaiseAlarm`, `Note`.
+   - For `KillSessions`, run `enrollment::active_requests_command()` in the guest, then `DeEnrollPlan::new(&addresses, &output)`. Its `commands` are the fixed-argv `pfctl -k <addr>` kills.
+   - Show `TRUST_ANCHOR_NOTE`.
+8. **Probe (CERT-004, D14).**
+   - `probe::arm(client_id, status, &addrs, ca_gen, &cfg.enrollment, now, &mut SystemRandom)?` returns `(ArmedProbe, ProbeArm)`. POST the `ProbeArm` to `/v1/probe/arm` and keep the `ArmedProbe`. `ArmedProbe::to_api(probe_host)` is the API answer.
+   - When the operator types the code, find the record with `probe::find_completed(&records, &armed)`. Then call `probe::verify(&armed, &completed, &probe_key, &active_ca_fp, typed, now)`:
+     - `Ok(v)`: apply `v.event(ca_generation)`;
+     - `Err(ProxyError::ProbeRejected(r))`: apply `EnrollmentEvent::ProbeFailed { result: r.probe_result() }`.
+   - `probe::probe_table(&armed_list, now)` recomputes `vop_probe_clients`.
+9. **Trust failures (PRX-007).**
+   - Parse Squid lines with `enrollment::parse_cache_log_trust_failure(line, ingest_time)` or `parse_access_trust_failure(line)`.
+   - Pass each result to `TrustFailureDetector::record(obs, &membership.owners, &cfg.enrollment)`. It returns `Some(client_id)` once 3 failures occur within 5 min. Then apply `EnrollmentEvent::TrustFailure`: the client stays intercepted and an alarm is raised.
+10. **Enrollment page (16.2.1).** `enroll_page::plan(&topo, &cfg.enroll_page, files, enabled_at, now)?` returns the `EnrollPage` rules, the DNS overrides, the `EnrollPageUpdate` for `PUT /v1/enroll-page` and the URLs. After the auto-disable deadline (`disable_deadline`) it produces a disabled update and block-only rules.
+11. **Reporting (PRX-008, SEC-005).**
+    - `scope::flow_scope(...)` classifies a flow as transparent or explicit interception, approved tunnel, direct route or failure fallback, and flags mandatory scope and QUIC blocks.
+    - `classification::direct_reason` and `direct_reason_label` give the reason for direct routing.
+    - `exclusions::match_flow` reports "approved flow exclusion".
+    - `classification::strength_disclosure(managed)` is the binding-strength text for the GUI.
+    - `squid_conf::VopAccessLine::parse` and `Txid::parse` parse `logformat vop` lines and both transaction-id variants. Use `VopAccessLine::trusted_txid(variant)` / `Txid::is_trusted_for(client, port)` for correlation: only `MasterXaction` ids whose embedded client address and port equal the connection's are trusted; `RequestHeader` ids are never trusted (client-suppliable). `vop-icapd` must apply the same check against `X-Client-IP`.
+
+## Guarantees checked by tests
+
+- Every rdr, route-to and QUIC rule is sourced from `vop_enrolled4/6` or `vop_probe_clients`, so unknown, pending, direct and disabled clients are never intercepted or QUIC-blocked (`interception::check_invariants`, `tests/policy_properties.rs`).
+- Probe-table clients are redirected only for `(N)` port 443.
+- Enrollment page: there is never a pass on WAN or management, each pass is limited to the network's own gateway, and WAN, management and non-selected networks carry explicit blocks (`enroll_page::check_invariants`).
+- Golden files are in `tests/golden/`. Regenerate them with `UPDATE_GOLDEN=1 cargo test -p vop-proxy --test golden` and review the diff.
+
+## Files outside `src/` used at compile time
+
+- `packaging/opnsense/templates/squid/50-vopnsense.conf.tera` (Squid include template)
+- `packaging/opnsense/templates/exclusions.default.toml` (default exclusion catalogue)
+
+## Open points ([FG-04] and shared-model gaps)
+
+- **Transaction-id variant.** `SquidCapabilities.txid` selects `MasterXaction` (default; `%>a-%>p-%master_xaction`, generated entirely by Squid) or `RequestHeader` (`request_header_add` + `%{X-Vop-Txid}>h`). Do not select `RequestHeader` unless FG-04 shows otherwise: `request_header_add` only affects the request sent to the next hop (after REQMOD), so `%{X-Vop-Txid}>h` sees an empty or client-supplied value, and `request_header_access` (applied before `request_header_add`) does not remove the added header towards origins. The rendered include carries a warning comment in that variant.
+- **IPv6 interception.** `InterceptionCapabilities.ipv6` selects `RdrLoopback` (rdr to `::1`) or `RouteToLoopback`, which is `route-to (lo0 ::1)` plus an rdr on `lo0`.
+  - The shared `pfrules` model has no route-to, so `RouteToRule` is defined locally.
+  - The renderer must place these rules after the `FailurePolicy` and `Quic` groups.
+- **OPNsense proxy model.** The field names in the `OPNsense/proxy` section follow os-squid, which derives the transparent HTTP port as explicit + 1. Verify them against the qualified release.
+- **Probe ACL.** The include allows intercepted TLS (`localport 3130`) whose original destination is a protected gateway (`acl vop_probe_dst localip ...`): the fake CONNECT by any method-CONNECT match, the decrypted request only for `dstdomain <probe host>`. pf already limits which non-enrolled clients reach gateway:443 (`vop_probe_clients` rdr). That `localip` carries the NAT original destination in intercept mode is to be confirmed in FG-04.
+- **Recursion guard.** `vop_loop` contains the gateway addresses, so enrolled clients cannot use Squid to reach the appliance itself (the probe allow precedes it).
+- **[FG-03] proxy model.** `addACLforInterfaceSubnets=1` is the allow rule enrolled clients reach; verify that the qualified os-squid renders it after the pre-auth include and before its `deny all`.

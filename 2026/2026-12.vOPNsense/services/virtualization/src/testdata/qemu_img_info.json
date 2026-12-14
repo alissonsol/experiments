@@ -1,0 +1,26 @@
+{
+    "children": [
+        {
+            "name": "file",
+            "info": {
+                "children": [
+                ],
+                "virtual-size": 3221225472,
+                "filename": "/r/images/OPNsense-26.7-nano-amd64.img",
+                "format": "file",
+                "actual-size": 1610612736,
+                "format-specific": {
+                    "type": "file",
+                    "data": {
+                    }
+                },
+                "dirty-flag": false
+            }
+        }
+    ],
+    "virtual-size": 3221225472,
+    "filename": "/r/images/OPNsense-26.7-nano-amd64.img",
+    "format": "raw",
+    "actual-size": 1610612736,
+    "dirty-flag": false
+}

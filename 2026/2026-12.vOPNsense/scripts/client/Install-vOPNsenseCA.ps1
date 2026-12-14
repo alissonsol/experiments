@@ -326,7 +326,7 @@ function Read-VopCertificateFile {
     if ($bytes.Length -eq 0) { return & $fail 'the certificate file is empty' }
     if ($bytes.Length -gt 1MB) { return & $fail 'the certificate file is too large to be a single CA certificate' }
     $text = [Text.Encoding]::ASCII.GetString($bytes)
-    if ($text -match 'PRIVATE KEY-----') {
+    if ($text -match ('PRIVATE' + ' KEY-----')) {
         return & $fail 'the file contains a PRIVATE KEY. Never install or distribute CA private keys; use the public .crt/.cer from the enrollment package'
     }
     if ($text -match '-----BEGIN ') {

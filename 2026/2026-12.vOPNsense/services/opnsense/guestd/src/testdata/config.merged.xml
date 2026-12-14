@@ -1,0 +1,380 @@
+<?xml version="1.0"?>
+<opnsense>
+  <theme>opnsense</theme>
+  <sysctl version="1.0.1" persisted_at="1765600000.12">
+    <item uuid="2b1a2a4e-6c1f-4d55-9a44-2b0e5f1c0a01">
+      <descr>Increase UFS read-ahead speeds to match the state of hard drives and NCQ.</descr>
+      <tunable>vfs.read_max</tunable>
+      <value>default</value>
+    </item>
+    <item uuid="2b1a2a4e-6c1f-4d55-9a44-2b0e5f1c0a02">
+      <descr>netmap buffer count for Suricata inline mode</descr>
+      <tunable>dev.netmap.buf_num</tunable>
+      <value>163840</value>
+    </item>
+  </sysctl>
+  <system>
+    <optimization>normal</optimization>
+    <hostname>vopnsense</hostname>
+    <domain>internal</domain>
+    <dnsallowoverride>1</dnsallowoverride>
+    <group>
+      <name>admins</name>
+      <description>System Administrators</description>
+      <scope>system</scope>
+      <gid>1999</gid>
+      <member>0</member>
+      <priv>page-all</priv>
+    </group>
+    <user>
+      <name>root</name>
+      <descr>System Administrator</descr>
+      <scope>system</scope>
+      <groupname>admins</groupname>
+      <password>$2y$11$Qx0sJ2Q0ZkqfT2nZt0T6XeQe0b4gM6d1R0lq8yXv3l5bGgQb2bC9W</password>
+      <uid>0</uid>
+    </user>
+    <user>
+      <name>vopnsense</name>
+      <descr>vOPNsense API user</descr>
+      <scope>user</scope>
+      <uid>2000</uid>
+      <apikeys>
+        <item>
+          <key>EXAMPLEKEYONLYFORTESTS0000000000000000000000000000000000000</key>
+          <secret>$6$$EXAMPLEHASHONLYFORTESTS</secret>
+        </item>
+      </apikeys>
+    </user>
+    <nextuid>2001</nextuid>
+    <nextgid>2000</nextgid>
+    <timezone>Etc/UTC</timezone>
+    <timeservers>0.opnsense.pool.ntp.org 1.opnsense.pool.ntp.org</timeservers>
+    <webgui>
+      <protocol>https</protocol>
+      <ssl-certref>6750b7f3a1c2d</ssl-certref>
+      <port>443</port>
+      <interfaces>opt9</interfaces>
+    </webgui>
+    <disablenatreflection>yes</disablenatreflection>
+    <usevirtualterminal>1</usevirtualterminal>
+    <ssh>
+      <group>admins</group>
+    </ssh>
+    <firmware version="1.0.1">
+      <mirror/>
+      <flavour/>
+      <plugins>os-squid,os-c-icap,os-clamav</plugins>
+    </firmware>
+    <language>en_US</language>
+    <dnsserver/>
+  </system>
+  <interfaces>
+    <wan>
+      <enable>1</enable>
+      <if>vtnet0</if>
+      <mtu/>
+      <ipaddr>dhcp</ipaddr>
+      <ipaddrv6>dhcp6</ipaddrv6>
+      <subnet/>
+      <gateway/>
+      <blockpriv>1</blockpriv>
+      <blockbogons>1</blockbogons>
+      <dhcphostname/>
+      <media/>
+      <mediaopt/>
+      <dhcp6-ia-pd-len>0</dhcp6-ia-pd-len>
+    </wan>
+    <lan>
+      <if>vtnet1</if>
+      <descr>LAN</descr>
+      <enable>1</enable>
+      <ipaddr>192.168.10.1</ipaddr>
+      <subnet>24</subnet>
+      <ipaddrv6>track6</ipaddrv6>
+    </lan>
+    <opt1>
+      <if>vtnet1_vlan20</if>
+      <descr>GUEST</descr>
+      <enable>1</enable>
+      <ipaddr>10.20.0.1</ipaddr>
+      <subnet>24</subnet>
+    </opt1>
+    <opt9>
+      <if>vtnet2</if>
+      <descr>VOPMGMT</descr>
+      <enable>1</enable>
+      <ipaddr>10.255.255.2</ipaddr>
+      <subnet>30</subnet>
+    </opt9>
+    <lo0>
+      <internal_dynamic>1</internal_dynamic>
+      <descr>Loopback</descr>
+      <enable>1</enable>
+      <if>lo0</if>
+      <ipaddr>127.0.0.1</ipaddr>
+      <ipaddrv6>::1</ipaddrv6>
+      <subnet>8</subnet>
+      <subnetv6>128</subnetv6>
+      <type>none</type>
+      <virtual>1</virtual>
+    </lo0>
+    <opt2>
+      <if>vtnet1_vlan30</if>
+      <descr>IOT</descr>
+      <enable>1</enable>
+      <ipaddr>10.30.0.1</ipaddr>
+      <subnet>24</subnet>
+    </opt2>
+  </interfaces>
+  <dhcpd>
+    <lan>
+      <enable>1</enable>
+      <range>
+        <from>192.168.1.100</from>
+        <to>192.168.1.199</to>
+      </range>
+      <staticmap>
+        <mac>02:00:00:00:00:10</mac>
+        <ipaddr>192.168.1.10</ipaddr>
+        <hostname>laptop</hostname>
+        <descr>vop:reservation laptop</descr>
+      </staticmap>
+    </lan>
+  </dhcpd>
+  <unbound>
+    <enable>1</enable>
+  </unbound>
+  <snmpd>
+    <syslocation/>
+    <syscontact/>
+    <rocommunity>public</rocommunity>
+  </snmpd>
+  <syslog>
+    <reverse/>
+    <preservelogs>31</preservelogs>
+  </syslog>
+  <nat>
+    <outbound>
+      <mode>hybrid</mode>
+      <rule>
+        <interface>wan</interface>
+        <source>
+          <network>192.168.1.50/32</network>
+        </source>
+        <destination>
+          <any>1</any>
+        </destination>
+        <target>wanip</target>
+        <descr>user: nas outbound</descr>
+      </rule>
+      <rule>
+        <interface>wan</interface>
+        <source><network>opt2</network></source>
+        <destination><any>1</any></destination>
+        <target>wanip</target>
+        <descr>vop:nat-iot</descr>
+      </rule>
+    </outbound>
+    <rule>
+      <protocol>tcp</protocol>
+      <interface>wan</interface>
+      <ipprotocol>inet</ipprotocol>
+      <target>192.168.1.50</target>
+      <local-port>22</local-port>
+      <source>
+        <any>1</any>
+      </source>
+      <destination>
+        <network>wanip</network>
+        <port>2222</port>
+      </destination>
+      <descr>user: ssh to nas</descr>
+    </rule>
+  </nat>
+  <filter>
+    <rule>
+      <type>pass</type>
+      <ipprotocol>inet</ipprotocol>
+      <descr>Default allow LAN to any rule</descr>
+      <interface>lan</interface>
+      <source>
+        <network>lan</network>
+      </source>
+      <destination>
+        <any/>
+      </destination>
+    </rule>
+    <rule>
+      <type>block</type>
+      <interface>lan,opt1,opt2</interface>
+      <ipprotocol>inet46</ipprotocol>
+      <source><address>vop_inspect_down4</address></source>
+      <destination><any>1</any></destination>
+      <quick>1</quick>
+      <descr>vop:inspect-down</descr>
+    </rule>
+    <rule>
+      <type>pass</type>
+      <interface>opt2</interface>
+      <ipprotocol>inet</ipprotocol>
+      <source><network>opt2</network></source>
+      <destination><any>1</any></destination>
+      <descr>vop:iot-default &amp; allow</descr>
+    </rule>
+    <rule>
+      <type>pass</type>
+      <ipprotocol>inet6</ipprotocol>
+      <descr>Default allow LAN IPv6 to any rule</descr>
+      <interface>lan</interface>
+      <source>
+        <network>lan</network>
+      </source>
+      <destination>
+        <any/>
+      </destination>
+    </rule>
+    <rule>
+      <type>pass</type>
+      <interface>lan</interface>
+      <ipprotocol>inet</ipprotocol>
+      <protocol>tcp</protocol>
+      <descr>user: allow ssh to nas</descr>
+      <source>
+        <network>lan</network>
+      </source>
+      <destination>
+        <address>192.168.1.50</address>
+        <port>22</port>
+      </destination>
+    </rule>
+  </filter>
+  <rrd>
+    <enable/>
+  </rrd>
+  <ntpd>
+    <prefer>0.opnsense.pool.ntp.org</prefer>
+  </ntpd>
+  <revision>
+    <username>root@10.255.255.1</username>
+    <time>1765600000.1234</time>
+    <description>/api/core/firmware/install made changes</description>
+  </revision>
+  <OPNsense>
+    <Firewall>
+      <Alias version="1.0.1">
+        <geoip>
+          <url/>
+        </geoip>
+        <aliases>
+          <alias uuid="0f0c0000-0000-4000-8000-0000000000aa">
+            <enabled>1</enabled>
+            <name>user_nas</name>
+            <type>host</type>
+            <proto/>
+            <interface/>
+            <counters>0</counters>
+            <updatefreq/>
+            <content>192.168.1.50</content>
+            <description>NAS (operator alias)</description>
+          </alias>
+          <alias uuid="5d2e0000-0000-4000-8000-000000000001">
+            <enabled>1</enabled>
+            <name>vop_enrolled4</name>
+            <type>external</type>
+            <description>vOPNsense enrolled IPv4 clients</description>
+          </alias>
+          <alias uuid="5d2e0000-0000-4000-8000-000000000003">
+            <enabled>1</enabled>
+            <name>vop_probe_clients</name>
+            <type>external</type>
+            <description>vOPNsense probe</description>
+          </alias>
+        </aliases>
+      </Alias>
+      <Lvtemplate version="0.0.1">
+        <templates/>
+      </Lvtemplate>
+    </Firewall>
+    <IDS version="1.1.0">
+      <rules/>
+      <policies/>
+      <userDefinedRules/>
+      <files/>
+      <fileTags/>
+      <general>
+        <enabled>0</enabled>
+        <ips>0</ips>
+        <promisc>0</promisc>
+        <interfaces>wan</interfaces>
+        <homenet>192.168.0.0/16,10.0.0.0/8,172.16.0.0/12</homenet>
+        <defaultPacketSize/>
+        <UpdateCron/>
+        <AlertLogrotate>W0D23</AlertLogrotate>
+        <AlertSaveLogs>4</AlertSaveLogs>
+        <MPMAlgo>hs</MPMAlgo>
+        <detect>
+          <Profile>medium</Profile>
+        </detect>
+        <syslog>0</syslog>
+        <syslog_eve>0</syslog_eve>
+        <LogPayload>0</LogPayload>
+        <verbosity/>
+      </general>
+    </IDS>
+    <proxy version="1.0.8">
+      <general>
+        <enabled>1</enabled>
+        <icpPort/>
+        <logging>
+          <enable>
+            <accessLog>1</accessLog>
+            <storeLog>1</storeLog>
+          </enable>
+        </logging>
+      </general>
+    </proxy>
+    <clamav version="1.0.2">
+      <general>
+        <enabled>1</enabled>
+        <fc_enabled>1</fc_enabled>
+      </general>
+    </clamav>
+    <Syslog version="1.0.2">
+      <general>
+        <enabled>1</enabled>
+      </general>
+      <destinations/>
+    </Syslog>
+    <cicap version="1.0.1">
+      <general>
+        <enabled>1</enabled>
+      </general>
+    </cicap>
+  </OPNsense>
+  <vlans>
+    <vlan uuid="7c1e0c62-0000-4000-8000-000000000020">
+      <if>vtnet1</if>
+      <tag>20</tag>
+      <descr>vop:vlan20</descr>
+      <vlanif>vtnet1_vlan20</vlanif>
+    </vlan>
+    <vlan uuid="7c1e0c62-0000-4000-8000-000000000030">
+      <if>vtnet1</if>
+      <tag>30</tag>
+      <descr>vop:vlan30</descr>
+      <vlanif>vtnet1_vlan30</vlanif>
+    </vlan>
+  </vlans>
+  <staticroutes version="1.0.0"/>
+  <ca>
+    <refid>6750b7f3a1c2c</refid>
+    <descr>vOPNsense mgmt CA</descr>
+    <crt>LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUIgZXhhbXBsZSBvbmx5Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K</crt>
+  </ca>
+  <cert>
+    <refid>6750b7f3a1c2d</refid>
+    <descr>Web GUI TLS certificate</descr>
+    <crt>LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUIgZXhhbXBsZSBvbmx5Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K</crt>
+  </cert>
+</opnsense>

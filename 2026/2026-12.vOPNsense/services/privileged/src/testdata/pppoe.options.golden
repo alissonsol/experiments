@@ -1,0 +1,16 @@
+# Managed by vOPNsense fallback. Root only; removed on deactivation.
+plugin pppoe.so
+nic-br-wan
+ifname ppp0
+user "user@isp"
+password "PW-EXAMPLE"
+hide-password
+noauth
+noipdefault
+defaultroute
++ipv6
+persist
+maxfail 0
+holdoff 5
+mtu 1492
+mru 1492

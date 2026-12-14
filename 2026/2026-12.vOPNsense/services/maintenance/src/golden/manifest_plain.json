@@ -1,0 +1,36 @@
+{
+  "format": "vopbak/1",
+  "kind": "pre-update",
+  "created_at": 1797249600000,
+  "created": "2026-12-14T12:00:00.000Z",
+  "note": "before 26.7.2",
+  "revision": 42,
+  "versions": {
+    "opnsense": "26.7.1",
+    "vopnsense": "0.1.0"
+  },
+  "db_schema_version": 3,
+  "encrypted": false,
+  "includes_ca_key": false,
+  "ca_fingerprint_sha256": "8eaa10da6b63a3223b7efa6fc9b914e7ebb639993068b3b9fd4ad353ce33fc54",
+  "stripped_secrets": {
+    "opnsense/config.xml": [
+      "password",
+      "prv"
+    ]
+  },
+  "members": {
+    "ca/ca.crt": {
+      "sha256": "a5b819933cd9a04fa992988a39c478d3225c149e70c33931247f9e77d87ad8fa",
+      "size": 87
+    },
+    "config/opnsense/config.xml": {
+      "sha256": "8b3c1184aa5a688f71880a865877e1538eb15e27d4e2620cb5cabbaf61a17c70",
+      "size": 143
+    },
+    "config/revision.toml": {
+      "sha256": "00ea0d07100b5676ace74b90e6fd131fbf8a62f3a3b8233e6df12ecff8c988cb",
+      "size": 20
+    }
+  }
+}

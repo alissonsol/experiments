@@ -1,0 +1,1 @@
+{"bytes_from_origin":1000,"bytes_to_client":1000,"client_addr":"192.168.1.20","client_id":null,"host":"example.com","method":"GET","outcome":"clean","reason":"line1\nline2","result":"miss","status":200,"treatment":"transparent_interception","ts":"2025-12-13T00:00:03.000Z","txid":"tx-9","url":"https://cdn.example.com/dl/{redacted}/setup.exe"}

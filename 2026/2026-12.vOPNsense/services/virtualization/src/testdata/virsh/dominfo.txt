@@ -1,0 +1,16 @@
+Id:             3
+Name:           vOPNsense
+UUID:           6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b
+OS Type:        hvm
+State:          running
+CPU(s):         4
+CPU time:       1234.5s
+Max memory:     8388608 KiB
+Used memory:    8388608 KiB
+Persistent:     yes
+Autostart:      disable
+Managed save:   no
+Security model: apparmor
+Security DOI:   0
+Security label: libvirt-6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b (enforcing)
+

@@ -1,0 +1,84 @@
+<Kea>
+  <dhcp4 version="1.0.4">
+    <general>
+      <enabled>1</enabled>
+      <interfaces>lan,opt2,opt3</interfaces>
+      <valid_lifetime>86400</valid_lifetime>
+      <fwrules>1</fwrules>
+    </general>
+    <subnets>
+      <subnet4 uuid="3f2605e3-3311-4ef4-8542-851afec4e6ff">
+        <subnet>192.168.1.0/24</subnet>
+        <option_data_autocollect>0</option_data_autocollect>
+        <pools>192.168.1.100-192.168.1.199</pools>
+        <option_data>
+          <domain_name_servers>192.168.1.1</domain_name_servers>
+          <routers>192.168.1.1</routers>
+          <domain_name>home.arpa</domain_name>
+        </option_data>
+        <description>vop:LAN</description>
+      </subnet4>
+      <subnet4 uuid="e447c134-d617-4ae7-bf81-5291988194a4">
+        <subnet>192.168.20.0/24</subnet>
+        <option_data_autocollect>0</option_data_autocollect>
+        <pools>192.168.20.100-192.168.20.199</pools>
+        <option_data>
+          <domain_name_servers>192.168.20.1</domain_name_servers>
+          <routers>192.168.20.1</routers>
+          <domain_name>home.arpa</domain_name>
+        </option_data>
+        <description>vop:IoT</description>
+      </subnet4>
+      <subnet4 uuid="13a8937e-319e-4daa-8fa4-95a3f19f3879">
+        <subnet>192.168.30.0/24</subnet>
+        <option_data_autocollect>1</option_data_autocollect>
+        <pools>192.168.30.50-192.168.30.250</pools>
+        <option_data>
+          <domain_name_servers/>
+          <routers>192.168.30.1</routers>
+          <domain_name>home.arpa</domain_name>
+        </option_data>
+        <description>vop:Guest</description>
+      </subnet4>
+    </subnets>
+    <reservations>
+      <reservation uuid="01bd4078-9040-46d0-a8a8-2a1fe71b76a6">
+        <subnet>3f2605e3-3311-4ef4-8542-851afec4e6ff</subnet>
+        <ip_address>192.168.1.10</ip_address>
+        <hw_address>00:11:22:33:44:66</hw_address>
+        <hostname>nas</hostname>
+        <description>vop:LAN:res1</description>
+      </reservation>
+    </reservations>
+  </dhcp4>
+</Kea>
+<dhcpdv6>
+  <lan>
+    <ramode>unmanaged</ramode>
+    <rapriority>medium</rapriority>
+    <staticmap>
+      <duid>00:01:00:01:2a:2b:2c:2d:00:11:22:33:44:66</duid>
+      <ipaddrv6>2001:db8:1::10</ipaddrv6>
+      <hostname>nas</hostname>
+      <descr>vop:LAN:res1:v6</descr>
+    </staticmap>
+  </lan>
+  <opt2>
+    <enable>1</enable>
+    <range>
+      <from>::1000</from>
+      <to>::1fff</to>
+    </range>
+    <ramode>assist</ramode>
+    <rapriority>medium</rapriority>
+  </opt2>
+  <opt3>
+    <enable>1</enable>
+    <range>
+      <from>2001:db8:30::100</from>
+      <to>2001:db8:30::1ff</to>
+    </range>
+    <ramode>managed</ramode>
+    <rapriority>medium</rapriority>
+  </opt3>
+</dhcpdv6>

@@ -1,0 +1,855 @@
+{
+  "aliases": [
+    {
+      "name": "vop_admin_ports",
+      "kind": "port",
+      "content": [
+        "22",
+        "80",
+        "443",
+        "8443"
+      ],
+      "descr": "vop:admin ports (OPNsense GUI/API, vop-guestd, SSH)",
+      "refresh_secs": null
+    }
+  ],
+  "filter": [
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:lan:dhcp4",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet",
+      "proto": "udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 67
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:lan:dhcp4-bcast",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet",
+      "proto": "udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "addr",
+        "addr": "255.255.255.255"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 67
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:lan:dhcp6",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 547
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:lan:dhcp6-mc",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "net",
+        "net": "ff02::/16"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 547
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:lan:dns",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet46",
+      "proto": "tcp_udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 53
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:lan:ntp",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet46",
+      "proto": "udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 123
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:lan:icmp6-self",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "icmp6",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:lan:icmp6-ll",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "icmp6",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "net",
+        "net": "fe80::/10"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:lan:icmp6-mc",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "icmp6",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "net",
+        "net": "ff02::/16"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:opt2:dhcp6",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 547
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:opt2:dhcp6-mc",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "net",
+        "net": "ff02::/16"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 547
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:opt2:dns",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet46",
+      "proto": "tcp_udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 53
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:opt2:ntp",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet46",
+      "proto": "udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 123
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:opt2:icmp6-self",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "icmp6",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:opt2:icmp6-ll",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "icmp6",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "net",
+        "net": "fe80::/10"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "infrastructure",
+      "descr": "vop:infra:opt2:icmp6-mc",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "icmp6",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "net",
+        "net": "ff02::/16"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "admin_protection",
+      "descr": "vop:admin:lan",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet46",
+      "proto": "tcp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "alias",
+        "name": "vop_admin_ports"
+      },
+      "log": true
+    },
+    {
+      "group": "admin_protection",
+      "descr": "vop:mgmt-isolate:lan",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet",
+      "proto": "any",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "net",
+        "net": "10.255.253.0/30"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": true
+    },
+    {
+      "group": "admin_protection",
+      "descr": "vop:admin:opt2",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet46",
+      "proto": "tcp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "alias",
+        "name": "vop_admin_ports"
+      },
+      "log": true
+    },
+    {
+      "group": "admin_protection",
+      "descr": "vop:mgmt-isolate:opt2",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet",
+      "proto": "any",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "net",
+        "net": "10.255.253.0/30"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": true
+    },
+    {
+      "group": "admin_protection",
+      "descr": "vop:mgmt:api",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "addr",
+        "addr": "10.255.253.1"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 443
+      },
+      "log": false
+    },
+    {
+      "group": "admin_protection",
+      "descr": "vop:mgmt:guestd",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "addr",
+        "addr": "10.255.253.1"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 8443
+      },
+      "log": false
+    },
+    {
+      "group": "admin_protection",
+      "descr": "vop:mgmt:no-forward",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet46",
+      "proto": "any",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "self_addr"
+        }
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": true
+    },
+    {
+      "group": "admin_protection",
+      "descr": "vop:mgmt:deny",
+      "interfaces": [
+        "opt1"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet46",
+      "proto": "any",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "any"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": true
+    },
+    {
+      "group": "admin_protection",
+      "descr": "vop:admin:wan",
+      "interfaces": [
+        "wan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet46",
+      "proto": "tcp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "alias",
+        "name": "vop_admin_ports"
+      },
+      "log": true
+    },
+    {
+      "group": "inter_vlan_isolation",
+      "descr": "vop:isolate:lan:opt2",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet46",
+      "proto": "any",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "interface_net",
+        "interface": "opt2"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "inter_vlan_isolation",
+      "descr": "vop:isolate:opt2:lan",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet46",
+      "proto": "any",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "interface_net",
+        "interface": "lan"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "wan",
+      "descr": "vop:wan:block-dns",
+      "interfaces": [
+        "wan"
+      ],
+      "action": "block",
+      "quick": true,
+      "family": "inet46",
+      "proto": "tcp_udp",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "port",
+        "port": 53
+      },
+      "log": true
+    },
+    {
+      "group": "wan",
+      "descr": "vop:wan:icmp6-self",
+      "interfaces": [
+        "wan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "icmp6",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "self_addr"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "wan",
+      "descr": "vop:wan:icmp6-ll",
+      "interfaces": [
+        "wan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "icmp6",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "net",
+        "net": "fe80::/10"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "wan",
+      "descr": "vop:wan:icmp6-mc",
+      "interfaces": [
+        "wan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet6",
+      "proto": "icmp6",
+      "source": {
+        "kind": "any"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "net",
+        "net": "ff02::/16"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "default_pass",
+      "descr": "vop:pass:lan",
+      "interfaces": [
+        "lan"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet46",
+      "proto": "any",
+      "source": {
+        "kind": "interface_net",
+        "interface": "lan"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "any"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    },
+    {
+      "group": "default_pass",
+      "descr": "vop:pass:opt2",
+      "interfaces": [
+        "opt2"
+      ],
+      "action": "pass",
+      "quick": true,
+      "family": "inet46",
+      "proto": "any",
+      "source": {
+        "kind": "interface_net",
+        "interface": "opt2"
+      },
+      "source_port": {
+        "kind": "any"
+      },
+      "destination": {
+        "kind": "any"
+      },
+      "destination_port": {
+        "kind": "any"
+      },
+      "log": false
+    }
+  ],
+  "rdr": [],
+  "outbound_nat": [
+    {
+      "descr": "vop:nat:LAN",
+      "interface": "wan",
+      "source": "192.168.1.0/24",
+      "to_interface_address": true
+    }
+  ]
+}

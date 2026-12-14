@@ -1,0 +1,5 @@
+block quick log on lan inet46 proto tcp from any to (self) port 8089  # EnrollPage vop:enroll-page:block:LAN
+pass quick on opt1 inet46 proto tcp from opt1:network to (opt1) port 8089  # EnrollPage vop:enroll-page:pass:IoT
+block quick log on opt1 inet46 proto tcp from any to (self) port 8089  # EnrollPage vop:enroll-page:block:IoT
+block quick log on wan inet46 proto tcp from any to (self) port 8089  # EnrollPage vop:enroll-page:block:wan
+block quick log on opt9 inet46 proto tcp from any to (self) port 8089  # EnrollPage vop:enroll-page:block:mgmt

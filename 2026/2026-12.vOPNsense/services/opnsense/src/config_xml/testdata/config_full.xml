@@ -1,0 +1,587 @@
+<?xml version="1.0"?>
+<opnsense>
+  <theme>opnsense</theme>
+  <sysctl>
+    <item>
+      <tunable>hw.vtnet.csum_disable</tunable>
+      <value>1</value>
+      <descr>vop: netmap/Suricata on virtio</descr>
+    </item>
+    <item>
+      <tunable>hw.vtnet.lro_disable</tunable>
+      <value>1</value>
+      <descr>vop: netmap/Suricata on virtio</descr>
+    </item>
+    <item>
+      <tunable>hw.vtnet.tso_disable</tunable>
+      <value>1</value>
+      <descr>vop: netmap/Suricata on virtio</descr>
+    </item>
+    <item>
+      <tunable>dev.netmap.buf_num</tunable>
+      <value>163840</value>
+      <descr>vop: netmap/Suricata on virtio</descr>
+    </item>
+  </sysctl>
+  <system>
+    <optimization>normal</optimization>
+    <hostname>vopnsense</hostname>
+    <domain>home.arpa</domain>
+    <timezone>Etc/UTC</timezone>
+    <timeservers>0.opnsense.pool.ntp.org 1.opnsense.pool.ntp.org</timeservers>
+    <dnsallowoverride>0</dnsallowoverride>
+    <disablenatreflection>yes</disablenatreflection>
+    <primaryconsole>serial</primaryconsole>
+    <serialspeed>115200</serialspeed>
+    <group>
+      <name>admins</name>
+      <description>System Administrators</description>
+      <scope>system</scope>
+      <gid>1999</gid>
+      <member>0</member>
+      <member>2000</member>
+      <priv>page-all</priv>
+    </group>
+    <user>
+      <name>root</name>
+      <descr>System Administrator</descr>
+      <scope>system</scope>
+      <groupname>admins</groupname>
+      <password>$2y$11$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</password>
+      <uid>0</uid>
+    </user>
+    <user>
+      <name>vopnsense</name>
+      <descr>vOPNsense controller API</descr>
+      <scope>user</scope>
+      <groupname>admins</groupname>
+      <password>*</password>
+      <uid>2000</uid>
+      <shell>/usr/sbin/nologin</shell>
+      <priv>page-all</priv>
+      <apikeys>
+        <item>
+          <key>AbCdEf0123456789+/=</key>
+          <secret>$6$salt$bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</secret>
+        </item>
+      </apikeys>
+    </user>
+    <nextuid>2001</nextuid>
+    <nextgid>2000</nextgid>
+    <webgui>
+      <protocol>https</protocol>
+      <ssl-certref>vopwebgui0001</ssl-certref>
+      <port>443</port>
+      <interfaces>opt1</interfaces>
+      <noantilockout>1</noantilockout>
+      <disablehttpredirect>1</disablehttpredirect>
+      <session_timeout>60</session_timeout>
+    </webgui>
+    <ssh>
+      <group>admins</group>
+      <noauto>1</noauto>
+      <interfaces>opt1</interfaces>
+    </ssh>
+    <firmware version="1.0.1">
+      <mirror>http://10.255.253.1:8444/pkgcache</mirror>
+    </firmware>
+  </system>
+  <interfaces>
+    <wan>
+      <enable>1</enable>
+      <if>vtnet0_vlan7</if>
+      <descr>WAN</descr>
+      <spoofmac>02:11:22:33:44:55</spoofmac>
+      <mtu>1500</mtu>
+      <blockpriv>1</blockpriv>
+      <blockbogons>1</blockbogons>
+      <ipaddr>dhcp</ipaddr>
+      <adv_dhcp_config_advanced>1</adv_dhcp_config_advanced>
+      <adv_dhcp_send_options>dhcp-client-identifier &quot;vop-wan-1&quot;, vendor-class-identifier &quot;isp-vendor&quot;</adv_dhcp_send_options>
+      <ipaddrv6>dhcp6</ipaddrv6>
+      <dhcp6-ia-pd-len>8</dhcp6-ia-pd-len>
+      <dhcp6-ia-pd-send-hint>1</dhcp6-ia-pd-send-hint>
+    </wan>
+    <lan>
+      <enable>1</enable>
+      <if>vtnet1</if>
+      <descr>LAN</descr>
+      <ipaddr>192.168.1.1</ipaddr>
+      <subnet>24</subnet>
+      <ipaddrv6>track6</ipaddrv6>
+      <track6-interface>wan</track6-interface>
+      <track6-prefix-id>0</track6-prefix-id>
+    </lan>
+    <opt1>
+      <enable>1</enable>
+      <if>vtnet2</if>
+      <descr>MGMT</descr>
+      <ipaddr>10.255.253.2</ipaddr>
+      <subnet>30</subnet>
+      <ipaddrv6>fd00:abcd::2</ipaddrv6>
+      <subnetv6>64</subnetv6>
+    </opt1>
+    <opt2>
+      <enable>1</enable>
+      <if>vtnet1_vlan20</if>
+      <descr>IoT</descr>
+      <ipaddr>192.168.20.1</ipaddr>
+      <subnet>24</subnet>
+      <ipaddrv6>track6</ipaddrv6>
+      <track6-interface>wan</track6-interface>
+      <track6-prefix-id>20</track6-prefix-id>
+    </opt2>
+    <opt3>
+      <enable>1</enable>
+      <if>vtnet1_vlan30</if>
+      <descr>Guest</descr>
+      <ipaddr>192.168.30.1</ipaddr>
+      <subnet>24</subnet>
+      <ipaddrv6>2001:db8:30::1</ipaddrv6>
+      <subnetv6>64</subnetv6>
+    </opt3>
+  </interfaces>
+  <vlans>
+    <vlan uuid="db90f44e-7e72-44b7-ab2f-af3ecd1409e3">
+      <if>vtnet0</if>
+      <tag>7</tag>
+      <pcp>0</pcp>
+      <proto/>
+      <descr>vop:wan</descr>
+      <vlanif>vtnet0_vlan7</vlanif>
+    </vlan>
+    <vlan uuid="a47ed8fa-2308-4807-9825-3533ec7e8051">
+      <if>vtnet1</if>
+      <tag>20</tag>
+      <pcp>0</pcp>
+      <proto/>
+      <descr>vop:IoT</descr>
+      <vlanif>vtnet1_vlan20</vlanif>
+    </vlan>
+    <vlan uuid="a92ff2ba-dc90-4d10-8bc0-056bcf03c105">
+      <if>vtnet1</if>
+      <tag>30</tag>
+      <pcp>0</pcp>
+      <proto/>
+      <descr>vop:Guest</descr>
+      <vlanif>vtnet1_vlan30</vlanif>
+    </vlan>
+  </vlans>
+  <gateways>
+    <gateway_item uuid="a8a68b77-0660-48b7-8a86-7d5f5df92003">
+      <interface>lan</interface>
+      <gateway>192.168.1.2</gateway>
+      <name>VOP_LAN_GW1</name>
+      <weight>1</weight>
+      <ipprotocol>inet</ipprotocol>
+      <descr>vop:gw:VOP_LAN_GW1</descr>
+    </gateway_item>
+  </gateways>
+  <staticroutes version="1.0.0">
+    <route uuid="d7bd400c-7321-42bc-925c-9da4c3a067a5">
+      <network>10.50.0.0/16</network>
+      <gateway>VOP_LAN_GW1</gateway>
+      <descr>vop:route:LAN:lab</descr>
+      <disabled>0</disabled>
+    </route>
+  </staticroutes>
+  <dnsmasq version="1.0.8">
+    <enable>1</enable>
+    <port>53053</port>
+    <no_hosts>1</no_hosts>
+    <interface>lan,opt2,opt3</interface>
+    <dhcp>
+      <authoritative>1</authoritative>
+      <default_fw_rules>1</default_fw_rules>
+      <domain>home.arpa</domain>
+      <enable_ra>1</enable_ra>
+    </dhcp>
+    <dhcp_ranges uuid="5add0f74-7f40-4fea-a904-37e68e472798">
+      <interface>lan</interface>
+      <start_addr>192.168.1.100</start_addr>
+      <end_addr>192.168.1.199</end_addr>
+      <lease_time>86400</lease_time>
+      <domain>home.arpa</domain>
+      <description>vop:LAN v4</description>
+    </dhcp_ranges>
+    <dhcp_ranges uuid="acb1d5ad-10c3-4ecd-93d0-b590bb771eb1">
+      <interface>lan</interface>
+      <start_addr>::</start_addr>
+      <constructor>lan</constructor>
+      <prefix_len>64</prefix_len>
+      <ra_mode>ra-stateless</ra_mode>
+      <lease_time>86400</lease_time>
+      <description>vop:LAN v6</description>
+    </dhcp_ranges>
+    <dhcp_ranges uuid="7a82ea05-959a-484f-ba0c-bb913f1d32e5">
+      <interface>opt2</interface>
+      <start_addr>192.168.20.100</start_addr>
+      <end_addr>192.168.20.199</end_addr>
+      <lease_time>3600</lease_time>
+      <domain>home.arpa</domain>
+      <description>vop:IoT v4</description>
+    </dhcp_ranges>
+    <dhcp_ranges uuid="657fd181-a488-468e-ba9e-66c594c2a75d">
+      <interface>opt2</interface>
+      <start_addr>::1000</start_addr>
+      <end_addr>::1fff</end_addr>
+      <constructor>opt2</constructor>
+      <prefix_len>64</prefix_len>
+      <ra_mode>slaac</ra_mode>
+      <lease_time>86400</lease_time>
+      <description>vop:IoT v6</description>
+    </dhcp_ranges>
+    <dhcp_ranges uuid="73c86308-1016-437a-a191-6fda7c5e6381">
+      <interface>opt3</interface>
+      <start_addr>192.168.30.50</start_addr>
+      <end_addr>192.168.30.250</end_addr>
+      <lease_time>86400</lease_time>
+      <domain>home.arpa</domain>
+      <description>vop:Guest v4</description>
+    </dhcp_ranges>
+    <dhcp_ranges uuid="10b85fda-84f3-439b-8c40-6782f83837f4">
+      <interface>opt3</interface>
+      <start_addr>2001:db8:30::100</start_addr>
+      <end_addr>2001:db8:30::1ff</end_addr>
+      <prefix_len>64</prefix_len>
+      <ra_mode/>
+      <lease_time>86400</lease_time>
+      <description>vop:Guest v6</description>
+    </dhcp_ranges>
+    <dhcp_options uuid="f25ebdac-ac1b-4d74-9e34-676efef07fce">
+      <type>set</type>
+      <option>6</option>
+      <interface>opt2</interface>
+      <value>192.168.20.1</value>
+      <description>vop:IoT dns</description>
+    </dhcp_options>
+    <hosts uuid="52001ebc-7af9-414e-b9b2-e96011c4a8bc">
+      <host>nas</host>
+      <domain>home.arpa</domain>
+      <ip>192.168.1.10</ip>
+      <hwaddr>00:11:22:33:44:66</hwaddr>
+      <descr>vop:LAN:res1</descr>
+    </hosts>
+  </dnsmasq>
+  <filter>
+    <rule uuid="0b4bce68-3418-427a-8d3f-710f8493a7cf">
+      <type>reject</type>
+      <interface/>
+      <floating>yes</floating>
+      <direction>any</direction>
+      <quick>1</quick>
+      <ipprotocol>inet</ipprotocol>
+      <protocol>tcp</protocol>
+      <source>
+        <address>vop_enrolled4</address>
+      </source>
+      <destination>
+        <any>1</any>
+        <port>80-443</port>
+      </destination>
+      <descr>vop:fail:inspect-down</descr>
+    </rule>
+    <rule uuid="ab000f4f-8aa6-44c2-9771-f270d243c364">
+      <type>pass</type>
+      <interface>lan</interface>
+      <floating>yes</floating>
+      <direction>in</direction>
+      <quick>1</quick>
+      <ipprotocol>inet46</ipprotocol>
+      <statetype>keep state</statetype>
+      <protocol>tcp/udp</protocol>
+      <source>
+        <network>lan</network>
+      </source>
+      <destination>
+        <network>(self)</network>
+        <port>53</port>
+      </destination>
+      <descr>vop:infra:dns:lan</descr>
+    </rule>
+    <rule uuid="7c86593e-ebdc-4ea6-9295-c43c70b2916b">
+      <type>block</type>
+      <interface>lan,opt2,opt3</interface>
+      <floating>yes</floating>
+      <direction>in</direction>
+      <quick>1</quick>
+      <ipprotocol>inet46</ipprotocol>
+      <protocol>tcp</protocol>
+      <source>
+        <any>1</any>
+      </source>
+      <destination>
+        <network>(self)</network>
+        <port>vop_admin_ports</port>
+      </destination>
+      <log>1</log>
+      <descr>vop:admin:block</descr>
+    </rule>
+    <rule uuid="e3454961-840a-4344-b5df-78dece5e62d7">
+      <type>block</type>
+      <interface>lan</interface>
+      <floating>yes</floating>
+      <direction>in</direction>
+      <ipprotocol>inet</ipprotocol>
+      <protocol>udp</protocol>
+      <source>
+        <address>vop_enrolled4</address>
+      </source>
+      <destination>
+        <any>1</any>
+        <port>443</port>
+      </destination>
+      <descr>vop:quic:block</descr>
+    </rule>
+    <rule uuid="8d067325-a696-484f-a8c9-546c81ab9d5a">
+      <type>pass</type>
+      <interface>opt2</interface>
+      <floating>yes</floating>
+      <direction>in</direction>
+      <quick>1</quick>
+      <ipprotocol>inet</ipprotocol>
+      <statetype>keep state</statetype>
+      <protocol>tcp</protocol>
+      <source>
+        <network>opt2</network>
+      </source>
+      <destination>
+        <address>192.168.1.20</address>
+        <port>631</port>
+      </destination>
+      <descr>vop:exc:printer</descr>
+    </rule>
+    <rule uuid="4b40aafb-fdbe-4670-93c3-6fb0242e0aed">
+      <type>block</type>
+      <interface>opt2</interface>
+      <floating>yes</floating>
+      <direction>in</direction>
+      <quick>1</quick>
+      <ipprotocol>inet46</ipprotocol>
+      <source>
+        <network>opt2</network>
+      </source>
+      <destination>
+        <network>opt2</network>
+        <not>1</not>
+      </destination>
+      <descr>vop:iso:opt2</descr>
+    </rule>
+    <rule uuid="e6eabb92-8ec0-4c09-9390-03f600b9d9ac">
+      <type>pass</type>
+      <interface>wan</interface>
+      <floating>yes</floating>
+      <direction>in</direction>
+      <quick>1</quick>
+      <ipprotocol>inet6</ipprotocol>
+      <statetype>keep state</statetype>
+      <protocol>ipv6-icmp</protocol>
+      <source>
+        <any>1</any>
+      </source>
+      <destination>
+        <any>1</any>
+      </destination>
+      <descr>vop:wan:icmp6</descr>
+    </rule>
+    <rule uuid="92168eaf-cfd8-4d80-b427-9bf60949caf1">
+      <type>pass</type>
+      <interface>lan</interface>
+      <floating>yes</floating>
+      <direction>in</direction>
+      <quick>1</quick>
+      <ipprotocol>inet46</ipprotocol>
+      <statetype>keep state</statetype>
+      <source>
+        <network>lan</network>
+      </source>
+      <destination>
+        <any>1</any>
+      </destination>
+      <descr>vop:pass:lan</descr>
+    </rule>
+  </filter>
+  <nat>
+    <outbound>
+      <mode>hybrid</mode>
+      <rule uuid="d2e655fa-034e-4a40-b032-ae4b34ae584b">
+        <interface>wan</interface>
+        <ipprotocol>inet</ipprotocol>
+        <source>
+          <network>192.168.1.0/24</network>
+        </source>
+        <destination>
+          <any>1</any>
+        </destination>
+        <target/>
+        <descr>vop:nat:lan</descr>
+      </rule>
+      <rule uuid="2fca8b91-8400-4d9d-8988-8442da309ee8">
+        <interface>wan</interface>
+        <ipprotocol>inet</ipprotocol>
+        <source>
+          <network>192.168.20.0/24</network>
+        </source>
+        <destination>
+          <any>1</any>
+        </destination>
+        <target/>
+        <descr>vop:nat:opt2</descr>
+      </rule>
+    </outbound>
+    <rule uuid="01f80bd0-2e7a-4352-8339-58e2466c1f61">
+      <protocol>tcp</protocol>
+      <interface>wan</interface>
+      <ipprotocol>inet</ipprotocol>
+      <source>
+        <any>1</any>
+      </source>
+      <destination>
+        <network>wanip</network>
+        <port>8080</port>
+      </destination>
+      <target>192.168.1.10</target>
+      <local-port>80</local-port>
+      <associated-rule-id>pass</associated-rule-id>
+      <descr>vop:pf:nas-web</descr>
+    </rule>
+    <rule uuid="d32e51ae-1508-4700-8bf0-837103cdf3cf">
+      <protocol>tcp</protocol>
+      <interface>lan</interface>
+      <ipprotocol>inet</ipprotocol>
+      <source>
+        <address>vop_enrolled4</address>
+      </source>
+      <destination>
+        <address>vop_noinspect</address>
+        <not>1</not>
+        <port>443</port>
+      </destination>
+      <target>127.0.0.1</target>
+      <local-port>3130</local-port>
+      <descr>vop:proxy:https</descr>
+    </rule>
+  </nat>
+  <OPNsense>
+    <Firewall>
+      <Alias version="1.0.1">
+        <geoip>
+          <url/>
+        </geoip>
+        <aliases>
+          <alias uuid="1da01fca-5bb9-449c-b2c3-70f39eb4248d">
+            <enabled>1</enabled>
+            <name>vop_enrolled4</name>
+            <type>external</type>
+            <proto/>
+            <counters>0</counters>
+            <content/>
+            <description>vop:enrolled IPv4 clients</description>
+          </alias>
+          <alias uuid="f3691ad6-85ff-4ca6-abb1-a052e9e263c8">
+            <enabled>1</enabled>
+            <name>vop_admin_ports</name>
+            <type>port</type>
+            <proto/>
+            <counters>0</counters>
+            <content>443
+8443</content>
+            <description>vop:admin ports</description>
+          </alias>
+          <alias uuid="ac4a52a6-d833-4744-85bc-b4308e893fc6">
+            <enabled>1</enabled>
+            <name>vop_noinspect</name>
+            <type>host</type>
+            <proto/>
+            <counters>0</counters>
+            <updatefreq>0.0035</updatefreq>
+            <content>bank.example
+203.0.113.0/24</content>
+            <description>vop:no-inspect &amp; &lt;sensitive&gt;</description>
+          </alias>
+        </aliases>
+      </Alias>
+    </Firewall>
+    <unboundplus version="1.0.10">
+      <general>
+        <enabled>1</enabled>
+        <port>53</port>
+        <active_interface>lan,opt2,opt3,lo0</active_interface>
+        <outgoing_interface>wan</outgoing_interface>
+        <dnssec>1</dnssec>
+        <local_zone_type>transparent</local_zone_type>
+      </general>
+      <dots>
+        <dot uuid="b2fc5b51-d976-4160-8f74-4a761aae6323">
+          <enabled>1</enabled>
+          <type>forward</type>
+          <domain>home.arpa</domain>
+          <server>127.0.0.1</server>
+          <port>53053</port>
+          <description>vop:local</description>
+        </dot>
+        <dot uuid="ca106c67-12a2-486d-858d-b50e99773670">
+          <enabled>1</enabled>
+          <type>forward</type>
+          <domain>0.0.0.0.0.3.0.0.8.b.d.0.1.0.0.2.ip6.arpa</domain>
+          <server>127.0.0.1</server>
+          <port>53053</port>
+          <description>vop:local</description>
+        </dot>
+        <dot uuid="c5a5a245-461f-47e1-9761-a89605d1aa09">
+          <enabled>1</enabled>
+          <type>forward</type>
+          <domain>1.168.192.in-addr.arpa</domain>
+          <server>127.0.0.1</server>
+          <port>53053</port>
+          <description>vop:local</description>
+        </dot>
+        <dot uuid="4f6d31dd-b781-4835-a567-fc83b451cece">
+          <enabled>1</enabled>
+          <type>forward</type>
+          <domain>20.168.192.in-addr.arpa</domain>
+          <server>127.0.0.1</server>
+          <port>53053</port>
+          <description>vop:local</description>
+        </dot>
+        <dot uuid="a27430e1-9f23-49f2-86c1-607dbed74907">
+          <enabled>1</enabled>
+          <type>forward</type>
+          <domain>30.168.192.in-addr.arpa</domain>
+          <server>127.0.0.1</server>
+          <port>53053</port>
+          <description>vop:local</description>
+        </dot>
+        <dot uuid="7877dba7-5f5a-43d4-965d-8c88bbbb74b9">
+          <enabled>1</enabled>
+          <type>dot</type>
+          <domain/>
+          <server>9.9.9.9</server>
+          <port>853</port>
+          <verify>dns.quad9.net</verify>
+          <description>vop:upstream</description>
+        </dot>
+        <dot uuid="86ce90e1-7b4c-41d2-a83f-b68924dcf490">
+          <enabled>1</enabled>
+          <type>dot</type>
+          <domain/>
+          <server>2620:fe::fe</server>
+          <port>853</port>
+          <verify>dns.quad9.net</verify>
+          <description>vop:upstream</description>
+        </dot>
+      </dots>
+    </unboundplus>
+  </OPNsense>
+  <cert uuid="beca5f57-d4a1-441c-8e7b-91dcdb3996cf">
+    <refid>vopwebgui0001</refid>
+    <descr>vop: web GUI (mgmt)</descr>
+    <crt>LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUIKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=</crt>
+    <prv>LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUUKLS0tLS1FTkQgUFJJVkFURSBLRVktLS0tLQo=</prv>
+  </cert>
+  <revision>
+    <username>vopnsense@bootstrap</username>
+    <time>1765600000</time>
+    <description>vOPNsense initial configuration</description>
+  </revision>
+</opnsense>

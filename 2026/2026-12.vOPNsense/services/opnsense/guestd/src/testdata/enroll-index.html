@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>vOPNsense client enrollment</title>
+    <style>body{font-family:sans-serif;max-width:48em;margin:2em auto;line-height:1.5}code{background:#eee;padding:0 .2em}.warn{border-left:4px solid #b35900;padding-left:1em}</style>
+  </head>
+  <body>
+    <h1>vOPNsense client enrollment</h1>
+    <p class="warn"><strong>These files are not trusted until you compare their SHA-256 with the value shown on the vOPNsense administrator's screen.</strong></p>
+    <h2>Files</h2>
+    <ul>
+      <li><a href="vOPNsense-enrollment-1-ab12cd34.zip" download>vOPNsense-enrollment-1-ab12cd34.zip</a> (17.8 KiB)</li>
+      <li><a href="Install-vOPNsenseCA.ps1" download>Install-vOPNsenseCA.ps1</a> (912 bytes)</li>
+      <li><a href="vOPNsense-CA-1.crt" download>vOPNsense-CA-1.crt</a> (2.0 MiB)</li>
+    </ul>
+    <h2>Instructions</h2>
+    <ol>
+      <li>Run <code>Get-FileHash -Algorithm SHA256 vOPNsense-enrollment-*.zip</code> and compare the result with the value shown in the vOPNsense GUI.</li>
+      <li>Extract the zip file.</li>
+      <li>Run <code>Install-vOPNsenseCA.ps1 -ExpectedSha256 &lt;value read from the GUI&gt;</code>.</li>
+    </ol>
+    <p>Downloading these files does not enroll this device. The administrator authorizes devices separately.</p>
+  </body>
+</html>

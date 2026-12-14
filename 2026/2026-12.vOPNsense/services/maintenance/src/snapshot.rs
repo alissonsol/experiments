@@ -1,0 +1,576 @@
+//! Requirements: UPD-004, IMG-003, DAT-004
+//! Snapshot and rollback plan for guest firmware updates (design 22):
+//! before the update, the inactive domain XML is saved and an external
+//! disk-only snapshot of the **system disk only** is taken
+//! (`virsh snapshot-create-as --disk-only`, cache disk excluded with
+//! `snapshot=no`). The snapshot is taken with `--quiesce` (filesystem
+//! freeze through the QEMU guest agent) and retried without it when the
+//! agent is unavailable (crash-consistent base).
+//!
+//! On success the overlay is merged back: if the domain is running, with
+//! `blockcommit --active --pivot`; if the update left it shut off, offline
+//! with `qemu-img commit` of the overlay followed by `virsh define` of the
+//! saved domain XML (which already points at the base image). On failure
+//! the VM is stopped, the saved domain XML is redefined, the overlay is
+//! discarded, the VM is started and the guest `config.xml` backup is
+//! restored by the controller.
+//!
+//! File ownership: libvirt creates the overlay (typically owned by the
+//! `libvirt-qemu` user under dynamic ownership); [`Step::RemoveFile`] and
+//! the offline `qemu-img commit` therefore need the VM directory to be
+//! writable by the controller user (group `libvirt-qemu`, setgid
+//! directory) as provisioned by packaging. A removal failure is reported
+//! as an error of the step, never ignored.
+//!
+//! The plan is pure data (fixed argv); [`execute`] runs a step list through
+//! a [`CommandRunner`].
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use once_cell::sync::Lazy;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use vop_domain::UtcTimestamp;
+
+use crate::error::{MaintenanceError, MaintenanceResult};
+use crate::sys::{CommandRunner, CommandSpec};
+
+/// virsh binary.
+pub const VIRSH: &str = "/usr/bin/virsh";
+/// libvirt connection URI.
+pub const LIBVIRT_URI: &str = "qemu:///system";
+/// Timeout of a virsh call.
+pub const VIRSH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Timeout of `blockcommit --wait` and `qemu-img commit`.
+pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(3600);
+/// qemu-img binary (offline commit).
+pub const QEMU_IMG: &str = "/usr/bin/qemu-img";
+
+static DOMAIN_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").ok());
+static DISK_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^(vd|sd|hd)[a-z]{1,2}$").ok());
+
+/// What to snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotTarget {
+    /// libvirt domain name.
+    pub domain: String,
+    /// Target device of the system disk (`vda`).
+    pub system_disk: String,
+    /// Other disks of the domain, excluded from the snapshot (cache disk).
+    pub excluded_disks: Vec<String>,
+    /// Directory of the VM files (`<root>/vm`).
+    pub vm_dir: PathBuf,
+    /// Where the guest `config.xml` backup is stored.
+    pub guest_config_backup: PathBuf,
+}
+
+/// One step of a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Run a command.
+    Run(CommandSpec, String),
+    /// Run the first command; if it fails, run the second instead
+    /// (snapshot with `--quiesce`, then without).
+    RunWithFallback(CommandSpec, CommandSpec, String),
+    /// Merge the overlay into the base image: online `blockcommit` when
+    /// the domain is active, offline `qemu-img commit` + `virsh define`
+    /// of the saved XML when it is shut off.
+    CommitOverlay {
+        /// Domain.
+        domain: String,
+        /// System disk target.
+        disk: String,
+        /// Overlay file.
+        overlay: PathBuf,
+        /// Saved inactive domain XML (points at the base image).
+        saved_xml: PathBuf,
+    },
+    /// Run a command and save its stdout to a file (mode 0600).
+    SaveOutput(CommandSpec, String, PathBuf),
+    /// Stop the domain: graceful shutdown, then force off after `grace`.
+    StopDomain {
+        /// Domain.
+        domain: String,
+        /// Grace period.
+        grace_secs: u64,
+    },
+    /// Delete a file if it exists.
+    RemoveFile(PathBuf),
+    /// Restore the guest `config.xml` from this backup (performed by the
+    /// controller through `vop-guestd`).
+    RestoreGuestConfig(PathBuf),
+}
+
+impl Step {
+    fn run(spec: CommandSpec) -> Self {
+        let text = spec.argv().join(" ");
+        Step::Run(spec, text)
+    }
+
+    /// One-line description (used in plans shown to the operator).
+    pub fn describe(&self) -> String {
+        match self {
+            Step::Run(_, t) => format!("run {t}"),
+            Step::RunWithFallback(_, _, t) => format!("run {t} (if the guest agent cannot quiesce: without --quiesce)"),
+            Step::CommitOverlay { domain, disk, overlay, saved_xml } => format!(
+                "commit {} into the base of {domain}/{disk}: running -> virsh blockcommit --active --pivot; \
+                 shut off -> {QEMU_IMG} commit, virsh define {}",
+                overlay.display(),
+                saved_xml.display()
+            ),
+            Step::SaveOutput(_, t, p) => format!("run {t} > {}", p.display()),
+            Step::StopDomain { domain, grace_secs } => {
+                format!("stop domain {domain} (shutdown, force off after {grace_secs} s)")
+            }
+            Step::RemoveFile(p) => format!("remove {}", p.display()),
+            Step::RestoreGuestConfig(p) => format!("restore guest config.xml from {}", p.display()),
+        }
+    }
+}
+
+/// Snapshot plan with its commit and rollback procedures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotPlan {
+    /// Snapshot name.
+    pub name: String,
+    /// Overlay file receiving writes after the snapshot.
+    pub overlay: PathBuf,
+    /// Saved inactive domain XML.
+    pub saved_domain_xml: PathBuf,
+    /// Steps before the update.
+    pub create: Vec<Step>,
+    /// Steps after a successful update.
+    pub commit: Vec<Step>,
+    /// Steps after a failed update.
+    pub rollback: Vec<Step>,
+}
+
+impl SnapshotPlan {
+    /// Text rendering of the whole plan (stable; golden-tested).
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "snapshot {}", self.name);
+        for (title, steps) in [("create", &self.create), ("commit", &self.commit), ("rollback", &self.rollback)] {
+            let _ = writeln!(s, "[{title}]");
+            for (i, st) in steps.iter().enumerate() {
+                let _ = writeln!(s, "{}. {}", i + 1, st.describe());
+            }
+        }
+        s
+    }
+}
+
+fn check_path(name: &'static str, p: &Path) -> MaintenanceResult<String> {
+    let s = p
+        .to_str()
+        .ok_or_else(|| MaintenanceError::invalid(name, "not UTF-8"))?;
+    if !p.is_absolute() || s.contains(',') || s.contains('\n') || p.components().any(|c| c.as_os_str() == "..") {
+        return Err(MaintenanceError::invalid(name, "must be absolute, without ',' or '..'"));
+    }
+    Ok(s.to_owned())
+}
+
+fn virsh(args: &[&str], timeout: Duration) -> CommandSpec {
+    let mut a = vec!["-c", LIBVIRT_URI];
+    a.extend_from_slice(args);
+    CommandSpec::new(VIRSH, &a, timeout)
+}
+
+/// Builds the snapshot plan for a guest firmware update.
+pub fn plan_firmware_snapshot(target: &SnapshotTarget, created_at: UtcTimestamp) -> MaintenanceResult<SnapshotPlan> {
+    if !DOMAIN_RE.as_ref().is_some_and(|r| r.is_match(&target.domain)) {
+        return Err(MaintenanceError::invalid("domain", &target.domain));
+    }
+    for d in std::iter::once(&target.system_disk).chain(target.excluded_disks.iter()) {
+        if !DISK_RE.as_ref().is_some_and(|r| r.is_match(d)) {
+            return Err(MaintenanceError::invalid("disk", d));
+        }
+    }
+    if target.excluded_disks.contains(&target.system_disk) {
+        return Err(MaintenanceError::invalid("excluded_disks", "contains the system disk"));
+    }
+    check_path("vm_dir", &target.vm_dir)?;
+    check_path("guest_config_backup", &target.guest_config_backup)?;
+    let stamp = crate::backup::backup_file_name(created_at, crate::backup::BackupKind::PreUpdate);
+    let stamp = stamp.split('-').next().unwrap_or("snapshot");
+    let name = format!("vop-fw-{stamp}");
+    let overlay = target.vm_dir.join(format!("system.{name}.qcow2"));
+    let saved_xml = target.vm_dir.join(format!("domain.{name}.xml"));
+    let overlay_s = check_path("overlay", &overlay)?;
+    let d = target.domain.as_str();
+
+    let mut create_args: Vec<String> = [
+        "snapshot-create-as",
+        "--domain",
+        d,
+        "--name",
+        &name,
+        "--description",
+        "vOPNsense pre firmware update",
+        "--disk-only",
+        "--atomic",
+        "--no-metadata",
+        "--quiesce",
+        "--diskspec",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    create_args.push(format!("{},snapshot=external,file={overlay_s}", target.system_disk));
+    for x in &target.excluded_disks {
+        create_args.push("--diskspec".to_owned());
+        create_args.push(format!("{x},snapshot=no"));
+    }
+    let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
+    let no_quiesce: Vec<&str> = create_refs.iter().copied().filter(|a| *a != "--quiesce").collect();
+    let quiesced = virsh(&create_refs, VIRSH_TIMEOUT);
+    let quiesced_text = quiesced.argv().join(" ");
+    let dump = virsh(&["dumpxml", "--inactive", d], VIRSH_TIMEOUT);
+    let dump_text = dump.argv().join(" ");
+    let create = vec![
+        Step::SaveOutput(dump, dump_text, saved_xml.clone()),
+        Step::RunWithFallback(quiesced, virsh(&no_quiesce, VIRSH_TIMEOUT), quiesced_text),
+    ];
+    let saved_s = check_path("saved_domain_xml", &saved_xml)?;
+    let commit = vec![
+        Step::CommitOverlay {
+            domain: d.to_owned(),
+            disk: target.system_disk.clone(),
+            overlay: overlay.clone(),
+            saved_xml: saved_xml.clone(),
+        },
+        Step::RemoveFile(overlay.clone()),
+        Step::RemoveFile(saved_xml.clone()),
+    ];
+    let rollback = vec![
+        Step::StopDomain {
+            domain: d.to_owned(),
+            grace_secs: 120,
+        },
+        Step::run(virsh(&["define", &saved_s], VIRSH_TIMEOUT)),
+        Step::RemoveFile(overlay.clone()),
+        Step::run(virsh(&["start", d], VIRSH_TIMEOUT)),
+        Step::RestoreGuestConfig(target.guest_config_backup.clone()),
+    ];
+    Ok(SnapshotPlan {
+        name,
+        overlay,
+        saved_domain_xml: saved_xml,
+        create,
+        commit,
+        rollback,
+    })
+}
+
+/// Whether a `virsh domstate` answer means the domain is active.
+fn domain_active(state: &str) -> MaintenanceResult<bool> {
+    match state.trim() {
+        "running" | "paused" | "idle" | "blocked" | "pmsuspended" => Ok(true),
+        "shut off" | "crashed" => Ok(false),
+        other => Err(MaintenanceError::Command {
+            program: VIRSH.to_owned(),
+            detail: format!("domain in transitional state '{other}'; retry the commit later"),
+        }),
+    }
+}
+
+/// Commands of the online and offline commit paths.
+fn commit_commands(domain: &str, disk: &str, overlay: &Path, saved_xml: &Path) -> MaintenanceResult<[CommandSpec; 3]> {
+    let overlay_s = check_path("overlay", overlay)?;
+    let saved_s = check_path("saved_domain_xml", saved_xml)?;
+    Ok([
+        virsh(&["blockcommit", domain, disk, "--active", "--pivot", "--wait", "--verbose"], COMMIT_TIMEOUT),
+        CommandSpec::new(QEMU_IMG, &["commit", "-f", "qcow2", &overlay_s], COMMIT_TIMEOUT),
+        virsh(&["define", &saved_s], VIRSH_TIMEOUT),
+    ])
+}
+
+/// Result of executing steps.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExecReport {
+    /// Descriptions of completed steps.
+    pub completed: Vec<String>,
+    /// Guest config restores the controller must perform.
+    pub guest_config_restores: Vec<PathBuf>,
+}
+
+async fn run_checked(runner: &dyn CommandRunner, spec: &CommandSpec) -> MaintenanceResult<String> {
+    let out = runner.run(spec).await?;
+    if out.success() {
+        Ok(out.stdout)
+    } else {
+        Err(MaintenanceError::Command {
+            program: spec.program.clone(),
+            detail: format!("exit {:?}: {}", out.status, out.stderr.lines().last().unwrap_or_default()),
+        })
+    }
+}
+
+/// Executes steps in order, stopping at the first failure (the error
+/// names the failed step; completed steps are not undone).
+pub async fn execute(runner: &dyn CommandRunner, steps: &[Step]) -> Result<ExecReport, (ExecReport, MaintenanceError)> {
+    let mut rep = ExecReport::default();
+    for st in steps {
+        let r: MaintenanceResult<()> = async {
+            match st {
+                Step::Run(spec, _) => run_checked(runner, spec).await.map(|_| ()),
+                Step::RunWithFallback(primary, fallback, _) => match run_checked(runner, primary).await {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "quiesced snapshot failed; retrying without --quiesce");
+                        run_checked(runner, fallback).await.map(|_| ())
+                    }
+                },
+                Step::CommitOverlay { domain, disk, overlay, saved_xml } => {
+                    let [online, offline, define] = commit_commands(domain, disk, overlay, saved_xml)?;
+                    let state = run_checked(runner, &virsh(&["domstate", domain], VIRSH_TIMEOUT)).await?;
+                    if domain_active(&state)? {
+                        run_checked(runner, &online).await.map(|_| ())
+                    } else {
+                        run_checked(runner, &offline).await?;
+                        run_checked(runner, &define).await.map(|_| ())
+                    }
+                }
+                Step::SaveOutput(spec, _, path) => {
+                    let out = run_checked(runner, spec).await?;
+                    vop_storage::atomic::atomic_write_mode(path, out.as_bytes(), 0o600)?;
+                    Ok(())
+                }
+                Step::StopDomain { domain, grace_secs } => {
+                    let state = run_checked(runner, &virsh(&["domstate", domain], VIRSH_TIMEOUT)).await?;
+                    if state.trim() == "shut off" {
+                        return Ok(());
+                    }
+                    let _ = run_checked(runner, &virsh(&["shutdown", domain], VIRSH_TIMEOUT)).await;
+                    let polls = (*grace_secs / 5).max(1);
+                    for i in 0..polls {
+                        let s = run_checked(runner, &virsh(&["domstate", domain], VIRSH_TIMEOUT)).await?;
+                        if s.trim() == "shut off" {
+                            return Ok(());
+                        }
+                        if i + 1 < polls {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                    run_checked(runner, &virsh(&["destroy", domain], VIRSH_TIMEOUT)).await.map(|_| ())
+                }
+                Step::RemoveFile(p) => match std::fs::remove_file(p) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(MaintenanceError::io(p, e)),
+                },
+                Step::RestoreGuestConfig(p) => {
+                    rep.guest_config_restores.push(p.clone());
+                    Ok(())
+                }
+            }
+        }
+        .await;
+        match r {
+            Ok(()) => rep.completed.push(st.describe()),
+            Err(e) => return Err((rep, e)),
+        }
+    }
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::{CommandOutput, FakeCommandRunner};
+
+    fn target(dir: &Path) -> SnapshotTarget {
+        SnapshotTarget {
+            domain: "vopnsense".into(),
+            system_disk: "vda".into(),
+            excluded_disks: vec!["vdb".into()],
+            vm_dir: dir.to_path_buf(),
+            guest_config_backup: dir.join("guest-config.xml"),
+        }
+    }
+
+    fn t0() -> UtcTimestamp {
+        UtcTimestamp::from_secs(1_797_249_600)
+    }
+
+    #[test]
+    fn plan_golden_and_semantics() {
+        let p = plan_firmware_snapshot(&target(Path::new("/srv/vopnsense/vm")), t0()).unwrap();
+        assert_eq!(p.render(), include_str!("golden/snapshot_plan.txt"));
+        let Step::RunWithFallback(spec, fallback, _) = &p.create[1] else { panic!("create step") };
+        let argv = spec.argv();
+        assert!(argv.contains(&"--disk-only".to_owned()));
+        assert!(argv.contains(&"--quiesce".to_owned()));
+        let fb = fallback.argv();
+        assert!(!fb.contains(&"--quiesce".to_owned()));
+        assert_eq!(fb.len() + 1, argv.len());
+        assert!(argv.contains(&"vda,snapshot=external,file=/srv/vopnsense/vm/system.vop-fw-20261214T120000Z.qcow2".to_owned()));
+        assert!(argv.contains(&"vdb,snapshot=no".to_owned()), "cache disk excluded");
+        assert!(!argv.iter().any(|a| a.starts_with("vdb,snapshot=external")));
+        assert_eq!(&argv[..3], &["/usr/bin/virsh", "-c", "qemu:///system"]);
+    }
+
+    #[test]
+    fn plan_validation() {
+        let base = Path::new("/srv/vm");
+        let mut t = target(base);
+        t.domain = "bad name;".into();
+        assert!(plan_firmware_snapshot(&t, t0()).is_err());
+        let mut t = target(base);
+        t.system_disk = "vda,file=/x".into();
+        assert!(plan_firmware_snapshot(&t, t0()).is_err());
+        let mut t = target(base);
+        t.excluded_disks = vec!["vda".into()];
+        assert!(plan_firmware_snapshot(&t, t0()).is_err());
+        let mut t = target(base);
+        t.vm_dir = "relative/vm".into();
+        assert!(plan_firmware_snapshot(&t, t0()).is_err());
+        let mut t = target(base);
+        t.vm_dir = "/srv/a,b".into();
+        assert!(plan_firmware_snapshot(&t, t0()).is_err());
+        let mut t = target(base);
+        t.guest_config_backup = "/srv/../etc/x".into();
+        assert!(plan_firmware_snapshot(&t, t0()).is_err());
+    }
+
+    fn argv_of(step: &Step) -> Vec<String> {
+        match step {
+            Step::Run(s, _) | Step::SaveOutput(s, _, _) | Step::RunWithFallback(s, _, _) => s.argv(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn answer(f: &FakeCommandRunner, argv: &[String], out: &str) {
+        f.answer(&argv.iter().map(String::as_str).collect::<Vec<_>>(), out);
+    }
+
+    fn v(args: &[&str]) -> Vec<String> {
+        virsh(args, VIRSH_TIMEOUT).argv()
+    }
+
+    #[tokio::test]
+    async fn create_commit_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plan_firmware_snapshot(&target(dir.path()), t0()).unwrap();
+        let f = FakeCommandRunner::new();
+        answer(&f, &argv_of(&p.create[0]), "<domain>base</domain>\n");
+        answer(&f, &argv_of(&p.create[1]), "Domain snapshot created\n");
+        let rep = execute(&f, &p.create).await.unwrap();
+        assert_eq!(rep.completed.len(), 2);
+        assert_eq!(std::fs::read_to_string(&p.saved_domain_xml).unwrap(), "<domain>base</domain>\n");
+
+        // Rollback: domain running, shuts down on first poll.
+        std::fs::write(&p.overlay, b"overlay").unwrap();
+        answer(&f, &v(&["domstate", "vopnsense"]), "running\n");
+        answer(&f, &v(&["shutdown", "vopnsense"]), "");
+        answer(&f, &v(&["domstate", "vopnsense"]), "shut off\n");
+        answer(&f, &argv_of(&p.rollback[1]), "defined\n");
+        answer(&f, &argv_of(&p.rollback[3]), "started\n");
+        let rep = execute(&f, &p.rollback).await.unwrap();
+        assert!(!p.overlay.exists(), "overlay discarded");
+        assert_eq!(rep.guest_config_restores, vec![dir.path().join("guest-config.xml")]);
+        assert_eq!(rep.completed.len(), 5);
+
+        // Commit on success, domain running: online blockcommit.
+        std::fs::write(&p.overlay, b"overlay").unwrap();
+        let [online, offline, _define] =
+            commit_commands("vopnsense", "vda", &p.overlay, &p.saved_domain_xml).unwrap();
+        answer(&f, &v(&["domstate", "vopnsense"]), "running\n");
+        answer(&f, &online.argv(), "Successfully pivoted\n");
+        let rep = execute(&f, &p.commit).await.unwrap();
+        assert_eq!(rep.completed.len(), 3);
+        assert!(!p.overlay.exists() && !p.saved_domain_xml.exists());
+        assert!(f.calls().iter().all(|c| c[0] == VIRSH));
+        assert!(f.calls().contains(&online.argv()));
+        assert!(!f.calls().contains(&offline.argv()));
+    }
+
+    #[tokio::test]
+    async fn commit_offline_when_shut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plan_firmware_snapshot(&target(dir.path()), t0()).unwrap();
+        let [online, offline, define] =
+            commit_commands("vopnsense", "vda", &p.overlay, &p.saved_domain_xml).unwrap();
+        assert_eq!(offline.argv()[..4], [QEMU_IMG, "commit", "-f", "qcow2"]);
+        std::fs::write(&p.overlay, b"overlay").unwrap();
+        std::fs::write(&p.saved_domain_xml, b"<domain/>").unwrap();
+        let f = FakeCommandRunner::new();
+        answer(&f, &v(&["domstate", "vopnsense"]), "shut off\n");
+        answer(&f, &offline.argv(), "Image committed.\n");
+        answer(&f, &define.argv(), "defined\n");
+        execute(&f, &p.commit).await.unwrap();
+        let calls = f.calls();
+        assert!(calls.contains(&offline.argv()) && calls.contains(&define.argv()));
+        assert!(!calls.contains(&online.argv()));
+        assert!(!p.overlay.exists());
+        // Transitional state: refused, overlay kept.
+        std::fs::write(&p.overlay, b"overlay").unwrap();
+        let f = FakeCommandRunner::new();
+        answer(&f, &v(&["domstate", "vopnsense"]), "in shutdown\n");
+        let (rep, e) = execute(&f, &p.commit).await.unwrap_err();
+        assert!(rep.completed.is_empty() && e.to_string().contains("transitional"));
+        assert!(p.overlay.exists());
+    }
+
+    #[tokio::test]
+    async fn snapshot_falls_back_without_quiesce() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plan_firmware_snapshot(&target(dir.path()), t0()).unwrap();
+        let Step::RunWithFallback(q, nq, _) = &p.create[1] else { panic!("create step") };
+        let f = FakeCommandRunner::new();
+        f.push(
+            &q.argv().iter().map(String::as_str).collect::<Vec<_>>(),
+            Ok(CommandOutput { status: Some(1), stdout: String::new(), stderr: "error: QEMU guest agent is not connected".into() }),
+        );
+        answer(&f, &nq.argv(), "Domain snapshot created\n");
+        execute(&f, &p.create[1..]).await.unwrap();
+        assert_eq!(f.calls(), vec![q.argv(), nq.argv()]);
+    }
+
+    #[tokio::test]
+    async fn stop_forces_off_after_grace() {
+        let f = FakeCommandRunner::new();
+        answer(&f, &v(&["domstate", "vm1"]), "running\n");
+        f.push(
+            &v(&["shutdown", "vm1"]).iter().map(String::as_str).collect::<Vec<_>>(),
+            Ok(CommandOutput { status: Some(1), stdout: String::new(), stderr: "error: agent".into() }),
+        );
+        answer(&f, &v(&["domstate", "vm1"]), "running\n");
+        answer(&f, &v(&["destroy", "vm1"]), "destroyed\n");
+        let steps = [Step::StopDomain { domain: "vm1".into(), grace_secs: 1 }];
+        execute(&f, &steps).await.unwrap();
+        assert_eq!(f.calls().last().unwrap(), &v(&["destroy", "vm1"]));
+        // Already off: nothing else is called.
+        let f = FakeCommandRunner::new();
+        answer(&f, &v(&["domstate", "vm1"]), "shut off\n");
+        execute(&f, &steps).await.unwrap();
+        assert_eq!(f.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failures_stop_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plan_firmware_snapshot(&target(dir.path()), t0()).unwrap();
+        let f = FakeCommandRunner::new();
+        answer(&f, &argv_of(&p.create[0]), "<domain/>");
+        let Step::RunWithFallback(q, nq, _) = &p.create[1] else { panic!("create step") };
+        let failing = |spec: &CommandSpec| {
+            f.push(
+                &spec.argv().iter().map(String::as_str).collect::<Vec<_>>(),
+                Ok(CommandOutput { status: Some(1), stdout: String::new(), stderr: "error: unsupported".into() }),
+            );
+        };
+        failing(q);
+        failing(nq);
+        let (rep, e) = execute(&f, &p.create).await.unwrap_err();
+        assert_eq!(rep.completed.len(), 1);
+        assert!(e.to_string().contains("error: unsupported"));
+        // RemoveFile on a directory fails with an I/O error.
+        let (_, e) = execute(&f, &[Step::RemoveFile(dir.path().to_path_buf())]).await.unwrap_err();
+        assert!(matches!(e, MaintenanceError::Io { .. }));
+        // Missing file is fine.
+        execute(&f, &[Step::RemoveFile(dir.path().join("nope"))]).await.unwrap();
+    }
+}

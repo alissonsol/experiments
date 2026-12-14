@@ -1,0 +1,28 @@
+<clamav>
+  <general version="1.0.0">
+    <enabled>1</enabled>
+    <fc_enabled>1</fc_enabled>
+    <enabletcp>0</enabletcp>
+    <maxthreads>{{ max_threads }}</maxthreads>
+    <maxqueue>{{ max_queue }}</maxqueue>
+    <idletimeout>{{ idle_timeout_secs }}</idletimeout>
+    <scanpe>1</scanpe>
+    <scanelf>1</scanelf>
+    <scanole2>1</scanole2>
+    <scanpdf>1</scanpdf>
+    <scanswf>1</scanswf>
+    <scanxmldocs>1</scanxmldocs>
+    <scanhwp3>1</scanhwp3>
+    <scanmailfiles>1</scanmailfiles>
+    <scanhtml>1</scanhtml>
+    <scanarchive>1</scanarchive>
+    <streammaxlength>{{ stream_max_length }}</streammaxlength>
+    <maxscansize>{{ max_scan_size }}</maxscansize>
+    <maxfilesize>{{ max_file_size }}</maxfilesize>
+    <maxrecursion>{{ max_recursion }}</maxrecursion>
+    <maxfiles>{{ max_files }}</maxfiles>
+    <maxembeddedpe>{{ max_embedded_pe }}</maxembeddedpe>
+    <maxscantime>{{ max_scan_time_ms }}</maxscantime>
+    <alertexceedsmax>{{ alert_exceeds_max_flag }}</alertexceedsmax>
+  </general>
+</clamav>

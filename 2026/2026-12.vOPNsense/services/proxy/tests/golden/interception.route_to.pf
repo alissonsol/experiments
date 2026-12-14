@@ -1,0 +1,42 @@
+table <vop_enrolled4> external {  }  # vop:enrolled clients IPv4
+table <vop_enrolled6> external {  }  # vop:enrolled clients IPv6
+table <vop_probe_clients> external {  }  # vop:armed enrollment probe clients
+table <vop_inspect_down4> external {  }  # vop:inspection down fail-closed IPv4
+table <vop_inspect_down6> external {  }  # vop:inspection down fail-closed IPv6
+table <vop_quic_except> network {  }  # vop:QUIC exceptions
+table <vop_noinspect_fqdn> host refresh 300s { 1password.com 1password.eu americanexpress.com android.clients.google.com bitwarden.com bitwarden.eu dashlane.com delivery.mp.microsoft.com dropbox.com dropboxapi.com gdmf.apple.com healthvault.com id.me irs.gov keepersecurity.com lastpass.com login.gov manage.microsoft.com mastercard.com mesu.apple.com mychart.com paypal.com play.googleapis.com push.apple.com revolut.com signal.org stripe.com swscan.apple.com update.microsoft.com visa.com whatsapp.com whatsapp.net windowsupdate.com wise.com }  # vop:noinspect fqdn (policy 2026.12.1)
+table <vop_noinspect_dst4> network { 17.0.0.0/8 vop_noinspect_fqdn }  # vop:noinspect destinations (policy 2026.12.1)
+table <vop_noinspect_dst6> network { vop_noinspect_fqdn }  # vop:noinspect destinations (policy 2026.12.1)
+rdr on lan inet proto tcp from <vop_probe_clients> to (lan) port 443 -> 127.0.0.1 port 3130  # vop:prx:probe:LAN:inet
+rdr on lan inet proto tcp from <vop_enrolled4> to !<vop_noinspect_dst4> port 80 -> 127.0.0.1 port 3129  # vop:prx:rdr:LAN:inet:80
+rdr on lan inet proto tcp from <vop_enrolled4> to !<vop_noinspect_dst4> port 443 -> 127.0.0.1 port 3130  # vop:prx:rdr:LAN:inet:443
+rdr on opt1 inet proto tcp from <vop_probe_clients> to (opt1) port 443 -> 127.0.0.1 port 3130  # vop:prx:probe:IoT:inet
+rdr on opt1 inet proto tcp from <vop_enrolled4> to !<vop_noinspect_dst4> port 80 -> 127.0.0.1 port 3129  # vop:prx:rdr:IoT:inet:80
+rdr on opt1 inet proto tcp from <vop_enrolled4> to !<vop_noinspect_dst4> port 443 -> 127.0.0.1 port 3130  # vop:prx:rdr:IoT:inet:443
+rdr on lo0 inet6 proto tcp from <vop_probe_clients> to any port 443 -> ::1 port 3130  # vop:prx:probe:lo0:inet6
+rdr on lo0 inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 80 -> ::1 port 3129  # vop:prx:rdr:lo0:inet6:80
+rdr on lo0 inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 443 -> ::1 port 3130  # vop:prx:rdr:lo0:inet6:443
+block quick log on lan inet proto any from <vop_inspect_down4> to any  # FailurePolicy vop:prx:inspect-down:LAN:inet
+block quick log on lan inet6 proto any from <vop_inspect_down6> to any  # FailurePolicy vop:prx:inspect-down:LAN:inet6
+pass quick on lan inet proto tcp from <vop_enrolled4> to 127.0.0.1 port 3129  # Infrastructure vop:prx:pass:LAN:inet:3129
+pass quick on lan inet proto tcp from <vop_enrolled4> to 127.0.0.1 port 3130  # Infrastructure vop:prx:pass:LAN:inet:3130
+pass quick on lan inet proto tcp from <vop_probe_clients> to 127.0.0.1 port 3130  # Infrastructure vop:prx:pass:probe:LAN:inet
+block quick log on lan inet proto udp from <vop_enrolled4> to !<vop_quic_except> port 443  # Quic vop:prx:quic:LAN:inet:443
+block quick log on lan inet proto udp from <vop_enrolled4> to !<vop_quic_except> port 80  # Quic vop:prx:quic:LAN:inet:80
+block quick log on lan inet6 proto udp from <vop_enrolled6> to !<vop_quic_except> port 443  # Quic vop:prx:quic:LAN:inet6:443
+block quick log on lan inet6 proto udp from <vop_enrolled6> to !<vop_quic_except> port 80  # Quic vop:prx:quic:LAN:inet6:80
+block quick log on opt1 inet proto any from <vop_inspect_down4> to any  # FailurePolicy vop:prx:inspect-down:IoT:inet
+block quick log on opt1 inet6 proto any from <vop_inspect_down6> to any  # FailurePolicy vop:prx:inspect-down:IoT:inet6
+pass quick on opt1 inet proto tcp from <vop_enrolled4> to 127.0.0.1 port 3129  # Infrastructure vop:prx:pass:IoT:inet:3129
+pass quick on opt1 inet proto tcp from <vop_enrolled4> to 127.0.0.1 port 3130  # Infrastructure vop:prx:pass:IoT:inet:3130
+pass quick on opt1 inet proto tcp from <vop_probe_clients> to 127.0.0.1 port 3130  # Infrastructure vop:prx:pass:probe:IoT:inet
+block quick log on opt1 inet proto udp from <vop_enrolled4> to !<vop_quic_except> port 443  # Quic vop:prx:quic:IoT:inet:443
+block quick log on opt1 inet proto udp from <vop_enrolled4> to !<vop_quic_except> port 80  # Quic vop:prx:quic:IoT:inet:80
+block quick log on opt1 inet6 proto udp from <vop_enrolled6> to !<vop_quic_except> port 443  # Quic vop:prx:quic:IoT:inet6:443
+block quick log on opt1 inet6 proto udp from <vop_enrolled6> to !<vop_quic_except> port 80  # Quic vop:prx:quic:IoT:inet6:80
+pass in quick on lan inet6 proto tcp from <vop_probe_clients> to (lan) port 443 route-to (lo0 ::1)  # vop:prx:probe:LAN:inet6:route-to
+pass in quick on lan inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 80 route-to (lo0 ::1)  # vop:prx:rdr:LAN:inet6:80:route-to
+pass in quick on lan inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 443 route-to (lo0 ::1)  # vop:prx:rdr:LAN:inet6:443:route-to
+pass in quick on opt1 inet6 proto tcp from <vop_probe_clients> to (opt1) port 443 route-to (lo0 ::1)  # vop:prx:probe:IoT:inet6:route-to
+pass in quick on opt1 inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 80 route-to (lo0 ::1)  # vop:prx:rdr:IoT:inet6:80:route-to
+pass in quick on opt1 inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 443 route-to (lo0 ::1)  # vop:prx:rdr:IoT:inet6:443:route-to

@@ -1,0 +1,48 @@
+# Requirements: AV-001, AV-002, AV-004
+# clamd.conf rendered by vOPNsense (services/malware, design 17.1-17.2).
+# Owned by vOPNsense: local edits are replaced on the next apply.
+# Limits approved by the operator: {{ effective_human }} effective ({{ effective_bytes }} bytes).
+
+LocalSocket {{ local_socket }}
+LocalSocketMode 660
+LocalSocketGroup {{ local_socket_group }}
+FixStaleSocket yes
+User {{ user }}
+PidFile {{ pid_file }}
+DatabaseDirectory {{ database_dir }}
+LogFile {{ log_file }}
+LogTime yes
+LogClean no
+LogVerbose no
+ExtendedDetectionInfo yes
+Foreground no
+
+# Concurrency
+MaxThreads {{ max_threads }}
+MaxQueue {{ max_queue }}
+ReadTimeout {{ read_timeout_secs }}
+CommandReadTimeout {{ command_read_timeout_secs }}
+IdleTimeout {{ idle_timeout_secs }}
+
+# Scanning
+ScanPE yes
+ScanELF yes
+ScanOLE2 yes
+ScanPDF yes
+ScanSWF yes
+ScanXMLDOCS yes
+ScanHWP3 yes
+ScanMail yes
+ScanHTML yes
+ScanArchive yes
+HeuristicAlerts yes
+
+# Effective limits (AV-002); limit violations are detections (AlertExceedsMax).
+StreamMaxLength {{ stream_max_length }}
+MaxScanSize {{ max_scan_size }}
+MaxFileSize {{ max_file_size }}
+MaxRecursion {{ max_recursion }}
+MaxFiles {{ max_files }}
+MaxEmbeddedPE {{ max_embedded_pe }}
+MaxScanTime {{ max_scan_time_ms }}
+AlertExceedsMax {{ alert_exceeds_max }}

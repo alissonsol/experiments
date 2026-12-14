@@ -1,0 +1,7 @@
+Name:           vopnsense-mgmt
+UUID:           3b0e6c2a-7d41-4f0e-9c55-2a8f1e6d4b70
+Active:         yes
+Persistent:     yes
+Autostart:      yes
+Bridge:         vopmgmt0
+

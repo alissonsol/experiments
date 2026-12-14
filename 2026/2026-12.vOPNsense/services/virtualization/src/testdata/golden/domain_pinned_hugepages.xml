@@ -1,0 +1,89 @@
+<domain type="kvm">
+  <name>vOPNsense</name>
+  <uuid>6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b</uuid>
+  <title>vOPNsense firewall appliance</title>
+  <description>Managed by vOPNsense. Changes outside the vOPNsense controller are overwritten.</description>
+  <metadata>
+    <vop:identity xmlns:vop="urn:vopnsense" id="6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b" install="0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"/>
+  </metadata>
+  <memory unit="KiB">8388608</memory>
+  <currentMemory unit="KiB">8388608</currentMemory>
+  <memoryBacking>
+    <hugepages/>
+  </memoryBacking>
+  <vcpu placement="static">12</vcpu>
+  <cputune>
+    <vcpupin vcpu="0" cpuset="2"/>
+    <vcpupin vcpu="1" cpuset="3"/>
+    <vcpupin vcpu="2" cpuset="4"/>
+    <vcpupin vcpu="3" cpuset="5"/>
+    <vcpupin vcpu="4" cpuset="6"/>
+    <vcpupin vcpu="5" cpuset="7"/>
+    <vcpupin vcpu="6" cpuset="8"/>
+    <vcpupin vcpu="7" cpuset="9"/>
+    <vcpupin vcpu="8" cpuset="10"/>
+    <vcpupin vcpu="9" cpuset="11"/>
+    <vcpupin vcpu="10" cpuset="12"/>
+    <vcpupin vcpu="11" cpuset="13"/>
+  </cputune>
+  <os>
+    <type arch="x86_64" machine="q35">hvm</type>
+    <loader readonly="yes" secure="no" type="pflash">/usr/share/OVMF/OVMF_CODE_4M.fd</loader>
+    <nvram template="/usr/share/OVMF/OVMF_VARS_4M.fd">/srv/vopnsense/vm/nvram.fd</nvram>
+    <boot dev="hd"/>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+  </features>
+  <cpu mode="host-passthrough" check="none" migratable="off"/>
+  <clock offset="utc"/>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <pm>
+    <suspend-to-mem enabled="no"/>
+    <suspend-to-disk enabled="no"/>
+  </pm>
+  <devices>
+    <disk type="file" device="disk">
+      <driver name="qemu" type="qcow2" cache="none" io="native" discard="unmap"/>
+      <source file="/srv/vopnsense/vm/system.qcow2"/>
+      <target dev="vda" bus="virtio"/>
+    </disk>
+    <interface type="bridge">
+      <mac address="02:00:00:aa:bb:01"/>
+      <source bridge="br-wan"/>
+      <target dev="vop-wan"/>
+      <model type="virtio"/>
+      <driver name="vhost" queues="8"/>
+      <link state="up"/>
+    </interface>
+    <interface type="bridge">
+      <mac address="52:54:00:12:34:02"/>
+      <source bridge="br-lan"/>
+      <target dev="vop-lan"/>
+      <model type="virtio"/>
+      <driver name="vhost" queues="8"/>
+      <link state="up"/>
+    </interface>
+    <interface type="network">
+      <mac address="52:54:00:12:34:03"/>
+      <source network="vopnsense-mgmt"/>
+      <target dev="vop-mgmt"/>
+      <model type="virtio"/>
+      <driver name="vhost" queues="8"/>
+      <link state="up"/>
+    </interface>
+    <serial type="unix">
+      <source mode="bind" path="/run/vopnsense/console.sock"/>
+      <target type="isa-serial" port="0"/>
+    </serial>
+    <console type="unix">
+      <source mode="bind" path="/run/vopnsense/console.sock"/>
+      <target type="serial" port="0"/>
+    </console>
+    <watchdog model="i6300esb" action="none"/>
+    <memballoon model="none"/>
+  </devices>
+</domain>

@@ -1,0 +1,51 @@
+{
+  "api_version": "1",
+  "connection": "ok",
+  "downgrade_packages": [],
+  "download_size": "48.2MiB",
+  "last_check": "Sat Dec 13 09:41:07 UTC 2026",
+  "needs_reboot": "1",
+  "new_packages": [
+    {"name": "py311-cryptography-vectors", "repository": "OPNsense", "version": "45.0.7"}
+  ],
+  "os_version": "FreeBSD 15.0-RELEASE-p2",
+  "product_id": "opnsense",
+  "product_target": "opnsense",
+  "product_version": "26.7.1",
+  "product_abi": "26.7",
+  "reinstall_packages": [],
+  "remove_packages": [
+    {"name": "py311-legacy", "repository": "OPNsense", "version": "1.0"}
+  ],
+  "repository": "ok",
+  "status_msg": "There are 7 updates available, total download size is 48.2MiB. This update requires a reboot.",
+  "status": "update",
+  "updates": "7",
+  "upgrade_major_message": "",
+  "upgrade_major_version": "",
+  "upgrade_needs_reboot": "0",
+  "upgrade_packages": [
+    {"name": "base", "repository": "OPNsense", "current_version": "26.7.1", "new_version": "26.7.2"},
+    {"name": "kernel", "repository": "OPNsense", "current_version": "26.7.1", "new_version": "26.7.2"},
+    {"name": "opnsense", "repository": "OPNsense", "current_version": "26.7.1", "new_version": "26.7.2"},
+    {"name": "squid", "repository": "OPNsense", "current_version": "7.1", "new_version": "7.1_1"},
+    {"name": "suricata", "repository": "OPNsense", "current_version": "8.0.2", "new_version": "8.0.3"},
+    {"name": "curl", "repository": "OPNsense", "current_version": "8.17.0", "new_version": "8.17.0_1"},
+    {"name": "os-squid", "repository": "OPNsense", "current_version": "1.2", "new_version": "1.3"}
+  ],
+  "product": {
+    "product_abi": "26.7",
+    "product_arch": "amd64",
+    "product_copyright_owner": "Deciso B.V.",
+    "product_email": "project@opnsense.org",
+    "product_flavour": "OpenSSL",
+    "product_hash": "5f2c1e9a4",
+    "product_id": "opnsense",
+    "product_latest": "26.7.2",
+    "product_mirror": "https://pkg.opnsense.org/FreeBSD:15:amd64/26.7",
+    "product_name": "OPNsense",
+    "product_repos": "OPNsense",
+    "product_series": "26.7",
+    "product_version": "26.7.1"
+  }
+}

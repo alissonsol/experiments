@@ -1,0 +1,9 @@
+[?&]X-Amz-Signature=
+[?&]X-Goog-Signature=
+[?&]Signature=.*[?&]Expires=
+[?&]Expires=.*[?&]Signature=
+[?&]sig=.*[?&]se=
+[?&]se=.*[?&]sig=
+[?&]token=
+[?&]Policy=.*[?&]Key-Pair-Id=
+[?&]Key-Pair-Id=.*[?&]Policy=

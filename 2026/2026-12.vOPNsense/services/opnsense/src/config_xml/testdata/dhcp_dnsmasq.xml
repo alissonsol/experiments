@@ -1,0 +1,78 @@
+<dnsmasq version="1.0.8">
+  <enable>1</enable>
+  <port>53053</port>
+  <no_hosts>1</no_hosts>
+  <interface>lan,opt2,opt3</interface>
+  <dhcp>
+    <authoritative>1</authoritative>
+    <default_fw_rules>1</default_fw_rules>
+    <domain>home.arpa</domain>
+    <enable_ra>1</enable_ra>
+  </dhcp>
+  <dhcp_ranges uuid="5add0f74-7f40-4fea-a904-37e68e472798">
+    <interface>lan</interface>
+    <start_addr>192.168.1.100</start_addr>
+    <end_addr>192.168.1.199</end_addr>
+    <lease_time>86400</lease_time>
+    <domain>home.arpa</domain>
+    <description>vop:LAN v4</description>
+  </dhcp_ranges>
+  <dhcp_ranges uuid="acb1d5ad-10c3-4ecd-93d0-b590bb771eb1">
+    <interface>lan</interface>
+    <start_addr>::</start_addr>
+    <constructor>lan</constructor>
+    <prefix_len>64</prefix_len>
+    <ra_mode>ra-stateless</ra_mode>
+    <lease_time>86400</lease_time>
+    <description>vop:LAN v6</description>
+  </dhcp_ranges>
+  <dhcp_ranges uuid="7a82ea05-959a-484f-ba0c-bb913f1d32e5">
+    <interface>opt2</interface>
+    <start_addr>192.168.20.100</start_addr>
+    <end_addr>192.168.20.199</end_addr>
+    <lease_time>3600</lease_time>
+    <domain>home.arpa</domain>
+    <description>vop:IoT v4</description>
+  </dhcp_ranges>
+  <dhcp_ranges uuid="657fd181-a488-468e-ba9e-66c594c2a75d">
+    <interface>opt2</interface>
+    <start_addr>::1000</start_addr>
+    <end_addr>::1fff</end_addr>
+    <constructor>opt2</constructor>
+    <prefix_len>64</prefix_len>
+    <ra_mode>slaac</ra_mode>
+    <lease_time>86400</lease_time>
+    <description>vop:IoT v6</description>
+  </dhcp_ranges>
+  <dhcp_ranges uuid="73c86308-1016-437a-a191-6fda7c5e6381">
+    <interface>opt3</interface>
+    <start_addr>192.168.30.50</start_addr>
+    <end_addr>192.168.30.250</end_addr>
+    <lease_time>86400</lease_time>
+    <domain>home.arpa</domain>
+    <description>vop:Guest v4</description>
+  </dhcp_ranges>
+  <dhcp_ranges uuid="10b85fda-84f3-439b-8c40-6782f83837f4">
+    <interface>opt3</interface>
+    <start_addr>2001:db8:30::100</start_addr>
+    <end_addr>2001:db8:30::1ff</end_addr>
+    <prefix_len>64</prefix_len>
+    <ra_mode/>
+    <lease_time>86400</lease_time>
+    <description>vop:Guest v6</description>
+  </dhcp_ranges>
+  <dhcp_options uuid="f25ebdac-ac1b-4d74-9e34-676efef07fce">
+    <type>set</type>
+    <option>6</option>
+    <interface>opt2</interface>
+    <value>192.168.20.1</value>
+    <description>vop:IoT dns</description>
+  </dhcp_options>
+  <hosts uuid="52001ebc-7af9-414e-b9b2-e96011c4a8bc">
+    <host>nas</host>
+    <domain>home.arpa</domain>
+    <ip>192.168.1.10</ip>
+    <hwaddr>00:11:22:33:44:66</hwaddr>
+    <descr>vop:LAN:res1</descr>
+  </hosts>
+</dnsmasq>

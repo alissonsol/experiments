@@ -1,0 +1,2 @@
+# abuse.ch SSL Blacklist (sample)
+alert tls $EXTERNAL_NET any -> $HOME_NET any (msg:"SSLBL: Malicious SSL certificate detected (Dridex C&C)"; tls.cert_fingerprint; content:"aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd"; reference:url, sslbl.abuse.ch/ssl-certificates/sha1/aabbccddeeff00112233445566778899aabbccdd/; sid:902200301; rev:1;)

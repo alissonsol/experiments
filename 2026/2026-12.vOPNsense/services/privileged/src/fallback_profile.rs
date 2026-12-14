@@ -1,0 +1,613 @@
+//! Requirements: FAIL-004, FAIL-005, NET-003
+//!
+//! The pre-rendered fail-open profile consumed by `FallbackActivate`
+//! (design 13.3, D09). The controller renders it into
+//! `<runtime-root>/fallback/<profile_id>/`:
+//!
+//! ```text
+//! profile.json        FallbackProfile (this module)
+//! nftables.nft        table inet vopnsense_fallback { ... }
+//! dnsmasq.conf        DHCP/RA/DNS for the protected networks (allowlisted options)
+//! dnsmasq.leases      optional lease seed from the guest snapshot
+//! networkd/90-vopnsense-fallback-*.{netdev,network}
+//!                     VLAN devices br-lan.<vid> / br-wan.<vid> only
+//! networkd/90-vopnsense-br-{wan,lan}.network.d/50-vopnsense-fallback.conf
+//!                     drop-ins for the topology bridge files (WAN addressing,
+//!                     DHCP client identity / DUID, `VLAN=` lists)
+//! pppoe.secret        PPPoE password (PPPoE WAN only)
+//! ```
+//!
+//! systemd-networkd applies only the first `.network` file (by name) that
+//! matches a link, and `90-vopnsense-br-*.network` of the topology always
+//! sorts before `90-vopnsense-fallback-*`. Fallback settings for the
+//! bridges are therefore drop-ins of the topology files (merged by
+//! networkd, later keys override `DHCP=no`), and separate fallback
+//! `.network` files may only match the VLAN devices, which no topology file
+//! matches ([`validate_networkd_file`]).
+//!
+//! The directory is writable by the controller user, so the helper treats
+//! every file as untrusted input: no symlinks, bounded sizes, and full
+//! validation ([`load_profile`]) before anything is applied.
+
+use crate::allowlist::{
+    check_dnsmasq_conf, check_fallback_iface, check_fallback_networkd_rel, check_sysctl,
+    is_fallback_vlan,
+};
+use crate::render::{BRIDGES, FALLBACK_DROPIN_NAME, is_vopnsense_dropin_dir, parse_ini};
+use crate::error::OpError;
+use crate::fsutil::{EntryKind, list_dir, read_no_follow, read_text_no_follow};
+use ipnet::IpNet;
+use once_cell::sync::Lazy;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use vop_contracts::privileged::{validate_bridge_port, validate_ident, validate_ruleset};
+use vop_domain::network::MacAddr;
+use vop_domain::secret::Secret;
+
+/// Profile schema understood by this helper.
+pub const PROFILE_SCHEMA: u32 = 1;
+/// nftables table of the fallback.
+pub const FALLBACK_TABLE: &str = "vopnsense_fallback";
+/// Maximum size of one profile file.
+const MAX_FILE: u64 = 1024 * 1024;
+/// Maximum number of networkd files.
+const MAX_NETWORKD_FILES: usize = 64;
+
+static PPPOE_USER_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9@._+-]{1,128}$").ok());
+
+/// Bridge MAC to set ("gateway identity").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeMac {
+    /// `br-wan` or `br-lan`.
+    pub iface: String,
+    /// MAC (the guest's vtnet MAC).
+    pub mac: MacAddr,
+}
+
+/// Address to add to a bridge or VLAN device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IfaceAddr {
+    /// Interface (`br-lan`, `br-lan.<vid>`, `br-wan`).
+    pub iface: String,
+    /// Address with prefix length.
+    pub cidr: IpNet,
+}
+
+/// Gratuitous ARP / unsolicited NA to send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Announce {
+    /// Interface.
+    pub iface: String,
+    /// Gateway address.
+    pub ip: IpAddr,
+    /// Gateway MAC.
+    pub mac: MacAddr,
+}
+
+/// WAN bring-up mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum FallbackWan {
+    /// DHCP through the networkd files.
+    Dhcp,
+    /// Static addressing through the networkd files.
+    Static,
+    /// PPPoE through pppd on `br-wan`; the password is in `pppoe.secret`.
+    Pppoe {
+        /// PPPoE user name.
+        user: String,
+        /// MTU/MRU (default 1492).
+        #[serde(default)]
+        mtu: Option<u16>,
+    },
+}
+
+/// One sysctl setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SysctlSetting {
+    /// Key (allowlisted).
+    pub key: String,
+    /// Value (`0`/`1`).
+    pub value: String,
+}
+
+/// `profile.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FallbackProfile {
+    /// Must be [`PROFILE_SCHEMA`].
+    pub schema: u32,
+    /// VM taps to detach from the bridges if still present.
+    #[serde(default)]
+    pub vm_taps: Vec<String>,
+    /// Bridge MACs.
+    #[serde(default)]
+    pub bridge_macs: Vec<BridgeMac>,
+    /// Gateway addresses.
+    #[serde(default)]
+    pub addresses: Vec<IfaceAddr>,
+    /// Announcements.
+    #[serde(default)]
+    pub announce: Vec<Announce>,
+    /// WAN mode.
+    pub wan: FallbackWan,
+    /// Sysctls applied at activation and reverted at deactivation.
+    #[serde(default)]
+    pub sysctls: Vec<SysctlSetting>,
+}
+
+/// A validated profile with its files.
+#[derive(Debug, Clone)]
+pub struct LoadedProfile {
+    /// Profile identifier.
+    pub id: String,
+    /// Profile directory.
+    pub dir: PathBuf,
+    /// Parsed `profile.json`.
+    pub profile: FallbackProfile,
+    /// `nftables.nft`.
+    pub nft: String,
+    /// Normalized `dnsmasq.conf`.
+    pub dnsmasq: String,
+    /// Lease seed.
+    pub leases: Option<String>,
+    /// networkd files (path relative to the networkd directory, content).
+    pub networkd: Vec<(String, String)>,
+    /// VLAN devices declared by the `.netdev` files.
+    pub vlan_devices: Vec<String>,
+    /// PPPoE password.
+    pub pppoe_password: Option<Secret<String>>,
+}
+
+fn invalid(msg: impl Into<String>) -> OpError {
+    OpError::Invalid(msg.into())
+}
+
+fn real_dir(path: &Path) -> Result<(), OpError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(invalid(format!("{} is not a real directory", path.display()))),
+        Err(e) => Err(OpError::io(path, e)),
+    }
+}
+
+fn read_file(dir: &Path, name: &str) -> Result<String, OpError> {
+    let p = dir.join(name);
+    read_text_no_follow(&p, MAX_FILE).map_err(|e| OpError::io(&p, e))
+}
+
+fn read_optional(dir: &Path, name: &str) -> Result<Option<String>, OpError> {
+    let p = dir.join(name);
+    match read_text_no_follow(&p, MAX_FILE) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(OpError::io(&p, e)),
+    }
+}
+
+fn check_text(name: &str, text: &str) -> Result<(), OpError> {
+    if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return Err(invalid(format!("{name}: control characters are not allowed")));
+    }
+    Ok(())
+}
+
+/// Validates a PPPoE password: 1–256 characters, no control characters,
+/// no `"` or `\` (it is written into a quoted pppd option).
+pub fn check_pppoe_password(pw: &str) -> Result<(), OpError> {
+    if pw.is_empty() || pw.chars().count() > 256 || pw.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+        return Err(invalid("pppoe.secret is not a valid password"));
+    }
+    Ok(())
+}
+
+/// Validates the parsed profile.
+pub fn validate_profile(p: &FallbackProfile) -> Result<(), OpError> {
+    if p.schema != PROFILE_SCHEMA {
+        return Err(invalid(format!("unsupported profile schema {}", p.schema)));
+    }
+    for t in &p.vm_taps {
+        validate_bridge_port(t).map_err(|e| invalid(e.to_string()))?;
+        if t.starts_with("br-") || t.starts_with("vopmgmt") {
+            return Err(invalid(format!("{t} is not a VM tap")));
+        }
+    }
+    for b in &p.bridge_macs {
+        if b.iface != "br-wan" && b.iface != "br-lan" {
+            return Err(invalid(format!("bridge MAC for {:?} is not allowed", b.iface)));
+        }
+        if !b.mac.is_valid_unicast() {
+            return Err(invalid(format!("{} is not a unicast MAC", b.mac)));
+        }
+    }
+    for a in &p.addresses {
+        check_fallback_iface(&a.iface)?;
+    }
+    for a in &p.announce {
+        check_fallback_iface(&a.iface)?;
+        if !a.mac.is_valid_unicast() {
+            return Err(invalid(format!("{} is not a unicast MAC", a.mac)));
+        }
+        if !p.addresses.iter().any(|x| x.iface == a.iface && x.cidr.addr() == a.ip) {
+            return Err(invalid(format!("announced {} is not a fallback address on {}", a.ip, a.iface)));
+        }
+    }
+    for s in &p.sysctls {
+        check_sysctl(&s.key, &s.value)?;
+    }
+    if let FallbackWan::Pppoe { user, mtu } = &p.wan {
+        if !PPPOE_USER_RE.as_ref().is_some_and(|r| r.is_match(user)) {
+            return Err(invalid("invalid PPPoE user name"));
+        }
+        if mtu.is_some_and(|m| !(576..=1500).contains(&m)) {
+            return Err(invalid("PPPoE MTU must be between 576 and 1500"));
+        }
+    }
+    Ok(())
+}
+
+/// Loads and validates `<runtime_root>/fallback/<id>/`. `id` must already
+/// be validated by the contract (`validate_ident`).
+pub fn load_profile(runtime_root: &Path, id: &str) -> Result<LoadedProfile, OpError> {
+    real_dir(runtime_root)?;
+    let base = runtime_root.join("fallback");
+    real_dir(&base)?;
+    let dir = base.join(id);
+    real_dir(&dir)?;
+    let profile: FallbackProfile = serde_json::from_str(&read_file(&dir, "profile.json")?)
+        .map_err(|e| invalid(format!("profile.json: {e}")))?;
+    validate_profile(&profile)?;
+    let nft = read_file(&dir, "nftables.nft")?;
+    validate_ruleset(FALLBACK_TABLE, &nft).map_err(|e| invalid(format!("nftables.nft: {e}")))?;
+    let dnsmasq = check_dnsmasq_conf(&read_file(&dir, "dnsmasq.conf")?)?;
+    let leases = read_optional(&dir, "dnsmasq.leases")?;
+    if let Some(l) = &leases {
+        check_text("dnsmasq.leases", l)?;
+    }
+    let mut networkd = Vec::new();
+    let mut vlan_devices = Vec::new();
+    let nd = dir.join("networkd");
+    if std::fs::symlink_metadata(&nd).is_ok() {
+        real_dir(&nd)?;
+        for (name, path, kind) in list_dir(&nd).map_err(|e| OpError::io(&nd, e))? {
+            let files = match kind {
+                EntryKind::File => vec![(name.clone(), path)],
+                EntryKind::Dir if is_vopnsense_dropin_dir(&name) => {
+                    let mut v = Vec::new();
+                    for (inner, ipath, ikind) in list_dir(&path).map_err(|e| OpError::io(&path, e))? {
+                        if ikind != EntryKind::File || inner != FALLBACK_DROPIN_NAME {
+                            return Err(invalid(format!("networkd/{name}/{inner} is not allowed")));
+                        }
+                        v.push((format!("{name}/{inner}"), ipath));
+                    }
+                    v
+                }
+                _ => return Err(invalid(format!("networkd/{name} is not a regular file"))),
+            };
+            for (rel, path) in files {
+                check_fallback_networkd_rel(&rel)?;
+                let content = read_text_no_follow(&path, 64 * 1024).map_err(|e| OpError::io(&path, e))?;
+                check_text(&rel, &content)?;
+                if let Some(vlan) = validate_networkd_file(&rel, &content)? {
+                    vlan_devices.push(vlan);
+                }
+                networkd.push((rel, content));
+            }
+        }
+        if networkd.len() > MAX_NETWORKD_FILES {
+            return Err(invalid("too many networkd files"));
+        }
+    }
+    let pppoe_password = match &profile.wan {
+        FallbackWan::Pppoe { .. } => {
+            let p = dir.join("pppoe.secret");
+            let bytes = read_no_follow(&p, 4096).map_err(|e| OpError::io(&p, e))?;
+            let text = String::from_utf8(bytes).map_err(|_| invalid("pppoe.secret is not UTF-8"))?;
+            let pw = text.trim_end_matches(['\n', '\r']).to_owned();
+            check_pppoe_password(&pw)?;
+            Some(Secret::new(pw))
+        }
+        _ => None,
+    };
+    Ok(LoadedProfile {
+        id: id.to_owned(),
+        dir,
+        profile,
+        nft,
+        dnsmasq,
+        leases,
+        networkd,
+        vlan_devices,
+        pppoe_password,
+    })
+}
+
+/// Sections a bridge drop-in may contain (no `[Match]`: a drop-in must
+/// not change which link the topology file applies to).
+const DROPIN_SECTIONS: [&str; 9] = [
+    "Network",
+    "Address",
+    "Route",
+    "DHCPv4",
+    "DHCPv6",
+    "IPv6AcceptRA",
+    "DHCPPrefixDelegation",
+    "IPv6SendRA",
+    "Link",
+];
+
+/// Validates the content of one fallback networkd file (path `rel` relative
+/// to the networkd directory) and returns the VLAN device a `.netdev`
+/// declares:
+///
+/// * bridge drop-ins: only [`DROPIN_SECTIONS`]; `VLAN=` values are fallback
+///   VLAN devices;
+/// * `.netdev`: `[NetDev] Name=<br-lan.vid|br-wan.vid>`, `Kind=vlan`;
+/// * `.network`: `[Match]` with `Name=` only, every name a fallback VLAN
+///   device (so the file never competes with a topology file for a link).
+pub fn validate_networkd_file(rel: &str, content: &str) -> Result<Option<String>, OpError> {
+    let entries = parse_ini(content);
+    let bad = |m: String| invalid(format!("networkd/{rel}: {m}"));
+    for (sec, k, v) in &entries {
+        if k == "VLAN" && sec == "Network" && !is_fallback_vlan(v) {
+            return Err(bad(format!("VLAN={v} is not a fallback VLAN device")));
+        }
+    }
+    if rel.contains('/') {
+        if let Some((sec, _, _)) = entries.iter().find(|(s, _, _)| !DROPIN_SECTIONS.contains(&s.as_str())) {
+            return Err(bad(format!("section [{sec}] is not allowed in a bridge drop-in")));
+        }
+        return Ok(None);
+    }
+    if rel.ends_with(".netdev") {
+        let names: Vec<&String> = entries
+            .iter()
+            .filter(|(s, k, _)| s == "NetDev" && k == "Name")
+            .map(|(_, _, v)| v)
+            .collect();
+        let kind_vlan = entries.iter().any(|(s, k, v)| s == "NetDev" && k == "Kind" && v == "vlan");
+        if let Some((sec, _, _)) = entries.iter().find(|(s, _, _)| s != "NetDev" && s != "VLAN") {
+            return Err(bad(format!("section [{sec}] is not allowed in a VLAN netdev")));
+        }
+        return match names.as_slice() {
+            [name] if kind_vlan && is_fallback_vlan(name) => Ok(Some((*name).clone())),
+            _ => Err(bad("a fallback netdev must declare exactly one VLAN device br-<wan|lan>.<vid>".into())),
+        };
+    }
+    let mut names = Vec::new();
+    for (sec, k, v) in &entries {
+        if sec == "Match" {
+            if k != "Name" {
+                return Err(bad(format!("[Match] {k}= is not allowed")));
+            }
+            names.extend(v.split_whitespace().map(str::to_owned));
+        } else if sec == "NetDev" {
+            return Err(bad("[NetDev] in a .network file".into()));
+        }
+    }
+    if names.is_empty() || !names.iter().all(|n| is_fallback_vlan(n)) {
+        return Err(bad("a fallback .network file may only match VLAN devices br-<wan|lan>.<vid>".into()));
+    }
+    Ok(None)
+}
+
+/// Renders the root-only pppd options file (PPPoE on `br-wan`).
+pub fn pppd_options(user: &str, password: &Secret<String>, mtu: Option<u16>) -> Secret<String> {
+    let mtu = mtu.unwrap_or(1492);
+    Secret::new(format!(
+        "# Managed by vOPNsense fallback. Root only; removed on deactivation.\n\
+         plugin pppoe.so\n\
+         nic-br-wan\n\
+         ifname ppp0\n\
+         user \"{user}\"\n\
+         password \"{}\"\n\
+         hide-password\n\
+         noauth\n\
+         noipdefault\n\
+         defaultroute\n\
+         +ipv6\n\
+         persist\n\
+         maxfail 0\n\
+         holdoff 5\n\
+         mtu {mtu}\n\
+         mru {mtu}\n",
+        password.expose()
+    ))
+}
+
+/// Helper-side record of an active fallback (for exact reversal).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveFallback {
+    /// Profile identifier.
+    pub profile_id: String,
+    /// Previous bridge MACs.
+    pub prev_macs: Vec<(String, MacAddr)>,
+    /// Previous sysctl values.
+    pub prev_sysctls: Vec<(String, String)>,
+    /// Addresses added.
+    pub addresses: Vec<(String, IpNet)>,
+    /// networkd files written (names).
+    pub networkd_files: Vec<String>,
+    /// pppd started.
+    pub pppoe: bool,
+    /// VLAN devices created from the profile's `.netdev` files.
+    #[serde(default)]
+    pub vlan_devices: Vec<String>,
+    /// Every activation step succeeded.
+    #[serde(default)]
+    pub complete: bool,
+}
+
+impl ActiveFallback {
+    /// Re-validates a record read from disk before any value reaches a
+    /// command or a path.
+    pub fn validate(&self) -> Result<(), OpError> {
+        validate_ident("profile_id", &self.profile_id).map_err(|e| invalid(e.to_string()))?;
+        for (iface, _) in &self.prev_macs {
+            if !BRIDGES.contains(&iface.as_str()) {
+                return Err(invalid(format!("fallback record: MAC of {iface:?} is not allowed")));
+            }
+        }
+        for (k, v) in &self.prev_sysctls {
+            check_sysctl(k, v)?;
+        }
+        for (iface, _) in &self.addresses {
+            check_fallback_iface(iface)?;
+        }
+        for f in &self.networkd_files {
+            check_fallback_networkd_rel(f)?;
+        }
+        for d in &self.vlan_devices {
+            if !is_fallback_vlan(d) {
+                return Err(invalid(format!("fallback record: {d:?} is not a fallback VLAN device")));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> FallbackProfile {
+        FallbackProfile {
+            schema: 1,
+            vm_taps: vec!["vnet-wan".into()],
+            bridge_macs: vec![BridgeMac {
+                iface: "br-lan".into(),
+                mac: "02:00:00:00:00:02".parse().expect("mac"),
+            }],
+            addresses: vec![IfaceAddr {
+                iface: "br-lan".into(),
+                cidr: "192.168.1.1/24".parse().expect("net"),
+            }],
+            announce: vec![Announce {
+                iface: "br-lan".into(),
+                ip: "192.168.1.1".parse().expect("ip"),
+                mac: "02:00:00:00:00:02".parse().expect("mac"),
+            }],
+            wan: FallbackWan::Dhcp,
+            sysctls: vec![SysctlSetting {
+                key: "net.ipv4.ip_forward".into(),
+                value: "1".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn validation() {
+        assert!(validate_profile(&base()).is_ok());
+        let mut p = base();
+        p.schema = 2;
+        assert!(validate_profile(&p).is_err());
+        let mut p = base();
+        p.vm_taps = vec!["br-wan".into()];
+        assert!(validate_profile(&p).is_err());
+        let mut p = base();
+        p.vm_taps = vec!["eth0".into()];
+        assert!(validate_profile(&p).is_err());
+        let mut p = base();
+        p.bridge_macs[0].iface = "eth0".into();
+        assert!(validate_profile(&p).is_err());
+        let mut p = base();
+        p.bridge_macs[0].mac = "01:00:5e:00:00:01".parse().expect("mac");
+        assert!(validate_profile(&p).is_err());
+        let mut p = base();
+        p.addresses[0].iface = "lo".into();
+        assert!(validate_profile(&p).is_err());
+        let mut p = base();
+        p.announce[0].ip = "192.168.1.2".parse().expect("ip");
+        assert!(validate_profile(&p).is_err());
+        let mut p = base();
+        p.announce[0].mac = MacAddr::default();
+        assert!(validate_profile(&p).is_err());
+        let mut p = base();
+        p.sysctls[0].key = "kernel.core_pattern".into();
+        assert!(validate_profile(&p).is_err());
+        let mut p = base();
+        p.wan = FallbackWan::Pppoe { user: "a b".into(), mtu: None };
+        assert!(validate_profile(&p).is_err());
+        p.wan = FallbackWan::Pppoe { user: "ab@isp".into(), mtu: Some(9000) };
+        assert!(validate_profile(&p).is_err());
+        p.wan = FallbackWan::Pppoe { user: "ab@isp".into(), mtu: Some(1492) };
+        assert!(validate_profile(&p).is_ok());
+        assert!(check_pppoe_password("ok-pw").is_ok());
+        assert!(check_pppoe_password("").is_err());
+        assert!(check_pppoe_password("a\"b").is_err());
+        assert!(check_pppoe_password("a\nb").is_err());
+    }
+
+    #[test]
+    fn networkd_content() {
+        let drop = "90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf";
+        assert_eq!(
+            validate_networkd_file(drop, "[Network]\nDHCP=ipv4\n[DHCPv4]\nClientIdentifier=duid\n").ok(),
+            Some(None)
+        );
+        assert!(validate_networkd_file(drop, "[Match]\nName=eth0\n").is_err());
+        assert!(validate_networkd_file(drop, "[Network]\nVLAN=eth0.5\n").is_err());
+        let lan = "90-vopnsense-br-lan.network.d/50-vopnsense-fallback.conf";
+        assert!(validate_networkd_file(lan, "[Network]\nVLAN=br-lan.20\n").is_ok());
+        let nd = "90-vopnsense-fallback-br-lan.20.netdev";
+        assert_eq!(
+            validate_networkd_file(nd, "[NetDev]\nName=br-lan.20\nKind=vlan\n[VLAN]\nId=20\n").ok(),
+            Some(Some("br-lan.20".to_owned()))
+        );
+        assert!(validate_networkd_file(nd, "[NetDev]\nName=br-lan.20\nKind=bridge\n").is_err());
+        assert!(validate_networkd_file(nd, "[NetDev]\nName=br-lan\nKind=vlan\n").is_err());
+        assert!(validate_networkd_file(nd, "[NetDev]\nName=br-lan.20\nKind=vlan\n[Bridge]\nSTP=no\n").is_err());
+        let nw = "90-vopnsense-fallback-br-lan.20.network";
+        assert!(validate_networkd_file(nw, "[Match]\nName=br-lan.20\n[Network]\nAddress=10.0.20.1/24\n").is_ok());
+        assert!(validate_networkd_file(nw, "[Match]\nName=br-wan\n").is_err());
+        assert!(validate_networkd_file(nw, "[Match]\nName=br-lan.20 br-lan\n").is_err());
+        assert!(validate_networkd_file(nw, "[Match]\nMACAddress=02:00:00:00:00:01\n").is_err());
+        assert!(validate_networkd_file(nw, "[Network]\nDHCP=yes\n").is_err());
+        assert!(validate_networkd_file(nw, "[Match]\nName=br-lan.20\n[NetDev]\nKind=vlan\n").is_err());
+    }
+
+    #[test]
+    fn active_record_validation() {
+        let ok = ActiveFallback {
+            profile_id: "r1".into(),
+            prev_macs: vec![("br-wan".into(), "02:00:00:00:00:01".parse().expect("mac"))],
+            prev_sysctls: vec![("net.ipv4.ip_forward".into(), "0".into())],
+            addresses: vec![("br-lan.20".into(), "10.0.20.1/24".parse().expect("net"))],
+            networkd_files: vec!["90-vopnsense-fallback-br-lan.20.netdev".into()],
+            pppoe: false,
+            vlan_devices: vec!["br-lan.20".into()],
+            complete: true,
+        };
+        assert!(ok.validate().is_ok());
+        let mut b = ok.clone();
+        b.profile_id = "../../etc".into();
+        assert!(b.validate().is_err());
+        let mut b = ok.clone();
+        b.prev_macs[0].0 = "eth0".into();
+        assert!(b.validate().is_err());
+        let mut b = ok.clone();
+        b.prev_sysctls[0].0 = "kernel.modprobe".into();
+        assert!(b.validate().is_err());
+        let mut b = ok.clone();
+        b.addresses[0].0 = "lo".into();
+        assert!(b.validate().is_err());
+        let mut b = ok.clone();
+        b.networkd_files[0] = "../x".into();
+        assert!(b.validate().is_err());
+        let mut b = ok;
+        b.vlan_devices[0] = "br-lan".into();
+        assert!(b.validate().is_err());
+    }
+
+    #[test]
+    fn pppd_options_golden() {
+        let o = pppd_options("user@isp", &Secret::new("PW-EXAMPLE".into()), None);
+        assert_eq!(o.expose(), include_str!("testdata/pppoe.options.golden"));
+        assert!(o.expose().contains("mtu 1492\n"));
+        assert!(o.expose().contains("hide-password\n"));
+        assert_eq!(format!("{o:?}"), "***");
+        let o = pppd_options("u", &Secret::new("p".into()), Some(1480));
+        assert!(o.expose().contains("mru 1480\n"));
+    }
+}

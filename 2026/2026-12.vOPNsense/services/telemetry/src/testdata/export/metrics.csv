@@ -1,0 +1,3 @@
+ts,resolution_ms,name,labels,unit,value,min,max,samples
+2025-12-13T00:00:05.000Z,1000,host.cpu.util,"{""host"":""ubuntu""}",percent,12.5,12.5,12.5,1
+2025-12-13T00:00:06.000Z,1000,host.cpu.util,{},percent,,,,0

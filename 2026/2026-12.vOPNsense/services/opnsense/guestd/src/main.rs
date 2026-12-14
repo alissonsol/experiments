@@ -1,1 +1,146 @@
-fn main() {}
+//! Requirements: PRE-003, APP-003, PXY-001
+//!
+//! `vop-guestd` binary. Subcommands:
+//!
+//! * `serve` (default): loads `/usr/local/vopnsense/etc/guestd.toml`, binds
+//!   the mTLS API on the management address only, starts background tasks
+//!   and runs until SIGTERM/SIGINT;
+//! * `aclhelper <name>`: Squid external ACL helper answering membership of
+//!   the client address in the named vop table from the ACL snapshot.
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use vop_guestd::config::{DEFAULT_CONFIG_PATH, GuestdConfig};
+use vop_guestd::sys::icapd_uds::UdsIcapdControl;
+use vop_guestd::sys::platform::RealHost;
+use vop_guestd::sys::process::TokioRunner;
+use vop_guestd::sys::SystemClock;
+use vop_guestd::{Deps, Guestd, server};
+
+#[derive(Parser)]
+#[command(name = "vop-guestd", version, about = "vOPNsense guest agent")]
+struct Cli {
+    /// Configuration file.
+    #[arg(long, global = true, default_value = DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the agent API (default).
+    Serve,
+    /// Squid external ACL helper for the named table.
+    Aclhelper {
+        /// Table/ACL name (e.g. vop_enrolled).
+        name: String,
+        /// Snapshot file (default: <run_dir>/acl-tables.json from the config).
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+    },
+}
+
+fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    match cli.cmd.unwrap_or(Cmd::Serve) {
+        Cmd::Serve => serve(cli.config),
+        Cmd::Aclhelper { name, snapshot } => aclhelper(cli.config, name, snapshot),
+    }
+}
+
+fn aclhelper(config: PathBuf, name: String, snapshot: Option<PathBuf>) -> std::process::ExitCode {
+    let snapshot = match snapshot {
+        Some(p) => p,
+        None => match GuestdConfig::load(&config) {
+            Ok(c) => c.paths.acl_snapshot(),
+            Err(e) => {
+                eprintln!("vop-guestd aclhelper: {e}");
+                return std::process::ExitCode::from(2);
+            }
+        },
+    };
+    let mut helper = match vop_guestd::aclhelper::AclHelper::new(&name, &snapshot) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("vop-guestd aclhelper: {e}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    match helper.run(stdin.lock(), stdout.lock()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("vop-guestd aclhelper: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn serve(config: PathBuf) -> std::process::ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .init();
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot start runtime");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(run(config)) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "vop-guestd failed");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(config: PathBuf) -> anyhow::Result<()> {
+    let cfg = GuestdConfig::load(&config)?;
+    let tls = server::tls_config(&cfg.server.ca_file, &cfg.server.cert_file, &cfg.server.key_file)?;
+    let listener = tokio::net::TcpListener::bind(cfg.server.listen).await?;
+    tracing::info!(listen = %cfg.server.listen, "guest API listening (mTLS)");
+    let deps = Deps {
+        runner: Arc::new(TokioRunner),
+        clock: Arc::new(SystemClock),
+        host: Arc::new(RealHost),
+        icapd: Arc::new(UdsIcapdControl {
+            path: cfg.paths.icapd_control.clone(),
+            timeout: Duration::from_secs(cfg.icapd.control_timeout_secs),
+        }),
+    };
+    let g = Guestd::new(cfg, deps);
+    g.startup().await;
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let tasks = g.spawn_background(rx.clone());
+    let srv = tokio::spawn(server::serve_tls(listener, tls, server::router(g.clone()), rx));
+    wait_for_signal().await?;
+    tracing::info!("shutting down");
+    let _ = tx.send(true);
+    let _ = srv.await;
+    for t in tasks {
+        t.abort();
+    }
+    Ok(())
+}
+
+async fn wait_for_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        _ = term.recv() => {},
+        _ = int.recv() => {},
+    }
+    Ok(())
+}

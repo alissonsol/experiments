@@ -1,0 +1,8 @@
+ Id   Name           State
+-------------------------------
+ 3    win11          running
+ 4    vOPNsense      running
+ 5    build server   paused
+ -    old-test       shut off
+ 7    going          in shutdown
+

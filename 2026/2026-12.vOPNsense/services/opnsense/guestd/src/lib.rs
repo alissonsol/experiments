@@ -1,1 +1,43 @@
-//! Requirements: (stub)
+//! Requirements: PRE-003, APP-003, LOG-003, PXY-001, AV-002, CERT-002, CERT-004, FAIL-004, OPS-003
+//!
+//! `vop-guestd`: the vOPNsense agent inside the OPNsense guest (design 11.4,
+//! 11.5). It owns the controller-facing mTLS API (`server`), merges
+//! controller-owned sections into `/conf/config.xml` byte-preservingly
+//! (`config_merge`, `apply`), runs allowlisted `configctl` actions
+//! (`configctl`), maintains pf tables and the Squid ACL snapshot
+//! (`aliases`, `aclhelper`), streams logs as NDJSON with checkpoint resume
+//! (`tailer`, `stream`, `ndp`, `leases`), reconciles the Squid cache
+//! inventory (`cache_inventory`), arms enrollment probes (`probe_arm`),
+//! serves the enrollment page (`enroll_page`), reports health (`health`)
+//! and proxies icapd limits/quarantine (`limits`).
+//!
+//! Every side effect goes through the traits in [`sys`]; `sys::fake`
+//! provides deterministic fakes for tests.
+
+pub mod aclhelper;
+pub mod aliases;
+pub mod app;
+pub mod apply;
+pub mod cache_inventory;
+pub mod config;
+pub mod config_merge;
+pub mod configctl;
+pub mod enroll_page;
+pub mod error;
+pub mod health;
+pub mod leases;
+pub mod limits;
+pub mod ndp;
+pub mod payload_suricata;
+pub mod pkg_audit;
+pub mod probe_arm;
+pub mod server;
+pub mod stream;
+pub mod sys;
+pub mod tailer;
+pub mod toml_lite;
+pub mod xml_dom;
+
+pub use app::{Deps, Guestd};
+pub use config::GuestdConfig;
+pub use error::GuestdError;

@@ -1,0 +1,12 @@
+NOTE: This is only a simulation!
+      apt-get needs root privileges for real execution.
+Reading package lists... Done
+Building dependency tree... Done
+Calculating upgrade... Done
+The following packages will be upgraded:
+  base-files libc6
+2 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst base-files [14ubuntu1] (14ubuntu3 Ubuntu:26.10/stonking [amd64])
+Inst libc6 [2.42-0ubuntu3] (2.42-0ubuntu5 Ubuntu:26.10/stonking [amd64])
+Conf base-files (14ubuntu3 Ubuntu:26.10/stonking [amd64])
+Conf libc6 (2.42-0ubuntu5 Ubuntu:26.10/stonking [amd64])

@@ -1,0 +1,14 @@
+<webgui>
+  <protocol>https</protocol>
+  <ssl-certref>vopwebgui0001</ssl-certref>
+  <port>443</port>
+  <interfaces>opt1</interfaces>
+  <noantilockout>1</noantilockout>
+  <disablehttpredirect>1</disablehttpredirect>
+  <session_timeout>60</session_timeout>
+</webgui>
+<ssh>
+  <group>admins</group>
+  <noauto>1</noauto>
+  <interfaces>opt1</interfaces>
+</ssh>

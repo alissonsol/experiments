@@ -1,0 +1,13 @@
+2026-12-13 10:15:40.120+0000: event 'lifecycle' for domain 'vOPNsense': Defined Updated
+2026-12-13 10:15:42.123+0000: event 'lifecycle' for domain 'vOPNsense': Started Booted
+2026-12-13 10:17:01.004+0000: event 'watchdog' for domain 'vOPNsense': none
+2026-12-13 10:18:12.500+0000: event 'reboot' for domain 'vOPNsense'
+2026-12-13 10:20:00.000+0000: event 'lifecycle' for domain 'vOPNsense': Crashed Panicked
+2026-12-13 10:20:00.010+0000: event 'lifecycle' for domain 'vOPNsense': Stopped Crashed
+2026-12-13 10:25:10.200+0000: event 'lifecycle' for domain 'vOPNsense': Shutdown Finished after guest request
+2026-12-13 10:25:10.900+0000: event 'lifecycle' for domain 'vOPNsense': Stopped Shutdown
+2026-12-13 10:30:00.000+0000: event 'lifecycle' for domain 'win 11 'dev'': Suspended Paused
+2026-12-13 10:30:05.000+0000: event 'lifecycle' for domain 'win 11 'dev'': Resumed Unpaused
+2026-12-13 10:31:00.000+0000: event 'io-error' for domain 'vOPNsense': /srv/vopnsense/vm/system.qcow2 (virtio-disk0) pause
+
+events received: 11

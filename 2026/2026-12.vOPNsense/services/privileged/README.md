@@ -1,7 +1,223 @@
-# services/privileged
+# services/privileged — `vopnsense-privileged`
 
-Narrow privileged operation boundary for approved Ubuntu, KVM and network mutations. Authenticate and authorize each request; do not accept arbitrary shell commands from a GUI. Exact IPC, process supervision and elevation mechanism deferred.
+Root helper that executes the closed set of typed privileged operations
+(`vop_contracts::privileged::PrivOp`) for the controller. It is not a shell:
+every external program runs with a fixed argv, every argument is validated,
+and every write is confined to configured roots.
 
-**Requirements:** APP-002–004, PRE, VM, NET, FAIL, UPD.
+**Requirements:** APP-002, PRE-002, NET-010, FAIL-004, UPD-002, VM-002
+(design sections 4.2, 4.3, 8, 12.1, 13.3, 22; decision D09).
 
-**Status:** Reserved source boundary; no operational implementation or qualification. See [`vOPNsense.spec.md`](../../docs/vOPNsense.spec.md) and `docs/source-tree.md` for the normative requirements and design boundaries.
+**Status:** implemented and unit/integration tested with fake adapters. Not
+qualified on hardware; the fallback timing objectives (FAIL-005, AT-26) and
+real `apt`/`nft`/`networkd` behavior are only proven by `vop-qual`.
+
+## Binary
+
+```text
+vopnsense-privileged [--socket /run/vopnsense/privileged.sock] [--controller-uid UID]
+                     [--state-dir /var/lib/vopnsense] [--journal PATH]
+                     [--approval-key /etc/vopnsense/approval.key] [--runtime-root PATH]
+```
+
+Startup: load the approval key (hex, ≥ 64 hex characters, file not
+accessible by others); create/verify the private state directory
+`<state-dir>/privileged` (must be a real directory owned by root, no
+group/other write, and every ancestor root-owned and not group/other-writable
+unless sticky; otherwise the helper refuses to start, because a user who can
+rename it could reset the replay guard or forge the fallback record); load
+`privileged-state.json` (a corrupt file stops the helper: it fails closed
+rather than forgetting used tokens); re-apply the persisted boot guard
+`/etc/nftables.d/vopnsense_boot_guard.nft` (the result is journaled as op
+`boot_guard`, outcome `applied`/`failed`, and available as
+`Helper::boot_guard_status()`; on `failed` the controller must not start the
+guest), take the
+socket from systemd (`LISTEN_FDS`, must be `SOCK_SEQPACKET`) or bind
+`--socket` (mode 0660, group `vopnsense`), send `READY=1`, serve until
+SIGTERM/SIGINT (idle connections close at once, requests in progress get 30 s),
+send `STOPPING=1`. `--controller-uid` defaults to the UID of user `vopnsense`;
+the runtime root defaults to `runtime_root` from `/etc/vopnsense/install.toml`.
+
+## Protocol (controller side)
+
+* Transport: `SOCK_SEQPACKET` Unix socket. The peer UID (`SO_PEERCRED`) is
+  checked right after `accept`: any other peer gets one `AuthorizationDenied`
+  response (request id empty, journaled as op `connect`) and the connection
+  is closed before anything is read. At most `server::MAX_CONNECTIONS` (16)
+  connections are served concurrently; further ones are closed at once.
+* Framing: `vop_contracts::privileged::encode_frame` (u32 big-endian length +
+  JSON). A frame may span several packets; send at most
+  `server::PACKET_CHUNK` (32 KiB) per packet. `vopnsense_privileged::call(conn,
+  &req)` and `sys::socket::SeqPacketConn::connect(path)` implement the client
+  side and may be reused by the controller.
+* Request: `PrivRequest { request_id, op, approval, policy_grant }`.
+  `request_id` must be 1–128 printable ASCII characters without spaces.
+  * `ApprovalRequirement::Required` ops need `approval =
+    ApprovalToken::issue_op(&key, &op, now)` (single use, 5 min).
+  * `FallbackActivate` / `FallbackDeactivate` need `policy_grant =
+    PolicyGrant::issue(&key, revision, now)`; grants older than the newest
+    accepted revision are rejected (`policy_floor`, persisted).
+  * Other ops need nothing (a token, if given, must still be valid).
+* Response: `PrivResponse { request_id, outcome }` with
+  `PrivOutcome::Ok { output }` or `PrivOutcome::Err { code, message }`
+  (`AuthorizationDenied` for refusals by policy or peer, `ApprovalInvalid`,
+  `InvalidArgument`, `ExecutionFailed`, `Protocol`, `Internal`). Messages are
+  redacted.
+* Several requests may be sent sequentially on one connection. Operations are
+  serialized per `server::LockClass`: `Package` (`InstallPackages`,
+  `AptUpgrade`), `Network` (capture/topology/restore, `NftApply`, fallback,
+  `SetLinkState`, `SetSysctl`), `System` (runtime root, releases,
+  `ServiceControl`, `ShutdownForeignVm`); `ReadJournal` is not serialized. A
+  multi-hour `apt` run never delays `FallbackActivate` or a fail-closed
+  `NftApply` (FAIL-005).
+
+## Operations and their effects
+
+| Op | Commands (fixed argv) / effect |
+|---|---|
+| `CreateRuntimeRoot{path}` | refuses symlinks, files and non-empty dirs without `.vopnsense-root`; `mkdir -p -m 0750 --`, `chown --no-dereference vopnsense:vopnsense --`, `chmod 0750 --` |
+| `InstallPackages{names}` | names: prerequisites or `apt list --upgradable` (run by the helper); `systemd-run --unit=vopnsense-apt-<id>-update … apt-get -q update` (failure = warning) then `systemd-run --unit=vopnsense-apt-<id> --wait --pipe --collect --quiet --setenv=DEBIAN_FRONTEND=noninteractive -- apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install --no-install-recommends <names>` |
+| `AptUpgrade{mode,phased}` | update, then `apt-get -y -o APT::Get::Always-Include-Phased-Updates=<phased> … upgrade|dist-upgrade` in the same transient-unit form; `do-release-upgrade` is refused by the argv guard |
+| `CaptureHostNetwork` | copies `/etc/netplan`, `/etc/NetworkManager/system-connections`, `/etc/NetworkManager/conf.d`, `/etc/systemd/network`; `ip -j addr/link/route` (v4 and v6, all tables), `nft list ruleset`, forwarding/bridge sysctls → `<root>/host-capture/<id>/` (root 0700, files 0600, `manifest.json`). Returns `PrivOutput::Captured{capture_id, path}`; `<id>` = `YYYYMMDDThhmmssmmmZ[-n]` |
+| `ApplyHostTopology{spec}` | writes `90-vopnsense-{br-wan,br-lan}.{netdev,network}`, `00-vopnsense-port-<nic>.network` (sorts before netplan's `/run/systemd/network/10-netplan-*`, see Deviations), `NetworkManager/conf.d/90-vopnsense-unmanaged.conf`; removes stale `90-vopnsense-*`/`00-vopnsense-port-*` files (not `90-vopnsense-fallback-*`); `networkctl reload`, `networkctl reconfigure <wan> <lan>`, `nmcli general reload conf` (skipped if absent); then `ip -j link show dev <nic>` until both NICs have their bridge as `master` (`link_verify_attempts` × `link_verify_interval`, default 20 × 250 ms), otherwise `ExecutionFailed` naming the NIC. Unchanged files with both NICs enslaved run only the two `ip -j link show` checks. `spec.wan_mac` is for the VM NIC and is not used here |
+| `RestoreHostNetwork{capture_id}` | `host-capture` and the capture dir must be helper-owned and not group/world-writable (opened by descriptor, no symlinks); the whole manifest is validated first; restores captured files (modes, symlinks) into the configured sources only, removes vOPNsense files (bridge, port, fallback files and the fallback drop-ins), `networkctl delete br-wan br-lan`, `networkctl reload`, `networkctl reconfigure <nics>`, `nmcli general reload`, `sysctl -w` captured values |
+| `NftApply{table,ruleset}` | contract grammar check, scratch file 0600, `nft -c -f`, `nft -f`; persisted to `/etc/nftables.d/<table>.nft` only when the script leaves the table declared (`table … { … }` after any delete). A flush/delete-only script never replaces the persisted `vopnsense_boot_guard` definition (a guard exists at every boot); for other tables it removes the persisted file |
+| `FallbackActivate{profile_id}` | see below |
+| `FallbackDeactivate` | re-validates `privileged-fallback.json`; stop `vopnsense-fallback-dnsmasq.service` (and `-pppd`), export leases to `<root>/fallback/<id>/dnsmasq.leases.final` (0640, owner controller; written through descriptors opened with `O_NOFOLLOW` from the runtime root, owner set with `fchown` before `renameat`, so a planted symlink is replaced, never followed), `ip addr del`, restore MACs, remove fallback networkd files/drop-ins + `networkctl reload`, `networkctl delete <vlan devices>`, `nft delete table inet vopnsense_fallback`, restore sysctls. No-op when inactive |
+| `SetLinkState{iface,up}` | `br-wan`, `br-lan`, `vopmgmtN`, or a port whose `ip -j link` master is one of them; `ip link set dev <iface> up|down` |
+| `ServiceControl{unit,action}` | `systemctl --no-ask-password enable|disable|restart -- <unit>` (contract allowlist) |
+| `InstallRelease{release_id}` | source `/var/lib/vopnsense/staged-releases/<id>/` with `SHA256SUMS`; every file hashed while copying to `/opt/vopnsense/releases/<id>` (unlisted files, symlinks and mismatches refused), `current` symlink re-pointed atomically, `packaging/systemd/vopnsense*.{service,socket,timer}` → `/etc/systemd/system`, `systemctl daemon-reload` |
+| `UninstallService{keep_data:true}` | `systemctl disable --now vopnsensed.service`, `systemctl disable vopnsense-privileged.socket`, removes vOPNsense unit files and `current`, `daemon-reload`; releases, runtime root and state are kept |
+| `SetSysctl{key,value}` | `sysctl -w <key in slash form>=value` (contract allowlist). Keys are passed as `net/ipv6/conf/br-lan.20/forwarding`: procps swaps dots and slashes when the first separator is a dot, which would break VLAN device names |
+| `ShutdownForeignVm{kind,id,uri,owner}` | `virsh -c <uri> shutdown --domain <id>`, `VBoxManage controlvm <id> acpipowerbutton`, `vmrun -T ws stop <vmx> soft`, `lxc stop <id>`, `multipass stop <id>`; per-user tools via `runuser -u <owner> --` with `XDG_RUNTIME_DIR`; `qemu:///session` requires `owner` |
+| `ReadJournal{since}` | `PrivOutput::Journal{entries}` (≤ 2000, oldest first) |
+
+### Fail-open profile (`<runtime-root>/fallback/<profile_id>/`)
+
+The controller renders (design 13.3) and the helper validates
+(`fallback_profile::load_profile`; no symlinks, bounded sizes):
+
+```text
+profile.json      FallbackProfile { schema: 1, vm_taps, bridge_macs[{iface,mac}],
+                  addresses[{iface,cidr}], announce[{iface,ip,mac}],
+                  wan: {mode: dhcp|static|pppoe(user, mtu?)}, sysctls[{key,value}] }
+nftables.nft      only `table inet vopnsense_fallback`
+dnsmasq.conf      allowlisted options only (allowlist::DNSMASQ_ALLOWED_OPTIONS);
+                  the helper sets dhcp-leasefile and pid-file itself
+dnsmasq.leases    optional lease seed
+networkd/90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf
+networkd/90-vopnsense-br-lan.network.d/50-vopnsense-fallback.conf
+                  drop-ins for the topology bridge files: WAN addressing
+                  (DHCP=, Address=, Gateway=), [DHCPv4]/[DHCPv6] client
+                  identity and DUID, VLAN=br-lan.<vid>; sections Network,
+                  Address, Route, DHCPv4, DHCPv6, IPv6AcceptRA,
+                  DHCPPrefixDelegation, IPv6SendRA, Link only (no [Match])
+networkd/90-vopnsense-fallback-*.netdev
+                  [NetDev] Name=br-<wan|lan>.<vid>, Kind=vlan ([VLAN] Id=)
+networkd/90-vopnsense-fallback-*.network
+                  [Match] Name= VLAN devices br-<wan|lan>.<vid> only
+pppoe.secret      PPPoE password (PPPoE only; redacted from every message)
+```
+
+systemd-networkd applies only the first `.network` file (by file name,
+across `/etc`, `/run`, `/lib`) whose `[Match]` fits a link. The topology's
+`90-vopnsense-br-*.network` always sorts before `90-vopnsense-fallback-*`,
+so fallback settings for the bridges **must** be drop-ins (merged, later
+keys override `DHCP=no`). Before changing anything the helper also checks
+that each fallback `.network` file would be the first match for its links
+among the files in `/etc/systemd/network` (`render::shadowed`); otherwise
+the activation is refused (`AuthorizationDenied`).
+
+Activation order: record previous MACs/sysctls in
+`privileged-fallback.json`, detach `vm_taps`, `nft -c -f` + `nft -f`, `ip link
+set dev <br> address <mac>`, networkd drop-ins/VLAN files + `networkctl
+reload`, `ip addr replace <cidr> dev <if> [nodad]`, gratuitous ARP /
+unsolicited NA (`NeighborAnnouncer`), `systemctl stop` + `reset-failed` of
+`vopnsense-fallback-dnsmasq`, `systemd-run --unit=vopnsense-fallback-dnsmasq …
+dnsmasq --keep-in-foreground --conf-file=… --dhcp-leasefile=… --pid-file=…`
+(files in the private `/run/vopnsense-privileged/fallback`, 0600; the
+directory and its ancestors are verified like the state directory), WAN
+(`networkctl reconfigure br-wan`, or stop/reset + `systemd-run
+--unit=vopnsense-fallback-pppd … pppd file <options> nodetach`), `sysctl -w`.
+An interrupted activation of the same profile is resumed with the originally
+recorded state (units are stopped and reset before being started again,
+leases already handed out are kept); an interrupted activation of another
+profile is undone first and reported as a warning; a *complete* activation
+of another profile is refused until `FallbackDeactivate`. Verification (WAN
+address, gateway, dnsmasq) is the controller's job.
+
+## Library API (for tests and integration)
+
+```rust
+let paths = HelperPaths::production(state_dir, journal, runtime_root); // or HelperPaths::under(tmp)
+let cfg = HelperConfig::new(controller_uid, load_approval_key(&key_path)?, paths);
+let helper = Arc::new(Helper::new(cfg, Arc::new(TokioExecutor), Arc::new(RawPacketAnnouncer),
+                                  Arc::new(SystemAccounts), Arc::new(UtcTimestamp::now))?);
+helper.apply_boot_guard().await?;                    // Ok(true) if a guard was applied
+let resp: PrivResponse = helper.handle(peer_uid, request).await; // pure pipeline, no socket
+serve(SeqPacketListener::bind(path, 0o660, gid)?, helper, shutdown_future).await?;
+```
+
+`Helper::new` fails with `HelperError::InsecureStateDir` when the private
+state directory or the journal's directory is unsafe. `HelperConfig` also
+carries `link_verify_attempts` / `link_verify_interval` (topology
+verification).
+
+Test doubles: `FakeExecutor` (records `CommandSpec`s, scripted replies by
+argv prefix, `on_gated` to block a command until a `Notify` fires),
+`neighbor::RecordingAnnouncer`, `ops::StaticAccounts`.
+
+## Files
+
+| Path | Owner/mode | Content |
+|---|---|---|
+| `<state-dir>/privileged/` | root 0700 | helper-private directory (verified at start) |
+| `<state-dir>/privileged/privileged-state.json` | root 0600 | used nonces (until expiry), policy floor |
+| `<state-dir>/privileged/privileged-journal.jsonl` (+ `.1`…`.4`) | root 0600 | `JournalEntry` per request (plus `boot_guard` and `connect` events), rotated at 8 MiB |
+| `<state-dir>/privileged/privileged-topology.json` | root 0600 | NICs of the applied topology |
+| `<state-dir>/privileged/privileged-fallback.json` | root 0600 | active fallback record (re-validated on every load) |
+| `<state-dir>/privileged/privileged-scratch/` | root 0600 files | nft scripts during apply |
+| `<state-dir>/staged-releases/` | controller | releases staged for `InstallRelease` (read only by the helper) |
+| `/run/vopnsense-privileged/fallback/` | root 0700 | fallback dnsmasq/pppd runtime files |
+
+### Packaging requirements
+
+The helper refuses to run (or to activate the fallback) when these do not
+hold, so `packaging/systemd` must provide them:
+
+* `/var/lib/vopnsense` owned by root and not group/other-writable (for
+  example tmpfiles `d /var/lib/vopnsense 0755 root vopnsense`), with
+  `d /var/lib/vopnsense/privileged 0700 root root` and
+  `d /var/lib/vopnsense/staged-releases 0750 vopnsense vopnsense`. If the
+  `vopnsense` home must stay user-owned, pass another root-only
+  `--state-dir`.
+* `vopnsense-privileged.service`: `RuntimeDirectory=vopnsense-privileged`,
+  `RuntimeDirectoryMode=0700` (and the path in `ReadWritePaths` if needed).
+  `/run/vopnsense` stays the controller's socket directory.
+
+## Deviations from the design
+
+* Port files are named `00-vopnsense-port-<nic>.network` instead of
+  `90-vopnsense-port-…` (design 12.1 says `90-vopnsense-*`): on netplan hosts
+  `10-netplan-<nic>.network` would otherwise be the first match and keep the
+  NIC out of its bridge. Bridges keep `90-vopnsense-`. Old `90-vopnsense-port-*`
+  files are removed as stale.
+* The journal default moved from `/var/lib/vopnsense/privileged-journal.jsonl`
+  (design 8) into the private directory, because the base directory may be
+  writable by the controller.
+* The fallback runtime directory is `/run/vopnsense-privileged/fallback`, not
+  `/run/vopnsense/fallback`: dnsmasq/pppd run as root and read their
+  configuration from it, so it must not be in a controller-writable directory.
+* Fallback networkd layout: bridge settings are drop-ins (see above); a
+  profile with `90-vopnsense-fallback-*` files matching `br-wan`/`br-lan` is
+  rejected.
+
+## Source layout
+
+`src/server.rs` (pipeline, framing loop), `src/ops/*.rs` (one handler per
+op), `src/commands.rs` (argv builders), `src/allowlist.rs`, `src/journal.rs`,
+`src/state.rs`, `src/config.rs`, `src/safedir.rs` (descriptor-pinned I/O,
+private-directory checks), `src/render.rs` (networkd/NM renderers, first-match model,
+golden file `src/testdata/host_topology.golden`), `src/fallback_profile.rs`
+(golden `src/testdata/pppoe.options.golden`), `src/neighbor.rs` (ARP/NA
+frames), `src/sys/` (process, socket, raw packets, accounts), `src/main.rs`.

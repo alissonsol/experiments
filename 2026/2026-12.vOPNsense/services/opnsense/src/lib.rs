@@ -1,3 +1,46 @@
-//! Reserved Rust library: services/opnsense.
-//! See the package README for responsibilities and specification references.
-//! No operational code is implemented.
+//! Requirements: IMG-001, IMG-002, IMG-003, PRE-003, PRE-004, PRE-005, NET-003, NET-004, NET-005, NET-006, NET-008, UPD-003
+//!
+//! `vop-opnsense`: the OPNsense guest integration boundary (design 11.1–11.5,
+//! D07).
+//!
+//! * [`images`], [`verify`], [`download`]: official release discovery,
+//!   resumable download, SHA-256 and RSA signature verification against
+//!   pinned release keys, key-chain acceptance and image retention;
+//! * [`bootstrap`] and [`first_boot`]: the serial-console automaton that
+//!   provisions a fresh nano image and the `first-boot.sh` script it streams;
+//! * [`bundle_server`]: the one-shot HTTPS server that hands the guest
+//!   bundle to the first-boot script over the management network;
+//! * [`repo_server`]: the provisioning package-cache server for the
+//!   guest's `pkg` (offline plugin installation);
+//! * [`config_xml`]: renderers for the vOPNsense-owned `config.xml`
+//!   sections and the full initial document;
+//! * [`api`]: OPNsense REST client (pinned web GUI certificate);
+//! * [`guest_client`]: mTLS client of `vop-guestd`;
+//! * [`plugins`], [`compat`], [`firmware`], [`pkgcache`]: required plugin
+//!   set, release capability table and qualification matrix, firmware
+//!   update planning and the provisioning package-cache preflight.
+//!
+//! Side effects (real HTTP downloads) sit behind traits in [`sys`]; every
+//! other module is pure logic or talks to sockets it is handed.
+
+pub mod api;
+pub mod bootstrap;
+pub mod bundle_server;
+pub mod compat;
+pub mod config_xml;
+pub mod download;
+pub mod firmware;
+pub mod first_boot;
+pub mod guest_client;
+pub mod images;
+pub mod pkgcache;
+pub mod plugins;
+pub mod repo_server;
+pub mod rsa_pkcs1;
+pub mod sys;
+pub mod tls;
+pub mod verify;
+pub mod x509;
+
+#[cfg(test)]
+pub(crate) mod test_support;

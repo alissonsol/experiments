@@ -1,0 +1,24 @@
+{
+  "_schema_version": "0.1",
+  "livepatch": {"fixed_cves": []},
+  "packages": [
+    {"download_size": 1532018, "origin": "archive.ubuntu.com", "package": "openssl", "service_name": "standard-security", "status": "upgrade_available", "version": "3.5.3-1ubuntu1.2"},
+    {"download_size": 702144, "origin": "archive.ubuntu.com", "package": "libssl3t64", "service_name": "standard-security", "status": "upgrade_available", "version": "3.5.3-1ubuntu1.2"},
+    {"download_size": 0, "origin": "esm.ubuntu.com", "package": "libxml2", "service_name": "esm-apps", "status": "pending_attach", "version": "2.14.5+dfsg-0.1ubuntu0.1+esm1"}
+  ],
+  "summary": {
+    "num_esm_apps_packages": 3,
+    "num_esm_apps_updates": 1,
+    "num_esm_infra_packages": 0,
+    "num_esm_infra_updates": 0,
+    "num_installed_packages": 1532,
+    "num_main_packages": 1400,
+    "num_multiverse_packages": 2,
+    "num_restricted_packages": 3,
+    "num_standard_security_updates": 2,
+    "num_third_party_packages": 2,
+    "num_universe_packages": 122,
+    "num_unknown_packages": 0,
+    "ua": {"attached": false, "enabled_services": [], "entitled_services": []}
+  }
+}

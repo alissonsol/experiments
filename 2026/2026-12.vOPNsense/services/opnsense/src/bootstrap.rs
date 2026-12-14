@@ -1,0 +1,1001 @@
+//! Requirements: PRE-003, APP-003, IMG-002
+//!
+//! Console automaton (design 11.2 step 3): drives the guest's serial
+//! console (any `AsyncRead + AsyncWrite`, normally the UNIX socket behind
+//! `console.sock`) through the documented default login, the OPNsense
+//! console menu (option 8, shell), a release/FreeBSD probe, the upload of
+//! `first-boot.sh` as base64 in 4 KiB chunks with a SHA-256 check and retry
+//! per chunk, a whole-script SHA-256 check, and the execution of the script
+//! whose markers ([`crate::first_boot::parse_markers`]) are returned.
+//!
+//! Every wait is bounded by a per-stage deadline (600 s by default). Command
+//! completion uses end markers split by an empty quoted string
+//! (`__VOP_""END_7_$?__`) so the echoed command line never matches the
+//! printed marker. The transcript never contains the password, chunk
+//! contents or any configured secret: they are replaced by `<redacted>`.
+
+use crate::first_boot::{self, FirstBootReport, FirstBootResult, FirstBootScript};
+use crate::images::{ImageKind, ReleaseVersion};
+use regex::Regex;
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
+use vop_domain::Secret;
+
+/// Console prompts and fixed inputs (data, so a release change is a table edit).
+pub mod prompts {
+    /// getty login prompt.
+    pub const LOGIN: &str = "login:";
+    /// Password prompt.
+    pub const PASSWORD: &str = "Password:";
+    /// Failed login.
+    pub const LOGIN_INCORRECT: &str = "Login incorrect";
+    /// OPNsense console menu prompt.
+    pub const MENU: &str = "Enter an option:";
+    /// Menu option that opens a root shell.
+    pub const MENU_SHELL_OPTION: &str = "8";
+    /// Regex of a root shell prompt when no menu is shown.
+    pub const ROOT_SHELL: &str = r"root@[^\r\n]*[#%] ?$";
+    /// Documented default user of the OPNsense image.
+    pub const DEFAULT_USER: &str = "root";
+    /// Documented default password of the OPNsense image (replaced by first-boot.sh).
+    pub const DEFAULT_PASSWORD: &str = "opnsense";
+    /// Prompt set for the automaton's shell (printed form).
+    pub const PS1_MARKER: &str = "__VOP_PS__ ";
+    /// Shell set-up line: POSIX sh, no echo, a known prompt (quote trick), no PS2.
+    pub const SHELL_SETUP: &str = "stty -echo; PS1='__VOP_''PS__ '; PS2=''; export PS1 PS2";
+}
+
+/// Remote work files.
+pub const REMOTE_CHUNK: &str = "/tmp/vopfb.c";
+/// Assembled script on the guest.
+pub const REMOTE_SCRIPT: &str = "/tmp/vopfb.sh";
+
+const REDACTED: &str = "<redacted>";
+const MAX_BUFFER: usize = 1 << 20;
+const KEEP_ON_TRIM: usize = 64 * 1024;
+const MAX_TRANSCRIPT: usize = 4 << 20;
+
+/// Automaton stages (each with its own deadline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Waiting for the login prompt (boot).
+    Login,
+    /// User name, password, menu.
+    Authenticate,
+    /// Shell set-up.
+    Shell,
+    /// Release and FreeBSD probe.
+    Probe,
+    /// Chunked upload.
+    Upload,
+    /// Whole-script check.
+    Verify,
+    /// Script execution.
+    Execute,
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Stage::Login => "login",
+            Stage::Authenticate => "authenticate",
+            Stage::Shell => "shell",
+            Stage::Probe => "probe",
+            Stage::Upload => "upload",
+            Stage::Verify => "verify",
+            Stage::Execute => "execute",
+        };
+        f.write_str(s)
+    }
+}
+
+/// Automaton errors.
+#[derive(Debug, thiserror::Error)]
+pub enum BootstrapError {
+    /// A stage did not finish in time.
+    #[error("console stage {0} timed out")]
+    Timeout(Stage),
+    /// The console closed.
+    #[error("console closed during stage {0}")]
+    Closed(Stage),
+    /// I/O error.
+    #[error("console I/O during stage {stage}: {source}")]
+    Io {
+        /// Stage.
+        stage: Stage,
+        /// Cause.
+        source: std::io::Error,
+    },
+    /// The default credentials were refused.
+    #[error("default console login was refused")]
+    LoginRefused,
+    /// Unexpected probe output.
+    #[error("unexpected {what} output: {output:?}")]
+    Probe {
+        /// Probe.
+        what: &'static str,
+        /// Output (first line).
+        output: String,
+    },
+    /// FreeBSD major differs from the guest bundle's.
+    #[error("guest runs FreeBSD {found}, the guest bundle needs FreeBSD {expected}")]
+    FreeBsdMismatch {
+        /// Expected major.
+        expected: u32,
+        /// Found major.
+        found: u32,
+    },
+    /// OPNsense series differs from the expected one.
+    #[error("guest runs OPNsense {found}, expected series {expected}")]
+    SeriesMismatch {
+        /// Expected series.
+        expected: String,
+        /// Found version.
+        found: String,
+    },
+    /// A chunk failed its check too many times.
+    #[error("chunk {index} failed its SHA-256 check {attempts} times")]
+    ChunkFailed {
+        /// Chunk index.
+        index: usize,
+        /// Attempts made.
+        attempts: u32,
+    },
+    /// A shell command failed.
+    #[error("guest command for stage {stage} exited with status {status}")]
+    Command {
+        /// Stage.
+        stage: Stage,
+        /// Exit status.
+        status: i32,
+    },
+    /// The assembled script differs.
+    #[error("assembled first-boot script digest mismatch")]
+    ScriptDigest,
+    /// first-boot.sh reported a failed step.
+    #[error("first-boot.sh failed at step {step}: {errors:?}")]
+    ScriptFailed {
+        /// Step.
+        step: String,
+        /// Error lines.
+        errors: Vec<String>,
+    },
+    /// first-boot.sh finished without the web GUI fingerprint marker.
+    #[error("first-boot.sh did not report the web GUI certificate fingerprint")]
+    MissingFingerprint,
+    /// The web GUI certificate the guest installed is not the one the
+    /// controller generated.
+    #[error("web GUI certificate fingerprint mismatch: expected {expected}, guest reported {reported}")]
+    WebguiFingerprintMismatch {
+        /// Expected lowercase hex SHA-256.
+        expected: String,
+        /// Reported value.
+        reported: String,
+    },
+    /// Invalid configuration.
+    #[error("invalid bootstrap configuration: {0}")]
+    Config(String),
+}
+
+/// Automaton configuration.
+#[derive(Clone)]
+pub struct BootstrapConfig {
+    /// Deadline of each stage except execution (default 600 s).
+    pub stage_timeout: Duration,
+    /// Deadline of the script execution (default 600 s).
+    pub execute_timeout: Duration,
+    /// Interval of empty lines sent while waiting for the login prompt.
+    pub nudge_interval: Duration,
+    /// Raw bytes per chunk (default 4096).
+    pub chunk_size: usize,
+    /// Attempts per chunk (default 3).
+    pub max_chunk_attempts: u32,
+    /// Login user.
+    pub username: String,
+    /// Login password (the image default).
+    pub password: Secret<String>,
+    /// FreeBSD major the guest bundle was built for.
+    pub expected_freebsd_major: u32,
+    /// Expected OPNsense series (`26.7`), if checked.
+    pub expected_series: Option<String>,
+    /// Further secrets to redact from received console text (API secrets).
+    pub redact: Vec<Secret<String>>,
+    /// Kind of the image the guest booted. Only [`ImageKind::Nano`] is
+    /// supported; a DVD needs the scripted installer stage (FG-01), so
+    /// [`Automaton::new`] refuses it.
+    pub image_kind: ImageKind,
+    /// SHA-256 of the DER web GUI certificate the controller generated and
+    /// put into `config.xml`. When set, [`Automaton::run`] fails with
+    /// [`BootstrapError::WebguiFingerprintMismatch`] unless the guest
+    /// reports exactly this value. The controller pins its own value for
+    /// the API, never the reported one.
+    pub expected_webgui_sha256: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for BootstrapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapConfig")
+            .field("stage_timeout", &self.stage_timeout)
+            .field("chunk_size", &self.chunk_size)
+            .field("expected_freebsd_major", &self.expected_freebsd_major)
+            .field("password", &REDACTED)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BootstrapConfig {
+    /// Production defaults for a guest bundle built for `freebsd_major`.
+    pub fn new(expected_freebsd_major: u32) -> BootstrapConfig {
+        BootstrapConfig {
+            stage_timeout: Duration::from_secs(600),
+            execute_timeout: Duration::from_secs(600),
+            nudge_interval: Duration::from_secs(15),
+            chunk_size: 4096,
+            max_chunk_attempts: 3,
+            username: prompts::DEFAULT_USER.to_owned(),
+            password: Secret::new(prompts::DEFAULT_PASSWORD.to_owned()),
+            expected_freebsd_major,
+            expected_series: None,
+            redact: Vec::new(),
+            image_kind: ImageKind::Nano,
+            expected_webgui_sha256: None,
+        }
+    }
+
+    fn validate(&self) -> Result<(), BootstrapError> {
+        let user_ok = !self.username.is_empty() && self.username.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let pw_ok = !self.password.expose().is_empty() && !self.password.expose().bytes().any(|b| b.is_ascii_control());
+        if !user_ok || !pw_ok {
+            return Err(BootstrapError::Config("username/password must be non-empty printable text".into()));
+        }
+        if !self.image_kind.unattended() {
+            return Err(BootstrapError::Config(format!(
+                "{:?} images need the scripted installer, which is not implemented (FG-01); use a nano image",
+                self.image_kind
+            )));
+        }
+        if !(256..=16384).contains(&self.chunk_size) {
+            return Err(BootstrapError::Config("chunk_size must be 256..=16384".into()));
+        }
+        if self.max_chunk_attempts == 0 || self.stage_timeout.is_zero() || self.execute_timeout.is_zero() || self.nudge_interval.is_zero() {
+            return Err(BootstrapError::Config("attempts and timeouts must be positive".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Direction of a transcript entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// Sent to the guest.
+    Sent,
+    /// Received from the guest.
+    Received,
+}
+
+/// One transcript entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptEntry {
+    /// Stage.
+    pub stage: Stage,
+    /// Direction.
+    pub direction: Direction,
+    /// Redacted text.
+    pub text: String,
+}
+
+/// Redacted console transcript (bounded; the oldest entries are dropped).
+#[derive(Debug, Clone, Default)]
+pub struct Transcript {
+    entries: std::collections::VecDeque<TranscriptEntry>,
+    bytes: usize,
+    dropped: usize,
+}
+
+impl Transcript {
+    fn push(&mut self, stage: Stage, direction: Direction, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.bytes += text.len();
+        self.entries.push_back(TranscriptEntry { stage, direction, text });
+        while self.bytes > MAX_TRANSCRIPT {
+            match self.entries.pop_front() {
+                Some(e) => {
+                    self.bytes -= e.text.len();
+                    self.dropped += 1;
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Entries in order.
+    pub fn entries(&self) -> impl Iterator<Item = &TranscriptEntry> {
+        self.entries.iter()
+    }
+
+    /// Entries dropped to bound memory.
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    /// Plain-text rendering (`> ` sent, `< ` received).
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        if self.dropped > 0 {
+            out.push_str(&format!("[{} earlier entries dropped]\n", self.dropped));
+        }
+        for e in &self.entries {
+            let p = match e.direction {
+                Direction::Sent => "> ",
+                Direction::Received => "< ",
+            };
+            for line in e.text.lines() {
+                out.push_str(&format!("[{}] {p}{line}\n", e.stage));
+            }
+        }
+        out
+    }
+}
+
+/// Successful bootstrap.
+#[derive(Debug, Clone)]
+pub struct BootstrapReport {
+    /// `opnsense-version -v`.
+    pub opnsense_version: String,
+    /// `uname -r`.
+    pub freebsd_release: String,
+    /// FreeBSD major.
+    pub freebsd_major: u32,
+    /// Web GUI certificate SHA-256 reported by the script (hex).
+    pub webgui_sha256: String,
+    /// All parsed script markers.
+    pub first_boot: FirstBootReport,
+    /// Number of chunks uploaded.
+    pub chunks: usize,
+    /// Chunk retries needed.
+    pub chunk_retries: u32,
+}
+
+/// Parses the FreeBSD major out of `uname -r` (`15.0-RELEASE-p2` → 15).
+pub fn freebsd_major(release: &str) -> Option<u32> {
+    let digits: String = release.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || !release.trim()[digits.len()..].starts_with('.') {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Parses `opnsense-version -v` (`26.7`, `26.7.2`, `26.7_3`).
+pub fn opnsense_version(output: &str) -> Option<ReleaseVersion> {
+    let v = output.trim();
+    let base = v.split_once('_').map_or(v, |(b, rev)| if !rev.is_empty() && rev.bytes().all(|c| c.is_ascii_digit()) { b } else { v });
+    ReleaseVersion::parse_stable(base)
+}
+
+/// The console automaton.
+pub struct Automaton<S> {
+    io: S,
+    cfg: BootstrapConfig,
+    buf: String,
+    transcript: Transcript,
+    seq: u64,
+    end_re: Regex,
+}
+
+fn sanitize(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b {
+            b'\n' | b'\r' | b'\t' | 0x20..=0x7e => b as char,
+            _ => '?',
+        })
+        .collect()
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
+    /// Wraps a console stream.
+    pub fn new(io: S, cfg: BootstrapConfig) -> Result<Automaton<S>, BootstrapError> {
+        cfg.validate()?;
+        let end_re = Regex::new(r"__VOP_END_(\d+)_(\d+)__").map_err(|e| BootstrapError::Config(e.to_string()))?;
+        Ok(Automaton { io, cfg, buf: String::new(), transcript: Transcript::default(), seq: 0, end_re })
+    }
+
+    /// Transcript so far (also after a failure).
+    pub fn transcript(&self) -> &Transcript {
+        &self.transcript
+    }
+
+    /// Consumes the automaton, returning the transcript.
+    pub fn into_transcript(self) -> Transcript {
+        self.transcript
+    }
+
+    fn redact_received(&self, mut text: String) -> String {
+        for s in &self.cfg.redact {
+            let s = s.expose();
+            if s.len() >= 4 && text.contains(s.as_str()) {
+                text = text.replace(s.as_str(), REDACTED);
+            }
+        }
+        text
+    }
+
+    async fn send(&mut self, stage: Stage, data: &str, logged: &str) -> Result<(), BootstrapError> {
+        self.transcript.push(stage, Direction::Sent, logged.to_owned());
+        self.io.write_all(data.as_bytes()).await.map_err(|source| BootstrapError::Io { stage, source })?;
+        self.io.flush().await.map_err(|source| BootstrapError::Io { stage, source })
+    }
+
+    async fn send_line(&mut self, stage: Stage, line: &str) -> Result<(), BootstrapError> {
+        let data = format!("{line}\n");
+        self.send(stage, &data, &data).await
+    }
+
+    /// Reads until `re` matches; returns the text before the match and the
+    /// captures. `Ok(None)` when `until` passes first.
+    async fn read_until(&mut self, stage: Stage, re: &Regex, until: Instant) -> Result<Option<(String, Vec<String>)>, BootstrapError> {
+        loop {
+            if let Some(c) = re.captures(&self.buf) {
+                let (start, end) = c.get(0).map_or((0, 0), |m| (m.start(), m.end()));
+                let caps = c.iter().map(|m| m.map_or(String::new(), |m| m.as_str().to_owned())).collect();
+                let before = self.buf[..start].to_owned();
+                self.buf.drain(..end);
+                return Ok(Some((before, caps)));
+            }
+            let now = Instant::now();
+            if now >= until {
+                return Ok(None);
+            }
+            let mut tmp = [0u8; 4096];
+            let n = match tokio::time::timeout(until - now, self.io.read(&mut tmp)).await {
+                Err(_) => return Ok(None),
+                Ok(Err(source)) => return Err(BootstrapError::Io { stage, source }),
+                Ok(Ok(0)) => return Err(BootstrapError::Closed(stage)),
+                Ok(Ok(n)) => n,
+            };
+            let text = sanitize(&tmp[..n]);
+            let logged = self.redact_received(text.clone());
+            self.transcript.push(stage, Direction::Received, logged);
+            self.buf.push_str(&text);
+            if self.buf.len() > MAX_BUFFER {
+                let cut = self.buf.len() - KEEP_ON_TRIM;
+                self.buf.drain(..cut);
+            }
+        }
+    }
+
+    async fn expect(&mut self, stage: Stage, re: &Regex, until: Instant) -> Result<(String, Vec<String>), BootstrapError> {
+        self.read_until(stage, re, until).await?.ok_or(BootstrapError::Timeout(stage))
+    }
+
+    /// Runs `cmd` (after an optional here-document `payload`) and returns
+    /// its exit status and output.
+    async fn command(&mut self, stage: Stage, payload: Option<(&str, String)>, cmd: &str, until: Instant) -> Result<(i32, String), BootstrapError> {
+        self.seq += 1;
+        let n = self.seq;
+        if let Some((data, logged)) = payload {
+            self.send(stage, data, &logged).await?;
+        }
+        self.send_line(stage, &format!("{cmd}; echo __VOP_\"\"END_{n}_$?__")).await?;
+        let re = self.end_re.clone();
+        loop {
+            let (before, caps) = self.expect(stage, &re, until).await?;
+            if caps.get(1).and_then(|s| s.parse::<u64>().ok()) != Some(n) {
+                continue; // a stale marker of an earlier command
+            }
+            let status = caps.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
+            let out = before.replace(prompts::PS1_MARKER, "").replace('\r', "");
+            return Ok((status, out.trim().to_owned()));
+        }
+    }
+
+    async fn checked(&mut self, stage: Stage, cmd: &str, until: Instant) -> Result<String, BootstrapError> {
+        let (status, out) = self.command(stage, None, cmd, until).await?;
+        if status != 0 {
+            return Err(BootstrapError::Command { stage, status });
+        }
+        Ok(out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_owned())
+    }
+
+    fn deadline(&self) -> Instant {
+        Instant::now() + self.cfg.stage_timeout
+    }
+
+    fn re(pattern: &str) -> Result<Regex, BootstrapError> {
+        Regex::new(pattern).map_err(|e| BootstrapError::Config(e.to_string()))
+    }
+
+    async fn login(&mut self) -> Result<(), BootstrapError> {
+        let stage = Stage::Login;
+        let until = self.deadline();
+        let re = Self::re(&regex::escape(prompts::LOGIN))?;
+        loop {
+            self.send(stage, "\n", "\n").await?;
+            let step = (Instant::now() + self.cfg.nudge_interval).min(until);
+            if self.read_until(stage, &re, step).await?.is_some() {
+                break;
+            }
+            if Instant::now() >= until {
+                return Err(BootstrapError::Timeout(stage));
+            }
+        }
+        let stage = Stage::Authenticate;
+        let until = self.deadline();
+        let user = self.cfg.username.clone();
+        self.send_line(stage, &user).await?;
+        self.expect(stage, &Self::re(&regex::escape(prompts::PASSWORD))?, until).await?;
+        let pw = format!("{}\n", self.cfg.password.expose());
+        self.send(stage, &pw, &format!("{REDACTED}\n")).await?;
+        let after = Self::re(&format!(
+            "(?m)({})|({})|({})",
+            regex::escape(prompts::MENU),
+            regex::escape(prompts::LOGIN_INCORRECT),
+            prompts::ROOT_SHELL
+        ))?;
+        let (_, caps) = self.expect(stage, &after, until).await?;
+        if caps.get(2).is_some_and(|s| !s.is_empty()) {
+            return Err(BootstrapError::LoginRefused);
+        }
+        if caps.get(1).is_some_and(|s| !s.is_empty()) {
+            self.send_line(stage, prompts::MENU_SHELL_OPTION).await?;
+        }
+        let stage = Stage::Shell;
+        let until = self.deadline();
+        self.send_line(stage, "exec /bin/sh").await?;
+        self.send_line(stage, prompts::SHELL_SETUP).await?;
+        self.expect(stage, &Self::re(&regex::escape(prompts::PS1_MARKER))?, until).await?;
+        Ok(())
+    }
+
+    async fn probe(&mut self) -> Result<(String, String, u32), BootstrapError> {
+        let stage = Stage::Probe;
+        let until = self.deadline();
+        let version = self.checked(stage, "opnsense-version -v", until).await?;
+        let parsed = opnsense_version(&version).ok_or_else(|| BootstrapError::Probe { what: "opnsense-version", output: version.clone() })?;
+        if let Some(expected) = &self.cfg.expected_series
+            && &parsed.series() != expected
+        {
+            return Err(BootstrapError::SeriesMismatch { expected: expected.clone(), found: version });
+        }
+        let release = self.checked(stage, "uname -r", until).await?;
+        let major = freebsd_major(&release).ok_or_else(|| BootstrapError::Probe { what: "uname", output: release.clone() })?;
+        if major != self.cfg.expected_freebsd_major {
+            return Err(BootstrapError::FreeBsdMismatch { expected: self.cfg.expected_freebsd_major, found: major });
+        }
+        Ok((version, release, major))
+    }
+
+    async fn upload(&mut self, script: &FirstBootScript) -> Result<(usize, u32), BootstrapError> {
+        let stage = Stage::Upload;
+        let until = self.deadline();
+        self.checked(stage, &format!("umask 077; rm -f {REMOTE_SCRIPT} {REMOTE_CHUNK}; : > {REMOTE_SCRIPT}"), until).await?;
+        let chunks: Vec<&[u8]> = script.bytes().chunks(self.cfg.chunk_size).collect();
+        let total = chunks.len();
+        let mut retries = 0;
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let until = self.deadline();
+            let hex = hex::encode(Sha256::digest(chunk));
+            let payload = format!("cat > {REMOTE_CHUNK} <<'VOP_EOF'\n{}\nVOP_EOF\n", first_boot::b64_lines(chunk));
+            let logged = format!("<chunk {}/{total}: {} bytes {REDACTED}>\n", index + 1, chunk.len());
+            let cmd = format!("[ \"$(b64decode -r < {REMOTE_CHUNK} | sha256 -q)\" = {hex} ] && b64decode -r < {REMOTE_CHUNK} >> {REMOTE_SCRIPT}");
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                let (status, _) = self.command(stage, Some((&payload, logged.clone())), &cmd, until).await?;
+                if status == 0 {
+                    break;
+                }
+                if attempts >= self.cfg.max_chunk_attempts {
+                    return Err(BootstrapError::ChunkFailed { index, attempts });
+                }
+                retries += 1;
+                tracing::warn!(chunk = index, attempts, "first-boot chunk check failed; resending");
+            }
+        }
+        self.checked(stage, &format!("rm -f {REMOTE_CHUNK}"), until).await?;
+        Ok((total, retries))
+    }
+
+    async fn execute(&mut self) -> Result<FirstBootReport, BootstrapError> {
+        let stage = Stage::Execute;
+        let until = Instant::now() + self.cfg.execute_timeout;
+        self.send_line(stage, &format!("sh {REMOTE_SCRIPT}")).await?;
+        let re = Self::re(&format!(r"{} (ok|fail [A-Za-z0-9-]+)", first_boot::MARKER_RESULT))?;
+        let (before, caps) = self.expect(stage, &re, until).await?;
+        // The prompt of the previous command precedes the script's output.
+        let before = before.replace(prompts::PS1_MARKER, "\n");
+        let full = format!("{before}\n{} {}\n", first_boot::MARKER_RESULT, caps.get(1).map_or("", String::as_str));
+        Ok(first_boot::parse_markers(&full))
+    }
+
+    /// Runs the whole sequence.
+    pub async fn run(&mut self, script: &FirstBootScript) -> Result<BootstrapReport, BootstrapError> {
+        self.login().await?;
+        let (opnsense_version, freebsd_release, freebsd_major) = self.probe().await?;
+        let (chunks, chunk_retries) = self.upload(script).await?;
+        let until = self.deadline();
+        let digest = self.checked(Stage::Verify, &format!("sha256 -q {REMOTE_SCRIPT}"), until).await?;
+        if digest != script.sha256_hex() {
+            return Err(BootstrapError::ScriptDigest);
+        }
+        let report = self.execute().await?;
+        match &report.result {
+            Some(FirstBootResult::Ok) => {}
+            Some(FirstBootResult::Failed { step }) => {
+                return Err(BootstrapError::ScriptFailed { step: step.clone(), errors: report.errors.clone() });
+            }
+            None => return Err(BootstrapError::Timeout(Stage::Execute)),
+        }
+        let webgui_sha256 = report.webgui_sha256.clone().ok_or(BootstrapError::MissingFingerprint)?;
+        if let Some(expected) = self.cfg.expected_webgui_sha256 {
+            let expected = hex::encode(expected);
+            if !expected.eq_ignore_ascii_case(&webgui_sha256) {
+                return Err(BootstrapError::WebguiFingerprintMismatch { expected, reported: webgui_sha256 });
+            }
+        }
+        Ok(BootstrapReport { opnsense_version, freebsd_release, freebsd_major, webgui_sha256, first_boot: report, chunks, chunk_retries })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
+
+    #[derive(Clone)]
+    struct Fake {
+        menu: bool,
+        password: &'static str,
+        uname: &'static str,
+        version: &'static str,
+        corrupt_chunks: u32,
+        result: String,
+        silent: bool,
+        close_after_login: bool,
+        tamper_script: bool,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Fake {
+                menu: true,
+                password: "opnsense",
+                uname: "15.0-RELEASE-p2",
+                version: "26.7_1",
+                corrupt_chunks: 0,
+                result: format!("VOP-FB-STEP config\r\nVOP-FB-WEBGUI-SHA256 {}\r\nVOP-FB-RESULT ok\r\n", "ef".repeat(32)),
+                silent: false,
+                close_after_login: false,
+                tamper_script: false,
+            }
+        }
+    }
+
+    async fn console(io: DuplexStream, mut f: Fake) -> Vec<u8> {
+        let (r, mut w) = tokio::io::split(io);
+        let mut lines = BufReader::new(r).lines();
+        let mut state = "login";
+        let mut echo = true;
+        let mut heredoc: Option<Vec<String>> = None;
+        let mut chunk = Vec::new();
+        let mut script = Vec::new();
+        let end = Regex::new(r#"^(.*); echo __VOP_""END_(\d+)_\$\?__$"#).unwrap();
+        let hexre = Regex::new(r"= ([0-9a-f]{64}) \]").unwrap();
+        if f.silent {
+            while let Ok(Some(_)) = lines.next_line().await {}
+            return script;
+        }
+        let _ = w.write_all(b"\r\nFreeBSD/amd64 (OPNsense.localdomain) (ttyu0)\r\n\r\nlogin: ").await;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line = line.trim_end_matches('\r').to_owned();
+            let mut out = String::new();
+            match state {
+                "login" => {
+                    if line == "root" {
+                        out.push_str("Password:");
+                        state = "password";
+                    } else {
+                        out.push_str("login: ");
+                    }
+                }
+                "password" => {
+                    if line == f.password {
+                        if f.close_after_login {
+                            return script;
+                        }
+                        if f.menu {
+                            out.push_str("\r\n  0) Logout  8) Shell\r\n\r\nEnter an option: ");
+                            state = "menu";
+                        } else {
+                            out.push_str("\r\nroot@OPNsense:~ # ");
+                            state = "shell";
+                        }
+                    } else {
+                        out.push_str("\r\nLogin incorrect\r\nlogin: ");
+                        state = "login";
+                    }
+                }
+                "menu" => {
+                    if line == "8" {
+                        out.push_str("\r\nroot@OPNsense:~ # ");
+                        state = "shell";
+                    }
+                }
+                _ => {
+                    if echo {
+                        out.push_str(&line);
+                        out.push_str("\r\n");
+                    }
+                    if let Some(h) = heredoc.as_mut() {
+                        if line == "VOP_EOF" {
+                            let joined: String = h.concat();
+                            chunk = base64::engine::general_purpose::STANDARD.decode(joined).unwrap();
+                            heredoc = None;
+                        } else {
+                            h.push(line.clone());
+                        }
+                    } else if line.starts_with("cat > /tmp/vopfb.c <<'VOP_EOF'") {
+                        heredoc = Some(Vec::new());
+                    } else if line == "exec /bin/sh" {
+                    } else if line.starts_with("stty -echo") {
+                        echo = false;
+                        out.push_str("__VOP_PS__ ");
+                    } else if line == "sh /tmp/vopfb.sh" {
+                        out.push_str(&f.result);
+                    } else if let Some(c) = end.captures(&line) {
+                        let cmd = c.get(1).unwrap().as_str();
+                        let n = c.get(2).unwrap().as_str();
+                        let (rc, o) = match cmd {
+                            "opnsense-version -v" => (0, f.version.to_owned()),
+                            "uname -r" => (0, f.uname.to_owned()),
+                            c if c.starts_with("umask 077") => {
+                                script.clear();
+                                (0, String::new())
+                            }
+                            c if c.starts_with("[ \"$(b64decode") => {
+                                let want = hexre.captures(c).unwrap().get(1).unwrap().as_str().to_owned();
+                                if f.corrupt_chunks > 0 {
+                                    f.corrupt_chunks -= 1;
+                                    (1, String::new())
+                                } else if hex::encode(Sha256::digest(&chunk)) == want {
+                                    script.extend_from_slice(&chunk);
+                                    (0, String::new())
+                                } else {
+                                    (1, String::new())
+                                }
+                            }
+                            "sha256 -q /tmp/vopfb.sh" => {
+                                if f.tamper_script {
+                                    script.push(b'x');
+                                }
+                                (0, hex::encode(Sha256::digest(&script)))
+                            }
+                            c if c.starts_with("rm -f") => (0, String::new()),
+                            _ => (127, "sh: not found".to_owned()),
+                        };
+                        // A stale marker first, to exercise the sequence check.
+                        out.push_str(&format!("__VOP_END_0_0__\r\n{o}\r\n__VOP_END_{n}_{rc}__\r\n__VOP_PS__ "));
+                    }
+                }
+            }
+            if !out.is_empty() && w.write_all(out.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+        script
+    }
+
+    fn script() -> FirstBootScript {
+        // Not a multiple of the chunk size, with bytes of every value.
+        let text: String = (0..10_000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        FirstBootScript::from_text(Secret::new(format!("#!/bin/sh\n{text}\n")))
+    }
+
+    fn cfg() -> BootstrapConfig {
+        let mut c = BootstrapConfig::new(15);
+        c.stage_timeout = Duration::from_secs(5);
+        c.execute_timeout = Duration::from_secs(5);
+        c.expected_series = Some("26.7".into());
+        c.redact = vec![Secret::new("topsecretapi".into())];
+        c
+    }
+
+    async fn drive(f: Fake, c: BootstrapConfig) -> (Result<BootstrapReport, BootstrapError>, Transcript, Vec<u8>) {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let fake = tokio::spawn(console(b, f));
+        let s = script();
+        let mut auto = Automaton::new(a, c).unwrap();
+        let r = auto.run(&s).await;
+        let t = auto.into_transcript();
+        let uploaded = fake.await.unwrap();
+        (r, t, uploaded)
+    }
+
+    #[tokio::test]
+    async fn full_run_with_menu_and_one_retry() {
+        let f = Fake { corrupt_chunks: 1, ..Fake::default() };
+        let (r, t, uploaded) = drive(f, cfg()).await;
+        let r = r.unwrap();
+        assert_eq!(uploaded, script().bytes());
+        assert_eq!(r.chunks, 3);
+        assert_eq!(r.chunk_retries, 1);
+        assert_eq!(r.freebsd_major, 15);
+        assert_eq!(r.opnsense_version, "26.7_1");
+        assert_eq!(r.freebsd_release, "15.0-RELEASE-p2");
+        assert_eq!(r.webgui_sha256, "ef".repeat(32));
+        assert_eq!(r.first_boot.steps, vec!["config"]);
+        let text = t.render();
+        assert!(!text.contains("opnsense\n"), "password leaked: {text}");
+        assert!(text.contains("<redacted>"));
+        assert!(text.contains("<chunk 1/3: 4096 bytes <redacted>>"));
+        let b64 = first_boot::b64_lines(&script().bytes()[..4096]);
+        assert!(!text.contains(b64.lines().nth(1).unwrap()), "chunk content leaked");
+        assert!(text.contains("[probe] > opnsense-version -v"));
+        assert_eq!(t.dropped(), 0);
+        assert!(t.entries().any(|e| e.direction == Direction::Received));
+    }
+
+    #[tokio::test]
+    async fn no_menu_shell() {
+        let f = Fake { menu: false, ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn refused_login() {
+        let f = Fake { password: "other", ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        assert!(matches!(r, Err(BootstrapError::LoginRefused)), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn freebsd_and_series_mismatch() {
+        let f = Fake { uname: "14.3-RELEASE", ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        assert!(matches!(r, Err(BootstrapError::FreeBsdMismatch { expected: 15, found: 14 })), "{r:?}");
+        let f = Fake { version: "26.1.4", ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        assert!(matches!(r, Err(BootstrapError::SeriesMismatch { .. })), "{r:?}");
+        let f = Fake { version: "devel", ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        assert!(matches!(r, Err(BootstrapError::Probe { what: "opnsense-version", .. })), "{r:?}");
+        let f = Fake { uname: "garbage", ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        assert!(matches!(r, Err(BootstrapError::Probe { what: "uname", .. })), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn chunk_failure_exhausts_attempts() {
+        let f = Fake { corrupt_chunks: 3, ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        assert!(matches!(r, Err(BootstrapError::ChunkFailed { index: 0, attempts: 3 })), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn digest_mismatch() {
+        let f = Fake { tamper_script: true, ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        assert!(matches!(r, Err(BootstrapError::ScriptDigest)), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn script_failure_and_missing_fingerprint() {
+        let f = Fake { result: "VOP-FB-STEP bundle\r\nVOP-FB-ERROR sha256 mismatch\r\nVOP-FB-RESULT fail bundle\r\n".into(), ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        match r {
+            Err(BootstrapError::ScriptFailed { step, errors }) => {
+                assert_eq!(step, "bundle");
+                assert_eq!(errors, vec!["sha256 mismatch"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let f = Fake { result: "VOP-FB-RESULT ok\r\n".into(), ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        assert!(matches!(r, Err(BootstrapError::MissingFingerprint)), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn webgui_fingerprint_is_checked() {
+        let mut c = cfg();
+        c.expected_webgui_sha256 = Some([0xef; 32]);
+        let (r, _, _) = drive(Fake::default(), c).await;
+        assert_eq!(r.expect("matching fingerprint").webgui_sha256, "ef".repeat(32));
+        let mut c = cfg();
+        c.expected_webgui_sha256 = Some([0x01; 32]);
+        let (r, _, _) = drive(Fake::default(), c).await;
+        match r {
+            Err(BootstrapError::WebguiFingerprintMismatch { expected, reported }) => {
+                assert_eq!(expected, "01".repeat(32));
+                assert_eq!(reported, "ef".repeat(32));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn dvd_images_fail_closed() {
+        let (a, _b) = tokio::io::duplex(64);
+        let mut c = BootstrapConfig::new(15);
+        c.image_kind = ImageKind::Dvd;
+        match Automaton::new(a, c) {
+            Err(BootstrapError::Config(m)) => assert!(m.contains("installer")),
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => panic!("DVD accepted"),
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_console_times_out_and_redacts() {
+        let mut c = cfg();
+        c.stage_timeout = Duration::from_millis(150);
+        c.nudge_interval = Duration::from_millis(40);
+        let f = Fake { silent: true, ..Fake::default() };
+        let (r, t, _) = drive(f, c).await;
+        assert!(matches!(r, Err(BootstrapError::Timeout(Stage::Login))), "{r:?}");
+        assert!(t.entries().filter(|e| e.direction == Direction::Sent).count() >= 2, "nudges sent");
+    }
+
+    #[tokio::test]
+    async fn closed_console() {
+        let f = Fake { close_after_login: true, ..Fake::default() };
+        let (r, _, _) = drive(f, cfg()).await;
+        assert!(matches!(r, Err(BootstrapError::Closed(Stage::Authenticate))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn execute_timeout_and_received_redaction() {
+        let mut c = cfg();
+        c.execute_timeout = Duration::from_millis(200);
+        let f = Fake { result: "VOP-FB-STEP config\r\napi topsecretapi here\r\n".into(), ..Fake::default() };
+        let (r, t, _) = drive(f, c).await;
+        assert!(matches!(r, Err(BootstrapError::Timeout(Stage::Execute))), "{r:?}");
+        let text = t.render();
+        assert!(!text.contains("topsecretapi"));
+        assert!(text.contains("api <redacted> here"));
+    }
+
+    #[test]
+    fn parsers_and_config() {
+        assert_eq!(freebsd_major("15.0-RELEASE-p2"), Some(15));
+        assert_eq!(freebsd_major("14"), None);
+        assert_eq!(freebsd_major(""), None);
+        assert_eq!(opnsense_version("26.7").unwrap().series(), "26.7");
+        assert_eq!(opnsense_version("26.7.2_1").unwrap().series(), "26.7");
+        assert!(opnsense_version("26.7_x").is_none());
+        assert!(opnsense_version("26.7.r1").is_none());
+        let (a, _b) = tokio::io::duplex(64);
+        let mut c = BootstrapConfig::new(15);
+        c.chunk_size = 100;
+        assert!(Automaton::new(a, c).is_err());
+        let (a, _b) = tokio::io::duplex(64);
+        let mut c = BootstrapConfig::new(15);
+        c.password = Secret::new("a\nb".into());
+        assert!(Automaton::new(a, c).is_err());
+        let (a, _b) = tokio::io::duplex(64);
+        let mut c = BootstrapConfig::new(15);
+        c.max_chunk_attempts = 0;
+        assert!(Automaton::new(a, c).is_err());
+        assert!(!format!("{:?}", BootstrapConfig::new(15)).contains("opnsense"));
+        assert_eq!(sanitize(b"a\x1b[0m\xffb\r\n"), "a?[0m?b\r\n");
+        for s in [Stage::Login, Stage::Authenticate, Stage::Shell, Stage::Probe, Stage::Upload, Stage::Verify, Stage::Execute] {
+            assert!(!s.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn transcript_is_bounded() {
+        let mut t = Transcript::default();
+        let big = "x".repeat(MAX_TRANSCRIPT / 2 + 1);
+        t.push(Stage::Login, Direction::Received, big.clone());
+        t.push(Stage::Login, Direction::Received, big.clone());
+        t.push(Stage::Login, Direction::Received, String::new());
+        assert_eq!(t.dropped(), 1);
+        assert!(t.render().starts_with("[1 earlier entries dropped]"));
+    }
+}

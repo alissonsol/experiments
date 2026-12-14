@@ -1,0 +1,26 @@
+<cicap>
+  <general version="1.0.1">
+    <enabled>1</enabled>
+    <timeout>{{ timeout_secs }}</timeout>
+    <maxkeepaliverequests>{{ max_keepalive_requests }}</maxkeepaliverequests>
+    <keepalivetimeout>{{ keepalive_timeout_secs }}</keepalivetimeout>
+    <startservers>{{ start_servers }}</startservers>
+    <maxservers>{{ max_servers }}</maxservers>
+    <minsparethreads>{{ min_spare_threads }}</minsparethreads>
+    <maxsparethreads>{{ max_spare_threads }}</maxsparethreads>
+    <threadsperchild>{{ threads_per_child }}</threadsperchild>
+    <maxrequestsperchild>{{ max_requests_per_child }}</maxrequestsperchild>
+    <listenaddress>{{ listen_address }}</listenaddress>
+    <serveradmin>{{ server_admin }}</serveradmin>
+    <servername>{{ server_name }}</servername>
+  </general>
+  <antivirus version="1.0.0">
+    <enable_clamav>1</enable_clamav>
+    <scanfiletypes>{{ scan_file_types_csv }}</scanfiletypes>
+    <sendpercentdata>{{ send_percent_data }}</sendpercentdata>
+    <startsendpercentdataafter>{{ start_send_percent_data_after }}</startsendpercentdataafter>
+    <allow204responces>1</allow204responces>
+    <passonerror>0</passonerror>
+    <maxobjectsize>{{ max_object_size }}</maxobjectsize>
+  </antivirus>
+</cicap>

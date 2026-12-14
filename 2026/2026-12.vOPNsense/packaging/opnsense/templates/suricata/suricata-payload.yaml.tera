@@ -1,0 +1,220 @@
+%YAML 1.1
+---
+# Requirements: SEC-003, SEC-005, LOG-002
+# vOPNsense payload Suricata (design 14.3). Inspects the plaintext HTTP/1.1
+# replays that vop-icapd synthesizes on {{ interface }}. Rendered by
+# vop-filtering (payload_suricata.rs); do not edit on the guest.
+# Rule inventory: {{ inventory_version }}
+
+vars:
+  address-groups:
+    HOME_NET: "{{ home_net }}"
+    EXTERNAL_NET: "!$HOME_NET"
+    HTTP_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+    AIM_SERVERS: "$EXTERNAL_NET"
+    DC_SERVERS: "$HOME_NET"
+    DNP3_SERVER: "$HOME_NET"
+    DNP3_CLIENT: "$HOME_NET"
+    MODBUS_CLIENT: "$HOME_NET"
+    MODBUS_SERVER: "$HOME_NET"
+    ENIP_CLIENT: "$HOME_NET"
+    ENIP_SERVER: "$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "[80,443,8000,8080,8443]"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: "1521"
+    SSH_PORTS: "22"
+    DNP3_PORTS: "20000"
+    MODBUS_PORTS: "502"
+    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
+    FTP_PORTS: "21"
+    GENEVE_PORTS: "6081"
+    VXLAN_PORTS: "4789"
+    TEREDO_PORTS: "3544"
+
+default-log-dir: {{ log_dir }}
+
+stats:
+  enabled: no
+
+outputs:
+  # Verdict channel read by vop-icapd. No payload, packet or body data.
+  - eve-log:
+      enabled: yes
+      filetype: unix_stream
+      filename: {{ eve_socket }}
+      community-id: no
+      types:
+        - alert:
+            payload: no
+            payload-printable: no
+            packet: no
+            http-body: no
+            http-body-printable: no
+            metadata: yes
+            tagged-packets: no
+        - anomaly:
+            enabled: yes
+        - flow
+  # Telemetry file read by vop-guestd (LOG-002: bodies are never logged).
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: {{ eve_file }}
+      community-id: no
+      types:
+        - alert:
+            payload: no
+            payload-printable: no
+            packet: no
+            http-body: no
+            http-body-printable: no
+            metadata: yes
+            tagged-packets: no
+        - anomaly:
+            enabled: yes
+        - http:
+            extended: yes
+        - fileinfo:
+            force-magic: no
+            force-hash: [sha256]
+        - flow
+  - fast:
+      enabled: no
+  - stats:
+      enabled: no
+  - file-store:
+      version: 2
+      enabled: no
+
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: no
+    - file:
+        enabled: yes
+        level: info
+        filename: suricata.log
+    - syslog:
+        enabled: no
+
+# IDS capture on the dedicated tap device (no IP address, no bridge,
+# skipped by pf). The replay carries correct checksums; validation is off
+# so a checksum problem can never silently skip inspection.
+pcap:
+  - interface: {{ interface }}
+    checksum-checks: no
+    promisc: no
+  - interface: default
+
+host-mode: sniffer-only
+runmode: autofp
+max-pending-packets: 1024
+
+app-layer:
+  protocols:
+    tls:
+      enabled: no
+    http2:
+      enabled: no
+    http:
+      enabled: yes
+      libhtp:
+        default-config:
+          personality: IDS
+          request-body-limit: 0
+          response-body-limit: 0
+          request-body-minimal-inspect-size: 32kb
+          request-body-inspect-window: 4kb
+          response-body-minimal-inspect-size: 40kb
+          response-body-inspect-window: 16kb
+          response-body-decompress-layer-limit: {{ decompress_layer_limit }}
+          compression-bomb-limit: {{ compression_bomb_limit }}
+          decompression-time-limit: {{ decompression_time_limit }}
+          http-body-inline: auto
+          swf-decompression:
+            enabled: no
+          double-decode-path: no
+          double-decode-query: no
+
+# Flow handling tuned for synthetic replays (design 14.3 step 4): icapd
+# waits at most 2 s for the `flow` eve record (state closed) of each replay,
+# so a closed flow must be timed out and logged at once. A small hash keeps
+# the flow manager's full pass short. [FG-04] measure closed-flow eve
+# latency on the qualified Suricata build; it must stay well under 2 s.
+flow:
+  memcap: 128mb
+  hash-size: 4096
+  prealloc: 1024
+  emergency-recovery: 30
+  managers: 1
+  recyclers: 1
+
+flow-timeouts:
+  default:
+    new: 5
+    established: 30
+    closed: 0
+    bypassed: 5
+    emergency-new: 2
+    emergency-established: 5
+    emergency-closed: 0
+    emergency-bypassed: 2
+  tcp:
+    new: 5
+    established: 30
+    closed: 0
+    bypassed: 5
+    emergency-new: 2
+    emergency-established: 5
+    emergency-closed: 0
+    emergency-bypassed: 2
+  udp:
+    new: 5
+    established: 10
+    bypassed: 5
+    emergency-new: 2
+    emergency-established: 2
+    emergency-bypassed: 2
+  icmp:
+    new: 5
+    established: 10
+    bypassed: 5
+    emergency-new: 2
+    emergency-established: 2
+    emergency-bypassed: 2
+
+stream:
+  memcap: {{ stream_memcap }}
+  checksum-validation: no
+  inline: no
+  reassembly:
+    memcap: {{ reassembly_memcap }}
+    depth: 0
+    toserver-chunk-size: 2560
+    toclient-chunk-size: 2560
+    randomize-chunk-size: no
+
+detect:
+  profile: medium
+  sgh-mpm-context: auto
+
+mpm-algo: {{ mpm_algo }}
+spm-algo: {{ spm_algo }}
+
+unix-command:
+  enabled: yes
+  filename: {{ command_socket }}
+
+default-rule-path: {{ rule_path }}
+rule-files:
+{{ rule_files }}
+
+classification-file: {{ classification_file }}
+reference-config-file: {{ reference_config_file }}
+threshold-file: {{ threshold_file }}

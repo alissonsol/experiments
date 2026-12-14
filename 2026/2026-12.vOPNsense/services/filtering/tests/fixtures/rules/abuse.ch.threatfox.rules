@@ -1,0 +1,2 @@
+# abuse.ch ThreatFox (sample)
+alert dns $HOME_NET any -> any any (msg:"ThreatFox Cobalt Strike botnet C2 domain (ioc.id 1000001)"; dns.query; content:"c2.bad.example"; nocase; isdataat:!1,relative; reference:url, threatfox.abuse.ch/ioc/1000001/; classtype:trojan-activity; sid:91000001; rev:1;)

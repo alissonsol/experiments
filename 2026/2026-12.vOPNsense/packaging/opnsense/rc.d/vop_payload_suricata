@@ -1,0 +1,96 @@
+#!/bin/sh
+#
+# Requirements: SEC-003
+#
+# vop_payload_suricata: the second (payload) Suricata instance in IDS
+# capture mode on tap0 (design 14.3). tap0 has no address, is up and is
+# not bridged; pf skips it. Started by vop-guestd through this script and
+# supervised by daemon(8). The child pid is written to
+# /var/run/vop_payload_suricata.pid (read by vop-guestd health).
+#
+# PROVIDE: vop_payload_suricata
+# REQUIRE: NETWORKING syslogd
+# BEFORE: vop_icapd
+# KEYWORD: shutdown
+#
+# rc.conf variables:
+#   vop_payload_suricata_enable  (bool)  YES to start (default NO)
+#   vop_payload_suricata_config  (path)  default /usr/local/vopnsense/etc/suricata-payload.yaml
+#   vop_payload_suricata_iface   (str)   default tap0
+#   vop_payload_suricata_logdir  (path)  default-log-dir of the config,
+#                                        default /var/log/vopnsense/payload-suricata
+
+. /etc/rc.subr
+
+name="vop_payload_suricata"
+rcvar="vop_payload_suricata_enable"
+
+load_rc_config "$name"
+
+: "${vop_payload_suricata_enable:=NO}"
+: "${vop_payload_suricata_config:=/usr/local/vopnsense/etc/suricata-payload.yaml}"
+: "${vop_payload_suricata_iface:=tap0}"
+: "${vop_payload_suricata_logdir:=/var/log/vopnsense/payload-suricata}"
+
+suricata_bin="/usr/local/bin/suricata"
+pidfile="/var/run/${name}.daemon.pid"
+vop_payload_suricata_child_pidfile="/var/run/${name}.pid"
+procname="/usr/sbin/daemon"
+command="/usr/sbin/daemon"
+command_args="-r -R 5 -S -T vop-payload-suricata -P ${pidfile} -p ${vop_payload_suricata_child_pidfile} ${suricata_bin} -c ${vop_payload_suricata_config} -i ${vop_payload_suricata_iface} --set vars.address-groups.EXTERNAL_NET=any"
+required_files="${vop_payload_suricata_config}"
+start_precmd="vop_payload_suricata_precmd"
+stop_postcmd="vop_payload_suricata_postcmd"
+extra_commands="configtest"
+configtest_cmd="vop_payload_suricata_configtest"
+
+vop_payload_suricata_precmd()
+{
+	case "${vop_payload_suricata_iface}" in
+	tap[0-9]|tap[0-9][0-9]) ;;
+	*) err 1 "vop_payload_suricata_iface must be a tap(4) device" ;;
+	esac
+	case "${vop_payload_suricata_logdir}" in
+	/var/log/*) ;;
+	*) err 1 "vop_payload_suricata_logdir must be below /var/log" ;;
+	esac
+	case "${vop_payload_suricata_logdir}" in
+	*..*|*[!A-Za-z0-9._/-]*) err 1 "vop_payload_suricata_logdir contains invalid characters" ;;
+	esac
+	if [ ! -x "${suricata_bin}" ]; then
+		err 1 "${suricata_bin} is missing (install the Suricata package)"
+	fi
+	kldstat -q -m if_tuntap || kldload -n if_tuntap || err 1 "cannot load if_tuntap"
+	if ! ifconfig "${vop_payload_suricata_iface}" >/dev/null 2>&1; then
+		ifconfig "${vop_payload_suricata_iface}" create || err 1 "cannot create ${vop_payload_suricata_iface}"
+	fi
+	# Keep the device up without an owning process and without addresses.
+	sysctl -q net.link.tap.up_on_open=1 >/dev/null 2>&1
+	ifconfig "${vop_payload_suricata_iface}" -arp up || err 1 "cannot bring ${vop_payload_suricata_iface} up"
+	# default-log-dir of the rendered config (vop-filtering
+	# payload_suricata: /var/log/vopnsense/payload-suricata); Suricata
+	# refuses to start when it is missing. The parents are owned by
+	# vop_guestd/vop_icapd (mode 1775 root:vopicap); only create them here
+	# when absent so the modes are not fought over.
+	[ -d /var/log/vopnsense ] || install -d -m 0755 -o root -g wheel /var/log/vopnsense
+	[ -d /var/run/vopnsense ] || install -d -m 0755 -o root -g wheel /var/run/vopnsense
+	# The parent is writable by group vopicap: never follow a planted link.
+	if [ -L "${vop_payload_suricata_logdir}" ] || { [ -e "${vop_payload_suricata_logdir}" ] && [ ! -d "${vop_payload_suricata_logdir}" ]; }; then
+		rm -f "${vop_payload_suricata_logdir}"
+	fi
+	install -d -m 0750 -o root -g wheel "${vop_payload_suricata_logdir}"
+	rm -f "${vop_payload_suricata_child_pidfile}"
+	vop_payload_suricata_configtest
+}
+
+vop_payload_suricata_postcmd()
+{
+	rm -f "${vop_payload_suricata_child_pidfile}" /var/run/vopnsense/payload-eve.sock
+}
+
+vop_payload_suricata_configtest()
+{
+	"${suricata_bin}" -T -c "${vop_payload_suricata_config}" -i "${vop_payload_suricata_iface}" >/dev/null
+}
+
+run_rc_command "$1"

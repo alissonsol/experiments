@@ -1,0 +1,70 @@
+<unboundplus version="1.0.10">
+  <general>
+    <enabled>1</enabled>
+    <port>53</port>
+    <active_interface>lan,opt2,opt3,lo0</active_interface>
+    <outgoing_interface>wan</outgoing_interface>
+    <dnssec>1</dnssec>
+    <local_zone_type>transparent</local_zone_type>
+  </general>
+  <dots>
+    <dot uuid="b2fc5b51-d976-4160-8f74-4a761aae6323">
+      <enabled>1</enabled>
+      <type>forward</type>
+      <domain>home.arpa</domain>
+      <server>127.0.0.1</server>
+      <port>53053</port>
+      <description>vop:local</description>
+    </dot>
+    <dot uuid="ca106c67-12a2-486d-858d-b50e99773670">
+      <enabled>1</enabled>
+      <type>forward</type>
+      <domain>0.0.0.0.0.3.0.0.8.b.d.0.1.0.0.2.ip6.arpa</domain>
+      <server>127.0.0.1</server>
+      <port>53053</port>
+      <description>vop:local</description>
+    </dot>
+    <dot uuid="c5a5a245-461f-47e1-9761-a89605d1aa09">
+      <enabled>1</enabled>
+      <type>forward</type>
+      <domain>1.168.192.in-addr.arpa</domain>
+      <server>127.0.0.1</server>
+      <port>53053</port>
+      <description>vop:local</description>
+    </dot>
+    <dot uuid="4f6d31dd-b781-4835-a567-fc83b451cece">
+      <enabled>1</enabled>
+      <type>forward</type>
+      <domain>20.168.192.in-addr.arpa</domain>
+      <server>127.0.0.1</server>
+      <port>53053</port>
+      <description>vop:local</description>
+    </dot>
+    <dot uuid="a27430e1-9f23-49f2-86c1-607dbed74907">
+      <enabled>1</enabled>
+      <type>forward</type>
+      <domain>30.168.192.in-addr.arpa</domain>
+      <server>127.0.0.1</server>
+      <port>53053</port>
+      <description>vop:local</description>
+    </dot>
+    <dot uuid="7877dba7-5f5a-43d4-965d-8c88bbbb74b9">
+      <enabled>1</enabled>
+      <type>dot</type>
+      <domain/>
+      <server>9.9.9.9</server>
+      <port>853</port>
+      <verify>dns.quad9.net</verify>
+      <description>vop:upstream</description>
+    </dot>
+    <dot uuid="86ce90e1-7b4c-41d2-a83f-b68924dcf490">
+      <enabled>1</enabled>
+      <type>dot</type>
+      <domain/>
+      <server>2620:fe::fe</server>
+      <port>853</port>
+      <verify>dns.quad9.net</verify>
+      <description>vop:upstream</description>
+    </dot>
+  </dots>
+</unboundplus>

@@ -1,0 +1,36 @@
+# vOPNsense approved no-inspection SNI list (PRX-005). Generated; do not edit.
+# policy version: 2026.12.1
+(^|\.)1password\.com$
+(^|\.)1password\.eu$
+(^|\.)americanexpress\.com$
+(^|\.)android\.clients\.google\.com$
+(^|\.)bitwarden\.com$
+(^|\.)bitwarden\.eu$
+(^|\.)dashlane\.com$
+(^|\.)delivery\.mp\.microsoft\.com$
+(^|\.)dropbox\.com$
+(^|\.)dropboxapi\.com$
+(^|\.)gdmf\.apple\.com$
+(^|\.)healthvault\.com$
+(^|\.)id\.me$
+(^|\.)irs\.gov$
+(^|\.)keepersecurity\.com$
+(^|\.)lastpass\.com$
+(^|\.)login\.gov$
+(^|\.)manage\.microsoft\.com$
+(^|\.)mastercard\.com$
+(^|\.)mesu\.apple\.com$
+(^|\.)mychart\.com$
+(^|\.)paypal\.com$
+(^|\.)play\.googleapis\.com$
+(^|\.)push\.apple\.com$
+(^|\.)revolut\.com$
+(^|\.)signal\.org$
+(^|\.)stripe\.com$
+(^|\.)swscan\.apple\.com$
+(^|\.)update\.microsoft\.com$
+(^|\.)visa\.com$
+(^|\.)whatsapp\.com$
+(^|\.)whatsapp\.net$
+(^|\.)windowsupdate\.com$
+(^|\.)wise\.com$

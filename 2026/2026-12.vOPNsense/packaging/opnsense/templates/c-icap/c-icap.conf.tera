@@ -1,0 +1,35 @@
+# Requirements: AV-001, AV-003
+# c-icap.conf rendered by vOPNsense (services/malware, design 17.1).
+# Owned by vOPNsense: local edits are replaced on the next apply.
+# Chain: Squid -> vop-icapd -> c-icap (this service) -> clamd.
+
+PidFile {{ pid_file }}
+User {{ user }}
+Group {{ group }}
+CommandsSocket {{ commands_socket }}
+Timeout {{ timeout_secs }}
+MaxKeepAliveRequests {{ max_keepalive_requests }}
+KeepAliveTimeout {{ keepalive_timeout_secs }}
+StartServers {{ start_servers }}
+MaxServers {{ max_servers }}
+MinSpareThreads {{ min_spare_threads }}
+MaxSpareThreads {{ max_spare_threads }}
+ThreadsPerChild {{ threads_per_child }}
+MaxRequestsPerChild {{ max_requests_per_child }}
+Port {{ listen_endpoint }}
+ServerAdmin {{ server_admin }}
+ServerName {{ server_name }}
+TmpDir {{ tmp_dir }}
+MaxMemObject {{ max_mem_object }}
+DebugLevel 1
+Pipelining on
+SupportBuggyClients off
+ModulesDir {{ modules_dir }}
+ServicesDir {{ services_dir }}
+TemplateDir {{ template_dir }}
+TemplateDefaultLanguage en
+LoadMagicFile {{ magic_file }}
+ServerLog {{ server_log }}
+AccessLog {{ access_log }}
+
+Include {{ virus_scan_conf }}

@@ -1,0 +1,63 @@
+# vop-icapd configuration (/usr/local/vopnsense/etc/icapd.toml).
+# Rendered by the controller; every key is optional (defaults shown in README).
+listen = "127.0.0.1:1345"
+mode = "ips"                 # ids | ips (IPS blocks only the approved drop set)
+mandatory_scope = true
+istag_prefix = "vop"
+max_connections = 64
+
+[hold]
+window = 262_144             # tail-hold window (256 KiB)
+flow_close_deadline_ms = 2000
+request_verdict_wait_ms = 50
+http_end_grace_ms = 250       # eve `http` record + grace ends the hold (0 = wait for the `flow` record)
+
+[limits]
+effective_av_limit = 134_217_728
+max_request_body = 134_217_728
+cache_max_object = 4_294_967_296
+quarantine_quota = 10_737_418_240
+max_icap_head = 65_536
+max_encapsulated_headers = 262_144
+read_timeout_ms = 30_000
+idle_timeout_ms = 120_000
+txn_idle_timeout_ms = 30_000
+flow_acquire_timeout_ms = 30_000
+
+# clamd.conf values verified by POST /v1/limits/probe (every field required).
+[clamav]
+stream_max_length = 134_217_728
+max_scan_size = 134_217_728
+max_file_size = 134_217_728
+max_recursion = 16
+max_files = 10_000
+max_embedded_pe = 41_943_040
+max_scan_time_ms = 120_000
+
+[paths]
+quarantine_dir = "/var/db/vopnsense/quarantine"
+verdicts_db = "/var/db/vopnsense/verdicts.sqlite"
+events_log = "/var/log/vopnsense/icapd.events"
+eve_socket = "/var/run/vopnsense/payload-eve.sock"
+control_socket = "/var/run/vopnsense/icapd-control.sock"
+drop_policy = "/usr/local/vopnsense/etc/payload-drop-policy.json"
+versions = "/var/db/vopnsense/verdict-versions.json"
+probe_arm = "/var/run/vopnsense/probe-arm.json"
+probe_key = "/usr/local/vopnsense/etc/probe.key"
+ca_fingerprint = "/usr/local/vopnsense/etc/inspection-ca.sha256"
+clamd_socket = "/var/run/clamav/clamd.sock"
+
+[replay]
+device = "tap0"
+home_net = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]   # payload Suricata HOME_NET (placeholder overlap check)
+
+[telemetry]
+max_bytes = 16_777_216
+keep = 5
+
+[squid]
+purge_addr = "127.0.0.1:3128"
+explicit_port = 3128
+
+[probe]
+host = "enroll-probe.vopnsense.internal"

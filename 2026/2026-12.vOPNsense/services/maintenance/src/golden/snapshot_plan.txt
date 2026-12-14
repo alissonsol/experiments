@@ -1,0 +1,14 @@
+snapshot vop-fw-20261214T120000Z
+[create]
+1. run /usr/bin/virsh -c qemu:///system dumpxml --inactive vopnsense > /srv/vopnsense/vm/domain.vop-fw-20261214T120000Z.xml
+2. run /usr/bin/virsh -c qemu:///system snapshot-create-as --domain vopnsense --name vop-fw-20261214T120000Z --description vOPNsense pre firmware update --disk-only --atomic --no-metadata --quiesce --diskspec vda,snapshot=external,file=/srv/vopnsense/vm/system.vop-fw-20261214T120000Z.qcow2 --diskspec vdb,snapshot=no (if the guest agent cannot quiesce: without --quiesce)
+[commit]
+1. commit /srv/vopnsense/vm/system.vop-fw-20261214T120000Z.qcow2 into the base of vopnsense/vda: running -> virsh blockcommit --active --pivot; shut off -> /usr/bin/qemu-img commit, virsh define /srv/vopnsense/vm/domain.vop-fw-20261214T120000Z.xml
+2. remove /srv/vopnsense/vm/system.vop-fw-20261214T120000Z.qcow2
+3. remove /srv/vopnsense/vm/domain.vop-fw-20261214T120000Z.xml
+[rollback]
+1. stop domain vopnsense (shutdown, force off after 120 s)
+2. run /usr/bin/virsh -c qemu:///system define /srv/vopnsense/vm/domain.vop-fw-20261214T120000Z.xml
+3. remove /srv/vopnsense/vm/system.vop-fw-20261214T120000Z.qcow2
+4. run /usr/bin/virsh -c qemu:///system start vopnsense
+5. restore guest config.xml from /srv/vopnsense/vm/guest-config.xml

@@ -1,0 +1,33 @@
+{
+    "list": [
+        {
+            "ipv4": [
+                "10.181.4.12"
+            ],
+            "name": "primary",
+            "release": "Ubuntu 24.04 LTS",
+            "state": "Running"
+        },
+        {
+            "ipv4": [
+            ],
+            "name": "old",
+            "release": "Ubuntu 22.04 LTS",
+            "state": "Stopped"
+        },
+        {
+            "ipv4": [
+            ],
+            "name": "dev",
+            "release": "Ubuntu 24.04 LTS",
+            "state": "Starting"
+        },
+        {
+            "ipv4": [
+            ],
+            "name": "parked",
+            "release": "Ubuntu 24.04 LTS",
+            "state": "Suspended"
+        }
+    ]
+}

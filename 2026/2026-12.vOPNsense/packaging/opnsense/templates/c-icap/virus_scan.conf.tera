@@ -1,0 +1,19 @@
+# Requirements: AV-001, AV-002, AV-003, AV-004
+# c-icap virus_scan service rendered by vOPNsense (design 17.1).
+# Every file type group is scanned; objects are never passed unscanned because
+# MaxObjectSize is the effective limit + 1 MiB and vop-icapd enforces the
+# effective limit before c-icap sees the body.
+
+# The alias does not select simple mode: it holds every body until the scan ends,
+# which would disable streaming while scanning (Q75).
+Service antivirus_module virus_scan.so
+ServiceAlias {{ service_name }} virus_scan?allow204=on
+virus_scan.ScanFileTypes {{ scan_file_types }}
+virus_scan.SendPercentData {{ send_percent_data }}
+virus_scan.StartSendPercentDataAfter {{ start_send_percent_data_after }}
+virus_scan.Allow204Responces on
+virus_scan.PassOnError off
+virus_scan.MaxObjectSize {{ max_object_size }}
+virus_scan.DefaultEngine clamd
+
+Include {{ clamd_mod_conf }}

@@ -1,0 +1,476 @@
+//! Requirements: APP-003, PRE-003, LOG-003, PXY-001, AV-002, CERT-002, CERT-004, FAIL-004
+//!
+//! The guest agent API (design 11.5): axum routes for every path of
+//! `vop_contracts::guest::paths`, served over rustls with **mandatory**
+//! client-certificate verification against the mgmt CA, bound only to the
+//! configured management address.
+//!
+//! * [`router`] builds the routes (usable without TLS in tests);
+//! * [`tls_config`] loads the CA, server chain and key (PEM) and requires a
+//!   client certificate chaining to the CA (TLS 1.2/1.3, ring provider);
+//! * [`serve_tls`] runs the accept loop with a handshake timeout and
+//!   graceful shutdown.
+//!
+//! Errors are returned as `vop_contracts::errors::ErrorBody` JSON with the
+//! status of their code. Request bodies are parsed by this module so that
+//! malformed JSON yields the same error shape.
+
+use crate::app::Guestd;
+use crate::error::GuestdError;
+use crate::stream;
+use axum::Json;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
+use serde::de::DeserializeOwned;
+use std::collections::HashMap;
+use std::path::Path as FsPath;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
+use vop_contracts::guest::{
+    AliasUpdate, CachePurgeAll, CacheRemove, Checkpoint, ConfigApply, EnrollPageUpdate, Leases, ProbeArm, paths,
+};
+
+/// TLS handshake timeout.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Grace period for in-flight requests at shutdown.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// TLS setup errors.
+#[derive(Debug, thiserror::Error)]
+pub enum TlsError {
+    /// File unreadable.
+    #[error("cannot read {path}: {source}")]
+    Read {
+        /// Path.
+        path: String,
+        /// Cause.
+        source: std::io::Error,
+    },
+    /// No usable PEM item.
+    #[error("{0}")]
+    Pem(String),
+    /// rustls rejected the material.
+    #[error("TLS configuration: {0}")]
+    Rustls(String),
+}
+
+/// An API error response.
+#[derive(Debug)]
+pub struct ApiFailure(pub GuestdError);
+
+impl From<GuestdError> for ApiFailure {
+    fn from(e: GuestdError) -> Self {
+        ApiFailure(e)
+    }
+}
+
+impl From<vop_contracts::guest::GuestContractError> for ApiFailure {
+    fn from(e: vop_contracts::guest::GuestContractError) -> Self {
+        ApiFailure(GuestdError::Contract(e))
+    }
+}
+
+impl IntoResponse for ApiFailure {
+    fn into_response(self) -> Response {
+        let api = self.0.api_error();
+        let status = StatusCode::from_u16(api.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if status.is_server_error() {
+            tracing::warn!(error = %self.0, "request failed");
+        }
+        (status, Json(api.body(None))).into_response()
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiFailure>;
+
+fn parse_json<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiFailure> {
+    serde_json::from_slice(body).map_err(|e| ApiFailure(GuestdError::BadRequest(format!("invalid JSON body: {e}"))))
+}
+
+async fn health(State(g): State<Arc<Guestd>>) -> ApiResult<vop_contracts::guest::GuestHealth> {
+    Ok(Json(g.health.collect().await))
+}
+
+async fn config_apply(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<vop_contracts::guest::ConfigApplyResult> {
+    let req: ConfigApply = parse_json(&body)?;
+    Ok(Json(g.applier.apply(&req).await?))
+}
+
+async fn alias_put(
+    State(g): State<Arc<Guestd>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<crate::aliases::AliasApplied> {
+    let req: AliasUpdate = parse_json(&body)?;
+    if req.name != name {
+        return Err(GuestdError::BadRequest("alias name in path and body differ".into()).into());
+    }
+    Ok(Json(g.tables.update(&req).await?))
+}
+
+async fn stream_get(State(g): State<Arc<Guestd>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let checkpoint = q.get("resume").map(|r| Checkpoint::from_query(r)).unwrap_or_default();
+    let rx = stream::ndjson_body(
+        stream::sources(&g.cfg),
+        checkpoint,
+        Duration::from_millis(g.cfg.stream.poll_ms),
+        Duration::from_secs(g.cfg.stream.heartbeat_secs),
+    );
+    let body = Body::from_stream(ReceiverStream::new(rx).map(Ok::<_, std::convert::Infallible>));
+    let mut resp = Response::new(body);
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"));
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn cache_inventory(
+    State(g): State<Arc<Guestd>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<vop_contracts::guest::CacheInventoryPage> {
+    Ok(Json(g.cache.page(q.get("cursor").map(String::as_str)).await?))
+}
+
+async fn cache_purge(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<crate::cache_inventory::PurgeResult> {
+    let req: CachePurgeAll = parse_json(&body)?;
+    Ok(Json(g.cache.purge_all(&req).await?))
+}
+
+async fn cache_remove(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<crate::cache_inventory::RemoveResult> {
+    let req: CacheRemove = parse_json(&body)?;
+    Ok(Json(g.cache.remove(&req).await?))
+}
+
+async fn quarantine_list(State(g): State<Arc<Guestd>>) -> ApiResult<vop_contracts::guest::QuarantineList> {
+    Ok(Json(g.icapd.quarantine().await?))
+}
+
+async fn quarantine_reinspect(
+    State(g): State<Arc<Guestd>>,
+    Path(id): Path<String>,
+) -> ApiResult<vop_domain::cache::QuarantineItem> {
+    Ok(Json(g.icapd.reinspect(&id).await?))
+}
+
+async fn quarantine_delete(State(g): State<Arc<Guestd>>, Path(id): Path<String>) -> Result<StatusCode, ApiFailure> {
+    g.icapd.delete(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn limits(State(g): State<Arc<Guestd>>) -> ApiResult<vop_contracts::guest::EffectiveLimits> {
+    Ok(Json(g.icapd.limits().await?))
+}
+
+async fn pkg_audit(State(g): State<Arc<Guestd>>) -> ApiResult<vop_contracts::guest::PkgAuditReport> {
+    Ok(Json(crate::pkg_audit::run_audit(&g.deps.runner, &g.cfg.bins.pkg, &g.deps.clock).await?))
+}
+
+async fn leases_get(State(g): State<Arc<Guestd>>) -> ApiResult<Leases> {
+    let cfg = g.cfg.clone();
+    let now = g.deps.clock.now();
+    let r = tokio::task::spawn_blocking(move || crate::leases::read_leases(&cfg, now))
+        .await
+        .map_err(|e| ApiFailure(GuestdError::Unavailable(format!("lease task: {e}"))))?;
+    Ok(Json(r?))
+}
+
+async fn leases_import(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<crate::leases::ImportResult> {
+    let req: Leases = parse_json(&body)?;
+    Ok(Json(crate::leases::import_leases(&g.cfg, &g.configctl, &req, g.deps.clock.now()).await?))
+}
+
+async fn probe_arm(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<crate::probe_arm::ProbeArmed> {
+    let req: ProbeArm = parse_json(&body)?;
+    Ok(Json(g.probe.arm(&req).await?))
+}
+
+async fn enroll_page(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<crate::enroll_page::EnrollPageStatus> {
+    let req: EnrollPageUpdate = parse_json(&body)?;
+    Ok(Json(g.enroll.update(&req).await?))
+}
+
+async fn not_found() -> ApiFailure {
+    ApiFailure(GuestdError::NotFound("no such endpoint".into()))
+}
+
+/// Builds the API router.
+pub fn router(g: Arc<Guestd>) -> Router {
+    let limit = g.cfg.server.max_body_bytes;
+    Router::new()
+        .route(paths::HEALTH, get(health))
+        .route(paths::CONFIG_APPLY, post(config_apply))
+        .route(paths::ALIAS, put(alias_put))
+        .route(paths::STREAM, get(stream_get))
+        .route(paths::CACHE_INVENTORY, get(cache_inventory))
+        .route(paths::CACHE_PURGE, post(cache_purge))
+        .route(paths::CACHE_REMOVE, post(cache_remove))
+        .route(paths::QUARANTINE, get(quarantine_list))
+        .route(paths::QUARANTINE_REINSPECT, post(quarantine_reinspect))
+        .route(paths::QUARANTINE_ITEM, axum::routing::delete(quarantine_delete))
+        .route(paths::LIMITS, get(limits))
+        .route(paths::PKG_AUDIT, post(pkg_audit))
+        .route(paths::LEASES, get(leases_get))
+        .route(paths::LEASES_IMPORT, post(leases_import))
+        .route(paths::PROBE_ARM, post(probe_arm))
+        .route(paths::ENROLL_PAGE, put(enroll_page))
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(limit))
+        .with_state(g)
+}
+
+/// The rustls crypto provider. `ring` is the only provider in the
+/// dependency set; rustls 0.23.48 deprecated its constructor only for the
+/// missing post-quantum key exchange, which the isolated mgmt link does not
+/// need.
+#[allow(deprecated)]
+pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn read(path: &FsPath) -> Result<Vec<u8>, TlsError> {
+    std::fs::read(path).map_err(|source| TlsError::Read { path: path.display().to_string(), source })
+}
+
+/// Builds the rustls server configuration with mandatory client
+/// certificates chaining to `ca_file`.
+pub fn tls_config(ca_file: &FsPath, cert_file: &FsPath, key_file: &FsPath) -> Result<Arc<rustls::ServerConfig>, TlsError> {
+    let provider = provider();
+    let mut roots = rustls::RootCertStore::empty();
+    let ca_pem = read(ca_file)?;
+    for c in rustls_pemfile::certs(&mut ca_pem.as_slice()) {
+        let c = c.map_err(|e| TlsError::Pem(format!("{}: {e}", ca_file.display())))?;
+        roots.add(c).map_err(|e| TlsError::Rustls(e.to_string()))?;
+    }
+    if roots.is_empty() {
+        return Err(TlsError::Pem(format!("{}: no CA certificate", ca_file.display())));
+    }
+    let chain_pem = read(cert_file)?;
+    let chain = rustls_pemfile::certs(&mut chain_pem.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| TlsError::Pem(format!("{}: {e}", cert_file.display())))?;
+    if chain.is_empty() {
+        return Err(TlsError::Pem(format!("{}: no certificate", cert_file.display())));
+    }
+    let key_pem = read(key_file)?;
+    let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
+        .map_err(|e| TlsError::Pem(format!("{}: {e}", key_file.display())))?
+        .ok_or_else(|| TlsError::Pem(format!("{}: no private key", key_file.display())))?;
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|e| TlsError::Rustls(e.to_string()))?;
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TlsError::Rustls(e.to_string()))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .map_err(|e| TlsError::Rustls(e.to_string()))?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// Serves `router` over mTLS on `listener` until `shutdown` becomes true.
+pub async fn serve_tls(
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let acceptor = TlsAcceptor::from(tls);
+    let graceful = GracefulShutdown::new();
+    let builder = auto::Builder::new(TokioExecutor::new());
+    loop {
+        let accepted = tokio::select! {
+            r = listener.accept() => r,
+            () = crate::app::stopped(&mut shutdown) => break,
+        };
+        let (tcp, peer) = match accepted {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "accept failed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let acceptor = acceptor.clone();
+        let svc = TowerToHyperService::new(router.clone());
+        let builder = builder.clone();
+        let watcher = graceful.watcher();
+        tokio::spawn(async move {
+            let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    tracing::info!(%peer, error = %e, "mTLS handshake rejected");
+                    return;
+                }
+                Err(_) => {
+                    tracing::info!(%peer, "mTLS handshake timed out");
+                    return;
+                }
+            };
+            let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), svc);
+            if let Err(e) = watcher.watch(conn.into_owned()).await {
+                tracing::debug!(%peer, error = %e, "connection ended with an error");
+            }
+        });
+    }
+    if tokio::time::timeout(SHUTDOWN_GRACE, graceful.shutdown()).await.is_err() {
+        tracing::warn!("connections still open after the shutdown grace period");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::env;
+    use crate::sys::CmdOutput;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn start(g: Arc<Guestd>) -> std::net::SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let a = l.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(l, router(g)).await;
+        });
+        a
+    }
+
+    async fn call(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.expect("write");
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.expect("read");
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let status = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn routes_cover_the_contract() {
+        let e = env();
+        e.runner.on(&["/bin/pgrep"], CmdOutput::ok("1"));
+        e.runner.on(&["/sbin/pfctl"], CmdOutput::ok("Status: Enabled\n"));
+        e.runner.on(&["/usr/local/sbin/configctl"], CmdOutput::ok("OK"));
+        e.runner.on(&["/usr/sbin/pkg"], CmdOutput::ok("{\"packages\":{}}"));
+        e.runner.on(&["/usr/local/bin/squidclient"], CmdOutput::ok(""));
+        let a = start(e.g.clone()).await;
+
+        let (s, b) = call(a, "GET", "/v1/health", "").await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"pf_enabled\":true"));
+
+        let apply = r#"{"sections":[{"xpath":"unbound","xml":"<unbound><enable>1</enable></unbound>"}],"reloads":[{"service":"unbound","action":"restart","args":[]}]}"#;
+        let (s, b) = call(a, "POST", "/v1/config/apply", apply).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"applied\":true"));
+        let (s, b) = call(a, "POST", "/v1/config/apply", r#"{"sections":[],"reloads":[{"service":"ids","action":"restart","args":[]}]}"#).await;
+        assert_eq!(s, 501, "{b}");
+        assert!(b.contains("\"code\":\"unsupported\""));
+        let (s, _) = call(a, "POST", "/v1/config/apply", "{not json").await;
+        assert_eq!(s, 400);
+
+        let (s, b) = call(a, "PUT", "/v1/aliases/vop_enrolled4", r#"{"name":"vop_enrolled4","entries":["192.168.1.10/32"],"persist":false,"kill_removed_states":false}"#).await;
+        assert_eq!(s, 200, "{b}");
+        let (s, _) = call(a, "PUT", "/v1/aliases/vop_other", r#"{"name":"vop_enrolled4","entries":[],"persist":false,"kill_removed_states":false}"#).await;
+        assert_eq!(s, 400);
+
+        let (s, b) = call(a, "GET", "/v1/cache/inventory", "").await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"complete\":true"));
+        let (s, _) = call(a, "POST", "/v1/cache/remove", r#"{"keys":["abc"]}"#).await;
+        assert_eq!(s, 200);
+        let (s, _) = call(a, "POST", "/v1/cache/purge", r#"{"confirm":false}"#).await;
+        assert_eq!(s, 400);
+
+        let (s, _) = call(a, "GET", "/v1/quarantine", "").await;
+        assert_eq!(s, 503);
+        e.icapd.reply("GET", "/v1/quarantine", 200, r#"{"items":[],"used":0,"quota":10}"#);
+        let (s, _) = call(a, "GET", "/v1/quarantine", "").await;
+        assert_eq!(s, 200);
+        let id = vop_domain::QuarantineId::new();
+        let (s, _) = call(a, "POST", &format!("/v1/quarantine/{id}/reinspect"), "").await;
+        assert_eq!(s, 503);
+        e.icapd.reply("DELETE", &format!("/v1/quarantine/{id}"), 204, "");
+        let (s, _) = call(a, "DELETE", &format!("/v1/quarantine/{id}"), "").await;
+        assert_eq!(s, 204);
+        let (s, _) = call(a, "GET", "/v1/limits", "").await;
+        assert_eq!(s, 503);
+
+        let (s, b) = call(a, "POST", "/v1/pkg/audit", "").await;
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = call(a, "GET", "/v1/leases", "").await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("static_maps"));
+        let (s, b) = call(a, "POST", "/v1/leases/import", r#"{"collected_at":0,"dhcp4":[],"dhcp6":[],"static_maps":[],"wan_client_id":null,"wan_duid":null}"#).await;
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = call(a, "POST", "/v1/probe/arm", r#"{"client_addrs":["192.168.1.10"],"nonce":"0123456789abcdef0123456789abcdef","ttl_secs":60,"ca_generation":null}"#).await;
+        assert_eq!(s, 200, "{b}");
+        let (s, _) = call(a, "POST", "/v1/probe/arm", r#"{"client_addrs":[],"nonce":"x","ttl_secs":60,"ca_generation":null}"#).await;
+        assert_eq!(s, 422);
+        let (s, b) = call(a, "PUT", "/v1/enroll-page", r#"{"enabled":false,"networks":[],"port":8089,"files":[],"disable_at":null}"#).await;
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = call(a, "GET", "/v1/nope", "").await;
+        assert_eq!(s, 404);
+        assert!(b.contains("not_found"));
+    }
+
+    #[tokio::test]
+    async fn stream_endpoint_resumes() {
+        let e = env();
+        std::fs::write(e.dir.path().join("var/filter.log"), "f1\nf2\n").expect("w");
+        let a = start(e.g.clone()).await;
+        let mut s = tokio::net::TcpStream::connect(a).await.expect("connect");
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(e.dir.path().join("var/filter.log")).expect("m").ino()
+        };
+        let req = format!("GET /v1/stream?resume=filterlog:{ino}:3 HTTP/1.1\r\nHost: x\r\n\r\n");
+        s.write_all(req.as_bytes()).await.expect("w");
+        let mut buf = vec![0u8; 8192];
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !text.contains("\"payload\":\"f2\"") && tokio::time::Instant::now() < deadline {
+            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await.expect("t").expect("read");
+            text.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        assert!(text.contains("application/x-ndjson"));
+        assert!(text.contains("\"payload\":\"f2\""));
+        assert!(!text.contains("\"payload\":\"f1\""), "resumed after f1");
+    }
+
+    #[test]
+    fn tls_config_errors() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let p = |n: &str| dir.path().join(n);
+        assert!(matches!(tls_config(&p("ca"), &p("c"), &p("k")), Err(TlsError::Read { .. })));
+        std::fs::write(p("ca"), "nothing").expect("w");
+        assert!(matches!(tls_config(&p("ca"), &p("c"), &p("k")), Err(TlsError::Pem(_))));
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/certs");
+        let ca = std::path::Path::new(fixtures).join("ca.pem");
+        std::fs::write(p("c"), "nothing").expect("w");
+        assert!(matches!(tls_config(&ca, &p("c"), &p("k")), Err(TlsError::Pem(_))));
+        let cert = std::path::Path::new(fixtures).join("server.pem");
+        std::fs::write(p("k"), "nothing").expect("w");
+        assert!(matches!(tls_config(&ca, &cert, &p("k")), Err(TlsError::Pem(_))));
+        let other_key = std::path::Path::new(fixtures).join("client.key");
+        assert!(matches!(tls_config(&ca, &cert, &other_key), Err(TlsError::Rustls(_))));
+        tls_config(&ca, &cert, &std::path::Path::new(fixtures).join("server.key")).expect("valid");
+    }
+}

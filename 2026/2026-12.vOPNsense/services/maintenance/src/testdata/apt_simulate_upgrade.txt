@@ -1,0 +1,28 @@
+NOTE: This is only a simulation!
+      apt-get needs root privileges for real execution.
+      Keep also in mind that locking is deactivated,
+      so don't depend on the relevance to the real current situation!
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+Calculating upgrade... Done
+The following upgrades have been deferred due to phasing:
+  tzdata
+The following packages have been kept back:
+  linux-image-generic
+The following packages will be upgraded:
+  code libvirt-daemon-system libvirt0 openssl qemu-system-x86
+5 upgraded, 1 newly installed, 1 to remove and 2 not upgraded.
+Remv libfoo1 [2.1-3]
+Inst libvirt0 [12.0.0-1ubuntu2] (12.0.0-1ubuntu2.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst libvirt-daemon-system [12.0.0-1ubuntu2] (12.0.0-1ubuntu2.1 Ubuntu:26.04/resolute-updates [amd64]) []
+Inst openssl [3.5.3-1ubuntu1.1] (3.5.3-1ubuntu1.2 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])
+Inst qemu-system-x86 [1:10.1.0+ds-5ubuntu2.2] (1:10.1.0+ds-5ubuntu2.3 Ubuntu:26.04/resolute-updates [amd64])
+Inst libnew2 (2.0-1 Ubuntu:26.04/resolute-updates [amd64])
+Inst code [1.106.3-1764110892] (1.107.0-1765396839 code:stable [amd64])
+Conf libvirt0 (12.0.0-1ubuntu2.1 Ubuntu:26.04/resolute-updates [amd64])
+Conf libvirt-daemon-system (12.0.0-1ubuntu2.1 Ubuntu:26.04/resolute-updates [amd64])
+Conf openssl (3.5.3-1ubuntu1.2 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])
+Conf qemu-system-x86 (1:10.1.0+ds-5ubuntu2.3 Ubuntu:26.04/resolute-updates [amd64])
+Conf libnew2 (2.0-1 Ubuntu:26.04/resolute-updates [amd64])
+Conf code (1.107.0-1765396839 code:stable [amd64])

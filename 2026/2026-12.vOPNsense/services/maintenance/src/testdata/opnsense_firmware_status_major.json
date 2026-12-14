@@ -1,0 +1,18 @@
+{
+  "connection": "ok",
+  "downgrade_packages": [],
+  "last_check": "Sat Dec 13 09:41:07 UTC 2026",
+  "needs_reboot": 0,
+  "new_packages": [],
+  "os_version": "FreeBSD 15.0-RELEASE-p3",
+  "product_version": "26.7.4",
+  "reinstall_packages": [],
+  "remove_packages": [],
+  "repository": "ok",
+  "status_msg": "The release type has changed or a major upgrade is available.",
+  "status": "upgrade",
+  "upgrade_major_message": "Please read the release notes before upgrading.",
+  "upgrade_major_version": "27.1",
+  "upgrade_needs_reboot": "1",
+  "upgrade_packages": []
+}

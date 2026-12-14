@@ -1,0 +1,7 @@
+<network>
+  <name>vopnsense-mgmt</name>
+  <bridge name="vopmgmt0" stp="off" delay="0"/>
+  <dns enable="no"/>
+  <ip family="ipv4" address="10.255.253.1" netmask="255.255.255.252"/>
+  <ip family="ipv6" address="fd00:5ec:1::1" prefix="64"/>
+</network>

@@ -1,0 +1,11 @@
+vOPNsense inspection CA, generation 2
+Subject: CN=vOPNsense Inspection CA 2 (a1b2c3), O=vOPNsense appliance 0f3c9a2e
+Serial: 5d2c7a0e9b41f3c8a6d1e0b2c4f6a8e0
+Valid from (UTC): 2026-12-13T09:00:00Z
+Valid until (UTC): 2031-12-12T10:00:00Z
+SHA-256: DD:56:DE:41:37:95:1D:9C:92:68:1B:03:41:6E:C1:5F:88:6B:44:82:A2:7E:3A:51:7D:32:F0:85:24:4C:BE:5D
+SHA-256 (hex): dd56de4137951d9c92681b03416ec15f886b4482a27e3a517d32f085244cbe5d
+Checksum phrase: crystal orchid broom kiwi
+
+Compare these values with the vOPNsense administrator's screen before
+installing. This file alone does not prove authenticity.

@@ -1,0 +1,656 @@
+//! Requirements: UPD-001, UPD-003, IMG-003, PRE-004
+//! Version comparison (FreeBSD/OPNsense `pkg`, Debian/Ubuntu and semver
+//! schemes) and the version inventory records shown on the Components page:
+//! installed, available, compatible, incompatible and qualified versions,
+//! plus `check_failed` bookkeeping that keeps the last successful check.
+//!
+//! Everything here is pure; the controller persists the produced
+//! [`VersionInventoryEntry`] rows into `version_inventory`.
+
+use std::cmp::Ordering;
+
+use serde::{Deserialize, Serialize};
+use vop_domain::UtcTimestamp;
+use vop_domain::versions::{CheckStatus, QualificationRecord, QualificationStatus, VersionInventoryEntry};
+
+use crate::advisories::GateResult;
+use crate::error::{MaintenanceError, MaintenanceResult};
+
+/// Version numbering scheme of a component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionScheme {
+    /// FreeBSD `pkg` / OPNsense (`26.7.1`, `26.7_2`, `1.2.3_1,1`).
+    Pkg,
+    /// Debian/Ubuntu (`1:2.3-1ubuntu2.1`, `~` sorts first).
+    Debian,
+    /// Semantic versioning (Rust crates, npm packages, vOPNsense).
+    Semver,
+}
+
+/// Compares two versions under `scheme`.
+///
+/// `Pkg` and `Debian` comparisons are total; `Semver` fails on a string
+/// that is not a valid semantic version.
+pub fn compare(scheme: VersionScheme, a: &str, b: &str) -> MaintenanceResult<Ordering> {
+    match scheme {
+        VersionScheme::Pkg => Ok(compare_pkg(a, b)),
+        VersionScheme::Debian => Ok(compare_debian(a, b)),
+        VersionScheme::Semver => {
+            let pa = semver::Version::parse(a.trim_start_matches('v'))
+                .map_err(|e| MaintenanceError::parse("semver version", format!("{a}: {e}")))?;
+            let pb = semver::Version::parse(b.trim_start_matches('v'))
+                .map_err(|e| MaintenanceError::parse("semver version", format!("{b}: {e}")))?;
+            Ok(pa.cmp(&pb))
+        }
+    }
+}
+
+/// A parsed FreeBSD `pkg` version: `<version>[_<portrevision>][,<epoch>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PkgVersion {
+    /// Upstream version text (e.g. `26.7.1`).
+    pub version: String,
+    /// Port revision (`_N`), 0 when absent.
+    pub revision: u64,
+    /// Port epoch (`,N`), 0 when absent.
+    pub epoch: u64,
+}
+
+impl PkgVersion {
+    /// Parses a pkg version string. Unparsable revision/epoch suffixes are
+    /// kept in the version text so that the comparison stays total.
+    pub fn parse(s: &str) -> Self {
+        let s = s.trim();
+        let (rest, epoch) = match s.rsplit_once(',') {
+            Some((r, e)) => match e.parse::<u64>() {
+                Ok(n) => (r, n),
+                Err(_) => (s, 0),
+            },
+            None => (s, 0),
+        };
+        let (version, revision) = match rest.rsplit_once('_') {
+            Some((v, r)) => match r.parse::<u64>() {
+                Ok(n) => (v, n),
+                Err(_) => (rest, 0),
+            },
+            None => (rest, 0),
+        };
+        Self {
+            version: version.to_owned(),
+            revision,
+            epoch,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token<'a> {
+    Num(u64),
+    /// Letters; `true` when glued to a preceding digit (`1.0a`).
+    Alpha(&'a str, bool),
+}
+
+fn tokenize(s: &str) -> Vec<Token<'_>> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        if bytes[i].is_ascii_digit() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            // Saturate absurdly long digit runs instead of failing.
+            out.push(Token::Num(s[start..i].parse().unwrap_or(u64::MAX)));
+        } else if bytes[i].is_ascii_alphabetic() {
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let attached = start > 0 && bytes[start - 1].is_ascii_digit();
+            out.push(Token::Alpha(&s[start..i], attached));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_prerelease_word(w: &str) -> bool {
+    let w = w.to_ascii_lowercase();
+    matches!(w.as_str(), "a" | "alpha" | "b" | "beta" | "pre" | "rc" | "r" | "devel")
+}
+
+/// Compares two FreeBSD `pkg`/OPNsense versions: epoch, then the version
+/// components (numbers numerically; `alpha`/`beta`/`pre`/`rc` before the
+/// release), then the port revision. `26.7_2 < 26.7.1 < 26.7.1_1`.
+pub fn compare_pkg(a: &str, b: &str) -> Ordering {
+    let pa = PkgVersion::parse(a);
+    let pb = PkgVersion::parse(b);
+    pa.epoch
+        .cmp(&pb.epoch)
+        .then_with(|| compare_pkg_core(&pa.version, &pb.version))
+        .then_with(|| pa.revision.cmp(&pb.revision))
+}
+
+fn compare_pkg_core(a: &str, b: &str) -> Ordering {
+    let ta = tokenize(a);
+    let tb = tokenize(b);
+    let mut i = 0;
+    loop {
+        match (ta.get(i), tb.get(i)) {
+            (None, None) => return Ordering::Equal,
+            (Some(x), None) => return tail_order(x),
+            (None, Some(y)) => return tail_order(y).reverse(),
+            (Some(Token::Num(x)), Some(Token::Num(y))) => {
+                if x != y {
+                    return x.cmp(y);
+                }
+            }
+            (Some(Token::Alpha(x, _)), Some(Token::Alpha(y, _))) => {
+                let o = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(Token::Num(_)), Some(Token::Alpha(..))) => return Ordering::Greater,
+            (Some(Token::Alpha(..)), Some(Token::Num(_))) => return Ordering::Less,
+        }
+        i += 1;
+    }
+}
+
+/// Ordering of a version that has an extra token `t` relative to one that
+/// ended: an extra number or a letter glued to a number (`1.0a`) is newer,
+/// a separate pre-release word (`26.7.r1`, `1.0.beta`) is older.
+fn tail_order(t: &Token<'_>) -> Ordering {
+    match t {
+        Token::Num(_) => Ordering::Greater,
+        Token::Alpha(w, false) if is_prerelease_word(w) => Ordering::Less,
+        Token::Alpha(..) => Ordering::Greater,
+    }
+}
+
+/// Compares two Debian/Ubuntu package versions exactly like `dpkg
+/// --compare-versions` (epoch, upstream, revision; `~` sorts before
+/// everything, letters before non-letters).
+pub fn compare_debian(a: &str, b: &str) -> Ordering {
+    let (ea, ua, ra) = split_debian(a);
+    let (eb, ub, rb) = split_debian(b);
+    ea.cmp(&eb)
+        .then_with(|| verrevcmp(ua, ub))
+        .then_with(|| verrevcmp(ra, rb))
+}
+
+fn split_debian(v: &str) -> (u64, &str, &str) {
+    let v = v.trim();
+    let (epoch, rest) = match v.split_once(':') {
+        Some((e, r)) if !e.is_empty() && e.bytes().all(|c| c.is_ascii_digit()) => {
+            (e.parse().unwrap_or(u64::MAX), r)
+        }
+        _ => (0, v),
+    };
+    match rest.rsplit_once('-') {
+        Some((u, r)) => (epoch, u, r),
+        None => (epoch, rest, ""),
+    }
+}
+
+fn dpkg_order(c: Option<u8>) -> i32 {
+    match c {
+        None => 0,
+        Some(b'~') => -1,
+        Some(c) if c.is_ascii_digit() => 0,
+        Some(c) if c.is_ascii_alphabetic() => i32::from(c),
+        Some(c) => i32::from(c) + 256,
+    }
+}
+
+fn verrevcmp(a: &str, b: &str) -> Ordering {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() || j < b.len() {
+        let mut first_diff = 0i32;
+        while (i < a.len() && !a[i].is_ascii_digit()) || (j < b.len() && !b[j].is_ascii_digit()) {
+            let ac = dpkg_order(a.get(i).copied().filter(|c| !c.is_ascii_digit()));
+            let bc = dpkg_order(b.get(j).copied().filter(|c| !c.is_ascii_digit()));
+            if ac != bc {
+                return ac.cmp(&bc);
+            }
+            if i < a.len() && !a[i].is_ascii_digit() {
+                i += 1;
+            }
+            if j < b.len() && !b[j].is_ascii_digit() {
+                j += 1;
+            }
+        }
+        while i < a.len() && a[i] == b'0' {
+            i += 1;
+        }
+        while j < b.len() && b[j] == b'0' {
+            j += 1;
+        }
+        while i < a.len() && a[i].is_ascii_digit() && j < b.len() && b[j].is_ascii_digit() {
+            if first_diff == 0 {
+                first_diff = i32::from(a[i]) - i32::from(b[j]);
+            }
+            i += 1;
+            j += 1;
+        }
+        if i < a.len() && a[i].is_ascii_digit() {
+            return Ordering::Greater;
+        }
+        if j < b.len() && b[j].is_ascii_digit() {
+            return Ordering::Less;
+        }
+        if first_diff != 0 {
+            return first_diff.cmp(&0);
+        }
+    }
+    Ordering::Equal
+}
+
+/// OPNsense release series `(year, month)` of a version (`26.7.1_2` →
+/// `(26, 7)`); `None` if the text is not an OPNsense version.
+pub fn opnsense_series(version: &str) -> Option<(u32, u32)> {
+    let core = PkgVersion::parse(version).version;
+    let mut it = core.split('.');
+    let y = it.next()?.parse().ok()?;
+    let m = it.next()?.parse().ok()?;
+    Some((y, m))
+}
+
+/// The UI-facing state of a component version (IMG-003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionState {
+    /// Installed and part of the qualified combination.
+    Qualified,
+    /// An update is available and compatible with the qualification matrix.
+    UpdateCompatible,
+    /// An update is available but incompatible (never substituted, UPD-003).
+    UpdateIncompatible,
+    /// An update is available; compatibility is not known yet.
+    UpdateUnchecked,
+    /// Installed and current, not (yet) qualified.
+    Installed,
+    /// Not installed.
+    NotInstalled,
+    /// The last check failed (operation unaffected).
+    CheckFailed,
+}
+
+/// Derives the display state of an inventory entry.
+pub fn version_state(e: &VersionInventoryEntry) -> VersionState {
+    if matches!(e.status, CheckStatus::CheckFailed { .. }) {
+        return VersionState::CheckFailed;
+    }
+    if e.installed.is_none() {
+        return VersionState::NotInstalled;
+    }
+    if e.update_available() {
+        return match e.compatible {
+            Some(true) => VersionState::UpdateCompatible,
+            Some(false) => VersionState::UpdateIncompatible,
+            None => VersionState::UpdateUnchecked,
+        };
+    }
+    if e.qualified {
+        VersionState::Qualified
+    } else {
+        VersionState::Installed
+    }
+}
+
+/// How compatibility of a component is decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompatPolicy {
+    /// Any version inside the pinned Ubuntu release is permitted (PRE-002).
+    WithinRelease,
+    /// Looked up in the qualification matrix (design 11.3).
+    Matrix,
+    /// Not tracked by compatibility rules.
+    Untracked,
+}
+
+/// Matrix field names that [`matrix_field`] understands.
+pub const MATRIX_COMPONENTS: [&str; 7] = [
+    "opnsense",
+    "freebsd",
+    "squid",
+    "suricata",
+    "clamav",
+    "c_icap",
+    "guest_bundle",
+];
+
+/// Returns the version of `component` in a matrix record.
+pub fn matrix_field<'a>(r: &'a QualificationRecord, component: &str) -> Option<&'a str> {
+    Some(match component {
+        "opnsense" => &r.opnsense,
+        "freebsd" => &r.freebsd,
+        "squid" => &r.squid,
+        "suricata" => &r.suricata,
+        "clamav" => &r.clamav,
+        "c_icap" => &r.c_icap,
+        "guest_bundle" => &r.guest_bundle,
+        _ => return None,
+    })
+}
+
+/// Compatibility of `version` of `component` against the matrix: `Some(true)`
+/// if some non-incompatible record lists exactly that version, `Some(false)`
+/// if only incompatible records do or the component is in the matrix but
+/// the version is unknown, `None` for components outside the matrix.
+pub fn matrix_compatible(
+    matrix: &[QualificationRecord],
+    component: &str,
+    version: &str,
+) -> Option<bool> {
+    if !MATRIX_COMPONENTS.contains(&component) {
+        return None;
+    }
+    let ok = matrix.iter().any(|r| {
+        r.status != QualificationStatus::Incompatible
+            && matrix_field(r, component).is_some_and(|v| v == version)
+    });
+    Some(ok)
+}
+
+/// One observation from a discovery source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    /// Component name (`opnsense`, `ubuntu:libvirt0`, ...).
+    pub component: String,
+    /// Installed version.
+    pub installed: Option<String>,
+    /// Available version (`None` = none offered).
+    pub available: Option<String>,
+    /// Source label (`apt`, `opnsense-firmware`, ...).
+    pub source: String,
+    /// Compatibility rule.
+    pub policy: CompatPolicy,
+    /// Matrix field when `policy == Matrix` and the name differs.
+    pub matrix_component: Option<String>,
+}
+
+/// Builds an inventory entry for a successful check. `qualified_installed`
+/// is the record of the running qualified combination, if any.
+pub fn inventory_entry(
+    obs: &Observation,
+    matrix: &[QualificationRecord],
+    qualified_installed: Option<&QualificationRecord>,
+    now: UtcTimestamp,
+) -> VersionInventoryEntry {
+    let field = obs.matrix_component.as_deref().unwrap_or(&obs.component);
+    let compatible = match obs.policy {
+        CompatPolicy::WithinRelease => Some(true),
+        CompatPolicy::Untracked => None,
+        CompatPolicy::Matrix => obs
+            .available
+            .as_deref()
+            .or(obs.installed.as_deref())
+            .and_then(|v| matrix_compatible(matrix, field, v)),
+    };
+    let qualified = match (qualified_installed, obs.installed.as_deref()) {
+        (Some(q), Some(installed)) => {
+            q.status == QualificationStatus::Qualified
+                && matrix_field(q, field).is_some_and(|v| v == installed)
+        }
+        _ => false,
+    };
+    VersionInventoryEntry {
+        component: obs.component.clone(),
+        installed: obs.installed.clone(),
+        available: obs.available.clone(),
+        compatible,
+        qualified,
+        checked_at: now,
+        source: obs.source.clone(),
+        status: CheckStatus::Ok,
+    }
+}
+
+/// Builds the entry recorded when a check fails: the previous versions are
+/// kept, the status becomes `check_failed` with the last success time
+/// (UPD-001: unavailability is reported, operation continues).
+pub fn record_check_failure(
+    previous: Option<&VersionInventoryEntry>,
+    component: &str,
+    source: &str,
+    error: &str,
+    now: UtcTimestamp,
+) -> VersionInventoryEntry {
+    let last_success = previous.and_then(|p| match &p.status {
+        CheckStatus::Ok => Some(p.checked_at),
+        CheckStatus::CheckFailed { last_success, .. } => *last_success,
+    });
+    VersionInventoryEntry {
+        component: component.to_owned(),
+        installed: previous.and_then(|p| p.installed.clone()),
+        available: previous.and_then(|p| p.available.clone()),
+        compatible: previous.and_then(|p| p.compatible),
+        qualified: previous.is_some_and(|p| p.qualified),
+        checked_at: now,
+        source: source.to_owned(),
+        status: CheckStatus::CheckFailed {
+            error: error.to_owned(),
+            last_success,
+        },
+    }
+}
+
+/// Qualification status of the running combination after advisories:
+/// the matrix status capped at `functionally_verified` whenever the
+/// qualification gate ([`crate::advisories::qualification_gate`]) does not
+/// pass (PRE-004). This is the single rule for the `qualified` badge: it
+/// also caps on unassessed findings and missing/stale evidence, which
+/// `vop_domain::versions::effective_qualification` does not consider.
+pub fn running_qualification(
+    record: Option<&QualificationRecord>,
+    gate: &GateResult,
+) -> QualificationStatus {
+    match record {
+        Some(r) if !gate.passes() => r.status.min(QualificationStatus::FunctionallyVerified),
+        Some(r) => r.status,
+        None => QualificationStatus::Candidate,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Ordering::{Equal, Greater, Less};
+
+    #[test]
+    fn pkg_ordering() {
+        assert_eq!(compare_pkg("26.7.1", "26.7_2"), Greater);
+        assert_eq!(compare_pkg("26.7_2", "26.7"), Greater);
+        assert_eq!(compare_pkg("26.7", "26.7.1"), Less);
+        assert_eq!(compare_pkg("26.7.1_1", "26.7.1"), Greater);
+        assert_eq!(compare_pkg("26.7.10", "26.7.9"), Greater);
+        assert_eq!(compare_pkg("1.0,1", "2.0"), Greater);
+        assert_eq!(compare_pkg("26.7.r1", "26.7"), Less);
+        assert_eq!(compare_pkg("26.7", "26.7.r1"), Greater);
+        assert_eq!(compare_pkg("1.0a", "1.0"), Greater);
+        assert_eq!(compare_pkg("1.0", "1.0a"), Less);
+        assert_eq!(compare_pkg("1.0b", "1.0a"), Greater);
+        assert_eq!(compare_pkg("1.0.1", "1.0.a"), Greater);
+        assert_eq!(compare_pkg("1.0.a", "1.0.1"), Less);
+        assert_eq!(compare_pkg("6.13", "6.13"), Equal);
+        assert_eq!(compare_pkg("26.1.b", "26.1"), Less);
+        assert_eq!(compare_pkg("1.0.x", "1.0"), Greater);
+        assert_eq!(compare_pkg("x_y", "x_y"), Equal);
+        assert_eq!(compare_pkg("1,x", "1,x"), Equal);
+        let p = PkgVersion::parse("8.3.10_1,2");
+        assert_eq!((p.version.as_str(), p.revision, p.epoch), ("8.3.10", 1, 2));
+    }
+
+    #[test]
+    fn debian_ordering() {
+        assert_eq!(compare_debian("1.0~rc1", "1.0"), Less);
+        assert_eq!(compare_debian("1:1.0", "2.0"), Greater);
+        assert_eq!(compare_debian("12.0.0-1ubuntu2.1", "12.0.0-1ubuntu2"), Greater);
+        assert_eq!(compare_debian("3.5.0-1ubuntu2", "3.5.0-1ubuntu10"), Less);
+        assert_eq!(compare_debian("1.0a", "1.0+"), Less);
+        assert_eq!(compare_debian("1.00", "1.0"), Equal);
+        assert_eq!(compare_debian("7.0.0-14.14", "7.0.0-14.14"), Equal);
+        assert_eq!(compare_debian("2.0", "10.0"), Less);
+        assert_eq!(compare_debian("1.0.1", "1.0"), Greater);
+        assert_eq!(compare_debian("1.0", "1.0.1"), Less);
+    }
+
+    #[test]
+    fn semver_and_dispatch() {
+        assert_eq!(compare(VersionScheme::Semver, "v1.2.3", "1.10.0").unwrap(), Less);
+        assert!(compare(VersionScheme::Semver, "1.2", "1.0.0").is_err());
+        assert!(compare(VersionScheme::Semver, "1.2.0", "x").is_err());
+        assert_eq!(compare(VersionScheme::Pkg, "26.7.1", "26.7_2").unwrap(), Greater);
+        assert_eq!(compare(VersionScheme::Debian, "1", "1").unwrap(), Equal);
+        assert_eq!(opnsense_series("26.7.1_2"), Some((26, 7)));
+        assert_eq!(opnsense_series("27.1"), Some((27, 1)));
+        assert_eq!(opnsense_series("abc"), None);
+    }
+
+    fn record(opn: &str, status: QualificationStatus) -> QualificationRecord {
+        QualificationRecord {
+            opnsense: opn.into(),
+            freebsd: "15.0".into(),
+            squid: "7.1".into(),
+            suricata: "8.0.2".into(),
+            clamav: "1.5.1".into(),
+            c_icap: "0.6.3".into(),
+            guest_bundle: "0.1.0".into(),
+            status,
+        }
+    }
+
+    fn obs(component: &str, installed: &str, available: Option<&str>, policy: CompatPolicy) -> Observation {
+        Observation {
+            component: component.into(),
+            installed: Some(installed.into()),
+            available: available.map(Into::into),
+            source: "test".into(),
+            policy,
+            matrix_component: None,
+        }
+    }
+
+    #[test]
+    fn inventory_entries_and_states() {
+        let matrix = vec![
+            record("26.7.1", QualificationStatus::Qualified),
+            record("26.7.2", QualificationStatus::Candidate),
+            record("26.7.3", QualificationStatus::Incompatible),
+        ];
+        let now = UtcTimestamp(1000);
+        let e = inventory_entry(&obs("opnsense", "26.7.1", Some("26.7.2"), CompatPolicy::Matrix), &matrix, Some(&matrix[0]), now);
+        assert_eq!(e.compatible, Some(true));
+        assert!(e.qualified);
+        assert_eq!(version_state(&e), VersionState::UpdateCompatible);
+        let e = inventory_entry(&obs("opnsense", "26.7.1", Some("26.7.3"), CompatPolicy::Matrix), &matrix, Some(&matrix[0]), now);
+        assert_eq!(e.compatible, Some(false));
+        assert_eq!(version_state(&e), VersionState::UpdateIncompatible);
+        let e = inventory_entry(&obs("opnsense", "26.7.1", None, CompatPolicy::Matrix), &matrix, Some(&matrix[0]), now);
+        assert_eq!(version_state(&e), VersionState::Qualified);
+        let e = inventory_entry(&obs("ubuntu:libvirt0", "12.0", Some("12.1"), CompatPolicy::WithinRelease), &matrix, None, now);
+        assert_eq!(e.compatible, Some(true));
+        assert!(!e.qualified);
+        let e = inventory_entry(&obs("npm:x", "1.0.0", Some("1.1.0"), CompatPolicy::Untracked), &matrix, None, now);
+        assert_eq!(version_state(&e), VersionState::UpdateUnchecked);
+        let e = inventory_entry(&obs("npm:x", "1.0.0", None, CompatPolicy::Untracked), &matrix, None, now);
+        assert_eq!(version_state(&e), VersionState::Installed);
+        let mut o = obs("os-squid", "7.1", Some("7.1"), CompatPolicy::Matrix);
+        o.matrix_component = Some("squid".into());
+        let e = inventory_entry(&o, &matrix, Some(&matrix[0]), now);
+        assert!(e.qualified);
+        assert_eq!(e.compatible, Some(true));
+        let mut o = obs("x", "1", None, CompatPolicy::Untracked);
+        o.installed = None;
+        assert_eq!(version_state(&inventory_entry(&o, &matrix, None, now)), VersionState::NotInstalled);
+        assert_eq!(matrix_compatible(&matrix, "nope", "1"), None);
+        assert_eq!(matrix_compatible(&matrix, "freebsd", "14.3"), Some(false));
+        assert_eq!(matrix_field(&matrix[0], "nope"), None);
+        for c in MATRIX_COMPONENTS {
+            assert!(matrix_field(&matrix[0], c).is_some());
+        }
+    }
+
+    #[test]
+    fn check_failure_keeps_last_success() {
+        let ok = VersionInventoryEntry {
+            component: "opnsense".into(),
+            installed: Some("26.7.1".into()),
+            available: Some("26.7.2".into()),
+            compatible: Some(true),
+            qualified: true,
+            checked_at: UtcTimestamp(10),
+            source: "fw".into(),
+            status: CheckStatus::Ok,
+        };
+        let f1 = record_check_failure(Some(&ok), "opnsense", "fw", "timeout", UtcTimestamp(20));
+        assert_eq!(f1.installed.as_deref(), Some("26.7.1"));
+        assert!(f1.qualified);
+        assert_eq!(version_state(&f1), VersionState::CheckFailed);
+        let f2 = record_check_failure(Some(&f1), "opnsense", "fw", "dns", UtcTimestamp(30));
+        assert_eq!(
+            f2.status,
+            CheckStatus::CheckFailed { error: "dns".into(), last_success: Some(UtcTimestamp(10)) }
+        );
+        let f3 = record_check_failure(None, "x", "s", "e", UtcTimestamp(1));
+        assert_eq!(f3.installed, None);
+        assert!(!f3.qualified);
+    }
+
+    #[test]
+    fn running_qualification_rules() {
+        let r = record("26.7.1", QualificationStatus::Qualified);
+        let pass = GateResult { blocking: vec![], non_blocking: vec![] };
+        assert_eq!(running_qualification(Some(&r), &pass), QualificationStatus::Qualified);
+        assert_eq!(running_qualification(None, &pass), QualificationStatus::Candidate);
+        let low = record("26.7.1", QualificationStatus::Candidate);
+        let fail = GateResult {
+            blocking: vec![crate::advisories::BlockingFinding {
+                component: "guest:none".into(),
+                advisory_id: None,
+                reason: crate::advisories::BlockingReason::NoEvidence,
+                remediation: None,
+            }],
+            non_blocking: vec![],
+        };
+        assert_eq!(running_qualification(Some(&r), &fail), QualificationStatus::FunctionallyVerified);
+        assert_eq!(running_qualification(Some(&low), &fail), QualificationStatus::Candidate);
+    }
+
+    #[test]
+    fn vuxml_unknown_finding_caps_badge() {
+        use crate::advisories::{ComponentEvidence, qualification_gate};
+        use vop_domain::versions::{Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus};
+        let now = UtcTimestamp(86_400_000);
+        let a = Advisory {
+            id: "vuxml-0001".into(),
+            source: AdvisorySource::Vuxml,
+            component: "guest:squid".into(),
+            severity: AdvisorySeverity::Unknown,
+            cvss: None,
+            applicable: Applicability::Applicable,
+            affected_versions: "< 7.1_1".into(),
+            remediation: RemediationStatus::UpdateAvailable,
+            assessed_at: Some(now),
+        };
+        // The shared-domain rule does not block this finding...
+        assert!(!a.blocks_qualification());
+        let comps = [ComponentEvidence {
+            component: "guest:squid".into(),
+            version: "7.1".into(),
+            checked: vec![(AdvisorySource::Vuxml, now)],
+        }];
+        let gate = qualification_gate(&comps, std::slice::from_ref(&a), now, crate::advisories::DEFAULT_MAX_EVIDENCE_AGE_MS);
+        // ...but the crate rule does, and the badge follows the gate.
+        assert!(!gate.passes());
+        let r = record("26.7.1", QualificationStatus::Qualified);
+        assert_ne!(running_qualification(Some(&r), &gate), QualificationStatus::Qualified);
+    }
+}

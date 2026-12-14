@@ -1,0 +1,10 @@
+Listing... Done
+WARNING: apt does not have a stable CLI interface. Use with caution in scripts.
+
+libvirt-daemon-system/resolute-updates 12.0.0-1ubuntu2.1 amd64 [upgradable from: 12.0.0-1ubuntu2]
+libvirt0/resolute-updates 12.0.0-1ubuntu2.1 amd64 [upgradable from: 12.0.0-1ubuntu2]
+linux-image-generic/resolute-updates,resolute-security 7.0.0.48.50 amd64 [upgradable from: 7.0.0.47.49]
+openssl/resolute-security 3.5.3-1ubuntu1.2 amd64 [upgradable from: 3.5.3-1ubuntu1.1]
+qemu-system-x86/resolute-updates 1:10.1.0+ds-5ubuntu2.3 amd64 [upgradable from: 1:10.1.0+ds-5ubuntu2.2]
+tzdata/resolute-updates 2026c-0ubuntu0.26.04 all [upgradable from: 2026a-0ubuntu1]
+code/stable 1.107.0-1765396839 amd64 [upgradable from: 1.106.3-1764110892]

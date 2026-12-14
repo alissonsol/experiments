@@ -1,0 +1,117 @@
+<domain type='kvm' id='3'>
+  <name>vOPNsense</name>
+  <uuid>6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b</uuid>
+  <title>vOPNsense firewall appliance</title>
+  <description>Managed by vOPNsense. Changes outside the vOPNsense controller are overwritten.</description>
+  <metadata>
+    <vop:identity xmlns:vop="urn:vopnsense" id="6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b" install="0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"/>
+  </metadata>
+  <memory unit='KiB'>8388608</memory>
+  <currentMemory unit='KiB'>8388608</currentMemory>
+  <vcpu placement='static'>4</vcpu>
+  <resource>
+    <partition>/machine</partition>
+  </resource>
+  <os>
+    <type arch='x86_64' machine='pc-q35-10.1'>hvm</type>
+    <loader readonly='yes' secure='no' type='pflash' format='raw'>/usr/share/OVMF/OVMF_CODE_4M.fd</loader>
+    <nvram template='/usr/share/OVMF/OVMF_VARS_4M.fd' templateFormat='raw' format='raw'>/srv/vopnsense/vm/nvram.fd</nvram>
+    <boot dev='hd'/>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+  </features>
+  <cpu mode='host-passthrough' check='none' migratable='off'/>
+  <clock offset='utc'/>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <pm>
+    <suspend-to-mem enabled='no'/>
+    <suspend-to-disk enabled='no'/>
+  </pm>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' cache='none' io='native' discard='unmap'/>
+      <source file='/srv/vopnsense/vm/system.qcow2' index='2'/>
+      <backingStore/>
+      <target dev='vda' bus='virtio'/>
+      <alias name='virtio-disk0'/>
+      <address type='pci' domain='0x0000' bus='0x03' slot='0x00' function='0x0'/>
+    </disk>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='raw' cache='none' io='native' discard='unmap'/>
+      <source file='/srv/vopnsense/cache/cache.raw' index='1'/>
+      <backingStore/>
+      <target dev='vdb' bus='virtio'/>
+      <alias name='virtio-disk1'/>
+      <address type='pci' domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+    </disk>
+    <controller type='usb' index='0' model='qemu-xhci' ports='15'>
+      <alias name='usb'/>
+      <address type='pci' domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+    </controller>
+    <controller type='pci' index='0' model='pcie-root'>
+      <alias name='pcie.0'/>
+    </controller>
+    <interface type='bridge'>
+      <mac address='02:00:00:aa:bb:01'/>
+      <source bridge='br-wan'/>
+      <target dev='vop-wan'/>
+      <model type='virtio'/>
+      <driver name='vhost' queues='4'/>
+      <link state='down'/>
+      <alias name='net0'/>
+      <address type='pci' domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+    </interface>
+    <interface type='bridge'>
+      <mac address='52:54:00:12:34:02'/>
+      <source bridge='br-lan'/>
+      <target dev='vop-lan'/>
+      <model type='virtio'/>
+      <driver name='vhost' queues='4'/>
+      <link state='down'/>
+      <alias name='net1'/>
+      <address type='pci' domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+    </interface>
+    <interface type='network'>
+      <mac address='52:54:00:12:34:03'/>
+      <source network='vopnsense-mgmt' portid='9d0c3a1e-55f2-4d7e-b0d2-0f63c1f0a2d4' bridge='vopmgmt0'/>
+      <target dev='vop-mgmt'/>
+      <model type='virtio'/>
+      <driver name='vhost' queues='4'/>
+      <link state='up'/>
+      <alias name='net2'/>
+      <address type='pci' domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+    </interface>
+    <serial type='unix'>
+      <source mode='bind' path='/run/vopnsense/console.sock'/>
+      <target type='isa-serial' port='0'>
+        <model name='isa-serial'/>
+      </target>
+      <alias name='serial0'/>
+    </serial>
+    <console type='unix'>
+      <source mode='bind' path='/run/vopnsense/console.sock'/>
+      <target type='serial' port='0'/>
+      <alias name='serial0'/>
+    </console>
+    <input type='mouse' bus='ps2'>
+      <alias name='input0'/>
+    </input>
+    <input type='keyboard' bus='ps2'>
+      <alias name='input1'/>
+    </input>
+    <watchdog model='i6300esb' action='none'>
+      <alias name='watchdog0'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+    </watchdog>
+    <memballoon model='none'/>
+  </devices>
+  <seclabel type='dynamic' model='apparmor' relabel='yes'>
+    <label>libvirt-6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b</label>
+    <imagelabel>libvirt-6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b</imagelabel>
+  </seclabel>
+</domain>

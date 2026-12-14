@@ -11,6 +11,10 @@ vop_rust_crate(
         "//shared/domain:lib",
         "//shared/contracts:lib",
     ],
+    # The helper refuses world-writable ancestors without the sticky bit; the
+    # hermetic sandbox /tmp is 0777 non-sticky, so run against the host /tmp.
+    itest_tags = ["no-sandbox"],
+    test_tags = ["no-sandbox"],
 )
 
 # Structural target kept for //:skeleton.

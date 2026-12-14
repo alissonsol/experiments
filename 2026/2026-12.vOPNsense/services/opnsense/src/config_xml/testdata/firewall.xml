@@ -1,0 +1,236 @@
+<Alias version="1.0.1">
+  <geoip>
+    <url/>
+  </geoip>
+  <aliases>
+    <alias uuid="1da01fca-5bb9-449c-b2c3-70f39eb4248d">
+      <enabled>1</enabled>
+      <name>vop_enrolled4</name>
+      <type>external</type>
+      <proto/>
+      <counters>0</counters>
+      <content/>
+      <description>vop:enrolled IPv4 clients</description>
+    </alias>
+    <alias uuid="f3691ad6-85ff-4ca6-abb1-a052e9e263c8">
+      <enabled>1</enabled>
+      <name>vop_admin_ports</name>
+      <type>port</type>
+      <proto/>
+      <counters>0</counters>
+      <content>443
+8443</content>
+      <description>vop:admin ports</description>
+    </alias>
+    <alias uuid="ac4a52a6-d833-4744-85bc-b4308e893fc6">
+      <enabled>1</enabled>
+      <name>vop_noinspect</name>
+      <type>host</type>
+      <proto/>
+      <counters>0</counters>
+      <updatefreq>0.0035</updatefreq>
+      <content>bank.example
+203.0.113.0/24</content>
+      <description>vop:no-inspect &amp; &lt;sensitive&gt;</description>
+    </alias>
+  </aliases>
+</Alias>
+<filter>
+  <rule uuid="0b4bce68-3418-427a-8d3f-710f8493a7cf">
+    <type>reject</type>
+    <interface/>
+    <floating>yes</floating>
+    <direction>any</direction>
+    <quick>1</quick>
+    <ipprotocol>inet</ipprotocol>
+    <protocol>tcp</protocol>
+    <source>
+      <address>vop_enrolled4</address>
+    </source>
+    <destination>
+      <any>1</any>
+      <port>80-443</port>
+    </destination>
+    <descr>vop:fail:inspect-down</descr>
+  </rule>
+  <rule uuid="ab000f4f-8aa6-44c2-9771-f270d243c364">
+    <type>pass</type>
+    <interface>lan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet46</ipprotocol>
+    <statetype>keep state</statetype>
+    <protocol>tcp/udp</protocol>
+    <source>
+      <network>lan</network>
+    </source>
+    <destination>
+      <network>(self)</network>
+      <port>53</port>
+    </destination>
+    <descr>vop:infra:dns:lan</descr>
+  </rule>
+  <rule uuid="7c86593e-ebdc-4ea6-9295-c43c70b2916b">
+    <type>block</type>
+    <interface>lan,opt2,opt3</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet46</ipprotocol>
+    <protocol>tcp</protocol>
+    <source>
+      <any>1</any>
+    </source>
+    <destination>
+      <network>(self)</network>
+      <port>vop_admin_ports</port>
+    </destination>
+    <log>1</log>
+    <descr>vop:admin:block</descr>
+  </rule>
+  <rule uuid="e3454961-840a-4344-b5df-78dece5e62d7">
+    <type>block</type>
+    <interface>lan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <ipprotocol>inet</ipprotocol>
+    <protocol>udp</protocol>
+    <source>
+      <address>vop_enrolled4</address>
+    </source>
+    <destination>
+      <any>1</any>
+      <port>443</port>
+    </destination>
+    <descr>vop:quic:block</descr>
+  </rule>
+  <rule uuid="8d067325-a696-484f-a8c9-546c81ab9d5a">
+    <type>pass</type>
+    <interface>opt2</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet</ipprotocol>
+    <statetype>keep state</statetype>
+    <protocol>tcp</protocol>
+    <source>
+      <network>opt2</network>
+    </source>
+    <destination>
+      <address>192.168.1.20</address>
+      <port>631</port>
+    </destination>
+    <descr>vop:exc:printer</descr>
+  </rule>
+  <rule uuid="4b40aafb-fdbe-4670-93c3-6fb0242e0aed">
+    <type>block</type>
+    <interface>opt2</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet46</ipprotocol>
+    <source>
+      <network>opt2</network>
+    </source>
+    <destination>
+      <network>opt2</network>
+      <not>1</not>
+    </destination>
+    <descr>vop:iso:opt2</descr>
+  </rule>
+  <rule uuid="e6eabb92-8ec0-4c09-9390-03f600b9d9ac">
+    <type>pass</type>
+    <interface>wan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet6</ipprotocol>
+    <statetype>keep state</statetype>
+    <protocol>ipv6-icmp</protocol>
+    <source>
+      <any>1</any>
+    </source>
+    <destination>
+      <any>1</any>
+    </destination>
+    <descr>vop:wan:icmp6</descr>
+  </rule>
+  <rule uuid="92168eaf-cfd8-4d80-b427-9bf60949caf1">
+    <type>pass</type>
+    <interface>lan</interface>
+    <floating>yes</floating>
+    <direction>in</direction>
+    <quick>1</quick>
+    <ipprotocol>inet46</ipprotocol>
+    <statetype>keep state</statetype>
+    <source>
+      <network>lan</network>
+    </source>
+    <destination>
+      <any>1</any>
+    </destination>
+    <descr>vop:pass:lan</descr>
+  </rule>
+</filter>
+<nat>
+  <rule uuid="01f80bd0-2e7a-4352-8339-58e2466c1f61">
+    <protocol>tcp</protocol>
+    <interface>wan</interface>
+    <ipprotocol>inet</ipprotocol>
+    <source>
+      <any>1</any>
+    </source>
+    <destination>
+      <network>wanip</network>
+      <port>8080</port>
+    </destination>
+    <target>192.168.1.10</target>
+    <local-port>80</local-port>
+    <associated-rule-id>pass</associated-rule-id>
+    <descr>vop:pf:nas-web</descr>
+  </rule>
+  <rule uuid="d32e51ae-1508-4700-8bf0-837103cdf3cf">
+    <protocol>tcp</protocol>
+    <interface>lan</interface>
+    <ipprotocol>inet</ipprotocol>
+    <source>
+      <address>vop_enrolled4</address>
+    </source>
+    <destination>
+      <address>vop_noinspect</address>
+      <not>1</not>
+      <port>443</port>
+    </destination>
+    <target>127.0.0.1</target>
+    <local-port>3130</local-port>
+    <descr>vop:proxy:https</descr>
+  </rule>
+</nat>
+<outbound>
+  <mode>hybrid</mode>
+  <rule uuid="d2e655fa-034e-4a40-b032-ae4b34ae584b">
+    <interface>wan</interface>
+    <ipprotocol>inet</ipprotocol>
+    <source>
+      <network>192.168.1.0/24</network>
+    </source>
+    <destination>
+      <any>1</any>
+    </destination>
+    <target/>
+    <descr>vop:nat:lan</descr>
+  </rule>
+  <rule uuid="2fca8b91-8400-4d9d-8988-8442da309ee8">
+    <interface>wan</interface>
+    <ipprotocol>inet</ipprotocol>
+    <source>
+      <network>192.168.20.0/24</network>
+    </source>
+    <destination>
+      <any>1</any>
+    </destination>
+    <target/>
+    <descr>vop:nat:opt2</descr>
+  </rule>
+</outbound>

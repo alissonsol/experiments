@@ -1,0 +1,88 @@
+# vOPNsense default no-interception proposal (PRX-005, SEC-004, design 15.6).
+#
+# This is a *proposal*. Before broad interception is enabled the operator
+# reviews, edits and approves it in Configuration > Inspection; the approved
+# copy is owned by the operator and stored in the desired configuration.
+# Domain entries match the domain and all of its subdomains (SNI splice for
+# the explicit proxy; resolved addresses for transparent interception, which
+# is approximate when a CDN shares addresses). CIDR entries match addresses.
+# Excluded flows are reported as "approved flow exclusion".
+
+version = "2026.12.1"
+
+[[categories]]
+category = "banking_finance"
+title = "Banking and finance"
+description = "Online banking, payment and brokerage sites. Add your own banks; the entries below are common examples."
+entries = [
+  { domain = "paypal.com", reason = "payment provider" },
+  { domain = "stripe.com", reason = "payment provider" },
+  { domain = "wise.com", reason = "money transfer" },
+  { domain = "revolut.com", reason = "banking" },
+  { domain = "americanexpress.com", reason = "card issuer" },
+  { domain = "visa.com", reason = "card network (3-D Secure)" },
+  { domain = "mastercard.com", reason = "card network (3-D Secure)" },
+]
+
+[[categories]]
+category = "healthcare"
+title = "Healthcare"
+description = "Patient portals and health records. Add your providers' portals."
+entries = [
+  { domain = "mychart.com", reason = "patient portal" },
+  { domain = "healthvault.com", reason = "health records" },
+]
+
+[[categories]]
+category = "government_id"
+title = "Government identity"
+description = "Government identity and tax services. Add your country's services."
+entries = [
+  { domain = "login.gov", reason = "government identity" },
+  { domain = "id.me", reason = "identity verification" },
+  { domain = "irs.gov", reason = "tax authority" },
+]
+
+[[categories]]
+category = "password_managers"
+title = "Password managers"
+description = "Password vault synchronization; end-to-end protected and frequently pinned."
+entries = [
+  { domain = "1password.com", reason = "password manager" },
+  { domain = "1password.eu", reason = "password manager" },
+  { domain = "bitwarden.com", reason = "password manager" },
+  { domain = "bitwarden.eu", reason = "password manager" },
+  { domain = "lastpass.com", reason = "password manager" },
+  { domain = "dashlane.com", reason = "password manager" },
+  { domain = "keepersecurity.com", reason = "password manager" },
+]
+
+[[categories]]
+category = "os_updates"
+title = "OS update channels that pin certificates"
+description = "Operating system update and activation channels that reject substituted certificates."
+entries = [
+  { domain = "windowsupdate.com", reason = "Windows Update" },
+  { domain = "update.microsoft.com", reason = "Windows Update" },
+  { domain = "delivery.mp.microsoft.com", reason = "Windows Update delivery" },
+  { domain = "swscan.apple.com", reason = "Apple software update" },
+  { domain = "mesu.apple.com", reason = "Apple software update" },
+  { domain = "gdmf.apple.com", reason = "Apple device management updates" },
+]
+
+[[categories]]
+category = "pinned_apps"
+title = "Pinned or mutual-TLS applications"
+description = "Applications that pin certificates or use client certificates and break under inspection."
+entries = [
+  { domain = "push.apple.com", reason = "Apple push notifications (pinned)" },
+  { cidr = "17.0.0.0/8", reason = "Apple services address block (push, iCloud)" },
+  { domain = "manage.microsoft.com", reason = "Microsoft Intune (mTLS)" },
+  { domain = "play.googleapis.com", reason = "Google Play services" },
+  { domain = "android.clients.google.com", reason = "Google Play services" },
+  { domain = "dropbox.com", reason = "Dropbox client (pinned)" },
+  { domain = "dropboxapi.com", reason = "Dropbox client (pinned)" },
+  { domain = "signal.org", reason = "Signal (pinned)" },
+  { domain = "whatsapp.net", reason = "WhatsApp (pinned)" },
+  { domain = "whatsapp.com", reason = "WhatsApp (pinned)" },
+]

@@ -1,0 +1,113 @@
+qemu-system-x86:
+  Installed: (none)
+  Candidate: 1:10.2.1+ds-1ubuntu3.4
+  Version table:
+     1:10.2.1+ds-1ubuntu3.4 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+        500 http://security.ubuntu.com/ubuntu resolute-security/main amd64 Packages
+     1:10.2.1+ds-1ubuntu3 500
+        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages
+qemu-utils:
+  Installed: 1:10.2.1+ds-1ubuntu3.2
+  Candidate: 1:10.2.1+ds-1ubuntu3.4
+  Version table:
+     1:10.2.1+ds-1ubuntu3.4 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+ *** 1:10.2.1+ds-1ubuntu3.2 100
+        100 /var/lib/dpkg/status
+libvirt-daemon-system:
+  Installed: 12.0.0-1ubuntu5.7
+  Candidate: 12.0.0-1ubuntu5.7
+  Version table:
+ *** 12.0.0-1ubuntu5.7 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+        100 /var/lib/dpkg/status
+libvirt-clients:
+  Installed: 12.0.0-1ubuntu5.7
+  Candidate: 12.0.0-1ubuntu5.7
+  Version table:
+ *** 12.0.0-1ubuntu5.7 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+        100 /var/lib/dpkg/status
+ovmf:
+  Installed: (none)
+  Candidate: 2025.11-3ubuntu7.4
+  Version table:
+     2025.11-3ubuntu7.4 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+nftables:
+  Installed: 1.1.6-1
+  Candidate: 1.1.6-1
+  Version table:
+ *** 1.1.6-1 500
+        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages
+        100 /var/lib/dpkg/status
+dnsmasq-base:
+  Installed: 2.92-1ubuntu0.5
+  Candidate: 2.92-1ubuntu0.5
+  Version table:
+ *** 2.92-1ubuntu0.5 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+        100 /var/lib/dpkg/status
+ppp:
+  Installed: 2.5.2-1+1.2
+  Candidate: 2.5.2-1+1.2
+  Version table:
+ *** 2.5.2-1+1.2 500
+        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages
+        100 /var/lib/dpkg/status
+systemd:
+  Installed: 259.9-0ubuntu0.1
+  Candidate: 259.9-0ubuntu0.1
+  Version table:
+ *** 259.9-0ubuntu0.1 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+        100 /var/lib/dpkg/status
+iproute2:
+  Installed: 6.19.0-1ubuntu1.1
+  Candidate: 6.19.0-1ubuntu1.1
+  Version table:
+ *** 6.19.0-1ubuntu1.1 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+        100 /var/lib/dpkg/status
+ethtool:
+  Installed: 1:6.19-1
+  Candidate: 1:6.19-1
+  Version table:
+ *** 1:6.19-1 500
+        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages
+        100 /var/lib/dpkg/status
+bridge-utils:
+  Installed: (none)
+  Candidate: 1.7.1-4ubuntu3
+  Version table:
+     1.7.1-4ubuntu3 500
+        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages
+zstd:
+  Installed: 1.5.7+dfsg-3
+  Candidate: 1.5.7+dfsg-3ubuntu0.1
+  Version table:
+     1.5.7+dfsg-3ubuntu0.1 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+        500 http://security.ubuntu.com/ubuntu resolute-security/main amd64 Packages
+ *** 1.5.7+dfsg-3 500
+        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages
+        100 /var/lib/dpkg/status
+ca-certificates:
+  Installed: 20261130ubuntu0.26.04.1
+  Candidate: 20261130ubuntu0.26.04.1
+  Version table:
+ *** 20261130ubuntu0.26.04.1 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+        100 /var/lib/dpkg/status
+libwebkit2gtk-4.1-0:
+  Installed: (none)
+  Candidate: (none)
+  Version table:
+polkitd:
+  Installed: 127-2ubuntu1.1
+  Candidate: 127-2ubuntu1.1
+  Version table:
+ *** 127-2ubuntu1.1 500
+        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages
+        100 /var/lib/dpkg/status

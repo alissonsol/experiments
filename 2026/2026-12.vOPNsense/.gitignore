@@ -35,3 +35,13 @@
 node_modules/
 /coverage/
 /ui/native/gen/
+
+# Exceptions: public release keys and throwaway test-only fixtures
+# (generated for tests, never used outside them).
+!/packaging/opnsense/opnsense-release-keys.pem
+!/services/certificates/src/testdata/test-rsa-*.pkcs8.pem
+!/services/opnsense/guestd/tests/fixtures/certs/*.pem
+!/services/opnsense/guestd/tests/fixtures/certs/*.key
+!/services/cache/tests/samples/*.log
+!/services/filtering/tests/fixtures/**/*.log
+!/bazel/tests/testdata/modes/bin/

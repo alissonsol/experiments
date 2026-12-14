@@ -1,0 +1,2 @@
+# abuse.ch URLhaus (sample)
+alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"URLhaus Known malware download URL detected (1234567)"; flow:established,to_server; http.uri; content:"/bins/x86"; http.host; content:"malware.example"; classtype:trojan-activity; reference:url, urlhaus.abuse.ch/url/1234567/; sid:3123456; rev:1;)

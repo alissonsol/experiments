@@ -193,18 +193,22 @@ def vop_rust_test(
         version = VOP_VERSION,
         deps = deps + all_crate_deps(normal = True, normal_dev = True),
         proc_macro_deps = proc_macro_deps + all_crate_deps(proc_macro = True, proc_macro_dev = True),
-        compile_data = compile_data + _crate_files() + VOP_COMMON_COMPILE_DATA,
-        data = data + _crate_files() + native.glob(
-            ["tests/**", "fixtures/**", "testdata/**"],
-            exclude = ["**/*.rs"],
-            allow_empty = True,
-        ) + VOP_COMMON_TEST_DATA,
+        compile_data = compile_data + _crate_files() + _test_files() + VOP_COMMON_COMPILE_DATA + ["//tests:fixtures"],
+        data = data + _crate_files() + _test_files() + VOP_COMMON_TEST_DATA,
         env = VOP_TEST_ENV | env,
         rustc_env = _pkg_env(package_name) | _test_manifest_dir() | rustc_env,
         rustc_flags = VOP_RUSTC_FLAGS + rustc_flags,
         crate_features = crate_features,
         tags = tags,
         **(extra | kwargs)
+    )
+
+def _test_files():
+    """Non-Rust test inputs (include_str! at compile time or read at run time)."""
+    return native.glob(
+        ["tests/**", "fixtures/**", "testdata/**"],
+        exclude = ["**/*.rs", "BUILD.bazel"],
+        allow_empty = True,
     )
 
 def _bin_roots():

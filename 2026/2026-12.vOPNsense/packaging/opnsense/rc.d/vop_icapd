@@ -1,0 +1,109 @@
+#!/bin/sh
+#
+# Requirements: SEC-003, AV-003, AV-004, AV-005
+#
+# vop-icapd: vOPNsense ICAP service (oversize, quarantine, payload IDS/IPS,
+# probe responder). Runs as the dedicated user "vopicap" (primary group
+# squid, supplementary group vopicap; both created by the precmd when
+# missing) under daemon(8) supervision (restart after 5 s on exit).
+#
+# PROVIDE: vop_icapd
+# REQUIRE: NETWORKING syslogd vop_payload_suricata
+# BEFORE: squid
+# KEYWORD: shutdown
+#
+# rc.conf variables:
+#   vop_icapd_enable  (bool)  YES to start (default NO)
+#   vop_icapd_config  (path)  default /usr/local/vopnsense/etc/icapd.toml
+#   vop_icapd_user    (str)   default vopicap
+#   vop_icapd_args    (str)   extra arguments after "run" (default empty;
+#                             not _flags, which rc.subr would put before
+#                             the daemon(8) options)
+
+. /etc/rc.subr
+
+name="vop_icapd"
+rcvar="vop_icapd_enable"
+
+load_rc_config "$name"
+
+: "${vop_icapd_enable:=NO}"
+: "${vop_icapd_config:=/usr/local/vopnsense/etc/icapd.toml}"
+: "${vop_icapd_user:=vopicap}"
+: "${vop_icapd_args:=}"
+
+vop_icapd_bin="/usr/local/vopnsense/bin/vop-icapd"
+pidfile="/var/run/${name}.pid"
+vop_icapd_child_pidfile="/var/run/vopnsense/${name}.child.pid"
+procname="/usr/sbin/daemon"
+command="/usr/sbin/daemon"
+command_args="-r -R 5 -S -T vop-icapd -u ${vop_icapd_user} -P ${pidfile} -p ${vop_icapd_child_pidfile} ${vop_icapd_bin} --config ${vop_icapd_config} run ${vop_icapd_args}"
+required_files="${vop_icapd_config}"
+start_precmd="vop_icapd_precmd"
+extra_commands="configtest"
+configtest_cmd="vop_icapd_configtest"
+
+# Shared directory layout (identical in vop_guestd and vop_icapd, so the
+# two scripts never fight over modes). vop-icapd runs as user vopicap
+# (primary group squid, supplementary group vopicap) and creates its
+# verdict database (+ SQLite journal), verdict versions, event log (+
+# rotations) and Unix sockets directly in these directories, so they are
+# group-writable for the dedicated group vopicap (no other member) and
+# sticky, so vopicap can never remove or rename the root-owned files of
+# vop-guestd. Others may traverse: Squid's ACL helper reads
+# /var/run/vopnsense/acl-tables.json. vop-guestd keeps its own state and
+# logs in the root-only subdirectories guestd/ (never in the shared
+# directories themselves, apart from the two files it publishes to
+# /var/run/vopnsense with exclusive temporary files and rename).
+vop_ensure_icapd_group()
+{
+	if ! pw groupshow vopicap >/dev/null 2>&1; then
+		pw groupadd vopicap || err 1 "cannot create group vopicap"
+	fi
+}
+
+vop_ensure_icapd_user()
+{
+	_user="$1"
+	vop_ensure_icapd_group
+	if ! id "${_user}" >/dev/null 2>&1; then
+		pw groupshow squid >/dev/null 2>&1 || err 1 "group squid does not exist (install Squid first)"
+		pw useradd "${_user}" -g squid -G vopicap -d /nonexistent -s /usr/sbin/nologin \
+		    -c "vOPNsense ICAP service" || err 1 "cannot create user ${_user}"
+	elif ! id -Gn "${_user}" | tr ' ' '\n' | grep -qx vopicap; then
+		pw groupmod vopicap -m "${_user}" || err 1 "cannot add ${_user} to group vopicap"
+	fi
+}
+
+vop_install_dirs()
+{
+	install -d -m 1775 -o root -g vopicap /var/db/vopnsense /var/log/vopnsense /var/run/vopnsense
+	chown root:vopicap /var/db/vopnsense /var/log/vopnsense /var/run/vopnsense
+	chmod 1775 /var/db/vopnsense /var/log/vopnsense /var/run/vopnsense
+	# Root-only subdirectories inside vopicap-writable parents: never
+	# follow something icapd may have planted under these names.
+	for _d in /var/db/vopnsense/guestd /var/log/vopnsense/guestd; do
+		if [ -L "${_d}" ] || { [ -e "${_d}" ] && [ ! -d "${_d}" ]; }; then
+			rm -f "${_d}"
+		fi
+		install -d -m 0700 -o root -g wheel "${_d}"
+	done
+}
+
+vop_icapd_precmd()
+{
+	if [ ! -x "${vop_icapd_bin}" ]; then
+		err 1 "${vop_icapd_bin} is missing or not executable"
+	fi
+	vop_ensure_icapd_user "${vop_icapd_user}"
+	vop_install_dirs
+	install -d -m 0750 -o "${vop_icapd_user}" -g squid /var/db/vopnsense/quarantine
+	vop_icapd_configtest
+}
+
+vop_icapd_configtest()
+{
+	"${vop_icapd_bin}" --config "${vop_icapd_config}" check-config
+}
+
+run_rc_command "$1"

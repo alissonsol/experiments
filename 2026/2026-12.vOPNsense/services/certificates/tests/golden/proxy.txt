@@ -1,0 +1,4 @@
+# vOPNsense explicit proxy (optional; transparent interception needs no setting)
+host=192.168.1.1
+port=3128
+proxy=192.168.1.1:3128
