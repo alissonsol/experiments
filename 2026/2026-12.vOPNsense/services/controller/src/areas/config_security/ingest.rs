@@ -69,6 +69,11 @@ pub trait Forward: Send + Sync {
     fn ndp(&self, entries: &[NdpObservation]);
     /// One enrollment page download.
     fn enroll_download(&self);
+    /// A raw Squid line that may report a client TLS trust failure
+    /// (PRX-007): every `cache.log` line, and the access-log lines that
+    /// produced no proxy transaction (CONNECT setup and the like; the
+    /// others reach the proxy area as transactions on the bus).
+    fn squid_line(&self, _source: StreamSource, _line: &str, _at: vop_domain::UtcTimestamp) {}
 }
 
 /// Ingestion counters.
@@ -131,6 +136,16 @@ pub fn event_context(inv: Option<&Inventory>, clients: &BTreeMap<ClientId, Vec<I
                 },
             );
         }
+    }
+    c
+}
+
+/// Adds the pf rule labels of the applied render (filterlog `tracker` →
+/// `vop:` description) to `c`, so firewall events carry the rule's
+/// description and fail-closed blocks are counted (FLT-002).
+pub fn with_pf_labels(mut c: StaticContext, labels: &BTreeMap<String, String>) -> StaticContext {
+    for (tracker, descr) in labels {
+        c = c.with_pf_rule(tracker.clone(), descr.clone());
     }
     c
 }
@@ -307,10 +322,19 @@ impl Ingestor {
                         self.bump(|c| c.proxy_transactions += 1);
                         self.bus.publish(DomainEvent::ProxyTx(tx.clone()));
                         out.push(TelemetryRecord::Proxy(tx));
+                    } else if let Some(f) = &self.forward {
+                        self.bump(|c| c.forwarded += 1);
+                        f.squid_line(rec.source, &rec.payload, self.clock.now());
                     }
                 }
                 Err(e) => self.parse_error(rec, &e),
             },
+            StreamSource::SquidCache => {
+                if let Some(f) = &self.forward {
+                    self.bump(|c| c.forwarded += 1);
+                    f.squid_line(rec.source, &rec.payload, self.clock.now());
+                }
+            }
             StreamSource::Icapd => match IcapdEvent::parse_line(&rec.payload) {
                 Ok(ev) => {
                     match &ev {
@@ -349,7 +373,6 @@ impl Ingestor {
                 }
             }
             StreamSource::SquidStore
-            | StreamSource::SquidCache
             | StreamSource::Clamd
             | StreamSource::DhcpLeases => {}
         }

@@ -883,3 +883,22 @@ async fn automatic_rule_and_signature_status_is_recorded() {
         .expect("release");
     assert_eq!(rel.installed.as_deref(), Some("20261201T000000Z-aaaa"));
 }
+
+#[test]
+fn ids_rule_updates_are_detected_by_version() {
+    let entry = |v: Option<&str>| VersionInventoryEntry {
+        component: "ids-rules".to_owned(),
+        installed: v.map(str::to_owned),
+        available: None,
+        compatible: None,
+        qualified: false,
+        checked_at: UtcTimestamp::from_millis(0),
+        source: "ids:rules".to_owned(),
+        status: vop_domain::versions::CheckStatus::Ok,
+    };
+    assert!(ids_rules_changed(&[], &[entry(Some("1"))]));
+    assert!(ids_rules_changed(&[entry(Some("1"))], &[entry(Some("2"))]));
+    assert!(!ids_rules_changed(&[entry(Some("2"))], &[entry(Some("2"))]));
+    assert!(!ids_rules_changed(&[entry(Some("2"))], &[entry(None)]));
+    assert!(!ids_rules_changed(&[], &[]));
+}

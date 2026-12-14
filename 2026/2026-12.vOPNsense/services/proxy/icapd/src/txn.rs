@@ -496,10 +496,9 @@ mod tests {
 
     /// The header set of the shipped proxy include: if the include and
     /// icapd drift apart (a renamed header, a new format code), this fails.
-    /// The include renders neither `X-Vop-Client-Port` nor
-    /// `X-Vop-Local-Port` yet (open in vop-proxy); the id is then not
-    /// trusted, but the replay still uses the real client port and the
-    /// treatment follows `X-Vop-Orig-Dst`.
+    /// The include renders `X-Vop-Client-Port` and `X-Vop-Local-Port`
+    /// unconditionally, so the MasterXaction id is trusted and the
+    /// treatment follows the listening port.
     #[test]
     fn proxy_include_header_set_end_to_end() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging/opnsense/templates/squid/50-vopnsense.conf.tera");
@@ -513,6 +512,8 @@ mod tests {
         };
         assert!(template.contains("icap_send_client_ip on"));
         let sends_port = template.contains("adaptation_meta X-Vop-Client-Port \"%>p\"");
+        assert!(sends_port, "the include must send X-Vop-Client-Port");
+        assert!(template.contains("adaptation_meta X-Vop-Local-Port \"%lp\""), "the include must send X-Vop-Local-Port");
         for transparent in [false, true] {
             let lines = template_headers(&template, transparent);
             let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -530,12 +531,9 @@ mod tests {
             // REQMOD and RESPMOD of the exchange correlate.
             assert_eq!(TxnContext::from_icap(&icap(&refs), &req(""), 3128).txid, c.txid);
         }
-        // The full header set (once vop-proxy renders it) is trusted.
-        let mut full = template_headers(&template, false);
-        if !sends_port {
-            full.push("X-Vop-Client-Port: 51234".into());
-        }
-        full.push("X-Vop-Local-Port: 3128".into());
+        // The full header set is trusted.
+        let full = template_headers(&template, false);
+        assert!(full.iter().any(|h| h == "X-Vop-Local-Port: 3128"), "{full:?}");
         let refs: Vec<&str> = full.iter().map(String::as_str).collect();
         let c = TxnContext::from_icap(&icap(&refs), &req(""), 3128);
         assert_eq!((c.txid.as_str(), c.txid_source), ("192.168.1.10-51234-77", TxidSource::MasterXaction));

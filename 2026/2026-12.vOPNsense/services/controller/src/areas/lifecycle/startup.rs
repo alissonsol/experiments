@@ -191,9 +191,10 @@ pub async fn run(ctx: AppState) {
     }
     match ctx.areas.lifecycle.limiter(&ctx).requires_intervention() {
         Ok(true) => {
-            ctx.state.set_unrecoverable(Some(
-                "the VM restart limit was reached; restart the VM to continue (VM-005)".into(),
-            ));
+            ctx.areas.lifecycle.set_startup_error(
+                &ctx,
+                Some("the VM restart limit was reached; restart the VM to continue (VM-005)".into()),
+            );
             ctx.state.set_phase(LifecyclePhase::Starting, None);
             return;
         }
@@ -208,7 +209,7 @@ pub async fn run(ctx: AppState) {
             let why = format!("startup failed: {e}");
             ctx.state
                 .raise_alarm(STARTUP_ALARM, AlarmSeverity::Critical, Component::Controller, &why);
-            ctx.state.set_unrecoverable(Some(why));
+            ctx.areas.lifecycle.set_startup_error(&ctx, Some(why));
             ctx.state.set_phase(LifecyclePhase::Starting, None);
         }
     };

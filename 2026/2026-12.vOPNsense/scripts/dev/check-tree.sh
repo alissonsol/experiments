@@ -58,6 +58,8 @@ required=(
   'packaging/libexec/vopnsense-install'
   'packaging/opnsense/README.md'
   'packaging/systemd/README.md'
+  'packaging/systemd/vopnsense-mgmt-guard.nft'
+  'packaging/systemd/vopnsense-mgmt-guard.service'
   'packaging/systemd/vopnsense-privileged.service'
   'packaging/systemd/vopnsense-privileged.socket'
   'packaging/systemd/vopnsensed.service'

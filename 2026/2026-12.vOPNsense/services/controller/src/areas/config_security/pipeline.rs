@@ -417,6 +417,16 @@ impl ApplyPipeline for VopPipeline {
 /// changed. Empty when no revision was applied yet: the next apply
 /// carries the policy.
 pub async fn refresh_steps(ctx: &AppContext, actor: Option<&Actor>) -> Result<Vec<Box<dyn OpStep>>, ApiError> {
+    scoped_refresh_steps(ctx, actor, Scope::Ids).await
+}
+
+/// Steps re-delivering the `scope` part of the applied revision rendered
+/// with the current facts (empty before the first apply).
+pub async fn scoped_refresh_steps(
+    ctx: &AppContext,
+    actor: Option<&Actor>,
+    scope: Scope,
+) -> Result<Vec<Box<dyn OpStep>>, ApiError> {
     let Some((rev, cfg, _)) = ctx.config_txn.applied()? else {
         return Ok(Vec::new());
     };
@@ -437,9 +447,12 @@ pub async fn refresh_steps(ctx: &AppContext, actor: Option<&Actor>) -> Result<Ve
             applied_record,
             target: Some(target),
             previous: None,
-            previous_error: Some("an IDS policy push has no previous IDS policy to restore".to_owned()),
+            previous_error: Some(match scope {
+                Scope::Proxy => "a proxy refresh has no previous proxy section to restore".to_owned(),
+                _ => "an IDS policy push has no previous IDS policy to restore".to_owned(),
+            }),
         },
-        Scope::Ids,
+        scope,
     ));
     Ok(vec![
         Box::new(GuestConfig { run: run.clone() }),
@@ -457,15 +470,25 @@ pub enum Scope {
     All,
     /// The `OPNsense/IDS` section and the IDS files only.
     Ids,
+    /// The `OPNsense/proxy` section only (the signing CA `refid` changed).
+    Proxy,
 }
 
 impl Scope {
     fn section(self, xpath: &str) -> bool {
-        self == Scope::All || xpath == render::IDS_XPATH
+        match self {
+            Scope::All => true,
+            Scope::Ids => xpath == render::IDS_XPATH,
+            Scope::Proxy => xpath == render::PROXY_XPATH,
+        }
     }
 
     fn file(self, target: &str) -> bool {
-        self == Scope::All || render::IDS_FILE_TARGETS.iter().any(|t| t.as_str() == target)
+        match self {
+            Scope::All => true,
+            Scope::Ids => render::IDS_FILE_TARGETS.iter().any(|t| t.as_str() == target),
+            Scope::Proxy => false,
+        }
     }
 }
 
@@ -586,7 +609,7 @@ impl Run {
         let merge = |base: Option<&BTreeMap<String, String>>, target: BTreeMap<String, String>, keep: &dyn Fn(&str) -> bool| {
             let mut out: BTreeMap<String, String> = match self.scope {
                 Scope::All => BTreeMap::new(),
-                Scope::Ids => base.map(|b| scoped(b, |k| !keep(k))).unwrap_or_default(),
+                Scope::Ids | Scope::Proxy => base.map(|b| scoped(b, |k| !keep(k))).unwrap_or_default(),
             };
             out.extend(scoped(&target, keep));
             out
@@ -594,7 +617,7 @@ impl Run {
         let sections = merge(rec.map(|r| &r.section_digests), t.section_digests(), &|k| self.scope.section(k));
         let files = merge(rec.map(|r| &r.file_digests), t.file_digests(), &|k| self.scope.file(k));
         let extra = match (self.scope, rec) {
-            (Scope::Ids, Some(r)) => r.extra.clone(),
+            (Scope::Ids | Scope::Proxy, Some(r)) => r.extra.clone(),
             _ => t.sections.extra_fingerprint(),
         };
         Ok(RenderRecord {
@@ -605,6 +628,10 @@ impl Run {
             files_digest: render::digest_of_map(&files),
             section_digests: sections,
             file_digests: files,
+            pf_labels: match (self.scope, rec) {
+                (Scope::Ids | Scope::Proxy, Some(r)) => r.pf_labels.clone(),
+                _ => records::pf_labels(&t.rules),
+            },
         })
     }
 }
@@ -964,9 +991,12 @@ fn required_services(t: &Rendered, scope: Scope) -> Vec<GuestServiceName> {
     let mut required = Vec::new();
     if scope == Scope::All {
         required.extend([GuestServiceName::Unbound, GuestServiceName::Dhcp]);
-        if t.sections.get("OPNsense/proxy").is_some() {
-            required.push(GuestServiceName::Squid);
-        }
+    }
+    if scope != Scope::Ids && t.sections.get(render::PROXY_XPATH).is_some() {
+        required.push(GuestServiceName::Squid);
+    }
+    if scope == Scope::Proxy {
+        return required;
     }
     if t.sections.get(render::IDS_XPATH).is_some() {
         required.push(GuestServiceName::SuricataNetwork);

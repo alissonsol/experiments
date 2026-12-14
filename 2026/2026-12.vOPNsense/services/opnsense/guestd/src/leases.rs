@@ -27,8 +27,10 @@ use vop_domain::config::Reservation;
 use vop_domain::network::MacAddr;
 use vop_domain::units::UtcTimestamp;
 
-/// Expiry used for infinite leases (9999-12-31T23:59:59Z).
-pub const NEVER: UtcTimestamp = UtcTimestamp(253_402_300_799_000);
+/// Expiry used for infinite leases (9999-12-31T23:59:59Z): the contract's
+/// [`vop_contracts::guest::LEASE_NEVER_EXPIRES`], shared with the
+/// privileged helper's fallback lease export.
+pub const NEVER: UtcTimestamp = vop_contracts::guest::LEASE_NEVER_EXPIRES;
 
 /// Maps an address to a network name.
 pub type NetworkOf<'a> = &'a dyn Fn(IpAddr) -> String;
@@ -765,6 +767,7 @@ duid 00:01:00:01:2c:00:00:00:02:00:00:00:00:fe\n\
         assert_eq!(parse_isc_date("never;"), Some(NEVER));
         assert_eq!(parse_isc_date("epoch 1765612800; # x"), Some(UtcTimestamp::from_secs(1_765_612_800)));
         assert_eq!(format_isc_date(NEVER), "never");
+        assert_eq!(NEVER.as_millis(), 253_402_300_799_000, "9999-12-31T23:59:59Z");
         for bad in ["4 2026/13/01 00:00:00", "4 2026/12/01", "x", "4 2026/12/01 1:2"] {
             assert!(parse_isc_date(bad).is_none(), "{bad}");
         }

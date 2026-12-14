@@ -1,8 +1,13 @@
 //! Requirements: CFG-001, CFG-002, GUI-001
 //!
-//! Typed-confirmation phrases checked by the controller. They must stay
-//! identical to `ui/shared/src/confirmations.ts` (`CONFIRM`), which both
-//! GUIs send as `confirmation` in API requests.
+//! Typed-confirmation phrases checked by the controller. The source of
+//! truth is `vop_contracts::confirm` (exported to the GUIs as
+//! `CONFIRMATION_PHRASES`): the phrases the controller checks are spelled
+//! out here so the contract's drift test can read them, and a unit test
+//! pins every one to the contract constant. Graceful VM stop and restart
+//! take no typed phrase (design 10.3); a forced stop takes [`FORCE_STOP`].
+
+pub use vop_contracts::confirm::{ALL, APPLY_DISRUPTIVE_UPDATES, RESTORE_CA_CHANGE, matches};
 
 /// Applying a disruptive configuration plan.
 pub const APPLY: &str = "APPLY";
@@ -25,42 +30,29 @@ pub const UPDATE: &str = "UPDATE";
 /// Switching the failure policy to fail-open.
 pub const FAIL_OPEN: &str = "FAIL OPEN";
 
-/// True when `typed` (trimmed) equals `phrase`.
-pub fn matches(typed: Option<&str>, phrase: &str) -> bool {
-    typed.map(str::trim) == Some(phrase)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vop_contracts::confirm as c;
 
     #[test]
-    fn phrases_match_the_gui_table() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../ui/shared/src/confirmations.ts"
-        );
-        let ts = std::fs::read_to_string(path).unwrap_or_default();
-        if ts.is_empty() {
-            eprintln!("skipping GUI phrase cross-check: {path} not available");
-        }
-        for p in [
-            APPLY,
-            APPROVE,
-            ACTIVATE,
-            PURGE,
-            FORCE_STOP,
-            RESTORE,
-            DEACTIVATE,
-            COMPROMISED,
-            UPDATE,
-            FAIL_OPEN,
+    fn phrases_are_the_contract_phrases() {
+        for (local, contract) in [
+            (APPLY, c::APPLY),
+            (APPROVE, c::APPROVE),
+            (ACTIVATE, c::ACTIVATE),
+            (PURGE, c::PURGE),
+            (FORCE_STOP, c::FORCE_STOP),
+            (RESTORE, c::RESTORE),
+            (DEACTIVATE, c::DEACTIVATE),
+            (COMPROMISED, c::COMPROMISED),
+            (UPDATE, c::UPDATE),
+            (FAIL_OPEN, c::FAIL_OPEN),
         ] {
-            assert!(
-                ts.is_empty() || ts.contains(&format!("'{p}'")),
-                "{p} missing from confirmations.ts"
-            );
+            assert_eq!(local, contract);
         }
+        assert!(ALL.iter().any(|(_, p)| *p == RESTORE_CA_CHANGE));
+        assert!(ALL.iter().any(|(_, p)| *p == APPLY_DISRUPTIVE_UPDATES));
         assert!(matches(Some(" APPLY "), APPLY));
         assert!(!matches(Some("apply"), APPLY));
         assert!(!matches(None, APPLY));

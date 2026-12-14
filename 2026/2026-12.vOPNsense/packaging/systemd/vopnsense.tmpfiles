@@ -13,7 +13,15 @@ d     /var/lib/vopnsense                     0755 root      vopnsense       -
 d     /var/lib/vopnsense/privileged          0700 root      root            -
 d     /var/lib/vopnsense/staged-releases     0750 vopnsense vopnsense       -
 # Sockets: api.sock (vopnsense:vopnsense-admin 0660), privileged.sock
-# (root:vopnsense 0660), controller.lock. Operators may traverse.
+# (root:vopnsense 0660), controller.lock and the VM serial console
+# console.sock. Operators may traverse. Created here, not by
+# RuntimeDirectory= of vopnsensed.service: privileged.sock (PID 1, socket
+# unit) and console.sock (libvirt) live here too and must outlive controller
+# restarts. console.sock is created by virtqemud (root) and handed to QEMU as
+# a file descriptor; libvirt sets it to 0664 and, with dynamic_ownership,
+# chowns it to the QEMU user:group (Ubuntu: libvirt-qemu:kvm). The controller
+# connects through its membership in "kvm" (vopnsense.sysusers;
+# vopnsense-install adds a different qemu.conf group if one is configured).
 d     /run/vopnsense                         0750 vopnsense vopnsense-admin -
 # Installed releases (InstallRelease; /opt/vopnsense/current -> releases/<id>).
 d     /opt/vopnsense                         0755 root      root            -

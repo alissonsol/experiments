@@ -4,6 +4,15 @@
 //! `vop_contracts::guest`). Every request body is validated with the
 //! contract's own validation before it is sent.
 //!
+//! Besides the core endpoints the client covers the allowlisted file
+//! writes, pf state kills, cache admission and targeted purges, the
+//! inspection CA trust store ([`GuestClient::inspection_trust`],
+//! [`GuestClient::set_inspection_trust`]), the IDS rule files
+//! ([`GuestClient::ids_rules`]), the content versions
+//! ([`GuestClient::content_versions`]) and the `config.xml` export
+//! ([`GuestClient::export_config`]). Responses that carry their own digest
+//! are verified before they are returned.
+//!
 //! The telemetry stream (`GET /v1/stream?resume=...`) is consumed with
 //! [`RecordStream`]: an NDJSON reader that tolerates records split across
 //! chunks, bounds line length, skips records already covered by the
@@ -18,13 +27,27 @@ use serde::Serialize;
 use std::time::Duration;
 use url::Url;
 use vop_contracts::guest::{
-    paths, AliasUpdate, CacheInventoryPage, CachePurgeAll, CacheRemove, Checkpoint, ConfigApply, ConfigApplyResult, EffectiveLimits,
-    EnrollPageUpdate, GuestContractError, GuestHealth, Leases, PkgAuditReport, ProbeArm, QuarantineList, StreamKind, StreamRecord,
+    paths, AliasUpdate, CacheAdmission, CacheAdmissionStatus, CacheInventoryPage, CachePurgeAll, CachePurgeRequest, CachePurgeResult,
+    CacheRemove, Checkpoint, ConfigApply, ConfigApplyResult, ConfigExport, ConfigExportQuery, EffectiveLimits, EnrollPageUpdate,
+    GuestContentVersions, GuestContractError, GuestFileWriteRequest, GuestFileWriteResult, GuestHealth, IdsRuleFiles,
+    InspectionTrustResult, InspectionTrustStatus, InspectionTrustUpdate, Leases, PfKillStates, PfKillStatesResult, PkgAuditReport,
+    ProbeArm, QuarantineList, StreamKind, StreamRecord,
 };
+use vop_contracts::guest::content::{CONFIG_EXPORT_MAX_LEN, IDS_RULES_TOTAL_MAX_LEN};
 use vop_domain::QuarantineId;
 
 /// Maximum NDJSON line length (1 MiB).
 pub const MAX_LINE: usize = 1 << 20;
+
+/// Response body cap of the ordinary JSON endpoints (32 MiB).
+pub const MAX_BODY: usize = 32 << 20;
+/// Response body cap of `GET /v1/ids/rules`: the contract's rule text
+/// limit doubled for JSON escaping (`\n`, `\"`, `\\`) plus 1 MiB of
+/// envelope. A body beyond it is refused before it is decoded.
+pub const MAX_IDS_RULES_BODY: usize = 2 * IDS_RULES_TOTAL_MAX_LEN + (1 << 20);
+/// Response body cap of `GET /v1/config/export` (same sizing from
+/// [`CONFIG_EXPORT_MAX_LEN`]).
+pub const MAX_CONFIG_EXPORT_BODY: usize = 2 * CONFIG_EXPORT_MAX_LEN + (1 << 20);
 
 /// Guest client errors.
 #[derive(Debug, thiserror::Error)]
@@ -102,14 +125,14 @@ impl GuestClient {
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, GuestClientError> {
         let resp = self.send(self.http.get(self.url(path)?).timeout(Duration::from_secs(60)), path).await?;
-        resp.json().await.map_err(|e| GuestClientError::Decode(e.to_string()))
+        decode_bounded(resp, MAX_BODY).await
     }
 
     async fn with_body<B: Serialize + ?Sized, T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, body: &B) -> Result<T, GuestClientError> {
         let resp = self
             .send(self.http.request(method, self.url(path)?).timeout(Duration::from_secs(600)).json(body), path)
             .await?;
-        let bytes = resp.bytes().await.map_err(|e| GuestClientError::Transport(e.to_string()))?;
+        let bytes = read_bounded(resp, MAX_BODY).await?;
         let slice: &[u8] = if bytes.iter().all(u8::is_ascii_whitespace) { b"null" } else { &bytes };
         serde_json::from_slice(slice).map_err(|e| GuestClientError::Decode(e.to_string()))
     }
@@ -145,7 +168,7 @@ impl GuestClient {
             url.query_pairs_mut().append_pair("cursor", c);
         }
         let resp = self.send(self.http.get(url).timeout(Duration::from_secs(120)), paths::CACHE_INVENTORY).await?;
-        resp.json().await.map_err(|e| GuestClientError::Decode(e.to_string()))
+        decode_bounded(resp, MAX_BODY).await
     }
 
     /// `POST /v1/cache/purge` (whole cache; `confirm` must be true).
@@ -208,6 +231,73 @@ impl GuestClient {
         self.with_body::<_, serde_json::Value>(reqwest::Method::PUT, paths::ENROLL_PAGE, update).await.map(|_| ())
     }
 
+    /// `POST /v1/cache/purge` with a [`CachePurgeRequest`] (validated):
+    /// selected objects or, confirmed, the whole cache; per-target
+    /// outcomes.
+    pub async fn cache_purge_request(&self, req: &CachePurgeRequest) -> Result<CachePurgeResult, GuestClientError> {
+        req.validate()?;
+        self.with_body(reqwest::Method::POST, paths::CACHE_PURGE, req).await
+    }
+
+    /// `POST /v1/files` (validated): allowlisted guest file writes with
+    /// their reloads.
+    pub async fn write_files(&self, req: &GuestFileWriteRequest) -> Result<GuestFileWriteResult, GuestClientError> {
+        req.validate()?;
+        self.with_body(reqwest::Method::POST, paths::FILES, req).await
+    }
+
+    /// `POST /v1/pf/kill-states` (validated).
+    pub async fn kill_states(&self, req: &PfKillStates) -> Result<PfKillStatesResult, GuestClientError> {
+        req.validate()?;
+        self.with_body(reqwest::Method::POST, paths::PF_KILL_STATES, req).await
+    }
+
+    /// `POST /v1/cache/admission`.
+    pub async fn cache_admission(&self, req: &CacheAdmission) -> Result<CacheAdmissionStatus, GuestClientError> {
+        self.with_body(reqwest::Method::POST, paths::CACHE_ADMISSION, req).await
+    }
+
+    /// `GET /v1/trust/inspection-ca`: the vOPNsense CA entries in the guest
+    /// trust store.
+    pub async fn inspection_trust(&self) -> Result<InspectionTrustStatus, GuestClientError> {
+        self.get(paths::INSPECTION_CA).await
+    }
+
+    /// `PUT /v1/trust/inspection-ca` (validated): replaces the vOPNsense CA
+    /// entries; `signing: None` withdraws the key (compromise).
+    pub async fn set_inspection_trust(&self, update: &InspectionTrustUpdate) -> Result<InspectionTrustResult, GuestClientError> {
+        update.validate()?;
+        self.with_body(reqwest::Method::PUT, paths::INSPECTION_CA, update).await
+    }
+
+    /// `GET /v1/ids/rules`: the network IDS rule files, validated (names,
+    /// per-file digests, version digest).
+    pub async fn ids_rules(&self) -> Result<IdsRuleFiles, GuestClientError> {
+        let resp = self.send(self.http.get(self.url(paths::IDS_RULES)?).timeout(Duration::from_secs(300)), paths::IDS_RULES).await?;
+        let files: IdsRuleFiles = decode_bounded(resp, MAX_IDS_RULES_BODY).await?;
+        files.validate().map_err(|e| GuestClientError::Decode(e.to_string()))?;
+        Ok(files)
+    }
+
+    /// `GET /v1/versions`: IDS ruleset and ClamAV signature versions.
+    pub async fn content_versions(&self) -> Result<GuestContentVersions, GuestClientError> {
+        self.get(paths::VERSIONS).await
+    }
+
+    /// `GET /v1/config/export?include_ca_keys=`: OPNsense's `config.xml`,
+    /// digest and root verified.
+    pub async fn export_config(&self, query: ConfigExportQuery) -> Result<ConfigExport, GuestClientError> {
+        let mut url = self.url(paths::CONFIG_EXPORT)?;
+        url.set_query(Some(&query.to_query()));
+        let resp = self.send(self.http.get(url).timeout(Duration::from_secs(120)), paths::CONFIG_EXPORT).await?;
+        let export: ConfigExport = decode_bounded(resp, MAX_CONFIG_EXPORT_BODY).await?;
+        export.verify().map_err(|e| GuestClientError::Decode(e.to_string()))?;
+        if export.ca_keys_included != query.include_ca_keys {
+            return Err(GuestClientError::Decode("config export ignored the CA key option".into()));
+        }
+        Ok(export)
+    }
+
     /// Opens `GET /v1/stream?resume=<checkpoint>`.
     pub async fn stream(&self, checkpoint: Checkpoint) -> Result<RecordStream, GuestClientError> {
         let mut url = self.url(paths::STREAM)?;
@@ -222,6 +312,32 @@ impl GuestClient {
             .boxed();
         Ok(RecordStream::new(body, checkpoint))
     }
+}
+
+/// Reads a response body of at most `cap` bytes: a larger
+/// `Content-Length` is refused up front, and the running total is checked
+/// per chunk so a chunked or lying peer cannot make the controller buffer
+/// more than `cap` (+ one chunk).
+async fn read_bounded(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, GuestClientError> {
+    let too_large = || GuestClientError::Decode(format!("response body exceeds {cap} bytes"));
+    let declared = resp.content_length().map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    if declared.is_some_and(|n| n > cap) {
+        return Err(too_large());
+    }
+    let mut body = Vec::with_capacity(declared.unwrap_or(0));
+    while let Some(chunk) = resp.chunk().await.map_err(|e| GuestClientError::Transport(e.to_string()))? {
+        if body.len() + chunk.len() > cap {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// [`read_bounded`] then JSON-decodes the body.
+async fn decode_bounded<T: DeserializeOwned>(resp: reqwest::Response, cap: usize) -> Result<T, GuestClientError> {
+    let body = read_bounded(resp, cap).await?;
+    serde_json::from_slice(&body).map_err(|e| GuestClientError::Decode(e.to_string()))
 }
 
 /// Incremental NDJSON line splitter with a line-length bound.
@@ -473,6 +589,149 @@ mod tests {
         assert!(c.stream(Checkpoint::default()).await.is_err());
         let dead = GuestClient::with_client(Url::parse("http://127.0.0.1:1").expect("u"), reqwest::Client::new());
         assert!(matches!(dead.health().await, Err(GuestClientError::Transport(_))));
+    }
+
+    fn pem(label: &str, content: &str) -> String {
+        format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", vop_contracts::guest::trust::encode_stored_pem(content))
+    }
+
+    #[tokio::test]
+    async fn trust_content_and_side_channel_endpoints() {
+        use vop_contracts::guest::{
+            CacheAdmissionState, ConfigctlAction, GuestFileTarget, GuestFileWrite, IdsRuleFile, InspectionCaCert, InspectionCaEntry,
+            InspectionCaKey, PurgeTarget,
+        };
+        let server = MockServer::start().await;
+        let applied = ConfigApplyResult { applied: true, backup: "/conf/backup/config-2.xml".into(), reloads: vec![], rolled_back: false };
+        let update = InspectionTrustUpdate {
+            trusted: vec![InspectionCaCert::new(4, pem("CERTIFICATE", "ca4")).expect("cert")],
+            signing: Some(InspectionCaKey { generation: 4, key_pem: pem("PRIVATE KEY", "k4") }),
+            reloads: vec![ConfigctlAction::new("proxy", "reconfigure", &[])],
+        };
+        let status = InspectionTrustStatus {
+            entries: vec![InspectionCaEntry {
+                generation: 4,
+                refid: "vopica4".into(),
+                sha256: update.trusted[0].fingerprint().expect("fp"),
+                has_key: true,
+            }],
+        };
+        let trust_res = InspectionTrustResult { status: status.clone(), apply: applied.clone(), backups_scrubbed: 0, key_files_removed: vec![] };
+        Mock::given(method("GET")).and(path("/v1/trust/inspection-ca")).respond_with(ResponseTemplate::new(200).set_body_json(&status)).mount(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/trust/inspection-ca"))
+            .and(body_json(&update))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&trust_res))
+            .mount(&server)
+            .await;
+        let rules = IdsRuleFiles::new(UtcTimestamp(3), Some("10915".into()), None, vec![IdsRuleFile::new("emerging-scan.rules", "alert ip any any -> any any (sid:1;)\n")]);
+        Mock::given(method("GET")).and(path("/v1/ids/rules")).respond_with(ResponseTemplate::new(200).set_body_json(&rules)).mount(&server).await;
+        let versions = GuestContentVersions { collected_at: UtcTimestamp(4), ids_rules: Some(rules.version.clone()), av_signatures: None, errors: vec!["av".into()] };
+        Mock::given(method("GET")).and(path("/v1/versions")).respond_with(ResponseTemplate::new(200).set_body_json(&versions)).mount(&server).await;
+        let doc = "<?xml version=\"1.0\"?>\n<opnsense>\n</opnsense>\n".to_owned();
+        let safe = ConfigExport::new(UtcTimestamp(5), false, 1, doc.clone());
+        Mock::given(method("GET"))
+            .and(path("/v1/config/export"))
+            .and(query_param("include_ca_keys", "false"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&safe))
+            .mount(&server)
+            .await;
+        // A guest that ignores the option is refused.
+        Mock::given(method("GET"))
+            .and(path("/v1/config/export"))
+            .and(query_param("include_ca_keys", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&safe))
+            .mount(&server)
+            .await;
+        let purge_res = CachePurgeResult { all: false, targets: vec![] };
+        Mock::given(method("POST")).and(path("/v1/cache/purge")).respond_with(ResponseTemplate::new(200).set_body_json(&purge_res)).mount(&server).await;
+        let files_res = GuestFileWriteResult { applied: true, files: vec![], reloads: vec![], rolled_back: false };
+        Mock::given(method("POST")).and(path("/v1/files")).respond_with(ResponseTemplate::new(200).set_body_json(&files_res)).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/pf/kill-states"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(PfKillStatesResult { killed: 3 }))
+            .mount(&server)
+            .await;
+        let adm = CacheAdmissionStatus { state: CacheAdmissionState::Stop, since: UtcTimestamp(6), changed: true };
+        Mock::given(method("POST")).and(path("/v1/cache/admission")).respond_with(ResponseTemplate::new(200).set_body_json(adm)).mount(&server).await;
+
+        let c = GuestClient::with_client(Url::parse(&server.uri()).expect("u"), reqwest::Client::new());
+        assert_eq!(c.inspection_trust().await.expect("status"), status);
+        assert_eq!(c.set_inspection_trust(&update).await.expect("put"), trust_res);
+        let bad = InspectionTrustUpdate { signing: Some(InspectionCaKey { generation: 9, key_pem: pem("PRIVATE KEY", "k") }), ..update.clone() };
+        assert!(matches!(c.set_inspection_trust(&bad).await, Err(GuestClientError::Invalid(_))));
+        assert_eq!(c.ids_rules().await.expect("rules"), rules);
+        assert_eq!(c.content_versions().await.expect("versions"), versions);
+        assert_eq!(c.export_config(ConfigExportQuery::default()).await.expect("export").xml, doc);
+        assert!(matches!(c.export_config(ConfigExportQuery { include_ca_keys: true }).await, Err(GuestClientError::Decode(_))));
+        let targets = CachePurgeRequest::Targets { targets: vec![PurgeTarget { method: "GET".into(), url: "http://h.example/a".into() }] };
+        assert_eq!(c.cache_purge_request(&targets).await.expect("purge"), purge_res);
+        assert!(matches!(c.cache_purge_request(&CachePurgeRequest::All { confirm: false }).await, Err(GuestClientError::Invalid(_))));
+        let files = GuestFileWriteRequest { files: vec![GuestFileWrite::new(GuestFileTarget::UnboundOverrides, "server:\n")], reloads: vec![] };
+        assert_eq!(c.write_files(&files).await.expect("files"), files_res);
+        assert!(c.write_files(&GuestFileWriteRequest { files: vec![], reloads: vec![] }).await.is_err());
+        let kill = PfKillStates { addrs: vec!["192.168.1.10/32".parse().expect("net")] };
+        assert_eq!(c.kill_states(&kill).await.expect("kill").killed, 3);
+        assert!(c.kill_states(&PfKillStates { addrs: vec!["0.0.0.0/0".parse().expect("net")] }).await.is_err());
+        assert_eq!(c.cache_admission(&CacheAdmission { state: CacheAdmissionState::Stop, since: UtcTimestamp(6) }).await.expect("adm"), adm);
+    }
+
+    #[tokio::test]
+    async fn tampered_content_is_refused() {
+        let server = MockServer::start().await;
+        let mut rules = IdsRuleFiles::new(UtcTimestamp(3), None, None, vec![vop_contracts::guest::IdsRuleFile::new("a.rules", "x")]);
+        rules.files[0].text.push('y');
+        Mock::given(method("GET")).and(path("/v1/ids/rules")).respond_with(ResponseTemplate::new(200).set_body_json(&rules)).mount(&server).await;
+        let mut export = ConfigExport::new(UtcTimestamp(5), false, 0, "<opnsense/>\n<opnsense></opnsense>".into());
+        export.sha256 = "0".repeat(64);
+        Mock::given(method("GET")).and(path("/v1/config/export")).respond_with(ResponseTemplate::new(200).set_body_json(&export)).mount(&server).await;
+        let c = GuestClient::with_client(Url::parse(&server.uri()).expect("u"), reqwest::Client::new());
+        assert!(matches!(c.ids_rules().await, Err(GuestClientError::Decode(_))));
+        assert!(matches!(c.export_config(ConfigExportQuery::default()).await, Err(GuestClientError::Decode(_))));
+        let empty = MockServer::start().await;
+        let c = GuestClient::with_client(Url::parse(&empty.uri()).expect("u"), reqwest::Client::new());
+        assert!(matches!(c.ids_rules().await, Err(GuestClientError::Http { status: 404, .. })));
+        assert!(matches!(c.export_config(ConfigExportQuery::default()).await, Err(GuestClientError::Http { status: 404, .. })));
+        Mock::given(method("GET")).and(path("/v1/ids/rules")).respond_with(ResponseTemplate::new(200).set_body_string("nope")).mount(&empty).await;
+        Mock::given(method("GET")).and(path("/v1/config/export")).respond_with(ResponseTemplate::new(200).set_body_string("nope")).mount(&empty).await;
+        assert!(matches!(c.ids_rules().await, Err(GuestClientError::Decode(_))));
+        assert!(matches!(c.export_config(ConfigExportQuery::default()).await, Err(GuestClientError::Decode(_))));
+    }
+
+    #[tokio::test]
+    async fn oversized_bodies_are_refused() {
+        // Declared length over the cap.
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/big")).respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(64))).mount(&server).await;
+        let resp = reqwest::get(format!("{}/big", server.uri())).await.expect("get");
+        assert!(matches!(read_bounded(resp, 16).await, Err(GuestClientError::Decode(m)) if m.contains("exceeds 16")));
+        let resp = reqwest::get(format!("{}/big", server.uri())).await.expect("get");
+        assert_eq!(read_bounded(resp, 64).await.expect("fits").len(), 64);
+        let resp = reqwest::get(format!("{}/big", server.uri())).await.expect("get");
+        assert!(matches!(decode_bounded::<serde_json::Value>(resp, 64).await, Err(GuestClientError::Decode(_))));
+
+        // Chunked body without a length: the running total is enforced.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let mut out = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".to_vec();
+                for _ in 0..8 {
+                    out.extend_from_slice(b"4\r\nxxxx\r\n");
+                }
+                out.extend_from_slice(b"0\r\n\r\n");
+                let _ = sock.write_all(&out).await;
+            }
+        });
+        let resp = reqwest::get(format!("http://{addr}/")).await.expect("get");
+        assert_eq!(resp.content_length(), None);
+        assert!(matches!(read_bounded(resp, 16).await, Err(GuestClientError::Decode(_))));
+        let resp = reqwest::get(format!("http://{addr}/")).await.expect("get");
+        assert_eq!(read_bounded(resp, 32).await.expect("fits").len(), 32);
+        const { assert!(MAX_IDS_RULES_BODY > IDS_RULES_TOTAL_MAX_LEN && MAX_CONFIG_EXPORT_BODY > CONFIG_EXPORT_MAX_LEN) };
     }
 
     #[test]

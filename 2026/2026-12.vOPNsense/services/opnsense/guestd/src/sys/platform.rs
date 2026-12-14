@@ -42,6 +42,10 @@ pub struct Bins {
     pub freebsd_version: String,
     /// `opnsense-version`.
     pub opnsense_version: String,
+    /// `clamdscan` (asks clamd for its engine and signature version).
+    pub clamdscan: String,
+    /// `freshclam` (version from the local databases when clamd is down).
+    pub freshclam: String,
 }
 
 impl Default for Bins {
@@ -58,6 +62,8 @@ impl Default for Bins {
             pkg: "/usr/sbin/pkg".into(),
             freebsd_version: "/bin/freebsd-version".into(),
             opnsense_version: "/usr/local/sbin/opnsense-version".into(),
+            clamdscan: "/usr/local/bin/clamdscan".into(),
+            freshclam: "/usr/local/bin/freshclam".into(),
         }
     }
 }

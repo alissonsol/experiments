@@ -153,6 +153,7 @@ fn render_records_restore() {
         files_digest: "b".into(),
         section_digests: [("vlans".to_owned(), "c".to_owned())].into_iter().collect(),
         file_digests: Default::default(),
+        pf_labels: Default::default(),
     };
     // Records written before the per-key digests existed still load.
     let mut legacy = serde_json::to_value(&rec).expect("json");
@@ -162,6 +163,8 @@ fn render_records_restore() {
     }
     let old: records::RenderRecord = serde_json::from_value(legacy).expect("legacy");
     assert!(old.section_digests.is_empty() && old.file_digests.is_empty());
+    let labels = records::pf_labels(&vop_contracts::pfrules::RuleSet::default());
+    assert!(labels.is_empty());
     let now = app.ctx.clock.now();
     // The revision row must exist for the foreign key.
     let draft = app

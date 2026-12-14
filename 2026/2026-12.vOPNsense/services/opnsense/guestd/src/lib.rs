@@ -10,9 +10,11 @@
 //! inventory (`cache_inventory`), arms enrollment probes (`probe_arm`),
 //! serves the enrollment page (`enroll_page`), reports health (`health`),
 //! proxies icapd limits/quarantine (`limits`), writes allowlisted guest
-//! files with their reloads (`guest_files`), kills pf states (`aliases`)
-//! and pushes the cache admission state to the Squid ACL helper
-//! (`cache_admission`).
+//! files with their reloads (`guest_files`), kills pf states (`aliases`),
+//! pushes the cache admission state to the Squid ACL helper
+//! (`cache_admission`), keeps the inspection CA in the OPNsense trust store
+//! (`trust_store`) and serves the IDS rule files, content versions and the
+//! `config.xml` export (`content`).
 //!
 //! Every side effect goes through the traits in [`sys`]; `sys::fake`
 //! provides deterministic fakes for tests.
@@ -26,6 +28,7 @@ pub mod cache_inventory;
 pub mod config;
 pub mod config_merge;
 pub mod configctl;
+pub mod content;
 pub mod enroll_page;
 pub mod error;
 pub mod guest_files;
@@ -41,6 +44,7 @@ pub mod stream;
 pub mod sys;
 pub mod tailer;
 pub mod toml_lite;
+pub mod trust_store;
 pub mod xml_dom;
 
 pub use app::{Deps, Guestd};

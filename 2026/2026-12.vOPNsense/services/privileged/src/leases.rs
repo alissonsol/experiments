@@ -30,9 +30,9 @@ use vop_domain::network::MacAddr;
 use vop_domain::units::UtcTimestamp;
 
 /// Expiry used for dnsmasq's infinite leases (`0`): 9999-12-31T23:59:59Z,
-/// the same sentinel as `vop_guestd::leases::NEVER` (the guest contract has
-/// no shared constant; the value is pinned by a test here).
-pub const NEVER: UtcTimestamp = UtcTimestamp::from_millis(253_402_300_799_000);
+/// the guest contract's [`vop_contracts::guest::LEASE_NEVER_EXPIRES`]
+/// (also used by `vop-guestd`).
+pub const NEVER: UtcTimestamp = vop_contracts::guest::LEASE_NEVER_EXPIRES;
 
 fn expiry(field: &str) -> Option<UtcTimestamp> {
     match field.parse::<i64>().ok()? {
@@ -163,7 +163,8 @@ mod tests {
 
     #[test]
     fn never_matches_guestd_sentinel() {
-        // vop_guestd::leases::NEVER = 9999-12-31T23:59:59Z
+        // The shared contract sentinel: 9999-12-31T23:59:59Z.
+        assert_eq!(NEVER, vop_contracts::guest::LEASE_NEVER_EXPIRES);
         assert_eq!(NEVER.as_millis(), 253_402_300_799_000);
         let (l, _) = parse_dnsmasq_leases("0 02:00:00:00:00:21 192.168.1.121 * *", &state(), UtcTimestamp::from_secs(1));
         assert_eq!(l.dhcp4[0].expires_at.as_millis() / 1000, 253_402_300_799);

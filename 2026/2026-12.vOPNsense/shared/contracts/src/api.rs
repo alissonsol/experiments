@@ -93,6 +93,9 @@ pub mod paths {
     pub const CONFIG_DRAFT_DISCARD: &str = "/config/drafts/{id}/discard";
     pub const CONFIG_IMPORT: &str = "/config/import";
     pub const CONFIG_EXPORT: &str = "/config/export";
+    /// One-time download of a protected export (`{id}` = the operation id
+    /// of `POST /config/export`).
+    pub const CONFIG_EXPORT_ITEM: &str = "/config/exports/{id}";
     pub const SETUP_STATUS: &str = "/setup/status";
     pub const SETUP_RUNTIME_ROOT: &str = "/setup/runtime-root";
     pub const SETUP_ACTIVATE: &str = "/setup/activate";
@@ -305,6 +308,7 @@ pub const ENDPOINTS: &[Endpoint] = &[
     ep(Post, paths::CONFIG_IMPORT, false, Payload::Json("ImportConfig"), Payload::Json("DraftView")),
     ep(Get, paths::CONFIG_EXPORT, false, Payload::Query("ExportConfigQuery"), Payload::Binary("application/octet-stream")),
     ep(Post, paths::CONFIG_EXPORT, true, Payload::Json("ProtectedExportRequest"), Payload::None),
+    ep(Get, paths::CONFIG_EXPORT_ITEM, false, Payload::None, Payload::Binary("application/octet-stream")),
     ep(Get, paths::SETUP_STATUS, false, Payload::None, Payload::Json("SetupStatus")),
     ep(Post, paths::SETUP_RUNTIME_ROOT, true, Payload::Json("RuntimeRootRequest"), Payload::None),
     ep(Post, paths::SETUP_ACTIVATE, true, Payload::Json("ActivateRequest"), Payload::None),
@@ -1573,13 +1577,20 @@ pub struct IdsRuleReview {
     pub decisions: Vec<IdsRuleDecision>,
 }
 
-/// `PUT /ids/mode` body.
+/// `PUT /ids/mode` body. A mode switch whose plan is disruptive needs
+/// the typed confirmation [`crate::confirm::APPLY`]; without it the
+/// controller keeps the draft and answers `409` so the operator goes
+/// through the normal approve/apply path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct SetIdsMode {
     /// Mode.
     #[schema(value_type = String)]
     pub mode: IdsMode,
+    /// Typed confirmation for a disruptive switch (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub confirmation: Option<String>,
 }
 
 /// `GET /exceptions` response.
@@ -2282,6 +2293,7 @@ mod tests {
             (Post, "/clients/c1/probe-arm"),
             (Post, "/vm/force-stop"),
             (Get, "/telemetry/exports/x"),
+            (Get, "/config/exports/0b6f2c1e-0000-4000-8000-000000000001"),
             (Put, "/startup"),
             (Get, "/events/stream"),
         ] {
@@ -2290,6 +2302,9 @@ mod tests {
         assert!(find_endpoint(Get, "/attention/x/ack").is_none());
         assert!(find_endpoint(Post, "/attention//ack").is_none());
         assert!(find_endpoint(Get, "/nope").is_none());
+        let item = find_endpoint(Get, "/config/exports/x").expect("protected export download");
+        assert_eq!(item.response, Payload::Binary("application/octet-stream"));
+        assert!(!item.long_running);
         let apply = find_endpoint(Post, "/config/drafts/1/apply").expect("apply");
         assert!(apply.long_running);
         assert!(!find_endpoint(Get, "/state").expect("state").long_running);

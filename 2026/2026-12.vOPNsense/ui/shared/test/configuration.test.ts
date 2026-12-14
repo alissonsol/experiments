@@ -388,6 +388,96 @@ describe('configuration pages', () => {
     await answerDialog({}, false);
   });
 
+  it('updates: virtualization items are flagged; firmware apply may rely on the snapshot alone', async () => {
+    const t = Date.now();
+    m = await mountView('configuration', 'updates', {
+      'GET /updates': {
+        checked_at: t,
+        items: [
+          { id: 'opnsense:firmware', entry: { component: 'opnsense', installed: '26.7', available: '26.7.1', compatible: true, qualified: true, checked_at: t, source: 'opnsense-firmware', status: { kind: 'ok' } }, disruptive: false, expected_interruption_secs: null, requires_approval: true },
+          { id: 'ubuntu:qemu-system-x86', entry: { component: 'qemu-system-x86', installed: '10.0', available: '10.1', compatible: true, qualified: true, checked_at: t, source: 'apt', status: { kind: 'ok' } }, disruptive: false, expected_interruption_secs: null, requires_approval: false },
+        ],
+        virtualization: ['ubuntu:qemu-system-x86'],
+      },
+    });
+    expect(m.el.querySelectorAll('.badge-virtualization').length).toBe(1);
+    expect(text(m.el)).toContain('after VM restart');
+    const select = (name: string): void => {
+      const box = m?.el.querySelector(`input[aria-label="Select ${name}"]`) as HTMLInputElement;
+      box.checked = true;
+      box.dispatchEvent(new Event('change'));
+    };
+    select('opnsense');
+    await click(m.el, 'Apply selected');
+    expect(openDialog()?.querySelector('[name="confirmation"]')).toBeNull();
+    await answerDialog({ snapshot_only: true });
+    const first = m.transport.callsTo('POST', '/updates/apply')[0];
+    expect(first?.path).toBe('/updates/apply?snapshot_only=true');
+    expect(first?.body).toEqual({ items: ['opnsense:firmware'], confirmation: null });
+    select('qemu-system-x86');
+    await click(m.el, 'Apply selected');
+    expect(openDialog()?.textContent).toContain('take effect only after the next VM restart');
+    await answerDialog({ snapshot_only: false });
+    expect(m.transport.callsTo('POST', '/updates/apply')[1]?.path).toBe('/updates/apply');
+  });
+
+  it('updates: a non-firmware selection offers no snapshot option and no virtualization flag', async () => {
+    m = await mountView('configuration', 'updates');
+    expect(m.el.querySelector('.badge-virtualization')).toBeNull();
+    const box = m.el.querySelector('input[aria-label="Select squid"]') as HTMLInputElement;
+    box.checked = true;
+    box.dispatchEvent(new Event('change'));
+    await click(m.el, 'Apply selected');
+    expect(openDialog()?.querySelector('[name="snapshot_only"]')).toBeNull();
+    await answerDialog({}, false);
+  });
+
+  it('backups: restore keeping the CA, and restore with a CA identity change', async () => {
+    m = await mountView('configuration', 'backups');
+    await click(m.el, 'Restore');
+    await answerDialog({ keep_ca: true, confirmation: PHRASES.restore });
+    const keep = m.transport.callsTo('POST', '/backups/b1/restore')[0];
+    expect(keep?.path).toBe('/backups/b1/restore?keep_ca=true');
+    expect(keep?.body).toEqual({ passphrase: null, confirmation: 'RESTORE' });
+    await click(m.el, 'Restore with its CA');
+    expect(openDialog()?.textContent).toContain('must trust the restored CA again');
+    // The plain RESTORE phrase does not unlock the CA identity change.
+    await answerDialog({ passphrase: 'pw', confirmation: PHRASES.restore });
+    expect(openDialog()).not.toBeNull();
+    await answerDialog({ confirmation: 'RESTORE AND CHANGE CA IDENTITY' });
+    const change = m.transport.callsTo('POST', '/backups/b1/restore')[1];
+    expect(change?.path).toBe('/backups/b1/restore');
+    expect(change?.body).toEqual({ passphrase: 'pw', confirmation: 'RESTORE AND CHANGE CA IDENTITY' });
+    await click(m.el, 'Restore with its CA');
+    await answerDialog({}, false);
+    expect(m.transport.callsTo('POST', '/backups/b1/restore')).toHaveLength(2);
+  });
+
+  it('backups: the protected export is downloaded once by its operation id', async () => {
+    m = await mountView('configuration', 'backups', { 'POST /config/export': { operation_id: 'op-exp' } });
+    await click(m.el, 'Protected export (with secrets)');
+    await answerDialog({ passphrase: 'long passphrase' });
+    await click(m.el, 'Download protected export');
+    expect((openDialog()?.querySelector('[name="operation"]') as HTMLInputElement).value).toBe('op-exp');
+    await answerDialog();
+    expect(m.transport.downloads).toEqual(['/config/exports/op-exp']);
+    expect(m.saved[0]?.name).toBe('vopnsense-config-op-exp.vopx');
+    // The id is forgotten after the one-time download; another id can be typed.
+    await click(m.el, 'Download protected export');
+    expect((openDialog()?.querySelector('[name="operation"]') as HTMLInputElement).value).toBe('');
+    await answerDialog({ operation: ' op 2 ' });
+    expect(m.transport.downloads[1]).toBe('/config/exports/op%202');
+    await click(m.el, 'Download protected export');
+    await answerDialog({}, false);
+    expect(m.transport.downloads).toHaveLength(2);
+    // A cancelled protected export remembers nothing.
+    await click(m.el, 'Protected export (with secrets)');
+    await answerDialog({}, false);
+    await click(m.el, 'Download protected export');
+    expect((openDialog()?.querySelector('[name="operation"]') as HTMLInputElement).value).toBe('');
+    await answerDialog({}, false);
+  });
+
   it('VM lifecycle: start directly, stop confirms, force stop needs FORCE STOP', async () => {
     m = await mountView('configuration', 'vm');
     expect(text(m.el)).toContain('login:');
@@ -450,12 +540,13 @@ describe('configuration pages', () => {
   it('components: versions, prerequisites install and approvals', async () => {
     m = await mountView('configuration', 'components', {
       'GET /versions': {
-        inventory: [{ component: 'squid', installed: '6', available: null, compatible: true, qualified: true, checked_at: NOW, source: 's', status: { kind: 'check_failed', error: 'timeout' } }],
+        inventory: [{ component: 'squid', installed: '6', available: null, compatible: true, qualified: true, checked_at: NOW, source: 'opnsense-firmware', status: { kind: 'check_failed', error: 'timeout' } }],
         qualification: { status: 'qualified', opnsense: '26.7', freebsd: '15.0' },
       },
     });
     const t = text(m.el);
     expect(t).toContain('check failed: timeout');
+    expect(t).toContain('opnsense-firmware');
     expect(t).toContain('26.7');
     expect(m.el.querySelector('.badge-missing')).not.toBeNull();
     expect(t).toContain('KVM missing');

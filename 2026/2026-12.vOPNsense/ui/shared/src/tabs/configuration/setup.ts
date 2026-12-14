@@ -15,7 +15,7 @@ import { resource } from '../../store/resource';
 import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
 import { configEditor, planView } from './page';
-import { CONFIRM } from '../../confirmations';
+import { CONFIRMATION_PHRASES as CONFIRM } from '../../generated/constants';
 import { DISCLOSURE_TEXT, FIELDS } from './sections';
 
 /** Typed confirmation of activation. */

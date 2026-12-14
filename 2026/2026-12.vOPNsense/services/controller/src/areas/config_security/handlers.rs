@@ -160,7 +160,12 @@ pub async fn coverage_inputs(ctx: &AppContext, area: &ConfigSecurity) -> Result<
             0
         },
         active_exceptions: exceptions::active_count(&exceptions, now),
-        failure_fallback: None,
+        failure_fallback: ctx
+            .areas
+            .lifecycle
+            .recovery_status()
+            .filter(|s| s.active_failure.is_some())
+            .map(|s| s.selected_policy),
         unavailable_measurements: unavailable,
         known_limitations,
     })
@@ -220,6 +225,25 @@ pub async fn submit_policy_push(
             .by(actor.cloned(), origin)
             .steps(steps),
     )
+}
+
+/// Submits the `proxy.ca` operation: re-delivers the proxy model of the
+/// applied revision after the signing CA changed (its `refid` is part of
+/// the section). `Ok(None)` before the first apply (the next apply
+/// carries it).
+pub async fn submit_proxy_refresh(ctx: &AppContext) -> Result<Option<OperationId>, ApiError> {
+    let push = super::pipeline::scoped_refresh_steps(ctx, None, super::pipeline::Scope::Proxy).await?;
+    if push.is_empty() {
+        return Ok(None);
+    }
+    let mut steps: Vec<Box<dyn OpStep>> = vec![Box::new(Noted {
+        name: "record",
+        message: "the signing inspection CA changed; re-delivering the proxy model".to_owned(),
+    })];
+    steps.extend(push);
+    ctx.ops
+        .submit(OpSpec::new("proxy.ca", ResourceDomain::GuestConfig).by(None, Origin::System).steps(steps))
+        .map(Some)
 }
 
 /// `POST /ids/rules/review`: the operator's decisions are the approval

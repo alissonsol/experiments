@@ -270,6 +270,7 @@ pub fn production_ports(ctx: &AppState) -> LifecyclePorts {
             io: provision::SysProvisionIo {
                 release: release_dir,
                 console_socket: ctx.ports.hypervisor.console_socket_path(),
+                secrets: ctx.secrets.clone(),
             },
         }),
         console: Arc::new(SysConsole {

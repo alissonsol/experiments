@@ -21,10 +21,18 @@
 #   * creates the approval key and the encrypted master credential
 #     (systemd-creds encrypt --with-key=auto), prepares the runtime root
 #     (marker) and adds the invoking operator (PKEXEC_UID) to vopnsense-admin;
-#   * enables vopnsense-boot-guard.service, vopnsense-privileged.socket and
-#     vopnsensed.service;
+#   * installs the management-link guard ruleset (/etc/vopnsense/mgmt-guard.nft:
+#     the guest package repository port 47480 only on vopmgmt0);
+#   * grants the QEMU user of libvirt search access to the runtime root
+#     (tmpfiles.d ACL, /etc/tmpfiles.d/vopnsense-runtime-root.conf) so the VM
+#     disks below it can be opened (refused up front when an existing parent
+#     of the runtime root is not searchable by that user), and makes sure the
+#     controller user is in the QEMU group (VM serial console socket);
+#   * enables vopnsense-boot-guard.service, vopnsense-mgmt-guard.service,
+#     vopnsense-privileged.socket and vopnsensed.service;
 #   * only then, as the last steps, points /opt/vopnsense/current at the new
-#     release, writes /etc/vopnsense/install.toml and (re)starts the units.
+#     release, writes /etc/vopnsense/install.toml and (re)starts the units
+#     (the management-link guard is started if inactive, then reloaded).
 #     A failure in any earlier step leaves `current` and install.toml on the
 #     previous release.
 #
@@ -42,8 +50,9 @@
 # Exit codes: 0 success, 64 usage, 69 missing tool, 70 verification or
 # installation failure, 77 not authorized (not root through pkexec),
 # 78 not configured (no runtime root known, release not a successful build,
-# untested build without --allow-untested, uninstall while the network is
-# still activated without --keep-network-guard).
+# untested build without --allow-untested, a runtime root the QEMU user
+# cannot reach, uninstall while the network is still activated without
+# --keep-network-guard).
 set -euo pipefail
 shopt -s inherit_errexit
 umask 022
@@ -70,14 +79,24 @@ readonly POLKIT_RULES="/etc/polkit-1/rules.d/00-vopnsense.rules"
 # network is activated and removed by deactivate-and-restore (NET-010).
 readonly BOOT_GUARD_NFT="/etc/nftables.d/vopnsense_boot_guard.nft"
 readonly DESKTOP_FILE="/usr/local/share/applications/vopnsense.desktop"
+# Management-link guard ruleset (vopnsense-mgmt-guard.service).
+readonly MGMT_GUARD_NFT="$ETC_DIR/mgmt-guard.nft"
+# Per-host tmpfiles.d file with the runtime-root ACLs for the QEMU user.
+readonly RUNTIME_ACL_CONF="/etc/tmpfiles.d/vopnsense-runtime-root.conf"
+# libvirt QEMU driver configuration (read only: user, group, dynamic_ownership).
+readonly QEMU_CONF="/etc/libvirt/qemu.conf"
+# Runtime-root subdirectories QEMU opens files in (design 5.1: VM disks and
+# NVRAM, cache disk, OPNsense images).
+readonly VM_SUBDIRS=(vm cache images)
 readonly RUNTIME_DROPIN="50-vopnsense-runtime-root.conf"
 readonly MARKER_FILE=".vopnsense-root"
-readonly UNITS=(vopnsense-boot-guard.service vopnsense-privileged.socket vopnsense-privileged.service vopnsensed.service)
-readonly ENABLE_UNITS=(vopnsense-boot-guard.service vopnsense-privileged.socket vopnsensed.service)
+readonly UNITS=(vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsense-privileged.service vopnsensed.service)
+readonly ENABLE_UNITS=(vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsensed.service)
 readonly REQUIRED_RELEASE_FILES=(
   bin/vopnsensed bin/vopnsensectl bin/vopnsense-privileged libexec/vopnsense-install
   packaging/systemd/vopnsensed.service packaging/systemd/vopnsense-privileged.service
   packaging/systemd/vopnsense-privileged.socket packaging/systemd/vopnsense-boot-guard.service
+  packaging/systemd/vopnsense-mgmt-guard.service packaging/systemd/vopnsense-mgmt-guard.nft
   packaging/systemd/vopnsense.sysusers packaging/systemd/vopnsense.tmpfiles
   packaging/authorization/com.vopnsense.install.policy packaging/authorization/00-vopnsense.rules
   packaging/client/vopnsense.desktop
@@ -425,6 +444,12 @@ install_integration_files() {
   put "$RELEASE/packaging/client/vopnsense.desktop" "$DESKTOP_FILE" 0644 root:root
 }
 
+# install_mgmt_guard: the ruleset of vopnsense-mgmt-guard.service (after
+# create_accounts_and_dirs, which creates /etc/vopnsense).
+install_mgmt_guard() {
+  put "$RELEASE/packaging/systemd/vopnsense-mgmt-guard.nft" "$MGMT_GUARD_NFT" 0644 root:root
+}
+
 # dry-run stand-in for systemd-tmpfiles: create the "d" directories.
 emulate_tmpfiles() {
   local type path mode _rest
@@ -526,6 +551,19 @@ previous_runtime_root() {
 # dir_id PATH: device:inode of PATH itself (lstat), empty if absent.
 dir_id() { stat -c '%d:%i' -- "$1" 2>/dev/null || true; }
 
+# resolve_runtime_root: RUNTIME_ROOT from --runtime-root or the previous
+# installation, validated (before any system integration file changes).
+resolve_runtime_root() {
+  local rr="$RUNTIME_ROOT"
+  if [[ -z "$rr" ]]; then
+    rr="$(previous_runtime_root)"
+    [[ -z "$rr" ]] || log "reusing runtime root $rr from the previous installation ($INSTALL_TOML)"
+  fi
+  [[ -n "$rr" ]] || die "$EX_CONFIG" "no runtime root: pass --runtime-root (chosen in Initial Configuration)"
+  validate_runtime_root "$rr"
+  RUNTIME_ROOT="$rr"
+}
+
 RUNTIME_UUID=""
 # prepare_runtime_root: create or adopt the runtime root and write its marker.
 #
@@ -540,13 +578,6 @@ RUNTIME_UUID=""
 prepare_runtime_root() {
   local rr dir id before
   rr="$RUNTIME_ROOT"
-  if [[ -z "$rr" ]]; then
-    rr="$(previous_runtime_root)"
-    [[ -z "$rr" ]] || log "reusing runtime root $rr from the previous installation ($INSTALL_TOML)"
-  fi
-  [[ -n "$rr" ]] || die "$EX_CONFIG" "no runtime root: pass --runtime-root (chosen in Initial Configuration)"
-  validate_runtime_root "$rr"
-  RUNTIME_ROOT="$rr"
   dir="$(p "$rr")"
   if [[ -L "$dir" ]]; then
     die "$EX_SOFTWARE" "runtime root $rr is a symlink"
@@ -594,6 +625,136 @@ prepare_runtime_root() {
   done
 }
 
+# ---------------------------------------------------------------------------
+# QEMU access (VM disks below the runtime root, serial console socket)
+# ---------------------------------------------------------------------------
+QEMU_USER=""
+QEMU_GROUP=""
+# qemu_conf_value KEY: the last uncommented `KEY = "value"` or `KEY = N` of
+# qemu.conf (empty when absent).
+qemu_conf_value() {
+  local conf
+  conf="$(p "$QEMU_CONF")"
+  [[ -f "$conf" ]] || return 0
+  sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*(\"([^\"]*)\"|([^\"#[:space:]]+)).*\$/\2\3/p" "$conf" | tail -n 1
+}
+
+# resolve_qemu_identity: the user and group libvirt runs QEMU as (Ubuntu's
+# libvirt default: libvirt-qemu:kvm), from qemu.conf when it overrides them.
+resolve_qemu_identity() {
+  QEMU_USER="$(qemu_conf_value user)"
+  QEMU_GROUP="$(qemu_conf_value group)"
+  QEMU_USER="${QEMU_USER:-libvirt-qemu}"
+  QEMU_GROUP="${QEMU_GROUP:-kvm}"
+  local v
+  for v in "$QEMU_USER" "$QEMU_GROUP"; do
+    [[ "$v" =~ ^\+?[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$ ]] \
+      || die "$EX_CONFIG" "unsupported user or group '$v' in $QEMU_CONF; nothing was changed for QEMU access"
+  done
+  QEMU_USER="${QEMU_USER#+}"
+  QEMU_GROUP="${QEMU_GROUP#+}"
+  if [[ "$(qemu_conf_value dynamic_ownership)" == "0" ]]; then
+    log "WARNING: $QEMU_CONF sets dynamic_ownership = 0: libvirt will not hand the VM disks and the console socket to $QEMU_USER:$QEMU_GROUP; the VM may not start and the controller may not reach /run/vopnsense/console.sock"
+  fi
+}
+
+qemu_is_root() { [[ "$QEMU_USER" == "root" || "$QEMU_USER" == "0" ]]; }
+
+# qemu_can_search DIR: whether the QEMU user may traverse DIR (follows a
+# symlinked DIR like path resolution does): "x" for others, for the owner or
+# group when they are the QEMU user or one of its groups, or a named-user ACL
+# entry for the QEMU user whose effective permissions include "x".
+qemu_can_search() {
+  local dir="$1" mode owner group bits qgroups g
+  read -r mode owner group < <(stat -L -c '%a %U %G' -- "$dir") || return 1
+  mode="000$mode"
+  bits="${mode: -3}"
+  (( ${bits:2:1} & 1 )) && return 0
+  if [[ "$owner" == "$QEMU_USER" ]] && (( ${bits:0:1} & 1 )); then
+    return 0
+  fi
+  if (( ${bits:1:1} & 1 )); then
+    qgroups="$QEMU_GROUP $(id -Gn -- "$QEMU_USER" 2>/dev/null || true)"
+    for g in $qgroups; do
+      [[ "$g" == "$group" ]] && return 0
+    done
+  fi
+  if command -v getfacl >/dev/null 2>&1; then
+    getfacl -cpe -- "$dir" 2>/dev/null \
+      | grep -qE "^user:${QEMU_USER//./\\.}:..x([[:space:]]+#effective:..x)?\$" && return 0
+  fi
+  return 1
+}
+
+# check_qemu_reach: the QEMU user must be able to traverse every existing
+# parent of the runtime root (the ACL below only covers the root itself), or
+# the VM disks cannot be opened. A missing parent is created 0755 later.
+# Refuses before any system integration file changes.
+check_qemu_reach() {
+  qemu_is_root && return 0
+  local d="$RUNTIME_ROOT" dir
+  while d="$(dirname -- "$d")"; [[ "$d" != "/" ]]; do
+    dir="$(p "$d")"
+    [[ -d "$dir" ]] || continue
+    qemu_can_search "$dir" || die "$EX_CONFIG" "the QEMU user $QEMU_USER cannot traverse $d (a parent of the runtime root $RUNTIME_ROOT), so the VM disks would be unreachable: grant search access (chmod o+x $d, or setfacl -m u:$QEMU_USER:x $d) or choose another runtime root; the system integration was not changed"
+  done
+}
+
+# grant_qemu_access: (1) the controller user must be in the QEMU group to
+# connect to /run/vopnsense/console.sock (libvirt creates it 0664 and chowns
+# it to the QEMU user:group); "kvm" is already granted by vopnsense.sysusers.
+# (2) The runtime root is vopnsense:vopnsense 0750, so QEMU could not reach
+# the disks below it: a tmpfiles.d file gives the QEMU user search-only
+# access (--x) to the root and, as a default ACL, to every directory created
+# below it later (vm/, cache/, images/...). Files gain nothing: their ACL mask
+# is their group mode (0640 -> r--), so the --x entry is ineffective on them,
+# and the default base entries equal the controller's UMask=0027. The file is
+# applied now and at every boot; systemd-tmpfiles refuses unsafe symlink
+# transitions, so an entry swapped for a link is never followed into
+# root-owned directories.
+grant_qemu_access() {
+  if qemu_is_root; then
+    log "libvirt runs QEMU as root ($QEMU_CONF): no ACL needed on the runtime root"
+    rm -f -- "$(p "$RUNTIME_ACL_CONF")"
+    return 0
+  fi
+  case "$QEMU_GROUP" in
+    kvm|libvirt) ;;
+    root|0)
+      log "WARNING: $QEMU_CONF sets group = \"$QEMU_GROUP\" for the non-root QEMU user $QEMU_USER: libvirt hands /run/vopnsense/console.sock to the root group, which user vopnsense must not join, so the controller cannot reach the VM console; set group = \"kvm\" (the default) in $QEMU_CONF" ;;
+    *[!0-9]*)
+      priv gpasswd -a vopnsense "$QEMU_GROUP"
+      log "user vopnsense added to the QEMU group $QEMU_GROUP (console socket access)" ;;
+    *) log "WARNING: QEMU group is numeric ($QEMU_GROUP); add user vopnsense to it by hand for console socket access" ;;
+  esac
+  local acl d dir lines
+  acl="u:$QEMU_USER:--x,d:u::rwx,d:g::r-x,d:o::---,d:u:$QEMU_USER:--x"
+  lines="a+ $RUNTIME_ROOT - - - - $acl"$'\n'
+  for d in "${VM_SUBDIRS[@]}"; do
+    dir="$(p "$RUNTIME_ROOT/$d")"
+    if [[ -d "$dir" && ! -L "$dir" ]]; then
+      lines+="a+ $RUNTIME_ROOT/$d - - - - $acl"$'\n'
+    fi
+  done
+  {
+    printf '# Generated by vopnsense-install. Requirements: VM-001, DAT-001\n'
+    printf '# Search-only access for the QEMU user (%s) to the runtime root and,\n' "$QEMU_USER"
+    printf '# by default ACL, to the directories created below it (VM disks).\n'
+    printf '%s' "$lines"
+  } | write_file "$RUNTIME_ACL_CONF" 0644 root:root
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '%s\n' "systemd-tmpfiles --create $(p "$RUNTIME_ACL_CONF")" >> "$PLAN_FILE"
+    return 0
+  fi
+  if ! getent passwd "$QEMU_USER" >/dev/null 2>&1; then
+    log "WARNING: QEMU user $QEMU_USER does not exist yet (libvirt not installed?): $RUNTIME_ACL_CONF applies at the next boot or reinstall"
+    return 0
+  fi
+  systemd-tmpfiles --create "$RUNTIME_ACL_CONF" \
+    || die "$EX_SOFTWARE" "could not set the runtime-root ACLs ($RUNTIME_ACL_CONF); does the file system support POSIX ACLs?"
+  log "QEMU user $QEMU_USER may traverse the runtime root ($RUNTIME_ACL_CONF)"
+}
+
 write_install_toml() {
   write_file "$INSTALL_TOML" 0640 root:vopnsense <<TOML
 schema = 1
@@ -622,6 +783,13 @@ enable_units() {
 # start_units: the last step, after `current` and install.toml are switched.
 start_units() {
   priv systemctl restart vopnsense-privileged.socket
+  # The guard must be active now, whether or not the controller is already
+  # running (an upgrade from a release without the guard, or an install
+  # without --start): start is idempotent and starting it never restarts
+  # its dependants; reload then loads the new ruleset in place. Never a
+  # restart, which would also restart the controller (BindsTo=).
+  priv systemctl start vopnsense-mgmt-guard.service
+  priv systemctl reload vopnsense-mgmt-guard.service
   if [[ $START -eq 1 ]]; then
     priv systemctl start vopnsensed.service
   else
@@ -638,10 +806,15 @@ do_install() {
   resolve_operator
   copy_release
   handoff_if_newer
+  resolve_runtime_root
+  resolve_qemu_identity
+  check_qemu_reach
   install_integration_files
   create_accounts_and_dirs
   create_keys
+  install_mgmt_guard
   prepare_runtime_root
+  grant_qemu_access
   add_operator
   enable_units
   switch_current
@@ -659,7 +832,7 @@ do_install() {
 # so uninstalling while the network is activated is refused unless the guard
 # is explicitly kept.
 do_uninstall() {
-  local u toml keep=() disable=(vopnsensed.service vopnsense-privileged.socket vopnsense-privileged.service)
+  local u toml keep=() disable=(vopnsensed.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsense-privileged.service)
   if [[ -e "$(p "$BOOT_GUARD_NFT")" ]]; then
     if [[ $KEEP_GUARD -eq 0 ]]; then
       die "$EX_CONFIG" "the network is still activated ($BOOT_GUARD_NFT exists): run deactivate-and-restore first (scripts/host/uninstall-service.sh --deactivate), or pass --keep-network-guard to keep bridged forwarding blocked; nothing was changed"
@@ -677,6 +850,10 @@ do_uninstall() {
     rm -rf -- "$(p "$UNIT_DIR/$u.d")"
   done
   rm -f -- "$(p "$POLKIT_ACTION")" "$(p "$POLKIT_RULES")" "$(p "$DESKTOP_FILE")"
+  # The management-link guard goes with the controller (its ExecStop removed
+  # the table when it was disabled above). The runtime-root ACL file goes
+  # too; the ACLs on the kept runtime root stay (search-only for QEMU).
+  rm -f -- "$(p "$MGMT_GUARD_NFT")" "$(p "$RUNTIME_ACL_CONF")"
   rm -f -- "$(p "$OPT_DIR/current")"
   rm -rf -- "$(p "$OPT_DIR/releases")"
   toml="$(p "$INSTALL_TOML")"

@@ -1,0 +1,52 @@
+# Requirements: NET-002, PRE-003, APP-005
+# Management-link guard (design 11.2, 12.1): the controller serves the
+# guest's offline package repository on the host management address, fixed
+# TCP port 47480 (vop-controller lifecycle PKG_REPO_PORT). This unit loads
+# the table "inet vopnsense_mgmt_guard", which drops that port on every
+# interface except the host-only libvirt bridge vopmgmt0, so the repository is
+# never reachable from the WAN, the LAN, a host management NIC or loopback,
+# whatever address it binds to. vopnsensed.service BindsTo= this unit and is
+# ordered after it, so the controller never runs without the guard; stopping
+# the guard stops the controller first. The ruleset file is asserted, not
+# conditioned: a missing /etc/vopnsense/mgmt-guard.nft fails this unit (a
+# failed Condition*= would skip it silently and let the controller start), and
+# that failure fails the controller's start job. The table only drops: it
+# never accepts traffic another table drops, and it changes no forwarding.
+# libexec/vopnsense-install installs the ruleset as
+# /etc/vopnsense/mgmt-guard.nft (root:root 0644).
+# Other firewall loaders: Ubuntu's /etc/nftables.conf starts with "flush
+# ruleset". This unit is ordered after nftables.service and a reload of
+# nftables.service is propagated here (the ruleset is loaded again after
+# nftables' own). A restart or stop of nftables.service, or "nft flush
+# ruleset" from any other tool, still removes the table while this unit stays
+# active: run "systemctl reload vopnsense-mgmt-guard.service" afterwards. The
+# controller checks for the table when it starts (vopnsensed.service
+# ExecStartPre=) and refuses to start without it.
+[Unit]
+Description=vOPNsense management-link guard (nftables, port 47480 on vopmgmt0 only)
+Documentation=file:///opt/vopnsense/current/packaging/README.md
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+After=local-fs.target nftables.service
+ReloadPropagatedFrom=nftables.service
+Conflicts=shutdown.target
+AssertPathExists=/etc/vopnsense/mgmt-guard.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The ruleset is an atomic, idempotent replacement of the table (declare,
+# delete, define), so start and reload are the same operation.
+ExecStart=/usr/sbin/nft -f /etc/vopnsense/mgmt-guard.nft
+ExecReload=/usr/sbin/nft -f /etc/vopnsense/mgmt-guard.nft
+ExecStop=/usr/sbin/nft delete table inet vopnsense_mgmt_guard
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+
+[Install]
+WantedBy=sysinit.target

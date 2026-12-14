@@ -96,7 +96,7 @@ test_dry_run_install_creates_everything() {
   assert_line "$plan" "systemd-tmpfiles --create $DEST/etc/tmpfiles.d/vopnsense.conf"
   assert_line "$plan" "gpasswd -a $me vopnsense-admin"
   assert_line "$plan" "systemctl daemon-reload"
-  assert_line "$plan" "systemctl enable vopnsense-boot-guard.service vopnsense-privileged.socket vopnsensed.service"
+  assert_line "$plan" "systemctl enable vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsensed.service"
   grep -q '^systemd-creds encrypt --with-key=auto --name=vopnsense-master - ' "$plan" || fail "no systemd-creds step"
   assert_not_contains "$(cat "$plan")" "systemctl start vopnsensed.service" "plan without --start"
   # never touches host networking (design 4.3)
@@ -360,8 +360,11 @@ test_dry_run_uninstall_keeps_data() {
   assert_file "$DEST/etc/vopnsense/approval.key"
   assert_file "$DEST/etc/vopnsense/master.cred"
   assert_file "$DEST$RR/.vopnsense-root"
+  assert_no_path "$DEST/etc/vopnsense/mgmt-guard.nft"
+  assert_no_path "$DEST/etc/tmpfiles.d/vopnsense-runtime-root.conf"
+  assert_no_path "$DEST/etc/systemd/system/vopnsense-mgmt-guard.service"
   assert_line "$DEST/.vopnsense-install-plan" \
-    "systemctl disable --now vopnsensed.service vopnsense-privileged.socket vopnsense-privileged.service vopnsense-boot-guard.service"
+    "systemctl disable --now vopnsensed.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsense-privileged.service vopnsense-boot-guard.service"
   assert_line "$DEST/.vopnsense-install-plan" "systemctl daemon-reload"
 }
 
@@ -423,8 +426,205 @@ test_uninstall_refused_while_network_activated() {
   assert_file "$DEST/etc/systemd/system/vopnsense-boot-guard.service"
   assert_file "$DEST/etc/nftables.d/vopnsense_boot_guard.nft"
   local plan="$DEST/.vopnsense-install-plan"
-  assert_line "$plan" "systemctl disable --now vopnsensed.service vopnsense-privileged.socket vopnsense-privileged.service"
+  assert_line "$plan" "systemctl disable --now vopnsensed.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsense-privileged.service"
   if grep -E '^(nft|ip|networkctl|nmcli) ' "$plan"; then
     fail "uninstall changed networking"
   fi
+}
+
+# Management-link guard (port 47480 on vopmgmt0 only): unit installed and
+# enabled, ruleset installed root-only-writable, started when inactive (an
+# upgrade from a release without it, or no --start) and then reloaded in
+# place, never restarted; the installer itself never runs nft.
+test_mgmt_guard_installed_and_reloaded_in_place() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR"
+  assert_file "$DEST/etc/systemd/system/vopnsense-mgmt-guard.service"
+  assert_mode "$DEST/etc/vopnsense/mgmt-guard.nft" 644
+  cmp -s "$PROJECT/packaging/systemd/vopnsense-mgmt-guard.nft" "$DEST/etc/vopnsense/mgmt-guard.nft" \
+    || fail "installed guard ruleset differs from the packaged one"
+  local plan="$DEST/.vopnsense-install-plan"
+  assert_line "$plan" "chown -h -- root:root $DEST/etc/vopnsense/mgmt-guard.nft"
+  assert_line "$plan" "systemctl start vopnsense-mgmt-guard.service"
+  assert_line "$plan" "systemctl reload vopnsense-mgmt-guard.service"
+  local start reload enable
+  enable="$(grep -n '^systemctl enable ' "$plan" | cut -d: -f1)"
+  start="$(grep -n '^systemctl start vopnsense-mgmt-guard.service$' "$plan" | cut -d: -f1)"
+  reload="$(grep -n '^systemctl reload vopnsense-mgmt-guard.service$' "$plan" | cut -d: -f1)"
+  (( enable < start && start < reload )) || fail "guard: enable, then start, then reload"
+  if grep -qE '^systemctl (restart|try-reload-or-restart|reload-or-restart) vopnsense-mgmt-guard' "$plan"; then
+    fail "the guard must not be restarted (BindsTo= would restart the controller)"
+  fi
+  # also without --start (the controller may already be running)
+  assert_rc 0 dry_install
+  assert_line "$plan" "systemctl start vopnsense-mgmt-guard.service"
+  assert_line "$plan" "systemctl reload vopnsense-mgmt-guard.service"
+  if grep -q '^systemctl start vopnsensed' "$plan"; then fail "controller started without --start"; fi
+}
+
+# VM disks below the runtime root: search-only ACL for the QEMU user on the
+# root and (default ACL) on every directory created below it.
+test_runtime_root_acl_for_default_qemu_user() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR"
+  local conf="$DEST/etc/tmpfiles.d/vopnsense-runtime-root.conf"
+  assert_mode "$conf" 644
+  local acl="u:libvirt-qemu:--x,d:u::rwx,d:g::r-x,d:o::---,d:u:libvirt-qemu:--x"
+  assert_line "$conf" "a+ $RR - - - - $acl"
+  [[ "$(grep -c '^a+ ' "$conf")" -eq 1 ]] || fail "only the root exists on a fresh install"
+  assert_line "$DEST/.vopnsense-install-plan" "systemd-tmpfiles --create $conf"
+  # kvm is granted by sysusers: no extra group membership
+  if grep -q '^gpasswd -a vopnsense ' "$DEST/.vopnsense-install-plan"; then fail "unneeded group change"; fi
+  # reinstall with existing VM directories: each gets the ACL too; links never
+  mkdir -p "$DEST$RR/vm" "$DEST$RR/images"
+  ln -s /etc "$DEST$RR/cache"
+  assert_rc 0 dry_install
+  assert_line "$conf" "a+ $RR/vm - - - - $acl"
+  assert_line "$conf" "a+ $RR/images - - - - $acl"
+  if grep -q "$RR/cache" "$conf"; then fail "symlinked subdirectory must not get an ACL line"; fi
+}
+
+test_qemu_conf_overrides_user_and_group() {
+  setup_release
+  mkdir -p "$DEST/etc/libvirt"
+  cat > "$DEST/etc/libvirt/qemu.conf" <<'CONF'
+# user = "ignored"
+user = "qemu-vm"   # comment
+group = "qemuvm"
+dynamic_ownership = 0
+CONF
+  assert_rc 0 dry_install --runtime-root "$RR"
+  assert_contains "$OUT" "dynamic_ownership = 0"
+  assert_line "$DEST/.vopnsense-install-plan" "gpasswd -a vopnsense qemuvm"
+  grep -q '^a+ .* u:qemu-vm:--x,' "$DEST/etc/tmpfiles.d/vopnsense-runtime-root.conf" || fail "ACL for qemu-vm"
+  # QEMU as root: no ACL file at all
+  printf 'user = "root"\ngroup = "root"\n' > "$DEST/etc/libvirt/qemu.conf"
+  assert_rc 0 dry_install
+  assert_no_path "$DEST/etc/tmpfiles.d/vopnsense-runtime-root.conf"
+  assert_contains "$OUT" "no ACL needed"
+  # unsafe values are refused before anything changes for QEMU
+  printf 'user = "a b;rm"\n' > "$DEST/etc/libvirt/qemu.conf"
+  assert_rc 78 dry_install
+  assert_contains "$OUT" "unsupported user or group"
+  printf 'group = "+994"\n' > "$DEST/etc/libvirt/qemu.conf"
+  assert_rc 0 dry_install
+  assert_contains "$OUT" "QEMU group is numeric (994)"
+}
+
+# group = "root" with a non-root QEMU user: libvirt hands the console socket
+# to the root group, which the controller cannot use; warned, not granted.
+test_qemu_root_group_with_non_root_user_warns() {
+  setup_release
+  mkdir -p "$DEST/etc/libvirt"
+  local g
+  for g in root 0; do
+    printf 'user = "libvirt-qemu"\ngroup = "%s"\n' "$g" > "$DEST/etc/libvirt/qemu.conf"
+    assert_rc 0 dry_install --runtime-root "$RR"
+    assert_contains "$OUT" "WARNING: /etc/libvirt/qemu.conf sets group = \"$g\""
+    assert_contains "$OUT" "cannot reach the VM console"
+    if grep -q '^gpasswd -a vopnsense ' "$DEST/.vopnsense-install-plan"; then fail "never joins the root group"; fi
+    assert_file "$DEST/etc/tmpfiles.d/vopnsense-runtime-root.conf"
+  done
+}
+
+# The ACL covers the runtime root and below; an existing parent the QEMU user
+# cannot traverse (e.g. a 0750 home directory) is refused before any system
+# integration file is installed. Search access through o+x, the QEMU group or
+# a named-user ACL entry is accepted.
+test_refuses_runtime_root_below_unsearchable_parent() {
+  setup_release
+  local home="$DEST/home/op"
+  mkdir -p "$home"
+  chmod 0750 "$home"
+  assert_rc 78 dry_install --runtime-root /home/op/vopnsense-rt
+  assert_contains "$OUT" "cannot traverse /home/op (a parent of the runtime root /home/op/vopnsense-rt)"
+  assert_contains "$OUT" "chmod o+x /home/op"
+  assert_no_path "$DEST/etc/systemd/system/vopnsensed.service"
+  assert_no_path "$DEST/home/op/vopnsense-rt"
+  assert_no_path "$DEST/opt/vopnsense/current"
+  # o+x is enough (search only, no read)
+  chmod 0751 "$home"
+  assert_rc 0 dry_install --runtime-root /home/op/vopnsense-rt
+  # a symlinked parent is judged by its target
+  rm -rf "${DEST:?}/opt" "${DEST:?}/etc" "${DEST:?}/home/op/vopnsense-rt"
+  mkdir -p "$DEST/data/op"
+  chmod 0750 "$DEST/data/op"
+  ln -s ../data/op "$DEST/home/link"
+  assert_rc 78 dry_install --runtime-root /home/link/rt
+  assert_contains "$OUT" "cannot traverse /home/link"
+  # group search access for the QEMU group (qemu.conf group = the test
+  # user's primary group) is accepted
+  mkdir -p "$DEST/etc/libvirt"
+  printf 'user = "vop-no-such-qemu"\ngroup = "%s"\n' "$(id -gn)" > "$DEST/etc/libvirt/qemu.conf"
+  assert_rc 0 dry_install --runtime-root /home/link/rt
+  # QEMU as root needs nothing
+  rm -rf "$DEST/opt" "$DEST/etc/systemd" "$DEST/data/op/rt"
+  printf 'user = "root"\n' > "$DEST/etc/libvirt/qemu.conf"
+  chmod 0700 "$DEST/data/op"
+  assert_rc 0 dry_install --runtime-root /home/link/rt
+}
+
+test_runtime_root_parent_acl_entry_is_accepted() {
+  if ! command -v setfacl >/dev/null 2>&1 || ! command -v getfacl >/dev/null 2>&1; then
+    skip "setfacl/getfacl not installed"
+  fi
+  setup_release
+  local home="$DEST/home/op" who
+  who="$(id -un nobody 2>/dev/null)" || skip "no user nobody"
+  mkdir -p "$home"
+  chmod 0750 "$home"
+  setfacl -m "u:$who:--x" "$home" 2>/dev/null || skip "file system without POSIX ACLs"
+  chmod 0750 "$home"   # recomputes the mask: the entry stays effective (r-x mask)
+  mkdir -p "$DEST/etc/libvirt"
+  printf 'user = "%s"\ngroup = "kvm"\n' "$who" > "$DEST/etc/libvirt/qemu.conf"
+  assert_rc 0 dry_install --runtime-root /home/op/vopnsense-rt
+  # a mask without x makes the entry ineffective
+  rm -rf "$DEST/opt" "$DEST/etc/systemd" "$DEST/home/op/vopnsense-rt"
+  chmod 0740 "$home"
+  assert_rc 78 dry_install --runtime-root /home/op/vopnsense-rt
+  assert_contains "$OUT" "cannot traverse /home/op"
+}
+
+# The generated tmpfiles.d ACL lines really apply (systemd-tmpfiles in --root
+# mode, unprivileged on a temporary tree): the QEMU user may search the root
+# and new directories below it, files and directories created later keep the
+# controller's 0640/0750 base modes, and the user's entry is ineffective on
+# files.
+test_runtime_root_acl_applies_with_systemd_tmpfiles() {
+  command -v systemd-tmpfiles >/dev/null 2>&1 || skip "systemd-tmpfiles not installed"
+  if ! command -v setfacl >/dev/null 2>&1 || ! command -v getfacl >/dev/null 2>&1; then
+    skip "setfacl/getfacl not installed"
+  fi
+  local who probe="$TEST_TMP/acl-probe"
+  who="$(id -un nobody 2>/dev/null)" || skip "no user nobody"
+  mkdir -p "$probe"
+  setfacl -m "u:$who:--x" "$probe" 2>/dev/null || skip "file system without POSIX ACLs"
+  setup_release
+  mkdir -p "$DEST/etc/libvirt"
+  printf 'user = "%s"\ngroup = "kvm"\n' "$who" > "$DEST/etc/libvirt/qemu.conf"
+  assert_rc 0 dry_install --runtime-root "$RR"
+  # a reinstall once the controller has created vm/
+  mkdir -m 0750 "$DEST$RR/vm"
+  assert_rc 0 dry_install
+  local conf="$DEST/etc/tmpfiles.d/vopnsense-runtime-root.conf"
+  assert_rc 0 systemd-tmpfiles --create --root="$DEST" "$conf"
+  local acl
+  acl="$(getfacl -cpe "$DEST$RR")"
+  assert_contains "$acl" "user:$who:--x"
+  assert_contains "$acl" "default:user:$who:--x"
+  assert_contains "$acl" "default:other::---"
+  assert_contains "$(getfacl -cpe "$DEST$RR/vm")" "default:user:$who:--x"
+  # created later with the default 0777/0666 request modes
+  mkdir "$DEST$RR/vm/new-dir"
+  : > "$DEST$RR/vm/new-file"
+  assert_mode "$DEST$RR/vm/new-dir" 750
+  assert_mode "$DEST$RR/vm/new-file" 640
+  acl="$(getfacl -cpe "$DEST$RR/vm/new-dir")"
+  grep -qE "^user:$who:--x[[:space:]]+#effective:--x\$" <<<"$acl" || fail "directory: search-only entry, effective: $acl"
+  acl="$(getfacl -cpe "$DEST$RR/vm/new-file")"
+  grep -qE "^user:$who:--x[[:space:]]+#effective:---\$" <<<"$acl" || fail "file: entry must be ineffective: $acl"
+  assert_contains "$acl" "other::---"
+  # idempotent (a+ appends; reapplying at boot changes nothing)
+  assert_rc 0 systemd-tmpfiles --create --root="$DEST" "$conf"
+  assert_mode "$DEST$RR" 750
 }

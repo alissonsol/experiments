@@ -398,7 +398,7 @@ pub async fn sync_ids_rules(ctx: &AppContext) -> Result<Option<ids::RuleUpdateRe
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(paths::CONFIG_EXPORT, post(export::protected_export))
-        .route(export::CONFIG_EXPORT_ITEM, get(export::download))
+        .route(paths::CONFIG_EXPORT_ITEM, get(export::download))
         .route(paths::FILTERING_EVENTS, get(handlers::events))
         .route(paths::FILTERING_STATS, get(handlers::stats))
         .route(paths::FILTERING_COVERAGE, get(handlers::coverage))

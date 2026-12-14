@@ -5,7 +5,13 @@
 # NICs, so nothing forwards before enforcement exists. The privileged helper
 # writes /etc/nftables.d/vopnsense_boot_guard.nft (NftApply) and re-applies it
 # when it starts; vopnsensed lifts the guard only for the VM taps once the
-# guest enforces policy. Ordered like nftables.service.
+# guest enforces policy. Ordered like nftables.service and after it, so a
+# boot-time load of /etc/nftables.conf ("flush ruleset") cannot erase the
+# guard. Reloads of nftables.service are deliberately not propagated: the
+# persisted file is the activation-time guard, and re-loading it later could
+# re-block taps the controller has released; a later "flush ruleset" (restart
+# or reload of nftables.service, another tool) removes it until the privileged
+# helper re-applies it at its next start (or the next boot).
 # There is deliberately no ExecStop: stopping or disabling this unit never
 # lifts the guard (fail-closed). Only deactivate-and-restore (NET-010) deletes
 # the table and the persisted file; vopnsense-install --uninstall refuses to
@@ -16,7 +22,7 @@ Documentation=file:///opt/vopnsense/current/packaging/README.md
 DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target shutdown.target
-After=local-fs.target
+After=local-fs.target nftables.service
 Conflicts=shutdown.target
 ConditionPathExists=/etc/nftables.d/vopnsense_boot_guard.nft
 

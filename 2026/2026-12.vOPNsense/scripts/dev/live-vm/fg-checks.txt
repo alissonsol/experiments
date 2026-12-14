@@ -1,0 +1,36 @@
+# Requirements: FG-03, FG-04, FG-06, FG-08, PRE-005
+# Read-only commands run as root on the QA guest's serial console after
+# provisioning (vop-live-vm console). One command per line; '#' lines skipped.
+opnsense-version
+opnsense-version -v
+uname -r
+freebsd-version -ku
+cat /usr/local/vopnsense/BUNDLE_INFO
+ls -l /usr/local/vopnsense /usr/local/vopnsense/bin /usr/local/vopnsense/etc
+ls -l /usr/local/etc/rc.d/vop_guestd /usr/local/etc/rc.d/vop_icapd /usr/local/etc/rc.d/vop_payload_suricata
+cat /etc/rc.conf.d/vop_guestd
+service vop_guestd status
+sockstat -46l
+ifconfig -l
+ifconfig vtnet2
+ls -l /var/log/vopnsense /var/log/vopnsense/guestd /var/db/vopnsense
+tail -n 40 /var/log/vopnsense/guestd/guestd.log
+pkg info -q | tr '\n' ' '
+pkg query '%n %v' squid c-icap clamav suricata os-squid os-c-icap os-clamav
+which squid c-icap clamd suricata
+suricata -V
+ls /usr/local/opnsense/mvc/app/models/OPNsense
+ls /usr/local/opnsense/service/conf/actions.d
+configctl configd actions | tr '\n' ' '
+configctl interface list ifconfig
+grep -o '<[A-Za-z_][A-Za-z0-9_]*' /conf/config.xml.vop-factory | sort -u | tr '\n' ' '
+grep -o '<[A-Za-z_][A-Za-z0-9_]*' /conf/config.xml | sort -u | tr '\n' ' '
+sed -n 's/^  <\([A-Za-z_][A-Za-z0-9_]*\)[ >].*/\1/p' /conf/config.xml.vop-factory | sort -u | tr '\n' ' '
+pfctl -s Tables
+pfctl -s rules | grep -c .
+pfctl -s rules | grep -E '8443|vtnet2'
+ls /usr/local/etc/inc/plugins.inc.d
+cat /usr/local/etc/pkg/repos/OPNsense.conf
+ls /usr/local/etc/squid /usr/local/etc/c-icap /usr/local/etc/clamd.conf
+id vopicap
+ls -ld /var/db/vopnsense /var/log/vopnsense /var/run/vopnsense

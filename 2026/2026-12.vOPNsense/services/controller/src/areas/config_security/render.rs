@@ -121,6 +121,8 @@ pub struct RenderFacts {
 
 /// XPath of the IDS model section.
 pub const IDS_XPATH: &str = "OPNsense/IDS";
+/// The proxy model section (references the signing CA `refid`).
+pub const PROXY_XPATH: &str = "OPNsense/proxy";
 
 /// Guest files of the IDS producers (network thresholds, payload
 /// instance, icapd drop policy).
@@ -194,7 +196,7 @@ pub fn reload_needed(a: &ConfigctlAction, map: &InterfaceMap, changed: &BTreeSet
         }
         ("webgui", _) => changed.iter().any(|x| x.starts_with("system/")),
         ("ids", _) => has(IDS_XPATH),
-        ("proxy", _) => has("OPNsense/proxy"),
+        ("proxy", _) => has(PROXY_XPATH),
         _ => !changed.is_empty(),
     }
 }

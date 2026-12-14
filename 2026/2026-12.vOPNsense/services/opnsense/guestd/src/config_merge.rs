@@ -8,9 +8,15 @@
 //!   insert it under its parent (created if missing).
 //! * Shared lists hold user items next to vOPNsense items, so only items
 //!   carrying the vOPNsense key are touched ([`merge_mode`]):
-//!   `filter/rule`, `nat/rule` and `nat/outbound` rules whose `<descr>`
-//!   starts with `vop:`, and `OPNsense/Firewall/Alias` aliases whose
-//!   `<name>` starts with `vop_`. Every existing vOPNsense item is removed
+//!   `filter/rule`, `nat/rule` and `nat/outbound` rules, `gateways`
+//!   gateway items (`gateway_item`), `staticroutes` routes (`route`) and
+//!   `ppps` links (`ppp`) whose `<descr>` starts with `vop:`, and
+//!   `OPNsense/Firewall/Alias` aliases whose `<name>` starts with `vop_`.
+//!   Operator gateways, routes and PPP links are kept.
+//! * The inspection CA entries of the trust store (`<ca>` at the document
+//!   root, `<descr>` starting with `vop:inspection-ca:`) are merged the
+//!   same way by [`merge_root_items`] with [`INSPECTION_CA_ITEMS`]; they
+//!   are not an owned xpath of `POST /v1/config/apply`. Every existing vOPNsense item is removed
 //!   and the new set is inserted as one block at the position of the first
 //!   old one (or before the first user item, so `vop:` block rules keep
 //!   precedence), which also removes items absent from the new set.
@@ -39,13 +45,15 @@ pub enum ItemKey {
     DescrPrefix,
     /// `<name>` starting with `vop_`.
     NamePrefix,
+    /// `<descr>` starting with `vop:inspection-ca:` (trust store `<ca>`).
+    InspectionCaDescr,
 }
 
 impl ItemKey {
     /// Child element holding the key.
     pub fn field(self) -> &'static str {
         match self {
-            ItemKey::DescrPrefix => "descr",
+            ItemKey::DescrPrefix | ItemKey::InspectionCaDescr => "descr",
             ItemKey::NamePrefix => "name",
         }
     }
@@ -55,6 +63,7 @@ impl ItemKey {
         match self {
             ItemKey::DescrPrefix => "vop:",
             ItemKey::NamePrefix => "vop_",
+            ItemKey::InspectionCaDescr => vop_contracts::guest::trust::INSPECTION_CA_DESCR_PREFIX,
         }
     }
 }
@@ -123,6 +132,30 @@ pub fn merge_mode(xpath: &str) -> MergeMode {
             key: ItemKey::DescrPrefix,
             sequence_ok: false,
             settings_ok: true,
+        }),
+        "gateways" => MergeMode::Items(ItemsSpec {
+            wrapper_path: &["gateways"],
+            item_rel: &[],
+            item: "gateway_item",
+            key: ItemKey::DescrPrefix,
+            sequence_ok: false,
+            settings_ok: false,
+        }),
+        "staticroutes" => MergeMode::Items(ItemsSpec {
+            wrapper_path: &["staticroutes"],
+            item_rel: &[],
+            item: "route",
+            key: ItemKey::DescrPrefix,
+            sequence_ok: false,
+            settings_ok: false,
+        }),
+        "ppps" => MergeMode::Items(ItemsSpec {
+            wrapper_path: &["ppps"],
+            item_rel: &[],
+            item: "ppp",
+            key: ItemKey::DescrPrefix,
+            sequence_ok: false,
+            settings_ok: false,
         }),
         "OPNsense/Firewall/Alias" => MergeMode::Items(ItemsSpec {
             wrapper_path: &["OPNsense", "Firewall", "Alias"],
@@ -525,6 +558,67 @@ fn merge_items(doc: String, section: &XmlSection, spec: &ItemsSpec) -> Result<(S
     Ok((xml_dom::apply_edits(&doc, edits)?, action))
 }
 
+/// Trust store `<ca>` entries of the inspection CA, directly below the
+/// `<opnsense>` root.
+pub const INSPECTION_CA_ITEMS: ItemsSpec = ItemsSpec {
+    wrapper_path: &[],
+    item_rel: &[],
+    item: "ca",
+    key: ItemKey::InspectionCaDescr,
+    sequence_ok: false,
+    settings_ok: false,
+};
+
+/// Replaces the items of `spec` that carry its key with `items` (raw
+/// elements, each keyed), keeping every other item; `label` names the set
+/// in errors and the change record.
+pub fn merge_root_items(original: &str, label: &str, spec: &ItemsSpec, items: &[String]) -> Result<MergeOutcome, XmlError> {
+    parse_root(original)?;
+    let wrapper = spec.wrapper_name();
+    let mut body = format!("<{wrapper}>");
+    for it in items {
+        body.push('\n');
+        body.push_str(it.trim());
+    }
+    body.push_str(&format!("\n</{wrapper}>"));
+    let section = XmlSection { xpath: label.to_owned(), xml: body };
+    let (xml, action) = merge_items(original.to_owned(), &section, spec)?;
+    parse_root(&xml)?;
+    Ok(MergeOutcome { xml, changes: vec![SectionChange { xpath: label.to_owned(), action }] })
+}
+
+/// Which `<ca>` entries [`strip_ca_keys`] touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaKeyScope {
+    /// Only the vOPNsense inspection CA entries ([`INSPECTION_CA_ITEMS`]).
+    Inspection,
+    /// Every `<ca>` entry of the trust store.
+    All,
+}
+
+/// Removes the `<prv>` elements of the root `<ca>` entries in `scope`;
+/// returns the new document and the number of keys removed. Every other
+/// byte is preserved.
+pub fn strip_ca_keys(doc: &str, scope: CaKeyScope) -> Result<(String, u32), XmlError> {
+    let root = parse_root(doc)?;
+    let key = INSPECTION_CA_ITEMS.key;
+    let edits: Vec<Edit> = root
+        .children_named(INSPECTION_CA_ITEMS.item)
+        .filter(|ca| {
+            scope == CaKeyScope::All || ca.child_text(key.field()).is_some_and(|d| d.starts_with(key.prefix()))
+        })
+        .flat_map(|ca| ca.children_named("prv"))
+        .map(|prv| removal_edit(doc, prv))
+        .collect();
+    let n = u32::try_from(edits.len()).unwrap_or(u32::MAX);
+    if edits.is_empty() {
+        return Ok((doc.to_owned(), 0));
+    }
+    let out = xml_dom::apply_edits(doc, edits)?;
+    parse_root(&out)?;
+    Ok((out, n))
+}
+
 /// Merges `sections` into `original`. Sections are validated (ownership,
 /// no DOCTYPE), xpaths must be unique, and the result must parse with the
 /// `<opnsense>` root.
@@ -830,5 +924,85 @@ mod tests {
         let nat_descrs: Vec<String> =
             root.child("nat").expect("nat").children_named("rule").filter_map(|r| r.child_text("descr")).collect();
         assert!(nat_descrs.contains(&"vop:rdr:http".to_owned()));
+    }
+
+    #[test]
+    fn routing_sections_merge_only_vop_items() {
+        let doc = "<?xml version=\"1.0\"?>\n<opnsense>\n  <gateways>\n    <gateway_item uuid=\"u1\">\n      <name>ISP2</name>\n      <descr>operator backup line</descr>\n    </gateway_item>\n    <gateway_item uuid=\"u2\">\n      <name>WAN_GW4</name>\n      <descr>vop:gw:WAN_GW4</descr>\n    </gateway_item>\n  </gateways>\n  <staticroutes version=\"1.0.0\">\n    <route uuid=\"r1\">\n      <network>10.99.0.0/16</network>\n      <descr>operator lab</descr>\n    </route>\n  </staticroutes>\n  <ppps>\n    <ppp>\n      <if>pppoe1</if>\n      <descr>operator modem</descr>\n    </ppp>\n    <ppp>\n      <if>pppoe0</if>\n      <descr>vop:wan-pppoe</descr>\n    </ppp>\n  </ppps>\n</opnsense>\n";
+        // Shapes rendered by vop_opnsense::config_xml::interfaces.
+        let gateways = "<gateways>\n  <gateway_item uuid=\"u3\">\n    <name>VOP_LAN_GW1</name>\n    <descr>vop:gw:VOP_LAN_GW1</descr>\n  </gateway_item>\n</gateways>";
+        let routes = "<staticroutes version=\"1.0.0\">\n  <route uuid=\"r2\">\n    <network>10.20.0.0/16</network>\n    <gateway>VOP_LAN_GW1</gateway>\n    <descr>vop:route:lan:lab</descr>\n  </route>\n</staticroutes>";
+        let out = merge_sections(doc, &[sec("gateways", gateways), sec("staticroutes", routes), sec("ppps", "<ppps/>")]).expect("merge");
+        let root = parse_root(&out.xml).expect("parse");
+        let names = |wrapper: &str, item: &str| -> Vec<String> {
+            root.child(wrapper)
+                .expect(wrapper)
+                .children_named(item)
+                .filter_map(|e| e.child_text("descr"))
+                .collect()
+        };
+        // Replaced at the position of the first old vop: item.
+        assert_eq!(names("gateways", "gateway_item"), ["operator backup line", "vop:gw:VOP_LAN_GW1"]);
+        assert_eq!(names("staticroutes", "route"), ["vop:route:lan:lab", "operator lab"]);
+        assert_eq!(names("ppps", "ppp"), ["operator modem"]);
+        assert!(out.xml.contains("<staticroutes version=\"1.0.0\">"), "wrapper attributes kept");
+        assert_eq!(out.changes[0].action, SectionAction::ItemsMerged { removed: 1, inserted: 1, settings: 0 });
+        assert_eq!(out.changes[2].action, SectionAction::ItemsMerged { removed: 1, inserted: 0, settings: 0 });
+        // An item without the vop: key is refused (it would be unowned).
+        let bad = "<gateways><gateway_item><descr>mine</descr></gateway_item></gateways>";
+        assert!(merge_sections(doc, &[sec("gateways", bad)]).is_err());
+        // Missing wrappers are created.
+        let minimal = "<opnsense>\n</opnsense>\n";
+        let out = merge_sections(minimal, &[sec("ppps", "<ppps><ppp><descr>vop:wan-pppoe</descr></ppp></ppps>")]).expect("merge");
+        assert!(out.xml.contains("<ppps>") && out.xml.contains("vop:wan-pppoe"), "{}", out.xml);
+        for x in ["gateways", "staticroutes", "ppps"] {
+            assert!(matches!(merge_mode(x), MergeMode::Items(_)), "{x}");
+        }
+    }
+
+    #[test]
+    fn root_ca_items_keep_operator_cas() {
+        let ca = |g: u32, prv: bool| {
+            format!(
+                "<ca>\n  <refid>vopica{g}</refid>\n  <descr>vop:inspection-ca:gen{g}</descr>\n  <crt>Y2VydA==</crt>{}\n</ca>",
+                if prv { "\n  <prv>a2V5</prv>" } else { "" }
+            )
+        };
+        let out = merge_root_items(FIXTURE, "ca", &INSPECTION_CA_ITEMS, &[ca(1, true), ca(2, false)]).expect("merge");
+        let root = parse_root(&out.xml).expect("parse");
+        let descrs: Vec<String> = root.children_named("ca").filter_map(|c| c.child_text("descr")).collect();
+        assert_eq!(descrs, ["vop:inspection-ca:gen1", "vop:inspection-ca:gen2", "vOPNsense mgmt CA"]);
+        assert_eq!(out.changes[0].action, SectionAction::ItemsMerged { removed: 0, inserted: 2, settings: 0 });
+        // Replacing: the key goes, generation 1 goes, the operator CA stays.
+        let out2 = merge_root_items(&out.xml, "ca", &INSPECTION_CA_ITEMS, &[ca(2, false)]).expect("merge");
+        let root = parse_root(&out2.xml).expect("parse");
+        let descrs: Vec<String> = root.children_named("ca").filter_map(|c| c.child_text("descr")).collect();
+        assert_eq!(descrs, ["vop:inspection-ca:gen2", "vOPNsense mgmt CA"]);
+        assert!(!out2.xml.contains("<prv>a2V5</prv>"));
+        // Removing everything.
+        let out3 = merge_root_items(&out2.xml, "ca", &INSPECTION_CA_ITEMS, &[]).expect("merge");
+        assert!(!out3.xml.contains("vop:inspection-ca"));
+        assert!(out3.xml.contains("vOPNsense mgmt CA"));
+        // Every item needs the inspection CA key; a generic vop: descr is not enough.
+        let foreign = "<ca><refid>x</refid><descr>vop:other</descr></ca>".to_owned();
+        assert!(merge_root_items(FIXTURE, "ca", &INSPECTION_CA_ITEMS, &[foreign]).is_err());
+        assert!(merge_root_items("<nope/>", "ca", &INSPECTION_CA_ITEMS, &[]).is_err());
+        assert_eq!(ItemKey::InspectionCaDescr.field(), "descr");
+        assert_eq!(INSPECTION_CA_ITEMS.wrapper_name(), ROOT);
+    }
+
+    #[test]
+    fn strips_ca_keys_by_scope() {
+        let doc = "<opnsense>\n  <ca>\n    <descr>vop:inspection-ca:gen1</descr>\n    <prv>a2V5</prv>\n  </ca>\n  <ca>\n    <descr>operator CA</descr>\n    <prv>b3A=</prv>\n  </ca>\n  <cert>\n    <prv>Y2VydA==</prv>\n  </cert>\n</opnsense>\n";
+        let (only, n) = strip_ca_keys(doc, CaKeyScope::Inspection).expect("strip");
+        assert_eq!(n, 1);
+        assert!(!only.contains("a2V5") && only.contains("b3A=") && only.contains("Y2VydA=="));
+        assert!(!only.contains("\n\n"), "no blank line left: {only}");
+        let (all, n) = strip_ca_keys(doc, CaKeyScope::All).expect("strip");
+        assert_eq!(n, 2);
+        assert!(!all.contains("b3A=") && all.contains("Y2VydA=="), "certificates keep their keys");
+        let (same, n) = strip_ca_keys(&all, CaKeyScope::All).expect("strip");
+        assert_eq!((same.as_str(), n), (all.as_str(), 0));
+        assert!(strip_ca_keys("<x/>", CaKeyScope::All).is_err());
     }
 }

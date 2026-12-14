@@ -14,16 +14,21 @@
 //!   including the single cache key definition [`cache_key_hash`];
 //! * [`names`] — pf table, interface and guest path names shared by
 //!   several crates;
+//! * [`confirm`] — typed-confirmation phrases checked by the controller
+//!   and `vop-maintenance`;
+//! * [`metrics`] — monitoring metric names;
 //! * [`pfrules`] — neutral firewall/NAT/alias model produced by policy
 //!   crates and rendered into `config.xml` by `vop-opnsense`;
 //! * [`probe`] — enrollment trust-probe MAC/code protocol and the typed
 //!   `vop-icapd` stream envelope ([`probe::IcapdEvent`]);
-//! * [`ts_export`] — writes TypeScript bindings for every API type into
-//!   `ui/shared/src/generated/`.
+//! * [`ts_export`] — writes TypeScript bindings for every API type, and
+//!   the phrase and metric constants, into `ui/shared/src/generated/`.
 
 pub mod api;
+pub mod confirm;
 pub mod errors;
 pub mod guest;
+pub mod metrics;
 pub mod names;
 pub mod openapi;
 pub mod pfrules;

@@ -1,6 +1,7 @@
 # Requirements: APP-002, APP-004, APP-005, DAT-001, DAT-003
 # vOPNsense controller (design 4.2, 4.4). Runs as the unprivileged system user
-# "vopnsense" (groups libvirt, kvm); privileged work goes through
+# "vopnsense" (groups libvirt, kvm, plus systemd-journal for this unit only);
+# privileged work goes through
 # vopnsense-privileged. Enabled by vopnsense-install at installation (a
 # recorded deviation from design 4.2, see packaging/README.md: before network
 # activation the controller only serves setup and changes no networking); the
@@ -12,7 +13,13 @@
 Description=vOPNsense controller
 Documentation=file:///opt/vopnsense/current/packaging/README.md
 Wants=libvirtd.service vopnsense-privileged.socket vopnsense-boot-guard.service
-After=network-pre.target libvirtd.service vopnsense-privileged.socket vopnsense-boot-guard.service
+# The package repository for the guest (TCP 47480 on the host management
+# address) is served only while vopnsense-mgmt-guard drops that port on every
+# interface except vopmgmt0. BindsTo=: no guard, no controller (a failed guard
+# start fails this start job, and the controller stops whenever the guard
+# stops or fails).
+BindsTo=vopnsense-mgmt-guard.service
+After=network-pre.target libvirtd.service vopnsense-privileged.socket vopnsense-boot-guard.service vopnsense-mgmt-guard.service
 ConditionPathExists=/etc/vopnsense/install.toml
 
 [Service]
@@ -20,6 +27,16 @@ Type=notify
 NotifyAccess=main
 User=vopnsense
 Group=vopnsense
+# Read access to the system journal for the diagnostics bundle (journalctl -u
+# vopnsensed -u vopnsense-privileged ..., fixed argv). systemd-journal is the
+# narrowest group that grants it; it gives read access only (no write, no
+# configuration) and applies to this unit's processes, not to the account.
+SupplementaryGroups=systemd-journal
+# The guard table must actually be loaded (another nftables loader may have
+# flushed it while the guard unit stayed active). "+": this one fixed,
+# read-only command runs with full privileges (listing needs CAP_NET_ADMIN);
+# it fails, and with it the start, when the table is missing.
+ExecStartPre=+/usr/sbin/nft list table inet vopnsense_mgmt_guard
 ExecStart=/opt/vopnsense/current/bin/vopnsensed --runtime-root-from /etc/vopnsense/install.toml
 Restart=on-failure
 RestartSec=2
@@ -38,6 +55,12 @@ UMask=0027
 
 ProtectSystem=strict
 ProtectHome=read-only
+# /run/vopnsense (controller.lock, api.sock, console.sock) comes from
+# tmpfiles.d (vopnsense.conf: vopnsense:vopnsense-admin 0750), deliberately
+# not from RuntimeDirectory=: the directory is shared with
+# vopnsense-privileged.socket (privileged.sock, created by PID 1) and the VM
+# console socket (created by libvirt), so it must exist before either unit
+# starts and must survive controller restarts and stops.
 ReadWritePaths=/run/vopnsense /var/lib/vopnsense/staged-releases
 PrivateTmp=yes
 NoNewPrivileges=yes

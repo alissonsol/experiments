@@ -932,6 +932,8 @@ mod tests {
             "request_header_add X-Vop-Txid \"%ts.%tu-%lp-%>p\" all",
             "adaptation_meta X-Vop-Txid \"%{X-Vop-Txid}>h\"",
             "adaptation_meta X-Vop-Server-IP \"%<a\"",
+            "adaptation_meta X-Vop-Client-Port \"%>p\"",
+            "adaptation_meta X-Vop-Local-Port \"%lp\"",
             "request_header_access X-Vop-Txid deny all",
             "acl vop_probe_dst localip 192.168.1.1 192.168.20.1 fd00:20::1",
             "acl vop_loop dst 127.0.0.0/8 ::1 192.168.1.1 192.168.20.1 fd00:20::1",
@@ -988,6 +990,26 @@ mod tests {
         // Non-enrolled clients are refused before the DNS-resolving loop guard.
         assert!(pos("http_access deny !vop_enrolled") < pos("http_access deny vop_loop"));
         assert!(pos("ssl_bump splice vop_noinspect_sni") < pos("ssl_bump bump all"));
+    }
+
+    /// vop-icapd trusts a MasterXaction txid only when the independent
+    /// `X-Vop-Client-Port` equals the embedded `%>p`, and tells explicit
+    /// from intercepted requests by `X-Vop-Local-Port`: both lines are
+    /// rendered for every txid variant and outside any ACL.
+    #[test]
+    fn client_and_local_port_meta_are_unconditional() {
+        for txid in [TxidVariant::MasterXaction, TxidVariant::RequestHeader] {
+            let s = render_include(&params(), &SquidCapabilities { txid }).expect("render");
+            for want in [
+                "adaptation_meta X-Vop-Client-Port \"%>p\"",
+                "adaptation_meta X-Vop-Local-Port \"%lp\"",
+            ] {
+                assert_eq!(s.lines().filter(|l| *l == want).count(), 1, "{txid:?}: {want}\n{s}");
+            }
+            // Before the ICAP services that receive them.
+            let pos = |d: &str| s.find(d).expect("present");
+            assert!(pos("adaptation_meta X-Vop-Local-Port") < pos("icap_service vop_req"));
+        }
     }
 
     #[test]

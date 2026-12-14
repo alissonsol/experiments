@@ -462,7 +462,7 @@ pub fn apply_status(ctx: &AppState, s: &RecoveryStatus) {
     *l.status.write() = Some(s.clone());
     l.owns_enrolled
         .store(s.owns_enrolled_tables, std::sync::atomic::Ordering::SeqCst);
-    ctx.state.set_unrecoverable(s.unrecoverable.clone());
+    super::refresh_unrecoverable(ctx);
     ctx.state.set_failure(s.active_failure.clone());
     ctx.state.set_recovering(s.recovering.clone());
     ctx.state.set_failure_policy(s.selected_policy);

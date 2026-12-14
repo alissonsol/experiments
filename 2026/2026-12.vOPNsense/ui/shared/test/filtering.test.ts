@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { SecurityEvent } from '../src/generated/index';
 import { routeDef } from '../src/routes';
 import { filteringTab, parseScope } from '../src/tabs/filtering/index';
+import { ApiError } from '../src/transport/Transport';
 import { NOW, secEvent } from './fixtures';
 import { answerDialog, click, mountView, openDialog, settle, text, type Mounted } from './harness';
 
@@ -140,6 +141,38 @@ describe('filtering tab', () => {
     expect(openDialog()?.textContent).toContain('Matching traffic will be dropped');
     await answerDialog();
     expect(m.transport.callsTo('PUT', '/ids/mode')[0]?.body).toEqual({ mode: 'ips' });
+  });
+
+  it('a disruptive mode switch asks for APPLY and resends with the confirmation', async () => {
+    const refused = new ApiError(409, { code: 'conflict', message: 'the IDS mode change interrupts forwarding', request_id: null, issues: [], conflict: null, operation_id: null });
+    m = await mountView('filtering', 'rules', {
+      'PUT /ids/mode': (c: { body?: unknown }) => ((c.body as { confirmation?: string }).confirmation === 'APPLY' ? { operation_id: 'op-ids' } : refused),
+    });
+    await click(m.el, 'Switch to IPS (blocking)');
+    await answerDialog();
+    expect(openDialog()?.textContent).toContain('interrupts forwarding');
+    await answerDialog({ confirmation: 'APPLY' });
+    expect(m.transport.callsTo('PUT', '/ids/mode').map((c) => c.body)).toEqual([{ mode: 'ips' }, { mode: 'ips', confirmation: 'APPLY' }]);
+    expect(text(m.ctx.notify.el)).toContain('op-ids');
+    // Declining the phrase sends nothing more.
+    await click(m.el, 'Switch to IPS (blocking)');
+    await answerDialog();
+    await answerDialog({}, false);
+    expect(m.transport.callsTo('PUT', '/ids/mode')).toHaveLength(3);
+  });
+
+  it('a revision conflict or other error of the mode switch is reported unchanged', async () => {
+    const revConflict = new ApiError(409, { code: 'conflict', message: 'revision conflict', request_id: null, issues: [], conflict: { base_revision: 1, current_revision: 2, diff: [] }, operation_id: null });
+    m = await mountView('filtering', 'rules', { 'PUT /ids/mode': revConflict });
+    await click(m.el, 'Switch to IPS (blocking)');
+    await answerDialog();
+    expect(openDialog()).toBeNull();
+    expect(text(m.ctx.notify.el)).toContain('revision conflict');
+    m.transport.responses['PUT /ids/mode'] = new Error('boom');
+    await click(m.el, 'Switch to IPS (blocking)');
+    await answerDialog();
+    expect(openDialog()).toBeNull();
+    expect(m.transport.callsTo('PUT', '/ids/mode')).toHaveLength(2);
   });
 
   it('rules in IPS mode offer the switch back to IDS', async () => {

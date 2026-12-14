@@ -428,7 +428,28 @@ pub fn capacity_now(ctx: &AppState) -> ApiResult<CapacityReport> {
     };
     let report = vop_cache::capacity::plan(&cfg.cache, &cfg.telemetry, &facts);
     ctx.areas.proxy_ca_cache.cache.lock().last_capacity = Some(report.clone());
+    ctx.areas
+        .config_security
+        .set_cache_dir_mb(cache_dir_mb(&report));
     Ok(report)
+}
+
+/// The Squid `cache_dir` size (MiB) granted by `report`; `None` when the
+/// capacity leaves no room for a cache store.
+pub fn cache_dir_mb(report: &CapacityReport) -> Option<u64> {
+    Some(report.squid_cache_dir.get() / (1024 * 1024)).filter(|mb| *mb > 0)
+}
+
+/// Cache utilization in percent: verified resident bytes of the
+/// `cache_dir` size; `None` without a capacity report or cache store.
+pub fn utilization(ctx: &AppState) -> Option<f64> {
+    let st = ctx.areas.proxy_ca_cache.cache.lock();
+    let size = st.last_capacity.as_ref()?.squid_cache_dir.get();
+    if size == 0 {
+        return None;
+    }
+    let used = st.resident().1.get();
+    Some((used as f64 / size as f64 * 100.0).clamp(0.0, 100.0))
 }
 
 /// `GET /cache/capacity`.

@@ -200,9 +200,14 @@ fake_pnpm() {
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$bin/pnpm.log"
 if [[ " \$* " == *" run coverage "* && " \$* " == *" --coverage.reporter=json-summary "* ]]; then
-  mkdir -p "$P/ui/web/coverage"
-  printf '{"total": {"lines": {"total": 10, "covered": 10, "skipped": 0, "pct": ${1:-100}}}}\n' \
-    > "$P/ui/web/coverage/coverage-summary.json"
+  if [[ " \$* " == *" -C $P/ui/native/src-ui "* ]]; then
+    out="$P/ui/native/src-ui/coverage" pct="${2:-100}"
+  else
+    out="$P/ui/web/coverage" pct="${1:-100}"
+  fi
+  mkdir -p "\$out"
+  printf '{"total": {"lines": {"total": 10, "covered": 10, "skipped": 0, "pct": %s}}}\n' "\$pct" \
+    > "\$out/coverage-summary.json"
 fi
 exit 0
 FAKE
@@ -460,4 +465,65 @@ test_guest_build_fails_without_sysroot() {
   step_guest_build 2>/dev/null
   assert_eq "$BUILD_FAILED" "1" "build failure"
   assert_contains "${STEP_RESULTS[-1]}" "no FreeBSD sysroot"
+}
+
+# The native frontend (ui/native/src-ui) has its own coverage report; it is
+# run and gated too (the root run does not measure it).
+test_ui_step_runs_and_gates_native_coverage() {
+  load_build
+  cp "$PROJECT/package.json" "$P/"
+  mkdir -p "$P/ui/native/src-ui"
+  printf '{"scripts": {"coverage": "vitest run --coverage"}}\n' > "$P/ui/native/src-ui/package.json"
+  fake_pnpm 97.5 95
+  step_ui >/dev/null 2>&1
+  assert_line "$TEST_TMP/bin/pnpm.log" \
+    "-C $P/ui/native/src-ui run coverage --coverage.reporter=json-summary --coverage.reporter=text-summary"
+  assert_file "$P/ui/native/src-ui/coverage/coverage-summary.json"
+  assert_eq "$TEST_FAILED" "0" "no test failure"
+}
+
+test_ui_step_fails_when_native_coverage_is_low() {
+  load_build
+  cp "$PROJECT/package.json" "$P/"
+  mkdir -p "$P/ui/native/src-ui"
+  printf '{"scripts": {"coverage": "vitest run --coverage"}}\n' > "$P/ui/native/src-ui/package.json"
+  fake_pnpm 97.5 80
+  step_ui >/dev/null 2>&1
+  assert_eq "$TEST_FAILED" "1" "native coverage gate failed"
+}
+
+# Releases ship the committed OpenAPI document (share/doc/api/).
+test_copy_docs_ships_openapi() {
+  load_build
+  mkdir -p "$P/docs/api"
+  printf '# Ops\n' > "$P/docs/operations.md"
+  printf 'abc  vOPNsense.spec.md\n' > "$P/docs/vOPNsense.spec.sha256"
+  printf '{"openapi":"3.1.0"}\n' > "$P/docs/api/openapi.json"
+  printf '# API\n' > "$P/docs/api/README.md"
+  local d="$TEST_TMP/stage"
+  copy_docs "$d" || fail "copy_docs failed"
+  assert_file "$d/share/doc/operations.md"
+  assert_file "$d/share/doc/vOPNsense.spec.sha256"
+  assert_mode "$d/share/doc/api/openapi.json" 644
+  cmp -s "$P/docs/api/openapi.json" "$d/share/doc/api/openapi.json" || fail "openapi.json differs"
+  assert_file "$d/share/doc/api/README.md"
+  assert_no_path "$d/share/doc/README.md"
+  rm "$P/docs/api/openapi.json"
+  if copy_docs "$TEST_TMP/stage2"; then fail "missing openapi.json must be reported"; fi
+}
+
+test_assemble_reports_missing_openapi() {
+  load_build
+  RELEASE_ID="20261214T000000Z-dddd"
+  CARGO_TARGET_DIR="$TEST_TMP/target"
+  mkdir -p "$CARGO_TARGET_DIR/release"
+  step_assemble 2>/dev/null
+  assert_contains "${STEP_RESULTS[-1]}" "share/doc/api/openapi.json"
+}
+
+# The real repository: the committed OpenAPI document exists, so a release
+# can ship it.
+test_repository_has_openapi_document() {
+  [[ -f "$PROJECT/docs/api/openapi.json" ]] || fail "docs/api/openapi.json missing"
+  grep -q '"openapi"' "$PROJECT/docs/api/openapi.json" || fail "not an OpenAPI document"
 }

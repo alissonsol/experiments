@@ -346,6 +346,8 @@ pub struct RecordingForward {
     pub ndp: Mutex<Vec<NdpObservation>>,
     /// Enrollment page downloads.
     pub downloads: Mutex<u64>,
+    /// Forwarded Squid lines (source, line).
+    pub squid: Mutex<Vec<(vop_contracts::guest::StreamSource, String)>>,
 }
 
 impl Forward for RecordingForward {
@@ -357,6 +359,9 @@ impl Forward for RecordingForward {
     }
     fn enroll_download(&self) {
         *self.downloads.lock() += 1;
+    }
+    fn squid_line(&self, source: vop_contracts::guest::StreamSource, line: &str, _at: vop_domain::UtcTimestamp) {
+        self.squid.lock().push((source, line.to_owned()));
     }
 }
 

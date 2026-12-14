@@ -22,6 +22,13 @@
 //!   method and URL, or everything) with a per-target outcome; the legacy
 //!   [`CachePurgeAll`] body (`{"confirm":true}`) is still accepted as
 //!   [`CachePurgeRequest::All`];
+//! * `GET|PUT /v1/trust/inspection-ca` — [`InspectionTrustUpdate`]: the
+//!   inspection CA certificates and signing key in the OPNsense trust
+//!   store, key removal on compromise ([`trust`]);
+//! * `GET /v1/ids/rules` — [`IdsRuleFiles`]; `GET /v1/versions` —
+//!   [`GuestContentVersions`]; `GET /v1/config/export` — [`ConfigExport`]
+//!   ([`content`]);
+//! * [`LEASE_NEVER_EXPIRES`] — expiry of infinite leases;
 //! * [`NdpObservation`] — payload of stream source `ndp`;
 //! * [`cache_key_hash`] — the single definition of the cache object
 //!   identity shared by `vop-cache`, `vop-icapd` and `vop-guestd`.
@@ -37,6 +44,18 @@ use vop_domain::cache::{CacheObject, QuarantineItem};
 use vop_domain::config::{AvLimits, Reservation};
 use vop_domain::network::MacAddr;
 use vop_domain::units::{Bytes, UtcTimestamp};
+
+pub mod content;
+pub mod trust;
+
+pub use content::{
+    AvSignatureVersion, ConfigExport, ConfigExportQuery, GuestContentVersions, IdsRuleFile, IdsRuleFiles,
+    IdsRulesetVersion,
+};
+pub use trust::{
+    InspectionCaCert, InspectionCaEntry, InspectionCaKey, InspectionTrustResult, InspectionTrustStatus,
+    InspectionTrustUpdate, inspection_ca_refid,
+};
 
 /// Guest agent API paths.
 pub mod paths {
@@ -79,6 +98,16 @@ pub mod paths {
     pub const PF_KILL_STATES: &str = "/v1/pf/kill-states";
     /// Cache admission push ([`super::CacheAdmission`]).
     pub const CACHE_ADMISSION: &str = "/v1/cache/admission";
+    /// Inspection CA trust store: `GET` → [`super::InspectionTrustStatus`],
+    /// `PUT` [`super::InspectionTrustUpdate`] → [`super::InspectionTrustResult`].
+    pub const INSPECTION_CA: &str = "/v1/trust/inspection-ca";
+    /// Network IDS rule files ([`super::IdsRuleFiles`]).
+    pub const IDS_RULES: &str = "/v1/ids/rules";
+    /// IDS ruleset and ClamAV signature versions ([`super::GuestContentVersions`]).
+    pub const VERSIONS: &str = "/v1/versions";
+    /// `config.xml` export ([`super::ConfigExport`]; query
+    /// [`super::ConfigExportQuery`]).
+    pub const CONFIG_EXPORT: &str = "/v1/config/export";
 }
 
 /// Guest protocol validation errors.
@@ -124,6 +153,15 @@ pub enum GuestContractError {
     /// Cache purge request invalid.
     #[error("invalid cache purge: {0}")]
     InvalidPurge(String),
+    /// Inspection CA trust update invalid.
+    #[error("invalid inspection CA trust update: {0}")]
+    InvalidTrust(String),
+    /// IDS rule files invalid.
+    #[error("invalid IDS rule files: {0}")]
+    InvalidRuleFiles(String),
+    /// config.xml export request or document invalid.
+    #[error("invalid config export: {0}")]
+    InvalidExport(String),
 }
 
 /// `config.xml` paths owned by vOPNsense (design 11.4). `interfaces/opt*`
@@ -702,6 +740,11 @@ pub struct PkgAuditReport {
     /// Findings.
     pub vulnerable: Vec<PkgVulnerability>,
 }
+
+/// Expiry reported for leases without an end (infinite DHCP leases,
+/// static assignments): 9999-12-31T23:59:59Z. `vop-guestd` (lease reader)
+/// and `vopnsense-privileged` (fallback lease export) use this value.
+pub const LEASE_NEVER_EXPIRES: UtcTimestamp = UtcTimestamp::from_millis(253_402_300_799_000);
 
 /// A DHCPv4 lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

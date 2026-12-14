@@ -1,4 +1,4 @@
-// Requirements: APP-003, GUI-001, GUI-002, MON-001, CFG-001, CFG-002, FLT-001, FLT-002, PXY-001, PXY-002, PXY-003, PRX-008
+// Requirements: APP-003, GUI-001, GUI-002, MON-001, CFG-001, CFG-002, FLT-001, FLT-002, PXY-001, PXY-002, PXY-003, PRX-008, UPD-002, DAT-003
 // Typed client of the administrative API (design 20.2) on top of a
 // Transport. Payload types are the generated contract types only.
 import type * as T from '../generated/index';
@@ -17,6 +17,29 @@ export function qs(params: Record<string, string | number | boolean | null | und
     parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
   }
   return parts.length ? `?${parts.join('&')}` : '';
+}
+
+/**
+ * `GET /updates` body: the contract report plus the item ids that update the
+ * virtualization stack (QEMU, libvirt, OVMF; effective after a VM restart).
+ * `virtualization` is a controller extension of `UpdatesReport`; it is
+ * optional so an older controller is still understood.
+ */
+export type UpdatesView = T.UpdatesReport & { readonly virtualization?: readonly string[] };
+
+/** Options of `POST /updates/apply` (controller query extension). */
+export interface ApplyUpdatesOptions {
+  /**
+   * Proceed with a guest firmware update when the guest `config.xml` cannot
+   * be exported, relying on the system-disk snapshot alone.
+   */
+  readonly snapshotOnly?: boolean;
+}
+
+/** Options of `POST /backups/{id}/restore` (controller query extension). */
+export interface RestoreOptions {
+  /** Keep the active inspection CA even if the backup holds another one. */
+  readonly keepCa?: boolean;
 }
 
 /** Typed API client. Long-running endpoints answer `OperationAccepted`. */
@@ -91,6 +114,8 @@ export class ApiClient {
   importConfig(body: T.ImportConfig): Promise<T.DraftView> { return this.post('/config/import', body); }
   exportConfigPath(q: T.ExportConfigQuery): string { return `/config/export${qs({ format: q.format })}`; }
   protectedExport(body: T.ProtectedExportRequest): Promise<T.OperationAccepted> { return this.post('/config/export', body); }
+  /** One-time download of the sealed protected export of operation `id`. */
+  protectedExportPath(id: T.OperationId): string { return `/config/exports/${seg(id)}`; }
 
   // VM (CFG-002)
   vm(): Promise<T.VmStatus> { return this.get('/vm'); }
@@ -176,14 +201,18 @@ export class ApiClient {
   verifyAvLimits(): Promise<T.OperationAccepted> { return this.post('/av/limits/verify'); }
 
   // maintenance (CFG-002, UPD)
-  updates(): Promise<T.UpdatesReport> { return this.get('/updates'); }
+  updates(): Promise<UpdatesView> { return this.get('/updates'); }
   checkUpdates(): Promise<T.OperationAccepted> { return this.post('/updates/check'); }
-  applyUpdates(body: T.ApplyUpdates): Promise<T.OperationAccepted> { return this.post('/updates/apply', body); }
+  applyUpdates(body: T.ApplyUpdates, opts: ApplyUpdatesOptions = {}): Promise<T.OperationAccepted> {
+    return this.post(`/updates/apply${qs({ snapshot_only: opts.snapshotOnly ? true : null })}`, body);
+  }
   versions(): Promise<T.VersionsReport> { return this.get('/versions'); }
   advisories(): Promise<T.AdvisoryList> { return this.get('/advisories'); }
   backups(): Promise<T.BackupList> { return this.get('/backups'); }
   createBackup(body: T.CreateBackup): Promise<T.OperationAccepted> { return this.post('/backups', body); }
-  restoreBackup(id: string, body: T.RestoreBackup): Promise<T.OperationAccepted> { return this.post(`/backups/${seg(id)}/restore`, body); }
+  restoreBackup(id: string, body: T.RestoreBackup, opts: RestoreOptions = {}): Promise<T.OperationAccepted> {
+    return this.post(`/backups/${seg(id)}/restore${qs({ keep_ca: opts.keepCa ? true : null })}`, body);
+  }
   diagnostics(body: T.DiagnosticsRequest): Promise<T.OperationAccepted> { return this.post('/diagnostics', body); }
 
   // telemetry export (LOG-002)

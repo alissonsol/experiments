@@ -15,6 +15,11 @@
 //! 5. release the lock and run the reloads in order, verifying each;
 //! 6. on any failure restore the backup and re-run the reloads, reporting
 //!    `rolled_back` (UPD-004).
+//!
+//! [`ConfigApplier::apply_merge`] runs the same workflow with a caller's
+//! merge function (the inspection CA trust store); a caller may disable
+//! the rollback when restoring the old document would re-install a
+//! removed secret.
 
 use crate::config_merge;
 use crate::configctl::Configctl;
@@ -24,7 +29,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use vop_contracts::guest::{ConfigApply, ConfigApplyResult, ReloadResult};
+use vop_contracts::guest::{ConfigApply, ConfigApplyResult, ConfigctlAction, ReloadResult};
 
 /// How long to wait for OPNsense's config lock.
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -130,6 +135,9 @@ pub fn prune_backups(dir: &Path, keep: usize) -> Result<usize, GuestdError> {
     Ok(removed)
 }
 
+/// A merge of the current `config.xml` text into the new one.
+pub type Merge<'a> = &'a (dyn Fn(&str) -> Result<config_merge::MergeOutcome, GuestdError> + Sync);
+
 /// Applies vOPNsense-owned configuration sections.
 pub struct ConfigApplier {
     config_xml: PathBuf,
@@ -171,11 +179,27 @@ impl ConfigApplier {
         Ok(guard.rewrite(data)?)
     }
 
+    /// Reads `config.xml` under the config lock (a consistent snapshot).
+    pub async fn read_locked(&self) -> Result<String, GuestdError> {
+        let mut guard = lock::lock_exclusive_async(&self.config_xml, LOCK_TIMEOUT).await?;
+        String::from_utf8(guard.read_all()?).map_err(|e| GuestdError::parse("config.xml", e))
+    }
+
+    /// Path of `config.xml`.
+    pub fn config_path(&self) -> &Path {
+        &self.config_xml
+    }
+
+    /// Directory of the `config.xml` backups.
+    pub fn backup_dir(&self) -> &Path {
+        &self.backup_dir
+    }
+
     /// Merges and writes; returns the original text and backup path.
-    async fn write_merged(&self, req: &ConfigApply) -> Result<(String, PathBuf), GuestdError> {
+    async fn write_merged(&self, merge: Merge<'_>) -> Result<(String, PathBuf), GuestdError> {
         let mut guard = lock::lock_exclusive_async(&self.config_xml, LOCK_TIMEOUT).await?;
         let original = String::from_utf8(guard.read_all()?).map_err(|e| GuestdError::parse("config.xml", e))?;
-        let merged = config_merge::merge_sections(&original, &req.sections)?;
+        let merged = merge(&original)?;
         std::fs::create_dir_all(&self.backup_dir).map_err(|e| GuestdError::io(&self.backup_dir, e))?;
         let mut ms = self.clock.now().as_millis();
         let mut backup = self.backup_dir.join(backup_name(ms));
@@ -197,13 +221,28 @@ impl ConfigApplier {
     /// Runs the whole apply workflow. Requests are serialized.
     pub async fn apply(&self, req: &ConfigApply) -> Result<ConfigApplyResult, GuestdError> {
         req.validate()?;
-        for r in &req.reloads {
+        let sections = &req.sections;
+        self.apply_merge(&|doc| Ok(config_merge::merge_sections(doc, sections)?), &req.reloads, true)
+            .await
+    }
+
+    /// The apply workflow with a caller's merge function (validated
+    /// before; reload actions are checked against `actions.d` here).
+    /// With `rollback == false` a failed reload leaves the new document in
+    /// place (`applied: false`, `rolled_back: false`).
+    pub async fn apply_merge(
+        &self,
+        merge: Merge<'_>,
+        reloads: &[ConfigctlAction],
+        rollback: bool,
+    ) -> Result<ConfigApplyResult, GuestdError> {
+        for r in reloads {
             self.configctl.check(r)?;
         }
         let _serial = self.serial.lock().await;
-        let (original, backup) = self.write_merged(req).await?;
-        let mut results: Vec<ReloadResult> = Vec::with_capacity(req.reloads.len());
-        for r in &req.reloads {
+        let (original, backup) = self.write_merged(merge).await?;
+        let mut results: Vec<ReloadResult> = Vec::with_capacity(reloads.len());
+        for r in reloads {
             let res = self.configctl.run_and_verify(r).await;
             let failed = !res.ok;
             results.push(res);
@@ -211,12 +250,14 @@ impl ConfigApplier {
                 break;
             }
         }
-        let applied = results.len() == req.reloads.len() && results.iter().all(|r| r.ok);
+        let applied = results.len() == reloads.len() && results.iter().all(|r| r.ok);
         let mut rolled_back = false;
-        if !applied {
+        if !applied && !rollback {
+            tracing::warn!("config apply failed; the new document is kept (no rollback requested)");
+        } else if !applied {
             tracing::warn!(backup = %backup.display(), "config apply failed; restoring backup");
             self.locked_write(original.as_bytes()).await?;
-            for r in &req.reloads {
+            for r in reloads {
                 let res = self.configctl.run_and_verify(r).await;
                 if !res.ok {
                     tracing::warn!(action = %res.action, detail = %res.detail, "reload after rollback failed");

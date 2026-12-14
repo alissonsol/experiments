@@ -1,0 +1,18 @@
+# Requirements: NET-002, PRE-003
+# vOPNsense management-link guard (loaded by vopnsense-mgmt-guard.service;
+# installed as /etc/vopnsense/mgmt-guard.nft). The guest package repository
+# (TCP 47480, design 11.2) is reachable only through the host-only libvirt
+# bridge vopmgmt0: the port is dropped on every other input interface,
+# loopback included, for IPv4 and IPv6, TCP and UDP. Policy accept: this table
+# never admits anything another table drops.
+# Atomic replacement: declare the table, delete it, define it again, so
+# loading is idempotent whether or not the table exists.
+table inet vopnsense_mgmt_guard {
+}
+delete table inet vopnsense_mgmt_guard
+table inet vopnsense_mgmt_guard {
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+		iifname != "vopmgmt0" meta l4proto { tcp, udp } th dport 47480 counter drop
+	}
+}

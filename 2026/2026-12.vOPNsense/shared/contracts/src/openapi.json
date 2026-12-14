@@ -1792,6 +1792,42 @@
         }
       }
     },
+    "/api/v1/config/exports/{id}": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "operationId": "get_config_exports_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Download",
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/config/import": {
       "post": {
         "tags": [
@@ -6647,11 +6683,18 @@
       },
       "SetIdsMode": {
         "type": "object",
-        "description": "`PUT /ids/mode` body.",
+        "description": "`PUT /ids/mode` body. A mode switch whose plan is disruptive needs\nthe typed confirmation [`crate::confirm::APPLY`]; without it the\ncontroller keeps the draft and answers `409` so the operator goes\nthrough the normal approve/apply path.",
         "required": [
           "mode"
         ],
         "properties": {
+          "confirmation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Typed confirmation for a disruptive switch (optional)."
+          },
           "mode": {
             "type": "string",
             "description": "Mode."

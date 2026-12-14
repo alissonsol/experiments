@@ -71,6 +71,11 @@ pub async fn start_all(ctx: AppState) {
         .set_pipeline(config_security::apply_pipeline(&ctx));
     lifecycle::start(ctx.clone()).await;
     config_security::start(ctx.clone()).await;
+    crate::wiring::start(
+        ctx.clone(),
+        std::sync::Arc::new(crate::sys::wiring::production_deps),
+    )
+    .await;
     proxy_ca_cache::start(ctx.clone()).await;
     maintenance::start(ctx).await;
 }

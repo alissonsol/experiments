@@ -10,3 +10,4 @@ pub mod accounts;
 pub mod ctl;
 pub mod notify;
 pub mod seqpacket;
+pub mod wiring;

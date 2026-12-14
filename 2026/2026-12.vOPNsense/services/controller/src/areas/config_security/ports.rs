@@ -90,9 +90,22 @@ pub struct RuleFileText {
     pub text: String,
 }
 
-/// Why the rule files cannot be read with the current guest contract.
+/// Why the rule files are not available (no guest link or no ports).
 pub const NO_RULE_FILE_CONTRACT: &str =
-    "the guest contract has no endpoint that returns the Suricata rule files after a rule update";
+    "the guest rule files (GET /v1/ids/rules) cannot be read through these ports";
+
+/// The rule files of a `GET /v1/ids/rules` answer (validated: names,
+/// sizes and digests).
+pub fn rule_files_of(files: vop_contracts::guest::IdsRuleFiles) -> Result<Vec<RuleFileText>, PortError> {
+    files
+        .validate()
+        .map_err(|e| PortError::Failed(format!("guest IDS rule files refused: {e}")))?;
+    Ok(files
+        .files
+        .into_iter()
+        .map(|f| RuleFileText { name: f.name, text: f.text })
+        .collect())
+}
 
 /// Side effects and external facts of the apply pipeline.
 #[async_trait]
@@ -187,5 +200,28 @@ impl ApplyPorts for NoPorts {
     }
     async fn save_fallback(&self, _profile: &FallbackProfile) -> Result<(), PortError> {
         none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vop_contracts::guest::{IdsRuleFile, IdsRuleFiles};
+    use vop_domain::UtcTimestamp;
+
+    #[test]
+    fn rule_files_are_validated() {
+        let files = IdsRuleFiles::new(
+            UtcTimestamp::from_millis(0),
+            None,
+            None,
+            vec![IdsRuleFile::new("emerging-scan.rules", "alert ip any any -> any any (sid:1;)\n")],
+        );
+        let out = rule_files_of(files.clone()).expect("valid");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "emerging-scan.rules");
+        let mut bad = files;
+        bad.files[0].text.push('x');
+        assert!(rule_files_of(bad).is_err());
     }
 }

@@ -1,0 +1,32 @@
+# Requirements: QUAL-001, PRE-003, FG-03, FG-04, FG-06, FG-08
+# Live OPNsense VM pre-validation driver (scripts/dev/live-vm/run.sh). A
+# standalone workspace on purpose: it is a developer tool, not a product
+# crate, so it never enters the product Cargo.lock or the Bazel graph. It
+# only uses workspace crates (by path) and third-party crates already locked
+# by the product workspace (run.sh seeds its lock file from the root one).
+[package]
+name = "vop-live-vm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "vop-live-vm"
+path = "src/main.rs"
+
+[dependencies]
+vopnsensed = { path = "../../../../services/controller" }
+vop-certs = { path = "../../../../services/certificates" }
+vop-contracts = { path = "../../../../shared/contracts" }
+vop-domain = { path = "../../../../shared/domain" }
+vop-opnsense = { path = "../../../../services/opnsense" }
+vop-virt = { path = "../../../../services/virtualization" }
+anyhow = "1.0.105"
+hex = "0.4.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "macros"] }
+tokio = { version = "1.54.2", features = ["full"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }

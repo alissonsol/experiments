@@ -89,6 +89,19 @@ if pw groupshow squid > /dev/null 2>&1; then
 fi
 
 # 3b: guest bundle from the one-shot HTTPS server on the management network.
+# The factory configuration still runs (the new config.xml takes effect at
+# the reboot), so the management NIC has no address yet: add the guest's
+# management address for the download. The reboot drops it again.
+step mgmt-link
+if ! ifconfig {{ mgmt_if }} > /dev/null 2>&1; then
+    echo "VOP-FB-ERROR management interface {{ mgmt_if }} is missing"
+    exit 1
+fi
+if ! ifconfig {{ mgmt_if }} | grep -q '{{ mgmt_family }} {{ mgmt_addr }}[ %]'; then
+    ifconfig {{ mgmt_if }} {{ mgmt_family }} '{{ mgmt_addr }}/{{ mgmt_prefix }}' alias
+fi
+ifconfig {{ mgmt_if }} up
+
 step bundle
 curl --fail --silent --show-error --insecure \
     --pinnedpubkey '{{ bundle_pin }}' \
@@ -97,7 +110,11 @@ curl --fail --silent --show-error --insecure \
     '{{ bundle_url }}'
 check_sha256 "${WORK}/bundle.tar" "{{ bundle_sha256 }}"
 install -d -m 0755 -o root -g wheel {{ install_root }}
-tar -xf "${WORK}/bundle.tar" -C {{ install_root }}
+# The bundle (zstd-compressed tar, detected by bsdtar) has one top-level
+# directory vop-guest-<version>/ holding bin/, rc.d/, templates/, BUNDLE_INFO
+# and SHA256SUMS (bazel/rules/guest_bundle.sh); strip it so they land
+# directly in the install root.
+tar -xf "${WORK}/bundle.tar" --strip-components 1 -C {{ install_root }}
 if [ -d {{ install_root }}/rc.d ]; then
     for f in {{ install_root }}/rc.d/*; do
         if [ -f "${f}" ]; then

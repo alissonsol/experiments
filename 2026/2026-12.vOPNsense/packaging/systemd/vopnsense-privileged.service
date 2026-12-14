@@ -20,9 +20,13 @@ RestartSec=2
 TimeoutStopSec=45
 KillMode=mixed
 # Private runtime directory for fallback dnsmasq/pppd files
-# (/run/vopnsense-privileged/fallback, root 0700).
+# (/run/vopnsense-privileged/fallback, root 0700). Preserved across helper
+# restarts and stops: the transient fallback dnsmasq/pppd units keep running
+# from it during fail-open, and the leases are exported from it at
+# deactivation. It is removed at reboot (/run is a tmpfs).
 RuntimeDirectory=vopnsense-privileged
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 UMask=0077
 
 # Sandbox: the root file system is read-only except for the files the closed

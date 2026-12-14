@@ -719,6 +719,8 @@ check_vitest_summaries() {
 # has_root_script NAME: the root package.json defines the script NAME.
 has_root_script() { grep -q "\"$1\"[[:space:]]*:" "$ROOT/package.json"; }
 
+# Native GUI frontend package (own vitest config and coverage report).
+readonly NATIVE_UI_DIR="ui/native/src-ui"
 UI_BUILT=0
 step_ui() {
   if [[ ! -f "$ROOT/package.json" ]]; then
@@ -755,11 +757,21 @@ step_ui() {
     # The summary reporter feeds check_vitest_summaries (pnpm passes the
     # extra arguments to the vitest command of the script).
     cov_cmd+=("${VITEST_COVERAGE_ARGS[@]}")
+    # The root coverage run measures ui/shared and ui/web; the native
+    # frontend entry (ui/native/src-ui) has its own vitest config and
+    # coverage report, gated by the same check below.
+    local native_cov=()
+    if [[ -f "$ROOT/$NATIVE_UI_DIR/package.json" ]] \
+        && grep -q '"coverage"[[:space:]]*:' "$ROOT/$NATIVE_UI_DIR/package.json"; then
+      native_cov=(pnpm -C "$ROOT/$NATIVE_UI_DIR" run coverage "${VITEST_COVERAGE_ARGS[@]}")
+    fi
     clear_vitest_summaries
     if ! run_logged "$LOG_DIR/pnpm-test.log" "${test_cmd[@]}"; then
       fail_test "$name" "tests failed"
     elif ! run_logged "$LOG_DIR/pnpm-coverage.log" "${cov_cmd[@]}"; then
       fail_test "$name" "coverage below threshold or failed"
+    elif [[ ${#native_cov[@]} -gt 0 ]] && ! run_logged "$LOG_DIR/pnpm-coverage-native.log" "${native_cov[@]}"; then
+      fail_test "$name" "native frontend coverage below threshold or failed"
     elif ! msg="$(check_vitest_summaries)"; then
       fail_test "$name" "$msg"
     else
@@ -956,6 +968,24 @@ copy_packaging() {
   done
 }
 
+# copy_docs DIR: share/doc/ (docs/*.md and the specification checksum) and
+# share/doc/api/ (the committed OpenAPI document of the administrative API and
+# its README). Returns 1 when docs/api/openapi.json is missing.
+copy_docs() {
+  local dir="$1" f
+  install -d -m 0755 "$dir/share/doc" "$dir/share/doc/api"
+  for f in "$ROOT"/docs/*.md "$ROOT/docs/vOPNsense.spec.sha256" "$ROOT/docs/api/README.md"; do
+    if [[ -f "$f" ]]; then
+      case "$f" in
+        */docs/api/*) install -m 0644 "$f" "$dir/share/doc/api/" ;;
+        *) install -m 0644 "$f" "$dir/share/doc/" ;;
+      esac
+    fi
+  done
+  [[ -f "$ROOT/docs/api/openapi.json" ]] || return 1
+  install -m 0644 "$ROOT/docs/api/openapi.json" "$dir/share/doc/api/openapi.json"
+}
+
 # build_guest_bundle DIR BINDIR: vop-guest-<v>-freebsd<major>-amd64.tar.zst
 # (bin/, rc.d/, templates/, BUNDLE_INFO, SHA256SUMS) via the Bazel action
 # script, so both pipelines produce the same bundle.
@@ -1008,14 +1038,12 @@ step_assemble() {
     fi
   fi
   copy_packaging "$STAGE_DIR"
-  install -d -m 0755 "$STAGE_DIR/share/client" "$STAGE_DIR/share/doc"
+  install -d -m 0755 "$STAGE_DIR/share/client"
   local f
   for f in "$ROOT"/scripts/client/*.ps1; do
     [[ -f "$f" ]] && install -m 0644 "$f" "$STAGE_DIR/share/client/"
   done
-  for f in "$ROOT"/docs/*.md "$ROOT/docs/vOPNsense.spec.sha256"; do
-    [[ -f "$f" ]] && install -m 0644 "$f" "$STAGE_DIR/share/doc/"
-  done
+  copy_docs "$STAGE_DIR" || missing+=("share/doc/api/openapi.json (docs/api/openapi.json not found)")
   if [[ $GUEST_BUILT -eq 1 ]]; then
     if ! build_guest_bundle "$STAGE_DIR" "$target/$FREEBSD_TARGET/release" >"$LOG_DIR/guest-bundle.log" 2>&1; then
       missing+=("share/guest bundle (see ${LOG_DIR#"$ROOT"/}/guest-bundle.log)")

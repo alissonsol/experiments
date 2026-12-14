@@ -15,7 +15,6 @@ use std::time::Duration;
 use vop_domain::Secret;
 use vop_opnsense::api::{ApiCredentials, OpnApiClient};
 use vop_opnsense::plugins::PackageInfo;
-use vop_storage::secrets::{MasterKey, SecretStore};
 
 /// Secret store below the runtime root.
 const SECRET_STORE: &str = "secrets/secrets.enc";
@@ -32,6 +31,8 @@ pub struct SysProvisionIo {
     pub release: Option<PathBuf>,
     /// Serial console socket of the managed domain.
     pub console_socket: PathBuf,
+    /// The controller's shared secret store service.
+    pub secrets: Arc<crate::secrets::SecretService>,
 }
 
 struct ApiFirmware(Arc<OpnApiClient>);
@@ -53,38 +54,6 @@ impl Firmware for ApiFirmware {
     async fn reset_mirror(&self) -> Result<(), String> {
         self.0.firmware_reset_mirror().await.map_err(|e| e.to_string())
     }
-}
-
-fn open_store(root: &Path, create: bool) -> Result<Option<SecretStore>, String> {
-    let key = MasterKey::load_from_credentials().map_err(|e| format!("master key: {e}"))?;
-    let path = root.join(SECRET_STORE);
-    if path.exists() {
-        SecretStore::open(&path, &key).map(Some).map_err(|e| e.to_string())
-    } else if create {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        SecretStore::create(&path, &key).map(Some).map_err(|e| e.to_string())
-    } else {
-        Ok(None)
-    }
-}
-
-/// Exclusive advisory lock held across one read-modify-write of the
-/// secret store (`secrets/secrets.enc.lock`).
-fn lock_store(root: &Path) -> Result<std::fs::File, String> {
-    let path = root.join(SECRET_STORE).with_extension("enc.lock");
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.lock().map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(f)
 }
 
 fn https_base(addr: SocketAddr) -> Result<reqwest::Url, String> {
@@ -115,33 +84,24 @@ impl ProvisionIo for SysProvisionIo {
     }
 
     async fn store_secrets(&self, root: &Path, items: Vec<(String, Secret<String>)>) -> Result<(), String> {
-        let root = root.to_path_buf();
+        let path = root.join(SECRET_STORE);
+        let svc = self.secrets.clone();
         tokio::task::spawn_blocking(move || {
-            // Read-modify-write under an exclusive lock on the store file's
-            // lock companion, so concurrent writers in this process (and
-            // others taking the same lock) do not lose entries.
-            let _guard = lock_store(&root)?;
-            let mut store = open_store(&root, true)?.ok_or("secret store unavailable")?;
-            for (id, v) in items {
-                store.put(&id, v.expose().as_bytes().to_vec()).map_err(|e| e.to_string())?;
-            }
-            store.save().map_err(|e| e.to_string())
+            // Read-modify-write under the shared service's lock
+            // (`secrets.enc.lock`), like every other writer.
+            let items = items.into_iter().map(|(id, v)| (id, v.expose().as_bytes().to_vec())).collect();
+            svc.put_all(&path, items).map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| e.to_string())?
     }
 
     async fn secret(&self, root: &Path, id: &str) -> Result<Option<Secret<String>>, String> {
-        let (root, id) = (root.to_path_buf(), id.to_owned());
-        tokio::task::spawn_blocking(move || {
-            let Some(store) = open_store(&root, false)? else { return Ok(None) };
-            Ok(store
-                .get(&id)
-                .and_then(|b| String::from_utf8(b.to_vec()).ok())
-                .map(Secret::new))
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        let (path, id) = (root.join(SECRET_STORE), id.to_owned());
+        let svc = self.secrets.clone();
+        tokio::task::spawn_blocking(move || svc.get_string(&path, &id).map_err(|e| e.to_string()))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     fn connect_guest(&self, link: &GuestLink, addr: SocketAddr, ca_pem: &str, cert_pem: &str, key_pem: &str) -> Result<(), String> {

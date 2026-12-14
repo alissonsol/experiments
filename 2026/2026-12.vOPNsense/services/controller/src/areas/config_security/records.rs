@@ -46,6 +46,31 @@ pub struct RenderRecord {
     /// Digest of every delivered guest file by target name.
     #[serde(default)]
     pub file_digests: BTreeMap<String, String>,
+    /// pf rule labels (filterlog `tracker`) to the `vop:` description of
+    /// the delivered filter rule ([`pf_labels`]); attribution of firewall
+    /// events, in particular fail-closed blocks (FLT-002).
+    #[serde(default)]
+    pub pf_labels: BTreeMap<String, String>,
+}
+
+/// The pf rule labels of a rendered filter rule set: each `vop:` rule is
+/// delivered as a `config.xml` filter item whose UUID derives from its
+/// description ([`vop_opnsense::config_xml::firewall::item_keys`]); the
+/// rule label pf reports as the filterlog `tracker` is keyed by that
+/// UUID, with and without dashes. **[FG-08]**: the label form OPNsense
+/// 26.7 derives for `config.xml` rules is to be confirmed on a live guest;
+/// unknown trackers fall back to the tracker text.
+pub fn pf_labels(rules: &vop_contracts::pfrules::RuleSet) -> BTreeMap<String, String> {
+    let items = rules.ordered_filter();
+    let descrs: Vec<&str> = items.iter().map(vop_contracts::pfrules::OrderedRule::descr).collect();
+    let keys = vop_opnsense::config_xml::firewall::item_keys(descrs.iter().copied());
+    let mut out = BTreeMap::new();
+    for (d, k) in descrs.iter().zip(keys) {
+        let uuid = vop_opnsense::config_xml::stable_uuid("filter", &k);
+        out.insert(uuid.replace('-', ""), (*d).to_owned());
+        out.insert(uuid, (*d).to_owned());
+    }
+    out
 }
 
 fn component_of(revision: RevisionId) -> String {

@@ -1,4 +1,4 @@
-// Requirements: FLT-001, FLT-002, SEC-002, SEC-005, LOG-002, LOG-003, GUI-002
+// Requirements: FLT-001, FLT-002, SEC-002, SEC-005, LOG-002, LOG-003, GUI-002, CFG-002
 // Filtering tab (design 21.2): searchable, sortable, exportable security
 // events with distinct badges per category and honest action labels
 // (alert vs blocked vs terminated with delivered bytes); statistics with
@@ -21,6 +21,8 @@ import type {
   IdsRuleAction,
   IdsRuleDecision,
   IdsRuleEntry,
+  IdsMode,
+  OperationAccepted,
   SecurityEvent,
   SecurityEventQuery,
   Severity,
@@ -30,7 +32,40 @@ import { actionLabel, CATEGORY_LABEL, outcomeLabel, TREATMENT_LABEL } from '../.
 import { routeDef } from '../../routes';
 import { resource } from '../../store/resource';
 import { signal } from '../../store/signal';
+import { ApiError } from '../../transport/Transport';
 import { grid, kv, loaded, panel, reactive, toolbar, type TabModule, type ViewContext, type ViewFactory } from '../../view';
+
+/**
+ * `PUT /ids/mode`. The controller applies a non-disruptive switch directly.
+ * A switch whose plan interrupts forwarding is refused with `409` (without a
+ * three-way diff) and is not applied by resending: it needs the typed APPLY
+ * confirmation of the normal configuration approve/apply path. The operator
+ * is shown the controller's message and may continue in Configuration ->
+ * Inspection, where the mode is put into the configuration draft and planned,
+ * approved and applied with its confirmation. Revision conflicts (409 with a
+ * three-way diff) and every other error are reported unchanged.
+ */
+export async function switchIdsMode(ctx: ViewContext, mode: IdsMode): Promise<OperationAccepted | null> {
+  try {
+    return await ctx.api.setIdsMode({ mode });
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.code !== 'conflict' || e.body?.conflict) throw e;
+    const proceed = await confirmDialog({
+      title: 'IDS/IPS mode change needs review',
+      message: h(
+        'div',
+        null,
+        h('p', null, e.message),
+        h('p', { class: 'warning' }, 'Nothing was changed. Continue in Configuration > Inspection & Exclusions: the mode is set in your configuration draft, which you plan, approve and apply there with the typed confirmation.'),
+      ),
+      okLabel: 'Continue in Configuration',
+    });
+    if (!proceed) return null;
+    await ctx.config.edit('ids.mode', mode);
+    ctx.navigate({ tab: 'configuration', view: 'inspection' });
+    return null;
+  }
+}
 
 const COMPONENTS: readonly Component[] = ['network_suricata', 'payload_suricata', 'firewall', 'proxy', 'icapd', 'antivirus', 'controller', 'guest_agent', 'fallback', 'certificates', 'enrollment', 'host', 'hypervisor', 'maintenance'];
 const SEVERITIES: readonly Severity[] = ['info', 'low', 'medium', 'high', 'critical'];
@@ -240,7 +275,7 @@ function rules(ctx: ViewContext): HTMLElement {
               message: i.mode === 'ips' ? 'Signature matches will only alert; nothing is blocked.' : 'Matching traffic will be dropped. A brief interruption of inspection may occur.',
               danger: i.mode !== 'ips',
             }),
-          run: () => ctx.api.setIdsMode({ mode: i.mode === 'ips' ? 'ids' : 'ips' }),
+          run: () => switchIdsMode(ctx, i.mode === 'ips' ? 'ids' : 'ips'),
         }),
         actionButton({
           label: 'Submit review',

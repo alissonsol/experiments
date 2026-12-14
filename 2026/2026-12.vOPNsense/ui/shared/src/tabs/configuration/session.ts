@@ -19,7 +19,7 @@ import { tracked, unavailable, type Tracked } from '../../store/freshness';
 import { signal } from '../../store/signal';
 import type { AppStore } from '../../store/store';
 import { ApiError } from '../../transport/Transport';
-import { CONFIRM } from '../../confirmations';
+import { CONFIRMATION_PHRASES as CONFIRM } from '../../generated/constants';
 
 /** Typed confirmation phrase for disruptive plans. */
 export const APPLY_PHRASE = CONFIRM.apply;

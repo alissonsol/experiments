@@ -228,6 +228,8 @@ function interfaces(ctx: ViewContext): HTMLElement {
           names.flatMap((n) => [
             { label: `${n} receive`, name: METRIC.nicRxRate, labels: { iface: n } },
             { label: `${n} transmit`, name: METRIC.nicTxRate, labels: { iface: n } },
+            { label: `${n} receive packets`, name: METRIC.nicRxPps, labels: { iface: n } },
+            { label: `${n} transmit packets`, name: METRIC.nicTxPps, labels: { iface: n } },
           ]),
           'Interface rates',
         );

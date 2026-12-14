@@ -27,8 +27,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use vop_contracts::api;
 use vop_contracts::guest::{
-    AliasUpdate, CacheAdmission, CacheAdmissionStatus, GuestHealth, GuestServiceName, Leases, PfKillStates,
-    PfKillStatesResult,
+    AliasUpdate, CacheAdmission, CacheAdmissionStatus, ConfigApplyResult, GuestFileWriteRequest, GuestFileWriteResult,
+    GuestHealth, GuestServiceName, IdsRuleFiles, InspectionCaEntry, InspectionTrustResult, InspectionTrustStatus,
+    InspectionTrustUpdate, Leases, PfKillStates, PfKillStatesResult,
 };
 use vop_domain::config::{DesiredConfig, VmResources};
 use vopnsensed::areas::lifecycle::fakes::healthy_guest;
@@ -129,6 +130,10 @@ struct GuestState {
     requests: Vec<String>,
     faults: HashMap<String, (u16, Option<u32>)>,
     import_notes: Vec<serde_json::Value>,
+    trust: InspectionTrustStatus,
+    trust_updates: Vec<InspectionTrustUpdate>,
+    files: Vec<GuestFileWriteRequest>,
+    ids_rules: Option<IdsRuleFiles>,
 }
 
 /// Called when a lease import arrives, before it is acknowledged; its
@@ -233,6 +238,81 @@ async fn g_admission(State(s): State<Shared>, axum::Json(a): axum::Json<CacheAdm
     .into_response()
 }
 
+fn applied() -> ConfigApplyResult {
+    ConfigApplyResult {
+        applied: true,
+        backup: "config-fake.xml".into(),
+        reloads: Vec::new(),
+        rolled_back: false,
+    }
+}
+
+async fn g_trust(State(s): State<Shared>) -> Response {
+    if let Some(r) = s.enter(&Method::GET, vop_contracts::guest::paths::INSPECTION_CA) {
+        return r;
+    }
+    axum::Json(s.lock().trust.clone()).into_response()
+}
+
+/// Replaces the vOPNsense CA entries like guestd: every trusted
+/// certificate, the key on the signing generation only.
+async fn g_set_trust(State(s): State<Shared>, axum::Json(u): axum::Json<InspectionTrustUpdate>) -> Response {
+    if let Some(r) = s.enter(&Method::PUT, vop_contracts::guest::paths::INSPECTION_CA) {
+        return r;
+    }
+    if u.validate().is_err() {
+        return (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(serde_json::json!({"code": "validation_failed", "message": "invalid trust update"}))).into_response();
+    }
+    let signing = u.signing.as_ref().map(|k| k.generation);
+    let status = InspectionTrustStatus {
+        entries: u
+            .trusted
+            .iter()
+            .map(|c| InspectionCaEntry {
+                generation: c.generation,
+                refid: vop_contracts::guest::trust::inspection_ca_refid(c.generation),
+                sha256: c.fingerprint().unwrap_or_default(),
+                has_key: Some(c.generation) == signing,
+            })
+            .collect(),
+    };
+    let mut st = s.lock();
+    st.trust = status.clone();
+    st.trust_updates.push(u);
+    drop(st);
+    axum::Json(InspectionTrustResult {
+        status,
+        apply: applied(),
+        backups_scrubbed: 0,
+        key_files_removed: Vec::new(),
+    })
+    .into_response()
+}
+
+async fn g_files(State(s): State<Shared>, axum::Json(req): axum::Json<GuestFileWriteRequest>) -> Response {
+    if let Some(r) = s.enter(&Method::POST, vop_contracts::guest::paths::FILES) {
+        return r;
+    }
+    s.lock().files.push(req);
+    axum::Json(GuestFileWriteResult {
+        applied: true,
+        files: Vec::new(),
+        reloads: Vec::new(),
+        rolled_back: false,
+    })
+    .into_response()
+}
+
+async fn g_ids_rules(State(s): State<Shared>) -> Response {
+    if let Some(r) = s.enter(&Method::GET, vop_contracts::guest::paths::IDS_RULES) {
+        return r;
+    }
+    match s.lock().ids_rules.clone() {
+        Some(f) => axum::Json(f).into_response(),
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 async fn g_other(State(s): State<Shared>, method: Method, uri: Uri, _body: Bytes) -> Response {
     if let Some(r) = s.enter(&method, uri.path()) {
         return r;
@@ -281,6 +361,9 @@ impl FakeGuestd {
             .route(gp::LEASES_IMPORT, post(g_import))
             .route(gp::LEASES, get(g_leases))
             .route(gp::CACHE_ADMISSION, post(g_admission))
+            .route(gp::INSPECTION_CA, get(g_trust).put(g_set_trust))
+            .route(gp::FILES, post(g_files))
+            .route(gp::IDS_RULES, get(g_ids_rules))
             .fallback(g_other)
             .with_state(shared.clone());
         let tls = material.server_config()?;
@@ -400,6 +483,27 @@ impl FakeGuestd {
     /// Cache admission changes received.
     pub fn admission(&self) -> Vec<CacheAdmission> {
         self.shared.lock().admission.clone()
+    }
+
+    /// Trust-store updates accepted (`PUT /v1/trust/inspection-ca`).
+    pub fn trust_updates(&self) -> Vec<InspectionTrustUpdate> {
+        self.shared.lock().trust_updates.clone()
+    }
+
+    /// The emulated vOPNsense CA entries.
+    pub fn trust(&self) -> InspectionTrustStatus {
+        self.shared.lock().trust.clone()
+    }
+
+    /// File writes accepted (`POST /v1/files`).
+    pub fn files(&self) -> Vec<GuestFileWriteRequest> {
+        self.shared.lock().files.clone()
+    }
+
+    /// Sets the IDS rule files `GET /v1/ids/rules` answers with (`None`:
+    /// 503).
+    pub fn set_ids_rules(&self, f: Option<IdsRuleFiles>) {
+        self.shared.lock().ids_rules = f;
     }
 
     /// Every request (`METHOD /path`) served, in order.

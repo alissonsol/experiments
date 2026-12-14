@@ -187,6 +187,10 @@ pub struct AppContext {
     pub shutdown: CancellationToken,
     /// Setup progress.
     pub setup: RwLock<SetupProgress>,
+    /// The shared secret store service (master key and `secrets.enc`).
+    pub secrets: Arc<crate::secrets::SecretService>,
+    /// Cross-area runtime wiring state.
+    pub wiring: crate::wiring::Wiring,
     admin_tls: RwLock<Arc<AdminTls>>,
     runtime_root: RwLock<Option<RuntimeRoot>>,
 }
@@ -303,6 +307,8 @@ impl AppContext {
             areas: Areas::default(),
             shutdown: CancellationToken::new(),
             setup: RwLock::new(SetupProgress::default()),
+            secrets: Arc::new(crate::secrets::SecretService::default()),
+            wiring: crate::wiring::Wiring::default(),
             admin_tls: RwLock::new(Arc::new(admin_tls)),
             runtime_root: RwLock::new(runtime_root),
         }))
@@ -352,6 +358,8 @@ impl AppContext {
             tls,
             None,
         )?;
+        ctx.secrets
+            .set_master_key(vop_storage::secrets::MasterKey::from_bytes([0x6d; 32]));
         Ok(FakeApp {
             ctx,
             clock,
@@ -413,7 +421,9 @@ impl AppContext {
             SetupStep::RuntimeRoot
         } else if !progress.prerequisites_ok && !applied {
             SetupStep::Prerequisites
-        } else if progress.activated || (applied && self.mode == Mode::Normal) {
+        } else if progress.activated {
+            // Only the activated flag completes setup: an applied revision
+            // stays after deactivate-and-restore (NET-010).
             SetupStep::Complete
         } else if progress.activation.is_some() || applied {
             SetupStep::Activate
@@ -495,6 +505,51 @@ mod tests {
         assert_eq!(s.draft, Some(d.id));
         assert!(s.runtime_root.is_some());
         ctx.setup.write().activation = Some(OperationId::new());
+        assert_eq!(ctx.setup_status().expect("s").step, SetupStep::Activate);
+        ctx.setup.write().activated = true;
+        assert_eq!(ctx.setup_status().expect("s").step, SetupStep::Complete);
+    }
+
+    #[tokio::test]
+    async fn an_applied_revision_without_activation_is_not_complete() {
+        use vop_contracts::api::{ApplyDraft, ApproveDraft};
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(&dir.path().join("state")).expect("fake");
+        let ctx = &app.ctx;
+        let probe = Arc::new(vop_storage::fsprobe::FakeFsProbe::ext4(dir.path(), u64::MAX / 4));
+        let policy = vop_storage::runtime_root::RootPolicy::new(None, None, 0);
+        ctx.set_runtime_root(RuntimeRoot::initialize_new_with(dir.path().join("root"), probe, policy).expect("root"));
+        let op = crate::testkit::operator();
+        let d = ctx
+            .config_txn
+            .create_draft(
+                &op,
+                CreateDraft {
+                    base: None,
+                    config: Some(crate::testkit::valid_config()),
+                    secrets: Default::default(),
+                },
+            )
+            .expect("draft");
+        let plan = ctx.config_txn.plan(d.id).await.expect("plan");
+        ctx.config_txn
+            .approve(
+                &op,
+                d.id,
+                &ApproveDraft {
+                    plan_hash: plan.plan_hash.clone(),
+                    confirmation: Some(crate::confirm::APPLY.into()),
+                },
+            )
+            .expect("approve");
+        let id = ctx
+            .config_txn
+            .apply(&op, crate::ops::Origin::Gui, d.id, &ApplyDraft { plan_hash: plan.plan_hash })
+            .await
+            .expect("apply");
+        ctx.ops.wait(id).await.expect("op");
+        assert!(ctx.config_txn.applied().expect("applied").is_some());
+        // Deactivated (or never activated) with a revision applied.
         assert_eq!(ctx.setup_status().expect("s").step, SetupStep::Activate);
         ctx.setup.write().activated = true;
         assert_eq!(ctx.setup_status().expect("s").step, SetupStep::Complete);

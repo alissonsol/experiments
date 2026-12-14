@@ -60,6 +60,15 @@ pub enum GuestdError {
     /// The request conflicts with current state.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// A CA key withdrawal removed the key from `config.xml` but could not
+    /// remove every other copy (backups, derived files); retry.
+    #[error("CA key withdrawal incomplete ({done}); failed: {failed}")]
+    KeyWithdrawalIncomplete {
+        /// What was done.
+        done: String,
+        /// What failed.
+        failed: String,
+    },
 }
 
 impl GuestdError {
@@ -92,7 +101,11 @@ impl GuestdError {
                 ApiErrorCode::ServiceUnavailable
             }
             GuestdError::Conflict(_) => ApiErrorCode::Conflict,
-            GuestdError::Command { .. } | GuestdError::Sys(_) | GuestdError::Io { .. } | GuestdError::Parse { .. } => {
+            GuestdError::Command { .. }
+            | GuestdError::Sys(_)
+            | GuestdError::Io { .. }
+            | GuestdError::Parse { .. }
+            | GuestdError::KeyWithdrawalIncomplete { .. } => {
                 ApiErrorCode::Internal
             }
         }
@@ -124,6 +137,7 @@ mod tests {
             (GuestdError::Command { program: "p".into(), detail: "d".into() }, 500),
             (GuestdError::io(Path::new("/x"), std::io::Error::from(std::io::ErrorKind::NotFound)), 500),
             (GuestdError::parse("x", "y"), 500),
+            (GuestdError::KeyWithdrawalIncomplete { done: "d".into(), failed: "f".into() }, 500),
             (GuestdError::Sys(SysError::InvalidArgument("x".into())), 500),
         ];
         for (e, status) in cases {

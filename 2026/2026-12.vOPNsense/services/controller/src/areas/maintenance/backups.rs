@@ -463,6 +463,17 @@ pub async fn restore(
             let opid = submit_restore(&ctx, &id, pass, None, &op.actor, op.origin)?;
             Ok(crate::api::accepted(opid))
         }
+        Some(ch) if crate::areas::proxy_ca_cache::ca::is_compromised_fp(&ctx, &ch.restored) => {
+            Err(ApiFailure::new(
+                ApiErrorCode::Conflict,
+                format!(
+                    "backup {id} holds an inspection CA that is marked compromised; it is never \
+                     used again and nothing was changed. Restore it while keeping the active CA \
+                     with ?keep_ca=true (vopnsensectl backup restore --keep-ca), confirming with \
+                     {RESTORE_CONFIRMATION}"
+                ),
+            ))
+        }
         Some(_) if !backend.ca_install_supported() => Err(ApiFailure::new(
             ApiErrorCode::Conflict,
             format!(

@@ -45,9 +45,8 @@ use vop_storage::secrets::{KdfParams, protect_with_passphrase};
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(15 * 60);
 /// How long an undownloaded protected export is kept.
 pub const EXPORT_TTL: Duration = Duration::from_secs(60 * 60);
-/// Download path of a protected export (controller route; not yet in the
-/// `vop_contracts::api` endpoint list).
-pub const CONFIG_EXPORT_ITEM: &str = "/config/exports/{id}";
+/// Download path of a protected export (`vop_contracts::api`).
+pub use vop_contracts::api::paths::CONFIG_EXPORT_ITEM;
 /// Extension of protected export files.
 pub const EXPORT_EXT: &str = "vopx";
 
@@ -297,21 +296,7 @@ pub async fn download(State(ctx): State<AppState>, op: Operator, Path(id): Path<
         Some(o) if o.kind == "config.export" => {}
         _ => return Err(ApiError::new(ApiErrorCode::NotFound, format!("export {id}")).into()),
     }
-    let path = export_path(&export_dir(&ctx), id);
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ApiError::new(
-                ApiErrorCode::NotFound,
-                format!("export {id} is not available (failed, already downloaded or expired)"),
-            )
-            .into());
-        }
-        Err(e) => return Err(crate::error::internal(e).into()),
-    };
-    if let Err(e) = tokio::fs::remove_file(&path).await {
-        tracing::warn!(export = %id, error = %e, "downloaded protected export not removed");
-    }
+    let bytes = take_export(&export_dir(&ctx), id).await?;
     tracing::info!(export = %id, by = %op.actor, "protected configuration export downloaded");
     Ok((
         [
@@ -324,6 +309,29 @@ pub async fn download(State(ctx): State<AppState>, op: Operator, Path(id): Path<
         bytes,
     )
         .into_response())
+}
+
+/// Takes the export of operation `id` out of `dir` exactly once: the file
+/// is first renamed to a name unique to this request (atomic, so two
+/// concurrent downloads cannot both get it), then read and deleted.
+pub async fn take_export(dir: &std::path::Path, id: OperationId) -> Result<Vec<u8>, ApiError> {
+    let path = export_path(dir, id);
+    let taken = dir.join(format!(".{id}.{}.taking", uuid::Uuid::new_v4().simple()));
+    match tokio::fs::rename(&path, &taken).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApiError::new(
+                ApiErrorCode::NotFound,
+                format!("export {id} is not available (failed, already downloaded or expired)"),
+            ));
+        }
+        Err(e) => return Err(crate::error::internal(e)),
+    }
+    let read = tokio::fs::read(&taken).await;
+    if let Err(e) = tokio::fs::remove_file(&taken).await {
+        tracing::warn!(export = %id, error = %e, "downloaded protected export not removed");
+    }
+    read.map_err(crate::error::internal)
 }
 
 /// Maps a failure while unsealing (tests and tooling).

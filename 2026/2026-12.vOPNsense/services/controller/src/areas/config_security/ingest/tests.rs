@@ -128,6 +128,15 @@ fn attribution_context_from_clients() {
     assert!(c.attribute("192.168.20.51".parse().expect("ip"), None, UtcTimestamp::from_millis(0)).is_none());
 }
 
+#[test]
+fn pf_labels_name_firewall_rules() {
+    let mut labels = BTreeMap::new();
+    labels.insert("abc123".to_owned(), "vop:prx:inspect-down:lan:inet".to_owned());
+    let c = with_pf_labels(event_context(None, &BTreeMap::new()), &labels);
+    assert_eq!(c.pf_rule_descr("abc123").as_deref(), Some("vop:prx:inspect-down:lan:inet"));
+    assert!(c.pf_rule_descr("other").is_none());
+}
+
 #[tokio::test]
 async fn every_source_and_kind_is_handled() {
     let fx = TelemetryFx::new();
@@ -158,6 +167,12 @@ async fn every_source_and_kind_is_handled() {
         srec(StreamSource::SquidCache, 18, StreamKind::Data, "cache.log line"),
         srec(StreamSource::Filterlog, 19, StreamKind::Truncated, ""),
         srec(StreamSource::Filterlog, 20, StreamKind::Data, "not a filterlog line"),
+        srec(
+            StreamSource::SquidAccess,
+            21,
+            StreamKind::Data,
+            "1765584068.000 192.168.1.20 40502 93.184.215.14 443 NONE_NONE/200 0 520 CONNECT \"download.example.com:443\" - - 0 0 - bump ORIGINAL_DST",
+        ),
     ];
     for r in &recs {
         ing.process(r).await.expect("process");
@@ -165,12 +180,16 @@ async fn every_source_and_kind_is_handled() {
     // A replay of an already processed position is skipped.
     ing.process(&recs[0]).await.expect("process");
     let c = ing.counters();
-    assert_eq!(c.records, 12);
+    assert_eq!(c.records, 13);
     assert_eq!(c.duplicates, 1);
     assert_eq!(c.observations, 1, "{c:?}");
     assert_eq!(c.proxy_transactions, 1);
     assert_eq!(c.parse_errors, 4, "{c:?}");
     assert_eq!(forward.icapd.lock().len(), 1);
+    let squid = forward.squid.lock().clone();
+    assert_eq!(squid.len(), 2, "cache.log and the CONNECT setup line: {squid:?}");
+    assert_eq!(squid[0].0, StreamSource::SquidCache);
+    assert_eq!(squid[1].0, StreamSource::SquidAccess);
     let first = rx.recv().await.expect("fanout");
     assert_eq!(first.offset, 10);
     fx.handle.flush().await.expect("flush");

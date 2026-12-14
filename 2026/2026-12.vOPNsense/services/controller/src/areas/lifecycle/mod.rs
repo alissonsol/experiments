@@ -220,6 +220,7 @@ pub struct Lifecycle {
     limiter: OnceLock<Arc<recovery::Limiter>>,
     supervising: AtomicBool,
     nics: Mutex<Option<NicCache>>,
+    startup_error: RwLock<Option<String>>,
 }
 
 /// Role NICs resolved for a pair of stable identities (WAN, LAN).
@@ -235,6 +236,20 @@ impl std::fmt::Debug for Lifecycle {
 }
 
 impl Lifecycle {
+    /// The unrecoverable reason set by the startup sequence (restart
+    /// limit, failed bring-up), if any.
+    pub fn startup_error(&self) -> Option<String> {
+        self.startup_error.read().clone()
+    }
+
+    /// Sets or clears the startup reason and recomputes the state's
+    /// unrecoverable condition: recovery's own reason, else the startup
+    /// one (neither writer clears the other's).
+    pub fn set_startup_error(&self, ctx: &AppState, reason: Option<String>) {
+        *self.startup_error.write() = reason;
+        refresh_unrecoverable(ctx);
+    }
+
     /// Installs the ports (tests install fakes before using the area).
     pub fn install_ports(&self, ports: LifecyclePorts) {
         *self.ports.write() = Some(ports);
@@ -377,6 +392,14 @@ impl Lifecycle {
     }
 }
 
+/// Recomputes the state's unrecoverable condition from the recovery
+/// status and the startup reason.
+pub fn refresh_unrecoverable(ctx: &AppState) {
+    let l = &ctx.areas.lifecycle;
+    let recovery = l.status.read().as_ref().and_then(|s| s.unrecoverable.clone());
+    ctx.state.set_unrecoverable(recovery.or_else(|| l.startup_error()));
+}
+
 /// Lifecycle endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -437,5 +460,37 @@ mod tests {
         l.spawn_task(tokio::spawn(async {}));
         l.stop();
         assert_eq!(RecoveryTimings::default().retry_backoff_ms, 5_000);
+    }
+
+    #[tokio::test]
+    async fn startup_reasons_survive_recovery_status_updates() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = crate::app::AppContext::fake(dir.path()).expect("fake");
+        let ctx = &app.ctx;
+        let mut st = vop_recovery::RecoveryEngine::new(
+            vop_recovery::RecoveryConfig::default(),
+            vop_recovery::Stamp {
+                mono_ms: 0,
+                utc: vop_domain::UtcTimestamp::from_millis(0),
+            },
+        )
+        .status();
+        let reason = || ctx.state.snapshot().reason;
+        ctx.areas
+            .lifecycle
+            .set_startup_error(ctx, Some("restart limit reached".into()));
+        assert_eq!(ctx.areas.lifecycle.startup_error().as_deref(), Some("restart limit reached"));
+        recovery::apply_status(ctx, &st);
+        assert!(reason().contains("restart limit reached"), "{}", reason());
+        // Recovery's own reason takes precedence while it holds.
+        st.unrecoverable = Some("fallback unverifiable".into());
+        recovery::apply_status(ctx, &st);
+        assert!(reason().contains("fallback unverifiable"), "{}", reason());
+        st.unrecoverable = None;
+        recovery::apply_status(ctx, &st);
+        assert!(reason().contains("restart limit reached"), "{}", reason());
+        // A successful start clears it.
+        ctx.areas.lifecycle.set_startup_error(ctx, None);
+        assert!(!reason().contains("restart limit reached"), "{}", reason());
     }
 }

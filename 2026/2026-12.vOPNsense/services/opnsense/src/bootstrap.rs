@@ -47,6 +47,20 @@ pub mod prompts {
     pub const SHELL_SETUP: &str = "stty -echo; PS1='__VOP_''PS__ '; PS2=''; export PS1 PS2";
 }
 
+/// Console menu option that logs out (after [`Automaton::diagnose`]).
+const MENU_LOGOUT_OPTION: &str = "0";
+
+/// One command of an [`Automaton::diagnose`] session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleCommandOutput {
+    /// Command line as sent.
+    pub command: String,
+    /// Exit status (`-1` if the marker carried none).
+    pub status: i32,
+    /// Output without the prompt, redacted.
+    pub output: String,
+}
+
 /// Remote work files.
 pub const REMOTE_CHUNK: &str = "/tmp/vopfb.c";
 /// Assembled script on the guest.
@@ -612,6 +626,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
         Ok(first_boot::parse_markers(&full))
     }
 
+    /// Diagnostics session (design 10.3 "guest service list", live VM
+    /// validation): logs in with the configured credentials, runs each
+    /// read-only `commands` entry in the automaton's shell and returns its
+    /// exit status and output (redacted like the transcript), then leaves
+    /// the shell and the console menu so the next session finds `login:`.
+    /// Commands run as root: pass only fixed, read-only command lines.
+    pub async fn diagnose(&mut self, commands: &[String]) -> Result<Vec<ConsoleCommandOutput>, BootstrapError> {
+        if commands.iter().any(|c| c.trim().is_empty() || c.contains(['\n', '\r'])) {
+            return Err(BootstrapError::Config("diagnostic commands must be single non-empty lines".into()));
+        }
+        self.login().await?;
+        let mut out = Vec::with_capacity(commands.len());
+        for cmd in commands {
+            let until = self.deadline();
+            let (status, output) = self.command(Stage::Probe, None, cmd, until).await?;
+            out.push(ConsoleCommandOutput { command: cmd.clone(), status, output: self.redact_received(output) });
+        }
+        self.send_line(Stage::Probe, "exit").await?;
+        self.send_line(Stage::Probe, MENU_LOGOUT_OPTION).await?;
+        Ok(out)
+    }
+
     /// Runs the whole sequence.
     pub async fn run(&mut self, script: &FirstBootScript) -> Result<BootstrapReport, BootstrapError> {
         self.login().await?;
@@ -814,6 +850,25 @@ mod tests {
         let t = auto.into_transcript();
         let uploaded = fake.await.unwrap();
         (r, t, uploaded)
+    }
+
+    #[tokio::test]
+    async fn diagnose_runs_commands_and_logs_out() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let fake = tokio::spawn(console(b, Fake::default()));
+        let mut auto = Automaton::new(a, cfg()).unwrap();
+        let out = auto.diagnose(&["uname -r".to_owned(), "pkg info -q".to_owned()]).await.unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].status, out[0].output.as_str()), (0, "15.0-RELEASE-p2"));
+        assert_eq!(out[1].command, "pkg info -q");
+        assert_eq!(out[1].status, 127);
+        let sent: Vec<String> =
+            auto.transcript().entries().filter(|e| e.direction == Direction::Sent).map(|e| e.text.clone()).collect();
+        assert!(sent.ends_with(&["exit\n".to_owned(), "0\n".to_owned()]), "{sent:?}");
+        assert!(matches!(auto.diagnose(&["a\nb".to_owned()]).await, Err(BootstrapError::Config(_))));
+        assert!(matches!(auto.diagnose(&[" ".to_owned()]).await, Err(BootstrapError::Config(_))));
+        drop(auto);
+        fake.abort();
     }
 
     #[tokio::test]

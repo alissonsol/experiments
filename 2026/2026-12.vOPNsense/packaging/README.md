@@ -12,6 +12,8 @@ installation.
 | `systemd/vopnsense-privileged.service` | `/etc/systemd/system/` | Privileged helper (root, sandboxed, closed operation list) |
 | `systemd/vopnsense-privileged.socket` | `/etc/systemd/system/` | `ListenSequentialPacket=/run/vopnsense/privileged.sock`, root:vopnsense 0660 |
 | `systemd/vopnsense-boot-guard.service` | `/etc/systemd/system/` | Loads the persisted fail-closed nftables table before `network-pre.target` (FAIL-003) |
+| `systemd/vopnsense-mgmt-guard.service` | `/etc/systemd/system/` | Loads `inet vopnsense_mgmt_guard` before `network-pre.target` (after `nftables.service`, re-loaded on its reloads; the ruleset file is asserted): the guest package repository port 47480 only on `vopmgmt0`; `vopnsensed.service` `BindsTo=` it |
+| `systemd/vopnsense-mgmt-guard.nft` | `/etc/vopnsense/mgmt-guard.nft` (root:root 0644) | The guard ruleset (atomic table replacement, drop-only) |
 | `systemd/vopnsense.sysusers` | `/etc/sysusers.d/vopnsense.conf` | User `vopnsense` (in `libvirt`, `kvm`), group `vopnsense-admin` |
 | `systemd/vopnsense.tmpfiles` | `/etc/tmpfiles.d/vopnsense.conf` | `/etc/vopnsense`, `/var/lib/vopnsense{,/privileged,/staged-releases}`, `/run/vopnsense`, `/opt/vopnsense{,/releases}`, `/etc/nftables.d` |
 | `authorization/com.vopnsense.install.policy` | `/usr/share/polkit-1/actions/` | polkit action `com.vopnsense.install`, `auth_admin` for any/inactive/active |
@@ -31,6 +33,8 @@ The installer also writes, per host:
   of approval tokens) and `/etc/vopnsense/master.cred` (0600,
   `systemd-creds encrypt --with-key=auto --name=vopnsense-master`). Both are
   created once and kept across reinstalls;
+- `/etc/tmpfiles.d/vopnsense-runtime-root.conf`: search-only ACLs for the
+  QEMU user on the runtime root (see "QEMU access" below);
 - `<runtime root>/.vopnsense-root` (marker with a UUID) and the drop-ins
   `/etc/systemd/system/{vopnsensed,vopnsense-privileged}.service.d/50-vopnsense-runtime-root.conf`
   (`ReadWritePaths=<runtime root>`).
@@ -53,11 +57,16 @@ reinstall never deletes the directory a running service executes from), then
 (if the copy's installer differs from the running one) `exec` the copy's
 installer. Then install the files above, run `systemd-sysusers` and
 `systemd-tmpfiles --create`, create the keys, prepare the runtime root, add
-the invoking operator (`PKEXEC_UID`) to `vopnsense-admin`, and enable
-`vopnsense-boot-guard.service`, `vopnsense-privileged.socket` and
+the invoking operator (`PKEXEC_UID`) to `vopnsense-admin`, grant QEMU access
+(below), and enable `vopnsense-boot-guard.service`,
+`vopnsense-mgmt-guard.service`, `vopnsense-privileged.socket` and
 `vopnsensed.service`. Only as the last steps does it switch
-`/opt/vopnsense/current` to the new release, write `install.toml` and restart
-the helper socket (`--start` also starts the controller). If any earlier step
+`/opt/vopnsense/current` to the new release, write `install.toml`, restart
+the helper socket, start the management-link guard (a no-op when it is
+already active; it may be inactive on an upgrade from a release without it,
+or when the controller already runs and `--start` is not given) and reload
+it, so the new ruleset is loaded in place (never a restart, which would also
+restart the controller). `--start` also starts the controller. If any earlier step
 fails, `current` and `install.toml` still name the previous release. It never
 changes host networking, never starts the VM and never installs passwordless
 elevation.
@@ -69,8 +78,10 @@ directory (verified by device and inode), first takes it over as
 `root:root 0700`, writes the marker with cwd-relative paths, and only at the
 end hands it to `vopnsense:vopnsense 0750`. `chown` always uses `-h`.
 
-`--uninstall` disables and removes the units, polkit files, desktop entry and
-release copies and renames `install.toml` to `install.toml.removed`. It keeps
+`--uninstall` disables and removes the units (including the management-link
+guard, whose `ExecStop` deletes its table), polkit files, desktop entry,
+`/etc/vopnsense/mgmt-guard.nft`, the runtime-root ACL file and the release
+copies and renames `install.toml` to `install.toml.removed`. It keeps
 the runtime root, accounts, keys and `/var/lib/vopnsense`. While the network
 is still activated (`/etc/nftables.d/vopnsense_boot_guard.nft` exists) it
 refuses (exit 78): run deactivate-and-restore first
@@ -89,6 +100,107 @@ Exit codes: 0 success, 64 usage, 69 missing tool, 70 verification or
 installation failure, 77 not authorized (not root through pkexec), 78 not
 configured (no runtime root on first install, no `BUILD_OK`, untested build,
 uninstall while the network is activated).
+
+## Runtime directories, journal, console socket and VM disks
+
+- **`/run/vopnsense`** comes from `vopnsense.tmpfiles`
+  (`vopnsense:vopnsense-admin 0750`), not from `RuntimeDirectory=` of
+  `vopnsensed.service`. It holds `controller.lock`, `api.sock`,
+  `privileged.sock` (created by PID 1 for `vopnsense-privileged.socket`) and
+  `console.sock` (created by libvirt), so it must exist before any of these
+  units starts and must survive controller restarts and stops; a
+  `RuntimeDirectory=` would be deleted at every controller stop (and would
+  take `privileged.sock` with it). `vopnsensed.service` lists it in
+  `ReadWritePaths=`.
+- **`/run/vopnsense-privileged`** is the helper's `RuntimeDirectory=` (root
+  0700) with `RuntimeDirectoryPreserve=yes`: the fail-open `dnsmasq`/`pppd`
+  transient units run from `fallback/` across helper restarts, and the
+  leases are exported from there at deactivation. `/run` is a tmpfs, so it
+  is gone after a reboot.
+- **Journal** (diagnostics bundle, `journalctl -u vopnsensed -u
+  vopnsense-privileged ...`): `vopnsensed.service` has
+  `SupplementaryGroups=systemd-journal`. It is the narrowest standard grant
+  of journal read access (read only; no write or configuration), and it
+  applies to the service's processes only, not to the `vopnsense` account.
+  The helper's own operation journal stays root-only and is read through
+  the privileged `ReadJournal` operation.
+- **VM serial console** (`/run/vopnsense/console.sock`, `mode="bind"` in the
+  domain XML rendered by `vop-virtualization`): libvirt (`virtqemud`, root)
+  creates the listening socket itself and passes it to QEMU as a file
+  descriptor, sets it to `0664`, and with `dynamic_ownership` (the default)
+  chowns it to the QEMU user and group, on Ubuntu `libvirt-qemu:kvm`. The
+  controller connects through its membership in `kvm`
+  (`vopnsense.sysusers`). If `/etc/libvirt/qemu.conf` names another QEMU
+  group, the installer adds `vopnsense` to it (`gpasswd -a`); it warns when
+  `dynamic_ownership = 0`, and when a non-root QEMU user is given
+  `group = "root"` (or `0`): the socket then belongs to the root group, which
+  `vopnsense` never joins, so the controller cannot reach the console. No ACL
+  or udev rule is involved.
+- **VM disks below the runtime root.** The runtime root is
+  `vopnsense:vopnsense 0750`, so QEMU (user `libvirt-qemu`) could not reach
+  `vm/system.qcow2`, `vm/nvram.fd` or `cache/cache.raw`: libvirt changes the
+  ownership of the image files only, not of their directories. The installer
+  writes `/etc/tmpfiles.d/vopnsense-runtime-root.conf` with
+  `a+ <root> - - - - u:libvirt-qemu:--x,d:u::rwx,d:g::r-x,d:o::---,d:u:libvirt-qemu:--x`
+  (and the same for `vm/`, `cache/` and `images/` when they already exist),
+  applies it, and `systemd-tmpfiles-setup` re-applies it at every boot. QEMU
+  gets search permission only, on directories; on files the entry is masked
+  by the group mode (`0640` → `r--`) and grants nothing. The default base
+  entries equal the controller's `UMask=0027`, so file modes do not change.
+  `systemd-tmpfiles` refuses unsafe symlink transitions, so an entry
+  replaced by a link is not followed into root-owned directories. When QEMU
+  runs as root no ACL file is written. The ACL covers only the runtime root
+  and below: before changing any system integration file the installer
+  checks every existing parent directory of the runtime root and refuses
+  (exit 78, naming the directory) when the QEMU user cannot traverse it
+  (no `x` for others, for its user or groups, or an effective named-user
+  ACL entry), e.g. a runtime root below a `0750` home directory.
+  `scripts/tests/install_test.sh` applies the generated file with
+  `systemd-tmpfiles --create --root` on a temporary tree and checks the
+  resulting modes and effective ACLs. Snapshot overlays that libvirt hands
+  back to `root` after the VM stops are not covered (see
+  `services/maintenance/README.md`).
+
+## Management-link guard (package repository port 47480)
+
+During provisioning the controller serves the guest's offline package
+repository on the host management address (`10.255.253.1` by default) on the
+fixed TCP port 47480 (`PKG_REPO_PORT`, design 11.2). Linux accepts packets
+for a local address on any interface, so binding to the management address
+alone does not keep the port off the WAN, the LAN or a host management NIC.
+`vopnsense-mgmt-guard.service` loads `inet vopnsense_mgmt_guard`
+(`/etc/vopnsense/mgmt-guard.nft`), whose input chain (priority
+`filter - 10`, policy accept) drops TCP and UDP port 47480 on every input
+interface except `vopmgmt0`, loopback included, for IPv4 and IPv6. The table
+only drops, so it never admits traffic another table (ufw, an operator
+ruleset, the vOPNsense bridge tables) drops, and it changes no forwarding.
+The ruleset is an atomic replacement (declare, delete, define), so start and
+reload are idempotent. `vopnsensed.service` has `BindsTo=` and `After=` on
+the guard: the controller never runs without it, and stopping the guard (or
+its failure) stops the controller first. The guard unit uses
+`AssertPathExists=/etc/vopnsense/mgmt-guard.nft`, not a `Condition*=`: a
+failed condition skips a unit without failing the start job of its
+dependants, so a missing ruleset would let the controller start unguarded;
+a failed assertion fails the guard and with it the controller's start.
+
+Other nftables loaders: Ubuntu's `/etc/nftables.conf` begins with
+`flush ruleset`. The guard is ordered after `nftables.service`
+(`After=`) and `ReloadPropagatedFrom=nftables.service` loads it again after
+every reload of that unit. A restart or stop of `nftables.service`, or a
+`nft flush ruleset` by any other tool (ufw, firewalld, an operator script),
+still deletes the table while the guard unit stays active: run
+`systemctl reload vopnsense-mgmt-guard.service` afterwards. As a backstop,
+`vopnsensed.service` runs `ExecStartPre=+/usr/sbin/nft list table inet
+vopnsense_mgmt_guard` (fixed argv, read-only, privileged because listing
+needs `CAP_NET_ADMIN`) and does not start when the table is missing; while
+the controller runs, the repository server additionally accepts only the
+guest address (`allowed_peer`). `vopnsense-boot-guard.service` is also
+ordered after `nftables.service`; it deliberately does not follow
+`nftables.service` reloads (re-loading the activation-time guard could
+re-block taps the controller has released), and the privileged helper
+re-applies it when it starts. The one-shot guest-bundle server uses an
+ephemeral port and accepts only the guest address (`allowed_peer`); it is not
+covered by this table.
 
 ## Authorization (APP-002)
 
@@ -124,6 +236,9 @@ action.
 |---|---|---|
 | 4.3: the first install runs `pkexec <release>/libexec/vopnsense-install` under action `com.vopnsense.install` | The first install is authorized by polkit's generic `org.freedesktop.policykit.exec` action (`auth_admin` on Ubuntu); `com.vopnsense.install` governs every later run of `/opt/vopnsense/current/libexec/vopnsense-install` | No vOPNsense action is installed before the first install, and a polkit `org.freedesktop.policykit.exec.path` annotation must name one fixed path; it cannot name a per-build `dist/releases/<id>/` path in an operator-writable tree. Administrator authentication is required either way. |
 | 4.2: `vopnsensed.service` "enabled by default after successful activation" | The installer enables `vopnsensed.service` at installation | Before network activation the controller only serves Initial Configuration and changes no networking. If it were enabled only after activation, a reboot between installation and activation would leave an installed service that does not run, and `run.sh` (which never starts a second controller next to an installed one, APP-004) would have nothing to connect to. The operator can still disable it in Configuration ▸ Startup. |
+| — (4.2 lists no such unit) | `vopnsense-mgmt-guard.service` + `/etc/vopnsense/mgmt-guard.nft`; `vopnsensed.service` `BindsTo=` it | Design 11.2 binds the package repository "only to vopmgmt0"; binding to the address does not stop other interfaces from reaching it, so an nftables drop rule enforces it (see "Management-link guard"). |
+| 4.2: `vopnsensed.service` sandbox | `SupplementaryGroups=systemd-journal` | The diagnostics bundle reads the journal of the vOPNsense units. |
+| 4.1: runtime root `vopnsense:vopnsense 0750` | plus search-only POSIX ACLs for the QEMU user (`/etc/tmpfiles.d/vopnsense-runtime-root.conf`) | QEMU must reach the VM disks below the root. |
 | — | `--uninstall --keep-network-guard` removes the controller and helper | Keeping a half-installed controller would leave stale units on the host; recovery is reinstall + deactivate-and-restore, stated in `--help` and above. |
 
 ## Sandbox choices (additions to design 4.2)

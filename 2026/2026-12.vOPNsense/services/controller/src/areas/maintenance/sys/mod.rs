@@ -34,7 +34,7 @@ use vop_maintenance::updates::opnsense::{
 use vop_maintenance::updates::pkg_audit::{PkgAuditIssue, PkgAuditPackage};
 use vop_maintenance::versions::{MATRIX_COMPONENTS, matrix_field};
 use vop_storage::runtime_root::Subdir;
-use vop_storage::secrets::{MasterKey, SecretMap, SecretStore, labels};
+use vop_storage::secrets::{SecretMap, SecretStore, labels};
 
 /// Qualification matrix file (a `vop_opnsense::compat::QualificationMatrix`
 /// in JSON) next to the controller database.
@@ -73,10 +73,6 @@ fn current_release(ctx: &AppContext) -> Option<PathBuf> {
                     .map(std::path::Path::to_path_buf)
             })
         })
-}
-
-fn master() -> Result<MasterKey, String> {
-    MasterKey::load_from_credentials().map_err(|e| e.to_string())
 }
 
 fn convert_firmware(s: vop_opnsense::api::FirmwareStatus) -> FirmwareStatus {
@@ -277,11 +273,18 @@ impl MaintenanceBackend for SystemBackend {
             Ok(api) => api.ids_status().await.map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         };
+        let versions = match ctx.ports.guest.client() {
+            Ok(g) => g.content_versions().await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
         vec![
             bundle,
             sources::release_report(current, newer),
-            sources::ids_rules_report(ids),
-            sources::av_signatures_report(health.as_ref().map_err(Clone::clone)),
+            sources::ids_rules_version_report(versions.as_ref().map_err(Clone::clone), ids),
+            sources::av_signatures_version_report(
+                versions.as_ref().map_err(Clone::clone),
+                health.as_ref().map_err(Clone::clone),
+            ),
         ]
     }
 
@@ -345,16 +348,16 @@ impl MaintenanceBackend for SystemBackend {
         out
     }
 
-    async fn guest_config_xml(&self, _ctx: &AppContext) -> Result<Option<Vec<u8>>, String> {
-        // Neither the OPNsense API client (vop-opnsense) nor the guest agent
-        // contract offers a config.xml export yet. Reported as a failure so
-        // backups say what is missing and a firmware update stops unless
-        // the operator accepts the snapshot alone.
-        Err(
-            "no config.xml export is available (the OPNsense API client and the guest agent \
-             offer no export endpoint)"
-                .to_owned(),
-        )
+    async fn guest_config_xml(&self, ctx: &AppContext) -> Result<Option<Vec<u8>>, String> {
+        // `GET /v1/config/export` without CA keys: the inspection CA is
+        // backed up separately (with or without its key, design 5.4).
+        let g = ctx.ports.guest.client().map_err(|e| e.to_string())?;
+        let export = g
+            .export_config(vop_contracts::guest::ConfigExportQuery { include_ca_keys: false })
+            .await
+            .map_err(|e| e.to_string())?;
+        export.verify().map_err(|e| e.to_string())?;
+        Ok(Some(export.xml.into_bytes()))
     }
 
     fn snapshot_target(&self, ctx: &AppContext) -> Option<SnapshotTarget> {
@@ -372,12 +375,8 @@ impl MaintenanceBackend for SystemBackend {
         let Some(root) = ctx.runtime_root() else {
             return Ok(None);
         };
-        let path = root.secrets_path();
-        if !path.exists() {
-            return Ok(None);
-        }
-        SecretStore::open(&path, &master()?)
-            .map(Some)
+        ctx.secrets
+            .snapshot(&root.secrets_path())
             .map_err(|e| e.to_string())
     }
 
@@ -389,17 +388,13 @@ impl MaintenanceBackend for SystemBackend {
         let root = ctx
             .runtime_root()
             .ok_or_else(|| "no runtime root".to_owned())?;
-        let path = root.secrets_path();
-        let key = master()?;
-        let mut store = if path.exists() {
-            SecretStore::open(&path, &key)
-        } else {
-            SecretStore::create(&path, &key)
-        }
-        .map_err(|e| e.to_string())?;
-        store
-            .import(entries, true)
-            .map(|ids| ids.len())
+        ctx.secrets
+            .update(&root.secrets_path(), |store| {
+                store
+                    .import(entries, true)
+                    .map(|ids| ids.len())
+                    .map_err(|e| e.to_string())
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -435,8 +430,9 @@ impl MaintenanceBackend for SystemBackend {
         };
         let key_pem = match std::fs::read(dir.join("ca.key.enc")) {
             Ok(sealed) => {
-                let k = master()?
-                    .derive(labels::INSPECTION_CA)
+                let k = ctx
+                    .secrets
+                    .subkey(labels::INSPECTION_CA)
                     .map_err(|e| e.to_string())?;
                 Some(Secret::new(
                     k.open(&sealed).map_err(|e| e.to_string())?.to_vec(),
@@ -448,16 +444,13 @@ impl MaintenanceBackend for SystemBackend {
     }
 
     fn ca_install_supported(&self) -> bool {
-        // Installing a CA generation from a backup needs a CA-install port of
-        // the proxy/CA area; until it exists the restore offers keep_ca.
-        false
+        // The proxy/CA area installs a restored generation
+        // (`proxy_ca_cache::ca::install_restored`).
+        true
     }
 
-    fn install_ca(&self, _ctx: &AppContext, _cert: &[u8], _key: &[u8]) -> Result<(), String> {
-        Err(
-            "a restored inspection CA is installed through CA rotation; the active CA was kept"
-                .to_owned(),
-        )
+    fn install_ca(&self, ctx: &AppContext, cert: &[u8], key: &[u8]) -> Result<(), String> {
+        crate::areas::proxy_ca_cache::ca::install_restored(ctx, cert, key).map(|_| ())
     }
 
     async fn diagnostic_logs(&self, ctx: &AppContext) -> Vec<BundleFile> {

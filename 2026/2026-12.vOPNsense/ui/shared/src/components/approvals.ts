@@ -1,7 +1,7 @@
 // Requirements: CFG-001, CFG-002, GUI-002
 // Pending approvals (header "Pending approvals" button): approve or deny;
 // disruptive approvals require a typed confirmation of their impact.
-import { CONFIRM } from '../confirmations';
+import { CONFIRMATION_PHRASES as CONFIRM } from '../generated/constants';
 import { h } from '../dom';
 import { fmtTs, humanize } from '../format';
 import type { Approval } from '../generated/index';

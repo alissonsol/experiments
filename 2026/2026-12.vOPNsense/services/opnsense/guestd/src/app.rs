@@ -23,6 +23,7 @@ use crate::payload_suricata::PayloadSuricata;
 use crate::probe_arm::ProbeArming;
 use crate::stream::NdjsonLog;
 use crate::sys::{Clock, CommandRunner, HostOps, IcapdControl};
+use crate::trust_store::TrustStore;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -69,6 +70,8 @@ pub struct Guestd {
     pub files: GuestFiles,
     /// Cache admission push.
     pub admission: CacheAdmissionControl,
+    /// Inspection CA trust store.
+    pub trust: TrustStore,
 }
 
 impl std::fmt::Debug for Guestd {
@@ -120,7 +123,8 @@ impl Guestd {
         let payload = PayloadSuricata::new(deps.runner.clone(), &cfg.bins.service, &cfg.paths.payload_suricata_conf);
         let files = GuestFiles::new(cfg.clone(), deps.runner.clone(), configctl.clone(), deps.host.clone(), deps.icapd.clone());
         let admission = CacheAdmissionControl::new(tables.clone(), &cfg.paths.admission_state());
-        Arc::new(Guestd { cfg, deps, configctl, applier, tables, probe, health, cache, icapd, enroll, payload, files, admission })
+        let trust = TrustStore::new(cfg.trust.clone());
+        Arc::new(Guestd { cfg, deps, configctl, applier, tables, probe, health, cache, icapd, enroll, payload, files, admission, trust })
     }
 
     /// Restores persisted tables, clears probe arms and restores the
@@ -288,6 +292,10 @@ pub(crate) mod tests {
         c.dhcp.dhclient_dir = root.join("var");
         c.dhcp.dhcp6c_duid = root.join("var/dhcp6c_duid");
         c.health.mounts = vec!["/".into()];
+        c.ids.rules_dir = root.join("suricata/rules");
+        c.ids.version_file = root.join("suricata/rules/version.txt");
+        c.clamav.db_dir = root.join("clamav");
+        c.trust.squid_ca_files = vec![root.join("squid/ssl/ca.pem")];
         c.stream.poll_ms = 10;
         c.stream.heartbeat_secs = 1;
         c.stream.watch_secs = 1;

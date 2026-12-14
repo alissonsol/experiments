@@ -40,8 +40,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use vop_contracts::guest::{
-    AliasUpdate, CacheAdmission, CachePurgeRequest, CacheRemove, Checkpoint, ConfigApply, EnrollPageUpdate,
-    GuestFileWriteRequest, Leases, PfKillStates, ProbeArm, paths,
+    AliasUpdate, CacheAdmission, CachePurgeRequest, CacheRemove, Checkpoint, ConfigApply, ConfigExportQuery,
+    EnrollPageUpdate, GuestFileWriteRequest, InspectionTrustUpdate, Leases, PfKillStates, ProbeArm, paths,
 };
 
 /// TLS handshake timeout.
@@ -221,6 +221,49 @@ async fn enroll_page(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<cra
     Ok(Json(g.enroll.update(&req).await?))
 }
 
+async fn trust_get(State(g): State<Arc<Guestd>>) -> ApiResult<vop_contracts::guest::InspectionTrustStatus> {
+    Ok(Json(g.trust.status(&g.applier).await?))
+}
+
+async fn trust_put(State(g): State<Arc<Guestd>>, body: Bytes) -> ApiResult<vop_contracts::guest::InspectionTrustResult> {
+    let req: InspectionTrustUpdate = parse_json(&body)?;
+    Ok(Json(g.trust.update(&g.applier, &req).await?))
+}
+
+async fn ids_rules(State(g): State<Arc<Guestd>>) -> ApiResult<vop_contracts::guest::IdsRuleFiles> {
+    let cfg = g.cfg.ids.clone();
+    let now = g.deps.clock.now();
+    let r = tokio::task::spawn_blocking(move || crate::content::read_rule_files(&cfg, now))
+        .await
+        .map_err(|e| ApiFailure(GuestdError::Unavailable(format!("rule file task: {e}"))))?;
+    Ok(Json(r?))
+}
+
+async fn versions(State(g): State<Arc<Guestd>>) -> ApiResult<vop_contracts::guest::GuestContentVersions> {
+    Ok(Json(
+        crate::content::content_versions(
+            g.deps.runner.as_ref(),
+            &g.cfg.bins,
+            &g.cfg.ids,
+            &g.cfg.clamav,
+            g.deps.clock.as_ref(),
+        )
+        .await,
+    ))
+}
+
+async fn config_export(
+    State(g): State<Arc<Guestd>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiFailure> {
+    let query = ConfigExportQuery::from_value(q.get("include_ca_keys").map(String::as_str))?;
+    let export = crate::content::export_config(&g.applier, g.deps.clock.as_ref(), query).await?;
+    let mut resp = Json(export).into_response();
+    // The document holds secrets: never cached.
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
 async fn not_found() -> ApiFailure {
     ApiFailure(GuestdError::NotFound("no such endpoint".into()))
 }
@@ -248,6 +291,10 @@ pub fn router(g: Arc<Guestd>) -> Router {
         .route(paths::LEASES_IMPORT, post(leases_import))
         .route(paths::PROBE_ARM, post(probe_arm))
         .route(paths::ENROLL_PAGE, put(enroll_page))
+        .route(paths::INSPECTION_CA, get(trust_get).put(trust_put))
+        .route(paths::IDS_RULES, get(ids_rules))
+        .route(paths::VERSIONS, get(versions))
+        .route(paths::CONFIG_EXPORT, get(config_export))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(limit))
         .with_state(g)
@@ -474,6 +521,79 @@ mod tests {
         let (s, b) = call(a, "GET", "/v1/nope", "").await;
         assert_eq!(s, 404);
         assert!(b.contains("not_found"));
+    }
+
+    #[tokio::test]
+    async fn trust_store_and_content_routes() {
+        use vop_contracts::guest::{
+            ConfigExport, GuestContentVersions, IdsRuleFiles, InspectionCaCert, InspectionCaKey, InspectionTrustResult,
+            InspectionTrustStatus,
+        };
+        let e = env();
+        e.runner.on(&["/usr/local/sbin/configctl"], CmdOutput::ok("OK"));
+        e.runner.on(&["/usr/local/bin/clamdscan", "--version"], CmdOutput::ok("ClamAV 1.4.1/27500/Mon Dec  9 2024"));
+        let root = e.dir.path();
+        std::fs::create_dir_all(root.join("suricata/rules")).expect("mk");
+        std::fs::write(root.join("suricata/rules/emerging-dns.rules"), "alert dns any any -> any any (sid:9;)\n").expect("w");
+        let a = start(e.g.clone()).await;
+
+        let (s, b) = call(a, "GET", "/v1/trust/inspection-ca", "").await;
+        assert_eq!(s, 200, "{b}");
+        let st: InspectionTrustStatus = serde_json::from_str(&b).expect("status");
+        assert!(st.entries.is_empty());
+        let ca3 = rcgen::generate_simple_self_signed(vec!["vop-ca-3.test".to_owned()]).expect("rcgen");
+        let key3 = ca3.signing_key.serialize_pem();
+        let upd = InspectionTrustUpdate {
+            trusted: vec![InspectionCaCert::new(3, ca3.cert.pem()).expect("cert")],
+            signing: Some(InspectionCaKey { generation: 3, key_pem: key3.clone() }),
+            reloads: vec![vop_contracts::guest::ConfigctlAction::new("proxy", "reconfigure", &[])],
+        };
+        let (s, b) = call(a, "PUT", "/v1/trust/inspection-ca", &serde_json::to_string(&upd).expect("json")).await;
+        assert_eq!(s, 200, "{b}");
+        let r: InspectionTrustResult = serde_json::from_str(&b).expect("result");
+        assert!(r.apply.applied && r.status.matches(&upd), "{r:?}");
+        // A key that does not belong to the certificate: 422.
+        let other = rcgen::generate_simple_self_signed(vec!["other.test".to_owned()]).expect("rcgen");
+        let wrong = InspectionTrustUpdate {
+            signing: Some(InspectionCaKey { generation: 3, key_pem: other.signing_key.serialize_pem() }),
+            ..upd.clone()
+        };
+        let (s, b) = call(a, "PUT", "/v1/trust/inspection-ca", &serde_json::to_string(&wrong).expect("json")).await;
+        assert_eq!(s, 422, "{b}");
+        assert!(b.contains("does not belong"), "{b}");
+        let (s, _) = call(a, "PUT", "/v1/trust/inspection-ca", r#"{"trusted":[],"signing":{"generation":1,"key_pem":"x"}}"#).await;
+        assert_eq!(s, 422);
+        let (s, _) = call(a, "PUT", "/v1/trust/inspection-ca", "nope").await;
+        assert_eq!(s, 400);
+
+        let (s, b) = call(a, "GET", "/v1/ids/rules", "").await;
+        assert_eq!(s, 200, "{b}");
+        let rules: IdsRuleFiles = serde_json::from_str(&b).expect("rules");
+        rules.validate().expect("valid");
+        assert_eq!(rules.files[0].name, "emerging-dns.rules");
+
+        let (s, b) = call(a, "GET", "/v1/versions", "").await;
+        assert_eq!(s, 200, "{b}");
+        let v: GuestContentVersions = serde_json::from_str(&b).expect("versions");
+        assert_eq!(v.ids_rules.expect("ids").digest, rules.version.digest);
+        assert_eq!(v.av_signatures.expect("av").signature_version.as_deref(), Some("27500"));
+
+        let (s, b) = call(a, "GET", "/v1/config/export", "").await;
+        assert_eq!(s, 200, "{b}");
+        let x: ConfigExport = serde_json::from_str(b.trim()).expect("export");
+        x.verify().expect("verify");
+        assert!(!x.ca_keys_included && x.ca_keys_stripped >= 1);
+        assert!(!x.xml.contains(&vop_contracts::guest::trust::encode_stored_pem(&key3)));
+        let (s, b) = call(a, "GET", "/v1/config/export?include_ca_keys=true", "").await;
+        assert_eq!(s, 200, "{b}");
+        let x: ConfigExport = serde_json::from_str(b.trim()).expect("export");
+        assert!(x.ca_keys_included && x.xml.contains("vop:inspection-ca:gen3"));
+        let (s, _) = call(a, "GET", "/v1/config/export?include_ca_keys=maybe", "").await;
+        assert_eq!(s, 422);
+
+        std::fs::remove_dir_all(root.join("suricata/rules")).expect("rm");
+        let (s, _) = call(a, "GET", "/v1/ids/rules", "").await;
+        assert_eq!(s, 503);
     }
 
     #[tokio::test]

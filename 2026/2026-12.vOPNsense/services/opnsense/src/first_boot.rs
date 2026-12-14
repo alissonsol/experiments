@@ -29,6 +29,11 @@ pub const MARKER_WEBGUI: &str = "VOP-FB-WEBGUI-SHA256";
 /// Marker prefix of the final result.
 pub const MARKER_RESULT: &str = "VOP-FB-RESULT";
 
+/// Prefix length of the IPv4 management subnet (always a /30, design 12.1).
+pub const MGMT_PREFIX4: u8 = 30;
+/// Prefix length of the optional IPv6 management subnet (a ULA /64).
+pub const MGMT_PREFIX6: u8 = 64;
+
 /// Base64 line width inside the script's here-documents.
 pub const B64_LINE: usize = 76;
 
@@ -86,7 +91,8 @@ pub struct FirstBootInput {
     pub bundle_timeout_secs: u32,
     /// guestd mTLS material.
     pub guestd_tls: GuestdTls,
-    /// guestd listen address (mgmt IP, port 8443).
+    /// guestd listen address (mgmt IP, port 8443). Its IP is also added on
+    /// the management NIC before the bundle download.
     pub guestd_listen: SocketAddr,
     /// Web GUI certificate (PEM) written into config.xml.
     pub webgui_cert_pem: String,
@@ -222,6 +228,14 @@ pub fn render(input: &FirstBootInput) -> Result<FirstBootScript, FirstBootError>
     ctx.insert("mtls_cert_b64", &b64_lines(input.guestd_tls.cert_pem.as_bytes()));
     ctx.insert("mtls_key_b64", &b64_lines(input.guestd_tls.key_pem.expose().as_bytes()));
     ctx.insert("guestd_listen", &input.guestd_listen.to_string());
+    // The factory configuration has no management address: the script adds
+    // the guest's own address (guestd's listen IP) on the management NIC
+    // before it downloads the bundle.
+    let (family, prefix) = if input.guestd_listen.is_ipv4() { ("inet", MGMT_PREFIX4) } else { ("inet6", MGMT_PREFIX6) };
+    ctx.insert("mgmt_if", crate::config_xml::MGMT_DEV);
+    ctx.insert("mgmt_family", family);
+    ctx.insert("mgmt_addr", &input.guestd_listen.ip().to_string());
+    ctx.insert("mgmt_prefix", &prefix);
     ctx.insert("webgui_cert_b64", &b64_lines(input.webgui_cert_pem.as_bytes()));
     ctx.insert("reboot", &input.reboot);
     let text = tera::Tera::one_off(TEMPLATE, &ctx, false).map_err(|e| FirstBootError::Template(e.to_string()))?;
@@ -350,6 +364,23 @@ pub(crate) mod tests {
         assert!(text.contains("shutdown -r now"));
         assert!(format!("{s:?}").contains("sha256"));
         assert!(!format!("{:?}", i.guestd_tls).contains("PRIVATE"));
+    }
+
+    #[test]
+    fn adds_the_management_address_before_the_bundle_download() {
+        // Live VM finding: the factory configuration has no address on the
+        // management NIC, so the bundle download needs it added first.
+        let text = render(&input()).unwrap().text().expose().clone();
+        let link = text.find("step mgmt-link").unwrap();
+        let fetch = text.find("--pinnedpubkey").unwrap();
+        assert!(link < fetch, "management address must be configured before curl");
+        assert!(text.contains("ifconfig vtnet2 inet '10.255.253.2/30' alias"));
+        assert!(text.contains("grep -q 'inet 10.255.253.2[ %]'"));
+        let mut v6 = input();
+        v6.guestd_listen = "[fd00:5::2]:8443".parse().unwrap();
+        let text = render(&v6).unwrap().text().expose().clone();
+        sh_n(&text);
+        assert!(text.contains("ifconfig vtnet2 inet6 'fd00:5::2/64' alias"));
     }
 
     #[test]

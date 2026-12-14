@@ -58,9 +58,8 @@ cargo build --locked -p vopnsense-native            # debug
 cargo test  --locked -p vopnsense-native            # unit tests (no display needed)
 pnpm -C ui/native/src-ui test                       # TS tests (+ the shared parity test)
 pnpm -C ui/native/src-ui coverage                   # TS coverage gate (>= 90 % lines)
-# Note: the root `pnpm coverage` (ui/web/vitest.config.ts) runs the native
-# tests but measures only ui/shared and ui/web sources; the native gate is
-# this per-package run until the root config includes ui/native/src-ui/*.ts.
+# The root `pnpm coverage` (ui/web/vitest.config.ts) also runs these tests
+# and measures ui/native/src-ui/*.ts (main.ts and vitest.config.ts excluded).
 ```
 
 Build prerequisites: WebKitGTK 4.1, libayatana-appindicator3 and librsvg2

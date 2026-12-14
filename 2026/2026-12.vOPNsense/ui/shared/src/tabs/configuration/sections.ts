@@ -1,4 +1,4 @@
-// Requirements: CFG-001, CFG-002, NET-001, PRX-007, CERT-001, CERT-002, CERT-005, CACHE-008, AV-002, UPD-001, UPD-002, DAT-004, VM-004, FAIL-001, APP-005
+// Requirements: CFG-001, CFG-002, NET-001, PRX-007, CERT-001, CERT-002, CERT-005, CACHE-008, AV-002, UPD-001, UPD-002, DAT-003, DAT-004, UPD-004, VM-004, FAIL-001, APP-005
 // Configuration sections after setup (design 21.2): the editable fields of
 // `DesiredConfig` per section and the operational panels (discovery, CA,
 // updates, backups, VM lifecycle, failure policy, diagnostics,
@@ -21,12 +21,13 @@ import type {
   WanMode,
 } from '../../generated/index';
 import { resource } from '../../store/resource';
+import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, toolbar, type ViewContext } from '../../view';
-import { CONFIRM, MIN_PASSPHRASE_LEN } from '../../confirmations';
+import { CONFIRMATION_PHRASES, MIN_PASSPHRASE_LEN } from '../../generated/constants';
 import { configPage, type ConfigPageOptions } from './page';
 
 /** Typed confirmation phrases of destructive operations (CFG-002). */
-export const PHRASES = CONFIRM;
+export const PHRASES = CONFIRMATION_PHRASES;
 
 const f = (path: string, label: string, kind: FieldDef['kind'], extra: Partial<FieldDef> = {}): FieldDef => ({ path, label, kind, ...extra });
 
@@ -367,6 +368,11 @@ function antivirusExtras(ctx: ViewContext): HTMLElement {
   );
 }
 
+/** Guest firmware items (`opnsense:*`) take a VM snapshot before applying. */
+export function isGuestFirmware(id: string): boolean {
+  return id.startsWith('opnsense:');
+}
+
 function updatesExtras(ctx: ViewContext): HTMLElement {
   const upd = resource(ctx.scope, ctx.store, () => ctx.api.updates(), { topics: ['operations'] });
   const adv = resource(ctx.scope, ctx.store, () => ctx.api.advisories());
@@ -383,23 +389,39 @@ function updatesExtras(ctx: ViewContext): HTMLElement {
           kind: 'primary',
           notify: ctx.notify,
           run: async () => {
-            const items = upd.state.peek().value?.items.filter((i) => selected.has(i.id)) ?? [];
+            const report = upd.state.peek().value;
+            const items = report?.items.filter((i) => selected.has(i.id)) ?? [];
             if (items.length === 0) throw new Error('select at least one update');
             const disruptive = items.some((i) => i.disruptive);
-            const ok = await confirmDialog({
+            const virt = new Set(report?.virtualization ?? []);
+            const firmware = items.some((i) => isGuestFirmware(i.id));
+            const r = await formDialog({
               title: 'Apply updates',
-              message: items.map((i) => `${i.entry.component} ${i.entry.installed ?? '?'} → ${i.entry.available ?? '?'}`).join('; '),
+              message: h(
+                'div',
+                null,
+                h('p', null, items.map((i) => `${i.entry.component} ${i.entry.installed ?? '?'} → ${i.entry.available ?? '?'}`).join('; ')),
+                items.some((i) => virt.has(i.id))
+                  ? h('p', { class: 'warning' }, 'Virtualization components (QEMU, libvirt, OVMF) take effect only after the next VM restart.')
+                  : null,
+              ),
+              fields: firmware
+                ? [{ name: 'snapshot_only', label: 'If the guest config.xml cannot be exported, continue with the VM disk snapshot alone', type: 'checkbox' }]
+                : [],
               ...(disruptive ? { phrase: PHRASES.update, danger: true } : {}),
             });
-            if (!ok) return null;
-            return ctx.api.applyUpdates({ items: items.map((i) => i.id), confirmation: disruptive ? PHRASES.update : null });
+            if (!r) return null;
+            return ctx.api.applyUpdates(
+              { items: items.map((i) => i.id), confirmation: disruptive ? PHRASES.update : null },
+              { snapshotOnly: r['snapshot_only'] === 'true' },
+            );
           },
         }),
       ),
       loaded(ctx, upd, (r) => [
         kv([['Last check', val(fmtTs(r.checked_at), 'never checked')]]),
         grid(
-          ['', 'Component', 'Installed', 'Available', 'Compatible', 'Qualified', 'Disruptive', 'Interruption', 'Approval'],
+          ['', 'Component', 'Installed', 'Available', 'Compatible', 'Qualified', 'Disruptive', 'Interruption', 'Virtualization', 'Approval'],
           r.items.map((i) => [
             h('input', {
               type: 'checkbox',
@@ -414,6 +436,7 @@ function updatesExtras(ctx: ViewContext): HTMLElement {
             i.entry.qualified ? 'yes' : 'no',
             i.disruptive ? badge('disruptive', 'disruptive') : 'no',
             val(i.expected_interruption_secs === null ? null : fmtDuration(i.expected_interruption_secs * 1000)),
+            (r.virtualization ?? []).includes(i.id) ? badge('after VM restart', 'virtualization') : 'no',
             i.requires_approval ? 'required' : 'not required',
           ]),
           'Updates',
@@ -436,6 +459,8 @@ function updatesExtras(ctx: ViewContext): HTMLElement {
 
 function backupsExtras(ctx: ViewContext): HTMLElement {
   const list = resource(ctx.scope, ctx.store, () => ctx.api.backups(), { topics: ['operations'] });
+  const lastExport = signal<string | null>(null);
+  const passField = { name: 'passphrase', label: 'Passphrase (encrypted backups)', type: 'password' } as const;
   const restore = (id: string): HTMLButtonElement =>
     actionButton({
       label: 'Restore',
@@ -445,12 +470,38 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
         const r = await formDialog({
           title: `Restore backup ${id}`,
           message: 'The current configuration and state are replaced by the backup.',
-          fields: [{ name: 'passphrase', label: 'Passphrase (encrypted backups)', type: 'password' }],
+          fields: [
+            passField,
+            { name: 'keep_ca', label: 'Keep the active inspection CA (enrolled clients keep working even if the backup holds another CA)', type: 'checkbox' },
+          ],
           phrase: PHRASES.restore,
           danger: true,
         });
         if (!r) return null;
-        return ctx.api.restoreBackup(id, { passphrase: r['passphrase'] || null, confirmation: PHRASES.restore });
+        return ctx.api.restoreBackup(id, { passphrase: r['passphrase'] || null, confirmation: PHRASES.restore }, { keepCa: r['keep_ca'] === 'true' });
+      },
+    });
+  const restoreCa = (id: string): HTMLButtonElement =>
+    actionButton({
+      label: 'Restore with its CA',
+      kind: 'danger',
+      title: 'Restore the backup together with the inspection CA it holds (CA identity change)',
+      notify: ctx.notify,
+      run: async () => {
+        const r = await formDialog({
+          title: `Restore backup ${id} and change the CA identity`,
+          message: h(
+            'div',
+            null,
+            h('p', null, 'The current configuration and state are replaced by the backup, and the inspection CA of the backup replaces the active one.'),
+            h('p', { class: 'warning' }, 'Every enrolled client must trust the restored CA again; until then their HTTPS inspection fails. The controller asks for a separate approval.'),
+          ),
+          fields: [passField],
+          phrase: PHRASES.restoreCaChange,
+          danger: true,
+        });
+        if (!r) return null;
+        return ctx.api.restoreBackup(id, { passphrase: r['passphrase'] || null, confirmation: PHRASES.restoreCaChange });
       },
     });
   return h(
@@ -476,7 +527,7 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
       loaded(ctx, list, (b) =>
         grid(
           ['Backup', 'Created', 'Size', 'Revision', 'Encrypted', 'Reason', ''],
-          b.backups.map((x) => [x.id, val(fmtTs(x.created_at)), val(fmtBytes(x.size)), val(x.revision === null ? null : String(x.revision)), x.encrypted ? 'yes' : 'no', x.reason, restore(x.id)]),
+          b.backups.map((x) => [x.id, val(fmtTs(x.created_at)), val(fmtBytes(x.size)), val(x.revision === null ? null : String(x.revision)), x.encrypted ? 'yes' : 'no', x.reason, h('span', { class: 'actions' }, restore(x.id), restoreCa(x.id))]),
           'Backups',
         ),
       ),
@@ -502,6 +553,27 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
             const r = await formDialog({ title: 'Protected export', fields: [{ name: 'passphrase', label: `Passphrase (at least ${MIN_PASSPHRASE_LEN} characters)`, type: 'password', required: true, minLength: MIN_PASSPHRASE_LEN }] });
             if (!r) return null;
             return ctx.api.protectedExport({ format: 'toml', passphrase: r['passphrase'] ?? '' });
+          },
+          onDone: (acc) => {
+            if (acc) lastExport.set(acc.operation_id);
+          },
+        }),
+        actionButton({
+          label: 'Download protected export',
+          title: 'One-time download once the export operation succeeded (after its approval)',
+          notify: ctx.notify,
+          run: async () => {
+            const r = await formDialog({
+              title: 'Download protected export',
+              message: 'The export can be downloaded once; it is deleted afterwards or when it expires.',
+              fields: [{ name: 'operation', label: 'Export operation id', value: lastExport.peek() ?? '', required: true }],
+            });
+            if (!r) return null;
+            const id = (r['operation'] ?? '').trim();
+            const blob = await ctx.api.transport.download(ctx.api.protectedExportPath(id));
+            ctx.save(blob, `vopnsense-config-${id}.vopx`);
+            lastExport.set(null);
+            return blob;
           },
         }),
         actionButton({
@@ -709,13 +781,14 @@ function componentsExtras(ctx: ViewContext): HTMLElement {
       'Components and compatibility',
       loaded(ctx, ver, (r) => [
         grid(
-          ['Component', 'Installed', 'Available', 'Compatible', 'Qualified', 'Checked', 'Status'],
+          ['Component', 'Installed', 'Available', 'Compatible', 'Qualified', 'Source', 'Checked', 'Status'],
           r.inventory.map((e) => [
             e.component,
             val(e.installed),
             val(e.available),
             val(fmtBool(e.compatible)),
             e.qualified ? 'yes' : 'no',
+            e.source,
             val(fmtTs(e.checked_at)),
             e.status.kind === 'ok' ? 'ok' : `check failed: ${e.status.error}`,
           ]),

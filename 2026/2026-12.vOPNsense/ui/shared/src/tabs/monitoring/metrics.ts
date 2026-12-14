@@ -9,50 +9,17 @@ import { h } from '../../dom';
 import { fmtDuration, fmtMetric, fmtTs } from '../../format';
 import { classify } from '../../store/freshness';
 import type { MetricSeries } from '../../store/store';
+import { METRIC_NAMES } from '../../generated/constants';
 import { reactive, type ViewContext } from '../../view';
 
 /**
- * Metric names (controller telemetry, design 19 "Monitoring metrics").
- * The `host.*` and `nic.*` names and labels are those emitted by
- * vop-telemetry (services/telemetry/src/metrics.rs: `host.disk.*` carry a
- * `path` label, `nic.*` an `iface` label); test/contract_drift.test.ts
- * checks them against that source. The remaining names have no producer
- * yet and display "—" until the controller emits them.
+ * Metric names (controller telemetry, design 19 "Monitoring metrics"),
+ * generated from `vop_contracts::metrics` so the GUI cannot drift from the
+ * producers. The `host.*` and `nic.*` names are emitted by vop-telemetry
+ * (`host.disk.*` carry a `path` label, `nic.*` an `iface` label); the
+ * remaining names display "—" until the controller emits them.
  */
-export const METRIC = Object.freeze({
-  hostUptime: 'host.uptime',
-  hostCpu: 'host.cpu.util',
-  hostMemTotal: 'host.mem.total',
-  hostMemUsed: 'host.mem.used',
-  hostMemUtil: 'host.mem.util',
-  hostDiskTotal: 'host.disk.total',
-  hostDiskUtil: 'host.disk.util',
-  hostDiskUsed: 'host.disk.used',
-  vmCpu: 'vm.cpu.util',
-  vmMemActual: 'vm.mem.actual',
-  guestCpu: 'guest.cpu.util',
-  guestMemUtil: 'guest.mem.util',
-  guestDiskUtil: 'guest.disk.util',
-  nicRxRate: 'nic.rx.rate',
-  nicTxRate: 'nic.tx.rate',
-  nicErrors: 'nic.errors',
-  nicDropped: 'nic.dropped',
-  nicLinkUp: 'nic.link.up',
-  nicLinkSpeed: 'nic.link.speed',
-  fwStates: 'fw.states',
-  fwBlocks: 'fw.blocks',
-  idsAlerts: 'ids.alerts',
-  idsBlocks: 'ids.blocks',
-  idsRulesAge: 'ids.rules.age',
-  payloadInspected: 'payload_ids.inspected',
-  payloadUninspectable: 'payload_ids.uninspectable',
-  avScans: 'av.scans',
-  avDetections: 'av.detections',
-  avIncomplete: 'av.incomplete',
-  avSignaturesAge: 'av.signatures.age',
-  proxyRequests: 'proxy.requests',
-  cacheUtil: 'cache.util',
-});
+export const METRIC = METRIC_NAMES;
 
 /** Metric names emitted today by vop-telemetry (the rest are pending). */
 export const PRODUCED_METRICS: readonly string[] = Object.freeze([
@@ -64,8 +31,14 @@ export const PRODUCED_METRICS: readonly string[] = Object.freeze([
   METRIC.hostDiskTotal,
   METRIC.hostDiskUtil,
   METRIC.hostDiskUsed,
+  METRIC.nicRxBytes,
+  METRIC.nicTxBytes,
+  METRIC.nicRxPackets,
+  METRIC.nicTxPackets,
   METRIC.nicRxRate,
   METRIC.nicTxRate,
+  METRIC.nicRxPps,
+  METRIC.nicTxPps,
   METRIC.nicErrors,
   METRIC.nicDropped,
   METRIC.nicLinkUp,

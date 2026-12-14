@@ -260,6 +260,32 @@ pub struct IcapdClientConfig {
     pub limits_probe_timeout_secs: u64,
 }
 
+/// Network Suricata rule files (`GET /v1/ids/rules`, `GET /v1/versions`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdsConfig {
+    /// Directory of the downloaded `*.rules` files (OPNsense IDS
+    /// `opnsense.rules`) **[FG-08]**.
+    pub rules_dir: PathBuf,
+    /// File holding the upstream ruleset version (ET Open `version.txt`),
+    /// optional **[FG-08]**.
+    pub version_file: PathBuf,
+}
+
+/// ClamAV signature databases (`GET /v1/versions`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClamavConfig {
+    /// freshclam database directory.
+    pub db_dir: PathBuf,
+}
+
+/// Inspection CA trust store (`/v1/trust/inspection-ca`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustConfig {
+    /// Files os-squid derives from the signing CA (certificate and key);
+    /// deleted when the key is withdrawn **[FG-04]**.
+    pub squid_ca_files: Vec<PathBuf>,
+}
+
 /// Stream behavior.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamConfig {
@@ -294,6 +320,12 @@ pub struct GuestdConfig {
     pub stream: StreamConfig,
     /// `vop-icapd` control client.
     pub icapd: IcapdClientConfig,
+    /// IDS rule files.
+    pub ids: IdsConfig,
+    /// ClamAV databases.
+    pub clamav: ClamavConfig,
+    /// Inspection CA trust store.
+    pub trust: TrustConfig,
     /// Program paths.
     pub bins: Bins,
 }
@@ -360,6 +392,12 @@ impl Default for GuestdConfig {
             },
             stream: StreamConfig { poll_ms: 250, heartbeat_secs: 15, watch_secs: 10 },
             icapd: IcapdClientConfig { control_timeout_secs: 30, limits_probe_timeout_secs: 15 * 60 },
+            ids: IdsConfig {
+                rules_dir: "/usr/local/etc/suricata/opnsense.rules".into(),
+                version_file: "/usr/local/etc/suricata/opnsense.rules/version.txt".into(),
+            },
+            clamav: ClamavConfig { db_dir: "/var/db/clamav".into() },
+            trust: TrustConfig { squid_ca_files: vec!["/var/squid/ssl/ca.pem".into()] },
             bins: Bins::default(),
         }
     }
@@ -579,6 +617,24 @@ impl GuestdConfig {
         }
         ic.finish()?;
 
+        let mut ids = sec("ids");
+        ids.path("rules_dir", &mut c.ids.rules_dir)?;
+        ids.path("version_file", &mut c.ids.version_file)?;
+        ids.finish()?;
+
+        let mut av = sec("clamav");
+        av.path("db_dir", &mut c.clamav.db_dir)?;
+        av.finish()?;
+
+        let mut tr = sec("trust");
+        if let Some(v) = tr.strings("squid_ca_files")? {
+            if v.iter().any(|p| !p.starts_with('/') || p.contains("..")) {
+                return Err(ConfigError::Invalid("[trust] squid_ca_files must be absolute paths".into()));
+            }
+            c.trust.squid_ca_files = v.into_iter().map(PathBuf::from).collect();
+        }
+        tr.finish()?;
+
         if let Some(name) = tables.keys().find(|k| !k.is_empty()) {
             return Err(ConfigError::Invalid(format!("unknown table [{name}]")));
         }
@@ -759,6 +815,13 @@ watch_secs = 2
 [icapd]
 control_timeout_secs = 20
 limits_probe_timeout_secs = 3600
+[ids]
+rules_dir = "/r"
+version_file = "/r/v.txt"
+[clamav]
+db_dir = "/av"
+[trust]
+squid_ca_files = ["/s/ca.pem", "/s/ca.key"]
 [[network]]
 name = "LAN"
 interface = "lan"
@@ -782,6 +845,9 @@ interface = "opt1"
         assert_eq!(c.health.interfaces.len(), 2);
         assert_eq!(c.stream.watch_secs, 2);
         assert_eq!(c.icapd, IcapdClientConfig { control_timeout_secs: 20, limits_probe_timeout_secs: 3600 });
+        assert_eq!(c.ids, IdsConfig { rules_dir: "/r".into(), version_file: "/r/v.txt".into() });
+        assert_eq!(c.clamav.db_dir, PathBuf::from("/av"));
+        assert_eq!(c.trust.squid_ca_files, vec![PathBuf::from("/s/ca.pem"), PathBuf::from("/s/ca.key")]);
         assert_eq!(c.networks.len(), 2);
         assert_eq!(c.network_of("192.168.1.7".parse().expect("ip")), "LAN");
         assert_eq!(c.network_of("10.9.9.9".parse().expect("ip")), "unknown");
@@ -839,6 +905,11 @@ interface = "opt1"
             "[health]\nmounts = \"/\"",
             "[icapd]\nlimits_probe_timeout_secs = 1",
             "[icapd]\nbogus = 1",
+            "[ids]\nrules_dir = \"rel\"",
+            "[clamav]\nbogus = 1",
+            "[trust]\nsquid_ca_files = [\"rel\"]",
+            "[trust]\nsquid_ca_files = [\"/a/../b\"]",
+            "[trust]\nsquid_ca_files = \"/x\"",
             "[nope]\nx = 1",
             "[[other]]\nx = 1",
             "[[network]]\nname = \"x\"",

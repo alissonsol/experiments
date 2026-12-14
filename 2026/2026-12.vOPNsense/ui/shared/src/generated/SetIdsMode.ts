@@ -2,10 +2,17 @@
 import type { IdsMode } from "./IdsMode";
 
 /**
- * `PUT /ids/mode` body.
+ * `PUT /ids/mode` body. A mode switch whose plan is disruptive needs
+ * the typed confirmation [`crate::confirm::APPLY`]; without it the
+ * controller keeps the draft and answers `409` so the operator goes
+ * through the normal approve/apply path.
  */
 export type SetIdsMode = { 
 /**
  * Mode.
  */
-mode: IdsMode, };
+mode: IdsMode, 
+/**
+ * Typed confirmation for a disruptive switch (optional).
+ */
+confirmation?: string, };

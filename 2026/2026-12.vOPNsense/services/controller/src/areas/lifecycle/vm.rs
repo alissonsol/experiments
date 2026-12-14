@@ -122,7 +122,9 @@ pub async fn bring_up(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), String>
     }
     ctx.state.set_operator_stopped(None);
     reconnect_guest(ctx, cfg).await;
-    recovery::start(ctx, cfg, !adopt).await
+    recovery::start(ctx, cfg, !adopt).await?;
+    ctx.areas.lifecycle.set_startup_error(ctx, None);
+    Ok(())
 }
 
 /// The managed domain identity, once activation generated it (VM-001).

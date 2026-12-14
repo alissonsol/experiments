@@ -17,7 +17,7 @@
 
 use super::backend::{ComponentReport, ComponentVersions};
 use std::path::Path;
-use vop_contracts::guest::{GuestHealth, GuestServiceName};
+use vop_contracts::guest::{GuestContentVersions, GuestHealth, GuestServiceName};
 use vop_domain::versions::{QualificationRecord, QualificationStatus};
 use vop_maintenance::updates::UpdateKind;
 
@@ -157,6 +157,49 @@ pub fn av_signatures_report(health: Result<&GuestHealth, String>) -> ComponentRe
     }
 }
 
+/// IDS rules with the ruleset version the guest reports
+/// (`GET /v1/versions`); without it, the service state
+/// ([`ids_rules_report`]).
+pub fn ids_rules_version_report(
+    versions: Result<&GuestContentVersions, String>,
+    running: Result<bool, String>,
+) -> ComponentReport {
+    match versions.ok().and_then(|v| v.ids_rules.as_ref()) {
+        Some(v) => ComponentReport {
+            kind: UpdateKind::IdsRules,
+            result: Ok(ComponentVersions {
+                installed: Some(v.label()),
+                available: None,
+                compatible: None,
+            }),
+        },
+        None => ids_rules_report(running),
+    }
+}
+
+/// ClamAV signatures with the engine and signature versions the guest
+/// reports (`GET /v1/versions`); without them, the freshclam state
+/// ([`av_signatures_report`]).
+pub fn av_signatures_version_report(
+    versions: Result<&GuestContentVersions, String>,
+    health: Result<&GuestHealth, String>,
+) -> ComponentReport {
+    match versions.ok().and_then(|v| v.av_signatures.as_ref()) {
+        Some(a) => ComponentReport {
+            kind: UpdateKind::AvSignatures,
+            result: Ok(ComponentVersions {
+                installed: Some(match &a.signature_version {
+                    Some(sig) => format!("{sig} (ClamAV {})", a.engine_version),
+                    None => format!("ClamAV {}", a.engine_version),
+                }),
+                available: None,
+                compatible: None,
+            }),
+        },
+        None => av_signatures_report(health),
+    }
+}
+
 fn automatic(detail: &str) -> ComponentVersions {
     ComponentVersions {
         installed: Some(format!("{AUTOMATIC} ({detail})")),
@@ -168,6 +211,35 @@ fn automatic(detail: &str) -> ComponentVersions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_versions_name_rules_and_signatures() {
+        use vop_contracts::guest::{AvSignatureVersion, IdsRulesetVersion};
+        let mut v = GuestContentVersions {
+            collected_at: vop_domain::UtcTimestamp::from_millis(0),
+            ids_rules: Some(IdsRulesetVersion {
+                version: Some("10915".into()),
+                digest: "ab".repeat(32),
+                updated_at: None,
+                files: 3,
+            }),
+            av_signatures: AvSignatureVersion::parse("ClamAV 1.4.1/27500/Mon Dec 14 09:00:00 2026"),
+            errors: Vec::new(),
+        };
+        let r = ids_rules_version_report(Ok(&v), Ok(true));
+        assert_eq!(r.result.expect("ok").installed.as_deref(), Some("10915"));
+        let r = av_signatures_version_report(Ok(&v), Err("x".into()));
+        assert_eq!(r.result.expect("ok").installed.as_deref(), Some("27500 (ClamAV 1.4.1)"));
+        if let Some(a) = v.av_signatures.as_mut() {
+            a.signature_version = None;
+        }
+        let r = av_signatures_version_report(Ok(&v), Err("x".into()));
+        assert_eq!(r.result.expect("ok").installed.as_deref(), Some("ClamAV 1.4.1"));
+        v.ids_rules = None;
+        v.av_signatures = None;
+        assert!(ids_rules_version_report(Ok(&v), Err("api".into())).result.is_err());
+        assert!(av_signatures_version_report(Err("no guest".into()), Err("no guest".into())).result.is_err());
+    }
     use crate::areas::maintenance::testing::record;
     use vop_contracts::guest::ServiceHealth;
     use vop_domain::UtcTimestamp;

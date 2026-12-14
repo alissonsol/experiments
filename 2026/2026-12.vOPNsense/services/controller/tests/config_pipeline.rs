@@ -245,3 +245,59 @@ async fn a_rejected_section_write_is_reported_and_nothing_follows() {
     assert_eq!(h.ports.calls(), ["host-topology", "guest-config"], "no previous revision to restore");
     let _ = Arc::clone(&h.ports);
 }
+
+#[tokio::test]
+async fn a_signing_ca_change_redelivers_only_the_proxy_model() {
+    use vopnsensed::areas::config_security::{handlers, records};
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    let area = &h.ctx().areas.config_security;
+    // Before the first apply there is nothing to refresh.
+    assert_eq!(handlers::submit_proxy_refresh(h.ctx()).await.expect("refresh"), None);
+    area.set_ca_refid(Some("vopica1".into()));
+    let mut cfg = valid_config();
+    cfg.exclusions = approved_exclusions();
+    h.ports.set_health(Ok(healthy(&[
+        GuestServiceName::Unbound,
+        GuestServiceName::Dhcp,
+        GuestServiceName::Squid,
+        GuestServiceName::SuricataNetwork,
+    ])));
+    let (rev, op) = h.apply(cfg).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let before = records::current(&h.ctx().db).expect("db").expect("record");
+
+    // A rotation commit changed the signing generation.
+    h.ports.reset();
+    area.set_ca_refid(Some("vopica2".into()));
+    let id = handlers::submit_proxy_refresh(h.ctx()).await.expect("refresh").expect("op");
+    let op = h.ctx().ops.wait(id).await.expect("op");
+    assert_eq!(op.kind, "proxy.ca");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    {
+        let rec = h.ports.rec.lock();
+        let sections: Vec<&str> = rec.applies[0].sections.iter().map(|s| s.xpath.as_str()).collect();
+        assert_eq!(sections, ["OPNsense/proxy"]);
+        assert!(rec.applies[0].sections[0].xml.contains("vopica2"));
+        let reloads: Vec<String> = rec.applies.iter().flat_map(|a| a.reloads.iter().map(|r| format!("{} {}", r.service, r.action))).collect();
+        assert_eq!(reloads, ["proxy reconfigure"]);
+        assert!(rec.files.is_empty(), "no files in the proxy scope");
+    }
+    let after = records::current(&h.ctx().db).expect("db").expect("record");
+    assert_eq!(after.revision, rev);
+    assert_ne!(after.section_digests.get("OPNsense/proxy"), before.section_digests.get("OPNsense/proxy"));
+    for (k, v) in &before.section_digests {
+        if k != "OPNsense/proxy" {
+            assert_eq!(after.section_digests.get(k), Some(v), "{k} kept");
+        }
+    }
+    assert_eq!(after.extra, before.extra);
+    assert_eq!(after.pf_labels, before.pf_labels);
+
+    // Unchanged: the refresh writes nothing.
+    h.ports.reset();
+    let id = handlers::submit_proxy_refresh(h.ctx()).await.expect("refresh").expect("op");
+    let op = h.ctx().ops.wait(id).await.expect("op");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(h.ports.rec.lock().applies.is_empty());
+}

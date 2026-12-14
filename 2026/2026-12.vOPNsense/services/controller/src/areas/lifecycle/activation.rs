@@ -436,6 +436,28 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
         })),
     );
 
+    // The guest holds the inspection CA (and `vop-icapd` the probe key)
+    // before the first apply renders a proxy model referencing it. Without
+    // a CA backend (not wired yet) this reports and continues; the CA
+    // area distributes later.
+    let (c, cf) = (ctx.clone(), cfg.clone());
+    spec = spec.step(read_only("distribute inspection CA", move |cx| {
+        let (c, cf) = (c.clone(), cf.clone());
+        async move {
+            match crate::areas::proxy_ca_cache::ca::distribute_now(&c, Some(&cf)).await {
+                Ok(Some(m)) => cx.report(m),
+                Ok(None) => cx.report("the inspection CA is not available yet; it is distributed once wired"),
+                // Routing does not depend on it: the distribution stays
+                // pending (alarm) and is retried by the CA area.
+                Err(e) => cx.report(format!("inspection CA distribution pending: {}", e.0)),
+            }
+            if let Some(m) = crate::wiring::deliver_probe_key(&c).await {
+                cx.report(m);
+            }
+            Ok(())
+        }
+    }));
+
     let c = ctx.clone();
     spec = spec.step(read_only("apply configuration", move |cx| {
         let c = c.clone();

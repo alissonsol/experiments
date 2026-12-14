@@ -37,7 +37,6 @@ use vop_domain::secret::{Secret, SecretRef};
 use vop_network::sys::{FsProfileStore, ProfileStore};
 use vop_network::{FallbackProfile, HostNics};
 use vop_storage::runtime_root::Subdir;
-use vop_storage::secrets::{MasterKey, SecretStore};
 
 /// Production ports over the application context.
 pub struct LivePorts {
@@ -100,6 +99,16 @@ impl LivePorts {
 
 #[async_trait]
 impl ApplyPorts for LivePorts {
+    async fn ids_rule_files(&self) -> Result<Vec<super::ports::RuleFileText>, PortError> {
+        let ctx = self.ctx()?;
+        let client = ctx.ports.guest.client()?;
+        let files = client
+            .ids_rules()
+            .await
+            .map_err(|e| PortError::Failed(format!("guest IDS rule files: {e}")))?;
+        super::ports::rule_files_of(files)
+    }
+
     async fn guest_version(&self) -> Option<String> {
         self.guest_health()
             .await
@@ -141,15 +150,11 @@ impl ApplyPorts for LivePorts {
         let ctx = self.ctx().ok()?;
         let path = Self::secret_store_path(&ctx)?;
         let id = r.as_str().to_owned();
-        tokio::task::spawn_blocking(move || {
-            let key = MasterKey::load_from_credentials().ok()?;
-            let store = SecretStore::open(path, &key).ok()?;
-            let bytes = store.get(&id)?;
-            String::from_utf8(bytes.to_vec()).ok().map(Secret::new)
-        })
-        .await
-        .ok()
-        .flatten()
+        let svc = ctx.secrets.clone();
+        tokio::task::spawn_blocking(move || svc.get_string(&path, &id).ok().flatten())
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn store_secrets(&self, secrets: &SecretInputs) -> Result<(), PortError> {
@@ -163,23 +168,12 @@ impl ApplyPorts for LivePorts {
             .iter()
             .map(|(k, v)| (k.as_str().to_owned(), v.expose().as_bytes().to_vec()))
             .collect();
-        tokio::task::spawn_blocking(move || -> Result<(), PortError> {
-            let key = MasterKey::load_from_credentials()
-                .map_err(|e| PortError::unavailable("the master key", e.to_string()))?;
-            let mut store = if path.exists() {
-                SecretStore::open(&path, &key)
-            } else {
-                SecretStore::create(&path, &key)
-            }
-            .map_err(|e| PortError::Failed(format!("secret store: {e}")))?;
-            for (id, value) in items {
-                store
-                    .put(&id, value)
-                    .map_err(|e| PortError::Failed(format!("secret store: {e}")))?;
-            }
-            store
-                .save()
-                .map_err(|e| PortError::Failed(format!("secret store: {e}")))
+        let svc = ctx.secrets.clone();
+        tokio::task::spawn_blocking(move || {
+            svc.put_all(&path, items).map_err(|e| match e {
+                crate::secrets::SecretError::MasterKey(m) => PortError::unavailable("the master key", m),
+                other => PortError::Failed(other.to_string()),
+            })
         })
         .await
         .map_err(|e| PortError::Failed(e.to_string()))?
@@ -315,11 +309,17 @@ impl Forward for AreaForward {
     fn ndp(&self, entries: &[NdpObservation]) {
         if let Some(ctx) = self.ctx.upgrade() {
             ctx.areas.proxy_ca_cache.ingest_ndp(entries);
+            ctx.wiring.observe_ndp(entries);
         }
     }
     fn enroll_download(&self) {
         if let Some(ctx) = self.ctx.upgrade() {
             ctx.areas.proxy_ca_cache.record_page_download();
+        }
+    }
+    fn squid_line(&self, source: vop_contracts::guest::StreamSource, line: &str, at: vop_domain::UtcTimestamp) {
+        if let Some(ctx) = self.ctx.upgrade() {
+            ctx.areas.proxy_ca_cache.ingest_squid_line(source, line, at);
         }
     }
 }
@@ -459,7 +459,15 @@ pub async fn start(ctx: AppState) {
 pub fn refresh_context(ctx: &AppContext, ing: &Ingestor) {
     let area = &ctx.areas.config_security;
     match super::client_addrs(&ctx.db) {
-        Ok(clients) => ing.set_context(event_context(area.ids.inventory().as_ref(), &clients)),
+        Ok(clients) => {
+            let labels = super::records::current(&ctx.db)
+                .ok()
+                .flatten()
+                .map(|r| r.pf_labels)
+                .unwrap_or_default();
+            let c = event_context(area.ids.inventory().as_ref(), &clients);
+            ing.set_context(super::ingest::with_pf_labels(c, &labels));
+        }
         Err(e) => tracing::warn!(error = %e.message, "client attribution not refreshed"),
     }
 }

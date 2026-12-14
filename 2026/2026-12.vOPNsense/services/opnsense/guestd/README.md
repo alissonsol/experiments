@@ -78,6 +78,11 @@ so a `POST /v1/files` within the contract never fails with 413 first.
 | `POST /v1/leases/import` | `Leases` | `ImportResult` (local) | See "Leases" below. |
 | `POST /v1/probe/arm` | `ProbeArm` | `ProbeArmed` (local) | See "Probe arming" below. |
 | `PUT /v1/enroll-page` | `EnrollPageUpdate` | `EnrollPageStatus` (local) | See "Enrollment page" below. |
+| `GET /v1/trust/inspection-ca` | – | `InspectionTrustStatus` | vOPNsense `<ca>` entries (`descr` `vop:inspection-ca:gen<n>`, refid `vopica<n>`) in `config.xml`. |
+| `PUT /v1/trust/inspection-ca` | `InspectionTrustUpdate` | `InspectionTrustResult` | See "Inspection CA trust store" below. |
+| `GET /v1/ids/rules` | – | `IdsRuleFiles` | `*.rules` regular files of `[ids] rules_dir` (contract-checked names, size limits checked before reading) with the ruleset version (`[ids] version_file` or a content digest). |
+| `GET /v1/versions` | – | `GuestContentVersions` | IDS ruleset version (files stream-hashed, same digest as `/v1/ids/rules`, transfer limits not applied); ClamAV engine/signature version from `clamdscan --version` (fallback `freshclam --version`), freshclam last update = newest `*.cvd/*.cld/*.cud` mtime in `[clamav] db_dir`. Missing parts are listed in `errors`. |
+| `GET /v1/config/export?include_ca_keys=` | – | `ConfigExport` | `config.xml` read under the config lock; every `<ca><prv>` is removed unless `include_ca_keys=true`. `Cache-Control: no-store`. |
 
 Endpoint details:
 
@@ -412,3 +417,27 @@ creates the
 group. Files guestd publishes into `/var/run/vopnsense` are written with an
 exclusive (`O_EXCL`) temporary file and a rename, so a file or symlink
 planted there cannot redirect the write.
+
+## Inspection CA trust store
+
+`PUT /v1/trust/inspection-ca` carries the complete desired set of
+vOPNsense CA generations and at most one signing key. guestd replaces only
+the `<ca>` entries whose `<descr>` starts with `vop:inspection-ca:`
+(operator CAs are kept; a refid clash with an operator CA is a 409), via the
+normal apply workflow (config lock, backup, configd reloads such as
+`proxy reconfigure`). With `signing: null` the key is withdrawn
+(compromise): a failed reload never rolls the key back in, the key is
+scrubbed from every `/conf/backup/config-*.xml`, and the files listed in
+`[trust] squid_ca_files` (default `/var/squid/ssl/ca.pem`, **[FG-04]**) are
+deleted. The backups are scrubbed first and both steps always run; if
+either fails the response is a 500 naming what was done and what failed
+(the key is already out of `config.xml`), and the controller retries.
+A signing key that does not belong to its generation's certificate
+(SubjectPublicKeyInfo comparison) is refused with 422 before anything is
+applied.
+
+## Routing sections
+
+`gateways/gateway_item`, `staticroutes/route` and `ppps/ppp` are merged at
+item level keyed on a `<descr>` starting with `vop:`; operator gateways,
+routes and PPP links are kept.

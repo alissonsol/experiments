@@ -353,19 +353,33 @@ fn ensure_capability(ctx: &AppState, id: CapabilityId) {
 /// installed (from the background loop when nobody ran it directly) and
 /// re-establishes an interception stop left by a compromise that was not
 /// followed by a commit yet.
+///
+/// Before the first configuration is applied nothing is checked or
+/// provisioned and the check stays pending: the first generation follows
+/// the configuration being activated ([`startup_check_for`] from the
+/// activation step), not the defaults.
 pub async fn startup_check(ctx: &AppState) -> Result<(), ApiError> {
+    match ctx.config_txn.applied()? {
+        Some((_, cfg, _)) => startup_check_for(ctx, &cfg).await,
+        None => Ok(()),
+    }
+}
+
+/// [`startup_check`] under `cfg` (activation: the configuration being
+/// activated, whose CA algorithm and lifetime the first generation
+/// uses, before any revision is applied).
+pub async fn startup_check_for(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), ApiError> {
     if !ctx.areas.proxy_ca_cache.ca.is_installed() {
         return Ok(());
     }
-    let result = startup_check_inner(ctx).await;
+    let result = startup_check_inner(ctx, cfg).await;
     if result.is_ok() {
         ctx.areas.proxy_ca_cache.ca.rt.lock().startup_pending = false;
     }
     result
 }
 
-async fn startup_check_inner(ctx: &AppState) -> Result<(), ApiError> {
-    let cfg = applied_or_default(ctx).map_err(|f| f.0)?;
+async fn startup_check_inner(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), ApiError> {
     let enrolled = u32::try_from(active_clients(ctx).map_err(|f| f.0)?.len()).unwrap_or(u32::MAX);
     let now = ctx.clock.now();
     let c2 = ctx.clone();
@@ -497,6 +511,124 @@ fn resume_interception(ctx: &AppState) {
         area.enroll.lock().tables_dirty = true;
     }
     ctx.state.clear_alarm(STOPPED_ALARM);
+}
+
+/// True when `fp` (SHA-256 fingerprint text) is a generation marked
+/// compromised: such a pair is never installed again (CERT-005).
+pub fn is_compromised_fp(ctx: &AppState, fp: &str) -> bool {
+    let Some(fp) = Fingerprint::parse(fp) else {
+        return false;
+    };
+    records(ctx).is_ok_and(|recs| {
+        recs.iter()
+            .any(|r| r.state == CaGenerationState::Compromised && fp.matches_text(&r.fp_sha256))
+    })
+}
+
+/// Alarm: a restored CA replaced the active one; clients need the new
+/// anchor.
+pub const RESTORED_ALARM: &str = "ca-restored";
+
+/// Installs an inspection CA restored from a backup (CERT-005; the
+/// restore was approved with the CA identity change). The pair is
+/// validated first (constraints, validity, key matching the certificate;
+/// nothing changes when it fails). It becomes the active generation; the
+/// previous active and `next` generations are retired, an in-flight
+/// rotation is dropped, and the new trust store (only the restored
+/// generation, signing) is queued for distribution, which the background
+/// loop pushes and retries. Returns the generation number (an already
+/// active identical certificate is kept as is).
+pub fn install_restored(ctx: &crate::app::AppContext, cert_pem: &[u8], key_pem: &[u8]) -> Result<u32, String> {
+    let area = &ctx.areas.proxy_ca_cache;
+    let der = vop_certs::keys::cert_der_from_bytes(cert_pem).map_err(|e| e.to_string())?;
+    let key_text = std::str::from_utf8(key_pem).map_err(|_| "the restored CA key is not PEM text".to_owned())?;
+    let key = vop_certs::keys::key_from_pem(key_text).map_err(|e| e.to_string())?;
+    let fp = Fingerprint::of_der(&der).hex();
+    let warning_days = ctx
+        .config_txn
+        .applied()
+        .ok()
+        .flatten()
+        .map_or_else(|| DesiredConfig::default().ca.expiry_warning_days, |(_, c, _)| c.ca.expiry_warning_days);
+    let now = ctx.clock.now();
+    let report = vop_certs::ca::validate_pair(&der, Some(&key), &fp, to_odt(now), warning_days)
+        .map_err(|e| format!("the restored inspection CA is not usable: {e}"))?;
+    let generation = area
+        .ca
+        .with(|b| -> Result<u32, String> {
+            let store_err = |e: CertError| e.to_string();
+            let recs = b.store.records().map_err(store_err)?;
+            // A pair marked compromised is never used again (CERT-005),
+            // even when a backup from before the compromise is restored.
+            if let Some(r) = recs.iter().find(|r| {
+                r.state == CaGenerationState::Compromised
+                    && Fingerprint::of_der(&der).matches_text(&r.fp_sha256)
+            }) {
+                return Err(format!(
+                    "the restored inspection CA is generation {}, which is marked compromised; it is never used again. Restore without the CA identity change and rotate instead",
+                    r.generation
+                ));
+            }
+            if let Some(r) = recs
+                .iter()
+                .find(|r| r.state == CaGenerationState::Active && Fingerprint::of_der(&der).matches_text(&r.fp_sha256))
+            {
+                return Ok(r.generation);
+            }
+            let generation = vop_certs::ca::next_generation_number(&recs);
+            let rec = GenerationRecord {
+                generation,
+                state: CaGenerationState::Active,
+                subject: report.info.subject.clone(),
+                serial_hex: report.info.serial_hex.clone(),
+                not_before: report.info.not_before,
+                not_after: report.info.not_after,
+                fp_sha256: fp.clone(),
+                algorithm: report.algorithm,
+                created_at: now,
+            };
+            b.store.insert(&rec, &der, &key).map_err(store_err)?;
+            for r in recs
+                .iter()
+                .filter(|r| matches!(r.state, CaGenerationState::Active | CaGenerationState::Next))
+            {
+                b.store
+                    .set_state(r.generation, CaGenerationState::Retired)
+                    .map_err(store_err)?;
+            }
+            Ok(generation)
+        })
+        .map_err(|f| f.0.message)??;
+    let rotation_file = area.ca.backend.lock().as_ref().and_then(|b| b.rotation_file.clone());
+    let was_stopped = {
+        let mut rt = area.ca.rt.lock();
+        rt.packages.clear();
+        rt.rotation = None;
+        rt.page_pushed = None;
+        rt.pending_trust = Some((vec![generation], Some(generation)));
+        rt.startup_pending = true;
+        rt.stopped.take().is_some()
+    };
+    if let Some(p) = rotation_file
+        && let Err(e) = std::fs::remove_file(&p)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %e, "rotation state of the replaced CA not removed");
+    }
+    if was_stopped {
+        ctx.state.release_capability(CapabilityId::TlsInspection);
+    }
+    ctx.state.clear_alarm(STOPPED_ALARM);
+    area.enroll.lock().tables_dirty = true;
+    ctx.state.raise_alarm(
+        RESTORED_ALARM,
+        AlarmSeverity::Warning,
+        Component::Certificates,
+        &format!(
+            "the inspection CA was replaced by generation {generation} from a backup (fingerprint {fp}); enrolled clients must install its enrollment package before interception works for them again"
+        ),
+    );
+    Ok(generation)
 }
 
 // ----------------------------------------------------------- GET /ca
@@ -848,6 +980,7 @@ pub async fn periodic(ctx: &AppState) -> Result<(), ApiError> {
     {
         tracing::warn!(error = %e, "inspection CA start-up check failed");
     }
+    seed_trust(ctx);
     let (due, pending) = {
         let rt = ca.rt.lock();
         let due = rt.rotation.as_ref().is_some_and(|r| {
@@ -1110,35 +1243,8 @@ fn trust_update(
         .map_err(|f| StepError::from(f.0))?
 }
 
-/// Pushes the trust store and the probe fingerprint to the guest. No
-/// bookkeeping of failures (see [`distribute`]).
-async fn push_trust_raw(
-    ctx: &AppState,
-    trusted: &[u32],
-    signing: Option<u32>,
-) -> Result<String, StepError> {
-    let update = trust_update(ctx, trusted, signing)?;
-    let port = ctx
-        .areas
-        .proxy_ca_cache
-        .ca
-        .trust
-        .read()
-        .clone()
-        .ok_or_else(|| StepError::new("the guest trust-store port is not available"))?;
-    port.apply(&update)
-        .await
-        .map_err(|e| StepError::new(format!("guest trust store: {e}")))?;
-    // Without a signing generation icapd must stop vouching for the old
-    // (possibly compromised) fingerprint.
-    let fp = match signing {
-        Some(g) => {
-            generation_fp(ctx, Some(g))
-                .map_err(|f| StepError::from(f.0))?
-                .1
-        }
-        None => NO_SIGNING_FP.to_owned(),
-    };
+/// Writes the fingerprint `vop-icapd` vouches for in probes.
+async fn write_probe_fp(ctx: &AppState, fp: String) -> Result<(), StepError> {
     let req = GuestFileWriteRequest {
         files: vec![GuestFileWrite::new(GuestFileTarget::CaFingerprint, fp)],
         reloads: Vec::new(),
@@ -1154,11 +1260,156 @@ async fn push_trust_raw(
         )
         .await
         .map_err(|e| StepError::from(ApiError::from(e)))?;
+    Ok(())
+}
+
+/// Pushes the trust store and the probe fingerprint to the guest. No
+/// bookkeeping of failures (see [`distribute`]).
+///
+/// Without a signing generation (compromise, abort of the only signer)
+/// the probe fingerprint is withdrawn **first** and independently of the
+/// trust-store push, so `vop-icapd` stops vouching for a possibly
+/// compromised CA even while the trust store cannot be changed. With a
+/// signing generation the fingerprint follows the accepted trust store.
+async fn push_trust_raw(
+    ctx: &AppState,
+    trusted: &[u32],
+    signing: Option<u32>,
+) -> Result<String, StepError> {
+    let fp_first = if signing.is_none() {
+        Some(write_probe_fp(ctx, NO_SIGNING_FP.to_owned()).await)
+    } else {
+        None
+    };
+    let update = trust_update(ctx, trusted, signing)?;
+    let port = ctx
+        .areas
+        .proxy_ca_cache
+        .ca
+        .trust
+        .read()
+        .clone();
+    let port = port.ok_or_else(|| StepError::new("the guest trust-store port is not available"))?;
+    port.apply(&update)
+        .await
+        .map_err(|e| StepError::new(format!("guest trust store: {e}")))?;
+    match (fp_first, signing) {
+        (Some(r), _) => r.map_err(|e| StepError::new(format!("probe fingerprint withdrawal: {}", e.0)))?,
+        (None, Some(g)) => {
+            let fp = generation_fp(ctx, Some(g))
+                .map_err(|f| StepError::from(f.0))?
+                .1;
+            write_probe_fp(ctx, fp).await?;
+        }
+        (None, None) => {}
+    }
     ctx.areas.proxy_ca_cache.ca.rt.lock().guest_trust = Some((trusted.to_vec(), signing));
+    note_signing(ctx, signing);
     Ok(format!(
         "guest trust store: generations {trusted:?}, signing {}",
         signing.map_or_else(|| "none".to_owned(), |g| g.to_string())
     ))
+}
+
+/// Records the signing generation the guest now holds: the proxy model
+/// references it by its deterministic `refid`, so a change of the signing
+/// generation (first distribution, rotation commit, restore, compromise)
+/// marks the proxy section for re-delivery.
+fn note_signing(ctx: &AppState, signing: Option<u32>) {
+    let refid = signing.map(vop_contracts::guest::trust::inspection_ca_refid);
+    let area = &ctx.areas.config_security;
+    if area.external_facts().ca_refid != refid {
+        area.set_ca_refid(refid);
+        ctx.wiring.request_proxy_refresh();
+    }
+}
+
+/// The trust store the CA store implies: the active and next
+/// generations, the previous one while a rotation overlap lasts, and the
+/// active generation as the signer unless interception is stopped.
+/// `None` before the first generation exists.
+pub fn trust_from_store(ctx: &AppState) -> Option<(Vec<u32>, Option<u32>)> {
+    let recs = records(ctx).ok()?;
+    if recs.is_empty() {
+        return None;
+    }
+    let (overlap_from, stopped) = {
+        let rt = ctx.areas.proxy_ca_cache.ca.rt.lock();
+        let from = rt
+            .rotation
+            .as_ref()
+            .filter(|r| r.phase == RotationPhase::Overlap)
+            .map(|r| r.from_generation);
+        (from, rt.stopped.is_some())
+    };
+    let mut trusted: Vec<u32> = recs
+        .iter()
+        .filter(|r| match r.state {
+            CaGenerationState::Active | CaGenerationState::Next => true,
+            CaGenerationState::Retired => overlap_from == Some(r.generation),
+            CaGenerationState::Compromised => false,
+        })
+        .map(|r| r.generation)
+        .collect();
+    trusted.sort_unstable();
+    trusted.truncate(vop_contracts::guest::trust::INSPECTION_CA_MAX);
+    let signing = if stopped {
+        None
+    } else {
+        find_state(&recs, CaGenerationState::Active).map(|r| r.generation)
+    };
+    let signing = signing.filter(|g| trusted.contains(g));
+    Some((trusted, signing))
+}
+
+/// Seeds the pending distribution from the CA store when the guest trust
+/// store state is unknown (after start-up or a backend install) and
+/// nothing is pending: the guest is brought to the stored state once.
+/// Returns true when a distribution was queued.
+pub fn seed_trust(ctx: &AppState) -> bool {
+    let ca = &ctx.areas.proxy_ca_cache.ca;
+    if !ca.is_installed() || ca.startup_pending() || ca.trust.read().is_none() {
+        return false;
+    }
+    {
+        let rt = ca.rt.lock();
+        if rt.guest_trust.is_some() || rt.pending_trust.is_some() {
+            return false;
+        }
+    }
+    let Some(desired) = trust_from_store(ctx) else {
+        return false;
+    };
+    let mut rt = ca.rt.lock();
+    if rt.guest_trust.is_some() || rt.pending_trust.is_some() {
+        return false;
+    }
+    rt.pending_trust = Some(desired);
+    true
+}
+
+/// Distributes the pending (or store-derived) trust store now: used by
+/// activation before the first configuration apply (with the configuration
+/// being activated as `cfg`), so the proxy model can reference the
+/// signing CA. `Ok(None)` when no CA backend or trust
+/// port is installed.
+pub async fn distribute_now(ctx: &AppState, cfg: Option<&DesiredConfig>) -> Result<Option<String>, StepError> {
+    let ca = &ctx.areas.proxy_ca_cache.ca;
+    if !ca.is_installed() || ca.trust.read().is_none() {
+        return Ok(None);
+    }
+    if ca.startup_pending() {
+        match cfg {
+            Some(c) => startup_check_for(ctx, c).await,
+            None => startup_check(ctx).await,
+        }
+        .map_err(StepError::from)?;
+    }
+    seed_trust(ctx);
+    match ca.pending_distribution() {
+        Some((trusted, signing)) => distribute(ctx, trusted, signing).await.map(Some),
+        None => Ok(Some("the guest trust store is up to date".to_owned())),
+    }
 }
 
 /// The trust store the guest should hold: the pending one, else the last
