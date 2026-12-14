@@ -19,7 +19,10 @@ pub const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// socket file is missing or nobody accepts on it). Every other failure,
 /// including any failure after the connect succeeded, is a peer error.
 pub fn connect_means_not_running(e: &std::io::Error) -> bool {
-    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
 }
 
 /// Unix-socket client.
@@ -34,14 +37,18 @@ pub struct UdsIcapdControl {
 
 impl UdsIcapdControl {
     async fn call_inner(&self, req: ControlRequest) -> Result<ControlResponse, SysError> {
-        let peer = |e: &dyn std::fmt::Display| SysError::Peer(format!("icapd control {}: {e}", self.path.display()));
-        let stream = tokio::net::UnixStream::connect(&self.path).await.map_err(|e| {
-            if connect_means_not_running(&e) {
-                SysError::NotRunning(format!("icapd control {}: {e}", self.path.display()))
-            } else {
-                peer(&e)
-            }
-        })?;
+        let peer = |e: &dyn std::fmt::Display| {
+            SysError::Peer(format!("icapd control {}: {e}", self.path.display()))
+        };
+        let stream = tokio::net::UnixStream::connect(&self.path)
+            .await
+            .map_err(|e| {
+                if connect_means_not_running(&e) {
+                    SysError::NotRunning(format!("icapd control {}: {e}", self.path.display()))
+                } else {
+                    peer(&e)
+                }
+            })?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| peer(&e))?;
@@ -95,26 +102,54 @@ mod tests {
                 let mut buf = vec![0u8; 4096];
                 let _ = s.read(&mut buf).await;
                 let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
                     .await;
             }
         });
-        let c = UdsIcapdControl { path: path.clone(), timeout: Duration::from_secs(5) };
+        let c = UdsIcapdControl {
+            path: path.clone(),
+            timeout: Duration::from_secs(5),
+        };
         let r = c
-            .call(ControlRequest { method: "GET".into(), path: "/v1/quarantine".into(), body: None, timeout: None })
+            .call(ControlRequest {
+                method: "GET".into(),
+                path: "/v1/quarantine".into(),
+                body: None,
+                timeout: None,
+            })
             .await
             .expect("call");
         assert_eq!(r.status, 200);
         assert_eq!(r.body, b"{}");
-        let missing = UdsIcapdControl { path: dir.path().join("none.sock"), timeout: Duration::from_secs(1) };
-        let r = missing.call(ControlRequest { method: "GET".into(), path: "/".into(), body: None, timeout: None }).await;
+        let missing = UdsIcapdControl {
+            path: dir.path().join("none.sock"),
+            timeout: Duration::from_secs(1),
+        };
+        let r = missing
+            .call(ControlRequest {
+                method: "GET".into(),
+                path: "/".into(),
+                body: None,
+                timeout: None,
+            })
+            .await;
         assert!(matches!(r, Err(SysError::NotRunning(_))), "{r:?}");
         // A socket file nobody listens on: connection refused.
         let stale = dir.path().join("stale.sock");
         drop(std::os::unix::net::UnixListener::bind(&stale).expect("bind"));
-        let r = UdsIcapdControl { path: stale, timeout: Duration::from_secs(1) }
-            .call(ControlRequest { method: "GET".into(), path: "/".into(), body: None, timeout: None })
-            .await;
+        let r = UdsIcapdControl {
+            path: stale,
+            timeout: Duration::from_secs(1),
+        }
+        .call(ControlRequest {
+            method: "GET".into(),
+            path: "/".into(),
+            body: None,
+            timeout: None,
+        })
+        .await;
         assert!(matches!(r, Err(SysError::NotRunning(_))), "{r:?}");
         // The peer accepts and resets mid-answer: a peer error, not "not running".
         let reset = dir.path().join("reset.sock");
@@ -123,12 +158,22 @@ mod tests {
             if let Ok((mut s, _)) = rl.accept().await {
                 let mut buf = vec![0u8; 4096];
                 let _ = s.read(&mut buf).await;
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 50\r\n\r\n{").await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 50\r\n\r\n{")
+                    .await;
             }
         });
-        let r = UdsIcapdControl { path: reset, timeout: Duration::from_secs(5) }
-            .call(ControlRequest { method: "POST".into(), path: "/v1/reload".into(), body: None, timeout: None })
-            .await;
+        let r = UdsIcapdControl {
+            path: reset,
+            timeout: Duration::from_secs(5),
+        }
+        .call(ControlRequest {
+            method: "POST".into(),
+            path: "/v1/reload".into(),
+            body: None,
+            timeout: None,
+        })
+        .await;
         assert!(matches!(r, Err(SysError::Peer(_))), "{r:?}");
         // A per-request timeout overrides the client default.
         let silent = dir.path().join("silent.sock");
@@ -138,7 +183,10 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(5)).await;
             drop(conn);
         });
-        let slow = UdsIcapdControl { path: silent, timeout: Duration::from_secs(60) };
+        let slow = UdsIcapdControl {
+            path: silent,
+            timeout: Duration::from_secs(60),
+        };
         let started = std::time::Instant::now();
         let r = slow
             .call(ControlRequest {

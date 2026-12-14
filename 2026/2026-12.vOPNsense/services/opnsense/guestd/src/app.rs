@@ -76,7 +76,9 @@ pub struct Guestd {
 
 impl std::fmt::Debug for Guestd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Guestd").field("listen", &self.cfg.server.listen).finish_non_exhaustive()
+        f.debug_struct("Guestd")
+            .field("listen", &self.cfg.server.listen)
+            .finish_non_exhaustive()
     }
 }
 
@@ -90,7 +92,12 @@ impl Guestd {
             tracing::error!(error = %e, "cannot read configd actions; every configctl action is refused");
             Allowlist::default()
         });
-        let configctl = Arc::new(Configctl::new(deps.runner.clone(), &cfg.bins.configctl, &cfg.paths.actions_dir, allowlist));
+        let configctl = Arc::new(Configctl::new(
+            deps.runner.clone(),
+            &cfg.bins.configctl,
+            &cfg.paths.actions_dir,
+            allowlist,
+        ));
         let applier = ConfigApplier::new(
             &cfg.paths.config_xml,
             &cfg.paths.backup_dir,
@@ -107,9 +114,25 @@ impl Guestd {
             deps.host.clone(),
             deps.clock.clone(),
         ));
-        let probe = ProbeArming::new(&cfg.paths.probe_arm(), tables.clone(), deps.host.clone(), deps.clock.clone());
-        let health = HealthCollector::new(cfg.clone(), deps.runner.clone(), deps.host.clone(), deps.clock.clone());
-        let cache = CacheInventory::new(cfg.clone(), deps.runner.clone(), configctl.clone(), deps.host.clone(), deps.clock.clone());
+        let probe = ProbeArming::new(
+            &cfg.paths.probe_arm(),
+            tables.clone(),
+            deps.host.clone(),
+            deps.clock.clone(),
+        );
+        let health = HealthCollector::new(
+            cfg.clone(),
+            deps.runner.clone(),
+            deps.host.clone(),
+            deps.clock.clone(),
+        );
+        let cache = CacheInventory::new(
+            cfg.clone(),
+            deps.runner.clone(),
+            configctl.clone(),
+            deps.host.clone(),
+            deps.clock.clone(),
+        );
         let icapd = IcapdFacade::new(deps.icapd.clone())
             .with_limits_timeout(Duration::from_secs(cfg.icapd.limits_probe_timeout_secs));
         let enroll = EnrollPage::new(
@@ -120,11 +143,36 @@ impl Guestd {
             cfg.server.listen,
         )
         .with_iface_check(IfaceCheck::new(deps.runner.clone(), &cfg.bins.ifconfig));
-        let payload = PayloadSuricata::new(deps.runner.clone(), &cfg.bins.service, &cfg.paths.payload_suricata_conf);
-        let files = GuestFiles::new(cfg.clone(), deps.runner.clone(), configctl.clone(), deps.host.clone(), deps.icapd.clone());
+        let payload = PayloadSuricata::new(
+            deps.runner.clone(),
+            &cfg.bins.service,
+            &cfg.paths.payload_suricata_conf,
+        );
+        let files = GuestFiles::new(
+            cfg.clone(),
+            deps.runner.clone(),
+            configctl.clone(),
+            deps.host.clone(),
+            deps.icapd.clone(),
+        );
         let admission = CacheAdmissionControl::new(tables.clone(), &cfg.paths.admission_state());
         let trust = TrustStore::new(cfg.trust.clone());
-        Arc::new(Guestd { cfg, deps, configctl, applier, tables, probe, health, cache, icapd, enroll, payload, files, admission, trust })
+        Arc::new(Guestd {
+            cfg,
+            deps,
+            configctl,
+            applier,
+            tables,
+            probe,
+            health,
+            cache,
+            icapd,
+            enroll,
+            payload,
+            files,
+            admission,
+            trust,
+        })
     }
 
     /// Restores persisted tables, clears probe arms and restores the
@@ -138,13 +186,18 @@ impl Guestd {
             tracing::error!(error = %e, "resetting probe arms failed");
         }
         match self.enroll.restore().await {
-            Ok(s) => tracing::info!(enabled = s.enabled, errors = ?s.errors, "enrollment page restored"),
+            Ok(s) => {
+                tracing::info!(enabled = s.enabled, errors = ?s.errors, "enrollment page restored")
+            }
             Err(e) => tracing::error!(error = %e, "restoring the enrollment page failed"),
         }
     }
 
     /// Starts the periodic tasks; they stop when `shutdown` becomes true.
-    pub fn spawn_background(self: &Arc<Self>, shutdown: watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Vec<JoinHandle<()>> {
         let mut tasks = Vec::new();
         let every = |secs: u64| Duration::from_secs(secs.max(1));
 
@@ -184,32 +237,43 @@ impl Guestd {
             self.deps.clock.clone(),
             NdjsonLog::new(&self.cfg.paths.ndp_log()),
         )));
-        tasks.push(periodic(every(self.cfg.stream.watch_secs), shutdown.clone(), move || {
-            let ndp = ndp.clone();
-            async move {
-                if let Err(e) = ndp.lock().await.tick().await {
-                    tracing::debug!(error = %e, "NDP watcher failed");
+        tasks.push(periodic(
+            every(self.cfg.stream.watch_secs),
+            shutdown.clone(),
+            move || {
+                let ndp = ndp.clone();
+                async move {
+                    if let Err(e) = ndp.lock().await.tick().await {
+                        tracing::debug!(error = %e, "NDP watcher failed");
+                    }
                 }
-            }
-        }));
+            },
+        ));
 
         let leases = Arc::new(std::sync::Mutex::new(LeaseWatcher::new(
             self.cfg.clone(),
             self.deps.clock.clone(),
             NdjsonLog::new(&self.cfg.paths.lease_log()),
         )));
-        tasks.push(periodic(every(self.cfg.stream.watch_secs), shutdown, move || {
-            let leases = leases.clone();
-            async move {
-                let r = tokio::task::spawn_blocking(move || {
-                    leases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tick()
-                })
-                .await;
-                if let Ok(Err(e)) = r {
-                    tracing::debug!(error = %e, "lease watcher failed");
+        tasks.push(periodic(
+            every(self.cfg.stream.watch_secs),
+            shutdown,
+            move || {
+                let leases = leases.clone();
+                async move {
+                    let r = tokio::task::spawn_blocking(move || {
+                        leases
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .tick()
+                    })
+                    .await;
+                    if let Ok(Err(e)) = r {
+                        tracing::debug!(error = %e, "lease watcher failed");
+                    }
                 }
-            }
-        }));
+            },
+        ));
         tasks
     }
 }
@@ -227,7 +291,11 @@ pub async fn stopped(shutdown: &mut watch::Receiver<bool>) {
 }
 
 /// Runs `f` every `interval` until `shutdown` becomes true.
-pub fn periodic<F, Fut>(interval: Duration, mut shutdown: watch::Receiver<bool>, f: F) -> JoinHandle<()>
+pub fn periodic<F, Fut>(
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    f: F,
+) -> JoinHandle<()>
 where
     F: Fn() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -308,32 +376,65 @@ pub(crate) mod tests {
         for d in ["conf", "actions.d", "var"] {
             std::fs::create_dir_all(root.join(d)).expect("mk");
         }
-        std::fs::write(root.join("conf/config.xml"), include_str!("testdata/config.xml")).expect("w");
+        std::fs::write(
+            root.join("conf/config.xml"),
+            include_str!("testdata/config.xml"),
+        )
+        .expect("w");
         std::fs::write(
             root.join("actions.d/actions_filter.conf"),
             "[reload]\ntype:script\n[refresh_aliases]\ntype:script\n",
         )
         .expect("w");
-        std::fs::write(root.join("actions.d/actions_unbound.conf"), "[restart]\ntype:script\n").expect("w");
-        std::fs::write(root.join("actions.d/actions_proxy.conf"), "[stop]\n[start]\n[reconfigure]\n").expect("w");
-        std::fs::write(root.join("actions.d/actions_dnsmasq.conf"), "[stop]\n[start]\n").expect("w");
+        std::fs::write(
+            root.join("actions.d/actions_unbound.conf"),
+            "[restart]\ntype:script\n",
+        )
+        .expect("w");
+        std::fs::write(
+            root.join("actions.d/actions_proxy.conf"),
+            "[stop]\n[start]\n[reconfigure]\n",
+        )
+        .expect("w");
+        std::fs::write(
+            root.join("actions.d/actions_dnsmasq.conf"),
+            "[stop]\n[start]\n",
+        )
+        .expect("w");
         let runner = Arc::new(FakeRunner::new());
         let clock = Arc::new(FakeClock::at(1_765_600_000_000));
         let host = Arc::new(FakeHost::default());
         host.set_disk("/", 100, 10);
         let icapd = Arc::new(FakeIcapd::default());
-        let deps = Deps { runner: runner.clone(), clock: clock.clone(), host: host.clone(), icapd: icapd.clone() };
+        let deps = Deps {
+            runner: runner.clone(),
+            clock: clock.clone(),
+            host: host.clone(),
+            icapd: icapd.clone(),
+        };
         let g = Guestd::new(test_config(root), deps);
-        TestEnv { dir, runner, clock, host, icapd, g }
+        TestEnv {
+            dir,
+            runner,
+            clock,
+            host,
+            icapd,
+            g,
+        }
     }
 
     #[tokio::test]
     async fn startup_and_background_tasks() {
         let e = env();
         e.runner.on(&["/sbin/pfctl"], crate::sys::CmdOutput::ok(""));
-        e.runner.on(&["/usr/sbin/ndp", "-an"], crate::sys::CmdOutput::ok(""));
+        e.runner
+            .on(&["/usr/sbin/ndp", "-an"], crate::sys::CmdOutput::ok(""));
         std::fs::create_dir_all(e.dir.path().join("db/tables")).expect("mk");
-        std::fs::write(e.dir.path().join("db/tables/vop_enrolled4.json"), r#"["192.168.1.10/32"]"#).expect("w");
+        std::fs::write(
+            e.dir.path().join("db/tables/vop_enrolled4.json"),
+            r#"["192.168.1.10/32"]"#,
+        )
+        .expect("w");
         e.g.startup().await;
         assert!(e.dir.path().join("run/acl-tables.json").exists());
         assert!(e.dir.path().join("run/probe-arm.json").exists());
@@ -344,7 +445,12 @@ pub(crate) mod tests {
         for t in tasks {
             t.await.expect("join");
         }
-        assert!(e.runner.call_lines().iter().any(|l| l == "/usr/sbin/ndp -an"));
+        assert!(
+            e.runner
+                .call_lines()
+                .iter()
+                .any(|l| l == "/usr/sbin/ndp -an")
+        );
         assert!(format!("{:?}", e.g).contains("listen"));
         let _ = (&e.clock, &e.host, &e.icapd);
     }
@@ -359,7 +465,15 @@ pub(crate) mod tests {
             icapd: Arc::new(FakeIcapd::default()),
         };
         let g = Guestd::new(test_config(dir.path()), deps);
-        assert!(g.configctl.check(&vop_contracts::guest::ConfigctlAction::new("filter", "reload", &[])).is_err());
+        assert!(
+            g.configctl
+                .check(&vop_contracts::guest::ConfigctlAction::new(
+                    "filter",
+                    "reload",
+                    &[]
+                ))
+                .is_err()
+        );
         // Startup tolerates missing state everywhere.
         g.startup().await;
     }

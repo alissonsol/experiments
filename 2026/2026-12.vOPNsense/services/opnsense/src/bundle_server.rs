@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -105,7 +105,9 @@ pub struct BundleServer {
 impl BundleServer {
     /// Waits for the server to finish.
     pub async fn wait(self) -> Result<BundleOutcome, BundleError> {
-        self.task.await.map_err(|e| BundleError::Task(e.to_string()))
+        self.task
+            .await
+            .map_err(|e| BundleError::Task(e.to_string()))
     }
 
     /// Stops the server early.
@@ -128,9 +130,11 @@ pub async fn start(cfg: BundleServerConfig) -> Result<BundleServer, BundleError>
         Some(i) => i,
         None => {
             let ip = cfg.bind.ip();
-            tokio::task::spawn_blocking(move || SelfSigned::generate(ip, time::OffsetDateTime::now_utc(), 2))
-                .await
-                .map_err(|e| BundleError::Task(e.to_string()))??
+            tokio::task::spawn_blocking(move || {
+                SelfSigned::generate(ip, time::OffsetDateTime::now_utc(), 2)
+            })
+            .await
+            .map_err(|e| BundleError::Task(e.to_string()))??
         }
     };
     let server_cfg = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
@@ -138,7 +142,9 @@ pub async fn start(cfg: BundleServerConfig) -> Result<BundleServer, BundleError>
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(identity.cert_der().to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der().expose().clone())),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                identity.key_der().expose().clone(),
+            )),
         )?;
     let listener = TcpListener::bind(cfg.bind).await?;
     let local_addr = listener.local_addr()?;
@@ -176,7 +182,12 @@ struct Shared {
     claimed: AtomicBool,
 }
 
-async fn serve(listener: TcpListener, state: Arc<Shared>, timeout: Duration, allowed_peer: Option<std::net::IpAddr>) -> BundleOutcome {
+async fn serve(
+    listener: TcpListener,
+    state: Arc<Shared>,
+    timeout: Duration,
+    allowed_peer: Option<std::net::IpAddr>,
+) -> BundleOutcome {
     let deadline = tokio::time::Instant::now() + timeout;
     let (tx, mut rx) = mpsc::channel::<(SocketAddr, u64)>(1);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -229,7 +240,10 @@ pub fn parse_request_head(head: &[u8]) -> Option<RequestLine> {
     if it.next().is_some() || !version.starts_with("HTTP/1.") {
         return None;
     }
-    Some(RequestLine { method: method.to_owned(), path: path.to_owned() })
+    Some(RequestLine {
+        method: method.to_owned(),
+        path: path.to_owned(),
+    })
 }
 
 async fn handle(sock: tokio::net::TcpStream, st: &Shared) -> std::io::Result<Option<u64>> {
@@ -270,14 +284,23 @@ async fn handle(sock: tokio::net::TcpStream, st: &Shared) -> std::io::Result<Opt
     result.map(Some)
 }
 
-async fn respond<S: AsyncWriteExt + Unpin>(s: &mut S, status: &str) -> std::io::Result<Option<u64>> {
-    s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
-        .await?;
+async fn respond<S: AsyncWriteExt + Unpin>(
+    s: &mut S,
+    status: &str,
+) -> std::io::Result<Option<u64>> {
+    s.write_all(
+        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await?;
     s.shutdown().await?;
     Ok(None)
 }
 
-async fn send_file<S: AsyncWriteExt + Unpin>(s: &mut S, file: &Path, size: u64) -> std::io::Result<u64> {
+async fn send_file<S: AsyncWriteExt + Unpin>(
+    s: &mut S,
+    file: &Path,
+    size: u64,
+) -> std::io::Result<u64> {
     s.write_all(
         format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
             .as_bytes(),
@@ -288,7 +311,10 @@ async fn send_file<S: AsyncWriteExt + Unpin>(s: &mut S, file: &Path, size: u64) 
     s.flush().await?;
     s.shutdown().await?;
     if sent != size {
-        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "file changed while serving"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "file changed while serving",
+        ));
     }
     Ok(sent)
 }
@@ -304,7 +330,12 @@ mod tests {
         let cfg = crate::tls::pinned_client_config(pin).map_err(std::io::Error::other)?;
         let conn = TlsConnector::from(Arc::new(cfg));
         let tcp = TcpStream::connect(addr).await?;
-        let mut tls = conn.connect(ServerName::try_from("127.0.0.1").map_err(std::io::Error::other)?, tcp).await?;
+        let mut tls = conn
+            .connect(
+                ServerName::try_from("127.0.0.1").map_err(std::io::Error::other)?,
+                tcp,
+            )
+            .await?;
         tls.write_all(req.as_bytes()).await?;
         let mut out = Vec::new();
         tls.read_to_end(&mut out).await?;
@@ -316,7 +347,9 @@ mod tests {
             bind: "127.0.0.1:0".parse().expect("addr"),
             file: file.to_owned(),
             timeout,
-            identity: Some(SelfSigned::generate_for_test("127.0.0.1".parse().expect("ip"))),
+            identity: Some(SelfSigned::generate_for_test(
+                "127.0.0.1".parse().expect("ip"),
+            )),
             allowed_peer: Some("127.0.0.1".parse().expect("ip")),
         }
     }
@@ -327,24 +360,40 @@ mod tests {
         let file = dir.path().join("bundle.tar.gz");
         let content: Vec<u8> = (0..100_000u32).map(|i| (i % 253) as u8).collect();
         std::fs::write(&file, &content).expect("write");
-        let srv = start(cfg(&file, Duration::from_secs(30))).await.expect("start");
+        let srv = start(cfg(&file, Duration::from_secs(30)))
+            .await
+            .expect("start");
         assert_eq!(srv.file_sha256, crate::verify::sha256_hex(&content));
         assert!(srv.curl_pin.starts_with("sha256//"));
         let pin: [u8; 32] = crate::tls::parse_fingerprint(&srv.cert_sha256).expect("pin");
-        let path = srv.url.split_once("127.0.0.1").and_then(|(_, r)| r.split_once('/').map(|(_, p)| format!("/{p}"))).expect("path");
+        let path = srv
+            .url
+            .split_once("127.0.0.1")
+            .and_then(|(_, r)| r.split_once('/').map(|(_, p)| format!("/{p}")))
+            .expect("path");
         let addr = srv.local_addr;
 
         // Wrong pin: handshake fails.
         assert!(get(addr, [1; 32], "GET / HTTP/1.1\r\n\r\n").await.is_err());
         // Wrong path, wrong method, malformed request: no delivery.
-        let r = get(addr, pin, "GET /bundle/nope HTTP/1.1\r\nHost: x\r\n\r\n").await.expect("404");
+        let r = get(addr, pin, "GET /bundle/nope HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .expect("404");
         assert!(r.starts_with(b"HTTP/1.1 404"));
-        let r = get(addr, pin, &format!("POST {path} HTTP/1.1\r\n\r\n")).await.expect("405");
+        let r = get(addr, pin, &format!("POST {path} HTTP/1.1\r\n\r\n"))
+            .await
+            .expect("405");
         assert!(r.starts_with(b"HTTP/1.1 405"));
         let r = get(addr, pin, "garbage\r\n\r\n").await.expect("400");
         assert!(r.starts_with(b"HTTP/1.1 400"));
 
-        let r = get(addr, pin, &format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n")).await.expect("200");
+        let r = get(
+            addr,
+            pin,
+            &format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n"),
+        )
+        .await
+        .expect("200");
         let split = r.windows(4).position(|w| w == b"\r\n\r\n").expect("head") + 4;
         assert!(r.starts_with(b"HTTP/1.1 200 OK"));
         assert_eq!(&r[split..], &content[..]);
@@ -353,7 +402,11 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         // The listener is closed afterwards.
-        assert!(get(addr, pin, &format!("GET {path} HTTP/1.1\r\n\r\n")).await.is_err());
+        assert!(
+            get(addr, pin, &format!("GET {path} HTTP/1.1\r\n\r\n"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -361,14 +414,18 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let file = dir.path().join("b");
         std::fs::write(&file, b"x").expect("write");
-        let srv = start(cfg(&file, Duration::from_millis(100))).await.expect("start");
+        let srv = start(cfg(&file, Duration::from_millis(100)))
+            .await
+            .expect("start");
         assert_eq!(srv.wait().await.expect("wait"), BundleOutcome::TimedOut);
         let mut c = cfg(&file, Duration::from_secs(1));
         c.bind = "0.0.0.0:0".parse().expect("addr");
         assert!(matches!(start(c).await, Err(BundleError::Wildcard(_))));
         let c = cfg(&dir.path().join("missing"), Duration::from_secs(1));
         assert!(matches!(start(c).await, Err(BundleError::Io(_))));
-        let srv = start(cfg(&file, Duration::from_secs(30))).await.expect("start");
+        let srv = start(cfg(&file, Duration::from_secs(30)))
+            .await
+            .expect("start");
         srv.abort();
         assert!(srv.wait().await.is_err());
     }
@@ -382,19 +439,33 @@ mod tests {
         c.allowed_peer = Some("10.255.253.2".parse().expect("ip"));
         let srv = start(c).await.expect("start");
         let pin = crate::tls::parse_fingerprint(&srv.cert_sha256).expect("pin");
-        assert!(get(srv.local_addr, pin, "GET / HTTP/1.1\r\n\r\n").await.is_err(), "foreign peer gets no TLS session");
+        assert!(
+            get(srv.local_addr, pin, "GET / HTTP/1.1\r\n\r\n")
+                .await
+                .is_err(),
+            "foreign peer gets no TLS session"
+        );
         srv.abort();
 
-        let srv = start(cfg(&file, Duration::from_secs(30))).await.expect("start");
+        let srv = start(cfg(&file, Duration::from_secs(30)))
+            .await
+            .expect("start");
         let mut held = Vec::new();
         for _ in 0..MAX_CONNECTIONS {
             held.push(TcpStream::connect(srv.local_addr).await.expect("hold"));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(get(srv.local_addr, pin_of(&srv), "GET / HTTP/1.1\r\n\r\n").await.is_err(), "over the cap");
+        assert!(
+            get(srv.local_addr, pin_of(&srv), "GET / HTTP/1.1\r\n\r\n")
+                .await
+                .is_err(),
+            "over the cap"
+        );
         drop(held);
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let r = get(srv.local_addr, pin_of(&srv), "GET /nope HTTP/1.1\r\n\r\n").await.expect("slot free again");
+        let r = get(srv.local_addr, pin_of(&srv), "GET /nope HTTP/1.1\r\n\r\n")
+            .await
+            .expect("slot free again");
         assert!(r.starts_with(b"HTTP/1.1 404"));
         srv.abort();
     }
@@ -422,7 +493,10 @@ mod tests {
     fn request_head_parsing() {
         assert_eq!(
             parse_request_head(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n"),
-            Some(RequestLine { method: "GET".into(), path: "/a".into() })
+            Some(RequestLine {
+                method: "GET".into(),
+                path: "/a".into()
+            })
         );
         assert!(parse_request_head(b"GET /a\r\n\r\n").is_none());
         assert!(parse_request_head(b"GET /a HTTP/2 extra\r\n").is_none());

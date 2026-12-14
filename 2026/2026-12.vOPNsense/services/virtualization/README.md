@@ -13,7 +13,7 @@ operations), MON-001 (domstats), NET-009 (isolated management network).
 
 | Module | Purpose |
 |---|---|
-| `domain_xml` | `render_domain_xml(&DomainSpec)`, `parse_domain_xml`, `render_mgmt_network_xml(&MgmtNetworkSpec)`, `parse_network_xml`; constants (`DOMAIN_NAME`, `MGMT_NETWORK_NAME`, `TAP_WAN/LAN/MGMT` and the bridge names re-exported from `vop_contracts::names` (shared with `vop-network`), `CONSOLE_SOCKET`, OVMF paths) |
+| `domain_xml` | `render_domain_xml(&DomainSpec)`, `parse_domain_xml`, `render_mgmt_network_xml(&MgmtNetworkSpec)`, `parse_network_xml`; constants (`DOMAIN_NAME`, `MGMT_NETWORK_NAME`, `TAP_WAN/LAN/MGMT` and the bridge names re-exported from `vop_contracts::names` (shared with `vop-network`), `CONSOLE_SOCKET`, OVMF paths, `BootFirmware`) |
 | `hypervisor` | `trait Hypervisor`, `DomainState`, `DomainSummary`, `ConfirmableAction`, `OperatorConfirmation`, `StopAuthorization`, `ShutdownOutcome`, `ensure_mgmt_network`, `update_mgmt_network` |
 | `sys::VirshHypervisor` | production `Hypervisor` over a `CommandRunner` (`sys::TokioCommandRunner`) |
 | `fake` | `FakeHypervisor` (in-memory libvirt) and `ScriptedRunner` (scripted argv/output); public for integration tests |
@@ -168,9 +168,13 @@ calls it. `rename_domain` works only on inactive domains.
 ## Domain definition (design 10.1)
 
 `vOPNsense`, fixed UUID, `<vop:identity xmlns:vop="urn:vopnsense" id=… install=…/>`,
-q35/KVM, `host-passthrough`, optional vCPU pinning and hugepages, OVMF
-`/usr/share/OVMF/OVMF_CODE_4M.fd` with persistent NVRAM `vm/nvram.fd`
-(template `OVMF_VARS_4M.fd`), `vda` qcow2 + `vdb` raw (virtio-blk,
+q35/KVM, `host-passthrough`, optional vCPU pinning and hugepages, boot
+firmware `DomainSpec::firmware`: `BootFirmware::Bios` (SeaBIOS, no
+`<loader>`/`<nvram>`) from `DomainSpec::standard`, because the OPNsense nano
+image is an MBR/BSD-label disk without an EFI system partition and does not
+boot under OVMF (live 26.7 VM, docs/qualification.md); `BootFirmware::Uefi`
+renders OVMF `/usr/share/OVMF/OVMF_CODE_4M.fd` with persistent NVRAM
+`vm/nvram.fd` (template `OVMF_VARS_4M.fd`) for an image with an ESP. `vda` qcow2 + `vdb` raw (virtio-blk,
 `cache=none`, `io=native`, `discard=unmap`; `vdb` only when the cache size is
 non-zero), NICs on `br-wan` / `br-lan` / network `vopnsense-mgmt` (virtio,
 vhost, `queues=min(vcpus,8)`, host taps `vop-wan` / `vop-lan` / `vop-mgmt`,

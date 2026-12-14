@@ -13,11 +13,17 @@ use tokio::net::UnixStream;
 /// Connects to the console socket and appends everything read to `tail`
 /// until EOF, an error, or `duration` elapsed. Returns the bytes read. The
 /// connection is read-only: nothing is written to the guest.
-pub async fn read_console(path: &Path, tail: Arc<Mutex<ConsoleTail>>, duration: Duration) -> VirtResult<usize> {
-    let mut stream = UnixStream::connect(path).await.map_err(|e| VirtError::Path {
-        path: path.to_path_buf(),
-        reason: e.to_string(),
-    })?;
+pub async fn read_console(
+    path: &Path,
+    tail: Arc<Mutex<ConsoleTail>>,
+    duration: Duration,
+) -> VirtResult<usize> {
+    let mut stream = UnixStream::connect(path)
+        .await
+        .map_err(|e| VirtError::Path {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        })?;
     let mut total = 0usize;
     let mut buf = [0u8; 4096];
     let deadline = tokio::time::Instant::now() + duration;
@@ -57,9 +63,18 @@ mod tests {
             }
         });
         let tail = Arc::new(Mutex::new(ConsoleTail::default()));
-        let n = read_console(&sock, tail.clone(), Duration::from_secs(5)).await.expect("read");
+        let n = read_console(&sock, tail.clone(), Duration::from_secs(5))
+            .await
+            .expect("read");
         assert_eq!(n, 32);
-        assert_eq!(tail.lock().expect("l").lines(), vec!["FreeBSD/amd64 (OPNsense)", "login: "]);
-        assert!(read_console(&dir.path().join("none"), tail, Duration::from_millis(10)).await.is_err());
+        assert_eq!(
+            tail.lock().expect("l").lines(),
+            vec!["FreeBSD/amd64 (OPNsense)", "login: "]
+        );
+        assert!(
+            read_console(&dir.path().join("none"), tail, Duration::from_millis(10))
+                .await
+                .is_err()
+        );
     }
 }

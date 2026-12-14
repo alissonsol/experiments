@@ -107,7 +107,10 @@ mod tests {
 
     #[test]
     fn display_messages() {
-        assert_eq!(VirtError::invalid("vcpus", "zero").to_string(), "invalid vcpus: zero");
+        assert_eq!(
+            VirtError::invalid("vcpus", "zero").to_string(),
+            "invalid vcpus: zero"
+        );
         assert_eq!(
             VirtError::parse("domstats", "bad").to_string(),
             "cannot parse domstats: bad"

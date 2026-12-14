@@ -13,10 +13,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use vop_guestd::config::{DEFAULT_CONFIG_PATH, GuestdConfig};
+use vop_guestd::sys::SystemClock;
 use vop_guestd::sys::icapd_uds::UdsIcapdControl;
 use vop_guestd::sys::platform::RealHost;
 use vop_guestd::sys::process::TokioRunner;
-use vop_guestd::sys::SystemClock;
 use vop_guestd::{Deps, Guestd, server};
 
 #[derive(Parser)]
@@ -94,7 +94,10 @@ fn serve(config: PathBuf) -> std::process::ExitCode {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             tracing::error!(error = %e, "cannot start runtime");
@@ -115,7 +118,11 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     for w in cfg.warnings() {
         tracing::warn!("{w}");
     }
-    let tls = server::tls_config(&cfg.server.ca_file, &cfg.server.cert_file, &cfg.server.key_file)?;
+    let tls = server::tls_config(
+        &cfg.server.ca_file,
+        &cfg.server.cert_file,
+        &cfg.server.key_file,
+    )?;
     let listener = tokio::net::TcpListener::bind(cfg.server.listen).await?;
     tracing::info!(listen = %cfg.server.listen, "guest API listening (mTLS)");
     let deps = Deps {
@@ -131,7 +138,12 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     g.startup().await;
     let (tx, rx) = tokio::sync::watch::channel(false);
     let tasks = g.spawn_background(rx.clone());
-    let srv = tokio::spawn(server::serve_tls(listener, tls, server::router(g.clone()), rx));
+    let srv = tokio::spawn(server::serve_tls(
+        listener,
+        tls,
+        server::router(g.clone()),
+        rx,
+    ));
     wait_for_signal().await?;
     tracing::info!("shutting down");
     let _ = tx.send(true);

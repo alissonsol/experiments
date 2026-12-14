@@ -54,7 +54,10 @@ pub enum FirstBootError {
 }
 
 fn invalid(field: &'static str, reason: impl Into<String>) -> FirstBootError {
-    FirstBootError::Invalid { field, reason: reason.into() }
+    FirstBootError::Invalid {
+        field,
+        reason: reason.into(),
+    }
 }
 
 /// mTLS material installed for `vop-guestd`.
@@ -70,7 +73,9 @@ pub struct GuestdTls {
 
 impl std::fmt::Debug for GuestdTls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GuestdTls").field("key_pem", &"***").finish_non_exhaustive()
+        f.debug_struct("GuestdTls")
+            .field("key_pem", &"***")
+            .finish_non_exhaustive()
     }
 }
 
@@ -158,7 +163,9 @@ pub fn b64_lines(data: &[u8]) -> String {
 }
 
 fn is_hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn check_pem(field: &'static str, pem: &str, label: &str) -> Result<(), FirstBootError> {
@@ -176,24 +183,33 @@ fn validate(i: &FirstBootInput) -> Result<(), FirstBootError> {
     if !xml.trim_start().starts_with("<?xml") || !xml.contains("<opnsense>") {
         return Err(invalid("config_xml", "not an OPNsense config document"));
     }
-    if i.bundle_url.scheme() != "https" || !matches!(i.bundle_url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) {
+    if i.bundle_url.scheme() != "https"
+        || !matches!(
+            i.bundle_url.host(),
+            Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))
+        )
+    {
         return Err(invalid("bundle_url", "must be https to an IP literal"));
     }
-    let url_ok = i
-        .bundle_url
-        .as_str()
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'-' | b'_' | b'[' | b']'));
+    let url_ok = i.bundle_url.as_str().bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'-' | b'_' | b'[' | b']')
+    });
     if !url_ok || i.bundle_url.query().is_some() || i.bundle_url.fragment().is_some() {
         return Err(invalid("bundle_url", "unexpected characters"));
     }
     let pin_ok = i.bundle_pin.strip_prefix("sha256//").is_some_and(|b| {
         b.len() == 44
-            && b.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
-            && base64::engine::general_purpose::STANDARD.decode(b).is_ok_and(|d| d.len() == 32)
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+            && base64::engine::general_purpose::STANDARD
+                .decode(b)
+                .is_ok_and(|d| d.len() == 32)
     });
     if !pin_ok {
-        return Err(invalid("bundle_pin", "must be sha256//<base64 of 32 bytes>"));
+        return Err(invalid(
+            "bundle_pin",
+            "must be sha256//<base64 of 32 bytes>",
+        ));
     }
     if !is_hex64(&i.bundle_sha256) {
         return Err(invalid("bundle_sha256", "must be 64 lowercase hex digits"));
@@ -202,11 +218,18 @@ fn validate(i: &FirstBootInput) -> Result<(), FirstBootError> {
         return Err(invalid("bundle_timeout_secs", "must be 10..=86400"));
     }
     if i.guestd_listen.ip().is_unspecified() || i.guestd_listen.port() == 0 {
-        return Err(invalid("guestd_listen", "must be a concrete mgmt address and port"));
+        return Err(invalid(
+            "guestd_listen",
+            "must be a concrete mgmt address and port",
+        ));
     }
     check_pem("guestd_tls.ca_pem", &i.guestd_tls.ca_pem, "CERTIFICATE")?;
     check_pem("guestd_tls.cert_pem", &i.guestd_tls.cert_pem, "CERTIFICATE")?;
-    check_pem("guestd_tls.key_pem", i.guestd_tls.key_pem.expose(), "PRIVATE KEY")?;
+    check_pem(
+        "guestd_tls.key_pem",
+        i.guestd_tls.key_pem.expose(),
+        "PRIVATE KEY",
+    )?;
     check_pem("webgui_cert_pem", &i.webgui_cert_pem, "CERTIFICATE")?;
     Ok(())
 }
@@ -224,21 +247,38 @@ pub fn render(input: &FirstBootInput) -> Result<FirstBootScript, FirstBootError>
     ctx.insert("bundle_sha256", &input.bundle_sha256);
     ctx.insert("bundle_timeout", &input.bundle_timeout_secs);
     ctx.insert("install_root", INSTALL_ROOT);
-    ctx.insert("mtls_ca_b64", &b64_lines(input.guestd_tls.ca_pem.as_bytes()));
-    ctx.insert("mtls_cert_b64", &b64_lines(input.guestd_tls.cert_pem.as_bytes()));
-    ctx.insert("mtls_key_b64", &b64_lines(input.guestd_tls.key_pem.expose().as_bytes()));
+    ctx.insert(
+        "mtls_ca_b64",
+        &b64_lines(input.guestd_tls.ca_pem.as_bytes()),
+    );
+    ctx.insert(
+        "mtls_cert_b64",
+        &b64_lines(input.guestd_tls.cert_pem.as_bytes()),
+    );
+    ctx.insert(
+        "mtls_key_b64",
+        &b64_lines(input.guestd_tls.key_pem.expose().as_bytes()),
+    );
     ctx.insert("guestd_listen", &input.guestd_listen.to_string());
     // The factory configuration has no management address: the script adds
     // the guest's own address (guestd's listen IP) on the management NIC
     // before it downloads the bundle.
-    let (family, prefix) = if input.guestd_listen.is_ipv4() { ("inet", MGMT_PREFIX4) } else { ("inet6", MGMT_PREFIX6) };
+    let (family, prefix) = if input.guestd_listen.is_ipv4() {
+        ("inet", MGMT_PREFIX4)
+    } else {
+        ("inet6", MGMT_PREFIX6)
+    };
     ctx.insert("mgmt_if", crate::config_xml::MGMT_DEV);
     ctx.insert("mgmt_family", family);
     ctx.insert("mgmt_addr", &input.guestd_listen.ip().to_string());
     ctx.insert("mgmt_prefix", &prefix);
-    ctx.insert("webgui_cert_b64", &b64_lines(input.webgui_cert_pem.as_bytes()));
+    ctx.insert(
+        "webgui_cert_b64",
+        &b64_lines(input.webgui_cert_pem.as_bytes()),
+    );
     ctx.insert("reboot", &input.reboot);
-    let text = tera::Tera::one_off(TEMPLATE, &ctx, false).map_err(|e| FirstBootError::Template(e.to_string()))?;
+    let text = tera::Tera::one_off(TEMPLATE, &ctx, false)
+        .map_err(|e| FirstBootError::Template(e.to_string()))?;
     Ok(FirstBootScript::from_text(Secret::new(text)))
 }
 
@@ -269,7 +309,9 @@ pub struct FirstBootReport {
 
 fn token(s: &str) -> Option<&str> {
     let t = s.split_whitespace().next()?;
-    t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-').then_some(t)
+    t.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        .then_some(t)
 }
 
 /// Parses console output for the script's markers. Unrelated lines are ignored.
@@ -277,22 +319,33 @@ pub fn parse_markers(output: &str) -> FirstBootReport {
     let mut r = FirstBootReport::default();
     for line in output.lines() {
         let line = line.trim_matches(|c: char| c == '\r' || c.is_whitespace());
-        if let Some(rest) = line.strip_prefix(MARKER_STEP).and_then(|r| r.strip_prefix(' ')) {
+        if let Some(rest) = line
+            .strip_prefix(MARKER_STEP)
+            .and_then(|r| r.strip_prefix(' '))
+        {
             if let Some(t) = token(rest) {
                 r.steps.push(t.to_owned());
             }
-        } else if let Some(rest) = line.strip_prefix(MARKER_WEBGUI).and_then(|r| r.strip_prefix(' ')) {
+        } else if let Some(rest) = line
+            .strip_prefix(MARKER_WEBGUI)
+            .and_then(|r| r.strip_prefix(' '))
+        {
             let h = rest.trim();
             if is_hex64(h) {
                 r.webgui_sha256 = Some(h.to_owned());
             }
         } else if let Some(rest) = line.strip_prefix("VOP-FB-ERROR ") {
             r.errors.push(rest.to_owned());
-        } else if let Some(rest) = line.strip_prefix(MARKER_RESULT).and_then(|r| r.strip_prefix(' ')) {
+        } else if let Some(rest) = line
+            .strip_prefix(MARKER_RESULT)
+            .and_then(|r| r.strip_prefix(' '))
+        {
             if rest == "ok" {
                 r.result = Some(FirstBootResult::Ok);
             } else if let Some(step) = rest.strip_prefix("fail ").and_then(token) {
-                r.result = Some(FirstBootResult::Failed { step: step.to_owned() });
+                r.result = Some(FirstBootResult::Failed {
+                    step: step.to_owned(),
+                });
             }
         }
     }
@@ -308,13 +361,20 @@ pub(crate) mod tests {
     pub(crate) fn input() -> FirstBootInput {
         let id = SelfSigned::generate_for_test(IpAddr::V4(Ipv4Addr::new(10, 255, 253, 2)));
         FirstBootInput {
-            config_xml: Secret::new("<?xml version=\"1.0\"?>\n<opnsense>\n  <theme>opnsense</theme>\n</opnsense>\n".to_owned()),
+            config_xml: Secret::new(
+                "<?xml version=\"1.0\"?>\n<opnsense>\n  <theme>opnsense</theme>\n</opnsense>\n"
+                    .to_owned(),
+            ),
             root_password_hash: Secret::new(format!("$2y$11${}", "a".repeat(53))),
             bundle_url: Url::parse("https://10.255.253.1:8444/bundle/0123abcd").unwrap(),
             bundle_pin: id.curl_pin(),
             bundle_sha256: "ab".repeat(32),
             bundle_timeout_secs: 600,
-            guestd_tls: GuestdTls { ca_pem: id.cert_pem(), cert_pem: id.cert_pem(), key_pem: id.key_pem() },
+            guestd_tls: GuestdTls {
+                ca_pem: id.cert_pem(),
+                cert_pem: id.cert_pem(),
+                key_pem: id.key_pem(),
+            },
             guestd_listen: "10.255.253.2:8443".parse().unwrap(),
             webgui_cert_pem: id.cert_pem(),
             reboot: true,
@@ -325,8 +385,16 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("first-boot.sh");
         std::fs::write(&p, text).unwrap();
-        let out = std::process::Command::new("sh").arg("-n").arg(&p).output().unwrap();
-        assert!(out.status.success(), "sh -n failed: {}", String::from_utf8_lossy(&out.stderr));
+        let out = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sh -n failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn decode_heredoc_after(text: &str, opener: &str) -> Vec<u8> {
@@ -335,7 +403,9 @@ pub(crate) mod tests {
         let rest = &rest[rest.find('\n').unwrap() + 1..];
         let end = rest.find("\nVOP_EOF\n").unwrap();
         let joined: String = rest[..end].lines().collect();
-        base64::engine::general_purpose::STANDARD.decode(joined).unwrap()
+        base64::engine::general_purpose::STANDARD
+            .decode(joined)
+            .unwrap()
     }
 
     #[test]
@@ -373,7 +443,10 @@ pub(crate) mod tests {
         let text = render(&input()).unwrap().text().expose().clone();
         let link = text.find("step mgmt-link").unwrap();
         let fetch = text.find("--pinnedpubkey").unwrap();
-        assert!(link < fetch, "management address must be configured before curl");
+        assert!(
+            link < fetch,
+            "management address must be configured before curl"
+        );
         assert!(text.contains("ifconfig vtnet2 inet '10.255.253.2/30' alias"));
         assert!(text.contains("grep -q 'inet 10.255.253.2[ %]'"));
         let mut v6 = input();
@@ -397,21 +470,68 @@ pub(crate) mod tests {
     fn rejects_unsafe_inputs() {
         type Mutator = Box<dyn Fn(&mut FirstBootInput)>;
         let cases: Vec<(&str, Mutator)> = vec![
-            ("root_password_hash", Box::new(|i| i.root_password_hash = Secret::new("x' ; reboot".into()))),
-            ("config_xml", Box::new(|i| i.config_xml = Secret::new("hello".into()))),
-            ("bundle_url", Box::new(|i| i.bundle_url = Url::parse("http://10.0.0.1/b").unwrap())),
-            ("bundle_url", Box::new(|i| i.bundle_url = Url::parse("https://host.example/b").unwrap())),
-            ("bundle_url", Box::new(|i| i.bundle_url = Url::parse("https://10.0.0.1/b'x").unwrap())),
-            ("bundle_url", Box::new(|i| i.bundle_url = Url::parse("https://10.0.0.1/b?x=1").unwrap())),
-            ("bundle_pin", Box::new(|i| i.bundle_pin = "sha256//abc".into())),
-            ("bundle_pin", Box::new(|i| i.bundle_pin = "md5//aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())),
-            ("bundle_sha256", Box::new(|i| i.bundle_sha256 = "AB".repeat(32))),
-            ("bundle_timeout_secs", Box::new(|i| i.bundle_timeout_secs = 1)),
-            ("guestd_listen", Box::new(|i| i.guestd_listen = "0.0.0.0:8443".parse().unwrap())),
-            ("guestd_tls.ca_pem", Box::new(|i| i.guestd_tls.ca_pem = "nope".into())),
-            ("guestd_tls.cert_pem", Box::new(|i| i.guestd_tls.cert_pem = i.guestd_tls.key_pem.expose().clone())),
-            ("guestd_tls.key_pem", Box::new(|i| i.guestd_tls.key_pem = Secret::new(i.guestd_tls.cert_pem.clone()))),
-            ("webgui_cert_pem", Box::new(|i| i.webgui_cert_pem = String::new())),
+            (
+                "root_password_hash",
+                Box::new(|i| i.root_password_hash = Secret::new("x' ; reboot".into())),
+            ),
+            (
+                "config_xml",
+                Box::new(|i| i.config_xml = Secret::new("hello".into())),
+            ),
+            (
+                "bundle_url",
+                Box::new(|i| i.bundle_url = Url::parse("http://10.0.0.1/b").unwrap()),
+            ),
+            (
+                "bundle_url",
+                Box::new(|i| i.bundle_url = Url::parse("https://host.example/b").unwrap()),
+            ),
+            (
+                "bundle_url",
+                Box::new(|i| i.bundle_url = Url::parse("https://10.0.0.1/b'x").unwrap()),
+            ),
+            (
+                "bundle_url",
+                Box::new(|i| i.bundle_url = Url::parse("https://10.0.0.1/b?x=1").unwrap()),
+            ),
+            (
+                "bundle_pin",
+                Box::new(|i| i.bundle_pin = "sha256//abc".into()),
+            ),
+            (
+                "bundle_pin",
+                Box::new(|i| {
+                    i.bundle_pin = "md5//aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()
+                }),
+            ),
+            (
+                "bundle_sha256",
+                Box::new(|i| i.bundle_sha256 = "AB".repeat(32)),
+            ),
+            (
+                "bundle_timeout_secs",
+                Box::new(|i| i.bundle_timeout_secs = 1),
+            ),
+            (
+                "guestd_listen",
+                Box::new(|i| i.guestd_listen = "0.0.0.0:8443".parse().unwrap()),
+            ),
+            (
+                "guestd_tls.ca_pem",
+                Box::new(|i| i.guestd_tls.ca_pem = "nope".into()),
+            ),
+            (
+                "guestd_tls.cert_pem",
+                Box::new(|i| i.guestd_tls.cert_pem = i.guestd_tls.key_pem.expose().clone()),
+            ),
+            (
+                "guestd_tls.key_pem",
+                Box::new(|i| i.guestd_tls.key_pem = Secret::new(i.guestd_tls.cert_pem.clone())),
+            ),
+            (
+                "webgui_cert_pem",
+                Box::new(|i| i.webgui_cert_pem = String::new()),
+            ),
         ];
         for (field, mutate) in cases {
             let mut i = input();
@@ -445,7 +565,12 @@ pub(crate) mod tests {
         assert_eq!(r.errors, vec!["sha256 mismatch for x"]);
         assert_eq!(r.result, Some(FirstBootResult::Ok));
         let r = parse_markers("VOP-FB-RESULT fail bundle\n");
-        assert_eq!(r.result, Some(FirstBootResult::Failed { step: "bundle".into() }));
+        assert_eq!(
+            r.result,
+            Some(FirstBootResult::Failed {
+                step: "bundle".into()
+            })
+        );
         assert_eq!(parse_markers("VOP-FB-RESULT maybe\n").result, None);
     }
 }

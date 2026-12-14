@@ -53,7 +53,9 @@ pub fn cert_sha256(der: &[u8]) -> [u8; 32] {
 pub fn parse_fingerprint(text: &str) -> Result<[u8; 32], TlsError> {
     let clean: String = text.chars().filter(|c| *c != ':').collect();
     let bytes = hex::decode(clean.trim()).map_err(|_| TlsError::Fingerprint(text.to_owned()))?;
-    bytes.try_into().map_err(|_| TlsError::Fingerprint(text.to_owned()))
+    bytes
+        .try_into()
+        .map_err(|_| TlsError::Fingerprint(text.to_owned()))
 }
 
 /// Certificates from PEM text.
@@ -85,7 +87,10 @@ pub struct PinnedCertVerifier {
 impl PinnedCertVerifier {
     /// Creates a verifier for `pin`.
     pub fn new(pin: [u8; 32]) -> Self {
-        PinnedCertVerifier { pin, provider: provider() }
+        PinnedCertVerifier {
+            pin,
+            provider: provider(),
+        }
     }
 }
 
@@ -101,20 +106,44 @@ impl ServerCertVerifier for PinnedCertVerifier {
         if cert_sha256(end_entity.as_ref()) == self.pin {
             Ok(ServerCertVerified::assertion())
         } else {
-            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure))
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
         }
     }
 
-    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
-    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -129,18 +158,26 @@ pub fn pinned_client_config(pin: [u8; 32]) -> Result<ClientConfig, TlsError> {
 
 /// mTLS client configuration: server verified against `ca_pem`, client
 /// authenticated with `client_cert_pem` / `client_key_pem`.
-pub fn mtls_client_config(ca_pem: &str, client_cert_pem: &str, client_key_pem: &str) -> Result<ClientConfig, TlsError> {
+pub fn mtls_client_config(
+    ca_pem: &str,
+    client_cert_pem: &str,
+    client_key_pem: &str,
+) -> Result<ClientConfig, TlsError> {
     let mut roots = rustls::RootCertStore::empty();
     for c in certs_from_pem(ca_pem)? {
         roots.add(c)?;
     }
-    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
-        .build()
-        .map_err(|e| TlsError::Verifier(e.to_string()))?;
+    let verifier =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+            .build()
+            .map_err(|e| TlsError::Verifier(e.to_string()))?;
     Ok(ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .with_webpki_verifier(verifier)
-        .with_client_auth_cert(certs_from_pem(client_cert_pem)?, key_from_pem(client_key_pem)?)?)
+        .with_client_auth_cert(
+            certs_from_pem(client_cert_pem)?,
+            key_from_pem(client_key_pem)?,
+        )?)
 }
 
 #[cfg(test)]
@@ -173,9 +210,15 @@ mod tests {
         let der = CertificateDer::from(id.cert_der().to_vec());
         let name = ServerName::try_from("10.0.0.1").expect("name");
         let v = PinnedCertVerifier::new(id.cert_sha256());
-        assert!(v.verify_server_cert(&der, &[], &name, &[], UnixTime::now()).is_ok());
+        assert!(
+            v.verify_server_cert(&der, &[], &name, &[], UnixTime::now())
+                .is_ok()
+        );
         let v = PinnedCertVerifier::new([0; 32]);
-        assert!(v.verify_server_cert(&der, &[], &name, &[], UnixTime::now()).is_err());
+        assert!(
+            v.verify_server_cert(&der, &[], &name, &[], UnixTime::now())
+                .is_err()
+        );
         assert!(!v.supported_verify_schemes().is_empty());
     }
 }

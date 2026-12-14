@@ -44,7 +44,8 @@ impl Allowlist {
     /// Parses one `actions_<service>.conf` file.
     pub fn parse_file(&mut self, service: &str, text: &str) {
         let mut current: Option<ActionDef> = None;
-        let flush = |cur: Option<ActionDef>, map: &mut BTreeMap<(String, Vec<String>), ActionDef>| {
+        let flush = |cur: Option<ActionDef>,
+                     map: &mut BTreeMap<(String, Vec<String>), ActionDef>| {
             if let Some(d) = cur {
                 map.insert((d.service.clone(), d.words.clone()), d);
             }
@@ -67,8 +68,12 @@ impl Allowlist {
                 }
                 continue;
             }
-            let Some(def) = current.as_mut() else { continue };
-            let Some(idx) = line.find([':', '=']) else { continue };
+            let Some(def) = current.as_mut() else {
+                continue;
+            };
+            let Some(idx) = line.find([':', '=']) else {
+                continue;
+            };
             let (k, v) = (line[..idx].trim(), line[idx + 1..].trim());
             match k {
                 "parameters" => def.params = v.matches("%s").count(),
@@ -86,8 +91,13 @@ impl Allowlist {
         let mut files: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
         files.sort();
         for p in files {
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-            let Some(service) = name.strip_prefix("actions_").and_then(|n| n.strip_suffix(".conf")) else {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(service) = name
+                .strip_prefix("actions_")
+                .and_then(|n| n.strip_suffix(".conf"))
+            else {
                 continue;
             };
             let text = std::fs::read_to_string(&p).map_err(|e| GuestdError::io(&p, e))?;
@@ -108,8 +118,10 @@ impl Allowlist {
 
     /// True if `service words...` exists.
     pub fn has(&self, service: &str, words: &[&str]) -> bool {
-        self.actions
-            .contains_key(&(service.to_owned(), words.iter().map(|w| (*w).to_owned()).collect()))
+        self.actions.contains_key(&(
+            service.to_owned(),
+            words.iter().map(|w| (*w).to_owned()).collect(),
+        ))
     }
 
     /// Resolves an action: the longest defined command whose words prefix
@@ -117,7 +129,9 @@ impl Allowlist {
     /// declared parameters.
     pub fn resolve(&self, a: &ConfigctlAction) -> Result<&ActionDef, GuestdError> {
         a.validate()?;
-        let tokens: Vec<String> = std::iter::once(a.action.clone()).chain(a.args.iter().cloned()).collect();
+        let tokens: Vec<String> = std::iter::once(a.action.clone())
+            .chain(a.args.iter().cloned())
+            .collect();
         let found = (1..=tokens.len()).rev().find_map(|n| {
             self.actions
                 .get(&(a.service.clone(), tokens[..n].to_vec()))
@@ -128,7 +142,12 @@ impl Allowlist {
 }
 
 /// Markers of a failed configd action in `configctl` output.
-const FAILURE_MARKERS: [&str; 4] = ["Action not found", "Execute error", "Action not allowed", "error in configd"];
+const FAILURE_MARKERS: [&str; 4] = [
+    "Action not found",
+    "Execute error",
+    "Action not allowed",
+    "error in configd",
+];
 
 /// Executes allowlisted `configctl` actions.
 pub struct Configctl {
@@ -140,13 +159,21 @@ pub struct Configctl {
 
 impl std::fmt::Debug for Configctl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Configctl").field("bin", &self.bin).field("dir", &self.dir).finish()
+        f.debug_struct("Configctl")
+            .field("bin", &self.bin)
+            .field("dir", &self.dir)
+            .finish()
     }
 }
 
 impl Configctl {
     /// Creates the executor with an already loaded allowlist.
-    pub fn new(runner: Arc<dyn CommandRunner>, bin: &str, dir: &Path, allowlist: Allowlist) -> Configctl {
+    pub fn new(
+        runner: Arc<dyn CommandRunner>,
+        bin: &str,
+        dir: &Path,
+        allowlist: Allowlist,
+    ) -> Configctl {
         Configctl {
             runner,
             bin: bin.to_owned(),
@@ -159,12 +186,18 @@ impl Configctl {
     pub fn reload_allowlist(&self) -> Result<usize, GuestdError> {
         let a = Allowlist::load_dir(&self.dir)?;
         let n = a.len();
-        *self.allowlist.write().unwrap_or_else(std::sync::PoisonError::into_inner) = a;
+        *self
+            .allowlist
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = a;
         Ok(n)
     }
 
     fn with_allowlist<T>(&self, f: impl FnOnce(&Allowlist) -> T) -> T {
-        f(&self.allowlist.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+        f(&self
+            .allowlist
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     /// Checks that the action is allowed (without running it).
@@ -200,24 +233,42 @@ impl Configctl {
     pub async fn run_and_verify(&self, a: &ConfigctlAction) -> ReloadResult {
         let action = a.command_line();
         if let Err(e) = self.run(a).await {
-            return ReloadResult { action, ok: false, detail: e.to_string() };
+            return ReloadResult {
+                action,
+                ok: false,
+                detail: e.to_string(),
+            };
         }
         let is_status = a.action == "status";
         if is_status || !self.has(&a.service, &["status"]) {
-            return ReloadResult { action, ok: true, detail: "completed".into() };
+            return ReloadResult {
+                action,
+                ok: true,
+                detail: "completed".into(),
+            };
         }
         let status = ConfigctlAction::new(&a.service, "status", &[]);
         match self.run(&status).await {
             Ok(out) => {
                 let text = out.stdout.to_ascii_lowercase();
-                let down = text.contains("not running") || text.contains("is stopped") || text.contains("stopped");
+                let down = text.contains("not running")
+                    || text.contains("is stopped")
+                    || text.contains("stopped");
                 ReloadResult {
                     action,
                     ok: !down,
-                    detail: if down { format!("status: {}", out.stdout.trim()) } else { "verified".into() },
+                    detail: if down {
+                        format!("status: {}", out.stdout.trim())
+                    } else {
+                        "verified".into()
+                    },
                 }
             }
-            Err(e) => ReloadResult { action, ok: false, detail: format!("status check failed: {e}") },
+            Err(e) => ReloadResult {
+                action,
+                ok: false,
+                detail: format!("status check failed: {e}"),
+            },
         }
     }
 }
@@ -245,18 +296,32 @@ mod tests {
         assert!(!a.is_empty());
         assert!(a.has("filter", &["list", "states"]));
         assert!(a.has("proxy", &["status"]));
-        let d = a.resolve(&ConfigctlAction::new("filter", "list", &["states", "10", "x"])).expect("resolve");
+        let d = a
+            .resolve(&ConfigctlAction::new(
+                "filter",
+                "list",
+                &["states", "10", "x"],
+            ))
+            .expect("resolve");
         assert_eq!(d.words, vec!["list", "states"]);
         assert_eq!(d.params, 2);
         assert_eq!(d.kind, "script_output");
-        a.resolve(&ConfigctlAction::new("interface", "reconfigure", &["vtnet1"])).expect("one param");
+        a.resolve(&ConfigctlAction::new(
+            "interface",
+            "reconfigure",
+            &["vtnet1"],
+        ))
+        .expect("one param");
         for bad in [
             ConfigctlAction::new("interface", "reconfigure", &["a", "b"]),
             ConfigctlAction::new("filter", "reload", &["x"]),
             ConfigctlAction::new("ids", "restart", &[]),
             ConfigctlAction::new("filter", "list", &[]),
         ] {
-            assert!(matches!(a.resolve(&bad), Err(GuestdError::ActionRefused(_))), "{bad:?}");
+            assert!(
+                matches!(a.resolve(&bad), Err(GuestdError::ActionRefused(_))),
+                "{bad:?}"
+            );
         }
         assert!(matches!(
             a.resolve(&ConfigctlAction::new("filter", "reload;id", &[])),
@@ -275,7 +340,12 @@ mod tests {
         assert_eq!(a.len(), 5);
         assert!(Allowlist::load_dir(&dir.path().join("missing")).is_err());
         let runner = Arc::new(FakeRunner::new());
-        let c = Configctl::new(runner, "/usr/local/sbin/configctl", dir.path(), Allowlist::default());
+        let c = Configctl::new(
+            runner,
+            "/usr/local/sbin/configctl",
+            dir.path(),
+            Allowlist::default(),
+        );
         assert!(!c.has("filter", &["reload"]));
         assert_eq!(c.reload_allowlist().expect("reload"), 5);
         assert!(c.has("filter", &["reload"]));
@@ -287,32 +357,62 @@ mod tests {
         let runner = Arc::new(FakeRunner::new());
         let bin = "/usr/local/sbin/configctl";
         runner.on(&[bin, "proxy", "reconfigure"], CmdOutput::ok("OK\n"));
-        runner.on(&[bin, "proxy", "status"], CmdOutput::ok("squid is running as pid 42.\n"));
+        runner.on(
+            &[bin, "proxy", "status"],
+            CmdOutput::ok("squid is running as pid 42.\n"),
+        );
         runner.on(&[bin, "filter", "reload"], CmdOutput::ok("OK\n"));
-        runner.on(&[bin, "interface", "reconfigure"], CmdOutput::ok("Execute error\n"));
+        runner.on(
+            &[bin, "interface", "reconfigure"],
+            CmdOutput::ok("Execute error\n"),
+        );
         let c = Configctl::new(runner.clone(), bin, Path::new("/nonexistent"), allowlist());
-        let r = c.run_and_verify(&ConfigctlAction::new("proxy", "reconfigure", &[])).await;
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("proxy", "reconfigure", &[]))
+            .await;
         assert!(r.ok, "{r:?}");
         assert_eq!(r.detail, "verified");
-        let r = c.run_and_verify(&ConfigctlAction::new("filter", "reload", &[])).await;
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("filter", "reload", &[]))
+            .await;
         assert!(r.ok);
         assert_eq!(r.detail, "completed");
-        let r = c.run_and_verify(&ConfigctlAction::new("interface", "reconfigure", &["vtnet1"])).await;
+        let r = c
+            .run_and_verify(&ConfigctlAction::new(
+                "interface",
+                "reconfigure",
+                &["vtnet1"],
+            ))
+            .await;
         assert!(!r.ok);
-        let r = c.run_and_verify(&ConfigctlAction::new("ids", "restart", &[])).await;
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("ids", "restart", &[]))
+            .await;
         assert!(!r.ok && r.detail.contains("compatibility"), "{r:?}");
-        let r = c.run_and_verify(&ConfigctlAction::new("proxy", "status", &[])).await;
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("proxy", "status", &[]))
+            .await;
         assert!(r.ok);
         assert_eq!(
             runner.call_lines()[..2],
-            [format!("{bin} proxy reconfigure"), format!("{bin} proxy status")]
+            [
+                format!("{bin} proxy reconfigure"),
+                format!("{bin} proxy status")
+            ]
         );
         // Status reporting a stopped service fails verification.
-        runner.on(&[bin, "proxy", "status"], CmdOutput::ok("squid is not running.\n"));
-        let r = c.run_and_verify(&ConfigctlAction::new("proxy", "reconfigure", &[])).await;
+        runner.on(
+            &[bin, "proxy", "status"],
+            CmdOutput::ok("squid is not running.\n"),
+        );
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("proxy", "reconfigure", &[]))
+            .await;
         assert!(!r.ok && r.detail.starts_with("status:"), "{r:?}");
         runner.on(&[bin, "proxy", "status"], CmdOutput::failed(1, "boom"));
-        let r = c.run_and_verify(&ConfigctlAction::new("proxy", "reconfigure", &[])).await;
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("proxy", "reconfigure", &[]))
+            .await;
         assert!(!r.ok && r.detail.contains("status check failed"), "{r:?}");
     }
 }

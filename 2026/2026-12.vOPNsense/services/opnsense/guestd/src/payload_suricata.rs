@@ -54,7 +54,10 @@ impl RcAction {
 /// Problems of a payload Suricata configuration.
 pub fn validate_config(yaml: &str) -> Vec<String> {
     let mut issues = Vec::new();
-    let has = |needle: &str| yaml.lines().any(|l| l.split('#').next().unwrap_or("").contains(needle));
+    let has = |needle: &str| {
+        yaml.lines()
+            .any(|l| l.split('#').next().unwrap_or("").contains(needle))
+    };
     if !yaml.starts_with("%YAML 1.1") {
         issues.push("missing %YAML 1.1 header".to_owned());
     }
@@ -99,32 +102,44 @@ pub struct PayloadSuricata {
 
 impl std::fmt::Debug for PayloadSuricata {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PayloadSuricata").field("conf", &self.conf).finish()
+        f.debug_struct("PayloadSuricata")
+            .field("conf", &self.conf)
+            .finish()
     }
 }
 
 impl PayloadSuricata {
     /// Creates the controller.
     pub fn new(runner: Arc<dyn CommandRunner>, service_bin: &str, conf: &Path) -> PayloadSuricata {
-        PayloadSuricata { runner, service: service_bin.to_owned(), conf: conf.to_path_buf() }
+        PayloadSuricata {
+            runner,
+            service: service_bin.to_owned(),
+            conf: conf.to_path_buf(),
+        }
     }
 
     /// Runs an rc action.
     pub async fn control(&self, action: RcAction) -> Result<CmdOutput, GuestdError> {
-        let cmd = Cmd::new(&self.service, &[RC_NAME, action.verb()])?.with_timeout(Duration::from_secs(120));
+        let cmd = Cmd::new(&self.service, &[RC_NAME, action.verb()])?
+            .with_timeout(Duration::from_secs(120));
         Ok(self.runner.run(&cmd).await?)
     }
 
     /// True if the instance runs (`status` exits 0).
     pub async fn running(&self) -> bool {
-        self.control(RcAction::Status).await.is_ok_and(|o| o.success())
+        self.control(RcAction::Status)
+            .await
+            .is_ok_and(|o| o.success())
     }
 
     /// Validates, writes and (if changed) restarts.
     pub async fn deploy(&self, yaml: &str) -> Result<DeployResult, GuestdError> {
         let issues = validate_config(yaml);
         if !issues.is_empty() {
-            return Err(GuestdError::BadRequest(format!("payload Suricata config: {}", issues.join("; "))));
+            return Err(GuestdError::BadRequest(format!(
+                "payload Suricata config: {}",
+                issues.join("; ")
+            )));
         }
         let changed = std::fs::read_to_string(&self.conf).map_or(true, |cur| cur != yaml);
         let mut restarted = false;
@@ -135,11 +150,18 @@ impl PayloadSuricata {
             atomic_write(&self.conf, yaml.as_bytes(), 0o644)?;
             let out = self.control(RcAction::Restart).await?;
             if !out.success() {
-                return Err(GuestdError::Command { program: format!("service {RC_NAME} restart"), detail: out.detail() });
+                return Err(GuestdError::Command {
+                    program: format!("service {RC_NAME} restart"),
+                    detail: out.detail(),
+                });
             }
             restarted = true;
         }
-        Ok(DeployResult { changed, restarted, running: self.running().await })
+        Ok(DeployResult {
+            changed,
+            restarted,
+            running: self.running().await,
+        })
     }
 }
 
@@ -152,12 +174,21 @@ mod tests {
 
     #[test]
     fn validation() {
-        assert!(validate_config(GOOD).is_empty(), "{:?}", validate_config(GOOD));
-        let bad = GOOD.replace("tap0", "vtnet1").replace("%YAML 1.1", "") + "af-packet:\n  - copy-mode: ips\n";
+        assert!(
+            validate_config(GOOD).is_empty(),
+            "{:?}",
+            validate_config(GOOD)
+        );
+        let bad = GOOD.replace("tap0", "vtnet1").replace("%YAML 1.1", "")
+            + "af-packet:\n  - copy-mode: ips\n";
         let issues = validate_config(&bad);
         assert_eq!(issues.len(), 3, "{issues:?}");
         let commented = GOOD.replace("    depth: 0", "    # depth: 0");
-        assert!(validate_config(&commented).iter().any(|i| i.contains("depth")));
+        assert!(
+            validate_config(&commented)
+                .iter()
+                .any(|i| i.contains("depth"))
+        );
         assert_eq!(validate_config("").len(), 6);
     }
 
@@ -166,17 +197,33 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let conf = dir.path().join("etc/suricata-payload.yaml");
         let runner = Arc::new(FakeRunner::new());
-        runner.on(&["/usr/sbin/service", RC_NAME], CmdOutput::ok("vop_payload_suricata is running as pid 7."));
+        runner.on(
+            &["/usr/sbin/service", RC_NAME],
+            CmdOutput::ok("vop_payload_suricata is running as pid 7."),
+        );
         let p = PayloadSuricata::new(runner.clone(), "/usr/sbin/service", &conf);
         let r = p.deploy(GOOD).await.expect("deploy");
-        assert_eq!(r, DeployResult { changed: true, restarted: true, running: true });
+        assert_eq!(
+            r,
+            DeployResult {
+                changed: true,
+                restarted: true,
+                running: true
+            }
+        );
         assert_eq!(std::fs::read_to_string(&conf).expect("r"), GOOD);
         let r = p.deploy(GOOD).await.expect("again");
         assert!(!r.changed && !r.restarted);
         assert!(p.deploy("garbage").await.is_err());
-        runner.on(&["/usr/sbin/service", RC_NAME, "restart"], CmdOutput::failed(1, "failed to start"));
+        runner.on(
+            &["/usr/sbin/service", RC_NAME, "restart"],
+            CmdOutput::failed(1, "failed to start"),
+        );
         assert!(p.deploy(&format!("{GOOD}# v2\n")).await.is_err());
-        runner.on(&["/usr/sbin/service", RC_NAME, "status"], CmdOutput::failed(1, "not running"));
+        runner.on(
+            &["/usr/sbin/service", RC_NAME, "status"],
+            CmdOutput::failed(1, "not running"),
+        );
         assert!(!p.running().await);
         assert_eq!(
             runner.call_lines()[0],

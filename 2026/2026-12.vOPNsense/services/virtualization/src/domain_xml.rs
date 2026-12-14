@@ -142,6 +142,22 @@ impl Default for FirmwarePaths {
     }
 }
 
+/// Boot firmware of the domain.
+///
+/// The OPNsense nano image (the only unattended image kind, FG-01) is an
+/// MBR disk with a BSD label and no EFI system partition (checked on the
+/// 26.7 nano image: one `a5` slice from sector 0, no GPT, no ESP), so OVMF
+/// finds nothing to boot and stops in its boot manager. It boots with the
+/// default q35 BIOS (SeaBIOS), which [`DomainSpec::standard`] selects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootFirmware {
+    /// Legacy BIOS (SeaBIOS, libvirt's default; no `<loader>`/`<nvram>`).
+    Bios,
+    /// UEFI OVMF with a persistent NVRAM file (`DiskPaths::nvram`), for an
+    /// image with an EFI system partition.
+    Uefi(FirmwarePaths),
+}
+
 /// MAC addresses of the three NICs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NicMacs {
@@ -157,7 +173,8 @@ impl NicMacs {
     /// Locally administered MACs derived from the domain UUID; the WAN MAC is
     /// replaced by `wan_override` when the operator configured one.
     pub fn generated(uuid: Uuid, wan_override: Option<MacAddr>) -> Self {
-        let seed = |role: &str| MacAddr::local_from_seed(format!("vopnsense:{uuid}:{role}").as_bytes());
+        let seed =
+            |role: &str| MacAddr::local_from_seed(format!("vopnsense:{uuid}:{role}").as_bytes());
         NicMacs {
             wan: wan_override.unwrap_or_else(|| seed("wan")),
             lan: seed("lan"),
@@ -175,8 +192,8 @@ pub struct DomainSpec {
     pub resources: VmResources,
     /// Disk and NVRAM paths.
     pub disks: DiskPaths,
-    /// OVMF paths.
-    pub firmware: FirmwarePaths,
+    /// Boot firmware (BIOS for the nano image).
+    pub firmware: BootFirmware,
     /// NIC MACs.
     pub macs: NicMacs,
     /// Serial console socket.
@@ -201,7 +218,7 @@ impl DomainSpec {
             identity,
             resources,
             disks: DiskPaths::under_runtime_root(runtime_root),
-            firmware: FirmwarePaths::default(),
+            firmware: BootFirmware::Bios,
             macs: NicMacs::generated(identity.uuid, wan_mac),
             console_socket: PathBuf::from(CONSOLE_SOCKET),
             initial_links: LinkState::Down,
@@ -223,30 +240,47 @@ impl DomainSpec {
         }
         let r = &self.resources;
         if r.vcpus == 0 || r.vcpus > MAX_VCPUS {
-            return Err(VirtError::invalid("vcpus", format!("{} not in 1..={MAX_VCPUS}", r.vcpus)));
+            return Err(VirtError::invalid(
+                "vcpus",
+                format!("{} not in 1..={MAX_VCPUS}", r.vcpus),
+            ));
         }
         if r.memory.get() < ONE_GIB || !r.memory.get().is_multiple_of(1024) {
-            return Err(VirtError::invalid("memory", "must be at least 1 GiB and a multiple of 1 KiB"));
+            return Err(VirtError::invalid(
+                "memory",
+                "must be at least 1 GiB and a multiple of 1 KiB",
+            ));
         }
         if !r.cpu_pinning.is_empty() {
             if r.cpu_pinning.len() != r.vcpus as usize {
-                return Err(VirtError::invalid("cpu_pinning", "needs exactly one host CPU per vCPU"));
+                return Err(VirtError::invalid(
+                    "cpu_pinning",
+                    "needs exactly one host CPU per vCPU",
+                ));
             }
             let mut seen = r.cpu_pinning.clone();
             seen.sort_unstable();
             seen.dedup();
             if seen.len() != r.cpu_pinning.len() {
-                return Err(VirtError::invalid("cpu_pinning", "host CPUs must be distinct"));
+                return Err(VirtError::invalid(
+                    "cpu_pinning",
+                    "host CPUs must be distinct",
+                ));
             }
         }
-        for (field, p) in [
+        let mut paths = vec![
             ("disks.system", &self.disks.system),
             ("disks.cache", &self.disks.cache),
-            ("disks.nvram", &self.disks.nvram),
-            ("firmware.code", &self.firmware.code),
-            ("firmware.vars_template", &self.firmware.vars_template),
             ("console_socket", &self.console_socket),
-        ] {
+        ];
+        if let BootFirmware::Uefi(fw) = &self.firmware {
+            paths.extend([
+                ("disks.nvram", &self.disks.nvram),
+                ("firmware.code", &fw.code),
+                ("firmware.vars_template", &fw.vars_template),
+            ]);
+        }
+        for (field, p) in paths {
             let s = p
                 .to_str()
                 .ok_or_else(|| VirtError::invalid(field, "path is not UTF-8"))?;
@@ -255,7 +289,10 @@ impl DomainSpec {
         let macs = [self.macs.wan, self.macs.lan, self.macs.mgmt];
         for m in macs {
             if !m.is_valid_unicast() {
-                return Err(VirtError::invalid("macs", format!("{m} is not a unicast address")));
+                return Err(VirtError::invalid(
+                    "macs",
+                    format!("{m} is not a unicast address"),
+                ));
             }
         }
         if macs[0] == macs[1] || macs[0] == macs[2] || macs[1] == macs[2] {
@@ -290,25 +327,34 @@ impl Xml {
     }
 
     fn start(&mut self, name: &str, attrs: Attrs<'_>) -> VirtResult<()> {
-        self.w.write_event(Event::Start(Self::tag(name, attrs))).map_err(xml_io)
+        self.w
+            .write_event(Event::Start(Self::tag(name, attrs)))
+            .map_err(xml_io)
     }
 
     fn end(&mut self, name: &str) -> VirtResult<()> {
-        self.w.write_event(Event::End(BytesEnd::new(name))).map_err(xml_io)
+        self.w
+            .write_event(Event::End(BytesEnd::new(name)))
+            .map_err(xml_io)
     }
 
     fn empty(&mut self, name: &str, attrs: Attrs<'_>) -> VirtResult<()> {
-        self.w.write_event(Event::Empty(Self::tag(name, attrs))).map_err(xml_io)
+        self.w
+            .write_event(Event::Empty(Self::tag(name, attrs)))
+            .map_err(xml_io)
     }
 
     fn text(&mut self, name: &str, attrs: Attrs<'_>, text: &str) -> VirtResult<()> {
         self.start(name, attrs)?;
-        self.w.write_event(Event::Text(BytesText::new(text))).map_err(xml_io)?;
+        self.w
+            .write_event(Event::Text(BytesText::new(text)))
+            .map_err(xml_io)?;
         self.end(name)
     }
 
     fn finish(self) -> VirtResult<String> {
-        let mut s = String::from_utf8(self.w.into_inner()).map_err(|e| VirtError::Xml(e.to_string()))?;
+        let mut s =
+            String::from_utf8(self.w.into_inner()).map_err(|e| VirtError::Xml(e.to_string()))?;
         s.push('\n');
         Ok(s)
     }
@@ -349,7 +395,11 @@ pub fn render_domain_xml(spec: &DomainSpec) -> VirtResult<String> {
     x.start("metadata", &[])?;
     x.empty(
         &identity_el,
-        &[(&xmlns_attr, METADATA_NS), ("id", &uuid), ("install", &install)],
+        &[
+            (&xmlns_attr, METADATA_NS),
+            ("id", &uuid),
+            ("install", &install),
+        ],
     )?;
     x.end("metadata")?;
     x.text("memory", &[("unit", "KiB")], &mem_kib)?;
@@ -363,29 +413,41 @@ pub fn render_domain_xml(spec: &DomainSpec) -> VirtResult<String> {
     if !r.cpu_pinning.is_empty() {
         x.start("cputune", &[])?;
         for (i, cpu) in r.cpu_pinning.iter().enumerate() {
-            x.empty("vcpupin", &[("vcpu", &i.to_string()), ("cpuset", &cpu.to_string())])?;
+            x.empty(
+                "vcpupin",
+                &[("vcpu", &i.to_string()), ("cpuset", &cpu.to_string())],
+            )?;
         }
         x.end("cputune")?;
     }
     x.start("os", &[])?;
     x.text("type", &[("arch", "x86_64"), ("machine", "q35")], "hvm")?;
-    x.text(
-        "loader",
-        &[("readonly", "yes"), ("secure", "no"), ("type", "pflash")],
-        path_str(&spec.firmware.code),
-    )?;
-    x.text(
-        "nvram",
-        &[("template", path_str(&spec.firmware.vars_template))],
-        path_str(&spec.disks.nvram),
-    )?;
+    if let BootFirmware::Uefi(fw) = &spec.firmware {
+        x.text(
+            "loader",
+            &[("readonly", "yes"), ("secure", "no"), ("type", "pflash")],
+            path_str(&fw.code),
+        )?;
+        x.text(
+            "nvram",
+            &[("template", path_str(&fw.vars_template))],
+            path_str(&spec.disks.nvram),
+        )?;
+    }
     x.empty("boot", &[("dev", "hd")])?;
     x.end("os")?;
     x.start("features", &[])?;
     x.empty("acpi", &[])?;
     x.empty("apic", &[])?;
     x.end("features")?;
-    x.empty("cpu", &[("mode", "host-passthrough"), ("check", "none"), ("migratable", "off")])?;
+    x.empty(
+        "cpu",
+        &[
+            ("mode", "host-passthrough"),
+            ("check", "none"),
+            ("migratable", "off"),
+        ],
+    )?;
     x.empty("clock", &[("offset", "utc")])?;
     x.text("on_poweroff", &[], "destroy")?;
     x.text("on_reboot", &[], "restart")?;
@@ -401,9 +463,30 @@ pub fn render_domain_xml(spec: &DomainSpec) -> VirtResult<String> {
         disk(&mut x, "raw", path_str(&spec.disks.cache), "vdb")?;
     }
     let links = spec.initial_links.as_str();
-    nic(&mut x, NicSource::Bridge(WAN_BRIDGE), spec.macs.wan, TAP_WAN, &queues, links)?;
-    nic(&mut x, NicSource::Bridge(LAN_BRIDGE), spec.macs.lan, TAP_LAN, &queues, links)?;
-    nic(&mut x, NicSource::Network(MGMT_NETWORK_NAME), spec.macs.mgmt, TAP_MGMT, &queues, "up")?;
+    nic(
+        &mut x,
+        NicSource::Bridge(WAN_BRIDGE),
+        spec.macs.wan,
+        TAP_WAN,
+        &queues,
+        links,
+    )?;
+    nic(
+        &mut x,
+        NicSource::Bridge(LAN_BRIDGE),
+        spec.macs.lan,
+        TAP_LAN,
+        &queues,
+        links,
+    )?;
+    nic(
+        &mut x,
+        NicSource::Network(MGMT_NETWORK_NAME),
+        spec.macs.mgmt,
+        TAP_MGMT,
+        &queues,
+        "up",
+    )?;
     let console = path_str(&spec.console_socket);
     x.start("serial", &[("type", "unix")])?;
     x.empty("source", &[("mode", "bind"), ("path", console)])?;
@@ -442,7 +525,14 @@ enum NicSource<'a> {
     Network(&'a str),
 }
 
-fn nic(x: &mut Xml, src: NicSource<'_>, mac: MacAddr, tap: &str, queues: &str, link: &str) -> VirtResult<()> {
+fn nic(
+    x: &mut Xml,
+    src: NicSource<'_>,
+    mac: MacAddr,
+    tap: &str,
+    queues: &str,
+    link: &str,
+) -> VirtResult<()> {
     let mac = mac.to_string();
     match src {
         NicSource::Bridge(b) => {
@@ -570,7 +660,9 @@ pub struct ParsedDomain {
 impl ParsedDomain {
     /// Interface attached to bridge or network `source`.
     pub fn interface_on(&self, source: &str) -> Option<&ParsedInterface> {
-        self.interfaces.iter().find(|i| i.source.as_deref() == Some(source))
+        self.interfaces
+            .iter()
+            .find(|i| i.source.as_deref() == Some(source))
     }
 }
 
@@ -587,7 +679,10 @@ fn attrs_of(e: &BytesStart<'_>) -> VirtResult<Vec<(String, String)>> {
 }
 
 fn get<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    attrs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
 }
 
 fn get_owned(attrs: &[(String, String)], key: &str) -> Option<String> {
@@ -606,7 +701,9 @@ fn walk(
     let mut path: Vec<String> = Vec::new();
     let mut text = String::new();
     loop {
-        let ev = reader.read_event().map_err(|e| VirtError::Xml(e.to_string()))?;
+        let ev = reader
+            .read_event()
+            .map_err(|e| VirtError::Xml(e.to_string()))?;
         match ev {
             Event::Start(e) => {
                 let name = e.name().as_ref().to_owned();
@@ -649,7 +746,10 @@ fn walk(
         }
     }
     if !path.is_empty() {
-        return Err(VirtError::Xml(format!("unclosed element <{}>", path.join("/"))));
+        return Err(VirtError::Xml(format!(
+            "unclosed element <{}>",
+            path.join("/")
+        )));
     }
     Ok(())
 }
@@ -690,7 +790,9 @@ pub fn parse_domain_xml(xml: &str) -> VirtResult<ParsedDomain> {
         |path, name, attrs| {
             if path.is_empty() {
                 if name != "domain" {
-                    return Err(VirtError::Xml(format!("root element is <{name}>, expected <domain>")));
+                    return Err(VirtError::Xml(format!(
+                        "root element is <{name}>, expected <domain>"
+                    )));
                 }
                 saw_domain = true;
                 d.domain_type = get_owned(attrs, "type");
@@ -717,7 +819,9 @@ pub fn parse_domain_xml(xml: &str) -> VirtResult<ParsedDomain> {
                 (["domain", "memoryBacking"], "hugepages") => d.hugepages = true,
                 (["domain", "cputune"], "vcpupin") => {
                     if let (Some(v), Some(c)) = (get(attrs, "vcpu"), get(attrs, "cpuset")) {
-                        let v = v.parse().map_err(|_| VirtError::parse("domain XML", "bad vcpupin vcpu"))?;
+                        let v = v
+                            .parse()
+                            .map_err(|_| VirtError::parse("domain XML", "bad vcpupin vcpu"))?;
                         d.vcpu_pins.push((v, c.to_owned()));
                     }
                 }
@@ -738,7 +842,10 @@ pub fn parse_domain_xml(xml: &str) -> VirtResult<ParsedDomain> {
                                 dk.io = get_owned(attrs, "io");
                                 dk.discard = get_owned(attrs, "discard");
                             }
-                            "source" => dk.source = get_owned(attrs, "file").or_else(|| get_owned(attrs, "dev")),
+                            "source" => {
+                                dk.source =
+                                    get_owned(attrs, "file").or_else(|| get_owned(attrs, "dev"))
+                            }
                             "target" => {
                                 dk.target = get_owned(attrs, "dev");
                                 dk.bus = get_owned(attrs, "bus");
@@ -761,7 +868,8 @@ pub fn parse_domain_xml(xml: &str) -> VirtResult<ParsedDomain> {
                         match child {
                             "mac" => i.mac = get_owned(attrs, "address"),
                             "source" => {
-                                i.source = get_owned(attrs, "bridge").or_else(|| get_owned(attrs, "network"));
+                                i.source = get_owned(attrs, "bridge")
+                                    .or_else(|| get_owned(attrs, "network"));
                             }
                             "target" => i.target = get_owned(attrs, "dev"),
                             "model" => i.model = get_owned(attrs, "type"),
@@ -832,12 +940,23 @@ pub fn parse_domain_xml(xml: &str) -> VirtResult<ParsedDomain> {
         match k {
             Kind::Name => d.name = Some(t),
             Kind::Uuid => {
-                d.uuid = Some(Uuid::parse_str(&t).map_err(|e| VirtError::parse("domain XML uuid", e.to_string()))?);
+                d.uuid = Some(
+                    Uuid::parse_str(&t)
+                        .map_err(|e| VirtError::parse("domain XML uuid", e.to_string()))?,
+                );
             }
             Kind::Memory => {
-                d.memory_kib = Some(t.parse().map_err(|_| VirtError::parse("domain XML", "bad <memory>"))?);
+                d.memory_kib = Some(
+                    t.parse()
+                        .map_err(|_| VirtError::parse("domain XML", "bad <memory>"))?,
+                );
             }
-            Kind::Vcpu => d.vcpus = Some(t.parse().map_err(|_| VirtError::parse("domain XML", "bad <vcpu>"))?),
+            Kind::Vcpu => {
+                d.vcpus = Some(
+                    t.parse()
+                        .map_err(|_| VirtError::parse("domain XML", "bad <vcpu>"))?,
+                )
+            }
             Kind::Loader => d.loader = Some(t),
             Kind::Nvram => d.nvram = Some(t),
             Kind::OnPoweroff => d.on_poweroff = Some(t),
@@ -872,14 +991,24 @@ impl MgmtNetworkSpec {
     pub fn from_mgmt_cfg(cfg: &MgmtCfg) -> VirtResult<Self> {
         let prefix = cfg.v4.prefix_len();
         if prefix != 30 {
-            return Err(VirtError::invalid("mgmt.v4", format!("must be a /30, got /{prefix}")));
+            return Err(VirtError::invalid(
+                "mgmt.v4",
+                format!("must be a /30, got /{prefix}"),
+            ));
         }
         let net = u32::from(cfg.v4.network());
-        let usable = [Ipv4Addr::from(net.wrapping_add(1)), Ipv4Addr::from(net.wrapping_add(2))];
-        if !usable.contains(&cfg.host4) || !usable.contains(&cfg.guest4) || cfg.host4 == cfg.guest4 {
+        let usable = [
+            Ipv4Addr::from(net.wrapping_add(1)),
+            Ipv4Addr::from(net.wrapping_add(2)),
+        ];
+        if !usable.contains(&cfg.host4) || !usable.contains(&cfg.guest4) || cfg.host4 == cfg.guest4
+        {
             return Err(VirtError::invalid(
                 "mgmt",
-                format!("host {} and guest {} must be the two usable addresses of {}", cfg.host4, cfg.guest4, cfg.v4),
+                format!(
+                    "host {} and guest {} must be the two usable addresses of {}",
+                    cfg.host4, cfg.guest4, cfg.v4
+                ),
             ));
         }
         let host6 = match cfg.v6 {
@@ -927,14 +1056,26 @@ impl MgmtNetworkSpec {
                 None => out.push(format!("unreadable <ip> element {:?}", ip.address)),
             }
             if ip.dhcp {
-                out.push(format!("DHCP is enabled on {}", ip.address.as_deref().unwrap_or("?")));
+                out.push(format!(
+                    "DHCP is enabled on {}",
+                    ip.address.as_deref().unwrap_or("?")
+                ));
             }
         }
         want.sort();
         have.sort();
         if want != have {
-            let fmt = |v: &[(IpAddr, u8)]| v.iter().map(|(a, p)| format!("{a}/{p}")).collect::<Vec<_>>().join(", ");
-            out.push(format!("addresses are [{}], approved [{}]", fmt(&have), fmt(&want)));
+            let fmt = |v: &[(IpAddr, u8)]| {
+                v.iter()
+                    .map(|(a, p)| format!("{a}/{p}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push(format!(
+                "addresses are [{}], approved [{}]",
+                fmt(&have),
+                fmt(&want)
+            ));
         }
         if !existing.dns_disabled {
             out.push("libvirt DNS service is enabled".into());
@@ -964,7 +1105,11 @@ fn ip_entry(ip: &ParsedNetworkIp) -> Option<(IpAddr, u8)> {
 }
 
 fn netmask4(prefix: u8) -> Ipv4Addr {
-    let bits = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
+    let bits = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix.min(32)))
+    };
     Ipv4Addr::from(bits)
 }
 
@@ -981,7 +1126,10 @@ pub fn render_mgmt_network_xml(spec: &MgmtNetworkSpec) -> VirtResult<String> {
     let mut x = Xml::new();
     x.start("network", &[])?;
     x.text("name", &[], &spec.name)?;
-    x.empty("bridge", &[("name", &spec.bridge), ("stp", "off"), ("delay", "0")])?;
+    x.empty(
+        "bridge",
+        &[("name", &spec.bridge), ("stp", "off"), ("delay", "0")],
+    )?;
     x.empty("dns", &[("enable", "no")])?;
     x.empty(
         "ip",
@@ -992,7 +1140,14 @@ pub fn render_mgmt_network_xml(spec: &MgmtNetworkSpec) -> VirtResult<String> {
         ],
     )?;
     if let Some((a, p)) = spec.host6 {
-        x.empty("ip", &[("family", "ipv6"), ("address", &a.to_string()), ("prefix", &p.to_string())])?;
+        x.empty(
+            "ip",
+            &[
+                ("family", "ipv6"),
+                ("address", &a.to_string()),
+                ("prefix", &p.to_string()),
+            ],
+        )?;
     }
     x.end("network")?;
     x.finish()
@@ -1048,11 +1203,17 @@ pub fn parse_network_xml(xml: &str) -> VirtResult<ParsedNetwork> {
             match (p.as_slice(), el) {
                 ([], "network") => saw = true,
                 ([], other) => {
-                    return Err(VirtError::Xml(format!("root element is <{other}>, expected <network>")));
+                    return Err(VirtError::Xml(format!(
+                        "root element is <{other}>, expected <network>"
+                    )));
                 }
                 (["network"], "bridge") => n.bridge = get_owned(attrs, "name"),
-                (["network"], "dns") => n.dns_disabled = get_owned(attrs, "enable").as_deref() == Some("no"),
-                (["network"], "forward") => n.forward = Some(get_owned(attrs, "mode").unwrap_or_default()),
+                (["network"], "dns") => {
+                    n.dns_disabled = get_owned(attrs, "enable").as_deref() == Some("no")
+                }
+                (["network"], "forward") => {
+                    n.forward = Some(get_owned(attrs, "mode").unwrap_or_default())
+                }
                 (["network"], "ip") => n.ips.push(ParsedNetworkIp {
                     family: get_owned(attrs, "family"),
                     address: get_owned(attrs, "address"),
@@ -1125,7 +1286,9 @@ mod tests {
     /// rewrites it instead (then review the diff).
     fn check_golden(name: &str, expected: &str, actual: &str) {
         if std::env::var_os("VOP_UPDATE_GOLDEN").is_some() {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/golden").join(name);
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/testdata/golden")
+                .join(name);
             std::fs::write(path, actual).expect("write golden");
             return;
         }
@@ -1159,6 +1322,25 @@ mod tests {
     }
 
     #[test]
+    fn uefi_firmware_renders_loader_and_nvram() {
+        let mut s = spec();
+        s.firmware = BootFirmware::Uefi(FirmwarePaths::default());
+        let p = parse_domain_xml(&render_domain_xml(&s).expect("render")).expect("parse");
+        assert_eq!(p.loader.as_deref(), Some(OVMF_CODE_4M));
+        assert_eq!(p.nvram.as_deref(), Some("/srv/vopnsense/vm/nvram.fd"));
+        s.disks.nvram = PathBuf::from("relative/nvram.fd");
+        assert!(
+            render_domain_xml(&s).is_err(),
+            "UEFI validates the NVRAM path"
+        );
+        s.firmware = BootFirmware::Bios;
+        assert!(
+            render_domain_xml(&s).is_ok(),
+            "BIOS does not use the NVRAM path"
+        );
+    }
+
+    #[test]
     fn semantic_round_trip() {
         let s = spec();
         let xml = render_domain_xml(&s).expect("render");
@@ -1171,8 +1353,10 @@ mod tests {
         assert_eq!(p.vcpus, Some(4));
         assert_eq!(p.machine.as_deref(), Some("q35"));
         assert_eq!(p.cpu_mode.as_deref(), Some("host-passthrough"));
-        assert_eq!(p.loader.as_deref(), Some(OVMF_CODE_4M));
-        assert_eq!(p.nvram.as_deref(), Some("/srv/vopnsense/vm/nvram.fd"));
+        // The nano image is BIOS-only (live 26.7 VM finding): no OVMF.
+        assert_eq!(s.firmware, BootFirmware::Bios);
+        assert_eq!(p.loader, None);
+        assert_eq!(p.nvram, None);
         assert_eq!(p.on_crash.as_deref(), Some("destroy"));
         assert_eq!(p.on_poweroff.as_deref(), Some("destroy"));
         assert_eq!(p.on_reboot.as_deref(), Some("restart"));
@@ -1187,11 +1371,17 @@ mod tests {
         assert_eq!(vda.target.as_deref(), Some("vda"));
         assert_eq!(vda.bus.as_deref(), Some("virtio"));
         assert_eq!(vda.format.as_deref(), Some("qcow2"));
-        assert_eq!(vda.source.as_deref(), Some("/srv/vopnsense/vm/system.qcow2"));
+        assert_eq!(
+            vda.source.as_deref(),
+            Some("/srv/vopnsense/vm/system.qcow2")
+        );
         let vdb = &p.disks[1];
         assert_eq!(vdb.target.as_deref(), Some("vdb"));
         assert_eq!(vdb.format.as_deref(), Some("raw"));
-        assert_eq!(vdb.source.as_deref(), Some("/srv/vopnsense/cache/cache.raw"));
+        assert_eq!(
+            vdb.source.as_deref(),
+            Some("/srv/vopnsense/cache/cache.raw")
+        );
         for d in &p.disks {
             assert_eq!(d.cache.as_deref(), Some("none"));
             assert_eq!(d.io.as_deref(), Some("native"));
@@ -1225,9 +1415,19 @@ mod tests {
         let p = parse_domain_xml(DUMPXML).expect("parse");
         assert_eq!(p.name.as_deref(), Some("vOPNsense"));
         assert_eq!(p.uuid, Some(fixed_identity().uuid));
-        assert!(p.identity.as_ref().expect("identity").matches(&fixed_identity()));
+        assert!(
+            p.identity
+                .as_ref()
+                .expect("identity")
+                .matches(&fixed_identity())
+        );
         assert_eq!(p.interfaces.len(), 3);
-        assert_eq!(p.interface_on("br-wan").and_then(|i| i.target.clone()).as_deref(), Some("vop-wan"));
+        assert_eq!(
+            p.interface_on("br-wan")
+                .and_then(|i| i.target.clone())
+                .as_deref(),
+            Some("vop-wan")
+        );
         assert_eq!(p.console_socket.as_deref(), Some(CONSOLE_SOCKET));
         assert_eq!(p.disks.len(), 2);
     }
@@ -1236,7 +1436,10 @@ mod tests {
     fn parses_foreign_same_name_without_identity() {
         let p = parse_domain_xml(DUMPXML_FOREIGN).expect("parse");
         assert_eq!(p.name.as_deref(), Some("vOPNsense"));
-        assert!(p.identity.is_none(), "foreign metadata namespace must not be taken as ours");
+        assert!(
+            p.identity.is_none(),
+            "foreign metadata namespace must not be taken as ours"
+        );
         assert_eq!(p.domain_type.as_deref(), Some("kvm"));
     }
 
@@ -1256,7 +1459,8 @@ mod tests {
         );
         let p = parse_domain_xml(&other_prefix).expect("parse");
         assert!(!p.identity.expect("id").matches(&id), "install mismatch");
-        let missing = "<domain><metadata><vop:identity xmlns:vop='urn:other' id='x'/></metadata></domain>";
+        let missing =
+            "<domain><metadata><vop:identity xmlns:vop='urn:other' id='x'/></metadata></domain>";
         assert!(parse_domain_xml(missing).expect("parse").identity.is_none());
     }
 
@@ -1269,8 +1473,12 @@ mod tests {
         assert!(parse_domain_xml("<domain><vcpu>x</vcpu></domain>").is_err());
         assert!(parse_domain_xml("<domain><name>a&bogus;</name></domain>").is_err());
         assert!(parse_domain_xml("<domain><name>a").is_err());
-        assert!(parse_domain_xml("<domain><cputune><vcpupin vcpu='x' cpuset='1'/></cputune></domain>").is_err());
-        let p = parse_domain_xml("<domain><name>&#65;<![CDATA[B]]></name></domain>").expect("parse");
+        assert!(
+            parse_domain_xml("<domain><cputune><vcpupin vcpu='x' cpuset='1'/></cputune></domain>")
+                .is_err()
+        );
+        let p =
+            parse_domain_xml("<domain><name>&#65;<![CDATA[B]]></name></domain>").expect("parse");
         assert_eq!(p.name.as_deref(), Some("AB"));
     }
 
@@ -1356,11 +1564,18 @@ mod tests {
         assert_eq!(n.ips[0].address.as_deref(), Some("10.255.253.1"));
         assert_eq!(n.ips[0].netmask.as_deref(), Some("255.255.255.252"));
         assert!(!n.ips[0].dhcp);
-        assert!(n.dns_disabled, "no libvirt dnsmasq/RA on the management link");
+        assert!(
+            n.dns_disabled,
+            "no libvirt dnsmasq/RA on the management link"
+        );
         assert!(n.forward.is_none());
         assert!(!xml.contains("<dhcp") && !xml.contains("<forward"));
         assert!(spec.is_ours(&n));
-        assert!(spec.differences(&n).is_empty(), "{:?}", spec.differences(&n));
+        assert!(
+            spec.differences(&n).is_empty(),
+            "{:?}",
+            spec.differences(&n)
+        );
     }
 
     #[test]
@@ -1382,15 +1597,29 @@ mod tests {
         .expect("parse");
         assert!(spec.is_ours(&n), "unnamed dumps are compared by bridge");
         let d = spec.differences(&n);
-        assert_eq!(d.iter().filter(|x| x.contains("unreadable")).count(), 2, "{d:?}");
+        assert_eq!(
+            d.iter().filter(|x| x.contains("unreadable")).count(),
+            2,
+            "{d:?}"
+        );
         assert!(d.iter().any(|x| x.contains("fd00::1/128")));
         assert!(d.iter().any(|x| x.contains("DNS")));
-        let other_bridge = parse_network_xml("<network><name>vopnsense-mgmt</name><bridge name='virbr0'/></network>").expect("p");
+        let other_bridge = parse_network_xml(
+            "<network><name>vopnsense-mgmt</name><bridge name='virbr0'/></network>",
+        )
+        .expect("p");
         assert!(!spec.is_ours(&other_bridge));
-        let other_name = parse_network_xml("<network><name>default</name><bridge name='vopmgmt0'/></network>").expect("p");
+        let other_name =
+            parse_network_xml("<network><name>default</name><bridge name='vopmgmt0'/></network>")
+                .expect("p");
         assert!(!spec.is_ours(&other_name));
-        let no_mask = parse_network_xml("<network><ip address='10.255.253.1'/></network>").expect("p");
-        assert!(spec.differences(&no_mask).iter().any(|x| x.contains("10.255.253.1/32")));
+        let no_mask =
+            parse_network_xml("<network><ip address='10.255.253.1'/></network>").expect("p");
+        assert!(
+            spec.differences(&no_mask)
+                .iter()
+                .any(|x| x.contains("10.255.253.1/32"))
+        );
     }
 
     #[test]

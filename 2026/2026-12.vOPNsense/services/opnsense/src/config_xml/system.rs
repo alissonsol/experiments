@@ -5,8 +5,8 @@
 //! no `<enabled>` element, management interface only should it ever be
 //! enabled by an operator).
 
-use super::xml::El;
 use super::RenderContext;
+use super::xml::El;
 
 /// Web GUI / API section.
 pub fn webgui(ctx: &RenderContext<'_>) -> El {
@@ -22,7 +22,10 @@ pub fn webgui(ctx: &RenderContext<'_>) -> El {
 
 /// SSH section: disabled.
 pub fn ssh() -> El {
-    El::new("ssh").text("group", "admins").text("noauto", "1").text("interfaces", super::MGMT_KEY)
+    El::new("ssh")
+        .text("group", "admins")
+        .text("noauto", "1")
+        .text("interfaces", super::MGMT_KEY)
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ vop-contracts = { path = "../../../../shared/contracts" }
 vop-domain = { path = "../../../../shared/domain" }
 vop-opnsense = { path = "../../../../services/opnsense" }
 vop-virt = { path = "../../../../services/virtualization" }
+vop-network = { path = "../../../../services/network" }
 anyhow = "1.0.105"
 hex = "0.4.3"
 serde = { version = "1.0.230", features = ["derive"] }

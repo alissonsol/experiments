@@ -31,11 +31,15 @@ impl ReqwestFetcher {
     }
 
     fn check_scheme(url: &Url) -> Result<(), FetchError> {
-        let loopback = url.host_str().is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "[::1]");
+        let loopback = url
+            .host_str()
+            .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "[::1]");
         if url.scheme() == "https" || (url.scheme() == "http" && loopback) {
             Ok(())
         } else {
-            Err(FetchError::Transport(format!("refusing non-HTTPS URL {url}")))
+            Err(FetchError::Transport(format!(
+                "refusing non-HTTPS URL {url}"
+            )))
         }
     }
 }
@@ -48,7 +52,12 @@ fn transport(e: reqwest::Error) -> FetchError {
 impl HttpFetch for ReqwestFetcher {
     async fn get_bytes(&self, url: &Url, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
         Self::check_scheme(url)?;
-        let resp = self.client.get(url.clone()).send().await.map_err(transport)?;
+        let resp = self
+            .client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(transport)?;
         if !resp.status().is_success() {
             return Err(FetchError::Status(resp.status().as_u16()));
         }
@@ -77,6 +86,10 @@ impl HttpFetch for ReqwestFetcher {
         }
         let content_length = resp.content_length();
         let body = resp.bytes_stream().map(|r| r.map_err(transport)).boxed();
-        Ok(FetchResponse { status, content_length, body })
+        Ok(FetchResponse {
+            status,
+            content_length,
+            body,
+        })
     }
 }

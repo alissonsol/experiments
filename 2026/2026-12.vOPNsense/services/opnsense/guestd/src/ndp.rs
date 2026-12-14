@@ -44,7 +44,12 @@ pub fn parse_ndp(text: &str) -> Vec<NdpEntry> {
             let expire = f.next().unwrap_or("");
             let ip: Ipv6Addr = neighbor.split('%').next()?.parse().ok()?;
             let mac: MacAddr = ll.parse().ok()?;
-            Some(NdpEntry { ip, mac, iface, permanent: expire == "permanent" })
+            Some(NdpEntry {
+                ip,
+                mac,
+                iface,
+                permanent: expire == "permanent",
+            })
         })
         .collect()
 }
@@ -77,26 +82,46 @@ pub type NdpKey = (Ipv6Addr, String);
 
 /// Non-permanent entries keyed by [`NdpKey`].
 pub fn table(entries: &[NdpEntry]) -> BTreeMap<NdpKey, NdpEntry> {
-    entries.iter().filter(|e| !e.permanent).map(|e| ((e.ip, e.iface.clone()), e.clone())).collect()
+    entries
+        .iter()
+        .filter(|e| !e.permanent)
+        .map(|e| ((e.ip, e.iface.clone()), e.clone()))
+        .collect()
 }
 
 /// Differences between two tables (non-permanent entries only). An address
 /// moving to another interface is a `remove` plus an `add`.
-pub fn diff(prev: &BTreeMap<NdpKey, NdpEntry>, next: &[NdpEntry], ts: UtcTimestamp) -> Vec<NdpDelta> {
+pub fn diff(
+    prev: &BTreeMap<NdpKey, NdpEntry>,
+    next: &[NdpEntry],
+    ts: UtcTimestamp,
+) -> Vec<NdpDelta> {
     let next_map = table(next);
     let mut out = Vec::new();
     for (key, e) in &next_map {
         match prev.get(key) {
-            None => out.push(NdpDelta { ts, op: DeltaOp::Add, entry: e.clone() }),
+            None => out.push(NdpDelta {
+                ts,
+                op: DeltaOp::Add,
+                entry: e.clone(),
+            }),
             Some(p) if p.mac != e.mac => {
-                out.push(NdpDelta { ts, op: DeltaOp::Change, entry: e.clone() });
+                out.push(NdpDelta {
+                    ts,
+                    op: DeltaOp::Change,
+                    entry: e.clone(),
+                });
             }
             Some(_) => {}
         }
     }
     for (key, e) in prev {
         if !next_map.contains_key(key) {
-            out.push(NdpDelta { ts, op: DeltaOp::Remove, entry: e.clone() });
+            out.push(NdpDelta {
+                ts,
+                op: DeltaOp::Remove,
+                entry: e.clone(),
+            });
         }
     }
     out
@@ -113,14 +138,27 @@ pub struct NdpWatcher {
 
 impl std::fmt::Debug for NdpWatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NdpWatcher").field("entries", &self.prev.len()).finish()
+        f.debug_struct("NdpWatcher")
+            .field("entries", &self.prev.len())
+            .finish()
     }
 }
 
 impl NdpWatcher {
     /// Creates the watcher.
-    pub fn new(runner: Arc<dyn CommandRunner>, ndp: &str, clock: Arc<dyn Clock>, log: NdjsonLog) -> NdpWatcher {
-        NdpWatcher { runner, ndp: ndp.to_owned(), clock, log, prev: BTreeMap::new() }
+    pub fn new(
+        runner: Arc<dyn CommandRunner>,
+        ndp: &str,
+        clock: Arc<dyn Clock>,
+        log: NdjsonLog,
+    ) -> NdpWatcher {
+        NdpWatcher {
+            runner,
+            ndp: ndp.to_owned(),
+            clock,
+            log,
+            prev: BTreeMap::new(),
+        }
     }
 
     /// Runs `ndp -an` once and logs the deltas; returns their count.
@@ -130,12 +168,17 @@ impl NdpWatcher {
             .run(&Cmd::new(&self.ndp, &["-an"])?.with_timeout(Duration::from_secs(10)))
             .await?;
         if !out.success() {
-            return Err(GuestdError::Command { program: "ndp -an".into(), detail: out.detail() });
+            return Err(GuestdError::Command {
+                program: "ndp -an".into(),
+                detail: out.detail(),
+            });
         }
         let entries = parse_ndp(&out.stdout);
         let deltas = diff(&self.prev, &entries, self.clock.now());
         for d in &deltas {
-            self.log.append(d).map_err(|e| GuestdError::io(self.log.path(), e))?;
+            self.log
+                .append(d)
+                .map_err(|e| GuestdError::io(self.log.path(), e))?;
         }
         self.prev = table(&entries);
         Ok(deltas.len())
@@ -168,7 +211,10 @@ fd00:1::30                           (incomplete)       vtnet1 expired   N\n";
         next.remove(1);
         next[1].mac = "aa:bb:cc:dd:ee:09".parse().expect("mac");
         let d = diff(&prev, &next, UtcTimestamp(2));
-        assert_eq!(d.iter().map(|x| x.op).collect::<Vec<_>>(), vec![DeltaOp::Change, DeltaOp::Remove]);
+        assert_eq!(
+            d.iter().map(|x| x.op).collect::<Vec<_>>(),
+            vec![DeltaOp::Change, DeltaOp::Remove]
+        );
     }
 
     #[test]
@@ -180,14 +226,28 @@ fe80::aa%vtnet1_vlan20                aa:bb:cc:dd:ee:02  vtnet1_vlan20 23h59m58s
         assert_eq!(d.len(), 2);
         let prev = table(&e);
         assert_eq!(prev.len(), 2);
-        assert!(diff(&prev, &e, UtcTimestamp(2)).is_empty(), "stable: no spurious change");
+        assert!(
+            diff(&prev, &e, UtcTimestamp(2)).is_empty(),
+            "stable: no spurious change"
+        );
         // Moving to another VLAN: remove + add, both interfaces kept.
-        let moved = vec![NdpEntry { iface: "vtnet1_vlan30".into(), ..e[0].clone() }, e[1].clone()];
+        let moved = vec![
+            NdpEntry {
+                iface: "vtnet1_vlan30".into(),
+                ..e[0].clone()
+            },
+            e[1].clone(),
+        ];
         let d = diff(&prev, &moved, UtcTimestamp(3));
-        assert_eq!(d.iter().map(|x| (x.op, x.entry.iface.as_str())).collect::<Vec<_>>(), vec![
-            (DeltaOp::Add, "vtnet1_vlan30"),
-            (DeltaOp::Remove, "vtnet1_vlan10"),
-        ]);
+        assert_eq!(
+            d.iter()
+                .map(|x| (x.op, x.entry.iface.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (DeltaOp::Add, "vtnet1_vlan30"),
+                (DeltaOp::Remove, "vtnet1_vlan10"),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -196,14 +256,22 @@ fe80::aa%vtnet1_vlan20                aa:bb:cc:dd:ee:02  vtnet1_vlan20 23h59m58s
         let runner = Arc::new(FakeRunner::new());
         runner.on(&["/usr/sbin/ndp", "-an"], CmdOutput::ok(NDP1));
         let log = NdjsonLog::new(&dir.path().join("ndp.ndjson"));
-        let mut w = NdpWatcher::new(runner.clone(), "/usr/sbin/ndp", Arc::new(FakeClock::at(7)), log);
+        let mut w = NdpWatcher::new(
+            runner.clone(),
+            "/usr/sbin/ndp",
+            Arc::new(FakeClock::at(7)),
+            log,
+        );
         assert_eq!(w.tick().await.expect("tick"), 2);
         assert_eq!(w.tick().await.expect("tick"), 0);
         let text = std::fs::read_to_string(dir.path().join("ndp.ndjson")).expect("r");
         assert_eq!(text.lines().count(), 2);
         let first: NdpDelta = serde_json::from_str(text.lines().next().expect("l")).expect("json");
         assert_eq!(first.op, DeltaOp::Add);
-        runner.on(&["/usr/sbin/ndp", "-an"], CmdOutput::failed(1, "ndp: permission denied"));
+        runner.on(
+            &["/usr/sbin/ndp", "-an"],
+            CmdOutput::failed(1, "ndp: permission denied"),
+        );
         assert!(w.tick().await.is_err());
         assert!(format!("{w:?}").contains("entries"));
     }

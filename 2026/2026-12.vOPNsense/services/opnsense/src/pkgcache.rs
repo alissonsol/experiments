@@ -107,12 +107,18 @@ pub fn parse_packagesite(text: &str) -> Result<BTreeMap<String, PkgManifest>, Pk
         if line.trim().is_empty() {
             continue;
         }
-        let m: PkgManifest = serde_json::from_str(line).map_err(|e| PkgCacheError::Parse { line: i + 1, reason: e.to_string() })?;
+        let m: PkgManifest = serde_json::from_str(line).map_err(|e| PkgCacheError::Parse {
+            line: i + 1,
+            reason: e.to_string(),
+        })?;
         if m.path.starts_with('/') || m.path.split('/').any(|c| c == ".." || c.is_empty()) {
             return Err(PkgCacheError::UnsafePath(m.path));
         }
         if m.sum.len() != 64 || !m.sum.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(PkgCacheError::Parse { line: i + 1, reason: format!("bad sum for {}", m.name) });
+            return Err(PkgCacheError::Parse {
+                line: i + 1,
+                reason: format!("bad sum for {}", m.name),
+            });
         }
         out.insert(m.name.clone(), m);
     }
@@ -138,7 +144,10 @@ pub fn resolve<'a>(
     preinstalled: &BTreeMap<String, String>,
 ) -> Result<Vec<&'a PkgManifest>, PkgCacheError> {
     let mut seen = BTreeSet::new();
-    let mut stack: Vec<(String, String)> = roots.iter().map(|r| ((*r).to_owned(), "plan".to_owned())).collect();
+    let mut stack: Vec<(String, String)> = roots
+        .iter()
+        .map(|r| ((*r).to_owned(), "plan".to_owned()))
+        .collect();
     let mut out = Vec::new();
     while let Some((name, by)) = stack.pop() {
         if !seen.insert(name.clone()) {
@@ -148,7 +157,10 @@ pub fn resolve<'a>(
             if preinstalled.contains_key(&name) {
                 continue;
             }
-            return Err(PkgCacheError::Missing { name, required_by: by });
+            return Err(PkgCacheError::Missing {
+                name,
+                required_by: by,
+            });
         };
         for dep in m.deps.keys() {
             stack.push((dep.clone(), name.clone()));
@@ -229,7 +241,10 @@ pub fn repo_url(mirror: &Url, caps: &ReleaseCapabilities) -> Result<Url, PkgCach
 
 /// Repository directory of a release inside the cache.
 pub fn repo_dir(cache_dir: &Path, caps: &ReleaseCapabilities) -> PathBuf {
-    cache_dir.join(caps.pkg_abi).join(caps.series).join("latest")
+    cache_dir
+        .join(caps.pkg_abi)
+        .join(caps.series)
+        .join("latest")
 }
 
 /// Builds the preflight plan. `serve_host`/`serve_port` are the host mgmt
@@ -245,11 +260,21 @@ pub fn plan(
 ) -> Result<PkgCachePlan, PkgCacheError> {
     let repo = repo_url(mirror, caps)?;
     let dir = repo_dir(cache_dir, caps);
-    let join = |p: &str| repo.join(p).map(|u| u.to_string()).map_err(|e| PkgCacheError::Url(e.to_string()));
+    let join = |p: &str| {
+        repo.join(p)
+            .map(|u| u.to_string())
+            .map_err(|e| PkgCacheError::Url(e.to_string()))
+    };
     let mut fetches = Vec::new();
     for (names, required) in [(&REQUIRED_META[..], true), (&OPTIONAL_META[..], false)] {
         for m in names {
-            fetches.push(PkgFetch { url: join(m)?, dest: dir.join(m), sha256: None, size: None, required });
+            fetches.push(PkgFetch {
+                url: join(m)?,
+                dest: dir.join(m),
+                sha256: None,
+                size: None,
+                required,
+            });
         }
     }
     let closure = resolve(index, &crate::compat::REQUIRED_PLUGINS, preinstalled)?;
@@ -272,7 +297,10 @@ pub fn plan(
         repo_dir: dir,
         serve_base,
         serve_url,
-        packages: closure.iter().map(|m| format!("{}-{}", m.name, m.version)).collect(),
+        packages: closure
+            .iter()
+            .map(|m| format!("{}-{}", m.name, m.version))
+            .collect(),
         total_bytes: total,
         fetches,
     })
@@ -280,12 +308,20 @@ pub fn plan(
 
 /// Checks a fetched file against the plan.
 pub fn verify_fetched(fetch: &PkgFetch, actual_sha256: &str) -> bool {
-    fetch.sha256.as_deref().is_none_or(|e| e.eq_ignore_ascii_case(actual_sha256))
+    fetch
+        .sha256
+        .as_deref()
+        .is_none_or(|e| e.eq_ignore_ascii_case(actual_sha256))
 }
 
 /// Human-readable summary of a plan for the preflight report.
 pub fn summary(plan: &PkgCachePlan) -> String {
-    let mut s = format!("{} packages, {} bytes from {}\n", plan.packages.len(), plan.total_bytes, plan.repo_url);
+    let mut s = format!(
+        "{} packages, {} bytes from {}\n",
+        plan.packages.len(),
+        plan.total_bytes,
+        plan.repo_url
+    );
     for p in &plan.packages {
         let _ = writeln!(s, "  {p}");
     }
@@ -297,7 +333,18 @@ mod tests {
     use super::*;
 
     fn line_v(name: &str, version: &str, deps: &[&str]) -> String {
-        let d: BTreeMap<String, DepRef> = deps.iter().map(|x| ((*x).to_owned(), DepRef { origin: format!("x/{x}"), version: "1".into() })).collect();
+        let d: BTreeMap<String, DepRef> = deps
+            .iter()
+            .map(|x| {
+                (
+                    (*x).to_owned(),
+                    DepRef {
+                        origin: format!("x/{x}"),
+                        version: "1".into(),
+                    },
+                )
+            })
+            .collect();
         serde_json::to_string(&PkgManifest {
             name: name.into(),
             version: version.into(),
@@ -330,7 +377,10 @@ mod tests {
     }
 
     fn installed(items: &[(&str, &str)]) -> BTreeMap<String, String> {
-        items.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
+        items
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+            .collect()
     }
 
     #[test]
@@ -340,16 +390,37 @@ mod tests {
         let pre = installed(&[("php", "1.0"), ("openssl", "3.5.2")]);
         let c = resolve(&idx, &crate::compat::REQUIRED_PLUGINS, &pre).expect("resolve");
         let names: Vec<_> = c.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(names, vec!["c-icap", "clamav", "libltdl", "os-c-icap", "os-clamav", "os-squid", "squid"]);
+        assert_eq!(
+            names,
+            vec![
+                "c-icap",
+                "clamav",
+                "libltdl",
+                "os-c-icap",
+                "os-clamav",
+                "os-squid",
+                "squid"
+            ]
+        );
         let mut broken = idx.clone();
         broken.remove("libltdl");
         assert_eq!(
             resolve(&broken, &["os-squid"], &pre),
-            Err(PkgCacheError::Missing { name: "libltdl".into(), required_by: "squid".into() })
+            Err(PkgCacheError::Missing {
+                name: "libltdl".into(),
+                required_by: "squid".into()
+            })
         );
         // A dependency that is only installed (not in the catalogue) is fine.
         broken.remove("php");
-        assert!(resolve(&broken, &["os-squid"], &installed(&[("php", "1.0"), ("libltdl", "1.0")])).is_ok());
+        assert!(
+            resolve(
+                &broken,
+                &["os-squid"],
+                &installed(&[("php", "1.0"), ("libltdl", "1.0")])
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -358,17 +429,29 @@ mod tests {
         // The image ships openssl 3.5.1; the plugins need the repository's 3.5.2.
         let pre = installed(&[("php", "1.0"), ("openssl", "3.5.1")]);
         let c = resolve(&idx, &crate::compat::REQUIRED_PLUGINS, &pre).expect("resolve");
-        assert!(c.iter().any(|m| m.name == "openssl" && m.version == "3.5.2"));
+        assert!(
+            c.iter()
+                .any(|m| m.name == "openssl" && m.version == "3.5.2")
+        );
         assert!(!c.iter().any(|m| m.name == "php"));
     }
 
     #[test]
     fn parse_errors() {
-        assert!(matches!(parse_packagesite("{"), Err(PkgCacheError::Parse { line: 1, .. })));
+        assert!(matches!(
+            parse_packagesite("{"),
+            Err(PkgCacheError::Parse { line: 1, .. })
+        ));
         let bad_path = line("x", &[]).replace("All/x-1.0.pkg", "../etc/passwd");
-        assert!(matches!(parse_packagesite(&bad_path), Err(PkgCacheError::UnsafePath(_))));
+        assert!(matches!(
+            parse_packagesite(&bad_path),
+            Err(PkgCacheError::UnsafePath(_))
+        ));
         let bad_sum = line("x", &[]).replace(&"ab".repeat(32), "zz");
-        assert!(matches!(parse_packagesite(&bad_sum), Err(PkgCacheError::Parse { .. })));
+        assert!(matches!(
+            parse_packagesite(&bad_sum),
+            Err(PkgCacheError::Parse { .. })
+        ));
     }
 
     #[test]
@@ -376,27 +459,66 @@ mod tests {
         let idx = parse_packagesite(&site()).expect("parse");
         let caps = crate::compat::lookup("26.7").expect("caps");
         let m = Url::parse("https://pkg.opnsense.org").expect("u");
-        let p = plan(&m, caps, &idx, &BTreeMap::new(), Path::new("/srv/v/guest/pkgcache"), "10.255.253.1".parse().expect("ip"), 8444).expect("plan");
-        assert_eq!(p.repo_url, "https://pkg.opnsense.org/FreeBSD:15:amd64/26.7/latest/");
+        let p = plan(
+            &m,
+            caps,
+            &idx,
+            &BTreeMap::new(),
+            Path::new("/srv/v/guest/pkgcache"),
+            "10.255.253.1".parse().expect("ip"),
+            8444,
+        )
+        .expect("plan");
+        assert_eq!(
+            p.repo_url,
+            "https://pkg.opnsense.org/FreeBSD:15:amd64/26.7/latest/"
+        );
         assert_eq!(p.firmware_mirror_url(), "http://10.255.253.1:8444/pkgcache");
-        assert_eq!(p.serve_url, "http://10.255.253.1:8444/pkgcache/FreeBSD:15:amd64/26.7/latest/");
-        assert_eq!(p.repo_dir, Path::new("/srv/v/guest/pkgcache/FreeBSD:15:amd64/26.7/latest"));
+        assert_eq!(
+            p.serve_url,
+            "http://10.255.253.1:8444/pkgcache/FreeBSD:15:amd64/26.7/latest/"
+        );
+        assert_eq!(
+            p.repo_dir,
+            Path::new("/srv/v/guest/pkgcache/FreeBSD:15:amd64/26.7/latest")
+        );
         assert_eq!(p.packages.len(), 9);
         assert_eq!(p.total_bytes, 900);
         assert_eq!(p.fetches.len(), 6 + 9);
         assert!(p.fetches[0].required && p.fetches[0].url.ends_with("/latest/meta.conf"));
         assert!(!p.fetches[2].required);
-        let squid = p.fetches.iter().find(|f| f.url.ends_with("All/squid-1.0.pkg")).expect("squid");
-        assert_eq!(squid.dest, Path::new("/srv/v/guest/pkgcache/FreeBSD:15:amd64/26.7/latest/All/squid-1.0.pkg"));
+        let squid = p
+            .fetches
+            .iter()
+            .find(|f| f.url.ends_with("All/squid-1.0.pkg"))
+            .expect("squid");
+        assert_eq!(
+            squid.dest,
+            Path::new("/srv/v/guest/pkgcache/FreeBSD:15:amd64/26.7/latest/All/squid-1.0.pkg")
+        );
         assert!(verify_fetched(squid, &"AB".repeat(32)));
         assert!(!verify_fetched(squid, &"00".repeat(32)));
         assert!(verify_fetched(&p.fetches[0], "anything"));
         assert!(summary(&p).contains("os-squid-1.0"));
         let m2 = Url::parse("https://mirror.example/opnsense").expect("u");
-        assert_eq!(repo_url(&m2, caps).expect("u").as_str(), "https://mirror.example/opnsense/FreeBSD:15:amd64/26.7/latest/");
+        assert_eq!(
+            repo_url(&m2, caps).expect("u").as_str(),
+            "https://mirror.example/opnsense/FreeBSD:15:amd64/26.7/latest/"
+        );
         let mut idx2 = idx.clone();
         idx2.remove("os-clamav");
-        assert!(plan(&m, caps, &idx2, &BTreeMap::new(), Path::new("/c"), "10.0.0.1".parse().expect("ip"), 1).is_err());
+        assert!(
+            plan(
+                &m,
+                caps,
+                &idx2,
+                &BTreeMap::new(),
+                Path::new("/c"),
+                "10.0.0.1".parse().expect("ip"),
+                1
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -407,13 +529,32 @@ mod tests {
         let idx = parse_packagesite(&site()).expect("parse");
         let caps = crate::compat::lookup("26.7").expect("caps");
         let m = Url::parse("https://pkg.opnsense.org").expect("u");
-        let p = plan(&m, caps, &idx, &BTreeMap::new(), Path::new("/srv/v/guest/pkgcache"), "10.255.253.1".parse().expect("ip"), 8444).expect("plan");
-        let opnsense_repo = format!("{}/{}/{}/latest", p.firmware_mirror_url(), caps.pkg_abi, caps.series);
+        let p = plan(
+            &m,
+            caps,
+            &idx,
+            &BTreeMap::new(),
+            Path::new("/srv/v/guest/pkgcache"),
+            "10.255.253.1".parse().expect("ip"),
+            8444,
+        )
+        .expect("plan");
+        let opnsense_repo = format!(
+            "{}/{}/{}/latest",
+            p.firmware_mirror_url(),
+            caps.pkg_abi,
+            caps.series
+        );
         for rel in ["meta.conf", "packagesite.pkg", "All/os-squid-1.0.pkg"] {
             let url = Url::parse(&format!("{opnsense_repo}/{rel}")).expect("url");
             assert_eq!(url.as_str(), p.guest_url(rel));
-            let local = crate::repo_server::resolve_request_path(&p.cache_dir, url.path()).expect("served path");
-            assert!(p.fetches.iter().any(|f| f.dest == local), "{rel} -> {} not planned", local.display());
+            let local = crate::repo_server::resolve_request_path(&p.cache_dir, url.path())
+                .expect("served path");
+            assert!(
+                p.fetches.iter().any(|f| f.dest == local),
+                "{rel} -> {} not planned",
+                local.display()
+            );
         }
     }
 }

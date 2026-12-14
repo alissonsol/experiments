@@ -79,3 +79,199 @@ These risks remain:
 - 1 Gbps payload throughput in the specified profiles.
 
 A failed gate needs evidence and, where necessary, a requirements amendment approved by the operator. It does not justify quietly reducing scope.
+
+## Live VM pre-validation (2026-12-14, stage 4 early)
+
+This is not a qualification run. It is a developer pre-validation of the guest side on a real
+OPNsense 26.7 VM. No acceptance test or feasibility gate changes status because of it.
+
+**Setup.** `scripts/dev/live-vm/run.sh` is re-runnable, and `teardown.sh` runs on every exit and
+verifies there are no leftovers. The environment was:
+
+- libvirt `qemu:///system` as the unprivileged user (no sudo);
+- only isolated `vop-qa-*` objects: networks without `<forward>` and without a host NIC, domain
+  `vop-qa-opnsense`, pool `vop-qa-pool`;
+- no Internet access for the guest;
+- the verified `OPNsense-26.7-nano-amd64.img` (SHA-256 `c376b498…fcb98`), converted to qcow2.
+
+The domain and the management network came from `vop_virt`. The VM used 2 vCPU, 4 GiB and no cache
+disk. It was renamed, WAN/LAN used isolated networks, and the console was a raw TCP socket on
+127.0.0.1. Credentials and mTLS came from `vopnsensed`'s `GuestMaterial` (`vop_certs`). The
+bootstrap ran through the `vop_opnsense` console automaton, and the guest was called through
+`GuestClient`. Evidence was written to `$XDG_CACHE_HOME/vopnsense-dev/vop-qa/evidence` (no
+secrets).
+
+**Validated on the live guest:**
+
+- **Release and ABI.** `opnsense-version -v` = `26.7` and `uname -r` = `15.1-RELEASE-p1`
+  (`kern.osreldate` 1501000).
+  - `vop-guestd` and `vop-icapd` were cross-built against the pinned 15.2-RELEASE sysroot. They
+    start and run on 15.1-p1, including `posix_spawn_file_actions_addchdir@FBSD_1.9`.
+  - The bundle's `BUNDLE_INFO` records 15.2-RELEASE while the guest runs 15.1 (see deviations).
+- **Factory first boot.** The console shows "Default interfaces not found" and an interface
+  assignment countdown. Left alone, it assigns WAN=`vtnet1` and LAN=`vtnet0` (192.168.1.1/24) and
+  reaches `login:` on `ttyu0` at 115200 baud.
+- **First boot over the console.** Login with `root`/`opnsense` → menu 8 → `/bin/sh` → probe →
+  10 chunks, 0 retries → `first-boot.sh`.
+  - All steps passed: `config`, `root-password`, `accounts`, `mgmt-link`, `bundle`, `mtls`,
+    `enable`, `webgui`, `reboot`.
+  - The one-shot pinned HTTPS bundle server was fetched once by 10.255.253.2.
+  - The web GUI SHA-256 reported by the guest matched the pinned value.
+- **After the reboot.**
+  - The rendered `config.xml` produced `opt1`=`vtnet2` MGMT 10.255.253.2/30, WAN=`vtnet0` and
+    LAN=`vtnet1`.
+  - lighttpd listens on 10.255.253.2:443. Its certificate matches the pin.
+  - The OPNsense API works with the `vopnsense` key (`/api/core/firmware/status`,
+    `/api/diagnostics/interface/getInterfaceNames`).
+  - `vop_guestd` is enabled through `/etc/rc.conf.d/vop_guestd`, runs under `daemon(8)` and
+    listens on 10.255.253.2:8443 only.
+  - The `vopicap` account and `/var/{db,log,run}/vopnsense` exist (1775 root:vopicap).
+- **guestd over mTLS.** These calls returned 200:
+  - `GET /v1/health`: services, pf, `vtnet0-2` carriers, disks, versions;
+  - `GET /v1/leases`, `/v1/inspection-trust`, `/v1/content/versions` (with per-source errors),
+    `/v1/config/export` (44 KB).
+  - `POST /v1/config/apply` re-applied the identical owned sections (15 xpaths). guestd made a
+    backup in `/conf/backup`, and all 8 reloads succeeded: `interface reconfigure
+    wan/lan/opt1`, `interface routes configure`, `filter reload`, `dnsmasq restart` and
+    `unbound restart` (verified), and `webgui restart`. Health stayed good afterwards.
+- **pf.** Rendered with the base policy, the mgmt rules are:
+  - `pass in quick on vtnet2 … from 10.255.253.1 to (self) port {443, 8443}`;
+  - block anything not addressed to self on `vtnet2`;
+  - LAN blocks for 443 and 8443.
+
+  Tables present: `vop_probe_clients`, `sshlockout`, `virusprot`, `bogons`.
+- **configd actions present.**
+  - Present: `interface reconfigure`, `interface routes configure`, `filter reload`,
+    `filter refresh_aliases`, `dnsmasq restart`, `unbound restart`, `ids restart`, `ids reload`,
+    `kea restart`, `webgui restart`.
+  - Absent without plugins: `proxy reconfigure`, `cicap restart`, `clamav restart`.
+  - Absent in 26.7: `dhcpd restart` (ISC dhcpd is not in core; Dnsmasq and Kea are).
+- **Packages and models.**
+  - Core includes `suricata 8.0.6`, `kea 3.0.3`, `dnsmasq 2.93`, `pkg 2.3.1` and
+    `openssl35 3.5.7`.
+  - `squid`, `c-icap`, `clamav`, `os-squid`, `os-c-icap` and `os-clamav` are **not installed**.
+  - The MVC models present are core only. There is no `Proxy`, `CICAP` or `ClamAV` model and no
+    `/usr/local/etc/{squid,c-icap}`.
+  - `pkg` repository: `https://pkg.opnsense.org/${ABI}/26.7/latest`, fingerprints signature type.
+- **config.xml element names.** The factory top-level elements include `interfaces`, `filter`,
+  `nat`, `staticroutes`, `vlans`, `dnsmasq`, `system`, `sysctl` and `OPNsense`. The factory
+  document contains `OPNsense/Firewall/Alias/geoip`. Every element the renderer emits was
+  accepted: OPNsense booted with it, and the configctl reloads above succeeded.
+
+**Bugs found and fixed in this item (with tests):**
+
+1. **vop-virt.** The nano image is MBR plus a BSD label (one `a5` slice from sector 0, no GPT, no
+   ESP), and OVMF cannot boot it: the VM stopped in the firmware after 74 disk reads.
+   `DomainSpec::standard` now selects `BootFirmware::Bios` (SeaBIOS). `BootFirmware::Uefi`
+   remains for images that have an ESP. This deviates from design 10.1 ("UEFI OVMF").
+2. **vop-opnsense `first-boot.sh`.** The factory configuration has no address on `vtnet2`, so the
+   bundle download from the management link could not work. The new `mgmt-link` step adds the
+   guestd listen IP (/30, or /64 for IPv6) on `config_xml::MGMT_DEV` before `curl`.
+3. **vop-opnsense bootstrap automaton.**
+   - (a) A key press during the interface-assignment countdown starts the interactive dialogue.
+     Nudges are now sent only while the console is idle, and never after `prompts::ASSIGNMENT`.
+   - (b) Root's interactive `sh` uses libedit, which echoes input despite `stty -echo` and
+     discards type-ahead. The shell setup now runs `set +o emacs +o vi`.
+   - (c) uart(4) has a 384-byte receive ring, so here-documents larger than about 380 bytes lost
+     data and the upload hung. Here-document lines are now paced on a `PS2` marker.
+   - (d) A provisioned guest shows the console menu without a login. The automaton now accepts
+     the menu as a session.
+   - New `Automaton::diagnose` runs read-only console checks.
+4. **vop-opnsense `render_sections`.** The `OPNsense/Firewall/Alias` apply section carried
+   `<geoip>`, which guestd's merge refuses ("unexpected <geoip>"), so every runtime config apply
+   failed. The apply section now carries only `<aliases>`. The initial document keeps the GeoIP
+   default.
+5. **vop-guestd health.** A pidfile probe whose pidfile is missing (FreeBSD `pgrep -F` exits 3
+   with "Cannot open pidfile") is now reported as "not running (no pidfile)" instead of "probe
+   failed".
+
+**Open items (outside this item's scope, or blocked):**
+
+- **Controller: no mgmt pass rules on first boot.** `areas/lifecycle/provision.rs`
+  `initial_document` renders the first `config.xml` with `RuleSet::default()`.
+  - On the live guest (`--rules empty`) the management interface then had no pass rule. After
+    the reboot, 443, 8443 and ICMP from the host were blocked, so the controller's
+    `after_reboot` would time out ("no health answer").
+  - It must use `vop_network::base_policy(cfg, &network_map(cfg, &map))`, as
+    `config_security::render` does. The driver's default `--rules base` does exactly that.
+- **Console menu has no password.** The rendered `config.xml` leaves the console menu
+  unprotected (no `<disableconsolemenu>`), so the serial console gives a root menu without a
+  login. The console socket is root-only on the host. Decide whether `system/disableconsolemenu`
+  should be rendered (the automaton handles both cases).
+- **FG-08 sysroot release.** The pinned sysroot is FreeBSD 15.2-RELEASE, but OPNsense 26.7 runs
+  15.1-RELEASE-p1. The binaries ran, and guestd checks only the major version.
+  - Building against an older minor than the guest is the safe direction for FreeBSD ABI
+    compatibility, so `FREEBSD_RELEASE` should follow the guest (15.1-RELEASE).
+  - `bazel/dependencies/versions.bzl` is outside this item.
+- **Plugins (FG-03/FG-04, design 11.2 step 5): blocked.** os-squid, os-c-icap and os-clamav are
+  not in the nano image, and the guest has no Internet access. The offline package-cache flow
+  (`preflight_packages` and `repo_server`, with packages downloaded from pkg.opnsense.org and
+  verified) was not exercised in this item. Squid `logformat`/`-k parse`, c-icap, ClamAV, the
+  proxy MVC field names and `proxy/cicap/clamav` configctl actions remain unverified.
+- **Suricata pidfile path not verified.** With IDS disabled, `/var/run/suricata.pid` (the network
+  instance) could not be confirmed.
+- **guestd endpoints that depend on plugins.** `vop-icapd` is not enabled at first boot, so
+  `/v1/limits` and `/v1/quarantine` return 503. `/v1/cache/inventory` returns **500**
+  ("cannot start /usr/local/bin/squidclient") where 503 `service_unavailable` would be
+  consistent with the other endpoints. `/v1/ids/rules` returns 503 until IDS rules exist.
+- **guestd log location.** guestd logs through `daemon -S` (syslog). There is no file
+  `/var/log/vopnsense/guestd/guestd.log`.
+
+### Live VM pre-validation: review follow-up (2026-12-14)
+
+Re-run of `scripts/dev/live-vm/run.sh` with `VOP_QA_RULES=base` (see the controller item
+below): exit 0, every guestd check passed, 35 console FG commands ran, and the teardown left no
+`vop-qa-*` domain, network or pool (`virsh list --all`, `net-list --all` and `pool-list --all`
+were checked afterwards). The guest ran OPNsense 26.7 on FreeBSD 15.1-RELEASE-p1, with 10 upload
+chunks, 0 retries, and the bundle served once.
+
+**Fixed in this follow-up:**
+
+1. **The harness fails on guestd failures.** `vop-live-vm check` now treats these as required:
+   `GET /v1/health` (before and after the apply), `/v1/leases`, `/v1/inspection-trust`,
+   `/v1/content/versions`, `/v1/config/export` and `POST /v1/config/apply`. The plugin-dependent
+   endpoints (`/v1/limits`, `/v1/quarantine`, `/v1/cache/inventory`, `/v1/ids/rules`) must
+   either succeed or answer 503. `check` writes `failures` into `guestd-checks.json` and exits
+   non-zero when any check failed. In run.sh only the informational console FG checks keep
+   `|| true`; the run fails after the console evidence has been collected.
+2. **`/v1/cache/inventory` without Squid.** It now returns 503 `service_unavailable` ("squid is
+   not installed (squidclient missing)") instead of 500, consistent with the other
+   plugin-dependent endpoints. Confirmed live. `remove` and `purge` use the same path.
+3. **The console menu is password-protected.** The initial document renders
+   `system/disableconsolemenu = 1`. The bootstrap automaton no longer treats a bare menu as an
+   authenticated session: a menu shown without a login is refused (`Probe "console login"`).
+   Confirmed live: after provisioning, the console came up at `login:`, and the diagnose
+   session logged in as root with the stored password.
+4. **Render-to-merge contract test.** vop-opnsense writes the fixture's `ConfigApply` as the
+   golden `services/opnsense/guestd/src/testdata/rendered_apply.json`, and the test fails when
+   the render changes. vop-guestd's `config_merge::controller_rendered_apply_is_accepted` then
+   validates that golden and merges every section into a real config.xml, idempotently. This
+   covers the `<geoip>` class of mismatch. Regenerate the golden with `VOP_UPDATE_GOLDEN=1`.
+5. **The driver validates the product path by default.** `--rules product` (run.sh
+   `VOP_QA_RULES`, default `product`) uses the controller's `provision::initial_document`
+   unchanged. Before the console bootstrap starts, the driver checks that the document has a
+   filter rule for the guestd port, so the run fails fast. `base` and `empty` remain only as
+   diagnostic overrides.
+
+**Still open (outside this item's edit scope):**
+
+- **Controller `initial_document` has no mgmt pass rules (major).** It is unchanged in the tree,
+  so `run.sh` with the default `product` rules stops at the pre-check. The fix is
+  `vop_network::base_policy(cfg, &network_map(cfg, &map))` plus a controller test. A ready patch
+  was verified in a scratch copy of the tree: vopnsensed has 268 lib tests passing and clippy
+  is clean.
+- **Controller provisioning tests use the old console protocol.** The fake console in
+  `services/controller/src/areas/lifecycle/provision/tests.rs` expects the old shell setup
+  (`stty -echo` first) and no `PS2` marker. Because of the automaton changes from the live
+  run, 6 tests fail (`cargo test -p vopnsensed --lib lifecycle`: 31 passed / 6 failed). The
+  fix is to match `set +o emacs +o vi; stty -echo` and to print `__VOP_P2__ ` after the
+  here-document lines; it was verified in the scratch copy.
+- **Design 10.1 firmware amendment.** The live run uses BIOS (SeaBIOS) for the nano image, which
+  has an MBR with a BSD label and no ESP. UEFI is used only for images that have an ESP. This
+  needs approval and an entry in design section 26. Until then, `ovmf` stays a mandatory host
+  package (`services/host/src/packages.rs`) although the nano path does not use it. Mark it as
+  optional ("UEFI firmware, only for UEFI images") once the amendment is approved.
+- **FG-08 sysroot.** `bazel/dependencies/versions.bzl` still pins `FREEBSD_RELEASE`
+  15.2-RELEASE. The guest runs 15.1-RELEASE-p1. The pin should be 15.1-RELEASE, with the
+  base.txz SHA-256 re-pinned from the signed checksum on the official mirror, followed by a
+  rebuild of the sysroot and the bundle and a re-run of run.sh.

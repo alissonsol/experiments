@@ -36,7 +36,11 @@ pub const NEVER: UtcTimestamp = vop_contracts::guest::LEASE_NEVER_EXPIRES;
 pub type NetworkOf<'a> = &'a dyn Fn(IpAddr) -> String;
 
 fn ts_from_secs(s: i64) -> UtcTimestamp {
-    if s <= 0 { NEVER } else { UtcTimestamp::from_secs(s) }
+    if s <= 0 {
+        NEVER
+    } else {
+        UtcTimestamp::from_secs(s)
+    }
 }
 
 /// Parses dnsmasq's lease file (v4 lines, then v6 lines after `duid`).
@@ -53,20 +57,40 @@ pub fn parse_dnsmasq(text: &str, net: NetworkOf<'_>) -> (Vec<Lease4>, Vec<Lease6
         if f.len() < 4 {
             continue;
         }
-        let Ok(exp) = f[0].parse::<i64>() else { continue };
+        let Ok(exp) = f[0].parse::<i64>() else {
+            continue;
+        };
         let opt = |s: &str| (s != "*").then(|| s.to_owned());
         if in_v6 {
-            let (Ok(iaid), Ok(ip)) = (f[1].parse::<u32>(), f[2].parse::<Ipv6Addr>()) else { continue };
-            let duid = f.get(4).and_then(|d| opt(d)).unwrap_or_default().replace(':', "").to_ascii_lowercase();
-            v6.push(Lease6 { network: net(IpAddr::V6(ip)), duid, iaid, ip, expires_at: ts_from_secs(exp) });
+            let (Ok(iaid), Ok(ip)) = (f[1].parse::<u32>(), f[2].parse::<Ipv6Addr>()) else {
+                continue;
+            };
+            let duid = f
+                .get(4)
+                .and_then(|d| opt(d))
+                .unwrap_or_default()
+                .replace(':', "")
+                .to_ascii_lowercase();
+            v6.push(Lease6 {
+                network: net(IpAddr::V6(ip)),
+                duid,
+                iaid,
+                ip,
+                expires_at: ts_from_secs(exp),
+            });
         } else {
-            let (Ok(mac), Ok(ip)) = (f[1].parse::<MacAddr>(), f[2].parse::<Ipv4Addr>()) else { continue };
+            let (Ok(mac), Ok(ip)) = (f[1].parse::<MacAddr>(), f[2].parse::<Ipv4Addr>()) else {
+                continue;
+            };
             v4.push(Lease4 {
                 network: net(IpAddr::V4(ip)),
                 mac,
                 ip,
                 hostname: opt(f[3]),
-                client_id: f.get(4).and_then(|c| opt(c)).map(|c| c.replace(':', "").to_ascii_lowercase()),
+                client_id: f
+                    .get(4)
+                    .and_then(|c| opt(c))
+                    .map(|c| c.replace(':', "").to_ascii_lowercase()),
                 expires_at: ts_from_secs(exp),
             });
         }
@@ -81,7 +105,12 @@ pub fn parse_isc_date(s: &str) -> Option<UtcTimestamp> {
         return Some(NEVER);
     }
     if let Some(e) = s.strip_prefix("epoch ") {
-        return e.split_whitespace().next()?.parse::<i64>().ok().map(UtcTimestamp::from_secs);
+        return e
+            .split_whitespace()
+            .next()?
+            .parse::<i64>()
+            .ok()
+            .map(UtcTimestamp::from_secs);
     }
     let mut f = s.split_whitespace();
     let _weekday = f.next()?;
@@ -95,7 +124,9 @@ pub fn parse_isc_date(s: &str) -> Option<UtcTimestamp> {
     let month = Month::try_from(d[1].parse::<u8>().ok()?).ok()?;
     let date = Date::from_calendar_date(d[0].parse().ok()?, month, d[2].parse().ok()?).ok()?;
     let time = Time::from_hms(t[0].parse().ok()?, t[1].parse().ok()?, t[2].parse().ok()?).ok()?;
-    Some(UtcTimestamp::from_datetime(PrimitiveDateTime::new(date, time).assume_utc()))
+    Some(UtcTimestamp::from_datetime(
+        PrimitiveDateTime::new(date, time).assume_utc(),
+    ))
 }
 
 /// Formats an ISC date.
@@ -145,7 +176,14 @@ fn quoted(s: &str) -> Option<&str> {
 }
 
 /// Lease block being parsed: address, MAC, client id, hostname, end, active.
-type IscBlock4 = (Ipv4Addr, Option<MacAddr>, Option<String>, Option<String>, Option<UtcTimestamp>, bool);
+type IscBlock4 = (
+    Ipv4Addr,
+    Option<MacAddr>,
+    Option<String>,
+    Option<String>,
+    Option<UtcTimestamp>,
+    bool,
+);
 
 /// Parses ISC dhcpd v4 leases: last block per address, active only.
 pub fn parse_isc4(text: &str, net: NetworkOf<'_>) -> Vec<Lease4> {
@@ -153,8 +191,15 @@ pub fn parse_isc4(text: &str, net: NetworkOf<'_>) -> Vec<Lease4> {
     let mut cur: Option<IscBlock4> = None;
     for raw in text.lines() {
         let line = raw.trim();
-        if let Some(rest) = line.strip_prefix("lease ").and_then(|r| r.strip_suffix('{')) {
-            cur = rest.trim().parse().ok().map(|ip| (ip, None, None, None, None, false));
+        if let Some(rest) = line
+            .strip_prefix("lease ")
+            .and_then(|r| r.strip_suffix('{'))
+        {
+            cur = rest
+                .trim()
+                .parse()
+                .ok()
+                .map(|ip| (ip, None, None, None, None, false));
             continue;
         }
         let Some(c) = cur.as_mut() else { continue };
@@ -201,12 +246,18 @@ pub fn parse_isc6(text: &str, net: NetworkOf<'_>) -> Vec<Lease6> {
             ia = quoted(rest).and_then(|q| {
                 let bytes = decode_isc_string(q);
                 (bytes.len() > 4).then(|| {
-                    (u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]), hex::encode(&bytes[4..]))
+                    (
+                        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                        hex::encode(&bytes[4..]),
+                    )
                 })
             });
             continue;
         }
-        if let Some(rest) = line.strip_prefix("iaaddr ").and_then(|r| r.strip_suffix('{')) {
+        if let Some(rest) = line
+            .strip_prefix("iaaddr ")
+            .and_then(|r| r.strip_suffix('{'))
+        {
             addr = rest.trim().parse().ok().map(|ip| (ip, false, None));
             continue;
         }
@@ -241,7 +292,9 @@ pub fn parse_isc6(text: &str, net: NetworkOf<'_>) -> Vec<Lease6> {
 
 fn csv_rows(text: &str) -> Vec<BTreeMap<String, String>> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let Some(header) = lines.next() else { return Vec::new() };
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
     let cols: Vec<&str> = header.split(',').map(str::trim).collect();
     lines
         .map(|l| {
@@ -257,9 +310,14 @@ fn csv_rows(text: &str) -> Vec<BTreeMap<String, String>> {
 pub fn parse_kea4(text: &str, net: NetworkOf<'_>) -> Vec<Lease4> {
     let mut by_ip: BTreeMap<Ipv4Addr, Option<Lease4>> = BTreeMap::new();
     for r in csv_rows(text) {
-        let Some(ip) = r.get("address").and_then(|a| a.parse::<Ipv4Addr>().ok()) else { continue };
+        let Some(ip) = r.get("address").and_then(|a| a.parse::<Ipv4Addr>().ok()) else {
+            continue;
+        };
         let active = r.get("state").is_none_or(|s| s == "0");
-        let valid = r.get("valid_lifetime").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
+        let valid = r
+            .get("valid_lifetime")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(1);
         let lease = r
             .get("hwaddr")
             .and_then(|m| m.parse::<MacAddr>().ok())
@@ -284,12 +342,23 @@ pub fn parse_kea4(text: &str, net: NetworkOf<'_>) -> Vec<Lease4> {
 pub fn parse_kea6(text: &str, net: NetworkOf<'_>) -> Vec<Lease6> {
     let mut by_ip: BTreeMap<Ipv6Addr, Option<Lease6>> = BTreeMap::new();
     for r in csv_rows(text) {
-        let Some(ip) = r.get("address").and_then(|a| a.parse::<Ipv6Addr>().ok()) else { continue };
-        let active = r.get("state").is_none_or(|s| s == "0") && r.get("lease_type").is_none_or(|t| t == "0");
-        let valid = r.get("valid_lifetime").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
+        let Some(ip) = r.get("address").and_then(|a| a.parse::<Ipv6Addr>().ok()) else {
+            continue;
+        };
+        let active =
+            r.get("state").is_none_or(|s| s == "0") && r.get("lease_type").is_none_or(|t| t == "0");
+        let valid = r
+            .get("valid_lifetime")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(1);
         let lease = (active && valid > 0).then(|| Lease6 {
             network: net(IpAddr::V6(ip)),
-            duid: r.get("duid").cloned().unwrap_or_default().replace(':', "").to_ascii_lowercase(),
+            duid: r
+                .get("duid")
+                .cloned()
+                .unwrap_or_default()
+                .replace(':', "")
+                .to_ascii_lowercase(),
             iaid: r.get("iaid").and_then(|i| i.parse().ok()).unwrap_or(0),
             ip,
             expires_at: ts_from_secs(r.get("expire").and_then(|e| e.parse().ok()).unwrap_or(0)),
@@ -299,7 +368,11 @@ pub fn parse_kea6(text: &str, net: NetworkOf<'_>) -> Vec<Lease6> {
     by_ip.into_values().flatten().collect()
 }
 
-fn reservation(mac: Option<String>, ip: Option<String>, host: Option<String>) -> Option<Reservation> {
+fn reservation(
+    mac: Option<String>,
+    ip: Option<String>,
+    host: Option<String>,
+) -> Option<Reservation> {
     Some(Reservation {
         mac: mac?.parse().ok()?,
         ip: ip?.parse().ok()?,
@@ -310,39 +383,69 @@ fn reservation(mac: Option<String>, ip: Option<String>, host: Option<String>) ->
 }
 
 /// Static mappings from `config.xml` (ISC, dnsmasq and Kea forms).
-pub fn parse_static_maps(config_xml: &str, cfg: &GuestdConfig) -> Result<Vec<StaticMap>, GuestdError> {
+pub fn parse_static_maps(
+    config_xml: &str,
+    cfg: &GuestdConfig,
+) -> Result<Vec<StaticMap>, GuestdError> {
     let root = xml_dom::parse_document(config_xml)?;
     let mut out = Vec::new();
     if let Some(dhcpd) = root.child("dhcpd") {
         for iface in &dhcpd.children {
             let v6 = root.find_path(&["dhcpdv6", iface.name.as_str()]);
             for sm in iface.children_named("staticmap") {
-                if let Some(mut r) = reservation(sm.child_text("mac"), sm.child_text("ipaddr"), sm.child_text("hostname")) {
+                if let Some(mut r) = reservation(
+                    sm.child_text("mac"),
+                    sm.child_text("ipaddr"),
+                    sm.child_text("hostname"),
+                ) {
                     if let Some(m6) = v6.and_then(|v| {
-                        v.children_named("staticmap")
-                            .find(|m| m.child_text("hostname").is_some() && m.child_text("hostname") == r.hostname)
+                        v.children_named("staticmap").find(|m| {
+                            m.child_text("hostname").is_some()
+                                && m.child_text("hostname") == r.hostname
+                        })
                     }) {
-                        r.duid = m6.child_text("duid").map(|d| d.replace(':', "").to_ascii_lowercase());
+                        r.duid = m6
+                            .child_text("duid")
+                            .map(|d| d.replace(':', "").to_ascii_lowercase());
                         r.ipv6 = m6.child_text("ipaddrv6").and_then(|a| a.parse().ok());
                     }
-                    out.push(StaticMap { network: cfg.network_of_interface(&iface.name), reservation: r });
+                    out.push(StaticMap {
+                        network: cfg.network_of_interface(&iface.name),
+                        reservation: r,
+                    });
                 }
             }
         }
     }
-    let dnsmasq = root.child("dnsmasq").or_else(|| root.find_path(&["OPNsense", "dnsmasq"]));
+    let dnsmasq = root
+        .child("dnsmasq")
+        .or_else(|| root.find_path(&["OPNsense", "dnsmasq"]));
     if let Some(d) = dnsmasq {
         for h in d.children_named("hosts") {
-            if let Some(r) = reservation(h.child_text("hwaddr"), h.child_text("ip"), h.child_text("host")) {
-                out.push(StaticMap { network: cfg.network_of(IpAddr::V4(r.ip)), reservation: r });
+            if let Some(r) = reservation(
+                h.child_text("hwaddr"),
+                h.child_text("ip"),
+                h.child_text("host"),
+            ) {
+                out.push(StaticMap {
+                    network: cfg.network_of(IpAddr::V4(r.ip)),
+                    reservation: r,
+                });
             }
         }
     }
     let kea: Option<&Element> = root.find_path(&["OPNsense", "Kea", "dhcp4", "reservations"]);
     if let Some(k) = kea {
         for res in k.children_named("reservation") {
-            if let Some(r) = reservation(res.child_text("hw_address"), res.child_text("ip_address"), res.child_text("hostname")) {
-                out.push(StaticMap { network: cfg.network_of(IpAddr::V4(r.ip)), reservation: r });
+            if let Some(r) = reservation(
+                res.child_text("hw_address"),
+                res.child_text("ip_address"),
+                res.child_text("hostname"),
+            ) {
+                out.push(StaticMap {
+                    network: cfg.network_of(IpAddr::V4(r.ip)),
+                    reservation: r,
+                });
             }
         }
     }
@@ -383,28 +486,49 @@ pub fn read_leases(cfg: &GuestdConfig, now: UtcTimestamp) -> Result<Leases, Gues
     let net = |ip: IpAddr| cfg.network_of(ip);
     let d = &cfg.dhcp;
     let (dhcp4, dhcp6) = match d.backend {
-        DhcpBackend::Dnsmasq => read_opt(&d.dnsmasq_leases)?.map(|t| parse_dnsmasq(&t, &net)).unwrap_or_default(),
+        DhcpBackend::Dnsmasq => read_opt(&d.dnsmasq_leases)?
+            .map(|t| parse_dnsmasq(&t, &net))
+            .unwrap_or_default(),
         DhcpBackend::Isc => (
-            read_opt(&d.isc_leases)?.map(|t| parse_isc4(&t, &net)).unwrap_or_default(),
-            read_opt(&d.isc_leases6)?.map(|t| parse_isc6(&t, &net)).unwrap_or_default(),
+            read_opt(&d.isc_leases)?
+                .map(|t| parse_isc4(&t, &net))
+                .unwrap_or_default(),
+            read_opt(&d.isc_leases6)?
+                .map(|t| parse_isc6(&t, &net))
+                .unwrap_or_default(),
         ),
         DhcpBackend::Kea => (
-            read_opt(&d.kea_leases4)?.map(|t| parse_kea4(&t, &net)).unwrap_or_default(),
-            read_opt(&d.kea_leases6)?.map(|t| parse_kea6(&t, &net)).unwrap_or_default(),
+            read_opt(&d.kea_leases4)?
+                .map(|t| parse_kea4(&t, &net))
+                .unwrap_or_default(),
+            read_opt(&d.kea_leases6)?
+                .map(|t| parse_kea6(&t, &net))
+                .unwrap_or_default(),
         ),
     };
     let static_maps = match read_opt(&cfg.paths.config_xml)? {
         Some(x) => parse_static_maps(&x, cfg)?,
         None => Vec::new(),
     };
-    let dhclient = d.dhclient_dir.join(format!("dhclient.leases.{}", d.wan_interface));
+    let dhclient = d
+        .dhclient_dir
+        .join(format!("dhclient.leases.{}", d.wan_interface));
     let wan_client_id = read_opt(&dhclient)?.and_then(|t| parse_dhclient_client_id(&t));
     let wan_duid = match std::fs::read(&d.dhcp6c_duid) {
         Ok(b) => parse_dhcp6c_duid(&b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(GuestdError::io(&d.dhcp6c_duid, e)),
     };
-    Ok(Leases { collected_at: now, dhcp4, dhcp6, static_maps, wan_client_id, wan_duid, wan_iaid_na: 0, wan_iaid_pd: 0 })
+    Ok(Leases {
+        collected_at: now,
+        dhcp4,
+        dhcp6,
+        static_maps,
+        wan_client_id,
+        wan_duid,
+        wan_iaid_na: 0,
+        wan_iaid_pd: 0,
+    })
 }
 
 /// Lease change record for the stream.
@@ -428,15 +552,27 @@ pub fn diff_leases(prev: &Leases, next: &Leases, ts: UtcTimestamp) -> Vec<LeaseC
     for (ip, l) in &n4 {
         let op = match p4.get(ip) {
             None => "add",
-            Some(o) if o.mac != l.mac || o.hostname != l.hostname || o.client_id != l.client_id => "change",
+            Some(o) if o.mac != l.mac || o.hostname != l.hostname || o.client_id != l.client_id => {
+                "change"
+            }
             Some(o) if o.expires_at != l.expires_at => "renew",
             Some(_) => continue,
         };
-        out.push(LeaseChange { ts, op: op.into(), lease4: Some((*l).clone()), lease6: None });
+        out.push(LeaseChange {
+            ts,
+            op: op.into(),
+            lease4: Some((*l).clone()),
+            lease6: None,
+        });
     }
     for (ip, l) in &p4 {
         if !n4.contains_key(ip) {
-            out.push(LeaseChange { ts, op: "remove".into(), lease4: Some((*l).clone()), lease6: None });
+            out.push(LeaseChange {
+                ts,
+                op: "remove".into(),
+                lease4: Some((*l).clone()),
+                lease6: None,
+            });
         }
     }
     let p6: BTreeMap<Ipv6Addr, &Lease6> = prev.dhcp6.iter().map(|l| (l.ip, l)).collect();
@@ -448,11 +584,21 @@ pub fn diff_leases(prev: &Leases, next: &Leases, ts: UtcTimestamp) -> Vec<LeaseC
             Some(o) if o.expires_at != l.expires_at => "renew",
             Some(_) => continue,
         };
-        out.push(LeaseChange { ts, op: op.into(), lease4: None, lease6: Some((*l).clone()) });
+        out.push(LeaseChange {
+            ts,
+            op: op.into(),
+            lease4: None,
+            lease6: Some((*l).clone()),
+        });
     }
     for (ip, l) in &p6 {
         if !n6.contains_key(ip) {
-            out.push(LeaseChange { ts, op: "remove".into(), lease4: None, lease6: Some((*l).clone()) });
+            out.push(LeaseChange {
+                ts,
+                op: "remove".into(),
+                lease4: None,
+                lease6: Some((*l).clone()),
+            });
         }
     }
     out
@@ -475,7 +621,12 @@ impl std::fmt::Debug for LeaseWatcher {
 impl LeaseWatcher {
     /// Creates the watcher.
     pub fn new(cfg: Arc<GuestdConfig>, clock: Arc<dyn Clock>, log: NdjsonLog) -> LeaseWatcher {
-        LeaseWatcher { cfg, clock, log, prev: None }
+        LeaseWatcher {
+            cfg,
+            clock,
+            log,
+            prev: None,
+        }
     }
 
     /// Reads leases and logs changes; returns their count.
@@ -485,7 +636,9 @@ impl LeaseWatcher {
         let prev = self.prev.take().unwrap_or_default();
         let changes = diff_leases(&prev, &next, now);
         for c in &changes {
-            self.log.append(c).map_err(|e| GuestdError::io(self.log.path(), e))?;
+            self.log
+                .append(c)
+                .map_err(|e| GuestdError::io(self.log.path(), e))?;
         }
         self.prev = Some(next);
         Ok(changes.len())
@@ -505,7 +658,9 @@ pub struct ImportResult {
 
 /// Host name restricted to `[A-Za-z0-9._-]` for lease file formats.
 pub fn safe_hostname(h: &str) -> String {
-    h.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')).collect()
+    h.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        .collect()
 }
 
 /// dnsmasq lease line for a v4 lease.
@@ -515,18 +670,39 @@ pub fn dnsmasq_line4(l: &Lease4) -> String {
         l.expires_at.as_millis() / 1000,
         l.mac,
         l.ip,
-        l.hostname.as_deref().map(safe_hostname).filter(|h| !h.is_empty()).unwrap_or_else(|| "*".into()),
+        l.hostname
+            .as_deref()
+            .map(safe_hostname)
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "*".into()),
         l.client_id
             .as_deref()
-            .map(|c| c.as_bytes().chunks(2).map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(":"))
+            .map(|c| c
+                .as_bytes()
+                .chunks(2)
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect::<Vec<_>>()
+                .join(":"))
             .unwrap_or_else(|| "*".into())
     )
 }
 
 /// dnsmasq lease line for a v6 lease.
 pub fn dnsmasq_line6(l: &Lease6) -> String {
-    let duid = l.duid.as_bytes().chunks(2).map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(":");
-    format!("{} {} {} * {}", l.expires_at.as_millis() / 1000, l.iaid, l.ip, if duid.is_empty() { "*".into() } else { duid })
+    let duid = l
+        .duid
+        .as_bytes()
+        .chunks(2)
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+    format!(
+        "{} {} {} * {}",
+        l.expires_at.as_millis() / 1000,
+        l.iaid,
+        l.ip,
+        if duid.is_empty() { "*".into() } else { duid }
+    )
 }
 
 /// ISC lease block for a v4 lease.
@@ -552,10 +728,19 @@ pub fn kea_row4(l: &Lease4, subnet_id: u32, now: UtcTimestamp) -> String {
     let cid = l
         .client_id
         .as_deref()
-        .map(|c| c.as_bytes().chunks(2).map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(":"))
+        .map(|c| {
+            c.as_bytes()
+                .chunks(2)
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect::<Vec<_>>()
+                .join(":")
+        })
         .unwrap_or_default();
     let host = l.hostname.as_deref().map(safe_hostname).unwrap_or_default();
-    format!("{},{},{},{},{},{},0,0,{},0,,0", l.ip, l.mac, cid, valid, expire, subnet_id, host)
+    format!(
+        "{},{},{},{},{},{},0,0,{},0,,0",
+        l.ip, l.mac, cid, valid, expire, subnet_id, host
+    )
 }
 
 /// Merges imported leases into the backend's file content. Returns the new
@@ -605,14 +790,18 @@ pub fn merge_import(
             let mut inserted4 = false;
             for line in existing.lines() {
                 if line.starts_with("duid ") && !inserted4 {
-                    v4_lines.iter().for_each(|l| out.push_str(&format!("{l}\n")));
+                    v4_lines
+                        .iter()
+                        .for_each(|l| out.push_str(&format!("{l}\n")));
                     inserted4 = true;
                 }
                 out.push_str(line);
                 out.push('\n');
             }
             if !inserted4 {
-                v4_lines.iter().for_each(|l| out.push_str(&format!("{l}\n")));
+                v4_lines
+                    .iter()
+                    .for_each(|l| out.push_str(&format!("{l}\n")));
                 if !v6_lines.is_empty() {
                     // Without a server DUID line dnsmasq cannot read v6 leases.
                     skipped += v6_lines.len();
@@ -620,7 +809,9 @@ pub fn merge_import(
                     v6_lines.clear();
                 }
             }
-            v6_lines.iter().for_each(|l| out.push_str(&format!("{l}\n")));
+            v6_lines
+                .iter()
+                .for_each(|l| out.push_str(&format!("{l}\n")));
             content = out;
         }
         DhcpBackend::Isc => {
@@ -646,7 +837,9 @@ pub fn merge_import(
             for l in &import.dhcp4 {
                 let subnet = rows.iter().find_map(|r| {
                     let ip: IpAddr = r.get("address")?.parse().ok()?;
-                    (net(ip) == l.network).then(|| r.get("subnet_id")?.parse::<u32>().ok()).flatten()
+                    (net(ip) == l.network)
+                        .then(|| r.get("subnet_id")?.parse::<u32>().ok())
+                        .flatten()
                 });
                 match subnet {
                     Some(id) if l.expires_at > now && !e4.iter().any(|x| x.ip == l.ip) => {
@@ -701,7 +894,11 @@ pub async fn import_leases(
     let candidates = import.dhcp4.iter().filter(|l| l.expires_at > now).count()
         + import.dhcp6.iter().filter(|l| l.expires_at > now).count();
     if candidates == 0 {
-        return Ok(ImportResult { backend: svc.to_owned(), imported: 0, skipped: import.dhcp4.len() + import.dhcp6.len() });
+        return Ok(ImportResult {
+            backend: svc.to_owned(),
+            imported: 0,
+            skipped: import.dhcp4.len() + import.dhcp6.len(),
+        });
     }
     configctl.run(&stop).await?;
     let merged = (|| -> Result<(usize, usize), GuestdError> {
@@ -717,7 +914,8 @@ pub async fn import_leases(
                 }
             }
         }
-        let (content, imported, skipped) = merge_import(backend, &existing, &history, import, cfg, now);
+        let (content, imported, skipped) =
+            merge_import(backend, &existing, &history, import, cfg, now);
         if let Some(c) = content {
             crate::apply::atomic_write(&path, c.as_bytes(), 0o644)?;
         }
@@ -726,7 +924,11 @@ pub async fn import_leases(
     let started = configctl.run(&start).await;
     let (imported, skipped) = merged?;
     started?;
-    Ok(ImportResult { backend: svc.to_owned(), imported, skipped })
+    Ok(ImportResult {
+        backend: svc.to_owned(),
+        imported,
+        skipped,
+    })
 }
 
 #[cfg(test)]
@@ -765,13 +967,28 @@ duid 00:01:00:01:2c:00:00:00:02:00:00:00:00:fe\n\
         assert_eq!(t, UtcTimestamp::from_secs(1_797_508_800));
         assert_eq!(format_isc_date(t), "4 2026/12/17 12:00:00");
         assert_eq!(parse_isc_date("never;"), Some(NEVER));
-        assert_eq!(parse_isc_date("epoch 1765612800; # x"), Some(UtcTimestamp::from_secs(1_765_612_800)));
+        assert_eq!(
+            parse_isc_date("epoch 1765612800; # x"),
+            Some(UtcTimestamp::from_secs(1_765_612_800))
+        );
         assert_eq!(format_isc_date(NEVER), "never");
-        assert_eq!(NEVER.as_millis(), 253_402_300_799_000, "9999-12-31T23:59:59Z");
-        for bad in ["4 2026/13/01 00:00:00", "4 2026/12/01", "x", "4 2026/12/01 1:2"] {
+        assert_eq!(
+            NEVER.as_millis(),
+            253_402_300_799_000,
+            "9999-12-31T23:59:59Z"
+        );
+        for bad in [
+            "4 2026/13/01 00:00:00",
+            "4 2026/12/01",
+            "x",
+            "4 2026/12/01 1:2",
+        ] {
             assert!(parse_isc_date(bad).is_none(), "{bad}");
         }
-        assert_eq!(decode_isc_string(r#"\001\002ab\"\\"#), vec![1, 2, b'a', b'b', b'"', b'\\']);
+        assert_eq!(
+            decode_isc_string(r#"\001\002ab\"\\"#),
+            vec![1, 2, b'a', b'b', b'"', b'\\']
+        );
     }
 
     const ISC4: &str = r#"# The format of this file is documented in the dhcpd.leases(5) manual page.
@@ -821,7 +1038,10 @@ ia-na "\000\000\000\001\000\004\252\273" {
         let net = |ip: IpAddr| c.network_of(ip);
         let v4 = parse_isc4(ISC4, &net);
         assert_eq!(v4.len(), 1);
-        assert_eq!(v4[0].expires_at, parse_isc_date("4 2026/12/17 13:00:00").expect("d"));
+        assert_eq!(
+            v4[0].expires_at,
+            parse_isc_date("4 2026/12/17 13:00:00").expect("d")
+        );
         assert_eq!(v4[0].hostname, None, "the last block wins");
         let v4_first = parse_isc4(&ISC4[..ISC4.find("lease 192.168.1.101").expect("x")], &net);
         assert_eq!(v4_first[0].client_id.as_deref(), Some("01020000000001"));
@@ -829,7 +1049,7 @@ ia-na "\000\000\000\001\000\004\252\273" {
         let v6 = parse_isc6(ISC6, &net);
         assert_eq!(v6.len(), 1);
         assert_eq!(v6[0].iaid, 57);
-        assert_eq!(v6[0].duid, "000100012c00000002000000" .to_owned() + "00fe");
+        assert_eq!(v6[0].duid, "000100012c00000002000000".to_owned() + "00fe");
         assert_eq!(v6[0].network, "LAN");
     }
 
@@ -872,16 +1092,25 @@ fd00:1:0:1::,00:01:00:01:aa,3600,1765612800,1,1800,2,8,56,0,0,,,0,,1,0,0\n";
         assert_eq!(maps.len(), 3);
         assert_eq!(maps[0].network, "LAN");
         assert_eq!(maps[0].reservation.duid.as_deref(), Some("0001aa"));
-        assert_eq!(maps[0].reservation.ipv6, Some("fd00:1::10".parse().expect("ip")));
+        assert_eq!(
+            maps[0].reservation.ipv6,
+            Some("fd00:1::10".parse().expect("ip"))
+        );
         assert_eq!(maps[1].reservation.hostname.as_deref(), Some("tv"));
-        assert_eq!(maps[2].reservation.ip, "192.168.1.30".parse::<Ipv4Addr>().expect("ip"));
+        assert_eq!(
+            maps[2].reservation.ip,
+            "192.168.1.30".parse::<Ipv4Addr>().expect("ip")
+        );
         assert!(parse_static_maps("<x", &c).is_err());
         assert_eq!(
             parse_dhclient_client_id("lease {\n  option dhcp-client-identifier 1:2:0:0:0:0:1;\n}\nlease {\n  option dhcp-client-identifier 1:aa:bb:cc:dd:ee:ff;\n}\n").as_deref(),
             Some("01aabbccddeeff")
         );
         assert_eq!(parse_dhclient_client_id("nothing"), None);
-        assert_eq!(parse_dhcp6c_duid(&[4, 0, 0, 1, 0xaa, 0xbb, 9]).as_deref(), Some("0001aabb"));
+        assert_eq!(
+            parse_dhcp6c_duid(&[4, 0, 0, 1, 0xaa, 0xbb, 9]).as_deref(),
+            Some("0001aabb")
+        );
         assert_eq!(parse_dhcp6c_duid(&[9, 0, 1]), None);
         assert_eq!(parse_dhcp6c_duid(&[0, 0]), None);
         assert_eq!(parse_dhcp6c_duid(&[]), None);
@@ -898,7 +1127,11 @@ fd00:1:0:1::,00:01:00:01:aa,3600,1765612800,1,1800,2,8,56,0,0,,,0,,1,0,0\n";
         let l = read_leases(&c, UtcTimestamp(1)).expect("empty");
         assert!(l.dhcp4.is_empty() && l.static_maps.is_empty() && l.wan_duid.is_none());
         std::fs::write(&c.dhcp.dnsmasq_leases, DNSMASQ).expect("w");
-        std::fs::write(dir.path().join("dhclient.leases.vtnet0"), "option dhcp-client-identifier 1:2:3:4:5:6:7;\n").expect("w");
+        std::fs::write(
+            dir.path().join("dhclient.leases.vtnet0"),
+            "option dhcp-client-identifier 1:2:3:4:5:6:7;\n",
+        )
+        .expect("w");
         std::fs::write(&c.dhcp.dhcp6c_duid, [2u8, 0, 0xab, 0xcd]).expect("w");
         std::fs::write(&c.paths.config_xml, "<opnsense/>").expect("w");
         let l = read_leases(&c, UtcTimestamp(1)).expect("leases");
@@ -926,7 +1159,11 @@ fd00:1:0:1::,00:01:00:01:aa,3600,1765612800,1,1800,2,8,56,0,0,,,0,,1,0,0\n";
         let mut w = LeaseWatcher::new(Arc::new(c.clone()), clock, log);
         assert_eq!(w.tick().expect("tick"), 3);
         assert_eq!(w.tick().expect("tick"), 0);
-        std::fs::write(&c.dhcp.dnsmasq_leases, "1765612900 02:00:00:00:00:01 192.168.1.100 pc2 *\n").expect("w");
+        std::fs::write(
+            &c.dhcp.dnsmasq_leases,
+            "1765612900 02:00:00:00:00:01 192.168.1.100 pc2 *\n",
+        )
+        .expect("w");
         assert_eq!(w.tick().expect("tick"), 3, "change + 2 removes");
         assert!(format!("{w:?}").contains("LeaseWatcher"));
     }
@@ -936,26 +1173,63 @@ fd00:1:0:1::,00:01:00:01:aa,3600,1765612800,1,1800,2,8,56,0,0,,,0,,1,0,0\n";
         let c = cfg();
         let net = |ip: IpAddr| c.network_of(ip);
         let (v4, v6) = parse_dnsmasq(DNSMASQ, &net);
-        let a = Leases { dhcp4: v4.clone(), dhcp6: v6.clone(), ..Leases::default() };
+        let a = Leases {
+            dhcp4: v4.clone(),
+            dhcp6: v6.clone(),
+            ..Leases::default()
+        };
         let mut b = a.clone();
         b.dhcp4[0].expires_at = UtcTimestamp(9);
         b.dhcp6[0].expires_at = UtcTimestamp(9);
-        let ops: Vec<String> = diff_leases(&a, &b, UtcTimestamp(1)).into_iter().map(|c| c.op).collect();
+        let ops: Vec<String> = diff_leases(&a, &b, UtcTimestamp(1))
+            .into_iter()
+            .map(|c| c.op)
+            .collect();
         assert_eq!(ops, vec!["renew", "renew"]);
         b.dhcp6[0].iaid = 1;
         assert_eq!(diff_leases(&a, &b, UtcTimestamp(1))[1].op, "change");
-        let ops: Vec<String> = diff_leases(&b, &Leases::default(), UtcTimestamp(1)).into_iter().map(|c| c.op).collect();
+        let ops: Vec<String> = diff_leases(&b, &Leases::default(), UtcTimestamp(1))
+            .into_iter()
+            .map(|c| c.op)
+            .collect();
         assert_eq!(ops, vec!["remove", "remove", "remove"]);
     }
 
     fn import_set() -> Leases {
         Leases {
             dhcp4: vec![
-                Lease4 { network: "LAN".into(), mac: "02:00:00:00:00:09".parse().expect("m"), ip: "192.168.1.150".parse().expect("ip"), hostname: Some("new,host".into()), client_id: Some("01aa".into()), expires_at: UtcTimestamp::from_secs(2_000_000_000) },
-                Lease4 { network: "LAN".into(), mac: "02:00:00:00:00:01".parse().expect("m"), ip: "192.168.1.100".parse().expect("ip"), hostname: None, client_id: None, expires_at: UtcTimestamp::from_secs(2_000_000_000) },
-                Lease4 { network: "LAN".into(), mac: "02:00:00:00:00:08".parse().expect("m"), ip: "192.168.1.151".parse().expect("ip"), hostname: None, client_id: None, expires_at: UtcTimestamp(1) },
+                Lease4 {
+                    network: "LAN".into(),
+                    mac: "02:00:00:00:00:09".parse().expect("m"),
+                    ip: "192.168.1.150".parse().expect("ip"),
+                    hostname: Some("new,host".into()),
+                    client_id: Some("01aa".into()),
+                    expires_at: UtcTimestamp::from_secs(2_000_000_000),
+                },
+                Lease4 {
+                    network: "LAN".into(),
+                    mac: "02:00:00:00:00:01".parse().expect("m"),
+                    ip: "192.168.1.100".parse().expect("ip"),
+                    hostname: None,
+                    client_id: None,
+                    expires_at: UtcTimestamp::from_secs(2_000_000_000),
+                },
+                Lease4 {
+                    network: "LAN".into(),
+                    mac: "02:00:00:00:00:08".parse().expect("m"),
+                    ip: "192.168.1.151".parse().expect("ip"),
+                    hostname: None,
+                    client_id: None,
+                    expires_at: UtcTimestamp(1),
+                },
             ],
-            dhcp6: vec![Lease6 { network: "LAN".into(), duid: "0001aa".into(), iaid: 3, ip: "fd00:1::150".parse().expect("ip"), expires_at: UtcTimestamp::from_secs(2_000_000_000) }],
+            dhcp6: vec![Lease6 {
+                network: "LAN".into(),
+                duid: "0001aa".into(),
+                iaid: 3,
+                ip: "fd00:1::150".parse().expect("ip"),
+                expires_at: UtcTimestamp::from_secs(2_000_000_000),
+            }],
             ..Leases::default()
         }
     }
@@ -964,7 +1238,8 @@ fd00:1:0:1::,00:01:00:01:aa,3600,1765612800,1,1800,2,8,56,0,0,,,0,,1,0,0\n";
     fn import_rendering_per_backend() {
         let c = cfg();
         let now = UtcTimestamp::from_secs(1_765_600_000);
-        let (out, imp, skip) = merge_import(DhcpBackend::Dnsmasq, DNSMASQ, "", &import_set(), &c, now);
+        let (out, imp, skip) =
+            merge_import(DhcpBackend::Dnsmasq, DNSMASQ, "", &import_set(), &c, now);
         let out = out.expect("changed");
         assert_eq!((imp, skip), (2, 2));
         let duid_pos = out.find("duid ").expect("duid");
@@ -1028,30 +1303,53 @@ fd00:1:0:1::,00:01:00:01:aa,3600,1765612800,1,1800,2,8,56,0,0,,,0,,1,0,0\n";
         let granted = "192.168.1.120,02:00:00:00:00:20,,3600,2000000000,1,0,0,,0,,0\n".to_owned();
         let inner = FakeRunner::new();
         inner.on(&["/usr/local/sbin/configctl"], CmdOutput::ok("OK"));
-        let runner = Arc::new(GrantOnStop { inner, file: c.dhcp.kea_leases4.clone(), line: granted.clone() });
+        let runner = Arc::new(GrantOnStop {
+            inner,
+            file: c.dhcp.kea_leases4.clone(),
+            line: granted.clone(),
+        });
         let mut al = Allowlist::default();
         al.parse_file("kea", "[stop]\n[start]\n");
         let cc = Configctl::new(runner.clone(), "/usr/local/sbin/configctl", dir.path(), al);
-        let r = import_leases(&c, &cc, &import_set(), UtcTimestamp::from_secs(1_765_600_000)).await.expect("import");
+        let r = import_leases(
+            &c,
+            &cc,
+            &import_set(),
+            UtcTimestamp::from_secs(1_765_600_000),
+        )
+        .await
+        .expect("import");
         // .150 imported (subnet id from .2); .100 exists in .2; .151 expired; v6 not supported.
         assert_eq!((r.imported, r.skipped), (1, 3));
         let out = std::fs::read_to_string(&c.dhcp.kea_leases4).expect("r");
-        assert!(out.contains(granted.trim_end()), "lease granted before the stop is kept: {out}");
+        assert!(
+            out.contains(granted.trim_end()),
+            "lease granted before the stop is kept: {out}"
+        );
         assert!(out.contains("192.168.1.150,02:00:00:00:00:09"));
-        assert!(!out.contains("192.168.1.100"), "not duplicated from the companion");
+        assert!(
+            !out.contains("192.168.1.100"),
+            "not duplicated from the companion"
+        );
         assert_eq!(
             runner.inner.call_lines(),
-            vec!["/usr/local/sbin/configctl kea stop", "/usr/local/sbin/configctl kea start"]
+            vec![
+                "/usr/local/sbin/configctl kea stop",
+                "/usr/local/sbin/configctl kea start"
+            ]
         );
         let names: Vec<String> = kea_companions(Path::new("/var/db/kea/kea-leases4.csv"))
             .iter()
             .map(|p| p.display().to_string())
             .collect();
-        assert_eq!(names, vec![
-            "/var/db/kea/kea-leases4.csv.2",
-            "/var/db/kea/kea-leases4.csv.1",
-            "/var/db/kea/kea-leases4.csv.completed"
-        ]);
+        assert_eq!(
+            names,
+            vec![
+                "/var/db/kea/kea-leases4.csv.2",
+                "/var/db/kea/kea-leases4.csv.1",
+                "/var/db/kea/kea-leases4.csv.completed"
+            ]
+        );
         // A failing write still restarts the service.
         std::fs::remove_file(&c.dhcp.kea_leases4).expect("rm");
         c.dhcp.kea_leases4 = dir.path().join("missing-dir/kea-leases4.csv");
@@ -1061,11 +1359,20 @@ fd00:1:0:1::,00:01:00:01:aa,3600,1765612800,1,1800,2,8,56,0,0,,,0,,1,0,0\n";
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).expect("chmod");
         runner.inner.clear_calls();
-        let res = import_leases(&c, &cc, &import_set(), UtcTimestamp::from_secs(1_765_600_000)).await;
+        let res = import_leases(
+            &c,
+            &cc,
+            &import_set(),
+            UtcTimestamp::from_secs(1_765_600_000),
+        )
+        .await;
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         if res.is_err() {
             // Not running as root: the write failed; start still ran.
-            assert_eq!(runner.inner.call_lines().last().map(String::as_str), Some("/usr/local/sbin/configctl kea start"));
+            assert_eq!(
+                runner.inner.call_lines().last().map(String::as_str),
+                Some("/usr/local/sbin/configctl kea start")
+            );
         }
     }
 
@@ -1080,21 +1387,42 @@ fd00:1:0:1::,00:01:00:01:aa,3600,1765612800,1,1800,2,8,56,0,0,,,0,,1,0,0\n";
         let mut al = Allowlist::default();
         al.parse_file("dnsmasq", "[stop]\n[start]\n");
         let cc = Configctl::new(runner.clone(), "/usr/local/sbin/configctl", dir.path(), al);
-        let r = import_leases(&c, &cc, &import_set(), UtcTimestamp::from_secs(1_765_600_000)).await.expect("import");
+        let r = import_leases(
+            &c,
+            &cc,
+            &import_set(),
+            UtcTimestamp::from_secs(1_765_600_000),
+        )
+        .await
+        .expect("import");
         assert_eq!(r.imported, 2);
         assert_eq!(r.backend, "dnsmasq");
         assert_eq!(
             runner.call_lines(),
-            vec!["/usr/local/sbin/configctl dnsmasq stop", "/usr/local/sbin/configctl dnsmasq start"]
+            vec![
+                "/usr/local/sbin/configctl dnsmasq stop",
+                "/usr/local/sbin/configctl dnsmasq start"
+            ]
         );
-        assert!(std::fs::read_to_string(&c.dhcp.dnsmasq_leases).expect("r").contains("192.168.1.150"));
+        assert!(
+            std::fs::read_to_string(&c.dhcp.dnsmasq_leases)
+                .expect("r")
+                .contains("192.168.1.150")
+        );
         // Nothing importable: the service is not touched.
         runner.clear_calls();
-        let r = import_leases(&c, &cc, &Leases::default(), UtcTimestamp(0)).await.expect("empty");
+        let r = import_leases(&c, &cc, &Leases::default(), UtcTimestamp(0))
+            .await
+            .expect("empty");
         assert_eq!((r.imported, r.skipped), (0, 0));
         assert!(runner.calls().is_empty());
         // Without the service actions the import is refused.
-        let cc2 = Configctl::new(runner, "/usr/local/sbin/configctl", dir.path(), Allowlist::default());
+        let cc2 = Configctl::new(
+            runner,
+            "/usr/local/sbin/configctl",
+            dir.path(),
+            Allowlist::default(),
+        );
         assert!(matches!(
             import_leases(&c, &cc2, &import_set(), UtcTimestamp(0)).await,
             Err(GuestdError::ActionRefused(_))

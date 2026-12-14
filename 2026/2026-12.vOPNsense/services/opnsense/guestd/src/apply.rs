@@ -79,7 +79,12 @@ pub fn atomic_write_exact_with(
     let (tmp, mut f) = loop {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".{name}.vop-tmp-{}-{seq}", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
             Ok(f) => break (tmp, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => attempt += 1,
             Err(e) => return Err(GuestdError::io(path, e)),
@@ -87,11 +92,13 @@ pub fn atomic_write_exact_with(
     };
     let result = (|| -> Result<(), GuestdError> {
         let io = |e| GuestdError::io(path, e);
-        f.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(io)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(io)?;
         f.write_all(data).map_err(io)?;
         f.sync_all().map_err(io)?;
         prepare(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(io)?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(io)?;
         std::fs::rename(&tmp, path).map_err(io)?;
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
@@ -106,7 +113,11 @@ pub fn atomic_write_exact_with(
 
 /// Backup file name for a time in ms (`config-<secs>.<4 digits>.xml`).
 pub fn backup_name(ms: i64) -> String {
-    format!("config-{}.{:04}.xml", ms.div_euclid(1000), ms.rem_euclid(1000) * 10)
+    format!(
+        "config-{}.{:04}.xml",
+        ms.div_euclid(1000),
+        ms.rem_euclid(1000) * 10
+    )
 }
 
 /// Removes the oldest `config-*.xml` backups beyond `keep`.
@@ -150,7 +161,9 @@ pub struct ConfigApplier {
 
 impl std::fmt::Debug for ConfigApplier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConfigApplier").field("config_xml", &self.config_xml).finish()
+        f.debug_struct("ConfigApplier")
+            .field("config_xml", &self.config_xml)
+            .finish()
     }
 }
 
@@ -198,9 +211,11 @@ impl ConfigApplier {
     /// Merges and writes; returns the original text and backup path.
     async fn write_merged(&self, merge: Merge<'_>) -> Result<(String, PathBuf), GuestdError> {
         let mut guard = lock::lock_exclusive_async(&self.config_xml, LOCK_TIMEOUT).await?;
-        let original = String::from_utf8(guard.read_all()?).map_err(|e| GuestdError::parse("config.xml", e))?;
+        let original = String::from_utf8(guard.read_all()?)
+            .map_err(|e| GuestdError::parse("config.xml", e))?;
         let merged = merge(&original)?;
-        std::fs::create_dir_all(&self.backup_dir).map_err(|e| GuestdError::io(&self.backup_dir, e))?;
+        std::fs::create_dir_all(&self.backup_dir)
+            .map_err(|e| GuestdError::io(&self.backup_dir, e))?;
         let mut ms = self.clock.now().as_millis();
         let mut backup = self.backup_dir.join(backup_name(ms));
         while backup.exists() {
@@ -222,8 +237,12 @@ impl ConfigApplier {
     pub async fn apply(&self, req: &ConfigApply) -> Result<ConfigApplyResult, GuestdError> {
         req.validate()?;
         let sections = &req.sections;
-        self.apply_merge(&|doc| Ok(config_merge::merge_sections(doc, sections)?), &req.reloads, true)
-            .await
+        self.apply_merge(
+            &|doc| Ok(config_merge::merge_sections(doc, sections)?),
+            &req.reloads,
+            true,
+        )
+        .await
     }
 
     /// The apply workflow with a caller's merge function (validated
@@ -301,18 +320,39 @@ mod tests {
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o640)).expect("chmod");
         let backups = dir.path().join("backup");
         let mut al = Allowlist::default();
-        al.parse_file("unbound", "[restart]\ntype:script\n[status]\ntype:script_output\n");
+        al.parse_file(
+            "unbound",
+            "[restart]\ntype:script\n[status]\ntype:script_output\n",
+        );
         al.parse_file("filter", "[reload]\ntype:script\n");
         let runner = Arc::new(FakeRunner::new());
         let cc = Arc::new(Configctl::new(runner.clone(), BIN, dir.path(), al));
-        let applier = ConfigApplier::new(&cfg, &backups, 3, cc, Arc::new(FakeClock::at(1_765_600_000_123)));
-        Env { _dir: dir, cfg, backups, runner, applier }
+        let applier = ConfigApplier::new(
+            &cfg,
+            &backups,
+            3,
+            cc,
+            Arc::new(FakeClock::at(1_765_600_000_123)),
+        );
+        Env {
+            _dir: dir,
+            cfg,
+            backups,
+            runner,
+            applier,
+        }
     }
 
     fn req() -> ConfigApply {
         ConfigApply {
-            sections: vec![XmlSection { xpath: "unbound".into(), xml: "<unbound>\n  <enable>1</enable>\n</unbound>".into() }],
-            reloads: vec![ConfigctlAction::new("unbound", "restart", &[]), ConfigctlAction::new("filter", "reload", &[])],
+            sections: vec![XmlSection {
+                xpath: "unbound".into(),
+                xml: "<unbound>\n  <enable>1</enable>\n</unbound>".into(),
+            }],
+            reloads: vec![
+                ConfigctlAction::new("unbound", "restart", &[]),
+                ConfigctlAction::new("filter", "reload", &[]),
+            ],
         }
     }
 
@@ -321,21 +361,39 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let e = env();
         e.runner.on(&[BIN], CmdOutput::ok("OK"));
-        e.runner.on(&[BIN, "unbound", "status"], CmdOutput::ok("unbound is running"));
+        e.runner.on(
+            &[BIN, "unbound", "status"],
+            CmdOutput::ok("unbound is running"),
+        );
         let ino = std::fs::metadata(&e.cfg).expect("m").ino();
         let r = e.applier.apply(&req()).await.expect("apply");
-        assert_eq!(std::fs::metadata(&e.cfg).expect("m").ino(), ino, "written in place, not renamed");
+        assert_eq!(
+            std::fs::metadata(&e.cfg).expect("m").ino(),
+            ino,
+            "written in place, not renamed"
+        );
         assert!(r.applied && !r.rolled_back, "{r:?}");
         assert_eq!(r.reloads.len(), 2);
-        assert!(r.backup.ends_with("config-1765600000.1230.xml"), "{}", r.backup);
+        assert!(
+            r.backup.ends_with("config-1765600000.1230.xml"),
+            "{}",
+            r.backup
+        );
         assert_eq!(std::fs::read_to_string(&r.backup).expect("backup"), DOC);
         let now = std::fs::read_to_string(&e.cfg).expect("cfg");
         assert!(now.contains("<enable>1</enable>"));
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&e.cfg).expect("m").permissions().mode() & 0o777, 0o640);
+        assert_eq!(
+            std::fs::metadata(&e.cfg).expect("m").permissions().mode() & 0o777,
+            0o640
+        );
         assert_eq!(
             e.runner.call_lines(),
-            vec![format!("{BIN} unbound restart"), format!("{BIN} unbound status"), format!("{BIN} filter reload")]
+            vec![
+                format!("{BIN} unbound restart"),
+                format!("{BIN} unbound status"),
+                format!("{BIN} filter reload")
+            ]
         );
         // A second apply in the same millisecond gets a distinct backup.
         let r2 = e.applier.apply(&req()).await.expect("apply2");
@@ -347,16 +405,25 @@ mod tests {
         let e = env();
         let mut q = req();
         q.reloads.push(ConfigctlAction::new("ids", "restart", &[]));
-        assert!(matches!(e.applier.apply(&q).await, Err(GuestdError::ActionRefused(_))));
+        assert!(matches!(
+            e.applier.apply(&q).await,
+            Err(GuestdError::ActionRefused(_))
+        ));
         assert_eq!(std::fs::read_to_string(&e.cfg).expect("cfg"), DOC);
         assert!(!e.backups.exists());
         assert!(e.runner.calls().is_empty());
         let mut q = req();
         q.sections[0].xpath = "system/user".into();
-        assert!(matches!(e.applier.apply(&q).await, Err(GuestdError::Contract(_))));
+        assert!(matches!(
+            e.applier.apply(&q).await,
+            Err(GuestdError::Contract(_))
+        ));
         let mut q = req();
         q.sections[0].xml = "<dnsmasq/>".into();
-        assert!(matches!(e.applier.apply(&q).await, Err(GuestdError::Merge(_))));
+        assert!(matches!(
+            e.applier.apply(&q).await,
+            Err(GuestdError::Merge(_))
+        ));
         assert_eq!(std::fs::read_to_string(&e.cfg).expect("cfg"), DOC);
     }
 
@@ -364,7 +431,10 @@ mod tests {
     async fn rolls_back_on_reload_failure() {
         let e = env();
         e.runner.on(&[BIN], CmdOutput::ok("OK"));
-        e.runner.on(&[BIN, "unbound", "status"], CmdOutput::ok("unbound is not running"));
+        e.runner.on(
+            &[BIN, "unbound", "status"],
+            CmdOutput::ok("unbound is not running"),
+        );
         let r = e.applier.apply(&req()).await.expect("apply");
         assert!(!r.applied && r.rolled_back);
         assert_eq!(r.reloads.len(), 1, "stops at first failure");
@@ -387,7 +457,10 @@ mod tests {
             .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
             .collect();
         left.sort();
-        assert_eq!(left, vec!["config-4.0000.xml", "config-5.0000.xml", "other.xml"]);
+        assert_eq!(
+            left,
+            vec!["config-4.0000.xml", "config-5.0000.xml", "other.xml"]
+        );
         assert!(prune_backups(&dir.path().join("none"), 1).is_err());
         assert!(atomic_write(&dir.path().join("none/x"), b"x", 0o600).is_err());
         // A planted symlink at the target is replaced, never followed.
@@ -398,7 +471,12 @@ mod tests {
         atomic_write(&target, b"new", 0o640).expect("write");
         assert_eq!(std::fs::read_to_string(&victim).expect("r"), "keep");
         assert_eq!(std::fs::read_to_string(&target).expect("r"), "new");
-        assert!(!std::fs::symlink_metadata(&target).expect("m").file_type().is_symlink());
+        assert!(
+            !std::fs::symlink_metadata(&target)
+                .expect("m")
+                .file_type()
+                .is_symlink()
+        );
         assert!(format!("{:?}", env().applier).contains("config.xml"));
     }
 }

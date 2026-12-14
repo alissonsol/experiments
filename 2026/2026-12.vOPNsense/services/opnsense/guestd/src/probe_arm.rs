@@ -58,17 +58,27 @@ pub struct ProbeArming {
 
 impl std::fmt::Debug for ProbeArming {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProbeArming").field("path", &self.path).finish()
+        f.debug_struct("ProbeArming")
+            .field("path", &self.path)
+            .finish()
     }
 }
 
 impl ProbeArming {
     /// Creates the service, starting from an empty state (a restart
     /// disarms every probe; the controller re-arms on demand).
-    pub fn new(path: &Path, tables: Arc<PfTables>, host: Arc<dyn HostOps>, clock: Arc<dyn Clock>) -> ProbeArming {
+    pub fn new(
+        path: &Path,
+        tables: Arc<PfTables>,
+        host: Arc<dyn HostOps>,
+        clock: Arc<dyn Clock>,
+    ) -> ProbeArming {
         ProbeArming {
             path: path.to_path_buf(),
-            state: tokio::sync::Mutex::new(ArmState { version: ARM_FILE_VERSION, arms: Vec::new() }),
+            state: tokio::sync::Mutex::new(ArmState {
+                version: ARM_FILE_VERSION,
+                arms: Vec::new(),
+            }),
             tables,
             host,
             clock,
@@ -76,17 +86,24 @@ impl ProbeArming {
     }
 
     async fn publish(&self, state: &ArmState) -> Result<(), GuestdError> {
-        let json = serde_json::to_vec_pretty(state).map_err(|e| GuestdError::parse("arm state", e))?;
+        let json =
+            serde_json::to_vec_pretty(state).map_err(|e| GuestdError::parse("arm state", e))?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| GuestdError::io(dir, e))?;
         }
         atomic_write(&self.path, &json, 0o640)?;
         // Without the group, icapd cannot read the file and every probe
         // would fail as not_armed; surface that at arm time instead.
-        self.host.chown(&self.path, None, Some(ICAPD_GROUP)).map_err(|e| {
-            GuestdError::Unavailable(format!("probe arm file not readable by vop-icapd ({ICAPD_GROUP}): {e}"))
-        })?;
-        self.tables.set_transient(PROBE_TABLE, &table_entries(state)).await
+        self.host
+            .chown(&self.path, None, Some(ICAPD_GROUP))
+            .map_err(|e| {
+                GuestdError::Unavailable(format!(
+                    "probe arm file not readable by vop-icapd ({ICAPD_GROUP}): {e}"
+                ))
+            })?;
+        self.tables
+            .set_transient(PROBE_TABLE, &table_entries(state))
+            .await
     }
 
     /// Arms a probe.
@@ -98,7 +115,10 @@ impl ProbeArming {
         let entry = st.arm(req, now);
         self.publish(&st).await?;
         tracing::info!(clients = entry.client_addrs.len(), expires_at = %entry.expires_at, "enrollment probe armed");
-        Ok(ProbeArmed { expires_at: entry.expires_at, table_entries: table_entries(&st).len() })
+        Ok(ProbeArmed {
+            expires_at: entry.expires_at,
+            table_entries: table_entries(&st).len(),
+        })
     }
 
     /// Clears every arm at start so the file and table are consistent.
@@ -146,17 +166,30 @@ mod tests {
     #[test]
     fn state_machine() {
         let mut s = ArmState::default();
-        let e = s.arm(&arm_req(&["192.168.1.10", "fd00::10", "192.168.1.10"], NONCE, 900), UtcTimestamp(0));
+        let e = s.arm(
+            &arm_req(&["192.168.1.10", "fd00::10", "192.168.1.10"], NONCE, 900),
+            UtcTimestamp(0),
+        );
         assert_eq!(e.client_addrs.len(), 2);
         assert_eq!(e.expires_at, UtcTimestamp(900_000));
         let other = "fedcba9876543210fedcba9876543210";
-        s.arm(&arm_req(&["192.168.1.10", "192.168.1.20"], other, 60), UtcTimestamp(1000));
+        s.arm(
+            &arm_req(&["192.168.1.10", "192.168.1.20"], other, 60),
+            UtcTimestamp(1000),
+        );
         assert_eq!(s.arms.len(), 2);
-        assert_eq!(s.arms[0].client_addrs, vec!["fd00::10".parse::<IpAddr>().expect("ip")]);
+        assert_eq!(
+            s.arms[0].client_addrs,
+            vec!["fd00::10".parse::<IpAddr>().expect("ip")]
+        );
         assert_eq!(table_entries(&s).len(), 3);
         assert_eq!(PROBE_TABLE, "vop_probe_clients");
         let ip: IpAddr = "192.168.1.10".parse().expect("ip");
-        assert_eq!(s.active_for(ip, UtcTimestamp(2000)).map(|a| a.nonce.as_str()), Some(other));
+        assert_eq!(
+            s.active_for(ip, UtcTimestamp(2000))
+                .map(|a| a.nonce.as_str()),
+            Some(other)
+        );
         assert!(s.active_for(ip, UtcTimestamp(61_000)).is_none());
         assert!(!s.expire(UtcTimestamp(10_000)));
         assert!(s.expire(UtcTimestamp(61_000)));
@@ -171,7 +204,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let runner = Arc::new(FakeRunner::new());
         runner.on(&["/sbin/pfctl"], CmdOutput::ok(""));
-        let cc = Arc::new(Configctl::new(runner.clone(), "/usr/local/sbin/configctl", dir.path(), Allowlist::default()));
+        let cc = Arc::new(Configctl::new(
+            runner.clone(),
+            "/usr/local/sbin/configctl",
+            dir.path(),
+            Allowlist::default(),
+        ));
         let clock = Arc::new(FakeClock::at(1_000_000));
         let host = Arc::new(FakeHost::default());
         let tables = Arc::new(PfTables::new(
@@ -183,28 +221,56 @@ mod tests {
             host.clone(),
             clock.clone(),
         ));
-        let p = ProbeArming::new(&dir.path().join("run/probe-arm.json"), tables.clone(), host.clone(), clock.clone());
+        let p = ProbeArming::new(
+            &dir.path().join("run/probe-arm.json"),
+            tables.clone(),
+            host.clone(),
+            clock.clone(),
+        );
         p.reset().await.expect("reset");
-        let r = p.arm(&arm_req(&["192.168.1.10"], NONCE, 60)).await.expect("arm");
+        let r = p
+            .arm(&arm_req(&["192.168.1.10"], NONCE, 60))
+            .await
+            .expect("arm");
         assert_eq!(r.table_entries, 1);
         assert_eq!(r.expires_at, UtcTimestamp(1_060_000));
-        let file: ArmState = serde_json::from_slice(&std::fs::read(dir.path().join("run/probe-arm.json")).expect("r")).expect("json");
+        let file: ArmState = serde_json::from_slice(
+            &std::fs::read(dir.path().join("run/probe-arm.json")).expect("r"),
+        )
+        .expect("json");
         assert_eq!(file.arms[0].nonce, NONCE);
-        let last = runner.calls().into_iter().rev().find(|c| c.args.contains(&"replace".to_owned())).expect("replace");
+        let last = runner
+            .calls()
+            .into_iter()
+            .rev()
+            .find(|c| c.args.contains(&"replace".to_owned()))
+            .expect("replace");
         assert!(last.args.contains(&PROBE_TABLE.to_owned()));
         assert_eq!(last.stdin.as_deref(), Some(&b"192.168.1.10\n"[..]));
         assert!(!p.expire_tick().await.expect("tick"));
         clock.advance_secs(61);
         assert!(p.expire_tick().await.expect("tick"));
         assert!(p.state().await.arms.is_empty());
-        let last = runner.calls().into_iter().rev().find(|c| c.args.contains(&"replace".to_owned())).expect("replace");
+        let last = runner
+            .calls()
+            .into_iter()
+            .rev()
+            .find(|c| c.args.contains(&"replace".to_owned()))
+            .expect("replace");
         assert_eq!(last.stdin.as_deref(), Some(&b""[..]));
         assert!(p.arm(&arm_req(&[], NONCE, 60)).await.is_err());
-        assert!(host.chowns().iter().any(|c| c.2.as_deref() == Some("vopicap")));
+        assert!(
+            host.chowns()
+                .iter()
+                .any(|c| c.2.as_deref() == Some("vopicap"))
+        );
         assert!(format!("{p:?}").contains("probe-arm"));
         assert_eq!(tables.known(PROBE_TABLE).await, Some(vec![]));
         host.forget_principal(ICAPD_GROUP);
-        let e = p.arm(&arm_req(&["192.168.1.11"], NONCE, 60)).await.expect_err("no group");
+        let e = p
+            .arm(&arm_req(&["192.168.1.11"], NONCE, 60))
+            .await
+            .expect_err("no group");
         assert!(e.to_string().contains(ICAPD_GROUP), "{e}");
     }
 }

@@ -173,8 +173,16 @@ impl CmdOutput {
 
     /// First line of stderr, else of stdout, for error details.
     pub fn detail(&self) -> String {
-        let pick = if self.stderr.trim().is_empty() { &self.stdout } else { &self.stderr };
-        pick.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_owned()
+        let pick = if self.stderr.trim().is_empty() {
+            &self.stdout
+        } else {
+            &self.stderr
+        };
+        pick.lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_owned()
     }
 }
 

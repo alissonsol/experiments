@@ -131,7 +131,10 @@ pub fn render_index(files: &[FileMeta]) -> String {
     let mut items = String::new();
     for f in files {
         let n = html_escape(&f.name);
-        items.push_str(&format!("      <li><a href=\"{n}\" download>{n}</a> ({})</li>\n", human_size(f.size)));
+        items.push_str(&format!(
+            "      <li><a href=\"{n}\" download>{n}</a> ({})</li>\n",
+            human_size(f.size)
+        ));
     }
     if items.is_empty() {
         items.push_str("      <li>No enrollment package is published.</li>\n");
@@ -166,7 +169,13 @@ pub fn render_index(files: &[FileMeta]) -> String {
 
 /// Content type by extension.
 pub fn content_type(name: &str) -> &'static str {
-    match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+    match name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "zip" => "application/zip",
         "crt" => "application/x-x509-ca-cert",
         "cer" => "application/pkix-cert",
@@ -179,7 +188,11 @@ pub fn content_type(name: &str) -> &'static str {
 /// True if the file is served as an attachment.
 pub fn is_attachment(name: &str) -> bool {
     matches!(
-        name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(),
+        name.rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
         "ps1" | "crt" | "cer" | "zip"
     )
 }
@@ -236,10 +249,16 @@ pub fn check_network(n: &EnrollPageNetwork, port: u16, mgmt: SocketAddr) -> Resu
         return Err(format!("network {}: gateway {gw} is {what}", n.name));
     }
     if port == mgmt.port() {
-        return Err(format!("network {}: port {port} is the management API port", n.name));
+        return Err(format!(
+            "network {}: port {port} is the management API port",
+            n.name
+        ));
     }
     if !crate::health::valid_ifname(&n.interface) {
-        return Err(format!("network {}: interface {:?} is not an interface name", n.name, n.interface));
+        return Err(format!(
+            "network {}: interface {:?} is not an interface name",
+            n.name, n.interface
+        ));
     }
     Ok(())
 }
@@ -270,14 +289,19 @@ pub struct IfaceCheck {
 
 impl std::fmt::Debug for IfaceCheck {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IfaceCheck").field("ifconfig", &self.ifconfig).finish()
+        f.debug_struct("IfaceCheck")
+            .field("ifconfig", &self.ifconfig)
+            .finish()
     }
 }
 
 impl IfaceCheck {
     /// Uses `ifconfig` (fixed argv `ifconfig <iface>`) through `runner`.
     pub fn new(runner: Arc<dyn CommandRunner>, ifconfig: &str) -> IfaceCheck {
-        IfaceCheck { runner, ifconfig: ifconfig.to_owned() }
+        IfaceCheck {
+            runner,
+            ifconfig: ifconfig.to_owned(),
+        }
     }
 
     /// `Ok` when `gateway` is an address of `iface`.
@@ -308,13 +332,19 @@ struct ListenerCtx {
 
 fn base_headers(resp: &mut Response) {
     let h = resp.headers_mut();
-    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
     );
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
 }
 
 fn read_confined(www: &Path, name: &str) -> Option<Vec<u8>> {
@@ -334,7 +364,8 @@ async fn handle(
 ) -> Response {
     let mut resp = if method != Method::GET && method != Method::HEAD {
         let mut r = (StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n").into_response();
-        r.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        r.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
         r
     } else {
         let st = ctx.state.read().await;
@@ -344,13 +375,17 @@ async fn handle(
             match resolve(uri.path(), &st.files) {
                 Target::Redirect => {
                     let mut r = StatusCode::MOVED_PERMANENTLY.into_response();
-                    r.headers_mut().insert(header::LOCATION, HeaderValue::from_static(PREFIX));
+                    r.headers_mut()
+                        .insert(header::LOCATION, HeaderValue::from_static(PREFIX));
                     r
                 }
                 Target::Index => {
                     let body = render_index(&st.files);
                     let mut r = (StatusCode::OK, body).into_response();
-                    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+                    r.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    );
                     r
                 }
                 Target::NotFound => (StatusCode::NOT_FOUND, "not found\n").into_response(),
@@ -366,16 +401,22 @@ async fn handle(
                             size: if method == Method::HEAD { 0 } else { size },
                         };
                         if method == Method::GET
-                            && let Err(e) = ctx.log.append(&ev) {
-                                tracing::warn!(error = %e, "cannot log enrollment download");
-                            }
+                            && let Err(e) = ctx.log.append(&ev)
+                        {
+                            tracing::warn!(error = %e, "cannot log enrollment download");
+                        }
                         let mut r = (StatusCode::OK, bytes).into_response();
                         let h = r.headers_mut();
-                        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&name)));
+                        h.insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static(content_type(&name)),
+                        );
                         if is_attachment(&name)
-                            && let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
-                                h.insert(header::CONTENT_DISPOSITION, v);
-                            }
+                            && let Ok(v) =
+                                HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+                        {
+                            h.insert(header::CONTENT_DISPOSITION, v);
+                        }
                         r
                     }
                 },
@@ -406,7 +447,9 @@ pub struct EnrollPage {
 
 impl std::fmt::Debug for EnrollPage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EnrollPage").field("www", &self.www).finish()
+        f.debug_struct("EnrollPage")
+            .field("www", &self.www)
+            .finish()
     }
 }
 
@@ -414,7 +457,13 @@ impl EnrollPage {
     /// Creates the service (nothing is served until [`EnrollPage::restore`]
     /// or [`EnrollPage::update`]). `mgmt` is the management API listener
     /// (`[server] listen`), which the page must never share.
-    pub fn new(www: &Path, state_path: &Path, log: NdjsonLog, clock: Arc<dyn Clock>, mgmt: SocketAddr) -> EnrollPage {
+    pub fn new(
+        www: &Path,
+        state_path: &Path,
+        log: NdjsonLog,
+        clock: Arc<dyn Clock>,
+        mgmt: SocketAddr,
+    ) -> EnrollPage {
         EnrollPage {
             www: www.to_path_buf(),
             state_path: state_path.to_path_buf(),
@@ -438,7 +487,11 @@ impl EnrollPage {
         use sha2::{Digest, Sha256};
         use std::os::unix::fs::PermissionsExt;
         let parent = self.www.parent().unwrap_or(Path::new("/"));
-        let base = self.www.file_name().and_then(|n| n.to_str()).unwrap_or("enroll");
+        let base = self
+            .www
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("enroll");
         let staging = parent.join(format!(".{base}.new"));
         let old = parent.join(format!(".{base}.old"));
         let io = |p: &Path, e: std::io::Error| GuestdError::io(p, e);
@@ -452,12 +505,18 @@ impl EnrollPage {
         for (name, bytes) in files {
             let p = staging.join(name);
             std::fs::write(&p, bytes).map_err(|e| io(&p, e))?;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).map_err(|e| io(&p, e))?;
-            metas.push(FileMeta { name: name.clone(), size: bytes.len() as u64, sha256: hex::encode(Sha256::digest(bytes)) });
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| io(&p, e))?;
+            metas.push(FileMeta {
+                name: name.clone(),
+                size: bytes.len() as u64,
+                sha256: hex::encode(Sha256::digest(bytes)),
+            });
         }
         let index = staging.join("index.html");
         std::fs::write(&index, render_index(&metas)).map_err(|e| io(&index, e))?;
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).map_err(|e| io(&staging, e))?;
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| io(&staging, e))?;
         if self.www.exists() {
             std::fs::rename(&self.www, &old).map_err(|e| io(&self.www, e))?;
         }
@@ -472,7 +531,8 @@ impl EnrollPage {
         if let Some(d) = self.state_path.parent() {
             std::fs::create_dir_all(d).map_err(|e| GuestdError::io(d, e))?;
         }
-        let json = serde_json::to_vec_pretty(st).map_err(|e| GuestdError::parse("enroll state", e))?;
+        let json =
+            serde_json::to_vec_pretty(st).map_err(|e| GuestdError::parse("enroll state", e))?;
         atomic_write(&self.state_path, &json, 0o600)
     }
 
@@ -485,7 +545,10 @@ impl EnrollPage {
     }
 
     /// Binds one listener per address (network name per address).
-    pub async fn start_listeners(&self, addrs: &[(SocketAddr, String)]) -> (Vec<String>, Vec<String>) {
+    pub async fn start_listeners(
+        &self,
+        addrs: &[(SocketAddr, String)],
+    ) -> (Vec<String>, Vec<String>) {
         self.stop_listeners().await;
         let mut ok = Vec::new();
         let mut errors = Vec::new();
@@ -509,17 +572,24 @@ impl EnrollPage {
             let app = axum::Router::new().fallback(handle).with_state(ctx);
             let (tx, mut rx) = watch::channel(false);
             let task = tokio::spawn(async move {
-                let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-                    .with_graceful_shutdown(async move {
-                        let _ = rx.wait_for(|s| *s).await;
-                    });
+                let serve = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = rx.wait_for(|s| *s).await;
+                });
                 if let Err(e) = serve.await {
                     tracing::warn!(error = %e, "enrollment page listener failed");
                 }
             });
             tracing::info!(addr = %bound, network = %network, "enrollment page listening");
             ok.push(bound.to_string());
-            ls.push(Listener { addr: bound, stop: tx, task });
+            ls.push(Listener {
+                addr: bound,
+                stop: tx,
+                task,
+            });
         }
         (ok, errors)
     }
@@ -539,7 +609,10 @@ impl EnrollPage {
             if res.is_ok()
                 && let Some(c) = &self.iface_check
             {
-                res = c.verify(&n.interface, n.gateway).await.map_err(|e| format!("network {}: {e}", n.name));
+                res = c
+                    .verify(&n.interface, n.gateway)
+                    .await
+                    .map_err(|e| format!("network {}: {e}", n.name));
             }
             match res {
                 Ok(()) => addrs.push((SocketAddr::new(n.gateway, st.port), n.name.clone())),
@@ -556,7 +629,11 @@ impl EnrollPage {
         self.persist(&st)?;
         let files = st.files.iter().map(|f| f.name.clone()).collect();
         let (enabled, disable_at) = (st.enabled, st.disable_at);
-        let (addrs, mut errors) = if st.enabled { self.bind_addrs(&st).await } else { (Vec::new(), Vec::new()) };
+        let (addrs, mut errors) = if st.enabled {
+            self.bind_addrs(&st).await
+        } else {
+            (Vec::new(), Vec::new())
+        };
         *self.state.write().await = st;
         let listening = if enabled {
             let (ok, errs) = self.start_listeners(&addrs).await;
@@ -566,7 +643,13 @@ impl EnrollPage {
             self.stop_listeners().await;
             Vec::new()
         };
-        Ok(EnrollPageStatus { enabled, listening, files, disable_at, errors })
+        Ok(EnrollPageStatus {
+            enabled,
+            listening,
+            files,
+            disable_at,
+            errors,
+        })
     }
 
     /// `PUT /v1/enroll-page`.
@@ -576,7 +659,9 @@ impl EnrollPage {
             check_network(n, u.port, self.mgmt).map_err(GuestdError::BadRequest)?;
         }
         if u.files.iter().any(|f| f.name == "index.html") {
-            return Err(GuestdError::BadRequest("index.html is generated by guestd".into()));
+            return Err(GuestdError::BadRequest(
+                "index.html is generated by guestd".into(),
+            ));
         }
         let mut decoded = Vec::with_capacity(u.files.len());
         for f in &u.files {
@@ -597,12 +682,18 @@ impl EnrollPage {
     /// Restores the persisted state at start.
     pub async fn restore(&self) -> Result<EnrollPageStatus, GuestdError> {
         let st: EnrollPageState = match std::fs::read(&self.state_path) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| GuestdError::parse("enroll state", e))?,
+            Ok(b) => {
+                serde_json::from_slice(&b).map_err(|e| GuestdError::parse("enroll state", e))?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => EnrollPageState::default(),
             Err(e) => return Err(GuestdError::io(&self.state_path, e)),
         };
         let expired = st.disable_at.is_some_and(|t| t <= self.clock.now());
-        self.activate(EnrollPageState { enabled: st.enabled && !expired, ..st }).await
+        self.activate(EnrollPageState {
+            enabled: st.enabled && !expired,
+            ..st
+        })
+        .await
     }
 
     /// Automatic switch-off; returns true if the page was disabled now.
@@ -612,7 +703,11 @@ impl EnrollPage {
             return Ok(false);
         }
         tracing::info!("enrollment page switched off automatically");
-        self.activate(EnrollPageState { enabled: false, ..st }).await?;
+        self.activate(EnrollPageState {
+            enabled: false,
+            ..st
+        })
+        .await?;
         Ok(true)
     }
 
@@ -633,12 +728,27 @@ mod tests {
     #[test]
     fn index_is_golden_and_has_no_hash() {
         let files = vec![
-            FileMeta { name: "vOPNsense-enrollment-1-ab12cd34.zip".into(), size: 18_234, sha256: "f".repeat(64) },
-            FileMeta { name: "Install-vOPNsenseCA.ps1".into(), size: 912, sha256: "e".repeat(64) },
-            FileMeta { name: "vOPNsense-CA-1.crt".into(), size: 2 * 1024 * 1024, sha256: "d".repeat(64) },
+            FileMeta {
+                name: "vOPNsense-enrollment-1-ab12cd34.zip".into(),
+                size: 18_234,
+                sha256: "f".repeat(64),
+            },
+            FileMeta {
+                name: "Install-vOPNsenseCA.ps1".into(),
+                size: 912,
+                sha256: "e".repeat(64),
+            },
+            FileMeta {
+                name: "vOPNsense-CA-1.crt".into(),
+                size: 2 * 1024 * 1024,
+                sha256: "d".repeat(64),
+            },
         ];
         let html = render_index(&files);
-        let golden = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/enroll-index.html");
+        let golden = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/testdata/enroll-index.html"
+        );
         if std::env::var_os("VOP_UPDATE_GOLDEN").is_some() {
             std::fs::write(golden, &html).expect("write golden");
         }
@@ -654,13 +764,23 @@ mod tests {
 
     #[test]
     fn resolution_and_types() {
-        let m = vec![FileMeta { name: "a.zip".into(), size: 1, sha256: String::new() }];
+        let m = vec![FileMeta {
+            name: "a.zip".into(),
+            size: 1,
+            sha256: String::new(),
+        }];
         assert_eq!(resolve("/", &m), Target::Redirect);
         assert_eq!(resolve("/enroll", &m), Target::Redirect);
         assert_eq!(resolve("/enroll/", &m), Target::Index);
         assert_eq!(resolve("/enroll/index.html", &m), Target::Index);
         assert_eq!(resolve("/enroll/a.zip", &m), Target::File("a.zip".into()));
-        for bad in ["/enroll/../etc/passwd", "/enroll/b.zip", "/a.zip", "/enroll/a.zip/", "/enroll/%2e%2e/x"] {
+        for bad in [
+            "/enroll/../etc/passwd",
+            "/enroll/b.zip",
+            "/a.zip",
+            "/enroll/a.zip/",
+            "/enroll/%2e%2e/x",
+        ] {
             assert_eq!(resolve(bad, &m), Target::NotFound, "{bad}");
         }
         assert_eq!(content_type("x.ZIP"), "application/zip");
@@ -675,7 +795,11 @@ mod tests {
     const MGMT: &str = "10.255.255.2:8443";
 
     fn net(gw: &str) -> EnrollPageNetwork {
-        EnrollPageNetwork { name: "LAN".into(), interface: "vtnet1".into(), gateway: gw.parse().expect("ip") }
+        EnrollPageNetwork {
+            name: "LAN".into(),
+            interface: "vtnet1".into(),
+            gateway: gw.parse().expect("ip"),
+        }
     }
 
     #[test]
@@ -698,7 +822,11 @@ mod tests {
             let e = check_network(&net(gw), 8089, mgmt).expect_err(gw);
             assert!(e.contains(what), "{gw}: {e}");
         }
-        assert!(check_network(&net("192.168.1.1"), 8443, mgmt).expect_err("port").contains("management API port"));
+        assert!(
+            check_network(&net("192.168.1.1"), 8443, mgmt)
+                .expect_err("port")
+                .contains("management API port")
+        );
         let mut n = net("192.168.1.1");
         n.interface = "vtnet1;reboot".into();
         assert!(check_network(&n, 8089, mgmt).is_err());
@@ -717,7 +845,10 @@ mod tests {
         for gw in ["0.0.0.0", "::", "10.255.255.2", "127.0.0.1"] {
             let mut u = update(true, None);
             u.networks = vec![net(gw)];
-            assert!(matches!(page.update(&u).await, Err(GuestdError::BadRequest(_))), "{gw}");
+            assert!(
+                matches!(page.update(&u).await, Err(GuestdError::BadRequest(_))),
+                "{gw}"
+            );
         }
         assert!(page.listening().await.is_empty());
         assert!(!dir.path().join("state.json").exists(), "nothing persisted");
@@ -736,14 +867,40 @@ mod tests {
     #[tokio::test]
     async fn iface_check_gates_binding() {
         let runner = Arc::new(FakeRunner::new());
-        runner.on(&["/sbin/ifconfig", "vtnet1"], CmdOutput::ok("vtnet1: flags=8863<UP>\n\tinet 192.0.2.1 netmask 0xffffff00\n"));
-        runner.on(&["/sbin/ifconfig", "vtnet3"], CmdOutput::failed(1, "ifconfig: interface vtnet3 does not exist"));
+        runner.on(
+            &["/sbin/ifconfig", "vtnet1"],
+            CmdOutput::ok("vtnet1: flags=8863<UP>\n\tinet 192.0.2.1 netmask 0xffffff00\n"),
+        );
+        runner.on(
+            &["/sbin/ifconfig", "vtnet3"],
+            CmdOutput::failed(1, "ifconfig: interface vtnet3 does not exist"),
+        );
         let check = IfaceCheck::new(runner.clone(), "/sbin/ifconfig");
         assert!(format!("{check:?}").contains("ifconfig"));
-        check.verify("vtnet1", "192.0.2.1".parse().expect("ip")).await.expect("assigned");
-        assert!(check.verify("vtnet1", "192.0.2.9".parse().expect("ip")).await.expect_err("other").contains("not assigned"));
-        assert!(check.verify("vtnet3", "192.0.2.1".parse().expect("ip")).await.expect_err("missing").contains("does not exist"));
-        assert!(check.verify("a b", "192.0.2.1".parse().expect("ip")).await.is_err());
+        check
+            .verify("vtnet1", "192.0.2.1".parse().expect("ip"))
+            .await
+            .expect("assigned");
+        assert!(
+            check
+                .verify("vtnet1", "192.0.2.9".parse().expect("ip"))
+                .await
+                .expect_err("other")
+                .contains("not assigned")
+        );
+        assert!(
+            check
+                .verify("vtnet3", "192.0.2.1".parse().expect("ip"))
+                .await
+                .expect_err("missing")
+                .contains("does not exist")
+        );
+        assert!(
+            check
+                .verify("a b", "192.0.2.1".parse().expect("ip"))
+                .await
+                .is_err()
+        );
 
         let dir = tempfile::tempdir().expect("tmp");
         let page = EnrollPage::new(
@@ -755,18 +912,33 @@ mod tests {
         )
         .with_iface_check(check);
         let mut u = update(true, None);
-        u.networks = vec![net("192.0.2.9"), EnrollPageNetwork { interface: "vtnet3".into(), ..net("192.0.2.1") }];
+        u.networks = vec![
+            net("192.0.2.9"),
+            EnrollPageNetwork {
+                interface: "vtnet3".into(),
+                ..net("192.0.2.1")
+            },
+        ];
         let st = page.update(&u).await.expect("update");
         assert!(st.listening.is_empty());
         assert_eq!(st.errors.len(), 2, "{:?}", st.errors);
         assert!(st.errors[0].contains("not assigned"));
         // A tampered persisted state is filtered the same way on restore.
         let mut persisted: EnrollPageState =
-            serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).expect("r")).expect("json");
+            serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).expect("r"))
+                .expect("json");
         persisted.networks = vec![net("0.0.0.0")];
-        std::fs::write(dir.path().join("state.json"), serde_json::to_vec(&persisted).expect("j")).expect("w");
+        std::fs::write(
+            dir.path().join("state.json"),
+            serde_json::to_vec(&persisted).expect("j"),
+        )
+        .expect("w");
         let st = page.restore().await.expect("restore");
-        assert!(st.listening.is_empty() && st.errors[0].contains("unspecified"), "{:?}", st.errors);
+        assert!(
+            st.listening.is_empty() && st.errors[0].contains("unspecified"),
+            "{:?}",
+            st.errors
+        );
     }
 
     async fn http(addr: SocketAddr, req: &str) -> String {
@@ -780,10 +952,17 @@ mod tests {
     fn update(enabled: bool, disable_at: Option<UtcTimestamp>) -> EnrollPageUpdate {
         EnrollPageUpdate {
             enabled,
-            networks: vec![EnrollPageNetwork { name: "LAN".into(), interface: "vtnet1".into(), gateway: "192.0.2.1".parse::<IpAddr>().expect("ip") }],
+            networks: vec![EnrollPageNetwork {
+                name: "LAN".into(),
+                interface: "vtnet1".into(),
+                gateway: "192.0.2.1".parse::<IpAddr>().expect("ip"),
+            }],
             port: 8089,
             files: vec![
-                EnrollPageFile::from_bytes("vOPNsense-CA-1.crt", b"-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n"),
+                EnrollPageFile::from_bytes(
+                    "vOPNsense-CA-1.crt",
+                    b"-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n",
+                ),
                 EnrollPageFile::from_bytes("INSTALL.md", b"# Install\n"),
             ],
             disable_at,
@@ -796,7 +975,13 @@ mod tests {
         let www = dir.path().join("www/enroll");
         let clock = Arc::new(FakeClock::at(1_000));
         let log = NdjsonLog::new(&dir.path().join("log/enroll.ndjson"));
-        let page = EnrollPage::new(&www, &dir.path().join("state/enroll.json"), log, clock.clone(), MGMT.parse().expect("a"));
+        let page = EnrollPage::new(
+            &www,
+            &dir.path().join("state/enroll.json"),
+            log,
+            clock.clone(),
+            MGMT.parse().expect("a"),
+        );
         // Content written, but listeners are bound on port 0 for the test.
         let mut u = update(true, Some(UtcTimestamp(100_000)));
         let st = page.update(&u).await;
@@ -804,36 +989,85 @@ mod tests {
         // content is in place.
         assert!(st.is_ok());
         assert!(www.join("index.html").exists() && www.join("INSTALL.md").exists());
-        let (bound, errors) = page.start_listeners(&[("127.0.0.1:0".parse().expect("a"), "LAN".into())]).await;
+        let (bound, errors) = page
+            .start_listeners(&[("127.0.0.1:0".parse().expect("a"), "LAN".into())])
+            .await;
         assert!(errors.is_empty());
         let addr: SocketAddr = bound[0].parse().expect("addr");
         assert_eq!(page.listening().await, vec![addr]);
 
-        let r = http(addr, "GET /enroll/vOPNsense-CA-1.crt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        let r = http(
+            addr,
+            "GET /enroll/vOPNsense-CA-1.crt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        assert!(r.to_ascii_lowercase().contains("content-disposition: attachment; filename=\"vopnsense-ca-1.crt\""));
-        assert!(r.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
+        assert!(
+            r.to_ascii_lowercase()
+                .contains("content-disposition: attachment; filename=\"vopnsense-ca-1.crt\"")
+        );
+        assert!(
+            r.to_ascii_lowercase()
+                .contains("x-content-type-options: nosniff")
+        );
         assert!(r.contains("BEGIN CERTIFICATE"));
-        let r = http(addr, "GET /enroll/INSTALL.md HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
-        assert!(r.starts_with("HTTP/1.1 200") && !r.to_ascii_lowercase().contains("content-disposition"));
-        let r = http(addr, "HEAD /enroll/INSTALL.md HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        let r = http(
+            addr,
+            "GET /enroll/INSTALL.md HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r.starts_with("HTTP/1.1 200")
+                && !r.to_ascii_lowercase().contains("content-disposition")
+        );
+        let r = http(
+            addr,
+            "HEAD /enroll/INSTALL.md HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(r.starts_with("HTTP/1.1 200"));
-        let r = http(addr, "GET /enroll/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        let r = http(
+            addr,
+            "GET /enroll/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(r.contains("vOPNsense client enrollment"));
-        let r = http(addr, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
-        assert!(r.starts_with("HTTP/1.1 301") && r.to_ascii_lowercase().contains("location: /enroll/"));
-        let r = http(addr, "GET /enroll/../state/enroll.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        let r = http(
+            addr,
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r.starts_with("HTTP/1.1 301") && r.to_ascii_lowercase().contains("location: /enroll/")
+        );
+        let r = http(
+            addr,
+            "GET /enroll/../state/enroll.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(r.starts_with("HTTP/1.1 404"), "{r}");
         let r = http(addr, "POST /enroll/INSTALL.md HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
         assert!(r.starts_with("HTTP/1.1 405"));
         // A file removed behind the manifest's back is not found.
         std::fs::remove_file(www.join("INSTALL.md")).expect("rm");
-        let r = http(addr, "GET /enroll/INSTALL.md HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        let r = http(
+            addr,
+            "GET /enroll/INSTALL.md HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(r.starts_with("HTTP/1.1 404"));
         let logged = std::fs::read_to_string(dir.path().join("log/enroll.ndjson")).expect("log");
-        let ev: DownloadEvent = serde_json::from_str(logged.lines().next().expect("line")).expect("json");
-        assert_eq!((ev.client.as_str(), ev.network.as_str(), ev.file.as_str()), ("127.0.0.1", "LAN", "vOPNsense-CA-1.crt"));
-        assert_eq!(logged.lines().count(), 2, "HEAD and failures are not downloads");
+        let ev: DownloadEvent =
+            serde_json::from_str(logged.lines().next().expect("line")).expect("json");
+        assert_eq!(
+            (ev.client.as_str(), ev.network.as_str(), ev.file.as_str()),
+            ("127.0.0.1", "LAN", "vOPNsense-CA-1.crt")
+        );
+        assert_eq!(
+            logged.lines().count(),
+            2,
+            "HEAD and failures are not downloads"
+        );
 
         // Auto switch-off.
         assert!(!page.tick().await.expect("tick"));
@@ -842,7 +1076,13 @@ mod tests {
         assert!(page.listening().await.is_empty());
         assert!(!page.state().await.enabled);
         // Restore keeps it off (expired) but restores the manifest.
-        let page2 = EnrollPage::new(&www, &dir.path().join("state/enroll.json"), NdjsonLog::new(&dir.path().join("l2")), clock.clone(), MGMT.parse().expect("a"));
+        let page2 = EnrollPage::new(
+            &www,
+            &dir.path().join("state/enroll.json"),
+            NdjsonLog::new(&dir.path().join("l2")),
+            clock.clone(),
+            MGMT.parse().expect("a"),
+        );
         let st = page2.restore().await.expect("restore");
         assert!(!st.enabled && st.files.len() == 2);
         // Disabled updates stop serving and reject generated names / keys.
@@ -850,16 +1090,33 @@ mod tests {
         u.networks.clear();
         assert!(!page.update(&u).await.expect("off").enabled);
         u.files.push(EnrollPageFile::from_bytes("index.html", b"x"));
-        assert!(matches!(page.update(&u).await, Err(GuestdError::BadRequest(_))));
+        assert!(matches!(
+            page.update(&u).await,
+            Err(GuestdError::BadRequest(_))
+        ));
         u.files.pop();
-        u.files.push(EnrollPageFile::from_bytes("k.pem", b"-----BEGIN PRIVATE KEY-----"));
-        assert!(matches!(page.update(&u).await, Err(GuestdError::Contract(_))));
+        u.files.push(EnrollPageFile::from_bytes(
+            "k.pem",
+            b"-----BEGIN PRIVATE KEY-----",
+        ));
+        assert!(matches!(
+            page.update(&u).await,
+            Err(GuestdError::Contract(_))
+        ));
         // A disabled page answers 404 even on a running listener.
-        let (bound, _) = page.start_listeners(&[("127.0.0.1:0".parse().expect("a"), "LAN".into())]).await;
-        let r = http(bound[0].parse().expect("a"), "GET /enroll/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        let (bound, _) = page
+            .start_listeners(&[("127.0.0.1:0".parse().expect("a"), "LAN".into())])
+            .await;
+        let r = http(
+            bound[0].parse().expect("a"),
+            "GET /enroll/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(r.starts_with("HTTP/1.1 404"));
         // Binding a foreign address fails and is reported.
-        let (_, errors) = page.start_listeners(&[("192.0.2.1:8089".parse().expect("a"), "X".into())]).await;
+        let (_, errors) = page
+            .start_listeners(&[("192.0.2.1:8089".parse().expect("a"), "X".into())])
+            .await;
         assert_eq!(errors.len(), 1);
         assert!(format!("{page:?}").contains("www"));
         // Corrupt state file.

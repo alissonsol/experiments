@@ -13,20 +13,24 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 use vop_contracts::guest::trust::encode_stored_pem;
 use vop_contracts::guest::{
-    ConfigExport, ConfigctlAction, GuestContentVersions, IdsRuleFiles, InspectionCaCert, InspectionCaKey,
-    InspectionTrustResult, InspectionTrustStatus, InspectionTrustUpdate,
+    ConfigExport, ConfigctlAction, GuestContentVersions, IdsRuleFiles, InspectionCaCert,
+    InspectionCaKey, InspectionTrustResult, InspectionTrustStatus, InspectionTrustUpdate,
 };
 use vop_guestd::sys::CmdOutput;
 use vop_guestd::sys::fake::{FakeClock, FakeHost, FakeIcapd, FakeRunner};
 use vop_guestd::{Deps, Guestd, GuestdConfig, server};
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/certs").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/certs")
+        .join(name)
 }
 
 fn certs(name: &str) -> Vec<rustls::pki_types::CertificateDer<'static>> {
     let pem = std::fs::read(fixture(name)).expect("read cert");
-    rustls_pemfile::certs(&mut pem.as_slice()).collect::<Result<_, _>>().expect("pem")
+    rustls_pemfile::certs(&mut pem.as_slice())
+        .collect::<Result<_, _>>()
+        .expect("pem")
 }
 
 fn connector(with_client_cert: bool) -> TlsConnector {
@@ -40,8 +44,11 @@ fn connector(with_client_cert: bool) -> TlsConnector {
         .with_root_certificates(roots);
     let cfg = if with_client_cert {
         let pem = std::fs::read(fixture("client.key")).expect("key");
-        let key = rustls_pemfile::private_key(&mut pem.as_slice()).expect("pem").expect("key present");
-        b.with_client_auth_cert(certs("client.pem"), key).expect("client auth")
+        let key = rustls_pemfile::private_key(&mut pem.as_slice())
+            .expect("pem")
+            .expect("key present");
+        b.with_client_auth_cert(certs("client.pem"), key)
+            .expect("client auth")
     } else {
         b.with_no_client_auth()
     };
@@ -70,7 +77,13 @@ fn config(root: &Path) -> GuestdConfig {
     c
 }
 
-async fn start(root: &Path) -> (std::net::SocketAddr, Arc<FakeRunner>, tokio::sync::watch::Sender<bool>) {
+async fn start(
+    root: &Path,
+) -> (
+    std::net::SocketAddr,
+    Arc<FakeRunner>,
+    tokio::sync::watch::Sender<bool>,
+) {
     for d in ["conf", "actions.d", "rules", "clamav", "squid"] {
         std::fs::create_dir_all(root.join(d)).expect("mk");
     }
@@ -79,13 +92,24 @@ async fn start(root: &Path) -> (std::net::SocketAddr, Arc<FakeRunner>, tokio::sy
         "<?xml version=\"1.0\"?>\n<opnsense>\n  <system>\n    <hostname>fw</hostname>\n  </system>\n</opnsense>\n",
     )
     .expect("w");
-    std::fs::write(root.join("actions.d/actions_proxy.conf"), "[reconfigure]\ntype:script\n").expect("w");
-    std::fs::write(root.join("rules/emerging-scan.rules"), "alert tcp any any -> any any (sid:2000001;)\n").expect("w");
+    std::fs::write(
+        root.join("actions.d/actions_proxy.conf"),
+        "[reconfigure]\ntype:script\n",
+    )
+    .expect("w");
+    std::fs::write(
+        root.join("rules/emerging-scan.rules"),
+        "alert tcp any any -> any any (sid:2000001;)\n",
+    )
+    .expect("w");
     std::fs::write(root.join("rules/version.txt"), "10915\n").expect("w");
     std::fs::write(root.join("clamav/daily.cld"), "db").expect("w");
     let runner = Arc::new(FakeRunner::new());
     runner.on(&["/usr/local/sbin/configctl"], CmdOutput::ok("OK"));
-    runner.on(&["/usr/local/bin/clamdscan", "--version"], CmdOutput::ok("ClamAV 1.4.1/27500/Mon Dec  9 09:35:43 2024\n"));
+    runner.on(
+        &["/usr/local/bin/clamdscan", "--version"],
+        CmdOutput::ok("ClamAV 1.4.1/27500/Mon Dec  9 09:35:43 2024\n"),
+    );
     let deps = Deps {
         runner: runner.clone(),
         clock: Arc::new(FakeClock::at(1_765_600_000_000)),
@@ -93,7 +117,12 @@ async fn start(root: &Path) -> (std::net::SocketAddr, Arc<FakeRunner>, tokio::sy
         icapd: Arc::new(FakeIcapd::default()),
     };
     let g = Guestd::new(config(root), deps);
-    let tls = server::tls_config(&fixture("ca.pem"), &fixture("server.pem"), &fixture("server.key")).expect("tls");
+    let tls = server::tls_config(
+        &fixture("ca.pem"),
+        &fixture("server.pem"),
+        &fixture("server.key"),
+    )
+    .expect("tls");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (tx, rx) = tokio::sync::watch::channel(false);
@@ -102,7 +131,12 @@ async fn start(root: &Path) -> (std::net::SocketAddr, Arc<FakeRunner>, tokio::sy
 }
 
 /// One HTTP/1.1 request over mTLS; returns (status, body).
-async fn call(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> std::io::Result<(u16, String)> {
+async fn call(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> std::io::Result<(u16, String)> {
     let tcp = TcpStream::connect(addr).await?;
     let name = rustls::pki_types::ServerName::try_from("127.0.0.1").expect("name");
     let mut tls = connector(true).connect(name, tcp).await?;
@@ -114,13 +148,23 @@ async fn call(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) 
     let mut out = Vec::new();
     tls.read_to_end(&mut out).await?;
     let text = String::from_utf8_lossy(&out).into_owned();
-    let status = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
     Ok((status, body))
 }
 
 fn pem(label: &str, content: &str) -> String {
-    format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", encode_stored_pem(content))
+    format!(
+        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+        encode_stored_pem(content)
+    )
 }
 
 #[tokio::test]
@@ -128,9 +172,14 @@ async fn trust_store_and_content_over_mtls() {
     let dir = tempfile::tempdir().expect("tmp");
     let (addr, runner, tx) = start(dir.path()).await;
 
-    let (s, b) = call(addr, "GET", "/v1/trust/inspection-ca", "").await.expect("get");
+    let (s, b) = call(addr, "GET", "/v1/trust/inspection-ca", "")
+        .await
+        .expect("get");
     assert_eq!(s, 200, "{b}");
-    assert_eq!(serde_json::from_str::<InspectionTrustStatus>(&b).expect("status"), InspectionTrustStatus::default());
+    assert_eq!(
+        serde_json::from_str::<InspectionTrustStatus>(&b).expect("status"),
+        InspectionTrustStatus::default()
+    );
 
     let gen2 = rcgen::generate_simple_self_signed(vec!["vop-ca-2.test".to_owned()]).expect("rcgen");
     let key2 = gen2.signing_key.serialize_pem();
@@ -139,37 +188,66 @@ async fn trust_store_and_content_over_mtls() {
             InspectionCaCert::new(1, pem("CERTIFICATE", "ca-gen-1")).expect("cert"),
             InspectionCaCert::new(2, gen2.cert.pem()).expect("cert"),
         ],
-        signing: Some(InspectionCaKey { generation: 2, key_pem: key2.clone() }),
+        signing: Some(InspectionCaKey {
+            generation: 2,
+            key_pem: key2.clone(),
+        }),
         reloads: vec![ConfigctlAction::new("proxy", "reconfigure", &[])],
     };
-    let (s, b) = call(addr, "PUT", "/v1/trust/inspection-ca", &serde_json::to_string(&install).expect("json"))
-        .await
-        .expect("put");
+    let (s, b) = call(
+        addr,
+        "PUT",
+        "/v1/trust/inspection-ca",
+        &serde_json::to_string(&install).expect("json"),
+    )
+    .await
+    .expect("put");
     assert_eq!(s, 200, "{b}");
     let r: InspectionTrustResult = serde_json::from_str(&b).expect("result");
     assert!(r.apply.applied && r.status.matches(&install), "{r:?}");
     assert_eq!(r.status.signing_refid(), Some("vopica2"));
-    assert!(runner.call_lines().contains(&"/usr/local/sbin/configctl proxy reconfigure".to_owned()));
+    assert!(
+        runner
+            .call_lines()
+            .contains(&"/usr/local/sbin/configctl proxy reconfigure".to_owned())
+    );
 
-    let (s, b) = call(addr, "GET", "/v1/config/export?include_ca_keys=true", "").await.expect("export");
+    let (s, b) = call(addr, "GET", "/v1/config/export?include_ca_keys=true", "")
+        .await
+        .expect("export");
     assert_eq!(s, 200, "{b}");
     let full: ConfigExport = serde_json::from_str(&b).expect("export");
     full.verify().expect("verify");
     assert!(full.xml.contains(&encode_stored_pem(&key2)));
-    let (s, b) = call(addr, "GET", "/v1/config/export", "").await.expect("export");
+    let (s, b) = call(addr, "GET", "/v1/config/export", "")
+        .await
+        .expect("export");
     assert_eq!(s, 200, "{b}");
     let safe: ConfigExport = serde_json::from_str(&b).expect("export");
-    assert!(!safe.xml.contains("<prv>") && safe.ca_keys_stripped == 1 && safe.xml.contains("vopica1"));
+    assert!(
+        !safe.xml.contains("<prv>") && safe.ca_keys_stripped == 1 && safe.xml.contains("vopica1")
+    );
 
     // Compromise: withdraw the key; it leaves config.xml and its backups.
     std::fs::write(dir.path().join("squid/ca.pem"), "derived").expect("w");
-    let withdraw = InspectionTrustUpdate { signing: None, ..install.clone() };
-    let (s, b) = call(addr, "PUT", "/v1/trust/inspection-ca", &serde_json::to_string(&withdraw).expect("json"))
-        .await
-        .expect("put");
+    let withdraw = InspectionTrustUpdate {
+        signing: None,
+        ..install.clone()
+    };
+    let (s, b) = call(
+        addr,
+        "PUT",
+        "/v1/trust/inspection-ca",
+        &serde_json::to_string(&withdraw).expect("json"),
+    )
+    .await
+    .expect("put");
     assert_eq!(s, 200, "{b}");
     let r: InspectionTrustResult = serde_json::from_str(&b).expect("result");
-    assert!(r.status.key_absent() && r.backups_scrubbed >= 1 && r.key_files_removed.len() == 1, "{r:?}");
+    assert!(
+        r.status.key_absent() && r.backups_scrubbed >= 1 && r.key_files_removed.len() == 1,
+        "{r:?}"
+    );
     assert!(!dir.path().join("squid/ca.pem").exists());
     for e in std::fs::read_dir(dir.path().join("conf/backup")).expect("backups") {
         let text = std::fs::read_to_string(e.expect("entry").path()).expect("read");
@@ -183,13 +261,18 @@ async fn trust_store_and_content_over_mtls() {
     assert_eq!(rules.version.label(), "10915");
     assert_eq!(rules.files.len(), 1);
 
-    let (s, b) = call(addr, "GET", "/v1/versions", "").await.expect("versions");
+    let (s, b) = call(addr, "GET", "/v1/versions", "")
+        .await
+        .expect("versions");
     assert_eq!(s, 200, "{b}");
     let v: GuestContentVersions = serde_json::from_str(&b).expect("versions");
     assert!(v.errors.is_empty(), "{:?}", v.errors);
     assert_eq!(v.ids_rules.expect("ids").version.as_deref(), Some("10915"));
     let av = v.av_signatures.expect("av");
-    assert_eq!((av.engine_version.as_str(), av.signature_version.as_deref()), ("1.4.1", Some("27500")));
+    assert_eq!(
+        (av.engine_version.as_str(), av.signature_version.as_deref()),
+        ("1.4.1", Some("27500"))
+    );
     assert!(av.freshclam_last_update.is_some());
 
     tx.send(true).expect("shutdown");

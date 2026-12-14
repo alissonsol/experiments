@@ -93,7 +93,11 @@ impl ItemsSpec {
 
     /// Container path below the root.
     pub fn container_path(&self) -> Vec<&'static str> {
-        self.wrapper_path.iter().chain(self.item_rel).copied().collect()
+        self.wrapper_path
+            .iter()
+            .chain(self.item_rel)
+            .copied()
+            .collect()
     }
 }
 
@@ -216,7 +220,10 @@ fn structure(msg: impl Into<String>) -> XmlError {
 fn parse_root(doc: &str) -> Result<Element, XmlError> {
     let root = xml_dom::parse_document(doc)?;
     if root.name != ROOT {
-        return Err(structure(format!("root element is <{}>, expected <{ROOT}>", root.name)));
+        return Err(structure(format!(
+            "root element is <{}>, expected <{ROOT}>",
+            root.name
+        )));
     }
     Ok(root)
 }
@@ -228,7 +235,11 @@ fn indent_unit(src: &str, parent: &Element) -> String {
         .children
         .first()
         .map(|c| xml_dom::line_indent(src, c.start))
-        .and_then(|ci| ci.strip_prefix(pi).filter(|u| !u.is_empty()).map(str::to_owned))
+        .and_then(|ci| {
+            ci.strip_prefix(pi)
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| DEFAULT_INDENT.to_owned())
 }
 
@@ -248,7 +259,11 @@ fn insert_end_edit(src: &str, parent: &Element, items: &[&str]) -> Edit {
         text.push('\n');
         text.push_str(&pi);
         text.push_str(&format!("</{}>", parent.name));
-        return Edit { start: parent.start, end: parent.end, text };
+        return Edit {
+            start: parent.start,
+            end: parent.end,
+            text,
+        };
     }
     let inner = &src[parent.inner_start..parent.inner_end];
     let trailing_start = parent.inner_start + inner.trim_end().len();
@@ -259,7 +274,11 @@ fn insert_end_edit(src: &str, parent: &Element, items: &[&str]) -> Edit {
             .iter()
             .map(|it| format!("{ci}{}\n", xml_dom::reindent(it, &ci)))
             .collect();
-        Edit { start: at, end: at, text }
+        Edit {
+            start: at,
+            end: at,
+            text,
+        }
     } else {
         let mut text: String = items
             .iter()
@@ -267,7 +286,11 @@ fn insert_end_edit(src: &str, parent: &Element, items: &[&str]) -> Edit {
             .collect();
         text.push('\n');
         text.push_str(&pi);
-        Edit { start: parent.inner_end, end: parent.inner_end, text }
+        Edit {
+            start: parent.inner_end,
+            end: parent.inner_end,
+            text,
+        }
     }
 }
 
@@ -286,7 +309,11 @@ fn insert_before_edit(src: &str, el: &Element, items: &[&str]) -> Edit {
     let mut text = block(items, indent);
     text.push('\n');
     text.push_str(indent);
-    Edit { start: el.start, end: el.start, text }
+    Edit {
+        start: el.start,
+        end: el.start,
+        text,
+    }
 }
 
 /// Edit removing `el` with its line break and indentation.
@@ -304,7 +331,11 @@ fn removal_edit(src: &str, el: &Element) -> Edit {
     } else {
         start = el.start;
     }
-    Edit { start, end: el.end, text: String::new() }
+    Edit {
+        start,
+        end: el.end,
+        text: String::new(),
+    }
 }
 
 /// Nested empty skeleton for `segs`, its first line at `indent`.
@@ -357,7 +388,12 @@ pub fn tombstone_key(section: &XmlSection) -> Result<Option<&str>, XmlError> {
         return Ok(None);
     };
     let body = section.xml.trim();
-    if body.strip_prefix('<').and_then(|b| b.strip_suffix("/>")).map(str::trim_end) != Some(key) {
+    if body
+        .strip_prefix('<')
+        .and_then(|b| b.strip_suffix("/>"))
+        .map(str::trim_end)
+        != Some(key)
+    {
         return Ok(None);
     }
     match key.strip_prefix("opt").and_then(|n| n.parse::<u32>().ok()) {
@@ -372,12 +408,17 @@ fn merge_tombstone(doc: String, key: &str) -> Result<(String, SectionAction), Xm
         return Ok((doc, SectionAction::AlreadyAbsent));
     };
     if ifaces.count_named(key) > 1 {
-        return Err(structure(format!("interfaces/{key} is ambiguous: several <{key}> elements")));
+        return Err(structure(format!(
+            "interfaces/{key} is ambiguous: several <{key}> elements"
+        )));
     }
     match ifaces.child(key) {
         Some(existing) => {
             let edit = removal_edit(&doc, existing);
-            Ok((xml_dom::apply_edits(&doc, vec![edit])?, SectionAction::Deleted))
+            Ok((
+                xml_dom::apply_edits(&doc, vec![edit])?,
+                SectionAction::Deleted,
+            ))
         }
         None => Ok((doc, SectionAction::AlreadyAbsent)),
     }
@@ -403,7 +444,10 @@ fn merge_replace(doc: String, section: &XmlSection) -> Result<(String, SectionAc
         .find_path(parent_path)
         .ok_or_else(|| structure(format!("parent of {} missing", section.xpath)))?;
     if parent.count_named(last) > 1 {
-        return Err(structure(format!("{} is ambiguous: several <{last}> elements", section.xpath)));
+        return Err(structure(format!(
+            "{} is ambiguous: several <{last}> elements",
+            section.xpath
+        )));
     }
     let (edit, action) = match parent.child(last) {
         Some(existing) => (
@@ -414,7 +458,10 @@ fn merge_replace(doc: String, section: &XmlSection) -> Result<(String, SectionAc
             },
             SectionAction::Replaced,
         ),
-        None => (insert_end_edit(&doc, parent, &[new_xml]), SectionAction::Inserted),
+        None => (
+            insert_end_edit(&doc, parent, &[new_xml]),
+            SectionAction::Inserted,
+        ),
     };
     Ok((xml_dom::apply_edits(&doc, vec![edit])?, action))
 }
@@ -428,7 +475,10 @@ struct Extracted<'a> {
 fn extract<'a>(spec: &ItemsSpec, xpath: &str, xml: &'a str) -> Result<Extracted<'a>, XmlError> {
     let frags = xml_dom::parse_fragment(xml)?;
     let raw = |e: &Element| &xml[e.start..e.end];
-    let mut out = Extracted { items: Vec::new(), settings: Vec::new() };
+    let mut out = Extracted {
+        items: Vec::new(),
+        settings: Vec::new(),
+    };
     let item_holder_name = spec.item_rel.first().copied().unwrap_or(spec.item);
     let check_key = |e: &Element| -> Result<String, XmlError> {
         let key = e.child_text(spec.key.field()).unwrap_or_default();
@@ -470,7 +520,10 @@ fn extract<'a>(spec: &ItemsSpec, xpath: &str, xml: &'a str) -> Result<Extracted<
                     }
                 } else if spec.settings_ok {
                     if out.settings.iter().any(|(n, _)| *n == c.name) {
-                        return Err(structure(format!("{xpath}: duplicate setting <{}>", c.name)));
+                        return Err(structure(format!(
+                            "{xpath}: duplicate setting <{}>",
+                            c.name
+                        )));
                     }
                     out.settings.push((c.name.clone(), raw(c)));
                 } else {
@@ -478,7 +531,11 @@ fn extract<'a>(spec: &ItemsSpec, xpath: &str, xml: &'a str) -> Result<Extracted<
                 }
             }
         }
-        items if spec.sequence_ok && !items.is_empty() && items.iter().all(|e| e.name == spec.item) => {
+        items
+            if spec.sequence_ok
+                && !items.is_empty()
+                && items.iter().all(|e| e.name == spec.item) =>
+        {
             for e in items {
                 push_item(e, &mut out)?;
             }
@@ -487,14 +544,22 @@ fn extract<'a>(spec: &ItemsSpec, xpath: &str, xml: &'a str) -> Result<Extracted<
             return Err(structure(format!(
                 "{xpath}: expected <{}> wrapper{}",
                 spec.wrapper_name(),
-                if spec.sequence_ok { format!(" or a sequence of <{}>", spec.item) } else { String::new() }
+                if spec.sequence_ok {
+                    format!(" or a sequence of <{}>", spec.item)
+                } else {
+                    String::new()
+                }
             )));
         }
     }
     Ok(out)
 }
 
-fn merge_items(doc: String, section: &XmlSection, spec: &ItemsSpec) -> Result<(String, SectionAction), XmlError> {
+fn merge_items(
+    doc: String,
+    section: &XmlSection,
+    spec: &ItemsSpec,
+) -> Result<(String, SectionAction), XmlError> {
     let ex = extract(spec, &section.xpath, section.xml.trim())?;
     let container_path = spec.container_path();
     let mut doc = ensure_path(doc, &container_path)?;
@@ -505,7 +570,10 @@ fn merge_items(doc: String, section: &XmlSection, spec: &ItemsSpec) -> Result<(S
             .find_path(spec.wrapper_path)
             .ok_or_else(|| structure("wrapper missing"))?;
         if wrapper.count_named(name) > 1 {
-            return Err(structure(format!("{}: setting <{name}> is ambiguous", section.xpath)));
+            return Err(structure(format!(
+                "{}: setting <{name}> is ambiguous",
+                section.xpath
+            )));
         }
         let edit = match (wrapper.child(name), wrapper.children.first()) {
             (Some(existing), _) => Edit {
@@ -572,7 +640,12 @@ pub const INSPECTION_CA_ITEMS: ItemsSpec = ItemsSpec {
 /// Replaces the items of `spec` that carry its key with `items` (raw
 /// elements, each keyed), keeping every other item; `label` names the set
 /// in errors and the change record.
-pub fn merge_root_items(original: &str, label: &str, spec: &ItemsSpec, items: &[String]) -> Result<MergeOutcome, XmlError> {
+pub fn merge_root_items(
+    original: &str,
+    label: &str,
+    spec: &ItemsSpec,
+    items: &[String],
+) -> Result<MergeOutcome, XmlError> {
     parse_root(original)?;
     let wrapper = spec.wrapper_name();
     let mut body = format!("<{wrapper}>");
@@ -581,10 +654,19 @@ pub fn merge_root_items(original: &str, label: &str, spec: &ItemsSpec, items: &[
         body.push_str(it.trim());
     }
     body.push_str(&format!("\n</{wrapper}>"));
-    let section = XmlSection { xpath: label.to_owned(), xml: body };
+    let section = XmlSection {
+        xpath: label.to_owned(),
+        xml: body,
+    };
     let (xml, action) = merge_items(original.to_owned(), &section, spec)?;
     parse_root(&xml)?;
-    Ok(MergeOutcome { xml, changes: vec![SectionChange { xpath: label.to_owned(), action }] })
+    Ok(MergeOutcome {
+        xml,
+        changes: vec![SectionChange {
+            xpath: label.to_owned(),
+            action,
+        }],
+    })
 }
 
 /// Which `<ca>` entries [`strip_ca_keys`] touches.
@@ -605,7 +687,10 @@ pub fn strip_ca_keys(doc: &str, scope: CaKeyScope) -> Result<(String, u32), XmlE
     let edits: Vec<Edit> = root
         .children_named(INSPECTION_CA_ITEMS.item)
         .filter(|ca| {
-            scope == CaKeyScope::All || ca.child_text(key.field()).is_some_and(|d| d.starts_with(key.prefix()))
+            scope == CaKeyScope::All
+                || ca
+                    .child_text(key.field())
+                    .is_some_and(|d| d.starts_with(key.prefix()))
         })
         .flat_map(|ca| ca.children_named("prv"))
         .map(|prv| removal_edit(doc, prv))
@@ -640,7 +725,10 @@ pub fn merge_sections(original: &str, sections: &[XmlSection]) -> Result<MergeOu
             (None, MergeMode::Items(spec)) => merge_items(doc, s, &spec)?,
         };
         doc = next;
-        changes.push(SectionChange { xpath: s.xpath.clone(), action });
+        changes.push(SectionChange {
+            xpath: s.xpath.clone(),
+            action,
+        });
     }
     parse_root(&doc)?;
     Ok(MergeOutcome { xml: doc, changes })
@@ -653,7 +741,10 @@ mod tests {
     const FIXTURE: &str = include_str!("testdata/config.xml");
 
     fn sec(xpath: &str, xml: &str) -> XmlSection {
-        XmlSection { xpath: xpath.into(), xml: xml.into() }
+        XmlSection {
+            xpath: xpath.into(),
+            xml: xml.into(),
+        }
     }
 
     /// Sections exercising every merge mode against the fixture.
@@ -683,28 +774,76 @@ mod tests {
                 "OPNsense/Firewall/Alias",
                 "<Alias>\n  <aliases>\n    <alias uuid=\"5d2e0000-0000-4000-8000-000000000001\">\n      <enabled>1</enabled>\n      <name>vop_enrolled4</name>\n      <type>external</type>\n      <description>vOPNsense enrolled IPv4 clients</description>\n    </alias>\n    <alias uuid=\"5d2e0000-0000-4000-8000-000000000003\">\n      <enabled>1</enabled>\n      <name>vop_probe_clients</name>\n      <type>external</type>\n      <description>vOPNsense probe</description>\n    </alias>\n  </aliases>\n</Alias>",
             ),
-            sec("OPNsense/cicap", "<cicap version=\"1.0.1\">\n  <general>\n    <enabled>1</enabled>\n  </general>\n</cicap>"),
+            sec(
+                "OPNsense/cicap",
+                "<cicap version=\"1.0.1\">\n  <general>\n    <enabled>1</enabled>\n  </general>\n</cicap>",
+            ),
             sec("system/ssh", "<ssh>\n  <group>admins</group>\n</ssh>"),
         ]
+    }
+
+    /// Cross-component contract with vop-opnsense: the controller's
+    /// rendered apply (golden written by vop-opnsense's
+    /// `rendered_apply_matches_the_guestd_contract_golden`) validates, and
+    /// every section merges into a real config.xml, idempotently.
+    #[test]
+    fn controller_rendered_apply_is_accepted() {
+        let apply: vop_contracts::guest::ConfigApply =
+            serde_json::from_str(include_str!("testdata/rendered_apply.json"))
+                .expect("rendered apply");
+        apply.validate().expect("contract validation");
+        assert!(
+            apply.sections.len() > 10,
+            "the golden covers the full render"
+        );
+        for s in &apply.sections {
+            merge_sections(FIXTURE, std::slice::from_ref(s))
+                .unwrap_or_else(|e| panic!("section {} refused: {e}", s.xpath));
+        }
+        let out = merge_sections(FIXTURE, &apply.sections).expect("all sections");
+        let again = merge_sections(&out.xml, &apply.sections).expect("re-apply");
+        assert_eq!(again.xml, out.xml, "re-applying the same render is a no-op");
     }
 
     #[test]
     fn golden_merge_of_realistic_config() {
         let out = merge_sections(FIXTURE, &golden_sections()).expect("merge");
-        let golden_path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/config.merged.xml");
+        let golden_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/testdata/config.merged.xml"
+        );
         if std::env::var_os("VOP_UPDATE_GOLDEN").is_some() {
             std::fs::write(golden_path, &out.xml).expect("write golden");
         }
-        assert_eq!(out.xml, include_str!("testdata/config.merged.xml"), "golden mismatch");
         assert_eq!(
-            out.changes.iter().map(|c| c.action.clone()).collect::<Vec<_>>(),
+            out.xml,
+            include_str!("testdata/config.merged.xml"),
+            "golden mismatch"
+        );
+        assert_eq!(
+            out.changes
+                .iter()
+                .map(|c| c.action.clone())
+                .collect::<Vec<_>>(),
             vec![
                 SectionAction::Replaced,
                 SectionAction::Inserted,
                 SectionAction::Replaced,
-                SectionAction::ItemsMerged { removed: 2, inserted: 2, settings: 0 },
-                SectionAction::ItemsMerged { removed: 1, inserted: 1, settings: 1 },
-                SectionAction::ItemsMerged { removed: 2, inserted: 2, settings: 0 },
+                SectionAction::ItemsMerged {
+                    removed: 2,
+                    inserted: 2,
+                    settings: 0
+                },
+                SectionAction::ItemsMerged {
+                    removed: 1,
+                    inserted: 1,
+                    settings: 1
+                },
+                SectionAction::ItemsMerged {
+                    removed: 2,
+                    inserted: 2,
+                    settings: 0
+                },
                 SectionAction::Inserted,
                 SectionAction::Replaced,
             ]
@@ -717,7 +856,10 @@ mod tests {
         let root = xml_dom::parse_document(&out.xml).expect("parse back");
         // User items and unowned sections are preserved.
         let filter = root.child("filter").expect("filter");
-        let descrs: Vec<String> = filter.children_named("rule").filter_map(|r| r.child_text("descr")).collect();
+        let descrs: Vec<String> = filter
+            .children_named("rule")
+            .filter_map(|r| r.child_text("descr"))
+            .collect();
         assert_eq!(
             descrs,
             vec![
@@ -728,19 +870,47 @@ mod tests {
                 "user: allow ssh to nas"
             ]
         );
-        assert!(!out.xml.contains("vop:stale-rule"), "absent vop item removed");
-        let aliases = root.find_path(&["OPNsense", "Firewall", "Alias", "aliases"]).expect("aliases");
-        let names: Vec<String> = aliases.children_named("alias").filter_map(|a| a.child_text("name")).collect();
-        assert_eq!(names, vec!["user_nas", "vop_enrolled4", "vop_probe_clients"]);
+        assert!(
+            !out.xml.contains("vop:stale-rule"),
+            "absent vop item removed"
+        );
+        let aliases = root
+            .find_path(&["OPNsense", "Firewall", "Alias", "aliases"])
+            .expect("aliases");
+        let names: Vec<String> = aliases
+            .children_named("alias")
+            .filter_map(|a| a.child_text("name"))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["user_nas", "vop_enrolled4", "vop_probe_clients"]
+        );
         let outbound = root.find_path(&["nat", "outbound"]).expect("outbound");
         assert_eq!(outbound.child_text("mode").as_deref(), Some("hybrid"));
-        let out_descrs: Vec<String> = outbound.children_named("rule").filter_map(|r| r.child_text("descr")).collect();
+        let out_descrs: Vec<String> = outbound
+            .children_named("rule")
+            .filter_map(|r| r.child_text("descr"))
+            .collect();
         assert_eq!(out_descrs, vec!["user: nas outbound", "vop:nat-iot"]);
-        assert_eq!(root.find_path(&["interfaces", "lan", "ipaddr"]).map(|e| e.text.as_str()), Some("192.168.10.1"));
-        assert_eq!(root.find_path(&["interfaces", "opt2", "if"]).map(|e| e.text.as_str()), Some("vtnet1_vlan30"));
+        assert_eq!(
+            root.find_path(&["interfaces", "lan", "ipaddr"])
+                .map(|e| e.text.as_str()),
+            Some("192.168.10.1")
+        );
+        assert_eq!(
+            root.find_path(&["interfaces", "opt2", "if"])
+                .map(|e| e.text.as_str()),
+            Some("vtnet1_vlan30")
+        );
         assert!(root.find_path(&["interfaces", "wan"]).is_some());
-        assert!(root.find_path(&["OPNsense", "cicap", "general", "enabled"]).is_some());
-        assert!(root.find_path(&["system", "user"]).is_some(), "unowned system/user kept");
+        assert!(
+            root.find_path(&["OPNsense", "cicap", "general", "enabled"])
+                .is_some()
+        );
+        assert!(
+            root.find_path(&["system", "user"]).is_some(),
+            "unowned system/user kept"
+        );
         assert!(root.find_path(&["system", "ssh", "group"]).is_some());
         // Byte preservation: everything before the first edited section is identical.
         let first_edit = FIXTURE.find("<ssh>").expect("ssh");
@@ -766,18 +936,38 @@ mod tests {
 
     #[test]
     fn empty_item_sets_remove_all_vop_items() {
-        let out = merge_sections(FIXTURE, &[sec("filter/rule", "<filter/>"), sec("nat/rule", "<nat></nat>")]).expect("merge");
+        let out = merge_sections(
+            FIXTURE,
+            &[
+                sec("filter/rule", "<filter/>"),
+                sec("nat/rule", "<nat></nat>"),
+            ],
+        )
+        .expect("merge");
         let root = xml_dom::parse_document(&out.xml).expect("parse");
         let filter = root.child("filter").expect("filter");
-        assert!(filter
-            .children_named("rule")
-            .all(|r| !r.child_text("descr").unwrap_or_default().starts_with("vop:")));
+        assert!(filter.children_named("rule").all(|r| {
+            !r.child_text("descr")
+                .unwrap_or_default()
+                .starts_with("vop:")
+        }));
         assert_eq!(filter.count_named("rule"), 3);
         assert_eq!(
             out.changes[0].action,
-            SectionAction::ItemsMerged { removed: 2, inserted: 0, settings: 0 }
+            SectionAction::ItemsMerged {
+                removed: 2,
+                inserted: 0,
+                settings: 0
+            }
         );
-        assert_eq!(out.changes[1].action, SectionAction::ItemsMerged { removed: 0, inserted: 0, settings: 0 });
+        assert_eq!(
+            out.changes[1].action,
+            SectionAction::ItemsMerged {
+                removed: 0,
+                inserted: 0,
+                settings: 0
+            }
+        );
         // No blank lines left behind.
         assert!(!out.xml.contains("\n\n"));
     }
@@ -788,8 +978,14 @@ mod tests {
         let out = merge_sections(
             minimal,
             &[
-                sec("nat/rule", "<rule><descr>vop:rdr80</descr><target>127.0.0.1</target></rule>"),
-                sec("OPNsense/Firewall/Alias", "<Alias><aliases><alias><name>vop_x</name></alias></aliases></Alias>"),
+                sec(
+                    "nat/rule",
+                    "<rule><descr>vop:rdr80</descr><target>127.0.0.1</target></rule>",
+                ),
+                sec(
+                    "OPNsense/Firewall/Alias",
+                    "<Alias><aliases><alias><name>vop_x</name></alias></aliases></Alias>",
+                ),
                 sec("unbound", "<unbound><enable>1</enable></unbound>"),
                 sec("nat/outbound", "<outbound><mode>hybrid</mode></outbound>"),
             ],
@@ -797,9 +993,16 @@ mod tests {
         .expect("merge");
         let root = xml_dom::parse_document(&out.xml).expect("parse");
         assert!(root.find_path(&["nat", "rule", "target"]).is_some());
-        assert!(root.find_path(&["OPNsense", "Firewall", "Alias", "aliases", "alias", "name"]).is_some());
+        assert!(
+            root.find_path(&["OPNsense", "Firewall", "Alias", "aliases", "alias", "name"])
+                .is_some()
+        );
         assert!(root.find_path(&["unbound", "enable"]).is_some());
-        assert_eq!(root.find_path(&["nat", "outbound", "mode"]).map(|e| e.text.as_str()), Some("hybrid"));
+        assert_eq!(
+            root.find_path(&["nat", "outbound", "mode"])
+                .map(|e| e.text.as_str()),
+            Some("hybrid")
+        );
         assert_eq!(out.changes[2].action, SectionAction::Inserted);
         // Self-closing parents are expanded; inline parents get newlines.
         let tiny = "<opnsense><filter/><interfaces><wan><if>vtnet0</if></wan></interfaces><nat><outbound/></nat></opnsense>";
@@ -822,8 +1025,20 @@ mod tests {
     #[test]
     fn settings_insert_before_existing_children() {
         let doc = "<opnsense>\n  <nat>\n    <outbound>\n      <rule><descr>user</descr></rule>\n    </outbound>\n  </nat>\n</opnsense>\n";
-        let out = merge_sections(doc, &[sec("nat/outbound", "<outbound><mode>hybrid</mode></outbound>")]).expect("m");
-        assert!(out.xml.contains("<outbound>\n      <mode>hybrid</mode>\n      <rule>"), "{}", out.xml);
+        let out = merge_sections(
+            doc,
+            &[sec(
+                "nat/outbound",
+                "<outbound><mode>hybrid</mode></outbound>",
+            )],
+        )
+        .expect("m");
+        assert!(
+            out.xml
+                .contains("<outbound>\n      <mode>hybrid</mode>\n      <rule>"),
+            "{}",
+            out.xml
+        );
     }
 
     #[test]
@@ -836,14 +1051,26 @@ mod tests {
             vec![sec("unbound", "<unbound>")],
             vec![sec("filter/rule", "<rule><descr>user rule</descr></rule>")],
             vec![sec("filter/rule", "<rule><descr>vop:</descr></rule>")],
-            vec![sec("filter/rule", "<rule><descr>vop:a</descr></rule><rule><descr>vop:a</descr></rule>")],
+            vec![sec(
+                "filter/rule",
+                "<rule><descr>vop:a</descr></rule><rule><descr>vop:a</descr></rule>",
+            )],
             vec![sec("filter/rule", "<filter><other/></filter>")],
             vec![sec("filter/rule", "<rule><descr>vop:a</descr></rule><x/>")],
             vec![sec("nat/outbound", "<rule><descr>vop:a</descr></rule>")],
-            vec![sec("nat/outbound", "<outbound><mode>a</mode><mode>b</mode></outbound>")],
-            vec![sec("OPNsense/Firewall/Alias", "<Alias><aliases><bogus/></aliases></Alias>")],
+            vec![sec(
+                "nat/outbound",
+                "<outbound><mode>a</mode><mode>b</mode></outbound>",
+            )],
+            vec![sec(
+                "OPNsense/Firewall/Alias",
+                "<Alias><aliases><bogus/></aliases></Alias>",
+            )],
             vec![sec("OPNsense/Firewall/Alias", "<Alias><geoip/></Alias>")],
-            vec![sec("OPNsense/Firewall/Alias", "<Alias><aliases><alias><name>user</name></alias></aliases></Alias>")],
+            vec![sec(
+                "OPNsense/Firewall/Alias",
+                "<Alias><aliases><alias><name>user</name></alias></aliases></Alias>",
+            )],
         ];
         for c in cases {
             assert!(merge_sections(FIXTURE, &c).is_err(), "{c:?}");
@@ -851,14 +1078,25 @@ mod tests {
         assert!(merge_sections("<pfsense/>", &[]).is_err());
         let dup = "<opnsense><interfaces><wan/><wan/></interfaces><nat><outbound><mode/><mode/></outbound></nat></opnsense>";
         assert!(merge_sections(dup, &[sec("interfaces/wan", "<wan/>")]).is_err());
-        assert!(merge_sections(dup, &[sec("nat/outbound", "<outbound><mode>x</mode></outbound>")]).is_err());
+        assert!(
+            merge_sections(
+                dup,
+                &[sec("nat/outbound", "<outbound><mode>x</mode></outbound>")]
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn modes_and_keys() {
         assert_eq!(merge_mode("unbound"), MergeMode::Replace);
-        let MergeMode::Items(a) = merge_mode("OPNsense/Firewall/Alias") else { panic!("items") };
-        assert_eq!(a.container_path(), vec!["OPNsense", "Firewall", "Alias", "aliases"]);
+        let MergeMode::Items(a) = merge_mode("OPNsense/Firewall/Alias") else {
+            panic!("items")
+        };
+        assert_eq!(
+            a.container_path(),
+            vec!["OPNsense", "Firewall", "Alias", "aliases"]
+        );
         assert_eq!(a.wrapper_name(), "Alias");
         assert_eq!(ItemKey::NamePrefix.field(), "name");
         assert_eq!(ItemKey::DescrPrefix.prefix(), "vop:");
@@ -873,34 +1111,50 @@ mod tests {
         let ifaces = root.child("interfaces").expect("interfaces");
         assert!(ifaces.child("opt9").is_none());
         assert!(ifaces.child("opt1").is_some() && ifaces.child("lo0").is_some());
-        assert!(out.xml.contains("    </opt1>\n    <lo0>"), "no blank line left behind");
+        assert!(
+            out.xml.contains("    </opt1>\n    <lo0>"),
+            "no blank line left behind"
+        );
         // References elsewhere (e.g. a user rule naming opt9) are untouched.
         assert!(out.xml.contains("<interfaces>opt9</interfaces>"));
 
-        let again = merge_sections(&out.xml, &[sec("interfaces/opt9", " <opt9 /> ")]).expect("idempotent");
+        let again =
+            merge_sections(&out.xml, &[sec("interfaces/opt9", " <opt9 /> ")]).expect("idempotent");
         assert_eq!(again.changes[0].action, SectionAction::AlreadyAbsent);
         assert_eq!(again.xml, out.xml);
-        let bare = merge_sections("<opnsense/>", &[sec("interfaces/opt4", "<opt4/>")]).expect("no interfaces");
+        let bare = merge_sections("<opnsense/>", &[sec("interfaces/opt4", "<opt4/>")])
+            .expect("no interfaces");
         assert_eq!(bare.changes[0].action, SectionAction::AlreadyAbsent);
     }
 
     #[test]
     fn tombstone_rules() {
         let k = |x: &str, b: &str| tombstone_key(&sec(x, b)).map(|o| o.map(str::to_owned));
-        assert_eq!(k("interfaces/opt2", "<opt2/>").expect("ok"), Some("opt2".to_owned()));
+        assert_eq!(
+            k("interfaces/opt2", "<opt2/>").expect("ok"),
+            Some("opt2".to_owned())
+        );
         // A non-empty body is a replacement, not a deletion.
-        assert_eq!(k("interfaces/opt2", "<opt2><if>x</if></opt2>").expect("ok"), None);
+        assert_eq!(
+            k("interfaces/opt2", "<opt2><if>x</if></opt2>").expect("ok"),
+            None
+        );
         assert_eq!(k("interfaces/opt2", "<opt2></opt2>").expect("ok"), None);
         assert_eq!(k("interfaces/opt2", "<opt3/>").expect("ok"), None);
         assert_eq!(k("vlans", "<vlans/>").expect("ok"), None);
-        for (x, b) in [("interfaces/wan", "<wan/>"), ("interfaces/lan", "<lan/>"), ("interfaces/opt1", "<opt1/>")] {
+        for (x, b) in [
+            ("interfaces/wan", "<wan/>"),
+            ("interfaces/lan", "<lan/>"),
+            ("interfaces/opt1", "<opt1/>"),
+        ] {
             assert!(k(x, b).is_err(), "{x} must not be deletable");
             assert!(merge_sections(FIXTURE, &[sec(x, b)]).is_err());
         }
         let dup = "<opnsense><interfaces><opt5/><opt5/></interfaces></opnsense>";
         assert!(merge_sections(dup, &[sec("interfaces/opt5", "<opt5/>")]).is_err());
         // Replacing with an empty-but-open element still replaces.
-        let out = merge_sections(FIXTURE, &[sec("interfaces/opt9", "<opt9></opt9>")]).expect("merge");
+        let out =
+            merge_sections(FIXTURE, &[sec("interfaces/opt9", "<opt9></opt9>")]).expect("merge");
         assert_eq!(out.changes[0].action, SectionAction::Replaced);
     }
 
@@ -909,7 +1163,8 @@ mod tests {
         // Shape rendered by vop_opnsense::config_xml::firewall.
         let filter = "<filter>\n  <rule uuid=\"0f6c1d3e-0000-5000-8000-000000000001\">\n    <type>block</type>\n    <interface>lan</interface>\n    <floating>yes</floating>\n    <descr>vop:admin:block</descr>\n  </rule>\n  <rule uuid=\"0f6c1d3e-0000-5000-8000-000000000002\">\n    <type>pass</type>\n    <floating>yes</floating>\n    <descr>vop:infra:dns:lan</descr>\n  </rule>\n</filter>";
         let nat = "<nat>\n  <rule uuid=\"0f6c1d3e-0000-5000-8000-000000000003\">\n    <target>127.0.0.1</target>\n    <descr>vop:rdr:http</descr>\n  </rule>\n</nat>";
-        let out = merge_sections(FIXTURE, &[sec("filter/rule", filter), sec("nat/rule", nat)]).expect("merge");
+        let out = merge_sections(FIXTURE, &[sec("filter/rule", filter), sec("nat/rule", nat)])
+            .expect("merge");
         let root = parse_root(&out.xml).expect("parse");
         let descrs: Vec<String> = root
             .child("filter")
@@ -919,10 +1174,20 @@ mod tests {
             .collect();
         let vop: Vec<&String> = descrs.iter().filter(|d| d.starts_with("vop:")).collect();
         assert_eq!(vop, ["vop:admin:block", "vop:infra:dns:lan"]);
-        assert!(descrs.iter().any(|d| d == "Default allow LAN to any rule"), "user rules preserved");
-        assert!(out.xml.contains("uuid=\"0f6c1d3e-0000-5000-8000-000000000002\""));
-        let nat_descrs: Vec<String> =
-            root.child("nat").expect("nat").children_named("rule").filter_map(|r| r.child_text("descr")).collect();
+        assert!(
+            descrs.iter().any(|d| d == "Default allow LAN to any rule"),
+            "user rules preserved"
+        );
+        assert!(
+            out.xml
+                .contains("uuid=\"0f6c1d3e-0000-5000-8000-000000000002\"")
+        );
+        let nat_descrs: Vec<String> = root
+            .child("nat")
+            .expect("nat")
+            .children_named("rule")
+            .filter_map(|r| r.child_text("descr"))
+            .collect();
         assert!(nat_descrs.contains(&"vop:rdr:http".to_owned()));
     }
 
@@ -932,7 +1197,15 @@ mod tests {
         // Shapes rendered by vop_opnsense::config_xml::interfaces.
         let gateways = "<gateways>\n  <gateway_item uuid=\"u3\">\n    <name>VOP_LAN_GW1</name>\n    <descr>vop:gw:VOP_LAN_GW1</descr>\n  </gateway_item>\n</gateways>";
         let routes = "<staticroutes version=\"1.0.0\">\n  <route uuid=\"r2\">\n    <network>10.20.0.0/16</network>\n    <gateway>VOP_LAN_GW1</gateway>\n    <descr>vop:route:lan:lab</descr>\n  </route>\n</staticroutes>";
-        let out = merge_sections(doc, &[sec("gateways", gateways), sec("staticroutes", routes), sec("ppps", "<ppps/>")]).expect("merge");
+        let out = merge_sections(
+            doc,
+            &[
+                sec("gateways", gateways),
+                sec("staticroutes", routes),
+                sec("ppps", "<ppps/>"),
+            ],
+        )
+        .expect("merge");
         let root = parse_root(&out.xml).expect("parse");
         let names = |wrapper: &str, item: &str| -> Vec<String> {
             root.child(wrapper)
@@ -942,19 +1215,53 @@ mod tests {
                 .collect()
         };
         // Replaced at the position of the first old vop: item.
-        assert_eq!(names("gateways", "gateway_item"), ["operator backup line", "vop:gw:VOP_LAN_GW1"]);
-        assert_eq!(names("staticroutes", "route"), ["vop:route:lan:lab", "operator lab"]);
+        assert_eq!(
+            names("gateways", "gateway_item"),
+            ["operator backup line", "vop:gw:VOP_LAN_GW1"]
+        );
+        assert_eq!(
+            names("staticroutes", "route"),
+            ["vop:route:lan:lab", "operator lab"]
+        );
         assert_eq!(names("ppps", "ppp"), ["operator modem"]);
-        assert!(out.xml.contains("<staticroutes version=\"1.0.0\">"), "wrapper attributes kept");
-        assert_eq!(out.changes[0].action, SectionAction::ItemsMerged { removed: 1, inserted: 1, settings: 0 });
-        assert_eq!(out.changes[2].action, SectionAction::ItemsMerged { removed: 1, inserted: 0, settings: 0 });
+        assert!(
+            out.xml.contains("<staticroutes version=\"1.0.0\">"),
+            "wrapper attributes kept"
+        );
+        assert_eq!(
+            out.changes[0].action,
+            SectionAction::ItemsMerged {
+                removed: 1,
+                inserted: 1,
+                settings: 0
+            }
+        );
+        assert_eq!(
+            out.changes[2].action,
+            SectionAction::ItemsMerged {
+                removed: 1,
+                inserted: 0,
+                settings: 0
+            }
+        );
         // An item without the vop: key is refused (it would be unowned).
         let bad = "<gateways><gateway_item><descr>mine</descr></gateway_item></gateways>";
         assert!(merge_sections(doc, &[sec("gateways", bad)]).is_err());
         // Missing wrappers are created.
         let minimal = "<opnsense>\n</opnsense>\n";
-        let out = merge_sections(minimal, &[sec("ppps", "<ppps><ppp><descr>vop:wan-pppoe</descr></ppp></ppps>")]).expect("merge");
-        assert!(out.xml.contains("<ppps>") && out.xml.contains("vop:wan-pppoe"), "{}", out.xml);
+        let out = merge_sections(
+            minimal,
+            &[sec(
+                "ppps",
+                "<ppps><ppp><descr>vop:wan-pppoe</descr></ppp></ppps>",
+            )],
+        )
+        .expect("merge");
+        assert!(
+            out.xml.contains("<ppps>") && out.xml.contains("vop:wan-pppoe"),
+            "{}",
+            out.xml
+        );
         for x in ["gateways", "staticroutes", "ppps"] {
             assert!(matches!(merge_mode(x), MergeMode::Items(_)), "{x}");
         }
@@ -968,15 +1275,42 @@ mod tests {
                 if prv { "\n  <prv>a2V5</prv>" } else { "" }
             )
         };
-        let out = merge_root_items(FIXTURE, "ca", &INSPECTION_CA_ITEMS, &[ca(1, true), ca(2, false)]).expect("merge");
+        let out = merge_root_items(
+            FIXTURE,
+            "ca",
+            &INSPECTION_CA_ITEMS,
+            &[ca(1, true), ca(2, false)],
+        )
+        .expect("merge");
         let root = parse_root(&out.xml).expect("parse");
-        let descrs: Vec<String> = root.children_named("ca").filter_map(|c| c.child_text("descr")).collect();
-        assert_eq!(descrs, ["vop:inspection-ca:gen1", "vop:inspection-ca:gen2", "vOPNsense mgmt CA"]);
-        assert_eq!(out.changes[0].action, SectionAction::ItemsMerged { removed: 0, inserted: 2, settings: 0 });
+        let descrs: Vec<String> = root
+            .children_named("ca")
+            .filter_map(|c| c.child_text("descr"))
+            .collect();
+        assert_eq!(
+            descrs,
+            [
+                "vop:inspection-ca:gen1",
+                "vop:inspection-ca:gen2",
+                "vOPNsense mgmt CA"
+            ]
+        );
+        assert_eq!(
+            out.changes[0].action,
+            SectionAction::ItemsMerged {
+                removed: 0,
+                inserted: 2,
+                settings: 0
+            }
+        );
         // Replacing: the key goes, generation 1 goes, the operator CA stays.
-        let out2 = merge_root_items(&out.xml, "ca", &INSPECTION_CA_ITEMS, &[ca(2, false)]).expect("merge");
+        let out2 =
+            merge_root_items(&out.xml, "ca", &INSPECTION_CA_ITEMS, &[ca(2, false)]).expect("merge");
         let root = parse_root(&out2.xml).expect("parse");
-        let descrs: Vec<String> = root.children_named("ca").filter_map(|c| c.child_text("descr")).collect();
+        let descrs: Vec<String> = root
+            .children_named("ca")
+            .filter_map(|c| c.child_text("descr"))
+            .collect();
         assert_eq!(descrs, ["vop:inspection-ca:gen2", "vOPNsense mgmt CA"]);
         assert!(!out2.xml.contains("<prv>a2V5</prv>"));
         // Removing everything.
@@ -1000,7 +1334,10 @@ mod tests {
         assert!(!only.contains("\n\n"), "no blank line left: {only}");
         let (all, n) = strip_ca_keys(doc, CaKeyScope::All).expect("strip");
         assert_eq!(n, 2);
-        assert!(!all.contains("b3A=") && all.contains("Y2VydA=="), "certificates keep their keys");
+        assert!(
+            !all.contains("b3A=") && all.contains("Y2VydA=="),
+            "certificates keep their keys"
+        );
         let (same, n) = strip_ca_keys(&all, CaKeyScope::All).expect("strip");
         assert_eq!((same.as_str(), n), (all.as_str(), 0));
         assert!(strip_ca_keys("<x/>", CaKeyScope::All).is_err());

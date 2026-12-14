@@ -9,7 +9,7 @@
 //! authentication is HTTP basic with the `vopnsense` user's API key and
 //! secret. The secret is held in a [`Secret`] and never logged.
 
-use crate::plugins::{validate_plugin_name, PackageInfo};
+use crate::plugins::{PackageInfo, validate_plugin_name};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -164,7 +164,10 @@ pub fn parse_firmware_status(v: &Value) -> FirmwareStatus {
         product_latest: pick("product_latest"),
         os_version: pick("os_version"),
         upgrade_major_version: pick("upgrade_major_version"),
-        needs_reboot: as_bool(v.get("needs_reboot").or_else(|| v.get("upgrade_needs_reboot"))),
+        needs_reboot: as_bool(
+            v.get("needs_reboot")
+                .or_else(|| v.get("upgrade_needs_reboot")),
+        ),
         updates,
     }
 }
@@ -178,7 +181,10 @@ pub fn parse_upgrade_status(v: &Value) -> Result<UpgradeStatus, String> {
         Some("error") => ActionProgress::Error,
         other => return Err(format!("unknown upgrade status {other:?}")),
     };
-    Ok(UpgradeStatus { progress, log: as_string(v.get("log")).unwrap_or_default() })
+    Ok(UpgradeStatus {
+        progress,
+        log: as_string(v.get("log")).unwrap_or_default(),
+    })
 }
 
 /// Parses `/api/core/firmware/info` into plugin entries (the `plugin`
@@ -251,7 +257,10 @@ pub struct ApiCredentials {
 
 impl std::fmt::Debug for ApiCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ApiCredentials").field("key", &self.key).field("secret", &self.secret).finish()
+        f.debug_struct("ApiCredentials")
+            .field("key", &self.key)
+            .field("secret", &self.secret)
+            .finish()
     }
 }
 
@@ -265,11 +274,18 @@ pub struct OpnApiClient {
 
 impl OpnApiClient {
     /// HTTPS client pinned to the web GUI certificate.
-    pub fn connect_pinned(base: Url, creds: ApiCredentials, cert_sha256: [u8; 32]) -> Result<Self, OpnApiError> {
+    pub fn connect_pinned(
+        base: Url,
+        creds: ApiCredentials,
+        cert_sha256: [u8; 32],
+    ) -> Result<Self, OpnApiError> {
         if base.scheme() != "https" {
-            return Err(OpnApiError::Invalid("the OPNsense API is only reached over HTTPS".into()));
+            return Err(OpnApiError::Invalid(
+                "the OPNsense API is only reached over HTTPS".into(),
+            ));
         }
-        let tls = crate::tls::pinned_client_config(cert_sha256).map_err(|e| OpnApiError::Invalid(e.to_string()))?;
+        let tls = crate::tls::pinned_client_config(cert_sha256)
+            .map_err(|e| OpnApiError::Invalid(e.to_string()))?;
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .connect_timeout(Duration::from_secs(10))
@@ -285,14 +301,21 @@ impl OpnApiClient {
     }
 
     fn url(&self, path: &str) -> Result<Url, OpnApiError> {
-        self.base.join(path).map_err(|e| OpnApiError::Invalid(e.to_string()))
+        self.base
+            .join(path)
+            .map_err(|e| OpnApiError::Invalid(e.to_string()))
     }
 
     async fn call(&self, method: reqwest::Method, path: &str) -> Result<Value, OpnApiError> {
         self.call_with(method, path, &serde_json::json!({})).await
     }
 
-    async fn call_with(&self, method: reqwest::Method, path: &str, body: &Value) -> Result<Value, OpnApiError> {
+    async fn call_with(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, OpnApiError> {
         let mut req = self
             .http
             .request(method.clone(), self.url(path)?)
@@ -301,12 +324,21 @@ impl OpnApiClient {
             // OPNsense expects a JSON body on POST actions.
             req = req.json(body);
         }
-        let resp = req.send().await.map_err(|e| OpnApiError::Transport(e.to_string()))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| OpnApiError::Transport(e.to_string()))?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            return Err(OpnApiError::Http { status, path: path.to_owned() });
+            return Err(OpnApiError::Http {
+                status,
+                path: path.to_owned(),
+            });
         }
-        resp.json::<Value>().await.map_err(|e| OpnApiError::Decode { path: path.to_owned(), reason: e.to_string() })
+        resp.json::<Value>().await.map_err(|e| OpnApiError::Decode {
+            path: path.to_owned(),
+            reason: e.to_string(),
+        })
     }
 
     async fn action(&self, path: &str) -> Result<Value, OpnApiError> {
@@ -317,13 +349,20 @@ impl OpnApiClient {
         let v = self.call_with(reqwest::Method::POST, path, body).await?;
         match v.get("status").and_then(Value::as_str) {
             Some("ok") | Some("OK") => Ok(v),
-            other => Err(OpnApiError::Refused { path: path.to_owned(), detail: format!("status {other:?}") }),
+            other => Err(OpnApiError::Refused {
+                path: path.to_owned(),
+                detail: format!("status {other:?}"),
+            }),
         }
     }
 
     /// `GET /api/core/firmware/status`.
     pub async fn firmware_status(&self) -> Result<FirmwareStatus, OpnApiError> {
-        Ok(parse_firmware_status(&self.call(reqwest::Method::GET, "/api/core/firmware/status").await?))
+        Ok(parse_firmware_status(
+            &self
+                .call(reqwest::Method::GET, "/api/core/firmware/status")
+                .await?,
+        ))
     }
 
     /// `POST /api/core/firmware/check` (refresh the update information).
@@ -345,32 +384,49 @@ impl OpnApiClient {
     pub async fn upgrade_status(&self) -> Result<UpgradeStatus, OpnApiError> {
         let path = "/api/core/firmware/upgradestatus";
         let v = self.call(reqwest::Method::GET, path).await?;
-        parse_upgrade_status(&v).map_err(|reason| OpnApiError::Decode { path: path.into(), reason })
+        parse_upgrade_status(&v).map_err(|reason| OpnApiError::Decode {
+            path: path.into(),
+            reason,
+        })
     }
 
     /// `GET /api/core/firmware/info` plugin list.
     pub async fn firmware_info(&self) -> Result<Vec<PackageInfo>, OpnApiError> {
-        Ok(parse_firmware_info(&self.call(reqwest::Method::GET, "/api/core/firmware/info").await?))
+        Ok(parse_firmware_info(
+            &self
+                .call(reqwest::Method::GET, "/api/core/firmware/info")
+                .await?,
+        ))
     }
 
     /// `POST /api/core/firmware/install/<pkg>` (validated plugin name).
     pub async fn install_plugin(&self, pkg: &str) -> Result<(), OpnApiError> {
         validate_plugin_name(pkg).map_err(|e| OpnApiError::Invalid(e.to_string()))?;
-        self.action(&format!("/api/core/firmware/install/{pkg}")).await.map(|_| ())
+        self.action(&format!("/api/core/firmware/install/{pkg}"))
+            .await
+            .map(|_| ())
     }
 
     /// Polls `upgradestatus` every `interval` until done/reboot/error or
     /// `timeout`. The first terminal status is accepted: use
     /// [`Self::wait_for_new_action`] after starting an action, because
     /// `upgradestatus` reports the status of the *last* backend action.
-    pub async fn wait_for_action(&self, interval: Duration, timeout: Duration) -> Result<UpgradeStatus, OpnApiError> {
-        self.wait_for_new_action(&ActionBaseline::default(), interval, timeout).await
+    pub async fn wait_for_action(
+        &self,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Result<UpgradeStatus, OpnApiError> {
+        self.wait_for_new_action(&ActionBaseline::default(), interval, timeout)
+            .await
     }
 
     /// Records the current `upgradestatus` log before starting an action
     /// (an unreadable status gives an empty baseline).
     pub async fn action_baseline(&self, marker: Option<&str>) -> ActionBaseline {
-        ActionBaseline { log: self.upgrade_status().await.ok().map(|s| s.log), marker: marker.map(str::to_owned) }
+        ActionBaseline {
+            log: self.upgrade_status().await.ok().map(|s| s.log),
+            marker: marker.map(str::to_owned),
+        }
     }
 
     /// Polls `upgradestatus` until the action started after `baseline`
@@ -379,7 +435,12 @@ impl OpnApiClient {
     /// start, or the log differs from the baseline and contains the marker
     /// (e.g. the package name). A stale `done` of the previous action is
     /// ignored and polling continues until `timeout`.
-    pub async fn wait_for_new_action(&self, baseline: &ActionBaseline, interval: Duration, timeout: Duration) -> Result<UpgradeStatus, OpnApiError> {
+    pub async fn wait_for_new_action(
+        &self,
+        baseline: &ActionBaseline,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Result<UpgradeStatus, OpnApiError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut seen_running = false;
         loop {
@@ -389,7 +450,16 @@ impl OpnApiClient {
                 _ if !(seen_running || baseline.is_fresh(&st.log)) => {}
                 ActionProgress::Done | ActionProgress::Reboot => return Ok(st),
                 ActionProgress::Error => {
-                    let tail: String = st.log.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+                    let tail: String = st
+                        .log
+                        .lines()
+                        .rev()
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     return Err(OpnApiError::ActionFailed(tail));
                 }
             }
@@ -403,18 +473,27 @@ impl OpnApiClient {
     /// Installs a plugin, waits for *this* installation to finish and
     /// verifies with `/api/core/firmware/info` that the package is
     /// installed; retries once ([`PLUGIN_INSTALL_ATTEMPTS`]) on mismatch.
-    pub async fn install_plugin_and_wait(&self, pkg: &str, interval: Duration, timeout: Duration) -> Result<UpgradeStatus, OpnApiError> {
+    pub async fn install_plugin_and_wait(
+        &self,
+        pkg: &str,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Result<UpgradeStatus, OpnApiError> {
         validate_plugin_name(pkg).map_err(|e| OpnApiError::Invalid(e.to_string()))?;
         for _ in 0..PLUGIN_INSTALL_ATTEMPTS {
             let baseline = self.action_baseline(Some(pkg)).await;
             self.install_plugin(pkg).await?;
-            let st = self.wait_for_new_action(&baseline, interval, timeout).await?;
+            let st = self
+                .wait_for_new_action(&baseline, interval, timeout)
+                .await?;
             let info = self.firmware_info().await?;
             if info.iter().any(|p| p.name == pkg && p.installed) {
                 return Ok(st);
             }
         }
-        Err(OpnApiError::ActionFailed(format!("{pkg} is not installed after {PLUGIN_INSTALL_ATTEMPTS} attempts")))
+        Err(OpnApiError::ActionFailed(format!(
+            "{pkg} is not installed after {PLUGIN_INSTALL_ATTEMPTS} attempts"
+        )))
     }
 
     /// Sets `system/firmware/mirror` through `POST /api/core/firmware/set`
@@ -425,10 +504,18 @@ impl OpnApiClient {
     /// firmware settings page of current releases and must be confirmed on
     /// the qualified release.
     pub async fn firmware_set_mirror(&self, mirror: &str) -> Result<(), OpnApiError> {
-        if !mirror.is_empty() && !(mirror.starts_with("http://") || mirror.starts_with("https://")) {
-            return Err(OpnApiError::Invalid("mirror must be empty or an http(s) URL".into()));
+        if !mirror.is_empty() && !(mirror.starts_with("http://") || mirror.starts_with("https://"))
+        {
+            return Err(OpnApiError::Invalid(
+                "mirror must be empty or an http(s) URL".into(),
+            ));
         }
-        self.action_with("/api/core/firmware/set", &serde_json::json!({ "mirror": mirror })).await.map(|_| ())
+        self.action_with(
+            "/api/core/firmware/set",
+            &serde_json::json!({ "mirror": mirror }),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Restores the official package mirror after provisioning from the
@@ -439,18 +526,26 @@ impl OpnApiClient {
 
     /// `GET /api/core/service/search`.
     pub async fn services(&self) -> Result<Vec<ServiceStatus>, OpnApiError> {
-        Ok(parse_services(&self.call(reqwest::Method::GET, "/api/core/service/search").await?))
+        Ok(parse_services(
+            &self
+                .call(reqwest::Method::GET, "/api/core/service/search")
+                .await?,
+        ))
     }
 
     /// `GET /api/ids/service/status`: true when Suricata runs.
     pub async fn ids_status(&self) -> Result<bool, OpnApiError> {
-        let v = self.call(reqwest::Method::GET, "/api/ids/service/status").await?;
+        let v = self
+            .call(reqwest::Method::GET, "/api/ids/service/status")
+            .await?;
         Ok(v.get("status").and_then(Value::as_str) == Some("running"))
     }
 
     /// `POST /api/ids/service/updateRules`: downloads rule updates.
     pub async fn ids_update_rules(&self) -> Result<(), OpnApiError> {
-        self.action("/api/ids/service/updateRules").await.map(|_| ())
+        self.action("/api/ids/service/updateRules")
+            .await
+            .map(|_| ())
     }
 }
 
@@ -462,11 +557,18 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn creds() -> ApiCredentials {
-        ApiCredentials { key: "k3y".into(), secret: Secret::new("s3cret".into()) }
+        ApiCredentials {
+            key: "k3y".into(),
+            secret: Secret::new("s3cret".into()),
+        }
     }
 
     async fn client(server: &MockServer) -> OpnApiClient {
-        OpnApiClient::with_client(Url::parse(&server.uri()).expect("u"), creds(), reqwest::Client::new())
+        OpnApiClient::with_client(
+            Url::parse(&server.uri()).expect("u"),
+            creds(),
+            reqwest::Client::new(),
+        )
     }
 
     async fn mock(server: &MockServer, m: &str, p: &str, body: Value) {
@@ -492,49 +594,167 @@ mod tests {
         assert_eq!(s.os_version.as_deref(), Some("FreeBSD 15.0-RELEASE-p1"));
         assert!(s.needs_reboot);
         assert_eq!(s.updates.len(), 2);
-        let flat = parse_firmware_status(&json!({"status": "none", "product_version": "26.7", "needs_reboot": 0, "upgrade_major_version": 27.1}));
+        let flat = parse_firmware_status(
+            &json!({"status": "none", "product_version": "26.7", "needs_reboot": 0, "upgrade_major_version": 27.1}),
+        );
         assert_eq!(flat.product_version.as_deref(), Some("26.7"));
         assert_eq!(flat.upgrade_major_version.as_deref(), Some("27.1"));
         assert!(!flat.needs_reboot);
         assert!(as_bool(Some(&json!(true))) && !as_bool(None) && as_bool(Some(&json!("yes"))));
         assert!(parse_upgrade_status(&json!({"status": "weird"})).is_err());
-        assert_eq!(parse_upgrade_status(&json!({"status": "reboot"})).expect("r").progress, ActionProgress::Reboot);
-        let info = parse_firmware_info(&json!({"package": [{"name": "os-squid", "version": "1.1", "installed": "1"}, {"version": "x"}]}));
-        assert_eq!(info, vec![PackageInfo { name: "os-squid".into(), version: Some("1.1".into()), installed: true }]);
+        assert_eq!(
+            parse_upgrade_status(&json!({"status": "reboot"}))
+                .expect("r")
+                .progress,
+            ActionProgress::Reboot
+        );
+        let info = parse_firmware_info(
+            &json!({"package": [{"name": "os-squid", "version": "1.1", "installed": "1"}, {"version": "x"}]}),
+        );
+        assert_eq!(
+            info,
+            vec![PackageInfo {
+                name: "os-squid".into(),
+                version: Some("1.1".into()),
+                installed: true
+            }]
+        );
         assert!(parse_firmware_info(&json!({})).is_empty());
         assert!(parse_services(&json!({})).is_empty());
-        let sv = parse_services(&json!({"rows": [{"id": "unbound", "description": "Unbound", "running": 1}, {}]}));
-        assert_eq!(sv, vec![ServiceStatus { name: "unbound".into(), description: "Unbound".into(), running: true }]);
+        let sv = parse_services(
+            &json!({"rows": [{"id": "unbound", "description": "Unbound", "running": 1}, {}]}),
+        );
+        assert_eq!(
+            sv,
+            vec![ServiceStatus {
+                name: "unbound".into(),
+                description: "Unbound".into(),
+                running: true
+            }]
+        );
         assert!(!format!("{:?}", creds()).contains("s3cret"));
     }
 
     #[tokio::test]
     async fn firmware_flow_and_plugins() {
         let server = MockServer::start().await;
-        mock(&server, "GET", "/api/core/firmware/status", json!({"status": "none", "product_version": "26.7"})).await;
-        mock(&server, "POST", "/api/core/firmware/check", json!({"status": "ok", "msg_uuid": "u"})).await;
-        mock(&server, "POST", "/api/core/firmware/update", json!({"status": "ok"})).await;
-        mock(&server, "POST", "/api/core/firmware/upgrade", json!({"status": "ok"})).await;
-        mock(&server, "POST", "/api/core/firmware/install/os-squid", json!({"status": "ok", "msg_uuid": "u"})).await;
-        mock(&server, "POST", "/api/core/firmware/install/os-clamav", json!({"status": "failed"})).await;
-        mock(&server, "GET", "/api/core/firmware/upgradestatus", json!({"status": "done", "log": "***DONE***"})).await;
-        mock(&server, "POST", "/api/core/firmware/set", json!({"status": "ok"})).await;
-        mock(&server, "GET", "/api/core/firmware/info", json!({"plugin": [{"name": "os-squid", "installed": 1}]})).await;
-        mock(&server, "GET", "/api/core/service/search", json!({"rows": [{"name": "squid", "running": 0}]})).await;
-        mock(&server, "GET", "/api/ids/service/status", json!({"status": "running"})).await;
-        mock(&server, "POST", "/api/ids/service/updateRules", json!({"status": "OK"})).await;
+        mock(
+            &server,
+            "GET",
+            "/api/core/firmware/status",
+            json!({"status": "none", "product_version": "26.7"}),
+        )
+        .await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/check",
+            json!({"status": "ok", "msg_uuid": "u"}),
+        )
+        .await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/update",
+            json!({"status": "ok"}),
+        )
+        .await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/upgrade",
+            json!({"status": "ok"}),
+        )
+        .await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/install/os-squid",
+            json!({"status": "ok", "msg_uuid": "u"}),
+        )
+        .await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/install/os-clamav",
+            json!({"status": "failed"}),
+        )
+        .await;
+        mock(
+            &server,
+            "GET",
+            "/api/core/firmware/upgradestatus",
+            json!({"status": "done", "log": "***DONE***"}),
+        )
+        .await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/set",
+            json!({"status": "ok"}),
+        )
+        .await;
+        mock(
+            &server,
+            "GET",
+            "/api/core/firmware/info",
+            json!({"plugin": [{"name": "os-squid", "installed": 1}]}),
+        )
+        .await;
+        mock(
+            &server,
+            "GET",
+            "/api/core/service/search",
+            json!({"rows": [{"name": "squid", "running": 0}]}),
+        )
+        .await;
+        mock(
+            &server,
+            "GET",
+            "/api/ids/service/status",
+            json!({"status": "running"}),
+        )
+        .await;
+        mock(
+            &server,
+            "POST",
+            "/api/ids/service/updateRules",
+            json!({"status": "OK"}),
+        )
+        .await;
         let c = client(&server).await;
-        assert_eq!(c.firmware_status().await.expect("status").product_version.as_deref(), Some("26.7"));
+        assert_eq!(
+            c.firmware_status()
+                .await
+                .expect("status")
+                .product_version
+                .as_deref(),
+            Some("26.7")
+        );
         c.firmware_check().await.expect("check");
         c.firmware_update().await.expect("update");
         c.firmware_upgrade().await.expect("upgrade");
-        let st = c.wait_for_action(Duration::from_millis(1), Duration::from_secs(5)).await.expect("wait");
+        let st = c
+            .wait_for_action(Duration::from_millis(1), Duration::from_secs(5))
+            .await
+            .expect("wait");
         assert_eq!(st.progress, ActionProgress::Done);
         c.firmware_reset_mirror().await.expect("reset mirror");
-        c.firmware_set_mirror("http://10.255.253.1:8444/pkgcache").await.expect("set mirror");
-        assert!(matches!(c.firmware_set_mirror("ftp://x").await, Err(OpnApiError::Invalid(_))));
-        assert!(matches!(c.install_plugin("os-clamav").await, Err(OpnApiError::Refused { .. })));
-        assert!(matches!(c.install_plugin("../x").await, Err(OpnApiError::Invalid(_))));
+        c.firmware_set_mirror("http://10.255.253.1:8444/pkgcache")
+            .await
+            .expect("set mirror");
+        assert!(matches!(
+            c.firmware_set_mirror("ftp://x").await,
+            Err(OpnApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            c.install_plugin("os-clamav").await,
+            Err(OpnApiError::Refused { .. })
+        ));
+        assert!(matches!(
+            c.install_plugin("../x").await,
+            Err(OpnApiError::Invalid(_))
+        ));
         assert_eq!(c.firmware_info().await.expect("info").len(), 1);
         assert!(!c.services().await.expect("svc")[0].running);
         assert!(c.ids_status().await.expect("ids"));
@@ -546,16 +766,25 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/core/firmware/upgradestatus"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "running", "log": "a"})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"status": "running", "log": "a"})),
+            )
             .mount(&server)
             .await;
         let c = client(&server).await;
-        assert!(matches!(c.wait_for_action(Duration::from_millis(5), Duration::from_millis(20)).await, Err(OpnApiError::Timeout(_))));
+        assert!(matches!(
+            c.wait_for_action(Duration::from_millis(5), Duration::from_millis(20))
+                .await,
+            Err(OpnApiError::Timeout(_))
+        ));
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/core/firmware/upgradestatus"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "error", "log": "l1\nl2\npkg: fail"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"status": "error", "log": "l1\nl2\npkg: fail"})),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -564,19 +793,44 @@ mod tests {
             .mount(&server)
             .await;
         let c = client(&server).await;
-        match c.wait_for_action(Duration::from_millis(1), Duration::from_secs(1)).await {
+        match c
+            .wait_for_action(Duration::from_millis(1), Duration::from_secs(1))
+            .await
+        {
             Err(OpnApiError::ActionFailed(t)) => assert!(t.ends_with("pkg: fail")),
             other => panic!("{other:?}"),
         }
-        assert!(matches!(c.firmware_status().await, Err(OpnApiError::Decode { .. })));
+        assert!(matches!(
+            c.firmware_status().await,
+            Err(OpnApiError::Decode { .. })
+        ));
         // Unmocked path -> 404; wrong credentials -> 401-like rejection.
-        assert!(matches!(c.services().await, Err(OpnApiError::Http { status: 404, .. })));
+        assert!(matches!(
+            c.services().await,
+            Err(OpnApiError::Http { status: 404, .. })
+        ));
         let server2 = MockServer::start().await;
-        mock(&server2, "GET", "/api/core/firmware/upgradestatus", json!({"status": "?"})).await;
+        mock(
+            &server2,
+            "GET",
+            "/api/core/firmware/upgradestatus",
+            json!({"status": "?"}),
+        )
+        .await;
         let c2 = client(&server2).await;
-        assert!(matches!(c2.upgrade_status().await, Err(OpnApiError::Decode { .. })));
-        let bad = OpnApiClient::with_client(Url::parse("http://127.0.0.1:1").expect("u"), creds(), reqwest::Client::new());
-        assert!(matches!(bad.services().await, Err(OpnApiError::Transport(_))));
+        assert!(matches!(
+            c2.upgrade_status().await,
+            Err(OpnApiError::Decode { .. })
+        ));
+        let bad = OpnApiClient::with_client(
+            Url::parse("http://127.0.0.1:1").expect("u"),
+            creds(),
+            reqwest::Client::new(),
+        );
+        assert!(matches!(
+            bad.services().await,
+            Err(OpnApiError::Transport(_))
+        ));
     }
 
     /// Responds to `upgradestatus` from a script; the last entry repeats.
@@ -585,7 +839,11 @@ mod tests {
     impl wiremock::Respond for Script {
         fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
             let mut v = self.0.lock().expect("lock");
-            let body = if v.len() > 1 { v.remove(0) } else { v[0].clone() };
+            let body = if v.len() > 1 {
+                v.remove(0)
+            } else {
+                v[0].clone()
+            };
             ResponseTemplate::new(200).set_body_json(body)
         }
     }
@@ -601,7 +859,8 @@ mod tests {
     #[tokio::test]
     async fn stale_done_of_previous_install_is_ignored() {
         let server = MockServer::start().await;
-        let prev = json!({"status": "done", "log": "***GOT REQUEST TO INSTALL: os-squid***\n***DONE***"});
+        let prev =
+            json!({"status": "done", "log": "***GOT REQUEST TO INSTALL: os-squid***\n***DONE***"});
         // Baseline read, then the stale `done` twice before configd starts
         // the new action, then running, then done.
         scripted(&server, vec![
@@ -612,12 +871,37 @@ mod tests {
             json!({"status": "done", "log": "***GOT REQUEST TO INSTALL: os-c-icap***\n***DONE***"}),
         ])
         .await;
-        mock(&server, "POST", "/api/core/firmware/install/os-c-icap", json!({"status": "ok", "msg_uuid": "u2"})).await;
-        mock(&server, "GET", "/api/core/firmware/info", json!({"plugin": [{"name": "os-c-icap", "installed": 1}]})).await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/install/os-c-icap",
+            json!({"status": "ok", "msg_uuid": "u2"}),
+        )
+        .await;
+        mock(
+            &server,
+            "GET",
+            "/api/core/firmware/info",
+            json!({"plugin": [{"name": "os-c-icap", "installed": 1}]}),
+        )
+        .await;
         let c = client(&server).await;
-        let st = c.install_plugin_and_wait("os-c-icap", Duration::from_millis(1), Duration::from_secs(5)).await.expect("install");
+        let st = c
+            .install_plugin_and_wait(
+                "os-c-icap",
+                Duration::from_millis(1),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("install");
         assert!(st.log.contains("os-c-icap"));
-        let polls = server.received_requests().await.expect("reqs").iter().filter(|r| r.url.path().ends_with("upgradestatus")).count();
+        let polls = server
+            .received_requests()
+            .await
+            .expect("reqs")
+            .iter()
+            .filter(|r| r.url.path().ends_with("upgradestatus"))
+            .count();
         assert_eq!(polls, 5, "waited past the stale done");
     }
 
@@ -625,11 +909,26 @@ mod tests {
     async fn stale_status_times_out_and_missing_package_is_retried() {
         // Only the stale `done` is ever reported: timeout, not success.
         let server = MockServer::start().await;
-        scripted(&server, vec![json!({"status": "done", "log": "old os-squid"})]).await;
-        mock(&server, "POST", "/api/core/firmware/install/os-clamav", json!({"status": "ok"})).await;
+        scripted(
+            &server,
+            vec![json!({"status": "done", "log": "old os-squid"})],
+        )
+        .await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/install/os-clamav",
+            json!({"status": "ok"}),
+        )
+        .await;
         let c = client(&server).await;
         assert!(matches!(
-            c.install_plugin_and_wait("os-clamav", Duration::from_millis(2), Duration::from_millis(30)).await,
+            c.install_plugin_and_wait(
+                "os-clamav",
+                Duration::from_millis(2),
+                Duration::from_millis(30)
+            )
+            .await,
             Err(OpnApiError::Timeout(_))
         ));
 
@@ -645,21 +944,53 @@ mod tests {
             ],
         )
         .await;
-        mock(&server, "POST", "/api/core/firmware/install/os-clamav", json!({"status": "ok"})).await;
-        mock(&server, "GET", "/api/core/firmware/info", json!({"plugin": [{"name": "os-clamav", "installed": 0}]})).await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/install/os-clamav",
+            json!({"status": "ok"}),
+        )
+        .await;
+        mock(
+            &server,
+            "GET",
+            "/api/core/firmware/info",
+            json!({"plugin": [{"name": "os-clamav", "installed": 0}]}),
+        )
+        .await;
         let c = client(&server).await;
-        match c.install_plugin_and_wait("os-clamav", Duration::from_millis(1), Duration::from_secs(5)).await {
+        match c
+            .install_plugin_and_wait(
+                "os-clamav",
+                Duration::from_millis(1),
+                Duration::from_secs(5),
+            )
+            .await
+        {
             Err(OpnApiError::ActionFailed(m)) => assert!(m.contains("2 attempts")),
             other => panic!("{other:?}"),
         }
-        let installs = server.received_requests().await.expect("reqs").iter().filter(|r| r.url.path().ends_with("install/os-clamav")).count();
+        let installs = server
+            .received_requests()
+            .await
+            .expect("reqs")
+            .iter()
+            .filter(|r| r.url.path().ends_with("install/os-clamav"))
+            .count();
         assert_eq!(installs, 2);
-        assert!(matches!(c.install_plugin_and_wait("bad", Duration::from_millis(1), Duration::from_secs(1)).await, Err(OpnApiError::Invalid(_))));
+        assert!(matches!(
+            c.install_plugin_and_wait("bad", Duration::from_millis(1), Duration::from_secs(1))
+                .await,
+            Err(OpnApiError::Invalid(_))
+        ));
     }
 
     #[test]
     fn baseline_freshness() {
-        let b = ActionBaseline { log: Some("old".into()), marker: Some("os-squid".into()) };
+        let b = ActionBaseline {
+            log: Some("old".into()),
+            marker: Some("os-squid".into()),
+        };
         assert!(!b.is_fresh("old"));
         assert!(!b.is_fresh("new log without the name"));
         assert!(b.is_fresh("installing os-squid"));
@@ -668,8 +999,20 @@ mod tests {
 
     #[test]
     fn pinned_constructor_requires_https() {
-        assert!(OpnApiClient::connect_pinned(Url::parse("http://10.0.0.2").expect("u"), creds(), [0; 32]).is_err());
-        OpnApiClient::connect_pinned(Url::parse("https://10.255.253.2").expect("u"), creds(), [0; 32]).expect("client");
+        assert!(
+            OpnApiClient::connect_pinned(
+                Url::parse("http://10.0.0.2").expect("u"),
+                creds(),
+                [0; 32]
+            )
+            .is_err()
+        );
+        OpnApiClient::connect_pinned(
+            Url::parse("https://10.255.253.2").expect("u"),
+            creds(),
+            [0; 32],
+        )
+        .expect("client");
     }
 
     #[tokio::test]
@@ -684,7 +1027,9 @@ mod tests {
             bind: "127.0.0.1:0".parse().expect("a"),
             file: f,
             timeout: Duration::from_secs(10),
-            identity: Some(crate::x509::SelfSigned::generate_for_test("127.0.0.1".parse().expect("ip"))),
+            identity: Some(crate::x509::SelfSigned::generate_for_test(
+                "127.0.0.1".parse().expect("ip"),
+            )),
             allowed_peer: None,
         })
         .await
@@ -692,9 +1037,15 @@ mod tests {
         let base = Url::parse(&format!("https://{}", srv.local_addr)).expect("u");
         let pin = crate::tls::parse_fingerprint(&srv.cert_sha256).expect("pin");
         let ok = OpnApiClient::connect_pinned(base.clone(), creds(), pin).expect("c");
-        assert!(matches!(ok.services().await, Err(OpnApiError::Http { status: 404, .. })));
+        assert!(matches!(
+            ok.services().await,
+            Err(OpnApiError::Http { status: 404, .. })
+        ));
         let wrong = OpnApiClient::connect_pinned(base, creds(), [7; 32]).expect("c");
-        assert!(matches!(wrong.services().await, Err(OpnApiError::Transport(_))));
+        assert!(matches!(
+            wrong.services().await,
+            Err(OpnApiError::Transport(_))
+        ));
         srv.abort();
     }
 }

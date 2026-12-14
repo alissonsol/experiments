@@ -18,15 +18,16 @@
 //! pinned for the new series only. Otherwise operator approval is required.
 
 use base64::Engine;
-use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
 use rsa::PublicKey as RsaPublicKey;
+use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
 /// The shipped pinned key bundle.
-pub const SHIPPED_RELEASE_KEYS: &str = include_str!("../../../packaging/opnsense/opnsense-release-keys.pem");
+pub const SHIPPED_RELEASE_KEYS: &str =
+    include_str!("../../../packaging/opnsense/opnsense-release-keys.pem");
 
 /// Minimum accepted release key size in bits.
 pub const MIN_KEY_BITS: usize = 2048;
@@ -65,7 +66,9 @@ pub enum VerifyError {
     /// No key is pinned for the image's series: evaluate the series'
     /// release key with [`KeyRing::evaluate_new_key`] (chain acceptance or
     /// operator approval) first.
-    #[error("no release key is pinned for series {0}; key acceptance or operator approval is required")]
+    #[error(
+        "no release key is pinned for series {0}; key acceptance or operator approval is required"
+    )]
     NoKeyForSeries(String),
     /// I/O error while hashing.
     #[error("I/O error: {0}")]
@@ -108,9 +111,16 @@ pub fn parse_checksums(text: &str) -> Result<BTreeMap<String, String>, VerifyErr
             (file.to_owned(), tail.trim().to_ascii_lowercase())
         } else {
             let (hex, file) = line.split_once(char::is_whitespace).ok_or_else(bad)?;
-            (file.trim().trim_start_matches('*').to_owned(), hex.to_ascii_lowercase())
+            (
+                file.trim().trim_start_matches('*').to_owned(),
+                hex.to_ascii_lowercase(),
+            )
         };
-        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) || file.is_empty() || file.contains('/') {
+        if hex.len() != 64
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || file.is_empty()
+            || file.contains('/')
+        {
             return Err(bad());
         }
         out.insert(file, hex);
@@ -119,7 +129,11 @@ pub fn parse_checksums(text: &str) -> Result<BTreeMap<String, String>, VerifyErr
 }
 
 /// Checks `actual` (hex) against the entry for `file`.
-pub fn check_checksum(checksums: &BTreeMap<String, String>, file: &str, actual: &str) -> Result<(), VerifyError> {
+pub fn check_checksum(
+    checksums: &BTreeMap<String, String>,
+    file: &str,
+    actual: &str,
+) -> Result<(), VerifyError> {
     let expected = checksums
         .get(file)
         .ok_or_else(|| VerifyError::MissingChecksum(file.to_owned()))?;
@@ -137,7 +151,11 @@ pub fn check_checksum(checksums: &BTreeMap<String, String>, file: &str, actual: 
 /// Decodes a signature file: base64 text (the mirror format, whitespace
 /// ignored) or a raw binary signature of a plausible RSA size.
 pub fn decode_signature(bytes: &[u8]) -> Result<Vec<u8>, VerifyError> {
-    let text: Vec<u8> = bytes.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+    let text: Vec<u8> = bytes
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
     if let Ok(sig) = base64::engine::general_purpose::STANDARD.decode(&text)
         && sig.len() >= MIN_KEY_BITS / 8
     {
@@ -164,18 +182,28 @@ pub struct PinnedKey {
 impl PinnedKey {
     /// Parses a PEM `PUBLIC KEY` block.
     pub fn from_pem(pem_text: &str, series: Option<String>) -> Result<PinnedKey, VerifyError> {
-        let key = RsaPublicKey::from_public_key_pem(pem_text.trim()).map_err(|e| VerifyError::InvalidKey(e.to_string()))?;
+        let key = RsaPublicKey::from_public_key_pem(pem_text.trim())
+            .map_err(|e| VerifyError::InvalidKey(e.to_string()))?;
         Self::from_key(key, series)
     }
 
     fn from_key(key: RsaPublicKey, series: Option<String>) -> Result<PinnedKey, VerifyError> {
         use rsa::traits::PublicKeyParts;
         if key.size() * 8 < MIN_KEY_BITS {
-            return Err(VerifyError::InvalidKey(format!("{} bits is below {MIN_KEY_BITS}", key.size() * 8)));
+            return Err(VerifyError::InvalidKey(format!(
+                "{} bits is below {MIN_KEY_BITS}",
+                key.size() * 8
+            )));
         }
-        let der = key.to_public_key_der().map_err(|e| VerifyError::InvalidKey(e.to_string()))?;
+        let der = key
+            .to_public_key_der()
+            .map_err(|e| VerifyError::InvalidKey(e.to_string()))?;
         let fingerprint = sha256_hex(der.as_bytes());
-        Ok(PinnedKey { series, key, fingerprint })
+        Ok(PinnedKey {
+            series,
+            key,
+            fingerprint,
+        })
     }
 
     /// Verifies a PKCS#1 v1.5 SHA-256 signature over a pre-computed digest.
@@ -258,20 +286,31 @@ impl KeyRing {
     /// Adds a key for its series (after approval or chain acceptance).
     /// The same key pinned again for the same series is ignored.
     pub fn pin(&mut self, key: PinnedKey) {
-        if !self.keys.iter().any(|k| k.fingerprint == key.fingerprint && k.series == key.series) {
+        if !self
+            .keys
+            .iter()
+            .any(|k| k.fingerprint == key.fingerprint && k.series == key.series)
+        {
             self.keys.push(key);
         }
     }
 
     /// Keys pinned for `series`.
     pub fn keys_for(&self, series: &str) -> impl Iterator<Item = &PinnedKey> {
-        self.keys.iter().filter(move |k| k.series.as_deref() == Some(series))
+        self.keys
+            .iter()
+            .filter(move |k| k.series.as_deref() == Some(series))
     }
 
     /// Verifies `sig` over `digest` of an image of `series`; only keys
     /// pinned for that series are used. Returns the fingerprint of the key
     /// that verified.
-    pub fn verify_digest(&self, series: &str, digest: &[u8; 32], sig: &[u8]) -> Result<String, VerifyError> {
+    pub fn verify_digest(
+        &self,
+        series: &str,
+        digest: &[u8; 32],
+        sig: &[u8],
+    ) -> Result<String, VerifyError> {
         if self.keys.is_empty() {
             return Err(VerifyError::NoPinnedKey);
         }
@@ -290,7 +329,12 @@ impl KeyRing {
     /// file bytes) against the pinned keys. `AlreadyPinned` means pinned
     /// for this `series`; key material pinned only for another series still
     /// needs a verifying `.pub.sig` (or approval) to be used for `series`.
-    pub fn evaluate_new_key(&self, pub_file: &[u8], pub_sig: Option<&[u8]>, series: &str) -> Result<(KeyAcceptance, PinnedKey), VerifyError> {
+    pub fn evaluate_new_key(
+        &self,
+        pub_file: &[u8],
+        pub_sig: Option<&[u8]>,
+        series: &str,
+    ) -> Result<(KeyAcceptance, PinnedKey), VerifyError> {
         let text = String::from_utf8_lossy(pub_file);
         let key = PinnedKey::from_pem(&text, Some(series.to_owned()))?;
         let fingerprint = key.fingerprint.clone();
@@ -299,19 +343,28 @@ impl KeyRing {
         }
         let Some(sig_bytes) = pub_sig else {
             return Ok((
-                KeyAcceptance::ApprovalRequired { fingerprint, reason: "no .pub.sig published".into() },
+                KeyAcceptance::ApprovalRequired {
+                    fingerprint,
+                    reason: "no .pub.sig published".into(),
+                },
                 key,
             ));
         };
         let Ok(sig) = decode_signature(sig_bytes) else {
             return Ok((
-                KeyAcceptance::ApprovalRequired { fingerprint, reason: "malformed .pub.sig".into() },
+                KeyAcceptance::ApprovalRequired {
+                    fingerprint,
+                    reason: "malformed .pub.sig".into(),
+                },
                 key,
             ));
         };
         let digest: [u8; 32] = Sha256::digest(pub_file).into();
         let acceptance = match self.keys.iter().find(|k| k.verify_digest(&digest, &sig)) {
-            Some(signer) => KeyAcceptance::Accepted { fingerprint, signed_by: signer.fingerprint.clone() },
+            Some(signer) => KeyAcceptance::Accepted {
+                fingerprint,
+                signed_by: signer.fingerprint.clone(),
+            },
             None => KeyAcceptance::ApprovalRequired {
                 fingerprint,
                 reason: ".pub.sig does not verify with any pinned key".into(),
@@ -324,7 +377,7 @@ impl KeyRing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{test_key, test_key_pem, sign_sha256};
+    use crate::test_support::{sign_sha256, test_key, test_key_pem};
 
     #[test]
     fn parses_bsd_and_gnu_checksums() {
@@ -334,12 +387,32 @@ mod tests {
                     95cafedda6d5b22ce832e249dc2309110fbee19f813ad78cf28bb3d387186bfb *bin.file\n";
         let m = parse_checksums(text).expect("parse");
         assert_eq!(m.len(), 3);
-        assert_eq!(m["OPNsense-26.7-nano-amd64.img.bz2"], "28d5e2f37e40d87468a924e3006ef10e2ddc6de485b85333d9e3958c84d0cb9d");
+        assert_eq!(
+            m["OPNsense-26.7-nano-amd64.img.bz2"],
+            "28d5e2f37e40d87468a924e3006ef10e2ddc6de485b85333d9e3958c84d0cb9d"
+        );
         assert!(m.contains_key("bin.file"));
-        check_checksum(&m, "OPNsense-26.7-nano-amd64.img.bz2", "28d5e2f37e40d87468a924e3006ef10e2ddc6de485b85333d9e3958c84d0cb9d").expect("ok");
-        assert!(matches!(check_checksum(&m, "nope", "00"), Err(VerifyError::MissingChecksum(_))));
-        assert!(matches!(check_checksum(&m, "bin.file", &"0".repeat(64)), Err(VerifyError::ChecksumMismatch { .. })));
-        for bad in ["SHA256 (x) 1234", "SHA256 (x) = 12", "zz", "abc file", &format!("SHA256 (a/b) = {}", "a".repeat(64))] {
+        check_checksum(
+            &m,
+            "OPNsense-26.7-nano-amd64.img.bz2",
+            "28d5e2f37e40d87468a924e3006ef10e2ddc6de485b85333d9e3958c84d0cb9d",
+        )
+        .expect("ok");
+        assert!(matches!(
+            check_checksum(&m, "nope", "00"),
+            Err(VerifyError::MissingChecksum(_))
+        ));
+        assert!(matches!(
+            check_checksum(&m, "bin.file", &"0".repeat(64)),
+            Err(VerifyError::ChecksumMismatch { .. })
+        ));
+        for bad in [
+            "SHA256 (x) 1234",
+            "SHA256 (x) = 12",
+            "zz",
+            "abc file",
+            &format!("SHA256 (a/b) = {}", "a".repeat(64)),
+        ] {
             assert!(parse_checksums(bad).is_err(), "{bad}");
         }
     }
@@ -348,7 +421,11 @@ mod tests {
     fn signature_decoding() {
         let raw = vec![7u8; 512];
         let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
-        let wrapped: String = b64.as_bytes().chunks(64).map(|c| format!("{}\n", String::from_utf8_lossy(c))).collect();
+        let wrapped: String = b64
+            .as_bytes()
+            .chunks(64)
+            .map(|c| format!("{}\n", String::from_utf8_lossy(c)))
+            .collect();
         assert_eq!(decode_signature(wrapped.as_bytes()).expect("b64"), raw);
         assert_eq!(decode_signature(&raw).expect("raw"), raw);
         assert!(decode_signature(b"short").is_err());
@@ -359,7 +436,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let p = dir.path().join("f");
         std::fs::write(&p, b"abc").expect("write");
-        assert_eq!(hex::encode(sha256_file(&p).expect("hash")), sha256_hex(b"abc"));
+        assert_eq!(
+            hex::encode(sha256_file(&p).expect("hash")),
+            sha256_hex(b"abc")
+        );
         assert!(sha256_file(&dir.path().join("missing")).is_err());
     }
 
@@ -376,16 +456,25 @@ mod tests {
 
     #[test]
     fn keyring_parsing_errors() {
-        assert!(matches!(KeyRing::from_pem_bundle("# nothing"), Err(VerifyError::NoPinnedKey)));
+        assert!(matches!(
+            KeyRing::from_pem_bundle("# nothing"),
+            Err(VerifyError::NoPinnedKey)
+        ));
         assert!(KeyRing::from_pem_bundle("-----BEGIN PUBLIC KEY-----\nAAAA\n").is_err());
-        assert!(KeyRing::from_pem_bundle("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n").is_err());
+        assert!(
+            KeyRing::from_pem_bundle(
+                "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"
+            )
+            .is_err()
+        );
         assert!(PinnedKey::from_pem("garbage", None).is_err());
     }
 
     #[test]
     fn verifies_signatures_and_rejects_tampering() {
         let (sk, _) = test_key(0);
-        let ring = KeyRing::from_pem_bundle(&format!("# series=99.1\n{}", test_key_pem(0))).expect("ring");
+        let ring =
+            KeyRing::from_pem_bundle(&format!("# series=99.1\n{}", test_key_pem(0))).expect("ring");
         let data = b"decompressed image bytes";
         let digest: [u8; 32] = Sha256::digest(data).into();
         let sig = sign_sha256(&sk, data);
@@ -393,60 +482,98 @@ mod tests {
         assert_eq!(fp, ring.keys()[0].fingerprint);
         let mut bad = sig.clone();
         bad[10] ^= 1;
-        assert!(matches!(ring.verify_digest("99.1", &digest, &bad), Err(VerifyError::BadSignature(_))));
+        assert!(matches!(
+            ring.verify_digest("99.1", &digest, &bad),
+            Err(VerifyError::BadSignature(_))
+        ));
         let other: [u8; 32] = Sha256::digest(b"tampered").into();
         assert!(ring.verify_digest("99.1", &other, &sig).is_err());
-        assert!(matches!(KeyRing::default().verify_digest("99.1", &digest, &sig), Err(VerifyError::NoPinnedKey)));
+        assert!(matches!(
+            KeyRing::default().verify_digest("99.1", &digest, &sig),
+            Err(VerifyError::NoPinnedKey)
+        ));
     }
 
     #[test]
     fn keys_are_scoped_to_their_series() {
         // A key pinned for 26.1 signs a 26.7 image: refused.
         let (sk, _) = test_key(0);
-        let ring = KeyRing::from_pem_bundle(&format!("# series=26.1\n{}", test_key_pem(0))).expect("ring");
+        let ring =
+            KeyRing::from_pem_bundle(&format!("# series=26.1\n{}", test_key_pem(0))).expect("ring");
         let data = b"26.7 image";
         let digest: [u8; 32] = Sha256::digest(data).into();
         let sig = sign_sha256(&sk, data);
         assert!(ring.verify_digest("26.1", &digest, &sig).is_ok());
-        assert!(matches!(ring.verify_digest("26.7", &digest, &sig), Err(VerifyError::NoKeyForSeries(ref s)) if s == "26.7"));
+        assert!(
+            matches!(ring.verify_digest("26.7", &digest, &sig), Err(VerifyError::NoKeyForSeries(ref s)) if s == "26.7")
+        );
         // With a (different) 26.7 key pinned the 26.1 key is still not used.
         let mut ring2 = ring.clone();
         let other = PinnedKey::from_pem(&test_key_pem(1), Some("26.7".into())).expect("key");
         ring2.pin(other);
-        assert!(matches!(ring2.verify_digest("26.7", &digest, &sig), Err(VerifyError::BadSignature(_))));
+        assert!(matches!(
+            ring2.verify_digest("26.7", &digest, &sig),
+            Err(VerifyError::BadSignature(_))
+        ));
         assert_eq!(ring2.keys_for("26.7").count(), 1);
         // Unscoped keys never verify images.
         let unscoped = KeyRing::from_pem_bundle(&test_key_pem(0)).expect("ring");
-        assert!(matches!(unscoped.verify_digest("26.1", &digest, &sig), Err(VerifyError::NoKeyForSeries(_))));
+        assert!(matches!(
+            unscoped.verify_digest("26.1", &digest, &sig),
+            Err(VerifyError::NoKeyForSeries(_))
+        ));
     }
 
     #[test]
     fn key_chain_acceptance() {
         let (old_sk, _) = test_key(0);
-        let mut ring = KeyRing::from_pem_bundle(&format!("# series=99.1\n{}", test_key_pem(0))).expect("ring");
+        let mut ring =
+            KeyRing::from_pem_bundle(&format!("# series=99.1\n{}", test_key_pem(0))).expect("ring");
         let new_pub = test_key_pem(1);
         // Signed by the pinned key: accepted.
-        let sig = base64::engine::general_purpose::STANDARD.encode(sign_sha256(&old_sk, new_pub.as_bytes()));
-        let (acc, key) = ring.evaluate_new_key(new_pub.as_bytes(), Some(sig.as_bytes()), "99.7").expect("eval");
-        assert!(matches!(acc, KeyAcceptance::Accepted { ref signed_by, .. } if *signed_by == ring.keys()[0].fingerprint));
+        let sig = base64::engine::general_purpose::STANDARD
+            .encode(sign_sha256(&old_sk, new_pub.as_bytes()));
+        let (acc, key) = ring
+            .evaluate_new_key(new_pub.as_bytes(), Some(sig.as_bytes()), "99.7")
+            .expect("eval");
+        assert!(
+            matches!(acc, KeyAcceptance::Accepted { ref signed_by, .. } if *signed_by == ring.keys()[0].fingerprint)
+        );
         // Signed by itself (unknown key): approval required.
         let (new_sk, _) = test_key(1);
         let self_sig = sign_sha256(&new_sk, new_pub.as_bytes());
-        let (acc, _) = ring.evaluate_new_key(new_pub.as_bytes(), Some(&self_sig), "99.7").expect("eval");
+        let (acc, _) = ring
+            .evaluate_new_key(new_pub.as_bytes(), Some(&self_sig), "99.7")
+            .expect("eval");
         assert!(matches!(acc, KeyAcceptance::ApprovalRequired { .. }));
-        let (acc, _) = ring.evaluate_new_key(new_pub.as_bytes(), None, "99.7").expect("eval");
-        assert!(matches!(acc, KeyAcceptance::ApprovalRequired { ref reason, .. } if reason.contains("no .pub.sig")));
-        let (acc, _) = ring.evaluate_new_key(new_pub.as_bytes(), Some(b"!!"), "99.7").expect("eval");
-        assert!(matches!(acc, KeyAcceptance::ApprovalRequired { ref reason, .. } if reason.contains("malformed")));
+        let (acc, _) = ring
+            .evaluate_new_key(new_pub.as_bytes(), None, "99.7")
+            .expect("eval");
+        assert!(
+            matches!(acc, KeyAcceptance::ApprovalRequired { ref reason, .. } if reason.contains("no .pub.sig"))
+        );
+        let (acc, _) = ring
+            .evaluate_new_key(new_pub.as_bytes(), Some(b"!!"), "99.7")
+            .expect("eval");
+        assert!(
+            matches!(acc, KeyAcceptance::ApprovalRequired { ref reason, .. } if reason.contains("malformed"))
+        );
         ring.pin(key.clone());
         ring.pin(key.clone());
         assert_eq!(ring.keys().len(), 2);
         // The same key material for another series is a separate pin.
-        let (acc, _) = ring.evaluate_new_key(new_pub.as_bytes(), None, "99.8").expect("eval");
+        let (acc, _) = ring
+            .evaluate_new_key(new_pub.as_bytes(), None, "99.8")
+            .expect("eval");
         assert!(matches!(acc, KeyAcceptance::ApprovalRequired { .. }));
-        ring.pin(PinnedKey { series: Some("99.8".into()), ..key });
+        ring.pin(PinnedKey {
+            series: Some("99.8".into()),
+            ..key
+        });
         assert_eq!(ring.keys().len(), 3);
-        let (acc, _) = ring.evaluate_new_key(new_pub.as_bytes(), None, "99.7").expect("eval");
+        let (acc, _) = ring
+            .evaluate_new_key(new_pub.as_bytes(), None, "99.7")
+            .expect("eval");
         assert!(matches!(acc, KeyAcceptance::AlreadyPinned { .. }));
         assert!(ring.evaluate_new_key(b"not a key", None, "1").is_err());
     }
@@ -454,12 +581,24 @@ mod tests {
     #[test]
     #[ignore = "needs the verified 26.7 nano image in ~/.cache/vopnsense-dev (3 GiB)"]
     fn real_26_7_nano_image_verifies() {
-        let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/vopnsense-dev");
-        let sums = parse_checksums(&std::fs::read_to_string(base.join("OPNsense-26.7-checksums-amd64.sha256")).expect("sums")).expect("parse");
+        let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".cache/vopnsense-dev");
+        let sums = parse_checksums(
+            &std::fs::read_to_string(base.join("OPNsense-26.7-checksums-amd64.sha256"))
+                .expect("sums"),
+        )
+        .expect("parse");
         let bz = sha256_file(&base.join("OPNsense-26.7-nano-amd64.img.bz2")).expect("bz2");
-        check_checksum(&sums, "OPNsense-26.7-nano-amd64.img.bz2", &hex::encode(bz)).expect("checksum");
+        check_checksum(&sums, "OPNsense-26.7-nano-amd64.img.bz2", &hex::encode(bz))
+            .expect("checksum");
         let img = sha256_file(&base.join("OPNsense-26.7-nano-amd64.img")).expect("img");
-        let sig = decode_signature(&std::fs::read(base.join("OPNsense-26.7-nano-amd64.img.sig")).expect("sig")).expect("decode");
-        KeyRing::shipped().expect("ring").verify_digest("26.7", &img, &sig).expect("signature verifies");
+        let sig = decode_signature(
+            &std::fs::read(base.join("OPNsense-26.7-nano-amd64.img.sig")).expect("sig"),
+        )
+        .expect("decode");
+        KeyRing::shipped()
+            .expect("ring")
+            .verify_digest("26.7", &img, &sig)
+            .expect("signature verifies");
     }
 }

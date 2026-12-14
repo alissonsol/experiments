@@ -101,7 +101,10 @@ fn path_arg(field: &'static str, p: &Path) -> VirtResult<String> {
 
 fn check_size(field: &'static str, size: Bytes) -> VirtResult<()> {
     if size.get() == 0 || !size.get().is_multiple_of(SIZE_ALIGN) {
-        return Err(VirtError::invalid(field, format!("{} is not a positive multiple of 1 MiB", size.exact())));
+        return Err(VirtError::invalid(
+            field,
+            format!("{} is not a positive multiple of 1 MiB", size.exact()),
+        ));
     }
     Ok(())
 }
@@ -127,7 +130,10 @@ pub fn plan_system_disk(
     let src = path_arg("source", source)?;
     let dst = path_arg("target", target)?;
     if src == dst {
-        return Err(VirtError::invalid("target", "must differ from the source image"));
+        return Err(VirtError::invalid(
+            "target",
+            "must differ from the source image",
+        ));
     }
     if target_exists {
         return Err(VirtError::invalid(
@@ -139,13 +145,24 @@ pub fn plan_system_disk(
     let tmp = format!("{dst}{PARTIAL_SUFFIX}");
     validate_abs_path("target", &tmp)?;
     if tmp == src {
-        return Err(VirtError::invalid("target", "temporary path collides with the source image"));
+        return Err(VirtError::invalid(
+            "target",
+            "temporary path collides with the source image",
+        ));
     }
     let mut steps = vec![DiskStep::Command {
         purpose: "convert the verified OPNsense image to a temporary qcow2 system disk".into(),
         spec: CommandSpec::new(
             QEMU_IMG,
-            ["convert", "-f", format.as_str(), "-O", "qcow2", src.as_str(), tmp.as_str()],
+            [
+                "convert",
+                "-f",
+                format.as_str(),
+                "-O",
+                "qcow2",
+                src.as_str(),
+                tmp.as_str(),
+            ],
         )
         .with_timeout(DISK_TIMEOUT),
     }];
@@ -153,14 +170,27 @@ pub fn plan_system_disk(
         Some(v) if v > size => {
             return Err(VirtError::invalid(
                 "system_disk",
-                format!("image virtual size {} exceeds the approved {}", v.human(), size.human()),
+                format!(
+                    "image virtual size {} exceeds the approved {}",
+                    v.human(),
+                    size.human()
+                ),
             ));
         }
         Some(v) if v == size => {}
         _ => steps.push(DiskStep::Command {
             purpose: format!("grow the system disk to {}", size.human()),
-            spec: CommandSpec::new(QEMU_IMG, ["resize", "-f", "qcow2", tmp.as_str(), &size.get().to_string()])
-                .with_timeout(DISK_TIMEOUT),
+            spec: CommandSpec::new(
+                QEMU_IMG,
+                [
+                    "resize",
+                    "-f",
+                    "qcow2",
+                    tmp.as_str(),
+                    &size.get().to_string(),
+                ],
+            )
+            .with_timeout(DISK_TIMEOUT),
         }),
     }
     steps.push(DiskStep::Command {
@@ -181,7 +211,8 @@ pub fn plan_cache_disk_create(path: &Path, size: Bytes) -> VirtResult<DiskPlan> 
     Ok(DiskPlan {
         steps: vec![DiskStep::Command {
             purpose: format!("preallocate the {} cache disk", size.human()),
-            spec: CommandSpec::new(FALLOCATE, ["-l", &size.get().to_string(), p.as_str()]).with_timeout(DISK_TIMEOUT),
+            spec: CommandSpec::new(FALLOCATE, ["-l", &size.get().to_string(), p.as_str()])
+                .with_timeout(DISK_TIMEOUT),
         }],
     })
 }
@@ -200,12 +231,17 @@ pub fn plan_cache_disk_growth(
     if target <= current {
         return Err(VirtError::invalid(
             "cache_disk",
-            format!("growth only: {} is not larger than {}", target.human(), current.human()),
+            format!(
+                "growth only: {} is not larger than {}",
+                target.human(),
+                current.human()
+            ),
         ));
     }
     let mut steps = vec![DiskStep::Command {
         purpose: format!("extend the cache disk to {}", target.human()),
-        spec: CommandSpec::new(FALLOCATE, ["-l", &target.get().to_string(), p.as_str()]).with_timeout(DISK_TIMEOUT),
+        spec: CommandSpec::new(FALLOCATE, ["-l", &target.get().to_string(), p.as_str()])
+            .with_timeout(DISK_TIMEOUT),
     }];
     if let Some(uuid) = running_domain {
         steps.push(DiskStep::Command {
@@ -222,7 +258,9 @@ pub fn plan_cache_disk_growth(
                 ],
             ),
         });
-        steps.push(DiskStep::GuestGrowFs { device: "vtbd1".into() });
+        steps.push(DiskStep::GuestGrowFs {
+            device: "vtbd1".into(),
+        });
     }
     Ok(DiskPlan { steps })
 }
@@ -230,7 +268,10 @@ pub fn plan_cache_disk_growth(
 /// `qemu-img info --output=json --force-share <path>`.
 pub fn image_info_command(path: &Path) -> VirtResult<CommandSpec> {
     let p = path_arg("image", path)?;
-    Ok(CommandSpec::new(QEMU_IMG, ["info", "--output=json", "--force-share", p.as_str()]))
+    Ok(CommandSpec::new(
+        QEMU_IMG,
+        ["info", "--output=json", "--force-share", p.as_str()],
+    ))
 }
 
 /// Facts from `qemu-img info`.
@@ -255,7 +296,8 @@ struct RawInfo {
 
 /// Parses `qemu-img info --output=json`.
 pub fn parse_image_info(json: &str) -> VirtResult<ImageInfo> {
-    let raw: RawInfo = serde_json::from_str(json).map_err(|e| VirtError::parse("qemu-img info", e.to_string()))?;
+    let raw: RawInfo =
+        serde_json::from_str(json).map_err(|e| VirtError::parse("qemu-img info", e.to_string()))?;
     Ok(ImageInfo {
         format: raw.format,
         virtual_size: Bytes::new(raw.virtual_size),
@@ -273,7 +315,10 @@ pub struct PlanExecution {
 }
 
 /// Runs the host commands of `plan` in order and stops at the first failure.
-pub async fn execute_plan(runner: &dyn CommandRunner, plan: &DiskPlan) -> VirtResult<PlanExecution> {
+pub async fn execute_plan(
+    runner: &dyn CommandRunner,
+    plan: &DiskPlan,
+) -> VirtResult<PlanExecution> {
     let mut outputs = Vec::new();
     let mut guest_steps = Vec::new();
     for step in &plan.steps {
@@ -286,7 +331,10 @@ pub async fn execute_plan(runner: &dyn CommandRunner, plan: &DiskPlan) -> VirtRe
             g @ DiskStep::GuestGrowFs { .. } => guest_steps.push(g.clone()),
         }
     }
-    Ok(PlanExecution { outputs, guest_steps })
+    Ok(PlanExecution {
+        outputs,
+        guest_steps,
+    })
 }
 
 #[cfg(test)]
@@ -316,8 +364,24 @@ mod tests {
         assert_eq!(
             cmds,
             vec![
-                vec![QEMU_IMG, "convert", "-f", "raw", "-O", "qcow2", "/r/images/OPNsense-26.7-nano-amd64.img", "/r/vm/system.qcow2.partial"],
-                vec![QEMU_IMG, "resize", "-f", "qcow2", "/r/vm/system.qcow2.partial", "42949672960"],
+                vec![
+                    QEMU_IMG,
+                    "convert",
+                    "-f",
+                    "raw",
+                    "-O",
+                    "qcow2",
+                    "/r/images/OPNsense-26.7-nano-amd64.img",
+                    "/r/vm/system.qcow2.partial"
+                ],
+                vec![
+                    QEMU_IMG,
+                    "resize",
+                    "-f",
+                    "qcow2",
+                    "/r/vm/system.qcow2.partial",
+                    "42949672960"
+                ],
                 vec![LN, "-T", "/r/vm/system.qcow2.partial", "/r/vm/system.qcow2"],
                 vec![RM, "-f", "/r/vm/system.qcow2.partial"],
             ]
@@ -330,43 +394,154 @@ mod tests {
             }
             assert!(!c.contains(&"-f") || c[0] != LN, "ln never forces");
         }
-        let same = plan_system_disk(&p("/a.qcow2"), ImageFormat::Qcow2, Some(Bytes::from_gib(40)), &p("/b.qcow2"), false, Bytes::from_gib(40))
-            .expect("plan");
+        let same = plan_system_disk(
+            &p("/a.qcow2"),
+            ImageFormat::Qcow2,
+            Some(Bytes::from_gib(40)),
+            &p("/b.qcow2"),
+            false,
+            Bytes::from_gib(40),
+        )
+        .expect("plan");
         assert_eq!(same.steps.len(), 3, "no resize needed");
         // An existing system disk is never overwritten.
-        let err = plan_system_disk(&p("/a"), ImageFormat::Raw, None, &p("/r/vm/system.qcow2"), true, Bytes::from_gib(40))
-            .expect_err("exists");
+        let err = plan_system_disk(
+            &p("/a"),
+            ImageFormat::Raw,
+            None,
+            &p("/r/vm/system.qcow2"),
+            true,
+            Bytes::from_gib(40),
+        )
+        .expect_err("exists");
         assert!(err.to_string().contains("never overwritten"));
-        assert!(plan_system_disk(&p("/a"), ImageFormat::Vmdk, Some(Bytes::from_gib(50)), &p("/b"), false, Bytes::from_gib(40)).is_err());
-        assert!(plan_system_disk(&p("/a"), ImageFormat::Raw, None, &p("/a"), false, Bytes::from_gib(40)).is_err());
-        assert!(plan_system_disk(&p("/b.partial"), ImageFormat::Raw, None, &p("/b"), false, Bytes::from_gib(40)).is_err());
-        assert!(plan_system_disk(&p("a"), ImageFormat::Raw, None, &p("/b"), false, Bytes::from_gib(40)).is_err());
-        assert!(plan_system_disk(&p("/a"), ImageFormat::Raw, None, &p("/b"), false, Bytes::new(1000)).is_err());
-        assert_eq!(plan_system_disk(&p("/a"), ImageFormat::Raw, None, &p("/b"), false, Bytes::from_gib(1)).expect("p").steps.len(), 4);
+        assert!(
+            plan_system_disk(
+                &p("/a"),
+                ImageFormat::Vmdk,
+                Some(Bytes::from_gib(50)),
+                &p("/b"),
+                false,
+                Bytes::from_gib(40)
+            )
+            .is_err()
+        );
+        assert!(
+            plan_system_disk(
+                &p("/a"),
+                ImageFormat::Raw,
+                None,
+                &p("/a"),
+                false,
+                Bytes::from_gib(40)
+            )
+            .is_err()
+        );
+        assert!(
+            plan_system_disk(
+                &p("/b.partial"),
+                ImageFormat::Raw,
+                None,
+                &p("/b"),
+                false,
+                Bytes::from_gib(40)
+            )
+            .is_err()
+        );
+        assert!(
+            plan_system_disk(
+                &p("a"),
+                ImageFormat::Raw,
+                None,
+                &p("/b"),
+                false,
+                Bytes::from_gib(40)
+            )
+            .is_err()
+        );
+        assert!(
+            plan_system_disk(
+                &p("/a"),
+                ImageFormat::Raw,
+                None,
+                &p("/b"),
+                false,
+                Bytes::new(1000)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            plan_system_disk(
+                &p("/a"),
+                ImageFormat::Raw,
+                None,
+                &p("/b"),
+                false,
+                Bytes::from_gib(1)
+            )
+            .expect("p")
+            .steps
+            .len(),
+            4
+        );
     }
 
     #[test]
     fn cache_disk_plans() {
-        let c = plan_cache_disk_create(&p("/r/cache/cache.raw"), Bytes::from_gib(100)).expect("plan");
+        let c =
+            plan_cache_disk_create(&p("/r/cache/cache.raw"), Bytes::from_gib(100)).expect("plan");
         let argv: Vec<&str> = c.commands().next().expect("cmd").argv();
-        assert_eq!(argv, vec![FALLOCATE, "-l", "107374182400", "/r/cache/cache.raw"]);
+        assert_eq!(
+            argv,
+            vec![FALLOCATE, "-l", "107374182400", "/r/cache/cache.raw"]
+        );
         assert!(plan_cache_disk_create(&p("/r/c"), Bytes::ZERO).is_err());
         assert!(plan_cache_disk_create(&p("/r/../c"), Bytes::from_gib(1)).is_err());
 
         let u = Uuid::parse_str("6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b").expect("u");
-        let g = plan_cache_disk_growth(&p("/r/cache/cache.raw"), Bytes::from_gib(100), Bytes::from_gib(150), Some(u)).expect("plan");
+        let g = plan_cache_disk_growth(
+            &p("/r/cache/cache.raw"),
+            Bytes::from_gib(100),
+            Bytes::from_gib(150),
+            Some(u),
+        )
+        .expect("plan");
         assert_eq!(g.steps.len(), 3);
         let cmds: Vec<Vec<&str>> = g.commands().map(CommandSpec::argv).collect();
-        assert_eq!(cmds[0], vec![FALLOCATE, "-l", "161061273600", "/r/cache/cache.raw"]);
+        assert_eq!(
+            cmds[0],
+            vec![FALLOCATE, "-l", "161061273600", "/r/cache/cache.raw"]
+        );
         assert_eq!(
             cmds[1],
-            vec![VIRSH, "-c", "qemu:///system", "blockresize", "6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b", "vdb", "161061273600B"]
+            vec![
+                VIRSH,
+                "-c",
+                "qemu:///system",
+                "blockresize",
+                "6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b",
+                "vdb",
+                "161061273600B"
+            ]
         );
-        assert_eq!(g.steps[2], DiskStep::GuestGrowFs { device: "vtbd1".into() });
-        let offline = plan_cache_disk_growth(&p("/r/c.raw"), Bytes::from_gib(1), Bytes::from_gib(2), None).expect("plan");
+        assert_eq!(
+            g.steps[2],
+            DiskStep::GuestGrowFs {
+                device: "vtbd1".into()
+            }
+        );
+        let offline =
+            plan_cache_disk_growth(&p("/r/c.raw"), Bytes::from_gib(1), Bytes::from_gib(2), None)
+                .expect("plan");
         assert_eq!(offline.steps.len(), 1);
-        assert!(plan_cache_disk_growth(&p("/r/c.raw"), Bytes::from_gib(2), Bytes::from_gib(2), None).is_err());
-        assert!(plan_cache_disk_growth(&p("/r/c.raw"), Bytes::from_gib(3), Bytes::from_gib(2), None).is_err());
+        assert!(
+            plan_cache_disk_growth(&p("/r/c.raw"), Bytes::from_gib(2), Bytes::from_gib(2), None)
+                .is_err()
+        );
+        assert!(
+            plan_cache_disk_growth(&p("/r/c.raw"), Bytes::from_gib(3), Bytes::from_gib(2), None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -378,7 +553,13 @@ mod tests {
         assert!(parse_image_info("{}").is_err());
         assert_eq!(
             image_info_command(&p("/r/i.img")).expect("cmd").argv(),
-            vec![QEMU_IMG, "info", "--output=json", "--force-share", "/r/i.img"]
+            vec![
+                QEMU_IMG,
+                "info",
+                "--output=json",
+                "--force-share",
+                "/r/i.img"
+            ]
         );
         assert!(image_info_command(&p("-x")).is_err());
         assert_eq!(ImageFormat::Qcow2.as_str(), "qcow2");
@@ -387,19 +568,35 @@ mod tests {
     #[tokio::test]
     async fn execution_stops_at_first_failure() {
         let u = Uuid::new_v4();
-        let plan = plan_cache_disk_growth(&p("/r/c.raw"), Bytes::from_gib(1), Bytes::from_gib(2), Some(u)).expect("plan");
+        let plan = plan_cache_disk_growth(
+            &p("/r/c.raw"),
+            Bytes::from_gib(1),
+            Bytes::from_gib(2),
+            Some(u),
+        )
+        .expect("plan");
         let r = ScriptedRunner::new();
-        let argv: Vec<Vec<String>> = plan.commands().map(|c| c.argv().iter().map(|s| (*s).to_owned()).collect()).collect();
+        let argv: Vec<Vec<String>> = plan
+            .commands()
+            .map(|c| c.argv().iter().map(|s| (*s).to_owned()).collect())
+            .collect();
         let a0: Vec<&str> = argv[0].iter().map(String::as_str).collect();
         let a1: Vec<&str> = argv[1].iter().map(String::as_str).collect();
-        r.expect(&a0, CommandOutput::ok("")).expect(&a1, CommandOutput::ok("Block device 'vdb' is resized\n"));
+        r.expect(&a0, CommandOutput::ok(""))
+            .expect(&a1, CommandOutput::ok("Block device 'vdb' is resized\n"));
         let ex = execute_plan(&r, &plan).await.expect("exec");
         assert_eq!(ex.outputs.len(), 2);
         assert_eq!(ex.guest_steps.len(), 1);
 
         let r = ScriptedRunner::new();
-        r.expect(&a0, CommandOutput::failed("fallocate: No space left on device"));
-        assert!(matches!(execute_plan(&r, &plan).await, Err(VirtError::CommandFailed { .. })));
+        r.expect(
+            &a0,
+            CommandOutput::failed("fallocate: No space left on device"),
+        );
+        assert!(matches!(
+            execute_plan(&r, &plan).await,
+            Err(VirtError::CommandFailed { .. })
+        ));
         assert_eq!(r.seen().len(), 1);
     }
 }

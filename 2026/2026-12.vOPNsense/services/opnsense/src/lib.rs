@@ -42,12 +42,12 @@ pub mod tls;
 pub mod verify;
 pub mod x509;
 
-/// Network-name → OPNsense interface key / guest device mapping, for the
-/// controller, `vop-proxy` (`FirewallTopology`) and `vop-network`.
-pub use config_xml::{IfAssignment, InterfaceMap, VlanAssignment};
 /// Policy-routing rule (contract type `vop_contracts::pfrules::RouteToRule`,
 /// carried in `RuleSet::route_to`) rendered by the firewall renderer.
 pub use config_xml::firewall::RouteToRule;
+/// Network-name → OPNsense interface key / guest device mapping, for the
+/// controller, `vop-proxy` (`FirewallTopology`) and `vop-network`.
+pub use config_xml::{IfAssignment, InterfaceMap, VlanAssignment};
 
 #[cfg(test)]
 pub(crate) mod test_support;

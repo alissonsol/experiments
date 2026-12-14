@@ -76,7 +76,9 @@ pub fn helper_tables(name: &str) -> Result<Vec<String>, String> {
     match name {
         "vop_enrolled" | "enrolled" => Ok(vec![VOP_ENROLLED4.into(), VOP_ENROLLED6.into()]),
         n if vop_contracts::guest::validate_alias_name(n).is_ok() => Ok(vec![n.to_owned()]),
-        n if vop_contracts::guest::validate_alias_name(&format!("vop_{n}")).is_ok() => Ok(vec![format!("vop_{n}")]),
+        n if vop_contracts::guest::validate_alias_name(&format!("vop_{n}")).is_ok() => {
+            Ok(vec![format!("vop_{n}")])
+        }
         n => Err(format!("unknown helper {n:?}")),
     }
 }
@@ -127,7 +129,10 @@ pub fn resolve_snapshot(config: &Path) -> Result<(PathBuf, Option<String>), Stri
     match GuestdConfig::load(config) {
         Ok(c) => Ok((c.paths.acl_snapshot(), None)),
         Err(ConfigError::Read { source, .. })
-            if matches!(source.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound) =>
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            ) =>
         {
             let p = GuestdConfig::default().paths.acl_snapshot();
             let note = format!(
@@ -149,7 +154,10 @@ pub fn parse_request(line: &str) -> AclRequest {
         Some(t) if t.bytes().all(|b| b.is_ascii_digit()) => (Some(t.to_owned()), tokens.next()),
         other => (None, other),
     };
-    AclRequest { channel, src: src.map(percent_decode) }
+    AclRequest {
+        channel,
+        src: src.map(percent_decode),
+    }
 }
 
 /// Formats an answer.
@@ -172,7 +180,11 @@ pub fn decide(req: &AclRequest, tables: &[String], snap: Option<&AclSnapshot>) -
     let Some(src) = req.src.as_deref() else {
         return answer(ch, false, Some("missing%20source"));
     };
-    let Ok(ip) = src.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() else {
+    let Ok(ip) = src
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    else {
         return answer(ch, false, Some("bad%20source"));
     };
     let ip = match ip {
@@ -206,7 +218,10 @@ impl AclHelper {
 
     fn refresh(&mut self) {
         let now = Instant::now();
-        if self.last_check.is_some_and(|t| now.duration_since(t) < RELOAD_CHECK) {
+        if self
+            .last_check
+            .is_some_and(|t| now.duration_since(t) < RELOAD_CHECK)
+        {
             return;
         }
         self.last_check = Some(now);
@@ -215,7 +230,10 @@ impl AclHelper {
             self.stamp = None;
             return;
         };
-        let stamp = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
+        let stamp = (
+            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            meta.len(),
+        );
         if self.stamp == Some(stamp) {
             return;
         }
@@ -260,33 +278,83 @@ mod tests {
 
     fn snap() -> AclSnapshot {
         let mut tables = BTreeMap::new();
-        tables.insert("vop_enrolled4".to_owned(), vec!["192.168.1.10/32".parse().expect("n")]);
-        tables.insert("vop_enrolled6".to_owned(), vec!["fd00:1::/64".parse().expect("n")]);
-        tables.insert("vop_admission".to_owned(), vec!["0.0.0.0/0".parse().expect("n"), "::/0".parse().expect("n")]);
-        AclSnapshot { version: SNAPSHOT_VERSION, generated_at: UtcTimestamp(1), tables }
+        tables.insert(
+            "vop_enrolled4".to_owned(),
+            vec!["192.168.1.10/32".parse().expect("n")],
+        );
+        tables.insert(
+            "vop_enrolled6".to_owned(),
+            vec!["fd00:1::/64".parse().expect("n")],
+        );
+        tables.insert(
+            "vop_admission".to_owned(),
+            vec!["0.0.0.0/0".parse().expect("n"), "::/0".parse().expect("n")],
+        );
+        AclSnapshot {
+            version: SNAPSHOT_VERSION,
+            generated_at: UtcTimestamp(1),
+            tables,
+        }
     }
 
     #[test]
     fn parsing_and_decisions() {
-        assert_eq!(parse_request("7 192.168.1.10"), AclRequest { channel: Some("7".into()), src: Some("192.168.1.10".into()) });
-        assert_eq!(parse_request("192.168.1.10 x"), AclRequest { channel: None, src: Some("192.168.1.10".into()) });
+        assert_eq!(
+            parse_request("7 192.168.1.10"),
+            AclRequest {
+                channel: Some("7".into()),
+                src: Some("192.168.1.10".into())
+            }
+        );
+        assert_eq!(
+            parse_request("192.168.1.10 x"),
+            AclRequest {
+                channel: None,
+                src: Some("192.168.1.10".into())
+            }
+        );
         assert_eq!(parse_request("3").src, None);
-        assert_eq!(parse_request("0 fd00%3A1%3A%3A5").src.as_deref(), Some("fd00:1::5"));
+        assert_eq!(
+            parse_request("0 fd00%3A1%3A%3A5").src.as_deref(),
+            Some("fd00:1::5")
+        );
         assert_eq!(parse_request("0 a%zz%4").src.as_deref(), Some("a%zz%4"));
         let t = helper_tables("vop_enrolled").expect("t");
         let s = snap();
-        assert_eq!(decide(&parse_request("1 192.168.1.10"), &t, Some(&s)), "1 OK");
-        assert_eq!(decide(&parse_request("2 192.168.1.11"), &t, Some(&s)), "2 ERR");
+        assert_eq!(
+            decide(&parse_request("1 192.168.1.10"), &t, Some(&s)),
+            "1 OK"
+        );
+        assert_eq!(
+            decide(&parse_request("2 192.168.1.11"), &t, Some(&s)),
+            "2 ERR"
+        );
         assert_eq!(decide(&parse_request("3 fd00:1::99"), &t, Some(&s)), "3 OK");
-        assert_eq!(decide(&parse_request("4 ::ffff:192.168.1.10"), &t, Some(&s)), "4 OK");
+        assert_eq!(
+            decide(&parse_request("4 ::ffff:192.168.1.10"), &t, Some(&s)),
+            "4 OK"
+        );
         assert_eq!(decide(&parse_request("192.168.1.10"), &t, Some(&s)), "OK");
         assert_eq!(decide(&parse_request("5 192.168.1.10"), &t, None), "5 ERR");
-        assert_eq!(decide(&parse_request("6 nope"), &t, Some(&s)), "6 ERR message=bad%20source");
-        assert_eq!(decide(&parse_request("6"), &t, Some(&s)), "6 ERR message=missing%20source");
+        assert_eq!(
+            decide(&parse_request("6 nope"), &t, Some(&s)),
+            "6 ERR message=bad%20source"
+        );
+        assert_eq!(
+            decide(&parse_request("6"), &t, Some(&s)),
+            "6 ERR message=missing%20source"
+        );
         let adm = helper_tables("vop_admission").expect("a");
         assert_eq!(decide(&parse_request("0 10.9.9.9"), &adm, Some(&s)), "0 OK");
-        assert_eq!(helper_tables("enrolled").expect("short name"), t, "design 15.x: `aclhelper enrolled`");
-        assert_eq!(helper_tables("admission").expect("short"), vec!["vop_admission".to_owned()]);
+        assert_eq!(
+            helper_tables("enrolled").expect("short name"),
+            t,
+            "design 15.x: `aclhelper enrolled`"
+        );
+        assert_eq!(
+            helper_tables("admission").expect("short"),
+            vec!["vop_admission".to_owned()]
+        );
         assert!(helper_tables("../x").is_err());
         assert!(helper_tables("vop_probe_clients").is_ok());
         assert_eq!(ACL_ONLY_TABLES, ["vop_admission"]);
@@ -296,14 +364,24 @@ mod tests {
     fn snapshot_path_falls_back_for_unreadable_config() {
         let dir = tempfile::tempdir().expect("tmp");
         let default = PathBuf::from("/var/run/vopnsense/acl-tables.json");
-        assert_eq!(snapshot_path(&dir.path().join("missing.toml")).expect("missing"), default);
+        assert_eq!(
+            snapshot_path(&dir.path().join("missing.toml")).expect("missing"),
+            default
+        );
         let (p, note) = resolve_snapshot(&dir.path().join("missing.toml")).expect("missing");
         assert_eq!(p, default);
         assert!(note.is_some_and(|n| n.contains("--snapshot") && n.contains("missing.toml")));
         let cfg = dir.path().join("guestd.toml");
         std::fs::write(&cfg, "[paths]\nrun_dir = \"/r\"\n").expect("w");
-        assert_eq!(snapshot_path(&cfg).expect("ok"), PathBuf::from("/r/acl-tables.json"));
-        assert_eq!(resolve_snapshot(&cfg).expect("ok").1, None, "no diagnostic when the config is read");
+        assert_eq!(
+            snapshot_path(&cfg).expect("ok"),
+            PathBuf::from("/r/acl-tables.json")
+        );
+        assert_eq!(
+            resolve_snapshot(&cfg).expect("ok").1,
+            None,
+            "no diagnostic when the config is read"
+        );
         std::fs::write(&cfg, "[paths]\nbogus = 1\n").expect("w");
         assert!(snapshot_path(&cfg).is_err());
         // A directory cannot be read either, but not for a permission

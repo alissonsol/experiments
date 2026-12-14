@@ -35,4 +35,7 @@ pub mod sys;
 pub mod virsh_cli;
 
 pub use error::{VirtError, VirtResult};
-pub use hypervisor::{ConfirmableAction, DomainState, DomainSummary, Hypervisor, OperatorConfirmation, ShutdownOutcome, StopAuthorization};
+pub use hypervisor::{
+    ConfirmableAction, DomainState, DomainSummary, Hypervisor, OperatorConfirmation,
+    ShutdownOutcome, StopAuthorization,
+};

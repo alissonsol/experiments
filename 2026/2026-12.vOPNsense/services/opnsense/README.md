@@ -103,13 +103,17 @@ These files are compiled into the crate with `include_str!`, so Bazel needs them
    - `cfg.image_kind` defaults to `ImageKind::Nano`. `Dvd` is refused (FG-01).
 
    The automaton:
-   - logs in as `root`/`opnsense` and chooses menu option 8 (shell),
+   - waits for `login:` and sends a newline only while the console is idle, never after the factory interface-assignment countdown (`prompts::ASSIGNMENT`), because a key press there starts the interactive assignment,
+   - logs in as `root`/`opnsense` and chooses menu option 8 (shell); a console that shows the menu without a login is refused (`BootstrapError::Probe { what: "console login" }`): the rendered `config.xml` sets `system/disableconsolemenu`, so provisioned guests also start at `login:` (root + the stored password),
+   - opens `/bin/sh` with line editing off (`set +o emacs +o vi`; libedit would echo and discard type-ahead), no echo and known `PS1`/`PS2` markers,
    - runs `exec /bin/sh` with a known prompt,
    - probes `opnsense-version -v` and `uname -r`, and checks the FreeBSD major and, if set, `expected_series`,
-   - uploads the script in 4 KiB base64 chunks and checks each chunk's SHA-256 (3 attempts per chunk),
+   - uploads the script in 4 KiB base64 chunks and checks each chunk's SHA-256 (3 attempts per chunk). Each here-document line waits for the shell's continuation prompt (`PS2_MARKER`) before the next is sent: the guest's uart(4) receive ring holds only 384 bytes and a larger burst loses data (live 26.7 VM),
    - checks the whole script's SHA-256 and runs it.
 
    - if `expected_webgui_sha256` is set, compares it with the reported `VOP-FB-WEBGUI-SHA256` and fails with `BootstrapError::WebguiFingerprintMismatch` on a difference.
+
+   `Automaton::diagnose(&commands)` logs in with the configured credentials, runs fixed read-only command lines in the same shell and returns `ConsoleCommandOutput { command, status, output }` (redacted), then logs out (`exit`, menu `0`). It serves diagnostics and the live VM checks (`scripts/dev/live-vm`).
 
    On success it returns a `BootstrapReport { opnsense_version, freebsd_release, freebsd_major, webgui_sha256, first_boot, chunks, chunk_retries }`. Errors use `BootstrapError` and identify the stage.
 
@@ -121,6 +125,7 @@ These files are compiled into the crate with `include_str!`, so Bazel needs them
 
 - Writes `/conf/config.xml`. The factory copy is kept as `config.xml.vop-factory`.
 - Sets the root hash with `pw usermod root -H 0`.
+- Adds the guest's management address (the `guestd_listen` IP, /30 or /64) on `vtnet2` (`config_xml::MGMT_DEV`). The factory configuration is still active until the reboot, so without it the bundle server on the management link is unreachable (found on the live 26.7 VM). The reboot replaces it with the configured interface.
 - Fetches the bundle with `curl --pinnedpubkey sha256//… --insecure`. `--insecure` only skips the chain check; the public-key pin is still enforced. It then checks the bundle's SHA-256.
 - Extracts the bundle to `/usr/local/vopnsense`.
 - Installs `rc.d/*` to `/usr/local/etc/rc.d`.

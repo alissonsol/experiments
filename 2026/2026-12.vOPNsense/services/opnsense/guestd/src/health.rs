@@ -29,7 +29,8 @@ pub const SURICATA_PAYLOAD_PID: &str = "/var/run/vop_payload_suricata.pid";
 pub fn valid_ifname(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 15
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
         && !s.starts_with('.')
 }
 
@@ -69,7 +70,11 @@ pub fn parse_ifconfig(text: &str) -> Vec<IfaceCarrier> {
     for line in text.lines() {
         if !line.starts_with(['\t', ' ']) {
             if let Some((name, _)) = line.split_once(": flags=") {
-                out.push(IfaceCarrier { name: name.to_owned(), carrier: false, speed_mbps: None });
+                out.push(IfaceCarrier {
+                    name: name.to_owned(),
+                    carrier: false,
+                    speed_mbps: None,
+                });
             }
             continue;
         }
@@ -116,8 +121,14 @@ pub fn probes(cfg: &GuestdConfig) -> Vec<(GuestServiceName, Probe)> {
         (GuestServiceName::CIcap, p("c-icap")),
         (GuestServiceName::Clamd, p("clamd")),
         (GuestServiceName::Freshclam, p("freshclam")),
-        (GuestServiceName::SuricataNetwork, Probe::PidFile(SURICATA_NETWORK_PID.into(), "suricata".into())),
-        (GuestServiceName::SuricataPayload, Probe::PidFile(SURICATA_PAYLOAD_PID.into(), "suricata".into())),
+        (
+            GuestServiceName::SuricataNetwork,
+            Probe::PidFile(SURICATA_NETWORK_PID.into(), "suricata".into()),
+        ),
+        (
+            GuestServiceName::SuricataPayload,
+            Probe::PidFile(SURICATA_PAYLOAD_PID.into(), "suricata".into()),
+        ),
         (GuestServiceName::Icapd, p("vop-icapd")),
         (GuestServiceName::Unbound, p("unbound")),
         (GuestServiceName::Dhcp, p(cfg.dhcp.backend.process())),
@@ -132,15 +143,24 @@ impl HealthCollector {
         host: Arc<dyn HostOps>,
         clock: Arc<dyn Clock>,
     ) -> HealthCollector {
-        HealthCollector { cfg, runner, host, clock, versions: tokio::sync::OnceCell::new() }
+        HealthCollector {
+            cfg,
+            runner,
+            host,
+            clock,
+            versions: tokio::sync::OnceCell::new(),
+        }
     }
 
     async fn run(&self, program: &str, args: &[&str]) -> Result<CmdOutput, String> {
-        let cmd = Cmd::new(program, args).map_err(|e| e.to_string())?.with_timeout(PROBE_TIMEOUT);
+        let cmd = Cmd::new(program, args)
+            .map_err(|e| e.to_string())?
+            .with_timeout(PROBE_TIMEOUT);
         self.runner.run(&cmd).await.map_err(|e| e.to_string())
     }
 
     async fn probe(&self, name: GuestServiceName, probe: &Probe) -> ServiceHealth {
+        const PGREP_NO_PIDFILE: &str = "Cannot open pidfile";
         let pgrep = self.cfg.bins.pgrep.as_str();
         let res = match probe {
             Probe::Process(p) => self.run(pgrep, &["-x", p]).await,
@@ -149,11 +169,41 @@ impl HealthCollector {
         match res {
             Ok(o) if o.success() => {
                 let pids: Vec<&str> = o.stdout.split_whitespace().collect();
-                ServiceHealth { name, running: true, detail: format!("pid {}", pids.join(",")) }
+                ServiceHealth {
+                    name,
+                    running: true,
+                    detail: format!("pid {}", pids.join(",")),
+                }
             }
-            Ok(o) if o.status == Some(1) => ServiceHealth { name, running: false, detail: "not running".into() },
-            Ok(o) => ServiceHealth { name, running: false, detail: format!("probe failed: {}", o.detail()) },
-            Err(e) => ServiceHealth { name, running: false, detail: format!("probe failed: {e}") },
+            Ok(o) if o.status == Some(1) => ServiceHealth {
+                name,
+                running: false,
+                detail: "not running".into(),
+            },
+            // FreeBSD pgrep fails with "Cannot open pidfile" (exit status 3,
+            // STATUS_ERROR) when the pidfile is absent (live 26.7 guest
+            // before Suricata runs): the service is down, the probe worked.
+            Ok(o)
+                if matches!(probe, Probe::PidFile(..))
+                    && o.status.is_some_and(|c| c >= 2)
+                    && o.stderr.contains(PGREP_NO_PIDFILE) =>
+            {
+                ServiceHealth {
+                    name,
+                    running: false,
+                    detail: "not running (no pidfile)".into(),
+                }
+            }
+            Ok(o) => ServiceHealth {
+                name,
+                running: false,
+                detail: format!("probe failed: {}", o.detail()),
+            },
+            Err(e) => ServiceHealth {
+                name,
+                running: false,
+                detail: format!("probe failed: {e}"),
+            },
         }
     }
 
@@ -168,8 +218,12 @@ impl HealthCollector {
         if let Some(v) = self.versions.get() {
             return v.clone();
         }
-        let fb = self.version_of(&self.cfg.bins.freebsd_version, &["-u"]).await;
-        let opn = self.version_of(&self.cfg.bins.opnsense_version, &["-v"]).await;
+        let fb = self
+            .version_of(&self.cfg.bins.freebsd_version, &["-u"])
+            .await;
+        let opn = self
+            .version_of(&self.cfg.bins.opnsense_version, &["-v"])
+            .await;
         if !fb.is_empty() && !opn.is_empty() {
             let _ = self.versions.set((fb.clone(), opn.clone()));
         }
@@ -177,14 +231,31 @@ impl HealthCollector {
     }
 
     async fn interfaces(&self) -> Vec<IfaceCarrier> {
-        let ifs: Vec<&str> = self.cfg.health.interfaces.iter().map(String::as_str).filter(|i| valid_ifname(i)).collect();
+        let ifs: Vec<&str> = self
+            .cfg
+            .health
+            .interfaces
+            .iter()
+            .map(String::as_str)
+            .filter(|i| valid_ifname(i))
+            .collect();
         let futs = ifs.iter().map(|i| async move {
             match self.run(&self.cfg.bins.ifconfig, &[i]).await {
-                Ok(o) if o.success() => parse_ifconfig(&o.stdout)
-                    .into_iter()
-                    .next()
-                    .unwrap_or(IfaceCarrier { name: (*i).to_owned(), carrier: false, speed_mbps: None }),
-                _ => IfaceCarrier { name: (*i).to_owned(), carrier: false, speed_mbps: None },
+                Ok(o) if o.success() => {
+                    parse_ifconfig(&o.stdout)
+                        .into_iter()
+                        .next()
+                        .unwrap_or(IfaceCarrier {
+                            name: (*i).to_owned(),
+                            carrier: false,
+                            speed_mbps: None,
+                        })
+                }
+                _ => IfaceCarrier {
+                    name: (*i).to_owned(),
+                    carrier: false,
+                    speed_mbps: None,
+                },
             }
         });
         futures::future::join_all(futs).await
@@ -200,12 +271,24 @@ impl HealthCollector {
         let (pf_enabled, pf_states, pf_detail) = match pf {
             Ok(o) if o.success() => {
                 let (e, s) = parse_pf_info(&o.stdout);
-                (e, s, if e { "enabled".to_owned() } else { "disabled".to_owned() })
+                (
+                    e,
+                    s,
+                    if e {
+                        "enabled".to_owned()
+                    } else {
+                        "disabled".to_owned()
+                    },
+                )
             }
             Ok(o) => (false, 0, format!("pfctl failed: {}", o.detail())),
             Err(e) => (false, 0, format!("pfctl failed: {e}")),
         };
-        services.push(ServiceHealth { name: GuestServiceName::Pf, running: pf_enabled, detail: pf_detail });
+        services.push(ServiceHealth {
+            name: GuestServiceName::Pf,
+            running: pf_enabled,
+            detail: pf_detail,
+        });
         let disks = self
             .cfg
             .health
@@ -248,14 +331,39 @@ mod tests {
         assert_eq!(parse_pf_info("Status: Disabled\n"), (false, 0));
         let i = parse_ifconfig(IFCONFIG);
         assert_eq!(i.len(), 3);
-        assert_eq!(i[0], IfaceCarrier { name: "vtnet0".into(), carrier: true, speed_mbps: Some(10_000) });
-        assert_eq!(i[1], IfaceCarrier { name: "vtnet1".into(), carrier: false, speed_mbps: Some(1000) });
+        assert_eq!(
+            i[0],
+            IfaceCarrier {
+                name: "vtnet0".into(),
+                carrier: true,
+                speed_mbps: Some(10_000)
+            }
+        );
+        assert_eq!(
+            i[1],
+            IfaceCarrier {
+                name: "vtnet1".into(),
+                carrier: false,
+                speed_mbps: Some(1000)
+            }
+        );
         assert_eq!(i[2].speed_mbps, None);
-        assert_eq!(parse_media_speed(" Ethernet autoselect (100baseTX <full-duplex>)"), Some(100));
-        assert_eq!(parse_media_speed(" Ethernet autoselect (2500Base-T)"), Some(2500));
+        assert_eq!(
+            parse_media_speed(" Ethernet autoselect (100baseTX <full-duplex>)"),
+            Some(100)
+        );
+        assert_eq!(
+            parse_media_speed(" Ethernet autoselect (2500Base-T)"),
+            Some(2500)
+        );
         assert_eq!(parse_media_speed(" Ethernet autoselect"), None);
         assert_eq!(parse_media_speed(" (none)"), None);
-        assert!(valid_ifname("vtnet1_vlan20") && !valid_ifname("a;b") && !valid_ifname("") && !valid_ifname(".x"));
+        assert!(
+            valid_ifname("vtnet1_vlan20")
+                && !valid_ifname("a;b")
+                && !valid_ifname("")
+                && !valid_ifname(".x")
+        );
     }
 
     #[tokio::test]
@@ -263,23 +371,63 @@ mod tests {
         let runner = Arc::new(FakeRunner::new());
         runner.on(&["/bin/pgrep"], CmdOutput::ok("42\n43\n"));
         runner.on(&["/bin/pgrep", "-x", "clamd"], CmdOutput::failed(1, ""));
-        runner.on(&["/bin/pgrep", "-x", "freshclam"], CmdOutput::failed(2, "pgrep: bad"));
-        runner.on_seq(&["/bin/pgrep", "-F", SURICATA_PAYLOAD_PID], vec![FakeReply::Timeout]);
+        runner.on(
+            &["/bin/pgrep", "-x", "freshclam"],
+            CmdOutput::failed(2, "pgrep: bad"),
+        );
+        runner.on_seq(
+            &["/bin/pgrep", "-F", SURICATA_PAYLOAD_PID],
+            vec![FakeReply::Timeout],
+        );
         runner.on(&["/sbin/pfctl", "-s", "info"], CmdOutput::ok(PF_INFO));
-        runner.on(&["/sbin/ifconfig", "vtnet0"], CmdOutput::ok(&IFCONFIG[..IFCONFIG.find("vtnet1:").expect("x")]));
+        let no_pidfile = |runner: &FakeRunner| {
+            runner.on(
+                &["/bin/pgrep", "-F", SURICATA_PAYLOAD_PID],
+                CmdOutput::failed(3, &format!("pgrep: Cannot open pidfile `{SURICATA_PAYLOAD_PID}': No such file or directory")),
+            );
+        };
+        runner.on(
+            &["/sbin/ifconfig", "vtnet0"],
+            CmdOutput::ok(&IFCONFIG[..IFCONFIG.find("vtnet1:").expect("x")]),
+        );
         runner.on(&["/sbin/ifconfig", "vtnet1"], CmdOutput::ok(""));
-        runner.on(&["/sbin/ifconfig", "vtnet2"], CmdOutput::failed(1, "does not exist"));
-        runner.on(&["/bin/freebsd-version", "-u"], CmdOutput::ok("15.0-RELEASE-p2\n"));
-        runner.on(&["/usr/local/sbin/opnsense-version", "-v"], CmdOutput::ok("26.7\n"));
+        runner.on(
+            &["/sbin/ifconfig", "vtnet2"],
+            CmdOutput::failed(1, "does not exist"),
+        );
+        runner.on(
+            &["/bin/freebsd-version", "-u"],
+            CmdOutput::ok("15.0-RELEASE-p2\n"),
+        );
+        runner.on(
+            &["/usr/local/sbin/opnsense-version", "-v"],
+            CmdOutput::ok("26.7\n"),
+        );
         let host = Arc::new(FakeHost::default());
         host.set_disk("/", 40 * Bytes::GIB, 3 * Bytes::GIB);
-        let h = HealthCollector::new(Arc::new(GuestdConfig::default()), runner.clone(), host, Arc::new(FakeClock::at(9)));
+        let h = HealthCollector::new(
+            Arc::new(GuestdConfig::default()),
+            runner.clone(),
+            host,
+            Arc::new(FakeClock::at(9)),
+        );
         let r = h.collect().await;
         assert_eq!(r.services.len(), 10);
         assert!(r.is_running(GuestServiceName::Squid));
         assert_eq!(r.services[0].detail, "pid 42,43");
-        assert_eq!(r.down_services(), vec![GuestServiceName::Clamd, GuestServiceName::Freshclam, GuestServiceName::SuricataPayload]);
-        assert!(r.services.iter().any(|s| s.detail.starts_with("probe failed")));
+        assert_eq!(
+            r.down_services(),
+            vec![
+                GuestServiceName::Clamd,
+                GuestServiceName::Freshclam,
+                GuestServiceName::SuricataPayload
+            ]
+        );
+        assert!(
+            r.services
+                .iter()
+                .any(|s| s.detail.starts_with("probe failed"))
+        );
         assert!(r.pf_enabled && r.pf_states == 123 && r.is_running(GuestServiceName::Pf));
         assert_eq!(r.interfaces.len(), 3);
         assert!(r.interfaces[0].carrier);
@@ -292,12 +440,33 @@ mod tests {
         runner.clear_calls();
         let _ = h.collect().await;
         assert!(!runner.call_lines().iter().any(|l| l.contains("version")));
+        // A missing pidfile is "not running", not a probe failure.
+        no_pidfile(&runner);
+        let r = h.collect().await;
+        let payload = r
+            .services
+            .iter()
+            .find(|s| s.name == GuestServiceName::SuricataPayload)
+            .expect("payload");
+        assert_eq!(
+            (payload.running, payload.detail.as_str()),
+            (false, "not running (no pidfile)")
+        );
         // pfctl failure.
-        runner.on(&["/sbin/pfctl", "-s", "info"], CmdOutput::failed(1, "pfctl: /dev/pf: Permission denied"));
+        runner.on(
+            &["/sbin/pfctl", "-s", "info"],
+            CmdOutput::failed(1, "pfctl: /dev/pf: Permission denied"),
+        );
         let r = h.collect().await;
         assert!(!r.pf_enabled && !r.is_running(GuestServiceName::Pf));
         runner.on_seq(&["/sbin/pfctl", "-s", "info"], vec![FakeReply::Timeout]);
-        assert!(h.collect().await.services.last().is_some_and(|s| s.detail.contains("timed out")));
+        assert!(
+            h.collect()
+                .await
+                .services
+                .last()
+                .is_some_and(|s| s.detail.contains("timed out"))
+        );
         assert!(format!("{h:?}").contains("HealthCollector"));
     }
 }

@@ -41,12 +41,19 @@ pub fn escape(s: &str) -> String {
 impl El {
     /// New empty element.
     pub fn new(name: &str) -> El {
-        El { name: name.to_owned(), ..El::default() }
+        El {
+            name: name.to_owned(),
+            ..El::default()
+        }
     }
 
     /// Leaf element with text.
     pub fn leaf(name: &str, text: impl Into<String>) -> El {
-        El { name: name.to_owned(), text: Some(text.into()), ..El::default() }
+        El {
+            name: name.to_owned(),
+            text: Some(text.into()),
+            ..El::default()
+        }
     }
 
     /// Adds an attribute.
@@ -136,7 +143,10 @@ impl El {
 
     /// Attribute value.
     pub fn attr_value(&self, k: &str) -> Option<&str> {
-        self.attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
+        self.attrs
+            .iter()
+            .find(|(a, _)| a == k)
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -164,7 +174,9 @@ pub fn parse(text: &str, fragment: bool) -> Result<El, XmlError> {
         let mut el = El::new(s.name().as_ref());
         for a in s.attributes() {
             let a = a.map_err(|e| err(&e))?;
-            let v = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map_err(|e| err(&e))?;
+            let v = a
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map_err(|e| err(&e))?;
             el.attrs.push((a.key.as_ref().to_owned(), v.into_owned()));
         }
         Ok(el)
@@ -186,8 +198,12 @@ pub fn parse(text: &str, fragment: bool) -> Result<El, XmlError> {
                 }
             }
             Event::End(_) => {
-                let mut el = stack.pop().ok_or_else(|| XmlError("unbalanced end tag".into()))?;
-                if el.text.as_deref().is_some_and(|t| t.trim().is_empty()) && !el.children.is_empty() {
+                let mut el = stack
+                    .pop()
+                    .ok_or_else(|| XmlError("unbalanced end tag".into()))?;
+                if el.text.as_deref().is_some_and(|t| t.trim().is_empty())
+                    && !el.children.is_empty()
+                {
                     el.text = None;
                 }
                 if !el.children.is_empty() {
@@ -258,11 +274,26 @@ mod tests {
 
     #[test]
     fn rejects_malformed() {
-        for bad in ["<a><b></a>", "<a>", "<a/><b/>", "<!DOCTYPE x><x/>", "<a>&foo;</a>", "", "</a>", "<a x='1' x='2'/>"] {
+        for bad in [
+            "<a><b></a>",
+            "<a>",
+            "<a/><b/>",
+            "<!DOCTYPE x><x/>",
+            "<a>&foo;</a>",
+            "",
+            "</a>",
+            "<a x='1' x='2'/>",
+        ] {
             assert!(parse(bad, false).is_err(), "{bad}");
         }
         let f = parse("<rule><a>1</a></rule><rule/>", true).expect("fragment");
         assert_eq!(f.all("rule").count(), 2);
-        assert_eq!(parse("<a>&#65;&lt;<![CDATA[x]]></a>", false).expect("p").text.as_deref(), Some("A<x"));
+        assert_eq!(
+            parse("<a>&#65;&lt;<![CDATA[x]]></a>", false)
+                .expect("p")
+                .text
+                .as_deref(),
+            Some("A<x")
+        );
     }
 }

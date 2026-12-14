@@ -104,7 +104,11 @@ impl PartialOrd for ReleaseVersion {
 
 impl Ord for ReleaseVersion {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.major, self.minor, self.patch.unwrap_or(0)).cmp(&(other.major, other.minor, other.patch.unwrap_or(0)))
+        (self.major, self.minor, self.patch.unwrap_or(0)).cmp(&(
+            other.major,
+            other.minor,
+            other.patch.unwrap_or(0),
+        ))
     }
 }
 
@@ -196,7 +200,11 @@ pub fn parse_release_listing(html: &str) -> ListingScan {
     let mut scan = ListingScan::default();
     for h in hrefs(html) {
         let name = h.trim_start_matches("./").trim_end_matches('/');
-        if name.is_empty() || name.contains('/') || name.contains('?') || !name.starts_with(|c: char| c.is_ascii_digit()) {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('?')
+            || !name.starts_with(|c: char| c.is_ascii_digit())
+        {
             continue;
         }
         match ReleaseVersion::parse_stable(name) {
@@ -225,7 +233,9 @@ pub struct ReleaseDir {
 impl ReleaseDir {
     /// Preferred kind: nano, else DVD (FG-01 fallback).
     pub fn preferred_kind(&self) -> Option<ImageKind> {
-        [ImageKind::Nano, ImageKind::Dvd].into_iter().find(|k| self.kinds.contains(k))
+        [ImageKind::Nano, ImageKind::Dvd]
+            .into_iter()
+            .find(|k| self.kinds.contains(k))
     }
 }
 
@@ -278,7 +288,11 @@ pub fn releases_url(mirror: &Url) -> Result<Url, url::ParseError> {
 
 impl ReleaseFiles {
     /// Builds the URLs under `<mirror>/releases/<series>/`.
-    pub fn new(mirror: &Url, version: ReleaseVersion, kind: ImageKind) -> Result<ReleaseFiles, url::ParseError> {
+    pub fn new(
+        mirror: &Url,
+        version: ReleaseVersion,
+        kind: ImageKind,
+    ) -> Result<ReleaseFiles, url::ParseError> {
         let dir = releases_url(mirror)?.join(&format!("{}/", version.series()))?;
         Ok(ReleaseFiles {
             version,
@@ -311,7 +325,10 @@ pub struct DiscoveredRelease {
 /// Discovers the latest stable release with a usable image on `mirror`.
 /// Releases whose directory lacks an image+signature or the checksum file
 /// are skipped (the next older stable release is tried).
-pub async fn discover_latest(fetch: &dyn HttpFetch, mirror: &Url) -> Result<DiscoveredRelease, ImageError> {
+pub async fn discover_latest(
+    fetch: &dyn HttpFetch,
+    mirror: &Url,
+) -> Result<DiscoveredRelease, ImageError> {
     let list_url = releases_url(mirror)?;
     let html = get_text(fetch, &list_url).await?;
     let scan = parse_release_listing(&html);
@@ -319,7 +336,10 @@ pub async fn discover_latest(fetch: &dyn HttpFetch, mirror: &Url) -> Result<Disc
         let dir_url = list_url.join(&format!("{}/", v.series()))?;
         let dir_html = match get_text(fetch, &dir_url).await {
             Ok(h) => h,
-            Err(ImageError::Fetch { source: FetchError::Status(404), .. }) => continue,
+            Err(ImageError::Fetch {
+                source: FetchError::Status(404),
+                ..
+            }) => continue,
             Err(e) => return Err(e),
         };
         let dir = parse_release_dir(&dir_html, v);
@@ -339,7 +359,10 @@ async fn get_text(fetch: &dyn HttpFetch, url: &Url) -> Result<String, ImageError
     let bytes = fetch
         .get_bytes(url, MAX_METADATA_BYTES)
         .await
-        .map_err(|source| ImageError::Fetch { url: url.to_string(), source })?;
+        .map_err(|source| ImageError::Fetch {
+            url: url.to_string(),
+            source,
+        })?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -382,7 +405,11 @@ pub struct RetentionPlan {
 /// active operation (`in_use`). When `storage_allows_previous` is false the
 /// previous known-good image is released (unless in use) and the
 /// limitation is reported.
-pub fn retention_plan(images: &[StoredImage], in_use: &[PathBuf], storage_allows_previous: bool) -> RetentionPlan {
+pub fn retention_plan(
+    images: &[StoredImage],
+    in_use: &[PathBuf],
+    storage_allows_previous: bool,
+) -> RetentionPlan {
     let mut sorted: Vec<&StoredImage> = images.iter().collect();
     sorted.sort_by_key(|i| std::cmp::Reverse((i.version, i.verified_at)));
     let mut plan = RetentionPlan::default();
@@ -441,10 +468,20 @@ mod tests {
 
     #[test]
     fn version_parsing_rejects_non_stable() {
-        assert_eq!(v("26.7"), ReleaseVersion { major: 26, minor: 7, patch: None });
+        assert_eq!(
+            v("26.7"),
+            ReleaseVersion {
+                major: 26,
+                minor: 7,
+                patch: None
+            }
+        );
         assert_eq!(v("26.7.2").to_string(), "26.7.2");
         assert_eq!(v("26.7.2").series(), "26.7");
-        for bad in ["26", "26.7.r1", "26.7-b", "26.1.rc1", "devel", "26.7.1.1", "a.b", "26..7", "26.7_1", "26.99999"] {
+        for bad in [
+            "26", "26.7.r1", "26.7-b", "26.1.rc1", "devel", "26.7.1.1", "a.b", "26..7", "26.7_1",
+            "26.99999",
+        ] {
             assert!(ReleaseVersion::parse_stable(bad).is_none(), "{bad}");
         }
         assert!(v("26.7") < v("26.7.1"));
@@ -455,7 +492,10 @@ mod tests {
     #[test]
     fn listing_scan() {
         let scan = parse_release_listing(LISTING);
-        assert_eq!(scan.stable, vec![v("26.7"), v("26.1"), v("25.1"), v("24.7")]);
+        assert_eq!(
+            scan.stable,
+            vec![v("26.7"), v("26.1"), v("25.1"), v("24.7")]
+        );
         assert_eq!(scan.rejected, vec!["27.1.r1", "27.1-b", "26.10-devel"]);
     }
 
@@ -488,23 +528,47 @@ mod tests {
         let d = parse_release_dir(&dir_listing("26.7", false, true), &v("26.7"));
         assert_eq!(d.preferred_kind(), Some(ImageKind::Dvd));
         assert_eq!(ReleaseDir::default().preferred_kind(), None);
-        assert_eq!(ImageKind::Dvd.signature_name(&v("26.7")), "OPNsense-26.7-dvd-amd64.iso.sig");
+        assert_eq!(
+            ImageKind::Dvd.signature_name(&v("26.7")),
+            "OPNsense-26.7-dvd-amd64.iso.sig"
+        );
     }
 
     #[test]
     fn release_urls() {
         let m = Url::parse("https://pkg.opnsense.org").expect("url");
         let f = ReleaseFiles::new(&m, v("26.7"), ImageKind::Nano).expect("files");
-        assert_eq!(f.image.as_str(), "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7-nano-amd64.img.bz2");
-        assert_eq!(f.signature.as_str(), "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7-nano-amd64.img.sig");
-        assert_eq!(f.checksums.as_str(), "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7-checksums-amd64.sha256");
-        assert_eq!(f.pubkey.as_str(), "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7.pub");
-        assert_eq!(f.pubkey_sig.as_str(), "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7.pub.sig");
+        assert_eq!(
+            f.image.as_str(),
+            "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7-nano-amd64.img.bz2"
+        );
+        assert_eq!(
+            f.signature.as_str(),
+            "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7-nano-amd64.img.sig"
+        );
+        assert_eq!(
+            f.checksums.as_str(),
+            "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7-checksums-amd64.sha256"
+        );
+        assert_eq!(
+            f.pubkey.as_str(),
+            "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7.pub"
+        );
+        assert_eq!(
+            f.pubkey_sig.as_str(),
+            "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7.pub.sig"
+        );
         let m2 = Url::parse("https://mirror.example/opnsense").expect("url");
-        assert_eq!(releases_url(&m2).expect("u").as_str(), "https://mirror.example/opnsense/releases/");
+        assert_eq!(
+            releases_url(&m2).expect("u").as_str(),
+            "https://mirror.example/opnsense/releases/"
+        );
         // Patch versions live in the series directory.
         let f = ReleaseFiles::new(&m, v("26.7.1"), ImageKind::Dvd).expect("files");
-        assert_eq!(f.image.as_str(), "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7.1-dvd-amd64.iso.bz2");
+        assert_eq!(
+            f.image.as_str(),
+            "https://pkg.opnsense.org/releases/26.7/OPNsense-26.7.1-dvd-amd64.iso.bz2"
+        );
     }
 
     #[tokio::test]
@@ -512,8 +576,14 @@ mod tests {
         let mut f = FakeFetch::default();
         f.add("https://m.example/releases/", LISTING.as_bytes());
         // 26.7 lacks checksums -> skipped; 26.1 has only DVD.
-        f.add("https://m.example/releases/26.7/", dir_listing("26.7", true, false).as_bytes());
-        f.add("https://m.example/releases/26.1/", dir_listing("26.1", false, true).as_bytes());
+        f.add(
+            "https://m.example/releases/26.7/",
+            dir_listing("26.7", true, false).as_bytes(),
+        );
+        f.add(
+            "https://m.example/releases/26.1/",
+            dir_listing("26.1", false, true).as_bytes(),
+        );
         let m = Url::parse("https://m.example/").expect("url");
         let d = discover_latest(&f, &m).await.expect("discover");
         assert_eq!(d.files.version, v("26.1"));
@@ -521,9 +591,15 @@ mod tests {
         assert!(d.requires_installer);
         assert_eq!(d.rejected.len(), 3);
 
-        f.add("https://m.example/releases/26.7/", dir_listing("26.7", true, true).as_bytes());
+        f.add(
+            "https://m.example/releases/26.7/",
+            dir_listing("26.7", true, true).as_bytes(),
+        );
         let d = discover_latest(&f, &m).await.expect("discover");
-        assert_eq!((d.files.version, d.files.kind), (v("26.7"), ImageKind::Nano));
+        assert_eq!(
+            (d.files.version, d.files.kind),
+            (v("26.7"), ImageKind::Nano)
+        );
         assert!(!d.requires_installer);
         assert!(ImageKind::Nano.unattended() && !ImageKind::Dvd.unattended());
     }
@@ -532,13 +608,25 @@ mod tests {
     async fn discovery_errors() {
         let m = Url::parse("https://m.example/").expect("url");
         let f = FakeFetch::default();
-        assert!(matches!(discover_latest(&f, &m).await, Err(ImageError::Fetch { .. })));
+        assert!(matches!(
+            discover_latest(&f, &m).await,
+            Err(ImageError::Fetch { .. })
+        ));
         let mut f = FakeFetch::default();
         f.add("https://m.example/releases/", LISTING.as_bytes());
         // Every directory 404s.
-        assert!(matches!(discover_latest(&f, &m).await, Err(ImageError::NoRelease(_))));
-        f.fail("https://m.example/releases/26.7/", FetchError::Transport("reset".into()));
-        assert!(matches!(discover_latest(&f, &m).await, Err(ImageError::Fetch { .. })));
+        assert!(matches!(
+            discover_latest(&f, &m).await,
+            Err(ImageError::NoRelease(_))
+        ));
+        f.fail(
+            "https://m.example/releases/26.7/",
+            FetchError::Transport("reset".into()),
+        );
+        assert!(matches!(
+            discover_latest(&f, &m).await,
+            Err(ImageError::Fetch { .. })
+        ));
     }
 
     fn img(ver: &str, at: i64, ok: bool) -> StoredImage {
@@ -555,12 +643,20 @@ mod tests {
 
     #[test]
     fn retention_keeps_latest_and_previous_known_good() {
-        let images = vec![img("25.1", 1, true), img("26.1", 2, true), img("26.7", 3, false), img("24.7", 0, true)];
+        let images = vec![
+            img("25.1", 1, true),
+            img("26.1", 2, true),
+            img("26.7", 3, false),
+            img("24.7", 0, true),
+        ];
         let p = retention_plan(&images, &[], true);
         assert_eq!(p.latest_verified, Some(images[2].path.clone()));
         assert_eq!(p.previous_known_good, Some(images[1].path.clone()));
         assert_eq!(p.keep, vec![images[2].path.clone(), images[1].path.clone()]);
-        assert_eq!(p.delete, vec![images[0].path.clone(), images[3].path.clone()]);
+        assert_eq!(
+            p.delete,
+            vec![images[0].path.clone(), images[3].path.clone()]
+        );
         assert!(p.limitations.is_empty());
 
         // In-use images are never deleted.
@@ -575,7 +671,11 @@ mod tests {
         assert_eq!(p.limitations.len(), 1);
 
         // Latest known good: previous is the next older known good.
-        let images = vec![img("26.7", 3, true), img("26.7", 1, false), img("26.1", 2, true)];
+        let images = vec![
+            img("26.7", 3, true),
+            img("26.7", 1, false),
+            img("26.1", 2, true),
+        ];
         let p = retention_plan(&images, &[], true);
         assert_eq!(p.previous_known_good, Some(images[2].path.clone()));
         assert_eq!(p.delete, vec![images[1].path.clone()]);

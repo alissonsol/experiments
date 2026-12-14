@@ -360,7 +360,9 @@ impl Default for GuestdConfig {
                 enroll_www: "/usr/local/vopnsense/www/enroll".into(),
                 icapd_control: vop_contracts::names::ICAPD_CONTROL_SOCKET.into(),
                 squid_cache_dir: "/var/squid/cache".into(),
-                payload_suricata_conf: vop_contracts::guest::GuestFileTarget::PayloadSuricataYaml.path().into(),
+                payload_suricata_conf: vop_contracts::guest::GuestFileTarget::PayloadSuricataYaml
+                    .path()
+                    .into(),
                 files_root: "/".into(),
             },
             logs: LogPaths {
@@ -373,7 +375,10 @@ impl Default for GuestdConfig {
                 icapd_events: DEFAULT_ICAPD_EVENTS.into(),
                 clamd: DEFAULT_CLAMD_LOG.into(),
             },
-            squid: SquidConfig { host: "127.0.0.1".into(), port: 3128 },
+            squid: SquidConfig {
+                host: "127.0.0.1".into(),
+                port: 3128,
+            },
             dhcp: DhcpConfig {
                 backend: DhcpBackend::Dnsmasq,
                 wan_interface: "vtnet0".into(),
@@ -390,14 +395,25 @@ impl Default for GuestdConfig {
                 interfaces: vec!["vtnet0".into(), "vtnet1".into(), "vtnet2".into()],
                 mounts: vec!["/".into(), "/var/squid/cache".into()],
             },
-            stream: StreamConfig { poll_ms: 250, heartbeat_secs: 15, watch_secs: 10 },
-            icapd: IcapdClientConfig { control_timeout_secs: 30, limits_probe_timeout_secs: 15 * 60 },
+            stream: StreamConfig {
+                poll_ms: 250,
+                heartbeat_secs: 15,
+                watch_secs: 10,
+            },
+            icapd: IcapdClientConfig {
+                control_timeout_secs: 30,
+                limits_probe_timeout_secs: 15 * 60,
+            },
             ids: IdsConfig {
                 rules_dir: "/usr/local/etc/suricata/opnsense.rules".into(),
                 version_file: "/usr/local/etc/suricata/opnsense.rules/version.txt".into(),
             },
-            clamav: ClamavConfig { db_dir: "/var/db/clamav".into() },
-            trust: TrustConfig { squid_ca_files: vec!["/var/squid/ssl/ca.pem".into()] },
+            clamav: ClamavConfig {
+                db_dir: "/var/db/clamav".into(),
+            },
+            trust: TrustConfig {
+                squid_ca_files: vec!["/var/squid/ssl/ca.pem".into()],
+            },
             bins: Bins::default(),
         }
     }
@@ -464,7 +480,10 @@ impl Section<'_> {
     fn finish(self) -> Result<(), ConfigError> {
         match self.table.keys().next() {
             None => Ok(()),
-            Some(k) => Err(ConfigError::Invalid(format!("unknown key {k:?} in [{}]", self.name))),
+            Some(k) => Err(ConfigError::Invalid(format!(
+                "unknown key {k:?} in [{}]",
+                self.name
+            ))),
         }
     }
 }
@@ -505,9 +524,9 @@ impl GuestdConfig {
         let mut s = sec("server");
         let mut listen = c.server.listen.to_string();
         s.string("listen", &mut listen)?;
-        c.server.listen = listen
-            .parse()
-            .map_err(|_| ConfigError::Invalid(format!("[server] listen {listen:?} is not ip:port")))?;
+        c.server.listen = listen.parse().map_err(|_| {
+            ConfigError::Invalid(format!("[server] listen {listen:?} is not ip:port"))
+        })?;
         if c.server.listen.ip().is_unspecified() {
             return Err(ConfigError::Invalid(
                 "[server] listen must be the management address, not a wildcard".into(),
@@ -566,11 +585,17 @@ impl GuestdConfig {
             "isc" => DhcpBackend::Isc,
             "kea" => DhcpBackend::Kea,
             "dnsmasq" => DhcpBackend::Dnsmasq,
-            other => return Err(ConfigError::Invalid(format!("[dhcp] backend {other:?} is not isc|kea|dnsmasq"))),
+            other => {
+                return Err(ConfigError::Invalid(format!(
+                    "[dhcp] backend {other:?} is not isc|kea|dnsmasq"
+                )));
+            }
         };
         d.string("wan_interface", &mut c.dhcp.wan_interface)?;
         if !crate::health::valid_ifname(&c.dhcp.wan_interface) {
-            return Err(ConfigError::Invalid("[dhcp] wan_interface is not an interface name".into()));
+            return Err(ConfigError::Invalid(
+                "[dhcp] wan_interface is not an interface name".into(),
+            ));
         }
         d.path("dnsmasq_leases", &mut c.dhcp.dnsmasq_leases)?;
         d.path("isc_leases", &mut c.dhcp.isc_leases)?;
@@ -584,13 +609,17 @@ impl GuestdConfig {
         let mut h = sec("health");
         if let Some(v) = h.strings("interfaces")? {
             if let Some(bad) = v.iter().find(|i| !crate::health::valid_ifname(i)) {
-                return Err(ConfigError::Invalid(format!("[health] interface {bad:?} is invalid")));
+                return Err(ConfigError::Invalid(format!(
+                    "[health] interface {bad:?} is invalid"
+                )));
             }
             c.health.interfaces = v;
         }
         if let Some(v) = h.strings("mounts")? {
             if v.iter().any(|m| !m.starts_with('/')) {
-                return Err(ConfigError::Invalid("[health] mounts must be absolute paths".into()));
+                return Err(ConfigError::Invalid(
+                    "[health] mounts must be absolute paths".into(),
+                ));
             }
             c.health.mounts = v.into_iter().map(PathBuf::from).collect();
         }
@@ -629,7 +658,9 @@ impl GuestdConfig {
         let mut tr = sec("trust");
         if let Some(v) = tr.strings("squid_ca_files")? {
             if v.iter().any(|p| !p.starts_with('/') || p.contains("..")) {
-                return Err(ConfigError::Invalid("[trust] squid_ca_files must be absolute paths".into()));
+                return Err(ConfigError::Invalid(
+                    "[trust] squid_ca_files must be absolute paths".into(),
+                ));
             }
             c.trust.squid_ca_files = v.into_iter().map(PathBuf::from).collect();
         }
@@ -641,22 +672,32 @@ impl GuestdConfig {
 
         for (name, items) in std::mem::take(&mut doc.table_arrays) {
             if name != "network" {
-                return Err(ConfigError::Invalid(format!("unknown table array [[{name}]]")));
+                return Err(ConfigError::Invalid(format!(
+                    "unknown table array [[{name}]]"
+                )));
             }
             for t in items {
-                let mut n = Section { name: "network", table: t };
-                let mut def = NetworkDef { name: String::new(), interface: String::new(), subnets: Vec::new() };
+                let mut n = Section {
+                    name: "network",
+                    table: t,
+                };
+                let mut def = NetworkDef {
+                    name: String::new(),
+                    interface: String::new(),
+                    subnets: Vec::new(),
+                };
                 n.string("name", &mut def.name)?;
                 n.string("interface", &mut def.interface)?;
                 for s in n.strings("subnets")?.unwrap_or_default() {
-                    def.subnets.push(
-                        s.parse()
-                            .map_err(|_| ConfigError::Invalid(format!("[[network]] subnet {s:?} is not a CIDR")))?,
-                    );
+                    def.subnets.push(s.parse().map_err(|_| {
+                        ConfigError::Invalid(format!("[[network]] subnet {s:?} is not a CIDR"))
+                    })?);
                 }
                 n.finish()?;
                 if def.name.is_empty() || def.interface.is_empty() {
-                    return Err(ConfigError::Invalid("[[network]] needs name and interface".into()));
+                    return Err(ConfigError::Invalid(
+                        "[[network]] needs name and interface".into(),
+                    ));
                 }
                 c.networks.push(def);
             }
@@ -671,7 +712,9 @@ impl GuestdConfig {
     pub fn warnings(&self) -> Vec<String> {
         let default = GuestdConfig::default();
         let mut w = Vec::new();
-        if self.paths.files_root == default.paths.files_root && self.paths.run_dir != default.paths.run_dir {
+        if self.paths.files_root == default.paths.files_root
+            && self.paths.run_dir != default.paths.run_dir
+        {
             w.push(format!(
                 "run_dir {} differs from {}: the Squid ACL helpers read {} unless their command line passes --snapshot {}",
                 self.paths.run_dir.display(),
@@ -713,7 +756,10 @@ mod tests {
         c.paths.run_dir = "/var/run/other".into();
         let w = c.warnings();
         assert_eq!(w.len(), 1);
-        assert!(w[0].contains("--snapshot /var/run/other/acl-tables.json"), "{w:?}");
+        assert!(
+            w[0].contains("--snapshot /var/run/other/acl-tables.json"),
+            "{w:?}"
+        );
         // A staged tree (tests, image builds) is not production.
         c.paths.files_root = "/stage".into();
         assert!(c.warnings().is_empty());
@@ -722,12 +768,21 @@ mod tests {
     #[test]
     fn default_body_limit_admits_the_largest_valid_file_write() {
         use vop_contracts::guest::{
-            GUEST_FILE_MAX_LEN, GUEST_FILES_TOTAL_MAX_LEN, GUEST_RULES_FILE_MAX_LEN, GuestFileTarget as T, GuestFileWrite,
-            GuestFileWriteRequest,
+            GUEST_FILE_MAX_LEN, GUEST_FILES_TOTAL_MAX_LEN, GUEST_RULES_FILE_MAX_LEN,
+            GuestFileTarget as T, GuestFileWrite, GuestFileWriteRequest,
         };
-        let mut files = vec![GuestFileWrite::new(T::PayloadSuricataRules, vec![b'a'; GUEST_RULES_FILE_MAX_LEN])];
+        let mut files = vec![GuestFileWrite::new(
+            T::PayloadSuricataRules,
+            vec![b'a'; GUEST_RULES_FILE_MAX_LEN],
+        )];
         let mut left = GUEST_FILES_TOTAL_MAX_LEN - GUEST_RULES_FILE_MAX_LEN;
-        for t in [T::SquidCacheInclude, T::SquidVopInclude, T::IcapdConfig, T::UnboundOverrides, T::SquidNoInspectSni] {
+        for t in [
+            T::SquidCacheInclude,
+            T::SquidVopInclude,
+            T::IcapdConfig,
+            T::UnboundOverrides,
+            T::SquidNoInspectSni,
+        ] {
             let n = left.min(GUEST_FILE_MAX_LEN);
             if n == 0 {
                 break;
@@ -735,11 +790,21 @@ mod tests {
             files.push(GuestFileWrite::new(t, vec![b'a'; n]));
             left -= n;
         }
-        let req = GuestFileWriteRequest { files, reloads: vec![] };
+        let req = GuestFileWriteRequest {
+            files,
+            reloads: vec![],
+        };
         req.validate().expect("at the contract limit");
-        assert_eq!(req.files.iter().map(|f| f.content.len()).sum::<usize>(), GUEST_FILES_TOTAL_MAX_LEN);
+        assert_eq!(
+            req.files.iter().map(|f| f.content.len()).sum::<usize>(),
+            GUEST_FILES_TOTAL_MAX_LEN
+        );
         let body = serde_json::to_vec(&req).expect("json");
-        assert!(body.len() <= GuestdConfig::default().server.max_body_bytes, "{} bytes", body.len());
+        assert!(
+            body.len() <= GuestdConfig::default().server.max_body_bytes,
+            "{} bytes",
+            body.len()
+        );
         const { assert!(DEFAULT_MAX_BODY_BYTES < 72 * 1024 * 1024) };
     }
 
@@ -747,20 +812,37 @@ mod tests {
     fn defaults_and_overrides() {
         let c = GuestdConfig::from_toml("").expect("empty");
         assert_eq!(c, GuestdConfig::default());
-        assert_eq!(c.paths.acl_snapshot(), PathBuf::from("/var/run/vopnsense/acl-tables.json"));
-        assert_eq!(c.paths.probe_arm(), PathBuf::from("/var/run/vopnsense/probe-arm.json"));
-        assert_eq!(c.paths.tables_dir(), PathBuf::from("/var/db/vopnsense/guestd/tables"));
+        assert_eq!(
+            c.paths.acl_snapshot(),
+            PathBuf::from("/var/run/vopnsense/acl-tables.json")
+        );
+        assert_eq!(
+            c.paths.probe_arm(),
+            PathBuf::from("/var/run/vopnsense/probe-arm.json")
+        );
+        assert_eq!(
+            c.paths.tables_dir(),
+            PathBuf::from("/var/db/vopnsense/guestd/tables")
+        );
         assert!(c.paths.enroll_state().ends_with("enroll-page.json"));
         assert!(c.paths.ndp_log().ends_with("ndp-events.ndjson"));
         assert!(c.paths.lease_log().ends_with("lease-events.ndjson"));
         assert!(c.paths.enroll_log().ends_with("enroll-downloads.ndjson"));
-        assert_eq!(c.paths.admission_state(), PathBuf::from("/var/db/vopnsense/guestd/cache-admission.json"));
+        assert_eq!(
+            c.paths.admission_state(),
+            PathBuf::from("/var/db/vopnsense/guestd/cache-admission.json")
+        );
         assert_eq!(c.paths.files_root, PathBuf::from("/"));
         assert_eq!(
-            c.paths.guest_file(vop_contracts::guest::GuestFileTarget::SquidCacheInclude),
+            c.paths
+                .guest_file(vop_contracts::guest::GuestFileTarget::SquidCacheInclude),
             PathBuf::from("/usr/local/etc/squid/vop_cache.conf")
         );
-        assert_eq!(c.paths.payload_suricata_conf, c.paths.guest_file(vop_contracts::guest::GuestFileTarget::PayloadSuricataYaml));
+        assert_eq!(
+            c.paths.payload_suricata_conf,
+            c.paths
+                .guest_file(vop_contracts::guest::GuestFileTarget::PayloadSuricataYaml)
+        );
         let c = GuestdConfig::from_toml(
             r#"
 bundle_version = "1.2.3"
@@ -837,17 +919,33 @@ interface = "opt1"
         assert_eq!(c.server.max_body_bytes, 4096);
         assert_eq!(c.paths.backup_keep, 5);
         assert_eq!(
-            c.paths.guest_file(vop_contracts::guest::GuestFileTarget::ProbeKey),
+            c.paths
+                .guest_file(vop_contracts::guest::GuestFileTarget::ProbeKey),
             PathBuf::from("/stage/usr/local/vopnsense/etc/probe.key")
         );
         assert_eq!(c.dhcp.backend, DhcpBackend::Kea);
         assert_eq!(c.squid.port, 3129);
         assert_eq!(c.health.interfaces.len(), 2);
         assert_eq!(c.stream.watch_secs, 2);
-        assert_eq!(c.icapd, IcapdClientConfig { control_timeout_secs: 20, limits_probe_timeout_secs: 3600 });
-        assert_eq!(c.ids, IdsConfig { rules_dir: "/r".into(), version_file: "/r/v.txt".into() });
+        assert_eq!(
+            c.icapd,
+            IcapdClientConfig {
+                control_timeout_secs: 20,
+                limits_probe_timeout_secs: 3600
+            }
+        );
+        assert_eq!(
+            c.ids,
+            IdsConfig {
+                rules_dir: "/r".into(),
+                version_file: "/r/v.txt".into()
+            }
+        );
         assert_eq!(c.clamav.db_dir, PathBuf::from("/av"));
-        assert_eq!(c.trust.squid_ca_files, vec![PathBuf::from("/s/ca.pem"), PathBuf::from("/s/ca.key")]);
+        assert_eq!(
+            c.trust.squid_ca_files,
+            vec![PathBuf::from("/s/ca.pem"), PathBuf::from("/s/ca.key")]
+        );
         assert_eq!(c.networks.len(), 2);
         assert_eq!(c.network_of("192.168.1.7".parse().expect("ip")), "LAN");
         assert_eq!(c.network_of("10.9.9.9".parse().expect("ip")), "unknown");
@@ -863,27 +961,59 @@ interface = "opt1"
     #[test]
     fn log_defaults_match_producers() {
         let c = GuestdConfig::default();
-        assert_eq!(c.logs.squid_access, PathBuf::from("/var/log/squid/vop_access.log"));
-        assert_eq!(c.logs.icapd_events, PathBuf::from("/var/log/vopnsense/icapd.events"));
-        assert_eq!(c.logs.eve_payload, PathBuf::from("/var/log/vopnsense/payload-suricata/eve.json"));
-        assert_eq!(c.paths.icapd_control, PathBuf::from("/var/run/vopnsense/icapd-control.sock"));
-        assert_eq!(c.paths.probe_arm(), PathBuf::from("/var/run/vopnsense/probe-arm.json"));
+        assert_eq!(
+            c.logs.squid_access,
+            PathBuf::from("/var/log/squid/vop_access.log")
+        );
+        assert_eq!(
+            c.logs.icapd_events,
+            PathBuf::from("/var/log/vopnsense/icapd.events")
+        );
+        assert_eq!(
+            c.logs.eve_payload,
+            PathBuf::from("/var/log/vopnsense/payload-suricata/eve.json")
+        );
+        assert_eq!(
+            c.paths.icapd_control,
+            PathBuf::from("/var/run/vopnsense/icapd-control.sock")
+        );
+        assert_eq!(
+            c.paths.probe_arm(),
+            PathBuf::from("/var/run/vopnsense/probe-arm.json")
+        );
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         // vop-icapd takes the same paths from the shared constants.
-        assert_eq!(c.logs.icapd_events, PathBuf::from(vop_contracts::names::ICAPD_EVENTS_PATH));
-        assert_eq!(c.paths.icapd_control, PathBuf::from(vop_contracts::names::ICAPD_CONTROL_SOCKET));
-        assert_eq!(c.paths.probe_arm(), PathBuf::from(vop_contracts::names::PROBE_ARM_STATE_PATH));
+        assert_eq!(
+            c.logs.icapd_events,
+            PathBuf::from(vop_contracts::names::ICAPD_EVENTS_PATH)
+        );
+        assert_eq!(
+            c.paths.icapd_control,
+            PathBuf::from(vop_contracts::names::ICAPD_CONTROL_SOCKET)
+        );
+        assert_eq!(
+            c.paths.probe_arm(),
+            PathBuf::from(vop_contracts::names::PROBE_ARM_STATE_PATH)
+        );
         assert_eq!(DEFAULT_CONFIG_PATH, "/usr/local/vopnsense/etc/guestd.toml");
         let producers: [(&str, &[&str]); 3] = [
             ("services/proxy/src/squid_conf.rs", &[DEFAULT_SQUID_ACCESS]),
-            ("services/filtering/src/payload_suricata.rs", &[DEFAULT_EVE_PAYLOAD]),
+            (
+                "services/filtering/src/payload_suricata.rs",
+                &[DEFAULT_EVE_PAYLOAD],
+            ),
             ("services/malware/src/clamd_conf.rs", &[DEFAULT_CLAMD_LOG]),
         ];
         for (file, needles) in producers {
             // Absent in a sandbox that only ships this crate: nothing to compare.
-            let Ok(src) = std::fs::read_to_string(root.join(file)) else { continue };
+            let Ok(src) = std::fs::read_to_string(root.join(file)) else {
+                continue;
+            };
             for n in needles {
-                assert!(src.contains(&format!("\"{n}\"")), "{file} no longer writes {n}");
+                assert!(
+                    src.contains(&format!("\"{n}\"")),
+                    "{file} no longer writes {n}"
+                );
             }
         }
     }
@@ -920,7 +1050,10 @@ interface = "opt1"
         }
         let dir = tempfile::tempdir().expect("tmp");
         let p = dir.path().join("g.toml");
-        assert!(matches!(GuestdConfig::load(&p), Err(ConfigError::Read { .. })));
+        assert!(matches!(
+            GuestdConfig::load(&p),
+            Err(ConfigError::Read { .. })
+        ));
         std::fs::write(&p, "[a b]").expect("w");
         let e = GuestdConfig::load(&p).expect_err("syntax");
         assert!(e.to_string().contains("g.toml"), "{e}");

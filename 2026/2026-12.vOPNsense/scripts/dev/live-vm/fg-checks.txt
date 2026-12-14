@@ -28,9 +28,11 @@ grep -o '<[A-Za-z_][A-Za-z0-9_]*' /conf/config.xml | sort -u | tr '\n' ' '
 sed -n 's/^  <\([A-Za-z_][A-Za-z0-9_]*\)[ >].*/\1/p' /conf/config.xml.vop-factory | sort -u | tr '\n' ' '
 pfctl -s Tables
 pfctl -s rules | grep -c .
-pfctl -s rules | grep -E '8443|vtnet2'
+pfctl -s rules | grep -E "vtnet2|8443|https"
 ls /usr/local/etc/inc/plugins.inc.d
 cat /usr/local/etc/pkg/repos/OPNsense.conf
 ls /usr/local/etc/squid /usr/local/etc/c-icap /usr/local/etc/clamd.conf
 id vopicap
 ls -ld /var/db/vopnsense /var/log/vopnsense /var/run/vopnsense
+/usr/local/vopnsense/bin/vop-guestd --version
+/usr/local/vopnsense/bin/vop-icapd --version

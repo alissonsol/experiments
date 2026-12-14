@@ -16,7 +16,7 @@
 //!
 //! Subcommands (state dir layout: `secrets/` 0700, `evidence/`, `work/`):
 //!   render    --state DIR --console-port PORT --volume PATH --nvram PATH
-//!   provision --state DIR --console ADDR --bundle FILE [--timeout SECS]
+//!   provision --state DIR --console ADDR --bundle FILE [--timeout SECS] [--rules product|base|empty]
 //!   check     --state DIR [--timeout SECS]
 //!   console   --state DIR --console ADDR --commands FILE
 
@@ -38,8 +38,10 @@ use vop_opnsense::bootstrap::{Automaton, BootstrapConfig};
 use vop_opnsense::bundle_server::{BundleOutcome, BundleServerConfig};
 use vop_opnsense::config_xml::{InterfaceMap, RenderContext, render_sections};
 use vop_opnsense::first_boot::FirstBootInput;
-use vop_opnsense::guest_client::GuestClient;
+use vop_opnsense::guest_client::{GuestClient, GuestClientError};
 use vop_virt::domain_xml::{DiskPaths, DomainIdentity, DomainSpec, MgmtNetworkSpec, render_domain_xml, render_mgmt_network_xml};
+use vop_opnsense::config_xml::document::render_document;
+use vopnsensed::areas::config_security::render::{DEFAULT_WEBGUI_CERTREF, network_map};
 use vopnsensed::areas::lifecycle::provision::{GuestMaterial, initial_document};
 
 /// OPNsense release of the verified nano image.
@@ -201,6 +203,36 @@ fn adapt_domain(xml: &str, console_port: u16) -> Result<String> {
     Ok(out)
 }
 
+/// Diagnostic override of the initial document's firewall rules (the
+/// default, `product`, uses `provision::initial_document` unchanged, so the
+/// run validates the code the product ships). `empty` renders no rule at
+/// all; `base` is the controller's runtime base policy
+/// (`vop_network::base_policy`, as `config_security::render` uses it), which
+/// passes the controller's management address to the API and guestd ports.
+fn rules(cfg: &DesiredConfig, map: &InterfaceMap, which: &str) -> Result<RuleSet> {
+    match which {
+        "empty" => Ok(RuleSet::default()),
+        "base" => Ok(vop_network::base_policy(cfg, &network_map(cfg, map))?),
+        other => bail!("--rules must be product, base or empty, got {other}"),
+    }
+}
+
+/// The product's initial document must let the controller reach guestd
+/// after the first-boot reboot; without any filter rule the management
+/// interface blocks 443/8443 and provisioning cannot pass `after_reboot`.
+/// Checked before the (long) console bootstrap so the run fails fast.
+fn require_mgmt_pass_rule(doc: &str, guestd_port: u16) -> Result<()> {
+    let filter = doc.split_once("<filter>").map(|(_, rest)| rest.split_once("</filter>").map_or(rest, |(f, _)| f)).unwrap_or("");
+    if !filter.contains("<rule") || !filter.contains(&format!("<port>{guestd_port}</port>")) {
+        bail!(
+            "provision::initial_document renders no management pass rule for guestd port {guestd_port}: \
+             the guest would block the controller after the first-boot reboot \
+             (controller defect; use --rules base only to diagnose the rest of the flow)"
+        );
+    }
+    Ok(())
+}
+
 fn caps() -> Result<&'static vop_opnsense::compat::ReleaseCapabilities> {
     vop_opnsense::compat::lookup(RELEASE).ok_or_else(|| anyhow!("no capability record for {RELEASE}"))
 }
@@ -236,7 +268,27 @@ async fn provision(a: &Args) -> Result<()> {
     .await
     .context("bundle server")?;
     println!("[driver] bundle server on {} (sha256 {})", server.local_addr, server.file_sha256);
-    let doc = initial_document(&cfg, caps, &material, None, None).map_err(|e| anyhow!("{e}"))?;
+    let which = a.0.get("rules").map_or("product", String::as_str);
+    let doc = if which == "product" {
+        let doc = initial_document(&cfg, caps, &material, None, None).map_err(|e| anyhow!("{e}"))?;
+        require_mgmt_pass_rule(doc.expose(), cfg.mgmt.guestd_port)?;
+        doc
+    } else {
+        let map = InterfaceMap::assign(&cfg, None)?;
+        let rules = rules(&cfg, &map, which)?;
+        let ctx = RenderContext {
+            cfg: &cfg,
+            map: &map,
+            caps,
+            dhcp: caps.dhcp_backend(None),
+            rules: &rules,
+            pppoe_password: None,
+            webgui_certref: DEFAULT_WEBGUI_CERTREF,
+            previous_map: None,
+        };
+        render_document(&ctx, &material.identity(None))?
+    };
+    println!("[driver] initial config.xml rendered with the '{which}' firewall rules");
     write_private(&secrets.join("config.xml"), doc.expose().as_bytes())?;
     let script = vop_opnsense::first_boot::render(&FirstBootInput {
         config_xml: doc,
@@ -324,6 +376,39 @@ fn outcome<T: serde::Serialize, E: std::fmt::Display>(r: Result<T, E>) -> serde_
     }
 }
 
+fn is_unavailable(e: &GuestClientError) -> bool {
+    matches!(e, GuestClientError::Http { status: 503, .. })
+}
+
+/// Endpoint results of `check`, with the pass/fail verdict per endpoint.
+#[derive(Default)]
+struct Checks {
+    results: serde_json::Map<String, serde_json::Value>,
+    failures: Vec<String>,
+}
+
+impl Checks {
+    /// An endpoint that must answer successfully.
+    fn required<T: serde::Serialize>(&mut self, name: &str, r: Result<T, GuestClientError>) {
+        if let Err(e) = &r {
+            self.failures.push(format!("{name}: {e}"));
+        }
+        self.results.insert(name.to_owned(), outcome(r));
+    }
+
+    /// An endpoint that needs a plugin the nano image does not ship
+    /// (Squid, c-icap, Suricata): success or 503 `service_unavailable`
+    /// pass, anything else fails.
+    fn plugin<T: serde::Serialize>(&mut self, name: &str, r: Result<T, GuestClientError>) {
+        if let Err(e) = &r
+            && !is_unavailable(e)
+        {
+            self.failures.push(format!("{name}: expected success or 503, got {e}"));
+        }
+        self.results.insert(name.to_owned(), outcome(r));
+    }
+}
+
 /// `check`: the read-only guestd endpoints, a config read, and an
 /// idempotent config apply (the same owned sections as the initial
 /// document, so nothing changes on the guest).
@@ -331,16 +416,19 @@ async fn check(a: &Args) -> Result<()> {
     let state = a.path("state")?;
     let cfg = qa_config();
     let client = guest_client(&state, &cfg)?;
-    let mut results = serde_json::Map::new();
-    results.insert("GET /v1/health".into(), outcome(client.health().await));
-    results.insert("GET /v1/limits".into(), outcome(client.limits().await));
-    results.insert("GET /v1/leases".into(), outcome(client.leases().await));
-    results.insert("GET /v1/quarantine".into(), outcome(client.quarantine().await));
-    results.insert("GET /v1/cache/inventory".into(), outcome(client.cache_inventory(None).await));
-    results.insert("GET /v1/content/versions".into(), outcome(client.content_versions().await));
-    results.insert("GET /v1/ids/rules".into(), outcome(client.ids_rules().await));
-    results.insert("GET /v1/inspection-trust".into(), outcome(client.inspection_trust().await));
+    let mut c = Checks::default();
+    c.required("GET /v1/health", client.health().await);
+    c.plugin("GET /v1/limits", client.limits().await);
+    c.required("GET /v1/leases", client.leases().await);
+    c.plugin("GET /v1/quarantine", client.quarantine().await);
+    c.plugin("GET /v1/cache/inventory", client.cache_inventory(None).await);
+    c.required("GET /v1/content/versions", client.content_versions().await);
+    c.plugin("GET /v1/ids/rules", client.ids_rules().await);
+    c.required("GET /v1/inspection-trust", client.inspection_trust().await);
     let export = client.export_config(ConfigExportQuery { include_ca_keys: false }).await;
+    if let Err(e) = &export {
+        c.failures.push(format!("GET /v1/config/export: {e}"));
+    }
     let export_summary = match &export {
         Ok(e) => {
             let v = serde_json::to_value(e)?;
@@ -352,11 +440,11 @@ async fn check(a: &Args) -> Result<()> {
         }
         Err(e) => serde_json::json!({ "error": e.to_string() }),
     };
-    results.insert("GET /v1/config/export".into(), export_summary);
+    c.results.insert("GET /v1/config/export".into(), export_summary);
 
     let caps = caps()?;
     let map = InterfaceMap::assign(&cfg, None)?;
-    let rules = RuleSet::default();
+    let rules = rules(&cfg, &map, "base")?;
     let ctx = RenderContext {
         cfg: &cfg,
         map: &map,
@@ -364,18 +452,27 @@ async fn check(a: &Args) -> Result<()> {
         dhcp: caps.dhcp_backend(None),
         rules: &rules,
         pppoe_password: None,
-        webgui_certref: vopnsensed::areas::config_security::render::DEFAULT_WEBGUI_CERTREF,
+        webgui_certref: DEFAULT_WEBGUI_CERTREF,
         previous_map: None,
     };
     let apply = render_sections(&ctx)?.to_config_apply()?;
     let paths: Vec<String> = apply.sections.iter().map(|s| s.xpath.clone()).collect();
     let reloads: Vec<String> = apply.reloads.iter().map(|r| format!("{r:?}")).collect();
-    results.insert(
+    let applied = client.apply_config(&apply).await;
+    if let Err(e) = &applied {
+        c.failures.push(format!("POST /v1/config/apply: {e}"));
+    }
+    c.results.insert(
         "POST /v1/config/apply (idempotent re-apply)".into(),
-        serde_json::json!({ "sections": paths, "reloads": reloads, "result": outcome(client.apply_config(&apply).await) }),
+        serde_json::json!({ "sections": paths, "reloads": reloads, "result": outcome(applied) }),
     );
-    results.insert("GET /v1/health (after apply)".into(), outcome(client.health().await));
-    evidence(&state, "guestd-checks.json", &serde_json::Value::Object(results))?;
+    c.required("GET /v1/health (after apply)", client.health().await);
+    c.results.insert("failures".into(), serde_json::json!(c.failures));
+    evidence(&state, "guestd-checks.json", &serde_json::Value::Object(c.results))?;
+    if !c.failures.is_empty() {
+        bail!("{} guestd check(s) failed:\n  {}", c.failures.len(), c.failures.join("\n  "));
+    }
+    println!("[driver] all guestd checks passed");
     Ok(())
 }
 

@@ -25,7 +25,8 @@ pub fn test_key(i: usize) -> (RsaPrivateKey, RsaPublicKey) {
 /// PEM of the public half of [`test_key`].
 pub fn test_key_pem(i: usize) -> String {
     let (_, pk) = test_key(i);
-    pk.to_public_key_pem(rsa::pkcs8::LineEnding::LF).expect("pem")
+    pk.to_public_key_pem(rsa::pkcs8::LineEnding::LF)
+        .expect("pem")
 }
 
 /// PKCS#1 v1.5 SHA-256 signature of `data`.
@@ -57,12 +58,18 @@ pub struct FakeFetch {
 impl FakeFetch {
     /// Serves `body` at `url`.
     pub fn add(&mut self, url: &str, body: &[u8]) {
-        self.files.lock().expect("lock").insert(url.to_owned(), Ok(body.to_vec()));
+        self.files
+            .lock()
+            .expect("lock")
+            .insert(url.to_owned(), Ok(body.to_vec()));
     }
 
     /// Fails `url` with `err`.
     pub fn fail(&mut self, url: &str, err: crate::sys::FetchError) {
-        self.files.lock().expect("lock").insert(url.to_owned(), Err(err));
+        self.files
+            .lock()
+            .expect("lock")
+            .insert(url.to_owned(), Err(err));
     }
 
     fn lookup(&self, url: &url::Url) -> Result<Vec<u8>, crate::sys::FetchError> {
@@ -77,7 +84,11 @@ impl FakeFetch {
 
 #[async_trait::async_trait]
 impl crate::sys::HttpFetch for FakeFetch {
-    async fn get_bytes(&self, url: &url::Url, max: usize) -> Result<Vec<u8>, crate::sys::FetchError> {
+    async fn get_bytes(
+        &self,
+        url: &url::Url,
+        max: usize,
+    ) -> Result<Vec<u8>, crate::sys::FetchError> {
         let b = self.lookup(url)?;
         if b.len() > max {
             return Err(crate::sys::FetchError::TooLarge(max));
@@ -85,7 +96,11 @@ impl crate::sys::HttpFetch for FakeFetch {
         Ok(b)
     }
 
-    async fn get_stream(&self, url: &url::Url, offset: u64) -> Result<crate::sys::FetchResponse, crate::sys::FetchError> {
+    async fn get_stream(
+        &self,
+        url: &url::Url,
+        offset: u64,
+    ) -> Result<crate::sys::FetchResponse, crate::sys::FetchError> {
         use futures::StreamExt;
         self.requested_offsets.lock().expect("lock").push(offset);
         let b = self.lookup(url)?;
@@ -101,7 +116,9 @@ impl crate::sys::HttpFetch for FakeFetch {
             chunks.push(Ok(bytes::Bytes::copy_from_slice(c)));
         }
         if cut.is_some() {
-            chunks.push(Err(crate::sys::FetchError::Transport("connection reset".into())));
+            chunks.push(Err(crate::sys::FetchError::Transport(
+                "connection reset".into(),
+            )));
         }
         Ok(crate::sys::FetchResponse {
             status,

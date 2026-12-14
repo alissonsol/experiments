@@ -11,8 +11,8 @@
 //! 2026-12-13 10:15:44.500+0000: event 'watchdog' for domain 'vOPNsense': none
 //! ```
 
-use crate::error::VirtResult;
 use crate::error::VirtError;
+use crate::error::VirtResult;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use time::OffsetDateTime;
@@ -137,7 +137,9 @@ impl LifecycleEvent {
                 // the stop itself follows as `Stopped Crashed` (on_crash =
                 // destroy), which is the transition the lifecycle reacts to.
                 LifecycleKind::Crashed => None,
-                LifecycleKind::Suspended | LifecycleKind::PmSuspended => Some(ObservedTransition::Paused),
+                LifecycleKind::Suspended | LifecycleKind::PmSuspended => {
+                    Some(ObservedTransition::Paused)
+                }
                 LifecycleKind::Resumed => Some(ObservedTransition::Resumed),
                 _ => None,
             },
@@ -159,7 +161,9 @@ fn parse_ts(ts: &str) -> Option<UtcTimestamp> {
     let fmt = format_description!(
         "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:3][offset_hour sign:mandatory][offset_minute]"
     );
-    OffsetDateTime::parse(ts, fmt).ok().map(UtcTimestamp::from_datetime)
+    OffsetDateTime::parse(ts, fmt)
+        .ok()
+        .map(UtcTimestamp::from_datetime)
 }
 
 /// Parses one line of `virsh event --loop --timestamp` output. Returns
@@ -169,7 +173,10 @@ pub fn parse_event_line(line: &str) -> Option<LifecycleEvent> {
     let caps = LINE_RE.as_ref()?.captures(line.trim_end())?;
     let name = caps.name("name")?.as_str();
     let domain = caps.name("dom")?.as_str().to_owned();
-    let rest = caps.name("rest").map(|m| m.as_str().trim()).unwrap_or_default();
+    let rest = caps
+        .name("rest")
+        .map(|m| m.as_str().trim())
+        .unwrap_or_default();
     let at = caps.name("ts").and_then(|m| parse_ts(m.as_str()));
     let kind = match name {
         "lifecycle" => {
@@ -253,15 +260,32 @@ mod tests {
                 detail: "Updated".into()
             }
         );
-        assert_eq!(first.at.map(|t| t.to_rfc3339()).as_deref(), Some("2026-12-13T10:15:40.120Z"));
+        assert_eq!(
+            first.at.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2026-12-13T10:15:40.120Z")
+        );
         assert_eq!(first.transition(), None);
         assert_eq!(evs[1].transition(), Some(ObservedTransition::Started));
         assert_eq!(evs[2].transition(), Some(ObservedTransition::WatchdogFired));
         assert_eq!(evs[3].transition(), Some(ObservedTransition::Rebooted));
-        assert_eq!(evs[4].transition(), None, "Crashed Panicked precedes the stop");
-        assert_eq!(evs[5].transition(), Some(ObservedTransition::Stopped { crashed: true }));
-        assert_eq!(evs[6].transition(), None, "Shutdown Finished is informational");
-        assert_eq!(evs[7].transition(), Some(ObservedTransition::Stopped { crashed: false }));
+        assert_eq!(
+            evs[4].transition(),
+            None,
+            "Crashed Panicked precedes the stop"
+        );
+        assert_eq!(
+            evs[5].transition(),
+            Some(ObservedTransition::Stopped { crashed: true })
+        );
+        assert_eq!(
+            evs[6].transition(),
+            None,
+            "Shutdown Finished is informational"
+        );
+        assert_eq!(
+            evs[7].transition(),
+            Some(ObservedTransition::Stopped { crashed: false })
+        );
         assert_eq!(evs[8].transition(), Some(ObservedTransition::Paused));
         assert_eq!(evs[9].transition(), Some(ObservedTransition::Resumed));
         assert!(matches!(&evs[10].kind, DomainEventKind::Other { name, .. } if name == "io-error"));
@@ -285,16 +309,19 @@ mod tests {
             ("Undefined Removed", LifecycleKind::Undefined),
             ("PMSuspended Memory", LifecycleKind::PmSuspended),
         ] {
-            let e = parse_event_line(&format!("event 'lifecycle' for domain 'x': {s}")).expect("ev");
+            let e =
+                parse_event_line(&format!("event 'lifecycle' for domain 'x': {s}")).expect("ev");
             assert!(matches!(e.kind, DomainEventKind::Lifecycle { kind, .. } if kind == k));
         }
-        let pm = parse_event_line("event 'lifecycle' for domain 'x': PMSuspended Memory").expect("ev");
+        let pm =
+            parse_event_line("event 'lifecycle' for domain 'x': PMSuspended Memory").expect("ev");
         assert_eq!(pm.transition(), Some(ObservedTransition::Paused));
         assert!(parse_event_line("events received: 4").is_none());
         assert!(parse_event_line("").is_none());
         assert!(parse_event_line("event 'lifecycle' for network 'default': Started").is_none());
         // Malformed timestamp: the line still parses, without a time.
-        let e = parse_event_line("2026-13-99 99:99:99.000+0000: event 'reboot' for domain 'x'").expect("ev");
+        let e = parse_event_line("2026-13-99 99:99:99.000+0000: event 'reboot' for domain 'x'")
+            .expect("ev");
         assert_eq!(e.at, None);
     }
 
@@ -303,7 +330,9 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         let mut s = spawn_line_parser(crate::command::LineStream::new(rx)).expect("spawn");
         tx.send("garbage".into()).await.ok();
-        tx.send("event 'reboot' for domain 'vOPNsense'".into()).await.ok();
+        tx.send("event 'reboot' for domain 'vOPNsense'".into())
+            .await
+            .ok();
         drop(tx);
         let ev = s.next().await.expect("event");
         assert_eq!(ev.kind, DomainEventKind::Reboot);

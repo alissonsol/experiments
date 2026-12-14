@@ -45,9 +45,13 @@ impl TokioCommandRunner {
 impl CommandRunner for TokioCommandRunner {
     async fn run(&self, spec: &CommandSpec) -> VirtResult<CommandOutput> {
         let mut cmd = Self::command(spec);
-        cmd.stdin(if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.stdin(if spec.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         tracing::debug!(command = %spec.display(), "running command");
         let mut child = cmd.spawn().map_err(|e| Self::spawn_err(spec, e))?;
         if let (Some(input), Some(mut stdin)) = (spec.stdin.clone(), child.stdin.take()) {
@@ -76,7 +80,9 @@ impl CommandRunner for TokioCommandRunner {
 
     async fn stream_lines(&self, spec: &CommandSpec) -> VirtResult<LineStream> {
         let mut cmd = Self::command(spec);
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         tracing::debug!(command = %spec.display(), "starting streaming command");
         let mut child = cmd.spawn().map_err(|e| Self::spawn_err(spec, e))?;
         let stdout = child
@@ -112,7 +118,10 @@ mod tests {
     #[tokio::test]
     async fn runs_and_captures() {
         let r = TokioCommandRunner;
-        let out = r.run(&CommandSpec::new("/bin/echo", ["hi"])).await.expect("echo");
+        let out = r
+            .run(&CommandSpec::new("/bin/echo", ["hi"]))
+            .await
+            .expect("echo");
         assert!(out.success());
         assert_eq!(out.stdout, "hi\n");
         let out = r
@@ -120,10 +129,20 @@ mod tests {
             .await
             .expect("cat");
         assert_eq!(out.stdout, "payload");
-        assert!(r.run(&CommandSpec::new("/nonexistent/x", Vec::<String>::new())).await.is_err());
+        assert!(
+            r.run(&CommandSpec::new("/nonexistent/x", Vec::<String>::new()))
+                .await
+                .is_err()
+        );
         let slow = CommandSpec::new("/bin/sleep", ["5"]).with_timeout(Duration::from_millis(100));
-        assert!(matches!(r.run(&slow).await, Err(VirtError::CommandSpawn { .. })));
-        let f = r.run(&CommandSpec::new("/bin/false", Vec::<String>::new())).await.expect("false");
+        assert!(matches!(
+            r.run(&slow).await,
+            Err(VirtError::CommandSpawn { .. })
+        ));
+        let f = r
+            .run(&CommandSpec::new("/bin/false", Vec::<String>::new()))
+            .await
+            .expect("false");
         assert_eq!(f.status, Some(1));
     }
 
@@ -137,8 +156,15 @@ mod tests {
         assert_eq!(s.next_line().await.as_deref(), Some("a"));
         assert_eq!(s.next_line().await.as_deref(), Some("b"));
         assert_eq!(s.next_line().await, None);
-        assert!(r.stream_lines(&CommandSpec::new("/nonexistent/x", Vec::<String>::new())).await.is_err());
-        let s = r.stream_lines(&CommandSpec::new("/bin/sleep", ["30"])).await.expect("sleep");
+        assert!(
+            r.stream_lines(&CommandSpec::new("/nonexistent/x", Vec::<String>::new()))
+                .await
+                .is_err()
+        );
+        let s = r
+            .stream_lines(&CommandSpec::new("/bin/sleep", ["30"]))
+            .await
+            .expect("sleep");
         drop(s);
     }
 }

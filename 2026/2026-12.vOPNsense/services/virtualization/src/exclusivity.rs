@@ -312,16 +312,29 @@ impl AbortReason {
     pub fn message(&self) -> String {
         match self {
             AbortReason::DetectorInaccessible { detector, reason } => {
-                format!("exclusivity cannot be verified: detector {detector} is inaccessible ({reason})")
+                format!(
+                    "exclusivity cannot be verified: detector {detector} is inaccessible ({reason})"
+                )
             }
-            AbortReason::InvalidVm { vm, reason } => format!("VM '{}' cannot be addressed safely: {reason}", vm.name),
+            AbortReason::InvalidVm { vm, reason } => {
+                format!("VM '{}' cannot be addressed safely: {reason}", vm.name)
+            }
             AbortReason::Denied { vm } => format!("shutdown of VM '{}' was denied", vm.name),
-            AbortReason::ApprovalTimedOut { vm } => format!("no approval for VM '{}' in time", vm.name),
-            AbortReason::ShutdownFailed { vm, error } => format!("shutdown of VM '{}' failed: {error}", vm.name),
-            AbortReason::StillRunning { vm } => format!("VM '{}' is still running after the wait", vm.name),
+            AbortReason::ApprovalTimedOut { vm } => {
+                format!("no approval for VM '{}' in time", vm.name)
+            }
+            AbortReason::ShutdownFailed { vm, error } => {
+                format!("shutdown of VM '{}' failed: {error}", vm.name)
+            }
+            AbortReason::StillRunning { vm } => {
+                format!("VM '{}' is still running after the wait", vm.name)
+            }
             AbortReason::Remaining { vms } => format!(
                 "VMs still present: {}",
-                vms.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ")
+                vms.iter()
+                    .map(|v| v.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         }
     }
@@ -361,7 +374,9 @@ fn check_inaccessible(
 ) -> Option<AbortReason> {
     for (detector, reason) in inaccessible_detectors(reports) {
         if opts.allow_acknowledgement && opts.acknowledged_inaccessible.contains(&detector) {
-            let l = format!("detector {detector} inaccessible ({reason}); acknowledged by the operator");
+            let l = format!(
+                "detector {detector} inaccessible ({reason}); acknowledged by the operator"
+            );
             if !limitations.contains(&l) {
                 limitations.push(l);
             }
@@ -407,7 +422,9 @@ pub async fn ensure_exclusivity(
     for req in &requests {
         match approver.request_approval(req).await {
             ApprovalOutcome::Approved => {}
-            ApprovalOutcome::Denied => return report.aborted(AbortReason::Denied { vm: req.vm.clone() }),
+            ApprovalOutcome::Denied => {
+                return report.aborted(AbortReason::Denied { vm: req.vm.clone() });
+            }
             ApprovalOutcome::TimedOut => {
                 return report.aborted(AbortReason::ApprovalTimedOut { vm: req.vm.clone() });
             }
@@ -424,8 +441,11 @@ pub async fn ensure_exclusivity(
         loop {
             tokio::time::sleep(opts.recheck_interval).await;
             let now_reports = detector.detect().await;
-            let still = conflicting_vms(&now_reports, own_uuid).iter().any(|v| v.key() == req.key);
-            let verifiable = check_inaccessible(&now_reports, opts, &mut report.limitations).is_none();
+            let still = conflicting_vms(&now_reports, own_uuid)
+                .iter()
+                .any(|v| v.key() == req.key);
+            let verifiable =
+                check_inaccessible(&now_reports, opts, &mut report.limitations).is_none();
             if !still && verifiable {
                 report.shut_down.push(req.vm.clone());
                 break;
@@ -505,7 +525,8 @@ impl RuntimeExclusivityMonitor {
         let mut now: BTreeMap<String, (String, ForeignVm)> = BTreeMap::new();
         for r in reports {
             for vm in conflicting_vms(std::slice::from_ref(r), own_uuid) {
-                now.entry(vm.key()).or_insert_with(|| (r.detector.clone(), vm));
+                now.entry(vm.key())
+                    .or_insert_with(|| (r.detector.clone(), vm));
             }
         }
         let mut cleared = Vec::new();
@@ -544,7 +565,8 @@ impl RuntimeExclusivityMonitor {
         });
 
         let inaccessible = inaccessible_detectors(reports);
-        let now_inaccessible: BTreeSet<String> = inaccessible.iter().map(|(d, _)| d.clone()).collect();
+        let now_inaccessible: BTreeSet<String> =
+            inaccessible.iter().map(|(d, _)| d.clone()).collect();
         let newly: Vec<&(String, String)> = inaccessible
             .iter()
             .filter(|(d, _)| !self.inaccessible.contains(d))
@@ -569,7 +591,9 @@ impl RuntimeExclusivityMonitor {
                     format!("; known conflicts kept: {}", held.join(", "))
                 }
             ),
-            remediation: Some("Restore access for the listed detectors (permissions, user sessions).".into()),
+            remediation: Some(
+                "Restore access for the listed detectors (permissions, user sessions).".into(),
+            ),
         });
         let clear_inaccessible = !self.inaccessible.is_empty() && now_inaccessible.is_empty();
         self.inaccessible = now_inaccessible;
@@ -638,7 +662,11 @@ mod tests {
     impl ForeignVmDetector for Script {
         async fn detect(&self) -> Vec<DetectorReport> {
             let mut q = self.0.lock().expect("lock");
-            if q.len() > 1 { q.pop_front().unwrap_or_default() } else { q.front().cloned().unwrap_or_default() }
+            if q.len() > 1 {
+                q.pop_front().unwrap_or_default()
+            } else {
+                q.front().cloned().unwrap_or_default()
+            }
         }
     }
 
@@ -658,7 +686,11 @@ mod tests {
     impl ForeignVmShutdown for Shutdowner {
         async fn shutdown(&self, r: &ShutdownApprovalRequest) -> VirtResult<()> {
             self.1.lock().expect("lock").push(r.op.clone());
-            if self.0 { Ok(()) } else { Err(VirtError::Injected("denied by helper".into())) }
+            if self.0 {
+                Ok(())
+            } else {
+                Err(VirtError::Injected("denied by helper".into()))
+            }
         }
     }
 
@@ -682,13 +714,34 @@ mod tests {
 
     #[test]
     fn managed_domain_is_excluded_by_uuid_only() {
-        let ours = libvirt("vOPNsense", &own().to_string(), "qemu:///system", ForeignRunState::Running);
-        let same_name = libvirt("vOPNsense", OTHER, "qemu:///system", ForeignRunState::Running);
-        let session = libvirt("x", &own().to_string(), "qemu:///session", ForeignRunState::Paused);
+        let ours = libvirt(
+            "vOPNsense",
+            &own().to_string(),
+            "qemu:///system",
+            ForeignRunState::Running,
+        );
+        let same_name = libvirt(
+            "vOPNsense",
+            OTHER,
+            "qemu:///system",
+            ForeignRunState::Running,
+        );
+        let session = libvirt(
+            "x",
+            &own().to_string(),
+            "qemu:///session",
+            ForeignRunState::Paused,
+        );
         let reports = vec![
             detected("libvirt system", vec![ours, same_name.clone()]),
-            detected("libvirt session alice", vec![session.clone(), session.clone()]),
-            DetectorReport { detector: "vmware".into(), result: DetectionResult::NotPresent },
+            detected(
+                "libvirt session alice",
+                vec![session.clone(), session.clone()],
+            ),
+            DetectorReport {
+                detector: "vmware".into(),
+                result: DetectionResult::NotPresent,
+            },
         ];
         assert_eq!(conflicting_vms(&reports, own()), vec![same_name, session]);
     }
@@ -699,15 +752,29 @@ mod tests {
         let r = ShutdownApprovalRequest::for_vm(&vm).expect("req");
         assert!(r.message.contains("paused libvirt VM 'win11'"));
         assert!(r.message.contains("not deleted"));
-        assert!(matches!(r.op, PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, .. }));
+        assert!(matches!(
+            r.op,
+            PrivOp::ShutdownForeignVm {
+                kind: ForeignVmKind::Libvirt,
+                ..
+            }
+        ));
         let mut bad = vm.clone();
         bad.id = "-rf".into();
         assert!(ShutdownApprovalRequest::for_vm(&bad).is_err());
         let a = vm.to_api();
         assert_eq!(a.hypervisor, "libvirt");
         assert!(!a.running && a.conflicts);
-        for k in [ForeignVmKind::Vmware, ForeignVmKind::Lxd, ForeignVmKind::Multipass, ForeignVmKind::Virtualbox] {
-            let v = ForeignVm { kind: k, ..vm.clone() };
+        for k in [
+            ForeignVmKind::Vmware,
+            ForeignVmKind::Lxd,
+            ForeignVmKind::Multipass,
+            ForeignVmKind::Virtualbox,
+        ] {
+            let v = ForeignVm {
+                kind: k,
+                ..vm.clone()
+            };
             assert!(!v.hypervisor_label().is_empty());
         }
     }
@@ -715,7 +782,14 @@ mod tests {
     #[tokio::test]
     async fn no_foreign_vms_verifies() {
         let d = Script::new(vec![vec![detected("libvirt", vec![])]]);
-        let r = ensure_exclusivity(&d, &approver(ApprovalOutcome::Denied), &shutdowner(true), own(), &opts()).await;
+        let r = ensure_exclusivity(
+            &d,
+            &approver(ApprovalOutcome::Denied),
+            &shutdowner(true),
+            own(),
+            &opts(),
+        )
+        .await;
         assert!(r.verified);
         assert!(r.abort.is_none());
     }
@@ -725,10 +799,19 @@ mod tests {
         let a = libvirt("win11", OTHER, "qemu:///system", ForeignRunState::Running);
         let b = vbox("ubuntu-dev");
         let d = Script::new(vec![
-            vec![detected("libvirt", vec![a.clone()]), detected("vbox", vec![b.clone()])],
+            vec![
+                detected("libvirt", vec![a.clone()]),
+                detected("vbox", vec![b.clone()]),
+            ],
             // after a's shutdown request: a still there once, then gone
-            vec![detected("libvirt", vec![a.clone()]), detected("vbox", vec![b.clone()])],
-            vec![detected("libvirt", vec![]), detected("vbox", vec![b.clone()])],
+            vec![
+                detected("libvirt", vec![a.clone()]),
+                detected("vbox", vec![b.clone()]),
+            ],
+            vec![
+                detected("libvirt", vec![]),
+                detected("vbox", vec![b.clone()]),
+            ],
             vec![detected("libvirt", vec![]), detected("vbox", vec![])],
         ]);
         let ap = approver(ApprovalOutcome::Approved);
@@ -746,20 +829,39 @@ mod tests {
         let a = libvirt("win11", OTHER, "qemu:///system", ForeignRunState::Running);
         let d = Script::new(vec![vec![detected("libvirt", vec![a.clone()])]]);
         let sd = shutdowner(true);
-        let r = ensure_exclusivity(&d, &approver(ApprovalOutcome::Denied), &sd, own(), &opts()).await;
+        let r =
+            ensure_exclusivity(&d, &approver(ApprovalOutcome::Denied), &sd, own(), &opts()).await;
         assert!(!r.verified);
         assert_eq!(r.abort, Some(AbortReason::Denied { vm: a.clone() }));
         assert!(sd.1.lock().expect("l").is_empty());
-        let r = ensure_exclusivity(&d, &approver(ApprovalOutcome::TimedOut), &sd, own(), &opts()).await;
+        let r = ensure_exclusivity(
+            &d,
+            &approver(ApprovalOutcome::TimedOut),
+            &sd,
+            own(),
+            &opts(),
+        )
+        .await;
         assert_eq!(r.abort, Some(AbortReason::ApprovalTimedOut { vm: a }));
-        assert!(r.abort.as_ref().is_some_and(|x| x.message().contains("in time")));
+        assert!(
+            r.abort
+                .as_ref()
+                .is_some_and(|x| x.message().contains("in time"))
+        );
     }
 
     #[tokio::test]
     async fn vm_still_running_after_wait_aborts() {
         let a = libvirt("stubborn", OTHER, "qemu:///system", ForeignRunState::Paused);
         let d = Script::new(vec![vec![detected("libvirt", vec![a.clone()])]]);
-        let r = ensure_exclusivity(&d, &approver(ApprovalOutcome::Approved), &shutdowner(true), own(), &opts()).await;
+        let r = ensure_exclusivity(
+            &d,
+            &approver(ApprovalOutcome::Approved),
+            &shutdowner(true),
+            own(),
+            &opts(),
+        )
+        .await;
         assert_eq!(r.abort, Some(AbortReason::StillRunning { vm: a }));
     }
 
@@ -767,8 +869,17 @@ mod tests {
     async fn shutdown_failure_and_invalid_id_abort() {
         let a = libvirt("win11", OTHER, "qemu:///system", ForeignRunState::Running);
         let d = Script::new(vec![vec![detected("libvirt", vec![a.clone()])]]);
-        let r = ensure_exclusivity(&d, &approver(ApprovalOutcome::Approved), &shutdowner(false), own(), &opts()).await;
-        assert!(matches!(r.abort, Some(AbortReason::ShutdownFailed { ref error, .. }) if error.contains("denied by helper")));
+        let r = ensure_exclusivity(
+            &d,
+            &approver(ApprovalOutcome::Approved),
+            &shutdowner(false),
+            own(),
+            &opts(),
+        )
+        .await;
+        assert!(
+            matches!(r.abort, Some(AbortReason::ShutdownFailed { ref error, .. }) if error.contains("denied by helper"))
+        );
         let mut bad = a;
         bad.uri = Some("qemu+ssh://x/system".into());
         let d = Script::new(vec![vec![detected("libvirt", vec![bad])]]);
@@ -782,18 +893,45 @@ mod tests {
     async fn inaccessible_detector_blocks_unless_acknowledged_and_allowed() {
         let inacc = DetectorReport {
             detector: "libvirt session bob".into(),
-            result: DetectionResult::Inaccessible { reason: "no session bus".into() },
+            result: DetectionResult::Inaccessible {
+                reason: "no session bus".into(),
+            },
         };
         let d = Script::new(vec![vec![inacc.clone(), detected("libvirt", vec![])]]);
-        let r = ensure_exclusivity(&d, &approver(ApprovalOutcome::Approved), &shutdowner(true), own(), &opts()).await;
-        assert!(matches!(r.abort, Some(AbortReason::DetectorInaccessible { .. })));
+        let r = ensure_exclusivity(
+            &d,
+            &approver(ApprovalOutcome::Approved),
+            &shutdowner(true),
+            own(),
+            &opts(),
+        )
+        .await;
+        assert!(matches!(
+            r.abort,
+            Some(AbortReason::DetectorInaccessible { .. })
+        ));
         // Acknowledged but the (qualification) profile disallows it.
         let mut o = opts();
-        o.acknowledged_inaccessible.insert("libvirt session bob".into());
-        let r = ensure_exclusivity(&d, &approver(ApprovalOutcome::Approved), &shutdowner(true), own(), &o).await;
+        o.acknowledged_inaccessible
+            .insert("libvirt session bob".into());
+        let r = ensure_exclusivity(
+            &d,
+            &approver(ApprovalOutcome::Approved),
+            &shutdowner(true),
+            own(),
+            &o,
+        )
+        .await;
         assert!(!r.verified);
         o.allow_acknowledgement = true;
-        let r = ensure_exclusivity(&d, &approver(ApprovalOutcome::Approved), &shutdowner(true), own(), &o).await;
+        let r = ensure_exclusivity(
+            &d,
+            &approver(ApprovalOutcome::Approved),
+            &shutdowner(true),
+            own(),
+            &o,
+        )
+        .await;
         assert!(r.verified);
         assert_eq!(r.limitations.len(), 1);
         assert!(r.limitations[0].contains("acknowledged"));
@@ -806,31 +944,65 @@ mod tests {
         let d = Script::new(vec![
             vec![detected("libvirt", vec![a.clone()])],
             vec![detected("libvirt", vec![])],
-            vec![detected("libvirt", vec![]), detected("vbox", vec![late.clone()])],
+            vec![
+                detected("libvirt", vec![]),
+                detected("vbox", vec![late.clone()]),
+            ],
         ]);
-        let r = ensure_exclusivity(&d, &approver(ApprovalOutcome::Approved), &shutdowner(true), own(), &opts()).await;
+        let r = ensure_exclusivity(
+            &d,
+            &approver(ApprovalOutcome::Approved),
+            &shutdowner(true),
+            own(),
+            &opts(),
+        )
+        .await;
         assert_eq!(r.abort, Some(AbortReason::Remaining { vms: vec![late] }));
         // Final detection inaccessible also aborts.
         let d = Script::new(vec![
             vec![detected("libvirt", vec![a.clone()])],
             vec![detected("libvirt", vec![])],
-            vec![DetectorReport { detector: "x".into(), result: DetectionResult::Inaccessible { reason: "r".into() } }],
+            vec![DetectorReport {
+                detector: "x".into(),
+                result: DetectionResult::Inaccessible { reason: "r".into() },
+            }],
         ]);
-        let r = ensure_exclusivity(&d, &approver(ApprovalOutcome::Approved), &shutdowner(true), own(), &opts()).await;
-        assert!(matches!(r.abort, Some(AbortReason::DetectorInaccessible { .. })));
+        let r = ensure_exclusivity(
+            &d,
+            &approver(ApprovalOutcome::Approved),
+            &shutdowner(true),
+            own(),
+            &opts(),
+        )
+        .await;
+        assert!(matches!(
+            r.abort,
+            Some(AbortReason::DetectorInaccessible { .. })
+        ));
     }
 
     #[test]
     fn abort_messages() {
         let vm = vbox("v");
         for a in [
-            AbortReason::DetectorInaccessible { detector: "d".into(), reason: "r".into() },
-            AbortReason::InvalidVm { vm: vm.clone(), reason: "r".into() },
+            AbortReason::DetectorInaccessible {
+                detector: "d".into(),
+                reason: "r".into(),
+            },
+            AbortReason::InvalidVm {
+                vm: vm.clone(),
+                reason: "r".into(),
+            },
             AbortReason::Denied { vm: vm.clone() },
             AbortReason::ApprovalTimedOut { vm: vm.clone() },
-            AbortReason::ShutdownFailed { vm: vm.clone(), error: "e".into() },
+            AbortReason::ShutdownFailed {
+                vm: vm.clone(),
+                error: "e".into(),
+            },
             AbortReason::StillRunning { vm: vm.clone() },
-            AbortReason::Remaining { vms: vec![vm.clone()] },
+            AbortReason::Remaining {
+                vms: vec![vm.clone()],
+            },
         ] {
             assert!(!a.message().is_empty());
         }
@@ -853,7 +1025,10 @@ mod tests {
         assert!(o.raise.is_none(), "no repeated alarm");
         // Another detector is inaccessible, but the one that reported the VM
         // verified it is gone: cleared, with a warning for the other one.
-        let vbox_down = DetectorReport { detector: "vbox".into(), result: DetectionResult::Inaccessible { reason: "r".into() } };
+        let vbox_down = DetectorReport {
+            detector: "vbox".into(),
+            result: DetectionResult::Inaccessible { reason: "r".into() },
+        };
         let o = m.observe(&[detected("libvirt", vec![]), vbox_down.clone()], own());
         assert_eq!(o.cleared, vec![a.key()]);
         assert!(o.clear_alarm);
@@ -866,7 +1041,10 @@ mod tests {
         // Still inaccessible: no repeated alarm; recovered: cleared.
         let o = m.observe(&[detected("libvirt", vec![]), vbox_down], own());
         assert!(o.raise_inaccessible.is_none());
-        let o = m.observe(&[detected("libvirt", vec![]), detected("vbox", vec![])], own());
+        let o = m.observe(
+            &[detected("libvirt", vec![]), detected("vbox", vec![])],
+            own(),
+        );
         assert!(o.clear_inaccessible);
         assert!(o.inaccessible.is_empty());
     }
@@ -879,7 +1057,9 @@ mod tests {
         // The detector that reported the VM fails: nothing is cleared.
         let down = DetectorReport {
             detector: "libvirt".into(),
-            result: DetectionResult::Inaccessible { reason: "libvirtd unreachable".into() },
+            result: DetectionResult::Inaccessible {
+                reason: "libvirtd unreachable".into(),
+            },
         };
         let o = m.observe(std::slice::from_ref(&down), own());
         assert!(o.cleared.is_empty());
@@ -887,7 +1067,11 @@ mod tests {
         assert!(o.new_conflicts.is_empty() && o.raise.is_none());
         assert_eq!(m.current().cloned().collect::<Vec<_>>(), vec![a.clone()]);
         let alarm = o.raise_inaccessible.expect("alarm");
-        assert_eq!(alarm.severity, AlarmSeverity::Critical, "it hides a known conflict");
+        assert_eq!(
+            alarm.severity,
+            AlarmSeverity::Critical,
+            "it hides a known conflict"
+        );
         assert!(alarm.message.contains("win11"));
         // A detector missing from the round does not clear either.
         let o = m.observe(&[detected("vbox", vec![])], own());

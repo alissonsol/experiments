@@ -100,7 +100,10 @@ pub fn plan_update(
     candidate_id: &str,
     advisories: &[Advisory],
 ) -> Result<FirmwareUpdatePlan, FirmwareError> {
-    let from = status.product_version.clone().ok_or(FirmwareError::UnknownInstalled)?;
+    let from = status
+        .product_version
+        .clone()
+        .ok_or(FirmwareError::UnknownInstalled)?;
     let (kind, to) = match (&status.upgrade_major_version, &status.product_latest) {
         (Some(major), _) if status.status == "upgrade" => (UpdateKind::Major, major.clone()),
         (_, Some(latest)) if *latest != from => (UpdateKind::Minor, latest.clone()),
@@ -111,7 +114,10 @@ pub fn plan_update(
         UpgradeDecision::KeepCurrent { reason } => return Err(FirmwareError::NotEligible(reason)),
         UpgradeDecision::Eligible { .. } => {}
     }
-    let target_in_matrix = matrix.get(candidate_id).map(|e| e.record.opnsense.clone()).unwrap_or_default();
+    let target_in_matrix = matrix
+        .get(candidate_id)
+        .map(|e| e.record.opnsense.clone())
+        .unwrap_or_default();
     if target_in_matrix != to {
         return Err(FirmwareError::NotEligible(format!(
             "offered version {to} differs from the qualified candidate {target_in_matrix}"
@@ -128,7 +134,10 @@ pub fn plan_update(
             FirmwareStep::VerifyVersion(to.clone()),
             FirmwareStep::VerifyServices,
         ],
-        rollback: vec![RollbackStep::RevertSnapshot, RollbackStep::RestoreGuestConfig],
+        rollback: vec![
+            RollbackStep::RevertSnapshot,
+            RollbackStep::RestoreGuestConfig,
+        ],
         disruptive: true,
         expected_interruption: match kind {
             UpdateKind::Minor if !status.needs_reboot => Duration::from_secs(120),
@@ -163,7 +172,10 @@ impl FirmwareApi for OpnApiClient {
     }
 
     async fn progress(&self) -> Result<(ActionProgress, String), String> {
-        self.upgrade_status().await.map(|s| (s.progress, s.log)).map_err(|e| e.to_string())
+        self.upgrade_status()
+            .await
+            .map(|s| (s.progress, s.log))
+            .map_err(|e| e.to_string())
     }
 
     async fn installed_version(&self) -> Result<String, String> {
@@ -221,7 +233,13 @@ pub enum FirmwareOutcome {
 }
 
 /// Executes an approved plan.
-pub async fn execute(plan: &FirmwareUpdatePlan, api: &dyn FirmwareApi, hooks: &dyn UpdateHooks, poll: Duration, timeout: Duration) -> FirmwareOutcome {
+pub async fn execute(
+    plan: &FirmwareUpdatePlan,
+    api: &dyn FirmwareApi,
+    hooks: &dyn UpdateHooks,
+    poll: Duration,
+    timeout: Duration,
+) -> FirmwareOutcome {
     let mut started = false;
     let mut reboot = false;
     let mut baseline: Option<String> = None;
@@ -237,13 +255,15 @@ pub async fn execute(plan: &FirmwareUpdatePlan, api: &dyn FirmwareApi, hooks: &d
                 baseline = api.progress().await.ok().map(|(_, log)| log);
                 api.start(*kind).await
             }
-            FirmwareStep::WaitForCompletion => match wait(api, baseline.as_deref(), poll, timeout).await {
-                Ok(r) => {
-                    reboot = r;
-                    Ok(())
+            FirmwareStep::WaitForCompletion => {
+                match wait(api, baseline.as_deref(), poll, timeout).await {
+                    Ok(r) => {
+                        reboot = r;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             FirmwareStep::RebootIfRequired if reboot => hooks.reboot_guest().await,
             FirmwareStep::RebootIfRequired => Ok(()),
             FirmwareStep::VerifyVersion(expected) => match api.installed_version().await {
@@ -268,16 +288,27 @@ pub async fn execute(plan: &FirmwareUpdatePlan, api: &dyn FirmwareApi, hooks: &d
                     rollback_errors.push(format!("{r:?}: {e}"));
                 }
             }
-            return FirmwareOutcome::RolledBack { step, error, rollback_errors };
+            return FirmwareOutcome::RolledBack {
+                step,
+                error,
+                rollback_errors,
+            };
         }
     }
-    FirmwareOutcome::Updated { version: plan.to.clone() }
+    FirmwareOutcome::Updated {
+        version: plan.to.clone(),
+    }
 }
 
 /// Waits for the action started after `baseline` (the log before the
 /// start): a terminal status counts once `running` was seen or the log
 /// changed.
-async fn wait(api: &dyn FirmwareApi, baseline: Option<&str>, poll: Duration, timeout: Duration) -> Result<bool, String> {
+async fn wait(
+    api: &dyn FirmwareApi,
+    baseline: Option<&str>,
+    poll: Duration,
+    timeout: Duration,
+) -> Result<bool, String> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut seen_running = false;
     loop {
@@ -288,7 +319,12 @@ async fn wait(api: &dyn FirmwareApi, baseline: Option<&str>, poll: Duration, tim
             _ if !fresh => {}
             ActionProgress::Done => return Ok(false),
             ActionProgress::Reboot => return Ok(true),
-            ActionProgress::Error => return Err(format!("firmware action failed: {}", log.lines().last().unwrap_or_default())),
+            ActionProgress::Error => {
+                return Err(format!(
+                    "firmware action failed: {}",
+                    log.lines().last().unwrap_or_default()
+                ));
+            }
         }
         if tokio::time::Instant::now() + poll > deadline {
             return Err(format!("timed out after {timeout:?}"));
@@ -298,8 +334,17 @@ async fn wait(api: &dyn FirmwareApi, baseline: Option<&str>, poll: Duration, tim
 }
 
 /// Version inventory entry for the OPNsense firmware (IMG-003, UPD-001).
-pub fn inventory_entry(status: &FirmwareStatus, compatible: Option<bool>, qualified: bool, now: UtcTimestamp) -> VersionInventoryEntry {
-    let available = match (status.status.as_str(), &status.upgrade_major_version, &status.product_latest) {
+pub fn inventory_entry(
+    status: &FirmwareStatus,
+    compatible: Option<bool>,
+    qualified: bool,
+    now: UtcTimestamp,
+) -> VersionInventoryEntry {
+    let available = match (
+        status.status.as_str(),
+        &status.upgrade_major_version,
+        &status.product_latest,
+    ) {
         ("upgrade", Some(m), _) => Some(m.clone()),
         (_, _, Some(l)) => Some(l.clone()),
         _ => status.product_version.clone(),
@@ -313,7 +358,10 @@ pub fn inventory_entry(status: &FirmwareStatus, compatible: Option<bool>, qualif
         checked_at: now,
         source: "/api/core/firmware/status".into(),
         status: if status.status == "error" {
-            CheckStatus::CheckFailed { error: status.status_msg.clone(), last_success: None }
+            CheckStatus::CheckFailed {
+                error: status.status_msg.clone(),
+                last_success: None,
+            }
         } else {
             CheckStatus::Ok
         },
@@ -342,7 +390,11 @@ mod tests {
         let cur = m.add_candidate(mk("26.7"), now).expect("cur");
         let cand = m.add_candidate(mk("26.7.1"), now).expect("cand");
         for id in [&cur, &cand] {
-            for s in [QualificationStatus::FunctionallyVerified, QualificationStatus::SecurityAssessed, QualificationStatus::Qualified] {
+            for s in [
+                QualificationStatus::FunctionallyVerified,
+                QualificationStatus::SecurityAssessed,
+                QualificationStatus::Qualified,
+            ] {
                 m.advance(id, s, "ev", &[], now).expect("adv");
             }
         }
@@ -362,28 +414,66 @@ mod tests {
     fn planning_rules() {
         let (m, cur, cand) = matrix();
         let p = plan_update(&status(), &m, Some(&cur), &cand, &[]).expect("plan");
-        assert_eq!((p.from.as_str(), p.to.as_str(), p.kind), ("26.7", "26.7.1", UpdateKind::Minor));
-        assert_eq!(&p.steps[..3], &[FirmwareStep::ControllerBackup, FirmwareStep::GuestConfigBackup, FirmwareStep::VmSnapshot]);
+        assert_eq!(
+            (p.from.as_str(), p.to.as_str(), p.kind),
+            ("26.7", "26.7.1", UpdateKind::Minor)
+        );
+        assert_eq!(
+            &p.steps[..3],
+            &[
+                FirmwareStep::ControllerBackup,
+                FirmwareStep::GuestConfigBackup,
+                FirmwareStep::VmSnapshot
+            ]
+        );
         assert_eq!(p.expected_interruption, Duration::from_secs(120));
         let mut s = status();
         s.needs_reboot = true;
-        assert_eq!(plan_update(&s, &m, Some(&cur), &cand, &[]).expect("p").expected_interruption, Duration::from_secs(300));
+        assert_eq!(
+            plan_update(&s, &m, Some(&cur), &cand, &[])
+                .expect("p")
+                .expected_interruption,
+            Duration::from_secs(300)
+        );
 
         let mut s = status();
         s.product_version = None;
-        assert_eq!(plan_update(&s, &m, Some(&cur), &cand, &[]), Err(FirmwareError::UnknownInstalled));
+        assert_eq!(
+            plan_update(&s, &m, Some(&cur), &cand, &[]),
+            Err(FirmwareError::UnknownInstalled)
+        );
         let mut s = status();
         s.product_latest = Some("26.7".into());
-        assert_eq!(plan_update(&s, &m, Some(&cur), &cand, &[]), Err(FirmwareError::NothingToUpdate));
+        assert_eq!(
+            plan_update(&s, &m, Some(&cur), &cand, &[]),
+            Err(FirmwareError::NothingToUpdate)
+        );
         // Package-only updates within the same version: target is the same
         // version, which is not the candidate -> not eligible.
-        s.updates.push(crate::api::PackageUpdate { name: "squid".into(), current: "1".into(), new: "2".into() });
-        assert!(matches!(plan_update(&s, &m, Some(&cur), &cand, &[]), Err(FirmwareError::NotEligible(_))));
+        s.updates.push(crate::api::PackageUpdate {
+            name: "squid".into(),
+            current: "1".into(),
+            new: "2".into(),
+        });
+        assert!(matches!(
+            plan_update(&s, &m, Some(&cur), &cand, &[]),
+            Err(FirmwareError::NotEligible(_))
+        ));
         // Major upgrade offered but candidate is 26.7.1.
-        let s = FirmwareStatus { status: "upgrade".into(), upgrade_major_version: Some("27.1".into()), ..status() };
-        assert!(matches!(plan_update(&s, &m, Some(&cur), &cand, &[]), Err(FirmwareError::NotEligible(_))));
+        let s = FirmwareStatus {
+            status: "upgrade".into(),
+            upgrade_major_version: Some("27.1".into()),
+            ..status()
+        };
+        assert!(matches!(
+            plan_update(&s, &m, Some(&cur), &cand, &[]),
+            Err(FirmwareError::NotEligible(_))
+        ));
         // Unknown candidate keeps the current combination.
-        assert!(matches!(plan_update(&status(), &m, Some(&cur), "nope", &[]), Err(FirmwareError::NotEligible(_))));
+        assert!(matches!(
+            plan_update(&status(), &m, Some(&cur), "nope", &[]),
+            Err(FirmwareError::NotEligible(_))
+        ));
     }
 
     #[derive(Default)]
@@ -399,7 +489,11 @@ mod tests {
     impl Fake {
         fn hook(&self, name: &'static str) -> Result<(), String> {
             self.calls.lock().expect("l").push(name);
-            if self.fail.lock().expect("l").contains(&name) { Err(format!("{name} failed")) } else { Ok(()) }
+            if self.fail.lock().expect("l").contains(&name) {
+                Err(format!("{name} failed"))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -411,8 +505,19 @@ mod tests {
         async fn progress(&self) -> Result<(ActionProgress, String), String> {
             let mut p = self.progress.lock().expect("l");
             let n = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let log = if self.static_log { "line1\nlast line".to_owned() } else { format!("line1\nlast line {n}") };
-            Ok((if p.len() > 1 { p.remove(0) } else { p[0].clone() }, log))
+            let log = if self.static_log {
+                "line1\nlast line".to_owned()
+            } else {
+                format!("line1\nlast line {n}")
+            };
+            Ok((
+                if p.len() > 1 {
+                    p.remove(0)
+                } else {
+                    p[0].clone()
+                },
+                log,
+            ))
         }
         async fn installed_version(&self) -> Result<String, String> {
             self.hook("version")?;
@@ -422,13 +527,27 @@ mod tests {
 
     #[async_trait]
     impl UpdateHooks for Fake {
-        async fn controller_backup(&self) -> Result<(), String> { self.hook("backup") }
-        async fn guest_config_backup(&self) -> Result<(), String> { self.hook("guest_backup") }
-        async fn vm_snapshot(&self) -> Result<(), String> { self.hook("snapshot") }
-        async fn reboot_guest(&self) -> Result<(), String> { self.hook("reboot") }
-        async fn verify_services(&self) -> Result<(), String> { self.hook("verify") }
-        async fn revert_snapshot(&self) -> Result<(), String> { self.hook("revert") }
-        async fn restore_guest_config(&self) -> Result<(), String> { self.hook("restore") }
+        async fn controller_backup(&self) -> Result<(), String> {
+            self.hook("backup")
+        }
+        async fn guest_config_backup(&self) -> Result<(), String> {
+            self.hook("guest_backup")
+        }
+        async fn vm_snapshot(&self) -> Result<(), String> {
+            self.hook("snapshot")
+        }
+        async fn reboot_guest(&self) -> Result<(), String> {
+            self.hook("reboot")
+        }
+        async fn verify_services(&self) -> Result<(), String> {
+            self.hook("verify")
+        }
+        async fn revert_snapshot(&self) -> Result<(), String> {
+            self.hook("revert")
+        }
+        async fn restore_guest_config(&self) -> Result<(), String> {
+            self.hook("restore")
+        }
     }
 
     fn fake(progress: Vec<ActionProgress>, version: &str, fail: Vec<&'static str>) -> Fake {
@@ -448,14 +567,39 @@ mod tests {
         let (m, cur, cand) = matrix();
         let plan = plan_update(&status(), &m, Some(&cur), &cand, &[]).expect("plan");
         // Baseline read, stale done (same log), running, done.
-        let f = Fake { static_log: true, ..fake(vec![Done, Done, Running, Done], "26.7.1", vec![]) };
-        let out = execute(&plan, &f, &f, Duration::from_millis(1), Duration::from_secs(5)).await;
-        assert_eq!(out, FirmwareOutcome::Updated { version: "26.7.1".into() });
+        let f = Fake {
+            static_log: true,
+            ..fake(vec![Done, Done, Running, Done], "26.7.1", vec![])
+        };
+        let out = execute(
+            &plan,
+            &f,
+            &f,
+            Duration::from_millis(1),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            out,
+            FirmwareOutcome::Updated {
+                version: "26.7.1".into()
+            }
+        );
         assert_eq!(f.polls.load(std::sync::atomic::Ordering::SeqCst), 4);
         // Only the stale status: timeout and rollback, never success.
-        let f = Fake { static_log: true, ..fake(vec![Done], "26.7.1", vec![]) };
+        let f = Fake {
+            static_log: true,
+            ..fake(vec![Done], "26.7.1", vec![])
+        };
         assert!(matches!(
-            execute(&plan, &f, &f, Duration::from_millis(2), Duration::from_millis(20)).await,
+            execute(
+                &plan,
+                &f,
+                &f,
+                Duration::from_millis(2),
+                Duration::from_millis(20)
+            )
+            .await,
             FirmwareOutcome::RolledBack { .. }
         ));
     }
@@ -464,10 +608,37 @@ mod tests {
     async fn execute_success_with_reboot() {
         let (m, cur, cand) = matrix();
         let plan = plan_update(&status(), &m, Some(&cur), &cand, &[]).expect("plan");
-        let f = fake(vec![ActionProgress::Running, ActionProgress::Reboot], "26.7.1", vec![]);
-        let out = execute(&plan, &f, &f, Duration::from_millis(1), Duration::from_secs(5)).await;
-        assert_eq!(out, FirmwareOutcome::Updated { version: "26.7.1".into() });
-        assert_eq!(*f.calls.lock().expect("l"), vec!["backup", "guest_backup", "snapshot", "start", "reboot", "version", "verify"]);
+        let f = fake(
+            vec![ActionProgress::Running, ActionProgress::Reboot],
+            "26.7.1",
+            vec![],
+        );
+        let out = execute(
+            &plan,
+            &f,
+            &f,
+            Duration::from_millis(1),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            out,
+            FirmwareOutcome::Updated {
+                version: "26.7.1".into()
+            }
+        );
+        assert_eq!(
+            *f.calls.lock().expect("l"),
+            vec![
+                "backup",
+                "guest_backup",
+                "snapshot",
+                "start",
+                "reboot",
+                "version",
+                "verify"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -476,12 +647,34 @@ mod tests {
         let plan = plan_update(&status(), &m, Some(&cur), &cand, &[]).expect("plan");
         // Snapshot failure: nothing changed, no rollback.
         let f = fake(vec![ActionProgress::Done], "26.7.1", vec!["snapshot"]);
-        assert!(matches!(execute(&plan, &f, &f, Duration::from_millis(1), Duration::from_secs(1)).await, FirmwareOutcome::Aborted { .. }));
+        assert!(matches!(
+            execute(
+                &plan,
+                &f,
+                &f,
+                Duration::from_millis(1),
+                Duration::from_secs(1)
+            )
+            .await,
+            FirmwareOutcome::Aborted { .. }
+        ));
         assert!(!f.calls.lock().expect("l").contains(&"revert"));
         // Action error: rollback runs.
         let f = fake(vec![ActionProgress::Error], "26.7", vec![]);
-        match execute(&plan, &f, &f, Duration::from_millis(1), Duration::from_secs(1)).await {
-            FirmwareOutcome::RolledBack { error, rollback_errors, .. } => {
+        match execute(
+            &plan,
+            &f,
+            &f,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+        )
+        .await
+        {
+            FirmwareOutcome::RolledBack {
+                error,
+                rollback_errors,
+                ..
+            } => {
                 assert!(error.contains("last line"));
                 assert!(rollback_errors.is_empty());
             }
@@ -489,8 +682,20 @@ mod tests {
         }
         // Wrong version after update, rollback partially fails.
         let f = fake(vec![ActionProgress::Done], "26.7", vec!["restore"]);
-        match execute(&plan, &f, &f, Duration::from_millis(1), Duration::from_secs(1)).await {
-            FirmwareOutcome::RolledBack { error, rollback_errors, .. } => {
+        match execute(
+            &plan,
+            &f,
+            &f,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+        )
+        .await
+        {
+            FirmwareOutcome::RolledBack {
+                error,
+                rollback_errors,
+                ..
+            } => {
                 assert!(error.contains("expected 26.7.1"));
                 assert_eq!(rollback_errors.len(), 1);
             }
@@ -498,20 +703,57 @@ mod tests {
         }
         // Timeout while running; version check failure.
         let f = fake(vec![ActionProgress::Running], "26.7.1", vec![]);
-        assert!(matches!(execute(&plan, &f, &f, Duration::from_millis(5), Duration::from_millis(12)).await, FirmwareOutcome::RolledBack { .. }));
+        assert!(matches!(
+            execute(
+                &plan,
+                &f,
+                &f,
+                Duration::from_millis(5),
+                Duration::from_millis(12)
+            )
+            .await,
+            FirmwareOutcome::RolledBack { .. }
+        ));
         let f = fake(vec![ActionProgress::Done], "26.7.1", vec!["version"]);
-        assert!(matches!(execute(&plan, &f, &f, Duration::from_millis(1), Duration::from_secs(1)).await, FirmwareOutcome::RolledBack { .. }));
+        assert!(matches!(
+            execute(
+                &plan,
+                &f,
+                &f,
+                Duration::from_millis(1),
+                Duration::from_secs(1)
+            )
+            .await,
+            FirmwareOutcome::RolledBack { .. }
+        ));
     }
 
     #[test]
     fn inventory_distinguishes_versions() {
         let e = inventory_entry(&status(), Some(true), false, UtcTimestamp(5));
-        assert_eq!((e.installed.as_deref(), e.available.as_deref()), (Some("26.7"), Some("26.7.1")));
+        assert_eq!(
+            (e.installed.as_deref(), e.available.as_deref()),
+            (Some("26.7"), Some("26.7.1"))
+        );
         assert!(e.update_available());
         assert_eq!(e.status, CheckStatus::Ok);
-        let up = FirmwareStatus { status: "upgrade".into(), upgrade_major_version: Some("27.1".into()), ..status() };
-        assert_eq!(inventory_entry(&up, None, false, UtcTimestamp(5)).available.as_deref(), Some("27.1"));
-        let err = FirmwareStatus { status: "error".into(), status_msg: "dns".into(), product_latest: None, ..status() };
+        let up = FirmwareStatus {
+            status: "upgrade".into(),
+            upgrade_major_version: Some("27.1".into()),
+            ..status()
+        };
+        assert_eq!(
+            inventory_entry(&up, None, false, UtcTimestamp(5))
+                .available
+                .as_deref(),
+            Some("27.1")
+        );
+        let err = FirmwareStatus {
+            status: "error".into(),
+            status_msg: "dns".into(),
+            product_latest: None,
+            ..status()
+        };
         let e = inventory_entry(&err, None, true, UtcTimestamp(5));
         assert!(matches!(e.status, CheckStatus::CheckFailed { .. }));
         assert_eq!(e.available.as_deref(), Some("26.7"));
@@ -523,16 +765,39 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
         for (m, p, body) in [
-            ("POST", "/api/core/firmware/update", serde_json::json!({"status": "ok"})),
-            ("POST", "/api/core/firmware/upgrade", serde_json::json!({"status": "ok"})),
-            ("GET", "/api/core/firmware/upgradestatus", serde_json::json!({"status": "done", "log": "x"})),
-            ("GET", "/api/core/firmware/status", serde_json::json!({"status": "none"})),
+            (
+                "POST",
+                "/api/core/firmware/update",
+                serde_json::json!({"status": "ok"}),
+            ),
+            (
+                "POST",
+                "/api/core/firmware/upgrade",
+                serde_json::json!({"status": "ok"}),
+            ),
+            (
+                "GET",
+                "/api/core/firmware/upgradestatus",
+                serde_json::json!({"status": "done", "log": "x"}),
+            ),
+            (
+                "GET",
+                "/api/core/firmware/status",
+                serde_json::json!({"status": "none"}),
+            ),
         ] {
-            Mock::given(method(m)).and(path(p)).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+            Mock::given(method(m))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
         }
         let c = OpnApiClient::with_client(
             url::Url::parse(&server.uri()).expect("u"),
-            crate::api::ApiCredentials { key: "k".into(), secret: vop_domain::Secret::new("s".into()) },
+            crate::api::ApiCredentials {
+                key: "k".into(),
+                secret: vop_domain::Secret::new("s".into()),
+            },
             reqwest::Client::new(),
         );
         let api: &dyn FirmwareApi = &c;

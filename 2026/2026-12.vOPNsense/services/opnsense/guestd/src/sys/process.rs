@@ -24,7 +24,11 @@ impl CommandRunner for TokioRunner {
             .env_clear()
             .env("PATH", CHILD_PATH)
             .env("LANG", "C")
-            .stdin(if cmd.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdin(if cmd.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -68,20 +72,32 @@ mod tests {
     async fn runs_fixed_argv_with_stdin_and_timeout() {
         let r = TokioRunner;
         let out = r
-            .run(&Cmd::new("/bin/cat", &[] as &[&str]).expect("cmd").with_stdin(b"a b\n".to_vec()))
+            .run(
+                &Cmd::new("/bin/cat", &[] as &[&str])
+                    .expect("cmd")
+                    .with_stdin(b"a b\n".to_vec()),
+            )
             .await
             .expect("run");
         assert!(out.success());
         assert_eq!(out.stdout, "a b\n");
         // The argument is not interpreted by a shell.
-        let out = r.run(&Cmd::new("/bin/echo", &["$(id)", ";", "x"]).expect("cmd")).await.expect("run");
+        let out = r
+            .run(&Cmd::new("/bin/echo", &["$(id)", ";", "x"]).expect("cmd"))
+            .await
+            .expect("run");
         assert_eq!(out.stdout.trim(), "$(id) ; x");
         let e = r
-            .run(&Cmd::new("/bin/sleep", &["5"]).expect("cmd").with_timeout(Duration::from_millis(100)))
+            .run(
+                &Cmd::new("/bin/sleep", &["5"])
+                    .expect("cmd")
+                    .with_timeout(Duration::from_millis(100)),
+            )
             .await;
         assert!(matches!(e, Err(SysError::Timeout { .. })));
         assert!(matches!(
-            r.run(&Cmd::new("/nonexistent/x", &[] as &[&str]).expect("cmd")).await,
+            r.run(&Cmd::new("/nonexistent/x", &[] as &[&str]).expect("cmd"))
+                .await,
             Err(SysError::Spawn { .. })
         ));
     }

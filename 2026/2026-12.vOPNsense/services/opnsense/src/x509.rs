@@ -10,8 +10,8 @@
 //! certificate needs.
 
 use base64::Engine;
-use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use rsa::PrivateKey as RsaPrivateKey;
+use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 use time::OffsetDateTime;
@@ -71,7 +71,9 @@ fn seq(parts: &[&[u8]]) -> Vec<u8> {
     tlv(0x30, &parts.concat())
 }
 
-const OID_SHA256_RSA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const OID_SHA256_RSA: &[u8] = &[
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b,
+];
 const OID_CN: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
 const OID_SAN: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x13];
@@ -79,11 +81,24 @@ const OID_EKU: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x25];
 const OID_SERVER_AUTH: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 
 fn der_time(t: OffsetDateTime) -> Vec<u8> {
-    let (y, mo, d, h, mi, s) = (t.year(), u8::from(t.month()), t.day(), t.hour(), t.minute(), t.second());
+    let (y, mo, d, h, mi, s) = (
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+    );
     if (1950..2050).contains(&y) {
-        tlv(0x17, format!("{:02}{mo:02}{d:02}{h:02}{mi:02}{s:02}Z", y % 100).as_bytes())
+        tlv(
+            0x17,
+            format!("{:02}{mo:02}{d:02}{h:02}{mi:02}{s:02}Z", y % 100).as_bytes(),
+        )
     } else {
-        tlv(0x18, format!("{y:04}{mo:02}{d:02}{h:02}{mi:02}{s:02}Z").as_bytes())
+        tlv(
+            0x18,
+            format!("{y:04}{mo:02}{d:02}{h:02}{mi:02}{s:02}Z").as_bytes(),
+        )
     }
 }
 
@@ -96,12 +111,18 @@ impl SelfSigned {
     /// Generates a fresh RSA key and a certificate for `ip` valid from one
     /// hour before `now` for `days` days.
     pub fn generate(ip: IpAddr, now: OffsetDateTime, days: u32) -> Result<SelfSigned, X509Error> {
-        let key = RsaPrivateKey::new(&mut rand::rng(), KEY_BITS).map_err(|e| X509Error::Key(e.to_string()))?;
+        let key = RsaPrivateKey::new(&mut rand::rng(), KEY_BITS)
+            .map_err(|e| X509Error::Key(e.to_string()))?;
         Self::with_key(&key, ip, now, days)
     }
 
     /// Builds the certificate with an existing key.
-    pub fn with_key(key: &RsaPrivateKey, ip: IpAddr, now: OffsetDateTime, days: u32) -> Result<SelfSigned, X509Error> {
+    pub fn with_key(
+        key: &RsaPrivateKey,
+        ip: IpAddr,
+        now: OffsetDateTime,
+        days: u32,
+    ) -> Result<SelfSigned, X509Error> {
         let spki = key
             .to_public_key()
             .to_public_key_der()
@@ -122,7 +143,11 @@ impl SelfSigned {
             IpAddr::V6(a) => a.octets().to_vec(),
         };
         let san = seq(&[OID_SAN, &tlv(0x04, &seq(&[&tlv(0x87, &ip_bytes)]))]);
-        let bc = seq(&[OID_BASIC_CONSTRAINTS, &[0x01, 0x01, 0xff], &tlv(0x04, &seq(&[]))]);
+        let bc = seq(&[
+            OID_BASIC_CONSTRAINTS,
+            &[0x01, 0x01, 0xff],
+            &tlv(0x04, &seq(&[])),
+        ]);
         let eku = seq(&[OID_EKU, &tlv(0x04, &seq(&[OID_SERVER_AUTH]))]);
         let exts = tlv(0xa3, &seq(&[&san, &bc, &eku]));
         let tbs = seq(&[
@@ -136,11 +161,14 @@ impl SelfSigned {
             &exts,
         ]);
         let digest: [u8; 32] = Sha256::digest(&tbs).into();
-        let sig = crate::rsa_pkcs1::sign_sha256(key, &digest).ok_or_else(|| X509Error::Sign("RSA signing failed".into()))?;
+        let sig = crate::rsa_pkcs1::sign_sha256(key, &digest)
+            .ok_or_else(|| X509Error::Sign("RSA signing failed".into()))?;
         let mut bits = vec![0u8];
         bits.extend_from_slice(&sig);
         let cert_der = seq(&[&tbs, &alg, &tlv(0x03, &bits)]);
-        let key_der = key.to_pkcs8_der().map_err(|e| X509Error::Key(e.to_string()))?;
+        let key_der = key
+            .to_pkcs8_der()
+            .map_err(|e| X509Error::Key(e.to_string()))?;
         Ok(SelfSigned {
             cert_der,
             key_pkcs8_der: Secret::new(key_der.as_bytes().to_vec()),
@@ -172,7 +200,10 @@ impl SelfSigned {
 
     /// `curl --pinnedpubkey` value: `sha256//<base64 SPKI SHA-256>`.
     pub fn curl_pin(&self) -> String {
-        format!("sha256//{}", base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&self.spki_der)))
+        format!(
+            "sha256//{}",
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&self.spki_der))
+        )
     }
 
     /// PEM certificate.
@@ -182,7 +213,10 @@ impl SelfSigned {
 
     /// PEM private key (secret).
     pub fn key_pem(&self) -> Secret<String> {
-        Secret::new(pem::encode(&pem::Pem::new("PRIVATE KEY", self.key_pkcs8_der.expose().clone())))
+        Secret::new(pem::encode(&pem::Pem::new(
+            "PRIVATE KEY",
+            self.key_pkcs8_der.expose().clone(),
+        )))
     }
 }
 

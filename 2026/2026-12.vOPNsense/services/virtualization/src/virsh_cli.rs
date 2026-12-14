@@ -25,8 +25,10 @@ pub const STDIN_PATH: &str = "/dev/stdin";
 /// Upper bound of an XML document passed to `define`.
 pub const MAX_XML_BYTES: usize = 1024 * 1024;
 
-static IFACE_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$").ok());
-static NET_NAME_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").ok());
+static IFACE_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$").ok());
+static NET_NAME_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").ok());
 
 fn re_ok(re: &Lazy<Option<Regex>>, s: &str) -> bool {
     re.as_ref().is_some_and(|r| r.is_match(s))
@@ -38,7 +40,10 @@ pub fn validate_iface(iface: &str) -> VirtResult<()> {
     if re_ok(&IFACE_RE, iface) {
         Ok(())
     } else {
-        Err(VirtError::invalid("iface", format!("{iface:?} is not a tap name or MAC")))
+        Err(VirtError::invalid(
+            "iface",
+            format!("{iface:?} is not a tap name or MAC"),
+        ))
     }
 }
 
@@ -47,7 +52,10 @@ pub fn validate_network_name(name: &str) -> VirtResult<()> {
     if re_ok(&NET_NAME_RE, name) {
         Ok(())
     } else {
-        Err(VirtError::invalid("network", format!("{name:?} is not a valid network name")))
+        Err(VirtError::invalid(
+            "network",
+            format!("{name:?} is not a valid network name"),
+        ))
     }
 }
 
@@ -86,7 +94,11 @@ pub fn define(xml: &str) -> VirtResult<CommandSpec> {
 
 /// `virsh undefine --keep-nvram <uuid>` (never deletes disks or NVRAM).
 pub fn undefine(uuid: Uuid) -> CommandSpec {
-    virsh(["undefine".to_owned(), "--keep-nvram".to_owned(), uuid.to_string()])
+    virsh([
+        "undefine".to_owned(),
+        "--keep-nvram".to_owned(),
+        uuid.to_string(),
+    ])
 }
 
 /// Validates a domain display name for `domrename`: the same character set
@@ -95,14 +107,21 @@ pub fn validate_domain_name(name: &str) -> VirtResult<()> {
     if re_ok(&NET_NAME_RE, name) {
         Ok(())
     } else {
-        Err(VirtError::invalid("domain name", format!("{name:?} is not an accepted domain name")))
+        Err(VirtError::invalid(
+            "domain name",
+            format!("{name:?} is not an accepted domain name"),
+        ))
     }
 }
 
 /// `virsh domrename <uuid> <new-name>` (inactive domains only).
 pub fn domrename(uuid: Uuid, new_name: &str) -> VirtResult<CommandSpec> {
     validate_domain_name(new_name)?;
-    Ok(virsh(["domrename".to_owned(), uuid.to_string(), new_name.to_owned()]))
+    Ok(virsh([
+        "domrename".to_owned(),
+        uuid.to_string(),
+        new_name.to_owned(),
+    ]))
 }
 
 /// `virsh start <uuid>`.
@@ -112,7 +131,12 @@ pub fn start(uuid: Uuid) -> CommandSpec {
 
 /// `virsh shutdown --mode acpi <uuid>` (graceful ACPI power button).
 pub fn shutdown_acpi(uuid: Uuid) -> CommandSpec {
-    virsh(["shutdown".to_owned(), "--mode".to_owned(), "acpi".to_owned(), uuid.to_string()])
+    virsh([
+        "shutdown".to_owned(),
+        "--mode".to_owned(),
+        "acpi".to_owned(),
+        uuid.to_string(),
+    ])
 }
 
 /// `virsh destroy <uuid>` (forced power-off).
@@ -140,7 +164,11 @@ pub fn domif_setlink(uuid: Uuid, iface: &str, state: LinkState) -> VirtResult<Co
 /// `virsh domif-getlink <uuid> <iface>`.
 pub fn domif_getlink(uuid: Uuid, iface: &str) -> VirtResult<CommandSpec> {
     validate_iface(iface)?;
-    Ok(virsh(["domif-getlink".to_owned(), uuid.to_string(), iface.to_owned()]))
+    Ok(virsh([
+        "domif-getlink".to_owned(),
+        uuid.to_string(),
+        iface.to_owned(),
+    ]))
 }
 
 /// `virsh autostart [--disable] <uuid>`.
@@ -148,7 +176,11 @@ pub fn autostart(uuid: Uuid, enabled: bool) -> CommandSpec {
     if enabled {
         virsh(["autostart".to_owned(), uuid.to_string()])
     } else {
-        virsh(["autostart".to_owned(), "--disable".to_owned(), uuid.to_string()])
+        virsh([
+            "autostart".to_owned(),
+            "--disable".to_owned(),
+            uuid.to_string(),
+        ])
     }
 }
 
@@ -248,7 +280,10 @@ pub fn parse_uuid_list(out: &str) -> VirtResult<Vec<Uuid>> {
     out.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(|l| Uuid::parse_str(l).map_err(|e| VirtError::parse("virsh list --uuid", format!("{l:?}: {e}"))))
+        .map(|l| {
+            Uuid::parse_str(l)
+                .map_err(|e| VirtError::parse("virsh list --uuid", format!("{l:?}: {e}")))
+        })
         .collect()
 }
 
@@ -271,18 +306,27 @@ pub fn parse_list_table(out: &str) -> VirtResult<Vec<ListRow>> {
         .by_ref()
         .find(|l| !l.trim().is_empty())
         .ok_or_else(|| VirtError::parse("virsh list", "empty output"))?;
-    let name_col = header.find("Name").ok_or_else(|| VirtError::parse("virsh list", "no Name column"))?;
-    let state_col = header.find("State").ok_or_else(|| VirtError::parse("virsh list", "no State column"))?;
+    let name_col = header
+        .find("Name")
+        .ok_or_else(|| VirtError::parse("virsh list", "no Name column"))?;
+    let state_col = header
+        .find("State")
+        .ok_or_else(|| VirtError::parse("virsh list", "no State column"))?;
     if state_col <= name_col {
         return Err(VirtError::parse("virsh list", "unexpected header"));
     }
     let mut rows = Vec::new();
     for line in lines {
-        if line.trim().is_empty() || line.trim_start().starts_with('-') && line.trim().chars().all(|c| c == '-') {
+        if line.trim().is_empty()
+            || line.trim_start().starts_with('-') && line.trim().chars().all(|c| c == '-')
+        {
             continue;
         }
         if line.len() < state_col {
-            return Err(VirtError::parse("virsh list", format!("short row {line:?}")));
+            return Err(VirtError::parse(
+                "virsh list",
+                format!("short row {line:?}"),
+            ));
         }
         let id_part = line.get(..name_col).unwrap_or_default().trim();
         let name = line.get(name_col..state_col).unwrap_or_default().trim();
@@ -309,7 +353,10 @@ pub fn parse_domstate(out: &str) -> VirtResult<(DomainState, Option<String>)> {
         None => (line, None),
     };
     match DomainState::parse(state) {
-        DomainState::Unknown => Err(VirtError::parse("virsh domstate", format!("unknown state {state:?}"))),
+        DomainState::Unknown => Err(VirtError::parse(
+            "virsh domstate",
+            format!("unknown state {state:?}"),
+        )),
         s => Ok((s, reason)),
     }
 }
@@ -328,7 +375,8 @@ fn yes(v: Option<&String>) -> bool {
 }
 
 fn kib(v: Option<&String>) -> Option<u64> {
-    v.and_then(|s| s.split_whitespace().next()).and_then(|n| n.parse().ok())
+    v.and_then(|s| s.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
 }
 
 /// `virsh dominfo` output.
@@ -370,7 +418,9 @@ pub fn parse_dominfo(out: &str) -> VirtResult<DomInfo> {
         uuid: raw.get("UUID").and_then(|v| Uuid::parse_str(v).ok()),
         state: raw.get("State").map(|s| DomainState::parse(s)),
         vcpus: raw.get("CPU(s)").and_then(|v| v.parse().ok()),
-        cpu_time_secs: raw.get("CPU time").and_then(|v| v.trim_end_matches('s').parse().ok()),
+        cpu_time_secs: raw
+            .get("CPU time")
+            .and_then(|v| v.trim_end_matches('s').parse().ok()),
         max_memory_kib: kib(raw.get("Max memory")),
         used_memory_kib: kib(raw.get("Used memory")),
         persistent: yes(raw.get("Persistent")),
@@ -423,8 +473,12 @@ pub fn parse_getlink(out: &str) -> VirtResult<LinkState> {
         .ok_or_else(|| VirtError::parse("virsh domif-getlink", "empty output"))?;
     match last {
         "default" => Ok(LinkState::Up),
-        other => LinkState::parse(other)
-            .ok_or_else(|| VirtError::parse("virsh domif-getlink", format!("unknown link state {other:?}"))),
+        other => LinkState::parse(other).ok_or_else(|| {
+            VirtError::parse(
+                "virsh domif-getlink",
+                format!("unknown link state {other:?}"),
+            )
+        }),
     }
 }
 
@@ -445,9 +499,18 @@ mod tests {
     fn argv_is_fixed() {
         assert_eq!(
             start(u()).argv(),
-            vec![VIRSH, "-c", "qemu:///system", "start", "6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b"]
+            vec![
+                VIRSH,
+                "-c",
+                "qemu:///system",
+                "start",
+                "6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b"
+            ]
         );
-        assert_eq!(&shutdown_acpi(u()).args[2..5], ["shutdown", "--mode", "acpi"]);
+        assert_eq!(
+            &shutdown_acpi(u()).args[2..5],
+            ["shutdown", "--mode", "acpi"]
+        );
         assert_eq!(destroy(u()).args[2], "destroy");
         assert_eq!(&undefine(u()).args[2..4], ["undefine", "--keep-nvram"]);
         let d = define("<domain/>").expect("define");
@@ -456,16 +519,29 @@ mod tests {
         assert!(define("  ").is_err());
         assert!(define(&"x".repeat(MAX_XML_BYTES + 1)).is_err());
         assert_eq!(
-            &domif_setlink(u(), "vop-wan", LinkState::Down).expect("ok").args[2..],
-            ["domif-setlink", "6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b", "vop-wan", "down"]
+            &domif_setlink(u(), "vop-wan", LinkState::Down)
+                .expect("ok")
+                .args[2..],
+            [
+                "domif-setlink",
+                "6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b",
+                "vop-wan",
+                "down"
+            ]
         );
         assert!(domif_setlink(u(), "-x", LinkState::Up).is_err());
         assert!(domif_setlink(u(), "a b", LinkState::Up).is_err());
         assert!(domif_getlink(u(), "52:54:00:12:34:02").is_ok());
-        assert_eq!(&autostart(u(), false).args[2..4], ["autostart", "--disable"]);
+        assert_eq!(
+            &autostart(u(), false).args[2..4],
+            ["autostart", "--disable"]
+        );
         assert_eq!(autostart(u(), true).args.len(), 4);
         assert_eq!(&list_uuids().args[2..], ["list", "--all", "--uuid"]);
-        assert!(dumpxml("vOPNsense").is_err(), "names are never used as references");
+        assert!(
+            dumpxml("vOPNsense").is_err(),
+            "names are never used as references"
+        );
         assert!(dumpxml(&u().to_string()).is_ok());
         assert!(dominfo(&u().to_string()).is_ok());
         assert!(domstate("x; rm").is_err());
@@ -474,9 +550,15 @@ mod tests {
         let ev = event_loop();
         assert_eq!(&ev.args[2..], ["event", "--all", "--loop", "--timestamp"]);
         assert_eq!(ev.timeout, Duration::MAX);
-        assert_eq!(&net_define("<network/>").expect("ok").args[2..], ["net-define", "--validate", "/dev/stdin"]);
+        assert_eq!(
+            &net_define("<network/>").expect("ok").args[2..],
+            ["net-define", "--validate", "/dev/stdin"]
+        );
         assert!(net_define("").is_err());
-        assert_eq!(&net_start("vopnsense-mgmt").expect("ok").args[2..], ["net-start", "vopnsense-mgmt"]);
+        assert_eq!(
+            &net_start("vopnsense-mgmt").expect("ok").args[2..],
+            ["net-start", "vopnsense-mgmt"]
+        );
         assert!(net_start("-bad").is_err());
         assert_eq!(net_autostart("n", true).expect("ok").args.len(), 4);
         assert_eq!(net_autostart("n", false).expect("ok").args[3], "--disable");
@@ -484,12 +566,22 @@ mod tests {
         assert!(net_dumpxml("n/../x").is_err());
         assert_eq!(
             &domrename(u(), "vOPNsense").expect("ok").args[2..],
-            ["domrename", "6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b", "vOPNsense"]
+            [
+                "domrename",
+                "6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b",
+                "vOPNsense"
+            ]
         );
         assert!(domrename(u(), "-x").is_err());
         assert!(domrename(u(), "a b").is_err());
-        assert_eq!(&net_destroy("vopnsense-mgmt").expect("ok").args[2..], ["net-destroy", "vopnsense-mgmt"]);
-        assert_eq!(&net_undefine("vopnsense-mgmt").expect("ok").args[2..], ["net-undefine", "vopnsense-mgmt"]);
+        assert_eq!(
+            &net_destroy("vopnsense-mgmt").expect("ok").args[2..],
+            ["net-destroy", "vopnsense-mgmt"]
+        );
+        assert_eq!(
+            &net_undefine("vopnsense-mgmt").expect("ok").args[2..],
+            ["net-undefine", "vopnsense-mgmt"]
+        );
         assert!(net_destroy("-x").is_err());
         assert!(net_undefine("a b").is_err());
     }
@@ -506,15 +598,27 @@ mod tests {
             VirtError::DomainNotFound(_)
         ));
         assert!(matches!(
-            classify_error("x", failed("error: Domain not found: no domain with matching uuid")),
+            classify_error(
+                "x",
+                failed("error: Domain not found: no domain with matching uuid")
+            ),
             VirtError::DomainNotFound(_)
         ));
         assert!(matches!(
-            classify_error("n", failed("error: Network not found: no network with matching name 'n'")),
+            classify_error(
+                "n",
+                failed("error: Network not found: no network with matching name 'n'")
+            ),
             VirtError::NetworkNotFound(_)
         ));
-        assert!(matches!(classify_error("x", failed("other")), VirtError::CommandFailed { .. }));
-        assert!(matches!(classify_error("x", VirtError::Xml("x".into())), VirtError::Xml(_)));
+        assert!(matches!(
+            classify_error("x", failed("other")),
+            VirtError::CommandFailed { .. }
+        ));
+        assert!(matches!(
+            classify_error("x", VirtError::Xml("x".into())),
+            VirtError::Xml(_)
+        ));
     }
 
     #[test]
@@ -541,15 +645,31 @@ mod tests {
         assert!(parse_list_table(" Id Foo\n").is_err());
         assert!(parse_list_table(" Id State Name\n").is_err());
         assert!(parse_list_table(" Id Name State\n x\n").is_err());
-        assert!(parse_list_table(" Id   Name   State\n").expect("ok").is_empty());
+        assert!(
+            parse_list_table(" Id   Name   State\n")
+                .expect("ok")
+                .is_empty()
+        );
     }
 
     #[test]
     fn domstate_parsing() {
-        assert_eq!(parse_domstate("running (booted)\n\n").expect("p"), (DomainState::Running, Some("booted".into())));
-        assert_eq!(parse_domstate("shut off (destroyed)").expect("p").0, DomainState::ShutOff);
-        assert_eq!(parse_domstate("in shutdown").expect("p"), (DomainState::ShuttingDown, None));
-        assert_eq!(parse_domstate("paused (ioerror)").expect("p").0, DomainState::Paused);
+        assert_eq!(
+            parse_domstate("running (booted)\n\n").expect("p"),
+            (DomainState::Running, Some("booted".into()))
+        );
+        assert_eq!(
+            parse_domstate("shut off (destroyed)").expect("p").0,
+            DomainState::ShutOff
+        );
+        assert_eq!(
+            parse_domstate("in shutdown").expect("p"),
+            (DomainState::ShuttingDown, None)
+        );
+        assert_eq!(
+            parse_domstate("paused (ioerror)").expect("p").0,
+            DomainState::Paused
+        );
         assert!(parse_domstate("").is_err());
         assert!(parse_domstate("exploded").is_err());
     }
@@ -567,7 +687,10 @@ mod tests {
         assert_eq!(i.used_memory_kib, Some(8_388_608));
         assert!(i.persistent);
         assert!(!i.autostart);
-        assert_eq!(i.raw.get("Security model").map(String::as_str), Some("apparmor"));
+        assert_eq!(
+            i.raw.get("Security model").map(String::as_str),
+            Some("apparmor")
+        );
         assert!(parse_dominfo("Id: 1\n").is_err());
     }
 

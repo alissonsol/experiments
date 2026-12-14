@@ -84,7 +84,11 @@ pub enum AttemptOutcome {
 
 /// Pure evaluation of an attempt started at `started_at`, healthy at
 /// `healthy_at` (if ever), evaluated at `now`.
-pub fn attempt_outcome(started_at: UtcTimestamp, healthy_at: Option<UtcTimestamp>, now: UtcTimestamp) -> AttemptOutcome {
+pub fn attempt_outcome(
+    started_at: UtcTimestamp,
+    healthy_at: Option<UtcTimestamp>,
+    now: UtcTimestamp,
+) -> AttemptOutcome {
     let deadline = started_at.plus_millis(ms(HEALTH_DEADLINE));
     match healthy_at {
         Some(h) if h <= deadline => AttemptOutcome::Healthy,
@@ -158,13 +162,19 @@ fn count_u32(n: usize) -> u32 {
 
 impl RestartStore for MemoryRestartStore {
     fn record_attempt(&mut self, at: UtcTimestamp, reason: &str) -> VirtResult<()> {
-        self.attempts.push_back((at, reason.to_owned(), AttemptRecord::Started));
+        self.attempts
+            .push_back((at, reason.to_owned(), AttemptRecord::Started));
         Ok(())
     }
 
     fn count_attempts(&self, now: UtcTimestamp, window: Duration) -> VirtResult<u32> {
         let since = now.minus_millis(ms(window));
-        Ok(count_u32(self.attempts.iter().filter(|(t, _, _)| *t >= since && *t <= now).count()))
+        Ok(count_u32(
+            self.attempts
+                .iter()
+                .filter(|(t, _, _)| *t >= since && *t <= now)
+                .count(),
+        ))
     }
 
     fn mark_open_failed(&mut self) -> VirtResult<()> {
@@ -177,7 +187,10 @@ impl RestartStore for MemoryRestartStore {
     }
 
     fn mark_healthy(&mut self) -> VirtResult<()> {
-        let newest = self.attempts.iter().rposition(|(_, _, o)| *o == AttemptRecord::Started);
+        let newest = self
+            .attempts
+            .iter()
+            .rposition(|(_, _, o)| *o == AttemptRecord::Started);
         for (i, (_, _, o)) in self.attempts.iter_mut().enumerate() {
             if Some(i) == newest {
                 *o = AttemptRecord::Healthy;
@@ -189,11 +202,18 @@ impl RestartStore for MemoryRestartStore {
     }
 
     fn unsuccessful_streak(&self) -> VirtResult<u32> {
-        Ok(count_u32(self.attempts.iter().filter(|(_, _, o)| *o == AttemptRecord::Failed).count()))
+        Ok(count_u32(
+            self.attempts
+                .iter()
+                .filter(|(_, _, o)| *o == AttemptRecord::Failed)
+                .count(),
+        ))
     }
 
     fn prune(&mut self, before: UtcTimestamp) -> VirtResult<()> {
-        self.attempts.retain(|(t, _, o)| *t > before || matches!(o, AttemptRecord::Started | AttemptRecord::Failed));
+        self.attempts.retain(|(t, _, o)| {
+            *t > before || matches!(o, AttemptRecord::Started | AttemptRecord::Failed)
+        });
         Ok(())
     }
 
@@ -222,7 +242,8 @@ impl RestartStore for Database {
         // The table query is `(now - window, now]`; widen by 1 ms to make the
         // lower bound inclusive at millisecond resolution.
         let w = time::Duration::milliseconds(ms(window).saturating_add(1));
-        self.count_restart_attempts(to_dt(now)?, w).map_err(store_err)
+        self.count_restart_attempts(to_dt(now)?, w)
+            .map_err(store_err)
     }
 
     fn mark_open_failed(&mut self) -> VirtResult<()> {
@@ -388,7 +409,12 @@ mod tests {
                 unsuccessful: 3
             }
         );
-        for r in [AttemptRecord::Started, AttemptRecord::Healthy, AttemptRecord::Failed, AttemptRecord::Recovered] {
+        for r in [
+            AttemptRecord::Started,
+            AttemptRecord::Healthy,
+            AttemptRecord::Failed,
+            AttemptRecord::Recovered,
+        ] {
             assert!(!r.as_str().is_empty());
         }
     }
@@ -396,19 +422,39 @@ mod tests {
     #[test]
     fn attempt_outcomes() {
         let t0 = UtcTimestamp::from_secs(1_000);
-        assert_eq!(attempt_outcome(t0, None, t0.plus_secs(10)), AttemptOutcome::Pending);
-        assert_eq!(attempt_outcome(t0, None, t0.plus_secs(300)), AttemptOutcome::Pending);
-        assert_eq!(attempt_outcome(t0, None, t0.plus_secs(301)), AttemptOutcome::Failed);
-        assert_eq!(attempt_outcome(t0, Some(t0.plus_secs(300)), t0.plus_secs(400)), AttemptOutcome::Healthy);
-        assert_eq!(attempt_outcome(t0, Some(t0.plus_secs(301)), t0.plus_secs(400)), AttemptOutcome::Failed);
+        assert_eq!(
+            attempt_outcome(t0, None, t0.plus_secs(10)),
+            AttemptOutcome::Pending
+        );
+        assert_eq!(
+            attempt_outcome(t0, None, t0.plus_secs(300)),
+            AttemptOutcome::Pending
+        );
+        assert_eq!(
+            attempt_outcome(t0, None, t0.plus_secs(301)),
+            AttemptOutcome::Failed
+        );
+        assert_eq!(
+            attempt_outcome(t0, Some(t0.plus_secs(300)), t0.plus_secs(400)),
+            AttemptOutcome::Healthy
+        );
+        assert_eq!(
+            attempt_outcome(t0, Some(t0.plus_secs(301)), t0.plus_secs(400)),
+            AttemptOutcome::Failed
+        );
     }
 
     /// Healthy recoveries in between: only the rate cap applies.
-    fn window_cap<S: RestartStore>(mut l: RestartLimiter<S>, t0: UtcTimestamp) -> RestartLimiter<S> {
+    fn window_cap<S: RestartStore>(
+        mut l: RestartLimiter<S>,
+        t0: UtcTimestamp,
+    ) -> RestartLimiter<S> {
         for i in 0..3 {
             assert_eq!(
                 l.on_failure(t0.plus_millis(i * MIN), "crash").expect("ok"),
-                RestartDecision::Restart { attempt: u32::try_from(i).expect("i") + 1 }
+                RestartDecision::Restart {
+                    attempt: u32::try_from(i).expect("i") + 1
+                }
             );
             l.on_healthy().expect("healthy");
         }
@@ -424,7 +470,10 @@ mod tests {
         assert_eq!(l.attempts_in_window(t0.plus_millis(3 * MIN)).expect("n"), 3);
         // Exactly 10 minutes after the first attempt it still counts (closed
         // interval); 1 ms later it no longer does.
-        assert!(matches!(l.on_failure(t0.plus_millis(10 * MIN), "c").expect("ok"), RestartDecision::Exhausted { .. }));
+        assert!(matches!(
+            l.on_failure(t0.plus_millis(10 * MIN), "c").expect("ok"),
+            RestartDecision::Exhausted { .. }
+        ));
         assert_eq!(
             l.on_failure(t0.plus_millis(10 * MIN + 1), "c").expect("ok"),
             RestartDecision::Restart { attempt: 3 }
@@ -437,7 +486,10 @@ mod tests {
         let t0 = UtcTimestamp::from_secs(10_000);
         let mut l = window_cap(RestartLimiter::new(MemoryRestartStore::default()), t0);
         l.operator_reset().expect("reset");
-        assert_eq!(l.attempts_in_window(t0.plus_millis(11 * MIN)).expect("n"), 0);
+        assert_eq!(
+            l.attempts_in_window(t0.plus_millis(11 * MIN)).expect("n"),
+            0
+        );
         assert_eq!(l.store().attempts().count(), 0);
     }
 
@@ -448,7 +500,10 @@ mod tests {
         let t0 = UtcTimestamp::from_secs(1_800_000_000);
         let mut l = window_cap(RestartLimiter::new(db), t0);
         l.operator_reset().expect("reset");
-        assert_eq!(l.attempts_in_window(t0.plus_millis(20 * MIN)).expect("n"), 0);
+        assert_eq!(
+            l.attempts_in_window(t0.plus_millis(20 * MIN)).expect("n"),
+            0
+        );
         assert!(matches!(
             l.on_failure(UtcTimestamp::from_millis(i64::MAX), "x"),
             Err(VirtError::Store(_))
@@ -461,17 +516,26 @@ mod tests {
     fn streak_stops<S: RestartStore>(mut l: RestartLimiter<S>) -> RestartLimiter<S> {
         let t0 = UtcTimestamp::from_secs(1_800_000_000);
         let step = 5 * MIN + 2_000;
-        assert_eq!(l.on_failure(t0, "crash").expect("d"), RestartDecision::Restart { attempt: 1 });
-        assert_eq!(l.on_failure(t0.plus_millis(step), "deadline").expect("d"), RestartDecision::Restart { attempt: 2 });
+        assert_eq!(
+            l.on_failure(t0, "crash").expect("d"),
+            RestartDecision::Restart { attempt: 1 }
+        );
+        assert_eq!(
+            l.on_failure(t0.plus_millis(step), "deadline").expect("d"),
+            RestartDecision::Restart { attempt: 2 }
+        );
         assert_eq!(l.unsuccessful_streak().expect("s"), 1);
         // The first attempt already left the window: numbered 2 in it.
         assert_eq!(
-            l.on_failure(t0.plus_millis(2 * step), "deadline").expect("d"),
+            l.on_failure(t0.plus_millis(2 * step), "deadline")
+                .expect("d"),
             RestartDecision::Restart { attempt: 2 }
         );
         assert_eq!(l.unsuccessful_streak().expect("s"), 2);
         assert!(!l.requires_intervention().expect("ri"));
-        let d = l.on_failure(t0.plus_millis(3 * step), "deadline").expect("d");
+        let d = l
+            .on_failure(t0.plus_millis(3 * step), "deadline")
+            .expect("d");
         assert!(
             matches!(d, RestartDecision::Exhausted { unsuccessful: 3, attempts_in_window } if attempts_in_window < 3),
             "{d:?}"
@@ -479,8 +543,12 @@ mod tests {
         assert!(l.requires_intervention().expect("ri"));
         // Much later, still exhausted: the streak never ages out.
         assert!(matches!(
-            l.on_failure(t0.plus_millis(100 * MIN), "deadline").expect("d"),
-            RestartDecision::Exhausted { unsuccessful: 3, attempts_in_window: 0 }
+            l.on_failure(t0.plus_millis(100 * MIN), "deadline")
+                .expect("d"),
+            RestartDecision::Exhausted {
+                unsuccessful: 3,
+                attempts_in_window: 0
+            }
         ));
         l
     }
@@ -490,9 +558,14 @@ mod tests {
         let mut l = streak_stops(RestartLimiter::new(MemoryRestartStore::default()));
         l.on_healthy().expect("healthy");
         assert_eq!(l.unsuccessful_streak().expect("s"), 0);
-        assert!(l.store().attempts().all(|(_, o)| o == AttemptRecord::Recovered));
+        assert!(
+            l.store()
+                .attempts()
+                .all(|(_, o)| o == AttemptRecord::Recovered)
+        );
         // Closed attempts are pruned after twice the window.
-        l.on_failure(UtcTimestamp::from_secs(1_900_000_000), "crash").expect("d");
+        l.on_failure(UtcTimestamp::from_secs(1_900_000_000), "crash")
+            .expect("d");
         assert_eq!(l.store().attempts().count(), 1);
     }
 
@@ -503,19 +576,34 @@ mod tests {
         let mut l = streak_stops(RestartLimiter::new(db));
         l.on_healthy().expect("healthy");
         assert_eq!(l.unsuccessful_streak().expect("s"), 0);
-        let d = l.on_failure(UtcTimestamp::from_secs(1_900_000_000), "crash").expect("d");
+        let d = l
+            .on_failure(UtcTimestamp::from_secs(1_900_000_000), "crash")
+            .expect("d");
         assert_eq!(d, RestartDecision::Restart { attempt: 1 });
         let outcomes: Vec<String> = {
             let conn = l.store().conn();
-            let mut st = conn.prepare("SELECT outcome FROM restart_attempt ORDER BY id").expect("prep");
-            st.query_map((), |r| r.get(0)).expect("q").collect::<Result<_, _>>().expect("rows")
+            let mut st = conn
+                .prepare("SELECT outcome FROM restart_attempt ORDER BY id")
+                .expect("prep");
+            st.query_map((), |r| r.get(0))
+                .expect("q")
+                .collect::<Result<_, _>>()
+                .expect("rows")
         };
-        assert_eq!(outcomes, vec!["started".to_owned()], "closed attempts pruned");
+        assert_eq!(
+            outcomes,
+            vec!["started".to_owned()],
+            "closed attempts pruned"
+        );
         l.on_healthy().expect("healthy");
         let healthy: u32 = l
             .store()
             .conn()
-            .query_row("SELECT count(*) FROM restart_attempt WHERE outcome = 'healthy'", (), |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM restart_attempt WHERE outcome = 'healthy'",
+                (),
+                |r| r.get(0),
+            )
             .expect("q");
         assert_eq!(healthy, 1);
     }
@@ -541,12 +629,20 @@ mod tests {
                 match &a {
                     LifecycleAction::EvaluateRestart { reason } => {
                         let d = lim.on_failure(now, reason).expect("limiter");
-                        pending.extend(lc.handle(LifecycleInput::RestartDecided(d), now).expect("d"));
+                        pending.extend(
+                            lc.handle(LifecycleInput::RestartDecided(d), now)
+                                .expect("d"),
+                        );
                     }
                     LifecycleAction::Destroy { .. } => {
                         pending.extend(
-                            lc.handle(LifecycleInput::Observed(ObservedTransition::Stopped { crashed: false }), now)
-                                .expect("stopped"),
+                            lc.handle(
+                                LifecycleInput::Observed(ObservedTransition::Stopped {
+                                    crashed: false,
+                                }),
+                                now,
+                            )
+                            .expect("stopped"),
                         );
                     }
                     LifecycleAction::RecordHealthy => lim.on_healthy().expect("healthy"),
@@ -557,18 +653,54 @@ mod tests {
             }
             log
         };
-        run(&mut lc, &mut lim, LifecycleInput::Operator { command: OperatorCommand::Start, confirmation: None }, now, &mut pending);
-        run(&mut lc, &mut lim, LifecycleInput::Observed(ObservedTransition::Started), now, &mut pending);
-        run(&mut lc, &mut lim, LifecycleInput::GuestHealthy, now.plus_secs(30), &mut pending);
+        run(
+            &mut lc,
+            &mut lim,
+            LifecycleInput::Operator {
+                command: OperatorCommand::Start,
+                confirmation: None,
+            },
+            now,
+            &mut pending,
+        );
+        run(
+            &mut lc,
+            &mut lim,
+            LifecycleInput::Observed(ObservedTransition::Started),
+            now,
+            &mut pending,
+        );
+        run(
+            &mut lc,
+            &mut lim,
+            LifecycleInput::GuestHealthy,
+            now.plus_secs(30),
+            &mut pending,
+        );
         now = now.plus_secs(3600);
-        let log = run(&mut lc, &mut lim, LifecycleInput::Observed(ObservedTransition::Stopped { crashed: true }), now, &mut pending);
+        let log = run(
+            &mut lc,
+            &mut lim,
+            LifecycleInput::Observed(ObservedTransition::Stopped { crashed: true }),
+            now,
+            &mut pending,
+        );
         assert!(log.contains(&LifecycleAction::StartDomain));
         let mut starts = 1;
         loop {
-            run(&mut lc, &mut lim, LifecycleInput::Observed(ObservedTransition::Started), now.plus_secs(2), &mut pending);
+            run(
+                &mut lc,
+                &mut lim,
+                LifecycleInput::Observed(ObservedTransition::Started),
+                now.plus_secs(2),
+                &mut pending,
+            );
             now = now.plus_secs(303);
             let log = run(&mut lc, &mut lim, LifecycleInput::Tick, now, &mut pending);
-            if log.iter().any(|a| matches!(a, LifecycleAction::SetAppStateError { .. })) {
+            if log
+                .iter()
+                .any(|a| matches!(a, LifecycleAction::SetAppStateError { .. }))
+            {
                 break;
             }
             assert!(log.contains(&LifecycleAction::StartDomain), "{log:?}");
@@ -579,7 +711,16 @@ mod tests {
         assert!(matches!(lc.phase(), Phase::InterventionRequired { .. }));
         assert!(lim.requires_intervention().expect("ri"));
         // Operator start resets the history.
-        let log = run(&mut lc, &mut lim, LifecycleInput::Operator { command: OperatorCommand::Start, confirmation: None }, now, &mut pending);
+        let log = run(
+            &mut lc,
+            &mut lim,
+            LifecycleInput::Operator {
+                command: OperatorCommand::Start,
+                confirmation: None,
+            },
+            now,
+            &mut pending,
+        );
         assert!(log.contains(&LifecycleAction::ResetRestartHistory));
         assert_eq!(lim.unsuccessful_streak().expect("s"), 0);
     }

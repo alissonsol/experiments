@@ -47,7 +47,6 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 use vop_certs::ca::ApplianceIdentity;
 use vop_certs::issue::CertAndKey;
-use vop_contracts::pfrules::RuleSet;
 use vop_domain::Secret;
 use vop_domain::config::{DesiredConfig, WanMode};
 use vop_opnsense::api::ApiCredentials;
@@ -690,7 +689,14 @@ pub fn initial_document(
 ) -> Result<Secret<String>, ProvisionError> {
     let r = |e: &dyn std::fmt::Display| ProvisionError::Render(e.to_string());
     let map = InterfaceMap::assign(cfg, None).map_err(|e| r(&e))?;
-    let rules = RuleSet::default();
+    // The controller's base policy (as `config_security::render` uses it):
+    // without its management pass rules the guest blocks the API and guestd
+    // ports after the first-boot reboot (live 26.7 VM finding).
+    let rules = vop_network::base_policy(
+        cfg,
+        &crate::areas::config_security::render::network_map(cfg, &map),
+    )
+    .map_err(|e| r(&e))?;
     let rctx = RenderContext {
         cfg,
         map: &map,

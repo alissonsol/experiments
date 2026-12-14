@@ -37,7 +37,10 @@ pub enum PluginError {
 pub fn validate_plugin_name(name: &str) -> Result<(), PluginError> {
     let ok = name.len() <= 64
         && name.strip_prefix("os-").is_some_and(|r| {
-            !r.is_empty() && !r.starts_with('-') && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            !r.is_empty()
+                && !r.starts_with('-')
+                && r.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         });
     if ok {
         Ok(())
@@ -69,7 +72,9 @@ pub fn install_plan(catalog: &[PackageInfo]) -> Result<PluginPlan, PluginError> 
     let mut missing = Vec::new();
     for name in REQUIRED_PLUGINS {
         match catalog.iter().find(|p| p.name == name) {
-            Some(p) if p.installed => plan.already_installed.push((p.name.clone(), p.version.clone())),
+            Some(p) if p.installed => plan
+                .already_installed
+                .push((p.name.clone(), p.version.clone())),
             Some(p) => plan.install.push(p.name.clone()),
             None => missing.push(name.to_owned()),
         }
@@ -103,7 +108,11 @@ mod tests {
     use super::*;
 
     fn p(name: &str, installed: bool) -> PackageInfo {
-        PackageInfo { name: name.into(), version: Some("1.0".into()), installed }
+        PackageInfo {
+            name: name.into(),
+            version: Some("1.0".into()),
+            installed,
+        }
     }
 
     #[test]
@@ -118,17 +127,38 @@ mod tests {
 
     #[test]
     fn plan_and_verify() {
-        let catalog = vec![p("os-squid", true), p("os-c-icap", false), p("os-clamav", false), p("os-squid-devel", false)];
+        let catalog = vec![
+            p("os-squid", true),
+            p("os-c-icap", false),
+            p("os-clamav", false),
+            p("os-squid-devel", false),
+        ];
         let plan = install_plan(&catalog).expect("plan");
         assert_eq!(plan.install, vec!["os-c-icap", "os-clamav"]);
-        assert_eq!(plan.already_installed, vec![("os-squid".to_owned(), Some("1.0".to_owned()))]);
+        assert_eq!(
+            plan.already_installed,
+            vec![("os-squid".to_owned(), Some("1.0".to_owned()))]
+        );
         assert!(!plan.is_complete());
-        assert_eq!(verify_installed(&catalog), Err(PluginError::Missing(vec!["os-c-icap".into(), "os-clamav".into()])));
+        assert_eq!(
+            verify_installed(&catalog),
+            Err(PluginError::Missing(vec![
+                "os-c-icap".into(),
+                "os-clamav".into()
+            ]))
+        );
         let done: Vec<_> = REQUIRED_PLUGINS.iter().map(|n| p(n, true)).collect();
         assert!(install_plan(&done).expect("plan").is_complete());
         assert_eq!(verify_installed(&done).expect("ok").len(), 3);
         // A -devel variant never substitutes.
-        let devel = vec![p("os-squid-devel", false), p("os-c-icap", false), p("os-clamav", false)];
-        assert_eq!(install_plan(&devel), Err(PluginError::NotAvailable(vec!["os-squid".into()])));
+        let devel = vec![
+            p("os-squid-devel", false),
+            p("os-c-icap", false),
+            p("os-clamav", false),
+        ];
+        assert_eq!(
+            install_plan(&devel),
+            Err(PluginError::NotAvailable(vec!["os-squid".into()]))
+        );
     }
 }

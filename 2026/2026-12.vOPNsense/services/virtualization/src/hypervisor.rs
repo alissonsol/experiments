@@ -9,7 +9,9 @@
 //! `undefine` only accepts an operator confirmation and is never used by
 //! automatic paths.
 
-use crate::domain_xml::{IdentityMetadata, LinkState, MgmtNetworkSpec, parse_network_xml, render_mgmt_network_xml};
+use crate::domain_xml::{
+    IdentityMetadata, LinkState, MgmtNetworkSpec, parse_network_xml, render_mgmt_network_xml,
+};
 use crate::error::{VirtError, VirtResult};
 use crate::events::EventStream;
 use crate::stats::DomStats;
@@ -177,7 +179,9 @@ impl OperatorConfirmation {
     /// whitespace) and `actor` is a non-empty authenticated operator name.
     pub fn verify(actor: &str, action: ConfirmableAction, typed: &str) -> VirtResult<Self> {
         if actor.trim().is_empty() {
-            return Err(VirtError::ConfirmationRequired("an authenticated operator is required".into()));
+            return Err(VirtError::ConfirmationRequired(
+                "an authenticated operator is required".into(),
+            ));
         }
         let expected = action.confirmation_phrase();
         if typed.trim() != expected {
@@ -263,11 +267,16 @@ pub trait Hypervisor: Send + Sync {
     /// Removes a domain definition, keeping NVRAM and disks. Never used
     /// automatically: requires an operator confirmation of
     /// [`ConfirmableAction::Undefine`]; any other confirmation is rejected.
-    async fn undefine_domain(&self, uuid: Uuid, confirmation: &OperatorConfirmation) -> VirtResult<()>;
+    async fn undefine_domain(
+        &self,
+        uuid: Uuid,
+        confirmation: &OperatorConfirmation,
+    ) -> VirtResult<()>;
     /// Starts the domain.
     async fn start(&self, uuid: Uuid) -> VirtResult<()>;
     /// ACPI shutdown, waiting up to `timeout` for the domain to shut off.
-    async fn shutdown_graceful(&self, uuid: Uuid, timeout: Duration) -> VirtResult<ShutdownOutcome>;
+    async fn shutdown_graceful(&self, uuid: Uuid, timeout: Duration)
+    -> VirtResult<ShutdownOutcome>;
     /// Forced power-off; requires an explicit authorization (an operator
     /// confirmation must be for [`ConfirmableAction::ForceStop`], see
     /// [`StopAuthorization::check_force_stop`]).
@@ -325,7 +334,11 @@ fn not_ours(spec: &MgmtNetworkSpec) -> VirtError {
     ))
 }
 
-async fn start_and_autostart(hv: &dyn Hypervisor, name: &str, outcome: &mut MgmtNetworkOutcome) -> VirtResult<()> {
+async fn start_and_autostart(
+    hv: &dyn Hypervisor,
+    name: &str,
+    outcome: &mut MgmtNetworkOutcome,
+) -> VirtResult<()> {
     let info = hv
         .network_info(name)
         .await?
@@ -350,7 +363,10 @@ async fn start_and_autostart(hv: &dyn Hypervisor, name: &str, outcome: &mut Mgmt
 ///   NET-009 re-proposal): [`VirtError::MgmtNetworkMismatch`] listing the
 ///   differences, left untouched; apply the change with
 ///   [`update_mgmt_network`] after an operator confirmation.
-pub async fn ensure_mgmt_network(hv: &dyn Hypervisor, spec: &MgmtNetworkSpec) -> VirtResult<MgmtNetworkOutcome> {
+pub async fn ensure_mgmt_network(
+    hv: &dyn Hypervisor,
+    spec: &MgmtNetworkSpec,
+) -> VirtResult<MgmtNetworkOutcome> {
     let xml = render_mgmt_network_xml(spec)?;
     let mut outcome = MgmtNetworkOutcome {
         defined: false,
@@ -453,15 +469,24 @@ mod tests {
 
     #[test]
     fn confirmations() {
-        let c = OperatorConfirmation::verify("alice", ConfirmableAction::Stop, " stop vOPNsense ").expect("ok");
+        let c = OperatorConfirmation::verify("alice", ConfirmableAction::Stop, " stop vOPNsense ")
+            .expect("ok");
         assert_eq!(c.actor(), "alice");
         assert_eq!(c.action(), ConfirmableAction::Stop);
         assert!(c.require(ConfirmableAction::Stop).is_ok());
-        assert!(matches!(c.require(ConfirmableAction::Undefine), Err(VirtError::ConfirmationRequired(_))));
+        assert!(matches!(
+            c.require(ConfirmableAction::Undefine),
+            Err(VirtError::ConfirmationRequired(_))
+        ));
         assert!(OperatorConfirmation::verify("alice", ConfirmableAction::Stop, "yes").is_err());
         // The phrase comes from the action, not from the caller.
-        assert!(OperatorConfirmation::verify("alice", ConfirmableAction::Undefine, "stop vOPNsense").is_err());
-        assert!(OperatorConfirmation::verify(" ", ConfirmableAction::Stop, "stop vOPNsense").is_err());
+        assert!(
+            OperatorConfirmation::verify("alice", ConfirmableAction::Undefine, "stop vOPNsense")
+                .is_err()
+        );
+        assert!(
+            OperatorConfirmation::verify(" ", ConfirmableAction::Stop, "stop vOPNsense").is_err()
+        );
         let all = [
             ConfirmableAction::Start,
             ConfirmableAction::Stop,
@@ -470,14 +495,24 @@ mod tests {
             ConfirmableAction::Undefine,
             ConfirmableAction::UpdateMgmtNetwork,
         ];
-        let phrases: std::collections::BTreeSet<&str> = all.iter().map(|a| a.confirmation_phrase()).collect();
+        let phrases: std::collections::BTreeSet<&str> =
+            all.iter().map(|a| a.confirmation_phrase()).collect();
         assert_eq!(phrases.len(), all.len(), "phrases are distinct");
         for a in all {
             assert!(!a.as_str().is_empty());
         }
-        assert!(StopAuthorization::AutomaticRecovery { attempt: 1 }.check_force_stop().is_ok());
+        assert!(
+            StopAuthorization::AutomaticRecovery { attempt: 1 }
+                .check_force_stop()
+                .is_ok()
+        );
         assert!(StopAuthorization::Operator(c).check_force_stop().is_err());
-        let f = OperatorConfirmation::verify("alice", ConfirmableAction::ForceStop, "force-stop vOPNsense").expect("ok");
+        let f = OperatorConfirmation::verify(
+            "alice",
+            ConfirmableAction::ForceStop,
+            "force-stop vOPNsense",
+        )
+        .expect("ok");
         assert!(StopAuthorization::Operator(f).check_force_stop().is_ok());
     }
 
@@ -486,12 +521,28 @@ mod tests {
         let hv = FakeHypervisor::new();
         let spec = MgmtNetworkSpec::from_mgmt_cfg(&MgmtCfg::default()).expect("spec");
         let o = ensure_mgmt_network(&hv, &spec).await.expect("ensure");
-        assert_eq!(o, MgmtNetworkOutcome { defined: true, started: true });
-        let info = hv.network_info(&spec.name).await.expect("info").expect("exists");
+        assert_eq!(
+            o,
+            MgmtNetworkOutcome {
+                defined: true,
+                started: true
+            }
+        );
+        let info = hv
+            .network_info(&spec.name)
+            .await
+            .expect("info")
+            .expect("exists");
         assert!(info.active && info.autostart);
         // Idempotent.
         let o = ensure_mgmt_network(&hv, &spec).await.expect("ensure");
-        assert_eq!(o, MgmtNetworkOutcome { defined: false, started: false });
+        assert_eq!(
+            o,
+            MgmtNetworkOutcome {
+                defined: false,
+                started: false
+            }
+        );
     }
 
     #[tokio::test]
@@ -511,14 +562,25 @@ mod tests {
         match ensure_mgmt_network(&hv, &new).await.expect_err("mismatch") {
             VirtError::MgmtNetworkMismatch { name, differences } => {
                 assert_eq!(name, new.name);
-                assert!(differences.iter().any(|d| d.contains("10.255.252.1/30")), "{differences:?}");
+                assert!(
+                    differences.iter().any(|d| d.contains("10.255.252.1/30")),
+                    "{differences:?}"
+                );
             }
             other => panic!("unexpected {other:?}"),
         }
-        assert_eq!(hv.network_xml(&new.name).await.expect("xml"), before, "untouched");
+        assert_eq!(
+            hv.network_xml(&new.name).await.expect("xml"),
+            before,
+            "untouched"
+        );
         // Wrong confirmation: refused before anything happens.
-        let stop = OperatorConfirmation::verify("op", ConfirmableAction::Stop, "stop vOPNsense").expect("c");
-        assert!(matches!(update_mgmt_network(&hv, &new, &stop).await, Err(VirtError::ConfirmationRequired(_))));
+        let stop = OperatorConfirmation::verify("op", ConfirmableAction::Stop, "stop vOPNsense")
+            .expect("c");
+        assert!(matches!(
+            update_mgmt_network(&hv, &new, &stop).await,
+            Err(VirtError::ConfirmationRequired(_))
+        ));
         let c = OperatorConfirmation::verify(
             "op",
             ConfirmableAction::UpdateMgmtNetwork,
@@ -526,14 +588,38 @@ mod tests {
         )
         .expect("c");
         let o = update_mgmt_network(&hv, &new, &c).await.expect("update");
-        assert_eq!(o, MgmtNetworkOutcome { defined: true, started: true });
-        assert_eq!(hv.network_xml(&new.name).await.expect("xml"), render_mgmt_network_xml(&new).expect("xml"));
-        let info = hv.network_info(&new.name).await.expect("info").expect("exists");
+        assert_eq!(
+            o,
+            MgmtNetworkOutcome {
+                defined: true,
+                started: true
+            }
+        );
+        assert_eq!(
+            hv.network_xml(&new.name).await.expect("xml"),
+            render_mgmt_network_xml(&new).expect("xml")
+        );
+        let info = hv
+            .network_info(&new.name)
+            .await
+            .expect("info")
+            .expect("exists");
         assert!(info.active && info.autostart);
-        assert_eq!(ensure_mgmt_network(&hv, &new).await.expect("ok"), MgmtNetworkOutcome { defined: false, started: false });
+        assert_eq!(
+            ensure_mgmt_network(&hv, &new).await.expect("ok"),
+            MgmtNetworkOutcome {
+                defined: false,
+                started: false
+            }
+        );
         // Update of a missing network simply defines it.
         let hv2 = FakeHypervisor::new();
-        assert!(update_mgmt_network(&hv2, &new, &c).await.expect("define").started);
+        assert!(
+            update_mgmt_network(&hv2, &new, &c)
+                .await
+                .expect("define")
+                .started
+        );
     }
 
     #[tokio::test]
@@ -547,7 +633,10 @@ mod tests {
             VirtError::MgmtNetworkMismatch { differences, .. } => {
                 assert!(differences.iter().any(|d| d.contains("DHCP")));
                 assert!(differences.iter().any(|d| d.contains("DNS")));
-                assert!(!differences.iter().any(|d| d.contains("addresses")), "{differences:?}");
+                assert!(
+                    !differences.iter().any(|d| d.contains("addresses")),
+                    "{differences:?}"
+                );
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -562,7 +651,10 @@ mod tests {
             "replace vOPNsense management network",
         )
         .expect("c");
-        assert!(matches!(update_mgmt_network(&hv, &spec, &c).await, Err(VirtError::NotManaged(_))));
+        assert!(matches!(
+            update_mgmt_network(&hv, &spec, &c).await,
+            Err(VirtError::NotManaged(_))
+        ));
     }
 
     #[tokio::test]

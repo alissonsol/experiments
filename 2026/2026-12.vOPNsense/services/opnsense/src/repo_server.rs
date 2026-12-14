@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 /// Default concurrent connection cap.
@@ -71,7 +71,12 @@ pub struct RepoServerConfig {
 impl RepoServerConfig {
     /// Configuration with the defaults (peer restriction on, 4 connections).
     pub fn new(bind: SocketAddr, root: PathBuf, guest: IpAddr) -> RepoServerConfig {
-        RepoServerConfig { bind, root, allowed_peer: Some(guest), max_connections: DEFAULT_MAX_CONNECTIONS }
+        RepoServerConfig {
+            bind,
+            root,
+            allowed_peer: Some(guest),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+        }
     }
 }
 
@@ -146,9 +151,13 @@ pub async fn start(cfg: RepoServerConfig) -> Result<RepoServer, RepoServerError>
         return Err(RepoServerError::Wildcard(cfg.bind));
     }
     if !(1..=64).contains(&cfg.max_connections) {
-        return Err(RepoServerError::Config("max_connections must be 1..=64".into()));
+        return Err(RepoServerError::Config(
+            "max_connections must be 1..=64".into(),
+        ));
     }
-    let root = tokio::fs::canonicalize(&cfg.root).await.map_err(|_| RepoServerError::Root(cfg.root.clone()))?;
+    let root = tokio::fs::canonicalize(&cfg.root)
+        .await
+        .map_err(|_| RepoServerError::Root(cfg.root.clone()))?;
     if !tokio::fs::metadata(&root).await?.is_dir() {
         return Err(RepoServerError::Root(cfg.root.clone()));
     }
@@ -160,9 +169,24 @@ pub async fn start(cfg: RepoServerConfig) -> Result<RepoServer, RepoServerError>
     };
     let counters = Arc::new(Counters::default());
     let (tx, rx) = oneshot::channel();
-    let st = Arc::new(State { root, allowed_peer: cfg.allowed_peer, counters: counters.clone() });
-    let task = tokio::spawn(accept_loop(listener, st, Arc::new(Semaphore::new(cfg.max_connections)), rx));
-    Ok(RepoServer { base_url: format!("http://{host}{}", crate::pkgcache::SERVE_PREFIX), local_addr, counters, shutdown: tx, task })
+    let st = Arc::new(State {
+        root,
+        allowed_peer: cfg.allowed_peer,
+        counters: counters.clone(),
+    });
+    let task = tokio::spawn(accept_loop(
+        listener,
+        st,
+        Arc::new(Semaphore::new(cfg.max_connections)),
+        rx,
+    ));
+    Ok(RepoServer {
+        base_url: format!("http://{host}{}", crate::pkgcache::SERVE_PREFIX),
+        local_addr,
+        counters,
+        shutdown: tx,
+        task,
+    })
 }
 
 struct State {
@@ -171,7 +195,12 @@ struct State {
     counters: Arc<Counters>,
 }
 
-async fn accept_loop(listener: TcpListener, st: Arc<State>, sem: Arc<Semaphore>, mut stop: oneshot::Receiver<()>) {
+async fn accept_loop(
+    listener: TcpListener,
+    st: Arc<State>,
+    sem: Arc<Semaphore>,
+    mut stop: oneshot::Receiver<()>,
+) {
     let mut conns = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -223,7 +252,9 @@ fn percent_decode(seg: &str) -> Option<String> {
 /// server after canonicalization.
 pub fn resolve_request_path(root: &Path, path: &str) -> Option<PathBuf> {
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    let rest = path.strip_prefix(crate::pkgcache::SERVE_PREFIX)?.strip_prefix('/')?;
+    let rest = path
+        .strip_prefix(crate::pkgcache::SERVE_PREFIX)?
+        .strip_prefix('/')?;
     let mut out = root.to_path_buf();
     for seg in rest.split('/') {
         let seg = percent_decode(seg)?;
@@ -295,8 +326,10 @@ async fn handle(mut sock: TcpStream, st: &State) -> std::io::Result<()> {
 
 async fn error(sock: &mut TcpStream, st: &State, status: &str) -> std::io::Result<()> {
     st.counters.errors.fetch_add(1, Ordering::Relaxed);
-    sock.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
-        .await?;
+    sock.write_all(
+        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await?;
     sock.shutdown().await
 }
 
@@ -316,7 +349,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let repo = dir.path().join("FreeBSD:15:amd64/26.7/latest/All");
         std::fs::create_dir_all(&repo).expect("mkdir");
-        std::fs::write(repo.parent().expect("p").join("meta.conf"), b"version = 2;\n").expect("w");
+        std::fs::write(
+            repo.parent().expect("p").join("meta.conf"),
+            b"version = 2;\n",
+        )
+        .expect("w");
         std::fs::write(repo.join("os-squid-1.0.pkg"), vec![7u8; 50_000]).expect("w");
         std::fs::write(dir.path().join("outside-secret"), b"no").expect("w");
         dir
@@ -329,8 +366,22 @@ mod tests {
             resolve_request_path(root, "/pkgcache/FreeBSD:15:amd64/26.7/latest/meta.conf"),
             Some(PathBuf::from("/c/FreeBSD:15:amd64/26.7/latest/meta.conf"))
         );
-        assert_eq!(resolve_request_path(root, "/pkgcache/FreeBSD%3A15%3Aamd64/x?y=1"), Some(PathBuf::from("/c/FreeBSD:15:amd64/x")));
-        for bad in ["/other/x", "/pkgcache", "/pkgcache/", "/pkgcache/a/../b", "/pkgcache/a//b", "/pkgcache/%2e%2e/x", "/pkgcache/a%2fb", "/pkgcache/%zz", "/pkgcache/%ff", "/pkgcache/./a"] {
+        assert_eq!(
+            resolve_request_path(root, "/pkgcache/FreeBSD%3A15%3Aamd64/x?y=1"),
+            Some(PathBuf::from("/c/FreeBSD:15:amd64/x"))
+        );
+        for bad in [
+            "/other/x",
+            "/pkgcache",
+            "/pkgcache/",
+            "/pkgcache/a/../b",
+            "/pkgcache/a//b",
+            "/pkgcache/%2e%2e/x",
+            "/pkgcache/a%2fb",
+            "/pkgcache/%zz",
+            "/pkgcache/%ff",
+            "/pkgcache/./a",
+        ] {
             assert_eq!(resolve_request_path(root, bad), None, "{bad}");
         }
     }
@@ -338,30 +389,73 @@ mod tests {
     #[tokio::test]
     async fn serves_the_repository_to_the_guest_only() {
         let dir = tree();
-        let srv = start(RepoServerConfig::new("127.0.0.1:0".parse().expect("a"), dir.path().to_owned(), "127.0.0.1".parse().expect("ip")))
-            .await
-            .expect("start");
-        assert!(srv.base_url.starts_with("http://127.0.0.1:") && srv.base_url.ends_with("/pkgcache"));
+        let srv = start(RepoServerConfig::new(
+            "127.0.0.1:0".parse().expect("a"),
+            dir.path().to_owned(),
+            "127.0.0.1".parse().expect("ip"),
+        ))
+        .await
+        .expect("start");
+        assert!(
+            srv.base_url.starts_with("http://127.0.0.1:") && srv.base_url.ends_with("/pkgcache")
+        );
         let client = reqwest::Client::new();
-        let url = format!("{}/FreeBSD:15:amd64/26.7/latest/All/os-squid-1.0.pkg", srv.base_url);
-        let body = client.get(&url).send().await.expect("get").bytes().await.expect("body");
+        let url = format!(
+            "{}/FreeBSD:15:amd64/26.7/latest/All/os-squid-1.0.pkg",
+            srv.base_url
+        );
+        let body = client
+            .get(&url)
+            .send()
+            .await
+            .expect("get")
+            .bytes()
+            .await
+            .expect("body");
         assert_eq!(body.len(), 50_000);
-        let meta = client.get(format!("{}/FreeBSD:15:amd64/26.7/latest/meta.conf", srv.base_url)).send().await.expect("get");
+        let meta = client
+            .get(format!(
+                "{}/FreeBSD:15:amd64/26.7/latest/meta.conf",
+                srv.base_url
+            ))
+            .send()
+            .await
+            .expect("get");
         assert_eq!(meta.status().as_u16(), 200);
         let head = client.head(&url).send().await.expect("head");
-        assert_eq!(head.headers().get("content-length").and_then(|v| v.to_str().ok()), Some("50000"));
+        assert_eq!(
+            head.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some("50000")
+        );
         for (req, status) in [
-            ("GET /pkgcache/FreeBSD:15:amd64/26.7/latest/missing HTTP/1.1\r\n\r\n", "404"),
-            ("GET /pkgcache/FreeBSD:15:amd64/26.7/latest HTTP/1.1\r\n\r\n", "404"),
+            (
+                "GET /pkgcache/FreeBSD:15:amd64/26.7/latest/missing HTTP/1.1\r\n\r\n",
+                "404",
+            ),
+            (
+                "GET /pkgcache/FreeBSD:15:amd64/26.7/latest HTTP/1.1\r\n\r\n",
+                "404",
+            ),
             ("GET /pkgcache/../outside-secret HTTP/1.1\r\n\r\n", "404"),
             ("POST /pkgcache/x HTTP/1.1\r\n\r\n", "405"),
             ("nonsense\r\n\r\n", "400"),
         ] {
             let r = raw(srv.local_addr, req).await.expect("raw");
-            assert!(r.starts_with(format!("HTTP/1.1 {status}").as_bytes()), "{req}: {}", String::from_utf8_lossy(&r));
+            assert!(
+                r.starts_with(format!("HTTP/1.1 {status}").as_bytes()),
+                "{req}: {}",
+                String::from_utf8_lossy(&r)
+            );
         }
         let big = format!("GET /{} HTTP/1.1\r\n", "a".repeat(10_000));
-        assert!(raw(srv.local_addr, &big).await.expect("431").starts_with(b"HTTP/1.1 431"));
+        assert!(
+            raw(srv.local_addr, &big)
+                .await
+                .expect("431")
+                .starts_with(b"HTTP/1.1 431")
+        );
         // A client that closes without a request is harmless.
         drop(TcpStream::connect(srv.local_addr).await.expect("connect"));
         let stats = srv.stop().await;
@@ -374,10 +468,22 @@ mod tests {
     #[tokio::test]
     async fn symlink_escape_is_refused() {
         let dir = tree();
-        std::os::unix::fs::symlink(dir.path().join("outside-secret"), dir.path().join("FreeBSD:15:amd64/link")).expect("ln");
+        std::os::unix::fs::symlink(
+            dir.path().join("outside-secret"),
+            dir.path().join("FreeBSD:15:amd64/link"),
+        )
+        .expect("ln");
         let root = dir.path().join("FreeBSD:15:amd64");
-        let srv = start(RepoServerConfig::new("127.0.0.1:0".parse().expect("a"), root, "127.0.0.1".parse().expect("ip"))).await.expect("start");
-        let r = raw(srv.local_addr, "GET /pkgcache/link HTTP/1.1\r\n\r\n").await.expect("raw");
+        let srv = start(RepoServerConfig::new(
+            "127.0.0.1:0".parse().expect("a"),
+            root,
+            "127.0.0.1".parse().expect("ip"),
+        ))
+        .await
+        .expect("start");
+        let r = raw(srv.local_addr, "GET /pkgcache/link HTTP/1.1\r\n\r\n")
+            .await
+            .expect("raw");
         assert!(r.starts_with(b"HTTP/1.1 404"));
         srv.stop().await;
     }
@@ -385,10 +491,21 @@ mod tests {
     #[tokio::test]
     async fn foreign_peers_and_excess_connections_are_dropped() {
         let dir = tree();
-        let mut cfg = RepoServerConfig::new("127.0.0.1:0".parse().expect("a"), dir.path().to_owned(), "10.255.253.2".parse().expect("ip"));
+        let mut cfg = RepoServerConfig::new(
+            "127.0.0.1:0".parse().expect("a"),
+            dir.path().to_owned(),
+            "10.255.253.2".parse().expect("ip"),
+        );
         let srv = start(cfg.clone()).await.expect("start");
-        let r = raw(srv.local_addr, "GET /pkgcache/FreeBSD:15:amd64/26.7/latest/meta.conf HTTP/1.1\r\n\r\n").await;
-        assert!(r.map(|b| b.is_empty()).unwrap_or(true), "foreign peer must get nothing");
+        let r = raw(
+            srv.local_addr,
+            "GET /pkgcache/FreeBSD:15:amd64/26.7/latest/meta.conf HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r.map(|b| b.is_empty()).unwrap_or(true),
+            "foreign peer must get nothing"
+        );
         let stats = srv.stop().await;
         assert_eq!((stats.rejected, stats.files), (1, 0));
 
@@ -399,7 +516,11 @@ mod tests {
         let mut hold = TcpStream::connect(srv.local_addr).await.expect("hold");
         hold.write_all(b"GET /pkg").await.expect("partial");
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let r = raw(srv.local_addr, "GET /pkgcache/FreeBSD:15:amd64/26.7/latest/meta.conf HTTP/1.1\r\n\r\n").await;
+        let r = raw(
+            srv.local_addr,
+            "GET /pkgcache/FreeBSD:15:amd64/26.7/latest/meta.conf HTTP/1.1\r\n\r\n",
+        )
+        .await;
         assert!(r.map(|b| b.is_empty()).unwrap_or(true));
         assert_eq!(srv.stats().rejected, 1);
         drop(hold);
@@ -409,14 +530,27 @@ mod tests {
     #[tokio::test]
     async fn configuration_errors() {
         let dir = tree();
-        let mut cfg = RepoServerConfig::new("0.0.0.0:0".parse().expect("a"), dir.path().to_owned(), "127.0.0.1".parse().expect("ip"));
-        assert!(matches!(start(cfg.clone()).await, Err(RepoServerError::Wildcard(_))));
+        let mut cfg = RepoServerConfig::new(
+            "0.0.0.0:0".parse().expect("a"),
+            dir.path().to_owned(),
+            "127.0.0.1".parse().expect("ip"),
+        );
+        assert!(matches!(
+            start(cfg.clone()).await,
+            Err(RepoServerError::Wildcard(_))
+        ));
         cfg.bind = "127.0.0.1:0".parse().expect("a");
         cfg.max_connections = 0;
-        assert!(matches!(start(cfg.clone()).await, Err(RepoServerError::Config(_))));
+        assert!(matches!(
+            start(cfg.clone()).await,
+            Err(RepoServerError::Config(_))
+        ));
         cfg.max_connections = 4;
         cfg.root = dir.path().join("missing");
-        assert!(matches!(start(cfg.clone()).await, Err(RepoServerError::Root(_))));
+        assert!(matches!(
+            start(cfg.clone()).await,
+            Err(RepoServerError::Root(_))
+        ));
         cfg.root = dir.path().join("outside-secret");
         assert!(matches!(start(cfg).await, Err(RepoServerError::Root(_))));
     }

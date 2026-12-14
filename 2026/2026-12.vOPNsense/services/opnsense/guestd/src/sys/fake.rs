@@ -6,7 +6,8 @@
 //! scripted [`FakeIcapd`].
 
 use super::{
-    Clock, Cmd, CmdOutput, CommandRunner, ControlRequest, ControlResponse, HostOps, IcapdControl, SysError,
+    Clock, Cmd, CmdOutput, CommandRunner, ControlRequest, ControlResponse, HostOps, IcapdControl,
+    SysError,
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -23,6 +24,8 @@ pub enum FakeReply {
     Output(CmdOutput),
     /// Fail with a timeout.
     Timeout,
+    /// Fail to start: the program does not exist (`ENOENT`).
+    NotFound,
 }
 
 type Rule = (Vec<String>, Vec<FakeReply>);
@@ -90,7 +93,10 @@ impl CommandRunner for FakeRunner {
                 if replies.len() > 1 {
                     replies.remove(0)
                 } else {
-                    replies.first().cloned().unwrap_or(FakeReply::Output(CmdOutput::ok("")))
+                    replies
+                        .first()
+                        .cloned()
+                        .unwrap_or(FakeReply::Output(CmdOutput::ok("")))
                 }
             }
         };
@@ -99,6 +105,10 @@ impl CommandRunner for FakeRunner {
             FakeReply::Timeout => Err(SysError::Timeout {
                 program: cmd.program.clone(),
                 secs: cmd.timeout.as_secs(),
+            }),
+            FakeReply::NotFound => Err(SysError::Spawn {
+                program: cmd.program.clone(),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
             }),
         }
     }
@@ -175,10 +185,18 @@ impl HostOps for FakeHost {
     }
 
     fn chown(&self, path: &Path, user: Option<&str>, group: Option<&str>) -> Result<(), SysError> {
-        if let Some(n) = [user, group].into_iter().flatten().find(|n| lock(&self.unknown).iter().any(|u| u == n)) {
+        if let Some(n) = [user, group]
+            .into_iter()
+            .flatten()
+            .find(|n| lock(&self.unknown).iter().any(|u| u == n))
+        {
             return Err(SysError::UnknownPrincipal(n.to_owned()));
         }
-        lock(&self.chowns).push((path.to_path_buf(), user.map(str::to_owned), group.map(str::to_owned)));
+        lock(&self.chowns).push((
+            path.to_path_buf(),
+            user.map(str::to_owned),
+            group.map(str::to_owned),
+        ));
         Ok(())
     }
 }

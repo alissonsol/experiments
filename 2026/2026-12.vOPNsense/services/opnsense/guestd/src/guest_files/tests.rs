@@ -15,7 +15,10 @@ const CC: &str = "/usr/local/sbin/configctl";
 const PAYLOAD_YAML: &str = "%YAML 1.1\n---\naf-packet:\n  - interface: tap0\noutputs:\n  - eve-log:\n      filetype: unix_stream\n      filename: /var/run/vopnsense/payload-eve.sock\nstream:\n  reassembly:\n    depth: 0\napp-layer:\n  protocols:\n    http:\n      libhtp:\n        default-config:\n          request-body-limit: 0\n          response-body-limit: 0\n";
 
 fn req(files: Vec<GuestFileWrite>) -> GuestFileWriteRequest {
-    GuestFileWriteRequest { files, reloads: vec![] }
+    GuestFileWriteRequest {
+        files,
+        reloads: vec![],
+    }
 }
 
 fn file(e: &TestEnv, t: GuestFileTarget) -> PathBuf {
@@ -27,12 +30,17 @@ fn read(e: &TestEnv, t: GuestFileTarget) -> Option<String> {
 }
 
 fn mode(e: &TestEnv, t: GuestFileTarget) -> u32 {
-    std::fs::metadata(file(e, t)).expect("meta").permissions().mode() & 0o777
+    std::fs::metadata(file(e, t))
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777
 }
 
 fn squid_ok(e: &TestEnv) {
     e.runner.on(&[SQUID, "-k", "parse"], CmdOutput::ok(""));
-    e.runner.on(&[SQUID, "-k", "reconfigure"], CmdOutput::ok(""));
+    e.runner
+        .on(&[SQUID, "-k", "reconfigure"], CmdOutput::ok(""));
 }
 
 #[tokio::test]
@@ -41,21 +49,44 @@ async fn squid_files_are_written_verified_and_reconfigured_once() {
     squid_ok(&e);
     let cache = GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, "cache_mem 256 MB\n");
     let signed = GuestFileWrite::new(GuestFileTarget::SquidSignedUrlList, "X-Amz-Signature=\n");
-    let r = e.g.files.write(&req(vec![cache.clone(), signed.clone()])).await.expect("write");
+    let r =
+        e.g.files
+            .write(&req(vec![cache.clone(), signed.clone()]))
+            .await
+            .expect("write");
     assert!(r.applied && !r.rolled_back, "{r:?}");
-    assert_eq!(r.files.iter().map(|f| f.changed).collect::<Vec<_>>(), vec![true, true]);
+    assert_eq!(
+        r.files.iter().map(|f| f.changed).collect::<Vec<_>>(),
+        vec![true, true]
+    );
     assert_eq!(r.files[0].sha256, cache.sha256);
     assert_eq!(r.reloads.len(), 1, "one squid reconfigure for both files");
     assert_eq!(r.reloads[0].action, "squid -k reconfigure");
-    assert_eq!(read(&e, GuestFileTarget::SquidCacheInclude).as_deref(), Some("cache_mem 256 MB\n"));
+    assert_eq!(
+        read(&e, GuestFileTarget::SquidCacheInclude).as_deref(),
+        Some("cache_mem 256 MB\n")
+    );
     assert_eq!(mode(&e, GuestFileTarget::SquidCacheInclude), 0o644);
-    assert!(file(&e, GuestFileTarget::SquidCacheInclude).starts_with(e.dir.path().join("files/usr/local/etc/squid")));
+    assert!(
+        file(&e, GuestFileTarget::SquidCacheInclude)
+            .starts_with(e.dir.path().join("files/usr/local/etc/squid"))
+    );
     let lines = e.runner.call_lines();
-    assert_eq!(lines, vec![format!("{SQUID} -k parse"), format!("{SQUID} -k reconfigure")]);
+    assert_eq!(
+        lines,
+        vec![
+            format!("{SQUID} -k parse"),
+            format!("{SQUID} -k reconfigure")
+        ]
+    );
 
     // Same content and mode again: nothing written, nothing reloaded.
     e.runner.clear_calls();
-    let r = e.g.files.write(&req(vec![cache.clone()])).await.expect("again");
+    let r =
+        e.g.files
+            .write(&req(vec![cache.clone()]))
+            .await
+            .expect("again");
     assert!(r.applied && !r.files[0].changed && r.reloads.is_empty());
     assert!(e.runner.calls().is_empty());
 
@@ -73,41 +104,97 @@ async fn squid_parse_error_restores_previous_files() {
     squid_ok(&e);
     let old = GuestFileWrite::new(GuestFileTarget::SquidVopInclude, "# old\n");
     e.g.files.write(&req(vec![old])).await.expect("seed");
-    e.runner.on(&[SQUID, "-k", "parse"], CmdOutput { status: Some(0), stdout: String::new(), stderr: "2026/12/14| ERROR: unknown directive\n".into() });
+    e.runner.on(
+        &[SQUID, "-k", "parse"],
+        CmdOutput {
+            status: Some(0),
+            stdout: String::new(),
+            stderr: "2026/12/14| ERROR: unknown directive\n".into(),
+        },
+    );
     e.runner.clear_calls();
     let new_vop = GuestFileWrite::new(GuestFileTarget::SquidVopInclude, "bogus directive\n");
     let new_sni = GuestFileWrite::new(GuestFileTarget::SquidNoInspectSni, ".bank.example\n");
-    let r = e.g.files.write(&req(vec![new_vop, new_sni])).await.expect("result");
+    let r =
+        e.g.files
+            .write(&req(vec![new_vop, new_sni]))
+            .await
+            .expect("result");
     assert!(!r.applied && r.rolled_back, "{r:?}");
-    assert!(!r.reloads[0].ok && r.reloads[0].detail.contains("unknown directive"), "{:?}", r.reloads);
-    assert_eq!(read(&e, GuestFileTarget::SquidVopInclude).as_deref(), Some("# old\n"), "previous content restored");
-    assert_eq!(read(&e, GuestFileTarget::SquidNoInspectSni), None, "a new file is removed again");
+    assert!(
+        !r.reloads[0].ok && r.reloads[0].detail.contains("unknown directive"),
+        "{:?}",
+        r.reloads
+    );
+    assert_eq!(
+        read(&e, GuestFileTarget::SquidVopInclude).as_deref(),
+        Some("# old\n"),
+        "previous content restored"
+    );
+    assert_eq!(
+        read(&e, GuestFileTarget::SquidNoInspectSni),
+        None,
+        "a new file is removed again"
+    );
     // The reload ran again after the restore.
-    assert_eq!(e.runner.call_lines().iter().filter(|l| l.ends_with("-k parse")).count(), 2);
+    assert_eq!(
+        e.runner
+            .call_lines()
+            .iter()
+            .filter(|l| l.ends_with("-k parse"))
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]
 async fn squid_states() {
     let e = env();
     let n = std::sync::atomic::AtomicU32::new(0);
-    let f = || req(vec![GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, format!("# {}\n", n.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))]);
+    let f = || {
+        req(vec![GuestFileWrite::new(
+            GuestFileTarget::SquidCacheInclude,
+            format!(
+                "# {}\n",
+                n.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+        )])
+    };
     // Not running: parsed, applied.
     e.runner.on(&[SQUID, "-k", "parse"], CmdOutput::ok(""));
-    e.runner.on(&[SQUID, "-k", "reconfigure"], CmdOutput::failed(1, "squid: ERROR: No running copy"));
+    e.runner.on(
+        &[SQUID, "-k", "reconfigure"],
+        CmdOutput::failed(1, "squid: ERROR: No running copy"),
+    );
     let r = e.g.files.write(&f()).await.expect("w");
-    assert!(r.applied && r.reloads[0].detail.contains("not running"), "{r:?}");
+    assert!(
+        r.applied && r.reloads[0].detail.contains("not running"),
+        "{r:?}"
+    );
     // Reconfigure failing otherwise: rolled back.
-    e.runner.on(&[SQUID, "-k", "reconfigure"], CmdOutput::failed(1, "kill: permission denied"));
+    e.runner.on(
+        &[SQUID, "-k", "reconfigure"],
+        CmdOutput::failed(1, "kill: permission denied"),
+    );
     assert!(e.g.files.write(&f()).await.expect("w").rolled_back);
-    e.runner.on_seq(&[SQUID, "-k", "reconfigure"], vec![FakeReply::Timeout]);
+    e.runner
+        .on_seq(&[SQUID, "-k", "reconfigure"], vec![FakeReply::Timeout]);
     assert!(e.g.files.write(&f()).await.expect("w").rolled_back);
     // Parse exit status alone fails too, and so does a parse timeout.
-    e.runner.on(&[SQUID, "-k", "parse"], CmdOutput::failed(1, ""));
+    e.runner
+        .on(&[SQUID, "-k", "parse"], CmdOutput::failed(1, ""));
     assert!(e.g.files.write(&f()).await.expect("w").rolled_back);
-    e.runner.on_seq(&[SQUID, "-k", "parse"], vec![FakeReply::Timeout]);
+    e.runner
+        .on_seq(&[SQUID, "-k", "parse"], vec![FakeReply::Timeout]);
     let r = e.g.files.write(&f()).await.expect("w");
-    assert!(r.rolled_back && r.reloads[0].detail.contains("timed out"), "{r:?}");
-    assert_eq!(squid_parse_errors("WARNING: x\nFATAL: Bungled\nERROR: y\n ok"), vec!["FATAL: Bungled", "ERROR: y"]);
+    assert!(
+        r.rolled_back && r.reloads[0].detail.contains("timed out"),
+        "{r:?}"
+    );
+    assert_eq!(
+        squid_parse_errors("WARNING: x\nFATAL: Bungled\nERROR: y\n ok"),
+        vec!["FATAL: Bungled", "ERROR: y"]
+    );
 }
 
 #[tokio::test]
@@ -115,7 +202,11 @@ async fn probe_key_is_group_readable_by_icapd_and_reloaded() {
     let e = env();
     let key = GuestFileWrite::new(GuestFileTarget::ProbeKey, format!("{}\n", "ab".repeat(32)));
     // icapd not running: written, its next start reads it.
-    let r = e.g.files.write(&req(vec![key.clone()])).await.expect("write");
+    let r =
+        e.g.files
+            .write(&req(vec![key.clone()]))
+            .await
+            .expect("write");
     assert!(r.applied, "{r:?}");
     assert!(r.reloads[0].detail.contains("not running"), "{r:?}");
     assert_eq!(mode(&e, GuestFileTarget::ProbeKey), 0o640);
@@ -124,32 +215,85 @@ async fn probe_key_is_group_readable_by_icapd_and_reloaded() {
     // to the key at its final path (no window for the directory's group).
     let chowns = e.host.chowns();
     assert!(!chowns.iter().any(|c| c.0 == path), "{chowns:?}");
-    let tmp = chowns.iter().find(|c| c.2.as_deref() == Some("vopicap")).expect("chown");
+    let tmp = chowns
+        .iter()
+        .find(|c| c.2.as_deref() == Some("vopicap"))
+        .expect("chown");
     assert_eq!(tmp.0.parent(), path.parent());
-    assert!(tmp.0.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".probe.key.vop-tmp-")), "{tmp:?}");
+    assert!(
+        tmp.0
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".probe.key.vop-tmp-")),
+        "{tmp:?}"
+    );
     assert!(!tmp.0.exists(), "renamed into place");
     // Running icapd accepting the files.
-    e.icapd.reply("POST", ICAPD_RELOAD_PATH, 200, r#"{"ok":true,"errors":[],"policy_version":"p1"}"#);
-    let fp = GuestFileWrite::new(GuestFileTarget::CaFingerprint, format!("{}\n", "cd".repeat(32)));
+    e.icapd.reply(
+        "POST",
+        ICAPD_RELOAD_PATH,
+        200,
+        r#"{"ok":true,"errors":[],"policy_version":"p1"}"#,
+    );
+    let fp = GuestFileWrite::new(
+        GuestFileTarget::CaFingerprint,
+        format!("{}\n", "cd".repeat(32)),
+    );
     let r = e.g.files.write(&req(vec![fp])).await.expect("fp");
-    assert!(r.applied && r.reloads[0].detail == "vop-icapd reloaded", "{r:?}");
+    assert!(
+        r.applied && r.reloads[0].detail == "vop-icapd reloaded",
+        "{r:?}"
+    );
     let call = e.icapd.calls().into_iter().last().expect("call");
-    assert_eq!((call.method.as_str(), call.path.as_str()), ("POST", "/v1/reload"));
+    assert_eq!(
+        (call.method.as_str(), call.path.as_str()),
+        ("POST", "/v1/reload")
+    );
     // icapd rejecting the drop policy: rolled back.
-    e.icapd.reply("POST", ICAPD_RELOAD_PATH, 200, r#"{"ok":false,"errors":["malformed drop policy"]}"#);
-    let policy = GuestFileWrite::new(GuestFileTarget::IcapdDropPolicy, r#"{"version":"p2","drop":"nope"}"#);
-    let r = e.g.files.write(&req(vec![policy.clone()])).await.expect("policy");
-    assert!(r.rolled_back && r.reloads[0].detail.contains("malformed drop policy"), "{r:?}");
+    e.icapd.reply(
+        "POST",
+        ICAPD_RELOAD_PATH,
+        200,
+        r#"{"ok":false,"errors":["malformed drop policy"]}"#,
+    );
+    let policy = GuestFileWrite::new(
+        GuestFileTarget::IcapdDropPolicy,
+        r#"{"version":"p2","drop":"nope"}"#,
+    );
+    let r =
+        e.g.files
+            .write(&req(vec![policy.clone()]))
+            .await
+            .expect("policy");
+    assert!(
+        r.rolled_back && r.reloads[0].detail.contains("malformed drop policy"),
+        "{r:?}"
+    );
     assert_eq!(read(&e, GuestFileTarget::IcapdDropPolicy), None);
     for (status, body) in [(500, "boom"), (200, "not json")] {
         e.icapd.reply("POST", ICAPD_RELOAD_PATH, status, body);
-        assert!(e.g.files.write(&req(vec![policy.clone()])).await.expect("w").rolled_back, "{status} {body}");
+        assert!(
+            e.g.files
+                .write(&req(vec![policy.clone()]))
+                .await
+                .expect("w")
+                .rolled_back,
+            "{status} {body}"
+        );
     }
     // icapd accepted the connection, then reset while validating: that is a
     // failed reload (rolled back), not "not running".
-    e.icapd.fail_after_connect("POST", ICAPD_RELOAD_PATH, "connection reset by peer");
-    let r = e.g.files.write(&req(vec![policy.clone()])).await.expect("reset");
-    assert!(!r.applied && r.rolled_back && r.reloads[0].detail.contains("connection reset"), "{r:?}");
+    e.icapd
+        .fail_after_connect("POST", ICAPD_RELOAD_PATH, "connection reset by peer");
+    let r =
+        e.g.files
+            .write(&req(vec![policy.clone()]))
+            .await
+            .expect("reset");
+    assert!(
+        !r.applied && r.rolled_back && r.reloads[0].detail.contains("connection reset"),
+        "{r:?}"
+    );
     assert_eq!(read(&e, GuestFileTarget::IcapdDropPolicy), None);
 }
 
@@ -168,19 +312,38 @@ async fn probe_key_without_group_read_is_refused() {
 #[tokio::test]
 async fn probe_key_rollback_regroups_before_rename() {
     let e = env();
-    e.icapd.reply("POST", ICAPD_RELOAD_PATH, 200, r#"{"ok":true}"#);
+    e.icapd
+        .reply("POST", ICAPD_RELOAD_PATH, 200, r#"{"ok":true}"#);
     let old = GuestFileWrite::new(GuestFileTarget::ProbeKey, "ab".repeat(32));
-    assert!(e.g.files.write(&req(vec![old])).await.expect("seed").applied);
-    e.icapd.reply("POST", ICAPD_RELOAD_PATH, 200, r#"{"ok":false,"errors":["bad key"]}"#);
+    assert!(
+        e.g.files
+            .write(&req(vec![old]))
+            .await
+            .expect("seed")
+            .applied
+    );
+    e.icapd.reply(
+        "POST",
+        ICAPD_RELOAD_PATH,
+        200,
+        r#"{"ok":false,"errors":["bad key"]}"#,
+    );
     let new = GuestFileWrite::new(GuestFileTarget::ProbeKey, "cd".repeat(32));
     let r = e.g.files.write(&req(vec![new])).await.expect("w");
     assert!(r.rolled_back, "{r:?}");
-    assert_eq!(read(&e, GuestFileTarget::ProbeKey).as_deref(), Some("ab".repeat(32).as_str()));
+    assert_eq!(
+        read(&e, GuestFileTarget::ProbeKey).as_deref(),
+        Some("ab".repeat(32).as_str())
+    );
     assert_eq!(mode(&e, GuestFileTarget::ProbeKey), 0o640);
     let path = file(&e, GuestFileTarget::ProbeKey);
     let chowns = e.host.chowns();
     assert_eq!(chowns.len(), 3, "seed, new, restore: {chowns:?}");
-    assert!(chowns.iter().all(|c| c.0 != path && c.2.as_deref() == Some("vopicap")));
+    assert!(
+        chowns
+            .iter()
+            .all(|c| c.0 != path && c.2.as_deref() == Some("vopicap"))
+    );
 }
 
 #[tokio::test]
@@ -188,51 +351,127 @@ async fn probe_key_without_icapd_group_is_refused_and_undone() {
     let e = env();
     e.host.forget_principal("vopicap");
     let key = GuestFileWrite::new(GuestFileTarget::ProbeKey, "ab".repeat(32));
-    let err = e.g.files.write(&req(vec![key])).await.expect_err("no group");
+    let err =
+        e.g.files
+            .write(&req(vec![key]))
+            .await
+            .expect_err("no group");
     assert!(err.to_string().contains("vopicap"), "{err}");
-    assert_eq!(read(&e, GuestFileTarget::ProbeKey), None, "the unreadable key is removed again");
+    assert_eq!(
+        read(&e, GuestFileTarget::ProbeKey),
+        None,
+        "the unreadable key is removed again"
+    );
 }
 
 #[tokio::test]
 async fn payload_suricata_files() {
     let e = env();
     // Invalid configuration: refused before anything is written.
-    let bad = GuestFileWrite::new(GuestFileTarget::PayloadSuricataYaml, "%YAML 1.1\ninterface: em0\n");
+    let bad = GuestFileWrite::new(
+        GuestFileTarget::PayloadSuricataYaml,
+        "%YAML 1.1\ninterface: em0\n",
+    );
     let err = e.g.files.write(&req(vec![bad])).await.expect_err("invalid");
     assert!(matches!(err, GuestdError::Contract(_)), "{err}");
     assert!(err.to_string().contains("tap0"), "{err}");
     assert_eq!(read(&e, GuestFileTarget::PayloadSuricataYaml), None);
 
     let yaml = GuestFileWrite::new(GuestFileTarget::PayloadSuricataYaml, PAYLOAD_YAML);
-    let rules = GuestFileWrite::new(GuestFileTarget::PayloadSuricataRules, "alert http any any -> any any (sid:1;)\n");
+    let rules = GuestFileWrite::new(
+        GuestFileTarget::PayloadSuricataRules,
+        "alert http any any -> any any (sid:1;)\n",
+    );
     // Not enabled: written, no restart.
-    e.runner.on(&[SERVICE, "vop_payload_suricata", "enabled"], CmdOutput::failed(1, ""));
-    let r = e.g.files.write(&req(vec![yaml.clone(), rules.clone()])).await.expect("disabled");
-    assert!(r.applied && r.reloads.len() == 1 && r.reloads[0].detail.contains("not enabled"), "{r:?}");
-    assert_eq!(e.g.files.path_of(GuestFileTarget::PayloadSuricataYaml), e.g.cfg.paths.files_root.join("usr/local/vopnsense/etc/suricata-payload.yaml"));
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "enabled"],
+        CmdOutput::failed(1, ""),
+    );
+    let r =
+        e.g.files
+            .write(&req(vec![yaml.clone(), rules.clone()]))
+            .await
+            .expect("disabled");
+    assert!(
+        r.applied && r.reloads.len() == 1 && r.reloads[0].detail.contains("not enabled"),
+        "{r:?}"
+    );
+    assert_eq!(
+        e.g.files.path_of(GuestFileTarget::PayloadSuricataYaml),
+        e.g.cfg
+            .paths
+            .files_root
+            .join("usr/local/vopnsense/etc/suricata-payload.yaml")
+    );
 
     // Enabled: configtest, restart, status.
-    e.runner.on(&[SERVICE, "vop_payload_suricata"], CmdOutput::ok(""));
+    e.runner
+        .on(&[SERVICE, "vop_payload_suricata"], CmdOutput::ok(""));
     e.runner.clear_calls();
-    let threshold = GuestFileWrite::new(GuestFileTarget::PayloadSuricataThreshold, "suppress gen_id 1, sig_id 2\n");
-    let r = e.g.files.write(&req(vec![threshold])).await.expect("enabled");
+    let threshold = GuestFileWrite::new(
+        GuestFileTarget::PayloadSuricataThreshold,
+        "suppress gen_id 1, sig_id 2\n",
+    );
+    let r =
+        e.g.files
+            .write(&req(vec![threshold]))
+            .await
+            .expect("enabled");
     assert!(r.applied, "{r:?}");
     assert_eq!(r.reloads[0].action, "service vop_payload_suricata restart");
     let verbs: Vec<String> = e.runner.calls().iter().map(|c| c.args[1].clone()).collect();
     assert_eq!(verbs, ["enabled", "configtest", "restart", "status"]);
 
     // configtest failing: rolled back, restarted again with the old files.
-    e.runner.on(&[SERVICE, "vop_payload_suricata", "configtest"], CmdOutput::failed(1, "rule parse error"));
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "configtest"],
+        CmdOutput::failed(1, "rule parse error"),
+    );
     let new_rules = GuestFileWrite::new(GuestFileTarget::PayloadSuricataRules, "garbage\n");
-    let r = e.g.files.write(&req(vec![new_rules])).await.expect("bad rules");
-    assert!(r.rolled_back && r.reloads[0].detail.contains("rule parse error"), "{r:?}");
-    assert_eq!(read(&e, GuestFileTarget::PayloadSuricataRules).as_deref(), Some("alert http any any -> any any (sid:1;)\n"));
-    e.runner.on_seq(&[SERVICE, "vop_payload_suricata", "enabled"], vec![FakeReply::Timeout]);
-    let r = e.g.files.write(&req(vec![GuestFileWrite::new(GuestFileTarget::PayloadSuricataRules, "x\n")])).await.expect("t");
+    let r =
+        e.g.files
+            .write(&req(vec![new_rules]))
+            .await
+            .expect("bad rules");
+    assert!(
+        r.rolled_back && r.reloads[0].detail.contains("rule parse error"),
+        "{r:?}"
+    );
+    assert_eq!(
+        read(&e, GuestFileTarget::PayloadSuricataRules).as_deref(),
+        Some("alert http any any -> any any (sid:1;)\n")
+    );
+    e.runner.on_seq(
+        &[SERVICE, "vop_payload_suricata", "enabled"],
+        vec![FakeReply::Timeout],
+    );
+    let r =
+        e.g.files
+            .write(&req(vec![GuestFileWrite::new(
+                GuestFileTarget::PayloadSuricataRules,
+                "x\n",
+            )]))
+            .await
+            .expect("t");
     assert!(r.rolled_back, "{r:?}");
-    e.runner.on(&[SERVICE, "vop_payload_suricata", "enabled"], CmdOutput::ok(""));
-    e.runner.on_seq(&[SERVICE, "vop_payload_suricata", "configtest"], vec![FakeReply::Timeout]);
-    assert!(e.g.files.write(&req(vec![GuestFileWrite::new(GuestFileTarget::PayloadSuricataRules, "y\n")])).await.expect("t").rolled_back);
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "enabled"],
+        CmdOutput::ok(""),
+    );
+    e.runner.on_seq(
+        &[SERVICE, "vop_payload_suricata", "configtest"],
+        vec![FakeReply::Timeout],
+    );
+    assert!(
+        e.g.files
+            .write(&req(vec![GuestFileWrite::new(
+                GuestFileTarget::PayloadSuricataRules,
+                "y\n"
+            )]))
+            .await
+            .expect("t")
+            .rolled_back
+    );
 }
 
 #[tokio::test]
@@ -241,45 +480,90 @@ async fn icapd_config_restarts_icapd() {
     e.runner.on(&[SERVICE, "vop_icapd"], CmdOutput::ok(""));
     let cfg = GuestFileWrite::new(GuestFileTarget::IcapdConfig, "mode = \"ips\"\n");
     let r = e.g.files.write(&req(vec![cfg])).await.expect("icapd");
-    assert!(r.applied && r.reloads[0].action == "service vop_icapd restart", "{r:?}");
-    e.runner.on(&[SERVICE, "vop_icapd", "status"], CmdOutput::failed(1, "vop_icapd is not running."));
+    assert!(
+        r.applied && r.reloads[0].action == "service vop_icapd restart",
+        "{r:?}"
+    );
+    e.runner.on(
+        &[SERVICE, "vop_icapd", "status"],
+        CmdOutput::failed(1, "vop_icapd is not running."),
+    );
     let cfg = GuestFileWrite::new(GuestFileTarget::IcapdConfig, "mode = \"ids\"\n");
     let r = e.g.files.write(&req(vec![cfg])).await.expect("icapd");
-    assert!(r.rolled_back && r.reloads[0].detail.contains("not running"), "{r:?}");
-    assert_eq!(read(&e, GuestFileTarget::IcapdConfig).as_deref(), Some("mode = \"ips\"\n"));
+    assert!(
+        r.rolled_back && r.reloads[0].detail.contains("not running"),
+        "{r:?}"
+    );
+    assert_eq!(
+        read(&e, GuestFileTarget::IcapdConfig).as_deref(),
+        Some("mode = \"ips\"\n")
+    );
 }
 
 #[tokio::test]
 async fn configd_reloads_are_resolved_before_writing() {
     let e = env();
     // Network Suricata threshold: no ids actions on this release.
-    let thr = GuestFileWrite::new(GuestFileTarget::SuricataThreshold, "suppress gen_id 1, sig_id 9\n");
-    let err = e.g.files.write(&req(vec![thr.clone()])).await.expect_err("refused");
+    let thr = GuestFileWrite::new(
+        GuestFileTarget::SuricataThreshold,
+        "suppress gen_id 1, sig_id 9\n",
+    );
+    let err =
+        e.g.files
+            .write(&req(vec![thr.clone()]))
+            .await
+            .expect_err("refused");
     assert!(matches!(err, GuestdError::ActionRefused(_)), "{err}");
     assert_eq!(read(&e, GuestFileTarget::SuricataThreshold), None);
     // Only restart: used. With reload: preferred.
-    std::fs::write(e.dir.path().join("actions.d/actions_ids.conf"), "[restart]\ntype:script\n").expect("w");
+    std::fs::write(
+        e.dir.path().join("actions.d/actions_ids.conf"),
+        "[restart]\ntype:script\n",
+    )
+    .expect("w");
     e.g.configctl.reload_allowlist().expect("reload");
-    assert_eq!(reload_for(GuestFileTarget::SuricataThreshold, &e.g.configctl).expect("r").label(), "configctl ids restart");
-    std::fs::write(e.dir.path().join("actions.d/actions_ids.conf"), "[restart]\n[reload]\n").expect("w");
+    assert_eq!(
+        reload_for(GuestFileTarget::SuricataThreshold, &e.g.configctl)
+            .expect("r")
+            .label(),
+        "configctl ids restart"
+    );
+    std::fs::write(
+        e.dir.path().join("actions.d/actions_ids.conf"),
+        "[restart]\n[reload]\n",
+    )
+    .expect("w");
     e.g.configctl.reload_allowlist().expect("reload");
     e.runner.on(&[CC, "ids"], CmdOutput::ok("OK"));
     let r = e.g.files.write(&req(vec![thr])).await.expect("ids");
-    assert!(r.applied && r.reloads[0].action == "configctl ids reload", "{r:?}");
+    assert!(
+        r.applied && r.reloads[0].action == "configctl ids reload",
+        "{r:?}"
+    );
 
     // Requested reloads: refused before writing when unknown, rolled back
     // when they fail.
     let unbound = GuestFileWrite::new(GuestFileTarget::UnboundOverrides, "server:\n");
     let mut bad = req(vec![unbound.clone()]);
     bad.reloads = vec![ConfigctlAction::new("nope", "restart", &[])];
-    assert!(matches!(e.g.files.write(&bad).await, Err(GuestdError::ActionRefused(_))));
+    assert!(matches!(
+        e.g.files.write(&bad).await,
+        Err(GuestdError::ActionRefused(_))
+    ));
     assert_eq!(read(&e, GuestFileTarget::UnboundOverrides), None);
-    e.runner.on(&[CC, "unbound", "restart"], CmdOutput::ok("OK"));
-    e.runner.on(&[CC, "filter", "reload"], CmdOutput::failed(1, "Execute error"));
+    e.runner
+        .on(&[CC, "unbound", "restart"], CmdOutput::ok("OK"));
+    e.runner.on(
+        &[CC, "filter", "reload"],
+        CmdOutput::failed(1, "Execute error"),
+    );
     let mut failing = req(vec![unbound.clone()]);
     failing.reloads = vec![ConfigctlAction::new("filter", "reload", &[])];
     let r = e.g.files.write(&failing).await.expect("failing");
-    assert!(r.rolled_back && r.reloads.len() == 2 && !r.reloads[1].ok, "{r:?}");
+    assert!(
+        r.rolled_back && r.reloads.len() == 2 && !r.reloads[1].ok,
+        "{r:?}"
+    );
     assert_eq!(read(&e, GuestFileTarget::UnboundOverrides), None);
     e.runner.on(&[CC, "filter", "reload"], CmdOutput::ok("OK"));
     let r = e.g.files.write(&failing).await.expect("ok");
@@ -291,8 +575,14 @@ async fn contract_validation_and_symlinks() {
     let e = env();
     let mut f = GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, "x\n");
     f.sha256 = "00".repeat(32);
-    assert!(matches!(e.g.files.write(&req(vec![f])).await, Err(GuestdError::Contract(_))));
-    assert!(matches!(e.g.files.write(&req(vec![])).await, Err(GuestdError::Contract(_))));
+    assert!(matches!(
+        e.g.files.write(&req(vec![f])).await,
+        Err(GuestdError::Contract(_))
+    ));
+    assert!(matches!(
+        e.g.files.write(&req(vec![])).await,
+        Err(GuestdError::Contract(_))
+    ));
 
     // A symlink planted at the target is never read and is replaced.
     squid_ok(&e);
@@ -301,16 +591,35 @@ async fn contract_validation_and_symlinks() {
     let target = file(&e, GuestFileTarget::SquidSignedUrlList);
     std::fs::create_dir_all(target.parent().expect("p")).expect("mk");
     std::os::unix::fs::symlink(&secret, &target).expect("link");
-    let r = e.g.files.write(&req(vec![GuestFileWrite::new(GuestFileTarget::SquidSignedUrlList, "sig=\n")])).await.expect("w");
+    let r =
+        e.g.files
+            .write(&req(vec![GuestFileWrite::new(
+                GuestFileTarget::SquidSignedUrlList,
+                "sig=\n",
+            )]))
+            .await
+            .expect("w");
     assert!(r.applied && r.files[0].changed);
-    assert!(!std::fs::symlink_metadata(&target).expect("m").file_type().is_symlink());
+    assert!(
+        !std::fs::symlink_metadata(&target)
+            .expect("m")
+            .file_type()
+            .is_symlink()
+    );
     assert_eq!(std::fs::read_to_string(&secret).expect("r"), "do not copy");
     // A directory in the way fails the write and leaves earlier files
     // restored.
     let dir_target = file(&e, GuestFileTarget::SquidNoInspectSni);
     std::fs::create_dir_all(&dir_target).expect("mk");
     let first = GuestFileWrite::new(GuestFileTarget::SquidVopInclude, "# new\n");
-    let err = e.g.files.write(&req(vec![first, GuestFileWrite::new(GuestFileTarget::SquidNoInspectSni, "a\n")])).await.expect_err("dir");
+    let err =
+        e.g.files
+            .write(&req(vec![
+                first,
+                GuestFileWrite::new(GuestFileTarget::SquidNoInspectSni, "a\n"),
+            ]))
+            .await
+            .expect_err("dir");
     assert!(matches!(err, GuestdError::Io { .. }), "{err}");
     assert_eq!(read(&e, GuestFileTarget::SquidVopInclude), None);
     assert!(format!("{:?}", e.g.files).contains("files_root"));

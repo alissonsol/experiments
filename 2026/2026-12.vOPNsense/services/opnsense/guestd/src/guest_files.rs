@@ -50,8 +50,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use vop_contracts::guest::{
-    ConfigctlAction, GuestContractError, GuestFileTarget, GuestFileWriteRequest, GuestFileWriteResult, GuestFileWritten,
-    ReloadResult,
+    ConfigctlAction, GuestContractError, GuestFileTarget, GuestFileWriteRequest,
+    GuestFileWriteResult, GuestFileWritten, ReloadResult,
 };
 
 /// rc.d name of the payload Suricata instance.
@@ -99,20 +99,34 @@ impl ReloadStep {
 /// The built-in reload of `target`. Actions that depend on configd are
 /// resolved against its allowlist (a missing action is a compatibility
 /// conflict, REQ-005).
-pub fn reload_for(target: GuestFileTarget, configctl: &Configctl) -> Result<ReloadStep, GuestdError> {
+pub fn reload_for(
+    target: GuestFileTarget,
+    configctl: &Configctl,
+) -> Result<ReloadStep, GuestdError> {
     use GuestFileTarget as T;
     let step = match target {
-        T::SquidVopInclude | T::SquidNoInspectSni | T::SquidCacheInclude | T::SquidSignedUrlList => ReloadStep::Squid,
+        T::SquidVopInclude
+        | T::SquidNoInspectSni
+        | T::SquidCacheInclude
+        | T::SquidSignedUrlList => ReloadStep::Squid,
         T::SuricataThreshold => {
-            let verb = if configctl.has("ids", &["reload"]) { "reload" } else { "restart" };
+            let verb = if configctl.has("ids", &["reload"]) {
+                "reload"
+            } else {
+                "restart"
+            };
             ReloadStep::Configctl(ConfigctlAction::new("ids", verb, &[]))
         }
         T::PayloadSuricataThreshold | T::PayloadSuricataYaml | T::PayloadSuricataRules => {
             ReloadStep::RcRestart(RC_PAYLOAD_SURICATA)
         }
-        T::IcapdDropPolicy | T::VerdictVersions | T::ProbeKey | T::CaFingerprint => ReloadStep::IcapdReload,
+        T::IcapdDropPolicy | T::VerdictVersions | T::ProbeKey | T::CaFingerprint => {
+            ReloadStep::IcapdReload
+        }
         T::IcapdConfig => ReloadStep::RcRestart(RC_ICAPD),
-        T::UnboundOverrides => ReloadStep::Configctl(ConfigctlAction::new("unbound", "restart", &[])),
+        T::UnboundOverrides => {
+            ReloadStep::Configctl(ConfigctlAction::new("unbound", "restart", &[]))
+        }
     };
     if let ReloadStep::Configctl(a) = &step {
         configctl.check(a)?;
@@ -166,8 +180,12 @@ fn read_regular(path: &Path) -> Result<Option<Previous>, GuestdError> {
         .open(path)
         .map_err(|e| GuestdError::io(path, e))?;
     let mut content = Vec::new();
-    f.read_to_end(&mut content).map_err(|e| GuestdError::io(path, e))?;
-    Ok(Some(Previous { content, mode: meta.permissions().mode() & 0o777 }))
+    f.read_to_end(&mut content)
+        .map_err(|e| GuestdError::io(path, e))?;
+    Ok(Some(Previous {
+        content,
+        mode: meta.permissions().mode() & 0o777,
+    }))
 }
 
 /// One file changed by the current request.
@@ -189,7 +207,9 @@ pub struct GuestFiles {
 
 impl std::fmt::Debug for GuestFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GuestFiles").field("files_root", &self.cfg.paths.files_root).finish_non_exhaustive()
+        f.debug_struct("GuestFiles")
+            .field("files_root", &self.cfg.paths.files_root)
+            .finish_non_exhaustive()
     }
 }
 
@@ -202,7 +222,14 @@ impl GuestFiles {
         host: Arc<dyn HostOps>,
         icapd: Arc<dyn IcapdControl>,
     ) -> GuestFiles {
-        GuestFiles { cfg, runner, configctl, host, icapd, serial: tokio::sync::Mutex::new(()) }
+        GuestFiles {
+            cfg,
+            runner,
+            configctl,
+            host,
+            icapd,
+            serial: tokio::sync::Mutex::new(()),
+        }
     }
 
     /// Where `target` lives.
@@ -215,21 +242,26 @@ impl GuestFiles {
     fn check_content(req: &GuestFileWriteRequest) -> Result<(), GuestdError> {
         for f in &req.files {
             if group_for(f.target).is_some() && f.mode & 0o040 == 0 {
-                return Err(GuestdError::Contract(GuestContractError::InvalidFileWrite {
-                    target: f.target.as_str().to_owned(),
-                    reason: format!(
-                        "mode {:o} lacks group read; vop-icapd reads this file as group {PROBE_KEY_GROUP} (use 640)",
-                        f.mode
-                    ),
-                }));
+                return Err(GuestdError::Contract(
+                    GuestContractError::InvalidFileWrite {
+                        target: f.target.as_str().to_owned(),
+                        reason: format!(
+                            "mode {:o} lacks group read; vop-icapd reads this file as group {PROBE_KEY_GROUP} (use 640)",
+                            f.mode
+                        ),
+                    },
+                ));
             }
             if f.target == GuestFileTarget::PayloadSuricataYaml {
-                let issues = crate::payload_suricata::validate_config(&String::from_utf8_lossy(&f.content));
+                let issues =
+                    crate::payload_suricata::validate_config(&String::from_utf8_lossy(&f.content));
                 if !issues.is_empty() {
-                    return Err(GuestdError::Contract(GuestContractError::InvalidFileWrite {
-                        target: f.target.as_str().to_owned(),
-                        reason: issues.join("; "),
-                    }));
+                    return Err(GuestdError::Contract(
+                        GuestContractError::InvalidFileWrite {
+                            target: f.target.as_str().to_owned(),
+                            reason: issues.join("; "),
+                        },
+                    ));
                 }
             }
         }
@@ -237,7 +269,10 @@ impl GuestFiles {
     }
 
     /// `POST /v1/files`.
-    pub async fn write(&self, req: &GuestFileWriteRequest) -> Result<GuestFileWriteResult, GuestdError> {
+    pub async fn write(
+        &self,
+        req: &GuestFileWriteRequest,
+    ) -> Result<GuestFileWriteResult, GuestdError> {
         req.validate()?;
         Self::check_content(req)?;
         let mut steps_by_target = Vec::with_capacity(req.files.len());
@@ -256,9 +291,17 @@ impl GuestFiles {
             match self.write_one(f, &path) {
                 Ok((changed, previous)) => {
                     if changed {
-                        written.push(Written { target: f.target, path, previous });
+                        written.push(Written {
+                            target: f.target,
+                            path,
+                            previous,
+                        });
                     }
-                    results.push(GuestFileWritten { target: f.target, sha256: f.sha256.clone(), changed });
+                    results.push(GuestFileWritten {
+                        target: f.target,
+                        sha256: f.sha256.clone(),
+                        changed,
+                    });
                 }
                 Err(e) => {
                     tracing::error!(target = %f.target, error = %e, "guest file write failed; restoring");
@@ -298,7 +341,12 @@ impl GuestFiles {
             }
         }
         if !failed {
-            return Ok(GuestFileWriteResult { applied: true, files: results, reloads, rolled_back: false });
+            return Ok(GuestFileWriteResult {
+                applied: true,
+                files: results,
+                reloads,
+                rolled_back: false,
+            });
         }
         tracing::error!("guest file reload failed; restoring the previous files");
         self.restore(&written);
@@ -314,7 +362,12 @@ impl GuestFiles {
                 tracing::error!(action = %r.action, detail = %r.detail, "reload after restore failed");
             }
         }
-        Ok(GuestFileWriteResult { applied: false, files: results, reloads, rolled_back: true })
+        Ok(GuestFileWriteResult {
+            applied: false,
+            files: results,
+            reloads,
+            rolled_back: true,
+        })
     }
 
     /// Writes one file; returns whether it changed and its previous state.
@@ -343,15 +396,19 @@ impl GuestFiles {
             e
         };
         // Every failure here happens before the rename: `path` is untouched.
-        self.write_with_group(f.target, path, &f.content, f.mode).map_err(|e| match (group, e) {
-            (Some(g), GuestdError::Sys(e)) => {
-                GuestdError::Unavailable(format!("{} not readable by group {g}: {e}", f.target))
-            }
-            (_, e) => e,
-        })?;
+        self.write_with_group(f.target, path, &f.content, f.mode)
+            .map_err(|e| match (group, e) {
+                (Some(g), GuestdError::Sys(e)) => {
+                    GuestdError::Unavailable(format!("{} not readable by group {g}: {e}", f.target))
+                }
+                (_, e) => e,
+            })?;
         let back = read_regular(path).map_err(undo)?;
         if back.as_ref().map(|b| sha256_hex(&b.content)) != Some(f.sha256.clone()) {
-            return Err(undo(GuestdError::Conflict(format!("{}: content changed while it was written", f.target))));
+            return Err(undo(GuestdError::Conflict(format!(
+                "{}: content changed while it was written",
+                f.target
+            ))));
         }
         Ok((true, previous))
     }
@@ -359,10 +416,18 @@ impl GuestFiles {
     /// Atomic write; a target with a group gets it on the `0600` temporary
     /// file before the mode and the rename (no window in which the
     /// directory's inherited group could read a secret).
-    fn write_with_group(&self, target: GuestFileTarget, path: &Path, data: &[u8], mode: u32) -> Result<(), GuestdError> {
+    fn write_with_group(
+        &self,
+        target: GuestFileTarget,
+        path: &Path,
+        data: &[u8],
+        mode: u32,
+    ) -> Result<(), GuestdError> {
         match group_for(target) {
             Some(g) => crate::apply::atomic_write_exact_with(path, data, mode, &|tmp| {
-                self.host.chown(tmp, None, Some(g)).map_err(GuestdError::from)
+                self.host
+                    .chown(tmp, None, Some(g))
+                    .map_err(GuestdError::from)
             }),
             None => crate::apply::atomic_write_exact(path, data, mode),
         }
@@ -388,8 +453,15 @@ impl GuestFiles {
         }
     }
 
-    async fn run(&self, program: &str, args: &[&str], timeout: Duration) -> Result<CmdOutput, SysError> {
-        self.runner.run(&Cmd::new(program, args)?.with_timeout(timeout)).await
+    async fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<CmdOutput, SysError> {
+        self.runner
+            .run(&Cmd::new(program, args)?.with_timeout(timeout))
+            .await
     }
 
     /// Runs one reload step.
@@ -420,9 +492,10 @@ impl GuestFiles {
         }
         match self.run(squid, &["-k", "reconfigure"], SQUID_TIMEOUT).await {
             Ok(o) if o.success() => (true, "parsed and reconfigured".into()),
-            Ok(o) if format!("{}\n{}", o.stdout, o.stderr).contains("No running copy") => {
-                (true, "parsed; squid is not running and reads the files at its next start".into())
-            }
+            Ok(o) if format!("{}\n{}", o.stdout, o.stderr).contains("No running copy") => (
+                true,
+                "parsed; squid is not running and reads the files at its next start".into(),
+            ),
             Ok(o) => (false, format!("squid -k reconfigure: {}", o.detail())),
             Err(e) => (false, format!("squid -k reconfigure: {e}")),
         }
@@ -432,7 +505,12 @@ impl GuestFiles {
         let service = self.cfg.bins.service.as_str();
         match self.run(service, &[name, "enabled"], RC_TIMEOUT).await {
             Ok(o) if o.success() => {}
-            Ok(_) => return (true, format!("{name} is not enabled; the files are read at its next start")),
+            Ok(_) => {
+                return (
+                    true,
+                    format!("{name} is not enabled; the files are read at its next start"),
+                );
+            }
             Err(e) => return (false, format!("service {name} enabled: {e}")),
         }
         for verb in ["configtest", "restart", "status"] {
@@ -455,17 +533,29 @@ impl GuestFiles {
         let resp = match self.icapd.call(req).await {
             Ok(r) => r,
             Err(SysError::NotRunning(e)) => {
-                return (true, format!("vop-icapd is not running ({e}); it reads the files at its next start"));
+                return (
+                    true,
+                    format!("vop-icapd is not running ({e}); it reads the files at its next start"),
+                );
             }
             Err(e) => return (false, format!("vop-icapd reload: {e}")),
         };
         if resp.status != 200 {
-            let body: String = String::from_utf8_lossy(&resp.body).chars().take(200).collect();
-            return (false, format!("vop-icapd reload returned {}: {body}", resp.status));
+            let body: String = String::from_utf8_lossy(&resp.body)
+                .chars()
+                .take(200)
+                .collect();
+            return (
+                false,
+                format!("vop-icapd reload returned {}: {body}", resp.status),
+            );
         }
         match serde_json::from_slice::<IcapdReloadReport>(&resp.body) {
             Ok(r) if r.ok => (true, "vop-icapd reloaded".into()),
-            Ok(r) => (false, format!("vop-icapd rejected the files: {}", r.errors.join("; "))),
+            Ok(r) => (
+                false,
+                format!("vop-icapd rejected the files: {}", r.errors.join("; ")),
+            ),
             Err(e) => (false, format!("vop-icapd reload: malformed answer: {e}")),
         }
     }

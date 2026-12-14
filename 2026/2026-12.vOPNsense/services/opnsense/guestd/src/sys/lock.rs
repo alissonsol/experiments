@@ -26,14 +26,19 @@ pub struct FileLock {
 
 impl FileLock {
     fn io(&self, source: std::io::Error) -> SysError {
-        SysError::Io { path: self.path.display().to_string(), source }
+        SysError::Io {
+            path: self.path.display().to_string(),
+            source,
+        }
     }
 
     /// Reads the whole file through the locked descriptor.
     pub fn read_all(&mut self) -> Result<Vec<u8>, SysError> {
         let mut buf = Vec::new();
         let f: &mut File = &mut self.lock;
-        let r = f.seek(SeekFrom::Start(0)).and_then(|_| f.read_to_end(&mut buf));
+        let r = f
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| f.read_to_end(&mut buf));
         r.map_err(|e| self.io(e))?;
         Ok(buf)
     }
@@ -57,13 +62,22 @@ impl FileLock {
 /// must exist), polling every 50 ms until `timeout`.
 pub fn lock_exclusive(path: &Path, timeout: Duration) -> Result<FileLock, SysError> {
     let start = Instant::now();
-    let mut file = OpenOptions::new().read(true).write(true).open(path).map_err(|source| SysError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|source| SysError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
     loop {
         match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-            Ok(lock) => return Ok(FileLock { lock, path: path.to_path_buf() }),
+            Ok(lock) => {
+                return Ok(FileLock {
+                    lock,
+                    path: path.to_path_buf(),
+                });
+            }
             Err((f, errno)) => {
                 if errno != nix::errno::Errno::EWOULDBLOCK && errno != nix::errno::Errno::EINTR {
                     return Err(SysError::Io {
@@ -99,7 +113,10 @@ mod tests {
         let p = dir.path().join("config.xml");
         std::fs::write(&p, "<opnsense/>").expect("w");
         let l = lock_exclusive(&p, Duration::from_millis(10)).expect("lock");
-        assert!(matches!(lock_exclusive(&p, Duration::from_millis(120)), Err(SysError::LockTimeout(_))));
+        assert!(matches!(
+            lock_exclusive(&p, Duration::from_millis(120)),
+            Err(SysError::LockTimeout(_))
+        ));
         drop(l);
         let mut l = lock_exclusive(&p, Duration::from_millis(10)).expect("relock");
         let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&p).expect("m"));
@@ -108,7 +125,11 @@ mod tests {
         l.rewrite(b"<x/>").expect("shrink");
         assert_eq!(l.read_all().expect("read"), b"<x/>");
         assert_eq!(std::fs::read(&p).expect("r"), b"<x/>");
-        assert_eq!(std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&p).expect("m")), ino, "same inode");
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&p).expect("m")),
+            ino,
+            "same inode"
+        );
         assert!(lock_exclusive(&dir.path().join("missing"), Duration::from_millis(10)).is_err());
     }
 }

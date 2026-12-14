@@ -12,7 +12,9 @@
 //! password if configured) and is returned as a [`Secret`].
 
 use super::xml::El;
-use super::{dhcp, dns, firewall, interfaces, invalid, stable_uuid, system, RenderContext, RenderError};
+use super::{
+    RenderContext, RenderError, dhcp, dns, firewall, interfaces, invalid, stable_uuid, system,
+};
 use base64::Engine;
 use vop_domain::{Secret, UtcTimestamp};
 
@@ -70,26 +72,48 @@ impl std::fmt::Debug for BootstrapIdentity {
 
 /// Checks a crypt-style password hash.
 pub fn validate_hash(field: &str, h: &str) -> Result<(), RenderError> {
-    let charset_ok = h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'$'));
-    let shape_ok = ((h.starts_with("$2y$") || h.starts_with("$2b$")) && h.len() == 60) || (h.starts_with("$6$") && h.len() > 20 && h.len() <= 128);
+    let charset_ok = h
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'$'));
+    let shape_ok = ((h.starts_with("$2y$") || h.starts_with("$2b$")) && h.len() == 60)
+        || (h.starts_with("$6$") && h.len() > 20 && h.len() <= 128);
     if charset_ok && shape_ok {
         Ok(())
     } else {
-        Err(invalid(field, "must be a bcrypt ($2y$/$2b$) or SHA-512 crypt ($6$) hash"))
+        Err(invalid(
+            field,
+            "must be a bcrypt ($2y$/$2b$) or SHA-512 crypt ($6$) hash",
+        ))
     }
 }
 
 fn validate(id: &BootstrapIdentity) -> Result<(), RenderError> {
-    let host_ok = !id.hostname.is_empty() && id.hostname.len() <= 63 && id.hostname.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let host_ok = !id.hostname.is_empty()
+        && id.hostname.len() <= 63
+        && id
+            .hostname
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     if !host_ok {
         return Err(invalid("hostname", "must be 1-63 of [a-z0-9-]"));
     }
-    if id.timezone.is_empty() || !id.timezone.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+')) {
+    if id.timezone.is_empty()
+        || !id
+            .timezone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+    {
         return Err(invalid("timezone", "invalid time zone name"));
     }
     validate_hash("root_password_hash", id.root_password_hash.expose())?;
     validate_hash("api_secret_hash", id.api_secret_hash.expose())?;
-    if id.api_key.is_empty() || id.api_key.len() > 128 || !id.api_key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+    if id.api_key.is_empty()
+        || id.api_key.len() > 128
+        || !id
+            .api_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
         return Err(invalid("api_key", "must be 1-128 base64 characters"));
     }
     if !id.webgui_cert_pem.contains("-----BEGIN CERTIFICATE-----") {
@@ -99,20 +123,31 @@ fn validate(id: &BootstrapIdentity) -> Result<(), RenderError> {
         return Err(invalid("webgui_key_pem", "not a PEM private key"));
     }
     if let Some(m) = &id.pkg_mirror {
-        let ok = url::Url::parse(m).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some() && u.query().is_none())
-            && !m.ends_with('/')
-            && !m.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '&'));
+        let ok = url::Url::parse(m).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https") && u.host().is_some() && u.query().is_none()
+        }) && !m.ends_with('/')
+            && !m.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '&')
+            });
         if !ok {
-            return Err(invalid("pkg_mirror", "must be an http(s) URL without a trailing slash"));
+            return Err(invalid(
+                "pkg_mirror",
+                "must be an http(s) URL without a trailing slash",
+            ));
         }
     }
     Ok(())
 }
 
 /// Renders the complete initial `config.xml`.
-pub fn render_document(ctx: &RenderContext<'_>, id: &BootstrapIdentity) -> Result<Secret<String>, RenderError> {
+pub fn render_document(
+    ctx: &RenderContext<'_>,
+    id: &BootstrapIdentity,
+) -> Result<Secret<String>, RenderError> {
     validate(id)?;
-    ctx.rules.validate().map_err(|e| invalid("firewall", e.to_string()))?;
+    ctx.rules
+        .validate()
+        .map_err(|e| invalid("firewall", e.to_string()))?;
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
     let ifs = interfaces::render(ctx)?;
     let dhcp_sections = dhcp::render(ctx)?;
@@ -120,7 +155,10 @@ pub fn render_document(ctx: &RenderContext<'_>, id: &BootstrapIdentity) -> Resul
     let fw = firewall::render(ctx)?;
 
     let sysctl = El::new("sysctl").children(TUNABLES.iter().map(|(k, v)| {
-        El::new("item").text("tunable", *k).text("value", *v).text("descr", "vop: netmap/Suricata on virtio")
+        El::new("item")
+            .text("tunable", *k)
+            .text("value", *v)
+            .text("descr", "vop: netmap/Suricata on virtio")
     }));
     let mut vop_user = El::new("user")
         .text("name", "vopnsense")
@@ -134,7 +172,11 @@ pub fn render_document(ctx: &RenderContext<'_>, id: &BootstrapIdentity) -> Resul
         vop_user = vop_user.text("priv", p);
     }
     vop_user = vop_user.child(
-        El::new("apikeys").child(El::new("item").text("key", id.api_key.as_str()).text("secret", id.api_secret_hash.expose().as_str())),
+        El::new("apikeys").child(
+            El::new("item")
+                .text("key", id.api_key.as_str())
+                .text("secret", id.api_secret_hash.expose().as_str()),
+        ),
     );
     let mut firmware = El::new("firmware").attr("version", "1.0.1");
     firmware = match &id.pkg_mirror {
@@ -146,11 +188,18 @@ pub fn render_document(ctx: &RenderContext<'_>, id: &BootstrapIdentity) -> Resul
         .text("hostname", id.hostname.as_str())
         .text("domain", ctx.cfg.dns.local_domain.as_str())
         .text("timezone", id.timezone.as_str())
-        .text("timeservers", "0.opnsense.pool.ntp.org 1.opnsense.pool.ntp.org")
+        .text(
+            "timeservers",
+            "0.opnsense.pool.ntp.org 1.opnsense.pool.ntp.org",
+        )
         .text("dnsallowoverride", "0")
         .text("disablenatreflection", "yes")
         .text("primaryconsole", "serial")
         .text("serialspeed", "115200")
+        // Password-protect the console menu: the serial console then
+        // always starts at `login:` (root + the stored password), never at
+        // an unauthenticated root menu (live 26.7 VM finding).
+        .text("disableconsolemenu", "1")
         .child(
             El::new("group")
                 .text("name", "admins")
@@ -177,7 +226,10 @@ pub fn render_document(ctx: &RenderContext<'_>, id: &BootstrapIdentity) -> Resul
         .child(system::ssh())
         .child(firmware);
 
-    let mut root = El::new("opnsense").text("theme", "opnsense").child(sysctl).child(system);
+    let mut root = El::new("opnsense")
+        .text("theme", "opnsense")
+        .child(sysctl)
+        .child(system);
     let mut ifaces = El::new("interfaces");
     for (_, el) in &ifs.interfaces {
         ifaces = ifaces.child(el.clone());
@@ -216,7 +268,10 @@ pub fn render_document(ctx: &RenderContext<'_>, id: &BootstrapIdentity) -> Resul
             .text("time", (id.created_at.as_millis() / 1000).to_string())
             .text("description", "vOPNsense initial configuration"),
     );
-    Ok(Secret::new(format!("<?xml version=\"1.0\"?>\n{}", root.render())))
+    Ok(Secret::new(format!(
+        "<?xml version=\"1.0\"?>\n{}",
+        root.render()
+    )))
 }
 
 #[cfg(test)]
@@ -232,8 +287,11 @@ pub(crate) mod tests {
             root_password_hash: Secret::new(format!("$2y$11${}", "a".repeat(53))),
             api_key: "AbCdEf0123456789+/=".into(),
             api_secret_hash: Secret::new(format!("$6$salt${}", "b".repeat(86))),
-            webgui_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into(),
-            webgui_key_pem: Secret::new("-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n".into()),
+            webgui_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+                .into(),
+            webgui_key_pem: Secret::new(
+                "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n".into(),
+            ),
             pkg_mirror: Some("http://10.255.253.1:8444/pkgcache".into()),
             created_at: UtcTimestamp(1_765_600_000_000),
         }
@@ -246,15 +304,54 @@ pub(crate) mod tests {
         golden("config_full.xml", doc.expose());
         let d = parse(doc.expose(), false).expect("well-formed");
         assert_eq!(d.name, "opnsense");
-        for p in ["system/webgui", "system/ssh", "interfaces/wan", "interfaces/opt1", "interfaces/opt3", "vlans", "dnsmasq", "filter", "nat/outbound", "OPNsense/Firewall/Alias", "OPNsense/unboundplus", "cert", "gateways", "sysctl"] {
+        for p in [
+            "system/webgui",
+            "system/ssh",
+            "interfaces/wan",
+            "interfaces/opt1",
+            "interfaces/opt3",
+            "vlans",
+            "dnsmasq",
+            "filter",
+            "nat/outbound",
+            "OPNsense/Firewall/Alias",
+            "OPNsense/unboundplus",
+            "cert",
+            "gateways",
+            "sysctl",
+        ] {
             assert!(d.path(p).is_some(), "missing {p}");
         }
-        let users: Vec<_> = d.path("system").expect("s").all("user").map(|u| u.text_at("name").unwrap_or_default().to_owned()).collect();
+        let users: Vec<_> = d
+            .path("system")
+            .expect("s")
+            .all("user")
+            .map(|u| u.text_at("name").unwrap_or_default().to_owned())
+            .collect();
         assert_eq!(users, vec!["root", "vopnsense"]);
-        let root = d.path("system").expect("s").all("user").next().expect("root");
-        assert!(root.text_at("password").is_some_and(|p| p.starts_with("$2y$")));
-        assert!(!doc.expose().contains("opnsense</password>"), "default password never written");
-        assert_eq!(d.text_at("system/firmware/mirror"), Some("http://10.255.253.1:8444/pkgcache"));
+        assert_eq!(
+            d.text_at("system/disableconsolemenu"),
+            Some("1"),
+            "console menu is password-protected"
+        );
+        let root = d
+            .path("system")
+            .expect("s")
+            .all("user")
+            .next()
+            .expect("root");
+        assert!(
+            root.text_at("password")
+                .is_some_and(|p| p.starts_with("$2y$"))
+        );
+        assert!(
+            !doc.expose().contains("opnsense</password>"),
+            "default password never written"
+        );
+        assert_eq!(
+            d.text_at("system/firmware/mirror"),
+            Some("http://10.255.253.1:8444/pkgcache")
+        );
         assert_eq!(d.path("nat").expect("nat").all("rule").count(), 2);
         assert!(d.path("system/ssh/enabled").is_none());
         assert_eq!(d.text_at("system/webgui/interfaces"), Some("opt1"));
@@ -267,10 +364,18 @@ pub(crate) mod tests {
         let caps = crate::compat::lookup("24.7").expect("24.7");
         let mut id = identity();
         id.pkg_mirror = None;
-        let ctx = RenderContext { caps, dhcp: crate::compat::DhcpBackend::Kea, ..f.ctx() };
+        let ctx = RenderContext {
+            caps,
+            dhcp: crate::compat::DhcpBackend::Kea,
+            ..f.ctx()
+        };
         let doc = render_document(&ctx, &id).expect("doc");
         let d = parse(doc.expose(), false).expect("parse");
-        assert!(d.path("OPNsense/unboundplus").is_some() && d.path("OPNsense/Kea/dhcp4").is_some() && d.path("dhcpdv6").is_some());
+        assert!(
+            d.path("OPNsense/unboundplus").is_some()
+                && d.path("OPNsense/Kea/dhcp4").is_some()
+                && d.path("dhcpdv6").is_some()
+        );
         assert_eq!(d.text_at("system/firmware/mirror"), Some(""));
     }
 
@@ -301,6 +406,15 @@ pub(crate) mod tests {
         render_document(&ctx, &id).expect("sha512 accepted");
         let mut rules = f.rules.clone();
         rules.aliases[0].name = "bad".into();
-        assert!(render_document(&RenderContext { rules: &rules, ..ctx }, &identity()).is_err());
+        assert!(
+            render_document(
+                &RenderContext {
+                    rules: &rules,
+                    ..ctx
+                },
+                &identity()
+            )
+            .is_err()
+        );
     }
 }

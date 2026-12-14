@@ -8,8 +8,8 @@ use crate::domain_xml::{CONSOLE_SOCKET, LinkState, parse_domain_xml};
 use crate::error::{VirtError, VirtResult};
 use crate::events::{EventStream, spawn_line_parser};
 use crate::hypervisor::{
-    ConfirmableAction, DomainState, DomainSummary, Hypervisor, OperatorConfirmation, ShutdownOutcome,
-    StopAuthorization,
+    ConfirmableAction, DomainState, DomainSummary, Hypervisor, OperatorConfirmation,
+    ShutdownOutcome, StopAuthorization,
 };
 use crate::stats::{DomStats, parse_domstats};
 use crate::virsh_cli::{self as cli, DomInfo, NetworkInfo, VIRSH};
@@ -78,21 +78,34 @@ impl Hypervisor for VirshHypervisor {
         self.exec(spec, &uuid.to_string()).await.map(|_| ())
     }
 
-    async fn undefine_domain(&self, uuid: Uuid, confirmation: &OperatorConfirmation) -> VirtResult<()> {
+    async fn undefine_domain(
+        &self,
+        uuid: Uuid,
+        confirmation: &OperatorConfirmation,
+    ) -> VirtResult<()> {
         confirmation.require(ConfirmableAction::Undefine)?;
         tracing::warn!(%uuid, actor = confirmation.actor(), "undefining domain on operator request");
-        self.exec(cli::undefine(uuid), &uuid.to_string()).await.map(|_| ())
+        self.exec(cli::undefine(uuid), &uuid.to_string())
+            .await
+            .map(|_| ())
     }
 
     async fn start(&self, uuid: Uuid) -> VirtResult<()> {
-        self.exec(cli::start(uuid), &uuid.to_string()).await.map(|_| ())
+        self.exec(cli::start(uuid), &uuid.to_string())
+            .await
+            .map(|_| ())
     }
 
-    async fn shutdown_graceful(&self, uuid: Uuid, timeout: Duration) -> VirtResult<ShutdownOutcome> {
+    async fn shutdown_graceful(
+        &self,
+        uuid: Uuid,
+        timeout: Duration,
+    ) -> VirtResult<ShutdownOutcome> {
         if !self.domain_state(uuid).await?.is_active() {
             return Ok(ShutdownOutcome::AlreadyStopped);
         }
-        self.exec(cli::shutdown_acpi(uuid), &uuid.to_string()).await?;
+        self.exec(cli::shutdown_acpi(uuid), &uuid.to_string())
+            .await?;
         let deadline = Instant::now() + timeout;
         loop {
             if !self.domain_state(uuid).await?.is_active() {
@@ -115,7 +128,9 @@ impl Hypervisor for VirshHypervisor {
                 tracing::warn!(%uuid, attempt, "forced stop by automatic recovery");
             }
         }
-        self.exec(cli::destroy(uuid), &uuid.to_string()).await.map(|_| ())
+        self.exec(cli::destroy(uuid), &uuid.to_string())
+            .await
+            .map(|_| ())
     }
 
     async fn domain_state(&self, uuid: Uuid) -> VirtResult<DomainState> {
@@ -131,12 +146,16 @@ impl Hypervisor for VirshHypervisor {
     }
 
     async fn link_state(&self, uuid: Uuid, iface: &str) -> VirtResult<LinkState> {
-        let out = self.exec(cli::domif_getlink(uuid, iface)?, &uuid.to_string()).await?;
+        let out = self
+            .exec(cli::domif_getlink(uuid, iface)?, &uuid.to_string())
+            .await?;
         cli::parse_getlink(&out)
     }
 
     async fn set_autostart(&self, uuid: Uuid, enabled: bool) -> VirtResult<()> {
-        self.exec(cli::autostart(uuid, enabled), &uuid.to_string()).await.map(|_| ())
+        self.exec(cli::autostart(uuid, enabled), &uuid.to_string())
+            .await
+            .map(|_| ())
     }
 
     async fn list_all_domains(&self) -> VirtResult<Vec<DomainSummary>> {
@@ -186,7 +205,9 @@ impl Hypervisor for VirshHypervisor {
     }
 
     async fn define_network(&self, xml: &str) -> VirtResult<()> {
-        self.exec(cli::net_define(xml)?, "net-define").await.map(|_| ())
+        self.exec(cli::net_define(xml)?, "net-define")
+            .await
+            .map(|_| ())
     }
 
     async fn start_network(&self, name: &str) -> VirtResult<()> {
@@ -202,7 +223,9 @@ impl Hypervisor for VirshHypervisor {
     }
 
     async fn set_network_autostart(&self, name: &str, enabled: bool) -> VirtResult<()> {
-        self.exec(cli::net_autostart(name, enabled)?, name).await.map(|_| ())
+        self.exec(cli::net_autostart(name, enabled)?, name)
+            .await
+            .map(|_| ())
     }
 
     async fn network_info(&self, name: &str) -> VirtResult<Option<NetworkInfo>> {
@@ -263,12 +286,28 @@ mod tests {
         let r = ScriptedRunner::new();
         let foreign = "d2a7f4b0-9c1e-4b8a-a3f5-7e6d5c4b3a21";
         let gone = "8e2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5b";
-        expect(&r, &["list", "--all", "--uuid"], CommandOutput::ok(format!("{U}\n{gone}\n{foreign}\n")));
+        expect(
+            &r,
+            &["list", "--all", "--uuid"],
+            CommandOutput::ok(format!("{U}\n{gone}\n{foreign}\n")),
+        );
         expect(&r, &["dumpxml", U], CommandOutput::ok(DUMP));
-        expect(&r, &["domstate", "--reason", U], CommandOutput::ok("running (booted)\n"));
-        expect(&r, &["dumpxml", gone], CommandOutput::failed("error: failed to get domain '8e2f'"));
+        expect(
+            &r,
+            &["domstate", "--reason", U],
+            CommandOutput::ok("running (booted)\n"),
+        );
+        expect(
+            &r,
+            &["dumpxml", gone],
+            CommandOutput::failed("error: failed to get domain '8e2f'"),
+        );
         expect(&r, &["dumpxml", foreign], CommandOutput::ok(FOREIGN));
-        expect(&r, &["domstate", "--reason", foreign], CommandOutput::ok("shut off (shutdown)\n"));
+        expect(
+            &r,
+            &["domstate", "--reason", foreign],
+            CommandOutput::ok("shut off (shutdown)\n"),
+        );
         let all = hv(&r).list_all_domains().await.expect("list");
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].uuid, u());
@@ -285,81 +324,201 @@ mod tests {
         let r = ScriptedRunner::new();
         let argv = v(&["define", "--validate", "/dev/stdin"]);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        r.expect_stdin(&refs, DUMP.as_bytes(), CommandOutput::ok("Domain 'vOPNsense' defined from /dev/stdin\n"));
-        expect(&r, &["start", U], CommandOutput::ok("Domain 'vOPNsense' started\n"));
-        expect(&r, &["domif-setlink", U, "vop-wan", "up"], CommandOutput::ok("Device updated successfully\n"));
-        expect(&r, &["domif-getlink", U, "vop-wan"], CommandOutput::ok("vop-wan up\n"));
+        r.expect_stdin(
+            &refs,
+            DUMP.as_bytes(),
+            CommandOutput::ok("Domain 'vOPNsense' defined from /dev/stdin\n"),
+        );
+        expect(
+            &r,
+            &["start", U],
+            CommandOutput::ok("Domain 'vOPNsense' started\n"),
+        );
+        expect(
+            &r,
+            &["domif-setlink", U, "vop-wan", "up"],
+            CommandOutput::ok("Device updated successfully\n"),
+        );
+        expect(
+            &r,
+            &["domif-getlink", U, "vop-wan"],
+            CommandOutput::ok("vop-wan up\n"),
+        );
         expect(&r, &["autostart", "--disable", U], CommandOutput::ok(""));
-        expect(&r, &["domstate", "--reason", U], CommandOutput::ok("running (booted)"));
-        expect(&r, &["shutdown", "--mode", "acpi", U], CommandOutput::ok(""));
-        expect(&r, &["domstate", "--reason", U], CommandOutput::ok("in shutdown"));
-        expect(&r, &["domstate", "--reason", U], CommandOutput::ok("shut off (shutdown)"));
-        expect(&r, &["domstate", "--reason", U], CommandOutput::ok("shut off (shutdown)"));
+        expect(
+            &r,
+            &["domstate", "--reason", U],
+            CommandOutput::ok("running (booted)"),
+        );
+        expect(
+            &r,
+            &["shutdown", "--mode", "acpi", U],
+            CommandOutput::ok(""),
+        );
+        expect(
+            &r,
+            &["domstate", "--reason", U],
+            CommandOutput::ok("in shutdown"),
+        );
+        expect(
+            &r,
+            &["domstate", "--reason", U],
+            CommandOutput::ok("shut off (shutdown)"),
+        );
+        expect(
+            &r,
+            &["domstate", "--reason", U],
+            CommandOutput::ok("shut off (shutdown)"),
+        );
         expect(&r, &["destroy", U], CommandOutput::ok(""));
         expect(&r, &["undefine", "--keep-nvram", U], CommandOutput::ok(""));
         let h = hv(&r);
         h.define_domain(DUMP).await.expect("define");
         h.start(u()).await.expect("start");
-        h.set_link_state(u(), "vop-wan", LinkState::Up).await.expect("link");
-        assert_eq!(h.link_state(u(), "vop-wan").await.expect("get"), LinkState::Up);
+        h.set_link_state(u(), "vop-wan", LinkState::Up)
+            .await
+            .expect("link");
+        assert_eq!(
+            h.link_state(u(), "vop-wan").await.expect("get"),
+            LinkState::Up
+        );
         h.set_autostart(u(), false).await.expect("autostart");
         assert_eq!(
-            h.shutdown_graceful(u(), Duration::from_secs(5)).await.expect("sd"),
+            h.shutdown_graceful(u(), Duration::from_secs(5))
+                .await
+                .expect("sd"),
             ShutdownOutcome::Stopped
         );
         assert_eq!(
-            h.shutdown_graceful(u(), Duration::from_secs(5)).await.expect("sd"),
+            h.shutdown_graceful(u(), Duration::from_secs(5))
+                .await
+                .expect("sd"),
             ShutdownOutcome::AlreadyStopped
         );
-        h.destroy(u(), &StopAuthorization::AutomaticRecovery { attempt: 2 }).await.expect("destroy");
-        let c = OperatorConfirmation::verify("op", ConfirmableAction::Undefine, "undefine vOPNsense").expect("c");
+        h.destroy(u(), &StopAuthorization::AutomaticRecovery { attempt: 2 })
+            .await
+            .expect("destroy");
+        let c =
+            OperatorConfirmation::verify("op", ConfirmableAction::Undefine, "undefine vOPNsense")
+                .expect("c");
         h.undefine_domain(u(), &c).await.expect("undefine");
         // Confirmations of other actions authorize neither undefine nor a
         // forced stop; nothing is executed.
-        let stop = OperatorConfirmation::verify("op", ConfirmableAction::Stop, "stop vOPNsense").expect("c");
-        assert!(matches!(h.undefine_domain(u(), &stop).await, Err(VirtError::ConfirmationRequired(_))));
+        let stop = OperatorConfirmation::verify("op", ConfirmableAction::Stop, "stop vOPNsense")
+            .expect("c");
+        assert!(matches!(
+            h.undefine_domain(u(), &stop).await,
+            Err(VirtError::ConfirmationRequired(_))
+        ));
         assert!(matches!(
             h.destroy(u(), &StopAuthorization::Operator(stop)).await,
             Err(VirtError::ConfirmationRequired(_))
         ));
         assert_eq!(r.remaining(), 0);
-        assert!(h.define_domain("<domain><name>x</name></domain>").await.is_err());
-        assert!(h.set_link_state(u(), "bad iface", LinkState::Up).await.is_err());
+        assert!(
+            h.define_domain("<domain><name>x</name></domain>")
+                .await
+                .is_err()
+        );
+        assert!(
+            h.set_link_state(u(), "bad iface", LinkState::Up)
+                .await
+                .is_err()
+        );
         assert!(format!("{h:?}").contains("VirshHypervisor"));
     }
 
     #[tokio::test]
     async fn shutdown_times_out() {
         let r = ScriptedRunner::new();
-        expect(&r, &["domstate", "--reason", U], CommandOutput::ok("running"));
-        expect(&r, &["shutdown", "--mode", "acpi", U], CommandOutput::ok(""));
+        expect(
+            &r,
+            &["domstate", "--reason", U],
+            CommandOutput::ok("running"),
+        );
+        expect(
+            &r,
+            &["shutdown", "--mode", "acpi", U],
+            CommandOutput::ok(""),
+        );
         for _ in 0..200 {
-            expect(&r, &["domstate", "--reason", U], CommandOutput::ok("running"));
+            expect(
+                &r,
+                &["domstate", "--reason", U],
+                CommandOutput::ok("running"),
+            );
         }
-        let out = hv(&r).shutdown_graceful(u(), Duration::from_millis(20)).await.expect("sd");
+        let out = hv(&r)
+            .shutdown_graceful(u(), Duration::from_millis(20))
+            .await
+            .expect("sd");
         assert_eq!(out, ShutdownOutcome::TimedOut);
-        let c = OperatorConfirmation::verify("op", ConfirmableAction::ForceStop, "force-stop vOPNsense").expect("c");
+        let c = OperatorConfirmation::verify(
+            "op",
+            ConfirmableAction::ForceStop,
+            "force-stop vOPNsense",
+        )
+        .expect("c");
         let r2 = ScriptedRunner::new();
-        expect(&r2, &["destroy", U], CommandOutput::failed("error: Requested operation is not valid"));
-        assert!(hv(&r2).destroy(u(), &StopAuthorization::Operator(c)).await.is_err());
+        expect(
+            &r2,
+            &["destroy", U],
+            CommandOutput::failed("error: Requested operation is not valid"),
+        );
+        assert!(
+            hv(&r2)
+                .destroy(u(), &StopAuthorization::Operator(c))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn not_found_and_info() {
         let r = ScriptedRunner::new();
-        expect(&r, &["domstate", "--reason", U], CommandOutput::failed("error: failed to get domain"));
+        expect(
+            &r,
+            &["domstate", "--reason", U],
+            CommandOutput::failed("error: failed to get domain"),
+        );
         expect(&r, &["dumpxml", U], CommandOutput::ok(DUMP));
-        expect(&r, &["dominfo", U], CommandOutput::ok(include_str!("../testdata/virsh/dominfo.txt")));
-        expect(&r, &["domstats", "--raw", U], CommandOutput::ok(include_str!("../testdata/virsh/domstats_raw.txt")));
+        expect(
+            &r,
+            &["dominfo", U],
+            CommandOutput::ok(include_str!("../testdata/virsh/dominfo.txt")),
+        );
+        expect(
+            &r,
+            &["domstats", "--raw", U],
+            CommandOutput::ok(include_str!("../testdata/virsh/domstats_raw.txt")),
+        );
         expect(&r, &["domstats", "--raw", U], CommandOutput::ok(""));
-        expect(&r, &["list", "--all", "--uuid"], CommandOutput::failed("error: failed to connect to the hypervisor"));
+        expect(
+            &r,
+            &["list", "--all", "--uuid"],
+            CommandOutput::failed("error: failed to connect to the hypervisor"),
+        );
         let h = hv(&r);
-        assert!(matches!(h.domain_state(u()).await, Err(VirtError::DomainNotFound(_))));
-        assert!(h.domain_xml(u()).await.expect("xml").contains("vop:identity"));
+        assert!(matches!(
+            h.domain_state(u()).await,
+            Err(VirtError::DomainNotFound(_))
+        ));
+        assert!(
+            h.domain_xml(u())
+                .await
+                .expect("xml")
+                .contains("vop:identity")
+        );
         assert_eq!(h.dominfo(u()).await.expect("info").vcpus, Some(4));
         assert_eq!(h.domstats(u()).await.expect("stats").nets.len(), 3);
-        assert!(matches!(h.domstats(u()).await, Err(VirtError::DomainNotFound(_))));
-        assert!(matches!(h.list_all_domains().await, Err(VirtError::CommandFailed { .. })));
+        assert!(matches!(
+            h.domstats(u()).await,
+            Err(VirtError::DomainNotFound(_))
+        ));
+        assert!(matches!(
+            h.list_all_domains().await,
+            Err(VirtError::CommandFailed { .. })
+        ));
         assert_eq!(h.console_socket_path(), PathBuf::from(CONSOLE_SOCKET));
     }
 
@@ -369,19 +528,49 @@ mod tests {
         expect(
             &r,
             &["net-info", "vopnsense-mgmt"],
-            CommandOutput::failed("error: failed to get network 'vopnsense-mgmt'\nerror: Network not found"),
+            CommandOutput::failed(
+                "error: failed to get network 'vopnsense-mgmt'\nerror: Network not found",
+            ),
         );
         let argv = v(&["net-define", "--validate", "/dev/stdin"]);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         r.expect(&refs, CommandOutput::ok(""));
-        expect(&r, &["net-info", "vopnsense-mgmt"], CommandOutput::ok(include_str!("../testdata/virsh/net_info.txt")));
+        expect(
+            &r,
+            &["net-info", "vopnsense-mgmt"],
+            CommandOutput::ok(include_str!("../testdata/virsh/net_info.txt")),
+        );
         expect(&r, &["net-start", "vopnsense-mgmt"], CommandOutput::ok(""));
-        expect(&r, &["net-autostart", "vopnsense-mgmt"], CommandOutput::ok(""));
-        expect(&r, &["net-dumpxml", "vopnsense-mgmt"], CommandOutput::ok("<network/>"));
-        expect(&r, &["net-info", "x"], CommandOutput::failed("error: permission denied"));
-        expect(&r, &["net-destroy", "vopnsense-mgmt"], CommandOutput::ok("Network vopnsense-mgmt destroyed\n"));
-        expect(&r, &["net-undefine", "vopnsense-mgmt"], CommandOutput::ok("Network vopnsense-mgmt has been undefined\n"));
-        expect(&r, &["domrename", U, "vOPNsense"], CommandOutput::ok("Domain successfully renamed\n"));
+        expect(
+            &r,
+            &["net-autostart", "vopnsense-mgmt"],
+            CommandOutput::ok(""),
+        );
+        expect(
+            &r,
+            &["net-dumpxml", "vopnsense-mgmt"],
+            CommandOutput::ok("<network/>"),
+        );
+        expect(
+            &r,
+            &["net-info", "x"],
+            CommandOutput::failed("error: permission denied"),
+        );
+        expect(
+            &r,
+            &["net-destroy", "vopnsense-mgmt"],
+            CommandOutput::ok("Network vopnsense-mgmt destroyed\n"),
+        );
+        expect(
+            &r,
+            &["net-undefine", "vopnsense-mgmt"],
+            CommandOutput::ok("Network vopnsense-mgmt has been undefined\n"),
+        );
+        expect(
+            &r,
+            &["domrename", U, "vOPNsense"],
+            CommandOutput::ok("Domain successfully renamed\n"),
+        );
         let ev_argv = v(&["event", "--all", "--loop", "--timestamp"]);
         let ev_refs: Vec<&str> = ev_argv.iter().map(String::as_str).collect();
         r.expect_lines(
@@ -389,20 +578,43 @@ mod tests {
             &["2026-12-13 10:20:00.010+0000: event 'lifecycle' for domain 'vOPNsense': Stopped Crashed"],
         );
         let h = hv(&r);
-        assert!(h.network_info("vopnsense-mgmt").await.expect("info").is_none());
-        h.define_network("<network><name>vopnsense-mgmt</name></network>").await.expect("def");
-        assert!(h.network_info("vopnsense-mgmt").await.expect("info").expect("some").active);
+        assert!(
+            h.network_info("vopnsense-mgmt")
+                .await
+                .expect("info")
+                .is_none()
+        );
+        h.define_network("<network><name>vopnsense-mgmt</name></network>")
+            .await
+            .expect("def");
+        assert!(
+            h.network_info("vopnsense-mgmt")
+                .await
+                .expect("info")
+                .expect("some")
+                .active
+        );
         h.start_network("vopnsense-mgmt").await.expect("start");
-        h.set_network_autostart("vopnsense-mgmt", true).await.expect("autostart");
-        assert_eq!(h.network_xml("vopnsense-mgmt").await.expect("xml"), "<network/>");
+        h.set_network_autostart("vopnsense-mgmt", true)
+            .await
+            .expect("autostart");
+        assert_eq!(
+            h.network_xml("vopnsense-mgmt").await.expect("xml"),
+            "<network/>"
+        );
         assert!(h.network_info("x").await.is_err());
         h.stop_network("vopnsense-mgmt").await.expect("net-destroy");
-        h.undefine_network("vopnsense-mgmt").await.expect("net-undefine");
+        h.undefine_network("vopnsense-mgmt")
+            .await
+            .expect("net-undefine");
         h.rename_domain(u(), "vOPNsense").await.expect("rename");
         assert!(h.rename_domain(u(), "bad name").await.is_err());
         let mut ev = h.events().await.expect("events");
         let e = ev.next().await.expect("event");
-        assert_eq!(e.transition(), Some(ObservedTransition::Stopped { crashed: true }));
+        assert_eq!(
+            e.transition(),
+            Some(ObservedTransition::Stopped { crashed: true })
+        );
         assert!(ev.next().await.is_none());
     }
 }

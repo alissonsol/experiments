@@ -102,7 +102,9 @@ pub fn recommend(host: &HostResources, cache_disk: Bytes) -> Recommendation {
     let explanations = vec![
         FormulaExplanation {
             field: "vcpus",
-            formula: format!("vCPU = max({VM_MIN_VCPUS}, min(cores − {HOST_CORE_RESERVE}, {MAX_RECOMMENDED_VCPUS}))"),
+            formula: format!(
+                "vCPU = max({VM_MIN_VCPUS}, min(cores − {HOST_CORE_RESERVE}, {MAX_RECOMMENDED_VCPUS}))"
+            ),
             evaluation: format!(
                 "max({VM_MIN_VCPUS}, min({} − {HOST_CORE_RESERVE}, {MAX_RECOMMENDED_VCPUS})) = {}",
                 host.cores, resources.vcpus
@@ -132,7 +134,9 @@ pub fn recommend(host: &HostResources, cache_disk: Bytes) -> Recommendation {
         },
         FormulaExplanation {
             field: "cache_disk",
-            formula: "cache disk = min(operator ceiling, fs total − reserve − committed) (design 18.1)".into(),
+            formula:
+                "cache disk = min(operator ceiling, fs total − reserve − committed) (design 18.1)"
+                    .into(),
             evaluation: format!("{} ({})", cache_disk.human(), cache_disk.exact()),
         },
     ];
@@ -169,7 +173,10 @@ pub fn validate(r: &VmResources, host: &HostResources) -> Vec<ResourceIssue> {
     } else if r.vcpus > host.logical_cpus {
         out.push(err(
             "vcpus",
-            format!("{} vCPUs exceed the {} logical CPUs available", r.vcpus, host.logical_cpus),
+            format!(
+                "{} vCPUs exceed the {} logical CPUs available",
+                r.vcpus, host.logical_cpus
+            ),
         ));
     } else if r.vcpus > host.logical_cpus.saturating_sub(HOST_CORE_RESERVE) {
         out.push(warn(
@@ -181,19 +188,29 @@ pub fn validate(r: &VmResources, host: &HostResources) -> Vec<ResourceIssue> {
         ));
     }
     if r.vcpus > 0 && r.vcpus < VM_MIN_VCPUS {
-        out.push(warn("vcpus", format!("below the design floor of {VM_MIN_VCPUS} vCPUs for proxy profiles")));
+        out.push(warn(
+            "vcpus",
+            format!("below the design floor of {VM_MIN_VCPUS} vCPUs for proxy profiles"),
+        ));
     }
     if !r.cpu_pinning.is_empty() {
         let mut uniq = r.cpu_pinning.clone();
         uniq.sort_unstable();
         uniq.dedup();
         if r.cpu_pinning.len() != r.vcpus as usize || uniq.len() != r.cpu_pinning.len() {
-            out.push(err("cpu_pinning", "pinning needs one distinct host CPU per vCPU".into()));
+            out.push(err(
+                "cpu_pinning",
+                "pinning needs one distinct host CPU per vCPU".into(),
+            ));
         }
         if let Some(bad) = r.cpu_pinning.iter().find(|c| **c >= host.logical_cpus) {
             out.push(err("cpu_pinning", format!("host CPU {bad} does not exist")));
         }
-        if host.logical_cpus.saturating_sub(u32::try_from(uniq.len()).unwrap_or(u32::MAX)) < HOST_CORE_RESERVE {
+        if host
+            .logical_cpus
+            .saturating_sub(u32::try_from(uniq.len()).unwrap_or(u32::MAX))
+            < HOST_CORE_RESERVE
+        {
             out.push(err(
                 "cpu_pinning",
                 format!("pinning must leave at least {HOST_CORE_RESERVE} host CPUs unpinned"),
@@ -203,7 +220,10 @@ pub fn validate(r: &VmResources, host: &HostResources) -> Vec<ResourceIssue> {
     // Memory
     let mem_available = host.memory_total.saturating_sub(HOST_MEMORY_RESERVE);
     if r.memory < MIN_MEMORY {
-        out.push(err("memory", format!("at least {} is required", MIN_MEMORY.human())));
+        out.push(err(
+            "memory",
+            format!("at least {} is required", MIN_MEMORY.human()),
+        ));
     } else if r.memory > mem_available {
         out.push(err(
             "memory",
@@ -216,26 +236,43 @@ pub fn validate(r: &VmResources, host: &HostResources) -> Vec<ResourceIssue> {
         ));
     }
     if r.memory >= MIN_MEMORY && r.memory < VM_MIN_MEMORY {
-        out.push(warn("memory", format!("below the design floor of {}", VM_MIN_MEMORY.human())));
+        out.push(warn(
+            "memory",
+            format!("below the design floor of {}", VM_MIN_MEMORY.human()),
+        ));
     }
     if r.hugepages {
         match host.hugepages_free {
             Some(free) if free >= r.memory => {}
             Some(free) => out.push(err(
                 "hugepages",
-                format!("{} of free hugepages is less than the guest memory", free.human()),
+                format!(
+                    "{} of free hugepages is less than the guest memory",
+                    free.human()
+                ),
             )),
-            None => out.push(err("hugepages", "the host has no hugepages configured".into())),
+            None => out.push(err(
+                "hugepages",
+                "the host has no hugepages configured".into(),
+            )),
         }
     }
     // Disks
     if r.system_disk < MIN_SYSTEM_DISK {
-        out.push(err("system_disk", format!("at least {} is required", MIN_SYSTEM_DISK.human())));
+        out.push(err(
+            "system_disk",
+            format!("at least {} is required", MIN_SYSTEM_DISK.human()),
+        ));
     } else if r.system_disk < SYSTEM_DISK {
-        out.push(warn("system_disk", format!("smaller than the recommended {}", SYSTEM_DISK.human())));
+        out.push(warn(
+            "system_disk",
+            format!("smaller than the recommended {}", SYSTEM_DISK.human()),
+        ));
     }
     let needed = r.system_disk.saturating_add(r.cache_disk);
-    let available = host.disk_available.saturating_add(host.disk_already_allocated);
+    let available = host
+        .disk_available
+        .saturating_add(host.disk_already_allocated);
     if needed > available {
         out.push(err(
             "disks",
@@ -251,7 +288,10 @@ pub fn validate(r: &VmResources, host: &HostResources) -> Vec<ResourceIssue> {
 
 /// Approves `proposed` if [`validate`] finds no error; returns the warnings
 /// to display with the approval, or every finding on rejection.
-pub fn approve(proposed: &VmResources, host: &HostResources) -> Result<Vec<ResourceIssue>, Vec<ResourceIssue>> {
+pub fn approve(
+    proposed: &VmResources,
+    host: &HostResources,
+) -> Result<Vec<ResourceIssue>, Vec<ResourceIssue>> {
     let issues = validate(proposed, host);
     if issues.iter().any(|i| i.severity == IssueSeverity::Error) {
         Err(issues)
@@ -285,7 +325,10 @@ mod tests {
         assert!(r.issues.is_empty(), "{:?}", r.issues);
         assert_eq!(r.explanations.len(), 4);
         assert_eq!(r.explanations[0].evaluation, "max(4, min(16 − 2, 12)) = 12");
-        assert_eq!(r.explanations[1].evaluation, "clamp(64.00 GiB − 6.00 GiB, 8.00 GiB, 32.00 GiB) = 32.00 GiB");
+        assert_eq!(
+            r.explanations[1].evaluation,
+            "clamp(64.00 GiB − 6.00 GiB, 8.00 GiB, 32.00 GiB) = 32.00 GiB"
+        );
         assert!(r.explanations[3].evaluation.contains("bytes"));
 
         let r = recommend(&host(8, 16, 16), Bytes::from_gib(50));
@@ -297,8 +340,18 @@ mod tests {
         assert_eq!(small.resources.vcpus, 4);
         assert_eq!(small.resources.memory, Bytes::from_gib(8));
         // 4 vCPU on 4 threads: warning; 8 GiB on a 10 GiB host: error.
-        assert!(small.issues.iter().any(|i| i.field == "vcpus" && i.severity == IssueSeverity::Warning));
-        assert!(small.issues.iter().any(|i| i.field == "memory" && i.severity == IssueSeverity::Error));
+        assert!(
+            small
+                .issues
+                .iter()
+                .any(|i| i.field == "vcpus" && i.severity == IssueSeverity::Warning)
+        );
+        assert!(
+            small
+                .issues
+                .iter()
+                .any(|i| i.field == "memory" && i.severity == IssueSeverity::Error)
+        );
     }
 
     #[test]
@@ -322,7 +375,11 @@ mod tests {
         r.vcpus = 2;
         let warnings = approve(&r, &h).expect("warnings only");
         assert_eq!(warnings.len(), 2);
-        assert!(warnings.iter().all(|w| w.severity == IssueSeverity::Warning));
+        assert!(
+            warnings
+                .iter()
+                .all(|w| w.severity == IssueSeverity::Warning)
+        );
         let mut r = ok.clone();
         r.system_disk = Bytes::from_gib(8);
         assert!(approve(&r, &h).is_err());
@@ -333,7 +390,10 @@ mod tests {
         assert!(approve(&r, &h).is_err());
         let mut h2 = h.clone();
         h2.disk_already_allocated = Bytes::from_gib(40);
-        assert!(approve(&r, &h2).is_ok(), "existing disks count as available");
+        assert!(
+            approve(&r, &h2).is_ok(),
+            "existing disks count as available"
+        );
     }
 
     #[test]
@@ -342,7 +402,11 @@ mod tests {
         let mut r = recommend(&h, Bytes::ZERO).resources;
         assert_eq!(r.vcpus, 6);
         r.cpu_pinning = vec![2, 3, 4, 5, 6, 7];
-        assert_eq!(approve(&r, &h), Ok(Vec::new()), "pinning 6 of 8 CPUs leaves 2 for the host");
+        assert_eq!(
+            approve(&r, &h),
+            Ok(Vec::new()),
+            "pinning 6 of 8 CPUs leaves 2 for the host"
+        );
         r.vcpus = 4;
         r.cpu_pinning = vec![4, 5, 6, 7];
         assert!(approve(&r, &h).is_ok());
@@ -355,7 +419,11 @@ mod tests {
         let mut r2 = r.clone();
         r2.vcpus = 7;
         r2.cpu_pinning = (0..7).collect();
-        assert!(validate(&r2, &h).iter().any(|i| i.message.contains("unpinned")));
+        assert!(
+            validate(&r2, &h)
+                .iter()
+                .any(|i| i.message.contains("unpinned"))
+        );
 
         let mut r = recommend(&h, Bytes::ZERO).resources;
         r.vcpus = 4;

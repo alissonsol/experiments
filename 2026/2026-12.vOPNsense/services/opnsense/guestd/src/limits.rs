@@ -54,7 +54,10 @@ impl IcapdFacade {
     /// Creates the facade (limits probe timeout
     /// [`DEFAULT_LIMITS_PROBE_TIMEOUT`]).
     pub fn new(ctl: Arc<dyn IcapdControl>) -> IcapdFacade {
-        IcapdFacade { ctl, limits_timeout: DEFAULT_LIMITS_PROBE_TIMEOUT }
+        IcapdFacade {
+            ctl,
+            limits_timeout: DEFAULT_LIMITS_PROBE_TIMEOUT,
+        }
     }
 
     /// Sets the limits probe timeout.
@@ -67,10 +70,20 @@ impl IcapdFacade {
         self.call_with(method, path, None).await
     }
 
-    async fn call_with(&self, method: &str, path: String, timeout: Option<Duration>) -> Result<Vec<u8>, GuestdError> {
+    async fn call_with(
+        &self,
+        method: &str,
+        path: String,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, GuestdError> {
         let resp = self
             .ctl
-            .call(ControlRequest { method: method.into(), path: path.clone(), body: None, timeout })
+            .call(ControlRequest {
+                method: method.into(),
+                path: path.clone(),
+                body: None,
+                timeout,
+            })
             .await
             .map_err(|e| GuestdError::Unavailable(format!("vop-icapd: {e}")))?;
         match resp.status {
@@ -78,12 +91,19 @@ impl IcapdFacade {
             404 => Err(GuestdError::NotFound(path)),
             s => Err(GuestdError::Unavailable(format!(
                 "vop-icapd {method} {path} returned {s}: {}",
-                String::from_utf8_lossy(&resp.body).chars().take(200).collect::<String>()
+                String::from_utf8_lossy(&resp.body)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
             ))),
         }
     }
 
-    async fn json<T: DeserializeOwned>(&self, method: &str, path: String) -> Result<T, GuestdError> {
+    async fn json<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: String,
+    ) -> Result<T, GuestdError> {
         self.json_with(method, path, None).await
     }
 
@@ -99,7 +119,12 @@ impl IcapdFacade {
 
     /// Runs the effective-limits probe (with the long probe timeout).
     pub async fn limits(&self) -> Result<EffectiveLimits, GuestdError> {
-        self.json_with("POST", icapd_paths::LIMITS_PROBE.into(), Some(self.limits_timeout)).await
+        self.json_with(
+            "POST",
+            icapd_paths::LIMITS_PROBE.into(),
+            Some(self.limits_timeout),
+        )
+        .await
     }
 
     /// Lists quarantine items.
@@ -110,18 +135,25 @@ impl IcapdFacade {
     /// Starts a reinspection.
     pub async fn reinspect(&self, id: &str) -> Result<QuarantineItem, GuestdError> {
         let id = parse_id(id)?;
-        self.json("POST", format!("{}/{id}/reinspect", icapd_paths::QUARANTINE)).await
+        self.json(
+            "POST",
+            format!("{}/{id}/reinspect", icapd_paths::QUARANTINE),
+        )
+        .await
     }
 
     /// Deletes a quarantine item.
     pub async fn delete(&self, id: &str) -> Result<(), GuestdError> {
         let id = parse_id(id)?;
-        self.call("DELETE", format!("{}/{id}", icapd_paths::QUARANTINE)).await.map(|_| ())
+        self.call("DELETE", format!("{}/{id}", icapd_paths::QUARANTINE))
+            .await
+            .map(|_| ())
     }
 }
 
 fn parse_id(id: &str) -> Result<QuarantineId, GuestdError> {
-    id.parse().map_err(|_| GuestdError::BadRequest(format!("invalid quarantine id {id:?}")))
+    id.parse()
+        .map_err(|_| GuestdError::BadRequest(format!("invalid quarantine id {id:?}")))
 }
 
 #[cfg(test)]
@@ -148,12 +180,29 @@ mod tests {
             provenance: Default::default(),
             supported_formats: vec![],
         };
-        fake.reply("POST", "/v1/limits/probe", 200, &serde_json::to_string(&eff).expect("json"));
+        fake.reply(
+            "POST",
+            "/v1/limits/probe",
+            200,
+            &serde_json::to_string(&eff).expect("json"),
+        );
         assert_eq!(f.limits().await.expect("limits"), eff);
         fake.reply("GET", "/v1/quarantine", 200, "{bad");
-        assert!(matches!(f.quarantine().await, Err(GuestdError::Parse { .. })));
-        let list = QuarantineList { items: vec![], used: Bytes(0), quota: Bytes::from_gib(1) };
-        fake.reply("GET", "/v1/quarantine", 200, &serde_json::to_string(&list).expect("json"));
+        assert!(matches!(
+            f.quarantine().await,
+            Err(GuestdError::Parse { .. })
+        ));
+        let list = QuarantineList {
+            items: vec![],
+            used: Bytes(0),
+            quota: Bytes::from_gib(1),
+        };
+        fake.reply(
+            "GET",
+            "/v1/quarantine",
+            200,
+            &serde_json::to_string(&list).expect("json"),
+        );
         assert_eq!(f.quarantine().await.expect("q"), list);
         let id = QuarantineId::new();
         let item = QuarantineItem {
@@ -169,22 +218,44 @@ mod tests {
             last_reinspect_at: None,
             last_outcome: None,
         };
-        fake.reply("POST", &format!("/v1/quarantine/{id}/reinspect"), 202, &serde_json::to_string(&item).expect("json"));
+        fake.reply(
+            "POST",
+            &format!("/v1/quarantine/{id}/reinspect"),
+            202,
+            &serde_json::to_string(&item).expect("json"),
+        );
         assert_eq!(f.reinspect(&id.to_string()).await.expect("re"), item);
         fake.reply("DELETE", &format!("/v1/quarantine/{id}"), 404, "");
-        assert!(matches!(f.delete(&id.to_string()).await, Err(GuestdError::NotFound(_))));
+        assert!(matches!(
+            f.delete(&id.to_string()).await,
+            Err(GuestdError::NotFound(_))
+        ));
         fake.reply("DELETE", &format!("/v1/quarantine/{id}"), 500, "boom");
-        assert!(matches!(f.delete(&id.to_string()).await, Err(GuestdError::Unavailable(_))));
+        assert!(matches!(
+            f.delete(&id.to_string()).await,
+            Err(GuestdError::Unavailable(_))
+        ));
         fake.reply("DELETE", &format!("/v1/quarantine/{id}"), 204, "");
         f.delete(&id.to_string()).await.expect("delete");
-        assert!(matches!(f.delete("../etc").await, Err(GuestdError::BadRequest(_))));
+        assert!(matches!(
+            f.delete("../etc").await,
+            Err(GuestdError::BadRequest(_))
+        ));
         let calls = fake.calls();
         assert_eq!(calls.len(), 8);
         assert_eq!(calls[0].timeout, Some(DEFAULT_LIMITS_PROBE_TIMEOUT));
-        assert!(calls.iter().filter(|c| c.path.starts_with("/v1/quarantine")).all(|c| c.timeout.is_none()));
+        assert!(
+            calls
+                .iter()
+                .filter(|c| c.path.starts_with("/v1/quarantine"))
+                .all(|c| c.timeout.is_none())
+        );
         let f2 = IcapdFacade::new(fake.clone()).with_limits_timeout(Duration::from_secs(60));
         f2.limits().await.expect("limits");
-        assert_eq!(fake.calls().last().and_then(|c| c.timeout), Some(Duration::from_secs(60)));
+        assert_eq!(
+            fake.calls().last().and_then(|c| c.timeout),
+            Some(Duration::from_secs(60))
+        );
         assert!(format!("{f:?}").contains("IcapdFacade"));
     }
 }

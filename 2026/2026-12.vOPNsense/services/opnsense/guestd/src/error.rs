@@ -19,7 +19,9 @@ pub enum GuestdError {
     Contract(#[from] GuestContractError),
     /// A `configctl` action is absent from `actions.d` (REQ-005
     /// compatibility conflict).
-    #[error("configctl action {0:?} is not provided by this OPNsense release (compatibility conflict)")]
+    #[error(
+        "configctl action {0:?} is not provided by this OPNsense release (compatibility conflict)"
+    )]
     ActionRefused(String),
     /// Unknown resource.
     #[error("not found: {0}")]
@@ -97,7 +99,8 @@ impl GuestdError {
             GuestdError::NotFound(_) => ApiErrorCode::NotFound,
             GuestdError::Sys(SysError::Timeout { .. }) => ApiErrorCode::Timeout,
             GuestdError::Sys(SysError::LockTimeout(_)) => ApiErrorCode::OperationInProgress,
-            GuestdError::Unavailable(_) | GuestdError::Sys(SysError::Peer(_) | SysError::NotRunning(_)) => {
+            GuestdError::Unavailable(_)
+            | GuestdError::Sys(SysError::Peer(_) | SysError::NotRunning(_)) => {
                 ApiErrorCode::ServiceUnavailable
             }
             GuestdError::Conflict(_) => ApiErrorCode::Conflict,
@@ -105,9 +108,7 @@ impl GuestdError {
             | GuestdError::Sys(_)
             | GuestdError::Io { .. }
             | GuestdError::Parse { .. }
-            | GuestdError::KeyWithdrawalIncomplete { .. } => {
-                ApiErrorCode::Internal
-            }
+            | GuestdError::KeyWithdrawalIncomplete { .. } => ApiErrorCode::Internal,
         }
     }
 
@@ -125,19 +126,52 @@ mod tests {
     fn codes_map_to_statuses() {
         let cases: Vec<(GuestdError, u16)> = vec![
             (GuestdError::BadRequest("x".into()), 400),
-            (GuestdError::Contract(GuestContractError::InvalidAlias("x".into())), 422),
-            (GuestdError::ActionRefused("a b".into()), ApiErrorCode::Unsupported.http_status()),
+            (
+                GuestdError::Contract(GuestContractError::InvalidAlias("x".into())),
+                422,
+            ),
+            (
+                GuestdError::ActionRefused("a b".into()),
+                ApiErrorCode::Unsupported.http_status(),
+            ),
             (GuestdError::NotFound("x".into()), 404),
-            (GuestdError::Sys(SysError::Timeout { program: "p".into(), secs: 1 }), ApiErrorCode::Timeout.http_status()),
-            (GuestdError::Sys(SysError::LockTimeout("x".into())), ApiErrorCode::OperationInProgress.http_status()),
+            (
+                GuestdError::Sys(SysError::Timeout {
+                    program: "p".into(),
+                    secs: 1,
+                }),
+                ApiErrorCode::Timeout.http_status(),
+            ),
+            (
+                GuestdError::Sys(SysError::LockTimeout("x".into())),
+                ApiErrorCode::OperationInProgress.http_status(),
+            ),
             (GuestdError::Sys(SysError::Peer("x".into())), 503),
             (GuestdError::Sys(SysError::NotRunning("x".into())), 503),
             (GuestdError::Unavailable("x".into()), 503),
             (GuestdError::Conflict("x".into()), 409),
-            (GuestdError::Command { program: "p".into(), detail: "d".into() }, 500),
-            (GuestdError::io(Path::new("/x"), std::io::Error::from(std::io::ErrorKind::NotFound)), 500),
+            (
+                GuestdError::Command {
+                    program: "p".into(),
+                    detail: "d".into(),
+                },
+                500,
+            ),
+            (
+                GuestdError::io(
+                    Path::new("/x"),
+                    std::io::Error::from(std::io::ErrorKind::NotFound),
+                ),
+                500,
+            ),
             (GuestdError::parse("x", "y"), 500),
-            (GuestdError::KeyWithdrawalIncomplete { done: "d".into(), failed: "f".into() }, 500),
+            (
+                GuestdError::KeyWithdrawalIncomplete {
+                    done: "d".into(),
+                    failed: "f".into(),
+                },
+                500,
+            ),
             (GuestdError::Sys(SysError::InvalidArgument("x".into())), 500),
         ];
         for (e, status) in cases {

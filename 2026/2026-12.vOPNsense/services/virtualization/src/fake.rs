@@ -10,12 +10,14 @@
 //! without libvirt.
 
 use crate::command::{CommandOutput, CommandRunner, CommandSpec, LineStream};
-use crate::domain_xml::{CONSOLE_SOCKET, LinkState, ParsedDomain, parse_domain_xml, parse_network_xml};
+use crate::domain_xml::{
+    CONSOLE_SOCKET, LinkState, ParsedDomain, parse_domain_xml, parse_network_xml,
+};
 use crate::error::{VirtError, VirtResult};
 use crate::events::{DomainEventKind, EventStream, LifecycleEvent, LifecycleKind};
 use crate::hypervisor::{
-    ConfirmableAction, DomainState, DomainSummary, Hypervisor, OperatorConfirmation, ShutdownOutcome,
-    StopAuthorization,
+    ConfirmableAction, DomainState, DomainSummary, Hypervisor, OperatorConfirmation,
+    ShutdownOutcome, StopAuthorization,
 };
 use crate::stats::DomStats;
 use crate::virsh_cli::{DomInfo, NetworkInfo};
@@ -109,12 +111,18 @@ impl FakeHypervisor {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn enter(&self, op: &str, detail: String) -> VirtResult<MutexGuard<'_, State>> {
         let mut s = self.lock();
-        s.calls.push(if detail.is_empty() { op.to_owned() } else { format!("{op} {detail}") });
+        s.calls.push(if detail.is_empty() {
+            op.to_owned()
+        } else {
+            format!("{op} {detail}")
+        });
         if let Some(q) = s.failures.get_mut(op)
             && let Some(msg) = q.pop_front()
         {
@@ -202,7 +210,9 @@ impl FakeHypervisor {
     /// maps to a lifecycle transition).
     pub fn inject_crash(&self, uuid: Uuid) {
         let mut s = self.lock();
-        let Some(d) = s.domains.get_mut(&uuid) else { return };
+        let Some(d) = s.domains.get_mut(&uuid) else {
+            return;
+        };
         d.state = DomainState::ShutOff;
         let name = d.name.clone();
         Self::emit_locked(&mut s, &name, LifecycleKind::Crashed, "Panicked");
@@ -229,14 +239,25 @@ impl FakeHypervisor {
 impl Hypervisor for FakeHypervisor {
     async fn define_domain(&self, xml: &str) -> VirtResult<()> {
         let parsed = parse_domain_xml(xml)?;
-        let name = parsed.name.clone().ok_or_else(|| VirtError::invalid("xml", "no <name>"))?;
-        let uuid = parsed.uuid.ok_or_else(|| VirtError::invalid("xml", "no <uuid>"))?;
+        let name = parsed
+            .name
+            .clone()
+            .ok_or_else(|| VirtError::invalid("xml", "no <name>"))?;
+        let uuid = parsed
+            .uuid
+            .ok_or_else(|| VirtError::invalid("xml", "no <uuid>"))?;
         let mut s = self.enter("define_domain", uuid.to_string())?;
-        if let Some((other, _)) = s.domains.iter().find(|(u, d)| d.name == name && **u != uuid) {
+        if let Some((other, _)) = s
+            .domains
+            .iter()
+            .find(|(u, d)| d.name == name && **u != uuid)
+        {
             return Err(VirtError::CommandFailed {
                 program: "fake".into(),
                 status: Some(1),
-                stderr: format!("operation failed: domain '{name}' already exists with uuid {other}"),
+                stderr: format!(
+                    "operation failed: domain '{name}' already exists with uuid {other}"
+                ),
             });
         }
         let links = link_key_targets(&parsed);
@@ -277,14 +298,20 @@ impl Hypervisor for FakeHypervisor {
     async fn rename_domain(&self, uuid: Uuid, new_name: &str) -> VirtResult<()> {
         crate::virsh_cli::validate_domain_name(new_name)?;
         let mut s = self.enter("rename_domain", format!("{uuid} {new_name}"))?;
-        if s.domains.iter().any(|(u, d)| d.name == new_name && *u != uuid) {
+        if s.domains
+            .iter()
+            .any(|(u, d)| d.name == new_name && *u != uuid)
+        {
             return Err(VirtError::CommandFailed {
                 program: "fake".into(),
                 status: Some(1),
                 stderr: format!("operation failed: domain with name '{new_name}' already exists"),
             });
         }
-        let d = s.domains.get_mut(&uuid).ok_or_else(|| Self::not_found(uuid))?;
+        let d = s
+            .domains
+            .get_mut(&uuid)
+            .ok_or_else(|| Self::not_found(uuid))?;
         if d.state.is_active() {
             return Err(VirtError::CommandFailed {
                 program: "fake".into(),
@@ -293,20 +320,32 @@ impl Hypervisor for FakeHypervisor {
             });
         }
         let old = std::mem::replace(&mut d.name, new_name.to_owned());
-        d.xml = d
-            .xml
-            .replacen(&format!("<name>{old}</name>"), &format!("<name>{new_name}</name>"), 1);
+        d.xml = d.xml.replacen(
+            &format!("<name>{old}</name>"),
+            &format!("<name>{new_name}</name>"),
+            1,
+        );
         d.parsed.name = Some(new_name.to_owned());
         Self::emit_locked(&mut s, new_name, LifecycleKind::Defined, "Renamed");
         Ok(())
     }
 
-    async fn undefine_domain(&self, uuid: Uuid, confirmation: &OperatorConfirmation) -> VirtResult<()> {
+    async fn undefine_domain(
+        &self,
+        uuid: Uuid,
+        confirmation: &OperatorConfirmation,
+    ) -> VirtResult<()> {
         confirmation.require(ConfirmableAction::Undefine)?;
-        let mut s = self.enter("undefine_domain", format!("{uuid} by {}", confirmation.actor()))?;
+        let mut s = self.enter(
+            "undefine_domain",
+            format!("{uuid} by {}", confirmation.actor()),
+        )?;
         let d = s.domains.get(&uuid).ok_or_else(|| Self::not_found(uuid))?;
         if d.state.is_active() {
-            return Err(VirtError::invalid("domain", "refusing to undefine an active domain"));
+            return Err(VirtError::invalid(
+                "domain",
+                "refusing to undefine an active domain",
+            ));
         }
         let name = d.name.clone();
         s.domains.remove(&uuid);
@@ -316,7 +355,10 @@ impl Hypervisor for FakeHypervisor {
 
     async fn start(&self, uuid: Uuid) -> VirtResult<()> {
         let mut s = self.enter("start", uuid.to_string())?;
-        let d = s.domains.get_mut(&uuid).ok_or_else(|| Self::not_found(uuid))?;
+        let d = s
+            .domains
+            .get_mut(&uuid)
+            .ok_or_else(|| Self::not_found(uuid))?;
         if d.state.is_active() {
             return Err(VirtError::CommandFailed {
                 program: "fake".into(),
@@ -332,10 +374,20 @@ impl Hypervisor for FakeHypervisor {
         Ok(())
     }
 
-    async fn shutdown_graceful(&self, uuid: Uuid, timeout: Duration) -> VirtResult<ShutdownOutcome> {
-        let mut s = self.enter("shutdown_graceful", format!("{uuid} {}s", timeout.as_secs()))?;
+    async fn shutdown_graceful(
+        &self,
+        uuid: Uuid,
+        timeout: Duration,
+    ) -> VirtResult<ShutdownOutcome> {
+        let mut s = self.enter(
+            "shutdown_graceful",
+            format!("{uuid} {}s", timeout.as_secs()),
+        )?;
         let honored = s.acpi_honored;
-        let d = s.domains.get_mut(&uuid).ok_or_else(|| Self::not_found(uuid))?;
+        let d = s
+            .domains
+            .get_mut(&uuid)
+            .ok_or_else(|| Self::not_found(uuid))?;
         if !d.state.is_active() {
             return Ok(ShutdownOutcome::AlreadyStopped);
         }
@@ -356,7 +408,10 @@ impl Hypervisor for FakeHypervisor {
             StopAuthorization::AutomaticRecovery { attempt } => format!("recovery:{attempt}"),
         };
         let mut s = self.enter("destroy", format!("{uuid} {who}"))?;
-        let d = s.domains.get_mut(&uuid).ok_or_else(|| Self::not_found(uuid))?;
+        let d = s
+            .domains
+            .get_mut(&uuid)
+            .ok_or_else(|| Self::not_found(uuid))?;
         if !d.state.is_active() {
             return Err(VirtError::CommandFailed {
                 program: "fake".into(),
@@ -372,13 +427,22 @@ impl Hypervisor for FakeHypervisor {
 
     async fn domain_state(&self, uuid: Uuid) -> VirtResult<DomainState> {
         let s = self.enter("domain_state", uuid.to_string())?;
-        s.domains.get(&uuid).map(|d| d.state).ok_or_else(|| Self::not_found(uuid))
+        s.domains
+            .get(&uuid)
+            .map(|d| d.state)
+            .ok_or_else(|| Self::not_found(uuid))
     }
 
     async fn set_link_state(&self, uuid: Uuid, iface: &str, state: LinkState) -> VirtResult<()> {
         crate::virsh_cli::validate_iface(iface)?;
-        let mut s = self.enter("set_link_state", format!("{uuid} {iface} {}", state.as_str()))?;
-        let d = s.domains.get_mut(&uuid).ok_or_else(|| Self::not_found(uuid))?;
+        let mut s = self.enter(
+            "set_link_state",
+            format!("{uuid} {iface} {}", state.as_str()),
+        )?;
+        let d = s
+            .domains
+            .get_mut(&uuid)
+            .ok_or_else(|| Self::not_found(uuid))?;
         if !d.state.is_active() {
             return Err(VirtError::invalid("domain", "domain is not running"));
         }
@@ -406,7 +470,10 @@ impl Hypervisor for FakeHypervisor {
 
     async fn set_autostart(&self, uuid: Uuid, enabled: bool) -> VirtResult<()> {
         let mut s = self.enter("set_autostart", format!("{uuid} {enabled}"))?;
-        let d = s.domains.get_mut(&uuid).ok_or_else(|| Self::not_found(uuid))?;
+        let d = s
+            .domains
+            .get_mut(&uuid)
+            .ok_or_else(|| Self::not_found(uuid))?;
         d.autostart = enabled;
         Ok(())
     }
@@ -426,7 +493,10 @@ impl Hypervisor for FakeHypervisor {
 
     async fn domain_xml(&self, uuid: Uuid) -> VirtResult<String> {
         let s = self.enter("domain_xml", uuid.to_string())?;
-        s.domains.get(&uuid).map(|d| d.xml.clone()).ok_or_else(|| Self::not_found(uuid))
+        s.domains
+            .get(&uuid)
+            .map(|d| d.xml.clone())
+            .ok_or_else(|| Self::not_found(uuid))
     }
 
     async fn dominfo(&self, uuid: Uuid) -> VirtResult<DomInfo> {
@@ -460,7 +530,10 @@ impl Hypervisor for FakeHypervisor {
 
     async fn define_network(&self, xml: &str) -> VirtResult<()> {
         let parsed = parse_network_xml(xml)?;
-        let name = parsed.name.clone().ok_or_else(|| VirtError::invalid("xml", "no <name>"))?;
+        let name = parsed
+            .name
+            .clone()
+            .ok_or_else(|| VirtError::invalid("xml", "no <name>"))?;
         let mut s = self.enter("define_network", name.clone())?;
         let entry = s.networks.entry(name).or_insert(FakeNetwork {
             xml: String::new(),
@@ -503,7 +576,10 @@ impl Hypervisor for FakeHypervisor {
         let mut s = self.enter("undefine_network", name.to_owned())?;
         match s.networks.get(name) {
             None => Err(VirtError::NetworkNotFound(name.to_owned())),
-            Some(n) if n.active => Err(VirtError::invalid("network", "refusing to undefine an active network in the fake")),
+            Some(n) if n.active => Err(VirtError::invalid(
+                "network",
+                "refusing to undefine an active network in the fake",
+            )),
             Some(_) => {
                 s.networks.remove(name);
                 Ok(())
@@ -628,12 +704,18 @@ impl ScriptedRunner {
 
     /// Commands seen so far.
     pub fn seen(&self) -> Vec<CommandSpec> {
-        self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Number of script steps not yet consumed.
     pub fn remaining(&self) -> usize {
-        self.steps.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+        self.steps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     fn next(&self, spec: &CommandSpec) -> VirtResult<ScriptResponse> {
@@ -711,8 +793,13 @@ mod tests {
     async fn managed() -> (FakeHypervisor, Uuid) {
         let hv = FakeHypervisor::new();
         let id = DomainIdentity::generate(Uuid::new_v4());
-        let xml = render_domain_xml(&DomainSpec::standard(id, VmResources::default(), Path::new("/r"), None))
-            .expect("xml");
+        let xml = render_domain_xml(&DomainSpec::standard(
+            id,
+            VmResources::default(),
+            Path::new("/r"),
+            None,
+        ))
+        .expect("xml");
         hv.define_domain(&xml).await.expect("define");
         (hv, id.uuid)
     }
@@ -721,45 +808,81 @@ mod tests {
     async fn lifecycle_and_events() {
         let (hv, uuid) = managed().await;
         let mut ev = hv.events().await.expect("events");
-        assert_eq!(hv.domain_state(uuid).await.expect("state"), DomainState::ShutOff);
+        assert_eq!(
+            hv.domain_state(uuid).await.expect("state"),
+            DomainState::ShutOff
+        );
         hv.start(uuid).await.expect("start");
         assert!(hv.start(uuid).await.is_err(), "already running");
-        assert_eq!(ev.next().await.and_then(|e| e.transition()), Some(ObservedTransition::Started));
-        assert_eq!(hv.link_state(uuid, "vop-wan").await.expect("link"), LinkState::Down);
-        hv.set_link_state(uuid, "vop-wan", LinkState::Up).await.expect("up");
-        assert_eq!(hv.link_state(uuid, "vop-wan").await.expect("link"), LinkState::Up);
-        assert!(hv.set_link_state(uuid, "nope0", LinkState::Up).await.is_err());
+        assert_eq!(
+            ev.next().await.and_then(|e| e.transition()),
+            Some(ObservedTransition::Started)
+        );
+        assert_eq!(
+            hv.link_state(uuid, "vop-wan").await.expect("link"),
+            LinkState::Down
+        );
+        hv.set_link_state(uuid, "vop-wan", LinkState::Up)
+            .await
+            .expect("up");
+        assert_eq!(
+            hv.link_state(uuid, "vop-wan").await.expect("link"),
+            LinkState::Up
+        );
+        assert!(
+            hv.set_link_state(uuid, "nope0", LinkState::Up)
+                .await
+                .is_err()
+        );
         assert!(hv.link_state(uuid, "nope0").await.is_err());
 
         hv.set_acpi_honored(false);
         assert_eq!(
-            hv.shutdown_graceful(uuid, Duration::from_secs(1)).await.expect("sd"),
+            hv.shutdown_graceful(uuid, Duration::from_secs(1))
+                .await
+                .expect("sd"),
             ShutdownOutcome::TimedOut
         );
         hv.set_acpi_honored(true);
         assert_eq!(
-            hv.shutdown_graceful(uuid, Duration::from_secs(1)).await.expect("sd"),
+            hv.shutdown_graceful(uuid, Duration::from_secs(1))
+                .await
+                .expect("sd"),
             ShutdownOutcome::Stopped
         );
         assert_eq!(
-            hv.shutdown_graceful(uuid, Duration::from_secs(1)).await.expect("sd"),
+            hv.shutdown_graceful(uuid, Duration::from_secs(1))
+                .await
+                .expect("sd"),
             ShutdownOutcome::AlreadyStopped
         );
-        assert!(hv.set_link_state(uuid, "vop-wan", LinkState::Up).await.is_err(), "not running");
+        assert!(
+            hv.set_link_state(uuid, "vop-wan", LinkState::Up)
+                .await
+                .is_err(),
+            "not running"
+        );
         let auth = StopAuthorization::AutomaticRecovery { attempt: 1 };
         assert!(hv.destroy(uuid, &auth).await.is_err(), "not running");
         hv.start(uuid).await.expect("start");
         hv.destroy(uuid, &auth).await.expect("destroy");
         hv.start(uuid).await.expect("start");
         hv.inject_crash(uuid);
-        assert_eq!(hv.domain_state(uuid).await.expect("state"), DomainState::ShutOff);
+        assert_eq!(
+            hv.domain_state(uuid).await.expect("state"),
+            DomainState::ShutOff
+        );
         assert_eq!(hv.domain(uuid).expect("d").starts, 3);
         let mut transitions = Vec::new();
         while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(10), ev.next()).await {
             transitions.push(e.transition());
         }
         assert!(transitions.contains(&Some(ObservedTransition::Stopped { crashed: true })));
-        assert!(hv.calls().iter().any(|c| c.starts_with("destroy") && c.ends_with("recovery:1")));
+        assert!(
+            hv.calls()
+                .iter()
+                .any(|c| c.starts_with("destroy") && c.ends_with("recovery:1"))
+        );
         hv.clear_calls();
         assert!(hv.calls().is_empty());
     }
@@ -776,50 +899,98 @@ mod tests {
         // Same UUID, other name: rejected.
         let renamed = xml.replace("<name>vOPNsense</name>", "<name>other</name>");
         assert!(hv.define_domain(&renamed).await.is_err());
-        assert!(hv.define_domain("<domain><name>x</name></domain>").await.is_err());
-        assert!(hv.define_domain("<domain><uuid>6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b</uuid></domain>").await.is_err());
+        assert!(
+            hv.define_domain("<domain><name>x</name></domain>")
+                .await
+                .is_err()
+        );
+        assert!(
+            hv.define_domain("<domain><uuid>6f1c2b8e-3d4a-4e5f-9a7b-1c2d3e4f5a6b</uuid></domain>")
+                .await
+                .is_err()
+        );
 
         let foreign = Uuid::new_v4();
         hv.add_foreign_domain("win11", foreign, DomainState::Paused);
         let all = hv.list_all_domains().await.expect("list");
         assert_eq!(all.len(), 2);
-        assert!(all.iter().any(|d| d.uuid == foreign && d.identity.is_none()));
+        assert!(
+            all.iter()
+                .any(|d| d.uuid == foreign && d.identity.is_none())
+        );
         hv.set_state(foreign, DomainState::Running);
-        assert_eq!(hv.domain_state(foreign).await.expect("s"), DomainState::Running);
+        assert_eq!(
+            hv.domain_state(foreign).await.expect("s"),
+            DomainState::Running
+        );
 
         hv.fail_next("start", 1, "boom");
         assert!(matches!(hv.start(uuid).await, Err(VirtError::Injected(_))));
         hv.start(uuid).await.expect("second start works");
-        let conf = OperatorConfirmation::verify("op", ConfirmableAction::Undefine, "undefine vOPNsense").expect("c");
+        let conf =
+            OperatorConfirmation::verify("op", ConfirmableAction::Undefine, "undefine vOPNsense")
+                .expect("c");
         assert!(hv.undefine_domain(uuid, &conf).await.is_err(), "active");
         assert!(
-            hv.destroy(uuid, &StopAuthorization::Operator(conf.clone())).await.is_err(),
+            hv.destroy(uuid, &StopAuthorization::Operator(conf.clone()))
+                .await
+                .is_err(),
             "an undefine confirmation does not authorize a forced stop"
         );
-        let force = OperatorConfirmation::verify("op", ConfirmableAction::ForceStop, "force-stop vOPNsense").expect("c");
-        assert!(hv.undefine_domain(uuid, &force).await.is_err(), "wrong action");
-        hv.destroy(uuid, &StopAuthorization::Operator(force)).await.expect("destroy");
+        let force = OperatorConfirmation::verify(
+            "op",
+            ConfirmableAction::ForceStop,
+            "force-stop vOPNsense",
+        )
+        .expect("c");
+        assert!(
+            hv.undefine_domain(uuid, &force).await.is_err(),
+            "wrong action"
+        );
+        hv.destroy(uuid, &StopAuthorization::Operator(force))
+            .await
+            .expect("destroy");
         hv.set_autostart(uuid, true).await.expect("autostart");
         let info = hv.dominfo(uuid).await.expect("info");
         assert!(info.autostart);
         assert_eq!(info.vcpus, Some(4));
         let st = hv.domstats(uuid).await.expect("stats");
         assert_eq!(st.state, Some(DomainState::ShutOff));
-        hv.set_domstats(uuid, DomStats { domain: "custom".into(), ..DomStats::default() });
+        hv.set_domstats(
+            uuid,
+            DomStats {
+                domain: "custom".into(),
+                ..DomStats::default()
+            },
+        );
         assert_eq!(hv.domstats(uuid).await.expect("stats").domain, "custom");
         hv.undefine_domain(uuid, &conf).await.expect("undefine");
         let missing = uuid;
-        assert!(matches!(hv.domain_state(missing).await, Err(VirtError::DomainNotFound(_))));
+        assert!(matches!(
+            hv.domain_state(missing).await,
+            Err(VirtError::DomainNotFound(_))
+        ));
         assert!(hv.start(missing).await.is_err());
         assert!(hv.domain_xml(missing).await.is_err());
         assert!(hv.dominfo(missing).await.is_err());
         assert!(hv.domstats(missing).await.is_err());
         assert!(hv.set_autostart(missing, false).await.is_err());
         assert!(hv.shutdown_graceful(missing, Duration::ZERO).await.is_err());
-        assert!(hv.destroy(missing, &StopAuthorization::AutomaticRecovery { attempt: 1 }).await.is_err());
+        assert!(
+            hv.destroy(
+                missing,
+                &StopAuthorization::AutomaticRecovery { attempt: 1 }
+            )
+            .await
+            .is_err()
+        );
         assert!(hv.undefine_domain(missing, &conf).await.is_err());
         assert!(hv.link_state(missing, "x").await.is_err());
-        assert!(hv.set_link_state(missing, "x", LinkState::Up).await.is_err());
+        assert!(
+            hv.set_link_state(missing, "x", LinkState::Up)
+                .await
+                .is_err()
+        );
         hv.inject_crash(missing); // no-op
         hv.set_state(missing, DomainState::Running); // no-op
         assert_eq!(hv.console_socket_path(), PathBuf::from(CONSOLE_SOCKET));
@@ -838,7 +1009,9 @@ mod tests {
         assert!(hv.set_network_autostart("n", true).await.is_err());
         assert!(hv.network_xml("n").await.is_err());
         assert!(hv.define_network("<network/>").await.is_err());
-        hv.define_network("<network><name>n</name><bridge name='b0'/></network>").await.expect("def");
+        hv.define_network("<network><name>n</name><bridge name='b0'/></network>")
+            .await
+            .expect("def");
         hv.start_network("n").await.expect("start");
         assert!(hv.start_network("n").await.is_err());
         let i = hv.network_info("n").await.expect("info").expect("some");
@@ -855,7 +1028,10 @@ mod tests {
     async fn rename_rules() {
         let (hv, uuid) = managed().await;
         hv.add_foreign_domain("taken", Uuid::new_v4(), DomainState::ShutOff);
-        assert!(hv.rename_domain(uuid, "taken").await.is_err(), "name in use");
+        assert!(
+            hv.rename_domain(uuid, "taken").await.is_err(),
+            "name in use"
+        );
         assert!(hv.rename_domain(uuid, "bad name").await.is_err());
         assert!(hv.rename_domain(Uuid::new_v4(), "x").await.is_err());
         hv.rename_domain(uuid, "old").await.expect("rename");
@@ -878,22 +1054,63 @@ mod tests {
             .expect_lines(&["/bin/g"], &["a", "b"])
             .expect_stdin(&["/bin/h"], b"want", CommandOutput::ok(""));
         assert_eq!(r.remaining(), 8);
-        assert_eq!(r.run(&CommandSpec::new("/bin/a", ["x"])).await.expect("a").stdout, "out");
-        assert!(r.run(&CommandSpec::new("/bin/b", Vec::<String>::new()).with_stdin("in")).await.is_ok());
+        assert_eq!(
+            r.run(&CommandSpec::new("/bin/a", ["x"]))
+                .await
+                .expect("a")
+                .stdout,
+            "out"
+        );
+        assert!(
+            r.run(&CommandSpec::new("/bin/b", Vec::<String>::new()).with_stdin("in"))
+                .await
+                .is_ok()
+        );
         assert!(matches!(
-            r.run(&CommandSpec::new("/bin/c", Vec::<String>::new())).await,
+            r.run(&CommandSpec::new("/bin/c", Vec::<String>::new()))
+                .await,
             Err(VirtError::CommandSpawn { .. })
         ));
-        let mut s = r.stream_lines(&CommandSpec::new("/bin/d", Vec::<String>::new())).await.expect("d");
+        let mut s = r
+            .stream_lines(&CommandSpec::new("/bin/d", Vec::<String>::new()))
+            .await
+            .expect("d");
         assert_eq!(s.next_line().await.as_deref(), Some("l1"));
-        let mut s = r.stream_lines(&CommandSpec::new("/bin/e", Vec::<String>::new())).await.expect("e");
+        let mut s = r
+            .stream_lines(&CommandSpec::new("/bin/e", Vec::<String>::new()))
+            .await
+            .expect("e");
         assert_eq!(s.next_line().await.as_deref(), Some("s1"));
-        assert!(r.stream_lines(&CommandSpec::new("/bin/f", Vec::<String>::new())).await.is_err());
-        assert_eq!(r.run(&CommandSpec::new("/bin/g", Vec::<String>::new())).await.expect("g").stdout, "a\nb");
-        assert!(r.run(&CommandSpec::new("/bin/h", Vec::<String>::new()).with_stdin("other")).await.is_err());
-        assert!(r.run(&CommandSpec::new("/bin/z", Vec::<String>::new())).await.is_err(), "script exhausted");
+        assert!(
+            r.stream_lines(&CommandSpec::new("/bin/f", Vec::<String>::new()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            r.run(&CommandSpec::new("/bin/g", Vec::<String>::new()))
+                .await
+                .expect("g")
+                .stdout,
+            "a\nb"
+        );
+        assert!(
+            r.run(&CommandSpec::new("/bin/h", Vec::<String>::new()).with_stdin("other"))
+                .await
+                .is_err()
+        );
+        assert!(
+            r.run(&CommandSpec::new("/bin/z", Vec::<String>::new()))
+                .await
+                .is_err(),
+            "script exhausted"
+        );
         r.expect(&["/bin/y"], CommandOutput::ok(""));
-        assert!(r.run(&CommandSpec::new("/bin/x", Vec::<String>::new())).await.is_err(), "argv mismatch");
+        assert!(
+            r.run(&CommandSpec::new("/bin/x", Vec::<String>::new()))
+                .await
+                .is_err(),
+            "argv mismatch"
+        );
         assert_eq!(r.seen().len(), 10);
     }
 }

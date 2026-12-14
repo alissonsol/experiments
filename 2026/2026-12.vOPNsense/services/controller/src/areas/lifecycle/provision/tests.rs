@@ -126,10 +126,12 @@ async fn console(io: DuplexStream, behaviour: Behaviour, password: String) {
                         heredoc = None;
                     } else {
                         h.push(line.clone());
+                        out.push_str("__VOP_P2__ ");
                     }
                 } else if line.starts_with("cat > /tmp/vopfb.c <<'VOP_EOF'") {
                     heredoc = Some(Vec::new());
-                } else if line.starts_with("stty -echo") {
+                    out.push_str("__VOP_P2__ ");
+                } else if line.starts_with("set +o emacs +o vi; stty -echo") {
                     echo = false;
                     out.push_str("__VOP_PS__ ");
                 } else if line == "sh /tmp/vopfb.sh" {
@@ -563,6 +565,50 @@ fn material_renders_the_initial_document() {
         initial_document(&cfg, caps, &m, None, Some("not a url/".into())),
         Err(ProvisionError::Render(_))
     ));
+}
+
+#[test]
+fn initial_document_lets_the_controller_reach_the_guest_after_the_reboot() {
+    use vop_contracts::pfrules::{PortSpec, RuleAction};
+    let cfg = crate::testkit::valid_config();
+    let m =
+        GuestMaterial::generate(Uuid::new_v4(), &cfg, OffsetDateTime::now_utc()).expect("material");
+    let caps = vop_opnsense::compat::lookup(VERSION).expect("caps");
+    let text = initial_document(&cfg, caps, &m, None, None).expect("doc");
+    let text = text.expose();
+    let map = InterfaceMap::assign(&cfg, None).expect("map");
+    let policy = vop_network::base_policy(
+        &cfg,
+        &crate::areas::config_security::render::network_map(&cfg, &map),
+    )
+    .expect("policy");
+    let mut ports = Vec::new();
+    for rule in policy
+        .filter
+        .iter()
+        .filter(|r| r.action == RuleAction::Pass && r.interfaces.contains(&map.mgmt.key))
+    {
+        if let PortSpec::Port { port } = rule.destination_port {
+            ports.push(port);
+        }
+        assert!(
+            text.contains(&format!("<descr>{}</descr>", rule.descr)),
+            "{} rendered",
+            rule.descr
+        );
+    }
+    assert!(
+        ports.contains(&cfg.mgmt.opnsense_api_port),
+        "mgmt pass rule for the API port"
+    );
+    assert!(
+        ports.contains(&cfg.mgmt.guestd_port),
+        "mgmt pass rule for the guestd port"
+    );
+    assert_eq!(
+        (cfg.mgmt.opnsense_api_port, cfg.mgmt.guestd_port),
+        (443, 8443)
+    );
 }
 
 #[tokio::test]

@@ -33,6 +33,7 @@
     <disablenatreflection>yes</disablenatreflection>
     <primaryconsole>serial</primaryconsole>
     <serialspeed>115200</serialspeed>
+    <disableconsolemenu>1</disableconsolemenu>
     <group>
       <name>admins</name>
       <description>System Administrators</description>

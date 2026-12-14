@@ -23,9 +23,11 @@
 //! * **No duplicate operations** (APP-004): a command while another
 //!   transition is in progress is rejected as busy.
 
-use crate::hypervisor::{ConfirmableAction, GRACEFUL_SHUTDOWN_TIMEOUT, OperatorConfirmation, StopAuthorization};
 use crate::domain_xml::LinkState;
 use crate::events::ObservedTransition;
+use crate::hypervisor::{
+    ConfirmableAction, GRACEFUL_SHUTDOWN_TIMEOUT, OperatorConfirmation, StopAuthorization,
+};
 use crate::restart_limiter::{HEALTH_DEADLINE, RestartDecision};
 use std::time::Duration;
 use vop_domain::alarm::{Alarm, AlarmSeverity};
@@ -210,7 +212,13 @@ pub struct VmAlarm {
 impl VmAlarm {
     /// Converts into a domain [`Alarm`] (component `Hypervisor`).
     pub fn to_alarm(&self, at: UtcTimestamp) -> Alarm {
-        let mut a = Alarm::raise(self.code, self.severity, Component::Hypervisor, self.message.clone(), at);
+        let mut a = Alarm::raise(
+            self.code,
+            self.severity,
+            Component::Hypervisor,
+            self.message.clone(),
+            at,
+        );
         a.remediation = self.remediation.clone();
         a
     }
@@ -345,7 +353,10 @@ impl Lifecycle {
     /// Initial phase for a domain found `running` at controller start.
     pub fn initial_for(running: bool, now: UtcTimestamp) -> Phase {
         if running {
-            Phase::Booting { since: now, recovery: None }
+            Phase::Booting {
+                since: now,
+                recovery: None,
+            }
         } else {
             Phase::Stopped
         }
@@ -392,7 +403,9 @@ impl Lifecycle {
                 let base = "Routing, firewall, IDS/IPS, proxy, TLS inspection, antivirus and cache in the \
                             vOPNsense VM stop; clients on protected networks lose connectivity through it";
                 let tail = match command {
-                    OperatorCommand::Restart => " until the guest has restarted and is verified healthy.",
+                    OperatorCommand::Restart => {
+                        " until the guest has restarted and is verified healthy."
+                    }
                     OperatorCommand::ForceStop => {
                         " until it is started again. A forced stop can lose unsaved guest state."
                     }
@@ -415,16 +428,25 @@ impl Lifecycle {
     ) -> Result<Option<StopAuthorization>, LifecycleError> {
         match (self.confirmation_requirement(command), confirmation) {
             (None, c) => Ok(c.cloned().map(StopAuthorization::Operator)),
-            (Some(_), Some(c)) if c.action() == command.action() => Ok(Some(StopAuthorization::Operator(c.clone()))),
+            (Some(_), Some(c)) if c.action() == command.action() => {
+                Ok(Some(StopAuthorization::Operator(c.clone())))
+            }
             (Some(n), _) => Err(LifecycleError::ConfirmationRequired(n)),
         }
     }
 
     /// Feeds one input; returns the actions to execute or a rejection (in
     /// which case nothing changed).
-    pub fn handle(&mut self, input: LifecycleInput, now: UtcTimestamp) -> Result<Vec<LifecycleAction>, LifecycleError> {
+    pub fn handle(
+        &mut self,
+        input: LifecycleInput,
+        now: UtcTimestamp,
+    ) -> Result<Vec<LifecycleAction>, LifecycleError> {
         match input {
-            LifecycleInput::Operator { command, confirmation } => self.operator(command, confirmation.as_ref(), now),
+            LifecycleInput::Operator {
+                command,
+                confirmation,
+            } => self.operator(command, confirmation.as_ref(), now),
             LifecycleInput::Observed(t) => Ok(self.observed(t, now)),
             LifecycleInput::GuestHealthy => Ok(self.healthy(now)),
             LifecycleInput::StartFailed { error } => Ok(self.start_failed(&error)),
@@ -446,14 +468,20 @@ impl Lifecycle {
         match (&self.phase, command) {
             (Phase::Starting { .. } | Phase::RecoveryPending { .. }, _) => busy,
             (Phase::ForceStopping { .. }, _) => busy,
-            (Phase::Stopping { .. }, OperatorCommand::Stop | OperatorCommand::Restart | OperatorCommand::Start) => busy,
+            (
+                Phase::Stopping { .. },
+                OperatorCommand::Stop | OperatorCommand::Restart | OperatorCommand::Start,
+            ) => busy,
             (Phase::Stopped | Phase::InterventionRequired { .. }, OperatorCommand::Start) => {
                 self.require_confirmation(command, confirmation)?;
                 let mut actions = Vec::new();
                 if matches!(self.phase, Phase::InterventionRequired { .. }) {
                     actions.push(LifecycleAction::ResetRestartHistory);
                 }
-                self.phase = Phase::Starting { since: now, recovery: None };
+                self.phase = Phase::Starting {
+                    since: now,
+                    recovery: None,
+                };
                 self.health_alarm_raised = false;
                 actions.push(LifecycleAction::StartDomain);
                 Ok(actions)
@@ -461,18 +489,25 @@ impl Lifecycle {
             (Phase::Stopped | Phase::InterventionRequired { .. }, _) => invalid,
             (_, OperatorCommand::Start) => invalid,
             (Phase::StopTimedOut { .. }, OperatorCommand::Stop | OperatorCommand::Restart) => busy,
-            (Phase::Stopping { then_start, .. } | Phase::StopTimedOut { then_start }, OperatorCommand::ForceStop) => {
+            (
+                Phase::Stopping { then_start, .. } | Phase::StopTimedOut { then_start },
+                OperatorCommand::ForceStop,
+            ) => {
                 let then_start = *then_start;
                 let auth = self.force_auth(confirmation)?;
                 self.phase = Phase::ForceStopping { then_start };
-                Ok(vec![LifecycleAction::Destroy { authorization: auth }])
+                Ok(vec![LifecycleAction::Destroy {
+                    authorization: auth,
+                }])
             }
             (_, OperatorCommand::ForceStop) => {
                 let auth = self.force_auth(confirmation)?;
                 self.phase = Phase::ForceStopping { then_start: false };
                 Ok(vec![
                     LifecycleAction::SetForwardingLinks(LinkState::Down),
-                    LifecycleAction::Destroy { authorization: auth },
+                    LifecycleAction::Destroy {
+                        authorization: auth,
+                    },
                 ])
             }
             (_, OperatorCommand::Stop | OperatorCommand::Restart) => {
@@ -488,7 +523,10 @@ impl Lifecycle {
         }
     }
 
-    fn force_auth(&self, confirmation: Option<&OperatorConfirmation>) -> Result<StopAuthorization, LifecycleError> {
+    fn force_auth(
+        &self,
+        confirmation: Option<&OperatorConfirmation>,
+    ) -> Result<StopAuthorization, LifecycleError> {
         self.require_confirmation(OperatorCommand::ForceStop, confirmation)?
             .ok_or_else(|| {
                 // Unreachable in practice: force-stop always requires a
@@ -531,7 +569,10 @@ impl Lifecycle {
             }
             ObservedTransition::Rebooted => {
                 if matches!(self.phase, Phase::Operational { .. }) {
-                    self.phase = Phase::Booting { since: now, recovery: None };
+                    self.phase = Phase::Booting {
+                        since: now,
+                        recovery: None,
+                    };
                     self.health_alarm_raised = false;
                     return vec![LifecycleAction::SetForwardingLinks(LinkState::Down)];
                 }
@@ -543,21 +584,37 @@ impl Lifecycle {
             (Phase::Stopped | Phase::InterventionRequired { .. }, ObservedTransition::Started) => {
                 // Started outside an operation: health must still be verified
                 // before links go up.
-                self.phase = Phase::Booting { since: now, recovery: None };
+                self.phase = Phase::Booting {
+                    since: now,
+                    recovery: None,
+                };
                 Vec::new()
             }
             (Phase::Starting { recovery, .. }, ObservedTransition::Started) => {
-                self.phase = Phase::Booting { since: now, recovery };
+                self.phase = Phase::Booting {
+                    since: now,
+                    recovery,
+                };
                 Vec::new()
             }
             (Phase::RecoveryPending { .. }, ObservedTransition::Started) => {
-                self.phase = Phase::Booting { since: now, recovery: None };
+                self.phase = Phase::Booting {
+                    since: now,
+                    recovery: None,
+                };
                 Vec::new()
             }
-            (Phase::Stopping { then_start, .. } | Phase::StopTimedOut { then_start } | Phase::ForceStopping { then_start },
-                ObservedTransition::Stopped { .. }) => {
+            (
+                Phase::Stopping { then_start, .. }
+                | Phase::StopTimedOut { then_start }
+                | Phase::ForceStopping { then_start },
+                ObservedTransition::Stopped { .. },
+            ) => {
                 if then_start {
-                    self.phase = Phase::Starting { since: now, recovery: None };
+                    self.phase = Phase::Starting {
+                        since: now,
+                        recovery: None,
+                    };
                     vec![LifecycleAction::StartDomain]
                 } else {
                     self.phase = Phase::Stopped;
@@ -571,8 +628,13 @@ impl Lifecycle {
                 };
                 self.maybe_restart(now)
             }
-            (Phase::Starting { .. } | Phase::Booting { .. } | Phase::Operational { .. } | Phase::Paused { .. },
-                ObservedTransition::Stopped { crashed }) => {
+            (
+                Phase::Starting { .. }
+                | Phase::Booting { .. }
+                | Phase::Operational { .. }
+                | Phase::Paused { .. },
+                ObservedTransition::Stopped { crashed },
+            ) => {
                 let reason = if crashed {
                     "the VM crashed".to_owned()
                 } else {
@@ -603,7 +665,10 @@ impl Lifecycle {
                 a
             }
             (Phase::Paused { .. }, ObservedTransition::Resumed) => {
-                self.phase = Phase::Booting { since: now, recovery: None };
+                self.phase = Phase::Booting {
+                    since: now,
+                    recovery: None,
+                };
                 self.health_alarm_raised = false;
                 Vec::new()
             }
@@ -635,7 +700,9 @@ impl Lifecycle {
 
     fn start_failed(&mut self, error: &str) -> Vec<LifecycleAction> {
         match self.phase {
-            Phase::Starting { recovery: Some(_), .. } => {
+            Phase::Starting {
+                recovery: Some(_), ..
+            } => {
                 self.phase = Phase::RecoveryPending {
                     decision: None,
                     domain_stopped: true,
@@ -713,7 +780,10 @@ impl Lifecycle {
         {
             self.phase = Phase::Starting {
                 since: now,
-                recovery: Some(RecoveryAttempt { attempt, started_at: now }),
+                recovery: Some(RecoveryAttempt {
+                    attempt,
+                    started_at: now,
+                }),
             };
             vec![LifecycleAction::StartDomain]
         } else {
@@ -736,7 +806,9 @@ impl Lifecycle {
                         };
                         vec![
                             LifecycleAction::Destroy {
-                                authorization: StopAuthorization::AutomaticRecovery { attempt: r.attempt },
+                                authorization: StopAuthorization::AutomaticRecovery {
+                                    attempt: r.attempt,
+                                },
                             },
                             LifecycleAction::EvaluateRestart {
                                 reason: format!(
@@ -775,15 +847,24 @@ mod tests {
     }
 
     fn conf(cmd: OperatorCommand) -> Option<OperatorConfirmation> {
-        Some(OperatorConfirmation::verify("alice", cmd.action(), cmd.confirmation_phrase()).expect("c"))
+        Some(
+            OperatorConfirmation::verify("alice", cmd.action(), cmd.confirmation_phrase())
+                .expect("c"),
+        )
     }
 
     fn op(cmd: OperatorCommand) -> LifecycleInput {
-        I::Operator { command: cmd, confirmation: conf(cmd) }
+        I::Operator {
+            command: cmd,
+            confirmation: conf(cmd),
+        }
     }
 
     fn op_noconf(cmd: OperatorCommand) -> LifecycleInput {
-        I::Operator { command: cmd, confirmation: None }
+        I::Operator {
+            command: cmd,
+            confirmation: None,
+        }
     }
 
     fn started() -> LifecycleInput {
@@ -796,7 +877,11 @@ mod tests {
 
     fn operational(policy: FailurePolicy) -> Lifecycle {
         let mut l = Lifecycle::new(Phase::Stopped, policy);
-        assert_eq!(l.handle(op_noconf(OperatorCommand::Start), t(0)).expect("start"), vec![A::StartDomain]);
+        assert_eq!(
+            l.handle(op_noconf(OperatorCommand::Start), t(0))
+                .expect("start"),
+            vec![A::StartDomain]
+        );
         assert!(l.handle(started(), t(1)).expect("ev").is_empty());
         assert_eq!(l.forwarding_links(), LinkState::Down);
         let a = l.handle(I::GuestHealthy, t(30)).expect("healthy");
@@ -818,7 +903,13 @@ mod tests {
     fn boot_keeps_links_down_until_healthy() {
         let l = operational(FailurePolicy::FailClosed);
         assert!(matches!(l.phase(), Phase::Operational { .. }));
-        assert_eq!(Lifecycle::initial_for(true, t(0)), Phase::Booting { since: t(0), recovery: None });
+        assert_eq!(
+            Lifecycle::initial_for(true, t(0)),
+            Phase::Booting {
+                since: t(0),
+                recovery: None
+            }
+        );
         assert_eq!(Lifecycle::initial_for(false, t(0)), Phase::Stopped);
     }
 
@@ -826,19 +917,41 @@ mod tests {
     fn unexpected_crash_restarts_with_policy_retained_and_links_released_after_health() {
         let mut l = operational(FailurePolicy::FailOpen);
         let a = l.handle(crashed(), t(100)).expect("crash");
-        assert!(matches!(&a[0], A::EnterFailurePolicy { policy: FailurePolicy::FailOpen, .. }));
-        assert!(matches!(&a[1], A::RaiseAlarm(al) if al.code == ALARM_VM_FAILED && al.severity == AlarmSeverity::Critical));
+        assert!(matches!(
+            &a[0],
+            A::EnterFailurePolicy {
+                policy: FailurePolicy::FailOpen,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&a[1], A::RaiseAlarm(al) if al.code == ALARM_VM_FAILED && al.severity == AlarmSeverity::Critical)
+        );
         assert!(matches!(&a[2], A::EvaluateRestart { .. }));
         assert!(l.failure_active());
         assert_eq!(
-            l.handle(I::RestartDecided(RestartDecision::Restart { attempt: 1 }), t(101)).expect("d"),
+            l.handle(
+                I::RestartDecided(RestartDecision::Restart { attempt: 1 }),
+                t(101)
+            )
+            .expect("d"),
             vec![A::StartDomain]
         );
-        assert!(matches!(l.phase(), Phase::Starting { recovery: Some(RecoveryAttempt { attempt: 1, .. }), .. }));
+        assert!(matches!(
+            l.phase(),
+            Phase::Starting {
+                recovery: Some(RecoveryAttempt { attempt: 1, .. }),
+                ..
+            }
+        ));
         l.handle(started(), t(102)).expect("started");
         assert_eq!(l.forwarding_links(), LinkState::Down);
         let a = l.handle(I::GuestHealthy, t(150)).expect("healthy");
-        assert_eq!(a[0], A::ReleaseFailurePolicy, "fallback released before links up");
+        assert_eq!(
+            a[0],
+            A::ReleaseFailurePolicy,
+            "fallback released before links up"
+        );
         assert_eq!(a[1], A::SetForwardingLinks(LinkState::Up));
         assert!(a.contains(&A::ClearAlarm(ALARM_NOT_HEALTHY)));
         assert!(!l.failure_active());
@@ -849,9 +962,16 @@ mod tests {
     fn health_deadline_failure_forces_stop_and_reevaluates() {
         let mut l = operational(FailurePolicy::FailClosed);
         l.handle(crashed(), t(100)).expect("crash");
-        l.handle(I::RestartDecided(RestartDecision::Restart { attempt: 1 }), t(100)).expect("d");
+        l.handle(
+            I::RestartDecided(RestartDecision::Restart { attempt: 1 }),
+            t(100),
+        )
+        .expect("d");
         l.handle(started(), t(101)).expect("s");
-        assert!(l.handle(I::Tick, t(400)).expect("tick").is_empty(), "within 300 s");
+        assert!(
+            l.handle(I::Tick, t(400)).expect("tick").is_empty(),
+            "within 300 s"
+        );
         let a = l.handle(I::Tick, t(401)).expect("tick");
         assert_eq!(
             a[0],
@@ -861,25 +981,52 @@ mod tests {
         );
         assert!(matches!(&a[1], A::EvaluateRestart { reason } if reason.contains("300 s")));
         // Decision arrives before the domain stopped: wait for the stop.
-        assert!(l.handle(I::RestartDecided(RestartDecision::Restart { attempt: 2 }), t(402)).expect("d").is_empty());
+        assert!(
+            l.handle(
+                I::RestartDecided(RestartDecision::Restart { attempt: 2 }),
+                t(402)
+            )
+            .expect("d")
+            .is_empty()
+        );
         assert_eq!(
-            l.handle(I::Observed(ObservedTransition::Stopped { crashed: false }), t(403)).expect("stopped"),
+            l.handle(
+                I::Observed(ObservedTransition::Stopped { crashed: false }),
+                t(403)
+            )
+            .expect("stopped"),
             vec![A::StartDomain]
         );
         // Attempt 2 fails to start at all.
-        let a = l.handle(I::StartFailed { error: "boom".into() }, t(404)).expect("sf");
+        let a = l
+            .handle(
+                I::StartFailed {
+                    error: "boom".into(),
+                },
+                t(404),
+            )
+            .expect("sf");
         assert!(matches!(&a[0], A::EvaluateRestart { reason } if reason.contains("boom")));
         let a = l
-            .handle(I::RestartDecided(RestartDecision::Exhausted { attempts_in_window: 3, unsuccessful: 1 }), t(405))
+            .handle(
+                I::RestartDecided(RestartDecision::Exhausted {
+                    attempts_in_window: 3,
+                    unsuccessful: 1,
+                }),
+                t(405),
+            )
             .expect("d");
-        assert!(matches!(&a[0], A::RaiseAlarm(al) if al.code == ALARM_RESTART_LIMIT && al.message.contains("FailClosed")));
+        assert!(
+            matches!(&a[0], A::RaiseAlarm(al) if al.code == ALARM_RESTART_LIMIT && al.message.contains("FailClosed"))
+        );
         assert!(matches!(&a[1], A::SetAppStateError { .. }));
         assert!(matches!(l.phase(), Phase::InterventionRequired { .. }));
         assert!(l.failure_active(), "policy kept during intervention");
         // Operator start from intervention (fail-closed: no confirmation)
         // resets the restart history.
         assert_eq!(
-            l.handle(op_noconf(OperatorCommand::Start), t(500)).expect("start"),
+            l.handle(op_noconf(OperatorCommand::Start), t(500))
+                .expect("start"),
             vec![A::ResetRestartHistory, A::StartDomain]
         );
     }
@@ -888,24 +1035,41 @@ mod tests {
     fn stopped_event_after_destroy_then_decision_restarts() {
         let mut l = operational(FailurePolicy::FailClosed);
         l.handle(crashed(), t(1)).expect("c");
-        l.handle(I::RestartDecided(RestartDecision::Restart { attempt: 1 }), t(2)).expect("d");
+        l.handle(
+            I::RestartDecided(RestartDecision::Restart { attempt: 1 }),
+            t(2),
+        )
+        .expect("d");
         l.handle(started(), t(3)).expect("s");
         l.handle(I::Tick, t(400)).expect("deadline");
-        l.handle(I::Observed(ObservedTransition::Stopped { crashed: false }), t(401)).expect("stopped");
+        l.handle(
+            I::Observed(ObservedTransition::Stopped { crashed: false }),
+            t(401),
+        )
+        .expect("stopped");
         assert_eq!(
-            l.handle(I::RestartDecided(RestartDecision::Restart { attempt: 2 }), t(402)).expect("d"),
+            l.handle(
+                I::RestartDecided(RestartDecision::Restart { attempt: 2 }),
+                t(402)
+            )
+            .expect("d"),
             vec![A::StartDomain]
         );
         // Recovery start reaching a crash before Started counts as failure.
         let a = l.handle(crashed(), t(403)).expect("c");
-        assert!(a.iter().all(|x| !matches!(x, A::EnterFailurePolicy { .. })), "policy already active");
+        assert!(
+            a.iter().all(|x| !matches!(x, A::EnterFailurePolicy { .. })),
+            "policy already active"
+        );
         assert!(a.iter().any(|x| matches!(x, A::EvaluateRestart { .. })));
     }
 
     #[test]
     fn operator_stop_requires_confirmation_and_is_not_a_failure() {
         let mut l = operational(FailurePolicy::FailClosed);
-        let err = l.handle(op_noconf(OperatorCommand::Stop), t(10)).expect_err("needs confirmation");
+        let err = l
+            .handle(op_noconf(OperatorCommand::Stop), t(10))
+            .expect_err("needs confirmation");
         match err {
             LifecycleError::ConfirmationRequired(n) => {
                 assert_eq!(n.phrase, "stop vOPNsense");
@@ -921,15 +1085,30 @@ mod tests {
         assert!(l.handle(wrong, t(10)).is_err());
         assert_eq!(
             l.handle(op(OperatorCommand::Stop), t(10)).expect("stop"),
-            vec![A::ShutdownGraceful { timeout: GRACEFUL_SHUTDOWN_TIMEOUT }]
+            vec![A::ShutdownGraceful {
+                timeout: GRACEFUL_SHUTDOWN_TIMEOUT
+            }]
         );
-        assert_eq!(l.handle(op(OperatorCommand::Stop), t(11)), Err(LifecycleError::Busy("stopping")));
-        assert!(l.handle(I::Observed(ObservedTransition::Stopped { crashed: false }), t(20)).expect("ev").is_empty());
+        assert_eq!(
+            l.handle(op(OperatorCommand::Stop), t(11)),
+            Err(LifecycleError::Busy("stopping"))
+        );
+        assert!(
+            l.handle(
+                I::Observed(ObservedTransition::Stopped { crashed: false }),
+                t(20)
+            )
+            .expect("ev")
+            .is_empty()
+        );
         assert_eq!(l.phase(), &Phase::Stopped);
         assert!(!l.failure_active());
         assert!(matches!(
             l.handle(op(OperatorCommand::Stop), t(21)),
-            Err(LifecycleError::InvalidInPhase { phase: "stopped", .. })
+            Err(LifecycleError::InvalidInPhase {
+                phase: "stopped",
+                ..
+            })
         ));
         // A stray stop event while stopped is ignored.
         assert!(l.handle(crashed(), t(22)).expect("ev").is_empty());
@@ -938,28 +1117,55 @@ mod tests {
     #[test]
     fn restart_and_force_stop_paths() {
         let mut l = operational(FailurePolicy::FailClosed);
-        l.handle(op(OperatorCommand::Restart), t(10)).expect("restart");
-        assert!(matches!(l.handle(op(OperatorCommand::Start), t(11)), Err(LifecycleError::Busy(_))));
+        l.handle(op(OperatorCommand::Restart), t(10))
+            .expect("restart");
+        assert!(matches!(
+            l.handle(op(OperatorCommand::Start), t(11)),
+            Err(LifecycleError::Busy(_))
+        ));
         // Guest ignores ACPI: deadline tick offers a forced stop.
         assert!(l.handle(I::Tick, t(100)).expect("tick").is_empty());
         let a = l.handle(I::Tick, t(131)).expect("tick");
         assert!(a.contains(&A::OfferForceStop));
         assert_eq!(l.phase(), &Phase::StopTimedOut { then_start: true });
-        assert!(matches!(l.handle(op(OperatorCommand::Stop), t(132)), Err(LifecycleError::Busy(_))));
-        assert!(l.handle(op_noconf(OperatorCommand::ForceStop), t(132)).is_err());
-        let a = l.handle(op(OperatorCommand::ForceStop), t(133)).expect("force");
-        assert!(matches!(&a[0], A::Destroy { authorization: StopAuthorization::Operator(c) } if c.actor() == "alice"));
-        assert!(matches!(l.handle(op(OperatorCommand::ForceStop), t(134)), Err(LifecycleError::Busy(_))));
+        assert!(matches!(
+            l.handle(op(OperatorCommand::Stop), t(132)),
+            Err(LifecycleError::Busy(_))
+        ));
+        assert!(
+            l.handle(op_noconf(OperatorCommand::ForceStop), t(132))
+                .is_err()
+        );
+        let a = l
+            .handle(op(OperatorCommand::ForceStop), t(133))
+            .expect("force");
+        assert!(
+            matches!(&a[0], A::Destroy { authorization: StopAuthorization::Operator(c) } if c.actor() == "alice")
+        );
+        assert!(matches!(
+            l.handle(op(OperatorCommand::ForceStop), t(134)),
+            Err(LifecycleError::Busy(_))
+        ));
         assert_eq!(
-            l.handle(I::Observed(ObservedTransition::Stopped { crashed: false }), t(135)).expect("ev"),
+            l.handle(
+                I::Observed(ObservedTransition::Stopped { crashed: false }),
+                t(135)
+            )
+            .expect("ev"),
             vec![A::StartDomain],
             "restart continues after the forced stop"
         );
         l.handle(started(), t(136)).expect("s");
         // Force stop from booting.
-        let a = l.handle(op(OperatorCommand::ForceStop), t(137)).expect("force");
+        let a = l
+            .handle(op(OperatorCommand::ForceStop), t(137))
+            .expect("force");
         assert_eq!(a[0], A::SetForwardingLinks(LinkState::Down));
-        l.handle(I::Observed(ObservedTransition::Stopped { crashed: false }), t(138)).expect("ev");
+        l.handle(
+            I::Observed(ObservedTransition::Stopped { crashed: false }),
+            t(138),
+        )
+        .expect("ev");
         assert_eq!(l.phase(), &Phase::Stopped);
     }
 
@@ -967,16 +1173,30 @@ mod tests {
     fn shutdown_timeout_input_and_force_from_stopping() {
         let mut l = operational(FailurePolicy::FailClosed);
         l.handle(op(OperatorCommand::Stop), t(1)).expect("stop");
-        let a = l.handle(op(OperatorCommand::ForceStop), t(2)).expect("force during stopping");
+        let a = l
+            .handle(op(OperatorCommand::ForceStop), t(2))
+            .expect("force during stopping");
         assert!(matches!(&a[0], A::Destroy { .. }));
-        l.handle(I::Observed(ObservedTransition::Stopped { crashed: false }), t(3)).expect("ev");
+        l.handle(
+            I::Observed(ObservedTransition::Stopped { crashed: false }),
+            t(3),
+        )
+        .expect("ev");
         assert_eq!(l.phase(), &Phase::Stopped);
-        assert!(l.handle(I::ShutdownTimedOut, t(4)).expect("ignored").is_empty());
+        assert!(
+            l.handle(I::ShutdownTimedOut, t(4))
+                .expect("ignored")
+                .is_empty()
+        );
         let mut l = operational(FailurePolicy::FailClosed);
         l.handle(op(OperatorCommand::Stop), t(1)).expect("stop");
         let a = l.handle(I::ShutdownTimedOut, t(121)).expect("timeout");
         assert!(matches!(&a[0], A::RaiseAlarm(al) if al.code == ALARM_STOP_TIMEOUT));
-        l.handle(I::Observed(ObservedTransition::Stopped { crashed: false }), t(130)).expect("late stop");
+        l.handle(
+            I::Observed(ObservedTransition::Stopped { crashed: false }),
+            t(130),
+        )
+        .expect("late stop");
         assert_eq!(l.phase(), &Phase::Stopped);
     }
 
@@ -984,8 +1204,17 @@ mod tests {
     fn fail_open_start_requires_confirmation() {
         let mut l = operational(FailurePolicy::FailOpen);
         l.handle(crashed(), t(1)).expect("c");
-        l.handle(I::RestartDecided(RestartDecision::Exhausted { attempts_in_window: 3, unsuccessful: 1 }), t(2)).expect("d");
-        let n = l.confirmation_requirement(OperatorCommand::Start).expect("notice");
+        l.handle(
+            I::RestartDecided(RestartDecision::Exhausted {
+                attempts_in_window: 3,
+                unsuccessful: 1,
+            }),
+            t(2),
+        )
+        .expect("d");
+        let n = l
+            .confirmation_requirement(OperatorCommand::Start)
+            .expect("notice");
         assert!(n.effect.contains("fallback"));
         assert!(matches!(
             l.handle(op_noconf(OperatorCommand::Start), t(3)),
@@ -995,60 +1224,105 @@ mod tests {
             l.handle(op(OperatorCommand::Start), t(3)).expect("start"),
             vec![A::ResetRestartHistory, A::StartDomain]
         );
-        assert!(Lifecycle::new(Phase::Stopped, FailurePolicy::FailOpen)
-            .confirmation_requirement(OperatorCommand::Start)
-            .is_none());
+        assert!(
+            Lifecycle::new(Phase::Stopped, FailurePolicy::FailOpen)
+                .confirmation_requirement(OperatorCommand::Start)
+                .is_none()
+        );
     }
 
     #[test]
     fn operator_start_failure_and_health_alarm() {
         let mut l = Lifecycle::new(Phase::Stopped, FailurePolicy::FailClosed);
-        l.handle(op_noconf(OperatorCommand::Start), t(0)).expect("start");
-        assert!(matches!(l.handle(op_noconf(OperatorCommand::Start), t(0)), Err(LifecycleError::Busy(_))));
-        let a = l.handle(I::StartFailed { error: "no kvm".into() }, t(1)).expect("sf");
+        l.handle(op_noconf(OperatorCommand::Start), t(0))
+            .expect("start");
+        assert!(matches!(
+            l.handle(op_noconf(OperatorCommand::Start), t(0)),
+            Err(LifecycleError::Busy(_))
+        ));
+        let a = l
+            .handle(
+                I::StartFailed {
+                    error: "no kvm".into(),
+                },
+                t(1),
+            )
+            .expect("sf");
         assert!(matches!(&a[0], A::RaiseAlarm(al) if al.code == ALARM_START_FAILED));
         assert_eq!(l.phase(), &Phase::Stopped);
-        assert!(l.handle(I::StartFailed { error: "x".into() }, t(1)).expect("ignored").is_empty());
+        assert!(
+            l.handle(I::StartFailed { error: "x".into() }, t(1))
+                .expect("ignored")
+                .is_empty()
+        );
         // Operator start that never becomes healthy: one warning, no destroy.
-        l.handle(op_noconf(OperatorCommand::Start), t(10)).expect("start");
+        l.handle(op_noconf(OperatorCommand::Start), t(10))
+            .expect("start");
         l.handle(started(), t(11)).expect("s");
         let a = l.handle(I::Tick, t(400)).expect("tick");
         assert!(matches!(&a[0], A::RaiseAlarm(al) if al.code == ALARM_NOT_HEALTHY));
-        assert!(l.handle(I::Tick, t(500)).expect("tick").is_empty(), "raised once");
+        assert!(
+            l.handle(I::Tick, t(500)).expect("tick").is_empty(),
+            "raised once"
+        );
         let a = l.handle(I::GuestHealthy, t(600)).expect("healthy");
         assert!(a.contains(&A::ClearAlarm(ALARM_NOT_HEALTHY)));
         assert!(l.handle(I::GuestHealthy, t(601)).expect("again").is_empty());
-        assert!(matches!(l.handle(op(OperatorCommand::Start), t(602)), Err(LifecycleError::InvalidInPhase { .. })));
+        assert!(matches!(
+            l.handle(op(OperatorCommand::Start), t(602)),
+            Err(LifecycleError::InvalidInPhase { .. })
+        ));
     }
 
     #[test]
     fn pause_resume_reboot_watchdog_and_external_start() {
         let mut l = operational(FailurePolicy::FailClosed);
-        let a = l.handle(I::Observed(ObservedTransition::WatchdogFired), t(1)).expect("wd");
+        let a = l
+            .handle(I::Observed(ObservedTransition::WatchdogFired), t(1))
+            .expect("wd");
         assert!(matches!(&a[0], A::RaiseAlarm(al) if al.code == ALARM_WATCHDOG));
-        let a = l.handle(I::Observed(ObservedTransition::Paused), t(2)).expect("pause");
+        let a = l
+            .handle(I::Observed(ObservedTransition::Paused), t(2))
+            .expect("pause");
         assert_eq!(a[0], A::SetForwardingLinks(LinkState::Down));
         assert!(matches!(&a[1], A::EnterFailurePolicy { .. }));
         assert!(matches!(&a[2], A::RaiseAlarm(al) if al.code == ALARM_PAUSED));
-        assert!(l.handle(I::Observed(ObservedTransition::Resumed), t(3)).expect("resume").is_empty());
+        assert!(
+            l.handle(I::Observed(ObservedTransition::Resumed), t(3))
+                .expect("resume")
+                .is_empty()
+        );
         let a = l.handle(I::GuestHealthy, t(4)).expect("healthy");
         assert_eq!(a[0], A::ReleaseFailurePolicy);
         // Guest-initiated reboot: links down until re-verified.
         assert_eq!(
-            l.handle(I::Observed(ObservedTransition::Rebooted), t(5)).expect("reboot"),
+            l.handle(I::Observed(ObservedTransition::Rebooted), t(5))
+                .expect("reboot"),
             vec![A::SetForwardingLinks(LinkState::Down)]
         );
-        assert!(l.handle(I::Observed(ObservedTransition::Rebooted), t(6)).expect("again").is_empty());
+        assert!(
+            l.handle(I::Observed(ObservedTransition::Rebooted), t(6))
+                .expect("again")
+                .is_empty()
+        );
         // Paused while booting, then stopped: failure without a second
         // policy entry.
-        l.handle(I::Observed(ObservedTransition::Paused), t(7)).expect("pause");
+        l.handle(I::Observed(ObservedTransition::Paused), t(7))
+            .expect("pause");
         let a = l.handle(crashed(), t(8)).expect("crash");
         assert!(!a.iter().any(|x| matches!(x, A::EnterFailurePolicy { .. })));
         // Started by someone else while recovery is pending.
         l.handle(started(), t(9)).expect("ext start");
         assert!(matches!(l.phase(), Phase::Booting { recovery: None, .. }));
         // Decision arriving outside recovery is ignored.
-        assert!(l.handle(I::RestartDecided(RestartDecision::Restart { attempt: 1 }), t(10)).expect("d").is_empty());
+        assert!(
+            l.handle(
+                I::RestartDecided(RestartDecision::Restart { attempt: 1 }),
+                t(10)
+            )
+            .expect("d")
+            .is_empty()
+        );
         let mut s = Lifecycle::new(Phase::Stopped, FailurePolicy::FailClosed);
         s.handle(started(), t(0)).expect("ext");
         assert!(matches!(s.phase(), Phase::Booting { .. }));
@@ -1059,7 +1333,11 @@ mod tests {
     fn restored_failure_is_released_before_links_up() {
         // Controller restarted while the fail-open fallback was active and the
         // domain kept running.
-        let mut l = Lifecycle::restore(Lifecycle::initial_for(true, t(0)), FailurePolicy::FailOpen, true);
+        let mut l = Lifecycle::restore(
+            Lifecycle::initial_for(true, t(0)),
+            FailurePolicy::FailOpen,
+            true,
+        );
         assert!(l.failure_active());
         assert!(l.confirmation_requirement(OperatorCommand::Start).is_some());
         let a = l.handle(I::GuestHealthy, t(5)).expect("healthy");
@@ -1067,9 +1345,14 @@ mod tests {
         assert_eq!(a[1], A::SetForwardingLinks(LinkState::Up));
         assert!(!l.failure_active());
         // Restored intervention state: the operator start resets history.
-        let mut l = Lifecycle::restore(Phase::InterventionRequired { since: t(0) }, FailurePolicy::FailClosed, true);
+        let mut l = Lifecycle::restore(
+            Phase::InterventionRequired { since: t(0) },
+            FailurePolicy::FailClosed,
+            true,
+        );
         assert_eq!(
-            l.handle(op_noconf(OperatorCommand::Start), t(1)).expect("start"),
+            l.handle(op_noconf(OperatorCommand::Start), t(1))
+                .expect("start"),
             vec![A::ResetRestartHistory, A::StartDomain]
         );
     }
@@ -1080,20 +1363,42 @@ mod tests {
         let ev = |kind, detail: &str| LifecycleEvent {
             at: None,
             domain: "vOPNsense".into(),
-            kind: DomainEventKind::Lifecycle { kind, detail: detail.into() },
+            kind: DomainEventKind::Lifecycle {
+                kind,
+                detail: detail.into(),
+            },
         };
         let mut l = operational(FailurePolicy::FailClosed);
         let mut actions = Vec::new();
-        for e in [ev(LifecycleKind::Crashed, "Panicked"), ev(LifecycleKind::Stopped, "Crashed")] {
+        for e in [
+            ev(LifecycleKind::Crashed, "Panicked"),
+            ev(LifecycleKind::Stopped, "Crashed"),
+        ] {
             if let Some(tr) = e.transition() {
                 actions.extend(l.handle(I::Observed(tr), t(50)).expect("ev"));
             }
         }
-        assert_eq!(actions.iter().filter(|a| matches!(a, A::EvaluateRestart { .. })).count(), 1);
-        assert_eq!(l.phase(), &Phase::RecoveryPending { decision: None, domain_stopped: true });
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, A::EvaluateRestart { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            l.phase(),
+            &Phase::RecoveryPending {
+                decision: None,
+                domain_stopped: true
+            }
+        );
         // The restart is issued only for the stopped domain.
         assert_eq!(
-            l.handle(I::RestartDecided(RestartDecision::Restart { attempt: 1 }), t(51)).expect("d"),
+            l.handle(
+                I::RestartDecided(RestartDecision::Restart { attempt: 1 }),
+                t(51)
+            )
+            .expect("d"),
             vec![A::StartDomain]
         );
     }
@@ -1112,19 +1417,36 @@ mod tests {
         assert_eq!(a.remediation.as_deref(), Some("r"));
         for p in [
             Phase::Stopped,
-            Phase::Starting { since: t(0), recovery: None },
-            Phase::Booting { since: t(0), recovery: None },
+            Phase::Starting {
+                since: t(0),
+                recovery: None,
+            },
+            Phase::Booting {
+                since: t(0),
+                recovery: None,
+            },
             Phase::Operational { since: t(0) },
-            Phase::Stopping { deadline: t(0), then_start: false },
+            Phase::Stopping {
+                deadline: t(0),
+                then_start: false,
+            },
             Phase::StopTimedOut { then_start: false },
             Phase::ForceStopping { then_start: false },
             Phase::Paused { since: t(0) },
-            Phase::RecoveryPending { decision: None, domain_stopped: false },
+            Phase::RecoveryPending {
+                decision: None,
+                domain_stopped: false,
+            },
             Phase::InterventionRequired { since: t(0) },
         ] {
             assert!(!p.name().is_empty());
         }
-        for c in [OperatorCommand::Start, OperatorCommand::Stop, OperatorCommand::Restart, OperatorCommand::ForceStop] {
+        for c in [
+            OperatorCommand::Start,
+            OperatorCommand::Stop,
+            OperatorCommand::Restart,
+            OperatorCommand::ForceStop,
+        ] {
             assert!(c.confirmation_phrase().ends_with("vOPNsense"));
         }
         let e = LifecycleError::Busy("x");

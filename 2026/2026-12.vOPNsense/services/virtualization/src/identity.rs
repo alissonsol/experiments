@@ -115,7 +115,10 @@ pub fn assess_adoption(identity: &DomainIdentity, domains: &[DomainSummary]) -> 
 /// modifying call.
 pub fn verify_definition(identity: &DomainIdentity, xml: &str) -> VirtResult<()> {
     let parsed = parse_domain_xml(xml)?;
-    let meta_ok = parsed.identity.as_ref().is_some_and(|m| m.matches(identity));
+    let meta_ok = parsed
+        .identity
+        .as_ref()
+        .is_some_and(|m| m.matches(identity));
     if parsed.uuid == Some(identity.uuid) && meta_ok {
         Ok(())
     } else {
@@ -155,12 +158,20 @@ pub enum DefineOutcome {
 /// `identity`), after checking adoption. Autostart is kept off: the
 /// controller owns restarts (design 10.1). Conflicts are returned as
 /// [`VirtError::NotManaged`] and nothing is modified.
-pub async fn ensure_defined(hv: &dyn Hypervisor, identity: &DomainIdentity, xml: &str) -> VirtResult<DefineOutcome> {
+pub async fn ensure_defined(
+    hv: &dyn Hypervisor,
+    identity: &DomainIdentity,
+    xml: &str,
+) -> VirtResult<DefineOutcome> {
     verify_definition(identity, xml)?;
     let domains = hv.list_all_domains().await?;
     let outcome = match assess_adoption(identity, &domains) {
         AdoptionDecision::Conflict(c) => {
-            let msg = c.iter().map(|r| r.message.as_str()).collect::<Vec<_>>().join("; ");
+            let msg = c
+                .iter()
+                .map(|r| r.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
             return Err(VirtError::NotManaged(msg));
         }
         AdoptionDecision::NotDefined => {
@@ -225,7 +236,10 @@ mod tests {
         let id = ident();
         assert_eq!(assess_adoption(&id, &[]), AdoptionDecision::NotDefined);
         let other = summary("other", Uuid::new_v4(), None);
-        assert_eq!(assess_adoption(&id, std::slice::from_ref(&other)), AdoptionDecision::NotDefined);
+        assert_eq!(
+            assess_adoption(&id, std::slice::from_ref(&other)),
+            AdoptionDecision::NotDefined
+        );
 
         let ours = summary(DOMAIN_NAME, id.uuid, Some(meta(&id)));
         assert_eq!(
@@ -271,7 +285,13 @@ mod tests {
     }
 
     fn xml_for(id: &DomainIdentity) -> String {
-        render_domain_xml(&DomainSpec::standard(*id, VmResources::default(), Path::new("/r"), None)).expect("xml")
+        render_domain_xml(&DomainSpec::standard(
+            *id,
+            VmResources::default(),
+            Path::new("/r"),
+            None,
+        ))
+        .expect("xml")
     }
 
     #[tokio::test]
@@ -279,7 +299,10 @@ mod tests {
         let hv = FakeHypervisor::new();
         let id = ident();
         let xml = xml_for(&id);
-        assert_eq!(ensure_defined(&hv, &id, &xml).await.expect("define"), DefineOutcome::Defined);
+        assert_eq!(
+            ensure_defined(&hv, &id, &xml).await.expect("define"),
+            DefineOutcome::Defined
+        );
         hv.set_autostart(id.uuid, true).await.expect("autostart");
         assert_eq!(
             ensure_defined(&hv, &id, &xml).await.expect("update"),
@@ -288,7 +311,10 @@ mod tests {
                 renamed_back: false
             }
         );
-        assert!(!hv.domain(id.uuid).expect("d").autostart, "autostart forced off");
+        assert!(
+            !hv.domain(id.uuid).expect("d").autostart,
+            "autostart forced off"
+        );
         // XML for another identity is refused before anything happens.
         let other = ident();
         assert!(matches!(
@@ -303,7 +329,9 @@ mod tests {
         let id = ident();
         let xml = xml_for(&id);
         ensure_defined(&hv, &id, &xml).await.expect("define");
-        hv.rename_domain(id.uuid, "renamed-by-someone").await.expect("rename");
+        hv.rename_domain(id.uuid, "renamed-by-someone")
+            .await
+            .expect("rename");
         // Running: nothing is changed, the rename is pending.
         hv.start(id.uuid).await.expect("start");
         hv.clear_calls();
@@ -314,12 +342,19 @@ mod tests {
                 state: DomainState::Running
             }
         );
-        assert!(!hv.calls().iter().any(|c| c.starts_with("define_domain") || c.starts_with("rename_domain")));
+        assert!(
+            !hv.calls()
+                .iter()
+                .any(|c| c.starts_with("define_domain") || c.starts_with("rename_domain"))
+        );
         assert_eq!(hv.domain(id.uuid).expect("d").name, "renamed-by-someone");
         // Shut off: renamed back, then updated.
-        hv.destroy(id.uuid, &crate::hypervisor::StopAuthorization::AutomaticRecovery { attempt: 1 })
-            .await
-            .expect("stop");
+        hv.destroy(
+            id.uuid,
+            &crate::hypervisor::StopAuthorization::AutomaticRecovery { attempt: 1 },
+        )
+        .await
+        .expect("stop");
         assert_eq!(
             ensure_defined(&hv, &id, &xml).await.expect("update"),
             DefineOutcome::Updated {
@@ -331,8 +366,14 @@ mod tests {
         assert_eq!(d.name, DOMAIN_NAME);
         assert_eq!(d.xml, xml);
         let calls = hv.calls();
-        let rename = calls.iter().position(|c| c.starts_with("rename_domain")).expect("renamed");
-        let define = calls.iter().position(|c| c.starts_with("define_domain")).expect("defined");
+        let rename = calls
+            .iter()
+            .position(|c| c.starts_with("rename_domain"))
+            .expect("renamed");
+        let define = calls
+            .iter()
+            .position(|c| c.starts_with("define_domain"))
+            .expect("defined");
         assert!(rename < define);
     }
 
@@ -343,10 +384,16 @@ mod tests {
         hv.add_foreign_domain(DOMAIN_NAME, foreign, DomainState::ShutOff);
         let before = hv.domain(foreign).expect("d").xml;
         let id = ident();
-        let err = ensure_defined(&hv, &id, &xml_for(&id)).await.expect_err("conflict");
+        let err = ensure_defined(&hv, &id, &xml_for(&id))
+            .await
+            .expect_err("conflict");
         assert!(matches!(err, VirtError::NotManaged(m) if m.contains("unrelated")));
         assert_eq!(hv.domain(foreign).expect("d").xml, before);
-        assert!(!hv.calls().iter().any(|c| c.starts_with("define_domain") || c.starts_with("set_autostart")));
+        assert!(
+            !hv.calls()
+                .iter()
+                .any(|c| c.starts_with("define_domain") || c.starts_with("set_autostart"))
+        );
     }
 
     #[test]

@@ -217,7 +217,10 @@ pub fn parse_fragment(src: &str) -> Result<Vec<Element>, XmlError> {
 pub fn parse_document(src: &str) -> Result<Element, XmlError> {
     let mut els = parse_fragment(src)?;
     if els.len() != 1 {
-        return Err(XmlError::Structure(format!("expected one root element, found {}", els.len())));
+        return Err(XmlError::Structure(format!(
+            "expected one root element, found {}",
+            els.len()
+        )));
     }
     Ok(els.remove(0))
 }
@@ -227,7 +230,11 @@ pub fn parse_document(src: &str) -> Result<Element, XmlError> {
 pub fn line_indent(src: &str, pos: usize) -> &str {
     let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
     let prefix = &src[line_start..pos];
-    if prefix.bytes().all(|b| b == b' ' || b == b'\t') { prefix } else { "" }
+    if prefix.bytes().all(|b| b == b' ' || b == b'\t') {
+        prefix
+    } else {
+        ""
+    }
 }
 
 /// A splice: replace `src[start..end]` with `text`.
@@ -245,11 +252,14 @@ pub struct Edit {
 /// order.
 pub fn apply_edits(src: &str, mut edits: Vec<Edit>) -> Result<String, XmlError> {
     edits.sort_by_key(|e| (e.start, e.end));
-    let mut out = String::with_capacity(src.len() + edits.iter().map(|e| e.text.len()).sum::<usize>());
+    let mut out =
+        String::with_capacity(src.len() + edits.iter().map(|e| e.text.len()).sum::<usize>());
     let mut cursor = 0;
     for e in &edits {
         if e.start < cursor || e.end < e.start || e.end > src.len() {
-            return Err(XmlError::Structure("internal error: overlapping edits".into()));
+            return Err(XmlError::Structure(
+                "internal error: overlapping edits".into(),
+            ));
         }
         out.push_str(&src[cursor..e.start]);
         out.push_str(&e.text);
@@ -300,12 +310,18 @@ mod tests {
         let b = a.child("b").expect("b");
         assert_eq!(b.text, "t&A<z>");
         assert_eq!(&src[b.start..b.end], "<b>t&amp;&#65;<![CDATA[<z>]]></b>");
-        assert_eq!(&src[b.inner_start..b.inner_end], "t&amp;&#65;<![CDATA[<z>]]>");
+        assert_eq!(
+            &src[b.inner_start..b.inner_end],
+            "t&amp;&#65;<![CDATA[<z>]]>"
+        );
         let c = a.child("c").expect("c");
         assert!(c.self_closing);
         assert_eq!(&src[c.start..c.end], "<c/>");
         assert_eq!(a.count_named("b"), 2);
-        assert_eq!(a.children_named("b").nth(1).map(|e| e.text.as_str()), Some("2"));
+        assert_eq!(
+            a.children_named("b").nth(1).map(|e| e.text.as_str()),
+            Some("2")
+        );
         assert_eq!(a.child_text("b").as_deref(), Some("t&A<z>"));
         assert_eq!(a.find_path(&["c"]).map(|e| e.name.as_str()), Some("c"));
         assert!(a.find_path(&["x"]).is_none());
@@ -315,15 +331,42 @@ mod tests {
 
     #[test]
     fn rejects_bad_input() {
-        assert!(matches!(parse_document("<!DOCTYPE x [<!ENTITY e 'v'>]><x/>"), Err(XmlError::Doctype)));
-        assert!(matches!(parse_document("<x>&e;</x>"), Err(XmlError::Doctype)));
-        assert!(matches!(parse_document("<x>&#xZZ;</x>"), Err(XmlError::Syntax { .. })));
-        assert!(matches!(parse_document("<x><y></x>"), Err(XmlError::Syntax { .. })));
-        assert!(matches!(parse_document("<x>"), Err(XmlError::Syntax { .. })));
-        assert!(matches!(parse_document("text<x/>"), Err(XmlError::Syntax { .. })));
-        assert!(matches!(parse_document("<x/>&amp;"), Err(XmlError::Syntax { .. })));
-        assert!(matches!(parse_document("<x/><![CDATA[a]]>"), Err(XmlError::Syntax { .. })));
-        assert!(matches!(parse_document("<x/><y/>"), Err(XmlError::Structure(_))));
+        assert!(matches!(
+            parse_document("<!DOCTYPE x [<!ENTITY e 'v'>]><x/>"),
+            Err(XmlError::Doctype)
+        ));
+        assert!(matches!(
+            parse_document("<x>&e;</x>"),
+            Err(XmlError::Doctype)
+        ));
+        assert!(matches!(
+            parse_document("<x>&#xZZ;</x>"),
+            Err(XmlError::Syntax { .. })
+        ));
+        assert!(matches!(
+            parse_document("<x><y></x>"),
+            Err(XmlError::Syntax { .. })
+        ));
+        assert!(matches!(
+            parse_document("<x>"),
+            Err(XmlError::Syntax { .. })
+        ));
+        assert!(matches!(
+            parse_document("text<x/>"),
+            Err(XmlError::Syntax { .. })
+        ));
+        assert!(matches!(
+            parse_document("<x/>&amp;"),
+            Err(XmlError::Syntax { .. })
+        ));
+        assert!(matches!(
+            parse_document("<x/><![CDATA[a]]>"),
+            Err(XmlError::Syntax { .. })
+        ));
+        assert!(matches!(
+            parse_document("<x/><y/>"),
+            Err(XmlError::Structure(_))
+        ));
         assert!(matches!(parse_document(""), Err(XmlError::Structure(_))));
         let deep = "<a>".repeat(MAX_DEPTH + 1);
         assert!(matches!(parse_document(&deep), Err(XmlError::TooDeep)));
@@ -336,16 +379,58 @@ mod tests {
         let out = apply_edits(
             s,
             vec![
-                Edit { start: 8, end: 10, text: "X".into() },
-                Edit { start: 0, end: 0, text: "<".into() },
-                Edit { start: 2, end: 4, text: String::new() },
+                Edit {
+                    start: 8,
+                    end: 10,
+                    text: "X".into(),
+                },
+                Edit {
+                    start: 0,
+                    end: 0,
+                    text: "<".into(),
+                },
+                Edit {
+                    start: 2,
+                    end: 4,
+                    text: String::new(),
+                },
             ],
         )
         .expect("apply");
         assert_eq!(out, "<014567X");
-        assert!(apply_edits(s, vec![Edit { start: 0, end: 5, text: String::new() }, Edit { start: 3, end: 4, text: String::new() }]).is_err());
-        assert!(apply_edits(s, vec![Edit { start: 5, end: 11, text: String::new() }]).is_err());
-        assert_eq!(reindent("<a>\n    <b/>\n  </a>\n", "    "), "<a>\n      <b/>\n    </a>");
+        assert!(
+            apply_edits(
+                s,
+                vec![
+                    Edit {
+                        start: 0,
+                        end: 5,
+                        text: String::new()
+                    },
+                    Edit {
+                        start: 3,
+                        end: 4,
+                        text: String::new()
+                    }
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            apply_edits(
+                s,
+                vec![Edit {
+                    start: 5,
+                    end: 11,
+                    text: String::new()
+                }]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            reindent("<a>\n    <b/>\n  </a>\n", "    "),
+            "<a>\n      <b/>\n    </a>"
+        );
         assert_eq!(reindent("<a/>", "  "), "<a/>");
         assert_eq!(reindent("", "  "), "");
         assert_eq!(reindent("<a>\n\n<b/>\n</a>", "  "), "<a>\n\n  <b/>\n  </a>");

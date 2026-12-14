@@ -14,7 +14,8 @@ use rsa::{BoxedUint, PrivateKey, PublicKey};
 
 /// DER `DigestInfo` prefix for SHA-256 (RFC 8017 §9.2 note 1).
 const SHA256_PREFIX: [u8; 19] = [
-    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
 ];
 
 /// EMSA-PKCS1-v1_5 encoding of a SHA-256 digest for a `k`-byte modulus.
@@ -33,7 +34,11 @@ fn encode(digest: &[u8; 32], k: usize) -> Option<Vec<u8>> {
 }
 
 fn left_pad(bytes: &[u8], k: usize) -> Vec<u8> {
-    let trimmed: &[u8] = if bytes.len() > k { &bytes[bytes.len() - k..] } else { bytes };
+    let trimmed: &[u8] = if bytes.len() > k {
+        &bytes[bytes.len() - k..]
+    } else {
+        bytes
+    };
     let mut out = vec![0u8; k - trimmed.len()];
     out.extend_from_slice(trimmed);
     out
@@ -61,7 +66,12 @@ pub fn verify_sha256(key: &PublicKey, digest: &[u8; 32], sig: &[u8]) -> bool {
     let m = s.pow_mod(key.e(), &n_odd);
     let em = left_pad(&m.to_be_bytes(), k);
     // Constant-time comparison of public data is not required, but cheap.
-    em.len() == expected.len() && em.iter().zip(&expected).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    em.len() == expected.len()
+        && em
+            .iter()
+            .zip(&expected)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 /// Signs a SHA-256 digest with PKCS#1 v1.5.

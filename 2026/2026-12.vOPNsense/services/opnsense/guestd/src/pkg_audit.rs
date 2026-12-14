@@ -46,7 +46,8 @@ fn vuxml_id(url: &str) -> String {
 
 /// Parses `pkg audit --raw=json` output.
 pub fn parse_pkg_audit(json: &str) -> Result<Vec<PkgVulnerability>, GuestdError> {
-    let raw: RawReport = serde_json::from_str(json.trim()).map_err(|e| GuestdError::parse("pkg audit", e))?;
+    let raw: RawReport =
+        serde_json::from_str(json.trim()).map_err(|e| GuestdError::parse("pkg audit", e))?;
     let mut out = Vec::new();
     for (name, p) in raw.packages {
         for i in p.issues {
@@ -71,11 +72,17 @@ pub async fn run_audit(
     let cmd = Cmd::new(pkg, &["audit", "-F", "--raw=json"])?.with_timeout(Duration::from_secs(300));
     let out = runner.run(&cmd).await?;
     if !matches!(out.status, Some(0) | Some(1)) {
-        return Err(GuestdError::Command { program: "pkg audit -F".into(), detail: out.detail() });
+        return Err(GuestdError::Command {
+            program: "pkg audit -F".into(),
+            detail: out.detail(),
+        });
     }
     // `pkg` may print progress lines before the JSON document.
     let json = out.stdout.find('{').map_or("", |i| &out.stdout[i..]);
-    Ok(PkgAuditReport { ran_at: clock.now(), vulnerable: parse_pkg_audit(json)? })
+    Ok(PkgAuditReport {
+        ran_at: clock.now(),
+        vulnerable: parse_pkg_audit(json)?,
+    })
 }
 
 #[cfg(test)]
@@ -92,14 +99,33 @@ mod tests {
         let runner = Arc::new(FakeRunner::new());
         let r: Arc<dyn CommandRunner> = runner.clone();
         let clock: Arc<dyn Clock> = Arc::new(FakeClock::at(3));
-        runner.on(&["/usr/sbin/pkg", "audit", "-F", "--raw=json"], CmdOutput { status: Some(1), stdout: RAW.into(), stderr: String::new() });
+        runner.on(
+            &["/usr/sbin/pkg", "audit", "-F", "--raw=json"],
+            CmdOutput {
+                status: Some(1),
+                stdout: RAW.into(),
+                stderr: String::new(),
+            },
+        );
         let rep = run_audit(&r, "/usr/sbin/pkg", &clock).await.expect("audit");
         assert_eq!(rep.vulnerable.len(), 1);
-        assert_eq!(rep.vulnerable[0].vuxml_id, "0a1b2c3d-0000-11f0-8000-000000000000");
+        assert_eq!(
+            rep.vulnerable[0].vuxml_id,
+            "0a1b2c3d-0000-11f0-8000-000000000000"
+        );
         assert_eq!(rep.vulnerable[0].cves, vec!["CVE-2026-0001"]);
         runner.on(&["/usr/sbin/pkg"], CmdOutput::ok("{\"pkg_count\":0}"));
-        assert!(run_audit(&r, "/usr/sbin/pkg", &clock).await.expect("clean").vulnerable.is_empty());
-        runner.on(&["/usr/sbin/pkg"], CmdOutput::failed(3, "pkg: fetch failed"));
+        assert!(
+            run_audit(&r, "/usr/sbin/pkg", &clock)
+                .await
+                .expect("clean")
+                .vulnerable
+                .is_empty()
+        );
+        runner.on(
+            &["/usr/sbin/pkg"],
+            CmdOutput::failed(3, "pkg: fetch failed"),
+        );
         assert!(run_audit(&r, "/usr/sbin/pkg", &clock).await.is_err());
         runner.on(&["/usr/sbin/pkg"], CmdOutput::ok("no json"));
         assert!(run_audit(&r, "/usr/sbin/pkg", &clock).await.is_err());

@@ -71,7 +71,9 @@ impl CommandSpec {
         self.argv()
             .iter()
             .map(|a| {
-                if a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@+,".contains(c)) {
+                if a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./:=@+,".contains(c))
+                {
                     (*a).to_owned()
                 } else {
                     format!("{a:?}")
@@ -201,7 +203,10 @@ mod tests {
         let s = CommandSpec::new("/usr/bin/virsh", ["-c", "qemu:///system", "list"])
             .with_stdin("x")
             .with_timeout(Duration::from_secs(5));
-        assert_eq!(s.argv(), vec!["/usr/bin/virsh", "-c", "qemu:///system", "list"]);
+        assert_eq!(
+            s.argv(),
+            vec!["/usr/bin/virsh", "-c", "qemu:///system", "list"]
+        );
         assert_eq!(s.display(), "/usr/bin/virsh -c qemu:///system list");
         assert_eq!(s.stdin.as_deref(), Some(&b"x"[..]));
         assert_eq!(s.timeout, Duration::from_secs(5));

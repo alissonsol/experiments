@@ -79,7 +79,10 @@ pub enum RenderError {
 }
 
 pub(crate) fn invalid(field: &str, reason: impl Into<String>) -> RenderError {
-    RenderError::Invalid { field: field.to_owned(), reason: reason.into() }
+    RenderError::Invalid {
+        field: field.to_owned(),
+        reason: reason.into(),
+    }
 }
 
 /// Deterministic UUID for MVC items (stable across renders so the guest
@@ -138,10 +141,16 @@ pub fn vlan_device(parent: &str, tag: u16) -> String {
 impl InterfaceMap {
     /// Assigns keys. VLANs keep their key from `previous` (matched by tag);
     /// new VLANs take the lowest free `optN` above the management `opt1`.
-    pub fn assign(cfg: &DesiredConfig, previous: Option<&InterfaceMap>) -> Result<InterfaceMap, RenderError> {
+    pub fn assign(
+        cfg: &DesiredConfig,
+        previous: Option<&InterfaceMap>,
+    ) -> Result<InterfaceMap, RenderError> {
         let wan_vlan = match cfg.wan.vlan {
             Some(t) if (1..=4094).contains(&t) => Some(VlanAssignment {
-                iface: IfAssignment { key: "wan".into(), device: vlan_device(WAN_DEV, t) },
+                iface: IfAssignment {
+                    key: "wan".into(),
+                    device: vlan_device(WAN_DEV, t),
+                },
                 parent: WAN_DEV.into(),
                 tag: t,
                 network: None,
@@ -161,13 +170,21 @@ impl InterfaceMap {
             }
             let prev_key = previous
                 .and_then(|p| p.vlans.iter().find(|x| x.tag == v.id))
-                .and_then(|x| x.iface.key.strip_prefix("opt").and_then(|n| n.parse::<u32>().ok()))
+                .and_then(|x| {
+                    x.iface
+                        .key
+                        .strip_prefix("opt")
+                        .and_then(|n| n.parse::<u32>().ok())
+                })
                 .filter(|n| *n > 1 && !used.contains(n));
             match prev_key {
                 Some(n) => {
                     used.insert(n);
                     vlans.push(VlanAssignment {
-                        iface: IfAssignment { key: format!("opt{n}"), device: vlan_device(LAN_DEV, v.id) },
+                        iface: IfAssignment {
+                            key: format!("opt{n}"),
+                            device: vlan_device(LAN_DEV, v.id),
+                        },
                         parent: LAN_DEV.into(),
                         tag: v.id,
                         network: Some(v.net.name.clone()),
@@ -180,7 +197,10 @@ impl InterfaceMap {
             let n = (2..).find(|n| !used.contains(n)).unwrap_or(2);
             used.insert(n);
             vlans.push(VlanAssignment {
-                iface: IfAssignment { key: format!("opt{n}"), device: vlan_device(LAN_DEV, tag) },
+                iface: IfAssignment {
+                    key: format!("opt{n}"),
+                    device: vlan_device(LAN_DEV, tag),
+                },
                 parent: LAN_DEV.into(),
                 tag,
                 network: Some(name),
@@ -191,10 +211,19 @@ impl InterfaceMap {
         Ok(InterfaceMap {
             wan: IfAssignment {
                 key: "wan".into(),
-                device: wan_vlan.as_ref().map(|v| v.iface.device.clone()).unwrap_or_else(|| WAN_DEV.into()),
+                device: wan_vlan
+                    .as_ref()
+                    .map(|v| v.iface.device.clone())
+                    .unwrap_or_else(|| WAN_DEV.into()),
             },
-            lan: IfAssignment { key: "lan".into(), device: LAN_DEV.into() },
-            mgmt: IfAssignment { key: MGMT_KEY.into(), device: MGMT_DEV.into() },
+            lan: IfAssignment {
+                key: "lan".into(),
+                device: LAN_DEV.into(),
+            },
+            mgmt: IfAssignment {
+                key: MGMT_KEY.into(),
+                device: MGMT_DEV.into(),
+            },
             vlans,
             wan_vlan,
         })
@@ -202,7 +231,8 @@ impl InterfaceMap {
 
     /// OPNsense key of a protected network (`LAN` untagged → `lan`).
     pub fn key_for_network(&self, cfg: &DesiredConfig, name: &str) -> Option<String> {
-        self.assignment_for_network(cfg, name).map(|a| a.key.clone())
+        self.assignment_for_network(cfg, name)
+            .map(|a| a.key.clone())
     }
 
     /// Interface assignment (key and guest device) of a protected network.
@@ -210,20 +240,30 @@ impl InterfaceMap {
         if cfg.lan.untagged.as_ref().is_some_and(|n| n.name == name) {
             return Some(&self.lan);
         }
-        self.vlans.iter().find(|v| v.network.as_deref() == Some(name)).map(|v| &v.iface)
+        self.vlans
+            .iter()
+            .find(|v| v.network.as_deref() == Some(name))
+            .map(|v| &v.iface)
     }
 
     /// Guest device of a protected network (`vtnet1`, `vtnet1_vlan20`).
     pub fn device_for_network(&self, cfg: &DesiredConfig, name: &str) -> Option<String> {
-        self.assignment_for_network(cfg, name).map(|a| a.device.clone())
+        self.assignment_for_network(cfg, name)
+            .map(|a| a.device.clone())
     }
 
     /// `(network name, assignment)` for every enabled protected network,
     /// LAN first, in configuration order.
-    pub fn protected_assignments<'a>(&'a self, cfg: &DesiredConfig) -> Vec<(String, &'a IfAssignment)> {
+    pub fn protected_assignments<'a>(
+        &'a self,
+        cfg: &DesiredConfig,
+    ) -> Vec<(String, &'a IfAssignment)> {
         cfg.protected_networks()
             .iter()
-            .filter_map(|n| self.assignment_for_network(cfg, &n.name).map(|a| (n.name.clone(), a)))
+            .filter_map(|n| {
+                self.assignment_for_network(cfg, &n.name)
+                    .map(|a| (n.name.clone(), a))
+            })
             .collect()
     }
 
@@ -239,7 +279,11 @@ impl InterfaceMap {
     /// (reverse of [`Self::assignment_for_network`]; `None` for WAN,
     /// management and unknown interfaces). Used to attribute guest
     /// records (pf log, eve, leases) that name an interface.
-    pub fn network_for_interface(&self, cfg: &DesiredConfig, key_or_device: &str) -> Option<String> {
+    pub fn network_for_interface(
+        &self,
+        cfg: &DesiredConfig,
+        key_or_device: &str,
+    ) -> Option<String> {
         self.protected_assignments(cfg)
             .into_iter()
             .find(|(_, a)| a.key == key_or_device || a.device == key_or_device)
@@ -299,9 +343,22 @@ impl std::fmt::Debug for RenderedSections {
     // Section bodies may carry secrets (PPPoE password): print paths only.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RenderedSections")
-            .field("owned", &self.owned.iter().map(|s| &s.xpath).collect::<Vec<_>>())
-            .field("extra", &self.extra.iter().map(|s| &s.xpath).collect::<Vec<_>>())
-            .field("reloads", &self.reloads.iter().map(ConfigctlAction::command_line).collect::<Vec<_>>())
+            .field(
+                "owned",
+                &self.owned.iter().map(|s| &s.xpath).collect::<Vec<_>>(),
+            )
+            .field(
+                "extra",
+                &self.extra.iter().map(|s| &s.xpath).collect::<Vec<_>>(),
+            )
+            .field(
+                "reloads",
+                &self
+                    .reloads
+                    .iter()
+                    .map(ConfigctlAction::command_line)
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -331,7 +388,10 @@ impl RenderedSections {
     /// This does **not** check the `extra` sections: use
     /// [`Self::to_config_apply_checked`] for runtime changes.
     pub fn to_config_apply(&self) -> Result<ConfigApply, vop_contracts::guest::GuestContractError> {
-        let apply = ConfigApply { sections: self.owned.clone(), reloads: self.reloads.clone() };
+        let apply = ConfigApply {
+            sections: self.owned.clone(),
+            reloads: self.reloads.clone(),
+        };
         apply.validate()?;
         Ok(apply)
     }
@@ -341,7 +401,12 @@ impl RenderedSections {
         ExtraFingerprint(
             self.extra
                 .iter()
-                .map(|s| (s.xpath.clone(), hex::encode(Sha256::digest(s.xml.as_bytes()))))
+                .map(|s| {
+                    (
+                        s.xpath.clone(),
+                        hex::encode(Sha256::digest(s.xml.as_bytes())),
+                    )
+                })
                 .collect(),
         )
     }
@@ -360,7 +425,13 @@ impl RenderedSections {
             .filter(|(k, v)| applied.0.get(*k) != Some(*v))
             .map(|(k, _)| k.clone())
             .collect();
-        out.extend(applied.0.keys().filter(|k| !now.0.contains_key(*k) && !is_owned_xpath(k)).cloned());
+        out.extend(
+            applied
+                .0
+                .keys()
+                .filter(|k| !now.0.contains_key(*k) && !is_owned_xpath(k))
+                .cloned(),
+        );
         out.sort();
         out
     }
@@ -372,7 +443,10 @@ impl RenderedSections {
     /// reporting success. Sections on owned paths, including `gateways`,
     /// `staticroutes`, `ppps` and `OPNsense/unboundplus`, are always part
     /// of the returned body.
-    pub fn to_config_apply_checked(&self, applied: &ExtraFingerprint) -> Result<ConfigApply, ApplyError> {
+    pub fn to_config_apply_checked(
+        &self,
+        applied: &ExtraFingerprint,
+    ) -> Result<ConfigApply, ApplyError> {
         let gaps = self.unapplied_changes(applied);
         if !gaps.is_empty() {
             return Err(ApplyError::Unapplied(gaps));
@@ -382,7 +456,10 @@ impl RenderedSections {
 
     /// Section by xpath (owned or extra).
     pub fn get(&self, xpath: &str) -> Option<&XmlSection> {
-        self.owned.iter().chain(self.extra.iter()).find(|s| s.xpath == xpath)
+        self.owned
+            .iter()
+            .chain(self.extra.iter())
+            .find(|s| s.xpath == xpath)
     }
 }
 
@@ -399,13 +476,19 @@ impl RenderedSections {
 }
 
 pub(crate) fn section(xpath: &str, el: &El) -> XmlSection {
-    XmlSection { xpath: xpath.to_owned(), xml: el.render() }
+    XmlSection {
+        xpath: xpath.to_owned(),
+        xml: el.render(),
+    }
 }
 
 /// Tombstone of a removed interface: `interfaces/<key>` with an empty
 /// `<key/>` body, which `vop-guestd` applies as a deletion.
 pub fn tombstone(key: &str) -> XmlSection {
-    XmlSection { xpath: format!("interfaces/{key}"), xml: format!("<{key}/>") }
+    XmlSection {
+        xpath: format!("interfaces/{key}"),
+        xml: format!("<{key}/>"),
+    }
 }
 
 /// True if `s` is an interface tombstone produced by [`tombstone`].
@@ -417,7 +500,9 @@ pub fn is_tombstone(s: &XmlSection) -> bool {
 
 /// Renders every vOPNsense-owned section.
 pub fn render_sections(ctx: &RenderContext<'_>) -> Result<RenderedSections, RenderError> {
-    ctx.rules.validate().map_err(|e| invalid("firewall", e.to_string()))?;
+    ctx.rules
+        .validate()
+        .map_err(|e| invalid("firewall", e.to_string()))?;
     let mut out = RenderedSections::default();
     let ifs = interfaces::render(ctx)?;
     for (key, el) in &ifs.interfaces {
@@ -436,19 +521,38 @@ pub fn render_sections(ctx: &RenderContext<'_>) -> Result<RenderedSections, Rend
     let (path, el) = dns::render(ctx)?;
     out.push(section(&path, &el));
     let fw = firewall::render(ctx)?;
-    out.owned.push(section("OPNsense/Firewall/Alias", &fw.aliases));
+    // The apply section carries only the vOPNsense aliases: guestd merges
+    // `<aliases>` items and refuses wrapper settings, and the GeoIP URL is
+    // operator data (it is rendered once, in the initial document). Live
+    // 26.7 VM finding: the full wrapper failed with "unexpected <geoip>".
+    let mut alias_section = fw.aliases.clone();
+    alias_section.children.retain(|c| c.name == "aliases");
+    out.owned
+        .push(section("OPNsense/Firewall/Alias", &alias_section));
     out.owned.push(section("filter/rule", &fw.filter));
     out.owned.push(section("nat/rule", &fw.rdr));
     out.owned.push(section("nat/outbound", &fw.outbound));
-    out.owned.push(section("system/webgui", &system::webgui(ctx)));
+    out.owned
+        .push(section("system/webgui", &system::webgui(ctx)));
     out.owned.push(section("system/ssh", &system::ssh()));
     out.reloads = reloads(ctx);
-    if out.owned.iter().any(|s| s.xpath == "staticroutes" || s.xpath == "gateways") {
+    if out
+        .owned
+        .iter()
+        .any(|s| s.xpath == "staticroutes" || s.xpath == "gateways")
+    {
         // Gateway, static-route and route-to next-hop changes take effect
         // on a routing reconfigure (rc.routing_configure), before the
         // filter reload that references the gateways.
-        let pos = out.reloads.iter().position(|a| a.service == "filter").unwrap_or(out.reloads.len());
-        out.reloads.insert(pos, ConfigctlAction::new("interface", "routes", &["configure"]));
+        let pos = out
+            .reloads
+            .iter()
+            .position(|a| a.service == "filter")
+            .unwrap_or(out.reloads.len());
+        out.reloads.insert(
+            pos,
+            ConfigctlAction::new("interface", "routes", &["configure"]),
+        );
     }
     Ok(out)
 }
@@ -456,7 +560,11 @@ pub fn render_sections(ctx: &RenderContext<'_>) -> Result<RenderedSections, Rend
 /// Reload actions after an apply, in order.
 pub fn reloads(ctx: &RenderContext<'_>) -> Vec<ConfigctlAction> {
     let mut r = Vec::new();
-    let mut keys = vec![ctx.map.wan.key.clone(), ctx.map.lan.key.clone(), ctx.map.mgmt.key.clone()];
+    let mut keys = vec![
+        ctx.map.wan.key.clone(),
+        ctx.map.lan.key.clone(),
+        ctx.map.mgmt.key.clone(),
+    ];
     keys.extend(ctx.map.vlans.iter().map(|v| v.iface.key.clone()));
     for k in &keys {
         r.push(ConfigctlAction::new("interface", "reconfigure", &[k]));
@@ -476,15 +584,29 @@ pub(crate) mod testutil;
 mod tests {
     use super::*;
     use testutil::*;
+    use xml::parse;
 
     #[test]
     fn interface_map_assignment_is_stable() {
         let cfg = realistic_config();
         let m = InterfaceMap::assign(&cfg, None).expect("map");
         assert_eq!(m.wan.device, "vtnet0_vlan7");
-        assert_eq!(m.mgmt, IfAssignment { key: "opt1".into(), device: "vtnet2".into() });
-        let keys: Vec<_> = m.vlans.iter().map(|v| (v.iface.key.as_str(), v.iface.device.as_str())).collect();
-        assert_eq!(keys, vec![("opt2", "vtnet1_vlan20"), ("opt3", "vtnet1_vlan30")]);
+        assert_eq!(
+            m.mgmt,
+            IfAssignment {
+                key: "opt1".into(),
+                device: "vtnet2".into()
+            }
+        );
+        let keys: Vec<_> = m
+            .vlans
+            .iter()
+            .map(|v| (v.iface.key.as_str(), v.iface.device.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![("opt2", "vtnet1_vlan20"), ("opt3", "vtnet1_vlan30")]
+        );
         assert_eq!(m.key_for_network(&cfg, "LAN").as_deref(), Some("lan"));
         assert_eq!(m.key_for_network(&cfg, "Guest").as_deref(), Some("opt3"));
         assert_eq!(m.key_for_network(&cfg, "nope"), None);
@@ -499,9 +621,14 @@ mod tests {
         v40.net.name = "Lab".into();
         c2.vlans.insert(0, v40);
         let m2 = InterfaceMap::assign(&c2, Some(&m)).expect("map2");
-        let keys: Vec<_> = m2.vlans.iter().map(|v| (v.tag, v.iface.key.as_str())).collect();
+        let keys: Vec<_> = m2
+            .vlans
+            .iter()
+            .map(|v| (v.tag, v.iface.key.as_str()))
+            .collect();
         assert_eq!(keys, vec![(40, "opt2"), (30, "opt3")]);
-        let back: InterfaceMap = serde_json::from_str(&serde_json::to_string(&m2).expect("s")).expect("d");
+        let back: InterfaceMap =
+            serde_json::from_str(&serde_json::to_string(&m2).expect("s")).expect("d");
         assert_eq!(back, m2);
     }
 
@@ -523,7 +650,10 @@ mod tests {
         let a = stable_uuid("alias", "vop_x");
         assert_eq!(a, stable_uuid("alias", "vop_x"));
         assert_ne!(a, stable_uuid("alias", "vop_y"));
-        assert_eq!(uuid::Uuid::parse_str(&a).expect("uuid").get_version_num(), 4);
+        assert_eq!(
+            uuid::Uuid::parse_str(&a).expect("uuid").get_version_num(),
+            4
+        );
     }
 
     #[test]
@@ -536,8 +666,23 @@ mod tests {
         // Every section, including the routing sections and the Unbound
         // model, is contract-owned and applied, in dependency order.
         let all = [
-            "interfaces/wan", "interfaces/lan", "interfaces/opt1", "interfaces/opt2", "interfaces/opt3", "vlans", "gateways", "ppps", "staticroutes",
-            "dnsmasq", "OPNsense/unboundplus", "OPNsense/Firewall/Alias", "filter/rule", "nat/rule", "nat/outbound", "system/webgui", "system/ssh",
+            "interfaces/wan",
+            "interfaces/lan",
+            "interfaces/opt1",
+            "interfaces/opt2",
+            "interfaces/opt3",
+            "vlans",
+            "gateways",
+            "ppps",
+            "staticroutes",
+            "dnsmasq",
+            "OPNsense/unboundplus",
+            "OPNsense/Firewall/Alias",
+            "filter/rule",
+            "nat/rule",
+            "nat/outbound",
+            "system/webgui",
+            "system/ssh",
         ];
         assert_eq!(paths, all);
         assert!(r.extra.is_empty(), "nothing is left outside the contract");
@@ -545,7 +690,11 @@ mod tests {
         for s in r.owned.iter().chain(&r.extra) {
             xml::parse(&s.xml, false).unwrap_or_else(|e| panic!("{}: {e}", s.xpath));
         }
-        let cmds: Vec<_> = r.reloads.iter().map(ConfigctlAction::command_line).collect();
+        let cmds: Vec<_> = r
+            .reloads
+            .iter()
+            .map(ConfigctlAction::command_line)
+            .collect();
         assert!(cmds.contains(&"configctl dnsmasq restart".to_owned()));
         assert!(cmds.contains(&"configctl interface reconfigure opt3".to_owned()));
         assert!(format!("{r:?}").contains("interfaces/wan"));
@@ -556,15 +705,53 @@ mod tests {
         assert!(render_sections(&RenderContext { rules: &bad, ..ctx }).is_err());
     }
 
+    /// Cross-component contract: the fixture's rendered apply is the golden
+    /// `guestd/src/testdata/rendered_apply.json`, which vop-guestd's
+    /// `config_merge` tests merge into a real config.xml and must accept
+    /// (live VM finding: guestd refused the Alias section with `<geoip>`).
+    /// Regenerate with VOP_UPDATE_GOLDEN=1 and re-run the guestd tests.
+    #[test]
+    fn rendered_apply_matches_the_guestd_contract_golden() {
+        let f = Fixture::new();
+        let apply = render_sections(&f.ctx())
+            .expect("render")
+            .to_config_apply()
+            .expect("apply");
+        let actual = format!("{}\n", serde_json::to_string_pretty(&apply).expect("json"));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("guestd/src/testdata/rendered_apply.json");
+        if std::env::var_os("VOP_UPDATE_GOLDEN").is_some() {
+            std::fs::write(&path, &actual).expect("write golden");
+            return;
+        }
+        let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!(
+                "missing {}: {e} (run with VOP_UPDATE_GOLDEN=1)",
+                path.display()
+            )
+        });
+        assert_eq!(
+            actual, expected,
+            "rendered apply changed: regenerate the guestd contract golden (VOP_UPDATE_GOLDEN=1) and re-run the vop-guestd tests"
+        );
+    }
+
     #[test]
     fn isc_release_renders_dhcpd() {
         let f = Fixture::new();
         let caps = crate::compat::lookup("24.7").expect("24.7");
-        let ctx = RenderContext { caps, dhcp: caps.dhcp_backend(None), ..f.ctx() };
+        let ctx = RenderContext {
+            caps,
+            dhcp: caps.dhcp_backend(None),
+            ..f.ctx()
+        };
         let r = render_sections(&ctx).expect("render");
         let paths: Vec<_> = r.owned.iter().map(|s| s.xpath.as_str()).collect();
         assert!(paths.contains(&"dhcpd") && paths.contains(&"dhcpdv6"));
-        assert!(r.get("OPNsense/unboundplus").is_some_and(|s| s.xml.contains("<regdhcp>1</regdhcp>")));
+        assert!(
+            r.get("OPNsense/unboundplus")
+                .is_some_and(|s| s.xml.contains("<regdhcp>1</regdhcp>"))
+        );
         r.to_config_apply().expect("valid");
     }
 
@@ -575,7 +762,8 @@ mod tests {
         let fp = applied.extra_fingerprint();
         assert!(applied.unapplied_changes(&fp).is_empty());
         applied.to_config_apply_checked(&fp).expect("no gap");
-        let back: ExtraFingerprint = serde_json::from_str(&serde_json::to_string(&fp).expect("s")).expect("d");
+        let back: ExtraFingerprint =
+            serde_json::from_str(&serde_json::to_string(&fp).expect("s")).expect("d");
         assert_eq!(back, fp);
 
         // Adding a VLAN changes Unbound's active interfaces: the apply is
@@ -592,13 +780,22 @@ mod tests {
         }
         f2.cfg.vlans.push(lab);
         f2.map = InterfaceMap::assign(&f2.cfg, Some(&f.map)).expect("map");
-        let r = render_sections(&RenderContext { previous_map: Some(&f.map), ..f2.ctx() }).expect("render");
+        let r = render_sections(&RenderContext {
+            previous_map: Some(&f.map),
+            ..f2.ctx()
+        })
+        .expect("render");
         // The contract owns the resolver section: the change is applied
         // (Unbound's active interfaces gain the new VLAN key).
         let unbound = "OPNsense/unboundplus";
         assert!(r.unapplied_changes(&fp).is_empty());
         let apply = r.to_config_apply_checked(&fp).expect("applied");
-        assert!(apply.sections.iter().any(|s| s.xpath == unbound && s.xml.contains("opt4")));
+        assert!(
+            apply
+                .sections
+                .iter()
+                .any(|s| s.xpath == unbound && s.xml.contains("opt4"))
+        );
         // A fingerprint persisted before the contract owned the routing
         // and resolver paths does not block the apply either.
         let mut legacy = ExtraFingerprint::default();
@@ -606,7 +803,8 @@ mod tests {
             legacy.0.insert(p.into(), "00".into());
         }
         assert!(r.unapplied_changes(&legacy).is_empty());
-        r.to_config_apply_checked(&legacy).expect("legacy fingerprint");
+        r.to_config_apply_checked(&legacy)
+            .expect("legacy fingerprint");
 
         // Switching the WAN to PPPoE and back changes `ppps`; both
         // directions are applied, the way back with an empty `<ppps/>`.
@@ -617,25 +815,75 @@ mod tests {
             service: None,
         };
         pppoe.cfg.wan.custom_dhcp_options.clear();
-        let on = render_sections(&pppoe.ctx()).expect("pppoe").to_config_apply_checked(&fp).expect("pppoe applied");
-        assert!(on.sections.iter().any(|s| s.xpath == "ppps" && s.xml.contains("<ppp>")));
-        let off = applied.to_config_apply_checked(&render_sections(&pppoe.ctx()).expect("r").extra_fingerprint()).expect("off");
-        assert!(off.sections.iter().any(|s| s.xpath == "ppps" && s.xml.trim() == "<ppps/>"));
+        let on = render_sections(&pppoe.ctx())
+            .expect("pppoe")
+            .to_config_apply_checked(&fp)
+            .expect("pppoe applied");
+        assert!(
+            on.sections
+                .iter()
+                .any(|s| s.xpath == "ppps" && s.xml.contains("<ppp>"))
+        );
+        let off = applied
+            .to_config_apply_checked(
+                &render_sections(&pppoe.ctx())
+                    .expect("r")
+                    .extra_fingerprint(),
+            )
+            .expect("off");
+        assert!(
+            off.sections
+                .iter()
+                .any(|s| s.xpath == "ppps" && s.xml.trim() == "<ppps/>")
+        );
         // An unowned section that disappears also counts; an owned one in an
         // old fingerprint is ignored (it is applied through `owned`).
         let mut gone = fp.clone();
         gone.0.insert("system/notowned".into(), "00".into());
         gone.0.insert("vlans".into(), "00".into());
-        assert_eq!(applied.unapplied_changes(&gone), vec!["system/notowned".to_owned()]);
+        assert_eq!(
+            applied.unapplied_changes(&gone),
+            vec!["system/notowned".to_owned()]
+        );
         // A changed unowned section is reported.
         let mut changed = applied.clone();
-        changed.extra.push(XmlSection { xpath: "system/notowned".into(), xml: "<notowned/>".into() });
-        assert_eq!(changed.unapplied_changes(&fp), vec!["system/notowned".to_owned()]);
-        assert!(matches!(changed.to_config_apply_checked(&fp), Err(ApplyError::Unapplied(_))));
+        changed.extra.push(XmlSection {
+            xpath: "system/notowned".into(),
+            xml: "<notowned/>".into(),
+        });
+        assert_eq!(
+            changed.unapplied_changes(&fp),
+            vec!["system/notowned".to_owned()]
+        );
+        assert!(matches!(
+            changed.to_config_apply_checked(&fp),
+            Err(ApplyError::Unapplied(_))
+        ));
         // Contract errors are still reported.
         let mut bad = applied.clone();
-        bad.owned.push(XmlSection { xpath: "system/user".into(), xml: "<user/>".into() });
-        assert!(matches!(bad.to_config_apply_checked(&fp), Err(ApplyError::Contract(_))));
+        bad.owned.push(XmlSection {
+            xpath: "system/user".into(),
+            xml: "<user/>".into(),
+        });
+        assert!(matches!(
+            bad.to_config_apply_checked(&fp),
+            Err(ApplyError::Contract(_))
+        ));
+    }
+
+    #[test]
+    fn alias_apply_section_has_only_the_aliases() {
+        // guestd refuses Alias wrapper settings; the GeoIP URL stays operator data.
+        let f = Fixture::new();
+        let r = render_sections(&f.ctx()).expect("render");
+        let alias = r.get("OPNsense/Firewall/Alias").expect("alias section");
+        let el = parse(&alias.xml, false).expect("xml");
+        assert_eq!(el.name, "Alias");
+        assert!(el.path("geoip").is_none(), "{}", alias.xml);
+        assert!(el.path("aliases").is_some());
+        // The initial document still carries the GeoIP default.
+        let fw = firewall::render(&f.ctx()).expect("fw");
+        assert!(fw.aliases.children.iter().any(|c| c.name == "geoip"));
     }
 
     #[test]
@@ -644,12 +892,20 @@ mod tests {
         let mut f2 = Fixture::new();
         f2.cfg.vlans.remove(0);
         f2.map = InterfaceMap::assign(&f2.cfg, Some(&f.map)).expect("map");
-        let r = render_sections(&RenderContext { previous_map: Some(&f.map), ..f2.ctx() }).expect("render");
+        let r = render_sections(&RenderContext {
+            previous_map: Some(&f.map),
+            ..f2.ctx()
+        })
+        .expect("render");
         let t = r.get("interfaces/opt2").expect("tombstone");
         assert_eq!(t.xml, "<opt2/>");
         assert!(is_tombstone(t));
         assert!(!is_tombstone(r.get("interfaces/opt3").expect("opt3")));
-        assert!(!r.reloads.iter().any(|a| a.command_line() == "configctl interface reconfigure opt2"));
+        assert!(
+            !r.reloads
+                .iter()
+                .any(|a| a.command_line() == "configctl interface reconfigure opt2")
+        );
         let apply = r.to_config_apply().expect("valid");
         assert!(apply.sections.iter().any(is_tombstone));
         assert!(!r.get("vlans").expect("vlans").xml.contains("vtnet1_vlan20"));
@@ -658,8 +914,14 @@ mod tests {
     #[test]
     fn push_classifies_by_contract_ownership() {
         let mut r = RenderedSections::default();
-        r.push(XmlSection { xpath: "vlans".into(), xml: "<vlans/>".into() });
-        r.push(XmlSection { xpath: "system/notowned".into(), xml: "<notowned/>".into() });
+        r.push(XmlSection {
+            xpath: "vlans".into(),
+            xml: "<vlans/>".into(),
+        });
+        r.push(XmlSection {
+            xpath: "system/notowned".into(),
+            xml: "<notowned/>".into(),
+        });
         assert_eq!(r.owned.len(), 1);
         assert_eq!(r.extra.len(), 1);
     }
@@ -668,9 +930,16 @@ mod tests {
     fn routing_reload_follows_owned_routes() {
         let f = Fixture::new();
         let r = render_sections(&f.ctx()).expect("render");
-        let cmds: Vec<_> = r.reloads.iter().map(ConfigctlAction::command_line).collect();
+        let cmds: Vec<_> = r
+            .reloads
+            .iter()
+            .map(ConfigctlAction::command_line)
+            .collect();
         let routes = "configctl interface routes configure".to_owned();
-        let i = cmds.iter().position(|c| *c == routes).expect("routing reload");
+        let i = cmds
+            .iter()
+            .position(|c| *c == routes)
+            .expect("routing reload");
         assert_eq!(cmds[i + 1], "configctl filter reload");
     }
 
@@ -693,10 +962,18 @@ mod tests {
         f.rules.route_to = vec![rt, other];
         let r = render_sections(&f.ctx()).expect("render");
         let gw = xml::parse(&r.get("gateways").expect("gateways").xml, false).expect("xml");
-        let items: Vec<_> = gw.all("gateway_item").filter(|g| g.text_at("name") == Some("VOP_RT_LO0_6")).collect();
+        let items: Vec<_> = gw
+            .all("gateway_item")
+            .filter(|g| g.text_at("name") == Some("VOP_RT_LO0_6"))
+            .collect();
         assert_eq!(items.len(), 1, "one item per distinct next hop");
         assert_eq!(
-            (items[0].text_at("interface"), items[0].text_at("gateway"), items[0].text_at("ipprotocol"), items[0].text_at("monitor_disable")),
+            (
+                items[0].text_at("interface"),
+                items[0].text_at("gateway"),
+                items[0].text_at("ipprotocol"),
+                items[0].text_at("monitor_disable")
+            ),
             (Some("lo0"), Some("::1"), Some("inet6"), Some("1"))
         );
         assert!(items[0].path("defaultgw").is_none());
@@ -707,18 +984,43 @@ mod tests {
         let cfg = realistic_config();
         let m = InterfaceMap::assign(&cfg, None).expect("map");
         assert_eq!(m.device_for_network(&cfg, "LAN").as_deref(), Some("vtnet1"));
-        assert_eq!(m.device_for_network(&cfg, "Guest").as_deref(), Some("vtnet1_vlan30"));
+        assert_eq!(
+            m.device_for_network(&cfg, "Guest").as_deref(),
+            Some("vtnet1_vlan30")
+        );
         assert_eq!(m.device_for_network(&cfg, "nope"), None);
-        let pa: Vec<_> = m.protected_assignments(&cfg).into_iter().map(|(n, a)| (n, a.key.clone(), a.device.clone())).collect();
-        assert_eq!(pa[0], ("LAN".to_owned(), "lan".to_owned(), "vtnet1".to_owned()));
+        let pa: Vec<_> = m
+            .protected_assignments(&cfg)
+            .into_iter()
+            .map(|(n, a)| (n, a.key.clone(), a.device.clone()))
+            .collect();
+        assert_eq!(
+            pa[0],
+            ("LAN".to_owned(), "lan".to_owned(), "vtnet1".to_owned())
+        );
         assert_eq!(pa.len(), 3);
-        assert_eq!(m.by_key("wan").map(|a| a.device.as_str()), Some("vtnet0_vlan7"));
+        assert_eq!(
+            m.by_key("wan").map(|a| a.device.as_str()),
+            Some("vtnet0_vlan7")
+        );
         assert_eq!(m.by_key("opt1").map(|a| a.device.as_str()), Some("vtnet2"));
-        assert_eq!(m.by_key("opt3").map(|a| a.device.as_str()), Some("vtnet1_vlan30"));
+        assert_eq!(
+            m.by_key("opt3").map(|a| a.device.as_str()),
+            Some("vtnet1_vlan30")
+        );
         assert!(m.by_key("opt9").is_none());
-        assert_eq!(m.network_for_interface(&cfg, "opt3").as_deref(), Some("Guest"));
-        assert_eq!(m.network_for_interface(&cfg, "vtnet1").as_deref(), Some("LAN"));
-        assert_eq!(m.network_for_interface(&cfg, "vtnet1_vlan30").as_deref(), Some("Guest"));
+        assert_eq!(
+            m.network_for_interface(&cfg, "opt3").as_deref(),
+            Some("Guest")
+        );
+        assert_eq!(
+            m.network_for_interface(&cfg, "vtnet1").as_deref(),
+            Some("LAN")
+        );
+        assert_eq!(
+            m.network_for_interface(&cfg, "vtnet1_vlan30").as_deref(),
+            Some("Guest")
+        );
         assert_eq!(m.network_for_interface(&cfg, "wan"), None);
         assert_eq!(m.network_for_interface(&cfg, "opt1"), None);
     }

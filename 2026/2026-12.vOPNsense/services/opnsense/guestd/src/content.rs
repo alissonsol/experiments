@@ -24,14 +24,15 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
+use vop_contracts::guest::content::ruleset_digest;
 use vop_contracts::guest::content::{
-    IDS_RULE_FILE_MAX_LEN, IDS_RULE_FILES_MAX, IDS_RULES_TOTAL_MAX_LEN, CONFIG_EXPORT_MAX_LEN, validate_rule_file_name,
+    CONFIG_EXPORT_MAX_LEN, IDS_RULE_FILE_MAX_LEN, IDS_RULE_FILES_MAX, IDS_RULES_TOTAL_MAX_LEN,
+    validate_rule_file_name,
 };
 use vop_contracts::guest::{
-    AvSignatureVersion, ConfigExport, ConfigExportQuery, GuestContentVersions, IdsRuleFile, IdsRuleFiles,
-    IdsRulesetVersion,
+    AvSignatureVersion, ConfigExport, ConfigExportQuery, GuestContentVersions, IdsRuleFile,
+    IdsRuleFiles, IdsRulesetVersion,
 };
-use vop_contracts::guest::content::ruleset_digest;
 use vop_domain::units::UtcTimestamp;
 
 /// Timeout of the ClamAV version commands.
@@ -55,7 +56,8 @@ pub fn read_upstream_version(path: &Path) -> Option<String> {
     let v = text.lines().next()?.trim();
     let ok = !v.is_empty()
         && v.len() <= VERSION_MAX_LEN
-        && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b':'));
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b':'));
     ok.then(|| v.to_owned())
 }
 
@@ -116,7 +118,10 @@ pub fn lossy_sha256(mut r: impl Read, chunk: usize) -> std::io::Result<String> {
 /// The rule files of `dir`: valid names, regular files only.
 fn rule_candidates(dir: &Path) -> Result<Vec<(String, PathBuf, std::fs::Metadata)>, GuestdError> {
     let entries = std::fs::read_dir(dir).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => GuestdError::Unavailable(format!("IDS rule directory {} does not exist", dir.display())),
+        std::io::ErrorKind::NotFound => GuestdError::Unavailable(format!(
+            "IDS rule directory {} does not exist",
+            dir.display()
+        )),
         _ => GuestdError::io(dir, e),
     })?;
     let mut out = Vec::new();
@@ -167,13 +172,17 @@ pub fn read_rule_files(cfg: &IdsConfig, now: UtcTimestamp) -> Result<IdsRuleFile
     for (name, path, meta) in rule_candidates(&cfg.rules_dir)? {
         let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
         if len > IDS_RULE_FILE_MAX_LEN {
-            return Err(GuestdError::Conflict(format!("rule file {name} exceeds {IDS_RULE_FILE_MAX_LEN} bytes")));
+            return Err(GuestdError::Conflict(format!(
+                "rule file {name} exceeds {IDS_RULE_FILE_MAX_LEN} bytes"
+            )));
         }
         total = total.saturating_add(len);
         candidates.push((name, path, mtime(&meta)));
     }
     if total > IDS_RULES_TOTAL_MAX_LEN || candidates.len() > IDS_RULE_FILES_MAX {
-        return Err(GuestdError::Conflict("the IDS rule files exceed the contract limits".into()));
+        return Err(GuestdError::Conflict(
+            "the IDS rule files exceed the contract limits".into(),
+        ));
     }
     // Pass 2: read.
     let mut files = Vec::with_capacity(candidates.len());
@@ -181,7 +190,10 @@ pub fn read_rule_files(cfg: &IdsConfig, now: UtcTimestamp) -> Result<IdsRuleFile
     for (name, path, modified) in candidates {
         let bytes = std::fs::read(&path).map_err(|e| GuestdError::io(&path, e))?;
         newest = newest.max(modified);
-        files.push(IdsRuleFile::new(name, String::from_utf8_lossy(&bytes).into_owned()));
+        files.push(IdsRuleFile::new(
+            name,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ));
     }
     let out = IdsRuleFiles::new(now, read_upstream_version(&cfg.version_file), newest, files);
     out.validate()?;
@@ -198,7 +210,11 @@ pub fn newest_database(cfg: &ClamavConfig) -> Option<UtcTimestamp> {
             let n = e.file_name().to_string_lossy().into_owned();
             [".cvd", ".cld", ".cud"].iter().any(|x| n.ends_with(x))
         })
-        .filter_map(|e| std::fs::symlink_metadata(e.path()).ok().filter(std::fs::Metadata::is_file))
+        .filter_map(|e| {
+            std::fs::symlink_metadata(e.path())
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+        })
         .filter_map(|m| mtime(&m))
         .max()
 }
@@ -217,10 +233,11 @@ pub async fn av_version(
             Ok(out) if out.success() => match AvSignatureVersion::parse(&out.stdout) {
                 Some(mut v) => {
                     let cfg = cfg.clone();
-                    v.freshclam_last_update = tokio::task::spawn_blocking(move || newest_database(&cfg))
-                        .await
-                        .ok()
-                        .flatten();
+                    v.freshclam_last_update =
+                        tokio::task::spawn_blocking(move || newest_database(&cfg))
+                            .await
+                            .ok()
+                            .flatten();
                     return Ok(v);
                 }
                 None => failures.push(format!("{program}: unrecognised version line")),
@@ -229,7 +246,10 @@ pub async fn av_version(
             Err(e) => failures.push(e.to_string()),
         }
     }
-    Err(GuestdError::Unavailable(format!("ClamAV version unavailable: {}", failures.join("; "))))
+    Err(GuestdError::Unavailable(format!(
+        "ClamAV version unavailable: {}",
+        failures.join("; ")
+    )))
 }
 
 /// `GET /v1/versions`: every part that can be read, with the reasons for
@@ -262,7 +282,12 @@ pub async fn content_versions(
             None
         }
     };
-    GuestContentVersions { collected_at: now, ids_rules, av_signatures, errors }
+    GuestContentVersions {
+        collected_at: now,
+        ids_rules,
+        av_signatures,
+        errors,
+    }
 }
 
 /// `GET /v1/config/export`.
@@ -273,7 +298,9 @@ pub async fn export_config(
 ) -> Result<ConfigExport, GuestdError> {
     let doc = applier.read_locked().await?;
     if doc.len() > CONFIG_EXPORT_MAX_LEN {
-        return Err(GuestdError::Conflict(format!("config.xml exceeds {CONFIG_EXPORT_MAX_LEN} bytes")));
+        return Err(GuestdError::Conflict(format!(
+            "config.xml exceeds {CONFIG_EXPORT_MAX_LEN} bytes"
+        )));
     }
     let (xml, stripped) = if query.include_ca_keys {
         (doc, 0)
@@ -282,7 +309,11 @@ pub async fn export_config(
     };
     let export = ConfigExport::new(clock.now(), query.include_ca_keys, stripped, xml);
     export.verify()?;
-    tracing::info!(ca_keys_included = query.include_ca_keys, ca_keys_stripped = stripped, "config.xml exported");
+    tracing::info!(
+        ca_keys_included = query.include_ca_keys,
+        ca_keys_stripped = stripped,
+        "config.xml exported"
+    );
     Ok(export)
 }
 
@@ -295,29 +326,49 @@ mod tests {
     use std::sync::Arc;
 
     fn ids_cfg(dir: &Path) -> IdsConfig {
-        IdsConfig { rules_dir: dir.join("rules"), version_file: dir.join("rules/version.txt") }
+        IdsConfig {
+            rules_dir: dir.join("rules"),
+            version_file: dir.join("rules/version.txt"),
+        }
     }
 
     #[test]
     fn reads_rule_files_and_version() {
         let dir = tempfile::tempdir().expect("tmp");
         let cfg = ids_cfg(dir.path());
-        assert!(matches!(read_rule_files(&cfg, UtcTimestamp(1)), Err(GuestdError::Unavailable(_))));
+        assert!(matches!(
+            read_rule_files(&cfg, UtcTimestamp(1)),
+            Err(GuestdError::Unavailable(_))
+        ));
         std::fs::create_dir_all(&cfg.rules_dir).expect("mk");
-        std::fs::write(cfg.rules_dir.join("emerging-scan.rules"), "alert tcp any any -> any any (sid:1;)\n").expect("w");
+        std::fs::write(
+            cfg.rules_dir.join("emerging-scan.rules"),
+            "alert tcp any any -> any any (sid:1;)\n",
+        )
+        .expect("w");
         std::fs::write(cfg.rules_dir.join("abuse.rules"), [b'a', 0xff, b'\n']).expect("w");
         std::fs::write(cfg.rules_dir.join("notes.txt"), "ignored").expect("w");
         std::fs::create_dir(cfg.rules_dir.join("sub.rules")).expect("dir skipped");
-        std::os::unix::fs::symlink("/etc/hostname", cfg.rules_dir.join("link.rules")).expect("symlink skipped");
+        std::os::unix::fs::symlink("/etc/hostname", cfg.rules_dir.join("link.rules"))
+            .expect("symlink skipped");
         let r = read_rule_files(&cfg, UtcTimestamp(9)).expect("read");
-        assert_eq!(r.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["abuse.rules", "emerging-scan.rules"]);
+        assert_eq!(
+            r.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["abuse.rules", "emerging-scan.rules"]
+        );
         assert_eq!(r.files[0].text, "a\u{fffd}\n");
         assert_eq!(r.collected_at, UtcTimestamp(9));
         assert_eq!(r.version.version, None);
         assert!(r.version.updated_at.is_some());
         r.validate().expect("valid");
         std::fs::write(&cfg.version_file, "10915\n").expect("w");
-        assert_eq!(read_rule_files(&cfg, UtcTimestamp(9)).expect("read").version.label(), "10915");
+        assert_eq!(
+            read_rule_files(&cfg, UtcTimestamp(9))
+                .expect("read")
+                .version
+                .label(),
+            "10915"
+        );
         std::fs::write(&cfg.version_file, "bad version!\n").expect("w");
         assert_eq!(read_upstream_version(&cfg.version_file), None);
         assert_eq!(read_upstream_version(&dir.path().join("none")), None);
@@ -325,11 +376,21 @@ mod tests {
         assert_eq!(read_upstream_version(&cfg.version_file), None);
         // Over the per-file limit.
         let big = std::fs::File::create(cfg.rules_dir.join("big.rules")).expect("create");
-        big.set_len((IDS_RULE_FILE_MAX_LEN + 1) as u64).expect("sparse");
-        assert!(matches!(read_rule_files(&cfg, UtcTimestamp(9)), Err(GuestdError::Conflict(_))));
+        big.set_len((IDS_RULE_FILE_MAX_LEN + 1) as u64)
+            .expect("sparse");
+        assert!(matches!(
+            read_rule_files(&cfg, UtcTimestamp(9)),
+            Err(GuestdError::Conflict(_))
+        ));
         // Not a directory.
-        let not_dir = IdsConfig { rules_dir: cfg.version_file.clone(), version_file: cfg.version_file.clone() };
-        assert!(matches!(read_rule_files(&not_dir, UtcTimestamp(9)), Err(GuestdError::Io { .. })));
+        let not_dir = IdsConfig {
+            rules_dir: cfg.version_file.clone(),
+            version_file: cfg.version_file.clone(),
+        };
+        assert!(matches!(
+            read_rule_files(&not_dir, UtcTimestamp(9)),
+            Err(GuestdError::Io { .. })
+        ));
     }
 
     #[test]
@@ -338,10 +399,14 @@ mod tests {
         let cfg = ids_cfg(dir.path());
         std::fs::create_dir_all(&cfg.rules_dir).expect("mk");
         for i in 0..5 {
-            let f = std::fs::File::create(cfg.rules_dir.join(format!("f{i}.rules"))).expect("create");
+            let f =
+                std::fs::File::create(cfg.rules_dir.join(format!("f{i}.rules"))).expect("create");
             f.set_len(IDS_RULE_FILE_MAX_LEN as u64).expect("sparse");
         }
-        assert!(matches!(read_rule_files(&cfg, UtcTimestamp(1)), Err(GuestdError::Conflict(_))));
+        assert!(matches!(
+            read_rule_files(&cfg, UtcTimestamp(1)),
+            Err(GuestdError::Conflict(_))
+        ));
     }
 
     #[test]
@@ -355,9 +420,15 @@ mod tests {
             vec![0xf0, 0x9f, 0x98, 0x80, 0xed, 0xa0, 0x80, 0x80, b'z'],
         ];
         for data in cases {
-            let want = vop_contracts::guest::content::sha256_hex(String::from_utf8_lossy(&data).as_bytes());
+            let want = vop_contracts::guest::content::sha256_hex(
+                String::from_utf8_lossy(&data).as_bytes(),
+            );
             for chunk in [1, 2, 3, 4, 5, 7, HASH_CHUNK] {
-                assert_eq!(lossy_sha256(data.as_slice(), chunk).expect("hash"), want, "{data:?} chunk {chunk}");
+                assert_eq!(
+                    lossy_sha256(data.as_slice(), chunk).expect("hash"),
+                    want,
+                    "{data:?} chunk {chunk}"
+                );
             }
         }
     }
@@ -374,9 +445,16 @@ mod tests {
     fn ruleset_version_matches_the_transfer_and_ignores_its_limits() {
         let dir = tempfile::tempdir().expect("tmp");
         let cfg = ids_cfg(dir.path());
-        assert!(matches!(ruleset_version(&cfg), Err(GuestdError::Unavailable(_))));
+        assert!(matches!(
+            ruleset_version(&cfg),
+            Err(GuestdError::Unavailable(_))
+        ));
         std::fs::create_dir_all(&cfg.rules_dir).expect("mk");
-        std::fs::write(cfg.rules_dir.join("emerging-scan.rules"), "alert tcp any any -> any any (sid:1;)\n").expect("w");
+        std::fs::write(
+            cfg.rules_dir.join("emerging-scan.rules"),
+            "alert tcp any any -> any any (sid:1;)\n",
+        )
+        .expect("w");
         std::fs::write(cfg.rules_dir.join("abuse.rules"), [b'a', 0xff, b'\n', 0xe2]).expect("w");
         std::fs::write(&cfg.version_file, "10915\n").expect("w");
         let full = read_rule_files(&cfg, UtcTimestamp(1)).expect("read");
@@ -386,7 +464,10 @@ mod tests {
         for i in 0..=IDS_RULE_FILES_MAX {
             std::fs::write(cfg.rules_dir.join(format!("f{i}.rules")), "x").expect("w");
         }
-        assert!(matches!(read_rule_files(&cfg, UtcTimestamp(1)), Err(GuestdError::Conflict(_))));
+        assert!(matches!(
+            read_rule_files(&cfg, UtcTimestamp(1)),
+            Err(GuestdError::Conflict(_))
+        ));
         let v = ruleset_version(&cfg).expect("version");
         assert_eq!(v.files as usize, IDS_RULE_FILES_MAX + 3);
         assert_eq!(v.label(), "10915");
@@ -396,14 +477,19 @@ mod tests {
     async fn versions_from_clamdscan_or_freshclam() {
         let dir = tempfile::tempdir().expect("tmp");
         let ids = ids_cfg(dir.path());
-        let av = ClamavConfig { db_dir: dir.path().join("clamav") };
+        let av = ClamavConfig {
+            db_dir: dir.path().join("clamav"),
+        };
         std::fs::create_dir_all(&av.db_dir).expect("mk");
         std::fs::write(av.db_dir.join("daily.cld"), "x").expect("w");
         std::fs::write(av.db_dir.join("freshclam.dat"), "x").expect("w");
         let bins = Bins::default();
         let clock = FakeClock::at(77);
         let runner = FakeRunner::new();
-        runner.on(&[bins.clamdscan.as_str()], CmdOutput::ok("ClamAV 1.4.1/27500/Mon Dec  9 09:35:43 2024\n"));
+        runner.on(
+            &[bins.clamdscan.as_str()],
+            CmdOutput::ok("ClamAV 1.4.1/27500/Mon Dec  9 09:35:43 2024\n"),
+        );
         let v = content_versions(&runner, &bins, &ids, &av, &clock).await;
         assert_eq!(v.collected_at, UtcTimestamp(77));
         let sig = v.av_signatures.expect("av");
@@ -415,13 +501,22 @@ mod tests {
 
         // clamd down: freshclam reads the local databases.
         let runner = FakeRunner::new();
-        runner.on(&[bins.clamdscan.as_str()], CmdOutput::failed(2, "ERROR: Could not connect to clamd"));
-        runner.on(&[bins.freshclam.as_str()], CmdOutput::ok("ClamAV 1.4.1/27499/Sun Dec  8 09:00:00 2024\n"));
+        runner.on(
+            &[bins.clamdscan.as_str()],
+            CmdOutput::failed(2, "ERROR: Could not connect to clamd"),
+        );
+        runner.on(
+            &[bins.freshclam.as_str()],
+            CmdOutput::ok("ClamAV 1.4.1/27499/Sun Dec  8 09:00:00 2024\n"),
+        );
         let sig = av_version(&runner, &bins, &av).await.expect("fallback");
         assert_eq!(sig.signature_version.as_deref(), Some("27499"));
         assert_eq!(
             runner.call_lines(),
-            vec![format!("{} --version", bins.clamdscan), format!("{} --version", bins.freshclam)]
+            vec![
+                format!("{} --version", bins.clamdscan),
+                format!("{} --version", bins.freshclam)
+            ]
         );
 
         // Both unusable.
@@ -431,8 +526,17 @@ mod tests {
         std::fs::create_dir_all(&ids.rules_dir).expect("mk");
         let v = content_versions(&runner, &bins, &ids, &av, &clock).await;
         assert!(v.av_signatures.is_none() && v.ids_rules.is_some());
-        assert!(v.errors[0].contains("unrecognised version line") && v.errors[0].contains("timed out"), "{:?}", v.errors);
-        assert_eq!(newest_database(&ClamavConfig { db_dir: dir.path().join("none") }), None);
+        assert!(
+            v.errors[0].contains("unrecognised version line") && v.errors[0].contains("timed out"),
+            "{:?}",
+            v.errors
+        );
+        assert_eq!(
+            newest_database(&ClamavConfig {
+                db_dir: dir.path().join("none")
+            }),
+            None
+        );
     }
 
     #[tokio::test]
@@ -442,18 +546,47 @@ mod tests {
         let doc = "<?xml version=\"1.0\"?>\n<opnsense>\n  <ca>\n    <descr>x</descr>\n    <prv>a2V5</prv>\n  </ca>\n  <cert>\n    <prv>Y2VydA==</prv>\n  </cert>\n</opnsense>\n";
         std::fs::write(&cfg, doc).expect("w");
         let runner = Arc::new(FakeRunner::new());
-        let cc = Arc::new(Configctl::new(runner, "/usr/local/sbin/configctl", dir.path(), Allowlist::default()));
+        let cc = Arc::new(Configctl::new(
+            runner,
+            "/usr/local/sbin/configctl",
+            dir.path(),
+            Allowlist::default(),
+        ));
         let clock = Arc::new(FakeClock::at(5));
         let applier = ConfigApplier::new(&cfg, &dir.path().join("backup"), 3, cc, clock.clone());
-        let e = export_config(&applier, clock.as_ref(), ConfigExportQuery::default()).await.expect("export");
+        let e = export_config(&applier, clock.as_ref(), ConfigExportQuery::default())
+            .await
+            .expect("export");
         assert!(!e.ca_keys_included && e.ca_keys_stripped == 1);
         assert!(!e.xml.contains("a2V5") && e.xml.contains("Y2VydA=="));
         e.verify().expect("verify");
-        let full = export_config(&applier, clock.as_ref(), ConfigExportQuery { include_ca_keys: true }).await.expect("export");
+        let full = export_config(
+            &applier,
+            clock.as_ref(),
+            ConfigExportQuery {
+                include_ca_keys: true,
+            },
+        )
+        .await
+        .expect("export");
         assert_eq!(full.xml, doc);
         assert_eq!(full.exported_at, UtcTimestamp(5));
         std::fs::write(&cfg, "<other/>").expect("w");
-        assert!(export_config(&applier, clock.as_ref(), ConfigExportQuery::default()).await.is_err());
-        assert!(export_config(&applier, clock.as_ref(), ConfigExportQuery { include_ca_keys: true }).await.is_err());
+        assert!(
+            export_config(&applier, clock.as_ref(), ConfigExportQuery::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            export_config(
+                &applier,
+                clock.as_ref(),
+                ConfigExportQuery {
+                    include_ca_keys: true
+                }
+            )
+            .await
+            .is_err()
+        );
     }
 }

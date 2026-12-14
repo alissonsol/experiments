@@ -17,7 +17,9 @@
 
 use serde::{Deserialize, Serialize};
 use vop_domain::UtcTimestamp;
-use vop_domain::versions::{effective_qualification, Advisory, QualificationRecord, QualificationStatus};
+use vop_domain::versions::{
+    Advisory, QualificationRecord, QualificationStatus, effective_qualification,
+};
 
 /// DHCP backend of a release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -55,8 +57,16 @@ pub struct ExpectedAction {
     pub plugin: Option<&'static str>,
 }
 
-const fn act(service: &'static str, action: &'static str, plugin: Option<&'static str>) -> ExpectedAction {
-    ExpectedAction { service, action, plugin }
+const fn act(
+    service: &'static str,
+    action: &'static str,
+    plugin: Option<&'static str>,
+) -> ExpectedAction {
+    ExpectedAction {
+        service,
+        action,
+        plugin,
+    }
 }
 
 /// Capability table entry of one release series.
@@ -223,11 +233,17 @@ pub struct CandidateObservation<'a> {
 pub fn assess_candidate(obs: &CandidateObservation<'_>) -> CompatibilityReport {
     let mut r = CompatibilityReport::default();
     let Some(caps) = lookup(obs.version) else {
-        r.conflicts.push(format!("OPNsense {} is not in the release capability table", obs.version));
+        r.conflicts.push(format!(
+            "OPNsense {} is not in the release capability table",
+            obs.version
+        ));
         return r;
     };
     if !caps.confirmed {
-        r.warnings.push(format!("capabilities of {} are not confirmed against the official mirror", caps.series));
+        r.warnings.push(format!(
+            "capabilities of {} are not confirmed against the official mirror",
+            caps.series
+        ));
     }
     if caps.freebsd_major != obs.bundle_freebsd_major {
         r.conflicts.push(format!(
@@ -239,7 +255,10 @@ pub fn assess_candidate(obs: &CandidateObservation<'_>) -> CompatibilityReport {
         let in_table = caps.plugins_available.contains(&p);
         let in_catalog = obs.catalog_plugins.is_none_or(|c| c.iter().any(|x| x == p));
         if !in_table || !in_catalog {
-            r.conflicts.push(format!("required plugin {p} is not offered for {}", caps.series));
+            r.conflicts.push(format!(
+                "required plugin {p} is not offered for {}",
+                caps.series
+            ));
         }
     }
     if let Some(actions) = obs.configctl_actions {
@@ -248,11 +267,15 @@ pub fn assess_candidate(obs: &CandidateObservation<'_>) -> CompatibilityReport {
                 continue;
             }
             if !actions.iter().any(|(s, x)| s == a.service && x == a.action) {
-                r.conflicts.push(format!("configctl action `{} {}` is missing", a.service, a.action));
+                r.conflicts.push(format!(
+                    "configctl action `{} {}` is missing",
+                    a.service, a.action
+                ));
             }
         }
     } else {
-        r.warnings.push("configctl actions not yet observed (read from actions.d at runtime)".into());
+        r.warnings
+            .push("configctl actions not yet observed (read from actions.d at runtime)".into());
     }
     r.compatible = r.conflicts.is_empty();
     r
@@ -307,11 +330,17 @@ pub fn validate_record(r: &QualificationRecord) -> Result<(), CompatError> {
         ("guest_bundle", &r.guest_bundle),
     ];
     for (name, v) in fields {
-        if v.is_empty() || v.len() > 64 || v.chars().any(|c| c == ';' || c == '=' || c.is_whitespace() || c.is_control()) {
+        if v.is_empty()
+            || v.len() > 64
+            || v.chars()
+                .any(|c| c == ';' || c == '=' || c.is_whitespace() || c.is_control())
+        {
             return Err(CompatError::InvalidRecord(format!("{name} {v:?}")));
         }
     }
-    semver::Version::parse(&r.guest_bundle).map_err(|e| CompatError::InvalidRecord(format!("guest_bundle {:?}: {e}", r.guest_bundle)))?;
+    semver::Version::parse(&r.guest_bundle).map_err(|e| {
+        CompatError::InvalidRecord(format!("guest_bundle {:?}: {e}", r.guest_bundle))
+    })?;
     Ok(())
 }
 
@@ -353,14 +382,23 @@ pub struct QualificationMatrix {
 
 impl QualificationMatrix {
     /// Adds a new combination as `candidate`.
-    pub fn add_candidate(&mut self, mut record: QualificationRecord, now: UtcTimestamp) -> Result<String, CompatError> {
+    pub fn add_candidate(
+        &mut self,
+        mut record: QualificationRecord,
+        now: UtcTimestamp,
+    ) -> Result<String, CompatError> {
         record.status = QualificationStatus::Candidate;
         validate_record(&record)?;
         let id = record_id(&record);
         if self.get(&id).is_some() {
             return Err(CompatError::Duplicate(id));
         }
-        self.entries.push(MatrixEntry { record, evidence: Vec::new(), updated_at: now, conflicts: Vec::new() });
+        self.entries.push(MatrixEntry {
+            record,
+            evidence: Vec::new(),
+            updated_at: now,
+            conflicts: Vec::new(),
+        });
         Ok(id)
     }
 
@@ -379,13 +417,22 @@ impl QualificationMatrix {
     /// Advances an entry one step (`candidate → functionally_verified →
     /// security_assessed → qualified`) with evidence. Security assessment
     /// and qualification are refused while an advisory blocks.
-    pub fn advance(&mut self, id: &str, to: QualificationStatus, evidence: &str, advisories: &[Advisory], now: UtcTimestamp) -> Result<(), CompatError> {
+    pub fn advance(
+        &mut self,
+        id: &str,
+        to: QualificationStatus,
+        evidence: &str,
+        advisories: &[Advisory],
+        now: UtcTimestamp,
+    ) -> Result<(), CompatError> {
         use QualificationStatus as S;
         let e = self.get_mut(id)?;
         let from = e.record.status;
         let allowed = matches!(
             (from, to),
-            (S::Candidate, S::FunctionallyVerified) | (S::FunctionallyVerified, S::SecurityAssessed) | (S::SecurityAssessed, S::Qualified)
+            (S::Candidate, S::FunctionallyVerified)
+                | (S::FunctionallyVerified, S::SecurityAssessed)
+                | (S::SecurityAssessed, S::Qualified)
         );
         if !allowed {
             return Err(CompatError::Transition { from, to });
@@ -403,7 +450,12 @@ impl QualificationMatrix {
     }
 
     /// Marks an entry incompatible (terminal).
-    pub fn mark_incompatible(&mut self, id: &str, conflicts: Vec<String>, now: UtcTimestamp) -> Result<(), CompatError> {
+    pub fn mark_incompatible(
+        &mut self,
+        id: &str,
+        conflicts: Vec<String>,
+        now: UtcTimestamp,
+    ) -> Result<(), CompatError> {
         let e = self.get_mut(id)?;
         e.record.status = QualificationStatus::Incompatible;
         e.conflicts = conflicts;
@@ -413,7 +465,11 @@ impl QualificationMatrix {
 
     /// Effective status of an entry after advisories (a blocking finding
     /// removes the `qualified` badge, PRE-004).
-    pub fn effective_status(&self, id: &str, advisories: &[Advisory]) -> Option<QualificationStatus> {
+    pub fn effective_status(
+        &self,
+        id: &str,
+        advisories: &[Advisory],
+    ) -> Option<QualificationStatus> {
         self.get(id).map(|e| match e.record.status {
             QualificationStatus::Incompatible => QualificationStatus::Incompatible,
             s => effective_qualification(s, advisories),
@@ -422,24 +478,37 @@ impl QualificationMatrix {
 
     /// The qualified entries.
     pub fn qualified(&self) -> impl Iterator<Item = &MatrixEntry> {
-        self.entries.iter().filter(|e| e.record.status == QualificationStatus::Qualified)
+        self.entries
+            .iter()
+            .filter(|e| e.record.status == QualificationStatus::Qualified)
     }
 
     /// Decides whether `candidate` may replace `current` (UPD-003): only an
     /// effectively qualified candidate is eligible; anything else keeps the
     /// current combination.
-    pub fn decide_upgrade(&self, current: Option<&str>, candidate: &str, advisories: &[Advisory]) -> UpgradeDecision {
+    pub fn decide_upgrade(
+        &self,
+        current: Option<&str>,
+        candidate: &str,
+        advisories: &[Advisory],
+    ) -> UpgradeDecision {
         let keep = |reason: String| UpgradeDecision::KeepCurrent { reason };
         if current == Some(candidate) {
             return keep("candidate is the current combination".into());
         }
         match self.effective_status(candidate, advisories) {
-            None => keep(format!("candidate {candidate} is not in the qualification matrix")),
+            None => keep(format!(
+                "candidate {candidate} is not in the qualification matrix"
+            )),
             Some(QualificationStatus::Incompatible) => keep(format!(
                 "candidate is incompatible: {}",
-                self.get(candidate).map(|e| e.conflicts.join("; ")).unwrap_or_default()
+                self.get(candidate)
+                    .map(|e| e.conflicts.join("; "))
+                    .unwrap_or_default()
             )),
-            Some(QualificationStatus::Qualified) => UpgradeDecision::Eligible { candidate: candidate.to_owned() },
+            Some(QualificationStatus::Qualified) => UpgradeDecision::Eligible {
+                candidate: candidate.to_owned(),
+            },
             Some(s) => keep(format!("candidate is {s:?}, not qualified")),
         }
     }
@@ -448,7 +517,9 @@ impl QualificationMatrix {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vop_domain::versions::{AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus};
+    use vop_domain::versions::{
+        AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus,
+    };
 
     fn rec(opn: &str) -> QualificationRecord {
         QualificationRecord {
@@ -492,18 +563,39 @@ mod tests {
         assert_eq!(c.dhcp_backend(None), DhcpBackend::Dnsmasq);
         // ISC is a plugin on 26.x (PRE-005): never selected there.
         assert_eq!(c.dhcp_backend(Some(DhcpBackend::Isc)), DhcpBackend::Dnsmasq);
-        assert!(RELEASES.iter().filter(|r| r.series.starts_with("26.")).all(|r| !r.dhcp_supported.contains(&DhcpBackend::Isc)));
-        assert!(RELEASES.iter().all(|r| r.resolver == ResolverModel::UnboundPlus));
+        assert!(
+            RELEASES
+                .iter()
+                .filter(|r| r.series.starts_with("26."))
+                .all(|r| !r.dhcp_supported.contains(&DhcpBackend::Isc))
+        );
+        assert!(
+            RELEASES
+                .iter()
+                .all(|r| r.resolver == ResolverModel::UnboundPlus)
+        );
         let old = lookup("24.7").expect("24.7");
-        assert_eq!(old.dhcp_backend(Some(DhcpBackend::Dnsmasq)), DhcpBackend::Isc);
-        assert_eq!(c.dhcp_restart_action(DhcpBackend::Dnsmasq), ("dnsmasq", "restart"));
-        assert_eq!(c.dhcp_restart_action(DhcpBackend::Isc), ("dhcpd", "restart"));
+        assert_eq!(
+            old.dhcp_backend(Some(DhcpBackend::Dnsmasq)),
+            DhcpBackend::Isc
+        );
+        assert_eq!(
+            c.dhcp_restart_action(DhcpBackend::Dnsmasq),
+            ("dnsmasq", "restart")
+        );
+        assert_eq!(
+            c.dhcp_restart_action(DhcpBackend::Isc),
+            ("dhcpd", "restart")
+        );
         assert_eq!(c.dhcp_restart_action(DhcpBackend::Kea), ("kea", "restart"));
     }
 
     #[test]
     fn candidate_assessment() {
-        let actions: Vec<(String, String)> = ACTIONS.iter().map(|a| (a.service.to_owned(), a.action.to_owned())).collect();
+        let actions: Vec<(String, String)> = ACTIONS
+            .iter()
+            .map(|a| (a.service.to_owned(), a.action.to_owned()))
+            .collect();
         let catalog: Vec<String> = REQUIRED_PLUGINS.iter().map(|s| (*s).to_owned()).collect();
         let obs = CandidateObservation {
             version: "26.7.1",
@@ -518,7 +610,11 @@ mod tests {
 
         // FreeBSD mismatch, missing plugin, missing action.
         let short_catalog = vec!["os-squid".to_owned(), "os-clamav".to_owned()];
-        let short_actions: Vec<(String, String)> = actions.iter().filter(|(s, _)| s != "filter").cloned().collect();
+        let short_actions: Vec<(String, String)> = actions
+            .iter()
+            .filter(|(s, _)| s != "filter")
+            .cloned()
+            .collect();
         let r = assess_candidate(&CandidateObservation {
             catalog_plugins: Some(&short_catalog),
             configctl_actions: Some(&short_actions),
@@ -529,16 +625,36 @@ mod tests {
         assert_eq!(r.conflicts.len(), 3, "{:?}", r.conflicts);
 
         // Plugin actions are not expected before the plugins are installed.
-        let base: Vec<(String, String)> = ACTIONS.iter().filter(|a| a.plugin.is_none()).map(|a| (a.service.to_owned(), a.action.to_owned())).collect();
-        let r = assess_candidate(&CandidateObservation { configctl_actions: Some(&base), plugins_installed: false, ..obs.clone() });
+        let base: Vec<(String, String)> = ACTIONS
+            .iter()
+            .filter(|a| a.plugin.is_none())
+            .map(|a| (a.service.to_owned(), a.action.to_owned()))
+            .collect();
+        let r = assess_candidate(&CandidateObservation {
+            configctl_actions: Some(&base),
+            plugins_installed: false,
+            ..obs.clone()
+        });
         assert!(r.compatible);
-        let r = assess_candidate(&CandidateObservation { configctl_actions: Some(&base), ..obs.clone() });
+        let r = assess_candidate(&CandidateObservation {
+            configctl_actions: Some(&base),
+            ..obs.clone()
+        });
         assert!(!r.compatible);
 
-        let r = assess_candidate(&CandidateObservation { version: "26.1", configctl_actions: None, catalog_plugins: None, bundle_freebsd_major: 14, ..obs.clone() });
+        let r = assess_candidate(&CandidateObservation {
+            version: "26.1",
+            configctl_actions: None,
+            catalog_plugins: None,
+            bundle_freebsd_major: 14,
+            ..obs.clone()
+        });
         assert!(r.compatible);
         assert_eq!(r.warnings.len(), 2);
-        let r = assess_candidate(&CandidateObservation { version: "99.1", ..obs });
+        let r = assess_candidate(&CandidateObservation {
+            version: "99.1",
+            ..obs
+        });
         assert!(!r.compatible);
     }
 
@@ -549,22 +665,48 @@ mod tests {
         let mut m = QualificationMatrix::default();
         let id = m.add_candidate(rec("26.7"), now).expect("add");
         assert_eq!(m.get(&id).map(|e| e.record.status), Some(S::Candidate));
-        assert!(matches!(m.add_candidate(rec("26.7"), now), Err(CompatError::Duplicate(_))));
+        assert!(matches!(
+            m.add_candidate(rec("26.7"), now),
+            Err(CompatError::Duplicate(_))
+        ));
         let mut bad = rec("26.8");
         bad.guest_bundle = "not-semver".into();
-        assert!(matches!(m.add_candidate(bad, now), Err(CompatError::InvalidRecord(_))));
-        assert!(matches!(m.add_candidate(rec("26.8;x=1"), now), Err(CompatError::InvalidRecord(_))));
-        assert!(matches!(m.advance(&id, S::Qualified, "x", &[], now), Err(CompatError::Transition { .. })));
-        assert!(matches!(m.advance(&id, S::FunctionallyVerified, " ", &[], now), Err(CompatError::NoEvidence(_))));
-        m.advance(&id, S::FunctionallyVerified, "FG-03, AT-06", &[], now).expect("fv");
-        assert!(matches!(m.advance(&id, S::SecurityAssessed, "assessment", &[critical()], now), Err(CompatError::Blocked(_))));
-        m.advance(&id, S::SecurityAssessed, "assessment", &[], now).expect("sa");
+        assert!(matches!(
+            m.add_candidate(bad, now),
+            Err(CompatError::InvalidRecord(_))
+        ));
+        assert!(matches!(
+            m.add_candidate(rec("26.8;x=1"), now),
+            Err(CompatError::InvalidRecord(_))
+        ));
+        assert!(matches!(
+            m.advance(&id, S::Qualified, "x", &[], now),
+            Err(CompatError::Transition { .. })
+        ));
+        assert!(matches!(
+            m.advance(&id, S::FunctionallyVerified, " ", &[], now),
+            Err(CompatError::NoEvidence(_))
+        ));
+        m.advance(&id, S::FunctionallyVerified, "FG-03, AT-06", &[], now)
+            .expect("fv");
+        assert!(matches!(
+            m.advance(&id, S::SecurityAssessed, "assessment", &[critical()], now),
+            Err(CompatError::Blocked(_))
+        ));
+        m.advance(&id, S::SecurityAssessed, "assessment", &[], now)
+            .expect("sa");
         m.advance(&id, S::Qualified, "AT-29", &[], now).expect("q");
         assert_eq!(m.qualified().count(), 1);
         assert_eq!(m.get(&id).map(|e| e.evidence.len()), Some(3));
         // A new critical removes the badge.
-        assert_eq!(m.effective_status(&id, &[critical()]), Some(S::FunctionallyVerified));
-        assert!(matches!(m.advance("nope", S::Qualified, "x", &[], now), Err(CompatError::Unknown(_))));
+        assert_eq!(
+            m.effective_status(&id, &[critical()]),
+            Some(S::FunctionallyVerified)
+        );
+        assert!(matches!(
+            m.advance("nope", S::Qualified, "x", &[], now),
+            Err(CompatError::Unknown(_))
+        ));
         assert!(m.effective_status("nope", &[]).is_none());
     }
 
@@ -578,22 +720,41 @@ mod tests {
             m.advance(&cur, s, "ev", &[], now).expect("adv");
         }
         let cand = m.add_candidate(rec("26.7.1"), now).expect("cand");
-        assert!(matches!(m.decide_upgrade(Some(&cur), &cand, &[]), UpgradeDecision::KeepCurrent { .. }));
+        assert!(matches!(
+            m.decide_upgrade(Some(&cur), &cand, &[]),
+            UpgradeDecision::KeepCurrent { .. }
+        ));
         for s in [S::FunctionallyVerified, S::SecurityAssessed, S::Qualified] {
             m.advance(&cand, s, "ev", &[], now).expect("adv");
         }
-        assert_eq!(m.decide_upgrade(Some(&cur), &cand, &[]), UpgradeDecision::Eligible { candidate: cand.clone() });
-        assert!(matches!(m.decide_upgrade(Some(&cur), &cand, &[critical()]), UpgradeDecision::KeepCurrent { .. }));
-        m.mark_incompatible(&cand, vec!["os-squid missing".into()], now).expect("inc");
+        assert_eq!(
+            m.decide_upgrade(Some(&cur), &cand, &[]),
+            UpgradeDecision::Eligible {
+                candidate: cand.clone()
+            }
+        );
+        assert!(matches!(
+            m.decide_upgrade(Some(&cur), &cand, &[critical()]),
+            UpgradeDecision::KeepCurrent { .. }
+        ));
+        m.mark_incompatible(&cand, vec!["os-squid missing".into()], now)
+            .expect("inc");
         match m.decide_upgrade(Some(&cur), &cand, &[]) {
             UpgradeDecision::KeepCurrent { reason } => assert!(reason.contains("os-squid missing")),
             other => panic!("{other:?}"),
         }
         assert_eq!(m.effective_status(&cand, &[]), Some(S::Incompatible));
-        assert!(matches!(m.decide_upgrade(Some(&cur), &cur, &[]), UpgradeDecision::KeepCurrent { .. }));
-        assert!(matches!(m.decide_upgrade(None, "unknown", &[]), UpgradeDecision::KeepCurrent { .. }));
+        assert!(matches!(
+            m.decide_upgrade(Some(&cur), &cur, &[]),
+            UpgradeDecision::KeepCurrent { .. }
+        ));
+        assert!(matches!(
+            m.decide_upgrade(None, "unknown", &[]),
+            UpgradeDecision::KeepCurrent { .. }
+        ));
         assert!(m.mark_incompatible("unknown", vec![], now).is_err());
-        let back: QualificationMatrix = serde_json::from_str(&serde_json::to_string(&m).expect("s")).expect("d");
+        let back: QualificationMatrix =
+            serde_json::from_str(&serde_json::to_string(&m).expect("s")).expect("d");
         assert_eq!(back, m);
     }
 }

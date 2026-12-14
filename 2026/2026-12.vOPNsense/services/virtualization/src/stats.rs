@@ -172,7 +172,12 @@ impl DomStats {
         let cur = self.cpu_time_ns?;
         let prev = previous.cpu_time_ns?;
         let delta = cur.checked_sub(prev)?;
-        let vcpus = f64::from(self.vcpu_current.or(previous.vcpu_current).unwrap_or(1).max(1));
+        let vcpus = f64::from(
+            self.vcpu_current
+                .or(previous.vcpu_current)
+                .unwrap_or(1)
+                .max(1),
+        );
         let ns = elapsed.as_nanos() as f64;
         if ns <= 0.0 {
             return None;
@@ -182,7 +187,11 @@ impl DomStats {
 }
 
 /// Receive/transmit rate of a NIC in bits per second between two samples.
-pub fn net_rate_bps(previous: &NetStats, current: &NetStats, elapsed: Duration) -> Option<(u64, u64)> {
+pub fn net_rate_bps(
+    previous: &NetStats,
+    current: &NetStats,
+    elapsed: Duration,
+) -> Option<(u64, u64)> {
     let ms = u64::try_from(elapsed.as_millis()).ok().filter(|m| *m > 0)?;
     let rx = current.rx_bytes.checked_sub(previous.rx_bytes)?;
     let tx = current.tx_bytes.checked_sub(previous.tx_bytes)?;
@@ -207,7 +216,10 @@ pub fn parse_domstats(out: &str) -> VirtResult<Vec<DomStats>> {
             continue;
         }
         let Some((_, raw)) = current.as_mut() else {
-            return Err(VirtError::parse("virsh domstats", format!("line before Domain: {t:?}")));
+            return Err(VirtError::parse(
+                "virsh domstats",
+                format!("line before Domain: {t:?}"),
+            ));
         };
         let (k, v) = t
             .split_once('=')
@@ -250,7 +262,10 @@ mod tests {
         assert!(s.net("nope").is_none());
         assert_eq!(s.blocks.len(), 2);
         assert_eq!(s.blocks[0].name, "vda");
-        assert_eq!(s.blocks[0].path.as_deref(), Some("/srv/vopnsense/vm/system.qcow2"));
+        assert_eq!(
+            s.blocks[0].path.as_deref(),
+            Some("/srv/vopnsense/vm/system.qcow2")
+        );
         assert_eq!(s.blocks[0].capacity, Some(42_949_672_960));
         assert_eq!(s.blocks[1].wr_bytes, 7_000_000);
         let off = &all[1];
@@ -268,7 +283,11 @@ mod tests {
         // 2 s of CPU over 1 s wall time with 4 vCPUs = 50 %.
         let p = b.cpu_percent_since(a, Duration::from_secs(1)).expect("pct");
         assert!((p - 50.0).abs() < 1e-9);
-        assert_eq!(a.cpu_percent_since(&b, Duration::from_secs(1)), None, "counter reset");
+        assert_eq!(
+            a.cpu_percent_since(&b, Duration::from_secs(1)),
+            None,
+            "counter reset"
+        );
         assert_eq!(b.cpu_percent_since(a, Duration::ZERO), None);
         let mut c = a.clone();
         c.cpu_time_ns = None;
@@ -277,7 +296,10 @@ mod tests {
         let mut n2 = a.nets[0].clone();
         n2.rx_bytes += 125_000;
         n2.tx_bytes += 250_000;
-        assert_eq!(net_rate_bps(&a.nets[0], &n2, Duration::from_secs(1)), Some((1_000_000, 2_000_000)));
+        assert_eq!(
+            net_rate_bps(&a.nets[0], &n2, Duration::from_secs(1)),
+            Some((1_000_000, 2_000_000))
+        );
         assert_eq!(net_rate_bps(&n2, &a.nets[0], Duration::from_secs(1)), None);
         assert_eq!(net_rate_bps(&a.nets[0], &n2, Duration::ZERO), None);
     }

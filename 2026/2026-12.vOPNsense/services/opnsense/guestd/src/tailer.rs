@@ -42,8 +42,20 @@ pub struct FileTailer {
     resume: Option<StreamPosition>,
 }
 
-fn record(source: StreamSource, inode: u64, offset: u64, kind: StreamKind, payload: String) -> StreamRecord {
-    StreamRecord { source, inode, offset, kind, payload }
+fn record(
+    source: StreamSource,
+    inode: u64,
+    offset: u64,
+    kind: StreamKind,
+    payload: String,
+) -> StreamRecord {
+    StreamRecord {
+        source,
+        inode,
+        offset,
+        kind,
+        payload,
+    }
 }
 
 /// The first [`MAX_LINE`] bytes of an over-long line plus a marker.
@@ -75,12 +87,21 @@ impl FileTailer {
 
     /// Position of the last delivered line end.
     pub fn position(&self) -> StreamPosition {
-        StreamPosition { inode: self.inode, offset: self.read_offset - self.partial.len() as u64 }
+        StreamPosition {
+            inode: self.inode,
+            offset: self.read_offset - self.partial.len() as u64,
+        }
     }
 
     /// Reads up to `max_bytes` from the open file, emitting complete lines.
-    fn read_lines(&mut self, max_bytes: usize, out: &mut Vec<StreamRecord>) -> std::io::Result<usize> {
-        let Some(f) = self.file.as_mut() else { return Ok(0) };
+    fn read_lines(
+        &mut self,
+        max_bytes: usize,
+        out: &mut Vec<StreamRecord>,
+    ) -> std::io::Result<usize> {
+        let Some(f) = self.file.as_mut() else {
+            return Ok(0);
+        };
         let mut total = 0;
         let mut buf = vec![0u8; READ_CHUNK.min(max_bytes.max(1))];
         while total < max_bytes {
@@ -112,7 +133,13 @@ impl FileTailer {
                     line.pop();
                 }
                 self.partial.clear();
-                out.push(record(self.source, self.inode, line_end, StreamKind::Data, line));
+                out.push(record(
+                    self.source,
+                    self.inode,
+                    line_end,
+                    StreamKind::Data,
+                    line,
+                ));
                 start = i + 1;
             }
             if !self.skipping {
@@ -121,7 +148,13 @@ impl FileTailer {
                     let line = truncated(&self.partial);
                     self.partial.clear();
                     self.skipping = true;
-                    out.push(record(self.source, self.inode, self.read_offset, StreamKind::Data, line));
+                    out.push(record(
+                        self.source,
+                        self.inode,
+                        self.read_offset,
+                        StreamKind::Data,
+                        line,
+                    ));
                 }
             }
         }
@@ -140,10 +173,22 @@ impl FileTailer {
         match self.resume.take() {
             Some(p) if p.inode == ino && p.offset <= meta.len() => offset = p.offset,
             Some(p) if p.inode != ino => {
-                out.push(record(self.source, ino, 0, StreamKind::Rotated, String::new()));
+                out.push(record(
+                    self.source,
+                    ino,
+                    0,
+                    StreamKind::Rotated,
+                    String::new(),
+                ));
             }
             Some(_) => {
-                out.push(record(self.source, ino, 0, StreamKind::Truncated, String::new()));
+                out.push(record(
+                    self.source,
+                    ino,
+                    0,
+                    StreamKind::Truncated,
+                    String::new(),
+                ));
             }
             None => {}
         }
@@ -169,7 +214,13 @@ impl FileTailer {
                 self.read_lines(usize::MAX, &mut out)?;
                 self.file = None;
                 if self.open_current(&mut out)? {
-                    out.push(record(self.source, self.inode, 0, StreamKind::Rotated, String::new()));
+                    out.push(record(
+                        self.source,
+                        self.inode,
+                        0,
+                        StreamKind::Rotated,
+                        String::new(),
+                    ));
                 }
             }
             Ok(meta) if meta.len() < self.read_offset => {
@@ -179,7 +230,13 @@ impl FileTailer {
                 self.read_offset = 0;
                 self.partial.clear();
                 self.skipping = false;
-                out.push(record(self.source, self.inode, 0, StreamKind::Truncated, String::new()));
+                out.push(record(
+                    self.source,
+                    self.inode,
+                    0,
+                    StreamKind::Truncated,
+                    String::new(),
+                ));
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -198,12 +255,19 @@ mod tests {
     use std::io::Write;
 
     fn append(p: &Path, s: &str) {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).expect("open");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .expect("open");
         f.write_all(s.as_bytes()).expect("write");
     }
 
     fn data(r: &[StreamRecord]) -> Vec<(String, u64)> {
-        r.iter().filter(|r| r.kind == StreamKind::Data).map(|r| (r.payload.clone(), r.offset)).collect()
+        r.iter()
+            .filter(|r| r.kind == StreamKind::Data)
+            .map(|r| (r.payload.clone(), r.offset))
+            .collect()
     }
 
     #[test]
@@ -217,15 +281,24 @@ mod tests {
         assert_eq!(data(&r), vec![("a".into(), 2), ("bb".into(), 6)]);
         assert_eq!(t.position().offset, 6);
         append(&p, "c\n");
-        assert_eq!(data(&t.poll(1 << 20).expect("poll")), vec![("cccc".into(), 11)]);
+        assert_eq!(
+            data(&t.poll(1 << 20).expect("poll")),
+            vec![("cccc".into(), 11)]
+        );
         let ino1 = t.position().inode;
         // Rotation: more lines in the old file, then a new file.
         append(&p, "tail-old\n");
         std::fs::rename(&p, dir.path().join("eve.json.0")).expect("mv");
-        assert_eq!(data(&t.poll(1 << 20).expect("poll")), vec![("tail-old".into(), 20)]);
+        assert_eq!(
+            data(&t.poll(1 << 20).expect("poll")),
+            vec![("tail-old".into(), 20)]
+        );
         append(&p, "new1\n");
         let r = t.poll(1 << 20).expect("poll");
-        assert_eq!(r.iter().filter(|r| r.kind == StreamKind::Rotated).count(), 1);
+        assert_eq!(
+            r.iter().filter(|r| r.kind == StreamKind::Rotated).count(),
+            1
+        );
         assert_eq!(data(&r), vec![("new1".into(), 5)]);
         assert_ne!(t.position().inode, ino1);
         assert_eq!(t.source(), StreamSource::EveNetwork);
@@ -244,15 +317,39 @@ mod tests {
         let p = dir.path().join("access.log");
         append(&p, "one\ntwo\nthree\n");
         let ino = std::fs::metadata(&p).expect("m").ino();
-        let mut t = FileTailer::new(StreamSource::SquidAccess, &p, Some(StreamPosition { inode: ino, offset: 4 }));
-        assert_eq!(data(&t.poll(1 << 20).expect("poll")), vec![("two".into(), 8), ("three".into(), 14)]);
+        let mut t = FileTailer::new(
+            StreamSource::SquidAccess,
+            &p,
+            Some(StreamPosition {
+                inode: ino,
+                offset: 4,
+            }),
+        );
+        assert_eq!(
+            data(&t.poll(1 << 20).expect("poll")),
+            vec![("two".into(), 8), ("three".into(), 14)]
+        );
         // Checkpoint of a rotated-away inode: start over with a marker.
-        let mut t = FileTailer::new(StreamSource::SquidAccess, &p, Some(StreamPosition { inode: ino + 999, offset: 4 }));
+        let mut t = FileTailer::new(
+            StreamSource::SquidAccess,
+            &p,
+            Some(StreamPosition {
+                inode: ino + 999,
+                offset: 4,
+            }),
+        );
         let r = t.poll(1 << 20).expect("poll");
         assert_eq!(r[0].kind, StreamKind::Rotated);
         assert_eq!(data(&r).len(), 3);
         // Offset beyond the end of the same inode: truncated meanwhile.
-        let mut t = FileTailer::new(StreamSource::SquidAccess, &p, Some(StreamPosition { inode: ino, offset: 999 }));
+        let mut t = FileTailer::new(
+            StreamSource::SquidAccess,
+            &p,
+            Some(StreamPosition {
+                inode: ino,
+                offset: 999,
+            }),
+        );
         let r = t.poll(1 << 20).expect("poll");
         assert_eq!(r[0].kind, StreamKind::Truncated);
         assert_eq!(data(&r).len(), 3);

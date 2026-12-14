@@ -72,7 +72,9 @@ impl StreamSession {
         for t in &mut self.tailers {
             match t.poll(SOURCE_BUDGET) {
                 Ok(mut r) => out.append(&mut r),
-                Err(e) => tracing::warn!(source = ?t.source(), error = %e, "stream source read failed"),
+                Err(e) => {
+                    tracing::warn!(source = ?t.source(), error = %e, "stream source read failed")
+                }
             }
         }
         out
@@ -152,7 +154,10 @@ pub struct NdjsonLog {
 impl NdjsonLog {
     /// Log at `path` rotating at [`NDJSON_ROTATE_BYTES`].
     pub fn new(path: &Path) -> NdjsonLog {
-        NdjsonLog { path: path.to_path_buf(), rotate_bytes: NDJSON_ROTATE_BYTES }
+        NdjsonLog {
+            path: path.to_path_buf(),
+            rotate_bytes: NDJSON_ROTATE_BYTES,
+        }
     }
 
     /// Overrides the rotation size.
@@ -178,7 +183,10 @@ impl NdjsonLog {
         }
         let mut line = serde_json::to_vec(value).map_err(std::io::Error::other)?;
         line.push(b'\n');
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         f.write_all(&line)
     }
 }
@@ -195,7 +203,11 @@ mod tests {
         let b = dir.path().join("b.log");
         std::fs::write(&a, "a1\na2\n").expect("w");
         std::fs::write(&b, "b1\n").expect("w");
-        let srcs = vec![(StreamSource::Filterlog, a.clone()), (StreamSource::Clamd, b.clone()), (StreamSource::Ndp, dir.path().join("none"))];
+        let srcs = vec![
+            (StreamSource::Filterlog, a.clone()),
+            (StreamSource::Clamd, b.clone()),
+            (StreamSource::Ndp, dir.path().join("none")),
+        ];
         let mut s = StreamSession::new(&srcs, &Checkpoint::default());
         let r = s.poll();
         assert_eq!(r.len(), 3);
@@ -206,9 +218,18 @@ mod tests {
         std::fs::write(&a, "a1\na2\na3\n").expect("w");
         let mut s2 = StreamSession::new(&srcs, &cp);
         let r2 = s2.poll();
-        assert_eq!(r2.iter().map(|r| r.payload.as_str()).collect::<Vec<_>>(), vec!["a3"]);
+        assert_eq!(
+            r2.iter().map(|r| r.payload.as_str()).collect::<Vec<_>>(),
+            vec!["a3"]
+        );
         let ino = cp.positions[&StreamSource::Filterlog].inode;
-        assert_eq!(cp.positions[&StreamSource::Filterlog], StreamPosition { inode: ino, offset: 6 });
+        assert_eq!(
+            cp.positions[&StreamSource::Filterlog],
+            StreamPosition {
+                inode: ino,
+                offset: 6
+            }
+        );
         let cfg = GuestdConfig::default();
         assert_eq!(sources(&cfg).len(), 11);
         assert!(ndjson_line(&heartbeat()).ends_with(b"\n"));
@@ -225,7 +246,8 @@ mod tests {
             Duration::from_millis(10),
             Duration::from_millis(30),
         );
-        let first: StreamRecord = serde_json::from_slice(&rx.recv().await.expect("line")).expect("json");
+        let first: StreamRecord =
+            serde_json::from_slice(&rx.recv().await.expect("line")).expect("json");
         assert_eq!(first.payload, "x");
         let hb: StreamRecord = serde_json::from_slice(&rx.recv().await.expect("hb")).expect("json");
         assert_eq!(hb.kind, StreamKind::Heartbeat);
@@ -235,7 +257,8 @@ mod tests {
             .and_then(|mut f| f.write_all(b"y\n"))
             .expect("append");
         loop {
-            let r: StreamRecord = serde_json::from_slice(&rx.recv().await.expect("line")).expect("json");
+            let r: StreamRecord =
+                serde_json::from_slice(&rx.recv().await.expect("line")).expect("json");
             if r.kind == StreamKind::Data {
                 assert_eq!(r.payload, "y");
                 break;
@@ -249,9 +272,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let log = NdjsonLog::new(&dir.path().join("sub/ev.ndjson")).with_rotate_bytes(20);
         log.append(&serde_json::json!({"a": 1})).expect("a");
-        log.append(&serde_json::json!({"b": 2222222222u64})).expect("b");
+        log.append(&serde_json::json!({"b": 2222222222u64}))
+            .expect("b");
         log.append(&serde_json::json!({"c": 3})).expect("c");
         assert!(dir.path().join("sub/ev.ndjson.0").exists());
-        assert_eq!(std::fs::read_to_string(log.path()).expect("r"), "{\"c\":3}\n");
+        assert_eq!(
+            std::fs::read_to_string(log.path()).expect("r"),
+            "{\"c\":3}\n"
+        );
     }
 }

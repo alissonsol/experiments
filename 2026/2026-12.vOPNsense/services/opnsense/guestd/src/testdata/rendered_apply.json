@@ -1,0 +1,136 @@
+{
+  "sections": [
+    {
+      "xpath": "interfaces/wan",
+      "xml": "<wan>\n  <enable>1</enable>\n  <if>vtnet0_vlan7</if>\n  <descr>WAN</descr>\n  <spoofmac>02:11:22:33:44:55</spoofmac>\n  <mtu>1500</mtu>\n  <blockpriv>1</blockpriv>\n  <blockbogons>1</blockbogons>\n  <ipaddr>dhcp</ipaddr>\n  <adv_dhcp_config_advanced>1</adv_dhcp_config_advanced>\n  <adv_dhcp_send_options>dhcp-client-identifier &quot;vop-wan-1&quot;, vendor-class-identifier &quot;isp-vendor&quot;</adv_dhcp_send_options>\n  <ipaddrv6>dhcp6</ipaddrv6>\n  <dhcp6-ia-pd-len>8</dhcp6-ia-pd-len>\n  <dhcp6-ia-pd-send-hint>1</dhcp6-ia-pd-send-hint>\n</wan>\n"
+    },
+    {
+      "xpath": "interfaces/lan",
+      "xml": "<lan>\n  <enable>1</enable>\n  <if>vtnet1</if>\n  <descr>LAN</descr>\n  <ipaddr>192.168.1.1</ipaddr>\n  <subnet>24</subnet>\n  <ipaddrv6>track6</ipaddrv6>\n  <track6-interface>wan</track6-interface>\n  <track6-prefix-id>0</track6-prefix-id>\n</lan>\n"
+    },
+    {
+      "xpath": "interfaces/opt1",
+      "xml": "<opt1>\n  <enable>1</enable>\n  <if>vtnet2</if>\n  <descr>MGMT</descr>\n  <ipaddr>10.255.253.2</ipaddr>\n  <subnet>30</subnet>\n  <ipaddrv6>fd00:abcd::2</ipaddrv6>\n  <subnetv6>64</subnetv6>\n</opt1>\n"
+    },
+    {
+      "xpath": "interfaces/opt2",
+      "xml": "<opt2>\n  <enable>1</enable>\n  <if>vtnet1_vlan20</if>\n  <descr>IoT</descr>\n  <ipaddr>192.168.20.1</ipaddr>\n  <subnet>24</subnet>\n  <ipaddrv6>track6</ipaddrv6>\n  <track6-interface>wan</track6-interface>\n  <track6-prefix-id>20</track6-prefix-id>\n</opt2>\n"
+    },
+    {
+      "xpath": "interfaces/opt3",
+      "xml": "<opt3>\n  <enable>1</enable>\n  <if>vtnet1_vlan30</if>\n  <descr>Guest</descr>\n  <ipaddr>192.168.30.1</ipaddr>\n  <subnet>24</subnet>\n  <ipaddrv6>2001:db8:30::1</ipaddrv6>\n  <subnetv6>64</subnetv6>\n</opt3>\n"
+    },
+    {
+      "xpath": "vlans",
+      "xml": "<vlans>\n  <vlan uuid=\"db90f44e-7e72-44b7-ab2f-af3ecd1409e3\">\n    <if>vtnet0</if>\n    <tag>7</tag>\n    <pcp>0</pcp>\n    <proto/>\n    <descr>vop:wan</descr>\n    <vlanif>vtnet0_vlan7</vlanif>\n  </vlan>\n  <vlan uuid=\"a47ed8fa-2308-4807-9825-3533ec7e8051\">\n    <if>vtnet1</if>\n    <tag>20</tag>\n    <pcp>0</pcp>\n    <proto/>\n    <descr>vop:IoT</descr>\n    <vlanif>vtnet1_vlan20</vlanif>\n  </vlan>\n  <vlan uuid=\"a92ff2ba-dc90-4d10-8bc0-056bcf03c105\">\n    <if>vtnet1</if>\n    <tag>30</tag>\n    <pcp>0</pcp>\n    <proto/>\n    <descr>vop:Guest</descr>\n    <vlanif>vtnet1_vlan30</vlanif>\n  </vlan>\n</vlans>\n"
+    },
+    {
+      "xpath": "gateways",
+      "xml": "<gateways>\n  <gateway_item uuid=\"a8a68b77-0660-48b7-8a86-7d5f5df92003\">\n    <interface>lan</interface>\n    <gateway>192.168.1.2</gateway>\n    <name>VOP_LAN_GW1</name>\n    <weight>1</weight>\n    <ipprotocol>inet</ipprotocol>\n    <descr>vop:gw:VOP_LAN_GW1</descr>\n  </gateway_item>\n</gateways>\n"
+    },
+    {
+      "xpath": "ppps",
+      "xml": "<ppps/>\n"
+    },
+    {
+      "xpath": "staticroutes",
+      "xml": "<staticroutes version=\"1.0.0\">\n  <route uuid=\"d7bd400c-7321-42bc-925c-9da4c3a067a5\">\n    <network>10.50.0.0/16</network>\n    <gateway>VOP_LAN_GW1</gateway>\n    <descr>vop:route:LAN:lab</descr>\n    <disabled>0</disabled>\n  </route>\n</staticroutes>\n"
+    },
+    {
+      "xpath": "dnsmasq",
+      "xml": "<dnsmasq version=\"1.0.8\">\n  <enable>1</enable>\n  <port>53053</port>\n  <no_hosts>1</no_hosts>\n  <interface>lan,opt2,opt3</interface>\n  <dhcp>\n    <authoritative>1</authoritative>\n    <default_fw_rules>1</default_fw_rules>\n    <domain>home.arpa</domain>\n    <enable_ra>1</enable_ra>\n  </dhcp>\n  <dhcp_ranges uuid=\"5add0f74-7f40-4fea-a904-37e68e472798\">\n    <interface>lan</interface>\n    <start_addr>192.168.1.100</start_addr>\n    <end_addr>192.168.1.199</end_addr>\n    <lease_time>86400</lease_time>\n    <domain>home.arpa</domain>\n    <description>vop:LAN v4</description>\n  </dhcp_ranges>\n  <dhcp_ranges uuid=\"acb1d5ad-10c3-4ecd-93d0-b590bb771eb1\">\n    <interface>lan</interface>\n    <start_addr>::</start_addr>\n    <constructor>lan</constructor>\n    <prefix_len>64</prefix_len>\n    <ra_mode>ra-stateless</ra_mode>\n    <lease_time>86400</lease_time>\n    <description>vop:LAN v6</description>\n  </dhcp_ranges>\n  <dhcp_ranges uuid=\"7a82ea05-959a-484f-ba0c-bb913f1d32e5\">\n    <interface>opt2</interface>\n    <start_addr>192.168.20.100</start_addr>\n    <end_addr>192.168.20.199</end_addr>\n    <lease_time>3600</lease_time>\n    <domain>home.arpa</domain>\n    <description>vop:IoT v4</description>\n  </dhcp_ranges>\n  <dhcp_ranges uuid=\"657fd181-a488-468e-ba9e-66c594c2a75d\">\n    <interface>opt2</interface>\n    <start_addr>::1000</start_addr>\n    <end_addr>::1fff</end_addr>\n    <constructor>opt2</constructor>\n    <prefix_len>64</prefix_len>\n    <ra_mode>slaac</ra_mode>\n    <lease_time>86400</lease_time>\n    <description>vop:IoT v6</description>\n  </dhcp_ranges>\n  <dhcp_ranges uuid=\"73c86308-1016-437a-a191-6fda7c5e6381\">\n    <interface>opt3</interface>\n    <start_addr>192.168.30.50</start_addr>\n    <end_addr>192.168.30.250</end_addr>\n    <lease_time>86400</lease_time>\n    <domain>home.arpa</domain>\n    <description>vop:Guest v4</description>\n  </dhcp_ranges>\n  <dhcp_ranges uuid=\"10b85fda-84f3-439b-8c40-6782f83837f4\">\n    <interface>opt3</interface>\n    <start_addr>2001:db8:30::100</start_addr>\n    <end_addr>2001:db8:30::1ff</end_addr>\n    <prefix_len>64</prefix_len>\n    <ra_mode/>\n    <lease_time>86400</lease_time>\n    <description>vop:Guest v6</description>\n  </dhcp_ranges>\n  <dhcp_options uuid=\"f25ebdac-ac1b-4d74-9e34-676efef07fce\">\n    <type>set</type>\n    <option>6</option>\n    <interface>opt2</interface>\n    <value>192.168.20.1</value>\n    <description>vop:IoT dns</description>\n  </dhcp_options>\n  <hosts uuid=\"52001ebc-7af9-414e-b9b2-e96011c4a8bc\">\n    <host>nas</host>\n    <domain>home.arpa</domain>\n    <ip>192.168.1.10</ip>\n    <hwaddr>00:11:22:33:44:66</hwaddr>\n    <descr>vop:LAN:res1</descr>\n  </hosts>\n</dnsmasq>\n"
+    },
+    {
+      "xpath": "OPNsense/unboundplus",
+      "xml": "<unboundplus version=\"1.0.10\">\n  <general>\n    <enabled>1</enabled>\n    <port>53</port>\n    <active_interface>lan,opt2,opt3,lo0</active_interface>\n    <outgoing_interface>wan</outgoing_interface>\n    <dnssec>1</dnssec>\n    <local_zone_type>transparent</local_zone_type>\n  </general>\n  <dots>\n    <dot uuid=\"b2fc5b51-d976-4160-8f74-4a761aae6323\">\n      <enabled>1</enabled>\n      <type>forward</type>\n      <domain>home.arpa</domain>\n      <server>127.0.0.1</server>\n      <port>53053</port>\n      <description>vop:local</description>\n    </dot>\n    <dot uuid=\"ca106c67-12a2-486d-858d-b50e99773670\">\n      <enabled>1</enabled>\n      <type>forward</type>\n      <domain>0.0.0.0.0.3.0.0.8.b.d.0.1.0.0.2.ip6.arpa</domain>\n      <server>127.0.0.1</server>\n      <port>53053</port>\n      <description>vop:local</description>\n    </dot>\n    <dot uuid=\"c5a5a245-461f-47e1-9761-a89605d1aa09\">\n      <enabled>1</enabled>\n      <type>forward</type>\n      <domain>1.168.192.in-addr.arpa</domain>\n      <server>127.0.0.1</server>\n      <port>53053</port>\n      <description>vop:local</description>\n    </dot>\n    <dot uuid=\"4f6d31dd-b781-4835-a567-fc83b451cece\">\n      <enabled>1</enabled>\n      <type>forward</type>\n      <domain>20.168.192.in-addr.arpa</domain>\n      <server>127.0.0.1</server>\n      <port>53053</port>\n      <description>vop:local</description>\n    </dot>\n    <dot uuid=\"a27430e1-9f23-49f2-86c1-607dbed74907\">\n      <enabled>1</enabled>\n      <type>forward</type>\n      <domain>30.168.192.in-addr.arpa</domain>\n      <server>127.0.0.1</server>\n      <port>53053</port>\n      <description>vop:local</description>\n    </dot>\n    <dot uuid=\"7877dba7-5f5a-43d4-965d-8c88bbbb74b9\">\n      <enabled>1</enabled>\n      <type>dot</type>\n      <domain/>\n      <server>9.9.9.9</server>\n      <port>853</port>\n      <verify>dns.quad9.net</verify>\n      <description>vop:upstream</description>\n    </dot>\n    <dot uuid=\"86ce90e1-7b4c-41d2-a83f-b68924dcf490\">\n      <enabled>1</enabled>\n      <type>dot</type>\n      <domain/>\n      <server>2620:fe::fe</server>\n      <port>853</port>\n      <verify>dns.quad9.net</verify>\n      <description>vop:upstream</description>\n    </dot>\n  </dots>\n</unboundplus>\n"
+    },
+    {
+      "xpath": "OPNsense/Firewall/Alias",
+      "xml": "<Alias version=\"1.0.1\">\n  <aliases>\n    <alias uuid=\"1da01fca-5bb9-449c-b2c3-70f39eb4248d\">\n      <enabled>1</enabled>\n      <name>vop_enrolled4</name>\n      <type>external</type>\n      <proto/>\n      <counters>0</counters>\n      <content/>\n      <description>vop:enrolled IPv4 clients</description>\n    </alias>\n    <alias uuid=\"f3691ad6-85ff-4ca6-abb1-a052e9e263c8\">\n      <enabled>1</enabled>\n      <name>vop_admin_ports</name>\n      <type>port</type>\n      <proto/>\n      <counters>0</counters>\n      <content>443\n8443</content>\n      <description>vop:admin ports</description>\n    </alias>\n    <alias uuid=\"ac4a52a6-d833-4744-85bc-b4308e893fc6\">\n      <enabled>1</enabled>\n      <name>vop_noinspect</name>\n      <type>host</type>\n      <proto/>\n      <counters>0</counters>\n      <updatefreq>0.0035</updatefreq>\n      <content>bank.example\n203.0.113.0/24</content>\n      <description>vop:no-inspect &amp; &lt;sensitive&gt;</description>\n    </alias>\n  </aliases>\n</Alias>\n"
+    },
+    {
+      "xpath": "filter/rule",
+      "xml": "<filter>\n  <rule uuid=\"0b4bce68-3418-427a-8d3f-710f8493a7cf\">\n    <type>reject</type>\n    <interface/>\n    <floating>yes</floating>\n    <direction>any</direction>\n    <quick>1</quick>\n    <ipprotocol>inet</ipprotocol>\n    <protocol>tcp</protocol>\n    <source>\n      <address>vop_enrolled4</address>\n    </source>\n    <destination>\n      <any>1</any>\n      <port>80-443</port>\n    </destination>\n    <descr>vop:fail:inspect-down</descr>\n  </rule>\n  <rule uuid=\"ab000f4f-8aa6-44c2-9771-f270d243c364\">\n    <type>pass</type>\n    <interface>lan</interface>\n    <floating>yes</floating>\n    <direction>in</direction>\n    <quick>1</quick>\n    <ipprotocol>inet46</ipprotocol>\n    <statetype>keep state</statetype>\n    <protocol>tcp/udp</protocol>\n    <source>\n      <network>lan</network>\n    </source>\n    <destination>\n      <network>(self)</network>\n      <port>53</port>\n    </destination>\n    <descr>vop:infra:dns:lan</descr>\n  </rule>\n  <rule uuid=\"7c86593e-ebdc-4ea6-9295-c43c70b2916b\">\n    <type>block</type>\n    <interface>lan,opt2,opt3</interface>\n    <floating>yes</floating>\n    <direction>in</direction>\n    <quick>1</quick>\n    <ipprotocol>inet46</ipprotocol>\n    <protocol>tcp</protocol>\n    <source>\n      <any>1</any>\n    </source>\n    <destination>\n      <network>(self)</network>\n      <port>vop_admin_ports</port>\n    </destination>\n    <log>1</log>\n    <descr>vop:admin:block</descr>\n  </rule>\n  <rule uuid=\"e3454961-840a-4344-b5df-78dece5e62d7\">\n    <type>block</type>\n    <interface>lan</interface>\n    <floating>yes</floating>\n    <direction>in</direction>\n    <ipprotocol>inet</ipprotocol>\n    <protocol>udp</protocol>\n    <source>\n      <address>vop_enrolled4</address>\n    </source>\n    <destination>\n      <any>1</any>\n      <port>443</port>\n    </destination>\n    <descr>vop:quic:block</descr>\n  </rule>\n  <rule uuid=\"8d067325-a696-484f-a8c9-546c81ab9d5a\">\n    <type>pass</type>\n    <interface>opt2</interface>\n    <floating>yes</floating>\n    <direction>in</direction>\n    <quick>1</quick>\n    <ipprotocol>inet</ipprotocol>\n    <statetype>keep state</statetype>\n    <protocol>tcp</protocol>\n    <source>\n      <network>opt2</network>\n    </source>\n    <destination>\n      <address>192.168.1.20</address>\n      <port>631</port>\n    </destination>\n    <descr>vop:exc:printer</descr>\n  </rule>\n  <rule uuid=\"4b40aafb-fdbe-4670-93c3-6fb0242e0aed\">\n    <type>block</type>\n    <interface>opt2</interface>\n    <floating>yes</floating>\n    <direction>in</direction>\n    <quick>1</quick>\n    <ipprotocol>inet46</ipprotocol>\n    <source>\n      <network>opt2</network>\n    </source>\n    <destination>\n      <network>opt2</network>\n      <not>1</not>\n    </destination>\n    <descr>vop:iso:opt2</descr>\n  </rule>\n  <rule uuid=\"e6eabb92-8ec0-4c09-9390-03f600b9d9ac\">\n    <type>pass</type>\n    <interface>wan</interface>\n    <floating>yes</floating>\n    <direction>in</direction>\n    <quick>1</quick>\n    <ipprotocol>inet6</ipprotocol>\n    <statetype>keep state</statetype>\n    <protocol>ipv6-icmp</protocol>\n    <source>\n      <any>1</any>\n    </source>\n    <destination>\n      <any>1</any>\n    </destination>\n    <descr>vop:wan:icmp6</descr>\n  </rule>\n  <rule uuid=\"92168eaf-cfd8-4d80-b427-9bf60949caf1\">\n    <type>pass</type>\n    <interface>lan</interface>\n    <floating>yes</floating>\n    <direction>in</direction>\n    <quick>1</quick>\n    <ipprotocol>inet46</ipprotocol>\n    <statetype>keep state</statetype>\n    <source>\n      <network>lan</network>\n    </source>\n    <destination>\n      <any>1</any>\n    </destination>\n    <descr>vop:pass:lan</descr>\n  </rule>\n</filter>\n"
+    },
+    {
+      "xpath": "nat/rule",
+      "xml": "<nat>\n  <rule uuid=\"01f80bd0-2e7a-4352-8339-58e2466c1f61\">\n    <protocol>tcp</protocol>\n    <interface>wan</interface>\n    <ipprotocol>inet</ipprotocol>\n    <source>\n      <any>1</any>\n    </source>\n    <destination>\n      <network>wanip</network>\n      <port>8080</port>\n    </destination>\n    <target>192.168.1.10</target>\n    <local-port>80</local-port>\n    <associated-rule-id>pass</associated-rule-id>\n    <descr>vop:pf:nas-web</descr>\n  </rule>\n  <rule uuid=\"d32e51ae-1508-4700-8bf0-837103cdf3cf\">\n    <protocol>tcp</protocol>\n    <interface>lan</interface>\n    <ipprotocol>inet</ipprotocol>\n    <source>\n      <address>vop_enrolled4</address>\n    </source>\n    <destination>\n      <address>vop_noinspect</address>\n      <not>1</not>\n      <port>443</port>\n    </destination>\n    <target>127.0.0.1</target>\n    <local-port>3130</local-port>\n    <descr>vop:proxy:https</descr>\n  </rule>\n</nat>\n"
+    },
+    {
+      "xpath": "nat/outbound",
+      "xml": "<outbound>\n  <mode>hybrid</mode>\n  <rule uuid=\"d2e655fa-034e-4a40-b032-ae4b34ae584b\">\n    <interface>wan</interface>\n    <ipprotocol>inet</ipprotocol>\n    <source>\n      <network>192.168.1.0/24</network>\n    </source>\n    <destination>\n      <any>1</any>\n    </destination>\n    <target/>\n    <descr>vop:nat:lan</descr>\n  </rule>\n  <rule uuid=\"2fca8b91-8400-4d9d-8988-8442da309ee8\">\n    <interface>wan</interface>\n    <ipprotocol>inet</ipprotocol>\n    <source>\n      <network>192.168.20.0/24</network>\n    </source>\n    <destination>\n      <any>1</any>\n    </destination>\n    <target/>\n    <descr>vop:nat:opt2</descr>\n  </rule>\n</outbound>\n"
+    },
+    {
+      "xpath": "system/webgui",
+      "xml": "<webgui>\n  <protocol>https</protocol>\n  <ssl-certref>vopwebgui0001</ssl-certref>\n  <port>443</port>\n  <interfaces>opt1</interfaces>\n  <noantilockout>1</noantilockout>\n  <disablehttpredirect>1</disablehttpredirect>\n  <session_timeout>60</session_timeout>\n</webgui>\n"
+    },
+    {
+      "xpath": "system/ssh",
+      "xml": "<ssh>\n  <group>admins</group>\n  <noauto>1</noauto>\n  <interfaces>opt1</interfaces>\n</ssh>\n"
+    }
+  ],
+  "reloads": [
+    {
+      "service": "interface",
+      "action": "reconfigure",
+      "args": [
+        "wan"
+      ]
+    },
+    {
+      "service": "interface",
+      "action": "reconfigure",
+      "args": [
+        "lan"
+      ]
+    },
+    {
+      "service": "interface",
+      "action": "reconfigure",
+      "args": [
+        "opt1"
+      ]
+    },
+    {
+      "service": "interface",
+      "action": "reconfigure",
+      "args": [
+        "opt2"
+      ]
+    },
+    {
+      "service": "interface",
+      "action": "reconfigure",
+      "args": [
+        "opt3"
+      ]
+    },
+    {
+      "service": "interface",
+      "action": "routes",
+      "args": [
+        "configure"
+      ]
+    },
+    {
+      "service": "filter",
+      "action": "reload",
+      "args": []
+    },
+    {
+      "service": "dnsmasq",
+      "action": "restart",
+      "args": []
+    },
+    {
+      "service": "unbound",
+      "action": "restart",
+      "args": []
+    },
+    {
+      "service": "webgui",
+      "action": "restart",
+      "args": []
+    }
+  ]
+}

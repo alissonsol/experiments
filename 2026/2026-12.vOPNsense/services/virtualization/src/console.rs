@@ -17,10 +17,12 @@ pub const DEFAULT_TAIL_LINES: usize = 500;
 /// Longest line kept (longer lines are cut).
 pub const MAX_LINE_CHARS: usize = 1024;
 
-static ANSI_RE: Lazy<Option<Regex>> =
-    Lazy::new(|| Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])").ok());
+static ANSI_RE: Lazy<Option<Regex>> = Lazy::new(|| {
+    Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])").ok()
+});
 static SECRET_RE: Lazy<Option<Regex>> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(password|passwd|passphrase|secret|token|api[_-]?key|psk)(\s*[:=]\s*)(\S+)").ok()
+    Regex::new(r"(?i)\b(password|passwd|passphrase|secret|token|api[_-]?key|psk)(\s*[:=]\s*)(\S+)")
+        .ok()
 });
 
 /// Removes escape sequences and control characters, and redacts secrets.
@@ -92,7 +94,9 @@ impl ConsoleTail {
     pub fn lines(&self) -> Vec<String> {
         let mut v: Vec<String> = self.lines.iter().cloned().collect();
         if !self.partial.is_empty() {
-            v.push(sanitize_line(String::from_utf8_lossy(&self.partial).trim_end_matches('\r')));
+            v.push(sanitize_line(
+                String::from_utf8_lossy(&self.partial).trim_end_matches('\r'),
+            ));
         }
         v
     }
@@ -114,7 +118,10 @@ mod tests {
     fn sanitizes() {
         assert_eq!(sanitize_line("\x1b[1;32mOK\x1b[0m done"), "OK done");
         assert_eq!(sanitize_line("a\x07b\tc"), "ab\tc");
-        assert_eq!(sanitize_line("root password: hunter2 x"), "root password: [redacted] x");
+        assert_eq!(
+            sanitize_line("root password: hunter2 x"),
+            "root password: [redacted] x"
+        );
         assert_eq!(sanitize_line("API_KEY=abc123"), "API_KEY=[redacted]");
         assert_eq!(sanitize_line("Password:"), "Password:");
         assert_eq!(sanitize_line(&"x".repeat(5000)).len(), MAX_LINE_CHARS);

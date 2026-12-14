@@ -11,7 +11,7 @@
 //! (`<name>.json`, a [`StoredImage`]) written. A verification failure
 //! deletes both partial files and never exposes an installable image.
 
-use crate::images::{ReleaseFiles, StoredImage, MAX_METADATA_BYTES};
+use crate::images::{MAX_METADATA_BYTES, ReleaseFiles, StoredImage};
 use crate::sys::{FetchError, HttpFetch};
 use crate::verify::{self, KeyRing, VerifyError};
 use futures::StreamExt;
@@ -55,7 +55,10 @@ pub enum DownloadError {
 }
 
 fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> DownloadError + '_ {
-    move |source| DownloadError::Io { path: path.to_owned(), source }
+    move |source| DownloadError::Io {
+        path: path.to_owned(),
+        source,
+    }
 }
 
 /// Paths and URLs of one image acquisition.
@@ -78,7 +81,10 @@ impl DownloadPlan {
     pub fn new(files: ReleaseFiles, dir: &Path) -> DownloadPlan {
         let name = files.kind.image_name(&files.version);
         DownloadPlan {
-            compressed_partial: dir.join(format!("{}.partial", files.kind.compressed_name(&files.version))),
+            compressed_partial: dir.join(format!(
+                "{}.partial",
+                files.kind.compressed_name(&files.version)
+            )),
             image_partial: dir.join(format!("{name}.partial")),
             image_final: dir.join(&name),
             manifest: dir.join(format!("{name}.json")),
@@ -88,7 +94,9 @@ impl DownloadPlan {
 
     /// Bytes already downloaded (resume offset).
     pub fn resume_offset(&self) -> u64 {
-        std::fs::metadata(&self.compressed_partial).map(|m| m.len()).unwrap_or(0)
+        std::fs::metadata(&self.compressed_partial)
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 
     fn discard_partials(&self) {
@@ -128,7 +136,9 @@ pub async fn acquire(
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<StoredImage, DownloadError> {
     if let Some(parent) = plan.image_final.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(io_err(parent))?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(io_err(parent))?;
     }
     let small = |url: &url::Url| {
         let url = url.clone();
@@ -136,7 +146,10 @@ pub async fn acquire(
             fetch
                 .get_bytes(&url, MAX_METADATA_BYTES)
                 .await
-                .map_err(|source| DownloadError::Fetch { url: url.to_string(), source })
+                .map_err(|source| DownloadError::Fetch {
+                    url: url.to_string(),
+                    source,
+                })
         }
     };
     let sums_text = small(&plan.files.checksums).await?;
@@ -147,7 +160,8 @@ pub async fn acquire(
     download_resumable(fetch, plan, progress).await?;
 
     let compressed_name = plan.files.kind.compressed_name(&plan.files.version);
-    let bz_hash = verify::sha256_file(&plan.compressed_partial).inspect_err(|_| plan.discard_partials())?;
+    let bz_hash =
+        verify::sha256_file(&plan.compressed_partial).inspect_err(|_| plan.discard_partials())?;
     if let Err(e) = verify::check_checksum(&checksums, &compressed_name, &hex::encode(bz_hash)) {
         plan.discard_partials();
         return Err(e.into());
@@ -156,10 +170,11 @@ pub async fn acquire(
 
     let src = plan.compressed_partial.clone();
     let dst = plan.image_partial.clone();
-    let decompressed = tokio::task::spawn_blocking(move || decompress_hashing(&src, &dst, max_image_bytes))
-        .await
-        .map_err(|e| DownloadError::Decompress(e.to_string()))
-        .and_then(|r| r);
+    let decompressed =
+        tokio::task::spawn_blocking(move || decompress_hashing(&src, &dst, max_image_bytes))
+            .await
+            .map_err(|e| DownloadError::Decompress(e.to_string()))
+            .and_then(|r| r);
     let digest = match decompressed {
         Ok((digest, n)) => {
             progress(Progress::Decompressing { done: n });
@@ -197,7 +212,8 @@ pub async fn acquire(
     })?;
     let manifest = plan.manifest.clone();
     tokio::task::spawn_blocking(move || {
-        vop_storage::atomic::atomic_write_mode(&manifest, &json, 0o644).map_err(|e| std::io::Error::other(e.to_string()))
+        vop_storage::atomic::atomic_write_mode(&manifest, &json, 0o644)
+            .map_err(|e| std::io::Error::other(e.to_string()))
     })
     .await
     .map_err(|e| std::io::Error::other(e.to_string()))
@@ -207,9 +223,16 @@ pub async fn acquire(
     Ok(stored)
 }
 
-async fn download_resumable(fetch: &dyn HttpFetch, plan: &DownloadPlan, progress: &(dyn Fn(Progress) + Send + Sync)) -> Result<(), DownloadError> {
+async fn download_resumable(
+    fetch: &dyn HttpFetch,
+    plan: &DownloadPlan,
+    progress: &(dyn Fn(Progress) + Send + Sync),
+) -> Result<(), DownloadError> {
     let url = &plan.files.image;
-    let fetch_err = |source| DownloadError::Fetch { url: url.to_string(), source };
+    let fetch_err = |source| DownloadError::Fetch {
+        url: url.to_string(),
+        source,
+    };
     let offset = plan.resume_offset();
     let resp = match fetch.get_stream(url, offset).await {
         // Range not satisfiable: the partial file is unusable; restart.
@@ -235,22 +258,34 @@ async fn download_resumable(fetch: &dyn HttpFetch, plan: &DownloadPlan, progress
         let chunk = match chunk {
             Ok(c) => c,
             Err(e) => {
-                file.flush().await.map_err(io_err(&plan.compressed_partial))?;
+                file.flush()
+                    .await
+                    .map_err(io_err(&plan.compressed_partial))?;
                 return Err(fetch_err(e));
             }
         };
-        file.write_all(&chunk).await.map_err(io_err(&plan.compressed_partial))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(io_err(&plan.compressed_partial))?;
         done += chunk.len() as u64;
         progress(Progress::Downloading { done, total });
     }
-    file.flush().await.map_err(io_err(&plan.compressed_partial))?;
-    file.sync_all().await.map_err(io_err(&plan.compressed_partial))?;
+    file.flush()
+        .await
+        .map_err(io_err(&plan.compressed_partial))?;
+    file.sync_all()
+        .await
+        .map_err(io_err(&plan.compressed_partial))?;
     Ok(())
 }
 
 /// Decompresses a (multi-stream) bzip2 file into `dst`, returning the
 /// SHA-256 and size of the decompressed data.
-pub fn decompress_hashing(src: &Path, dst: &Path, max_bytes: u64) -> Result<([u8; 32], u64), DownloadError> {
+pub fn decompress_hashing(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> Result<([u8; 32], u64), DownloadError> {
     let input = std::fs::File::open(src).map_err(io_err(src))?;
     let mut dec = bzip2::read::MultiBzDecoder::new(std::io::BufReader::new(input));
     let mut out = std::io::BufWriter::new(std::fs::File::create(dst).map_err(io_err(dst))?);
@@ -258,7 +293,9 @@ pub fn decompress_hashing(src: &Path, dst: &Path, max_bytes: u64) -> Result<([u8
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0u64;
     loop {
-        let n = dec.read(&mut buf).map_err(|e| DownloadError::Decompress(e.to_string()))?;
+        let n = dec
+            .read(&mut buf)
+            .map_err(|e| DownloadError::Decompress(e.to_string()))?;
         if n == 0 {
             break;
         }
@@ -278,7 +315,7 @@ pub fn decompress_hashing(src: &Path, dst: &Path, max_bytes: u64) -> Result<([u8
 mod tests {
     use super::*;
     use crate::images::{ImageKind, ReleaseVersion};
-    use crate::test_support::{bz2, sign_sha256, test_key, test_key_pem, FakeFetch};
+    use crate::test_support::{FakeFetch, bz2, sign_sha256, test_key, test_key_pem};
     use base64::Engine;
     use std::sync::Mutex;
 
@@ -308,44 +345,73 @@ mod tests {
         }
         let mut fetch = FakeFetch::default();
         fetch.add(files.image.as_str(), &compressed);
-        fetch.add(files.signature.as_str(), base64::engine::general_purpose::STANDARD.encode(sig).as_bytes());
+        fetch.add(
+            files.signature.as_str(),
+            base64::engine::general_purpose::STANDARD
+                .encode(sig)
+                .as_bytes(),
+        );
         fetch.add(
             files.checksums.as_str(),
-            format!("SHA256 (OPNsense-99.1-nano-amd64.img.bz2) = {sum}\nSHA256 (other.bz2) = {}\n", "1".repeat(64)).as_bytes(),
+            format!(
+                "SHA256 (OPNsense-99.1-nano-amd64.img.bz2) = {sum}\nSHA256 (other.bz2) = {}\n",
+                "1".repeat(64)
+            )
+            .as_bytes(),
         );
-        let ring = KeyRing::from_pem_bundle(&format!("# series=99.1\n{}", test_key_pem(0))).expect("ring");
+        let ring =
+            KeyRing::from_pem_bundle(&format!("# series=99.1\n{}", test_key_pem(0))).expect("ring");
         let plan = DownloadPlan::new(files, &dir.path().join("images"));
-        Fixture { fetch, plan, ring, image, _dir: dir }
+        Fixture {
+            fetch,
+            plan,
+            ring,
+            image,
+            _dir: dir,
+        }
     }
 
     #[tokio::test]
     async fn downloads_verifies_and_installs() {
         let f = fixture(false, false);
         let events = Mutex::new(Vec::new());
-        let stored = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|p| events.lock().expect("l").push(p))
-            .await
-            .expect("acquire");
+        let stored = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|p| {
+            events.lock().expect("l").push(p)
+        })
+        .await
+        .expect("acquire");
         assert_eq!(std::fs::read(&f.plan.image_final).expect("img"), f.image);
         assert!(!f.plan.compressed_partial.exists() && !f.plan.image_partial.exists());
         assert_eq!(stored.sha256, verify::sha256_hex(&f.image));
         assert_eq!(stored.key_fingerprint, f.ring.keys()[0].fingerprint);
-        let manifest: StoredImage = serde_json::from_slice(&std::fs::read(&f.plan.manifest).expect("m")).expect("json");
+        let manifest: StoredImage =
+            serde_json::from_slice(&std::fs::read(&f.plan.manifest).expect("m")).expect("json");
         assert_eq!(manifest, stored);
         let ev = events.lock().expect("l");
         assert!(ev.contains(&Progress::ChecksumOk) && ev.last() == Some(&Progress::Verified));
-        assert!(ev.iter().any(|p| matches!(p, Progress::Downloading { total: Some(_), .. })));
+        assert!(
+            ev.iter()
+                .any(|p| matches!(p, Progress::Downloading { total: Some(_), .. }))
+        );
     }
 
     #[tokio::test]
     async fn resumes_after_interruption() {
         let f = fixture(false, false);
         *f.fetch.cut_after.lock().expect("l") = Some(5_000);
-        let err = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {}).await.expect_err("cut");
+        let err = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {})
+            .await
+            .expect_err("cut");
         assert!(matches!(err, DownloadError::Fetch { .. }));
         assert_eq!(f.plan.resume_offset(), 5_000);
         assert!(!f.plan.image_final.exists());
-        acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {}).await.expect("resume");
-        assert_eq!(*f.fetch.requested_offsets.lock().expect("l"), vec![0, 5_000]);
+        acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {})
+            .await
+            .expect("resume");
+        assert_eq!(
+            *f.fetch.requested_offsets.lock().expect("l"),
+            vec![0, 5_000]
+        );
         assert_eq!(std::fs::read(&f.plan.image_final).expect("img"), f.image);
     }
 
@@ -355,30 +421,48 @@ mod tests {
         f.fetch.ignore_range = true;
         std::fs::create_dir_all(f.plan.compressed_partial.parent().expect("p")).expect("mk");
         std::fs::write(&f.plan.compressed_partial, b"garbage-prefix").expect("w");
-        acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {}).await.expect("restart");
+        acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {})
+            .await
+            .expect("restart");
         assert_eq!(std::fs::read(&f.plan.image_final).expect("img"), f.image);
     }
 
     #[tokio::test]
     async fn bad_signature_deletes_partials() {
         let f = fixture(true, false);
-        let err = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {}).await.expect_err("bad sig");
-        assert!(matches!(err, DownloadError::Verify(VerifyError::BadSignature(_))));
-        assert!(!f.plan.compressed_partial.exists() && !f.plan.image_partial.exists() && !f.plan.image_final.exists());
+        let err = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {})
+            .await
+            .expect_err("bad sig");
+        assert!(matches!(
+            err,
+            DownloadError::Verify(VerifyError::BadSignature(_))
+        ));
+        assert!(
+            !f.plan.compressed_partial.exists()
+                && !f.plan.image_partial.exists()
+                && !f.plan.image_final.exists()
+        );
     }
 
     #[tokio::test]
     async fn bad_checksum_deletes_partials() {
         let f = fixture(false, true);
-        let err = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {}).await.expect_err("bad sum");
-        assert!(matches!(err, DownloadError::Verify(VerifyError::ChecksumMismatch { .. })));
+        let err = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {})
+            .await
+            .expect_err("bad sum");
+        assert!(matches!(
+            err,
+            DownloadError::Verify(VerifyError::ChecksumMismatch { .. })
+        ));
         assert!(!f.plan.compressed_partial.exists() && !f.plan.image_final.exists());
     }
 
     #[tokio::test]
     async fn size_ceiling_and_corrupt_stream() {
         let f = fixture(false, false);
-        let err = acquire(&f.fetch, &f.plan, &f.ring, 1000, &|_| {}).await.expect_err("too large");
+        let err = acquire(&f.fetch, &f.plan, &f.ring, 1000, &|_| {})
+            .await
+            .expect_err("too large");
         assert!(matches!(err, DownloadError::TooLarge(1000)));
         assert!(!f.plan.image_partial.exists());
 
@@ -387,9 +471,15 @@ mod tests {
         f.fetch.add(f.plan.files.image.as_str(), &junk);
         f.fetch.add(
             f.plan.files.checksums.as_str(),
-            format!("SHA256 (OPNsense-99.1-nano-amd64.img.bz2) = {}\n", verify::sha256_hex(&junk)).as_bytes(),
+            format!(
+                "SHA256 (OPNsense-99.1-nano-amd64.img.bz2) = {}\n",
+                verify::sha256_hex(&junk)
+            )
+            .as_bytes(),
         );
-        let err = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {}).await.expect_err("corrupt");
+        let err = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {})
+            .await
+            .expect_err("corrupt");
         assert!(matches!(err, DownloadError::Decompress(_)));
         assert!(!f.plan.compressed_partial.exists());
     }
@@ -397,16 +487,21 @@ mod tests {
     #[tokio::test]
     async fn metadata_failures() {
         let mut f = fixture(false, false);
-        f.fetch.fail(f.plan.files.signature.as_str(), FetchError::Status(404));
+        f.fetch
+            .fail(f.plan.files.signature.as_str(), FetchError::Status(404));
         assert!(matches!(
             acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {}).await,
             Err(DownloadError::Fetch { .. })
         ));
         let mut f = fixture(false, false);
-        f.fetch.fail(f.plan.files.image.as_str(), FetchError::Status(416));
+        f.fetch
+            .fail(f.plan.files.image.as_str(), FetchError::Status(416));
         assert!(matches!(
             acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {}).await,
-            Err(DownloadError::Fetch { source: FetchError::Status(416), .. })
+            Err(DownloadError::Fetch {
+                source: FetchError::Status(416),
+                ..
+            })
         ));
         let mut f = fixture(false, false);
         f.fetch.add(f.plan.files.checksums.as_str(), b"bogus line");
@@ -441,15 +536,27 @@ mod tests {
         let f = crate::sys::http::ReqwestFetcher::new().expect("client");
         let url = url::Url::parse(&format!("{}/f", server.uri())).expect("u");
         assert_eq!(f.get_bytes(&url, 1 << 20).await.expect("bytes"), body);
-        assert!(matches!(f.get_bytes(&url, 10).await, Err(FetchError::TooLarge(10))));
+        assert!(matches!(
+            f.get_bytes(&url, 10).await,
+            Err(FetchError::TooLarge(10))
+        ));
         let r = f.get_stream(&url, 4000).await.expect("stream");
         assert_eq!(r.status, 206);
         let got: Vec<u8> = r.body.map(|c| c.expect("chunk").to_vec()).concat().await;
         assert_eq!(got, body[4000..]);
         let missing = url::Url::parse(&format!("{}/missing", server.uri())).expect("u");
-        assert_eq!(f.get_bytes(&missing, 10).await, Err(FetchError::Status(404)));
-        assert!(matches!(f.get_stream(&missing, 0).await, Err(FetchError::Status(404))));
+        assert_eq!(
+            f.get_bytes(&missing, 10).await,
+            Err(FetchError::Status(404))
+        );
+        assert!(matches!(
+            f.get_stream(&missing, 0).await,
+            Err(FetchError::Status(404))
+        ));
         let plain = url::Url::parse("http://example.com/x").expect("u");
-        assert!(matches!(f.get_bytes(&plain, 10).await, Err(FetchError::Transport(_))));
+        assert!(matches!(
+            f.get_bytes(&plain, 10).await,
+            Err(FetchError::Transport(_))
+        ));
     }
 }
