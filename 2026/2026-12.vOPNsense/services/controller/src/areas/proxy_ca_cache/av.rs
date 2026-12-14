@@ -6,6 +6,12 @@
 //! (`GET /v1/limits`). A mismatch between configured and observed limits,
 //! or between the controller's configuration and the limits the guest
 //! reports as configured, is reported and raises an alarm.
+//!
+//! A verification counts only for the limits it was run against: once the
+//! configured limits change it is ignored (reinspection is refused and
+//! `GET /av/limits` reports no verification) until it is run again. It is
+//! kept in memory, so after a restart reinspection fails closed until the
+//! next verification.
 
 use super::{applied_or_default, step};
 use crate::api::accepted;
@@ -32,19 +38,39 @@ pub const MISMATCH_ALARM: &str = "av-limits-mismatch";
 /// AV state of the area.
 #[derive(Debug, Default)]
 pub struct AvState {
-    verified: Option<EffectiveLimits>,
+    /// Last verification and the configured limits it was run against.
+    verified: Option<(AvLimits, EffectiveLimits)>,
 }
 
 impl AvState {
-    /// The last verification result.
+    /// The last verification result, whatever it was run against.
     pub fn verified(&self) -> Option<EffectiveLimits> {
-        self.verified.clone()
+        self.verified.as_ref().map(|(_, v)| v.clone())
     }
 
-    /// Records a verification result.
-    pub fn set_verified(&mut self, limits: EffectiveLimits) {
-        self.verified = Some(limits);
+    /// The last verification result, only when it was run against
+    /// `expected` (the currently configured limits).
+    pub fn verified_for(&self, expected: &AvLimits) -> Option<EffectiveLimits> {
+        self.verified
+            .as_ref()
+            .filter(|(e, _)| e == expected)
+            .map(|(_, v)| v.clone())
     }
+
+    /// Records a verification result run against `expected`.
+    pub fn set_verified(&mut self, expected: AvLimits, limits: EffectiveLimits) {
+        self.verified = Some((expected, limits));
+    }
+}
+
+/// The verification that applies to the configuration `cfg` (none when
+/// the configured limits changed since it ran).
+pub fn current_verification(
+    ctx: &AppState,
+    cfg: &DesiredConfig,
+) -> Result<Option<EffectiveLimits>, ApiError> {
+    let (limits, _) = configured(cfg)?;
+    Ok(ctx.areas.proxy_ca_cache.av.lock().verified_for(&limits))
 }
 
 /// The configured limits and the resource budget.
@@ -76,7 +102,7 @@ pub fn check_configured(expected: &AvLimits, mut got: EffectiveLimits) -> Effect
 pub async fn limits(State(ctx): State<AppState>) -> ApiResult<axum::Json<AvLimitsReport>> {
     let cfg = applied_or_default(&ctx)?;
     let (limits, budget) = configured(&cfg).map_err(ApiFailure)?;
-    let verified = ctx.areas.proxy_ca_cache.av.lock().verified();
+    let verified = ctx.areas.proxy_ca_cache.av.lock().verified_for(&limits);
     Ok(axum::Json(vop_malware::limits::limits_report(
         &limits,
         verified.as_ref(),
@@ -122,7 +148,11 @@ pub fn record(ctx: &AppState, expected: &AvLimits, got: EffectiveLimits) -> Effe
             c.mark(CapStatus::Degraded, format!("AV limit mismatch: {text}"));
         });
     }
-    ctx.areas.proxy_ca_cache.av.lock().set_verified(got.clone());
+    ctx.areas
+        .proxy_ca_cache
+        .av
+        .lock()
+        .set_verified(expected.clone(), got.clone());
     got
 }
 

@@ -16,8 +16,15 @@
 //!
 //! Facts owned by other areas reach the pipeline through setters:
 //! [`ConfigSecurity::set_lifecycle_hooks`] (NIC names, guest MACs, VM
-//! redefinition), [`ConfigSecurity::set_ca_refid`] and
-//! [`ConfigSecurity::set_cache_dir_mb`].
+//! redefinition), [`ConfigSecurity::set_ca_refid`],
+//! [`ConfigSecurity::set_cache_dir_mb`] and
+//! [`ConfigSecurity::set_ids_platform`] (Hyperscan, delegated prefix).
+//!
+//! The IDS rule inventory comes from the guest's rule files
+//! ([`sync_ids_rules`]): after a rule update the inventory is rebuilt,
+//! the policy reconciled (new rules alert only) and the IDS part of the
+//! applied revision pushed again. The maintenance area calls it after a
+//! rule update; the area also checks periodically.
 
 pub mod exceptions;
 pub mod export;
@@ -49,6 +56,8 @@ use vop_contracts::guest::{AliasUpdate, StreamRecord};
 use vop_contracts::names::{VOP_ENROLLED4, VOP_ENROLLED6};
 use vop_domain::ids::ClientId;
 use vop_storage::secrets::KdfParams;
+use tokio::sync::Notify;
+use vop_filtering::net::Cidr;
 use vop_telemetry::{IngestHandle, Store};
 
 use ports::{ApplyPorts, LifecycleHooks, NoPorts};
@@ -68,6 +77,10 @@ pub struct ExternalFacts {
     /// Cache directory size (MB) granted by the capacity check (enables
     /// the cache configuration).
     pub cache_dir_mb: Option<u64>,
+    /// Whether the guest CPU supports Hyperscan (`None`: not reported).
+    pub hyperscan: Option<bool>,
+    /// DHCPv6-PD prefix of tracked networks (`None`: not known).
+    pub delegated_v6: Option<Cidr>,
 }
 
 impl Default for ExternalFacts {
@@ -76,6 +89,8 @@ impl Default for ExternalFacts {
             webgui_certref: DEFAULT_WEBGUI_CERTREF.to_owned(),
             ca_refid: None,
             cache_dir_mb: None,
+            hyperscan: None,
+            delegated_v6: None,
         }
     }
 }
@@ -103,6 +118,7 @@ pub struct ConfigSecurity {
     forward: RwLock<Option<Arc<dyn ingest::Forward>>>,
     stats: Arc<Mutex<ingest::IngestCounters>>,
     kdf: Mutex<Option<KdfParams>>,
+    context_changed: Arc<Notify>,
 }
 
 impl std::fmt::Debug for ConfigSecurity {
@@ -130,6 +146,7 @@ impl Default for ConfigSecurity {
             forward: RwLock::new(None),
             stats: Arc::new(Mutex::new(ingest::IngestCounters::default())),
             kdf: Mutex::new(None),
+            context_changed: Arc::new(Notify::new()),
         }
     }
 }
@@ -187,6 +204,24 @@ impl ConfigSecurity {
     /// Sets the granted cache directory size (proxy & CA area).
     pub fn set_cache_dir_mb(&self, mb: Option<u64>) {
         self.facts.write().cache_dir_mb = mb;
+    }
+
+    /// Sets the IDS platform facts (lifecycle area): Hyperscan support of
+    /// the guest CPU and the delegated IPv6 prefix of tracked networks.
+    pub fn set_ids_platform(&self, hyperscan: Option<bool>, delegated_v6: Option<Cidr>) {
+        let mut f = self.facts.write();
+        f.hyperscan = hyperscan;
+        f.delegated_v6 = delegated_v6;
+    }
+
+    /// Signals that the event attribution context (clients, SID sources)
+    /// changed; ingestion rebuilds it.
+    pub fn attribution_changed(&self) {
+        self.context_changed.notify_one();
+    }
+
+    pub(crate) fn context_notifier(&self) -> Arc<Notify> {
+        self.context_changed.clone()
     }
 
     /// Sets the web GUI certificate `refid` (lifecycle area).
@@ -335,10 +370,35 @@ pub fn enrolled_aliases(db: &Db) -> Result<Vec<AliasUpdate>, ApiError> {
         .collect())
 }
 
+/// Reads the guest's rule files and, when their content changed, rebuilds
+/// the inventory (new rules alert only), refreshes the attribution
+/// context and pushes the IDS part of the applied revision. `Ok(None)`:
+/// nothing changed.
+pub async fn sync_ids_rules(ctx: &AppContext) -> Result<Option<ids::RuleUpdateReport>, ApiError> {
+    let area = &ctx.areas.config_security;
+    let texts = area.ports().ids_rule_files().await.map_err(|e| {
+        ApiError::new(vop_contracts::errors::ApiErrorCode::ServiceUnavailable, e.to_string())
+    })?;
+    let Some(report) = area.ids.update_rule_texts(&ctx.db, &texts, ctx.clock.now())? else {
+        return Ok(None);
+    };
+    area.attribution_changed();
+    let what = format!(
+        "IDS rule inventory {}: {} rule(s), {} to review, {} approved drop(s) reverted to alert",
+        report.version,
+        report.rules,
+        report.review_queue.len(),
+        report.reverted_drops
+    );
+    handlers::submit_policy_push(ctx, None, crate::ops::Origin::System, &what).await?;
+    Ok(Some(report))
+}
+
 /// Configuration & security endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(paths::CONFIG_EXPORT, post(export::protected_export))
+        .route(export::CONFIG_EXPORT_ITEM, get(export::download))
         .route(paths::FILTERING_EVENTS, get(handlers::events))
         .route(paths::FILTERING_STATS, get(handlers::stats))
         .route(paths::FILTERING_COVERAGE, get(handlers::coverage))

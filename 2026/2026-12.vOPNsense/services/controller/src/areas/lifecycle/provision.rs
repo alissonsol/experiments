@@ -1,0 +1,1118 @@
+//! Requirements: PRE-003, IMG-001, IMG-002, APP-003, DAT-003, NET-009
+//!
+//! Unattended provisioning of the OPNsense guest (design 11.1–11.2).
+//!
+//! * [`preflight_packages`]: the offline plugin package cache, fetched
+//!   through the host's current uplink before the cables move (design 11.2,
+//!   "Before replacing the existing router");
+//! * [`GuestMaterial`]: the identity material generated per provisioning:
+//!   root password and its SHA-512 crypt hash, the API key and secret of
+//!   the `vopnsense` API user, the management mTLS CA with the guestd
+//!   server and controller client certificates, and the pinned web GUI
+//!   certificate;
+//! * [`bootstrap`]: the console automaton run (design 11.2 step 3) with
+//!   the one-shot bundle server and the package repository server on the
+//!   management link, then guestd over mTLS, the OPNsense API with the
+//!   pinned certificate and the required plugins (steps 4–5);
+//! * [`reconnect`]: the guest links of an already provisioned guest
+//!   (controller restart).
+//!
+//! Secrets go to the secret store (DAT-003) before the guest is changed,
+//! so a failed run never loses the new credentials; the root password of
+//! the previous run is kept as well, and the earlier values are restored
+//! when the console run fails before `first-boot.sh` executes. A guest
+//! that already completed its first boot is resumed over the management
+//! link (guestd health, plugins) instead of repeating the console run. The default console
+//! credentials are only used by the automaton and never stored. Public
+//! facts (certificates, fingerprints, versions) are kept in
+//! `<root>/guest/provision.json`; the redacted console transcript in
+//! `<root>/guest/bootstrap-transcript.log`.
+//!
+//! All side effects go through [`ProvisionIo`] (production adapter in
+//! `sys/`).
+
+use super::ports::{BootstrapRequest, Reporter};
+use super::support;
+use crate::guest::{GuestLink, OpnApiLink};
+use async_trait::async_trait;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256, Sha512};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use time::OffsetDateTime;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use uuid::Uuid;
+use vop_certs::ca::ApplianceIdentity;
+use vop_certs::issue::CertAndKey;
+use vop_contracts::pfrules::RuleSet;
+use vop_domain::Secret;
+use vop_domain::config::{DesiredConfig, WanMode};
+use vop_opnsense::api::ApiCredentials;
+use vop_opnsense::bootstrap::{Automaton, BootstrapConfig, BootstrapError, Stage};
+use vop_opnsense::bundle_server::{BundleOutcome, BundleServerConfig};
+use vop_opnsense::compat::ReleaseCapabilities;
+use vop_opnsense::config_xml::document::{BootstrapIdentity, render_document};
+use vop_opnsense::config_xml::{InterfaceMap, RenderContext};
+use vop_opnsense::first_boot::{FirstBootInput, GuestdTls};
+use vop_opnsense::pkgcache;
+use vop_opnsense::plugins::{self, PackageInfo};
+use vop_opnsense::repo_server::{RepoServer, RepoServerConfig};
+use vop_opnsense::sys::HttpFetch;
+use vop_opnsense::x509::SelfSigned;
+
+/// Port of the package repository server on the host management address
+/// (baked into the initial `system/firmware/mirror`).
+pub const PKG_REPO_PORT: u16 = 47480;
+/// Host name of the guest.
+pub const GUEST_HOSTNAME: &str = "vopnsense";
+/// Time zone of the guest (the controller works in UTC).
+pub const GUEST_TIMEZONE: &str = "Etc/UTC";
+/// Validity of the generated web GUI certificate.
+pub const WEBGUI_VALIDITY_DAYS: u32 = 825;
+/// Public provisioning facts, relative to the runtime root.
+pub const FACTS_FILE: &str = "guest/provision.json";
+/// Redacted console transcript, relative to the runtime root.
+pub const TRANSCRIPT_FILE: &str = "guest/bootstrap-transcript.log";
+/// Offline package cache, relative to the runtime root.
+pub const PKGCACHE_DIR: &str = "guest/pkgcache";
+/// The bundle server lives through this many console stages (login,
+/// upload, execution).
+pub const BUNDLE_STAGES: u32 = 3;
+/// Size limit of the downloaded package catalogue.
+pub const MAX_CATALOGUE_BYTES: usize = 64 << 20;
+
+/// Secret store identifiers (DAT-003).
+pub mod secret_ids {
+    /// Root password of the guest.
+    pub const ROOT_PASSWORD: &str = "guest.root-password";
+    /// Secret of the `vopnsense` API user.
+    pub const API_SECRET: &str = "opnsense.api-secret";
+    /// Private key of the management CA.
+    pub const MTLS_CA_KEY: &str = "guest.mtls-ca-key";
+    /// Controller client key for guestd.
+    pub const MTLS_CLIENT_KEY: &str = "guest.mtls-client-key";
+    /// Web GUI private key.
+    pub const WEBGUI_KEY: &str = "guest.webgui-key";
+    /// Root password of an earlier run whose `first-boot.sh` may have
+    /// reached the guest (tried at the console after the default).
+    pub const ROOT_PASSWORD_PREVIOUS: &str = "guest.root-password-previous";
+    /// Every identifier written by provisioning.
+    pub const ALL: &[&str] = &[ROOT_PASSWORD, API_SECRET, MTLS_CA_KEY, MTLS_CLIENT_KEY, WEBGUI_KEY, ROOT_PASSWORD_PREVIOUS];
+}
+
+/// Provisioning failures (secret-free, shown as step errors).
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ProvisionError {
+    /// The release is not in the compatibility table.
+    #[error("OPNsense {0} is not a known release; provisioning needs a supported release")]
+    UnknownRelease(String),
+    /// Identity material could not be generated.
+    #[error("generating the guest credentials failed: {0}")]
+    Material(String),
+    /// A required input is missing.
+    #[error("{0}")]
+    Missing(String),
+    /// Rendering the initial configuration or script failed.
+    #[error("rendering the first-boot configuration failed: {0}")]
+    Render(String),
+    /// The package cache could not be prepared.
+    #[error("the offline package cache failed: {0}")]
+    Preflight(String),
+    /// A provisioning server on the management link failed.
+    #[error("the management link server failed: {0}")]
+    Server(String),
+    /// The console automaton failed.
+    #[error("the console bootstrap failed: {0}")]
+    Console(String),
+    /// The guest did not fetch its bundle.
+    #[error("the guest did not fetch the vOPNsense bundle")]
+    BundleNotFetched,
+    /// guestd did not answer.
+    #[error("vop-guestd did not answer over the management link: {0}")]
+    Guest(String),
+    /// Plugin installation failed.
+    #[error("installing the OPNsense plugins failed: {0}")]
+    Plugins(String),
+    /// Persisting secrets or facts failed.
+    #[error("storing the provisioning results failed: {0}")]
+    Store(String),
+}
+
+impl From<ProvisionError> for String {
+    fn from(e: ProvisionError) -> String {
+        e.to_string()
+    }
+}
+
+// --- SHA-512 crypt -------------------------------------------------------
+
+/// Alphabet of crypt(3) salts and hashes.
+const CRYPT_ALPHABET: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/// Alphabet of generated passwords and API credentials (base64).
+const TOKEN_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// Byte order of the SHA-512 crypt encoding.
+const SHA512_ORDER: [(usize, usize, usize); 21] = [
+    (0, 21, 42),
+    (22, 43, 1),
+    (44, 2, 23),
+    (3, 24, 45),
+    (25, 46, 4),
+    (47, 5, 26),
+    (6, 27, 48),
+    (28, 49, 7),
+    (50, 8, 29),
+    (9, 30, 51),
+    (31, 52, 10),
+    (53, 11, 32),
+    (12, 33, 54),
+    (34, 55, 13),
+    (56, 14, 35),
+    (15, 36, 57),
+    (37, 58, 16),
+    (59, 17, 38),
+    (18, 39, 60),
+    (40, 61, 19),
+    (62, 20, 41),
+];
+/// Default number of SHA-512 crypt rounds (no `rounds=` field).
+pub const SHA512_CRYPT_ROUNDS: u32 = 5000;
+
+fn repeat_to(digest: &[u8], len: usize) -> Vec<u8> {
+    digest.iter().copied().cycle().take(len).collect()
+}
+
+fn b64_24(out: &mut String, b2: u8, b1: u8, b0: u8, n: usize) {
+    let mut w = (u32::from(b2) << 16) | (u32::from(b1) << 8) | u32::from(b0);
+    for _ in 0..n {
+        out.push(char::from(CRYPT_ALPHABET[(w & 0x3f) as usize]));
+        w >>= 6;
+    }
+}
+
+/// SHA-512 crypt (`$6$`, Drepper's specification, as FreeBSD `crypt(3)`
+/// and PHP `password_verify` read it). The salt is cut to 16 bytes;
+/// `rounds` is clamped to 1000..=999 999 999 and written only when given.
+pub fn sha512_crypt(password: &[u8], salt: &str, rounds: Option<u32>) -> String {
+    let salt = &salt.as_bytes()[..salt.len().min(16)];
+    let n = rounds.map_or(SHA512_CRYPT_ROUNDS, |r| r.clamp(1000, 999_999_999));
+    let b = Sha512::new().chain_update(password).chain_update(salt).chain_update(password).finalize();
+    let mut ha = Sha512::new().chain_update(password).chain_update(salt);
+    let mut cnt = password.len();
+    while cnt > 64 {
+        ha.update(b.as_slice());
+        cnt -= 64;
+    }
+    ha.update(&b[..cnt]);
+    let mut cnt = password.len();
+    while cnt > 0 {
+        if cnt & 1 == 1 {
+            ha.update(b.as_slice());
+        } else {
+            ha.update(password);
+        }
+        cnt >>= 1;
+    }
+    let a = ha.finalize();
+    let mut hp = Sha512::new();
+    for _ in 0..password.len() {
+        hp.update(password);
+    }
+    let p = repeat_to(hp.finalize().as_slice(), password.len());
+    let mut hs = Sha512::new();
+    for _ in 0..16 + usize::from(a[0]) {
+        hs.update(salt);
+    }
+    let s = repeat_to(hs.finalize().as_slice(), salt.len());
+    let mut c = a.as_slice().to_vec();
+    for i in 0..n {
+        let mut h = Sha512::new();
+        if i & 1 == 1 {
+            h.update(&p);
+        } else {
+            h.update(&c);
+        }
+        if i % 3 != 0 {
+            h.update(&s);
+        }
+        if i % 7 != 0 {
+            h.update(&p);
+        }
+        if i & 1 == 1 {
+            h.update(&c);
+        } else {
+            h.update(&p);
+        }
+        c = h.finalize().as_slice().to_vec();
+    }
+    let mut out = String::from("$6$");
+    if rounds.is_some() {
+        out.push_str(&format!("rounds={n}$"));
+    }
+    out.push_str(&String::from_utf8_lossy(salt));
+    out.push('$');
+    for (x, y, z) in SHA512_ORDER {
+        b64_24(&mut out, c[x], c[y], c[z], 4);
+    }
+    b64_24(&mut out, 0, 0, c[63], 2);
+    out
+}
+
+/// A random string of `len` characters from a 64-character alphabet (no
+/// modulo bias).
+fn random_from(alphabet: &[u8; 64], len: usize) -> String {
+    let mut buf = vec![0u8; len];
+    rand::fill(&mut buf[..]);
+    buf.iter().map(|b| char::from(alphabet[usize::from(*b & 0x3f)])).collect()
+}
+
+/// SHA-512 crypt hash of `password` with a fresh 16-character salt.
+pub fn hash_password(password: &str) -> String {
+    sha512_crypt(password.as_bytes(), &random_from(CRYPT_ALPHABET, 16), None)
+}
+
+// --- identity material ---------------------------------------------------
+
+/// Credentials and certificates of one provisioning run.
+pub struct GuestMaterial {
+    /// New root password.
+    pub root_password: Secret<String>,
+    /// Its crypt hash (config.xml and `pw usermod -H`).
+    pub root_password_hash: Secret<String>,
+    /// API key of the `vopnsense` user.
+    pub api_key: String,
+    /// API secret.
+    pub api_secret: Secret<String>,
+    /// Its crypt hash (config.xml).
+    pub api_secret_hash: Secret<String>,
+    /// Management CA.
+    pub mgmt_ca: CertAndKey,
+    /// guestd server certificate (mgmt address).
+    pub guestd: CertAndKey,
+    /// Controller client certificate.
+    pub client: CertAndKey,
+    /// Web GUI certificate, pinned by the controller.
+    pub webgui: SelfSigned,
+}
+
+impl std::fmt::Debug for GuestMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuestMaterial")
+            .field("api_key", &self.api_key)
+            .field("webgui_sha256", &hex::encode(self.webgui.cert_sha256()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl GuestMaterial {
+    /// Generates fresh material for the guest at `cfg.mgmt.guest4`.
+    pub fn generate(id: Uuid, cfg: &DesiredConfig, now: OffsetDateTime) -> Result<Self, ProvisionError> {
+        let m = |e: &dyn std::fmt::Display| ProvisionError::Material(e.to_string());
+        let short: String = id.simple().to_string().chars().take(8).collect();
+        let appliance = ApplianceIdentity {
+            short_id: short.clone(),
+            root_uuid_prefix: short,
+        };
+        let guest_ip = IpAddr::V4(cfg.mgmt.guest4);
+        let mgmt_ca = vop_certs::mtls::generate_mgmt_ca(&appliance, now).map_err(|e| m(&e))?;
+        let guestd = vop_certs::mtls::issue_guestd_server(&mgmt_ca, guest_ip, now).map_err(|e| m(&e))?;
+        let client = vop_certs::mtls::issue_controller_client(&mgmt_ca, now).map_err(|e| m(&e))?;
+        let webgui = SelfSigned::generate(guest_ip, now, WEBGUI_VALIDITY_DAYS).map_err(|e| m(&e))?;
+        let root_password = random_from(TOKEN_ALPHABET, 32);
+        let api_secret = random_from(TOKEN_ALPHABET, 80);
+        Ok(GuestMaterial {
+            root_password_hash: Secret::new(hash_password(&root_password)),
+            root_password: Secret::new(root_password),
+            api_key: random_from(TOKEN_ALPHABET, 80),
+            api_secret_hash: Secret::new(hash_password(&api_secret)),
+            api_secret: Secret::new(api_secret),
+            mgmt_ca,
+            guestd,
+            client,
+            webgui,
+        })
+    }
+
+    /// The values that go to the secret store.
+    pub fn secrets(&self) -> Vec<(String, Secret<String>)> {
+        [
+            (secret_ids::ROOT_PASSWORD, self.root_password.clone()),
+            (secret_ids::API_SECRET, self.api_secret.clone()),
+            (secret_ids::MTLS_CA_KEY, self.mgmt_ca.key_pem()),
+            (secret_ids::MTLS_CLIENT_KEY, self.client.key_pem()),
+            (secret_ids::WEBGUI_KEY, self.webgui.key_pem()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+    }
+
+    /// The identity of the initial `config.xml`.
+    pub fn identity(&self, pkg_mirror: Option<String>) -> BootstrapIdentity {
+        BootstrapIdentity {
+            hostname: GUEST_HOSTNAME.to_owned(),
+            timezone: GUEST_TIMEZONE.to_owned(),
+            root_password_hash: self.root_password_hash.clone(),
+            api_key: self.api_key.clone(),
+            api_secret_hash: self.api_secret_hash.clone(),
+            webgui_cert_pem: self.webgui.cert_pem(),
+            webgui_key_pem: self.webgui.key_pem(),
+            pkg_mirror,
+            created_at: vop_domain::UtcTimestamp::now(),
+        }
+    }
+
+    /// The guestd TLS material written by `first-boot.sh`.
+    pub fn guestd_tls(&self) -> GuestdTls {
+        GuestdTls {
+            ca_pem: self.mgmt_ca.cert_pem(),
+            cert_pem: self.guestd.cert_pem(),
+            key_pem: self.guestd.key_pem(),
+        }
+    }
+}
+
+/// Public facts of a provisioned guest (`<root>/guest/provision.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestFacts {
+    /// `opnsense-version -v` at first boot.
+    pub opnsense_version: String,
+    /// `uname -r` at first boot.
+    pub freebsd_release: String,
+    /// API key of the `vopnsense` user.
+    pub api_key: String,
+    /// Pinned web GUI certificate SHA-256 (hex, DER).
+    pub webgui_sha256: String,
+    /// Management CA (PEM).
+    pub mgmt_ca_pem: String,
+    /// Controller client certificate (PEM).
+    pub client_cert_pem: String,
+    /// Required plugins with their installed versions.
+    #[serde(default)]
+    pub plugins: Vec<(String, String)>,
+    /// Completion time (RFC 3339).
+    pub provisioned_at: String,
+}
+
+impl GuestFacts {
+    /// Reads the facts below `root` (`None` when never provisioned).
+    pub fn load(root: &Path) -> Result<Option<GuestFacts>, ProvisionError> {
+        let path = root.join(FACTS_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        vop_storage::atomic::read_json(&path)
+            .map(Some)
+            .map_err(|e| ProvisionError::Store(e.to_string()))
+    }
+
+    fn save(&self, root: &Path) -> Result<(), ProvisionError> {
+        write_file(root, FACTS_FILE, &serde_json::to_vec_pretty(self).map_err(|e| ProvisionError::Store(e.to_string()))?, 0o640)
+    }
+
+    fn pin(&self) -> Result<[u8; 32], ProvisionError> {
+        vop_opnsense::tls::parse_fingerprint(&self.webgui_sha256).map_err(|e| ProvisionError::Store(e.to_string()))
+    }
+}
+
+fn write_file(root: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), ProvisionError> {
+    let path = root.join(rel);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| ProvisionError::Store(e.to_string()))?;
+    }
+    vop_storage::atomic::atomic_write_mode(&path, data, mode).map_err(|e| ProvisionError::Store(e.to_string()))
+}
+
+// --- ports ---------------------------------------------------------------
+
+/// A serial console stream.
+pub trait ConsoleIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> ConsoleIo for T {}
+
+/// OPNsense firmware calls used for the plugins (design 11.2 step 5).
+#[async_trait]
+pub trait Firmware: Send + Sync {
+    /// The package catalogue (`/api/core/firmware/info`).
+    async fn catalog(&self) -> Result<Vec<PackageInfo>, String>;
+    /// Installs one plugin and waits for the backend.
+    async fn install(&self, plugin: &str) -> Result<(), String>;
+    /// Restores the official firmware mirror.
+    async fn reset_mirror(&self) -> Result<(), String>;
+}
+
+/// Side effects of provisioning.
+#[async_trait]
+pub trait ProvisionIo: Send + Sync {
+    /// Host and guest management addresses the one-shot servers use.
+    fn mgmt_addrs(&self, cfg: &DesiredConfig) -> (Ipv4Addr, Ipv4Addr) {
+        (cfg.mgmt.host4, cfg.mgmt.guest4)
+    }
+    /// Port of the package repository server ([`PKG_REPO_PORT`]).
+    fn repo_port(&self) -> u16 {
+        PKG_REPO_PORT
+    }
+    /// The guest bundle of this release built for `freebsd_major`.
+    fn guest_bundle(&self, freebsd_major: u32) -> Result<PathBuf, String>;
+    /// Opens the serial console of the managed domain.
+    async fn open_console(&self) -> Result<Box<dyn ConsoleIo>, String>;
+    /// Stores secrets below `root`.
+    async fn store_secrets(&self, root: &Path, items: Vec<(String, Secret<String>)>) -> Result<(), String>;
+    /// Reads one secret.
+    async fn secret(&self, root: &Path, id: &str) -> Result<Option<Secret<String>>, String>;
+    /// Connects the guestd link over mTLS.
+    fn connect_guest(&self, link: &GuestLink, addr: SocketAddr, ca_pem: &str, cert_pem: &str, key_pem: &str) -> Result<(), String>;
+    /// Connects the OPNsense API link with the pinned certificate.
+    fn connect_api(&self, link: &OpnApiLink, addr: SocketAddr, creds: ApiCredentials, pin: [u8; 32]) -> Result<Arc<dyn Firmware>, String>;
+    /// Extracts `packagesite.yaml` from a `packagesite.pkg` archive.
+    async fn extract_packagesite(&self, archive: &Path) -> Result<String, String>;
+}
+
+// --- preflight -----------------------------------------------------------
+
+/// Result of the package preflight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkgCacheSummary {
+    /// Release series.
+    pub series: String,
+    /// Packages in the cache (`name-version`).
+    pub packages: Vec<String>,
+    /// Package bytes.
+    pub total_bytes: u64,
+    /// Files fetched in this run (others were already cached).
+    pub fetched: usize,
+}
+
+fn caps_of(version: &str) -> Result<&'static ReleaseCapabilities, ProvisionError> {
+    vop_opnsense::compat::lookup(version).ok_or_else(|| ProvisionError::UnknownRelease(version.to_owned()))
+}
+
+async fn fetch_to(fetch: &dyn HttpFetch, url: &reqwest::Url, dest: &Path) -> Result<String, String> {
+    if let Some(dir) = dest.parent() {
+        tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+    }
+    let resp = fetch.get_stream(url, 0).await.map_err(|e| e.to_string())?;
+    if resp.status != 200 {
+        return Err(format!("{url}: HTTP {}", resp.status));
+    }
+    let partial = dest.with_extension("partial");
+    let mut file = tokio::fs::File::create(&partial).await.map_err(|e| e.to_string())?;
+    let mut sha = Sha256::new();
+    let mut body = resp.body;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        sha.update(&chunk);
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+    }
+    file.sync_all().await.map_err(|e| e.to_string())?;
+    drop(file);
+    tokio::fs::rename(&partial, dest).await.map_err(|e| e.to_string())?;
+    Ok(hex::encode(sha.finalize()))
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    let data = std::fs::read(path).ok()?;
+    Some(hex::encode(Sha256::digest(&data)))
+}
+
+/// Fetches the plugin packages and their dependencies into
+/// `<root>/guest/pkgcache` (design 11.2 preflight). Already cached files
+/// with the catalogue checksum are kept.
+pub async fn preflight_packages(
+    io: &dyn ProvisionIo,
+    fetch: &dyn HttpFetch,
+    mirror: &reqwest::Url,
+    root: &Path,
+    cfg: &DesiredConfig,
+    version: &str,
+    report: &Reporter,
+) -> Result<PkgCacheSummary, ProvisionError> {
+    let pre = |e: &dyn std::fmt::Display| ProvisionError::Preflight(e.to_string());
+    let caps = caps_of(version)?;
+    let cache_dir = root.join(PKGCACHE_DIR);
+    let repo = pkgcache::repo_url(mirror, caps).map_err(|e| pre(&e))?;
+    let index_dir = cache_dir.join(".catalogue");
+    std::fs::create_dir_all(&index_dir).map_err(|e| pre(&e))?;
+    let site = repo.join("packagesite.pkg").map_err(|e| pre(&e))?;
+    let bytes = fetch.get_bytes(&site, MAX_CATALOGUE_BYTES).await.map_err(|e| pre(&e))?;
+    let archive = index_dir.join("packagesite.pkg");
+    vop_storage::atomic::atomic_write(&archive, &bytes).map_err(|e| pre(&e))?;
+    let yaml = io.extract_packagesite(&archive).await.map_err(|e| pre(&e))?;
+    let index = pkgcache::parse_packagesite(&yaml).map_err(|e| pre(&e))?;
+    let (host, _) = io.mgmt_addrs(cfg);
+    let plan = pkgcache::plan(mirror, caps, &index, &BTreeMap::new(), &cache_dir, host, io.repo_port()).map_err(|e| pre(&e))?;
+    report(format!("package cache: {} packages, {} bytes", plan.packages.len(), plan.total_bytes));
+    let mut fetched = 0;
+    for f in &plan.fetches {
+        if f.sha256.is_some() && sha256_file(&f.dest).is_some_and(|s| pkgcache::verify_fetched(f, &s)) {
+            continue;
+        }
+        let url = reqwest::Url::parse(&f.url).map_err(|e| pre(&e))?;
+        match fetch_to(fetch, &url, &f.dest).await {
+            Ok(sum) if pkgcache::verify_fetched(f, &sum) => fetched += 1,
+            Ok(_) => {
+                let _ = std::fs::remove_file(&f.dest);
+                return Err(ProvisionError::Preflight(format!("checksum mismatch for {}", f.url)));
+            }
+            Err(e) if f.required => return Err(ProvisionError::Preflight(e)),
+            Err(e) => tracing::debug!(url = %f.url, error = %e, "optional repository file not fetched"),
+        }
+    }
+    let summary = PkgCacheSummary {
+        series: caps.series.to_owned(),
+        packages: plan.packages,
+        total_bytes: plan.total_bytes,
+        fetched,
+    };
+    report(format!("package cache ready ({fetched} files fetched)"));
+    Ok(summary)
+}
+
+/// True when a package cache for `caps` exists below `root`.
+fn cache_ready(root: &Path, caps: &ReleaseCapabilities) -> bool {
+    pkgcache::repo_dir(&root.join(PKGCACHE_DIR), caps)
+        .join("packagesite.pkg")
+        .is_file()
+}
+
+// --- bootstrap -----------------------------------------------------------
+
+async fn pppoe_password(io: &dyn ProvisionIo, root: &Path, cfg: &DesiredConfig) -> Result<Option<Secret<String>>, ProvisionError> {
+    match &cfg.wan.mode4 {
+        WanMode::Pppoe { secret, .. } => io
+            .secret(root, secret.as_str())
+            .await
+            .map_err(ProvisionError::Store)?
+            .map(Some)
+            .ok_or_else(|| ProvisionError::Missing("the PPPoE password is not in the secret store".into())),
+        _ => Ok(None),
+    }
+}
+
+/// Renders the initial `config.xml`: interfaces, management, web GUI,
+/// API user and the package mirror. The full vOPNsense-owned
+/// configuration is applied afterwards through guestd.
+pub fn initial_document(
+    cfg: &DesiredConfig,
+    caps: &ReleaseCapabilities,
+    material: &GuestMaterial,
+    pppoe: Option<&Secret<String>>,
+    pkg_mirror: Option<String>,
+) -> Result<Secret<String>, ProvisionError> {
+    let r = |e: &dyn std::fmt::Display| ProvisionError::Render(e.to_string());
+    let map = InterfaceMap::assign(cfg, None).map_err(|e| r(&e))?;
+    let rules = RuleSet::default();
+    let rctx = RenderContext {
+        cfg,
+        map: &map,
+        caps,
+        dhcp: caps.dhcp_backend(None),
+        rules: &rules,
+        pppoe_password: pppoe,
+        webgui_certref: crate::areas::config_security::render::DEFAULT_WEBGUI_CERTREF,
+        previous_map: None,
+    };
+    render_document(&rctx, &material.identity(pkg_mirror)).map_err(|e| r(&e))
+}
+
+/// Servers on the management link during the first boot.
+struct LinkServers {
+    repo: Option<RepoServer>,
+    bundle: vop_opnsense::bundle_server::BundleServer,
+}
+
+impl LinkServers {
+    async fn stop(self) {
+        self.bundle.abort();
+        if let Some(r) = self.repo {
+            r.stop().await;
+        }
+    }
+}
+
+/// Starts the package repository server when an offline cache exists;
+/// returns it with the mirror URL baked into `config.xml`.
+async fn start_repo(
+    root: &Path,
+    caps: &ReleaseCapabilities,
+    host: Ipv4Addr,
+    guest: Ipv4Addr,
+    repo_port: u16,
+) -> Result<Option<(RepoServer, String)>, ProvisionError> {
+    if !cache_ready(root, caps) {
+        return Ok(None);
+    }
+    let cfg = RepoServerConfig::new(SocketAddr::new(host.into(), repo_port), root.join(PKGCACHE_DIR), guest.into());
+    let r = vop_opnsense::repo_server::start(cfg)
+        .await
+        .map_err(|e| ProvisionError::Server(e.to_string()))?;
+    let mirror = format!("http://{}{}", r.local_addr, pkgcache::SERVE_PREFIX);
+    Ok(Some((r, mirror)))
+}
+
+async fn stop_repo(repo: Option<RepoServer>, report: &Reporter) {
+    if let Some(r) = repo {
+        let stats = r.stop().await;
+        report(format!("package repository served {} files ({} bytes)", stats.files, stats.bytes));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_servers(
+    root: &Path,
+    caps: &ReleaseCapabilities,
+    bundle: PathBuf,
+    host: Ipv4Addr,
+    guest: Ipv4Addr,
+    repo_port: u16,
+    timeout: std::time::Duration,
+) -> Result<(LinkServers, Option<String>), ProvisionError> {
+    let (repo, mirror) = match start_repo(root, caps, host, guest, repo_port).await? {
+        Some((r, m)) => (Some(r), Some(m)),
+        None => (None, None),
+    };
+    let bundle = vop_opnsense::bundle_server::start(BundleServerConfig {
+        bind: SocketAddr::new(host.into(), 0),
+        file: bundle,
+        timeout,
+        identity: None,
+        allowed_peer: Some(guest.into()),
+    })
+    .await;
+    match bundle {
+        Ok(bundle) => Ok((LinkServers { repo, bundle }, mirror)),
+        Err(e) => {
+            if let Some(r) = repo {
+                r.stop().await;
+            }
+            Err(ProvisionError::Server(e.to_string()))
+        }
+    }
+}
+
+/// The guest bundle built for `freebsd_major` among `candidates` (file
+/// paths named `vop-guest-<version>-freebsd<major>-amd64.tar.zst`); the
+/// highest version wins, compared component by component (numerically
+/// where both components are numbers), design 11.2.
+pub fn select_guest_bundle(candidates: impl IntoIterator<Item = PathBuf>, freebsd_major: u32) -> Result<PathBuf, String> {
+    let suffix = format!("-freebsd{freebsd_major}-amd64.tar.zst");
+    let version_key = |v: &str| -> Vec<(u64, String)> {
+        v.split(['.', '-', '_'])
+            .map(|c| c.parse::<u64>().map_or_else(|_| (u64::MAX, c.to_owned()), |n| (n, String::new())))
+            .collect()
+    };
+    let mut seen = 0usize;
+    let best = candidates
+        .into_iter()
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?.to_owned();
+            let rest = name.strip_prefix("vop-guest-")?;
+            if !rest.ends_with(".tar.zst") {
+                return None;
+            }
+            seen += 1;
+            let version = rest.strip_suffix(&suffix)?;
+            (!version.is_empty()).then(|| (version_key(version), p))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0));
+    match best {
+        Some((_, p)) => Ok(p),
+        None if seen > 0 => Err(format!(
+            "no guest bundle for FreeBSD {freebsd_major}: the shipped bundles were built for another FreeBSD release"
+        )),
+        None => Err("no guest bundle in this build".to_owned()),
+    }
+}
+
+/// Credentials of the management links after the first boot.
+struct LinkCreds {
+    client_key: Secret<String>,
+    api_key: String,
+    api_secret: Secret<String>,
+    pin: [u8; 32],
+}
+
+impl LinkCreds {
+    fn of(material: &GuestMaterial) -> Self {
+        LinkCreds {
+            client_key: material.client.key_pem(),
+            api_key: material.api_key.clone(),
+            api_secret: material.api_secret.clone(),
+            pin: material.webgui.cert_sha256(),
+        }
+    }
+}
+
+/// Facts and stored credentials of a guest that completed its first boot
+/// (`None` when never provisioned or the credentials are gone).
+async fn prior_link(io: &dyn ProvisionIo, root: &Path) -> Result<Option<(GuestFacts, LinkCreds)>, ProvisionError> {
+    let Some(facts) = GuestFacts::load(root)? else {
+        return Ok(None);
+    };
+    let (Some(client_key), Some(api_secret)) = (
+        io.secret(root, secret_ids::MTLS_CLIENT_KEY).await.map_err(ProvisionError::Store)?,
+        io.secret(root, secret_ids::API_SECRET).await.map_err(ProvisionError::Store)?,
+    ) else {
+        return Ok(None);
+    };
+    let creds = LinkCreds {
+        client_key,
+        api_key: facts.api_key.clone(),
+        api_secret,
+        pin: facts.pin()?,
+    };
+    Ok(Some((facts, creds)))
+}
+
+/// Secret values present before this run (restored when the console run
+/// fails before the guest was changed).
+async fn stored_secrets(io: &dyn ProvisionIo, root: &Path) -> Result<Vec<(String, Secret<String>)>, ProvisionError> {
+    let mut out = Vec::new();
+    for id in secret_ids::ALL {
+        if let Some(v) = io.secret(root, id).await.map_err(ProvisionError::Store)? {
+            out.push(((*id).to_owned(), v));
+        }
+    }
+    Ok(out)
+}
+
+fn stored(prior: &[(String, Secret<String>)], id: &str) -> Option<Secret<String>> {
+    prior.iter().find(|(k, _)| k == id).map(|(_, v)| v.clone())
+}
+
+/// True when a failed console run stopped before `first-boot.sh` ran, so
+/// the guest still has its previous credentials.
+fn guest_untouched(e: &BootstrapError) -> bool {
+    match e {
+        BootstrapError::Timeout(s) | BootstrapError::Closed(s) | BootstrapError::Io { stage: s, .. } | BootstrapError::Command { stage: s, .. } => {
+            *s != Stage::Execute
+        }
+        BootstrapError::LoginRefused
+        | BootstrapError::Probe { .. }
+        | BootstrapError::FreeBsdMismatch { .. }
+        | BootstrapError::SeriesMismatch { .. }
+        | BootstrapError::ChunkFailed { .. }
+        | BootstrapError::ScriptDigest
+        | BootstrapError::Config(_) => true,
+        BootstrapError::ScriptFailed { .. } | BootstrapError::MissingFingerprint | BootstrapError::WebguiFingerprintMismatch { .. } => false,
+    }
+}
+
+/// Console failure and whether the guest is known to be unchanged.
+struct ConsoleFailure {
+    error: ProvisionError,
+    untouched: bool,
+}
+
+/// Runs the automaton, logging in with each candidate root password in
+/// turn (the image default first, then the passwords of earlier runs whose
+/// `first-boot.sh` may have reached the guest).
+async fn run_console(
+    io: &dyn ProvisionIo,
+    root: &Path,
+    base: &BootstrapConfig,
+    passwords: &[Secret<String>],
+    script: &vop_opnsense::first_boot::FirstBootScript,
+    report: &Reporter,
+) -> Result<vop_opnsense::bootstrap::BootstrapReport, ConsoleFailure> {
+    let untouched = |error| ConsoleFailure { error, untouched: true };
+    let mut last = untouched(ProvisionError::Console("no console login was attempted".into()));
+    for (i, pw) in passwords.iter().enumerate() {
+        if i > 0 {
+            report("console: the default login was refused, trying the root password of an earlier run".into());
+        }
+        let console = io.open_console().await.map_err(|e| untouched(ProvisionError::Console(e)))?;
+        let mut bc = base.clone();
+        bc.password = pw.clone();
+        let mut automaton = Automaton::new(console, bc).map_err(|e| untouched(ProvisionError::Console(e.to_string())))?;
+        if i == 0 {
+            report("console: logging in and uploading first-boot.sh".into());
+        }
+        let run = automaton.run(script).await;
+        let transcript = automaton.into_transcript().render();
+        if let Err(e) = write_file(root, TRANSCRIPT_FILE, transcript.as_bytes(), 0o600) {
+            tracing::warn!(error = %e, "bootstrap transcript not saved");
+        }
+        match run {
+            Ok(b) => return Ok(b),
+            Err(e @ BootstrapError::LoginRefused) => last = untouched(ProvisionError::Console(e.to_string())),
+            Err(e) => {
+                return Err(ConsoleFailure {
+                    untouched: guest_untouched(&e),
+                    error: ProvisionError::Console(e.to_string()),
+                });
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Runs the console automaton and the first-boot script (design 11.2 step
+/// 3), then connects guestd and the OPNsense API and installs the
+/// required plugins (steps 4–5). Returns the persisted facts.
+///
+/// Re-provisioning is safe: a guest that already completed its first boot
+/// (facts and credentials stored) is resumed over the management link
+/// without the console; when guestd does not answer, the console run logs
+/// in with the stored root password, and a console run that fails before
+/// `first-boot.sh` executes restores the previously stored credentials.
+pub async fn bootstrap(
+    io: &dyn ProvisionIo,
+    req: &BootstrapRequest,
+    guest: &GuestLink,
+    opn: &OpnApiLink,
+    report: &Reporter,
+) -> Result<GuestFacts, ProvisionError> {
+    let root = req.runtime_root.as_path();
+    let cfg = &req.config;
+    let caps = caps_of(&req.image.version)?;
+    let bundle = io.guest_bundle(caps.freebsd_major).map_err(ProvisionError::Missing)?;
+    let (host, guest_ip) = io.mgmt_addrs(cfg);
+    let pppoe = pppoe_password(io, root, cfg).await?;
+
+    if let Some((facts, creds)) = prior_link(io, root).await? {
+        report("the guest completed its first boot earlier: resuming over the management link".into());
+        match resume(io, req, caps, facts, &creds, guest, opn, report).await {
+            Ok(f) => return Ok(f),
+            Err(ProvisionError::Guest(e)) => {
+                report(format!("vop-guestd does not answer ({e}): bootstrapping again over the console"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let prior = stored_secrets(io, root).await?;
+    let material = GuestMaterial::generate(req.vm_uuid, cfg, OffsetDateTime::now_utc())?;
+    let mut items = material.secrets();
+    let old_root = stored(&prior, secret_ids::ROOT_PASSWORD);
+    if let Some(old) = &old_root {
+        items.push((secret_ids::ROOT_PASSWORD_PREVIOUS.to_owned(), old.clone()));
+    }
+    io.store_secrets(root, items).await.map_err(ProvisionError::Store)?;
+    report("guest credentials generated and stored".into());
+
+    let (servers, mirror) = start_servers(root, caps, bundle, host, guest_ip, io.repo_port(), req.stage_timeout.saturating_mul(BUNDLE_STAGES)).await?;
+    if mirror.is_none() {
+        report("no offline package cache: the plugins come from the official mirror".into());
+    }
+    let script = initial_document(cfg, caps, &material, pppoe.as_ref(), mirror.clone()).and_then(|doc| {
+        let url = reqwest::Url::parse(&servers.bundle.url).map_err(|e| ProvisionError::Render(e.to_string()))?;
+        vop_opnsense::first_boot::render(&FirstBootInput {
+            config_xml: doc,
+            root_password_hash: material.root_password_hash.clone(),
+            bundle_url: url,
+            bundle_pin: servers.bundle.curl_pin.clone(),
+            bundle_sha256: servers.bundle.file_sha256.clone(),
+            bundle_timeout_secs: u32::try_from(req.stage_timeout.as_secs()).unwrap_or(u32::MAX).clamp(10, 86_400),
+            guestd_tls: material.guestd_tls(),
+            guestd_listen: SocketAddr::new(guest_ip.into(), cfg.mgmt.guestd_port),
+            webgui_cert_pem: material.webgui.cert_pem(),
+            reboot: true,
+        })
+        .map_err(|e| ProvisionError::Render(e.to_string()))
+    });
+    let script = match script {
+        Ok(s) => s,
+        Err(e) => {
+            servers.stop().await;
+            restore_secrets(io, root, prior).await;
+            return Err(e);
+        }
+    };
+
+    let mut bc = BootstrapConfig::new(caps.freebsd_major);
+    bc.stage_timeout = req.stage_timeout;
+    bc.execute_timeout = req.stage_timeout;
+    bc.expected_series = Some(caps.series.to_owned());
+    bc.expected_webgui_sha256 = Some(material.webgui.cert_sha256());
+    let mut passwords = vec![bc.password.clone()];
+    for old in [old_root, stored(&prior, secret_ids::ROOT_PASSWORD_PREVIOUS)].into_iter().flatten() {
+        if !passwords.iter().any(|p| p.expose() == old.expose()) {
+            passwords.push(old);
+        }
+    }
+    bc.redact = vec![material.root_password.clone(), material.api_secret.clone()];
+    bc.redact.extend(passwords.iter().skip(1).cloned());
+    let boot = match run_console(io, root, &bc, &passwords, &script, report).await {
+        Ok(b) => b,
+        Err(f) => {
+            servers.stop().await;
+            if f.untouched {
+                restore_secrets(io, root, prior).await;
+            }
+            return Err(f.error);
+        }
+    };
+    report(format!("first boot done on OPNsense {} (FreeBSD {})", boot.opnsense_version, boot.freebsd_release));
+    let LinkServers { repo, bundle } = servers;
+    match bundle.wait().await {
+        Ok(BundleOutcome::Served { .. }) => {}
+        Ok(BundleOutcome::TimedOut) | Err(_) => {
+            if let Some(r) = repo {
+                r.stop().await;
+            }
+            return Err(ProvisionError::BundleNotFetched);
+        }
+    }
+    let mut facts = GuestFacts {
+        opnsense_version: boot.opnsense_version,
+        freebsd_release: boot.freebsd_release,
+        api_key: material.api_key.clone(),
+        webgui_sha256: hex::encode(material.webgui.cert_sha256()),
+        mgmt_ca_pem: material.mgmt_ca.cert_pem(),
+        client_cert_pem: material.client.cert_pem(),
+        plugins: Vec::new(),
+        provisioned_at: vop_domain::UtcTimestamp::now().to_rfc3339(),
+    };
+    let result = after_reboot(io, req, &LinkCreds::of(&material), &mut facts, guest, opn, mirror.is_some(), report).await;
+    stop_repo(repo, report).await;
+    result?;
+    facts.save(root)?;
+    Ok(facts)
+}
+
+/// Puts back the secrets of an earlier run (best effort; the guest was not
+/// changed, so they are still the ones it knows).
+async fn restore_secrets(io: &dyn ProvisionIo, root: &Path, prior: Vec<(String, Secret<String>)>) {
+    if prior.is_empty() {
+        return;
+    }
+    if let Err(e) = io.store_secrets(root, prior).await {
+        tracing::warn!(error = %e, "the previous guest credentials could not be restored");
+    }
+}
+
+/// Steps 4–5 for a guest that already completed its first boot.
+#[allow(clippy::too_many_arguments)]
+async fn resume(
+    io: &dyn ProvisionIo,
+    req: &BootstrapRequest,
+    caps: &ReleaseCapabilities,
+    mut facts: GuestFacts,
+    creds: &LinkCreds,
+    guest: &GuestLink,
+    opn: &OpnApiLink,
+    report: &Reporter,
+) -> Result<GuestFacts, ProvisionError> {
+    let root = req.runtime_root.as_path();
+    let (host, guest_ip) = io.mgmt_addrs(&req.config);
+    // The guest's firmware mirror may still point at the host repository.
+    let repo = start_repo(root, caps, host, guest_ip, io.repo_port()).await?;
+    let mirror_used = repo.is_some();
+    let result = after_reboot(io, req, creds, &mut facts, guest, opn, mirror_used, report).await;
+    stop_repo(repo.map(|(r, _)| r), report).await;
+    result?;
+    facts.provisioned_at = vop_domain::UtcTimestamp::now().to_rfc3339();
+    facts.save(root)?;
+    Ok(facts)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn after_reboot(
+    io: &dyn ProvisionIo,
+    req: &BootstrapRequest,
+    creds: &LinkCreds,
+    facts: &mut GuestFacts,
+    guest: &GuestLink,
+    opn: &OpnApiLink,
+    mirror_used: bool,
+    report: &Reporter,
+) -> Result<(), ProvisionError> {
+    let root = req.runtime_root.as_path();
+    let cfg = &req.config;
+    // Saved before the plugins, so a controller restart can reconnect and
+    // a retry resumes here instead of repeating the console bootstrap.
+    facts.save(root)?;
+    let (_, guest_ip) = io.mgmt_addrs(cfg);
+    io.connect_guest(
+        guest,
+        SocketAddr::new(guest_ip.into(), cfg.mgmt.guestd_port),
+        &facts.mgmt_ca_pem,
+        &facts.client_cert_pem,
+        creds.client_key.expose(),
+    )
+    .map_err(ProvisionError::Guest)?;
+    let healthy = support::wait_until(req.stage_timeout, req.poll, || async {
+        match guest.client() {
+            Ok(c) => c.health().await.is_ok(),
+            Err(_) => false,
+        }
+    })
+    .await;
+    if !healthy {
+        return Err(ProvisionError::Guest("no health answer after the reboot".into()));
+    }
+    report("vop-guestd answers over mTLS".into());
+    let fw = io
+        .connect_api(
+            opn,
+            SocketAddr::new(guest_ip.into(), cfg.mgmt.opnsense_api_port),
+            ApiCredentials {
+                key: creds.api_key.clone(),
+                secret: creds.api_secret.clone(),
+            },
+            creds.pin,
+        )
+        .map_err(ProvisionError::Plugins)?;
+    let result = install_plugins(fw.as_ref(), facts, report).await;
+    // The host repository stops after provisioning: the official mirror is
+    // restored whether or not the plugins succeeded.
+    if mirror_used {
+        match fw.reset_mirror().await {
+            Ok(()) => report("official firmware mirror restored".into()),
+            Err(e) if result.is_ok() => return Err(ProvisionError::Plugins(e)),
+            Err(e) => tracing::warn!(error = %e, "the official firmware mirror was not restored"),
+        }
+    }
+    result
+}
+
+async fn install_plugins(fw: &dyn Firmware, facts: &mut GuestFacts, report: &Reporter) -> Result<(), ProvisionError> {
+    let catalog = fw.catalog().await.map_err(ProvisionError::Plugins)?;
+    let plan = plugins::install_plan(&catalog).map_err(|e| ProvisionError::Plugins(e.to_string()))?;
+    for p in &plan.install {
+        report(format!("installing {p}"));
+        fw.install(p).await.map_err(|e| ProvisionError::Plugins(format!("{p}: {e}")))?;
+    }
+    let catalog = fw.catalog().await.map_err(ProvisionError::Plugins)?;
+    facts.plugins = plugins::verify_installed(&catalog).map_err(|e| ProvisionError::Plugins(e.to_string()))?;
+    Ok(())
+}
+
+/// Reconnects the guest links of a provisioned guest. `Ok(false)` when the
+/// guest was never provisioned (or its credentials are gone).
+pub async fn reconnect(
+    io: &dyn ProvisionIo,
+    root: &Path,
+    cfg: &DesiredConfig,
+    guest: &GuestLink,
+    opn: &OpnApiLink,
+) -> Result<bool, ProvisionError> {
+    let Some((facts, creds)) = prior_link(io, root).await? else {
+        return Ok(false);
+    };
+    let (_, guest_ip) = io.mgmt_addrs(cfg);
+    io.connect_guest(
+        guest,
+        SocketAddr::new(guest_ip.into(), cfg.mgmt.guestd_port),
+        &facts.mgmt_ca_pem,
+        &facts.client_cert_pem,
+        creds.client_key.expose(),
+    )
+    .map_err(ProvisionError::Guest)?;
+    io.connect_api(
+        opn,
+        SocketAddr::new(guest_ip.into(), cfg.mgmt.opnsense_api_port),
+        ApiCredentials {
+            key: creds.api_key,
+            secret: creds.api_secret,
+        },
+        creds.pin,
+    )
+    .map_err(ProvisionError::Plugins)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests;

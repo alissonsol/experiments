@@ -52,6 +52,34 @@ The operator reviewed the design choices below interactively. Each row records t
 | D19 | Enrollment package distribution | **Exported file plus an optional LAN download page** on selected protected networks (operator choice; the design had recommended the export only) | Export file only | 16.2, 16.2.1 |
 | D11 | Audible attention alerts | Long operations (> 5 s), critical alarms and pending approvals repeat every 10 s until acknowledged; 1 h mute except for critical alarms (recommended) | Critical alarms only; every operation and alarm | 21.3 |
 
+### 0.3 Implementation notes
+
+This subsection is appended after implementation. It records where the code
+deviates from this design. The sections above are unchanged. Each crate
+README holds the details and that crate's own open points. The open
+verification items are listed in `docs/operations.md` ("Known open items").
+Implementation does not demonstrate feasibility, and nothing is qualified.
+
+| Area (design §) | Deviation | Reason |
+|---|---|---|
+| Elevation (4.3) | polkit's generic `org.freedesktop.policykit.exec` action (`auth_admin`) authorizes the first install. `com.vopnsense.install` governs later runs of `/opt/vopnsense/current/libexec/vopnsense-install`. | A polkit `exec.path` must name one fixed path, not a per-build directory. |
+| systemd (4.2) | `vopnsensed.service` is enabled at installation, not after activation. Privileged helper (`vopnsense-privileged.service`) sandbox additions: `/opt/vopnsense`, `/etc/systemd/system`, `-/etc/netplan`, `-/etc/NetworkManager/system-connections`, `-/etc/ppp`, `CAP_NET_RAW`/`AF_PACKET`, `RuntimeDirectory=vopnsense-privileged`. A separate `vopnsense-boot-guard.service` loads the fail-closed table before `network-pre.target`. | Activation and reinstall must survive a reboot; restore, PPPoE and gratuitous ARP/NA need these paths and capabilities. |
+| Secrets (5.3) | The approval HMAC key is `/etc/vopnsense/approval.key` (root 0600), delivered to the controller as the credential `vopnsense-approval`, not stored in `secrets.enc`. | The key is shared by the controller and the helper; it stays a root-only file and reaches the controller through `LoadCredential=`. |
+| Privileged helper (8, 12.1, 13.3) | Port files are `00-vopnsense-port-<nic>.network`, so they sort before netplan's `10-netplan-*`. The journal is in a root-only directory. The fallback runtime directory is `/run/vopnsense-privileged/fallback`. Fallback bridge settings are networkd drop-ins. | First-match semantics of networkd; root-run dnsmasq/pppd must not read controller-writable files. |
+| Controller (7.3) | For approval requests, the operator may type `APPROVE` instead of the impact summary. `vopnsensectl` adds exit 10 (waiting for an approval). The non-contract routes are `session/login-token`, `session/admin-ca`, `config/drafts/{id}` and `config/exports/{id}`. | Usability: the GUI shows the impact text next to the input. The last route is still to be added to the contract. |
+| Squid (15.1, 18.5) | `logformat vop` field 14 is `%<sh`, because Squid has no `%>bs`; client body bytes are derived as `%<st − %<sh`. In the os-squid model, ICAP, the local `cache_dir` and the store log are disabled; the vOPNsense includes own them. `localport` ACLs list both the original and the listening ports until FG-04. | Squid rejects unknown codes; avoids double adaptation and double configuration. |
+| icapd (14.3 step 2) | For explicit-proxy requests to host names, REQMOD replay uses a placeholder destination (`198.18.0.0/15`, `2001:db8:7670::/48`), because Squid has not resolved the origin at `reqmod_precache`. | No origin address exists yet; to be settled by FG-04. |
+| Probe (15.5, 16.3) | MAC = HMAC-SHA256 over the arm nonce, client IP, CA fingerprint and **client** nonce (`vop-contracts::probe`), as already noted in 15.5. | Reconciles the nonces of 15.5 and 16.3. |
+| Malware (17.2) | The enforced clamd maxima are stricter than the domain's 4 GiB: StreamMaxLength 4 GiB − 1 MiB, MaxFileSize and MaxScanSize 2 GiB − 1 MiB. | The values clamd honours. |
+| Updates (22) | Guest disk snapshots run `virsh` as the controller user; there is no privileged operation for them. | No snapshot `PrivOp` in the contract. Packaging must make the VM directory writable for the controller user. |
+| Image (11.1, FG-01) | Releases that publish only a DVD image are refused. The scripted serial installer is not implemented. | FG-01 fallback is not built. |
+| OPNsense (11.2) | RSA PKCS#1 v1.5 signature verification is hand-implemented (`rsa_pkcs1.rs`). API privileges are `page-all` until FG-08 defines the minimal set. | The workspace `rsa` crate lacks the `pkcs1v15` feature. |
+| Recovery (13.4) | `failure_event` stores only entry/exit, policy, class and absent protections. The finer timings are kept in memory only. | The schema extension is open. |
+| Restore (5.4) | Restoring a backup that holds a different inspection CA is refused on an installed appliance; `--keep-ca` is offered. Restore reads backups only from `<root>/backups/`. | The CA-install port of the proxy/CA area is not implemented. |
+| Filtering (14.2, SEC-004) | Exceptions are accepted only for IDS rules; other controls get 422. There is no guest endpoint that returns the rule files, so network IDS runs alert-only without overrides until one is added. | No producer and no guest contract yet. Refusing is preferred over silently not enforcing. |
+| GUI (5.1, 20.1) | "Trust local admin certificate" is `vopnsensectl trust-admin-cert` (CLI), not a GUI button. The runtime-storage "Retry after restore" and "Re-initialize" buttons are absent; the 10 s health tick clears a restored root. | — |
+| Kea (12.3) | With the Kea backend, local names are not registered in Unbound (NET-006 is met with dnsmasq only). | Upstream model limitation. |
+
 ---
 
 ## 1. Architecture overview

@@ -12,6 +12,12 @@
 //! `vop-filtering` (and against the rule inventory when one exists)
 //! before they are stored, so a malformed or unknown SID is refused with
 //! `422` instead of being rejected later at render time.
+//!
+//! Only IDS-rule exceptions have a producer today. Exceptions for the
+//! firewall, antivirus, HTTPS inspection and allow/block controls are
+//! refused with `422` instead of being stored and silently not enforced
+//! (no silent bypass); stored ones from earlier versions get the outcome
+//! "not enforced" at the next delivery.
 
 use crate::db::Db;
 use crate::error::internal;
@@ -171,16 +177,23 @@ pub fn validate(req: &CreateExceptionRequest, now: UtcTimestamp, inv: Option<&In
     {
         return Err(invalid("scope.name", "a domain scope needs a domain name without spaces"));
     }
+    if req.control != ControlKind::IdsRule {
+        return Err(invalid(
+            "control",
+            format!(
+                "exceptions for the {} control are not enforced by this version; only ids_rule exceptions are accepted",
+                control_text(req.control)
+            ),
+        ));
+    }
     if req.expires_at.is_some_and(|e| e <= now) {
         return Err(invalid("expires_at", "the expiry must be in the future"));
     }
-    if req.control == ControlKind::IdsRule {
-        let v = vop_filtering::exceptions::parse_value(req.value.trim()).map_err(|e| invalid("value", e.to_string()))?;
-        if let Some(inv) = inv
-            && inv.keys_for_sid(v.sid).is_empty()
-        {
-            return Err(invalid("value", format!("sid {} is not in the rule inventory", v.sid)));
-        }
+    let v = vop_filtering::exceptions::parse_value(req.value.trim()).map_err(|e| invalid("value", e.to_string()))?;
+    if let Some(inv) = inv
+        && inv.keys_for_sid(v.sid).is_empty()
+    {
+        return Err(invalid("value", format!("sid {} is not in the rule inventory", v.sid)));
     }
     Ok(())
 }
@@ -341,5 +354,10 @@ mod tests {
         assert!(validate(&r, now, None).is_err());
         let inv = Inventory::build(Vec::new(), now);
         assert!(validate(&ok, now, Some(&inv)).is_err());
+        for c in [ControlKind::Fw, ControlKind::Av, ControlKind::HttpsInspection, ControlKind::Allow, ControlKind::Block] {
+            let e = validate(&req(net.clone(), c, "x"), now, None).expect_err("not enforced");
+            assert_eq!(e.code, ApiErrorCode::ValidationFailed);
+            assert!(e.issues.iter().any(|i| i.path == "control" && i.message.contains(control_text(c))), "{e:?}");
+        }
     }
 }

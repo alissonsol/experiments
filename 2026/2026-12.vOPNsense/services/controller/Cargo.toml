@@ -25,7 +25,6 @@ vop-malware = { path = "../malware" }
 vop-cache = { path = "../cache" }
 vop-telemetry = { path = "../telemetry" }
 vop-maintenance = { path = "../maintenance" }
-anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true

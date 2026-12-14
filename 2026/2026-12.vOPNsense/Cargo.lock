@@ -2812,15 +2812,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ntapi"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3b335231dfd352ffb0f8017f3b6027a4917f7df785ea2143d8af2adc66980ae"
-dependencies = [
- "winapi",
-]
-
-[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3025,16 +3016,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-io-kit"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
-dependencies = [
- "libc",
- "objc2-core-foundation",
-]
-
-[[package]]
 name = "objc2-io-surface"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3043,17 +3024,6 @@ dependencies = [
  "bitflags",
  "objc2",
  "objc2-core-foundation",
-]
-
-[[package]]
-name = "objc2-open-directory"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb82bed227edf5201dfedf072bba4015a33d3d4a98519837295a90f0a23f676d"
-dependencies = [
- "objc2",
- "objc2-core-foundation",
- "objc2-foundation",
 ]
 
 [[package]]
@@ -4496,21 +4466,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sysinfo"
-version = "0.40.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
-dependencies = [
- "libc",
- "memchr",
- "ntapi",
- "objc2-core-foundation",
- "objc2-io-kit",
- "objc2-open-directory",
- "windows",
-]
-
-[[package]]
 name = "system-configuration"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5495,7 +5450,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vop-cache"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "hex",
  "insta",
  "once_cell",
@@ -5522,7 +5476,6 @@ dependencies = [
 name = "vop-certs"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.23.1",
  "hex",
  "insta",
@@ -5534,7 +5487,6 @@ dependencies = [
  "regex",
  "ring",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "serial_test",
@@ -5542,12 +5494,10 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "time",
- "tokio",
  "tracing",
  "uuid",
  "vop-contracts",
  "vop-domain",
- "vop-storage",
  "x509-parser",
  "zip",
 ]
@@ -5556,7 +5506,6 @@ dependencies = [
 name = "vop-contracts"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.23.1",
  "hex",
  "hmac",
@@ -5608,8 +5557,6 @@ dependencies = [
 name = "vop-filtering"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
  "hex",
  "insta",
  "once_cell",
@@ -5622,7 +5569,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "time",
- "tokio",
  "tracing",
  "uuid",
  "vop-contracts",
@@ -5674,7 +5620,6 @@ dependencies = [
 name = "vop-host"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "hex",
  "insta",
@@ -5688,7 +5633,6 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sha2",
- "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -5703,7 +5647,6 @@ dependencies = [
 name = "vop-icapd"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "bytes",
  "clap",
@@ -5711,11 +5654,9 @@ dependencies = [
  "flate2",
  "hex",
  "hmac",
- "httpdate",
  "insta",
  "ipnet",
  "libc",
- "nix",
  "once_cell",
  "proptest",
  "rand",
@@ -5807,7 +5748,6 @@ dependencies = [
 name = "vop-maintenance"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "argon2",
  "async-trait",
  "chacha20poly1305",
@@ -5842,7 +5782,6 @@ dependencies = [
 name = "vop-malware"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "hex",
  "insta",
  "once_cell",
@@ -5867,7 +5806,6 @@ dependencies = [
 name = "vop-network"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "hex",
  "insta",
  "ipnet",
@@ -5879,11 +5817,9 @@ dependencies = [
  "serial_test",
  "sha2",
  "tempfile",
- "tera",
  "thiserror 2.0.21",
  "time",
  "tokio",
- "toml",
  "tracing",
  "uuid",
  "vop-contracts",
@@ -5894,7 +5830,6 @@ dependencies = [
 name = "vop-opnsense"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64 0.23.1",
  "bytes",
@@ -5970,7 +5905,6 @@ dependencies = [
 name = "vop-proxy"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.23.1",
  "hex",
  "hmac",
@@ -6000,7 +5934,6 @@ dependencies = [
 name = "vop-qual"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "clap",
  "hex",
@@ -6030,7 +5963,6 @@ dependencies = [
 name = "vop-recovery"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "hex",
  "insta",
@@ -6088,8 +6020,6 @@ dependencies = [
 name = "vop-telemetry"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
  "hex",
  "insta",
  "once_cell",
@@ -6118,7 +6048,6 @@ dependencies = [
 name = "vop-virt"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "hex",
  "insta",
@@ -6199,7 +6128,6 @@ dependencies = [
 name = "vopnsensed"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "axum",
  "base64 0.23.1",

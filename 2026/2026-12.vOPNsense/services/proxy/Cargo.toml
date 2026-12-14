@@ -12,7 +12,6 @@ path = "src/lib.rs"
 [dependencies]
 vop-domain = { path = "../../shared/domain" }
 vop-contracts = { path = "../../shared/contracts" }
-anyhow.workspace = true
 base64.workspace = true
 hex.workspace = true
 hmac.workspace = true

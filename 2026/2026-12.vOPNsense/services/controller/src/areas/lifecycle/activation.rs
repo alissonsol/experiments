@@ -29,7 +29,7 @@
 
 use super::ports::{BootstrapRequest, PreparedImage, Reporter};
 use super::support::{self, invalid_state, read_only, step, step_fn};
-use super::{capabilities, exclusivity, host, network, recovery, startup};
+use super::{capabilities, exclusivity, host, network, recovery, startup, vm};
 use crate::api::{self, extract::Json as JsonBody, extract::Operator};
 use crate::app::AppState;
 use crate::confirm;
@@ -49,7 +49,7 @@ use vop_domain::ids::RevisionId;
 use vop_domain::operation::{OperationState, ResourceDomain};
 use vop_recovery::policy::RecoveryPhase;
 use vop_storage::{RootPolicy, RuntimeRoot, StorageError};
-use vop_virt::domain_xml::{DomainIdentity, DomainSpec, MgmtNetworkSpec, render_domain_xml};
+use vop_virt::domain_xml::{DomainIdentity, MgmtNetworkSpec};
 use vop_virt::{ConfirmableAction, OperatorConfirmation, ShutdownOutcome, StopAuthorization};
 
 fn reporter(cx: &StepCx) -> Reporter {
@@ -263,15 +263,15 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
         }
     }));
 
-    let (c, s) = (ctx.clone(), sh.clone());
+    let (c, s, cf) = (ctx.clone(), sh.clone(), cfg.clone());
     spec = spec.step(read_only("download and verify image", move |cx| {
-        let (c, s) = (c.clone(), s.clone());
+        let (c, s, cf) = (c.clone(), s.clone(), cf.clone());
         async move {
             let root = root_of(&c)?;
             let ports = c.areas.lifecycle.ports(&c);
             let img = ports
                 .provisioner
-                .prepare_image(root.path(), reporter(&cx))
+                .prepare_image(root.path(), &cf, reporter(&cx))
                 .await
                 .map_err(StepError::new)?;
             cx.report(format!("OPNsense {} verified", img.version));
@@ -298,11 +298,9 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
                 .await
                 .map_err(StepError::new)?;
             let id = identity(&c, &root)?;
-            let spec = DomainSpec::standard(id, cf.resources.clone(), root.path(), cf.wan.mac);
-            let xml = render_domain_xml(&spec).map_err(|e| StepError::new(e.to_string()))?;
-            let out = vop_virt::identity::ensure_defined(hv.as_ref(), &id, &xml)
+            let out = vm::define_domain(&c, root.path(), id, &cf.resources, cf.wan.mac)
                 .await
-                .map_err(|e| StepError::new(e.to_string()))?;
+                .map_err(StepError::new)?;
             cx.report(format!("domain {}: {out:?}", id.uuid));
             capabilities::mark(&c, vop_domain::capability::CapabilityId::Hypervisor, true, "domain defined");
             Ok(())
@@ -387,25 +385,29 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
         })),
     );
 
-    let (c, cf, c2) = (ctx.clone(), cfg.clone(), ctx.clone());
+    let (c, cf, c2, s) = (ctx.clone(), cfg.clone(), ctx.clone(), sh.clone());
     spec = spec.step(
         step("unattended bootstrap", move |cx| {
-            let (c, cf) = (c.clone(), cf.clone());
+            let (c, cf, s) = (c.clone(), cf.clone(), s.clone());
             async move {
                 let root = root_of(&c)?;
                 let uuid = support::vm_uuid(&c).ok_or_else(|| StepError::new("the VM is not defined"))?;
+                let image = s.image.lock().clone().ok_or_else(|| StepError::new("no image"))?;
                 let ports = c.areas.lifecycle.ports(&c);
+                let t = c.areas.lifecycle.tuning();
                 let req = BootstrapRequest {
                     config: (*cf).clone(),
                     runtime_root: root.path().to_path_buf(),
                     vm_uuid: uuid,
+                    image,
+                    stage_timeout: t.activation_health_timeout,
+                    poll: t.poll,
                 };
                 ports
                     .provisioner
-                    .bootstrap(&req, &c.ports.guest, reporter(&cx))
+                    .bootstrap(&req, &c.ports.guest, &c.ports.opn_api, reporter(&cx))
                     .await
                     .map_err(StepError::new)?;
-                let t = c.areas.lifecycle.tuning();
                 let link = c.ports.guest.clone();
                 let ok = support::wait_until(t.activation_health_timeout, t.poll, || {
                     let link = link.clone();
@@ -428,6 +430,7 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
             let c = c2.clone();
             async move {
                 c.ports.guest.clear();
+                c.ports.opn_api.clear();
                 Ok(())
             }
         })),

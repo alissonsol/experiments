@@ -1,0 +1,85 @@
+//! Requirements: REQ-006, LOG-002, QUAL-001
+//!
+//! No outbound telemetry (REQ-006, design 24.1): while the controller
+//! activates the appliance (real helper, mTLS fake guest agent), serves
+//! its API and SSE, and exports telemetry, the test process opens no
+//! internet socket with a peer outside this machine. The only peers are
+//! the configured fakes on 127.0.0.1 (the fake guest agent and a wiremock
+//! server standing in for a configured endpoint).
+//!
+//! The check samples `/proc/self/net/{tcp,tcp6,udp,udp6}` for this
+//! process's socket inodes (a network namespace would need root). A
+//! positive control proves the sampler sees a non-loopback peer: a UDP
+//! socket `connect`ed to TEST-NET-1 (192.0.2.1), which sends no packet.
+
+use std::time::Duration;
+use vop_domain::operation::OperationState;
+use vop_itest::Itest;
+use vop_itest::http::Sse;
+use vop_itest::netwatch::Watcher;
+use vopnsensed::testkit::valid_config;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controller_opens_no_outbound_connection() {
+    let watcher = Watcher::start(Duration::from_millis(2));
+
+    // Positive control (no traffic: UDP connect only sets the peer).
+    let control = std::net::UdpSocket::bind("0.0.0.0:0").expect("udp");
+    control.connect("192.0.2.1:9").expect("udp connect");
+    let control_local = control.local_addr().expect("local");
+
+    // A configured fake endpoint on loopback.
+    let fake_endpoint = vop_itest::netwatch::loopback_endpoint().await;
+    let r = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client")
+        .get(format!("{}/configured", fake_endpoint.uri()))
+        .send()
+        .await
+        .expect("fake endpoint");
+    assert_eq!(r.status().as_u16(), 204);
+
+    // Controller work: activation, API, SSE, telemetry export.
+    let h = Itest::new().await.expect("harness");
+    let mut sse = Sse::open(&h.api_socket, "/api/v1/events/stream").await.expect("sse");
+    let op = h.activate(valid_config()).await.expect("activate");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(h.until(10, |h| h.links_up()).await);
+    assert!(sse.next(Duration::from_secs(5)).await.is_some());
+    for path in ["/state", "/failure", "/config", "/telemetry/status", "/events"] {
+        let _ = h.call("GET", path, None).await.expect("get");
+    }
+    let (s, body) = h
+        .json(
+            "POST",
+            "/telemetry/export",
+            Some(serde_json::json!({"dataset": "security_events", "format": "jsonl", "from": null, "to": null})),
+        )
+        .await;
+    assert!(s == 202 || s == 200, "{s} {body}");
+    if s == 202 {
+        let _ = h.wait_accepted(&body).await;
+    }
+    // Let background work (recovery, supervision, health polls) run.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.guest.handshakes() > 0, "the fake guest agent was used");
+    h.stop();
+
+    let (samples, seen) = watcher.finish();
+    assert!(samples > 10, "{samples} samples");
+    assert!(
+        seen.iter().any(|s| s.local.port() == control_local.port() && s.is_outbound()),
+        "positive control not observed: {seen:?}"
+    );
+    let outbound: Vec<_> = seen
+        .iter()
+        .filter(|s| s.is_outbound() && s.local.port() != control_local.port())
+        .collect();
+    assert!(outbound.is_empty(), "outbound sockets: {outbound:?}");
+    assert!(
+        seen.iter().any(|s| s.remote.port() == h.guest.addr().port() || s.local.port() == h.guest.addr().port()),
+        "loopback fake guest traffic observed: {seen:?}"
+    );
+    drop(control);
+}

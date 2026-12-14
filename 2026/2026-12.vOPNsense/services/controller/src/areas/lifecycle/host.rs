@@ -61,6 +61,10 @@ impl super::ports::LifecyclePorts {
         let gate = self.host.gate().await;
         let mut s = self.host.prerequisites().await;
         if !gate.passed {
+            // DEV-001: an unsupported OS is rejected before any operational
+            // modification, so nothing is offered for installation.
+            s.install_plan = None;
+            s.service_plan.clear();
             for r in gate.reasons {
                 if !s.report.conditions.contains(&r) {
                     s.report.conditions.push(r.clone());
@@ -109,6 +113,15 @@ pub async fn prerequisites(State(ctx): State<AppState>) -> ApiResult<Json<Prereq
 /// `POST /host/prerequisites/install`: installs the missing packages and
 /// applies the service remedies (approved by the requesting operator).
 pub async fn install_prerequisites(State(ctx): State<AppState>, op: Operator) -> ApiResult<Response> {
+    let gate = ctx.areas.lifecycle.ports(&ctx).host.gate().await;
+    if !gate.passed {
+        // DEV-001 / design 9: no modification on an unsupported host.
+        let _ = evaluate_prerequisites(&ctx).await;
+        return Err(invalid_state(format!(
+            "the host operating system is not supported; nothing is installed: {}",
+            gate.reasons.join("; ")
+        )));
+    }
     let s = evaluate_prerequisites(&ctx).await;
     let mut ops: Vec<_> = s.install_plan.into_iter().collect();
     ops.extend(s.service_plan);
@@ -184,12 +197,22 @@ mod tests {
         assert!(!p.satisfied());
         assert!(p.conditions.iter().any(|c| c.contains("Ubuntu")));
         assert!(!ctx.setup.read().prerequisites_ok);
+        // DEV-001: no modification while the OS gate fails.
+        let e = install_prerequisites(State(ctx.clone()), op()).await.expect_err("gate");
+        assert!(e.0.message.contains("not supported"), "{e:?}");
+        assert!(ctx.ops.list(10).expect("ops").iter().all(|o| o.kind != "host.prerequisites.install"));
+        assert!(app.privileged.requests().iter().all(|r| r.op.name() != "install_packages"));
+        let s = ctx.areas.lifecycle.ports(&ctx).prerequisites_and_gate().await;
+        assert!(s.install_plan.is_none() && s.service_plan.is_empty());
+        // Supported OS: the missing package is installed (approved by the
+        // requesting operator) and verified.
+        f.host.pass_gate();
         let resp = install_prerequisites(State(ctx.clone()), op()).await.expect("install");
         assert_eq!(resp.status(), 202);
         let ops = ctx.ops.list(10).expect("ops");
         let id = ops.iter().find(|o| o.kind == "host.prerequisites.install").expect("op").id;
         let done = ctx.ops.wait(id).await.expect("done");
-        assert_ne!(done.state, OperationState::Succeeded, "the gate still blocks");
+        assert_ne!(done.state, OperationState::Succeeded, "the fake still reports ovmf missing");
         assert!(app.privileged.requests().iter().any(|r| r.op.name() == "install_packages"));
         f.host.satisfy_packages();
         let resp = rediscover(State(ctx.clone()), op()).await.expect("rediscover");

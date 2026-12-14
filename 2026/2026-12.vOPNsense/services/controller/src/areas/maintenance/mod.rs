@@ -15,12 +15,16 @@
 //!
 //! Endpoints beyond the contract (design 20.2 leaves the download paths
 //! open): `GET /diagnostics/{id}` ([`vop_contracts::api::DiagnosticsResult`]),
-//! `GET /diagnostics/{id}/download` (the zip) and
-//! `GET /telemetry/exports/{id}?download=true` (the export file).
+//! `GET /diagnostics/{id}/download` (the zip),
+//! `GET /backups/{id}/download` (the `.vopbak`) and
+//! `GET /telemetry/exports/{id}?download=true` (the export file). Query
+//! extensions: `POST /backups/{id}/restore?keep_ca=true` and
+//! `POST /updates/apply?snapshot_only=true`.
 
 pub mod backend;
 pub mod backups;
 pub mod diagnostics;
+pub mod sources;
 pub mod sys;
 pub mod telemetry;
 pub mod testing;
@@ -56,6 +60,8 @@ pub const STATE_FILE: &str = "maintenance.json";
 pub const DIAGNOSTICS_ITEM: &str = "/diagnostics/{id}";
 /// Non-contract path: diagnostics bundle download.
 pub const DIAGNOSTICS_DOWNLOAD: &str = "/diagnostics/{id}/download";
+/// Non-contract path: backup file download.
+pub const BACKUP_DOWNLOAD: &str = "/backups/{id}/download";
 
 /// Persistent maintenance state.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -97,8 +103,8 @@ pub struct AreaState {
 pub struct ExportJob {
     /// File.
     pub path: PathBuf,
-    /// Rows.
-    pub rows: u64,
+    /// Rows (`None`: derived from the file after a restart).
+    pub rows: Option<u64>,
     /// Size in bytes.
     pub bytes: u64,
 }
@@ -110,6 +116,8 @@ pub struct DiagnosticsJob {
     pub result: DiagnosticsResult,
     /// File.
     pub path: PathBuf,
+    /// Why the known-secret scan was skipped (`None`: it ran).
+    pub known_secret_scan: Option<String>,
 }
 
 /// Results of finished jobs, by operation.
@@ -222,9 +230,8 @@ impl Maintenance {
         if let Some(s) = g.as_ref() {
             return Ok(s.clone());
         }
-        let store = Arc::new(
-            vop_telemetry::Store::open(telemetry_dir(ctx)).map_err(|e| e.to_string())?,
-        );
+        let store =
+            Arc::new(vop_telemetry::Store::open(telemetry_dir(ctx)).map_err(|e| e.to_string())?);
         *g = Some(store.clone());
         Ok(store)
     }
@@ -319,6 +326,7 @@ pub fn routes() -> Router<AppState> {
         .route(paths::ADVISORIES, get(versions::get_advisories))
         .route(paths::BACKUPS, get(backups::list).post(backups::create))
         .route(paths::BACKUP_RESTORE, post(backups::restore))
+        .route(BACKUP_DOWNLOAD, get(backups::download))
         .route(paths::DIAGNOSTICS, post(diagnostics::create))
         .route(DIAGNOSTICS_ITEM, get(diagnostics::get_result))
         .route(DIAGNOSTICS_DOWNLOAD, get(diagnostics::download))
@@ -334,12 +342,22 @@ pub async fn start(ctx: AppState) {
     if m.started.swap(true, Ordering::SeqCst) {
         return;
     }
+    install_backend(&ctx);
+    if ctx.shutdown.is_cancelled() {
+        return;
+    }
+    tokio::spawn(updates::schedule_loop(ctx.clone()));
+    telemetry::start_retention(&ctx);
+}
+
+/// Installs the production backend unless one is set, and registers the
+/// `updates` capability (no background work).
+pub fn install_backend(ctx: &AppContext) {
+    let m = &ctx.areas.maintenance;
     if m.backend.read().is_none() {
         m.set_backend(Arc::new(sys::SystemBackend::new()));
     }
-    updates::register_capability(&ctx);
-    tokio::spawn(updates::schedule_loop(ctx.clone()));
-    telemetry::start_retention(&ctx);
+    updates::register_capability(ctx);
 }
 
 #[cfg(test)]

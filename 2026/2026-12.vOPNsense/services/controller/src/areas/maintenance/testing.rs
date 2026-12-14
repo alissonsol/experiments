@@ -5,7 +5,9 @@
 //! status and qualification records, a test CA certificate and a
 //! [`FakeBackend`] scripted as a healthy installation.
 
-use super::backend::{AdvisoryCheck, ComponentReport, ComponentVersions, FakeBackend, GuestVersions};
+use super::backend::{
+    AdvisoryCheck, ComponentReport, ComponentVersions, FakeBackend, GuestVersions,
+};
 use crate::app::AppContext;
 use std::path::Path;
 use std::sync::Arc;

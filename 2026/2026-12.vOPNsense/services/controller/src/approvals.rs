@@ -432,6 +432,20 @@ impl Approvals {
         subject: &ApprovalSubject,
         summary: &str,
     ) -> Result<ApprovalToken, ApiError> {
+        self.authorize_action_with_id(actor, kind, subject, summary)
+            .map(|(_, token)| token)
+    }
+
+    /// [`Approvals::authorize_action`], also returning the identifier
+    /// of the recorded approval (for records that must reference it, such
+    /// as a CA rotation).
+    pub fn authorize_action_with_id(
+        &self,
+        actor: &Actor,
+        kind: ApprovalKind,
+        subject: &ApprovalSubject,
+        summary: &str,
+    ) -> Result<(ApprovalId, ApprovalToken), ApiError> {
         let now = self.clock.now();
         let hash = subject.hash()?;
         let who = actor_text(Some(actor));
@@ -467,6 +481,7 @@ impl Approvals {
             decision: Some(ApprovalDecision::Approved),
             expires_at: now.plus_millis(APPROVAL_TTL_MS),
         };
+        let approval_id = approval.id;
         self.entries.lock().insert(
             approval.id,
             Entry {
@@ -477,7 +492,7 @@ impl Approvals {
             },
         );
         self.audit(actor, "approval.action", &approval_kind_text(kind));
-        subject.issue(&self.key, now)
+        subject.issue(&self.key, now).map(|t| (approval_id, t))
     }
 
     /// Verifies a token for `subject` on the controller side (purpose,

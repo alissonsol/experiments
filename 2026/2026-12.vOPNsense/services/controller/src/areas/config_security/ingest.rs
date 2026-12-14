@@ -428,5 +428,43 @@ pub async fn run_stream(
     }
 }
 
+/// Period of the attribution context rebuild while a stream stays
+/// connected (FLT-001: clients enrolled or rebound later are attributed).
+pub const CONTEXT_REFRESH: Duration = Duration::from_secs(30);
+
+/// Calls `refresh` every `every` and whenever `changed` is notified
+/// (client events, rule updates), until `cancel`.
+pub async fn refresh_loop(cancel: CancellationToken, every: Duration, changed: Arc<tokio::sync::Notify>, refresh: impl Fn() + Send) {
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(every) => {}
+            () = changed.notified() => {}
+        }
+        refresh();
+    }
+}
+
+/// Notifies `changed` for every client event on the bus, until `cancel`
+/// or the bus closes. A lagged receiver notifies too (events were missed).
+pub async fn watch_clients(
+    mut rx: broadcast::Receiver<vop_contracts::api::SequencedEvent>,
+    changed: Arc<tokio::sync::Notify>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let r = tokio::select! {
+            () = cancel.cancelled() => return,
+            r = rx.recv() => r,
+        };
+        match r {
+            Ok(e) if matches!(e.event, DomainEvent::Client(_)) => changed.notify_one(),
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => changed.notify_one(),
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

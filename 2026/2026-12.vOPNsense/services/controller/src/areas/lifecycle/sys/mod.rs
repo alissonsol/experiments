@@ -6,10 +6,9 @@
 //!   plus `ip -j route` for the management proposal;
 //! * [`SysProvisioner`]: official image discovery, download and
 //!   verification (`vop-opnsense`), system and cache disks (`qemu-img`,
-//!   `fallocate` through `vop-virt`), guest link reconnection from the
-//!   stored mTLS material; the unattended console bootstrap needs the guest
-//!   bundle and the provisioning credential store and is reported as not
-//!   available in this build;
+//!   `fallocate` through `vop-virt`), the offline plugin package cache, the
+//!   unattended console bootstrap and guest link reconnection (orchestrated
+//!   by `provision`, effects in [`provision::SysProvisionIo`]);
 //! * [`SysConsole`]: the serial console socket, ANSI-stripped and
 //!   redacted;
 //! * [`SysInstaller`]: `pkexec <release>/libexec/vopnsense-install
@@ -20,7 +19,7 @@ use super::ports::{
     PreparedImage, PrereqSummary, Provisioner, Reporter,
 };
 use crate::app::AppState;
-use crate::guest::GuestLink;
+use crate::guest::{GuestLink, OpnApiLink};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +33,8 @@ use vop_host::prereq::PlanOptions;
 use vop_host::source::CommandSpec;
 use vop_host::{HostDeps, HostDiscovery, InventoryRequest, OwnVm};
 use vop_network::mgmt::{HostNet, MgmtDiscovery};
+
+pub mod provision;
 
 /// Host discovery over `vop-host`.
 #[derive(Debug)]
@@ -85,6 +86,19 @@ impl HostPort for SysHost {
             .await
     }
 
+    async fn bridge_members(&self, bridge: &str) -> Option<Vec<String>> {
+        let dir = Path::new("/sys/class/net").join(bridge).join("brif");
+        let mut rd = tokio::fs::read_dir(&dir).await.ok()?;
+        let mut out = Vec::new();
+        while let Ok(Some(e)) = rd.next_entry().await {
+            if let Ok(n) = e.file_name().into_string() {
+                out.push(n);
+            }
+        }
+        out.sort();
+        Some(out)
+    }
+
     async fn mgmt_discovery(&self) -> MgmtDiscovery {
         let d = self.discovery();
         let mut out = MgmtDiscovery::default();
@@ -115,17 +129,16 @@ impl HostPort for SysHost {
     }
 }
 
-/// Image, disks and guest link through `vop-opnsense` and `vop-virt`.
-#[derive(Debug, Default)]
-pub struct SysProvisioner;
-
-fn mtls_dir(root: &Path) -> PathBuf {
-    root.join("guest").join("mtls")
+/// Image, disks and guest provisioning through `vop-opnsense` and
+/// `vop-virt`.
+#[derive(Debug)]
+pub struct SysProvisioner {
+    io: provision::SysProvisionIo,
 }
 
 #[async_trait]
 impl Provisioner for SysProvisioner {
-    async fn prepare_image(&self, root: &Path, report: Reporter) -> Result<PreparedImage, String> {
+    async fn prepare_image(&self, root: &Path, cfg: &DesiredConfig, report: Reporter) -> Result<PreparedImage, String> {
         use vop_opnsense::{download, images, verify};
         let fetch = vop_opnsense::sys::http::ReqwestFetcher::new().map_err(|e| e.to_string())?;
         let mirror = reqwest::Url::parse(images::DEFAULT_MIRROR).map_err(|e| e.to_string())?;
@@ -144,11 +157,15 @@ impl Provisioner for SysProvisioner {
         let stored = download::acquire(&fetch, &plan, &keys, download::DEFAULT_MAX_IMAGE_BYTES, &progress)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(PreparedImage {
+        let image = PreparedImage {
             version: stored.version.to_string(),
             path: stored.path,
             sha256: stored.sha256,
-        })
+        };
+        super::provision::preflight_packages(&self.io, &fetch, &mirror, root, cfg, &image.version, &report)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(image)
     }
 
     async fn prepare_disks(&self, root: &Path, image: &PreparedImage, resources: &VmResources, report: Reporter) -> Result<(), String> {
@@ -169,21 +186,17 @@ impl Provisioner for SysProvisioner {
         Ok(())
     }
 
-    async fn bootstrap(&self, _req: &BootstrapRequest, _link: &GuestLink, _report: Reporter) -> Result<(), String> {
-        Err("the unattended console bootstrap needs the guest bundle and the provisioning credential store, \
-             which this build does not ship; provision the guest with the release tooling"
-            .into())
+    async fn bootstrap(&self, req: &BootstrapRequest, guest: &GuestLink, opn: &OpnApiLink, report: Reporter) -> Result<(), String> {
+        super::provision::bootstrap(&self.io, req, guest, opn, &report)
+            .await
+            .map(|_| ())
+            .map_err(String::from)
     }
 
-    async fn reconnect(&self, root: &Path, cfg: &DesiredConfig, link: &GuestLink) -> Result<bool, String> {
-        let dir = mtls_dir(root);
-        let read = |n: &str| std::fs::read_to_string(dir.join(n));
-        let (Ok(ca), Ok(cert), Ok(key)) = (read("ca.pem"), read("client.pem"), read("client.key")) else {
-            return Ok(false);
-        };
-        link.connect_mtls(cfg.mgmt.guest4.into(), cfg.mgmt.guestd_port, &ca, &cert, &key)
-            .map_err(|e| e.to_string())?;
-        Ok(true)
+    async fn reconnect(&self, root: &Path, cfg: &DesiredConfig, guest: &GuestLink, opn: &OpnApiLink) -> Result<bool, String> {
+        super::provision::reconnect(&self.io, root, cfg, guest, opn)
+            .await
+            .map_err(String::from)
     }
 }
 
@@ -247,12 +260,18 @@ pub fn production_ports(ctx: &AppState) -> LifecyclePorts {
         .map(|r| r.join("libexec").join("vopnsense-install"))
         .filter(|p| p.is_file());
     let mut forbidden: Vec<PathBuf> = vop_storage::RootPolicy::from_env().forbidden_prefixes;
-    if let Some(r) = release {
-        forbidden.push(r);
+    if let Some(r) = &release {
+        forbidden.push(r.clone());
     }
+    let release_dir = release;
     LifecyclePorts {
         host: Arc::new(SysHost { deps: ctx.ports.host.clone() }),
-        provisioner: Arc::new(SysProvisioner),
+        provisioner: Arc::new(SysProvisioner {
+            io: provision::SysProvisionIo {
+                release: release_dir,
+                console_socket: ctx.ports.hypervisor.console_socket_path(),
+            },
+        }),
         console: Arc::new(SysConsole {
             socket: ctx.ports.hypervisor.console_socket_path(),
         }),

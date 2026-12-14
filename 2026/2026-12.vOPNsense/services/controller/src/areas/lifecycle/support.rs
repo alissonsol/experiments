@@ -111,6 +111,9 @@ pub async fn host_nics(ctx: &AppState, cfg: &DesiredConfig) -> Result<HostNics, 
         .inventory(None, vm_uuid(ctx), &roles(Some(cfg)))
         .await;
     let res = vop_network::validate::resolve_roles(cfg, &inv.nics);
+    if let (Some(n), Some(key)) = (res.host_nics(), super::hooks::nic_key(cfg)) {
+        ctx.areas.lifecycle.remember_nics(key, n);
+    }
     res.host_nics().ok_or_else(|| {
         let failed: Vec<String> = res
             .failed_capabilities()

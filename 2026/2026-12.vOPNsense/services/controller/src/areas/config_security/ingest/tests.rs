@@ -213,3 +213,51 @@ async fn the_connection_loop_reconnects_and_stops_on_cancel() {
     done.cancel();
     assert!(!ing.read_connection(src.as_mut(), &done).await.expect("read"));
 }
+
+#[tokio::test]
+async fn the_attribution_context_is_refreshed_on_signal_and_timer() {
+    let cancel = CancellationToken::new();
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let count = Arc::new(Mutex::new(0u32));
+    let c = count.clone();
+    let task = tokio::spawn(refresh_loop(cancel.clone(), Duration::from_millis(20), changed.clone(), move || {
+        *c.lock() += 1;
+    }));
+    changed.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while *count.lock() < 3 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(*count.lock() >= 3, "signal and timer refreshes");
+    cancel.cancel();
+    task.await.expect("loop ends");
+}
+
+#[tokio::test]
+async fn client_watch_signals_on_lag_and_ends_with_the_bus() {
+    use vop_domain::events::{ConfigChange, ConfigEvent};
+    let (tx, rx) = broadcast::channel::<vop_contracts::api::SequencedEvent>(1);
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let cancel = CancellationToken::new();
+    let ev = |seq| vop_contracts::api::SequencedEvent {
+        seq,
+        at: UtcTimestamp::from_millis(0),
+        event: DomainEvent::Config(ConfigEvent {
+            revision: vop_domain::ids::RevisionId(1),
+            change: ConfigChange::Approved,
+            ts: UtcTimestamp::from_millis(0),
+        }),
+    };
+    // Three sends into a one-slot channel: the watcher lags and signals.
+    for i in 0..3 {
+        tx.send(ev(i)).expect("send");
+    }
+    let task = tokio::spawn(watch_clients(rx, changed.clone(), cancel.clone()));
+    tokio::time::timeout(Duration::from_secs(5), changed.notified()).await.expect("lag signalled");
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends").expect("join");
+    let (_tx, rx) = broadcast::channel::<vop_contracts::api::SequencedEvent>(1);
+    let task = tokio::spawn(watch_clients(rx, changed, cancel.clone()));
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("cancelled").expect("join");
+}

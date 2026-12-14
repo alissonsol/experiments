@@ -7,25 +7,33 @@
 //! restore.
 //!
 //! Restore validates the archive (sizes, hashes, sealed manifest, versions,
-//! CA fingerprint) and needs the typed confirmation. When the backup's CA
-//! differs from the active one, the confirmation is
+//! CA fingerprint) and needs the typed confirmation. When the backup holds
+//! a different CA together with its key, the confirmation is
 //! `RESTORE AND CHANGE CA IDENTITY` and a separate approval request shows
 //! the CA identity change (CERT-005); the restore starts once it is
-//! approved. The restore operation first takes an automatic backup of the
-//! current state, stages the restored files, imports the secrets, installs
-//! the CA (with its key) and turns the restored revision into a
-//! configuration draft, which the operator plans and applies through the
-//! normal approval path (CFG-001). The live database is not swapped; its
-//! snapshot is staged with the other files.
+//! approved. Installations whose backend cannot install a CA refuse such a
+//! restore with 409 before any approval is created; `?keep_ca=true`
+//! restores everything else and keeps the active CA.
+//!
+//! The restore operation first takes an automatic `pre-restore` backup of
+//! the current state (protected with the passphrase of the restored
+//! backup, so it holds the secrets and CA key the restore replaces),
+//! stages the restored files, turns the restored revision into a
+//! configuration draft (planned and applied through the normal approval
+//! path, CFG-001), replaces the secrets (the sealed store is copied first)
+//! and installs the CA. A failure undoes the draft and puts the sealed
+//! secret store back. The live database is not swapped; its snapshot is
+//! staged with the other files.
 
 use super::{backups_dir, fn_step, restore_dir, step_err, step_fn};
-use crate::api::extract::{Json, Operator, Path};
+use crate::api::extract::{Json, Operator, Path, Query};
 use crate::app::{AppContext, AppState};
 use crate::approvals::{ApprovalRequest, ApprovalSubject};
-use crate::error::{ApiFailure, ApiResult, internal};
+use crate::error::{ApiFailure, ApiResult, internal, not_found};
 use crate::ops::{OpSpec, Origin, StepError};
 use axum::extract::State;
-use axum::response::Response;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -43,7 +51,10 @@ use vop_maintenance::backup::{
     BackupInput, BackupKind, BackupRef, EXTENSION, Manifest, backup_file_name,
     parse_backup_file_name, select_retention, write_backup,
 };
-use vop_maintenance::restore::{RestoreContext, RestorePlan, read_manifest, stage_files, validate_restore};
+use vop_maintenance::restore::{
+    RESTORE_CA_CHANGE_CONFIRMATION, RESTORE_CONFIRMATION, RestoreContext, RestorePlan,
+    read_manifest, stage_files, validate_restore,
+};
 
 /// Configuration member holding the applied revision.
 pub const REVISION_MEMBER: &str = "revision.toml";
@@ -58,6 +69,8 @@ pub struct ListedBackup {
     pub info: BackupInfo,
     /// File on the controller host.
     pub path: String,
+    /// Note recorded in the backup.
+    pub note: Option<String>,
 }
 
 /// `GET /backups` body (newest first).
@@ -207,6 +220,17 @@ fn backup_files(ctx: &AppContext) -> Vec<(String, UtcTimestamp, BackupKind)> {
     out
 }
 
+/// Listed reason: the kind, or `pre-restore` for the automatic backup
+/// taken before a restore (stored with the pre-update kind).
+fn reason_of(kind: BackupKind, note: Option<&str>) -> &'static str {
+    match note {
+        Some(n) if kind == BackupKind::PreUpdate && n.starts_with(PRE_RESTORE_NOTE) => {
+            PRE_RESTORE_REASON
+        }
+        _ => kind.as_str(),
+    }
+}
+
 /// The listed backups (newest first).
 pub fn list_backups(ctx: &AppContext) -> ListedBackups {
     let dir = backups_dir(ctx);
@@ -229,13 +253,39 @@ pub fn list_backups(ctx: &AppContext) -> ListedBackups {
                     size: Bytes(bytes.len() as u64),
                     revision: manifest.revision.map(RevisionId),
                     encrypted: manifest.encrypted,
-                    reason: kind.as_str().to_owned(),
+                    reason: reason_of(kind, manifest.note.as_deref()).to_owned(),
                 },
                 path: path.display().to_string(),
+                note: manifest.note,
             })
         })
         .collect();
     ListedBackups { backups }
+}
+
+/// `GET /backups/{id}/download` (non-contract): the `.vopbak` file through
+/// the authenticated API (the file itself is readable only by the
+/// controller user).
+pub async fn download(State(ctx): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+    let path = file_of(&ctx, &id).ok_or_else(|| not_found(format!("backup {id}")))?;
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_found(format!("backup {id}")));
+        }
+        Err(e) => return Err(ApiFailure(internal(e))),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{id}.{EXTENSION}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 /// `GET /backups`.
@@ -300,7 +350,11 @@ fn restore_error(e: MaintenanceError) -> ApiError {
     match e {
         MaintenanceError::WrongPassphrase => issue("passphrase", "wrong passphrase").0,
         MaintenanceError::PassphraseRequired(_) => {
-            issue("passphrase", "this backup is encrypted; enter its passphrase").0
+            issue(
+                "passphrase",
+                "this backup is encrypted; enter its passphrase",
+            )
+            .0
         }
         MaintenanceError::Incompatible(m) => ApiError::new(
             ApiErrorCode::Conflict,
@@ -348,24 +402,57 @@ pub async fn validate(
     .map_err(restore_error)
 }
 
-/// `POST /backups/{id}/restore`.
+/// `POST /backups/{id}/restore` query (non-contract extension).
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+pub struct RestoreQuery {
+    /// Restore while keeping the active inspection CA, even if the backup
+    /// holds another CA with its key (no CA identity change).
+    #[serde(default)]
+    pub keep_ca: bool,
+}
+
+/// Whether restoring `plan` changes the CA identity: the backup holds a
+/// different CA together with its key and the operator did not ask to
+/// keep the active CA.
+pub fn changes_ca(plan: &RestorePlan, keep_ca: bool) -> bool {
+    plan.ca_change.is_some() && plan.ca_key.is_some() && !keep_ca
+}
+
+/// The typed confirmation a restore needs.
+pub fn required_confirmation(changes_ca: bool) -> &'static str {
+    if changes_ca {
+        RESTORE_CA_CHANGE_CONFIRMATION
+    } else {
+        RESTORE_CONFIRMATION
+    }
+}
+
+/// `POST /backups/{id}/restore` (`?keep_ca=true`: keep the active CA).
 pub async fn restore(
     State(ctx): State<AppState>,
     op: Operator,
     Path(id): Path<String>,
+    Query(q): Query<RestoreQuery>,
     Json(req): Json<RestoreBackup>,
 ) -> ApiResult<Response> {
     let pass = passphrase_of(req.passphrase.as_ref());
     let plan = validate(&ctx, &id, pass.clone()).await?;
-    plan.check_confirmation(&req.confirmation)
-        .map_err(|_| issue("confirmation", &format!("type {} to confirm", plan.required_confirmation())))?;
-    let ca_change = plan.ca_change.clone();
+    let ca_change = changes_ca(&plan, q.keep_ca);
+    let required = required_confirmation(ca_change);
+    if req.confirmation.trim() != required {
+        return Err(issue(
+            "confirmation",
+            &format!("type {required} to confirm"),
+        ));
+    }
+    let change = plan.ca_change.clone();
     drop(plan);
-    match ca_change {
+    let backend = ctx.areas.maintenance.backend();
+    match change.filter(|_| ca_change) {
         None => {
             let subject = ApprovalSubject::Other {
                 kind: ApprovalKind::Restore,
-                value: serde_json::json!({"backup": id}),
+                value: serde_json::json!({"backup": id, "keep_ca": q.keep_ca}),
             };
             ctx.approvals.authorize_action(
                 &op.actor,
@@ -376,6 +463,15 @@ pub async fn restore(
             let opid = submit_restore(&ctx, &id, pass, None, &op.actor, op.origin)?;
             Ok(crate::api::accepted(opid))
         }
+        Some(_) if !backend.ca_install_supported() => Err(ApiFailure::new(
+            ApiErrorCode::Conflict,
+            format!(
+                "backup {id} holds another inspection CA, and restoring a CA identity is not \
+                 supported on this installation yet; nothing was changed. Restore it while \
+                 keeping the active CA with ?keep_ca=true (vopnsensectl backup restore --keep-ca), \
+                 confirming with {RESTORE_CONFIRMATION}"
+            ),
+        )),
         Some(change) => {
             let impact = format!(
                 "CA identity change: the inspection CA {} is replaced by {} from backup {id}; \
@@ -388,7 +484,8 @@ pub async fn restore(
                 value: serde_json::json!({"backup": id, "ca_fingerprint": change.restored}),
             };
             let weak = Arc::downgrade(&ctx);
-            let (bid, actor, origin, fp) = (id.clone(), op.actor.clone(), op.origin, change.restored);
+            let (bid, actor, origin, fp) =
+                (id.clone(), op.actor.clone(), op.origin, change.restored);
             let approval = ctx.approvals.request(
                 ApprovalRequest {
                     kind: ApprovalKind::Restore,
@@ -421,8 +518,31 @@ pub async fn restore(
 
 type PlanSlot = Arc<Mutex<Option<RestorePlan>>>;
 
+/// How the secret step is undone.
+#[derive(Debug, Clone)]
+enum SecretsUndo {
+    /// Put the sealed copy back over the store file.
+    Restore { file: PathBuf, saved: PathBuf },
+    /// The store did not exist before: remove it.
+    Remove(PathBuf),
+}
+
+/// Note prefix of the automatic backup taken before a restore.
+pub const PRE_RESTORE_NOTE: &str = "pre-restore:";
+/// Listed reason of the automatic backup taken before a restore.
+pub const PRE_RESTORE_REASON: &str = "pre-restore";
+
 /// Submits the restore operation of backup `id`. `allowed_ca` is the
-/// approved fingerprint of a CA identity change.
+/// approved fingerprint of a CA identity change (`None`: the active CA is
+/// kept).
+///
+/// Steps: validate, back up the current state (protected with the same
+/// passphrase, so it holds the current secrets and CA key whenever the
+/// restore replaces them), stage the files, create the configuration
+/// draft, replace the secrets, install the CA. Every step that changes
+/// state has an undo (draft discarded, sealed secret store put back), so a
+/// failure leaves the previous state in place; an undo that fails is
+/// reported as a partial rollback.
 pub fn submit_restore(
     ctx: &AppState,
     id: &str,
@@ -434,14 +554,25 @@ pub fn submit_restore(
     let slot: PlanSlot = Arc::new(Mutex::new(None));
     let noop = step_fn(|_| async { Ok(()) });
     let validate_step = {
-        let (c, s, bid) = (ctx.clone(), slot.clone(), id.to_owned());
+        let (c, s, bid, pass, allowed) = (
+            ctx.clone(),
+            slot.clone(),
+            id.to_owned(),
+            pass.clone(),
+            allowed_ca.clone(),
+        );
         fn_step("Validate the backup", move |cx| {
-            let (c, s, bid, pass, allowed) =
-                (c.clone(), s.clone(), bid.clone(), pass.clone(), allowed_ca.clone());
+            let (c, s, bid, pass, allowed) = (
+                c.clone(),
+                s.clone(),
+                bid.clone(),
+                pass.clone(),
+                allowed.clone(),
+            );
             async move {
                 let plan = validate(&c, &bid, pass).await.map_err(StepError::from)?;
-                if let Some(ch) = &plan.ca_change
-                    && allowed.as_deref() != Some(ch.restored.as_str())
+                if let (Some(ch), Some(fp)) = (&plan.ca_change, allowed.as_deref())
+                    && ch.restored != fp
                 {
                     return Err(StepError::new(
                         "the CA identity change of this backup was not approved",
@@ -458,20 +589,29 @@ pub fn submit_restore(
         .with_undo(noop.clone())
     };
     let pre_backup = {
-        let (c, bid) = (ctx.clone(), id.to_owned());
+        let (c, bid, pass) = (ctx.clone(), id.to_owned(), pass);
         fn_step("Back up the current state", move |cx| {
-            let (c, bid) = (c.clone(), bid.clone());
+            let (c, bid, pass) = (c.clone(), bid.clone(), pass.clone());
             async move {
+                let protected = pass.is_some();
                 let (path, _) = create_now(
                     &c,
                     BackupKind::PreUpdate,
-                    Some(format!("before restoring {bid}")),
-                    None,
+                    Some(format!("{PRE_RESTORE_NOTE} before restoring {bid}")),
+                    pass,
                     vec![format!("{bid}.{EXTENSION}")],
                 )
                 .await
                 .map_err(StepError::new)?;
-                cx.report(format!("current state saved to {}", path.display()));
+                cx.report(format!(
+                    "current state saved to {}{}",
+                    path.display(),
+                    if protected {
+                        " (secrets and CA key protected with the passphrase of the restored backup)"
+                    } else {
+                        ""
+                    }
+                ));
                 Ok(())
             }
         })
@@ -479,6 +619,7 @@ pub fn submit_restore(
     };
     let stage = {
         let (c, s, bid) = (ctx.clone(), slot.clone(), id.to_owned());
+        let (cu, bu) = (ctx.clone(), id.to_owned());
         fn_step("Stage the restored files", move |cx| {
             let (c, s, bid) = (c.clone(), s.clone(), bid.clone());
             async move {
@@ -492,65 +633,30 @@ pub fn submit_restore(
                     .as_ref()
                     .ok_or_else(|| StepError::new("no validated backup"))?;
                 let files = stage_files(plan, &dir).map_err(step_err)?;
-                cx.report(format!("{} file(s) staged in {}", files.len(), dir.display()));
+                cx.report(format!(
+                    "{} file(s) staged in {}",
+                    files.len(),
+                    dir.display()
+                ));
                 Ok(())
             }
         })
-    };
-    let secrets = {
-        let (c, s) = (ctx.clone(), slot.clone());
-        fn_step("Restore the secrets", move |cx| {
-            let (c, s) = (c.clone(), s.clone());
+        .with_undo(step_fn(move |_| {
+            let dir = restore_dir(&cu).join(&bu);
             async move {
-                let entries = s.lock().as_mut().and_then(|p| p.secrets.take());
-                match entries {
-                    Some(e) => {
-                        let n = c
-                            .areas
-                            .maintenance
-                            .backend()
-                            .import_secrets(&c, e)
-                            .map_err(StepError::new)?;
-                        cx.report(format!("{n} secret(s) restored"));
-                    }
-                    None => cx.report("the backup holds no secrets; current secrets kept"),
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir).map_err(step_err)?;
                 }
                 Ok(())
             }
-        })
+        }))
     };
-    let ca = {
-        let (c, s) = (ctx.clone(), slot.clone());
-        fn_step("Restore the inspection CA", move |cx| {
-            let (c, s) = (c.clone(), s.clone());
-            async move {
-                let (change, cert, key) = {
-                    let mut g = s.lock();
-                    let p = g.as_mut().ok_or_else(|| StepError::new("no validated backup"))?;
-                    (p.ca_change.clone(), p.ca_cert.clone(), p.ca_key.take())
-                };
-                match (change, cert, key) {
-                    (Some(_), Some(cert), Some(key)) => {
-                        c.areas
-                            .maintenance
-                            .backend()
-                            .install_ca(&c, &cert, key.expose())
-                            .map_err(StepError::new)?;
-                        cx.report("restored inspection CA installed (CA identity changed)");
-                    }
-                    (Some(_), _, _) => cx.report(
-                        "the backup holds no CA key; the active inspection CA is kept",
-                    ),
-                    (None, _, _) => cx.report("the inspection CA is unchanged"),
-                }
-                Ok(())
-            }
-        })
-    };
+    let draft_id: Arc<Mutex<Option<RevisionId>>> = Arc::new(Mutex::new(None));
     let draft = {
-        let (c, s, a) = (ctx.clone(), slot, actor.clone());
+        let (c, s, a, d) = (ctx.clone(), slot.clone(), actor.clone(), draft_id.clone());
+        let (cu, du) = (ctx.clone(), draft_id);
         fn_step("Create a configuration draft from the backup", move |cx| {
-            let (c, s, a) = (c.clone(), s.clone(), a.clone());
+            let (c, s, a, d) = (c.clone(), s.clone(), a.clone(), d.clone());
             async move {
                 let toml = s
                     .lock()
@@ -571,10 +677,79 @@ pub fn submit_restore(
                         },
                     )
                     .map_err(StepError::from)?;
+                *d.lock() = Some(view.id);
                 cx.report(format!(
                     "configuration draft {} created; plan and apply it to restore the configuration",
                     view.id
                 ));
+                Ok(())
+            }
+        })
+        .with_undo(step_fn(move |_| {
+            let (c, d) = (cu.clone(), du.clone());
+            async move {
+                if let Some(id) = d.lock().take() {
+                    c.config_txn.discard(id).map_err(StepError::from)?;
+                }
+                Ok(())
+            }
+        }))
+    };
+    let undo_slot: Arc<Mutex<Option<SecretsUndo>>> = Arc::new(Mutex::new(None));
+    let secrets = {
+        let (c, s, u, bid) = (ctx.clone(), slot.clone(), undo_slot.clone(), id.to_owned());
+        fn_step("Restore the secrets", move |cx| {
+            let (c, s, u, bid) = (c.clone(), s.clone(), u.clone(), bid.clone());
+            async move {
+                let entries = s.lock().as_mut().and_then(|p| p.secrets.take());
+                let Some(entries) = entries else {
+                    cx.report("the backup holds no secrets; current secrets kept");
+                    return Ok(());
+                };
+                let backend = c.areas.maintenance.backend();
+                *u.lock() = save_secret_store(&c, backend.secret_store_file(&c), &bid)?;
+                let n = backend
+                    .import_secrets(&c, entries)
+                    .map_err(StepError::new)?;
+                cx.report(format!("{n} secret(s) restored"));
+                Ok(())
+            }
+        })
+        .with_undo(step_fn(move |_| {
+            let u = undo_slot.clone();
+            async move { undo_secrets(u.lock().take()) }
+        }))
+    };
+    let ca = {
+        let (c, s, allowed) = (ctx.clone(), slot, allowed_ca);
+        fn_step("Restore the inspection CA", move |cx| {
+            let (c, s, allowed) = (c.clone(), s.clone(), allowed.clone());
+            async move {
+                let (change, cert, key) = {
+                    let mut g = s.lock();
+                    let p = g
+                        .as_mut()
+                        .ok_or_else(|| StepError::new("no validated backup"))?;
+                    (p.ca_change.clone(), p.ca_cert.clone(), p.ca_key.take())
+                };
+                match (change, allowed, cert, key) {
+                    (Some(_), Some(_), Some(cert), Some(key)) => {
+                        c.areas
+                            .maintenance
+                            .backend()
+                            .install_ca(&c, &cert, key.expose())
+                            .map_err(|e| {
+                                StepError::new(format!(
+                                    "the restored inspection CA could not be installed: {e}"
+                                ))
+                            })?;
+                        cx.report("restored inspection CA installed (CA identity changed)");
+                    }
+                    (Some(_), _, _, _) => {
+                        cx.report("the active inspection CA is kept (no CA identity change)");
+                    }
+                    (None, _, _, _) => cx.report("the inspection CA is unchanged"),
+                }
                 Ok(())
             }
         })
@@ -584,12 +759,67 @@ pub fn submit_restore(
             .step(validate_step)
             .step(pre_backup)
             .step(stage)
+            .step(draft)
             .step(secrets)
             .step(ca)
-            .step(draft)
             .by(Some(actor.clone()), origin)
             .not_cancellable(),
     )
+}
+
+/// Copies the sealed secret store (still encrypted under the master key)
+/// next to the restore staging directory before secrets are replaced.
+fn save_secret_store(
+    ctx: &AppContext,
+    file: Option<PathBuf>,
+    id: &str,
+) -> Result<Option<SecretsUndo>, StepError> {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    if !file.exists() {
+        return Ok(Some(SecretsUndo::Remove(file)));
+    }
+    let dir = restore_dir(ctx);
+    std::fs::create_dir_all(&dir).map_err(step_err)?;
+    let saved = dir.join(format!("{id}.secrets-before.enc"));
+    let sealed = std::fs::read(&file).map_err(|e| {
+        StepError::new(format!(
+            "the current secrets could not be saved before the restore: {e}"
+        ))
+    })?;
+    vop_storage::atomic::atomic_write_mode(&saved, &sealed, 0o600).map_err(|e| {
+        StepError::new(format!(
+            "the current secrets could not be saved before the restore: {e}"
+        ))
+    })?;
+    Ok(Some(SecretsUndo::Restore { file, saved }))
+}
+
+fn undo_secrets(undo: Option<SecretsUndo>) -> Result<(), StepError> {
+    match undo {
+        None => Ok(()),
+        Some(SecretsUndo::Remove(file)) => match std::fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StepError::new(format!(
+                "the restored secret store {} could not be removed: {e}",
+                file.display()
+            ))),
+        },
+        Some(SecretsUndo::Restore { file, saved }) => std::fs::read(&saved)
+            .map_err(|e| e.to_string())
+            .and_then(|sealed| {
+                vop_storage::atomic::atomic_write_mode(&file, &sealed, 0o600)
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|e| {
+                StepError::new(format!(
+                    "the previous secrets could not be put back ({e}); their sealed copy is kept at {}",
+                    saved.display()
+                ))
+            }),
+    }
 }
 
 #[cfg(test)]

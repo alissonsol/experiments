@@ -9,7 +9,12 @@
 //! Every control is an operation in the `Vm` resource domain (APP-004: no
 //! concurrent VM transitions). Stops initiated here are announced to the
 //! libvirt pump so recovery does not treat them as failures. A forced stop
-//! requires the typed phrase `FORCE STOP`; after the VM-005 limit a
+//! requires the typed phrase `FORCE STOP`. Stop and restart are
+//! confirmed by the clients before the request (VM-005: the GUI's
+//! confirmation dialog discloses the forwarding interruption;
+//! `vopnsensectl` has no VM commands); the shared phrase table
+//! (`confirm.rs`, `ui/shared/src/confirmations.ts`) defines no typed
+//! phrase for them, so the controller does not require one; after the VM-005 limit a
 //! restart clears the attempt history and hands the restart to recovery.
 
 use super::support::{self, invalid_state, step, step_fn};
@@ -22,6 +27,7 @@ use crate::ops::{OpSpec, StepError};
 use axum::Json;
 use axum::extract::State;
 use axum::response::Response;
+use std::path::Path;
 use std::sync::Weak;
 use uuid::Uuid;
 use vop_contracts::api::{ConsoleTail, ForeignVmReport, VmActionRequest, VmState, VmStatus};
@@ -29,11 +35,14 @@ use vop_contracts::errors::ApiErrorCode;
 use vop_domain::Bytes;
 use vop_domain::alarm::AlarmSeverity;
 use vop_domain::capability::{CapStatus, CapabilityId};
-use vop_domain::config::DesiredConfig;
+use vop_domain::config::{DesiredConfig, VmResources};
 use vop_domain::ids::Actor;
+use vop_domain::network::MacAddr;
 use vop_domain::operation::ResourceDomain;
 use vop_domain::security::Component;
 use vop_recovery::Event;
+use vop_virt::domain_xml::{DomainIdentity, DomainSpec, render_domain_xml};
+use vop_virt::identity::DefineOutcome;
 use vop_virt::{ConfirmableAction, OperatorConfirmation, ShutdownOutcome, StopAuthorization};
 
 /// Alarm code of a foreign running VM (VM-003).
@@ -116,6 +125,32 @@ pub async fn bring_up(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), String>
     recovery::start(ctx, cfg, !adopt).await
 }
 
+/// The managed domain identity, once activation generated it (VM-001).
+pub fn identity(ctx: &AppState) -> Option<DomainIdentity> {
+    let p = ctx.areas.lifecycle.store(ctx).load().ok()?;
+    p.vm.map(|v| DomainIdentity {
+        uuid: v.uuid,
+        install_id: v.install_id,
+    })
+}
+
+/// Renders the managed domain for `resources` and defines it, or updates
+/// the existing managed definition in place (VM-001, VM-004). A running
+/// domain picks the new resources up at its next start.
+pub async fn define_domain(
+    ctx: &AppState,
+    root: &Path,
+    id: DomainIdentity,
+    resources: &VmResources,
+    wan_mac: Option<MacAddr>,
+) -> Result<DefineOutcome, String> {
+    let spec = DomainSpec::standard(id, resources.clone(), root, wan_mac);
+    let xml = render_domain_xml(&spec).map_err(|e| e.to_string())?;
+    vop_virt::identity::ensure_defined(ctx.ports.hypervisor.as_ref(), &id, &xml)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Reconnects the guest link with the stored credentials (best effort).
 pub async fn reconnect_guest(ctx: &AppState, cfg: &DesiredConfig) {
     if ctx.ports.guest.is_connected() {
@@ -123,7 +158,7 @@ pub async fn reconnect_guest(ctx: &AppState, cfg: &DesiredConfig) {
     }
     let Some(root) = ctx.runtime_root() else { return };
     let ports = ctx.areas.lifecycle.ports(ctx);
-    match ports.provisioner.reconnect(root.path(), cfg, &ctx.ports.guest).await {
+    match ports.provisioner.reconnect(root.path(), cfg, &ctx.ports.guest, &ctx.ports.opn_api).await {
         Ok(true) => tracing::info!("guest link reconnected"),
         Ok(false) => tracing::warn!("no stored guest credentials"),
         Err(e) => tracing::warn!(error = %e, "guest link not reconnected"),

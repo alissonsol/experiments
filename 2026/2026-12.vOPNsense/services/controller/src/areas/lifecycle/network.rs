@@ -6,7 +6,7 @@
 //! activation and before every host network change.
 //!
 //! Deactivate-and-restore (typed phrase `DEACTIVATE`) is an operation:
-//! stop the VM, deactivate the fallback when it forwards, then the
+//! stop the VM, deactivate the fallback (idempotent), then the
 //! restore plan of `vop-network` (vOPNsense nft tables removed, captured
 //! configuration restored, sysctls restored, autostart disabled), each
 //! privileged step authorized by the requesting operator. The VM, its
@@ -135,16 +135,12 @@ fn resolve_capture(ctx: &AppState, requested: Option<String>) -> Result<String, 
 }
 
 async fn run_restore(ctx: &AppState, actor: &Actor, cfg: &DesiredConfig, capture_id: &str) -> Result<(), String> {
-    let fallback_active = ctx
-        .areas
-        .lifecycle
-        .recovery_status()
-        .is_some_and(|s| s.fallback_active);
     recovery::stop(ctx);
+    // `FallbackDeactivate` is always sent: the helper answers "not active"
+    // idempotently, and the recovery status cannot be trusted here because
+    // stopping the VM already stopped the recovery runtime (which may have
+    // been forwarding fail-open while restarting the VM).
     for op in restore_ops(ctx, cfg, capture_id).await? {
-        if matches!(op, PrivOp::FallbackDeactivate) && !fallback_active {
-            continue;
-        }
         let summary = format!("deactivate and restore: {}", op.name());
         support::priv_run(ctx, Some(actor), ApprovalKind::DeactivateRestore, op, &summary).await?;
     }

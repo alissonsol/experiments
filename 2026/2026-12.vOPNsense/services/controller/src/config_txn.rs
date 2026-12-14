@@ -234,6 +234,10 @@ pub struct ConfigTxn {
     secrets: Mutex<HashMap<RevisionId, SecretInputs>>,
     tokens: Mutex<HashMap<RevisionId, ApprovalToken>>,
     applying: ApplySlot,
+    /// Serializes `patch_draft`: the live check, the insert of the new draft
+    /// and the supersede of the patched one must be one step, or two
+    /// concurrent patches of the same draft would both succeed (CFG-001).
+    patching: Mutex<()>,
 }
 
 /// The revision whose apply operation is queued or running.
@@ -325,6 +329,7 @@ impl ConfigTxn {
             secrets: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
             applying: Arc::new(Mutex::new(None)),
+            patching: Mutex::new(()),
         }
     }
 
@@ -644,6 +649,7 @@ impl ConfigTxn {
                 format!("expected draft {} but patching {id}", req.expected),
             ));
         }
+        let _one_patch = self.patching.lock();
         let l = self.load(id)?;
         if !is_live(l.meta.status) {
             return Err(ApiError::new(

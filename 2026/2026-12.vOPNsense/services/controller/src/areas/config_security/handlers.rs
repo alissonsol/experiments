@@ -5,8 +5,10 @@
 //! coverage statement, the IDS inventory with its review queue, the rule
 //! review and mode switch, and the exceptions. Review and exception
 //! changes are recorded at once and pushed to the guest by an
-//! `ids.policy` operation (`202`); the mode switch is a configuration
-//! change through the normal draft → plan → approve → apply path.
+//! `ids.policy` operation (`202`) that re-delivers only the IDS section
+//! and files; the mode switch is a configuration change through the
+//! normal draft → plan → approve → apply path (a plan that needs the
+//! typed confirmation is left as a draft for the normal approve path).
 
 use super::pipeline::refresh_steps;
 use super::{ConfigSecurity, exceptions};
@@ -134,6 +136,17 @@ pub async fn coverage_inputs(ctx: &AppContext, area: &ConfigSecurity) -> Result<
         unavailable.push("live guest stream ingestion".to_owned());
     }
     let exceptions = exceptions::list(&ctx.db)?;
+    let mut known_limitations = Vec::new();
+    if area.ids.inventory().is_none() {
+        known_limitations.push(
+            "no IDS rule inventory has been received from the guest: the network IDS runs alert-only and \
+             payload inspection rules are not rendered"
+                .to_owned(),
+        );
+    }
+    if exceptions.iter().any(|e| e.control != vop_domain::policy::ControlKind::IdsRule) {
+        known_limitations.push("exceptions for controls other than IDS rules are stored but not enforced".to_owned());
+    }
     Ok(CoverageInputs {
         ids_mode: cfg.ids.mode,
         network_ids: service_state(health.as_ref(), &[GuestServiceName::SuricataNetwork]),
@@ -149,7 +162,7 @@ pub async fn coverage_inputs(ctx: &AppContext, area: &ConfigSecurity) -> Result<
         active_exceptions: exceptions::active_count(&exceptions, now),
         failure_fallback: None,
         unavailable_measurements: unavailable,
-        known_limitations: Vec::new(),
+        known_limitations,
     })
 }
 
@@ -182,11 +195,11 @@ impl OpStep for Noted {
     }
 }
 
-/// Submits the `ids.policy` operation: re-delivers the applied revision
-/// with the current IDS policy and exceptions.
+/// Submits the `ids.policy` operation: re-delivers the IDS part of the
+/// applied revision with the current inventory, policy and exceptions.
 pub async fn submit_policy_push(
     ctx: &AppContext,
-    actor: &Actor,
+    actor: Option<&Actor>,
     origin: Origin,
     what: &str,
 ) -> Result<OperationId, ApiError> {
@@ -204,7 +217,7 @@ pub async fn submit_policy_push(
     steps.extend(push);
     ctx.ops.submit(
         OpSpec::new("ids.policy", ResourceDomain::GuestConfig)
-            .by(Some(actor.clone()), origin)
+            .by(actor.cloned(), origin)
             .steps(steps),
     )
 }
@@ -222,14 +235,18 @@ pub async fn ids_review(
     };
     let summary = format!("IDS rule review of inventory {} ({} decision(s))", review.version, review.decisions.len());
     let area = &ctx.areas.config_security;
-    let (records, created) = area.ids.review(&ctx.db, &op.actor.user, &review, ctx.clock.now())?;
+    // Validate first (a stale or invalid review records nothing), then
+    // record the audited authorization, then the decisions: every stored
+    // decision has its approval and no approval names a rejected review.
+    let prepared = area.ids.prepare_review(&op.actor.user, &review, ctx.clock.now())?;
     ctx.approvals.authorize_action(&op.actor, ApprovalKind::IdsRules, &subject, &summary)?;
+    let (records, created) = super::ids::IdsState::commit_review(&ctx.db, prepared)?;
     let what = format!(
         "{} rule decision(s) recorded, {} rule(s) disabled by exception",
         records.len(),
         created.len()
     );
-    let id = submit_policy_push(&ctx, &op.actor, op.origin, &what).await?;
+    let id = submit_policy_push(&ctx, Some(&op.actor), op.origin, &what).await?;
     Ok(accepted(id))
 }
 
@@ -240,7 +257,10 @@ pub async fn ids_mode(State(ctx): State<AppState>, op: Operator, Json(req): Json
     Ok(accepted(id))
 }
 
-/// Draft → plan → approve → apply of an IDS mode change.
+/// Draft → plan → approve → apply of an IDS mode change. A plan that
+/// needs the typed confirmation (it carries other disruptive changes) is
+/// not approved here: the draft stays for the normal approve path and
+/// the request fails with `409`.
 pub async fn set_ids_mode(ctx: &AppContext, actor: &Actor, origin: Origin, mode: IdsMode) -> Result<OperationId, ApiError> {
     let applied = ctx.config_txn.applied()?;
     let mut cfg = applied.as_ref().map(|(_, c, _)| c.clone()).unwrap_or_default();
@@ -254,6 +274,16 @@ pub async fn set_ids_mode(ctx: &AppContext, actor: &Actor, origin: Origin, mode:
         },
     )?;
     let plan = ctx.config_txn.plan(draft.id).await?;
+    if plan.is_disruptive() {
+        return Err(ApiError::new(
+            ApiErrorCode::Conflict,
+            format!(
+                "the IDS mode change of draft {} interrupts forwarding and needs the typed confirmation; \
+                 approve and apply the draft through the configuration path",
+                draft.id
+            ),
+        ));
+    }
     ctx.config_txn.approve(
         actor,
         draft.id,
@@ -284,7 +314,7 @@ pub async fn create_exception(
     let inv = ctx.areas.config_security.ids.inventory();
     exceptions::validate(&req, now, inv.as_ref())?;
     let e = exceptions::create(&ctx.db, &op.actor.user, &req, now)?;
-    let id = submit_policy_push(&ctx, &op.actor, op.origin, &format!("exception {} recorded", e.id)).await?;
+    let id = submit_policy_push(&ctx, Some(&op.actor), op.origin, &format!("exception {} recorded", e.id)).await?;
     Ok(accepted(id))
 }
 
@@ -295,6 +325,6 @@ pub async fn delete_exception(
     Path(id): Path<ExceptionId>,
 ) -> ApiResult<Response> {
     exceptions::delete(&ctx.db, id)?;
-    let opid = submit_policy_push(&ctx, &op.actor, op.origin, &format!("exception {id} removed")).await?;
+    let opid = submit_policy_push(&ctx, Some(&op.actor), op.origin, &format!("exception {id} removed")).await?;
     Ok(accepted(opid))
 }

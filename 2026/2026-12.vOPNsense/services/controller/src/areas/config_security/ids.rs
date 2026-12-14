@@ -15,13 +15,23 @@
 //! * nothing is ever dropped without a reviewed, approved record, and
 //!   drops are enforced only in IPS mode (`vop-filtering`
 //!   `effective_action`).
+//!
+//! The rule texts of the last update ([`IdsState::update_rule_texts`])
+//! are kept next to the versioned inventories (`ids_rules_<version>.json`)
+//! and reloaded at start ([`IdsState::set_rule_texts_dir`]), so the payload
+//! rule file and the icapd drop policy survive a controller restart. A
+//! delivery with the same content as the current inventory changes
+//! nothing (pending reviews stay valid).
 
 use super::exceptions;
+use super::ports::RuleFileText;
 use crate::db::Db;
 use crate::error::internal;
 use parking_lot::RwLock;
 use rusqlite::params;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vop_contracts::api::{IdsInventory, IdsRuleReview};
 use vop_contracts::errors::{ApiError, ApiErrorCode};
@@ -32,7 +42,8 @@ use vop_filtering::approvals::{PolicyContext, PolicyScope, ReviewError, apply_re
 use vop_filtering::inventory::{
     Inventory, PolicyAction, ReviewItem, ReviewReason, RuleKey, RulePolicyRecord, diff, reconcile, to_api,
 };
-use vop_filtering::rules::{ParsedRule, RuleFile, RuleOrigin};
+use vop_filtering::approvals::ReviewOutcome;
+use vop_filtering::rules::{ParsedRule, RuleFile, RuleOrigin, parse_rules};
 use vop_filtering::sys::{InventoryStore, MemoryInventoryStore};
 
 /// Result of a rule update.
@@ -50,11 +61,72 @@ pub struct RuleUpdateReport {
     pub parse_errors: usize,
 }
 
+/// Stored rule texts of one inventory version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredRuleTexts {
+    /// Inventory version the texts produced.
+    pub version: String,
+    /// Rule files.
+    pub files: Vec<RuleFileText>,
+}
+
+/// File name of the stored rule texts of `version`.
+pub fn rule_texts_file(version: &str) -> String {
+    format!("ids_rules_{version}.json")
+}
+
+/// Stores `texts` in `dir` and removes the texts of older versions.
+pub fn save_rule_texts(dir: &Path, texts: &StoredRuleTexts) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let name = rule_texts_file(&texts.version);
+    let json = serde_json::to_vec(texts).map_err(|e| e.to_string())?;
+    vop_storage::atomic::atomic_write_mode(&dir.join(&name), &json, 0o600).map_err(|e| e.to_string())?;
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in rd.filter_map(Result::ok) {
+        let n = entry.file_name().to_string_lossy().into_owned();
+        if n.starts_with("ids_rules_")
+            && n.ends_with(".json")
+            && n != name
+            && let Err(e) = std::fs::remove_file(entry.path())
+        {
+            tracing::warn!(file = %n, error = %e, "old IDS rule texts not removed");
+        }
+    }
+    Ok(())
+}
+
+/// Loads the stored rule texts of `version` (`None` when absent).
+pub fn load_rule_texts(dir: &Path, version: &str) -> Result<Option<StoredRuleTexts>, String> {
+    let path = dir.join(rule_texts_file(version));
+    match std::fs::read(&path) {
+        Ok(b) => {
+            let t: StoredRuleTexts = serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok((t.version == version).then_some(t))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn parse_texts(texts: &[RuleFileText]) -> Vec<RuleFile> {
+    texts.iter().map(|t| parse_rules(&t.text, &t.name)).collect()
+}
+
+/// A validated review, ready to be recorded.
+#[derive(Debug, Clone)]
+pub struct PreparedReview {
+    inv: Inventory,
+    approver: String,
+    now: UtcTimestamp,
+    outcome: ReviewOutcome,
+}
+
 /// IDS state of the area.
 pub struct IdsState {
     store: RwLock<Arc<dyn InventoryStore>>,
     inventory: RwLock<Option<Inventory>>,
     rules: RwLock<Vec<(RuleOrigin, ParsedRule)>>,
+    texts_dir: RwLock<Option<PathBuf>>,
 }
 
 impl std::fmt::Debug for IdsState {
@@ -71,6 +143,7 @@ impl Default for IdsState {
             store: RwLock::new(Arc::new(MemoryInventoryStore::default())),
             inventory: RwLock::new(None),
             rules: RwLock::new(Vec::new()),
+            texts_dir: RwLock::new(None),
         }
     }
 }
@@ -165,6 +238,61 @@ impl IdsState {
             *self.inventory.write() = latest;
         }
         Ok(())
+    }
+
+    /// Keeps the rule texts of each update in `dir` and loads those of the
+    /// current inventory. Returns the number of parsed rules loaded.
+    pub fn set_rule_texts_dir(&self, dir: PathBuf) -> Result<usize, ApiError> {
+        let loaded = match self.inventory() {
+            Some(inv) => load_rule_texts(&dir, &inv.version).map_err(internal)?,
+            None => None,
+        };
+        *self.texts_dir.write() = Some(dir);
+        let Some(t) = loaded else {
+            return Ok(0);
+        };
+        let rules: Vec<_> = parse_texts(&t.files).into_iter().flat_map(|f| f.rules).collect();
+        let n = rules.len();
+        *self.rules.write() = rules;
+        Ok(n)
+    }
+
+    /// Processes the rule files of a rule update. `None` when the content
+    /// equals the current inventory (nothing changes; the texts are
+    /// reloaded if they were missing).
+    pub fn update_rule_texts(
+        &self,
+        db: &Db,
+        texts: &[RuleFileText],
+        now: UtcTimestamp,
+    ) -> Result<Option<RuleUpdateReport>, ApiError> {
+        let files = parse_texts(texts);
+        let candidate = Inventory::from_rule_files(&files, now);
+        if let Some(cur) = self.inventory()
+            && cur.content_hash == candidate.content_hash
+        {
+            if self.rules.read().is_empty() {
+                *self.rules.write() = files.into_iter().flat_map(|f| f.rules).collect();
+                self.persist_texts(&cur.version, texts);
+            }
+            return Ok(None);
+        }
+        let report = self.update_rules(db, &files, now)?;
+        self.persist_texts(&report.version, texts);
+        Ok(Some(report))
+    }
+
+    fn persist_texts(&self, version: &str, texts: &[RuleFileText]) {
+        let Some(dir) = self.texts_dir.read().clone() else {
+            return;
+        };
+        let stored = StoredRuleTexts {
+            version: version.to_owned(),
+            files: texts.to_vec(),
+        };
+        if let Err(e) = save_rule_texts(&dir, &stored) {
+            tracing::warn!(error = %e, "IDS rule texts not stored; the payload rules wait for the next update after a restart");
+        }
     }
 
     /// The current inventory.
@@ -263,9 +391,9 @@ impl IdsState {
         Ok(to_api(&inv, mode, &decisions, &self.review_queue(&policy)))
     }
 
-    /// `POST /ids/rules/review`: records the decisions and turns disable
-    /// decisions into IDS-rule exceptions. Returns the stored records and
-    /// the created exceptions.
+    /// `POST /ids/rules/review`: validates and records the decisions and
+    /// turns disable decisions into IDS-rule exceptions. Returns the
+    /// stored records and the created exceptions.
     pub fn review(
         &self,
         db: &Db,
@@ -273,11 +401,36 @@ impl IdsState {
         review: &IdsRuleReview,
         now: UtcTimestamp,
     ) -> Result<(Vec<RulePolicyRecord>, Vec<Exception>), ApiError> {
+        let p = self.prepare_review(approver, review, now)?;
+        Self::commit_review(db, p)
+    }
+
+    /// Validates a review against the current inventory without storing
+    /// anything (stale version: `409`; unknown or ambiguous SIDs: `422`;
+    /// no inventory: invalid state).
+    pub fn prepare_review(&self, approver: &str, review: &IdsRuleReview, now: UtcTimestamp) -> Result<PreparedReview, ApiError> {
         let inv = self
             .inventory()
             .ok_or_else(|| ApiError::new(ApiErrorCode::InvalidState, "no IDS rule inventory has been received yet"))?;
         let outcome = apply_review(review, &inv, approver, now, &[PolicyScope::Network, PolicyScope::Payload])
             .map_err(|e| review_error(&e))?;
+        Ok(PreparedReview {
+            inv,
+            approver: approver.to_owned(),
+            now,
+            outcome,
+        })
+    }
+
+    /// Records a validated review.
+    pub fn commit_review(db: &Db, p: PreparedReview) -> Result<(Vec<RulePolicyRecord>, Vec<Exception>), ApiError> {
+        let PreparedReview {
+            inv,
+            approver,
+            now,
+            outcome,
+        } = p;
+        let approver = approver.as_str();
         // A disabled rule is reviewed: it leaves the queue (as an alert
         // record, the exception does the disabling).
         let mut records = outcome.records;
@@ -429,6 +582,91 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         let r = v.rules.iter().find(|r| r.sid == 2_000_001).expect("rule");
         assert_eq!(r.action, IdsRuleAction::Alert);
         assert!(r.pending_review);
+    }
+
+    fn texts(text: &str) -> Vec<RuleFileText> {
+        vec![RuleFileText {
+            name: "emerging-test.rules".into(),
+            text: text.into(),
+        }]
+    }
+
+    #[test]
+    fn rule_texts_are_deduplicated_persisted_and_reloaded() {
+        let (dir, db) = db();
+        let now = UtcTimestamp::from_millis(1_800_000_000_000);
+        let store: Arc<dyn InventoryStore> = Arc::new(vop_filtering::sys::FsInventoryStore::new(dir.path()));
+        let ids = IdsState::default();
+        ids.set_store(store.clone()).expect("store");
+        assert_eq!(ids.set_rule_texts_dir(dir.path().to_owned()).expect("dir"), 0, "nothing stored yet");
+        let rep = ids.update_rule_texts(&db, &texts(RULES_V1), now).expect("update").expect("new inventory");
+        assert_eq!(rep.rules, 2);
+        let version = rep.version.clone();
+        assert!(dir.path().join(rule_texts_file(&version)).exists());
+        // The same content later changes nothing: pending reviews stay valid.
+        let later = UtcTimestamp::from_millis(now.0 + 3_600_000);
+        assert!(ids.update_rule_texts(&db, &texts(RULES_V1), later).expect("same").is_none());
+        assert_eq!(ids.inventory().map(|i| i.version), Some(version.clone()));
+
+        // A restarted controller reloads the inventory and its rule texts.
+        let restarted = IdsState::default();
+        restarted.set_store(store.clone()).expect("store");
+        assert_eq!(restarted.set_rule_texts_dir(dir.path().to_owned()).expect("dir"), 2);
+        assert_eq!(restarted.parsed_rules().len(), 2);
+
+        // Missing texts are restored by a delivery of the same content.
+        std::fs::remove_file(dir.path().join(rule_texts_file(&version))).expect("rm");
+        let bare = IdsState::default();
+        bare.set_store(store).expect("store");
+        assert_eq!(bare.set_rule_texts_dir(dir.path().to_owned()).expect("dir"), 0);
+        assert!(bare.update_rule_texts(&db, &texts(RULES_V1), later).expect("same").is_none());
+        assert_eq!(bare.parsed_rules().len(), 2);
+        assert!(dir.path().join(rule_texts_file(&version)).exists());
+
+        // A new content version replaces the stored texts of the old one.
+        let v2 = RULES_V1.replace("rev:3", "rev:4");
+        let rep2 = ids.update_rule_texts(&db, &texts(&v2), later).expect("v2").expect("changed");
+        assert_ne!(rep2.version, version);
+        assert!(!dir.path().join(rule_texts_file(&version)).exists());
+        assert!(load_rule_texts(dir.path(), &rep2.version).expect("load").is_some());
+    }
+
+    #[test]
+    fn rule_text_storage_errors() {
+        let dir = tempfile::tempdir().expect("tmp");
+        assert!(load_rule_texts(dir.path(), "v").expect("absent").is_none());
+        std::fs::write(dir.path().join(rule_texts_file("v")), b"{").expect("write");
+        assert!(load_rule_texts(dir.path(), "v").is_err());
+        let other = StoredRuleTexts { version: "w".into(), files: vec![] };
+        std::fs::write(dir.path().join(rule_texts_file("v")), serde_json::to_vec(&other).expect("json")).expect("write");
+        assert!(load_rule_texts(dir.path(), "v").expect("mismatch").is_none(), "a renamed file is ignored");
+        let file = dir.path().join("plain");
+        std::fs::write(&file, b"x").expect("write");
+        assert!(save_rule_texts(&file, &other).is_err());
+        assert!(load_rule_texts(&file, "v").is_err());
+        // Without a directory nothing is persisted and nothing fails.
+        let (_d, db) = db();
+        let ids = IdsState::default();
+        assert!(ids.update_rule_texts(&db, &texts(RULES_V1), UtcTimestamp::from_millis(1)).expect("update").is_some());
+        // An unwritable directory is logged, the update still counts.
+        let ids = IdsState::default();
+        ids.set_rule_texts_dir(file).expect("dir");
+        assert!(ids.update_rule_texts(&db, &texts(RULES_V1), UtcTimestamp::from_millis(1)).expect("update").is_some());
+    }
+
+    #[test]
+    fn a_rejected_review_records_nothing() {
+        let (_d, db) = db();
+        let ids = IdsState::default();
+        let now = UtcTimestamp::from_millis(1_800_000_000_000);
+        ids.update_rules(&db, &files(RULES_V1), now).expect("update");
+        let before = load_policy(&db).expect("policy");
+        let stale = IdsRuleReview {
+            version: "old".into(),
+            decisions: vec![IdsRuleDecision { sid: 2_000_001, action: IdsRuleAction::Drop }],
+        };
+        assert!(ids.prepare_review("op", &stale, now).is_err());
+        assert_eq!(load_policy(&db).expect("policy"), before);
     }
 
     #[test]

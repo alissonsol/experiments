@@ -8,27 +8,33 @@
 //! waits for it; nothing is written before it is granted, and a denied or
 //! expired approval fails the operation. The plain export
 //! (`GET /config/export`) stays secret-free.
+//!
+//! The sealed file is named after the export operation and delivered once
+//! by `GET /config/exports/{operation_id}` ([`download`],
+//! `application/octet-stream`); it is deleted after the download and, if
+//! never fetched, after [`EXPORT_TTL`] (checked before every new export
+//! and at start).
 
 use crate::api::accepted;
-use crate::api::extract::{Json, Operator};
+use crate::api::extract::{Json, Operator, Path};
 use crate::app::{AppContext, AppState};
 use crate::approvals::{ApprovalRequest, ApprovalSubject, Continuation};
 use crate::error::ApiResult;
 use crate::ops::{OpSpec, OpStep, StepCx, StepError};
 use async_trait::async_trait;
 use axum::extract::State;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::oneshot;
 use vop_contracts::api::{ConfigFormat, ProtectedExportRequest, passphrase_acceptable, MIN_PASSPHRASE_LEN};
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_domain::approval::ApprovalKind;
-use vop_domain::ids::RevisionId;
+use vop_domain::ids::{OperationId, RevisionId};
 use vop_domain::operation::ResourceDomain;
 use vop_domain::secret::SecretInput;
 use vop_domain::validation::{IssueSeverity, ValidationIssue};
@@ -37,6 +43,46 @@ use vop_storage::secrets::{KdfParams, protect_with_passphrase};
 
 /// How long the export waits for its approval.
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(15 * 60);
+/// How long an undownloaded protected export is kept.
+pub const EXPORT_TTL: Duration = Duration::from_secs(60 * 60);
+/// Download path of a protected export (controller route; not yet in the
+/// `vop_contracts::api` endpoint list).
+pub const CONFIG_EXPORT_ITEM: &str = "/config/exports/{id}";
+/// Extension of protected export files.
+pub const EXPORT_EXT: &str = "vopx";
+
+/// Path of the export written by operation `id`.
+pub fn export_path(dir: &std::path::Path, id: OperationId) -> PathBuf {
+    dir.join(format!("{id}.{EXPORT_EXT}"))
+}
+
+/// Deletes protected exports in `dir` older than `ttl` (by modification
+/// time at `now`). Returns the number removed.
+pub fn prune_exports(dir: &std::path::Path, ttl: Duration, now: SystemTime) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in rd.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some(EXPORT_EXT) {
+            continue;
+        }
+        let expired = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= ttl);
+        if expired {
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) => tracing::warn!(file = %path.display(), error = %e, "expired protected export not removed"),
+            }
+        }
+    }
+    removed
+}
 
 /// Plaintext of a protected export (before encryption).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,23 +187,26 @@ impl OpStep for WriteExport {
         let pass = self.passphrase.expose().clone();
         let kdf = area.kdf_params();
         let dir = self.dir.clone();
-        let name = format!(
-            "config-{}-{}.vopx",
-            bundle.revision.map_or_else(|| "none".to_owned(), |r| r.to_string()),
-            ctx.clock.now().as_millis()
-        );
+        let path = export_path(&dir, cx.operation_id);
         cx.report("encrypting the export");
-        let path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let pruned = prune_exports(&dir, EXPORT_TTL, SystemTime::now());
+            if pruned > 0 {
+                tracing::info!(pruned, "expired protected exports removed");
+            }
             let sealed = seal(&bundle, &pass, kdf)?;
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let path = dir.join(name);
-            vop_storage::atomic::atomic_write_mode(&path, &sealed, 0o600).map_err(|e| e.to_string())?;
-            Ok(path)
+            vop_storage::atomic::atomic_write_mode(&path, &sealed, 0o600).map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| StepError::new(e.to_string()))?
         .map_err(StepError::new)?;
-        cx.report(format!("protected export written to {}", path.display()));
+        cx.report(format!(
+            "protected export ready: GET {} (operation {}); it is deleted after the download or after {} minutes",
+            CONFIG_EXPORT_ITEM.replace("{id}", &cx.operation_id.to_string()),
+            cx.operation_id,
+            EXPORT_TTL.as_secs() / 60
+        ));
         Ok(())
     }
 }
@@ -235,6 +284,46 @@ pub fn start_protected_export(
             .by(Some(op.actor.clone()), op.origin)
             .steps(steps),
     )
+}
+
+/// `GET /config/exports/{id}`: the sealed export of operation `id`,
+/// delivered once (the file is deleted after it was read).
+pub async fn download(State(ctx): State<AppState>, op: Operator, Path(id): Path<uuid::Uuid>) -> ApiResult<Response> {
+    let id = OperationId::from_uuid(id);
+    match ctx.ops.get(id)? {
+        Some(o) if o.kind == "config.export" && !o.state.is_terminal() => {
+            return Err(ApiError::new(ApiErrorCode::InvalidState, format!("export {id} is not ready yet")).into());
+        }
+        Some(o) if o.kind == "config.export" => {}
+        _ => return Err(ApiError::new(ApiErrorCode::NotFound, format!("export {id}")).into()),
+    }
+    let path = export_path(&export_dir(&ctx), id);
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApiError::new(
+                ApiErrorCode::NotFound,
+                format!("export {id} is not available (failed, already downloaded or expired)"),
+            )
+            .into());
+        }
+        Err(e) => return Err(crate::error::internal(e).into()),
+    };
+    if let Err(e) = tokio::fs::remove_file(&path).await {
+        tracing::warn!(export = %id, error = %e, "downloaded protected export not removed");
+    }
+    tracing::info!(export = %id, by = %op.actor, "protected configuration export downloaded");
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"vopnsense-config-{id}.{EXPORT_EXT}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 /// Maps a failure while unsealing (tests and tooling).

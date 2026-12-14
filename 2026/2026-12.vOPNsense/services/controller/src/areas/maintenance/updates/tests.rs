@@ -8,7 +8,9 @@
 use super::*;
 use crate::app::{AppContext, FakeApp};
 use crate::areas::maintenance::backend::{ComponentVersions, FakeBackend};
-use crate::areas::maintenance::testing::{APT_LIST, APT_LIST_EMPTY, APT_SIM, firmware, record, wait_op};
+use crate::areas::maintenance::testing::{
+    APT_LIST, APT_LIST_EMPTY, APT_SIM, firmware, record, wait_op,
+};
 use crate::auth::ConnInfo;
 use axum::body::Body;
 use http_body_util::BodyExt;
@@ -37,11 +39,14 @@ fn fx() -> Fx {
     let app = AppContext::fake(dir.path()).expect("fake");
     let backend = FakeBackend::healthy(dir.path());
     app.ctx.areas.maintenance.set_backend(backend.clone());
-    app.ctx.areas.maintenance.set_kdf_params(vop_storage::secrets::KdfParams {
-        m_cost_kib: vop_storage::secrets::KdfParams::MIN_PROTECT_M_COST_KIB,
-        t_cost: vop_storage::secrets::KdfParams::MIN_PROTECT_T_COST,
-        p_cost: 1,
-    });
+    app.ctx
+        .areas
+        .maintenance
+        .set_kdf_params(vop_storage::secrets::KdfParams {
+            m_cost_kib: vop_storage::secrets::KdfParams::MIN_PROTECT_M_COST_KIB,
+            t_cost: vop_storage::secrets::KdfParams::MIN_PROTECT_T_COST,
+            p_cost: 1,
+        });
     Fx { dir, app, backend }
 }
 
@@ -66,7 +71,10 @@ async fn call(f: &Fx, method: &str, path: &str, body: Option<Value>) -> (u16, Va
         .expect("infallible");
     let status = resp.status().as_u16();
     let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 fn op_id(v: &Value) -> OperationId {
@@ -105,10 +113,7 @@ async fn schedule_is_deterministic_with_injected_rng_and_clock() {
         assert!((23 * HOUR..=24 * HOUR).contains(&expected));
         assert_eq!(sched.reason, CheckReason::Periodic);
         assert_eq!(sched.last_success, Some(now));
-        assert_eq!(
-            ctx.areas.maintenance.persisted(ctx).last_success,
-            Some(now)
-        );
+        assert_eq!(ctx.areas.maintenance.persisted(ctx).last_success, Some(now));
         next.push(sched.next_due);
     }
     assert_eq!(next[0], next[1]);
@@ -150,17 +155,28 @@ async fn check_records_report_inventory_and_database() {
     assert_eq!(report.checked_at, Some(ctx.clock.now()));
     let ids: Vec<&str> = report.items.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(ids, vec!["ubuntu:openssl"]);
-    let comps: Vec<&str> = data.inventory.iter().map(|e| e.component.as_str()).collect();
+    let comps: Vec<&str> = data
+        .inventory
+        .iter()
+        .map(|e| e.component.as_str())
+        .collect();
     for c in ["guest_bundle", "opnsense", "ubuntu:openssl", "vopnsense"] {
         assert!(comps.contains(&c), "{comps:?}");
     }
-    let opn = data.inventory.iter().find(|e| e.component == "opnsense").expect("opn");
+    let opn = data
+        .inventory
+        .iter()
+        .find(|e| e.component == "opnsense")
+        .expect("opn");
     assert_eq!(opn.installed.as_deref(), Some("26.7.2"));
     assert!(opn.qualified);
     assert_eq!(data.evidence.len(), 7);
     let rows: i64 = ctx
         .db
-        .with(|d| d.conn().query_row("SELECT count(*) FROM version_inventory", [], |r| r.get(0)))
+        .with(|d| {
+            d.conn()
+                .query_row("SELECT count(*) FROM version_inventory", [], |r| r.get(0))
+        })
         .expect("count");
     assert_eq!(rows as usize, data.inventory.len());
     let cap = ctx.state.capability(CapabilityId::Updates).expect("cap");
@@ -169,7 +185,10 @@ async fn check_records_report_inventory_and_database() {
     assert_eq!(kind_names(UpdateKind::OpnsenseMajorUpgrade).0, "opnsense");
     assert_eq!(kind_names(UpdateKind::IdsRules).1, "ids:rules");
     assert_eq!(kind_names(UpdateKind::AvSignatures).1, "av:signatures");
-    assert_eq!(kind_names(UpdateKind::VopnsenseRelease).1, "vopnsense:release");
+    assert_eq!(
+        kind_names(UpdateKind::VopnsenseRelease).1,
+        "vopnsense:release"
+    );
 }
 
 #[tokio::test]
@@ -188,14 +207,31 @@ async fn failed_sources_keep_previous_versions_as_check_failed() {
         s.advisories[0].outcome = Err("pkg audit failed".into());
     }
     let s = run_check(ctx).await;
-    assert!(s.failed.iter().any(|e| e.contains("guest API down")), "{s:?}");
+    assert!(
+        s.failed.iter().any(|e| e.contains("guest API down")),
+        "{s:?}"
+    );
     assert!(s.failed.iter().any(|e| e.contains("pkg audit failed")));
     let data = ctx.areas.maintenance.persisted(ctx);
-    let opn = data.inventory.iter().find(|e| e.component == "opnsense").expect("opn");
+    let opn = data
+        .inventory
+        .iter()
+        .find(|e| e.component == "opnsense")
+        .expect("opn");
     assert_eq!(opn.installed.as_deref(), Some("26.7.2"));
-    assert!(matches!(&opn.status, CheckStatus::CheckFailed { last_success: Some(_), .. }));
-    assert!(data.inventory.iter().any(|e| e.component == "ids-rules"
-        && matches!(e.status, CheckStatus::CheckFailed { .. })));
+    assert!(matches!(
+        &opn.status,
+        CheckStatus::CheckFailed {
+            last_success: Some(_),
+            ..
+        }
+    ));
+    assert!(
+        data.inventory
+            .iter()
+            .any(|e| e.component == "ids-rules"
+                && matches!(e.status, CheckStatus::CheckFailed { .. }))
+    );
     let cap = ctx.state.capability(CapabilityId::Updates).expect("cap");
     assert_eq!(cap.status, CapStatus::Degraded);
     assert!(cap.detail.contains("guest API down"));
@@ -207,7 +243,9 @@ async fn critical_advisory_raises_alarm_and_caps_the_badge() {
     let ctx = &f.app.ctx;
     let now = ctx.clock.now();
     run_check(ctx).await;
-    let badge = super::super::versions::report(ctx).qualification.expect("badge");
+    let badge = super::super::versions::report(ctx)
+        .qualification
+        .expect("badge");
     assert_eq!(badge.status, QualificationStatus::Qualified);
     f.backend.script.lock().advisories[0].outcome = Ok(vec![
         advisory("VUX-1", AdvisorySeverity::Critical, now),
@@ -216,8 +254,15 @@ async fn critical_advisory_raises_alarm_and_caps_the_badge() {
     f.backend.queue_apt(APT_LIST, APT_SIM);
     run_check(ctx).await;
     let code = format!("{ADVISORY_ALARM_PREFIX}VUX-1");
-    assert!(ctx.state.alarms().iter().any(|a| a.code == code && a.is_active()));
-    let badge = super::super::versions::report(ctx).qualification.expect("badge");
+    assert!(
+        ctx.state
+            .alarms()
+            .iter()
+            .any(|a| a.code == code && a.is_active())
+    );
+    let badge = super::super::versions::report(ctx)
+        .qualification
+        .expect("badge");
     assert_eq!(badge.status, QualificationStatus::FunctionallyVerified);
     let (_, gate) = super::super::versions::gate(ctx, now);
     assert!(!gate.passes());
@@ -225,8 +270,15 @@ async fn critical_advisory_raises_alarm_and_caps_the_badge() {
     f.backend.script.lock().advisories[0].outcome = Ok(Vec::new());
     f.backend.queue_apt(APT_LIST, APT_SIM);
     run_check(ctx).await;
-    assert!(!ctx.state.alarms().iter().any(|a| a.code == code && a.is_active()));
-    let badge = super::super::versions::report(ctx).qualification.expect("badge");
+    assert!(
+        !ctx.state
+            .alarms()
+            .iter()
+            .any(|a| a.code == code && a.is_active())
+    );
+    let badge = super::super::versions::report(ctx)
+        .qualification
+        .expect("badge");
     assert_eq!(badge.status, QualificationStatus::Qualified);
     let (st, v) = call(&f, "GET", "/advisories", None).await;
     assert_eq!(st, 200);
@@ -262,7 +314,13 @@ async fn check_endpoint_runs_an_operation() {
 async fn apply_refusals_keep_the_current_combination() {
     let f = fx();
     let ctx = &f.app.ctx;
-    let (st, v) = call(&f, "POST", "/updates/apply", Some(json!({"items": ["ubuntu:openssl"]}))).await;
+    let (st, v) = call(
+        &f,
+        "POST",
+        "/updates/apply",
+        Some(json!({"items": ["ubuntu:openssl"]})),
+    )
+    .await;
     assert_eq!(st, 409, "{v}");
     {
         let mut s = f.backend.script.lock();
@@ -286,11 +344,20 @@ async fn apply_refusals_keep_the_current_combination() {
     .await;
     assert_eq!(st, 409, "{v}");
     assert_eq!(v["code"], "conflict");
-    assert!(v["message"].as_str().unwrap_or_default().contains("current combination is kept"));
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("current combination is kept")
+    );
     assert!(f.backend.script.lock().firmware_calls.is_empty());
     assert!(f.app.privileged.requests().is_empty());
     let after = ctx.areas.maintenance.persisted(ctx);
-    let opn = after.inventory.iter().find(|e| e.component == "opnsense").expect("opn");
+    let opn = after
+        .inventory
+        .iter()
+        .find(|e| e.component == "opnsense")
+        .expect("opn");
     assert_eq!(opn.installed.as_deref(), Some("26.7.2"));
     for (body, path) in [
         (json!({"items": []}), "items"),
@@ -301,17 +368,33 @@ async fn apply_refusals_keep_the_current_combination() {
         assert_eq!(v["issues"][0]["path"], path);
     }
     // A compatible disruptive item without the typed confirmation.
-    f.backend.script.lock().matrix.push(record("26.7.3", QualificationStatus::Qualified));
+    f.backend
+        .script
+        .lock()
+        .matrix
+        .push(record("26.7.3", QualificationStatus::Qualified));
     f.backend.queue_apt(APT_LIST, APT_SIM);
     run_check(ctx).await;
-    let (st, v) = call(&f, "POST", "/updates/apply", Some(json!({"items": ["opnsense:firmware"]}))).await;
+    let (st, v) = call(
+        &f,
+        "POST",
+        "/updates/apply",
+        Some(json!({"items": ["opnsense:firmware"]})),
+    )
+    .await;
     assert_eq!(st, 422, "{v}");
     assert_eq!(v["issues"][0]["path"], "confirmation");
-    let automatic = format!("{:?}", apply_error(&ApplyError::Automatic("ids:rules".into())));
+    let automatic = format!(
+        "{:?}",
+        apply_error(&ApplyError::Automatic("ids:rules".into()))
+    );
     assert!(automatic.contains("items"), "{automatic}");
     // A plan whose item disappeared is refused by the re-check.
     let plan = validate_apply(
-        &ApplyUpdates { items: vec!["ubuntu:openssl".into()], confirmation: None },
+        &ApplyUpdates {
+            items: vec!["ubuntu:openssl".into()],
+            confirmation: None,
+        },
         &after.report.clone().map(|r| r.items).unwrap_or_default(),
         &after.offer,
     )
@@ -333,8 +416,17 @@ async fn ubuntu_packages_are_applied_and_verified() {
     let list = apt_list_command().argv();
     let r = &f.backend.runner;
     r.answer(&sim.iter().map(String::as_str).collect::<Vec<_>>(), APT_SIM);
-    r.answer(&list.iter().map(String::as_str).collect::<Vec<_>>(), APT_LIST_EMPTY);
-    let (st, v) = call(&f, "POST", "/updates/apply", Some(json!({"items": ["ubuntu:openssl"]}))).await;
+    r.answer(
+        &list.iter().map(String::as_str).collect::<Vec<_>>(),
+        APT_LIST_EMPTY,
+    );
+    let (st, v) = call(
+        &f,
+        "POST",
+        "/updates/apply",
+        Some(json!({"items": ["ubuntu:openssl"]})),
+    )
+    .await;
     assert_eq!(st, 202, "{v}");
     let op = wait_op(ctx, op_id(&v)).await;
     assert_eq!(op.state, OperationState::Succeeded, "{:?}", op.message);
@@ -354,17 +446,42 @@ async fn ubuntu_packages_are_applied_and_verified() {
     f.backend.queue_apt(APT_LIST, APT_SIM);
     run_check(ctx).await;
     r.answer(&sim.iter().map(String::as_str).collect::<Vec<_>>(), APT_SIM);
-    r.answer(&list.iter().map(String::as_str).collect::<Vec<_>>(), APT_LIST);
-    let (_, v) = call(&f, "POST", "/updates/apply", Some(json!({"items": ["ubuntu:openssl"]}))).await;
+    r.answer(
+        &list.iter().map(String::as_str).collect::<Vec<_>>(),
+        APT_LIST,
+    );
+    let (_, v) = call(
+        &f,
+        "POST",
+        "/updates/apply",
+        Some(json!({"items": ["ubuntu:openssl"]})),
+    )
+    .await;
     let op = wait_op(ctx, op_id(&v)).await;
     assert_eq!(op.state, OperationState::RolledBack);
-    assert!(op.message.unwrap_or_default().contains("packages not applied: openssl"));
+    assert!(
+        op.message
+            .unwrap_or_default()
+            .contains("packages not applied: openssl")
+    );
     // The release guard refuses a simulation from another release.
     f.backend.queue_apt(APT_LIST, APT_SIM);
     run_check(ctx).await;
-    let foreign = APT_SIM.replace("Ubuntu:26.04/resolute-security", "Ubuntu:26.10/stonking-security");
-    r.answer(&sim.iter().map(String::as_str).collect::<Vec<_>>(), &foreign);
-    let (_, v) = call(&f, "POST", "/updates/apply", Some(json!({"items": ["ubuntu:openssl"]}))).await;
+    let foreign = APT_SIM.replace(
+        "Ubuntu:26.04/resolute-security",
+        "Ubuntu:26.10/stonking-security",
+    );
+    r.answer(
+        &sim.iter().map(String::as_str).collect::<Vec<_>>(),
+        &foreign,
+    );
+    let (_, v) = call(
+        &f,
+        "POST",
+        "/updates/apply",
+        Some(json!({"items": ["ubuntu:openssl"]})),
+    )
+    .await;
     let op = wait_op(ctx, op_id(&v)).await;
     assert_eq!(op.state, OperationState::RolledBack, "{:?}", op.message);
     // A failing simulation is reported too.
@@ -372,11 +489,25 @@ async fn ubuntu_packages_are_applied_and_verified() {
     run_check(ctx).await;
     r.push(
         &sim.iter().map(String::as_str).collect::<Vec<_>>(),
-        Ok(vop_maintenance::sys::CommandOutput { status: Some(100), stdout: String::new(), stderr: "E: lock".into() }),
+        Ok(vop_maintenance::sys::CommandOutput {
+            status: Some(100),
+            stdout: String::new(),
+            stderr: "E: lock".into(),
+        }),
     );
-    let (_, v) = call(&f, "POST", "/updates/apply", Some(json!({"items": ["ubuntu:openssl"]}))).await;
+    let (_, v) = call(
+        &f,
+        "POST",
+        "/updates/apply",
+        Some(json!({"items": ["ubuntu:openssl"]})),
+    )
+    .await;
     let op = wait_op(ctx, op_id(&v)).await;
-    assert!(op.message.unwrap_or_default().contains("apt-get -s upgrade failed"));
+    assert!(
+        op.message
+            .unwrap_or_default()
+            .contains("apt-get -s upgrade failed")
+    );
 }
 
 fn snapshot_answers(f: &Fx, target: &vop_maintenance::snapshot::SnapshotTarget, commit: bool) {
@@ -393,14 +524,26 @@ fn snapshot_answers(f: &Fx, target: &vop_maintenance::snapshot::SnapshotTarget, 
         }
     }
     let virsh = |args: &[&str]| {
-        let mut v = vec![snapshot::VIRSH.to_owned(), "-c".into(), snapshot::LIBVIRT_URI.into()];
+        let mut v = vec![
+            snapshot::VIRSH.to_owned(),
+            "-c".into(),
+            snapshot::LIBVIRT_URI.into(),
+        ];
         v.extend(args.iter().map(|s| (*s).to_owned()));
         v
     };
     if commit {
         ans(virsh(&["domstate", &target.domain]), "running\n");
         ans(
-            virsh(&["blockcommit", &target.domain, &target.system_disk, "--active", "--pivot", "--wait", "--verbose"]),
+            virsh(&[
+                "blockcommit",
+                &target.domain,
+                &target.system_disk,
+                "--active",
+                "--pivot",
+                "--wait",
+                "--verbose",
+            ]),
             "",
         );
     } else {
@@ -425,7 +568,8 @@ fn firmware_fx() -> (Fx, vop_maintenance::snapshot::SnapshotTarget) {
         let mut s = f.backend.script.lock();
         s.firmware.clear();
         s.firmware.push_back(Ok(firmware("26.7.2", Some("26.7.3"))));
-        s.matrix.push(record("26.7.3", QualificationStatus::Qualified));
+        s.matrix
+            .push(record("26.7.3", QualificationStatus::Qualified));
         s.snapshot = Some(target.clone());
         s.config_xml = Some(b"<opnsense><system/></opnsense>".to_vec());
     }
@@ -447,7 +591,13 @@ async fn firmware_update_snapshots_backs_up_and_commits() {
     .await;
     assert_eq!(st, 202, "{v}");
     let op = wait_op(ctx, op_id(&v)).await;
-    assert_eq!(op.state, OperationState::Succeeded, "{:?} {:?}", op.message, op.steps);
+    assert_eq!(
+        op.state,
+        OperationState::Succeeded,
+        "{:?} {:?}",
+        op.message,
+        op.steps
+    );
     assert_eq!(f.backend.script.lock().firmware_calls, vec![None]);
     assert!(target.guest_config_backup.exists());
     let backups = super::super::backups::list_backups(ctx);
@@ -474,7 +624,13 @@ async fn failed_firmware_update_reverts_the_snapshot() {
     )
     .await;
     let op = wait_op(ctx, op_id(&v)).await;
-    assert_eq!(op.state, OperationState::RolledBack, "{:?} {:?}", op.message, op.rollback);
+    assert_eq!(
+        op.state,
+        OperationState::RolledBack,
+        "{:?} {:?}",
+        op.message,
+        op.rollback
+    );
     assert!(op.message.unwrap_or_default().contains("pkg failed"));
     // Without a snapshot target the firmware plan cannot start.
     f.backend.script.lock().snapshot = None;
@@ -526,7 +682,13 @@ async fn guest_bundle_and_release_are_applied() {
     assert_eq!(st, 202, "{v}");
     let op = wait_op(ctx, op_id(&v)).await;
     assert_eq!(op.state, OperationState::Succeeded, "{:?}", op.message);
-    assert!(f.app.privileged.requests().iter().any(|q| q.op.name() == "install_release"));
+    assert!(
+        f.app
+            .privileged
+            .requests()
+            .iter()
+            .any(|q| q.op.name() == "install_release")
+    );
     // A failing bundle installation is reported.
     f.backend.script.lock().bundle_install = Some(Err("no bundle".into()));
     f.app.clock.advance_ms(2_000);
@@ -543,8 +705,12 @@ async fn guest_bundle_and_release_are_applied() {
     let m = op.message.unwrap_or_default();
     assert!(m.contains("no bundle"), "{m} {:?}", op.state);
     // The release step needs an offered release.
-    ctx.areas.maintenance.with_state(ctx, |s| s.data.report = None);
-    let err = install_release(ctx, &crate::testkit::operator()).await.expect_err("none");
+    ctx.areas
+        .maintenance
+        .with_state(ctx, |s| s.data.report = None);
+    let err = install_release(ctx, &crate::testkit::operator())
+        .await
+        .expect_err("none");
     assert!(err.0.contains("no vOPNsense release"));
 }
 
@@ -588,4 +754,132 @@ async fn schedule_loop_backs_off_when_the_check_cannot_start() {
         .expect("loop stops")
         .expect("join");
     ctx.ops.cancel(bid).expect("cancel");
+}
+
+#[tokio::test]
+async fn missing_config_xml_export_stops_the_firmware_update_unless_snapshot_only() {
+    let (f, target) = firmware_fx();
+    let ctx = &f.app.ctx;
+    f.backend.script.lock().config_xml_error = Some("no export endpoint".into());
+    run_check(ctx).await;
+    let body = json!({"items": ["opnsense:firmware"], "confirmation": DISRUPTIVE_CONFIRMATION});
+    let (st, v) = call(&f, "POST", "/updates/apply", Some(body.clone())).await;
+    assert_eq!(st, 202, "{v}");
+    let op = wait_op(ctx, op_id(&v)).await;
+    let m = op.message.clone().unwrap_or_default();
+    assert_ne!(op.state, OperationState::Succeeded);
+    assert!(
+        m.contains("no export endpoint") && m.contains("snapshot_only"),
+        "{m}"
+    );
+    assert!(f.backend.script.lock().firmware_calls.is_empty());
+    // An unavailable export (no error, no document) is treated the same.
+    {
+        let mut s = f.backend.script.lock();
+        s.config_xml_error = None;
+        s.config_xml = None;
+    }
+    f.app.clock.advance_ms(2_000);
+    let (_, v) = call(&f, "POST", "/updates/apply", Some(body.clone())).await;
+    let op = wait_op(ctx, op_id(&v)).await;
+    assert!(
+        op.message
+            .unwrap_or_default()
+            .contains("no guest config.xml export")
+    );
+    // The operator accepts the snapshot alone.
+    f.app.clock.advance_ms(2_000);
+    snapshot_answers(&f, &target, true);
+    let (st, v) = call(&f, "POST", "/updates/apply?snapshot_only=true", Some(body)).await;
+    assert_eq!(st, 202, "{v}");
+    let op = wait_op(ctx, op_id(&v)).await;
+    assert_eq!(
+        op.state,
+        OperationState::Succeeded,
+        "{:?} {:?}",
+        op.message,
+        op.steps
+    );
+    assert_eq!(f.backend.script.lock().firmware_calls, vec![None]);
+    assert!(!target.guest_config_backup.exists());
+}
+
+const APT_LIST_QEMU: &str = "Listing... Done\n\
+qemu-system-x86/resolute-updates 1:10.1+ds-1ubuntu2 amd64 [upgradable from: 1:10.1+ds-1ubuntu1]\n\
+openssl/resolute-security 3.5.3-1ubuntu1.2 amd64 [upgradable from: 3.5.3-1ubuntu1.1]\n";
+const APT_SIM_QEMU: &str = "Reading package lists... Done\n\
+Inst qemu-system-x86 [1:10.1+ds-1ubuntu1] (1:10.1+ds-1ubuntu2 Ubuntu:26.04/resolute-updates [amd64])\n\
+Inst openssl [3.5.3-1ubuntu1.1] (3.5.3-1ubuntu1.2 Ubuntu:26.04/resolute-security [amd64])\n";
+
+#[tokio::test]
+async fn virtualization_packages_are_flagged() {
+    let f = fx();
+    let ctx = &f.app.ctx;
+    // A backend whose apt offers a QEMU update.
+    let fresh = Arc::new(FakeBackend::new());
+    {
+        let src = f.backend.script.lock();
+        let mut s = fresh.script.lock();
+        s.ubuntu = src.ubuntu.clone();
+        s.matrix = src.matrix.clone();
+        s.running = src.running.clone();
+        s.firmware = src.firmware.clone();
+    }
+    fresh.queue_apt(APT_LIST_QEMU, APT_SIM_QEMU);
+    ctx.areas.maintenance.set_backend(fresh);
+    run_check(ctx).await;
+    let (st, v) = call(&f, "GET", "/updates", None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(
+        v["virtualization"],
+        json!(["ubuntu:qemu-system-x86"]),
+        "{v}"
+    );
+    let ids: Vec<&str> = v["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"ubuntu:openssl"), "{ids:?}");
+}
+
+#[tokio::test]
+async fn automatic_rule_and_signature_status_is_recorded() {
+    let f = fx();
+    let ctx = &f.app.ctx;
+    f.backend.script.lock().components = vec![
+        crate::areas::maintenance::sources::ids_rules_report(Ok(true)),
+        crate::areas::maintenance::sources::av_signatures_report(Err("guest down".into())),
+        crate::areas::maintenance::sources::release_report("20261201T000000Z-aaaa".into(), None),
+    ];
+    let s = run_check(ctx).await;
+    assert!(
+        s.failed.iter().any(|e| e.contains("clamav-signatures")),
+        "{s:?}"
+    );
+    let inv = ctx.areas.maintenance.persisted(ctx).inventory;
+    let ids = inv
+        .iter()
+        .find(|e| e.component == "ids-rules")
+        .expect("ids");
+    assert!(
+        ids.installed
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("automatic")
+    );
+    let av = inv
+        .iter()
+        .find(|e| e.component == "clamav-signatures")
+        .expect("av");
+    assert!(
+        matches!(av.status, CheckStatus::CheckFailed { .. }),
+        "{av:?}"
+    );
+    let rel = inv
+        .iter()
+        .find(|e| e.component == "vopnsense")
+        .expect("release");
+    assert_eq!(rel.installed.as_deref(), Some("20261201T000000Z-aaaa"));
 }

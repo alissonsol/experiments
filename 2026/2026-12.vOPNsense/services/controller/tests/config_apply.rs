@@ -45,27 +45,61 @@ async fn first_apply_runs_the_pipeline_in_dependency_order() {
         h.ports.calls(),
         ["host-topology", "guest-config", "guest-reload", "put-alias", "put-alias", "guest-health"]
     );
-    let rec = h.ports.rec.lock();
-    let sections = &rec.applies[0];
-    assert!(sections.reloads.is_empty(), "sections are written without reloads");
-    assert!(sections.sections.iter().any(|s| s.xpath.starts_with("interfaces")), "{:?}", sections.sections.iter().map(|s| &s.xpath).collect::<Vec<_>>());
-    assert!(!rec.applies[1].reloads.is_empty());
-    assert!(rec.applies[1].sections.is_empty());
-    assert_eq!(rec.aliases[0].name, "vop_enrolled4");
-    assert!(rec.aliases.iter().all(|a| a.entries.is_empty() && a.persist));
-    drop(rec);
+    {
+        let rec = h.ports.rec.lock();
+        let sections = &rec.applies[0];
+        assert!(sections.reloads.is_empty(), "sections are written without reloads");
+        assert!(sections.sections.iter().any(|s| s.xpath.starts_with("interfaces")), "{:?}", sections.sections.iter().map(|s| &s.xpath).collect::<Vec<_>>());
+        assert!(!rec.applies[1].reloads.is_empty());
+        assert!(rec.applies[1].sections.is_empty());
+        assert_eq!(rec.aliases[0].name, "vop_enrolled4");
+        assert!(rec.aliases.iter().all(|a| a.entries.is_empty() && a.persist));
+    }
     let stored = records::current(&h.ctx().db).expect("db").expect("record");
     assert_eq!(stored.revision, rev);
     assert_eq!(records::applied_revision(&h.ctx().db).expect("db"), Some(rev));
     assert!(records::of_revision(&h.ctx().db, rev).expect("db").is_some());
 
-    // Re-applying the same configuration skips the unchanged steps.
+    // A DNS-only change re-delivers the sections but reloads only the DNS
+    // and DHCP services; the host topology, the interfaces and the filter
+    // are left alone.
     h.ports.reset();
-    let mut same = valid_config();
-    same.dns.local_domain = "d9-9-9-9.example".into();
-    let (_, op2) = h.apply(same).await;
+    let mut dns = valid_config();
+    dns.dns.local_domain = "d9-9-9-9.example".into();
+    let (_, op2) = h.apply(dns).await;
     assert_eq!(op2.state, OperationState::Succeeded, "{op2:?}");
     assert!(!h.ports.calls().contains(&"host-topology".to_owned()), "{:?}", h.ports.calls());
+    {
+        let rec = h.ports.rec.lock();
+        let reloads: Vec<String> = rec.applies.iter().flat_map(|a| a.reloads.iter().map(|r| r.command_line().trim_start_matches("configctl ").to_owned())).collect();
+        assert!(reloads.iter().any(|r| r.starts_with("unbound")), "{reloads:?}");
+        assert!(!reloads.iter().any(|r| r.starts_with("interface") || r.starts_with("filter")), "{reloads:?}");
+    }
+    let skipped = |op: &vop_domain::operation::Operation, name: &str| {
+        op.steps
+            .iter()
+            .find(|s| s.name == name)
+            .is_some_and(|s| s.state == vop_domain::operation::StepState::Skipped)
+    };
+    assert!(skipped(&op2, "guest-files"), "{op2:?}");
+
+    // Re-delivering the unchanged revision (an IDS policy push with no
+    // policy change) writes nothing and reloads nothing.
+    h.ports.reset();
+    let id = vopnsensed::areas::config_security::handlers::submit_policy_push(
+        h.ctx(),
+        None,
+        vopnsensed::ops::Origin::System,
+        "unchanged",
+    )
+    .await
+    .expect("push");
+    let op3 = h.ctx().ops.wait(id).await.expect("op");
+    assert_eq!(op3.state, OperationState::Succeeded, "{op3:?}");
+    for step in ["guest-config", "guest-files", "service-reloads"] {
+        assert!(skipped(&op3, step), "{step}: {op3:?}");
+    }
+    assert_eq!(h.ports.calls(), ["guest-health"], "only the verification reads the guest");
 }
 
 #[tokio::test]
@@ -158,7 +192,7 @@ async fn secrets_are_stored_never_exported_in_clear_and_protected_exports_need_a
         "the guest receives the PPPoE password"
     );
     for format in ["toml", "json"] {
-        let e = h.call("GET", &format!("/config/export?format={format}"), None).await;
+        let e = h.call("GET", &format!("/config/export?secrets=false&format={format}"), None).await;
         assert_eq!(e.status, 200);
         assert!(!e.text.contains("isp-password-123"), "{format} export leaks the secret");
         assert!(e.text.contains("pppoe-wan"), "the reference stays");

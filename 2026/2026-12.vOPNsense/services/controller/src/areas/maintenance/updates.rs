@@ -13,7 +13,9 @@
 //!   current combination is kept, UPD-003; disruptive items need the typed
 //!   confirmation), records the operator approval and runs the plan:
 //!   compatibility re-check, pre-update backup, guest `config.xml` backup
-//!   and system-disk snapshot, Ubuntu packages (release guard re-run,
+//!   and system-disk snapshot (an unavailable `config.xml` export stops
+//!   the update unless the operator passed `?snapshot_only=true`), Ubuntu
+//!   packages (release guard re-run,
 //!   verified afterwards), guest firmware, guest bundle, release, snapshot
 //!   commit. A failure undoes the snapshot (revert) so the previous guest
 //!   state returns; host packages cannot be rolled back and are reported
@@ -21,7 +23,7 @@
 
 use super::backend::{AdvisoryCheck, ComponentReport};
 use super::{fn_step, step_err, step_fn};
-use crate::api::extract::{Json, Operator};
+use crate::api::extract::{Json, Operator, Query};
 use crate::app::{AppContext, AppState};
 use crate::approvals::ApprovalSubject;
 use crate::error::{ApiFailure, ApiResult};
@@ -51,8 +53,8 @@ use vop_maintenance::updates::discovery::{
     SourceOutcome, apt_list_command, apt_simulate_command, assemble_report, discover_ubuntu,
 };
 use vop_maintenance::updates::{
-    ApplyError, ApplyPlan, UpdateKind, component_item, firmware_items, validate_apply,
-    verify_ubuntu_applied,
+    ApplyError, ApplyPlan, UpdateKind, classify_ubuntu_package, component_item, firmware_items,
+    validate_apply, verify_ubuntu_applied,
 };
 use vop_maintenance::versions::{CompatPolicy, Observation, inventory_entry};
 
@@ -400,6 +402,9 @@ pub fn submit_check(
 /// Background schedule: a check at start, then whenever due.
 pub async fn schedule_loop(ctx: AppState) {
     loop {
+        if ctx.shutdown.is_cancelled() {
+            return;
+        }
         let now = ctx.clock.now();
         let wait = ctx
             .areas
@@ -430,13 +435,47 @@ pub async fn schedule_loop(ctx: AppState) {
     }
 }
 
+/// `GET /updates` body: the contract report plus the item ids that are
+/// virtualization components (flagged on the Updates page, design 22).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UpdatesView {
+    /// Contract fields.
+    #[serde(flatten)]
+    pub report: UpdatesReport,
+    /// Ubuntu items that update the virtualization stack (QEMU, libvirt,
+    /// OVMF); they take effect after a VM restart.
+    pub virtualization: Vec<String>,
+}
+
+/// Item ids of `report` that are virtualization packages.
+pub fn virtualization_items(report: &UpdatesReport) -> Vec<String> {
+    report
+        .items
+        .iter()
+        .filter_map(|i| {
+            let name = i.id.strip_prefix("ubuntu:")?;
+            classify_ubuntu_package(name)
+                .virtualization
+                .then(|| i.id.clone())
+        })
+        .collect()
+}
+
 /// `GET /updates`.
-pub async fn get_updates(State(ctx): State<AppState>) -> ApiResult<axum::Json<UpdatesReport>> {
-    let report = ctx.areas.maintenance.persisted(&ctx).report;
-    Ok(axum::Json(report.unwrap_or(UpdatesReport {
-        checked_at: None,
-        items: Vec::new(),
-    })))
+pub async fn get_updates(State(ctx): State<AppState>) -> ApiResult<axum::Json<UpdatesView>> {
+    let report = ctx
+        .areas
+        .maintenance
+        .persisted(&ctx)
+        .report
+        .unwrap_or(UpdatesReport {
+            checked_at: None,
+            items: Vec::new(),
+        });
+    Ok(axum::Json(UpdatesView {
+        virtualization: virtualization_items(&report),
+        report,
+    }))
 }
 
 /// `POST /updates/check`.
@@ -457,10 +496,17 @@ fn apply_error(e: &ApplyError) -> ApiFailure {
     match e {
         ApplyError::Incompatible(_) => ApiFailure::new(ApiErrorCode::Conflict, e.to_string()),
         ApplyError::ConfirmationRequired => issue("confirmation"),
-        ApplyError::Empty | ApplyError::UnknownItem(_) | ApplyError::Automatic(_) => {
-            issue("items")
-        }
+        ApplyError::Empty | ApplyError::UnknownItem(_) | ApplyError::Automatic(_) => issue("items"),
     }
+}
+
+/// `POST /updates/apply` query (non-contract extension).
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+pub struct ApplyQuery {
+    /// Proceed with a guest firmware update when the guest `config.xml`
+    /// cannot be exported, relying on the system-disk snapshot only.
+    #[serde(default)]
+    pub snapshot_only: bool,
 }
 
 /// `POST /updates/apply`: validates the selection, records the operator
@@ -468,6 +514,7 @@ fn apply_error(e: &ApplyError) -> ApiFailure {
 pub async fn post_apply(
     State(ctx): State<AppState>,
     op: Operator,
+    Query(q): Query<ApplyQuery>,
     Json(req): Json<ApplyUpdates>,
 ) -> ApiResult<Response> {
     let data = ctx.areas.maintenance.persisted(&ctx);
@@ -492,13 +539,16 @@ pub async fn post_apply(
     );
     let subject = ApprovalSubject::Other {
         kind: ApprovalKind::Update,
-        value: serde_json::to_value(&plan).map_err(crate::error::internal)?,
+        value: serde_json::json!({
+            "plan": serde_json::to_value(&plan).map_err(crate::error::internal)?,
+            "snapshot_only": q.snapshot_only,
+        }),
     };
     ctx.approvals
         .authorize_action(&op.actor, ApprovalKind::Update, &subject, &summary)?;
     let id = ctx.ops.submit(
         OpSpec::new("updates.apply", ResourceDomain::Updates)
-            .steps(apply_steps(&ctx, &plan, &op.actor))
+            .steps(apply_steps(&ctx, &plan, &op.actor, q.snapshot_only))
             .by(Some(op.actor), op.origin)
             .not_cancellable()
             .on_finish({
@@ -523,6 +573,7 @@ pub fn apply_steps(
     ctx: &AppState,
     plan: &ApplyPlan,
     actor: &Actor,
+    snapshot_only: bool,
 ) -> Vec<Box<dyn crate::ops::OpStep>> {
     let mut steps: Vec<Box<dyn crate::ops::OpStep>> = Vec::new();
     let noop = step_fn(|_| async { Ok(()) });
@@ -560,7 +611,7 @@ pub fn apply_steps(
     }
     let slot: SnapshotSlot = Arc::new(Mutex::new(None));
     if plan.guest_snapshot_first {
-        steps.push(Box::new(snapshot_step(ctx, slot.clone())));
+        steps.push(Box::new(snapshot_step(ctx, slot.clone(), snapshot_only)));
     }
     if !plan.ubuntu_packages.is_empty() {
         let (c, p, a) = (ctx.clone(), plan.clone(), actor.clone());
@@ -649,7 +700,7 @@ fn recheck_compatibility(ctx: &AppContext, plan: &ApplyPlan) -> Result<(), StepE
     Ok(())
 }
 
-fn snapshot_step(ctx: &AppState, slot: SnapshotSlot) -> crate::ops::FnStep {
+fn snapshot_step(ctx: &AppState, slot: SnapshotSlot, snapshot_only: bool) -> crate::ops::FnStep {
     let (c, s) = (ctx.clone(), slot.clone());
     let (cu, su) = (ctx.clone(), slot);
     fn_step("Guest config.xml backup and VM snapshot", move |cx| {
@@ -659,18 +710,35 @@ fn snapshot_step(ctx: &AppState, slot: SnapshotSlot) -> crate::ops::FnStep {
             let target = backend.snapshot_target(&c).ok_or_else(|| {
                 StepError::new("the VM system disk is unknown; no snapshot can be taken")
             })?;
-            match backend.guest_config_xml(&c).await {
+            let failure = match backend.guest_config_xml(&c).await {
                 Ok(Some(xml)) => {
                     if let Some(parent) = target.guest_config_backup.parent() {
                         std::fs::create_dir_all(parent).map_err(step_err)?;
                     }
-                    vop_storage::atomic::atomic_write_mode(&target.guest_config_backup, &xml, 0o600)
-                        .map_err(step_err)?;
+                    vop_storage::atomic::atomic_write_mode(
+                        &target.guest_config_backup,
+                        &xml,
+                        0o600,
+                    )
+                    .map_err(step_err)?;
+                    None
                 }
-                Ok(None) => cx.report("no guest config.xml export; the disk snapshot preserves it"),
-                Err(e) => return Err(StepError::new(format!("guest config.xml backup failed: {e}"))),
+                Ok(None) => Some("no guest config.xml export is available".to_owned()),
+                Err(e) => Some(format!("the guest config.xml export failed: {e}")),
+            };
+            if let Some(why) = failure {
+                if !snapshot_only {
+                    return Err(StepError::new(format!(
+                        "{why}; nothing was changed. Apply again with snapshot_only=true to rely \
+                         on the system-disk snapshot alone"
+                    )));
+                }
+                cx.report(format!(
+                    "{why}; relying on the system-disk snapshot as approved"
+                ));
             }
-            let plan = snapshot::plan_firmware_snapshot(&target, c.clock.now()).map_err(step_err)?;
+            let plan =
+                snapshot::plan_firmware_snapshot(&target, c.clock.now()).map_err(step_err)?;
             snapshot::execute(&*backend.runner(), &plan.create)
                 .await
                 .map_err(|(_, e)| step_err(e))?;

@@ -97,14 +97,19 @@ pub trait MaintenanceBackend: Send + Sync + std::fmt::Debug {
     /// The host's Ubuntu release (pins apt to the running release).
     fn ubuntu_release(&self) -> Result<UbuntuRelease, String>;
     /// The qualification matrix and the record of the running combination.
-    fn qualification(&self, ctx: &AppContext)
-    -> (Vec<QualificationRecord>, Option<QualificationRecord>);
+    fn qualification(
+        &self,
+        ctx: &AppContext,
+    ) -> (Vec<QualificationRecord>, Option<QualificationRecord>);
     /// `GET /api/core/firmware/status` of the guest.
     async fn firmware_status(&self, ctx: &AppContext) -> Result<FirmwareStatus, String>;
     /// Runs the guest firmware update (in-series, or the major upgrade to
     /// `major`) and waits for completion; returns the installed version.
-    async fn firmware_update(&self, ctx: &AppContext, major: Option<String>)
-    -> Result<String, String>;
+    async fn firmware_update(
+        &self,
+        ctx: &AppContext,
+        major: Option<String>,
+    ) -> Result<String, String>;
     /// Installs the guest bundle of this release.
     async fn install_guest_bundle(&self, ctx: &AppContext) -> Result<(), String>;
     /// Versions reported by the guest agent.
@@ -112,18 +117,28 @@ pub trait MaintenanceBackend: Send + Sync + std::fmt::Debug {
     /// Rules, signatures, guest bundle and release versions.
     async fn components(&self, ctx: &AppContext) -> Vec<ComponentReport>;
     /// Checks the advisory sources for the deployed components.
-    async fn advisories(&self, ctx: &AppContext, components: &[(String, String)])
-    -> Vec<AdvisoryCheck>;
+    async fn advisories(
+        &self,
+        ctx: &AppContext,
+        components: &[(String, String)],
+    ) -> Vec<AdvisoryCheck>;
     /// The guest `config.xml` (`Ok(None)`: no guest export available).
     async fn guest_config_xml(&self, ctx: &AppContext) -> Result<Option<Vec<u8>>, String>;
     /// The VM system disk to snapshot before a guest firmware update.
     fn snapshot_target(&self, ctx: &AppContext) -> Option<SnapshotTarget>;
     /// The secret store (`Ok(None)`: none exists yet).
     fn secret_store(&self, ctx: &AppContext) -> Result<Option<SecretStore>, String>;
+    /// The sealed secret store file (copied before a restore replaces
+    /// secrets, so the restore can be undone).
+    fn secret_store_file(&self, ctx: &AppContext) -> Option<PathBuf>;
     /// Imports restored secrets (replacing existing ids); returns their count.
     fn import_secrets(&self, ctx: &AppContext, entries: SecretMap) -> Result<usize, String>;
     /// The active inspection CA, if any.
     fn inspection_ca(&self, ctx: &AppContext) -> Result<Option<InspectionCa>, String>;
+    /// Whether [`MaintenanceBackend::install_ca`] can install a restored
+    /// CA on this installation (checked before a CA identity change is
+    /// offered for approval).
+    fn ca_install_supported(&self) -> bool;
     /// Installs a restored inspection CA (CERT-005; approved beforehand).
     fn install_ca(&self, ctx: &AppContext, cert_pem: &[u8], key_pem: &[u8]) -> Result<(), String>;
     /// Log files for the diagnostics bundle (`logs/<path>`).
@@ -201,11 +216,17 @@ impl MaintenanceBackend for UnavailableBackend {
     fn secret_store(&self, _ctx: &AppContext) -> Result<Option<SecretStore>, String> {
         Ok(None)
     }
+    fn secret_store_file(&self, _ctx: &AppContext) -> Option<PathBuf> {
+        None
+    }
     fn import_secrets(&self, _ctx: &AppContext, _entries: SecretMap) -> Result<usize, String> {
         Err(UNAVAILABLE.to_owned())
     }
     fn inspection_ca(&self, _ctx: &AppContext) -> Result<Option<InspectionCa>, String> {
         Ok(None)
+    }
+    fn ca_install_supported(&self) -> bool {
+        false
     }
     fn install_ca(&self, _ctx: &AppContext, _cert: &[u8], _key: &[u8]) -> Result<(), String> {
         Err(UNAVAILABLE.to_owned())
@@ -243,14 +264,22 @@ pub struct FakeScript {
     pub advisories: Vec<AdvisoryCheck>,
     /// Guest `config.xml`.
     pub config_xml: Option<Vec<u8>>,
+    /// Error of the guest `config.xml` export (wins over `config_xml`).
+    pub config_xml_error: Option<String>,
     /// Snapshot target.
     pub snapshot: Option<SnapshotTarget>,
     /// Secret store file (created with the master key on first use).
     pub secrets_path: Option<PathBuf>,
+    /// Error returned when the secret store is opened.
+    pub secret_store_error: Option<String>,
     /// Inspection CA.
     pub ca: Option<InspectionCa>,
     /// CAs installed by restores.
     pub installed_cas: Vec<Vec<u8>>,
+    /// The backend cannot install a restored CA.
+    pub ca_install_unsupported: bool,
+    /// Error returned by `install_ca`.
+    pub install_ca_error: Option<String>,
     /// Diagnostic logs.
     pub logs: Vec<BundleFile>,
     /// Console tail.
@@ -290,7 +319,14 @@ impl FakeBackend {
 
     /// Opens (or creates) the fake secret store.
     fn open_store(&self) -> Result<Option<SecretStore>, String> {
-        let Some(path) = self.script.lock().secrets_path.clone() else {
+        let (path, error) = {
+            let s = self.script.lock();
+            (s.secrets_path.clone(), s.secret_store_error.clone())
+        };
+        if let Some(e) = error {
+            return Err(e);
+        }
+        let Some(path) = path else {
             return Ok(None);
         };
         let r = if path.exists() {
@@ -303,10 +339,15 @@ impl FakeBackend {
 
     /// Stores a secret in the fake secret store.
     pub fn put_secret(&self, id: &str, value: &str) -> Result<(), String> {
+        self.put_secret_bytes(id, value.as_bytes())
+    }
+
+    /// Stores a binary secret in the fake secret store.
+    pub fn put_secret_bytes(&self, id: &str, value: &[u8]) -> Result<(), String> {
         let mut store = self
             .open_store()?
             .ok_or_else(|| "no secret store path scripted".to_owned())?;
-        store.put(id, value.as_bytes()).map_err(|e| e.to_string())
+        store.put(id, value).map_err(|e| e.to_string())
     }
 
     /// Reads a secret from the fake secret store.
@@ -377,13 +418,20 @@ impl MaintenanceBackend for FakeBackend {
         self.script.lock().advisories.clone()
     }
     async fn guest_config_xml(&self, _ctx: &AppContext) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.script.lock().config_xml.clone())
+        let s = self.script.lock();
+        match &s.config_xml_error {
+            Some(e) => Err(e.clone()),
+            None => Ok(s.config_xml.clone()),
+        }
     }
     fn snapshot_target(&self, _ctx: &AppContext) -> Option<SnapshotTarget> {
         self.script.lock().snapshot.clone()
     }
     fn secret_store(&self, _ctx: &AppContext) -> Result<Option<SecretStore>, String> {
         self.open_store()
+    }
+    fn secret_store_file(&self, _ctx: &AppContext) -> Option<PathBuf> {
+        self.script.lock().secrets_path.clone()
     }
     fn import_secrets(&self, _ctx: &AppContext, entries: SecretMap) -> Result<usize, String> {
         let mut store = self
@@ -397,8 +445,14 @@ impl MaintenanceBackend for FakeBackend {
     fn inspection_ca(&self, _ctx: &AppContext) -> Result<Option<InspectionCa>, String> {
         Ok(self.script.lock().ca.clone())
     }
+    fn ca_install_supported(&self) -> bool {
+        !self.script.lock().ca_install_unsupported
+    }
     fn install_ca(&self, _ctx: &AppContext, cert: &[u8], key: &[u8]) -> Result<(), String> {
         let mut s = self.script.lock();
+        if let Some(e) = s.install_ca_error.clone() {
+            return Err(e);
+        }
         s.installed_cas.push(cert.to_vec());
         s.ca = Some(InspectionCa {
             cert_pem: cert.to_vec(),

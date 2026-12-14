@@ -23,6 +23,13 @@
 //! tombstones for interfaces the new revision added), so a failure rolls
 //! back to the previous revision (NET-010, UPD-004). Steps whose target
 //! equals what is already applied are skipped (idempotency).
+//!
+//! The record of the applied revision keeps a digest per section and per
+//! file: only changed files are written and only the reloads the changed
+//! sections need run ([`render::select_reloads`]); the planned impact is
+//! derived from those reloads ([`reload_impact`]): reconfiguring the WAN or
+//! LAN interface interrupts forwarding and needs the typed confirmation,
+//! a Suricata restart in IPS mode briefly interrupts it.
 
 use super::ports::ApplyPorts;
 use super::records::{self, RenderRecord};
@@ -37,7 +44,10 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 use vop_contracts::api::{ConfigDiff, ImpactKind, PlanStep};
 use vop_contracts::errors::{ApiError, ApiErrorCode};
-use vop_contracts::guest::{ConfigApplyResult, GuestFileWriteRequest, GuestServiceName};
+use std::collections::BTreeMap;
+use vop_contracts::guest::{ConfigApply, ConfigApplyResult, ConfigctlAction, GuestFileTarget, GuestFileWriteRequest, GuestServiceName};
+use vop_domain::config::IdsMode;
+use vop_opnsense::InterfaceMap;
 use vop_domain::UtcTimestamp;
 use vop_domain::config::{DesiredConfig, WanMode};
 use vop_domain::ids::{Actor, RevisionId};
@@ -94,6 +104,12 @@ pub fn stages(diff: &[ConfigDiff]) -> Stages {
                 s.guest_impact = max_impact(s.guest_impact, ImpactKind::BriefInterruption);
             }
             "resources" => s.vm = true,
+            // Switching between IDS and IPS restarts Suricata inline on
+            // the forwarding path (design 14.1).
+            "ids" if d.path == "ids.mode" => {
+                s.guest = true;
+                s.guest_impact = max_impact(s.guest_impact, ImpactKind::BriefInterruption);
+            }
             "dns" | "firewall" | "ids" | "proxy" | "exclusions" | "enrollment" | "enroll_page" | "cache" | "av" => {
                 s.guest = true;
                 s.guest_impact = max_impact(s.guest_impact, ImpactKind::Reload);
@@ -114,8 +130,56 @@ fn plan_step(name: &str, description: String, impact: ImpactKind, ms: Option<u32
     }
 }
 
+/// Traffic impact of running `reloads` (`map`: interface keys of the
+/// rendering; `mode`: IDS mode of the target).
+pub fn reload_impact(reloads: &[ConfigctlAction], map: &InterfaceMap, mode: IdsMode) -> ImpactKind {
+    reloads
+        .iter()
+        .map(|a| match (a.service.as_str(), a.action.as_str()) {
+            ("interface", "reconfigure") => {
+                if a.args.first().is_some_and(|k| *k == map.wan.key || *k == map.lan.key) {
+                    ImpactKind::ForwardingInterruption
+                } else {
+                    ImpactKind::BriefInterruption
+                }
+            }
+            ("interface", _) => ImpactKind::BriefInterruption,
+            ("ids", _) if mode == IdsMode::Ips => ImpactKind::BriefInterruption,
+            _ => ImpactKind::Reload,
+        })
+        .max()
+        .unwrap_or(ImpactKind::None)
+}
+
+fn interruption_ms(impact: ImpactKind) -> Option<u32> {
+    match impact {
+        ImpactKind::None | ImpactKind::Reload => None,
+        ImpactKind::BriefInterruption => Some(3_000),
+        _ => Some(10_000),
+    }
+}
+
+/// The reloads of a delivery, rendered for the plan.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlannedReloads {
+    /// `configctl` command lines, in order.
+    pub commands: Vec<String>,
+    /// Their impact.
+    pub impact: Option<ImpactKind>,
+}
+
+impl PlannedReloads {
+    /// Plan facts of `reloads`.
+    pub fn of(reloads: &[ConfigctlAction], map: &InterfaceMap, mode: IdsMode) -> Self {
+        PlannedReloads {
+            commands: reloads.iter().map(ConfigctlAction::command_line).collect(),
+            impact: Some(reload_impact(reloads, map, mode)),
+        }
+    }
+}
+
 /// Planned steps for `stages` (CFG-001: impact shown before apply).
-pub fn plan_steps(s: Stages, diff_len: usize, notes: &[String]) -> Vec<PlanStep> {
+pub fn plan_steps(s: Stages, diff_len: usize, notes: &[String], reloads: &PlannedReloads) -> Vec<PlanStep> {
     let mut out = Vec::new();
     if s.host {
         out.push(plan_step(
@@ -136,12 +200,9 @@ pub fn plan_steps(s: Stages, diff_len: usize, notes: &[String]) -> Vec<PlanStep>
         ));
     }
     if s.guest {
-        let impact = s.guest_impact.unwrap_or(ImpactKind::Reload);
-        let ms = match impact {
-            ImpactKind::None | ImpactKind::Reload => None,
-            ImpactKind::BriefInterruption => Some(3_000),
-            _ => Some(10_000),
-        };
+        let reload_impact = reloads.impact.unwrap_or(ImpactKind::Reload);
+        let impact = s.guest_impact.map_or(reload_impact, |g| g.max(reload_impact));
+        let ms = interruption_ms(impact);
         let mut desc = "write the vOPNsense-owned config.xml sections and firewall rules".to_owned();
         for n in notes {
             desc.push_str("; ");
@@ -155,7 +216,14 @@ pub fn plan_steps(s: Stages, diff_len: usize, notes: &[String]) -> Vec<PlanStep>
             None,
             false,
         ));
-        out.push(plan_step("service-reloads", "reload the changed guest services".into(), impact, ms, false));
+        let (desc, r_impact) = if reloads.impact.is_some() && reloads.commands.is_empty() {
+            ("no guest service needs a reload".to_owned(), ImpactKind::None)
+        } else if reloads.commands.is_empty() {
+            ("reload the changed guest services".to_owned(), impact)
+        } else {
+            (format!("run {}", reloads.commands.join(", ")), reload_impact)
+        };
+        out.push(plan_step("service-reloads", desc, r_impact, interruption_ms(r_impact), false));
         out.push(plan_step(
             "enrollment-aliases",
             "refresh the enrolled-client tables".into(),
@@ -239,6 +307,8 @@ pub async fn gather_facts(
         host_nics: ports.host_nics(cfg).ok(),
         cache_dir_mb: ext.cache_dir_mb,
         ids: area.ids_snapshot(&ctx.db)?,
+        hyperscan: ext.hyperscan,
+        delegated_v6: ext.delegated_v6,
         now: ctx.clock.now(),
     })
 }
@@ -249,6 +319,7 @@ impl ApplyPipeline for VopPipeline {
         let ctx = self.ctx()?;
         let s = stages(input.diff);
         let mut notes = Vec::new();
+        let mut reloads = PlannedReloads::default();
         if s.guest {
             let area = &ctx.areas.config_security;
             let ports = area.ports();
@@ -265,9 +336,11 @@ impl ApplyPipeline for VopPipeline {
             if let Some(rec) = &current {
                 r.sections_apply(Some(&rec.extra)).map_err(|e| render_error(&e))?;
             }
+            let run = r.reloads_since(current.as_ref().map(|c| &c.section_digests));
+            reloads = PlannedReloads::of(&run, &r.map, input.proposed.ids.mode);
             notes = r.notes;
         }
-        Ok(plan_steps(s, input.diff.len(), &notes))
+        Ok(plan_steps(s, input.diff.len(), &notes, &reloads))
     }
 
     async fn steps(&self, input: &ApplyInput) -> Result<Vec<Box<dyn OpStep>>, ApiError> {
@@ -284,25 +357,32 @@ impl ApplyPipeline for VopPipeline {
         } else {
             None
         };
-        let previous = match (&input.previous, &target) {
+        let (previous, previous_error) = match (&input.previous, &target) {
             (Some((rev, cfg)), Some(t)) => {
                 let prev_record = records::of_revision(&ctx.db, *rev)?.or_else(|| applied_record.clone());
                 let pfacts = gather_facts(&ctx, area, ports.as_ref(), cfg, &SecretInputs::new()).await?;
-                render::render(*rev, cfg, &pfacts, prev_record.as_ref().map(|r| &r.map), Some(&t.map)).ok()
+                match render::render(*rev, cfg, &pfacts, prev_record.as_ref().map(|r| &r.map), Some(&t.map)) {
+                    Ok(p) => (Some(p), None),
+                    Err(e) => (None, Some(format!("previous revision {rev} cannot be rendered: {e}"))),
+                }
             }
-            _ => None,
+            _ => (None, None),
         };
-        let run = Arc::new(Run {
-            ports,
-            db: ctx.db.clone(),
-            clock: ctx.clock.clone(),
-            actor: input.actor.clone(),
-            target_cfg: input.target.clone(),
-            previous_cfg: input.previous.as_ref().map(|(_, c)| c.clone()),
-            applied_record,
-            target,
-            previous,
-        });
+        let run = Arc::new(Run::new(
+            RunInput {
+                ports,
+                db: ctx.db.clone(),
+                clock: ctx.clock.clone(),
+                actor: Some(input.actor.clone()),
+                target_cfg: input.target.clone(),
+                previous_cfg: input.previous.as_ref().map(|(_, c)| c.clone()),
+                applied_record,
+                target,
+                previous,
+                previous_error,
+            },
+            Scope::All,
+        ));
         if !input.secrets.is_empty() {
             steps.push(Box::new(StoreSecrets {
                 run: run.clone(),
@@ -330,11 +410,13 @@ impl ApplyPipeline for VopPipeline {
     }
 }
 
-/// Steps that re-deliver the applied revision with the current IDS
-/// policy, exceptions and external facts (after an IDS review, a mode
-/// independent policy change or an exception change). Empty when no
-/// revision was applied yet: the next apply carries the policy.
-pub async fn refresh_steps(ctx: &AppContext, actor: &Actor) -> Result<Vec<Box<dyn OpStep>>, ApiError> {
+/// Steps that re-deliver the IDS part of the applied revision (the
+/// `OPNsense/IDS` section and the IDS files) with the current inventory,
+/// policy and exceptions (after a rule update, an IDS review or an
+/// exception change), followed by `ids restart` only when the section
+/// changed. Empty when no revision was applied yet: the next apply
+/// carries the policy.
+pub async fn refresh_steps(ctx: &AppContext, actor: Option<&Actor>) -> Result<Vec<Box<dyn OpStep>>, ApiError> {
     let Some((rev, cfg, _)) = ctx.config_txn.applied()? else {
         return Ok(Vec::new());
     };
@@ -344,17 +426,21 @@ pub async fn refresh_steps(ctx: &AppContext, actor: &Actor) -> Result<Vec<Box<dy
     let facts = gather_facts(ctx, area, ports.as_ref(), &cfg, &SecretInputs::new()).await?;
     let base = applied_record.as_ref().map(|r| &r.map);
     let target = render::render(rev, &cfg, &facts, base, base).map_err(|e| render_error(&e))?;
-    let run = Arc::new(Run {
-        ports,
-        db: ctx.db.clone(),
-        clock: ctx.clock.clone(),
-        actor: actor.clone(),
-        target_cfg: cfg,
-        previous_cfg: None,
-        applied_record,
-        target: Some(target),
-        previous: None,
-    });
+    let run = Arc::new(Run::new(
+        RunInput {
+            ports,
+            db: ctx.db.clone(),
+            clock: ctx.clock.clone(),
+            actor: actor.cloned(),
+            target_cfg: cfg,
+            previous_cfg: None,
+            applied_record,
+            target: Some(target),
+            previous: None,
+            previous_error: Some("an IDS policy push has no previous IDS policy to restore".to_owned()),
+        },
+        Scope::Ids,
+    ));
     Ok(vec![
         Box::new(GuestConfig { run: run.clone() }),
         Box::new(GuestFiles { run: run.clone() }),
@@ -364,28 +450,162 @@ pub async fn refresh_steps(ctx: &AppContext, actor: &Actor) -> Result<Vec<Box<dy
     ])
 }
 
-/// Shared state of one apply operation.
-struct Run {
+/// What a run delivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Every section and file of the revision.
+    All,
+    /// The `OPNsense/IDS` section and the IDS files only.
+    Ids,
+}
+
+impl Scope {
+    fn section(self, xpath: &str) -> bool {
+        self == Scope::All || xpath == render::IDS_XPATH
+    }
+
+    fn file(self, target: &str) -> bool {
+        self == Scope::All || render::IDS_FILE_TARGETS.iter().any(|t| t.as_str() == target)
+    }
+}
+
+fn scoped(m: &BTreeMap<String, String>, keep: impl Fn(&str) -> bool) -> BTreeMap<String, String> {
+    m.iter().filter(|(k, _)| keep(k)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// Inputs of a [`Run`].
+struct RunInput {
     ports: Arc<dyn ApplyPorts>,
     db: Db,
     clock: Arc<dyn crate::clock::Clock>,
-    actor: Actor,
+    actor: Option<Actor>,
     target_cfg: DesiredConfig,
     previous_cfg: Option<DesiredConfig>,
     applied_record: Option<RenderRecord>,
     target: Option<Rendered>,
     previous: Option<Rendered>,
+    previous_error: Option<String>,
+}
+
+/// Shared state of one apply operation.
+struct Run {
+    ports: Arc<dyn ApplyPorts>,
+    db: Db,
+    clock: Arc<dyn crate::clock::Clock>,
+    actor: Option<Actor>,
+    target_cfg: DesiredConfig,
+    previous_cfg: Option<DesiredConfig>,
+    applied_record: Option<RenderRecord>,
+    target: Option<Rendered>,
+    previous: Option<Rendered>,
+    /// Why the previous revision cannot be re-delivered (rollback detail).
+    previous_error: Option<String>,
+    scope: Scope,
+    /// Delivered sections that differ from the applied record.
+    sections_changed: BTreeSet<String>,
+    /// Delivered files that differ from the applied record.
+    files_changed: BTreeSet<String>,
+    /// Reloads the changed sections need.
+    reloads: Vec<ConfigctlAction>,
 }
 
 impl Run {
+    fn new(i: RunInput, scope: Scope) -> Self {
+        let (sections_changed, files_changed, reloads) = match &i.target {
+            Some(t) => {
+                let rec = i.applied_record.as_ref();
+                let base_s = rec.map(|r| scoped(&r.section_digests, |k| scope.section(k)));
+                let target_s = scoped(&t.section_digests(), |k| scope.section(k));
+                let sections_changed = render::changed_keys(&target_s, base_s.as_ref());
+                let base_f = rec.map(|r| scoped(&r.file_digests, |k| scope.file(k)));
+                let target_f = scoped(&t.file_digests(), |k| scope.file(k));
+                let files_changed: BTreeSet<String> = render::changed_keys(&target_f, base_f.as_ref())
+                    .into_iter()
+                    .filter(|k| target_f.contains_key(k))
+                    .collect();
+                let reloads = render::select_reloads(&t.sections.reloads, &t.map, &sections_changed);
+                (sections_changed, files_changed, reloads)
+            }
+            None => Default::default(),
+        };
+        Run {
+            ports: i.ports,
+            db: i.db,
+            clock: i.clock,
+            actor: i.actor,
+            target_cfg: i.target_cfg,
+            previous_cfg: i.previous_cfg,
+            applied_record: i.applied_record,
+            target: i.target,
+            previous: i.previous,
+            previous_error: i.previous_error,
+            scope,
+            sections_changed,
+            files_changed,
+            reloads,
+        }
+    }
+
     fn target(&self) -> Result<&Rendered, StepError> {
         self.target
             .as_ref()
             .ok_or_else(|| StepError::new("internal: no rendering for this revision"))
     }
 
+    fn actor(&self) -> Result<&Actor, StepError> {
+        self.actor
+            .as_ref()
+            .ok_or_else(|| StepError::new("this change needs an operator"))
+    }
+
+    fn previous(&self) -> Result<&Rendered, StepError> {
+        self.previous.as_ref().ok_or_else(|| {
+            StepError::new(
+                self.previous_error
+                    .clone()
+                    .unwrap_or_else(|| "no previous revision to restore".to_owned()),
+            )
+        })
+    }
+
+    /// True when an undo can restore the previous revision or explain
+    /// why it cannot.
+    fn restorable(&self) -> bool {
+        self.previous.is_some() || self.previous_error.is_some()
+    }
+
     fn now(&self) -> UtcTimestamp {
         self.clock.now()
+    }
+
+    /// The record after this run: the target digests in scope, the
+    /// applied record's outside it.
+    fn record(&self) -> Result<RenderRecord, StepError> {
+        let t = self.target()?;
+        let rec = self.applied_record.as_ref();
+        let merge = |base: Option<&BTreeMap<String, String>>, target: BTreeMap<String, String>, keep: &dyn Fn(&str) -> bool| {
+            let mut out: BTreeMap<String, String> = match self.scope {
+                Scope::All => BTreeMap::new(),
+                Scope::Ids => base.map(|b| scoped(b, |k| !keep(k))).unwrap_or_default(),
+            };
+            out.extend(scoped(&target, keep));
+            out
+        };
+        let sections = merge(rec.map(|r| &r.section_digests), t.section_digests(), &|k| self.scope.section(k));
+        let files = merge(rec.map(|r| &r.file_digests), t.file_digests(), &|k| self.scope.file(k));
+        let extra = match (self.scope, rec) {
+            (Scope::Ids, Some(r)) => r.extra.clone(),
+            _ => t.sections.extra_fingerprint(),
+        };
+        Ok(RenderRecord {
+            revision: t.revision,
+            map: t.map.clone(),
+            extra,
+            sections_digest: render::digest_of_map(&sections),
+            files_digest: render::digest_of_map(&files),
+            section_digests: sections,
+            file_digests: files,
+        })
     }
 }
 
@@ -455,7 +675,7 @@ impl OpStep for HostTopology {
             .as_ref()
             .ok_or_else(|| StepError::new("the host NIC roles are not resolved; the host topology cannot be applied"))?;
         cx.report("applying the host bridge topology");
-        self.run.ports.apply_host_topology(&self.run.actor, spec).await.map_err(port_err)
+        self.run.ports.apply_host_topology(self.run.actor()?, spec).await.map_err(port_err)
     }
     fn undoable(&self) -> bool {
         self.run.previous.as_ref().is_some_and(|p| p.host_spec.is_some())
@@ -468,7 +688,7 @@ impl OpStep for HostTopology {
             .and_then(|p| p.host_spec.as_ref())
             .ok_or_else(|| StepError::new("no previous host topology"))?;
         cx.report("restoring the previous host bridge topology");
-        self.run.ports.apply_host_topology(&self.run.actor, spec).await.map_err(port_err)
+        self.run.ports.apply_host_topology(self.run.actor()?, spec).await.map_err(port_err)
     }
 }
 
@@ -485,7 +705,7 @@ impl OpStep for VmDefinition {
         cx.report("redefining the VM");
         self.run
             .ports
-            .define_vm(&self.run.actor, &self.run.target_cfg.resources)
+            .define_vm(self.run.actor()?, &self.run.target_cfg.resources)
             .await
             .map_err(port_err)
     }
@@ -498,12 +718,21 @@ impl OpStep for VmDefinition {
             .previous_cfg
             .as_ref()
             .ok_or_else(|| StepError::new("no previous VM definition"))?;
-        self.run.ports.define_vm(&self.run.actor, &prev.resources).await.map_err(port_err)
+        self.run.ports.define_vm(self.run.actor()?, &prev.resources).await.map_err(port_err)
     }
 }
 
 struct GuestConfig {
     run: Arc<Run>,
+}
+
+impl GuestConfig {
+    fn body(&self, rendered: &Rendered, applied: Option<&vop_opnsense::config_xml::ExtraFingerprint>) -> Result<ConfigApply, StepError> {
+        let mut body = rendered.sections_apply(applied).map_err(|e| StepError::new(e.to_string()))?;
+        let scope = self.run.scope;
+        body.sections.retain(|s| scope.section(&s.xpath));
+        Ok(body)
+    }
 }
 
 #[async_trait]
@@ -512,33 +741,33 @@ impl OpStep for GuestConfig {
         "guest-config".into()
     }
     async fn satisfied(&self, _cx: &StepCx) -> Result<bool, StepError> {
-        let t = self.run.target()?;
-        Ok(self
-            .run
-            .applied_record
-            .as_ref()
-            .is_some_and(|r| r.sections_digest == t.sections_digest()))
+        self.run.target()?;
+        Ok(self.run.applied_record.is_some() && self.run.sections_changed.is_empty())
     }
     async fn run(&self, cx: &StepCx) -> Result<(), StepError> {
         let t = self.run.target()?;
-        let body = t
-            .sections_apply(self.run.applied_record.as_ref().map(|r| &r.extra))
-            .map_err(|e| StepError::new(e.to_string()))?;
-        cx.report(format!("writing {} config.xml section(s)", body.sections.len()));
+        let body = self.body(t, self.run.applied_record.as_ref().map(|r| &r.extra))?;
+        cx.report(format!(
+            "writing {} config.xml section(s), {} changed",
+            body.sections.len(),
+            self.run.sections_changed.len()
+        ));
         let r = self.run.ports.guest_apply(&body).await.map_err(port_err)?;
         check_apply("config.xml apply", &r)
     }
     fn undoable(&self) -> bool {
-        self.run.previous.is_some()
+        self.run.restorable()
     }
     async fn undo(&self, cx: &StepCx) -> Result<(), StepError> {
-        let p = self
-            .run
-            .previous
-            .as_ref()
-            .ok_or_else(|| StepError::new("no previous revision to restore"))?;
-        let body = p.restore_apply().map_err(|e| StepError::new(e.to_string()))?;
-        cx.report(format!("restoring the config.xml sections of revision {}", p.revision));
+        let p = self.run.previous()?;
+        let mut body = p.restore_apply(self.run.target.as_ref()).map_err(|e| StepError::new(e.to_string()))?;
+        let scope = self.run.scope;
+        body.sections.retain(|s| scope.section(&s.xpath));
+        cx.report(format!(
+            "restoring the config.xml sections of revision {} ({} reload(s))",
+            p.revision,
+            body.reloads.len()
+        ));
         let r = self.run.ports.guest_apply(&body).await.map_err(port_err)?;
         check_apply("config.xml restore", &r)
     }
@@ -549,12 +778,12 @@ struct GuestFiles {
 }
 
 impl GuestFiles {
-    async fn write(&self, rendered: &Rendered) -> Result<(), StepError> {
-        if rendered.files.is_empty() {
+    async fn write(&self, files: Vec<vop_contracts::guest::GuestFileWrite>) -> Result<(), StepError> {
+        if files.is_empty() {
             return Ok(());
         }
         let body = GuestFileWriteRequest {
-            files: rendered.files.clone(),
+            files,
             reloads: Vec::new(),
         };
         body.validate().map_err(|e| StepError::new(e.to_string()))?;
@@ -578,39 +807,41 @@ impl OpStep for GuestFiles {
         "guest-files".into()
     }
     async fn satisfied(&self, _cx: &StepCx) -> Result<bool, StepError> {
-        let t = self.run.target()?;
-        Ok(t.files.is_empty()
-            || self
-                .run
-                .applied_record
-                .as_ref()
-                .is_some_and(|r| r.files_digest == t.files_digest()))
+        self.run.target()?;
+        Ok(self.run.files_changed.is_empty())
     }
     async fn run(&self, cx: &StepCx) -> Result<(), StepError> {
         let t = self.run.target()?;
-        cx.report(format!("writing {} guest file(s)", t.files.len()));
-        self.write(t).await
+        let changed = &self.run.files_changed;
+        let files: Vec<_> = t
+            .files
+            .iter()
+            .filter(|f| changed.contains(f.target.as_str()))
+            .cloned()
+            .collect();
+        cx.report(format!("writing {} changed guest file(s) of {}", files.len(), t.files.len()));
+        self.write(files).await
     }
     fn undoable(&self) -> bool {
-        self.run.previous.is_some()
+        self.run.restorable()
     }
     async fn undo(&self, cx: &StepCx) -> Result<(), StepError> {
-        let p = self
-            .run
-            .previous
-            .as_ref()
-            .ok_or_else(|| StepError::new("no previous revision to restore"))?;
-        let added: BTreeSet<_> = self
-            .run
-            .target()?
-            .file_targets()
-            .difference(&p.file_targets())
-            .copied()
-            .collect();
+        let p = self.run.previous()?;
+        let t = self.run.target()?;
+        let added: BTreeSet<GuestFileTarget> = t.file_targets().difference(&p.file_targets()).copied().collect();
         if !added.is_empty() {
             cx.report(format!("files new in this revision stay in place: {added:?}"));
         }
-        self.write(p).await
+        let changed = render::changed_keys(&p.file_digests(), Some(&t.file_digests()));
+        let scope = self.run.scope;
+        let files: Vec<_> = p
+            .files
+            .iter()
+            .filter(|f| changed.contains(f.target.as_str()) && scope.file(f.target.as_str()))
+            .cloned()
+            .collect();
+        cx.report(format!("restoring {} guest file(s) of revision {}", files.len(), p.revision));
+        self.write(files).await
     }
 }
 
@@ -623,13 +854,20 @@ impl OpStep for ServiceReloads {
     fn name(&self) -> String {
         "service-reloads".into()
     }
+    async fn satisfied(&self, _cx: &StepCx) -> Result<bool, StepError> {
+        Ok(self.run.reloads.is_empty())
+    }
     async fn run(&self, cx: &StepCx) -> Result<(), StepError> {
-        let body = self.run.target()?.reload_apply();
-        cx.report(format!("running {} configctl reload(s)", body.reloads.len()));
+        let body = ConfigApply {
+            sections: Vec::new(),
+            reloads: self.run.reloads.clone(),
+        };
+        let lines: Vec<String> = body.reloads.iter().map(ConfigctlAction::command_line).collect();
+        cx.report(format!("running {}", lines.join(", ")));
         let r = self.run.ports.guest_apply(&body).await.map_err(port_err)?;
         check_apply("service reload", &r)
     }
-    // The restore of the sections re-runs the previous reloads.
+    // The restore of the sections re-runs the reloads it needs.
     fn undoable(&self) -> bool {
         true
     }
@@ -721,6 +959,27 @@ impl OpStep for FallbackProfile {
     }
 }
 
+/// Guest services that must run after delivering `t` in `scope`.
+fn required_services(t: &Rendered, scope: Scope) -> Vec<GuestServiceName> {
+    let mut required = Vec::new();
+    if scope == Scope::All {
+        required.extend([GuestServiceName::Unbound, GuestServiceName::Dhcp]);
+        if t.sections.get("OPNsense/proxy").is_some() {
+            required.push(GuestServiceName::Squid);
+        }
+    }
+    if t.sections.get(render::IDS_XPATH).is_some() {
+        required.push(GuestServiceName::SuricataNetwork);
+    }
+    if t.file_targets().contains(&GuestFileTarget::PayloadSuricataYaml) {
+        required.push(GuestServiceName::SuricataPayload);
+    }
+    if t.file_targets().contains(&GuestFileTarget::IcapdDropPolicy) {
+        required.push(GuestServiceName::Icapd);
+    }
+    required
+}
+
 struct Verify {
     run: Arc<Run>,
 }
@@ -739,17 +998,12 @@ impl OpStep for Verify {
         if !h.pf_enabled {
             return Err(StepError::new("verification failed: pf is not enabled in the guest"));
         }
-        let t = self.run.target()?;
-        let mut required = vec![GuestServiceName::Unbound, GuestServiceName::Dhcp];
-        if t.sections.get("OPNsense/IDS").is_some() {
-            required.push(GuestServiceName::SuricataNetwork);
-        }
-        if t.sections.get("OPNsense/proxy").is_some() {
-            required.push(GuestServiceName::Squid);
-        }
+        let required = required_services(self.run.target()?, self.run.scope);
+        // A required service missing from the report counts as down: a
+        // service that failed to start may not be listed at all.
         let down: Vec<String> = required
             .into_iter()
-            .filter(|s| h.services.iter().any(|x| x.name == *s) && !h.is_running(*s))
+            .filter(|s| !h.is_running(*s))
             .map(|s| format!("{s:?}"))
             .collect();
         if down.is_empty() {
@@ -780,13 +1034,7 @@ impl OpStep for Record {
     }
     async fn run(&self, _cx: &StepCx) -> Result<(), StepError> {
         let t = self.run.target()?;
-        let rec = RenderRecord {
-            revision: t.revision,
-            map: t.map.clone(),
-            extra: t.sections.extra_fingerprint(),
-            sections_digest: t.sections_digest(),
-            files_digest: t.files_digest(),
-        };
+        let rec = self.run.record()?;
         records::store(&self.run.db, &rec, self.run.now()).map_err(StepError::from)?;
         for (id, outcome) in &t.exception_outcomes {
             super::exceptions::set_outcome(&self.run.db, id, outcome).map_err(StepError::from)?;

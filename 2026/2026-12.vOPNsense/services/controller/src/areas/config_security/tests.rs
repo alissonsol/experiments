@@ -151,7 +151,17 @@ fn render_records_restore() {
         extra: Default::default(),
         sections_digest: "a".into(),
         files_digest: "b".into(),
+        section_digests: [("vlans".to_owned(), "c".to_owned())].into_iter().collect(),
+        file_digests: Default::default(),
     };
+    // Records written before the per-key digests existed still load.
+    let mut legacy = serde_json::to_value(&rec).expect("json");
+    if let Some(o) = legacy.as_object_mut() {
+        o.remove("section_digests");
+        o.remove("file_digests");
+    }
+    let old: records::RenderRecord = serde_json::from_value(legacy).expect("legacy");
+    assert!(old.section_digests.is_empty() && old.file_digests.is_empty());
     let now = app.ctx.clock.now();
     // The revision row must exist for the foreign key.
     let draft = app
@@ -204,4 +214,33 @@ fn export_bundles_seal_and_unseal() {
     assert_eq!(export::unseal(&blob, "passphrase-long").expect("unseal"), b);
     assert!(export::unseal(b"junk", "passphrase-long").is_err());
     assert!(export::seal(&b, "p", vop_storage::secrets::KdfParams { m_cost_kib: 8, t_cost: 1, p_cost: 1 }).is_err());
+}
+
+#[test]
+fn expired_exports_are_pruned() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let id = vop_domain::ids::OperationId::new();
+    let path = export::export_path(dir.path(), id);
+    std::fs::write(&path, b"sealed").expect("write");
+    std::fs::write(dir.path().join("note.txt"), b"x").expect("write");
+    let now = std::time::SystemTime::now();
+    assert_eq!(export::prune_exports(dir.path(), export::EXPORT_TTL, now), 0, "fresh exports stay");
+    let later = now + export::EXPORT_TTL + std::time::Duration::from_secs(1);
+    assert_eq!(export::prune_exports(dir.path(), export::EXPORT_TTL, later), 1);
+    assert!(!path.exists());
+    assert!(dir.path().join("note.txt").exists(), "other files stay");
+    assert_eq!(export::prune_exports(&dir.path().join("missing"), export::EXPORT_TTL, later), 0);
+}
+
+#[test]
+fn ids_platform_facts_and_attribution_signal() {
+    let area = ConfigSecurity::default();
+    area.set_ids_platform(Some(true), Some("2001:db8::/56".parse().expect("prefix")));
+    let f = area.external_facts();
+    assert_eq!(f.hyperscan, Some(true));
+    assert!(f.delegated_v6.is_some());
+    let n = area.context_notifier();
+    area.attribution_changed();
+    let fired = futures::FutureExt::now_or_never(n.notified());
+    assert!(fired.is_some(), "a stored permit wakes the refresher");
 }

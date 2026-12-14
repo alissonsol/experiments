@@ -19,6 +19,18 @@ map its exit status onto the documented set (design 23):
 and 127 to 69. The pkexec-based scripts map pkexec's 126 and 127
 (authorization dismissed, denied or failed) to 77.
 
+Any other status becomes 70. This affects three codes:
+
+- `vopnsensectl` exit 10 ("waiting for a separate approval"; the approval id
+  is printed, for example by a restore that needs a CA identity change
+  approval);
+- `vop-qual` exit 3 (a test failed);
+- `vop-qual` exit 4 (tests were blocked or skipped).
+
+For these, read the printed message or run the delegate directly. The
+`vopnsensectl` commands and their own exit codes are documented in
+[operations.md](operations.md#vopnsensectl-reference).
+
 `vopnsensectl` is located in this order: `$VOPNSENSECTL`,
 `dist/current/bin/vopnsensectl` (only with `dist/current/BUILD_OK`),
 `/opt/vopnsense/current/bin/vopnsensectl`, `vopnsensectl` on `PATH`; none
@@ -39,7 +51,7 @@ itself.
 | `scripts/host/uninstall-service.sh [--deactivate \| --keep-network-guard]` | optional `vopnsensectl network deactivate-restore`, then `pkexec vopnsense-install --uninstall [--keep-network-guard]`; keeps the runtime root and data | APP-005, DAT-004, NET-010 | 0, 64, 69, 70, 77, 78 (nothing installed, network still activated) |
 | `scripts/ops/status.sh [--json]` | `vopnsensectl status [--json]` | APP-006, MON-001 | 0, 64, 69, 70, 77, 78 |
 | `scripts/ops/backup.sh [--include-ca-key] [--output PATH]` | `vopnsensectl backup create ...` | DAT-003, DAT-004, CERT-005 | 0, 64, 69, 70, 77, 78 |
-| `scripts/ops/restore.sh FILE` | `vopnsensectl backup restore <absolute FILE>` | DAT-004, CERT-005, UPD-004 | 0, 64, 69, 70, 77, 78 |
+| `scripts/ops/restore.sh FILE` | `vopnsensectl backup restore <absolute FILE>` (no `--keep-ca`; run `vopnsensectl backup restore --keep-ca FILE` to keep the active CA) | DAT-004, CERT-005, UPD-004 | 0, 64, 69, 70, 75, 77, 78 |
 | `scripts/ops/deactivate.sh` | `vopnsensectl network deactivate-restore` (typed confirmation) | NET-010, FAIL-006 | 0, 64, 69, 70, 77, 78 |
 | `scripts/ops/check-updates.sh` | `vopnsensectl updates check --wait` | UPD-001–003, PRE-004 | 0, 64, 69, 70, 75, 77, 78 |
 | `scripts/ops/collect-diagnostics.sh [-o PATH]` | `vopnsensectl diagnostics --output PATH` | DAT-003, LOG-002 | 0, 64, 69, 70, 77, 78 |

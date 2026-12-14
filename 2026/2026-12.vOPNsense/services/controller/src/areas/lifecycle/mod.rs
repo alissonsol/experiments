@@ -21,7 +21,11 @@
 //!   identities → boot guard → VM with links down → guest health → links
 //!   up) and the supervision tasks;
 //! * [`capabilities`]: the capability set and its verification;
+//! * [`hooks`]: the facts and actions the configuration pipeline asks the
+//!   lifecycle for (NIC names, guest MACs, VM redefinition);
 //! * [`store`], [`support`]: persisted lifecycle facts and shared helpers;
+//! * [`provision`]: unattended guest provisioning (package preflight,
+//!   console bootstrap, guestd/API links, plugins; design 11.1–11.2);
 //! * [`ports`], [`fakes`], `sys`: side-effect ports, fakes (and the
 //!   integration-test [`fakes::Harness`]) and production adapters.
 //!
@@ -33,9 +37,11 @@ pub mod capabilities;
 pub mod exclusivity;
 pub mod failure;
 pub mod fakes;
+pub mod hooks;
 pub mod host;
 pub mod network;
 pub mod ports;
+pub mod provision;
 pub mod recovery;
 pub mod startup;
 pub mod store;
@@ -213,7 +219,11 @@ pub struct Lifecycle {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     limiter: OnceLock<Arc<recovery::Limiter>>,
     supervising: AtomicBool,
+    nics: Mutex<Option<NicCache>>,
 }
+
+/// Role NICs resolved for a pair of stable identities (WAN, LAN).
+type NicCache = ((String, String), vop_network::HostNics);
 
 impl std::fmt::Debug for Lifecycle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -326,6 +336,21 @@ impl Lifecycle {
         }
     }
 
+    /// Remembers the kernel names resolved for the role NIC identities
+    /// `key` (WAN, LAN).
+    pub fn remember_nics(&self, key: (String, String), nics: vop_network::HostNics) {
+        *self.nics.lock() = Some((key, nics));
+    }
+
+    /// The kernel names last resolved for `key`, if any.
+    pub fn cached_nics(&self, key: &(String, String)) -> Option<vop_network::HostNics> {
+        self.nics
+            .lock()
+            .as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, n)| n.clone())
+    }
+
     /// The VM-005 restart limiter over the controller database.
     pub fn limiter(&self, ctx: &AppState) -> Arc<recovery::Limiter> {
         self.limiter
@@ -381,6 +406,7 @@ pub fn routes() -> Router<AppState> {
 /// sequence, VM and network supervision. The core has already moved the
 /// state to `Starting`; the area drives it from here.
 pub async fn start(ctx: AppState) {
+    hooks::install(&ctx);
     let c = ctx.clone();
     let t = tokio::spawn(async move { startup::run(c).await });
     ctx.areas.lifecycle.spawn_task(t);

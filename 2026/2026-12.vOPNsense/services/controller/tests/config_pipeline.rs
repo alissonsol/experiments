@@ -94,6 +94,8 @@ async fn proxy_cache_and_ids_producers_write_their_files() {
         GuestServiceName::Dhcp,
         GuestServiceName::Squid,
         GuestServiceName::SuricataNetwork,
+        GuestServiceName::SuricataPayload,
+        GuestServiceName::Icapd,
     ])));
     // A client-scoped IDS exception (compiled with the client addresses).
     let ex = h
@@ -107,23 +109,24 @@ async fn proxy_cache_and_ids_producers_write_their_files() {
     assert_eq!(h.wait(&ex).await.state, OperationState::Succeeded);
     let (_, op) = h.apply(cfg).await;
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
-    let rec = h.ports.rec.lock();
-    let targets: Vec<GuestFileTarget> = rec.files.iter().flat_map(|f| f.files.iter().map(|x| x.target)).collect();
-    for t in [GuestFileTarget::SuricataThreshold, GuestFileTarget::IcapdDropPolicy] {
-        assert!(targets.contains(&t), "{t:?} missing in {targets:?}");
+    {
+        let rec = h.ports.rec.lock();
+        let targets: Vec<GuestFileTarget> = rec.files.iter().flat_map(|f| f.files.iter().map(|x| x.target)).collect();
+        for t in [GuestFileTarget::SuricataThreshold, GuestFileTarget::IcapdDropPolicy] {
+            assert!(targets.contains(&t), "{t:?} missing in {targets:?}");
+        }
+        assert!(targets.len() >= 6, "{targets:?}");
+        let sections: Vec<&str> = rec.applies[0].sections.iter().map(|s| s.xpath.as_str()).collect();
+        assert!(sections.contains(&"OPNsense/IDS"), "{sections:?}");
+        assert!(sections.iter().any(|s| s.contains("proxy")), "{sections:?}");
+        let reloads: Vec<String> = rec.applies[1].reloads.iter().map(|r| format!("{} {}", r.service, r.action)).collect();
+        assert!(reloads.contains(&"proxy reconfigure".to_owned()), "{reloads:?}");
+        assert!(reloads.contains(&"ids restart".to_owned()), "{reloads:?}");
+        let v4 = rec.aliases.iter().find(|a| a.name == "vop_enrolled4").expect("v4");
+        assert_eq!(v4.entries.iter().map(ToString::to_string).collect::<Vec<_>>(), ["192.168.20.50/32"]);
+        let v6 = rec.aliases.iter().find(|a| a.name == "vop_enrolled6").expect("v6");
+        assert_eq!(v6.entries.len(), 1);
     }
-    assert!(targets.len() >= 6, "{targets:?}");
-    let sections: Vec<&str> = rec.applies[0].sections.iter().map(|s| s.xpath.as_str()).collect();
-    assert!(sections.contains(&"OPNsense/IDS"), "{sections:?}");
-    assert!(sections.iter().any(|s| s.contains("proxy")), "{sections:?}");
-    let reloads: Vec<String> = rec.applies[1].reloads.iter().map(|r| format!("{} {}", r.service, r.action)).collect();
-    assert!(reloads.contains(&"proxy reconfigure".to_owned()), "{reloads:?}");
-    assert!(reloads.contains(&"ids restart".to_owned()), "{reloads:?}");
-    let v4 = rec.aliases.iter().find(|a| a.name == "vop_enrolled4").expect("v4");
-    assert_eq!(v4.entries.iter().map(ToString::to_string).collect::<Vec<_>>(), ["192.168.20.50/32"]);
-    let v6 = rec.aliases.iter().find(|a| a.name == "vop_enrolled6").expect("v6");
-    assert_eq!(v6.entries.len(), 1);
-    drop(rec);
     let addrs = client_addrs(&h.ctx().db).expect("addrs");
     assert_eq!(addrs.len(), 2, "active clients only");
     assert_eq!(enrolled_aliases(&h.ctx().db).expect("aliases")[0].entries.len(), 1);
@@ -199,15 +202,24 @@ async fn rejected_file_writes_restore_the_previous_files() {
     let calls = h.ports.calls();
     assert_eq!(calls, ["guest-config", "guest-files", "guest-config"], "the guest restored the files itself: {calls:?}");
 
-    // A later failure restores the previous files.
+    // A later failure restores the previous content of the files this
+    // revision changed (the cache include); unchanged files are not
+    // rewritten and files new in this revision stay.
     h.ports.reset();
     h.ports.reject_once("guest-reload");
     let mut cfg = valid_config();
     cfg.dns.local_domain = "z.example".into();
+    cfg.cache.max_object = Bytes(cfg.cache.max_object.0 / 2);
     let (_, op) = h.apply(cfg).await;
     assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
     let calls = h.ports.calls();
     assert_eq!(calls, ["guest-config", "guest-files", "guest-reload", "guest-files", "guest-config"], "{calls:?}");
+    {
+        let rec = h.ports.rec.lock();
+        let restored: Vec<GuestFileTarget> = rec.files[1].files.iter().map(|f| f.target).collect();
+        assert_eq!(restored, [GuestFileTarget::SquidCacheInclude], "only the changed file is restored");
+        assert!(rec.files[0].files.iter().any(|f| f.target == GuestFileTarget::SquidCacheInclude));
+    }
     assert_eq!(first.len(), 1);
 }
 

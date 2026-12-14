@@ -10,7 +10,7 @@ use super::ports::{
     PreparedImage, Provisioner, Reporter, BootstrapRequest,
 };
 use crate::app::AppState;
-use crate::guest::GuestLink;
+use crate::guest::{GuestLink, OpnApiLink};
 use crate::privileged_client::FakePrivileged;
 use async_trait::async_trait;
 use axum::extract::{Path as AxPath, State};
@@ -159,6 +159,7 @@ struct HostState {
     last_exclusivity: ExclusivityReport,
     mgmt: MgmtDiscovery,
     inventories: u32,
+    bridges: BTreeMap<String, Vec<String>>,
 }
 
 /// Fake host discovery.
@@ -202,6 +203,11 @@ impl FakeHost {
                 last_exclusivity: exclusivity_with(vec![]),
                 mgmt: MgmtDiscovery::default(),
                 inventories: 0,
+                bridges: inventory_nics()
+                    .into_iter()
+                    .zip(["br-wan", "br-lan"])
+                    .map(|(n, b)| (b.to_owned(), vec![n.identity.name]))
+                    .collect(),
             }),
         }
     }
@@ -212,6 +218,14 @@ impl FakeHost {
         s.gate = GateSummary {
             passed: false,
             reasons: vec![reason.into()],
+        };
+    }
+
+    /// Passes the OS gate again.
+    pub fn pass_gate(&self) {
+        self.st.lock().gate = GateSummary {
+            passed: true,
+            reasons: vec![],
         };
     }
 
@@ -254,6 +268,15 @@ impl FakeHost {
     /// Replaces the management discovery.
     pub fn set_mgmt(&self, mgmt: MgmtDiscovery) {
         self.st.lock().mgmt = mgmt;
+    }
+
+    /// Replaces the members of `bridge` (`None` removes the bridge).
+    pub fn set_bridge(&self, bridge: &str, members: Option<Vec<String>>) {
+        let mut s = self.st.lock();
+        match members {
+            Some(m) => s.bridges.insert(bridge.to_owned(), m),
+            None => s.bridges.remove(bridge),
+        };
     }
 
     /// Number of inventories collected.
@@ -314,6 +337,10 @@ impl HostPort for FakeHost {
     async fn mgmt_discovery(&self) -> MgmtDiscovery {
         self.st.lock().mgmt.clone()
     }
+
+    async fn bridge_members(&self, bridge: &str) -> Option<Vec<String>> {
+        self.st.lock().bridges.get(bridge).cloned()
+    }
 }
 
 /// Fake provisioner: records the calls, can fail a stage, and connects the
@@ -370,7 +397,7 @@ impl FakeProvisioner {
 
 #[async_trait]
 impl Provisioner for FakeProvisioner {
-    async fn prepare_image(&self, root: &Path, report: Reporter) -> Result<PreparedImage, String> {
+    async fn prepare_image(&self, root: &Path, _cfg: &DesiredConfig, report: Reporter) -> Result<PreparedImage, String> {
         self.enter("prepare_image")?;
         report("image verified".into());
         Ok(PreparedImage {
@@ -390,13 +417,13 @@ impl Provisioner for FakeProvisioner {
         self.enter("prepare_disks")
     }
 
-    async fn bootstrap(&self, _req: &BootstrapRequest, link: &GuestLink, report: Reporter) -> Result<(), String> {
+    async fn bootstrap(&self, _req: &BootstrapRequest, link: &GuestLink, _opn: &OpnApiLink, report: Reporter) -> Result<(), String> {
         self.enter("bootstrap")?;
         report("first boot done".into());
         self.connect(link).map(|_| ())
     }
 
-    async fn reconnect(&self, _root: &Path, _cfg: &DesiredConfig, link: &GuestLink) -> Result<bool, String> {
+    async fn reconnect(&self, _root: &Path, _cfg: &DesiredConfig, link: &GuestLink, _opn: &OpnApiLink) -> Result<bool, String> {
         self.enter("reconnect")?;
         self.connect(link)
     }
@@ -680,6 +707,7 @@ pub async fn install(ctx: &AppState) -> std::io::Result<Fakes> {
         forbidden_roots: vec![],
     });
     ctx.areas.lifecycle.set_tuning(super::Tuning::fast());
+    super::hooks::install(ctx);
     Ok(f)
 }
 

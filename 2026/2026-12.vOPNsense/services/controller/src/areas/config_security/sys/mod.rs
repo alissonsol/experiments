@@ -5,7 +5,10 @@
 //! `vop-guestd` link, the secret store (master key from the systemd
 //! credential) and the fallback profile store under the runtime root.
 
-use super::ingest::{Forward, Ingestor, RECONNECT_DELAY, RecordSource, StreamPort, event_context, run_stream};
+use super::ingest::{
+    CONTEXT_REFRESH, Forward, Ingestor, RECONNECT_DELAY, RecordSource, StreamPort, event_context, refresh_loop, run_stream,
+    watch_clients,
+};
 use super::ports::{ApplyPorts, LifecycleHooks, PortError, SECRET_STORE_FILE};
 use crate::app::AppState;
 use tokio::sync::broadcast;
@@ -344,14 +347,54 @@ pub fn ids_dir(ctx: &AppContext) -> std::path::PathBuf {
     )
 }
 
-/// Background work of the area (normal mode): IDS inventory store,
-/// telemetry writer, bus consumer and guest stream ingestion.
+/// Period of the guest rule file check (rule inventory).
+pub const RULE_SYNC_PERIOD: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Checks the guest rule files at start and every [`RULE_SYNC_PERIOD`]
+/// (the maintenance area also triggers [`super::sync_ids_rules`] after a
+/// rule update). An unavailable source is logged once per state change.
+async fn rule_sync(ctx: AppState) {
+    let mut last_error: Option<String> = None;
+    loop {
+        match super::sync_ids_rules(&ctx).await {
+            Ok(Some(r)) => {
+                last_error = None;
+                tracing::info!(version = %r.version, rules = r.rules, review = r.review_queue.len(), "IDS rule inventory updated");
+            }
+            Ok(None) => last_error = None,
+            Err(e) => {
+                if last_error.as_deref() != Some(e.message.as_str()) {
+                    tracing::warn!(error = %e.message, "IDS rule inventory not refreshed; the network IDS stays alert-only until one is received");
+                }
+                last_error = Some(e.message);
+            }
+        }
+        tokio::select! {
+            () = ctx.shutdown.cancelled() => return,
+            () = tokio::time::sleep(RULE_SYNC_PERIOD) => {}
+        }
+    }
+}
+
+/// Background work of the area (normal mode): IDS inventory store and
+/// rule texts, rule file check, export expiry, telemetry writer, bus
+/// consumer, guest stream ingestion and attribution refresh.
 pub async fn start(ctx: AppState) {
     let area = &ctx.areas.config_security;
     area.install_live_ports(&ctx);
     if let Err(e) = area.ids.set_store(Arc::new(FsInventoryStore::new(ids_dir(&ctx)))) {
         tracing::warn!(error = %e.message, "IDS inventory store not loaded");
     }
+    match area.ids.set_rule_texts_dir(ids_dir(&ctx)) {
+        Ok(n) => tracing::debug!(rules = n, "IDS rule texts loaded"),
+        Err(e) => tracing::warn!(error = %e.message, "IDS rule texts not loaded; payload rules wait for the next rule update"),
+    }
+    let dir = super::export::export_dir(&ctx);
+    let _ = tokio::task::spawn_blocking(move || {
+        super::export::prune_exports(&dir, super::export::EXPORT_TTL, std::time::SystemTime::now())
+    })
+    .await;
+    tokio::spawn(rule_sync(ctx.clone()));
     let store = match ctx.areas.maintenance.telemetry_store(&ctx) {
         Ok(s) => s,
         Err(e) => {
@@ -388,6 +431,17 @@ pub async fn start(ctx: AppState) {
             .with_counters(area.counters_handle()),
     );
     let cancel = ctx.shutdown.clone();
+    let changed = area.context_notifier();
+    tokio::spawn(watch_clients(ctx.bus.subscribe(), changed.clone(), cancel.clone()));
+    {
+        let weak = weak.clone();
+        let ing = ing.clone();
+        tokio::spawn(refresh_loop(cancel.clone(), CONTEXT_REFRESH, changed, move || {
+            if let Some(ctx) = weak.upgrade() {
+                refresh_context(&ctx, &ing);
+            }
+        }));
+    }
     tokio::spawn(async move {
         run_stream(ing, port, cancel, RECONNECT_DELAY, move |i| {
             if let Some(ctx) = weak.upgrade() {

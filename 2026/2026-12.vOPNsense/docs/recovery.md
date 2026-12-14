@@ -1,0 +1,228 @@
+# vOPNsense — failure behavior and recovery
+
+This page describes how the appliance behaves when something fails, and how
+you get back to a known state. Normative sources: spec FAIL-001–006,
+NET-010, DAT-004, CERT-005; design sections 5.1, 5.4, 13 and 16.4. The
+implementation is `services/recovery` (`vop-recovery`), the controller's
+lifecycle area, `services/network` (fallback rendering, capture and restore)
+and `services/privileged` (fallback execution).
+
+> **Status.** The policies below are implemented and tested against fakes and
+> the real privileged helper in hermetic scenarios. They have **not** been
+> measured on hardware. The 60 s fail-open and 120 s restore objectives
+> (AT-25–AT-28, FG-06) are unverified.
+
+## 1. Failure classes
+
+A security denial is **never** a failure. A blocked object, a failed
+single-object scan, a malware block or an IPS drop never changes the
+appliance state or triggers a failure policy (FAIL-002, SEC-005).
+
+| Failure | Class | What happens |
+|---|---|---|
+| GUI, controller, telemetry or guest agent only | GuiControlTelemetry | Reported only; forwarding continues. |
+| Squid `cache_dir` error | Cache | Cache admission off; proxied traffic continues with all inspection on. |
+| Squid, `vop-icapd`, c-icap, clamd or payload Suricata down (confirmed by 2 consecutive reports) | ProxyInspection | Failure policy for in-guest inspection outages (Section 2). |
+| Network Suricata down in **IPS** mode | IdsIps | Failure policy. In IDS mode it is only a degraded alert. |
+| pf disabled or routing fault in the guest (5 missed ARP/ND probes while the VM runs) | FirewallRouting | Failure policy (no restart). |
+| VM failure (libvirt event, or 3 missed 1 s heartbeats with the VM not running) | Vm | Failure policy, plus restart through the limiter. |
+| Physical carrier loss | LinkLoss | Reported; never a fallback. |
+| Runtime root missing, unwritable or full | RuntimeStorage | Critical alarm; configuration changes blocked; never re-created automatically (design 5.1). |
+
+The VM is restarted with its links **down**, at most 3 times in 10 minutes
+(VM-005). After that the state is `Error`. The selected policy stays in
+force until an operator intervenes (Configuration ▸ VM & Resources).
+
+## 2. Failure policy: fail-closed vs fail-open
+
+Select the policy in Configuration ▸ Failure behavior or in the setup
+wizard. **Fail-closed is the default.** Selecting fail-open requires
+acknowledging two disclosures and typing `FAIL OPEN`:
+
+- the absent protections;
+- the explicit proxy is unavailable during fail-open (Q89-A).
+
+The header badge is red for fail-closed and amber for fail-open, and is
+marked ACTIVE while the policy is in force. Entry and exit events record the
+exact protections that were absent.
+
+Direct-routed (non-enrolled) clients are never affected by an *inspection*
+outage. They are outside the mandatory inspection scope.
+
+| Situation | Fail-closed | Fail-open |
+|---|---|---|
+| Inspection service outage (VM alive) | Enrolled clients' addresses go into `vop_inspect_down4/6`; a pre-installed block rule takes effect at once and their pf states are killed. Enrolled clients cannot forward at all. | `vop_enrolled4/6` are emptied, so enrolled clients route directly, and they are listed in `vop_failopen`. Absent: TLS inspection, payload IDS, antivirus, cache. |
+| Network Suricata down in IPS mode | Protected prefixes (and enrolled clients) go into `vop_inspect_down4/6`. If no IPv6 prefix is known yet, all IPv6 is blocked (`::/0`). | Reported; absent: network IDS. |
+| VM failure | Links cut, boot guard on, and the helper verifies that the host does not forward. **Nothing forwards.** | Host fail-open fallback (Section 3). Absent: network IDS, payload IDS, TLS inspection, antivirus, proxy, cache. |
+| pf disabled / routing fault | Links cut and boot guard on | Links cut, then the fallback |
+| Restart limit reached | `Error`, fail-closed kept | `Error`, fallback kept |
+
+**Recovery from an inspection outage.** The tables are restored once all
+inspection capabilities have verified for 10 s in a row. A relapse, or a
+recurring firewall or routing failure, doubles the wait (10 s up to 300 s).
+Every alias change is persisted, so a filter reload or a guest reboot during
+an episode keeps the policy in effect.
+
+**At boot**, before the guest is verified, the boot guard
+(`vopnsense-boot-guard.service`, a fail-closed nftables bridge table loaded
+before `network-pre.target`) blocks bridged forwarding through the physical
+NICs. Nothing forwards before enforcement exists (FAIL-003). If the guest is
+alive but an inspection service has not come up within 60 s, the outage
+tables are applied first, and only then are the links brought up.
+
+## 3. Fail-open fallback (host takeover)
+
+The fallback is used only when **fail-open** is selected and the VM has
+failed. The Ubuntu host then provides essential routed service:
+
+- WAN (DHCPv4 with the guest's client-id, static, PPPoE through `pppd`, or
+  DHCPv6-PD with the guest's DUID);
+- the same LAN/VLAN gateway addresses and gateway MAC as the guest, so client
+  ARP/ND caches stay valid;
+- DHCP, DNS and RA through `dnsmasq`, seeded with the guest's current leases;
+- an nftables table `inet vopnsense_fallback`: protected networks to WAN,
+  established/related, no inter-VLAN traffic except approved exceptions, no
+  unsolicited inbound traffic except configured port forwards, and NAT/MSS
+  clamping.
+
+The profile is pre-rendered on every configuration apply and every 60 s from
+the guest's lease snapshot, so it is ready before it is needed.
+
+**Activation sequence:**
+
+1. Detection, within about 3 s: a libvirt event, or 3 missed 1 s
+   heartbeats.
+2. VM taps removed from the bridges.
+3. nft table loaded atomically, bridge MACs set, addresses added.
+4. Gratuitous ARP and unsolicited NA sent.
+5. dnsmasq started; WAN brought up.
+6. Verification: WAN address, upstream gateway, LAN addresses, dnsmasq.
+7. Event `FailOpen entered`, listing the absent protections.
+
+The objective is ≤ 60 s from failure injection. PPPoE and DHCP servers
+outside the appliance may take longer; this is a disclosed WAN-mode
+limitation.
+
+**Exit:**
+
+1. The VM restarts with its links down.
+2. Guest health is verified independently: the guest agent is healthy, pf is
+   enabled, and every mandatory capability verifies.
+3. The fallback is deactivated. The dnsmasq leases are copied into the
+   guest, host addresses are removed, MACs restored, and the nft table and
+   sysctls reverted.
+4. The links come up.
+5. Routing is verified.
+
+The objective is ≤ 120 s from the health verification.
+
+Every episode writes a `failure_event` row: entry and exit times, policy,
+class and absent protections. `GET /api/v1/failure/events` serves these
+rows. **Open:** the finer timestamps of design 13.4 are not persisted and not
+exposed through the API. They are activation start and end, verification,
+exit start, and the monotonic values. The recovery engine computes them in
+memory (`FailureEventRecord`), and keeping them needs a schema extension.
+
+**Open:** IPv6 routing in the fallback depends on the helper's
+`force_forwarding` / `all.forwarding` sysctls. These are implemented but
+untested on a real kernel.
+
+## 4. Deactivate and restore
+
+Deactivate-and-restore (NET-010) returns the host to the network
+configuration captured before activation:
+
+```bash
+scripts/ops/deactivate.sh                 # vopnsensectl network deactivate-restore (type DEACTIVATE)
+```
+
+You can also use Configuration ▸ Deactivate & Restore. The steps, in order:
+
+1. stop the VM;
+2. deactivate the fallback if it is active;
+3. remove the vOPNsense nftables tables, including the boot guard;
+4. remove the vOPNsense networkd and NetworkManager files;
+5. delete `br-wan`/`br-lan`;
+6. write the captured originals back (netplan, NetworkManager connections,
+   `/etc/ppp/peers`);
+7. regenerate netplan if it is installed;
+8. restore the captured sysctls;
+9. reload networkd/NetworkManager and reconfigure the NICs;
+10. disable autostart.
+
+The VM, cache, telemetry, CA and backups are **kept**. If you moved cables
+for the appliance, move them back by hand. Afterwards the host routes and
+protects nothing. Every client is on its own.
+
+Before uninstalling, always deactivate
+(`scripts/host/uninstall-service.sh --deactivate`). See
+[operations.md](operations.md#5-uninstall).
+
+## 5. Restoring from a backup
+
+```bash
+scripts/ops/restore.sh /path/to/<id>.vopbak        # vopnsensectl backup restore
+vopnsensectl backup restore --keep-ca <file>       # keep the active inspection CA
+```
+
+You can also use Configuration ▸ Backups & Restore.
+
+- The controller restores only backups that are in
+  `<runtime-root>/backups/`. It finds them by id, which is the file stem.
+  Copy an external backup there under its original name first.
+- Restore validates the backup before it changes anything:
+  - size limits and member hashes;
+  - the passphrase-sealed manifest (a wrong passphrase is reported, and
+    nothing changes);
+  - versions and the database schema;
+  - the CA fingerprint, which is recomputed from the certificate.
+- You must type `RESTORE`. The restore is recorded as an approval and runs as
+  an operation.
+- If the backup holds a **different inspection CA**, this is a CA identity
+  change. It is never applied silently. The design requires a separate
+  approval and the phrase `RESTORE AND CHANGE CA IDENTITY`, and every
+  enrolled client must then trust the restored CA again. **Current
+  limitation:** an installed appliance refuses this case. Use `--keep-ca`,
+  or restore and then rotate the CA (Section 6).
+- Secrets stripped from a backup made without a passphrase (listed in the
+  manifest) must be re-entered after the restore.
+- If the runtime root itself was lost (AT-30), restore the directory from
+  your own storage backup, including its `.vopnsense-root` marker with the
+  same UUID. The 10 s runtime-root health check detects the restored root
+  and clears the failure. The controller never re-creates the root or its
+  marker automatically. The design's "Retry after restore" and
+  "Re-initialize" GUI buttons are not implemented.
+
+## 6. CA expiry, rotation and compromise
+
+- **Expiry.** A warning is raised 30 days before expiry (configurable), and
+  a critical alarm once the CA has expired. With an expired CA, interception
+  for enrolled clients fails (deny) under the failure policy until the CA is
+  rotated.
+- **Rotation** (Configuration ▸ CA, approval required):
+  1. Generation n+1 is created as `next`, and its package is exported.
+  2. Each client installs and verifies n+1. The per-client matrix shows
+     "gen n trusted / gen n+1 verified".
+  3. You confirm, and signing switches to n+1. Clients not yet verified then
+     fail closed for mandatory traffic, and are listed with corrective steps.
+  4. After the overlap period, retire gen n. Remove its trust anchor from
+     every client with `-Action Remove -ExpectedSha256 <old fingerprint>`.
+
+  A rotation can be aborted before the switch. While one is pending, the CA
+  cannot be regenerated.
+- **Compromise.** Mark the CA compromised in Configuration ▸ CA and type
+  `COMPROMISED`. Do the same if the key file is detected as changed.
+  - The CA key is removed from the guest at once, and interception stops.
+    Under fail-closed, enrolled clients are blocked. Under fail-open, they
+    are routed directly and reported.
+  - The CA state becomes `compromised`, and a critical alarm tells you to
+    remove the CA from every client.
+  - The same operation starts a replacement rotation, or continues a
+    pending one. Export the new package and re-enroll the clients
+    ([client-enrollment.md](client-enrollment.md)).
+  - Any backup that contains the compromised key must be treated as
+    compromised too.
+- **Missing or mismatched key** while clients are enrolled: `CaIdentity`
+  fails, a critical alarm is raised and interception is disabled under the
+  failure policy. The CA is **never** regenerated automatically. With no
+  enrolled clients, regeneration is offered, and it still needs approval.

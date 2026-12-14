@@ -28,6 +28,8 @@ fn diffs_map_to_stages() {
     assert_eq!(s.guest_impact, Some(ImpactKind::ForwardingInterruption));
     let s = stages(&[d("wan.mode4", None, None)]);
     assert_eq!(s.guest_impact, Some(ImpactKind::BriefInterruption));
+    assert_eq!(stages(&[d("ids.mode", Some("ids"), Some("ips"))]).guest_impact, Some(ImpactKind::BriefInterruption));
+    assert_eq!(stages(&[d("ids.sources", None, None)]).guest_impact, Some(ImpactKind::Reload));
     assert_eq!(stages(&[d("telemetry.retention_days", None, None)]), Stages::default());
 }
 
@@ -39,7 +41,7 @@ fn planned_steps_follow_the_stages() {
         guest: true,
         guest_impact: Some(ImpactKind::ForwardingInterruption),
     };
-    let steps = plan_steps(all, 3, &["note one".to_owned()]);
+    let steps = plan_steps(all, 3, &["note one".to_owned()], &PlannedReloads::default());
     let names: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(
         names,
@@ -62,11 +64,58 @@ fn planned_steps_follow_the_stages() {
         guest_impact: Some(ImpactKind::BriefInterruption),
         ..Stages::default()
     };
-    assert_eq!(plan_steps(brief, 1, &[])[0].expected_interruption_ms, Some(3_000));
-    let record = plan_steps(Stages::default(), 1, &[]);
+    let none = PlannedReloads::default();
+    assert_eq!(plan_steps(brief, 1, &[], &none)[0].expected_interruption_ms, Some(3_000));
+    let record = plan_steps(Stages::default(), 1, &[], &none);
     assert_eq!(record.len(), 1);
     assert_eq!(record[0].name, "record");
-    assert!(plan_steps(Stages::default(), 0, &[]).is_empty());
+    assert!(plan_steps(Stages::default(), 0, &[], &none).is_empty());
+
+    // The reloads that will run set the impact (a LAN reconfigure
+    // interrupts forwarding) and are listed.
+    let reload_only = Stages {
+        guest: true,
+        guest_impact: Some(ImpactKind::Reload),
+        ..Stages::default()
+    };
+    let planned = PlannedReloads {
+        commands: vec!["interface reconfigure lan".into()],
+        impact: Some(ImpactKind::ForwardingInterruption),
+    };
+    let steps = plan_steps(reload_only, 1, &[], &planned);
+    let reload = steps.iter().find(|s| s.name == "service-reloads").expect("reloads");
+    assert_eq!(reload.impact, ImpactKind::ForwardingInterruption);
+    assert!(reload.description.contains("interface reconfigure lan"));
+    assert_eq!(steps[0].impact, ImpactKind::ForwardingInterruption);
+    let nothing = PlannedReloads {
+        commands: vec![],
+        impact: Some(ImpactKind::None),
+    };
+    let steps = plan_steps(reload_only, 1, &[], &nothing);
+    let reload = steps.iter().find(|s| s.name == "service-reloads").expect("reloads");
+    assert_eq!((reload.impact, reload.description.as_str()), (ImpactKind::None, "no guest service needs a reload"));
+}
+
+#[test]
+fn reload_impact_follows_the_interfaces_and_ids_mode() {
+    let cfg = crate::testkit::valid_config();
+    let map = InterfaceMap::assign(&cfg, None).expect("map");
+    let a = |svc: &str, act: &str, args: &[&str]| ConfigctlAction::new(svc, act, args);
+    assert_eq!(reload_impact(&[], &map, IdsMode::Ids), ImpactKind::None);
+    assert_eq!(reload_impact(&[a("filter", "reload", &[])], &map, IdsMode::Ids), ImpactKind::Reload);
+    assert_eq!(
+        reload_impact(&[a("interface", "reconfigure", &[&map.wan.key])], &map, IdsMode::Ids),
+        ImpactKind::ForwardingInterruption
+    );
+    assert_eq!(
+        reload_impact(&[a("interface", "reconfigure", &[&map.mgmt.key])], &map, IdsMode::Ids),
+        ImpactKind::BriefInterruption
+    );
+    assert_eq!(reload_impact(&[a("interface", "routes", &["configure"])], &map, IdsMode::Ids), ImpactKind::BriefInterruption);
+    assert_eq!(reload_impact(&[a("ids", "restart", &[])], &map, IdsMode::Ids), ImpactKind::Reload);
+    assert_eq!(reload_impact(&[a("ids", "restart", &[])], &map, IdsMode::Ips), ImpactKind::BriefInterruption);
+    let p = PlannedReloads::of(&[a("ids", "restart", &[])], &map, IdsMode::Ips);
+    assert_eq!(p.commands, ["configctl ids restart"]);
 }
 
 #[test]

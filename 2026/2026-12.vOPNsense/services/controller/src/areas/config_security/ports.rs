@@ -80,9 +80,29 @@ pub trait LifecycleHooks: Send + Sync {
     async fn define_vm(&self, actor: &Actor, resources: &VmResources) -> Result<(), String>;
 }
 
+/// One Suricata rule file of the guest after a rule update (design 14.2:
+/// "after each rule update, guestd returns the rule metadata").
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuleFileText {
+    /// File name (`emerging-scan.rules`, ...).
+    pub name: String,
+    /// File content.
+    pub text: String,
+}
+
+/// Why the rule files cannot be read with the current guest contract.
+pub const NO_RULE_FILE_CONTRACT: &str =
+    "the guest contract has no endpoint that returns the Suricata rule files after a rule update";
+
 /// Side effects and external facts of the apply pipeline.
 #[async_trait]
 pub trait ApplyPorts: Send + Sync {
+    /// The guest's current Suricata rule files (rule inventory source).
+    /// The default reports them as unavailable: the guest contract has no
+    /// read endpoint for them yet.
+    async fn ids_rule_files(&self) -> Result<Vec<RuleFileText>, PortError> {
+        Err(PortError::unavailable("the guest IDS rule files", NO_RULE_FILE_CONTRACT))
+    }
     /// OPNsense version of the guest (selects the release capabilities).
     async fn guest_version(&self) -> Option<String>;
     /// Guest health (verification).

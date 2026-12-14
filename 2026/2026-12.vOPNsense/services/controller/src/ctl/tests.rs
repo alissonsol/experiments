@@ -151,6 +151,14 @@ fn stub(dir: &Path) -> Router {
             }),
         )
         .route("/api/v1/backups/{id}/restore", post(accepted))
+        .route(
+            "/api/v1/backups/{id}/download",
+            get(|| async { b"backup".to_vec() }),
+        )
+        .route(
+            "/api/v1/diagnostics/{id}/download",
+            get(|| async { b"diag".to_vec() }),
+        )
         .route("/api/v1/updates/check", post(accepted))
         .route(
             "/api/v1/updates",
@@ -247,10 +255,14 @@ async fn status_login_url_and_lists_against_the_controller() {
     // The maintenance area accepts the update check (202).
     let (code, _, err) = exec(parse(&["updates", "check"]), &s.env, &sys).await;
     assert_eq!(code, 0, "{err}");
-    // host check falls back to the local check when the controller cannot answer.
+    // host check prints the controller's report (lifecycle fakes, no
+    // host access).
+    let _lifecycle = crate::areas::lifecycle::fakes::install(&s.app.as_ref().expect("app").ctx)
+        .await
+        .expect("lifecycle fakes");
     let (code, out, _) = exec(parse(&["host", "check", "--json"]), &s.env, &sys).await;
     assert_eq!(code, 0);
-    assert!(out.contains("\"local\":true"));
+    assert!(out.contains("qemu-system-x86") && !out.contains("\"local\":true"), "{out}");
     // Not authorized.
     s.app
         .as_ref()
@@ -441,6 +453,10 @@ async fn unreachable_controller_and_open_gui() {
         exec(parse(&["status"]), &env, &sys).await.0,
         exit::UNAVAILABLE
     );
+    // host check falls back to the local check without a controller.
+    let (code, out, _) = exec(parse(&["host", "check", "--json"]), &env, &sys).await;
+    assert_eq!(code, 0);
+    assert!(out.contains("\"local\":true"), "{out}");
     // Not installed, no release dir: configuration error.
     assert_eq!(exec(parse(&["open-gui"]), &env, &sys).await.0, exit::CONFIG);
     // Not installed: starts a setup controller (the fake spawn starts an
@@ -515,4 +531,191 @@ fn nss_database_discovery() {
     let dbs = nss_databases(dir.path());
     assert_eq!(dbs, vec![dir.path().join(".pki/nssdb"), snap]);
     let _ = Arc::new(());
+}
+
+/// The in-process controller with the scripted maintenance backend.
+fn maintenance_controller() -> (Served, Arc<crate::areas::maintenance::backend::FakeBackend>) {
+    let dir = tempfile::tempdir().expect("tmp");
+    let state = dir.path().join("state");
+    let app = AppContext::fake(&state).expect("fake");
+    let b = crate::areas::maintenance::backend::FakeBackend::healthy(&state);
+    let m = &app.ctx.areas.maintenance;
+    m.set_backend(b.clone());
+    m.set_kdf_params(vop_storage::secrets::KdfParams {
+        m_cost_kib: vop_storage::secrets::KdfParams::MIN_PROTECT_M_COST_KIB,
+        t_cost: vop_storage::secrets::KdfParams::MIN_PROTECT_T_COST,
+        p_cost: 1,
+    });
+    let router = crate::api::router(app.ctx.clone());
+    (serve_router(router, Some(app), dir), b)
+}
+
+const PASS: &str = "correct horse battery";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_restore_and_diagnostics_against_the_maintenance_area() {
+    use std::os::unix::fs::PermissionsExt;
+    let (s, b) = maintenance_controller();
+    let app = s.app.as_ref().expect("app");
+    let sys = FakeSys::default();
+    let out_dir = tempfile::tempdir().expect("tmp");
+    b.put_secret("pppoe", "from-the-backup").expect("secret");
+    // An encrypted backup, downloaded through the API (mode 0600).
+    let copy = out_dir.path().join("b.vopbak");
+    sys.lines.lock().push_back(PASS.into());
+    let (code, out, err) = exec(
+        parse(&[
+            "backup",
+            "create",
+            "--include-ca-key",
+            "--output",
+            copy.to_str().expect("utf8"),
+        ]),
+        &s.env,
+        &sys,
+    )
+    .await;
+    assert_eq!(code, 0, "{out} {err}");
+    let listed = crate::areas::maintenance::backups::list_backups(&app.ctx);
+    let newest = &listed.backups[0];
+    assert!(newest.info.encrypted);
+    assert_eq!(
+        std::fs::read(&copy).expect("copy"),
+        std::fs::read(&newest.path).expect("backup")
+    );
+    assert_eq!(
+        std::fs::metadata(&copy).expect("meta").permissions().mode() & 0o777,
+        0o600
+    );
+    let file = format!("/elsewhere/{}.vopbak", newest.info.id);
+    // Restore: passphrase (asked because the backup is encrypted), then RESTORE.
+    b.put_secret("pppoe", "current").expect("secret");
+    app.clock.advance_ms(2_000);
+    sys.lines
+        .lock()
+        .extend([PASS.to_owned(), "RESTORE".to_owned()]);
+    let (code, out, err) = exec(parse(&["backup", "restore", &file]), &s.env, &sys).await;
+    assert_eq!(code, 0, "{out} {err}");
+    assert_eq!(
+        b.secret("pppoe").as_deref(),
+        Some(b"from-the-backup".as_slice())
+    );
+    // A wrong passphrase is asked again once, then refused.
+    app.clock.advance_ms(2_000);
+    sys.lines.lock().extend([
+        "wrong passphrase!".to_owned(),
+        "RESTORE".to_owned(),
+        "still wrong!!".to_owned(),
+    ]);
+    let (code, _, err) = exec(parse(&["backup", "restore", &file]), &s.env, &sys).await;
+    assert_eq!(code, exit::USAGE, "{err}");
+    assert!(err.contains("wrong passphrase"), "{err}");
+    // Another CA is active now: the CA identity phrase is asked, then the
+    // request waits for an approval.
+    b.script.lock().ca = Some(crate::areas::maintenance::backend::InspectionCa {
+        cert_pem: crate::areas::maintenance::testing::ca_pem(b"inspection CA two"),
+        key_pem: None,
+    });
+    sys.lines.lock().extend([
+        PASS.to_owned(),
+        "RESTORE".to_owned(),
+        "RESTORE AND CHANGE CA IDENTITY".to_owned(),
+    ]);
+    let (code, out, err) = exec(parse(&["backup", "restore", &file]), &s.env, &sys).await;
+    assert_eq!(code, exit::APPROVAL_PENDING, "{out} {err}");
+    let pending = app.ctx.approvals.pending();
+    assert_eq!(pending.len(), 1);
+    assert!(
+        out.contains(&format!(
+            "vopnsensectl approvals approve {} --confirm APPROVE",
+            pending[0].id
+        )),
+        "{out}"
+    );
+    // A mismatched CA phrase changes nothing.
+    sys.lines
+        .lock()
+        .extend([PASS.to_owned(), "RESTORE".to_owned(), "RESTORE".to_owned()]);
+    let (code, _, _) = exec(parse(&["backup", "restore", &file]), &s.env, &sys).await;
+    assert_eq!(code, exit::USAGE);
+    // Unsupported CA install: 409, and --keep-ca restores the rest.
+    b.script.lock().ca_install_unsupported = true;
+    sys.lines.lock().extend([
+        PASS.to_owned(),
+        "RESTORE".to_owned(),
+        "RESTORE AND CHANGE CA IDENTITY".to_owned(),
+    ]);
+    let (code, _, err) = exec(parse(&["backup", "restore", &file]), &s.env, &sys).await;
+    assert_eq!(code, exit::TEMPFAIL, "{err}");
+    assert!(err.contains("--keep-ca"), "{err}");
+    app.clock.advance_ms(2_000);
+    sys.lines
+        .lock()
+        .extend([PASS.to_owned(), "RESTORE".to_owned()]);
+    let (code, out, err) = exec(
+        parse(&["backup", "restore", "--keep-ca", &file]),
+        &s.env,
+        &sys,
+    )
+    .await;
+    assert_eq!(code, 0, "{out} {err}");
+    // No passphrase at the prompt: nothing is sent.
+    let (code, _, err) = exec(parse(&["backup", "restore", &file]), &s.env, &sys).await;
+    assert_eq!(code, exit::USAGE, "{err}");
+    // Unknown backups are reported by the controller.
+    sys.lines.lock().push_back("RESTORE".into());
+    let (code, _, err) = exec(
+        parse(&["backup", "restore", "/x/vopnsense-backup-none.vopbak"]),
+        &s.env,
+        &sys,
+    )
+    .await;
+    assert_eq!(code, exit::FAILURE, "{err}");
+    // Diagnostics bundle downloaded through the API.
+    let diag = out_dir.path().join("diag.zip");
+    let (code, out, err) = exec(
+        parse(&["diagnostics", "--output", diag.to_str().expect("utf8")]),
+        &s.env,
+        &sys,
+    )
+    .await;
+    assert_eq!(code, 0, "{out} {err}");
+    let job = app
+        .ctx
+        .areas
+        .maintenance
+        .jobs()
+        .diagnostics
+        .values()
+        .next()
+        .cloned()
+        .expect("job");
+    assert_eq!(
+        std::fs::read(&diag).expect("copy"),
+        std::fs::read(&job.path).expect("bundle")
+    );
+    // An unwritable output is a failure.
+    let (code, _, err) = exec(
+        parse(&["diagnostics", "--output", "/nonexistent-dir/x.zip"]),
+        &s.env,
+        &sys,
+    )
+    .await;
+    assert_eq!(code, exit::FAILURE, "{err}");
+}
+
+#[test]
+fn uuid_and_issue_helpers() {
+    assert_eq!(
+        first_uuid("approval 0b3c5e9a-1d2f-4a6b-8c7d-9e0f1a2b3c4d must be granted"),
+        Some("0b3c5e9a-1d2f-4a6b-8c7d-9e0f1a2b3c4d".to_owned())
+    );
+    assert!(first_uuid("no id here deadbeef").is_none());
+    let r = Reply {
+        status: 422,
+        json: json!({"issues": [{"path": "passphrase", "message": "wrong passphrase"}]}),
+        raw: bytes::Bytes::new(),
+    };
+    assert_eq!(issue_at(&r, "passphrase"), Some("wrong passphrase"));
+    assert!(issue_at(&r, "confirmation").is_none());
 }

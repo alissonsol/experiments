@@ -115,7 +115,12 @@ async fn ids_inventory_review_never_auto_drops() {
     {
         let rec = h.ports.rec.lock();
         let ids = rec.applies[0].sections.iter().find(|s| s.xpath == "OPNsense/IDS").expect("IDS section");
-        assert!(!ids.xml.contains("2000001</sid") || !ids.xml.contains("<action>drop"), "{}", ids.xml);
+        // The unreviewed vendor drop rule is overridden to alert and no
+        // rule element drops.
+        let rule = ids.xml.lines().find(|l| l.contains("<sid>2000001</sid>")).expect("override for the vendor drop");
+        assert!(rule.contains("<action>alert</action>"), "{rule}");
+        assert!(!ids.xml.contains("<action>drop</action>"), "{}", ids.xml);
+        assert!(ids.xml.contains("<ips>1</ips>"), "IPS mode with an inventory: {}", ids.xml);
         assert!(!rec.files.is_empty(), "IDS files written");
     }
 

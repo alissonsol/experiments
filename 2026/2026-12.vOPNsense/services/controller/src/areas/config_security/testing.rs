@@ -6,7 +6,7 @@
 //! records; [`RecordingForward`] collects forwarded records.
 
 use super::ingest::{Forward, RecordSource, StreamPort};
-use super::ports::{ApplyPorts, PortError};
+use super::ports::{ApplyPorts, PortError, RuleFileText};
 use crate::config_txn::SecretInputs;
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -23,6 +23,17 @@ use vop_domain::ids::Actor;
 use vop_domain::network::MacAddr;
 use vop_domain::secret::{Secret, SecretRef};
 use vop_network::{FallbackProfile, HostNics};
+
+/// Every guest service a full delivery may require.
+pub const ALL_SERVICES: [GuestServiceName; 7] = [
+    GuestServiceName::Unbound,
+    GuestServiceName::Dhcp,
+    GuestServiceName::SuricataNetwork,
+    GuestServiceName::SuricataPayload,
+    GuestServiceName::Icapd,
+    GuestServiceName::Squid,
+    GuestServiceName::Pf,
+];
 
 /// A healthy guest reporting `services` as running.
 pub fn healthy(services: &[GuestServiceName]) -> GuestHealth {
@@ -78,6 +89,7 @@ pub struct RecordingPorts {
     health: Mutex<Result<GuestHealth, PortError>>,
     nics: Mutex<Option<HostNics>>,
     macs: Mutex<Option<(MacAddr, MacAddr)>>,
+    rule_files: Mutex<Option<Vec<RuleFileText>>>,
 }
 
 impl Default for RecordingPorts {
@@ -87,9 +99,10 @@ impl Default for RecordingPorts {
             fail: Mutex::new(BTreeSet::new()),
             fail_once: Mutex::new(BTreeSet::new()),
             reject: Mutex::new(BTreeSet::new()),
-            health: Mutex::new(Ok(healthy(&[GuestServiceName::Unbound, GuestServiceName::Dhcp]))),
+            health: Mutex::new(Ok(healthy(&ALL_SERVICES))),
             nics: Mutex::new(HostNics::new("enp1s0", "enp2s0").ok()),
             macs: Mutex::new(None),
+            rule_files: Mutex::new(None),
         }
     }
 }
@@ -137,6 +150,11 @@ impl RecordingPorts {
         *self.macs.lock() = m;
     }
 
+    /// Sets the guest rule files (`None`: unavailable).
+    pub fn set_rule_files(&self, files: Option<Vec<RuleFileText>>) {
+        *self.rule_files.lock() = files;
+    }
+
     /// Recorded call names.
     pub fn calls(&self) -> Vec<String> {
         self.rec.lock().calls.clone()
@@ -174,6 +192,13 @@ fn apply_ok(reloads: &[vop_contracts::guest::ConfigctlAction]) -> ConfigApplyRes
 
 #[async_trait]
 impl ApplyPorts for RecordingPorts {
+    async fn ids_rule_files(&self) -> Result<Vec<RuleFileText>, PortError> {
+        self.call("ids-rule-files")?;
+        self.rule_files
+            .lock()
+            .clone()
+            .ok_or_else(|| PortError::unavailable("the guest IDS rule files", "not scripted"))
+    }
     async fn guest_version(&self) -> Option<String> {
         self.health.lock().as_ref().ok().map(|h| h.opnsense_version.clone())
     }

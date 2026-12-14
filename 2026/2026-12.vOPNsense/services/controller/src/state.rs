@@ -20,7 +20,7 @@ use std::sync::Arc;
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_domain::UtcTimestamp;
 use vop_domain::alarm::{Alarm, AlarmSeverity};
-use vop_domain::capability::{Capability, CapabilityId};
+use vop_domain::capability::{CapStatus, Capability, CapabilityId};
 use vop_domain::events::DomainEvent;
 use vop_domain::ids::{Actor, AlarmId};
 use vop_domain::policy::FailurePolicy;
@@ -87,12 +87,19 @@ pub struct SnapshotContext {
 #[derive(Debug)]
 struct Inner {
     unrecoverable: Option<String>,
+    /// Runtime-storage `Error` reason; written only by the runtime-root
+    /// health check, kept apart from `unrecoverable` (written by recovery
+    /// and startup) so neither writer clears the other's condition.
+    storage_error: Option<String>,
     failure: Option<ActiveFailure>,
     lifecycle: BTreeMap<LifecyclePhase, String>,
     maintenance: Option<String>,
     recovering: Option<String>,
     operator_stopped: Option<String>,
     capabilities: BTreeMap<CapabilityId, Capability>,
+    /// Capability holds: a held capability keeps this status and detail
+    /// whatever its verifiers report, until the hold is released.
+    holds: BTreeMap<CapabilityId, (CapStatus, String)>,
     alarms: Vec<Alarm>,
     failure_policy: FailurePolicy,
     health_tick_ms: i64,
@@ -122,12 +129,14 @@ impl StateService {
         let svc = StateService {
             inner: Mutex::new(Inner {
                 unrecoverable: None,
+                storage_error: None,
                 failure: None,
                 lifecycle: BTreeMap::new(),
                 maintenance: None,
                 recovering: None,
                 operator_stopped: None,
                 capabilities: BTreeMap::new(),
+                holds: BTreeMap::new(),
                 alarms: Vec::new(),
                 failure_policy: FailurePolicy::default(),
                 health_tick_ms: DEFAULT_HEALTH_TICK_MS,
@@ -150,7 +159,7 @@ impl StateService {
     fn inputs_of(i: &Inner, now: UtcTimestamp) -> StateInputs {
         StateInputs {
             now,
-            unrecoverable: i.unrecoverable.clone(),
+            unrecoverable: i.unrecoverable.clone().or_else(|| i.storage_error.clone()),
             failure: i.failure.clone(),
             lifecycle: i.lifecycle.iter().map(|(p, r)| (*p, r.clone())).collect(),
             maintenance: i.maintenance.clone(),
@@ -230,6 +239,18 @@ impl StateService {
         self.update(|i| i.unrecoverable = reason)
     }
 
+    /// Sets or clears the runtime-storage `Error` condition (design 7.1).
+    /// Independent of [`Self::set_unrecoverable`]: `Error` holds while
+    /// either is set.
+    pub fn set_storage_error(&self, reason: Option<String>) -> StateSnapshot {
+        self.update(|i| i.storage_error = reason)
+    }
+
+    /// Returns the runtime-storage `Error` reason, if set.
+    pub fn storage_error(&self) -> Option<String> {
+        self.inner.lock().storage_error.clone()
+    }
+
     /// Sets or clears an active failure policy (`FailOpen`/`FailClosed`).
     pub fn set_failure(&self, failure: Option<ActiveFailure>) -> StateSnapshot {
         self.update(|i| i.failure = failure)
@@ -267,10 +288,46 @@ impl StateService {
 
     /// Registers (or replaces) a capability and publishes it.
     pub fn register_capability(&self, cap: Capability) {
+        let mut cap = cap;
         self.update(|i| {
+            if let Some((status, detail)) = i.holds.get(&cap.id) {
+                cap.mark(*status, detail.clone());
+            }
             i.capabilities.insert(cap.id, cap.clone());
         });
         self.bus.publish(DomainEvent::Capability(cap));
+    }
+
+    /// Holds capability `id` at `status` with `detail`: later updates and
+    /// registrations (for example guest health polls) cannot change its
+    /// status until [`StateService::release_capability`]. Used for
+    /// conditions only an operator action ends (a compromised inspection
+    /// CA stops TLS interception until a new generation is committed).
+    pub fn hold_capability(&self, id: CapabilityId, status: CapStatus, detail: &str) {
+        let mut out = None;
+        self.update(|i| {
+            i.holds.insert(id, (status, detail.to_owned()));
+            if let Some(c) = i.capabilities.get_mut(&id) {
+                c.mark(status, detail);
+                out = Some(c.clone());
+            }
+        });
+        if let Some(c) = out {
+            self.bus.publish(DomainEvent::Capability(c));
+        }
+    }
+
+    /// Releases a hold set by [`StateService::hold_capability`]; the
+    /// capability keeps its status until its verifier reports again.
+    pub fn release_capability(&self, id: CapabilityId) {
+        self.update(|i| {
+            i.holds.remove(&id);
+        });
+    }
+
+    /// True while capability `id` is held.
+    pub fn capability_held(&self, id: CapabilityId) -> bool {
+        self.inner.lock().holds.contains_key(&id)
     }
 
     /// Modifies a registered capability; publishes it when it changed.
@@ -284,6 +341,9 @@ impl StateService {
             if let Some(c) = i.capabilities.get_mut(&id) {
                 let before = c.clone();
                 f(c);
+                if let Some((status, detail)) = i.holds.get(&id) {
+                    c.mark(*status, detail.clone());
+                }
                 if *c != before {
                     out = Some(c.clone());
                 }
@@ -635,6 +695,11 @@ mod tests {
             AppState::Error
         );
         f.svc.set_unrecoverable(None);
+        f.svc.set_storage_error(Some("root".into()));
+        assert_eq!(f.svc.storage_error().as_deref(), Some("root"));
+        assert_eq!(f.svc.set_unrecoverable(None).state, AppState::Error);
+        f.svc.set_storage_error(None);
+        assert_ne!(f.svc.set_unrecoverable(None).state, AppState::Error);
         assert_eq!(f.svc.set_pending_approvals(3).pending_approvals, 3);
     }
 
@@ -685,5 +750,37 @@ mod tests {
             f.svc.clear_alarm(&code);
         }
         assert!(f.svc.inner.lock().alarms.len() <= CLEARED_ALARMS_KEPT);
+    }
+
+    #[test]
+    fn held_capabilities_ignore_verifiers_until_released() {
+        let f = fx();
+        let id = CapabilityId::TlsInspection;
+        f.svc.hold_capability(id, CapStatus::Failed, "held");
+        f.svc
+            .register_capability(Capability::unknown(id, true, true));
+        assert_eq!(
+            f.svc.capability(id).map(|c| c.status),
+            Some(CapStatus::Failed)
+        );
+        f.svc
+            .update_capability(id, |c| c.mark_verified(now(), "verifier says ok"));
+        let c = f.svc.capability(id).expect("cap");
+        assert_eq!(c.status, CapStatus::Failed);
+        assert_eq!(c.detail, "held");
+        assert!(f.svc.capability_held(id));
+        f.svc.hold_capability(id, CapStatus::Degraded, "held again");
+        assert_eq!(
+            f.svc.capability(id).map(|c| c.status),
+            Some(CapStatus::Degraded)
+        );
+        f.svc.release_capability(id);
+        assert!(!f.svc.capability_held(id));
+        f.svc
+            .update_capability(id, |c| c.mark_verified(now(), "verifier says ok"));
+        assert_eq!(
+            f.svc.capability(id).map(|c| c.status),
+            Some(CapStatus::Verified)
+        );
     }
 }

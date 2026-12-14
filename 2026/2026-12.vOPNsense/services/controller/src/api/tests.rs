@@ -138,11 +138,9 @@ async fn every_contract_endpoint_is_routed() {
         (r.status, r.body["code"].as_str()),
         (405, Some("method_not_allowed"))
     );
+    // Area endpoints are served by their areas (GET /vm by lifecycle).
     let r = call(&f, "GET", paths::VM, None).await;
-    assert_eq!(
-        (r.status, r.body["code"].as_str()),
-        (501, Some("unsupported"))
-    );
+    assert!(!matches!(r.status, 404 | 405), "{}", r.status);
 }
 
 #[tokio::test]

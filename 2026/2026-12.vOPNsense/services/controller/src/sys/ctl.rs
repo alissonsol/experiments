@@ -2,7 +2,8 @@
 //!
 //! Real side effects of `vopnsensectl`: detached process start (setup
 //! controller, native GUI) in a new session with null stdio, fixed-argv
-//! commands (`certutil`, `xdg-open`), terminal prompts and the local
+//! commands (`certutil`, `xdg-open`), terminal prompts (secrets without
+//! echo) and the local
 //! read-only host check.
 
 use crate::ctl::CtlSys;
@@ -52,6 +53,24 @@ impl CtlSys for RealCtlSys {
                 "end of input",
             ));
         }
+        Ok(line)
+    }
+
+    fn read_secret(&self, prompt: &str) -> std::io::Result<String> {
+        use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+        let stdin = std::io::stdin();
+        // Not a terminal (piped input): read the line as is.
+        let Ok(saved) = tcgetattr(&stdin) else {
+            return self.read_line(prompt);
+        };
+        let mut quiet = saved.clone();
+        quiet.local_flags.remove(LocalFlags::ECHO);
+        quiet.local_flags.insert(LocalFlags::ECHONL);
+        tcsetattr(&stdin, SetArg::TCSAFLUSH, &quiet).map_err(std::io::Error::from)?;
+        let line = self.read_line(prompt);
+        let restored = tcsetattr(&stdin, SetArg::TCSAFLUSH, &saved).map_err(std::io::Error::from);
+        let line = line?;
+        restored?;
         Ok(line)
     }
 

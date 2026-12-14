@@ -46,7 +46,10 @@ async fn directories_follow_the_state_dir_without_runtime_root() {
     assert_eq!(exports_dir(ctx), dir.path().join("telemetry/exports"));
     assert_eq!(diagnostics_dir(ctx), dir.path().join("diagnostics"));
     assert_eq!(restore_dir(ctx), dir.path().join("restore"));
-    let probe = Arc::new(vop_storage::fsprobe::FakeFsProbe::ext4(dir.path(), u64::MAX / 4));
+    let probe = Arc::new(vop_storage::fsprobe::FakeFsProbe::ext4(
+        dir.path(),
+        u64::MAX / 4,
+    ));
     let policy = vop_storage::runtime_root::RootPolicy::new(None, None, 0);
     let root = vop_storage::runtime_root::RuntimeRoot::initialize_new_with(
         dir.path().join("root"),
@@ -98,7 +101,10 @@ async fn start_runs_the_startup_check_and_stops_on_shutdown() {
     start(ctx.clone()).await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while ctx.areas.maintenance.persisted(&ctx).report.is_none() {
-        assert!(std::time::Instant::now() < deadline, "startup check did not run");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "startup check did not run"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let sched = ctx.areas.maintenance.schedule(&ctx);
@@ -114,12 +120,38 @@ async fn start_runs_the_startup_check_and_stops_on_shutdown() {
 }
 
 #[tokio::test]
-async fn start_installs_the_production_backend() {
+async fn install_backend_selects_the_production_backend_without_background_work() {
     let (_dir, app) = app();
     let ctx = app.ctx.clone();
+    install_backend(&ctx);
+    assert!(format!("{:?}", ctx.areas.maintenance.backend()).contains("SystemBackend"));
+    assert!(
+        ctx.state
+            .capability(vop_domain::capability::CapabilityId::Updates)
+            .is_some()
+    );
+    // A set backend is kept.
+    let (_dir2, app2) = self::app();
+    app2.ctx
+        .areas
+        .maintenance
+        .set_backend(Arc::new(FakeBackend::new()));
+    install_backend(&app2.ctx);
+    assert!(format!("{:?}", app2.ctx.areas.maintenance.backend()).contains("FakeBackend"));
+}
+
+#[tokio::test]
+async fn start_after_shutdown_spawns_nothing() {
+    let (_dir, app) = app();
+    let ctx = app.ctx.clone();
+    let b = Arc::new(FakeBackend::new());
+    ctx.areas.maintenance.set_backend(b.clone());
     ctx.shutdown.cancel();
     start(ctx.clone()).await;
-    assert!(format!("{:?}", ctx.areas.maintenance.backend()).contains("SystemBackend"));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // No check ran: neither apt nor anything else was called.
+    assert!(b.runner.calls().is_empty());
+    assert!(ctx.areas.maintenance.persisted(&ctx).report.is_none());
 }
 
 #[test]
@@ -137,7 +169,16 @@ async fn unavailable_backend_answers_without_side_effects() {
     let (_dir, app) = app();
     let ctx = &app.ctx;
     let b = UnavailableBackend;
-    assert!(b.runner().run(&vop_maintenance::sys::CommandSpec::new("true", &[], std::time::Duration::from_secs(1))).await.is_err());
+    assert!(
+        b.runner()
+            .run(&vop_maintenance::sys::CommandSpec::new(
+                "true",
+                &[],
+                std::time::Duration::from_secs(1)
+            ))
+            .await
+            .is_err()
+    );
     assert!(b.ubuntu_release().is_err());
     assert!(b.qualification(ctx).0.is_empty());
     assert!(b.firmware_status(ctx).await.is_err());
@@ -149,6 +190,8 @@ async fn unavailable_backend_answers_without_side_effects() {
     assert_eq!(b.guest_config_xml(ctx).await, Ok(None));
     assert!(b.snapshot_target(ctx).is_none());
     assert!(b.secret_store(ctx).expect("store").is_none());
+    assert!(b.secret_store_file(ctx).is_none());
+    assert!(!b.ca_install_supported());
     assert!(b.import_secrets(ctx, Default::default()).is_err());
     assert!(b.inspection_ca(ctx).expect("ca").is_none());
     assert!(b.install_ca(ctx, b"c", b"k").is_err());
@@ -180,9 +223,11 @@ async fn diagnostics_without_a_backend_still_build_a_bundle() {
     assert!(src.config_toml.is_none());
     let journal = src.privileged_journal.clone().unwrap_or_default();
     assert!(!journal.is_empty());
-    let job = diagnostics::run(ctx, &req, OperationId::new()).await.expect("bundle");
+    let job = diagnostics::run(ctx, &req, OperationId::new())
+        .await
+        .expect("bundle");
     assert!(job.path.is_file());
-    assert!(diagnostics::known_secrets(ctx).is_empty());
+    assert!(diagnostics::known_secrets(ctx).expect("known").is_empty());
 }
 
 #[tokio::test]

@@ -8,9 +8,9 @@
 //! controller, opening the GUIs, `certutil`, prompts) go through
 //! [`CtlSys`] ([`crate::sys::ctl`] in production).
 //!
-//! Exit codes: 0 success, 64 usage, 69 controller unreachable or feature
-//! unavailable, 70 failure, 75 busy / temporary, 77 not authorized,
-//! 78 configuration.
+//! Exit codes: 0 success, 10 waiting for an approval, 64 usage,
+//! 69 controller unreachable or feature unavailable, 70 failure, 75 busy /
+//! temporary, 77 not authorized, 78 configuration.
 
 pub mod client;
 
@@ -26,6 +26,8 @@ use vop_contracts::api::paths;
 pub mod exit {
     /// Success.
     pub const OK: i32 = 0;
+    /// The request waits for a separate approval (printed with its id).
+    pub const APPROVAL_PENDING: i32 = 10;
     /// Usage error.
     pub const USAGE: i32 = 64;
     /// Controller unreachable or feature unavailable.
@@ -171,10 +173,15 @@ pub enum BackupCmd {
         #[arg(long)]
         include_ca_key: bool,
     },
-    /// Restores a backup (asks for the typed confirmation `RESTORE`).
+    /// Restores a backup (asks for the passphrase of an encrypted backup
+    /// and the typed confirmation `RESTORE`, or `RESTORE AND CHANGE CA
+    /// IDENTITY` when the backup holds another inspection CA).
     Restore {
         /// Backup file; its stem is the backup id.
         file: PathBuf,
+        /// Keep the active inspection CA (no CA identity change).
+        #[arg(long)]
+        keep_ca: bool,
     },
 }
 
@@ -239,6 +246,10 @@ pub trait CtlSys: Send + Sync {
     fn run(&self, program: &str, args: &[String]) -> std::io::Result<(i32, String)>;
     /// Reads one line from the operator (prompt on stderr).
     fn read_line(&self, prompt: &str) -> std::io::Result<String>;
+    /// Reads a secret line from the operator without echoing it.
+    fn read_secret(&self, prompt: &str) -> std::io::Result<String> {
+        self.read_line(prompt)
+    }
     /// Local read-only host check (no controller).
     fn local_host_check(&self) -> Result<Value, String>;
 }
@@ -614,6 +625,43 @@ fn confirm(sys: &dyn CtlSys, io: &mut Io<'_>, phrase: &str, what: &str) -> Resul
     }
 }
 
+/// Writes downloaded bytes to `out` (mode 0600, replacing the file).
+fn write_private(io: &mut Io<'_>, out: &Path, bytes: &[u8]) -> i32 {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let r = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(out)
+        .and_then(|mut f| {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f.write_all(bytes)?;
+            f.sync_all()
+        });
+    match r {
+        Ok(()) => {
+            emit(io.out, &format!("written to {}", out.display()));
+            exit::OK
+        }
+        Err(e) => {
+            emit(
+                io.err,
+                &format!("vopnsensectl: writing {}: {e}", out.display()),
+            );
+            exit::FAILURE
+        }
+    }
+}
+
+/// Downloads `path` over the API into `out`.
+async fn download(c: &Client, io: &mut Io<'_>, path: &str, out: &Path) -> i32 {
+    match call(c, io, "GET", path, None).await {
+        Ok(r) => write_private(io, out, &r.raw),
+        Err(e) => e,
+    }
+}
+
 async fn backup_create(
     c: &Client,
     env: &CtlEnv,
@@ -623,7 +671,7 @@ async fn backup_create(
     ca_key: bool,
 ) -> i32 {
     let passphrase = if ca_key {
-        match sys.read_line("Passphrase protecting the inspection CA key: ") {
+        match sys.read_secret("Passphrase protecting the secrets and the inspection CA key: ") {
             Ok(p) if !p.trim().is_empty() => Some(p.trim().to_owned()),
             _ => {
                 emit(
@@ -663,23 +711,165 @@ async fn backup_create(
         .unwrap_or(Value::Null);
     emit(io.out, &pretty(&newest));
     if let Some(out) = output {
-        let Some(src) = newest["path"].as_str() else {
+        let Some(id) = newest["id"].as_str() else {
             emit(
                 io.err,
-                "vopnsensectl: the controller did not report the backup file",
+                "vopnsensectl: the controller did not report the backup",
             );
             return exit::FAILURE;
         };
-        if let Err(e) = std::fs::copy(src, out) {
-            emit(
-                io.err,
-                &format!("vopnsensectl: copying {src} to {}: {e}", out.display()),
-            );
-            return exit::FAILURE;
-        }
-        emit(io.out, &format!("written to {}", out.display()));
+        return download(c, io, &format!("/backups/{id}/download"), out).await;
     }
     exit::OK
+}
+
+/// Whether backup `id` is encrypted (`None`: unknown).
+async fn backup_encrypted(c: &Client, id: &str) -> Option<bool> {
+    let r = c.request("GET", paths::BACKUPS, None).await.ok()?;
+    if !r.ok() {
+        return None;
+    }
+    r.json["backups"]
+        .as_array()?
+        .iter()
+        .find(|b| b["id"].as_str() == Some(id))
+        .map(|b| b["encrypted"].as_bool().unwrap_or(false))
+}
+
+fn ask_passphrase(sys: &dyn CtlSys, io: &mut Io<'_>, id: &str) -> Result<String, i32> {
+    match sys.read_secret(&format!("Passphrase of backup {id}: ")) {
+        Ok(p) if !p.trim().is_empty() => Ok(p.trim().to_owned()),
+        _ => {
+            emit(
+                io.err,
+                "vopnsensectl: this backup is encrypted and needs its passphrase; nothing was changed",
+            );
+            Err(exit::USAGE)
+        }
+    }
+}
+
+/// The validation issue at `path` of an error reply.
+fn issue_at<'a>(r: &'a Reply, path: &str) -> Option<&'a str> {
+    r.json["issues"]
+        .as_array()?
+        .iter()
+        .find(|i| i["path"].as_str() == Some(path))
+        .map(|i| i["message"].as_str().unwrap_or_default())
+}
+
+/// The first UUID in `text`.
+fn first_uuid(text: &str) -> Option<String> {
+    text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+        .find(|w| uuid::Uuid::parse_str(w).is_ok() && w.len() == 36)
+        .map(str::to_owned)
+}
+
+async fn backup_restore(
+    c: &Client,
+    env: &CtlEnv,
+    sys: &dyn CtlSys,
+    io: &mut Io<'_>,
+    file: &Path,
+    keep_ca: bool,
+) -> i32 {
+    let Some(id) = file.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+        emit(
+            io.err,
+            "vopnsensectl: cannot derive the backup id from the file name",
+        );
+        return exit::USAGE;
+    };
+    let mut passphrase = None;
+    if backup_encrypted(c, &id).await == Some(true) {
+        match ask_passphrase(sys, io, &id) {
+            Ok(p) => passphrase = Some(p),
+            Err(e) => return e,
+        }
+    }
+    let mut typed = match confirm(
+        sys,
+        io,
+        crate::confirm::RESTORE,
+        &format!("Restore backup {id}?"),
+    ) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let path = if keep_ca {
+        format!("/backups/{id}/restore?keep_ca=true")
+    } else {
+        format!("/backups/{id}/restore")
+    };
+    let (mut asked_pass, mut asked_ca) = (false, false);
+    loop {
+        let body = json!({"passphrase": passphrase, "confirmation": typed});
+        let r = match c.request("POST", &path, Some(&body)).await {
+            Ok(r) => r,
+            Err(e) => return client_error(io, &e),
+        };
+        if r.ok() {
+            return accepted_then_watch(c, env, io, r, true).await;
+        }
+        if r.status == 422 && !asked_pass && issue_at(&r, "passphrase").is_some() {
+            asked_pass = true;
+            if let Some(m) = issue_at(&r, "passphrase") {
+                emit(io.err, &format!("vopnsensectl: {m}"));
+            }
+            match ask_passphrase(sys, io, &id) {
+                Ok(p) => passphrase = Some(p),
+                Err(e) => return e,
+            }
+            continue;
+        }
+        if r.status == 422
+            && !asked_ca
+            && issue_at(&r, "confirmation").is_some_and(|m| {
+                m.contains(vop_maintenance::restore::RESTORE_CA_CHANGE_CONFIRMATION)
+            })
+        {
+            asked_ca = true;
+            typed = match confirm(
+                sys,
+                io,
+                vop_maintenance::restore::RESTORE_CA_CHANGE_CONFIRMATION,
+                &format!(
+                    "Backup {id} holds another inspection CA. Restoring it changes the CA \
+                     identity: every enrolled client must trust the restored CA again \
+                     (use --keep-ca to keep the active CA)."
+                ),
+            ) {
+                Ok(t) => t,
+                Err(e) => return e,
+            };
+            continue;
+        }
+        if r.status == 428 {
+            emit(io.err, &format!("vopnsensectl: {}", r.message()));
+            match first_uuid(&r.message()) {
+                Some(a) => emit(
+                    io.out,
+                    &format!(
+                        "approval {a} is pending; approve it with: vopnsensectl approvals approve {a} --confirm {}",
+                        crate::confirm::APPROVE
+                    ),
+                ),
+                None => emit(
+                    io.out,
+                    "an approval is pending; see vopnsensectl approvals list",
+                ),
+            }
+            return exit::APPROVAL_PENDING;
+        }
+        let detail = issue_at(&r, "passphrase")
+            .or_else(|| issue_at(&r, "confirmation"))
+            .map_or_else(|| r.message(), str::to_owned);
+        emit(
+            io.err,
+            &format!("vopnsensectl: POST {path}: HTTP {}: {detail}", r.status),
+        );
+        return code_for_status(r.status);
+    }
 }
 
 /// Runs a command; returns the exit code.
@@ -780,35 +970,8 @@ pub async fn run(cli: Cli, env: &CtlEnv, sys: &dyn CtlSys, io: &mut Io<'_>) -> i
             output,
             include_ca_key,
         }) => backup_create(&c, env, sys, io, output.as_deref(), include_ca_key).await,
-        Command::Backup(BackupCmd::Restore { file }) => {
-            let Some(id) = file.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
-                emit(
-                    io.err,
-                    "vopnsensectl: cannot derive the backup id from the file name",
-                );
-                return exit::USAGE;
-            };
-            let typed = match confirm(
-                sys,
-                io,
-                crate::confirm::RESTORE,
-                &format!("Restore backup {id}?"),
-            ) {
-                Ok(t) => t,
-                Err(e) => return e,
-            };
-            match call(
-                &c,
-                io,
-                "POST",
-                &format!("/backups/{id}/restore"),
-                Some(json!({"passphrase": null, "confirmation": typed})),
-            )
-            .await
-            {
-                Ok(r) => accepted_then_watch(&c, env, io, r, true).await,
-                Err(e) => e,
-            }
+        Command::Backup(BackupCmd::Restore { file, keep_ca }) => {
+            backup_restore(&c, env, sys, io, &file, keep_ca).await
         }
         Command::Updates(UpdatesCmd::Check { wait }) => {
             let r = match call(&c, io, "POST", paths::UPDATES_CHECK, Some(json!({}))).await {
@@ -833,36 +996,13 @@ pub async fn run(cli: Cli, env: &CtlEnv, sys: &dyn CtlSys, io: &mut Io<'_>) -> i
                 return code;
             }
             if let (Some(out), Some(id)) = (output, id) {
-                let op = match call(&c, io, "GET", &format!("/operations/{id}"), None).await {
-                    Ok(r) => r.json,
-                    Err(e) => return e,
-                };
-                // The bundle path comes from GET /diagnostics/{id}; older
-                // controllers report it as the operation message.
-                let item = c
-                    .request("GET", &format!("{}/{id}", paths::DIAGNOSTICS), None)
-                    .await
-                    .ok()
-                    .filter(|r| r.ok())
-                    .and_then(|r| r.json["path"].as_str().map(str::to_owned));
-                let Some(src) = item
-                    .or_else(|| op["message"].as_str().map(str::to_owned))
-                    .filter(|m| Path::new(m).is_absolute())
-                else {
-                    emit(
-                        io.err,
-                        "vopnsensectl: the controller did not report the bundle file",
-                    );
-                    return exit::FAILURE;
-                };
-                if let Err(e) = std::fs::copy(&src, &out) {
-                    emit(
-                        io.err,
-                        &format!("vopnsensectl: copying {src} to {}: {e}", out.display()),
-                    );
-                    return exit::FAILURE;
-                }
-                emit(io.out, &format!("written to {}", out.display()));
+                return download(
+                    &c,
+                    io,
+                    &format!("{}/{id}/download", paths::DIAGNOSTICS),
+                    &out,
+                )
+                .await;
             }
             exit::OK
         }

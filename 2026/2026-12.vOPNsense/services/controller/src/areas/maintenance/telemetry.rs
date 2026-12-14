@@ -5,7 +5,8 @@
 //! * `POST /telemetry/export {dataset, format, from, to}` starts an
 //!   operation that streams the dataset through `vop_telemetry::export`
 //!   (the same redaction as ingest) into `<root>/telemetry/exports/`.
-//!   `GET /telemetry/exports/{id}` reports the job; with `?download=true`
+//!   `GET /telemetry/exports/{id}` reports the job (from memory, or from
+//!   the export file after a controller restart); with `?download=true`
 //!   it returns the file through the authenticated API. Nothing is sent
 //!   anywhere else (LOG-002).
 //! * Retention runs hourly and metric rollup every 5 minutes
@@ -27,7 +28,7 @@ use vop_contracts::api::{TelemetryExportRequest, TelemetryExportStatus};
 use vop_contracts::errors::ApiErrorCode;
 use vop_domain::config::TelemetryCfg;
 use vop_domain::ids::OperationId;
-use vop_domain::operation::ResourceDomain;
+use vop_domain::operation::{OperationState, ResourceDomain};
 use vop_domain::{Bytes, UtcTimestamp};
 use vop_telemetry::RetentionPolicy;
 use vop_telemetry::export::{ExportQuery, export_from_api};
@@ -99,7 +100,7 @@ pub async fn create(
         let (c, req) = (c.clone(), req.clone());
         async move {
             let job = run_export(&c, &req, cx.operation_id).await?;
-            cx.report(format!("{} row(s) exported", job.rows));
+            cx.report(format!("{} row(s) exported", job.rows.unwrap_or(0)));
             c.areas
                 .maintenance
                 .jobs()
@@ -136,7 +137,7 @@ pub async fn run_export(
         .map_err(super::step_err)?;
     Ok(ExportJob {
         path: summary.path,
-        rows: summary.rows,
+        rows: Some(summary.rows),
         bytes: summary.bytes.0,
     })
 }
@@ -157,59 +158,99 @@ pub async fn get_export(
 ) -> ApiResult<Response> {
     let id = OperationId::from_uuid(id);
     let job = ctx.areas.maintenance.jobs().exports.get(&id).cloned();
-    if let Some(j) = job {
-        if q.download {
-            let bytes = std::fs::read(&j.path)
-                .map_err(|e| ApiFailure(crate::error::internal(e)))?;
-            let csv = j.path.extension().is_some_and(|e| e == "csv");
-            let name = j
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("export")
-                .to_owned();
-            return Ok((
-                [
-                    (
-                        header::CONTENT_TYPE,
-                        if csv { "text/csv" } else { "application/json" }.to_owned(),
-                    ),
-                    (
-                        header::CONTENT_DISPOSITION,
-                        format!("attachment; filename=\"{name}\""),
-                    ),
-                ],
-                bytes,
-            )
+    let job = match job {
+        Some(j) => Some(j),
+        None => match ctx.ops.get(id)? {
+            Some(op) if op.kind == "telemetry.export" && !op.state.is_terminal() => {
+                return Ok(axum::Json(TelemetryExportStatus {
+                    operation_id: id,
+                    ready: false,
+                    size: None,
+                    rows: None,
+                    download: None,
+                })
                 .into_response());
-        }
-        return Ok(axum::Json(TelemetryExportStatus {
-            operation_id: id,
-            ready: true,
-            size: Some(Bytes(j.bytes)),
-            rows: Some(j.rows),
-            download: Some(format!("/telemetry/exports/{id}?download=true")),
-        })
-        .into_response());
+            }
+            Some(op) if op.kind == "telemetry.export" && op.state != OperationState::Succeeded => {
+                return Err(ApiFailure::new(
+                    ApiErrorCode::InvalidState,
+                    format!(
+                        "the export failed: {}",
+                        op.message
+                            .unwrap_or_else(|| "no file was produced".to_owned())
+                    ),
+                ));
+            }
+            Some(op) if op.kind != "telemetry.export" => None,
+            _ => export_from_disk(&ctx, id),
+        },
+    };
+    let Some(j) = job else {
+        return Err(not_found(format!("export {id}")));
+    };
+    if q.download {
+        let bytes = match tokio::fs::read(&j.path).await {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ctx.areas.maintenance.jobs().exports.remove(&id);
+                return Err(not_found(format!("the file of export {id} was removed")));
+            }
+            Err(e) => return Err(ApiFailure(crate::error::internal(e))),
+        };
+        let csv = j.path.extension().is_some_and(|e| e == "csv");
+        let name = j
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export")
+            .to_owned();
+        return Ok((
+            [
+                (
+                    header::CONTENT_TYPE,
+                    if csv { "text/csv" } else { "application/json" }.to_owned(),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{name}\""),
+                ),
+            ],
+            bytes,
+        )
+            .into_response());
     }
-    match ctx.ops.get(id)? {
-        Some(op) if op.kind == "telemetry.export" && !op.state.is_terminal() => {
-            Ok(axum::Json(TelemetryExportStatus {
-                operation_id: id,
-                ready: false,
-                size: None,
-                rows: None,
-                download: None,
+    Ok(axum::Json(TelemetryExportStatus {
+        operation_id: id,
+        ready: true,
+        size: Some(Bytes(j.bytes)),
+        rows: j.rows,
+        download: Some(format!("/telemetry/exports/{id}?download=true")),
+    })
+    .into_response())
+}
+
+/// An export of a previous controller run, derived from its file
+/// (`<exports>/<operation id>-<dataset>.<csv|jsonl|json>`; the row count
+/// is unknown).
+fn export_from_disk(ctx: &AppContext, id: OperationId) -> Option<ExportJob> {
+    let prefix = format!("{id}-");
+    std::fs::read_dir(exports_dir(ctx))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                n.starts_with(&prefix)
+                    && ["csv", "jsonl", "json"]
+                        .iter()
+                        .any(|x| std::path::Path::new(n).extension().is_some_and(|e| e == *x))
             })
-            .into_response())
-        }
-        Some(op) if op.kind == "telemetry.export" => Err(ApiFailure::new(
-            ApiErrorCode::InvalidState,
-            format!(
-                "the export failed: {}",
-                op.message.unwrap_or_else(|| "no file was produced".to_owned())
-            ),
-        )),
-        _ => Err(not_found(format!("export {id}"))),
-    }
+        })
+        .find_map(|e| {
+            let meta = e.metadata().ok().filter(std::fs::Metadata::is_file)?;
+            Some(ExportJob {
+                path: e.path(),
+                rows: None,
+                bytes: meta.len(),
+            })
+        })
 }

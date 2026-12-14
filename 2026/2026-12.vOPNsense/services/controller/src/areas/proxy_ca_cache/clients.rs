@@ -10,12 +10,20 @@
 //!   the operator-typed code against the completed probe record and sets
 //!   the client `active` (D14);
 //! * `de-enroll` / `disable` remove the client from interception at once
-//!   and kill the states of its addresses; `enable` re-authorizes it;
+//!   and kill the states of its addresses; `enable` re-authorizes it. A
+//!   de-enrolled client is always kept, as `direct` with its reason and
+//!   binding (design 15.4), whatever `keep_as_direct` says;
 //! * the classification tables `vop_enrolled4/6` are recomputed from the
 //!   bindings and the guest's leases and NDP entries and pushed with
 //!   `kill_removed_states`. While recovery owns the tables (an active
 //!   failure policy or a recovery in progress) pushes are held back and
-//!   resumed once recovery hands them back.
+//!   resumed once recovery hands them back. While interception is stopped
+//!   after a CA compromise under fail-open, the tables are pushed empty
+//!   (enrolled clients routed directly);
+//! * TLS trust failures of enrolled clients (PRX-007) arrive as access-log
+//!   transactions with `ERR_SECURE_ACCEPT_FAIL` on the event bus, or as
+//!   observations queued by stream ingestion (access log and `cache.log`),
+//!   and flag the client `trust_failed` with an alarm after the threshold.
 
 use super::{
     applied_config, applied_or_default, conflict, invalid_state, step, store, unavailable,
@@ -48,6 +56,7 @@ use vop_domain::enrollment::{
 use vop_domain::events::{ChangeKind, ClientEvent, DomainEvent};
 use vop_domain::ids::ClientId;
 use vop_domain::operation::ResourceDomain;
+use vop_domain::policy::FailurePolicy;
 use vop_domain::security::Component;
 use vop_proxy::ProxyError;
 use vop_proxy::classification::{Classifier, managed_networks};
@@ -59,6 +68,10 @@ use vop_proxy::sys::random::SystemRandom;
 
 /// Completed probe records kept for verification.
 pub const COMPLETED_KEPT: usize = 1024;
+/// Queued trust-failure observations (oldest dropped beyond this).
+pub const TRUST_QUEUE_MAX: usize = 4096;
+/// Squid error code of a failed client-side TLS accept.
+pub const SECURE_ACCEPT_FAIL: &str = "ERR_SECURE_ACCEPT_FAIL";
 /// Longest display name.
 pub const MAX_NAME_LEN: usize = 64;
 
@@ -83,6 +96,9 @@ pub struct EnrollState {
     pub probe_table_dirty: bool,
     /// PRX-007 trust failure counting.
     pub trust: TrustFailureDetector,
+    /// Trust failures queued by stream ingestion, processed by the
+    /// background loop.
+    pub trust_queue: Vec<TrustFailureObservation>,
 }
 
 impl EnrollState {
@@ -93,6 +109,30 @@ impl EnrollState {
             let excess = self.completed.len() - COMPLETED_KEPT;
             self.completed.drain(..excess);
         }
+    }
+
+    /// Queues a trust failure (bounded).
+    pub fn queue_trust_failure(&mut self, obs: TrustFailureObservation) {
+        self.trust_queue.push(obs);
+        if self.trust_queue.len() > TRUST_QUEUE_MAX {
+            let excess = self.trust_queue.len() - TRUST_QUEUE_MAX;
+            self.trust_queue.drain(..excess);
+        }
+    }
+}
+
+/// The trust failure carried by a proxy transaction: an access-log record
+/// whose error code is `ERR_SECURE_ACCEPT_FAIL`.
+pub fn trust_failure_of(
+    tx: &vop_domain::events::ProxyTransaction,
+) -> Option<TrustFailureObservation> {
+    let failed = tx
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.contains(SECURE_ACCEPT_FAIL));
+    match (failed, tx.client_addr) {
+        (true, Some(client)) => Some(TrustFailureObservation { client, at: tx.ts }),
+        _ => None,
     }
 }
 
@@ -497,7 +537,6 @@ fn change_status(
     id: ClientId,
     event: EnrollmentEvent,
     kind: &str,
-    delete_after: bool,
 ) -> ApiResult<Response> {
     let (client, binding) = load(ctx, id)?;
     let now = ctx.clock.now();
@@ -545,19 +584,6 @@ fn change_status(
             },
         ));
     }
-    if delete_after {
-        let c2 = ctx.clone();
-        let removed = t.client.clone();
-        spec = spec.step(step("Remove the client record", move |_cx| {
-            let ctx = c2.clone();
-            let removed = removed.clone();
-            async move {
-                store::delete(&ctx.db, removed.id)?;
-                publish(&ctx, ChangeKind::Removed, &removed);
-                Ok(())
-            }
-        }));
-    }
     for a in &t.actions {
         if let EnrollmentAction::Note { text } = a {
             tracing::info!(client = %id, note = %text, "client status changed");
@@ -581,14 +607,12 @@ pub async fn de_enroll(
     let event = EnrollmentEvent::DeEnroll {
         reason: direct_reason(&req.reason),
     };
-    change_status(
-        &ctx,
-        op,
-        id,
-        event,
-        "clients.de_enroll",
-        !req.keep_as_direct,
-    )
+    if !req.keep_as_direct {
+        // The record is kept anyway: its reason and history stay visible
+        // and the reservation remains a known direct client.
+        tracing::info!(client = %id, "de-enrolled; the record is kept as direct");
+    }
+    change_status(&ctx, op, id, event, "clients.de_enroll")
 }
 
 /// `POST /clients/{id}/disable` (202).
@@ -603,7 +627,7 @@ pub async fn disable(
             note: "disabled by the operator".into(),
         }),
     };
-    change_status(&ctx, op, id, event, "clients.disable", false)
+    change_status(&ctx, op, id, event, "clients.disable")
 }
 
 /// `POST /clients/{id}/enable` (202): re-authorizes a disabled or direct
@@ -614,14 +638,7 @@ pub async fn enable(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let id = parse_id(&id)?;
-    change_status(
-        &ctx,
-        op,
-        id,
-        EnrollmentEvent::Authorize,
-        "clients.enable",
-        false,
-    )
+    change_status(&ctx, op, id, EnrollmentEvent::Authorize, "clients.enable")
 }
 
 /// True while recovery owns `vop_enrolled4/6` (fail-open clears them,
@@ -662,10 +679,14 @@ pub async fn refresh_tables(ctx: &AppState) -> Result<String, ApiError> {
             .raise_alarm(&alarm.code, alarm.severity, alarm.component, &msg);
     }
     update_binding_flags(ctx, &pairs, &classification.membership, now)?;
-    let desired = (
-        classification.enrolled4.entries.clone(),
-        classification.enrolled6.entries.clone(),
-    );
+    let mut enrolled4 = classification.enrolled4.clone();
+    let mut enrolled6 = classification.enrolled6.clone();
+    let direct_routed = area.ca.interception_stopped() == Some(FailurePolicy::FailOpen);
+    if direct_routed {
+        enrolled4.entries.clear();
+        enrolled6.entries.clear();
+    }
+    let desired = (enrolled4.entries.clone(), enrolled6.entries.clone());
     if recovery_owns_tables(ctx) {
         let mut st = area.enroll.lock();
         st.tables_dirty = true;
@@ -685,7 +706,7 @@ pub async fn refresh_tables(ctx: &AppState) -> Result<String, ApiError> {
             return Ok("deferred: the guest is not connected".into());
         }
     };
-    for u in [&classification.enrolled4, &classification.enrolled6] {
+    for u in [&enrolled4, &enrolled6] {
         if let Err(e) = guest.put_alias(u).await {
             area.enroll.lock().tables_dirty = true;
             return Err(super::guest_failure(&e));
@@ -695,10 +716,13 @@ pub async fn refresh_tables(ctx: &AppState) -> Result<String, ApiError> {
     st.pushed = Some(desired);
     st.tables_dirty = false;
     st.held_back = false;
+    if direct_routed {
+        return Ok("interception tables emptied: interception is stopped (fail-open, enrolled clients routed directly)".into());
+    }
     Ok(format!(
         "interception tables pushed ({} IPv4, {} IPv6)",
-        classification.enrolled4.entries.len(),
-        classification.enrolled6.entries.len()
+        enrolled4.entries.len(),
+        enrolled6.entries.len()
     ))
 }
 
@@ -874,6 +898,12 @@ pub async fn periodic(ctx: &AppState) -> Result<(), ApiError> {
         }
     }
     refresh_tables(ctx).await?;
+    let queued = std::mem::take(&mut area.enroll.lock().trust_queue);
+    for obs in queued {
+        if let Err(e) = record_trust_failure(ctx, obs) {
+            tracing::debug!(error = %e, "trust failure not recorded");
+        }
+    }
     if area.enroll.lock().probe_table_dirty {
         push_probe_table(ctx).await?;
     }

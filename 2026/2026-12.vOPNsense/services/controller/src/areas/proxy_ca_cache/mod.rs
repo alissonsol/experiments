@@ -11,7 +11,9 @@
 //!
 //! * [`ProxyCaCache::install_ca`] installs the inspection CA backend
 //!   ([`CaBackend`]: generation store, key generator, appliance identity,
-//!   client scripts);
+//!   client scripts); the start-up check (first provisioning or
+//!   validation) then runs on the next background tick, or at once when
+//!   the integrator calls [`ca::startup_check`];
 //! * [`ProxyCaCache::set_probe_key`] installs the probe MAC key (HKDF label
 //!   `probe`, shared with `vop-icapd`);
 //! * [`ProxyCaCache::set_trust_store`] installs the guest trust-store port
@@ -20,8 +22,11 @@
 //!
 //! Guest stream ingestion (config/security area) forwards `vop-icapd`
 //! records with [`ProxyCaCache::ingest_icapd`], NDP observations with
-//! [`ProxyCaCache::ingest_ndp`] and enrollment page downloads with
-//! [`ProxyCaCache::record_page_download`].
+//! [`ProxyCaCache::ingest_ndp`], enrollment page downloads with
+//! [`ProxyCaCache::record_page_download`] and Squid access-log or
+//! `cache.log` lines with [`ProxyCaCache::ingest_squid_line`] (TLS trust
+//! failures, PRX-007). Access-log trust failures also reach the area as
+//! proxy transactions on the event bus, which [`start`] listens to.
 
 pub mod av;
 pub mod ca;
@@ -42,10 +47,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use vop_contracts::api::paths;
 use vop_contracts::errors::{ApiError, ApiErrorCode};
-use vop_contracts::guest::NdpObservation;
+use vop_contracts::guest::{NdpObservation, StreamSource};
 use vop_contracts::probe::IcapdEvent;
-use vop_domain::Secret;
 use vop_domain::config::DesiredConfig;
+use vop_domain::events::DomainEvent;
+use vop_domain::policy::FailurePolicy;
+use vop_domain::{Secret, UtcTimestamp};
+use vop_proxy::enrollment::TrustFailureObservation;
 
 pub use ca::{CaBackend, SigningCa, TrustStorePort, TrustStoreUpdate, TrustedCa};
 
@@ -122,6 +130,48 @@ impl ProxyCaCache {
         self.enroll.lock().classifier.ingest_ndp(entries);
     }
 
+    /// Queues a TLS trust failure of a client (PRX-007); processed by the
+    /// background loop.
+    pub fn ingest_trust_failure(&self, obs: TrustFailureObservation) {
+        self.enroll.lock().queue_trust_failure(obs);
+    }
+
+    /// Ingests one Squid log line (`SquidAccess` in `logformat vop`, or
+    /// `SquidCache`) and queues the TLS trust failure it reports, if any.
+    /// Returns true when the line was a trust failure.
+    pub fn ingest_squid_line(
+        &self,
+        source: StreamSource,
+        line: &str,
+        observed_at: UtcTimestamp,
+    ) -> bool {
+        let obs = match source {
+            StreamSource::SquidAccess => vop_proxy::enrollment::parse_access_trust_failure(line),
+            StreamSource::SquidCache => {
+                vop_proxy::enrollment::parse_cache_log_trust_failure(line, observed_at)
+            }
+            _ => None,
+        };
+        match obs {
+            Some(o) => {
+                self.ingest_trust_failure(o);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The failure policy under which TLS interception is stopped after a
+    /// CA compromise, if it is.
+    pub fn interception_stopped(&self) -> Option<FailurePolicy> {
+        self.ca.interception_stopped()
+    }
+
+    /// The guest trust store waiting for distribution, if any.
+    pub fn pending_trust_distribution(&self) -> Option<(Vec<u32>, Option<u32>)> {
+        self.ca.pending_distribution()
+    }
+
     /// Counts one download from the LAN enrollment page.
     pub fn record_page_download(&self) {
         self.ca.record_download();
@@ -131,6 +181,12 @@ impl ProxyCaCache {
     /// capacity (default: the host port).
     pub fn set_fs_stats(&self, stats: Arc<dyn vop_host::storage::FsStats>) {
         self.cache.lock().set_fs_stats(stats);
+    }
+
+    /// Installs the committed-space budgets counted by the cache capacity
+    /// (retained images, backups, fallback evidence; design 18.1).
+    pub fn set_storage_budgets(&self, budgets: cache::StorageBudgets) {
+        self.cache.lock().set_budgets(budgets);
     }
 
     /// The in-flight (or last) CA rotation.
@@ -184,14 +240,17 @@ pub fn routes() -> Router<AppState> {
         .route(paths::AV_LIMITS_VERIFY, post(av::verify))
 }
 
-/// Starts the background work: the CA start-up check, then a loop every
-/// [`TICK`] (probe expiry, classification and table pushes, enrollment
-/// page deadline), the cache capacity check every minute and the cache
-/// reconciliation every 15 minutes. Stops when `ctx.shutdown` fires.
+/// Starts the background work: the CA start-up check, the event listener
+/// (access-log trust failures), then a loop every [`TICK`] (CA start-up
+/// check once a backend is installed, probe expiry, classification and
+/// table pushes, pending trust distribution, enrollment page deadline),
+/// the cache capacity check every minute and the cache reconciliation
+/// every 15 minutes. Stops when `ctx.shutdown` fires.
 pub async fn start(ctx: AppState) {
     if let Err(e) = ca::startup_check(&ctx).await {
         tracing::warn!(error = %e, "inspection CA start-up check failed");
     }
+    spawn_event_listener(&ctx);
     let task_ctx = ctx.clone();
     tokio::spawn(async move {
         let mut n: u32 = 0;
@@ -202,6 +261,40 @@ pub async fn start(ctx: AppState) {
             }
             tick(&task_ctx, n).await;
             n = n.wrapping_add(1);
+        }
+    });
+}
+
+/// Listens to the event bus for proxy transactions that report a client
+/// TLS trust failure (`ERR_SECURE_ACCEPT_FAIL`) and records them.
+pub fn spawn_event_listener(ctx: &AppState) {
+    let mut rx = ctx.bus.subscribe();
+    let weak = Arc::downgrade(ctx);
+    let shutdown = ctx.shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            let ev = tokio::select! {
+                () = shutdown.cancelled() => break,
+                ev = rx.recv() => ev,
+            };
+            let ev = match ev {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::debug!(missed = n, "proxy area event listener lagged");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            let DomainEvent::ProxyTx(tx) = &ev.event else {
+                continue;
+            };
+            let Some(obs) = clients::trust_failure_of(tx) else {
+                continue;
+            };
+            let Some(ctx) = weak.upgrade() else { break };
+            if let Err(e) = clients::record_trust_failure(&ctx, obs) {
+                tracing::debug!(error = %e, "trust failure not recorded");
+            }
         }
     });
 }

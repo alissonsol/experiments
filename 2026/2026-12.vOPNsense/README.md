@@ -1,56 +1,144 @@
 # vOPNsense
 
-Source-code skeleton for the dedicated Ubuntu 26.04 / KVM / OPNsense network appliance defined in [vOPNsense.spec.md](docs/vOPNsense.spec.md) (Draft 5, Q01–Q89 and A01). **Repository scaffold only — not an implemented, deployed or qualified network appliance.**
+vOPNsense turns a dedicated Ubuntu 26.04 x86_64 host into a network appliance.
+An OPNsense 26.7 (FreeBSD 15) virtual machine routes WAN and LAN under KVM, and
+the host runs a Rust controller that installs, configures, supervises and
+recovers it. The normative requirements are in
+[`docs/vOPNsense.spec.md`](docs/vOPNsense.spec.md) (Draft 5, Q01–Q89 and A01).
+The detailed design is [`docs/vOPNsense.design.md`](docs/vOPNsense.design.md).
 
-## Specification and design
+What the code covers:
 
-- [Normative software requirements specification](docs/vOPNsense.spec.md) — copied byte-for-byte from Draft 5; SHA-256 recorded in `docs/vOPNsense.spec.sha256`.
-- [Source-tree design](docs/source-tree.md) — logical Rust service and UI boundaries, proposed products and trust model.
-- [Script inventory](docs/script-inventory.md) — reserved entry points, including PowerShell CA enrollment.
-- [Qualification index](docs/qualification.md) — FG-01–08, AT-01–39, performance and soak remain unexecuted.
+- **Routing.** Routed WAN/LAN/VLAN service in the OPNsense guest, with firewall,
+  NAT, DHCP, DNS and router advertisements.
+- **Inspection.** Network IDS/IPS (Suricata). For enrolled clients only:
+  transparent HTTPS inspection (Squid with an appliance CA), payload IDS on the
+  decrypted content (`vop-icapd`), antivirus (c-icap + ClamAV) with
+  quarantine, and a verified cache.
+- **Direct routing.** Every other client is routed directly. Direct routing is
+  a normal mode, not a degraded one.
+- **Failure policy.** The operator selects fail-closed (default) or an
+  authorized, disclosed fail-open fallback that the Ubuntu host takes over
+  when the VM fails.
+- **Administration.** Local-only: a native GUI (Tauri 2) and a loopback-only
+  browser GUI, both with the tabs Monitoring, Configuration, Filtering and
+  Proxy, plus the `vopnsensectl` CLI.
 
-## Repository structure
+## Status: read this first
 
-```text
-vOPNsense/
-├── MODULE.bazel, BUILD.bazel, .bazelrc
-├── build.sh, run.sh
-├── bazel/       # toolchains, dependencies and reusable rules
-├── shared/      # domain, contracts, storage
-├── services/    # controller, privileged, host, VM, OPNsense, network,
-│                # recovery, filtering, proxy, malware, cache, CA, telemetry, maintenance
-├── ui/          # shared presentation contracts, native and browser clients
-├── scripts/     # bootstrap, host, ops, client, dev, qualification
-├── packaging/   # reserved service, authorization, guest and client assets
-├── tests/       # integration, acceptance, feasibility, performance, soak, fixtures
-└── docs/        # specification, source-tree design, scripts, qualification
-```
+Three different statements apply, and only the first one is made here:
 
-Every component has a responsibility README, and Rust-owned components have minimal source placeholders. Logical service folders do not imply one daemon per folder. The actual Rust rules/toolchains, GUI framework, IPC, storage and component integration choices remain for detailed design and feasibility coding. No dependency versions are guessed or locked in this scaffold.
+| Statement | Status |
+|---|---|
+| **The implementation is complete** (every design section has code, unit tests and integration tests against fakes) | Implemented, with the functional gaps listed in [`docs/operations.md`](docs/operations.md) "Known open items" and design 0.3. All crates, both GUIs, packaging, scripts and the qualification harness exist. Each component was gated by its own tests, clippy and a ≥ 90 % line-coverage gate. A full `./build.sh` run of the integrated tree, from prerequisites to promotion, has not yet completed on this tree; its final table is the authority. |
+| **Feasibility is demonstrated** (FG-01–FG-08) | **Not demonstrated.** No feasibility gate has been run. Nothing has run against a real OPNsense 26.7 guest, Squid, Suricata, ClamAV/c-icap, a real NIC or a real `tap(4)` device. |
+| **The appliance is qualified** (AT-01–AT-39, performance, 24 h soak) | **Not qualified.** No acceptance, performance or soak test has been run. See [`docs/qualification.md`](docs/qualification.md). |
 
-## Check the skeleton (no root required)
+Do not treat a passing `./build.sh` or the hermetic tests as evidence for any
+FG or AT. Only `vop-qual` evidence from an explicitly authorized, controlled
+test environment can support the second and third statements. The open
+verification items are listed in
+[`docs/operations.md`](docs/operations.md#known-open-items) and in the
+"Implementation notes" of the design (section 0.3).
+
+## Requirements
+
+**Appliance host** (spec PRE-001/002):
+
+- a dedicated Ubuntu 26.04 LTS x86_64 host with hardware virtualization
+  (VT-x/AMD-V) and KVM;
+- two physical NICs (WAN and LAN; the LAN may carry 802.1Q VLANs);
+- local persistent storage for the runtime root, outside the project tree
+  (ext4, xfs or btrfs; not tmpfs or a network filesystem), sized for the VM,
+  the cache and telemetry (the Configuration wizard computes the minimum);
+- an administrator account that can authenticate to polkit, for installation
+  and approved host changes. No passwordless sudo is ever installed.
+
+The host packages the appliance needs (libvirt/QEMU, nftables, dnsmasq, ...)
+are checked by `scripts/host/check-prerequisites.sh` and installed after
+approval by `scripts/host/install-prerequisites.sh` or the setup wizard.
+
+**Build host** (can be the appliance host): Ubuntu 26.04 x86_64, network access
+in the default resolve mode, and the tools listed by
+`scripts/bootstrap/install-build-prerequisites.sh --check`:
+
+- Rust (rustup, the toolchain from `rust-toolchain.toml`) and `cargo-llvm-cov`;
+- clang/lld and the FreeBSD 15 sysroot (fetched and SHA-256 verified) for the
+  guest binaries;
+- Node.js and pnpm;
+- WebKitGTK 4.1, libayatana-appindicator3 and librsvg2 development packages
+  (Tauri);
+- shellcheck and Bazelisk (installed as `bazel` in `~/.local/bin`).
+
+Optional: `pwsh` with Pester 5. Without it the client script tests are
+reported as SKIPPED.
+
+`--install` installs the user-scope tools (rustup, cargo-llvm-cov, Bazelisk,
+Node.js, pnpm) without elevation, verifying their checksums. Only missing apt
+packages are installed with `sudo apt-get install`, and only after you
+authorize it.
+
+## Quick start
 
 ```bash
-./scripts/dev/check-tree.sh
-# Optional: requires Bazel or Bazelisk already installed.
-./build.sh --skeleton
+./build.sh          # check/install build prerequisites, build, test, promote dist/current
+./run.sh            # open the GUIs (starts a setup-mode controller if none runs)
 ```
 
-The Bazel module is deliberately dependency-free and exposes the structural `//:skeleton` filegroup. It does **not** compile Rust or build a working appliance. The ordinary `./build.sh`, `./run.sh`, deployment/qualification wrappers, and client CA script fail explicitly until implemented. No script in this skeleton installs software, starts a service or VM, changes network settings, or changes certificate trust. The structural check does not satisfy any mandatory appliance acceptance test.
+- **`./build.sh`** resolves dependencies to the latest compatible stable
+  versions and records them. `--locked` builds exactly the recorded versions.
+  It then runs formatting, clippy, all tests with coverage gates, the UI build
+  and tests, the release build for both platforms, the native GUI, Pester,
+  shellcheck and the shell tests. Only after every step passes does it promote
+  `dist/current`. Its final table reports every step as PASS, FAIL or SKIPPED
+  (with the reason); SKIPPED is never PASS. It never starts a VM, never changes
+  networking and never installs the service. See `./build.sh --help`.
+- **`./run.sh`** launches the last successful build through
+  `dist/current/bin/vopnsensectl open-gui`. It never builds. On a fresh host
+  it starts the controller in **setup mode** in your session, with no
+  elevation. The Configuration ▸ Setup wizard then:
+  1. chooses the runtime root;
+  2. checks and installs prerequisites;
+  3. collects the network, failure-policy, IDS, exclusion, CA, cache/AV and
+     telemetry settings;
+  4. installs the system service through polkit;
+  5. runs activation after you type `ACTIVATE`.
 
-## Initial GitHub check-in
+  If the service is already installed, `./run.sh` connects to it. It never
+  starts a second controller (APP-004).
 
-Extract the archive into a parent directory such as `~/git` (it contains the `vOPNsense/` directory). From that directory:
+`./run.sh --browser` prints a one-time login URL for the loopback browser GUI.
+`./run.sh --native` opens only the native GUI. Both work from any directory.
 
-```bash
-cd ~/git/vOPNsense
-./scripts/dev/check-tree.sh
-git init -b main
-git add .
-git status --short
-git commit -m "Initial vOPNsense source skeleton and Draft 5 specification"
-```
+The full procedure, including installation, activation, day-2 operations,
+backups, updates and uninstallation, is in
+[`docs/operations.md`](docs/operations.md).
 
-To push to your own new empty GitHub repository, configure its actual remote URL and push `main`. No remote, existing Git history, private data, credentials, or license grant is included; choose the repository visibility and license before publication. If an existing repository is intended, review and merge the extracted files rather than reinitializing or overwriting its history.
+## Documentation
 
-The operator-selected runtime data root must be outside the repository. Project-local `.data/` is ignored and reserved for optional bootstrap metadata. Do not commit runtime images, CA private keys, real telemetry or credentials. The specification governs all implementation and qualification work.
+| Document | Contents |
+|---|---|
+| [`docs/vOPNsense.spec.md`](docs/vOPNsense.spec.md) | Normative specification (byte-for-byte Draft 5; checksum in `docs/vOPNsense.spec.sha256`) |
+| [`docs/vOPNsense.design.md`](docs/vOPNsense.design.md) | Detailed design; section 0.3 records the implementation deviations |
+| [`docs/operations.md`](docs/operations.md) | Install, activation, day-2 operations, GUI tour, `vopnsensectl` reference, attention sounds, updates, backups, diagnostics, uninstall, known open items |
+| [`docs/recovery.md`](docs/recovery.md) | Failure classes, fail-closed and fail-open behavior, fallback, deactivate and restore, restoring from backup, CA compromise |
+| [`docs/client-enrollment.md`](docs/client-enrollment.md) | Client enrollment, probe verification code, PowerShell utility, manual steps for macOS/Linux/iOS/Android, LAN download page |
+| [`docs/api/`](docs/api/README.md) | Administrative API (OpenAPI 3 document) |
+| [`docs/source-tree.md`](docs/source-tree.md) | The actual source tree and product map |
+| [`docs/script-inventory.md`](docs/script-inventory.md) | Every script, its delegate and exit codes |
+| [`docs/qualification.md`](docs/qualification.md) | Qualification index (FG/AT status: nothing qualified) |
+
+Each crate, UI package and packaging folder has its own `README.md` with its
+public API, integration notes and open points.
+
+## Repository rules
+
+- Never modify `docs/vOPNsense.spec.md`; `scripts/dev/check-tree.sh` verifies
+  its checksum.
+- The runtime root must be outside the repository. Do not commit runtime
+  images, CA private keys, telemetry, evidence, credentials or `dist/`.
+- Every Rust source file starts with `//! Requirements: <spec IDs>`. Bazel's
+  `req_header_test` enforces this.
+- Cargo (`./build.sh`) is the default pipeline. Bazel (`./build.sh --bazel`)
+  builds the same workspace through `crate_universe` (see
+  [`bazel/README.md`](bazel/README.md)).

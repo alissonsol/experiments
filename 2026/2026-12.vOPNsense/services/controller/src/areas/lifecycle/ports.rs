@@ -14,16 +14,15 @@
 //!
 //! Production adapters live in `sys/`; in-memory fakes in `fakes`.
 
-use crate::guest::GuestLink;
+use crate::guest::{GuestLink, OpnApiLink};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 use vop_contracts::api;
 use vop_contracts::privileged::PrivOp;
-use vop_domain::Secret;
 use vop_domain::config::{DesiredConfig, VmResources};
 use vop_host::hypervisors::ExclusivityReport;
 use vop_network::mgmt::MgmtDiscovery;
@@ -84,6 +83,9 @@ pub trait HostPort: Send + Sync + std::fmt::Debug {
     async fn exclusivity(&self, own_vm: Option<Uuid>) -> ExclusivityReport;
     /// Host routes and addresses for the management proposal (NET-009).
     async fn mgmt_discovery(&self) -> MgmtDiscovery;
+    /// Member interfaces of the host bridge `bridge` (`None`: the bridge
+    /// does not exist). Read-only (design 4.4 T+3 topology check).
+    async fn bridge_members(&self, bridge: &str) -> Option<Vec<String>>;
 }
 
 /// A downloaded and verified OPNsense image (IMG-002).
@@ -106,38 +108,22 @@ pub struct BootstrapRequest {
     pub runtime_root: PathBuf,
     /// Managed domain UUID.
     pub vm_uuid: Uuid,
-}
-
-/// How the controller reaches `vop-guestd` (mTLS on the management link).
-#[derive(Clone)]
-pub struct GuestEndpoint {
-    /// Guest management address.
-    pub addr: IpAddr,
-    /// guestd port.
-    pub port: u16,
-    /// Management CA (PEM).
-    pub ca_pem: String,
-    /// Controller client certificate (PEM).
-    pub cert_pem: String,
-    /// Controller client key (PEM).
-    pub key_pem: Secret<String>,
-}
-
-impl std::fmt::Debug for GuestEndpoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GuestEndpoint")
-            .field("addr", &self.addr)
-            .field("port", &self.port)
-            .finish_non_exhaustive()
-    }
+    /// The verified image the guest was created from.
+    pub image: PreparedImage,
+    /// Deadline per console stage and for guestd after the reboot
+    /// (design 11.2: 600 s).
+    pub stage_timeout: Duration,
+    /// Poll interval while waiting for the guest.
+    pub poll: Duration,
 }
 
 /// Unattended provisioning (design 11.1–11.2).
 #[async_trait]
 pub trait Provisioner: Send + Sync + std::fmt::Debug {
-    /// Discovers, downloads and verifies the image through the current
-    /// uplink (preflight, IMG-001..003).
-    async fn prepare_image(&self, root: &Path, report: Reporter) -> Result<PreparedImage, String>;
+    /// Discovers, downloads and verifies the image and fills the offline
+    /// plugin package cache through the current uplink (preflight,
+    /// IMG-001..003, PRE-003).
+    async fn prepare_image(&self, root: &Path, cfg: &DesiredConfig, report: Reporter) -> Result<PreparedImage, String>;
     /// Creates the system disk from the image and the cache disk (never
     /// overwrites an existing system disk).
     async fn prepare_disks(
@@ -148,16 +134,18 @@ pub trait Provisioner: Send + Sync + std::fmt::Debug {
         report: Reporter,
     ) -> Result<(), String>;
     /// Runs the console automaton and first-boot bundle on the started VM,
-    /// waits for guestd and connects `link`.
+    /// connects `guest` (guestd) and `opn` (OPNsense API) and installs the
+    /// required plugins.
     async fn bootstrap(
         &self,
         req: &BootstrapRequest,
-        link: &GuestLink,
+        guest: &GuestLink,
+        opn: &OpnApiLink,
         report: Reporter,
     ) -> Result<(), String>;
-    /// Reconnects `link` to an already provisioned guest (controller
+    /// Reconnects the links to an already provisioned guest (controller
     /// restart). `Ok(false)`: no stored guest credentials.
-    async fn reconnect(&self, root: &Path, cfg: &DesiredConfig, link: &GuestLink) -> Result<bool, String>;
+    async fn reconnect(&self, root: &Path, cfg: &DesiredConfig, guest: &GuestLink, opn: &OpnApiLink) -> Result<bool, String>;
 }
 
 /// Serial console tail (diagnostics).
@@ -218,15 +206,6 @@ mod tests {
             service_plan: vec![],
         };
         assert!(s.blocks());
-        let ep = GuestEndpoint {
-            addr: "10.0.0.2".parse().expect("ip"),
-            port: 8443,
-            ca_pem: String::new(),
-            cert_pem: String::new(),
-            key_pem: Secret::new("PRIVATE-KEY-MATERIAL".into()),
-        };
-        let dbg = format!("{ep:?}");
-        assert!(dbg.contains("GuestEndpoint") && !dbg.contains("PRIVATE-KEY-MATERIAL"), "{dbg}");
         assert!(GateSummary::default().reasons.is_empty());
     }
 }

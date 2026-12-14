@@ -15,6 +15,7 @@ use crate::config_txn::APPLIED_COMPONENT;
 use crate::db::Db;
 use crate::error::{internal, storage_error};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use vop_contracts::errors::ApiError;
 use vop_domain::UtcTimestamp;
 use vop_domain::ids::RevisionId;
@@ -37,6 +38,14 @@ pub struct RenderRecord {
     pub sections_digest: String,
     /// Digest of the delivered guest files.
     pub files_digest: String,
+    /// Digest of every delivered section by xpath (selects the reloads
+    /// of the next delivery). Empty in records written before it existed:
+    /// every section then counts as changed.
+    #[serde(default)]
+    pub section_digests: BTreeMap<String, String>,
+    /// Digest of every delivered guest file by target name.
+    #[serde(default)]
+    pub file_digests: BTreeMap<String, String>,
 }
 
 fn component_of(revision: RevisionId) -> String {

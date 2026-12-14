@@ -16,16 +16,25 @@
 //!   (`vop-filtering`) and the icapd drop policy;
 //! * the host topology spec (privileged `ApplyHostTopology`).
 //!
-//! A producer whose inputs are missing (no rule inventory yet, an
-//! unapproved exclusion policy, no registered inspection CA, unknown
-//! cache store size) is skipped and the reason is listed in
-//! [`Rendered::notes`]; nothing is dropped silently. Errors of a producer
-//! whose inputs are present fail the render.
+//! A producer whose inputs are missing (an unapproved exclusion policy, no
+//! registered inspection CA, unknown cache store size, no rule texts for
+//! the payload instance) is skipped and the reason is listed in
+//! [`Rendered::notes`]; nothing is dropped silently. Without a rule
+//! inventory the network IDS still runs: the `OPNsense/IDS` section is
+//! rendered alert-only (IDS mode, no overrides, no drops) until a rule
+//! inventory has been received and reviewed. Errors of a producer whose
+//! inputs are present fail the render.
+//!
+//! Every delivered section and file has its own digest; [`select_reloads`]
+//! keeps only the `configctl` actions the changed sections need, so an
+//! unchanged re-delivery bounces nothing (NET-010, UPD-004).
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use vop_contracts::guest::{ConfigApply, ConfigctlAction, GuestFileTarget, GuestFileWrite, XmlSection};
+use vop_domain::config::{IdsMode, V6Addressing};
+use vop_domain::policy::ControlKind;
 use vop_contracts::pfrules::RuleSet;
 use vop_contracts::privileged::HostTopologySpec;
 use vop_domain::config::DesiredConfig;
@@ -37,6 +46,7 @@ use vop_filtering::approvals::{PolicyContext, PolicyDecisions, PolicyScope, deci
 use vop_filtering::exceptions::{CompiledExceptions, compile, render_threshold_config};
 use vop_filtering::ids_policy::{IdsPolicyInputs, OPNSENSE_IDS_MODEL_VERSION, render_ids_section};
 use vop_filtering::inventory::{Inventory, RulePolicyRecord};
+use vop_filtering::net::Cidr;
 use vop_filtering::payload_suricata::{PayloadPaths, PayloadSuricataInputs, render_payload_rules, render_payload_yaml};
 use vop_filtering::rules::{ParsedRule, RuleOrigin};
 use vop_opnsense::InterfaceMap;
@@ -98,8 +108,100 @@ pub struct RenderFacts {
     pub cache_dir_mb: Option<u64>,
     /// IDS inputs.
     pub ids: IdsSnapshot,
+    /// Whether the guest CPU supports Hyperscan (`None`: not reported;
+    /// the portable `ac` matcher is used).
+    pub hyperscan: Option<bool>,
+    /// Delegated IPv6 prefix (DHCPv6-PD) of tracked protected networks
+    /// (`None`: not known; their IPv6 subnets are missing from
+    /// `HOME_NET`).
+    pub delegated_v6: Option<Cidr>,
     /// Render time.
     pub now: UtcTimestamp,
+}
+
+/// XPath of the IDS model section.
+pub const IDS_XPATH: &str = "OPNsense/IDS";
+
+/// Guest files of the IDS producers (network thresholds, payload
+/// instance, icapd drop policy).
+pub const IDS_FILE_TARGETS: [GuestFileTarget; 5] = [
+    GuestFileTarget::SuricataThreshold,
+    GuestFileTarget::PayloadSuricataThreshold,
+    GuestFileTarget::PayloadSuricataYaml,
+    GuestFileTarget::PayloadSuricataRules,
+    GuestFileTarget::IcapdDropPolicy,
+];
+
+fn sha256_hex(parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+        h.update([0]);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Digest over a digest map (order-independent, stable).
+pub fn digest_of_map(m: &BTreeMap<String, String>) -> String {
+    let mut h = Sha256::new();
+    for (k, v) in m {
+        h.update(k.as_bytes());
+        h.update([0]);
+        h.update(v.as_bytes());
+        h.update([0]);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Keys whose digest in `target` differs from `base`, plus keys only in
+/// `base`. Without a base (or with an empty one, written before per-key
+/// digests existed) every key of `target` is changed.
+pub fn changed_keys(target: &BTreeMap<String, String>, base: Option<&BTreeMap<String, String>>) -> BTreeSet<String> {
+    match base {
+        Some(b) if !b.is_empty() => target
+            .iter()
+            .filter(|(k, v)| b.get(*k) != Some(*v))
+            .map(|(k, _)| k.clone())
+            .chain(b.keys().filter(|k| !target.contains_key(*k)).cloned())
+            .collect(),
+        _ => target.keys().cloned().collect(),
+    }
+}
+
+/// True if a `configctl` action is needed after the sections `changed`
+/// were written. Unknown actions run whenever anything changed.
+pub fn reload_needed(a: &ConfigctlAction, map: &InterfaceMap, changed: &BTreeSet<String>) -> bool {
+    let has = |x: &str| changed.contains(x);
+    let any_iface = changed.iter().any(|x| x.starts_with("interfaces/")) || has("vlans") || has("ppps");
+    let routing = has("gateways") || has("staticroutes");
+    match (a.service.as_str(), a.action.as_str()) {
+        ("interface", "reconfigure") => a.args.first().is_some_and(|k| {
+            has(&format!("interfaces/{k}"))
+                || (has("ppps") && *k == map.wan.key)
+                || (has("vlans") && map.vlans.iter().any(|v| v.iface.key == *k))
+        }),
+        ("interface", "routes") => any_iface || routing,
+        ("filter", _) => {
+            any_iface
+                || routing
+                || changed
+                    .iter()
+                    .any(|x| x.starts_with("filter/") || x.starts_with("nat/") || x == "OPNsense/Firewall/Alias")
+        }
+        ("unbound", _) => any_iface || has("unbound") || has("OPNsense/unboundplus"),
+        ("dhcpd" | "dhcpd6" | "kea" | "dnsmasq", _) => {
+            any_iface || has("dhcpd") || has("dhcpdv6") || has("dnsmasq") || has("OPNsense/Kea")
+        }
+        ("webgui", _) => changed.iter().any(|x| x.starts_with("system/")),
+        ("ids", _) => has(IDS_XPATH),
+        ("proxy", _) => has("OPNsense/proxy"),
+        _ => !changed.is_empty(),
+    }
+}
+
+/// The actions of `full` the `changed` sections need, in order.
+pub fn select_reloads(full: &[ConfigctlAction], map: &InterfaceMap, changed: &BTreeSet<String>) -> Vec<ConfigctlAction> {
+    full.iter().filter(|a| reload_needed(a, map, changed)).cloned().collect()
 }
 
 /// Everything rendered for one revision.
@@ -144,33 +246,48 @@ impl Rendered {
         }
     }
 
-    /// The previous sections with their reloads (rollback body).
-    pub fn restore_apply(&self) -> Result<ConfigApply, RenderFailure> {
-        self.sections.to_config_apply().map_err(|e| fail("config.xml", e))
+    /// The previous sections with the reloads that undo the sections of
+    /// `replaced` (rollback body; every reload without `replaced`).
+    pub fn restore_apply(&self, replaced: Option<&Rendered>) -> Result<ConfigApply, RenderFailure> {
+        let mut body = self.sections.to_config_apply().map_err(|e| fail("config.xml", e))?;
+        if let Some(r) = replaced {
+            body.reloads = self.reloads_since(Some(&r.section_digests()));
+        }
+        Ok(body)
+    }
+
+    /// Digest of every owned section by xpath.
+    pub fn section_digests(&self) -> BTreeMap<String, String> {
+        self.sections
+            .owned
+            .iter()
+            .map(|s| (s.xpath.clone(), sha256_hex(&[s.xpath.as_bytes(), s.xml.as_bytes()])))
+            .collect()
+    }
+
+    /// Digest of every guest file by target name.
+    pub fn file_digests(&self) -> BTreeMap<String, String> {
+        self.files
+            .iter()
+            .map(|f| (f.target.as_str().to_owned(), f.sha256.clone()))
+            .collect()
     }
 
     /// Digest of the owned sections (idempotency check).
     pub fn sections_digest(&self) -> String {
-        let mut h = Sha256::new();
-        for s in &self.sections.owned {
-            h.update(s.xpath.as_bytes());
-            h.update([0]);
-            h.update(s.xml.as_bytes());
-            h.update([0]);
-        }
-        hex::encode(h.finalize())
+        digest_of_map(&self.section_digests())
     }
 
     /// Digest of the guest files (idempotency check).
     pub fn files_digest(&self) -> String {
-        let mut h = Sha256::new();
-        for f in &self.files {
-            h.update(f.target.as_str().as_bytes());
-            h.update([0]);
-            h.update(f.sha256.as_bytes());
-            h.update([0]);
-        }
-        hex::encode(h.finalize())
+        digest_of_map(&self.file_digests())
+    }
+
+    /// The reloads needed after delivering this rendering over a guest
+    /// whose sections have the digests `base`.
+    pub fn reloads_since(&self, base: Option<&BTreeMap<String, String>>) -> Vec<ConfigctlAction> {
+        let changed = changed_keys(&self.section_digests(), base);
+        select_reloads(&self.sections.reloads, &self.map, &changed)
     }
 
     /// Targets of the guest files.
@@ -345,14 +462,27 @@ pub fn render(
 
     // IDS.
     let mut exception_outcomes = BTreeMap::new();
+    let home = vop_filtering::net::home_net_from_config(cfg, facts.delegated_v6);
+    let hyperscan = facts.hyperscan.unwrap_or(false);
+    if facts.hyperscan.is_none() {
+        notes.push("IDS uses the portable pattern matcher: Hyperscan support of the guest CPU is not reported".to_owned());
+    }
+    if facts.delegated_v6.is_none()
+        && cfg
+            .protected_networks()
+            .iter()
+            .any(|n| n.v6.as_ref().is_some_and(|v| matches!(v.addressing, V6Addressing::Track { .. })))
+    {
+        notes.push("IDS HOME_NET lacks the IPv6 subnets of tracked networks: the delegated prefix is not known yet".to_owned());
+    }
+    let interfaces = vec![map.wan.key.clone(), map.lan.key.clone()];
     match ids_policy(cfg, &facts.ids, facts.now) {
         Some(p) => {
-            let home = vop_filtering::net::home_net_from_config(cfg, None);
             let section = render_ids_section(&IdsPolicyInputs {
                 mode: cfg.ids.mode,
-                interfaces: vec![map.wan.key.clone(), map.lan.key.clone()],
+                interfaces,
                 home_net: home.clone(),
-                hyperscan: false,
+                hyperscan,
                 sources: cfg.ids.sources.clone(),
                 inventory: p.inv,
                 decisions: &p.network,
@@ -368,12 +498,9 @@ pub fn render(
                 exception_outcomes.insert(r.id.to_string(), format!("rejected: {}", r.error));
             }
             let threshold = render_threshold_config(&p.exceptions);
-            let yaml = render_payload_yaml(&PayloadSuricataInputs::new(
-                home,
-                cfg.av.approved_limits.as_ref(),
-                &p.inv.version,
-            ));
-            match yaml {
+            let mut payload = PayloadSuricataInputs::new(home, cfg.av.approved_limits.as_ref(), &p.inv.version);
+            payload.hyperscan = hyperscan;
+            match render_payload_yaml(&payload) {
                 Ok(yaml) if !facts.ids.rules.is_empty() => {
                     let payload_rules = render_payload_rules(p.inv, &p.payload, &facts.ids.rules);
                     files.extend(
@@ -395,7 +522,42 @@ pub fn render(
                 }
             }
         }
-        None => notes.push("IDS policy not rendered: no rule inventory has been received yet".to_owned()),
+        None => {
+            // No inventory: nothing can have been reviewed, so the network
+            // IDS runs alert-only (IDS mode, vendor actions untouched,
+            // nothing dropped) and the IDS exceptions wait for the
+            // inventory they are checked against.
+            let empty = Inventory::build(Vec::new(), facts.now);
+            let section = render_ids_section(&IdsPolicyInputs {
+                mode: IdsMode::Ids,
+                interfaces,
+                home_net: home,
+                hyperscan,
+                sources: cfg.ids.sources.clone(),
+                inventory: &empty,
+                decisions: &PolicyDecisions::default(),
+                model_version: OPNSENSE_IDS_MODEL_VERSION.into(),
+            })
+            .map_err(|e| fail("ids", e))?;
+            extra_sections.push(section);
+            push_reload(&mut extra_reloads, ConfigctlAction::new("ids", "restart", &[]));
+            notes.push(
+                "IDS runs alert-only: no rule inventory has been received yet, so no rule can be reviewed for blocking; \
+                 payload inspection rules and IDS exceptions wait for the inventory"
+                    .to_owned(),
+            );
+        }
+    }
+    for e in &facts.ids.exceptions {
+        if e.control != ControlKind::IdsRule {
+            exception_outcomes.insert(
+                e.id.to_string(),
+                format!(
+                    "not enforced: no producer for the {} control yet",
+                    super::exceptions::control_text(e.control)
+                ),
+            );
+        }
     }
     files.iter().try_for_each(GuestFileWrite::validate).map_err(|e| fail("guest files", e))?;
 

@@ -749,7 +749,7 @@ mod tests {
         let guest = GuestAdapter { ctx: w.clone() };
         assert!(guest.import_leases(&Leases::default()).await.is_err());
         let p = crate::areas::lifecycle::fakes::FakeProvisioner::new(Some(&f.guest));
-        p.reconnect(dir.path(), &crate::testkit::valid_config(), &ctx.ports.guest).await.expect("connect");
+        p.reconnect(dir.path(), &crate::testkit::valid_config(), &ctx.ports.guest, &ctx.ports.opn_api).await.expect("connect");
         guest.import_leases(&Leases::default()).await.expect("import");
         guest.set_cache_admission(false).await.expect("admission");
         assert_eq!(guest.kill_states(&PfKillStates { addrs: vec!["10.0.0.0/24".parse().expect("net")] }).await.expect("kill"), 1);

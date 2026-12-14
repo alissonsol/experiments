@@ -12,7 +12,6 @@ path = "src/lib.rs"
 [dependencies]
 vop-domain = { path = "../../shared/domain" }
 vop-contracts = { path = "../../shared/contracts" }
-anyhow.workspace = true
 hex.workspace = true
 ipnet.workspace = true
 once_cell.workspace = true
@@ -20,10 +19,8 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tera.workspace = true
 thiserror.workspace = true
 time.workspace = true
-toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

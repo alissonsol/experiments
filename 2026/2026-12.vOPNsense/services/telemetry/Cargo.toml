@@ -13,8 +13,6 @@ path = "src/lib.rs"
 vop-domain = { path = "../../shared/domain" }
 vop-contracts = { path = "../../shared/contracts" }
 vop-storage = { path = "../../shared/storage" }
-anyhow.workspace = true
-async-trait.workspace = true
 hex.workspace = true
 once_cell.workspace = true
 parking_lot.workspace = true

@@ -43,6 +43,39 @@ pub const MAX_PAGE: u32 = 1000;
 /// Upper bound of inventory pages read in one reconciliation.
 pub const MAX_RECONCILE_PAGES: usize = 10_000;
 
+/// Host space committed to other owners that the cache capacity must
+/// leave free (design 18.1 `committed`). The lifecycle and maintenance
+/// areas own these budgets and install the real values with
+/// [`super::ProxyCaCache::set_storage_budgets`]; until they do, the
+/// conservative [`Default`] values are counted, so the cache proposal
+/// errs on the small side and never eats into the host reserve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageBudgets {
+    /// Retained OPNsense images.
+    pub images: Bytes,
+    /// Backups budget.
+    pub backups: Bytes,
+    /// Fallback profiles and evidence budget.
+    pub fallback_evidence: Bytes,
+}
+
+/// Default retained-images budget: two OPNsense images.
+pub const DEFAULT_IMAGES_BUDGET: Bytes = Bytes::from_gib(8);
+/// Default backups budget.
+pub const DEFAULT_BACKUPS_BUDGET: Bytes = Bytes::from_gib(10);
+/// Default fallback profiles and evidence budget.
+pub const DEFAULT_FALLBACK_EVIDENCE_BUDGET: Bytes = Bytes::from_gib(4);
+
+impl Default for StorageBudgets {
+    fn default() -> Self {
+        StorageBudgets {
+            images: DEFAULT_IMAGES_BUDGET,
+            backups: DEFAULT_BACKUPS_BUDGET,
+            fallback_evidence: DEFAULT_FALLBACK_EVIDENCE_BUDGET,
+        }
+    }
+}
+
 /// Cache state of the area.
 #[derive(Default)]
 pub struct CacheState {
@@ -56,6 +89,7 @@ pub struct CacheState {
     admission_pushed: bool,
     last_capacity: Option<CapacityReport>,
     fs_stats: Option<Arc<dyn FsStats>>,
+    budgets: StorageBudgets,
 }
 
 impl CacheState {
@@ -68,6 +102,16 @@ impl CacheState {
     /// runtime roots).
     pub fn set_fs_stats(&mut self, stats: Arc<dyn FsStats>) {
         self.fs_stats = Some(stats);
+    }
+
+    /// Replaces the committed-space budgets.
+    pub fn set_budgets(&mut self, budgets: StorageBudgets) {
+        self.budgets = budgets;
+    }
+
+    /// The committed-space budgets in use.
+    pub fn budgets(&self) -> StorageBudgets {
+        self.budgets
     }
 
     /// The last capacity report.
@@ -362,14 +406,15 @@ fn storage_path(ctx: &AppState) -> ApiResult<String> {
 pub fn capacity_now(ctx: &AppState) -> ApiResult<CapacityReport> {
     let cfg = applied_or_default(ctx)?;
     let path = storage_path(ctx)?;
-    let stats = ctx
-        .areas
-        .proxy_ca_cache
-        .cache
-        .lock()
-        .fs_stats
-        .clone()
-        .unwrap_or_else(|| ctx.ports.host.fs_stats.clone());
+    let (stats, budgets) = {
+        let st = ctx.areas.proxy_ca_cache.cache.lock();
+        (
+            st.fs_stats
+                .clone()
+                .unwrap_or_else(|| ctx.ports.host.fs_stats.clone()),
+            st.budgets,
+        )
+    };
     let fs = stats
         .stat(&path)
         .map_err(|e| unavailable(format!("cannot measure {path}: {e}")))?;
@@ -377,9 +422,9 @@ pub fn capacity_now(ctx: &AppState) -> ApiResult<CapacityReport> {
         fs_total: fs.total,
         fs_free: fs.available,
         system_disk: cfg.resources.system_disk,
-        images: Bytes::ZERO,
-        backups_budget: Bytes::ZERO,
-        fallback_evidence_budget: Bytes::ZERO,
+        images: budgets.images,
+        backups_budget: budgets.backups,
+        fallback_evidence_budget: budgets.fallback_evidence,
     };
     let report = vop_cache::capacity::plan(&cfg.cache, &cfg.telemetry, &facts);
     ctx.areas.proxy_ca_cache.cache.lock().last_capacity = Some(report.clone());
@@ -485,7 +530,8 @@ pub async fn reinspect(
         .get(&id)
         .cloned()
         .ok_or_else(|| not_found(format!("quarantine item {id}")))?;
-    let verified = ctx.areas.proxy_ca_cache.av.lock().verified();
+    let cfg = applied_or_default(&ctx)?;
+    let verified = super::av::current_verification(&ctx, &cfg).map_err(ApiFailure)?;
     vop_malware::reinspect::reinspection_allowed(&item, verified.as_ref())
         .map_err(|e| invalid_state(e.to_string()))?;
     let c2 = ctx.clone();

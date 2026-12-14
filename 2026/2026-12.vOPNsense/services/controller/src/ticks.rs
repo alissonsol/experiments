@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use vop_domain::alarm::AlarmSeverity;
 use vop_domain::capability::{CapStatus, CapabilityId};
+use vop_domain::policy::{FailurePolicy, ObservedFailure};
 use vop_domain::security::Component;
+use vop_recovery::Event;
 use vop_storage::runtime_root::{HealthStatus, RuntimeRoot, Subdir};
 
 /// Alarm raised while the runtime root is unhealthy.
@@ -94,6 +96,9 @@ pub fn check_runtime_root(ctx: &AppState) -> Option<HealthStatus> {
     let root = ctx.runtime_root()?;
     let status = root.health_check();
     record_root_health(ctx, &root, &HealthOutcome::Checked(status.clone()));
+    // Startup check: recovery is not running yet; it learns the condition
+    // from the first periodic check after it starts (within HEALTH_TICK).
+    set_root_error(ctx, status.is_ok());
     Some(status)
 }
 
@@ -136,7 +141,44 @@ async fn check_root_with(
         }
     };
     record_root_health(ctx, &root, &outcome);
+    report_root_condition(ctx, outcome.is_ok()).await;
     Some(outcome)
+}
+
+/// Prefix of the `Error` reason set while the runtime root is missing in
+/// fail-closed (design 7.1).
+pub const ROOT_ERROR_PREFIX: &str = "runtime root missing or unwritable";
+
+/// Shows `Error` while the root is missing under the fail-closed policy
+/// (design 7.1), and clears it otherwise. The reason lives in its own
+/// state input ([`crate::state::StateService::set_storage_error`]) whose
+/// only writer is this function, so recovery status updates never clear it.
+fn set_root_error(ctx: &AppState, ok: bool) {
+    let fail_closed = matches!(
+        ctx.config_txn.applied(),
+        Ok(Some((_, ref cfg, _))) if cfg.failure.policy == FailurePolicy::FailClosed
+    );
+    let want = (!ok && fail_closed).then(|| {
+        format!("{ROOT_ERROR_PREFIX} (fail-closed): restore the runtime storage, then retry")
+    });
+    if ctx.state.storage_error() != want {
+        ctx.state.set_storage_error(want);
+    }
+}
+
+/// Forwards the runtime-storage condition to recovery, which classifies
+/// it as `FailureClass::RuntimeStorage`, blocks configuration changes and
+/// applies the selected policy when the guest heartbeat stops too (design
+/// 5.1, DAT-001), and updates the `Error` condition.
+async fn report_root_condition(ctx: &AppState, ok: bool) {
+    ctx.areas
+        .lifecycle
+        .send(Event::Condition {
+            failure: ObservedFailure::RuntimeStorage,
+            active: !ok,
+        })
+        .await;
+    set_root_error(ctx, ok);
 }
 
 /// Reissues the admin server certificate when it is in its renewal
