@@ -51,7 +51,9 @@ pub struct RealHelper {
 
 impl std::fmt::Debug for RealHelper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RealHelper").field("socket", &self.socket).finish_non_exhaustive()
+        f.debug_struct("RealHelper")
+            .field("socket", &self.socket)
+            .finish_non_exhaustive()
     }
 }
 
@@ -111,9 +113,13 @@ impl RealHelper {
         }
         let listener = SeqPacketListener::bind(&socket, 0o660, None)?;
         let (stop, rx) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(vopnsense_privileged::serve(listener, helper.clone(), async move {
-            let _ = rx.await;
-        }));
+        let task = tokio::spawn(vopnsense_privileged::serve(
+            listener,
+            helper.clone(),
+            async move {
+                let _ = rx.await;
+            },
+        ));
         Ok(RealHelper {
             sysroot: sysroot.to_path_buf(),
             paths,
@@ -132,14 +138,27 @@ impl RealHelper {
 
     /// The helper's journal (oldest first).
     pub fn journal(&self) -> Vec<JournalEntry> {
-        self.helper.context().journal.read_since(None, 10_000).unwrap_or_default()
+        self.helper
+            .context()
+            .journal
+            .read_since(None, 10_000)
+            .unwrap_or_default()
     }
 
     /// Operation names in the journal with their outcome (`op:outcome`).
     pub fn journal_ops(&self) -> Vec<String> {
         self.journal()
             .iter()
-            .map(|e| format!("{}:{}", e.op, serde_json::to_value(e.outcome).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()))
+            .map(|e| {
+                format!(
+                    "{}:{}",
+                    e.op,
+                    serde_json::to_value(e.outcome)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                )
+            })
             .collect()
     }
 
@@ -197,7 +216,9 @@ impl RecordingPort {
     }
 
     fn log(&self) -> std::sync::MutexGuard<'_, Vec<(PrivRequest, Result<(), String>)>> {
-        self.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Every request sent so far.
@@ -223,7 +244,8 @@ impl RecordingPort {
 impl PrivilegedPort for RecordingPort {
     async fn call(&self, req: PrivRequest) -> Result<PrivOutput, PrivError> {
         let r = self.inner.call(req.clone()).await;
-        self.log().push((req, r.as_ref().map(|_| ()).map_err(ToString::to_string)));
+        self.log()
+            .push((req, r.as_ref().map(|_| ()).map_err(ToString::to_string)));
         r
     }
 }

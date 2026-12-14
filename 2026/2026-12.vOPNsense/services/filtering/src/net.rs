@@ -42,12 +42,20 @@ fn mask_bits(addr: IpAddr, prefix: u8) -> IpAddr {
     match addr {
         IpAddr::V4(a) => {
             let bits = u32::from(a);
-            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix)) };
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(prefix))
+            };
             IpAddr::V4((bits & mask).into())
         }
         IpAddr::V6(a) => {
             let bits = u128::from(a);
-            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(prefix)) };
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(prefix))
+            };
             IpAddr::V6((bits & mask).into())
         }
     }
@@ -59,12 +67,18 @@ impl Cidr {
         if prefix > max_prefix(&addr) {
             return Err(CidrError::Prefix(format!("{addr}/{prefix}")));
         }
-        Ok(Cidr { addr: mask_bits(addr, prefix), prefix })
+        Ok(Cidr {
+            addr: mask_bits(addr, prefix),
+            prefix,
+        })
     }
 
     /// A single host (`/32` or `/128`).
     pub fn host(addr: IpAddr) -> Cidr {
-        Cidr { addr, prefix: max_prefix(&addr) }
+        Cidr {
+            addr,
+            prefix: max_prefix(&addr),
+        }
     }
 
     /// Network address.
@@ -102,7 +116,9 @@ impl Cidr {
     /// 64). Returns `None` if `self` is not IPv6, longer than `/64`, or the
     /// subnet ID does not fit.
     pub fn track_subnet(&self, subnet_id: u16) -> Option<Cidr> {
-        let IpAddr::V6(base) = self.addr else { return None };
+        let IpAddr::V6(base) = self.addr else {
+            return None;
+        };
         if self.prefix > 64 {
             return None;
         }
@@ -162,7 +178,11 @@ pub fn home_net_from_config(cfg: &DesiredConfig, delegated_v6: Option<Cidr>) -> 
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     for net in cfg.protected_networks() {
-        if let Some(c) = net.v4.as_ref().and_then(|n| n.to_string().parse::<Cidr>().ok()) {
+        if let Some(c) = net
+            .v4
+            .as_ref()
+            .and_then(|n| n.to_string().parse::<Cidr>().ok())
+        {
             v4.push(c);
         }
         if let Some(v6cfg) = &net.v6 {
@@ -223,10 +243,21 @@ mod tests {
         let all: Cidr = "::/0".parse().expect("all");
         assert!(all.is_everything());
         assert!(all.contains("2001:db8::5".parse().expect("ip")));
-        assert!("0.0.0.0/0".parse::<Cidr>().expect("all").contains("8.8.8.8".parse().expect("ip")));
+        assert!(
+            "0.0.0.0/0"
+                .parse::<Cidr>()
+                .expect("all")
+                .contains("8.8.8.8".parse().expect("ip"))
+        );
         assert!(matches!("x/24".parse::<Cidr>(), Err(CidrError::Address(_))));
-        assert!(matches!("1.2.3.4/33".parse::<Cidr>(), Err(CidrError::Prefix(_))));
-        assert!(matches!("1.2.3.4/a".parse::<Cidr>(), Err(CidrError::Prefix(_))));
+        assert!(matches!(
+            "1.2.3.4/33".parse::<Cidr>(),
+            Err(CidrError::Prefix(_))
+        ));
+        assert!(matches!(
+            "1.2.3.4/a".parse::<Cidr>(),
+            Err(CidrError::Prefix(_))
+        ));
         assert!(matches!("nope".parse::<Cidr>(), Err(CidrError::Address(_))));
         let json = serde_json::to_string(&c).expect("ser");
         assert_eq!(json, "\"192.168.1.0/24\"");
@@ -238,10 +269,16 @@ mod tests {
     #[test]
     fn tracking() {
         let pd: Cidr = "2001:db8:1200::/56".parse().expect("pd");
-        assert_eq!(pd.track_subnet(3).expect("t").to_string(), "2001:db8:1200:3::/64");
+        assert_eq!(
+            pd.track_subnet(3).expect("t").to_string(),
+            "2001:db8:1200:3::/64"
+        );
         assert_eq!(pd.track_subnet(256), None);
         let pd48: Cidr = "2001:db8::/48".parse().expect("pd");
-        assert_eq!(pd48.track_subnet(0xffff).expect("t").to_string(), "2001:db8:0:ffff::/64");
+        assert_eq!(
+            pd48.track_subnet(0xffff).expect("t").to_string(),
+            "2001:db8:0:ffff::/64"
+        );
         let long: Cidr = "2001:db8::/80".parse().expect("long");
         assert_eq!(long.track_subnet(0), None);
         let v4: Cidr = "10.0.0.0/8".parse().expect("v4");
@@ -270,12 +307,20 @@ mod tests {
         });
         let without = home_net_from_config(&cfg, None);
         let txt: Vec<String> = without.iter().map(ToString::to_string).collect();
-        assert_eq!(txt, vec!["192.168.1.0/24", "192.168.20.0/24", "2001:db8:20::/64"]);
+        assert_eq!(
+            txt,
+            vec!["192.168.1.0/24", "192.168.20.0/24", "2001:db8:20::/64"]
+        );
         let with = home_net_from_config(&cfg, Some("2001:db8:ff00::/56".parse().expect("pd")));
         let txt: Vec<String> = with.iter().map(ToString::to_string).collect();
         assert_eq!(
             txt,
-            vec!["192.168.1.0/24", "192.168.20.0/24", "2001:db8:ff00::/64", "2001:db8:20::/64"]
+            vec![
+                "192.168.1.0/24",
+                "192.168.20.0/24",
+                "2001:db8:ff00::/64",
+                "2001:db8:20::/64"
+            ]
         );
     }
 

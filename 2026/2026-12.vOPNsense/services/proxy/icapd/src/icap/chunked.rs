@@ -52,7 +52,11 @@ pub fn parse_chunk_size_line(line: &[u8]) -> Result<ChunkHeader, ChunkError> {
     if size_txt.len() > 15 {
         return Err(ChunkError::TooLarge);
     }
-    let size = if size_txt.is_empty() { 0 } else { u64::from_str_radix(size_txt, 16).map_err(|_| ChunkError::SizeLine)? };
+    let size = if size_txt.is_empty() {
+        0
+    } else {
+        u64::from_str_radix(size_txt, 16).map_err(|_| ChunkError::SizeLine)?
+    };
     let mut ieof = false;
     for ext in parts {
         let ext = ext.trim_matches([' ', '\t']);
@@ -108,7 +112,12 @@ impl Default for ChunkDecoder {
 impl ChunkDecoder {
     /// New decoder returning data pieces of at most `max_piece` bytes.
     pub fn new(max_piece: usize) -> Self {
-        ChunkDecoder { state: State::Size, line: Vec::new(), trailer_bytes: 0, max_piece: max_piece.max(1) }
+        ChunkDecoder {
+            state: State::Size,
+            line: Vec::new(),
+            trailer_bytes: 0,
+            max_piece: max_piece.max(1),
+        }
     }
 
     /// Resets for a new body (e.g. after a preview).
@@ -159,14 +168,25 @@ impl ChunkDecoder {
                 let (n, line) = self.take_line(buf)?;
                 if let Some(line) = line {
                     let h = parse_chunk_size_line(&line)?;
-                    self.state = if h.size == 0 { State::Trailer { ieof: h.ieof } } else { State::Data(h.size) };
+                    self.state = if h.size == 0 {
+                        State::Trailer { ieof: h.ieof }
+                    } else {
+                        State::Data(h.size)
+                    };
                 }
                 Ok((n, ChunkEvent::None))
             }
             State::Data(rem) => {
-                let n = usize::try_from(rem).unwrap_or(usize::MAX).min(buf.len()).min(self.max_piece);
+                let n = usize::try_from(rem)
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len())
+                    .min(self.max_piece);
                 let left = rem - n as u64;
-                self.state = if left == 0 { State::DataCrlf } else { State::Data(left) };
+                self.state = if left == 0 {
+                    State::DataCrlf
+                } else {
+                    State::Data(left)
+                };
                 Ok((n, ChunkEvent::Data(&buf[..n])))
             }
             State::DataCrlf => {
@@ -250,16 +270,43 @@ mod tests {
 
     #[test]
     fn size_lines() {
-        assert_eq!(parse_chunk_size_line(b"1A"), Ok(ChunkHeader { size: 26, ieof: false }));
-        assert_eq!(parse_chunk_size_line(b"0; ieof"), Ok(ChunkHeader { size: 0, ieof: true }));
-        assert_eq!(parse_chunk_size_line(b"10 ;name=\"v\";x"), Ok(ChunkHeader { size: 16, ieof: false }));
-        assert_eq!(parse_chunk_size_line(b"0000000000000000000001"), Ok(ChunkHeader { size: 1, ieof: false }));
+        assert_eq!(
+            parse_chunk_size_line(b"1A"),
+            Ok(ChunkHeader {
+                size: 26,
+                ieof: false
+            })
+        );
+        assert_eq!(
+            parse_chunk_size_line(b"0; ieof"),
+            Ok(ChunkHeader {
+                size: 0,
+                ieof: true
+            })
+        );
+        assert_eq!(
+            parse_chunk_size_line(b"10 ;name=\"v\";x"),
+            Ok(ChunkHeader {
+                size: 16,
+                ieof: false
+            })
+        );
+        assert_eq!(
+            parse_chunk_size_line(b"0000000000000000000001"),
+            Ok(ChunkHeader {
+                size: 1,
+                ieof: false
+            })
+        );
         assert_eq!(parse_chunk_size_line(b""), Err(ChunkError::SizeLine));
         assert_eq!(parse_chunk_size_line(b"zz"), Err(ChunkError::SizeLine));
         assert_eq!(parse_chunk_size_line(b"1;"), Err(ChunkError::SizeLine));
         assert_eq!(parse_chunk_size_line(b"1;a b"), Err(ChunkError::SizeLine));
         assert_eq!(parse_chunk_size_line(b"\xff"), Err(ChunkError::SizeLine));
-        assert_eq!(parse_chunk_size_line(b"1000000000000000"), Err(ChunkError::TooLarge));
+        assert_eq!(
+            parse_chunk_size_line(b"1000000000000000"),
+            Err(ChunkError::TooLarge)
+        );
     }
 
     #[test]
@@ -300,7 +347,10 @@ mod tests {
 
     #[test]
     fn errors() {
-        assert_eq!(decode_all(b"3\r\nabcX\r\n", 10), Err(ChunkError::MissingCrlf));
+        assert_eq!(
+            decode_all(b"3\r\nabcX\r\n", 10),
+            Err(ChunkError::MissingCrlf)
+        );
         assert_eq!(decode_all(b"3\r\nabc", 10), Err(ChunkError::MissingCrlf));
         let mut d = ChunkDecoder::new(10);
         assert!(d.feed(b"3\r\n").is_ok());
@@ -308,7 +358,10 @@ mod tests {
         assert!(d.feed(b"\r").is_ok());
         assert_eq!(d.feed(b"\r"), Err(ChunkError::MissingCrlf));
         let long = vec![b'1'; MAX_LINE + 1];
-        assert_eq!(ChunkDecoder::new(1).feed(&long), Err(ChunkError::LineTooLong));
+        assert_eq!(
+            ChunkDecoder::new(1).feed(&long),
+            Err(ChunkError::LineTooLong)
+        );
         let mut d = ChunkDecoder::new(1);
         let mut l = vec![b'1'; MAX_LINE + 1];
         l.push(b'\n');

@@ -922,7 +922,10 @@ async fn a_compromised_pair_restored_from_a_backup_is_refused() {
     let area = &fx.ctx().areas.proxy_ca_cache;
     assert!(area.interception_stopped().is_some());
     assert!(proxy_ca_cache::ca::is_compromised_fp(fx.ctx(), &fp));
-    assert!(!proxy_ca_cache::ca::is_compromised_fp(fx.ctx(), "not a fingerprint"));
+    assert!(!proxy_ca_cache::ca::is_compromised_fp(
+        fx.ctx(),
+        "not a fingerprint"
+    ));
     let before = fx.call("GET", "/ca", None).await.body["generations"].clone();
     // A backup from before the compromise holds generation 1's pair.
     let e = proxy_ca_cache::ca::install_restored(fx.ctx(), cert.as_bytes(), key.as_bytes())
@@ -2264,7 +2267,9 @@ fn foreign_pair() -> (String, String) {
     let stored = store.load(1).expect("load").expect("gen 1");
     (
         vop_certs::keys::cert_to_pem(&stored.cert_der.expect("cert")),
-        vop_certs::keys::key_to_pem(&stored.key.expect("key")).expose().clone(),
+        vop_certs::keys::key_to_pem(&stored.key.expect("key"))
+            .expose()
+            .clone(),
     )
 }
 
@@ -2275,16 +2280,33 @@ async fn a_restored_ca_replaces_the_active_generation_and_is_distributed() {
     let (cert, key) = foreign_pair();
     // Not a pair: refused, nothing changes.
     let (other_cert, _) = foreign_pair();
-    assert!(proxy_ca_cache::ca::install_restored(ctx, other_cert.as_bytes(), key.as_bytes()).is_err());
+    assert!(
+        proxy_ca_cache::ca::install_restored(ctx, other_cert.as_bytes(), key.as_bytes()).is_err()
+    );
     assert!(proxy_ca_cache::ca::install_restored(ctx, b"junk", key.as_bytes()).is_err());
     assert!(proxy_ca_cache::ca::install_restored(ctx, cert.as_bytes(), &[0xff, 0xfe]).is_err());
-    assert_eq!(proxy_ca_cache::ca::trust_from_store(ctx), Some((vec![1], Some(1))));
+    assert_eq!(
+        proxy_ca_cache::ca::trust_from_store(ctx),
+        Some((vec![1], Some(1)))
+    );
 
-    let g = proxy_ca_cache::ca::install_restored(ctx, cert.as_bytes(), key.as_bytes()).expect("install");
+    let g = proxy_ca_cache::ca::install_restored(ctx, cert.as_bytes(), key.as_bytes())
+        .expect("install");
     assert_eq!(g, 2);
-    assert_eq!(ctx.areas.proxy_ca_cache.pending_trust_distribution(), Some((vec![2], Some(2))));
-    assert!(ctx.state.alarms().iter().any(|a| a.code == proxy_ca_cache::ca::RESTORED_ALARM));
-    assert_eq!(proxy_ca_cache::ca::trust_from_store(ctx), Some((vec![2], Some(2))));
+    assert_eq!(
+        ctx.areas.proxy_ca_cache.pending_trust_distribution(),
+        Some((vec![2], Some(2)))
+    );
+    assert!(
+        ctx.state
+            .alarms()
+            .iter()
+            .any(|a| a.code == proxy_ca_cache::ca::RESTORED_ALARM)
+    );
+    assert_eq!(
+        proxy_ca_cache::ca::trust_from_store(ctx),
+        Some((vec![2], Some(2)))
+    );
     // The identical pair again keeps generation 2.
     assert_eq!(
         proxy_ca_cache::ca::install_restored(ctx, cert.as_bytes(), key.as_bytes()).expect("again"),
@@ -2301,13 +2323,22 @@ async fn a_restored_ca_replaces_the_active_generation_and_is_distributed() {
     // (The enrollment page sync at its end has no emulated guest route.)
     let _ = proxy_ca_cache::ca::periodic(ctx).await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while ctx.areas.proxy_ca_cache.pending_trust_distribution().is_some() {
+    while ctx
+        .areas
+        .proxy_ca_cache
+        .pending_trust_distribution()
+        .is_some()
+    {
         assert!(std::time::Instant::now() < deadline, "not distributed");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(fx.trust.updates.lock().last(), Some(&(vec![2], Some(2))));
     assert_eq!(
-        ctx.areas.config_security.external_facts().ca_refid.as_deref(),
+        ctx.areas
+            .config_security
+            .external_facts()
+            .ca_refid
+            .as_deref(),
         Some("vopica2")
     );
     assert!(ctx.wiring.proxy_refresh_pending());

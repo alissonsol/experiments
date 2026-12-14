@@ -10,7 +10,10 @@ pub struct SystemAccounts;
 
 impl Accounts for SystemAccounts {
     fn uid_of(&self, user: &str) -> Option<u32> {
-        nix::unistd::User::from_name(user).ok().flatten().map(|u| u.uid.as_raw())
+        nix::unistd::User::from_name(user)
+            .ok()
+            .flatten()
+            .map(|u| u.uid.as_raw())
     }
 }
 
@@ -21,5 +24,8 @@ pub fn lookup_uid(user: &str) -> Option<u32> {
 
 /// Primary GID of `user`, if it exists.
 pub fn lookup_gid(user: &str) -> Option<u32> {
-    nix::unistd::User::from_name(user).ok().flatten().map(|u| u.gid.as_raw())
+    nix::unistd::User::from_name(user)
+        .ok()
+        .flatten()
+        .map(|u| u.gid.as_raw())
 }

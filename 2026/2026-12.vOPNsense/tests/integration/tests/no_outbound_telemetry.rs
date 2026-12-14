@@ -42,12 +42,20 @@ async fn controller_opens_no_outbound_connection() {
 
     // Controller work: activation, API, SSE, telemetry export.
     let h = Itest::new().await.expect("harness");
-    let mut sse = Sse::open(&h.api_socket, "/api/v1/events/stream").await.expect("sse");
+    let mut sse = Sse::open(&h.api_socket, "/api/v1/events/stream")
+        .await
+        .expect("sse");
     let op = h.activate(valid_config()).await.expect("activate");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     assert!(h.until(10, |h| h.links_up()).await);
     assert!(sse.next(Duration::from_secs(5)).await.is_some());
-    for path in ["/state", "/failure", "/config", "/telemetry/status", "/events"] {
+    for path in [
+        "/state",
+        "/failure",
+        "/config",
+        "/telemetry/status",
+        "/events",
+    ] {
         let _ = h.call("GET", path, None).await.expect("get");
     }
     let (s, body) = h
@@ -69,7 +77,8 @@ async fn controller_opens_no_outbound_connection() {
     let (samples, seen) = watcher.finish();
     assert!(samples > 10, "{samples} samples");
     assert!(
-        seen.iter().any(|s| s.local.port() == control_local.port() && s.is_outbound()),
+        seen.iter()
+            .any(|s| s.local.port() == control_local.port() && s.is_outbound()),
         "positive control not observed: {seen:?}"
     );
     let outbound: Vec<_> = seen
@@ -78,7 +87,9 @@ async fn controller_opens_no_outbound_connection() {
         .collect();
     assert!(outbound.is_empty(), "outbound sockets: {outbound:?}");
     assert!(
-        seen.iter().any(|s| s.remote.port() == h.guest.addr().port() || s.local.port() == h.guest.addr().port()),
+        seen.iter()
+            .any(|s| s.remote.port() == h.guest.addr().port()
+                || s.local.port() == h.guest.addr().port()),
         "loopback fake guest traffic observed: {seen:?}"
     );
     drop(control);

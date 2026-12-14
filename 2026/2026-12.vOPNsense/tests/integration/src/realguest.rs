@@ -30,7 +30,9 @@ pub struct RealGuestd {
 
 impl std::fmt::Debug for RealGuestd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RealGuestd").field("addr", &self.addr).finish_non_exhaustive()
+        f.debug_struct("RealGuestd")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
     }
 }
 
@@ -90,8 +92,12 @@ impl RealGuestd {
     pub async fn start(material: &MtlsMaterial) -> Result<Self, String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let cfg = config(dir.path(), material).map_err(|e| e.to_string())?;
-        let tls = vop_guestd::server::tls_config(&cfg.server.ca_file, &cfg.server.cert_file, &cfg.server.key_file)
-            .map_err(|e| e.to_string())?;
+        let tls = vop_guestd::server::tls_config(
+            &cfg.server.ca_file,
+            &cfg.server.cert_file,
+            &cfg.server.key_file,
+        )
+        .map_err(|e| e.to_string())?;
         let runner = Arc::new(FakeRunner::new());
         let host = Arc::new(FakeHost::default());
         host.set_disk("/", 100, 10);
@@ -102,10 +108,17 @@ impl RealGuestd {
             icapd: Arc::new(FakeIcapd::default()),
         };
         let guestd = Guestd::new(cfg, deps);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let (stop, rx) = tokio::sync::watch::channel(false);
-        tokio::spawn(vop_guestd::server::serve_tls(listener, tls, vop_guestd::server::router(guestd.clone()), rx));
+        tokio::spawn(vop_guestd::server::serve_tls(
+            listener,
+            tls,
+            vop_guestd::server::router(guestd.clone()),
+            rx,
+        ));
         Ok(RealGuestd {
             addr,
             runner,

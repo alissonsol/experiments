@@ -34,7 +34,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use vop_domain::UtcTimestamp;
-use vop_domain::versions::{Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus};
+use vop_domain::versions::{
+    Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus,
+};
 
 /// An advisory plus the identifiers and text used for enrichment and
 /// display; [`Finding::advisory`] is what the controller persists.
@@ -91,7 +93,9 @@ pub enum SeverityClass {
 
 /// Classifies the severity evidence of an advisory.
 pub fn severity_class(a: &Advisory) -> SeverityClass {
-    if a.severity == AdvisorySeverity::Critical || a.cvss.is_some_and(|c| c >= cvss::CRITICAL_THRESHOLD) {
+    if a.severity == AdvisorySeverity::Critical
+        || a.cvss.is_some_and(|c| c >= cvss::CRITICAL_THRESHOLD)
+    {
         SeverityClass::Critical
     } else if a.severity == AdvisorySeverity::Unknown && a.cvss.is_none() {
         SeverityClass::Unassessed
@@ -164,12 +168,17 @@ pub use vop_domain::versions::DEFAULT_MAX_EVIDENCE_AGE_MS;
 /// reason: [`BlockingReason::UnresolvedCritical`] for an unresolved
 /// critical finding, [`BlockingReason::Unassessed`] otherwise (unknown
 /// severity, unassessed applicability or missing/stale evidence).
-pub fn blocking_reason(a: &Advisory, now: UtcTimestamp, max_evidence_age_ms: i64) -> Option<BlockingReason> {
-    a.blocks_qualification_at(now, max_evidence_age_ms).then_some(if a.is_critical() && a.is_unresolved() {
-        BlockingReason::UnresolvedCritical
-    } else {
-        BlockingReason::Unassessed
-    })
+pub fn blocking_reason(
+    a: &Advisory,
+    now: UtcTimestamp,
+    max_evidence_age_ms: i64,
+) -> Option<BlockingReason> {
+    a.blocks_qualification_at(now, max_evidence_age_ms)
+        .then_some(if a.is_critical() && a.is_unresolved() {
+            BlockingReason::UnresolvedCritical
+        } else {
+            BlockingReason::Unassessed
+        })
 }
 
 /// The qualification gate (PRE-004, UPD-003): returns every blocking
@@ -213,7 +222,10 @@ pub fn qualification_gate(
     }
     blocking.sort_by(|x, y| (&x.component, &x.advisory_id).cmp(&(&y.component, &y.advisory_id)));
     blocking.dedup();
-    GateResult { blocking, non_blocking }
+    GateResult {
+        blocking,
+        non_blocking,
+    }
 }
 
 /// A critical alert for a live installation (PRE-004).
@@ -280,7 +292,13 @@ pub fn apply_assessment(a: &mut Advisory, assessment: &OperatorAssessment, now: 
 mod tests {
     use super::*;
 
-    fn adv(id: &str, sev: AdvisorySeverity, cvss: Option<f32>, app: Applicability, rem: RemediationStatus) -> Advisory {
+    fn adv(
+        id: &str,
+        sev: AdvisorySeverity,
+        cvss: Option<f32>,
+        app: Applicability,
+        rem: RemediationStatus,
+    ) -> Advisory {
         Advisory {
             id: id.into(),
             source: AdvisorySource::Vuxml,
@@ -300,11 +318,32 @@ mod tests {
 
     #[test]
     fn classes() {
-        assert_eq!(severity_class(&adv("a", S::Critical, None, A::Applicable, R::Unresolved)), SeverityClass::Critical);
-        assert_eq!(severity_class(&adv("a", S::Low, Some(9.0), A::Applicable, R::Unresolved)), SeverityClass::Critical);
-        assert_eq!(severity_class(&adv("a", S::High, Some(8.9), A::Applicable, R::Unresolved)), SeverityClass::NonCritical);
-        assert_eq!(severity_class(&adv("a", S::Unknown, None, A::Applicable, R::Unresolved)), SeverityClass::Unassessed);
-        assert_eq!(severity_class(&adv("a", S::Unknown, Some(5.0), A::Applicable, R::Unresolved)), SeverityClass::NonCritical);
+        assert_eq!(
+            severity_class(&adv("a", S::Critical, None, A::Applicable, R::Unresolved)),
+            SeverityClass::Critical
+        );
+        assert_eq!(
+            severity_class(&adv("a", S::Low, Some(9.0), A::Applicable, R::Unresolved)),
+            SeverityClass::Critical
+        );
+        assert_eq!(
+            severity_class(&adv("a", S::High, Some(8.9), A::Applicable, R::Unresolved)),
+            SeverityClass::NonCritical
+        );
+        assert_eq!(
+            severity_class(&adv("a", S::Unknown, None, A::Applicable, R::Unresolved)),
+            SeverityClass::Unassessed
+        );
+        assert_eq!(
+            severity_class(&adv(
+                "a",
+                S::Unknown,
+                Some(5.0),
+                A::Applicable,
+                R::Unresolved
+            )),
+            SeverityClass::NonCritical
+        );
     }
 
     #[test]
@@ -314,20 +353,39 @@ mod tests {
             ComponentEvidence {
                 component: "guest:squid".into(),
                 version: "7.1".into(),
-                checked: vec![(AdvisorySource::Vuxml, UtcTimestamp(now.as_millis() - 3_600_000))],
+                checked: vec![(
+                    AdvisorySource::Vuxml,
+                    UtcTimestamp(now.as_millis() - 3_600_000),
+                )],
             },
             ComponentEvidence {
                 component: "guest:curl".into(),
                 version: "8.17.0".into(),
                 checked: vec![(AdvisorySource::Vuxml, UtcTimestamp(0))],
             },
-            ComponentEvidence { component: "guest:none".into(), version: "1".into(), checked: vec![] },
+            ComponentEvidence {
+                component: "guest:none".into(),
+                version: "1".into(),
+                checked: vec![],
+            },
         ];
         let mut advs = vec![
             adv("crit", S::Critical, None, A::Applicable, R::UpdateAvailable),
-            adv("crit-na", S::Critical, None, A::NotApplicable, R::Unresolved),
+            adv(
+                "crit-na",
+                S::Critical,
+                None,
+                A::NotApplicable,
+                R::Unresolved,
+            ),
             adv("crit-fixed", S::Low, Some(9.8), A::Applicable, R::Resolved),
-            adv("crit-unassessed-app", S::Critical, None, A::Unassessed, R::Unresolved),
+            adv(
+                "crit-unassessed-app",
+                S::Critical,
+                None,
+                A::Unassessed,
+                R::Unresolved,
+            ),
             adv("unknown", S::Unknown, None, A::Applicable, R::Unresolved),
             adv("medium", S::Medium, Some(5.0), A::Applicable, R::Unresolved),
             adv("mitigated", S::Unknown, None, A::Applicable, R::Mitigated),
@@ -339,21 +397,39 @@ mod tests {
         ];
         // Assessed an hour ago (within the evidence window) ...
         let fresh = UtcTimestamp(now.as_millis() - 3_600_000);
-        advs.iter_mut().filter(|a| a.assessed_at.is_some()).for_each(|a| a.assessed_at = Some(fresh));
+        advs.iter_mut()
+            .filter(|a| a.assessed_at.is_some())
+            .for_each(|a| a.assessed_at = Some(fresh));
         // ... except one whose "not applicable" assessment is stale.
         let mut stale = adv("stale-na", S::Low, None, A::NotApplicable, R::Unresolved);
-        stale.assessed_at = Some(UtcTimestamp(now.as_millis() - DEFAULT_MAX_EVIDENCE_AGE_MS - 1));
+        stale.assessed_at = Some(UtcTimestamp(
+            now.as_millis() - DEFAULT_MAX_EVIDENCE_AGE_MS - 1,
+        ));
         advs.push(stale);
         let g = qualification_gate(&comps, &advs, now, DEFAULT_MAX_EVIDENCE_AGE_MS);
         assert!(!g.passes());
-        let ids: Vec<(Option<&str>, BlockingReason)> =
-            g.blocking.iter().map(|b| (b.advisory_id.as_deref(), b.reason)).collect();
+        let ids: Vec<(Option<&str>, BlockingReason)> = g
+            .blocking
+            .iter()
+            .map(|b| (b.advisory_id.as_deref(), b.reason))
+            .collect();
         assert!(ids.contains(&(Some("crit"), BlockingReason::UnresolvedCritical)));
-        assert!(ids.contains(&(Some("crit-unassessed-app"), BlockingReason::UnresolvedCritical)));
+        assert!(ids.contains(&(
+            Some("crit-unassessed-app"),
+            BlockingReason::UnresolvedCritical
+        )));
         assert!(ids.contains(&(Some("unknown"), BlockingReason::Unassessed)));
         assert!(ids.contains(&(Some("no-time"), BlockingReason::Unassessed)));
-        assert!(ids.contains(&(Some("stale-na"), BlockingReason::Unassessed)), "stale evidence is missing evidence");
-        assert!(!ids.iter().any(|(id, _)| matches!(id, Some("crit-na" | "crit-fixed" | "medium" | "mitigated"))));
+        assert!(
+            ids.contains(&(Some("stale-na"), BlockingReason::Unassessed)),
+            "stale evidence is missing evidence"
+        );
+        assert!(
+            !ids.iter().any(|(id, _)| matches!(
+                id,
+                Some("crit-na" | "crit-fixed" | "medium" | "mitigated")
+            ))
+        );
         let no_ev: Vec<&str> = g
             .blocking
             .iter()
@@ -379,8 +455,20 @@ mod tests {
             summary: "squid".into(),
         }];
         let mut ev = BTreeMap::new();
-        ev.insert("CVE-2026-2001".to_owned(), SeverityEvidence { severity: S::High, cvss: Some(8.1) });
-        ev.insert("CVE-2026-2002".to_owned(), SeverityEvidence { severity: S::Medium, cvss: Some(9.1) });
+        ev.insert(
+            "CVE-2026-2001".to_owned(),
+            SeverityEvidence {
+                severity: S::High,
+                cvss: Some(8.1),
+            },
+        );
+        ev.insert(
+            "CVE-2026-2002".to_owned(),
+            SeverityEvidence {
+                severity: S::Medium,
+                cvss: Some(9.1),
+            },
+        );
         enrich(&mut f, &ev);
         assert_eq!(f[0].advisory.severity, S::High);
         assert_eq!(f[0].advisory.cvss, Some(9.1));
@@ -389,19 +477,41 @@ mod tests {
         let mut a = adv("x", S::Unknown, None, A::Unassessed, R::Unresolved);
         apply_assessment(
             &mut a,
-            &OperatorAssessment { applicable: A::NotApplicable, severity: Some(S::Low), cvss: Some(3.0), remediation: None },
+            &OperatorAssessment {
+                applicable: A::NotApplicable,
+                severity: Some(S::Low),
+                cvss: Some(3.0),
+                remediation: None,
+            },
             UtcTimestamp(99),
         );
-        assert_eq!((a.applicable, a.severity, a.cvss, a.assessed_at), (A::NotApplicable, S::Low, Some(3.0), Some(UtcTimestamp(99))));
-        assert_eq!(blocking_reason(&a, UtcTimestamp(100), DEFAULT_MAX_EVIDENCE_AGE_MS), None);
+        assert_eq!(
+            (a.applicable, a.severity, a.cvss, a.assessed_at),
+            (A::NotApplicable, S::Low, Some(3.0), Some(UtcTimestamp(99)))
+        );
+        assert_eq!(
+            blocking_reason(&a, UtcTimestamp(100), DEFAULT_MAX_EVIDENCE_AGE_MS),
+            None
+        );
         // The same assessment, once older than the evidence window, blocks.
         let late = UtcTimestamp(100 + DEFAULT_MAX_EVIDENCE_AGE_MS);
-        assert_eq!(blocking_reason(&a, late, DEFAULT_MAX_EVIDENCE_AGE_MS), Some(BlockingReason::Unassessed));
+        assert_eq!(
+            blocking_reason(&a, late, DEFAULT_MAX_EVIDENCE_AGE_MS),
+            Some(BlockingReason::Unassessed)
+        );
         apply_assessment(
             &mut a,
-            &OperatorAssessment { applicable: A::Applicable, severity: Some(S::Unknown), cvss: Some(1.0), remediation: Some(R::Mitigated) },
+            &OperatorAssessment {
+                applicable: A::Applicable,
+                severity: Some(S::Unknown),
+                cvss: Some(1.0),
+                remediation: Some(R::Mitigated),
+            },
             UtcTimestamp(100),
         );
-        assert_eq!((a.severity, a.cvss, a.remediation), (S::Low, Some(3.0), R::Mitigated));
+        assert_eq!(
+            (a.severity, a.cvss, a.remediation),
+            (S::Low, Some(3.0), R::Mitigated)
+        );
     }
 }

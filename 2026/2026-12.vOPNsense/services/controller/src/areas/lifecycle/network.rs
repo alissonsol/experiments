@@ -75,17 +75,25 @@ pub async fn mgmt_proposal(State(ctx): State<AppState>) -> ApiResult<Json<MgmtPr
 /// `GET /network/host-captures`.
 pub async fn host_captures(State(ctx): State<AppState>) -> ApiResult<Json<HostCaptureList>> {
     let p = ctx.areas.lifecycle.store(&ctx).load()?;
-    Ok(Json(HostCaptureList { captures: p.captures }))
+    Ok(Json(HostCaptureList {
+        captures: p.captures,
+    }))
 }
 
 /// Captures the host network configuration (approval-exempt) and records
 /// it; `pre_activation` marks the capture deactivate-and-restore returns
 /// to.
-pub async fn capture(ctx: &AppState, reason: &str, pre_activation: bool) -> Result<HostCapture, String> {
+pub async fn capture(
+    ctx: &AppState,
+    reason: &str,
+    pre_activation: bool,
+) -> Result<HostCapture, String> {
     let root = ctx.runtime_root().ok_or("no runtime root")?;
     let now = ctx.clock.now();
     let mut summary = vop_network::capture::capture_plan(root.path(), now, reason).summary(now);
-    if let PrivOutput::Captured { capture_id, .. } = support::priv_call(ctx, PrivOp::CaptureHostNetwork).await? {
+    if let PrivOutput::Captured { capture_id, .. } =
+        support::priv_call(ctx, PrivOp::CaptureHostNetwork).await?
+    {
         summary.id = capture_id;
     }
     ctx.areas
@@ -101,12 +109,23 @@ fn captured_sysctls(ctx: &AppState, capture_id: &str) -> BTreeMap<String, String
     let Some(root) = ctx.runtime_root() else {
         return BTreeMap::new();
     };
-    let path = root.path().join("host-capture").join(capture_id).join("sysctl.json");
-    vop_storage::atomic::read_json(&path).ok().flatten().unwrap_or_default()
+    let path = root
+        .path()
+        .join("host-capture")
+        .join(capture_id)
+        .join("sysctl.json");
+    vop_storage::atomic::read_json(&path)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// The restore operations of `capture_id`, in order.
-pub async fn restore_ops(ctx: &AppState, cfg: &DesiredConfig, capture_id: &str) -> Result<Vec<PrivOp>, String> {
+pub async fn restore_ops(
+    ctx: &AppState,
+    cfg: &DesiredConfig,
+    capture_id: &str,
+) -> Result<Vec<PrivOp>, String> {
     let nics = support::host_nics(ctx, cfg).await?;
     let topo = vop_network::HostTopology::from_config(cfg, &nics)
         .and_then(|t| t.render())
@@ -134,7 +153,12 @@ fn resolve_capture(ctx: &AppState, requested: Option<String>) -> Result<String, 
     }
 }
 
-async fn run_restore(ctx: &AppState, actor: &Actor, cfg: &DesiredConfig, capture_id: &str) -> Result<(), String> {
+async fn run_restore(
+    ctx: &AppState,
+    actor: &Actor,
+    cfg: &DesiredConfig,
+    capture_id: &str,
+) -> Result<(), String> {
     recovery::stop(ctx);
     // `FallbackDeactivate` is always sent: the helper answers "not active"
     // idempotently, and the recovery status cannot be trusted here because
@@ -142,7 +166,14 @@ async fn run_restore(ctx: &AppState, actor: &Actor, cfg: &DesiredConfig, capture
     // been forwarding fail-open while restarting the VM).
     for op in restore_ops(ctx, cfg, capture_id).await? {
         let summary = format!("deactivate and restore: {}", op.name());
-        support::priv_run(ctx, Some(actor), ApprovalKind::DeactivateRestore, op, &summary).await?;
+        support::priv_run(
+            ctx,
+            Some(actor),
+            ApprovalKind::DeactivateRestore,
+            op,
+            &summary,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -156,7 +187,10 @@ pub async fn deactivate_restore(
     if !confirm::matches(Some(&req.confirmation), confirm::DEACTIVATE) {
         return Err(ApiFailure::new(
             ApiErrorCode::ValidationFailed,
-            format!("type {} to deactivate vOPNsense and restore the host network", confirm::DEACTIVATE),
+            format!(
+                "type {} to deactivate vOPNsense and restore the host network",
+                confirm::DEACTIVATE
+            ),
         ));
     }
     let cfg = support::applied(&ctx)
@@ -172,8 +206,7 @@ pub async fn deactivate_restore(
             let c = c.clone();
             async move {
                 if let Some(uuid) = support::vm_uuid(&c)
-                    && c
-                        .ports
+                    && c.ports
                         .hypervisor
                         .domain_state(uuid)
                         .await
@@ -190,15 +223,18 @@ pub async fn deactivate_restore(
             let capture_id = capture_id.clone();
             async move {
                 let actor = support::actor_of(&cx)?;
-                run_restore(&c, &actor, &cfg, &capture_id).await.map_err(StepError::new)?;
+                run_restore(&c, &actor, &cfg, &capture_id)
+                    .await
+                    .map_err(StepError::new)?;
                 c.areas
                     .lifecycle
                     .store(&c)
                     .update(|p| p.activated = false)
                     .map_err(|e| StepError::new(e.message))?;
                 c.setup.write().activated = false;
-                c.state
-                    .set_operator_stopped(Some("vOPNsense was deactivated and the host network restored".into()));
+                c.state.set_operator_stopped(Some(
+                    "vOPNsense was deactivated and the host network restored".into(),
+                ));
                 cx.report(format!("restored capture {capture_id}"));
                 Ok(())
             }
@@ -225,7 +261,10 @@ mod tests {
         assert!(p.proposal.is_some(), "{p:?}");
         let Json(c) = host_captures(State(ctx.clone())).await.expect("captures");
         assert!(c.captures.is_empty());
-        assert!(capture(&ctx, "test", true).await.is_err(), "no runtime root");
+        assert!(
+            capture(&ctx, "test", true).await.is_err(),
+            "no runtime root"
+        );
         assert!(resolve_capture(&ctx, None).is_err());
         assert!(resolve_capture(&ctx, Some("cap-x".into())).is_err());
         assert!(captured_sysctls(&ctx, "cap-x").is_empty());
@@ -234,9 +273,24 @@ mod tests {
             via: crate::auth::Via::Socket,
             origin: crate::ops::Origin::Gui,
         };
-        let bad = DeactivateRestoreRequest { capture_id: None, confirmation: "deactivate".into() };
-        assert!(deactivate_restore(State(ctx.clone()), op.clone(), JsonBody(bad)).await.is_err());
-        let ok = DeactivateRestoreRequest { capture_id: None, confirmation: "DEACTIVATE".into() };
-        assert!(deactivate_restore(State(ctx.clone()), op, JsonBody(ok)).await.is_err(), "not activated");
+        let bad = DeactivateRestoreRequest {
+            capture_id: None,
+            confirmation: "deactivate".into(),
+        };
+        assert!(
+            deactivate_restore(State(ctx.clone()), op.clone(), JsonBody(bad))
+                .await
+                .is_err()
+        );
+        let ok = DeactivateRestoreRequest {
+            capture_id: None,
+            confirmation: "DEACTIVATE".into(),
+        };
+        assert!(
+            deactivate_restore(State(ctx.clone()), op, JsonBody(ok))
+                .await
+                .is_err(),
+            "not activated"
+        );
     }
 }

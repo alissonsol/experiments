@@ -19,43 +19,89 @@ async fn run(h: &Harness, method: &str, path: &str, body: serde_json::Value) -> 
 #[tokio::test]
 async fn vm_controls_and_policy() {
     let dir = tempfile::tempdir().expect("tmp");
-    let h = Harness::new(dir.path(), Mode::Normal).await.expect("harness");
-    let (s, _) = h.call("POST", "/vm/start", Some(serde_json::json!({}))).await;
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let (s, _) = h
+        .call("POST", "/vm/start", Some(serde_json::json!({})))
+        .await;
     assert_eq!(s, 409, "nothing to start before activation");
-    let op = h.activate(&dir.path().join("root"), valid_config()).await.expect("activate");
+    let op = h
+        .activate(&dir.path().join("root"), valid_config())
+        .await
+        .expect("activate");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     let empty = serde_json::json!({});
     let (s, _) = h.call("POST", "/vm/start", Some(empty.clone())).await;
     assert_eq!(s, 409, "already running");
 
-    assert_eq!(run(&h, "POST", "/vm/stop", empty.clone()).await, OperationState::Succeeded);
+    assert_eq!(
+        run(&h, "POST", "/vm/stop", empty.clone()).await,
+        OperationState::Succeeded
+    );
     assert!(!h.vm_running());
     assert_eq!(h.ctx().state.snapshot().state, Shown::Stopped);
-    assert_eq!(run(&h, "POST", "/vm/start", empty.clone()).await, OperationState::Succeeded);
+    assert_eq!(
+        run(&h, "POST", "/vm/start", empty.clone()).await,
+        OperationState::Succeeded
+    );
     assert!(h.until(20, |h| h.vm_running() && h.links_up()).await);
-    assert!(h.until(10, |h| h.ctx().state.snapshot().state != Shown::Stopped).await);
+    assert!(
+        h.until(10, |h| h.ctx().state.snapshot().state != Shown::Stopped)
+            .await
+    );
 
-    assert_eq!(run(&h, "POST", "/vm/restart", empty.clone()).await, OperationState::Succeeded);
+    assert_eq!(
+        run(&h, "POST", "/vm/restart", empty.clone()).await,
+        OperationState::Succeeded
+    );
     assert!(h.until(20, |h| h.vm_running() && h.links_up()).await);
 
-    let (s, _) = h.call("POST", "/vm/force-stop", Some(serde_json::json!({"confirmation": "force stop"}))).await;
+    let (s, _) = h
+        .call(
+            "POST",
+            "/vm/force-stop",
+            Some(serde_json::json!({"confirmation": "force stop"})),
+        )
+        .await;
     assert_eq!(s, 422);
-    let st = run(&h, "POST", "/vm/force-stop", serde_json::json!({"confirmation": "FORCE STOP"})).await;
+    let st = run(
+        &h,
+        "POST",
+        "/vm/force-stop",
+        serde_json::json!({"confirmation": "FORCE STOP"}),
+    )
+    .await;
     assert_eq!(st, OperationState::Succeeded);
     assert!(!h.vm_running());
-    assert_eq!(run(&h, "POST", "/vm/start", empty.clone()).await, OperationState::Succeeded);
+    assert_eq!(
+        run(&h, "POST", "/vm/start", empty.clone()).await,
+        OperationState::Succeeded
+    );
     assert!(h.until(20, |h| h.vm_running() && h.links_up()).await);
 
     // A graceful stop that times out fails and keeps recovery running.
     h.app.hypervisor.set_acpi_honored(false);
-    assert_ne!(run(&h, "POST", "/vm/stop", empty.clone()).await, OperationState::Succeeded);
+    assert_ne!(
+        run(&h, "POST", "/vm/stop", empty.clone()).await,
+        OperationState::Succeeded
+    );
     assert!(h.vm_running());
-    assert!(h.until(5, |h| h.ctx().areas.lifecycle.recovery_status().is_some()).await);
+    assert!(
+        h.until(5, |h| h.ctx().areas.lifecycle.recovery_status().is_some())
+            .await
+    );
     h.app.hypervisor.set_acpi_honored(true);
 
     // Failure policy: fail-open needs every disclosure.
     let (s, _) = h
-        .call("PUT", "/failure/policy", Some(serde_json::json!({"policy": "fail_open", "acknowledged": ["absent_protections"]})))
+        .call(
+            "PUT",
+            "/failure/policy",
+            Some(
+                serde_json::json!({"policy": "fail_open", "acknowledged": ["absent_protections"]}),
+            ),
+        )
         .await;
     assert_eq!(s, 422);
     let st = run(
@@ -66,17 +112,31 @@ async fn vm_controls_and_policy() {
     )
     .await;
     assert_eq!(st, OperationState::Succeeded);
-    assert!(h.until(10, |h| h.ctx().state.inputs().failure.is_none()).await);
-    let (_, applied) = h.ctx().config_txn.applied().expect("applied").map(|(id, c, _)| (id, c)).expect("some");
-    assert_eq!(applied.failure.policy, vop_domain::policy::FailurePolicy::FailOpen);
-    assert!(h.until(10, |h| {
-        h.ctx()
-            .areas
-            .lifecycle
-            .recovery_status()
-            .is_some_and(|s| s.selected_policy == vop_domain::policy::FailurePolicy::FailOpen)
-    })
-    .await);
+    assert!(
+        h.until(10, |h| h.ctx().state.inputs().failure.is_none())
+            .await
+    );
+    let (_, applied) = h
+        .ctx()
+        .config_txn
+        .applied()
+        .expect("applied")
+        .map(|(id, c, _)| (id, c))
+        .expect("some");
+    assert_eq!(
+        applied.failure.policy,
+        vop_domain::policy::FailurePolicy::FailOpen
+    );
+    assert!(
+        h.until(10, |h| {
+            h.ctx()
+                .areas
+                .lifecycle
+                .recovery_status()
+                .is_some_and(|s| s.selected_policy == vop_domain::policy::FailurePolicy::FailOpen)
+        })
+        .await
+    );
 
     // Discovery and network views.
     let (s, inv) = h.call("GET", "/host/inventory", None).await;
@@ -84,17 +144,33 @@ async fn vm_controls_and_policy() {
     assert_eq!(inv["nics"].as_array().map(Vec::len), Some(2));
     let (s, p) = h.call("GET", "/host/prerequisites", None).await;
     assert_eq!(s, 200, "{p}");
-    assert_eq!(run(&h, "POST", "/host/rediscover", empty.clone()).await, OperationState::Succeeded);
-    let (s, _) = h.call("POST", "/host/prerequisites/install", Some(empty.clone())).await;
+    assert_eq!(
+        run(&h, "POST", "/host/rediscover", empty.clone()).await,
+        OperationState::Succeeded
+    );
+    let (s, _) = h
+        .call("POST", "/host/prerequisites/install", Some(empty.clone()))
+        .await;
     assert_eq!(s, 409, "nothing to install");
     let (s, l) = h.call("GET", "/network/interfaces", None).await;
     assert_eq!(s, 200);
-    assert!(l["interfaces"].as_array().is_some_and(|i| i.iter().any(|x| x["role"] == "wan")), "{l}");
+    assert!(
+        l["interfaces"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|x| x["role"] == "wan")),
+        "{l}"
+    );
     let (s, _) = h.call("GET", "/network/mgmt-proposal", None).await;
     assert_eq!(s, 200);
     let (s, _) = h.call("GET", "/vm/console-tail", None).await;
     assert_eq!(s, 503);
-    let (s, _) = h.call("POST", "/setup/runtime-root", Some(serde_json::json!({"path": "/srv/other"}))).await;
+    let (s, _) = h
+        .call(
+            "POST",
+            "/setup/runtime-root",
+            Some(serde_json::json!({"path": "/srv/other"})),
+        )
+        .await;
     assert_eq!(s, 409, "fixed after activation");
     h.ctx().areas.lifecycle.stop();
 }

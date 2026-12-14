@@ -190,7 +190,10 @@ impl std::fmt::Debug for BackupInput<'_> {
         f.debug_struct("BackupInput")
             .field("kind", &self.kind)
             .field("created_at", &self.created_at)
-            .field("config_files", &self.config_files.iter().map(|(p, _)| p).collect::<Vec<_>>())
+            .field(
+                "config_files",
+                &self.config_files.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            )
             .field("include_ca_key", &self.include_ca_key)
             .field("secrets", &self.secrets.is_some())
             .field("passphrase", &self.passphrase.map(|_| "***"))
@@ -213,7 +216,8 @@ pub fn validate_member_path(path: &str) -> MaintenanceResult<()> {
             !p.is_empty()
                 && *p != "."
                 && *p != ".."
-                && p.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+                && p.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
         });
     if ok {
         Ok(())
@@ -227,7 +231,11 @@ pub fn snapshot_db(conn: &rusqlite::Connection) -> MaintenanceResult<Vec<u8>> {
     let dir = tempfile_dir()?;
     let path = dir.join("snapshot.sqlite");
     let result = conn
-        .backup(rusqlite::MAIN_DB, &path, None::<fn(rusqlite::backup::Progress)>)
+        .backup(
+            rusqlite::MAIN_DB,
+            &path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
         .map_err(MaintenanceError::from)
         .and_then(|()| std::fs::read(&path).map_err(|e| MaintenanceError::io(&path, e)));
     let _ = std::fs::remove_dir_all(&dir);
@@ -270,10 +278,15 @@ type Members = Vec<(String, Vec<u8>)>;
 fn collect(input: &BackupInput<'_>) -> MaintenanceResult<(Manifest, Members)> {
     let needs_pass = input.secrets.is_some() || input.include_ca_key;
     if needs_pass && input.passphrase.is_none() {
-        return Err(MaintenanceError::PassphraseRequired("secrets or the CA key in a backup"));
+        return Err(MaintenanceError::PassphraseRequired(
+            "secrets or the CA key in a backup",
+        ));
     }
     if input.include_ca_key && input.ca_key.is_none() {
-        return Err(MaintenanceError::invalid("include_ca_key", "no CA key supplied"));
+        return Err(MaintenanceError::invalid(
+            "include_ca_key",
+            "no CA key supplied",
+        ));
     }
     let pass = input.passphrase.map(|p| p.expose().as_bytes());
     let mut members: Members = Vec::new();
@@ -293,7 +306,10 @@ fn collect(input: &BackupInput<'_>) -> MaintenanceResult<(Manifest, Members)> {
                     strip_xml_secrets(data, StripScope::CaPrivateKeys)?
                 };
                 let name = format!("{CONFIG_PREFIX}{rel}{ENCRYPTED_SUFFIX}");
-                members.push((name.clone(), protect_with_passphrase(&xml, pass, input.kdf)?));
+                members.push((
+                    name.clone(),
+                    protect_with_passphrase(&xml, pass, input.kdf)?,
+                ));
                 encrypted_members.push(name);
                 if !stripped.is_empty() {
                     stripped_secrets.insert(rel.clone(), stripped);
@@ -322,15 +338,24 @@ fn collect(input: &BackupInput<'_>) -> MaintenanceResult<(Manifest, Members)> {
     if input.include_ca_key
         && let (Some(key), Some(pass)) = (input.ca_key, pass)
     {
-        members.push((CA_KEY_MEMBER.to_owned(), protect_with_passphrase(key, pass, input.kdf)?));
+        members.push((
+            CA_KEY_MEMBER.to_owned(),
+            protect_with_passphrase(key, pass, input.kdf)?,
+        ));
     }
     if let (Some(store), Some(pass)) = (input.secrets, pass) {
-        members.push((SECRETS_MEMBER.to_owned(), store.export_protected(None, pass, input.kdf)?));
+        members.push((
+            SECRETS_MEMBER.to_owned(),
+            store.export_protected(None, pass, input.kdf)?,
+        ));
     }
     let mut seen = BTreeSet::new();
     for (name, _) in &members {
         if !seen.insert(name.clone()) {
-            return Err(MaintenanceError::invalid("member path", format!("duplicate {name}")));
+            return Err(MaintenanceError::invalid(
+                "member path",
+                format!("duplicate {name}"),
+            ));
         }
     }
     let manifest = Manifest {
@@ -387,10 +412,12 @@ pub fn create_backup(input: &BackupInput<'_>) -> MaintenanceResult<(Vec<u8>, Man
         .last_modified_time(zip_time(input.created_at))
         .unix_permissions(0o600);
     let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
-    let put = |zw: &mut ZipWriter<Cursor<Vec<u8>>>, name: &str, data: &[u8]| -> MaintenanceResult<()> {
-        zw.start_file(name, opts)?;
-        zw.write_all(data).map_err(|e| MaintenanceError::Zip(e.to_string()))
-    };
+    let put =
+        |zw: &mut ZipWriter<Cursor<Vec<u8>>>, name: &str, data: &[u8]| -> MaintenanceResult<()> {
+            zw.start_file(name, opts)?;
+            zw.write_all(data)
+                .map_err(|e| MaintenanceError::Zip(e.to_string()))
+        };
     put(&mut zw, MANIFEST, &manifest_bytes)?;
     if manifest.encrypted
         && let Some(p) = input.passphrase
@@ -436,14 +463,22 @@ pub fn parse_backup_file_name(name: &str) -> Option<(UtcTimestamp, BackupKind)> 
     }
     let num = |r: std::ops::Range<usize>| stamp.get(r)?.parse::<u32>().ok();
     let month = time::Month::try_from(u8::try_from(num(4..6)?).ok()?).ok()?;
-    let date = time::Date::from_calendar_date(i32::try_from(num(0..4)?).ok()?, month, u8::try_from(num(6..8)?).ok()?).ok()?;
+    let date = time::Date::from_calendar_date(
+        i32::try_from(num(0..4)?).ok()?,
+        month,
+        u8::try_from(num(6..8)?).ok()?,
+    )
+    .ok()?;
     let t = time::Time::from_hms(
         u8::try_from(num(9..11)?).ok()?,
         u8::try_from(num(11..13)?).ok()?,
         u8::try_from(num(13..15)?).ok()?,
     )
     .ok()?;
-    Some((UtcTimestamp::from_datetime(date.with_time(t).assume_utc()), kind))
+    Some((
+        UtcTimestamp::from_datetime(date.with_time(t).assume_utc()),
+        kind,
+    ))
 }
 
 /// Writes a backup into `dir` atomically (mode 0600); returns its path.
@@ -478,10 +513,22 @@ const DAY_MS: i64 = 86_400_000;
 /// of the last [`KEEP_DAILY_DAYS`] UTC days (today included), and every
 /// pinned ID (e.g. referenced by an active operation). Everything else is
 /// deleted (DAT-004: specified retention).
-pub fn select_retention(backups: &[BackupRef], pinned: &[String], now: UtcTimestamp) -> RetentionDecision {
+pub fn select_retention(
+    backups: &[BackupRef],
+    pinned: &[String],
+    now: UtcTimestamp,
+) -> RetentionDecision {
     let mut sorted: Vec<&BackupRef> = backups.iter().collect();
-    sorted.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
-    let mut keep: BTreeSet<&str> = sorted.iter().take(KEEP_LAST).map(|b| b.id.as_str()).collect();
+    sorted.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    let mut keep: BTreeSet<&str> = sorted
+        .iter()
+        .take(KEEP_LAST)
+        .map(|b| b.id.as_str())
+        .collect();
     let today = now.as_millis().div_euclid(DAY_MS);
     let mut days_seen = BTreeSet::new();
     for b in &sorted {
@@ -570,13 +617,23 @@ pub(crate) mod tests {
         let (bytes, m) = create_backup(&input_plain()).unwrap();
         let rendered = String::from_utf8(render_manifest(&m).unwrap()).unwrap();
         let golden = include_str!("golden/manifest_plain.json");
-        assert_eq!(rendered, golden, "manifest.json differs from the golden file");
+        assert_eq!(
+            rendered, golden,
+            "manifest.json differs from the golden file"
+        );
         // Semantic checks: parse back and verify members.
         let parsed: Manifest = serde_json::from_str(golden).unwrap();
         assert_eq!(parsed.format, FORMAT);
         assert!(!parsed.encrypted);
-        assert_eq!(parsed.ca_fingerprint_sha256, Some(sha256_hex(CA_DER)), "computed from the certificate");
-        assert_eq!(parsed.stripped_secrets["opnsense/config.xml"], vec!["password", "prv"]);
+        assert_eq!(
+            parsed.ca_fingerprint_sha256,
+            Some(sha256_hex(CA_DER)),
+            "computed from the certificate"
+        );
+        assert_eq!(
+            parsed.stripped_secrets["opnsense/config.xml"],
+            vec!["password", "prv"]
+        );
         assert!(parsed.encrypted_members.is_empty());
         assert!(parsed.members.contains_key("config/opnsense/config.xml"));
         assert!(!parsed.members.contains_key(SECRETS_MEMBER));
@@ -587,15 +644,24 @@ pub(crate) mod tests {
         let mut f = z.by_name("config/revision.toml").unwrap();
         let mut s = String::new();
         std::io::Read::read_to_string(&mut f, &mut s).unwrap();
-        assert_eq!(sha256_hex(s.as_bytes()), parsed.members["config/revision.toml"].sha256);
+        assert_eq!(
+            sha256_hex(s.as_bytes()),
+            parsed.members["config/revision.toml"].sha256
+        );
     }
 
     #[test]
     fn plaintext_backup_never_contains_xml_secrets() {
         let (bytes, m) = create_backup(&input_plain()).unwrap();
         for (name, data) in unzip_all(&bytes) {
-            assert!(!contains(&data, CA_PRV), "CA key in plaintext member {name}");
-            assert!(!contains(&data, PPPOE_PW), "PPPoE password in plaintext member {name}");
+            assert!(
+                !contains(&data, CA_PRV),
+                "CA key in plaintext member {name}"
+            );
+            assert!(
+                !contains(&data, PPPOE_PW),
+                "PPPoE password in plaintext member {name}"
+            );
         }
         assert!(!contains(&bytes, CA_PRV));
         let files = unzip_all(&bytes);
@@ -610,21 +676,33 @@ pub(crate) mod tests {
         let mut i = input_plain();
         i.passphrase = Some(&pass);
         let (bytes, m) = create_backup(&i).unwrap();
-        assert!(m.encrypted, "a supplied passphrase always seals the manifest");
+        assert!(
+            m.encrypted,
+            "a supplied passphrase always seals the manifest"
+        );
         assert_eq!(m.encrypted_members, vec!["config/opnsense/config.xml.enc"]);
-        assert_eq!(m.stripped_secrets["opnsense/config.xml"], vec![crate::xml_secrets::CA_PRV_LABEL]);
+        assert_eq!(
+            m.stripped_secrets["opnsense/config.xml"],
+            vec![crate::xml_secrets::CA_PRV_LABEL]
+        );
         let files = unzip_all(&bytes);
         assert!(files.contains_key(MANIFEST_MAC));
         assert!(!files.contains_key("config/opnsense/config.xml"));
         for (name, data) in &files {
-            assert!(!contains(data, CA_PRV) && !contains(data, PPPOE_PW), "plaintext secret in {name}");
+            assert!(
+                !contains(data, CA_PRV) && !contains(data, PPPOE_PW),
+                "plaintext secret in {name}"
+            );
         }
         let xml = vop_storage::secrets::unprotect_with_passphrase(
             &files["config/opnsense/config.xml.enc"],
             pass.expose().as_bytes(),
         )
         .unwrap();
-        assert!(!contains(&xml, CA_PRV), "CA key stripped without include_ca_key");
+        assert!(
+            !contains(&xml, CA_PRV),
+            "CA key stripped without include_ca_key"
+        );
         assert!(contains(&xml, PPPOE_PW), "other secrets kept, encrypted");
 
         // With the CA backup option, the encrypted XML keeps the CA key.
@@ -650,21 +728,36 @@ pub(crate) mod tests {
     #[test]
     fn unstrippable_xml_and_bad_certificate_are_refused() {
         let mut i = input_plain();
-        i.config_files = vec![("opnsense/config.xml".into(), b"<ca><prv><x>k</x></prv></ca>".to_vec())];
-        assert!(matches!(create_backup(&i), Err(MaintenanceError::InvalidArgument { .. })));
+        i.config_files = vec![(
+            "opnsense/config.xml".into(),
+            b"<ca><prv><x>k</x></prv></ca>".to_vec(),
+        )];
+        assert!(matches!(
+            create_backup(&i),
+            Err(MaintenanceError::InvalidArgument { .. })
+        ));
         let mut i = input_plain();
         i.ca_cert = Some(b"CERT".to_vec());
-        assert!(matches!(create_backup(&i), Err(MaintenanceError::InvalidArgument { .. })));
+        assert!(matches!(
+            create_backup(&i),
+            Err(MaintenanceError::InvalidArgument { .. })
+        ));
     }
 
     #[test]
     fn input_validation() {
         let mut i = input_plain();
         i.include_ca_key = true;
-        assert!(matches!(create_backup(&i), Err(MaintenanceError::PassphraseRequired(_))));
+        assert!(matches!(
+            create_backup(&i),
+            Err(MaintenanceError::PassphraseRequired(_))
+        ));
         let pass = Secret::new("correct horse battery staple".to_owned());
         i.passphrase = Some(&pass);
-        assert!(matches!(create_backup(&i), Err(MaintenanceError::InvalidArgument { .. })));
+        assert!(matches!(
+            create_backup(&i),
+            Err(MaintenanceError::InvalidArgument { .. })
+        ));
         let mut i = input_plain();
         i.config_files.push(("../etc/passwd".into(), vec![]));
         assert!(create_backup(&i).is_err());
@@ -682,14 +775,17 @@ pub(crate) mod tests {
     #[test]
     fn db_snapshot_is_consistent() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1),(2),(3);").unwrap();
+        conn.execute_batch("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1),(2),(3);")
+            .unwrap();
         let bytes = snapshot_db(&conn).unwrap();
         assert!(bytes.starts_with(b"SQLite format 3\0"));
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("x.sqlite");
         std::fs::write(&p, &bytes).unwrap();
         let back = rusqlite::Connection::open(&p).unwrap();
-        let n: i64 = back.query_row("SELECT sum(x) FROM t", [], |r| r.get(0)).unwrap();
+        let n: i64 = back
+            .query_row("SELECT sum(x) FROM t", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 6);
     }
 
@@ -699,12 +795,28 @@ pub(crate) mod tests {
         let n = backup_file_name(t, BackupKind::PreUpdate);
         assert_eq!(n, "20261214T120000Z-pre-update.vopbak");
         assert_eq!(parse_backup_file_name(&n), Some((t, BackupKind::PreUpdate)));
-        assert_eq!(parse_backup_file_name("20261214T120000Z-manual.vopbak").map(|x| x.1), Some(BackupKind::Manual));
-        assert_eq!(parse_backup_file_name("20261214T120000Z-scheduled.vopbak").map(|x| x.1), Some(BackupKind::Scheduled));
-        for bad in ["x.vopbak", "20261214T120000Z-other.vopbak", "20261314T120000Z-manual.vopbak", "2026121T120000Z-manual.vopbak", "20261214T120000Z-manual.zip", "20261214T126000Z-manual.vopbak"] {
+        assert_eq!(
+            parse_backup_file_name("20261214T120000Z-manual.vopbak").map(|x| x.1),
+            Some(BackupKind::Manual)
+        );
+        assert_eq!(
+            parse_backup_file_name("20261214T120000Z-scheduled.vopbak").map(|x| x.1),
+            Some(BackupKind::Scheduled)
+        );
+        for bad in [
+            "x.vopbak",
+            "20261214T120000Z-other.vopbak",
+            "20261314T120000Z-manual.vopbak",
+            "2026121T120000Z-manual.vopbak",
+            "20261214T120000Z-manual.zip",
+            "20261214T126000Z-manual.vopbak",
+        ] {
             assert_eq!(parse_backup_file_name(bad), None, "{bad}");
         }
-        assert_eq!(backup_file_name(UtcTimestamp(i64::MAX), BackupKind::Manual), "19700101T000000Z-manual.vopbak");
+        assert_eq!(
+            backup_file_name(UtcTimestamp(i64::MAX), BackupKind::Manual),
+            "19700101T000000Z-manual.vopbak"
+        );
         assert_eq!(BackupKind::parse("nope"), None);
     }
 
@@ -717,12 +829,21 @@ pub(crate) mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
     }
 
     fn refs(times: &[(i64, &str)]) -> Vec<BackupRef> {
-        times.iter().map(|(t, id)| BackupRef { id: (*id).into(), created_at: UtcTimestamp(*t) }).collect()
+        times
+            .iter()
+            .map(|(t, id)| BackupRef {
+                id: (*id).into(),
+                created_at: UtcTimestamp(*t),
+            })
+            .collect()
     }
 
     #[test]
@@ -737,7 +858,13 @@ pub(crate) mod tests {
             list.push(((100 - d) * DAY_MS + 3_600_000, format!("d{d}-a")));
             list.push(((100 - d) * DAY_MS + 7_200_000, format!("d{d}-b")));
         }
-        let refs: Vec<BackupRef> = list.iter().map(|(t, id)| BackupRef { id: id.clone(), created_at: UtcTimestamp(*t) }).collect();
+        let refs: Vec<BackupRef> = list
+            .iter()
+            .map(|(t, id)| BackupRef {
+                id: id.clone(),
+                created_at: UtcTimestamp(*t),
+            })
+            .collect();
         let d = select_retention(&refs, &["d9-a".to_owned()], now);
         // Newest 10 of today, plus newest of days 1..6, plus pinned.
         let expected_keep: BTreeSet<String> = (2..12)
@@ -745,10 +872,16 @@ pub(crate) mod tests {
             .chain((1..=6).map(|d| format!("d{d}-b")))
             .chain(["d9-a".to_owned()])
             .collect();
-        assert_eq!(d.keep.iter().cloned().collect::<BTreeSet<_>>(), expected_keep);
+        assert_eq!(
+            d.keep.iter().cloned().collect::<BTreeSet<_>>(),
+            expected_keep
+        );
         assert_eq!(d.keep.len() + d.delete.len(), refs.len());
         assert!(d.delete.contains(&"today-00".to_owned()));
-        assert!(d.delete.contains(&"d7-b".to_owned()), "day 7 is outside the 7-day window");
+        assert!(
+            d.delete.contains(&"d7-b".to_owned()),
+            "day 7 is outside the 7-day window"
+        );
     }
 
     #[test]
@@ -756,8 +889,15 @@ pub(crate) mod tests {
         let now = UtcTimestamp(10 * DAY_MS);
         let r = refs(&[(10 * DAY_MS - 5, "a"), (20 * DAY_MS, "future"), (0, "old")]);
         let d = select_retention(&r, &[], now);
-        assert_eq!(d.keep, vec!["future", "a", "old"], "fewer than 10: all kept");
+        assert_eq!(
+            d.keep,
+            vec!["future", "a", "old"],
+            "fewer than 10: all kept"
+        );
         assert!(d.delete.is_empty());
-        assert_eq!(select_retention(&[], &[], now), RetentionDecision::default());
+        assert_eq!(
+            select_retention(&[], &[], now),
+            RetentionDecision::default()
+        );
     }
 }

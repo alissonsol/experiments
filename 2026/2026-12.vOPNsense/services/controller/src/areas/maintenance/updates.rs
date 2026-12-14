@@ -235,9 +235,13 @@ pub async fn run_check(ctx: &AppContext) -> CheckSummary {
         // An IDS rule update happened (UPD-002, automatic): rebuild the
         // rule inventory and push the policy (new rules alert only).
         match crate::areas::config_security::sync_ids_rules(ctx).await {
-            Ok(Some(r)) => tracing::info!(version = %r.version, "IDS rule inventory updated after a rule update"),
+            Ok(Some(r)) => {
+                tracing::info!(version = %r.version, "IDS rule inventory updated after a rule update")
+            }
             Ok(None) => {}
-            Err(e) => tracing::warn!(error = %e.message, "IDS rule inventory not refreshed after a rule update"),
+            Err(e) => {
+                tracing::warn!(error = %e.message, "IDS rule inventory not refreshed after a rule update")
+            }
         }
     }
     summary
@@ -245,7 +249,10 @@ pub async fn run_check(ctx: &AppContext) -> CheckSummary {
 
 /// True when the installed IDS ruleset version changed between two
 /// inventories (a rule update happened since the last check).
-pub fn ids_rules_changed(previous: &[VersionInventoryEntry], current: &[VersionInventoryEntry]) -> bool {
+pub fn ids_rules_changed(
+    previous: &[VersionInventoryEntry],
+    current: &[VersionInventoryEntry],
+) -> bool {
     let (component, _) = kind_names(UpdateKind::IdsRules);
     let installed = |inv: &[VersionInventoryEntry]| {
         inv.iter()

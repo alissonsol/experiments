@@ -21,11 +21,16 @@ pub struct TomlError {
 }
 
 fn err(line: usize, msg: impl Into<String>) -> TomlError {
-    TomlError { line, msg: msg.into() }
+    TomlError {
+        line,
+        msg: msg.into(),
+    }
 }
 
 fn valid_key(k: &str) -> bool {
-    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !k.is_empty()
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Parses a document.
@@ -39,7 +44,9 @@ pub fn parse(text: &str) -> Result<Value, TomlError> {
             continue;
         }
         if let Some(rest) = line.strip_prefix('[') {
-            let (name, tail) = rest.split_once(']').ok_or_else(|| err(n, "unterminated table header"))?;
+            let (name, tail) = rest
+                .split_once(']')
+                .ok_or_else(|| err(n, "unterminated table header"))?;
             let tail = tail.trim();
             if !(tail.is_empty() || tail.starts_with('#')) {
                 return Err(err(n, "text after table header"));
@@ -55,12 +62,18 @@ pub fn parse(text: &str) -> Result<Value, TomlError> {
             table = Some(name.to_owned());
             continue;
         }
-        let (key, rest) = line.split_once('=').ok_or_else(|| err(n, "expected key = value"))?;
+        let (key, rest) = line
+            .split_once('=')
+            .ok_or_else(|| err(n, "expected key = value"))?;
         let key = key.trim();
         if !valid_key(key) {
             return Err(err(n, "invalid key"));
         }
-        let mut p = Parser { s: rest.trim().as_bytes(), pos: 0, line: n };
+        let mut p = Parser {
+            s: rest.trim().as_bytes(),
+            pos: 0,
+            line: n,
+        };
         let value = p.value()?;
         p.skip_ws();
         if p.pos < p.s.len() && p.s[p.pos] != b'#' {
@@ -115,22 +128,34 @@ impl Parser<'_> {
 
     fn integer(&mut self) -> Result<Value, TomlError> {
         let start = self.pos;
-        while self.pos < self.s.len() && (self.s[self.pos].is_ascii_alphanumeric() || b"_+-.".contains(&self.s[self.pos])) {
+        while self.pos < self.s.len()
+            && (self.s[self.pos].is_ascii_alphanumeric() || b"_+-.".contains(&self.s[self.pos]))
+        {
             self.pos += 1;
         }
-        let txt = std::str::from_utf8(&self.s[start..self.pos]).map_err(|_| err(self.line, "invalid integer"))?;
+        let txt = std::str::from_utf8(&self.s[start..self.pos])
+            .map_err(|_| err(self.line, "invalid integer"))?;
         if txt.contains("__") || txt.ends_with('_') || txt.starts_with('_') {
             return Err(err(self.line, "invalid integer"));
         }
         let clean: String = txt.chars().filter(|c| *c != '_').collect();
         let digits = clean.trim_start_matches(['+', '-']);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || (digits.len() > 1 && digits.starts_with('0')) {
+        if digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+        {
             return Err(err(self.line, "invalid integer"));
         }
         if clean.starts_with('-') {
-            clean.parse::<i64>().map(Value::from).map_err(|_| err(self.line, "integer out of range"))
+            clean
+                .parse::<i64>()
+                .map(Value::from)
+                .map_err(|_| err(self.line, "integer out of range"))
         } else {
-            digits.parse::<u64>().map(Value::from).map_err(|_| err(self.line, "integer out of range"))
+            digits
+                .parse::<u64>()
+                .map(Value::from)
+                .map_err(|_| err(self.line, "integer out of range"))
         }
     }
 
@@ -138,12 +163,18 @@ impl Parser<'_> {
         self.pos += 1;
         let mut out = Vec::new();
         loop {
-            let c = *self.s.get(self.pos).ok_or_else(|| err(self.line, "unterminated string"))?;
+            let c = *self
+                .s
+                .get(self.pos)
+                .ok_or_else(|| err(self.line, "unterminated string"))?;
             self.pos += 1;
             match c {
                 b'"' => break,
                 b'\\' => {
-                    let e = *self.s.get(self.pos).ok_or_else(|| err(self.line, "bad escape"))?;
+                    let e = *self
+                        .s
+                        .get(self.pos)
+                        .ok_or_else(|| err(self.line, "bad escape"))?;
                     self.pos += 1;
                     match e {
                         b'"' => out.push(b'"'),
@@ -152,10 +183,16 @@ impl Parser<'_> {
                         b't' => out.push(b'\t'),
                         b'r' => out.push(b'\r'),
                         b'u' => {
-                            let hex = self.s.get(self.pos..self.pos + 4).ok_or_else(|| err(self.line, "bad \\u escape"))?;
-                            let hex = std::str::from_utf8(hex).map_err(|_| err(self.line, "bad \\u escape"))?;
-                            let cp = u32::from_str_radix(hex, 16).map_err(|_| err(self.line, "bad \\u escape"))?;
-                            let ch = char::from_u32(cp).ok_or_else(|| err(self.line, "bad \\u escape"))?;
+                            let hex = self
+                                .s
+                                .get(self.pos..self.pos + 4)
+                                .ok_or_else(|| err(self.line, "bad \\u escape"))?;
+                            let hex = std::str::from_utf8(hex)
+                                .map_err(|_| err(self.line, "bad \\u escape"))?;
+                            let cp = u32::from_str_radix(hex, 16)
+                                .map_err(|_| err(self.line, "bad \\u escape"))?;
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| err(self.line, "bad \\u escape"))?;
                             self.pos += 4;
                             let mut b = [0u8; 4];
                             out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
@@ -163,7 +200,9 @@ impl Parser<'_> {
                         _ => return Err(err(self.line, "bad escape")),
                     }
                 }
-                c if c < 0x20 && c != b'\t' => return Err(err(self.line, "control character in string")),
+                c if c < 0x20 && c != b'\t' => {
+                    return Err(err(self.line, "control character in string"));
+                }
                 c => out.push(c),
             }
         }
@@ -179,7 +218,9 @@ impl Parser<'_> {
         if self.pos >= self.s.len() {
             return Err(err(self.line, "unterminated string"));
         }
-        let v = std::str::from_utf8(&self.s[start..self.pos]).map_err(|_| err(self.line, "invalid UTF-8"))?.to_owned();
+        let v = std::str::from_utf8(&self.s[start..self.pos])
+            .map_err(|_| err(self.line, "invalid UTF-8"))?
+            .to_owned();
         self.pos += 1;
         Ok(v)
     }

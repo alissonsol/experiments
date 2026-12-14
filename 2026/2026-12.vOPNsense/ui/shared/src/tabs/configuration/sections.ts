@@ -469,7 +469,16 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
       run: async () => {
         const r = await formDialog({
           title: `Restore backup ${id}`,
-          message: 'The current configuration and state are replaced by the backup.',
+          message: h(
+            'div',
+            null,
+            h('p', null, 'The current configuration and state are replaced by the backup.'),
+            h(
+              'p',
+              { class: 'hint' },
+              'If the backup holds a different inspection CA than the active one, this restore is refused unless "Keep the active inspection CA" is checked; to adopt the CA of the backup instead, use "Restore with its CA".',
+            ),
+          ),
           fields: [
             passField,
             { name: 'keep_ca', label: 'Keep the active inspection CA (enrolled clients keep working even if the backup holds another CA)', type: 'checkbox' },
@@ -495,6 +504,7 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
             null,
             h('p', null, 'The current configuration and state are replaced by the backup, and the inspection CA of the backup replaces the active one.'),
             h('p', { class: 'warning' }, 'Every enrolled client must trust the restored CA again; until then their HTTPS inspection fails. The controller asks for a separate approval.'),
+            h('p', { class: 'hint' }, 'Only for a backup whose CA differs from the active one: a backup with the same CA is refused here; use "Restore" for it.'),
           ),
           fields: [passField],
           phrase: PHRASES.restoreCaChange,

@@ -48,20 +48,29 @@ async fn long_op(h: &Itest, ms: i64) -> String {
 }
 
 async fn next_attention(sse: &mut Sse) -> SseEvent {
-    sse.next_named("attention", Duration::from_secs(10)).await.expect("attention event")
+    sse.next_named("attention", Duration::from_secs(10))
+        .await
+        .expect("attention event")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn long_operation_attention_ack_broadcast() {
     let h = Builder::new().https().start().await.expect("harness");
     let browser = h.browser_login().await.expect("browser");
-    let mut native = Sse::open(&h.api_socket, STREAM).await.expect("native stream");
-    let mut second = Sse::open(&h.api_socket, STREAM).await.expect("second stream");
+    let mut native = Sse::open(&h.api_socket, STREAM)
+        .await
+        .expect("native stream");
+    let mut second = Sse::open(&h.api_socket, STREAM)
+        .await
+        .expect("second stream");
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // A short operation (≤ 5 s) creates no item.
     long_op(&h, 1_000).await;
-    assert!(native.next(Duration::from_millis(300)).await.is_none(), "no item for a short operation");
+    assert!(
+        native.next(Duration::from_millis(300)).await.is_none(),
+        "no item for a short operation"
+    );
 
     let op_id = long_op(&h, 6_000).await;
     let a = next_attention(&mut native).await;
@@ -78,7 +87,15 @@ async fn long_operation_attention_ack_broadcast() {
 
     // The browser acknowledges it.
     let r = browser
-        .send("POST", &format!("/attention/{item_id}/ack"), None, Send { csrf: true, ..Send::default() })
+        .send(
+            "POST",
+            &format!("/attention/{item_id}/ack"),
+            None,
+            Send {
+                csrf: true,
+                ..Send::default()
+            },
+        )
         .await
         .expect("ack");
     assert_eq!(r.status, 200, "{}", r.text());
@@ -87,17 +104,26 @@ async fn long_operation_attention_ack_broadcast() {
         let ack = next_attention(sse).await.json();
         assert_eq!(ack["id"], item_id.as_str(), "{ack}");
         assert!(!ack["acknowledged_at"].is_null(), "{ack}");
-        assert!(ack.to_string().contains("tester") || ack.to_string().contains("operator"), "{ack}");
+        assert!(
+            ack.to_string().contains("tester") || ack.to_string().contains("operator"),
+            "{ack}"
+        );
     }
     let (_, list) = h.json("GET", "/attention", None).await;
     assert!(!list.to_string().contains(&item_id), "{list}");
     // Idempotent: a second acknowledgement broadcasts nothing.
-    let (s, _) = h.json("POST", &format!("/attention/{item_id}/ack"), None).await;
+    let (s, _) = h
+        .json("POST", &format!("/attention/{item_id}/ack"), None)
+        .await;
     assert_eq!(s, 200);
     assert!(native.next(Duration::from_millis(300)).await.is_none());
     // Unknown items are 404.
     let (s, _) = h
-        .json("POST", &format!("/attention/{}/ack", uuid::Uuid::new_v4()), None)
+        .json(
+            "POST",
+            &format!("/attention/{}/ack", uuid::Uuid::new_v4()),
+            None,
+        )
         .await;
     assert_eq!(s, 404);
 }

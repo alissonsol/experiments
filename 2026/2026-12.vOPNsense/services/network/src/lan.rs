@@ -50,9 +50,19 @@ pub fn gateway_cidrs(cfg: &DesiredConfig, n: &ProtectedNet<'_>) -> Vec<IpNet> {
     let mut out: Vec<IpNet> = n.gw4_cidr().map(IpNet::V4).into_iter().collect();
     match (n.net.v6.as_ref().map(|x| &x.addressing), &cfg.wan.v6) {
         (Some(V6Addressing::Static { prefix, gateway }), _) => {
-            out.extend(Ipv6Net::new(*gateway, prefix.prefix_len()).ok().map(IpNet::V6));
+            out.extend(
+                Ipv6Net::new(*gateway, prefix.prefix_len())
+                    .ok()
+                    .map(IpNet::V6),
+            );
         }
-        (Some(V6Addressing::Track { pd_subnet_id }), Wan6::Static6 { prefix: Some(routed), .. }) => {
+        (
+            Some(V6Addressing::Track { pd_subnet_id }),
+            Wan6::Static6 {
+                prefix: Some(routed),
+                ..
+            },
+        ) => {
             if let Some(p) = tracked_static_prefix(*routed, *pd_subnet_id) {
                 let gw = Ipv6Addr::from(u128::from(p.network()) | TRACK_GATEWAY_IID);
                 out.extend(Ipv6Net::new(gw, 64).ok().map(IpNet::V6));
@@ -64,7 +74,9 @@ pub fn gateway_cidrs(cfg: &DesiredConfig, n: &ProtectedNet<'_>) -> Vec<IpNet> {
 }
 
 fn add_address(u: &mut UnitFile, addr: String) {
-    u.section("Address").set("Address", addr).set("DuplicateAddressDetection", "none");
+    u.section("Address")
+        .set("Address", addr)
+        .set("DuplicateAddressDetection", "none");
 }
 
 /// Adds `[Network]` and addressing for one protected network.
@@ -86,7 +98,10 @@ fn add_addressing(
         s.set(k, v.clone());
     }
     s.set("DHCP", "no")
-        .set("LinkLocalAddressing", if v6.is_some() { "ipv6" } else { "no" })
+        .set(
+            "LinkLocalAddressing",
+            if v6.is_some() { "ipv6" } else { "no" },
+        )
         .set("IPv6LinkLocalAddressGenerationMode", "eui64")
         .set("IPv6AcceptRA", "no")
         .set("IPv6SendRA", "no")
@@ -109,36 +124,61 @@ fn add_addressing(
                 .set("Assign", "yes")
                 .set("Token", format!("::{TRACK_GATEWAY_IID:x}"));
         }
-        (Some(V6Addressing::Track { pd_subnet_id }), Wan6::Static6 { prefix: Some(routed), .. }) => {
+        (
+            Some(V6Addressing::Track { pd_subnet_id }),
+            Wan6::Static6 {
+                prefix: Some(routed),
+                ..
+            },
+        ) => {
             let p = tracked_static_prefix(*routed, *pd_subnet_id).ok_or_else(|| {
-                NetworkError::Unsupported(format!("subnet ID {pd_subnet_id} does not fit the routed prefix {routed}"))
+                NetworkError::Unsupported(format!(
+                    "subnet ID {pd_subnet_id} does not fit the routed prefix {routed}"
+                ))
             })?;
             let gw = Ipv6Addr::from(u128::from(p.network()) | TRACK_GATEWAY_IID);
             add_address(u, format!("{gw}/64"));
         }
         (Some(V6Addressing::Track { .. }), _) => {
-            limitations.push(format!("network {}: no IPv6 prefix to track on this WAN; IPv6 is not served in fail-open", n.name));
+            limitations.push(format!(
+                "network {}: no IPv6 prefix to track on this WAN; IPv6 is not served in fail-open",
+                n.name
+            ));
         }
         (None, _) => {}
     }
     for r in &n.net.static_routes {
-        u.section("Route").set("Destination", r.dest.to_string()).set("Gateway", r.via.to_string());
+        u.section("Route")
+            .set("Destination", r.dest.to_string())
+            .set("Gateway", r.via.to_string());
     }
     Ok(())
 }
 
 /// systemd-networkd files of the fallback LAN side: the `br-lan`
 /// replacement and one `.netdev` + `.network` per VLAN.
-pub fn render_lan_networkd(cfg: &DesiredConfig, lan_mac: MacAddr, limitations: &mut Vec<String>) -> Result<Vec<RenderedFile>> {
+pub fn render_lan_networkd(
+    cfg: &DesiredConfig,
+    lan_mac: MacAddr,
+    limitations: &mut Vec<String>,
+) -> Result<Vec<RenderedFile>> {
     if !lan_mac.is_valid_unicast() {
         return Err(NetworkError::invalid("lan_mac", "must be a unicast MAC"));
     }
     let nets = protected_nets(cfg);
     let mut files = Vec::new();
-    let mut u = UnitFile::new("Fail-open br-lan: guest LAN MAC, untagged LAN gateway, VLAN devices (design 13.3).");
+    let mut u = UnitFile::new(
+        "Fail-open br-lan: guest LAN MAC, untagged LAN gateway, VLAN devices (design 13.3).",
+    );
     u.section("Match").set("Name", BR_LAN);
-    u.section("Link").set("MACAddress", lan_mac.to_string()).set("RequiredForOnline", "no");
-    let vlans: Vec<(&str, String)> = nets.iter().filter(|n| n.vlan.is_some()).map(|n| ("VLAN", n.host_if.clone())).collect();
+    u.section("Link")
+        .set("MACAddress", lan_mac.to_string())
+        .set("RequiredForOnline", "no");
+    let vlans: Vec<(&str, String)> = nets
+        .iter()
+        .filter(|n| n.vlan.is_some())
+        .map(|n| ("VLAN", n.host_if.clone()))
+        .collect();
     match nets.iter().find(|n| n.vlan.is_none()) {
         Some(untagged) => add_addressing(&mut u, cfg, untagged, &vlans, limitations)?,
         None => {
@@ -159,9 +199,17 @@ pub fn render_lan_networkd(cfg: &DesiredConfig, lan_mac: MacAddr, limitations: &
     files.push(networkd_file("br-lan.network", &u)?);
     for n in nets.iter().filter(|n| n.vlan.is_some()) {
         let vid = n.vlan.unwrap_or_default();
-        let nd = vlan_netdev(&n.host_if, vid, lan_mac, &format!("Fail-open VLAN {vid} ({}) gateway device.", n.name))?;
+        let nd = vlan_netdev(
+            &n.host_if,
+            vid,
+            lan_mac,
+            &format!("Fail-open VLAN {vid} ({}) gateway device.", n.name),
+        )?;
         files.push(networkd_file(&format!("{}.netdev", n.host_if), &nd)?);
-        let mut u = UnitFile::new(format!("Fail-open gateway addresses of {} (VLAN {vid}).", n.name));
+        let mut u = UnitFile::new(format!(
+            "Fail-open gateway addresses of {} (VLAN {vid}).",
+            n.name
+        ));
         u.section("Match").set("Name", n.host_if.clone());
         u.section("Link").set("RequiredForOnline", "no");
         add_addressing(&mut u, cfg, n, &[], limitations)?;
@@ -183,10 +231,22 @@ mod tests {
     #[test]
     fn tracked_prefix_math() {
         let p: Ipv6Net = "2001:db8:100::/48".parse().expect("n");
-        assert_eq!(tracked_static_prefix(p, 1).map(|x| x.to_string()), Some("2001:db8:100:1::/64".into()));
-        assert_eq!(tracked_static_prefix("2001:db8::/60".parse().expect("n"), 16), None);
-        assert_eq!(tracked_static_prefix("2001:db8::/60".parse().expect("n"), 15).map(|x| x.to_string()), Some("2001:db8:0:f::/64".into()));
-        assert_eq!(tracked_static_prefix("2001:db8::/80".parse().expect("n"), 0), None);
+        assert_eq!(
+            tracked_static_prefix(p, 1).map(|x| x.to_string()),
+            Some("2001:db8:100:1::/64".into())
+        );
+        assert_eq!(
+            tracked_static_prefix("2001:db8::/60".parse().expect("n"), 16),
+            None
+        );
+        assert_eq!(
+            tracked_static_prefix("2001:db8::/60".parse().expect("n"), 15).map(|x| x.to_string()),
+            Some("2001:db8:0:f::/64".into())
+        );
+        assert_eq!(
+            tracked_static_prefix("2001:db8::/80".parse().expect("n"), 0),
+            None
+        );
     }
 
     #[test]
@@ -196,12 +256,25 @@ mod tests {
         assert_eq!(files.len(), 5);
         let br = parse(&files, "90-vopnsense-br-lan.network");
         assert_eq!(br.get("Link", "MACAddress"), Some("52:54:00:aa:00:02"));
-        assert_eq!(br.get_all("Network", "VLAN"), vec!["br-lan.20", "br-lan.30"]);
+        assert_eq!(
+            br.get_all("Network", "VLAN"),
+            vec!["br-lan.20", "br-lan.30"]
+        );
         assert_eq!(br.get_all("Address", "Address"), vec!["192.168.1.1/24"]);
-        assert!(br.sections_named("Address").iter().all(|s| s.get("DuplicateAddressDetection") == Some("none")));
-        assert_eq!(br.get("Network", "IPv6LinkLocalAddressGenerationMode"), Some("eui64"));
+        assert!(
+            br.sections_named("Address")
+                .iter()
+                .all(|s| s.get("DuplicateAddressDetection") == Some("none"))
+        );
+        assert_eq!(
+            br.get("Network", "IPv6LinkLocalAddressGenerationMode"),
+            Some("eui64")
+        );
         assert_eq!(br.get("DHCPPrefixDelegation", "SubnetId"), Some("0x0"));
-        assert_eq!(br.get("DHCPPrefixDelegation", "UplinkInterface"), Some("br-wan"));
+        assert_eq!(
+            br.get("DHCPPrefixDelegation", "UplinkInterface"),
+            Some("br-wan")
+        );
         assert_eq!(br.get("Route", "Destination"), Some("10.20.0.0/16"));
         assert_eq!(br.get_all("BridgeVLAN", "VLAN"), vec!["20", "30", "1"]);
         let v20 = parse(&files, "90-vopnsense-br-lan.20.network");
@@ -218,10 +291,16 @@ mod tests {
         let mut lim = Vec::new();
         let files = render_lan_networkd(&static_wan(), guest_lan_mac(), &mut lim).expect("render");
         let br = parse(&files, "90-vopnsense-br-lan.network");
-        assert_eq!(br.get_all("Address", "Address"), vec!["192.168.1.1/24", "2001:db8:100:1::1/64"]);
+        assert_eq!(
+            br.get_all("Address", "Address"),
+            vec!["192.168.1.1/24", "2001:db8:100:1::1/64"]
+        );
         assert_eq!(br.get("Network", "DHCPPrefixDelegation"), None);
         let lab = parse(&files, "90-vopnsense-br-lan.10.network");
-        assert_eq!(lab.get_all("Address", "Address"), vec!["198.51.100.1/28", "2001:db8:100:10::1/64"]);
+        assert_eq!(
+            lab.get_all("Address", "Address"),
+            vec!["198.51.100.1/28", "2001:db8:100:10::1/64"]
+        );
         // No untagged LAN: br-lan carries only VLANs.
         let mut c = dual_stack();
         c.lan.untagged = None;

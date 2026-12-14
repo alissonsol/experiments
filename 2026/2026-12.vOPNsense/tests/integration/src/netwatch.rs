@@ -34,7 +34,9 @@ impl SocketSeen {
 
 fn is_mapped_loopback(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
         IpAddr::V4(_) => false,
     }
 }
@@ -44,7 +46,9 @@ pub fn parse_addr(field: &str) -> Option<SocketAddr> {
     let (a, p) = field.split_once(':')?;
     let port = u16::from_str_radix(p, 16).ok()?;
     let ip = match a.len() {
-        8 => IpAddr::V4(Ipv4Addr::from(u32::from_str_radix(a, 16).ok()?.to_le_bytes())),
+        8 => IpAddr::V4(Ipv4Addr::from(
+            u32::from_str_radix(a, 16).ok()?.to_le_bytes(),
+        )),
         32 => {
             let mut bytes = [0u8; 16];
             for (i, chunk) in bytes.chunks_mut(4).enumerate() {
@@ -95,7 +99,11 @@ pub fn snapshot() -> Vec<SocketSeen> {
         };
         for (inode, local, remote) in parse_table(&text) {
             if inodes.contains(&inode) {
-                out.push(SocketSeen { proto, local, remote });
+                out.push(SocketSeen {
+                    proto,
+                    local,
+                    remote,
+                });
             }
         }
     }
@@ -120,7 +128,9 @@ impl Watcher {
             let mut samples = 0u64;
             while !st.load(Ordering::SeqCst) {
                 let snap = snapshot();
-                s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(snap);
+                s.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(snap);
                 samples += 1;
                 std::thread::sleep(every);
             }
@@ -137,7 +147,13 @@ impl Watcher {
     pub fn finish(mut self) -> (u64, Vec<SocketSeen>) {
         self.stop.store(true, Ordering::SeqCst);
         let samples = self.thread.take().and_then(|t| t.join().ok()).unwrap_or(0);
-        let seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned().collect();
+        let seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
         (samples, seen)
     }
 }
@@ -165,12 +181,18 @@ mod tests {
 
     #[test]
     fn parses_kernel_tables() {
-        assert_eq!(parse_addr("0100007F:1F90"), Some("127.0.0.1:8080".parse().expect("a")));
+        assert_eq!(
+            parse_addr("0100007F:1F90"),
+            Some("127.0.0.1:8080".parse().expect("a"))
+        );
         assert_eq!(
             parse_addr("00000000000000000000000001000000:0050"),
             Some("[::1]:80".parse().expect("a"))
         );
-        assert_eq!(parse_addr("0000000000000000FFFF00000100007F:0050"), Some("[::ffff:127.0.0.1]:80".parse().expect("a")));
+        assert_eq!(
+            parse_addr("0000000000000000FFFF00000100007F:0050"),
+            Some("[::ffff:127.0.0.1]:80".parse().expect("a"))
+        );
         assert!(parse_addr("zz:1").is_none());
         assert!(parse_addr("0100:1").is_none());
         assert!(parse_addr("nocolon").is_none());
@@ -178,13 +200,29 @@ mod tests {
         let rows = parse_table(t);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, 4242);
-        let s = SocketSeen { proto: "tcp", local: rows[0].1, remote: rows[0].2 };
+        let s = SocketSeen {
+            proto: "tcp",
+            local: rows[0].1,
+            remote: rows[0].2,
+        };
         assert!(s.is_outbound(), "8.8.8.8 is outbound");
-        let lo = SocketSeen { proto: "tcp", local: rows[0].1, remote: rows[0].1 };
+        let lo = SocketSeen {
+            proto: "tcp",
+            local: rows[0].1,
+            remote: rows[0].1,
+        };
         assert!(!lo.is_outbound());
-        let mapped = SocketSeen { proto: "tcp6", local: rows[0].1, remote: "[::ffff:127.0.0.1]:1".parse().expect("a") };
+        let mapped = SocketSeen {
+            proto: "tcp6",
+            local: rows[0].1,
+            remote: "[::ffff:127.0.0.1]:1".parse().expect("a"),
+        };
         assert!(!mapped.is_outbound());
-        let any = SocketSeen { proto: "udp", local: rows[0].1, remote: "0.0.0.0:0".parse().expect("a") };
+        let any = SocketSeen {
+            proto: "udp",
+            local: rows[0].1,
+            remote: "0.0.0.0:0".parse().expect("a"),
+        };
         assert!(!any.is_outbound());
     }
 
@@ -194,14 +232,22 @@ mod tests {
         let w = Watcher::start(Duration::from_millis(1));
         let c = std::net::TcpStream::connect(l.local_addr().expect("addr")).expect("connect");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !snapshot().iter().any(|s| s.remote == l.local_addr().expect("addr")) && std::time::Instant::now() < deadline {
+        while !snapshot()
+            .iter()
+            .any(|s| s.remote == l.local_addr().expect("addr"))
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(20));
         drop(c);
         let (samples, seen) = w.finish();
         assert!(samples > 0);
-        assert!(seen.iter().any(|s| s.remote == l.local_addr().expect("addr")), "{seen:?}");
+        assert!(
+            seen.iter()
+                .any(|s| s.remote == l.local_addr().expect("addr")),
+            "{seen:?}"
+        );
         assert!(seen.iter().all(|s| !s.is_outbound()), "{seen:?}");
     }
 }

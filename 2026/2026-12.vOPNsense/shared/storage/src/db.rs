@@ -105,7 +105,8 @@ impl Database {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+        let mode: String =
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(StorageError::InvalidInput(format!(
                 "could not enable WAL journaling (got {mode})"
@@ -156,7 +157,11 @@ impl Database {
     }
 
     /// Applies the embedded [`MIGRATIONS`].
-    pub fn migrate(&mut self, backup_dir: &Path, now: OffsetDateTime) -> StorageResult<MigrationReport> {
+    pub fn migrate(
+        &mut self,
+        backup_dir: &Path,
+        now: OffsetDateTime,
+    ) -> StorageResult<MigrationReport> {
         self.migrate_with(MIGRATIONS, backup_dir, now)
     }
 
@@ -222,9 +227,8 @@ impl Database {
         )?;
         let mut applied = Vec::new();
         for m in &pending {
-            tx.execute_batch(m.sql).map_err(|e| {
-                StorageError::InvalidMigrations(format!("{} failed: {e}", m.name))
-            })?;
+            tx.execute_batch(m.sql)
+                .map_err(|e| StorageError::InvalidMigrations(format!("{} failed: {e}", m.name)))?;
             tx.execute(
                 "INSERT INTO schema_migration (version, name, sha256, applied_at) VALUES (?1, ?2, ?3, ?4)",
                 params![m.version, m.name, m.checksum(), records::to_ms(now)],
@@ -269,7 +273,11 @@ fn backup_connection(conn: &Connection, dest: &Path) -> StorageResult<()> {
         .ok_or_else(|| StorageError::InvalidInput(format!("{} has no file name", dest.display())))?
         .to_string_lossy()
         .into_owned();
-    let tmp = dir.join(format!(".{name}.{}{}", uuid::Uuid::new_v4().simple(), atomic::TEMP_SUFFIX));
+    let tmp = dir.join(format!(
+        ".{name}.{}{}",
+        uuid::Uuid::new_v4().simple(),
+        atomic::TEMP_SUFFIX
+    ));
     let result = write_backup(conn, &tmp, dest, &dir);
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -278,7 +286,11 @@ fn backup_connection(conn: &Connection, dest: &Path) -> StorageResult<()> {
 }
 
 fn write_backup(conn: &Connection, tmp: &Path, dest: &Path, dir: &Path) -> StorageResult<()> {
-    conn.backup(rusqlite::MAIN_DB, tmp, None::<fn(rusqlite::backup::Progress)>)?;
+    conn.backup(
+        rusqlite::MAIN_DB,
+        tmp,
+        None::<fn(rusqlite::backup::Progress)>,
+    )?;
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(tmp)
@@ -393,7 +405,10 @@ mod tests {
         assert_eq!(first.from, 0);
         assert_eq!(first.to, 1);
         assert_eq!(first.applied, vec![1]);
-        assert!(first.backup.is_none(), "nothing to back up for a fresh database");
+        assert!(
+            first.backup.is_none(),
+            "nothing to back up for a fresh database"
+        );
 
         db.conn()
             .execute(
@@ -445,7 +460,12 @@ mod tests {
             .unwrap();
         assert_eq!(has_extra, 0);
         // Re-running the extended set is a no-op.
-        assert!(db.migrate_with(&extended, &backups, NOW).unwrap().applied.is_empty());
+        assert!(
+            db.migrate_with(&extended, &backups, NOW)
+                .unwrap()
+                .applied
+                .is_empty()
+        );
         // Older build sees a newer schema: refuse rather than downgrade.
         assert!(matches!(
             db.migrate(&backups, NOW),
@@ -552,7 +572,10 @@ mod tests {
         assert_eq!(names.len(), 1, "{names:?}");
         // With a usable directory the migration then succeeds.
         std::fs::remove_dir_all(&occupied).unwrap();
-        assert_eq!(db.migrate_with(&extended, &backups, NOW).unwrap().applied, vec![2]);
+        assert_eq!(
+            db.migrate_with(&extended, &backups, NOW).unwrap().applied,
+            vec![2]
+        );
     }
 
     #[test]
@@ -565,18 +588,27 @@ mod tests {
         let mut db = Database::open(&path).unwrap();
         db.migrate(dir.path(), NOW).unwrap();
         let other = Database::open(&path).unwrap();
-        other.conn().busy_timeout(Duration::from_millis(10)).unwrap();
+        other
+            .conn()
+            .busy_timeout(Duration::from_millis(10))
+            .unwrap();
         let tx = db
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Exclusive)
             .unwrap();
-        tx.execute("INSERT INTO restart_attempt (ts_utc, reason, outcome) VALUES (2, 'u', 'v')", [])
-            .unwrap();
+        tx.execute(
+            "INSERT INTO restart_attempt (ts_utc, reason, outcome) VALUES (2, 'u', 'v')",
+            [],
+        )
+        .unwrap();
         backup_database_file(&path, &dir.path().join("inside-tx.sqlite")).unwrap();
         assert!(
             other
                 .conn()
-                .execute("INSERT INTO restart_attempt (ts_utc, reason, outcome) VALUES (1, 'x', 'y')", [])
+                .execute(
+                    "INSERT INTO restart_attempt (ts_utc, reason, outcome) VALUES (1, 'x', 'y')",
+                    []
+                )
                 .is_err(),
             "writer must be blocked while the lock is held"
         );
@@ -594,7 +626,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut db = Database::open(dir.path().join("t.db")).unwrap();
         db.migrate(dir.path(), NOW).unwrap();
-        assert!(db.backup_to(&dir.path().join("missing/dir/b.sqlite")).is_err());
+        assert!(
+            db.backup_to(&dir.path().join("missing/dir/b.sqlite"))
+                .is_err()
+        );
         db.backup_to(&dir.path().join("b.sqlite")).unwrap();
         assert!(db.backup_to(Path::new("/")).is_err());
         assert!(dir.path().join("b.sqlite").is_file());

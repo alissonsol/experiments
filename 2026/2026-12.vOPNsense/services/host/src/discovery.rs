@@ -16,13 +16,25 @@ use crate::error::HostError;
 use crate::hypervisors::{ExclusivityReport, OwnVm, detect_foreign_vms};
 use crate::inventory::{CollectionError, HostInventory, KvmInfo, RuntimeRootFs};
 use crate::memory::{MemInfo, parse_meminfo};
-use crate::nics::{HostNic, NicProbe, apply_default_routes, apply_ethtool, apply_ip_addr, parse_default_route_devs, parse_ethtool, parse_ethtool_features, parse_ip_addr_json, read_sysfs_nics};
+use crate::nics::{
+    HostNic, NicProbe, apply_default_routes, apply_ethtool, apply_ip_addr,
+    parse_default_route_devs, parse_ethtool, parse_ethtool_features, parse_ip_addr_json,
+    read_sysfs_nics,
+};
 use crate::os::{GateInputs, HostGate, OsRelease, evaluate_gate, parse_os_release};
-use crate::packages::{AptPolicy, DPKG_SHOWFORMAT, InstalledPackage, RequiredPackage, parse_apt_policy, parse_dpkg_query, required_packages};
+use crate::packages::{
+    AptPolicy, DPKG_SHOWFORMAT, InstalledPackage, RequiredPackage, parse_apt_policy,
+    parse_dpkg_query, required_packages,
+};
 use crate::prereq::{PrereqInputs, PrerequisiteReport, evaluate};
-use crate::services::{QUERIED_UNITS, SHOW_PROPERTIES, UnitState, evaluate_services, parse_systemctl_show};
+use crate::services::{
+    QUERIED_UNITS, SHOW_PROPERTIES, UnitState, evaluate_services, parse_systemctl_show,
+};
 use crate::source::{CommandRunner, CommandSpec, FileSource, read_trimmed, tools};
-use crate::storage::{FsStats, MountEntry, StorageInfo, collect_block_devices, collect_filesystems, mount_for_path, parse_mountinfo};
+use crate::storage::{
+    FsStats, MountEntry, StorageInfo, collect_block_devices, collect_filesystems, mount_for_path,
+    parse_mountinfo,
+};
 
 /// Side-effect adapters used by discovery.
 #[derive(Clone)]
@@ -60,7 +72,12 @@ pub struct InventoryRequest {
 impl InventoryRequest {
     /// Everything, at `now`.
     pub fn full(now: UtcTimestamp, runtime_root: Option<String>, own: OwnVm) -> Self {
-        Self { collected_at: now, runtime_root, hypervisors: Some(own), link_modes: true }
+        Self {
+            collected_at: now,
+            runtime_root,
+            hypervisors: Some(own),
+            link_modes: true,
+        }
     }
 }
 
@@ -81,7 +98,9 @@ impl HostDiscovery {
     }
 
     fn read(&self, path: &str) -> Result<String, HostError> {
-        self.files().read_to_string(path).map_err(|e| HostError::io(path, &e))
+        self.files()
+            .read_to_string(path)
+            .map_err(|e| HostError::io(path, &e))
     }
 
     async fn run_ok(&self, program: &str, args: &[&str]) -> Result<String, HostError> {
@@ -90,13 +109,18 @@ impl HostDiscovery {
         if out.success() {
             Ok(out.stdout)
         } else {
-            Err(HostError::CommandFailed { command: spec.display(), message: out.error_summary() })
+            Err(HostError::CommandFailed {
+                command: spec.display(),
+                message: out.error_summary(),
+            })
         }
     }
 
     /// `/etc/os-release` (falls back to `/usr/lib/os-release`).
     pub fn os_release(&self) -> Result<OsRelease, HostError> {
-        self.read("/etc/os-release").or_else(|_| self.read("/usr/lib/os-release")).map(|t| parse_os_release(&t))
+        self.read("/etc/os-release")
+            .or_else(|_| self.read("/usr/lib/os-release"))
+            .map(|t| parse_os_release(&t))
     }
 
     /// Machine architecture: `/proc/sys/kernel/arch`, else `uname -m`.
@@ -104,7 +128,11 @@ impl HostDiscovery {
         if let Some(a) = read_trimmed(self.files(), "/proc/sys/kernel/arch") {
             return Some(a);
         }
-        self.run_ok(tools::UNAME, &["-m"]).await.ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        self.run_ok(tools::UNAME, &["-m"])
+            .await
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
     }
 
     /// Kernel release.
@@ -114,29 +142,40 @@ impl HostDiscovery {
 
     /// CPU inventory.
     pub fn cpu(&self) -> Result<CpuInfo, HostError> {
-        parse_cpuinfo(&self.read("/proc/cpuinfo")?).map_err(|e| HostError::parse("/proc/cpuinfo", e))
+        parse_cpuinfo(&self.read("/proc/cpuinfo")?)
+            .map_err(|e| HostError::parse("/proc/cpuinfo", e))
     }
 
     /// Memory inventory.
     pub fn memory(&self) -> Result<MemInfo, HostError> {
-        parse_meminfo(&self.read("/proc/meminfo")?).map_err(|e| HostError::parse("/proc/meminfo", e))
+        parse_meminfo(&self.read("/proc/meminfo")?)
+            .map_err(|e| HostError::parse("/proc/meminfo", e))
     }
 
     /// KVM facilities.
     pub fn kvm(&self) -> KvmInfo {
         let f = self.files();
-        let modules: Vec<String> =
-            ["kvm_intel", "kvm_amd"].iter().filter(|m| f.exists(&format!("/sys/module/{m}"))).map(|m| (*m).to_owned()).collect();
+        let modules: Vec<String> = ["kvm_intel", "kvm_amd"]
+            .iter()
+            .filter(|m| f.exists(&format!("/sys/module/{m}")))
+            .map(|m| (*m).to_owned())
+            .collect();
         let nested = modules
             .iter()
             .find_map(|m| read_trimmed(f, &format!("/sys/module/{m}/parameters/nested")))
             .map(|v| v == "Y" || v == "1");
-        KvmInfo { dev_kvm: f.exists("/dev/kvm"), modules, nested }
+        KvmInfo {
+            dev_kvm: f.exists("/dev/kvm"),
+            modules,
+            nested,
+        }
     }
 
     /// IOMMU enabled.
     pub fn iommu(&self) -> bool {
-        self.files().read_dir("/sys/kernel/iommu_groups").is_ok_and(|g| !g.is_empty())
+        self.files()
+            .read_dir("/sys/kernel/iommu_groups")
+            .is_ok_and(|g| !g.is_empty())
     }
 
     /// The OS gate (DEV-001).
@@ -153,7 +192,8 @@ impl HostDiscovery {
 
     /// Mount table.
     pub fn mounts(&self) -> Result<Vec<MountEntry>, HostError> {
-        parse_mountinfo(&self.read("/proc/self/mountinfo")?).map_err(|e| HostError::parse("mountinfo", e))
+        parse_mountinfo(&self.read("/proc/self/mountinfo")?)
+            .map_err(|e| HostError::parse("mountinfo", e))
     }
 
     /// Storage inventory; partial failures are returned as collection
@@ -161,31 +201,62 @@ impl HostDiscovery {
     pub fn storage(&self) -> (StorageInfo, Vec<MountEntry>, Vec<CollectionError>) {
         let mut errors = Vec::new();
         let mounts = self.mounts().unwrap_or_else(|e| {
-            errors.push(CollectionError { component: "filesystems".into(), message: e.to_string() });
+            errors.push(CollectionError {
+                component: "filesystems".into(),
+                message: e.to_string(),
+            });
             Vec::new()
         });
         let block_devices = collect_block_devices(self.files()).unwrap_or_else(|e| {
-            errors.push(CollectionError { component: "block_devices".into(), message: e.to_string() });
+            errors.push(CollectionError {
+                component: "block_devices".into(),
+                message: e.to_string(),
+            });
             Vec::new()
         });
         let filesystems = collect_filesystems(&mounts, self.deps.fs_stats.as_ref());
-        (StorageInfo { block_devices, filesystems }, mounts, errors)
+        (
+            StorageInfo {
+                block_devices,
+                filesystems,
+            },
+            mounts,
+            errors,
+        )
     }
 
     /// Network interfaces with addresses, default routes and (optionally)
     /// supported link modes. Failures of the iproute2/ethtool parts are
     /// returned as collection errors; the sysfs part is mandatory.
-    pub async fn nics(&self, link_modes: bool) -> Result<(Vec<HostNic>, Vec<CollectionError>), HostError> {
-        let mut nics = read_sysfs_nics(self.files(), self.deps.nic_probe.as_ref()).map_err(|e| HostError::io("/sys/class/net", &e))?;
+    pub async fn nics(
+        &self,
+        link_modes: bool,
+    ) -> Result<(Vec<HostNic>, Vec<CollectionError>), HostError> {
+        let mut nics = read_sysfs_nics(self.files(), self.deps.nic_probe.as_ref())
+            .map_err(|e| HostError::io("/sys/class/net", &e))?;
         let mut errors = Vec::new();
-        let mut err = |component: &str, e: HostError| errors.push(CollectionError { component: component.into(), message: e.to_string() });
-        match self.run_ok(tools::IP, &["-j", "addr", "show"]).await.and_then(|t| parse_ip_addr_json(&t).map_err(|e| HostError::parse("ip -j addr", e))) {
+        let mut err = |component: &str, e: HostError| {
+            errors.push(CollectionError {
+                component: component.into(),
+                message: e.to_string(),
+            })
+        };
+        match self
+            .run_ok(tools::IP, &["-j", "addr", "show"])
+            .await
+            .and_then(|t| parse_ip_addr_json(&t).map_err(|e| HostError::parse("ip -j addr", e)))
+        {
             Ok(a) => apply_ip_addr(&mut nics, &a),
             Err(e) => err("addresses", e),
         }
         let mut devs = Vec::new();
-        for args in [&["-j", "route", "show", "default"][..], &["-j", "-6", "route", "show", "default"][..]] {
-            match self.run_ok(tools::IP, args).await.and_then(|t| parse_default_route_devs(&t).map_err(|e| HostError::parse("ip -j route", e))) {
+        for args in [
+            &["-j", "route", "show", "default"][..],
+            &["-j", "-6", "route", "show", "default"][..],
+        ] {
+            match self.run_ok(tools::IP, args).await.and_then(|t| {
+                parse_default_route_devs(&t).map_err(|e| HostError::parse("ip -j route", e))
+            }) {
                 Ok(d) => devs.extend(d),
                 Err(e) => err("routes", e),
             }
@@ -215,7 +286,10 @@ impl HostDiscovery {
                         Ok(f) => nic.offloads = f,
                         Err(e) => nic.notes.push(format!("offload settings unavailable: {e}")),
                     },
-                    Ok(out) => nic.notes.push(format!("offload settings unavailable: {}", out.error_summary())),
+                    Ok(out) => nic.notes.push(format!(
+                        "offload settings unavailable: {}",
+                        out.error_summary()
+                    )),
                     Err(e) => nic.notes.push(format!("offload settings unavailable: {e}")),
                 }
             }
@@ -224,26 +298,37 @@ impl HostDiscovery {
     }
 
     /// dpkg database.
-    pub async fn installed_packages(&self) -> Result<BTreeMap<String, InstalledPackage>, HostError> {
+    pub async fn installed_packages(
+        &self,
+    ) -> Result<BTreeMap<String, InstalledPackage>, HostError> {
         let fmt = format!("--showformat={DPKG_SHOWFORMAT}");
-        self.run_ok(tools::DPKG_QUERY, &["-W", fmt.as_str()]).await.map(|t| parse_dpkg_query(&t))
+        self.run_ok(tools::DPKG_QUERY, &["-W", fmt.as_str()])
+            .await
+            .map(|t| parse_dpkg_query(&t))
     }
 
     /// Candidate versions from the local apt lists (no network).
-    pub async fn apt_candidates(&self, names: &[String]) -> Result<BTreeMap<String, AptPolicy>, HostError> {
+    pub async fn apt_candidates(
+        &self,
+        names: &[String],
+    ) -> Result<BTreeMap<String, AptPolicy>, HostError> {
         for n in names {
             validate_package_name(n).map_err(|e| HostError::InvalidArgument(e.to_string()))?;
         }
         let mut args = vec!["policy"];
         args.extend(names.iter().map(String::as_str));
-        self.run_ok(tools::APT_CACHE, &args).await.map(|t| parse_apt_policy(&t))
+        self.run_ok(tools::APT_CACHE, &args)
+            .await
+            .map(|t| parse_apt_policy(&t))
     }
 
     /// systemd units of interest.
     pub async fn services(&self) -> Result<Vec<UnitState>, HostError> {
         let mut args = vec!["show", SHOW_PROPERTIES];
         args.extend(QUERIED_UNITS);
-        self.run_ok(tools::SYSTEMCTL, &args).await.map(|t| parse_systemctl_show(&t))
+        self.run_ok(tools::SYSTEMCTL, &args)
+            .await
+            .map(|t| parse_systemctl_show(&t))
     }
 
     /// Prerequisite report (PRE-002).
@@ -260,7 +345,10 @@ impl HostDiscovery {
             gate: Some(&gate),
             services: services.as_ref().ok(),
         });
-        for e in [installed.err(), candidates.err(), services.err()].into_iter().flatten() {
+        for e in [installed.err(), candidates.err(), services.err()]
+            .into_iter()
+            .flatten()
+        {
             report.notes.push(e.to_string());
         }
         report
@@ -275,7 +363,12 @@ impl HostDiscovery {
     /// that cannot be collected are listed in `errors` and left empty.
     pub async fn inventory(&self, req: &InventoryRequest) -> HostInventory {
         let mut errors = Vec::new();
-        let mut note = |component: &str, e: HostError| errors.push(CollectionError { component: component.into(), message: e.to_string() });
+        let mut note = |component: &str, e: HostError| {
+            errors.push(CollectionError {
+                component: component.into(),
+                message: e.to_string(),
+            })
+        };
         let os = self.os_release().map_err(|e| note("os", e)).ok();
         let cpu = self.cpu().map_err(|e| note("cpu", e)).ok();
         let memory = self.memory().map_err(|e| note("memory", e)).ok();
@@ -287,21 +380,37 @@ impl HostDiscovery {
                 n
             }
             Err(e) => {
-                errors.push(CollectionError { component: "nics".into(), message: e.to_string() });
+                errors.push(CollectionError {
+                    component: "nics".into(),
+                    message: e.to_string(),
+                });
                 Vec::new()
             }
         };
         errors.extend(storage_errors);
-        let wanted: Vec<String> = required_packages().into_iter().map(|r| r.name).chain(["libvirt0".to_owned()]).collect();
+        let wanted: Vec<String> = required_packages()
+            .into_iter()
+            .map(|r| r.name)
+            .chain(["libvirt0".to_owned()])
+            .collect();
         let packages = match self.installed_packages().await {
-            Ok(all) => all.into_values().filter(|p| wanted.contains(&p.name)).collect(),
+            Ok(all) => all
+                .into_values()
+                .filter(|p| wanted.contains(&p.name))
+                .collect(),
             Err(e) => {
-                errors.push(CollectionError { component: "packages".into(), message: e.to_string() });
+                errors.push(CollectionError {
+                    component: "packages".into(),
+                    message: e.to_string(),
+                });
                 Vec::new()
             }
         };
         let services = self.services().await.unwrap_or_else(|e| {
-            errors.push(CollectionError { component: "services".into(), message: e.to_string() });
+            errors.push(CollectionError {
+                component: "services".into(),
+                message: e.to_string(),
+            });
             Vec::new()
         });
         let runtime_root = req.runtime_root.as_ref().and_then(|path| {

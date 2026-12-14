@@ -46,7 +46,9 @@ impl PolicyScope {
     /// comma-separated list) covers `self`. A missing scope covers nothing.
     pub fn covered_by(self, scope: Option<&str>) -> bool {
         scope.is_some_and(|s| {
-            s.split(',').map(str::trim).any(|t| t == "all" || t == self.as_str())
+            s.split(',')
+                .map(str::trim)
+                .any(|t| t == "all" || t == self.as_str())
         })
     }
 }
@@ -130,13 +132,23 @@ pub fn effective_action(
 ) -> Decision {
     let key = rule.key();
     let (action, reason) = if disabled.contains(&key) {
-        (EffectiveAction::Disabled, DecisionReason::DisabledByException)
+        (
+            EffectiveAction::Disabled,
+            DecisionReason::DisabledByException,
+        )
     } else {
         match record.filter(|r| r.reviewed && r.source == rule.source && r.sid == rule.sid) {
             None => (EffectiveAction::Alert, DecisionReason::Unreviewed),
-            Some(r) if r.action == PolicyAction::Alert => (EffectiveAction::Alert, DecisionReason::ReviewedAlert),
-            Some(r) if r.rev != rule.rev => (EffectiveAction::Alert, DecisionReason::RevisionMismatch),
-            Some(r) if r.approved_by.as_deref().is_none_or(str::is_empty) || r.approved_at.is_none() => {
+            Some(r) if r.action == PolicyAction::Alert => {
+                (EffectiveAction::Alert, DecisionReason::ReviewedAlert)
+            }
+            Some(r) if r.rev != rule.rev => {
+                (EffectiveAction::Alert, DecisionReason::RevisionMismatch)
+            }
+            Some(r)
+                if r.approved_by.as_deref().is_none_or(str::is_empty)
+                    || r.approved_at.is_none() =>
+            {
                 (EffectiveAction::Alert, DecisionReason::MissingApprover)
             }
             Some(r) if !ctx.scope.covered_by(r.scope.as_deref()) => {
@@ -144,11 +156,19 @@ pub fn effective_action(
             }
             Some(_) => match ctx.mode {
                 IdsMode::Ips => (EffectiveAction::Drop, DecisionReason::ApprovedDrop),
-                IdsMode::Ids => (EffectiveAction::Alert, DecisionReason::ApprovedDropInactiveIdsMode),
+                IdsMode::Ids => (
+                    EffectiveAction::Alert,
+                    DecisionReason::ApprovedDropInactiveIdsMode,
+                ),
             },
         }
     };
-    Decision { key, rev: rule.rev, action, reason }
+    Decision {
+        key,
+        rev: rule.rev,
+        action,
+        reason,
+    }
 }
 
 impl Decision {
@@ -159,7 +179,9 @@ impl Decision {
     pub fn operator_selected(&self) -> bool {
         matches!(
             self.reason,
-            DecisionReason::ReviewedAlert | DecisionReason::ApprovedDrop | DecisionReason::ApprovedDropInactiveIdsMode
+            DecisionReason::ReviewedAlert
+                | DecisionReason::ApprovedDrop
+                | DecisionReason::ApprovedDropInactiveIdsMode
         )
     }
 }
@@ -186,7 +208,9 @@ impl From<PolicyDecisionsRepr> for PolicyDecisions {
 
 impl From<PolicyDecisions> for PolicyDecisionsRepr {
     fn from(d: PolicyDecisions) -> Self {
-        PolicyDecisionsRepr { decisions: d.decisions }
+        PolicyDecisionsRepr {
+            decisions: d.decisions,
+        }
     }
 }
 
@@ -231,7 +255,11 @@ impl PolicyDecisions {
 
     /// Rules with the given action.
     pub fn with_action(&self, action: EffectiveAction) -> BTreeSet<RuleKey> {
-        self.decisions.iter().filter(|d| d.action == action).map(|d| d.key.clone()).collect()
+        self.decisions
+            .iter()
+            .filter(|d| d.action == action)
+            .map(|d| d.key.clone())
+            .collect()
     }
 
     /// Counts per reason.
@@ -321,7 +349,10 @@ pub fn apply_review(
     scopes: &[PolicyScope],
 ) -> Result<ReviewOutcome, ReviewError> {
     if review.version != inv.version {
-        return Err(ReviewError::StaleVersion { reviewed: review.version.clone(), current: inv.version.clone() });
+        return Err(ReviewError::StaleVersion {
+            reviewed: review.version.clone(),
+            current: inv.version.clone(),
+        });
     }
     if approver.trim().is_empty() {
         return Err(ReviewError::MissingApprover);
@@ -342,7 +373,9 @@ pub fn apply_review(
             [k] => k.clone(),
             _ => return Err(ReviewError::AmbiguousSid(d.sid)),
         };
-        let Some(rule) = inv.get(&key) else { return Err(ReviewError::UnknownSid(d.sid)) };
+        let Some(rule) = inv.get(&key) else {
+            return Err(ReviewError::UnknownSid(d.sid));
+        };
         let action = match d.action {
             IdsRuleAction::Alert => PolicyAction::Alert,
             IdsRuleAction::Drop => PolicyAction::Drop,
@@ -394,8 +427,14 @@ mod tests {
         let none = BTreeSet::new();
         for mode in [IdsMode::Ids, IdsMode::Ips] {
             let d = effective_action(&r, None, ctx(mode, PolicyScope::Network), &none);
-            assert_eq!((d.action, d.reason), (EffectiveAction::Alert, DecisionReason::Unreviewed));
-            let rec = RulePolicyRecord { action: PolicyAction::Drop, ..RulePolicyRecord::unreviewed(&r) };
+            assert_eq!(
+                (d.action, d.reason),
+                (EffectiveAction::Alert, DecisionReason::Unreviewed)
+            );
+            let rec = RulePolicyRecord {
+                action: PolicyAction::Drop,
+                ..RulePolicyRecord::unreviewed(&r)
+            };
             let d = effective_action(&r, Some(&rec), ctx(mode, PolicyScope::Network), &none);
             assert_eq!(d.reason, DecisionReason::Unreviewed);
         }
@@ -406,54 +445,150 @@ mod tests {
         let r = inv_rule(RuleOrigin::EtOpen, 1, 4, "a", None);
         let none = BTreeSet::new();
         let ok = drop_rec(&r, "network,payload");
-        let d = effective_action(&r, Some(&ok), ctx(IdsMode::Ips, PolicyScope::Network), &none);
-        assert_eq!((d.action, d.reason), (EffectiveAction::Drop, DecisionReason::ApprovedDrop));
-        let d = effective_action(&r, Some(&ok), ctx(IdsMode::Ids, PolicyScope::Network), &none);
-        assert_eq!((d.action, d.reason), (EffectiveAction::Alert, DecisionReason::ApprovedDropInactiveIdsMode));
-
-        let wrong_rev = RulePolicyRecord { rev: 3, ..ok.clone() };
+        let d = effective_action(
+            &r,
+            Some(&ok),
+            ctx(IdsMode::Ips, PolicyScope::Network),
+            &none,
+        );
         assert_eq!(
-            effective_action(&r, Some(&wrong_rev), ctx(IdsMode::Ips, PolicyScope::Network), &none).reason,
+            (d.action, d.reason),
+            (EffectiveAction::Drop, DecisionReason::ApprovedDrop)
+        );
+        let d = effective_action(
+            &r,
+            Some(&ok),
+            ctx(IdsMode::Ids, PolicyScope::Network),
+            &none,
+        );
+        assert_eq!(
+            (d.action, d.reason),
+            (
+                EffectiveAction::Alert,
+                DecisionReason::ApprovedDropInactiveIdsMode
+            )
+        );
+
+        let wrong_rev = RulePolicyRecord {
+            rev: 3,
+            ..ok.clone()
+        };
+        assert_eq!(
+            effective_action(
+                &r,
+                Some(&wrong_rev),
+                ctx(IdsMode::Ips, PolicyScope::Network),
+                &none
+            )
+            .reason,
             DecisionReason::RevisionMismatch
         );
-        let wrong_source = RulePolicyRecord { source: RuleOrigin::AbuseChSslbl, ..ok.clone() };
+        let wrong_source = RulePolicyRecord {
+            source: RuleOrigin::AbuseChSslbl,
+            ..ok.clone()
+        };
         assert_eq!(
-            effective_action(&r, Some(&wrong_source), ctx(IdsMode::Ips, PolicyScope::Network), &none).reason,
+            effective_action(
+                &r,
+                Some(&wrong_source),
+                ctx(IdsMode::Ips, PolicyScope::Network),
+                &none
+            )
+            .reason,
             DecisionReason::Unreviewed
         );
         let net_only = drop_rec(&r, "network");
         assert_eq!(
-            effective_action(&r, Some(&net_only), ctx(IdsMode::Ips, PolicyScope::Payload), &none).reason,
+            effective_action(
+                &r,
+                Some(&net_only),
+                ctx(IdsMode::Ips, PolicyScope::Payload),
+                &none
+            )
+            .reason,
             DecisionReason::ScopeMismatch
         );
-        let no_scope = RulePolicyRecord { scope: None, ..ok.clone() };
+        let no_scope = RulePolicyRecord {
+            scope: None,
+            ..ok.clone()
+        };
         assert_eq!(
-            effective_action(&r, Some(&no_scope), ctx(IdsMode::Ips, PolicyScope::Network), &none).reason,
+            effective_action(
+                &r,
+                Some(&no_scope),
+                ctx(IdsMode::Ips, PolicyScope::Network),
+                &none
+            )
+            .reason,
             DecisionReason::ScopeMismatch
         );
         let all = drop_rec(&r, "all");
         assert_eq!(
-            effective_action(&r, Some(&all), ctx(IdsMode::Ips, PolicyScope::Payload), &none).action,
+            effective_action(
+                &r,
+                Some(&all),
+                ctx(IdsMode::Ips, PolicyScope::Payload),
+                &none
+            )
+            .action,
             EffectiveAction::Drop
         );
-        let no_approver = RulePolicyRecord { approved_by: Some(String::new()), ..ok.clone() };
+        let no_approver = RulePolicyRecord {
+            approved_by: Some(String::new()),
+            ..ok.clone()
+        };
         assert_eq!(
-            effective_action(&r, Some(&no_approver), ctx(IdsMode::Ips, PolicyScope::Network), &none).reason,
+            effective_action(
+                &r,
+                Some(&no_approver),
+                ctx(IdsMode::Ips, PolicyScope::Network),
+                &none
+            )
+            .reason,
             DecisionReason::MissingApprover
         );
-        let no_time = RulePolicyRecord { approved_at: None, ..ok.clone() };
+        let no_time = RulePolicyRecord {
+            approved_at: None,
+            ..ok.clone()
+        };
         assert_eq!(
-            effective_action(&r, Some(&no_time), ctx(IdsMode::Ips, PolicyScope::Network), &none).reason,
+            effective_action(
+                &r,
+                Some(&no_time),
+                ctx(IdsMode::Ips, PolicyScope::Network),
+                &none
+            )
+            .reason,
             DecisionReason::MissingApprover
         );
-        let reviewed_alert = RulePolicyRecord { action: PolicyAction::Alert, ..ok.clone() };
+        let reviewed_alert = RulePolicyRecord {
+            action: PolicyAction::Alert,
+            ..ok.clone()
+        };
         assert_eq!(
-            effective_action(&r, Some(&reviewed_alert), ctx(IdsMode::Ips, PolicyScope::Network), &none).reason,
+            effective_action(
+                &r,
+                Some(&reviewed_alert),
+                ctx(IdsMode::Ips, PolicyScope::Network),
+                &none
+            )
+            .reason,
             DecisionReason::ReviewedAlert
         );
         let disabled: BTreeSet<RuleKey> = [r.key()].into();
-        let d = effective_action(&r, Some(&ok), ctx(IdsMode::Ips, PolicyScope::Network), &disabled);
-        assert_eq!((d.action, d.reason), (EffectiveAction::Disabled, DecisionReason::DisabledByException));
+        let d = effective_action(
+            &r,
+            Some(&ok),
+            ctx(IdsMode::Ips, PolicyScope::Network),
+            &disabled,
+        );
+        assert_eq!(
+            (d.action, d.reason),
+            (
+                EffectiveAction::Disabled,
+                DecisionReason::DisabledByException
+            )
+        );
     }
 
     #[test]
@@ -464,16 +599,29 @@ mod tests {
         let inv = Inventory::build(vec![a.clone(), b.clone(), c.clone()], ts());
         let policy = vec![drop_rec(&a, "all")];
         let disabled: BTreeSet<RuleKey> = [c.key()].into();
-        let ips = decide_all(&inv, &policy, ctx(IdsMode::Ips, PolicyScope::Network), &disabled);
+        let ips = decide_all(
+            &inv,
+            &policy,
+            ctx(IdsMode::Ips, PolicyScope::Network),
+            &disabled,
+        );
         assert_eq!(ips.drop_set(), [a.key()].into());
         assert_eq!(ips.action(&b.key()), EffectiveAction::Alert);
         assert_eq!(ips.action(&c.key()), EffectiveAction::Disabled);
-        assert_eq!(ips.action(&RuleKey::new(RuleOrigin::VopTest, 1)), EffectiveAction::Alert);
+        assert_eq!(
+            ips.action(&RuleKey::new(RuleOrigin::VopTest, 1)),
+            EffectiveAction::Alert
+        );
         let counts = ips.counts_by_reason();
         assert_eq!(counts.get("approved_drop"), Some(&1));
         assert_eq!(counts.get("unreviewed"), Some(&1));
         assert_eq!(counts.get("disabled_by_exception"), Some(&1));
-        let ids = decide_all(&inv, &policy, ctx(IdsMode::Ids, PolicyScope::Network), &BTreeSet::new());
+        let ids = decide_all(
+            &inv,
+            &policy,
+            ctx(IdsMode::Ids, PolicyScope::Network),
+            &BTreeSet::new(),
+        );
         assert!(ids.drop_set().is_empty(), "IDS mode never drops");
         assert_eq!(EffectiveAction::Disabled.as_str(), "disabled");
         assert_eq!(EffectiveAction::Drop.as_str(), "drop");
@@ -488,13 +636,29 @@ mod tests {
         let dup1 = inv_rule(RuleOrigin::EtOpen, 9, 1, "x", None);
         let dup2 = inv_rule(RuleOrigin::AbuseChSslbl, 9, 1, "y", None);
         let inv = Inventory::build(vec![a, b, c, dup1, dup2], ts());
-        let review = |decisions: Vec<IdsRuleDecision>| IdsRuleReview { version: inv.version.clone(), decisions };
-        let scopes = [PolicyScope::Payload, PolicyScope::Network, PolicyScope::Network];
+        let review = |decisions: Vec<IdsRuleDecision>| IdsRuleReview {
+            version: inv.version.clone(),
+            decisions,
+        };
+        let scopes = [
+            PolicyScope::Payload,
+            PolicyScope::Network,
+            PolicyScope::Network,
+        ];
         let out = apply_review(
             &review(vec![
-                IdsRuleDecision { sid: 1, action: IdsRuleAction::Drop },
-                IdsRuleDecision { sid: 2, action: IdsRuleAction::Alert },
-                IdsRuleDecision { sid: 3, action: IdsRuleAction::Disable },
+                IdsRuleDecision {
+                    sid: 1,
+                    action: IdsRuleAction::Drop,
+                },
+                IdsRuleDecision {
+                    sid: 2,
+                    action: IdsRuleAction::Alert,
+                },
+                IdsRuleDecision {
+                    sid: 3,
+                    action: IdsRuleAction::Disable,
+                },
             ]),
             &inv,
             " op ",
@@ -507,22 +671,60 @@ mod tests {
         assert_eq!(out.records[0].action, PolicyAction::Drop);
         assert_eq!(out.records[0].scope.as_deref(), Some("network,payload"));
         assert_eq!(out.records[0].approved_by.as_deref(), Some("op"));
-        assert_eq!(out.disable_requests, vec![RuleKey::new(RuleOrigin::EtOpen, 3)]);
+        assert_eq!(
+            out.disable_requests,
+            vec![RuleKey::new(RuleOrigin::EtOpen, 3)]
+        );
 
         let policy = out.records.clone();
-        let decided = decide_all(&inv, &policy, ctx(IdsMode::Ips, PolicyScope::Payload), &BTreeSet::new());
+        let decided = decide_all(
+            &inv,
+            &policy,
+            ctx(IdsMode::Ips, PolicyScope::Payload),
+            &BTreeSet::new(),
+        );
         assert_eq!(decided.drop_set().len(), 1);
 
-        let stale = IdsRuleReview { version: "old".into(), decisions: vec![] };
-        assert!(matches!(apply_review(&stale, &inv, "op", ts(), &scopes), Err(ReviewError::StaleVersion { .. })));
-        assert_eq!(apply_review(&review(vec![]), &inv, " ", ts(), &scopes), Err(ReviewError::MissingApprover));
-        assert_eq!(apply_review(&review(vec![]), &inv, "op", ts(), &[]), Err(ReviewError::MissingScope));
+        let stale = IdsRuleReview {
+            version: "old".into(),
+            decisions: vec![],
+        };
+        assert!(matches!(
+            apply_review(&stale, &inv, "op", ts(), &scopes),
+            Err(ReviewError::StaleVersion { .. })
+        ));
         assert_eq!(
-            apply_review(&review(vec![IdsRuleDecision { sid: 77, action: IdsRuleAction::Drop }]), &inv, "op", ts(), &scopes),
+            apply_review(&review(vec![]), &inv, " ", ts(), &scopes),
+            Err(ReviewError::MissingApprover)
+        );
+        assert_eq!(
+            apply_review(&review(vec![]), &inv, "op", ts(), &[]),
+            Err(ReviewError::MissingScope)
+        );
+        assert_eq!(
+            apply_review(
+                &review(vec![IdsRuleDecision {
+                    sid: 77,
+                    action: IdsRuleAction::Drop
+                }]),
+                &inv,
+                "op",
+                ts(),
+                &scopes
+            ),
             Err(ReviewError::UnknownSid(77))
         );
         assert_eq!(
-            apply_review(&review(vec![IdsRuleDecision { sid: 9, action: IdsRuleAction::Drop }]), &inv, "op", ts(), &scopes),
+            apply_review(
+                &review(vec![IdsRuleDecision {
+                    sid: 9,
+                    action: IdsRuleAction::Drop
+                }]),
+                &inv,
+                "op",
+                ts(),
+                &scopes
+            ),
             Err(ReviewError::AmbiguousSid(9))
         );
         assert!(ReviewError::UnknownSid(77).to_string().contains("77"));
@@ -535,9 +737,17 @@ mod tests {
         let mut b = a.clone();
         b.file = "emerging-b.rules".into();
         let inv = Inventory::build(vec![a.clone(), b], ts());
-        let d = decide_all(&inv, &[drop_rec(&a, "all")], ctx(IdsMode::Ips, PolicyScope::Network), &BTreeSet::new());
+        let d = decide_all(
+            &inv,
+            &[drop_rec(&a, "all")],
+            ctx(IdsMode::Ips, PolicyScope::Network),
+            &BTreeSet::new(),
+        );
         let got = d.get(&a.key()).expect("decision");
-        assert_eq!((got.action, got.reason), (EffectiveAction::Alert, DecisionReason::SourceConflict));
+        assert_eq!(
+            (got.action, got.reason),
+            (EffectiveAction::Alert, DecisionReason::SourceConflict)
+        );
         assert!(!got.operator_selected());
     }
 
@@ -545,29 +755,58 @@ mod tests {
     fn decisions_serde_and_selection() {
         let a = inv_rule(RuleOrigin::EtOpen, 1, 1, "a", None);
         let inv = Inventory::build(vec![a.clone()], ts());
-        let d = decide_all(&inv, &[drop_rec(&a, "all")], ctx(IdsMode::Ids, PolicyScope::Network), &BTreeSet::new());
+        let d = decide_all(
+            &inv,
+            &[drop_rec(&a, "all")],
+            ctx(IdsMode::Ids, PolicyScope::Network),
+            &BTreeSet::new(),
+        );
         assert!(d.decisions()[0].operator_selected());
         let json = serde_json::to_string(&d).expect("ser");
         let back: PolicyDecisions = serde_json::from_str(&json).expect("de");
         assert_eq!(back, d);
-        assert_eq!(back.get(&a.key()).map(|x| x.reason), Some(DecisionReason::ApprovedDropInactiveIdsMode));
-        let dup = PolicyDecisions::new(vec![d.decisions()[0].clone(), Decision { rev: 9, ..d.decisions()[0].clone() }]);
+        assert_eq!(
+            back.get(&a.key()).map(|x| x.reason),
+            Some(DecisionReason::ApprovedDropInactiveIdsMode)
+        );
+        let dup = PolicyDecisions::new(vec![
+            d.decisions()[0].clone(),
+            Decision {
+                rev: 9,
+                ..d.decisions()[0].clone()
+            },
+        ]);
         assert_eq!(dup.get(&a.key()).map(|x| x.rev), Some(1));
     }
 
     #[test]
     fn large_inventory_lookups_are_fast() {
-        let rules: Vec<InventoryRule> = (1..=100_000u32).map(|sid| inv_rule(RuleOrigin::EtOpen, sid, 1, "m", None)).collect();
+        let rules: Vec<InventoryRule> = (1..=100_000u32)
+            .map(|sid| inv_rule(RuleOrigin::EtOpen, sid, 1, "m", None))
+            .collect();
         let inv = Inventory::build(rules, ts());
-        let policy: Vec<RulePolicyRecord> = inv.rules.iter().step_by(10).map(|r| drop_rec(r, "all")).collect();
+        let policy: Vec<RulePolicyRecord> = inv
+            .rules
+            .iter()
+            .step_by(10)
+            .map(|r| drop_rec(r, "all"))
+            .collect();
         let start = std::time::Instant::now();
-        let d = decide_all(&inv, &policy, ctx(IdsMode::Ips, PolicyScope::Network), &BTreeSet::new());
+        let d = decide_all(
+            &inv,
+            &policy,
+            ctx(IdsMode::Ips, PolicyScope::Network),
+            &BTreeSet::new(),
+        );
         let ov = crate::ids_policy::overrides(&inv, &d);
         let api = crate::inventory::to_api(&inv, IdsMode::Ips, &d, &[]);
         let elapsed = start.elapsed();
         assert_eq!(ov.len(), 10_000);
         assert_eq!(api.rules.len(), 100_000);
-        assert!(elapsed < std::time::Duration::from_secs(10), "took {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "took {elapsed:?}"
+        );
     }
 
     #[test]

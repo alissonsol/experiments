@@ -75,7 +75,12 @@ fn request(
 }
 
 /// Waits for the decision of `p`; returns the token when approved.
-async fn decided(ctx: &AppState, p: &mut Pending, wait: Duration, poll: Duration) -> Result<ApprovalToken, StepError> {
+async fn decided(
+    ctx: &AppState,
+    p: &mut Pending,
+    wait: Duration,
+    poll: Duration,
+) -> Result<ApprovalToken, StepError> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         if let Ok(t) = p.rx.try_recv() {
@@ -128,7 +133,12 @@ fn blocking_reasons(r: &ExclusivityReport) -> Vec<String> {
 }
 
 /// Runs the VM-002 flow. Returns the disclosed limitations of the check.
-pub async fn ensure_exclusive(ctx: &AppState, cx: &StepCx, actor: &Actor, qualification: bool) -> Result<Vec<String>, StepError> {
+pub async fn ensure_exclusive(
+    ctx: &AppState,
+    cx: &StepCx,
+    actor: &Actor,
+    qualification: bool,
+) -> Result<Vec<String>, StepError> {
     let ports = ctx.areas.lifecycle.ports(ctx);
     let tuning = ctx.areas.lifecycle.tuning();
     let own = support::vm_uuid(ctx);
@@ -178,12 +188,16 @@ pub async fn ensure_exclusive(ctx: &AppState, cx: &StepCx, actor: &Actor, qualif
             ApprovalKind::VmShutdown,
             ApprovalSubject::PrivOp { op: op.clone() },
             format!("shut down the {} VM \"{}\"", vm.kind.label(), vm.name),
-            "the VM is shut down gracefully so vOPNsense has the host to itself (VM-002)".to_owned(),
+            "the VM is shut down gracefully so vOPNsense has the host to itself (VM-002)"
+                .to_owned(),
             true,
         )?;
         pending.push(p);
     }
-    cx.report(format!("waiting for {} foreign VM shutdown approval(s)", pending.len()));
+    cx.report(format!(
+        "waiting for {} foreign VM shutdown approval(s)",
+        pending.len()
+    ));
     let mut tokens = Vec::with_capacity(pending.len());
     for p in &mut pending {
         tokens.push(decided(ctx, p, tuning.approval_wait, tuning.poll).await?);
@@ -197,10 +211,14 @@ pub async fn ensure_exclusive(ctx: &AppState, cx: &StepCx, actor: &Actor, qualif
             .map_err(|e| StepError::new(format!("{}: {e}", vm.name)))?;
     }
     let host = ports.host.clone();
-    let ok = support::wait_until(tuning.exclusivity_vm_timeout, tuning.exclusivity_recheck, || {
-        let host = host.clone();
-        async move { host.exclusivity(own).await.conflicts.is_empty() }
-    })
+    let ok = support::wait_until(
+        tuning.exclusivity_vm_timeout,
+        tuning.exclusivity_recheck,
+        || {
+            let host = host.clone();
+            async move { host.exclusivity(own).await.conflicts.is_empty() }
+        },
+    )
     .await;
     if !ok {
         let left = ports.host.exclusivity(own).await;
@@ -253,26 +271,45 @@ mod tests {
         let cx = StepCx::detached(OperationId::new());
         let actor = crate::testkit::operator();
         // Nothing foreign.
-        assert!(ensure_exclusive(&ctx, &cx, &actor, false).await.expect("ok").is_empty());
+        assert!(
+            ensure_exclusive(&ctx, &cx, &actor, false)
+                .await
+                .expect("ok")
+                .is_empty()
+        );
         // Inaccessible detector blocks.
-        f.host.queue_exclusivity(vec![fakes::exclusivity_inaccessible()]);
+        f.host
+            .queue_exclusivity(vec![fakes::exclusivity_inaccessible()]);
         assert!(ensure_exclusive(&ctx, &cx, &actor, false).await.is_err());
         // A foreign VM: denial aborts with nothing shut down.
-        f.host.queue_exclusivity(vec![fakes::exclusivity_with(vec![fakes::foreign_vm("win11")])]);
+        f.host
+            .queue_exclusivity(vec![fakes::exclusivity_with(vec![fakes::foreign_vm(
+                "win11",
+            )])]);
         let c = ctx.clone();
         let denier = tokio::spawn(async move { decide_all(&c, ApprovalDecision::Denied).await });
-        let e = ensure_exclusive(&ctx, &cx, &actor, false).await.expect_err("denied");
+        let e = ensure_exclusive(&ctx, &cx, &actor, false)
+            .await
+            .expect_err("denied");
         assert!(e.0.contains("denied"), "{e:?}");
         assert_eq!(denier.await.expect("join"), 1);
-        assert!(!app.privileged.requests().iter().any(|r| r.op.name() == "shutdown_foreign_vm"));
+        assert!(
+            !app.privileged
+                .requests()
+                .iter()
+                .any(|r| r.op.name() == "shutdown_foreign_vm")
+        );
         // Approval: shut down, then re-checked clean.
         f.host.queue_exclusivity(vec![
             fakes::exclusivity_with(vec![fakes::foreign_vm("win11"), fakes::foreign_vm("lab")]),
             fakes::exclusivity_with(vec![]),
         ]);
         let c = ctx.clone();
-        let approver = tokio::spawn(async move { decide_all(&c, ApprovalDecision::Approved).await });
-        ensure_exclusive(&ctx, &cx, &actor, false).await.expect("approved");
+        let approver =
+            tokio::spawn(async move { decide_all(&c, ApprovalDecision::Approved).await });
+        ensure_exclusive(&ctx, &cx, &actor, false)
+            .await
+            .expect("approved");
         assert_eq!(approver.await.expect("join"), 2);
         let shut = app
             .privileged
@@ -282,10 +319,16 @@ mod tests {
             .count();
         assert_eq!(shut, 2);
         // Still running after the shutdown: timeout.
-        f.host.queue_exclusivity(vec![fakes::exclusivity_with(vec![fakes::foreign_vm("stuck")])]);
+        f.host
+            .queue_exclusivity(vec![fakes::exclusivity_with(vec![fakes::foreign_vm(
+                "stuck",
+            )])]);
         let c = ctx.clone();
-        let approver = tokio::spawn(async move { decide_all(&c, ApprovalDecision::Approved).await });
-        let e = ensure_exclusive(&ctx, &cx, &actor, false).await.expect_err("still running");
+        let approver =
+            tokio::spawn(async move { decide_all(&c, ApprovalDecision::Approved).await });
+        let e = ensure_exclusive(&ctx, &cx, &actor, false)
+            .await
+            .expect_err("still running");
         assert!(e.0.contains("still running"), "{e:?}");
         approver.await.expect("join");
         // Scan-only verification: refused for qualification, acknowledged otherwise.
@@ -295,8 +338,11 @@ mod tests {
         f.host.queue_exclusivity(vec![scan.clone()]);
         assert!(ensure_exclusive(&ctx, &cx, &actor, true).await.is_err());
         let c = ctx.clone();
-        let approver = tokio::spawn(async move { decide_all(&c, ApprovalDecision::Approved).await });
-        let lim = ensure_exclusive(&ctx, &cx, &actor, false).await.expect("acknowledged");
+        let approver =
+            tokio::spawn(async move { decide_all(&c, ApprovalDecision::Approved).await });
+        let lim = ensure_exclusive(&ctx, &cx, &actor, false)
+            .await
+            .expect("acknowledged");
         assert_eq!(lim, vec!["VirtualBox CLI missing".to_owned()]);
         approver.await.expect("join");
     }

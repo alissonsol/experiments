@@ -31,6 +31,8 @@
 //!   ([`sysctl_cli_key`]): there the roles of `.` and `/` are swapped
 //!   inside the interface name.
 
+use crate::guest::Leases;
+use crate::names;
 use hmac::{Hmac, KeyInit, Mac};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -39,8 +41,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use ts_rs::TS;
-use crate::guest::Leases;
-use crate::names;
 use vop_domain::network::{MacAddr, NicIdentity};
 use vop_domain::secret::Secret;
 use vop_domain::units::UtcTimestamp;
@@ -77,7 +77,8 @@ pub const PREREQUISITE_PACKAGES: [&str; 16] = [
 ];
 
 static PACKAGE_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9+.-]+$").ok());
-static TABLE_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^vopnsense_[a-z0-9_]{1,48}$").ok());
+static TABLE_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"^vopnsense_[a-z0-9_]{1,48}$").ok());
 static IFNAME_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$").ok());
 static UNIT_RE: Lazy<Option<Regex>> = Lazy::new(|| {
@@ -88,7 +89,8 @@ static IDENT_RE: Lazy<Option<Regex>> =
 /// Ports of the vOPNsense bridges that `SetLinkState` may toggle: the
 /// bridges, the VM taps and the management link.
 static VOP_PORT_RE: Lazy<Option<Regex>> = Lazy::new(|| {
-    Regex::new(r"^(br-(wan|lan)|vnet-(wan|lan)|vnet[0-9]{1,5}|vopmgmt[0-9]|vop-[a-z0-9-]{1,11})$").ok()
+    Regex::new(r"^(br-(wan|lan)|vnet-(wan|lan)|vnet[0-9]{1,5}|vopmgmt[0-9]|vop-[a-z0-9-]{1,11})$")
+        .ok()
 });
 /// Foreign VM name or UUID (libvirt, VirtualBox, LXD, Multipass): no
 /// leading `-` (option injection) and no whitespace.
@@ -97,7 +99,8 @@ static VM_ID_RE: Lazy<Option<Regex>> =
 /// Local user name owning a per-user hypervisor.
 static USER_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[a-z_][a-z0-9_-]{0,31}$").ok());
 /// LXD/Incus project name.
-static PROJECT_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$").ok());
+static PROJECT_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$").ok());
 /// PCI path `dddd:bb:dd.f` of a NIC identity.
 static PCI_PATH_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$").ok());
@@ -548,7 +551,9 @@ fn nft_table_ref(rest: &[String], table: &str) -> Result<(), PrivArgError> {
     if name == table {
         Ok(())
     } else {
-        Err(rejected(format!("references table {name:?} instead of {table:?}")))
+        Err(rejected(format!(
+            "references table {name:?} instead of {table:?}"
+        )))
     }
 }
 
@@ -592,7 +597,9 @@ pub fn validate_ruleset(table: &str, ruleset: &str) -> Result<(), PrivArgError> 
                 }
             }
             Some((first, _)) => {
-                return Err(rejected(format!("top-level command {first:?} is not allowed")));
+                return Err(rejected(format!(
+                    "top-level command {first:?} is not allowed"
+                )));
             }
             None => return Err(rejected("block without a table declaration")),
         }
@@ -654,12 +661,25 @@ fn parse_sysctl_key(key: &str) -> Option<SysctlKey<'_>> {
     if SYSCTL_GLOBAL_KEYS.contains(&key) {
         return Some(SysctlKey::Global(key));
     }
-    for (family, leaves) in [("ipv6", &["forwarding", "force_forwarding"][..]), ("ipv4", &["forwarding"][..])] {
-        let Some(rest) = key.strip_prefix("net.").and_then(|r| r.strip_prefix(family)).and_then(|r| r.strip_prefix(".conf.")) else {
+    for (family, leaves) in [
+        ("ipv6", &["forwarding", "force_forwarding"][..]),
+        ("ipv4", &["forwarding"][..]),
+    ] {
+        let Some(rest) = key
+            .strip_prefix("net.")
+            .and_then(|r| r.strip_prefix(family))
+            .and_then(|r| r.strip_prefix(".conf."))
+        else {
             continue;
         };
         let (iface, leaf) = rest.rsplit_once('.')?;
-        return (leaves.contains(&leaf) && is_vop_forwarding_iface(iface)).then_some(SysctlKey::Iface { family, iface, leaf });
+        return (leaves.contains(&leaf) && is_vop_forwarding_iface(iface)).then_some(
+            SysctlKey::Iface {
+                family,
+                iface,
+                leaf,
+            },
+        );
     }
     None
 }
@@ -695,9 +715,15 @@ pub fn sysctl_proc_path(key: &str) -> Result<PathBuf, PrivArgError> {
     let mut p = PathBuf::from("/proc/sys");
     match parse_sysctl_key(key).ok_or_else(|| PrivArgError::SysctlNotAllowed(key.to_owned()))? {
         SysctlKey::Global(k) => p.extend(k.split('.')),
-        SysctlKey::Iface { family, iface, leaf } => p.extend(["net", family, "conf", iface, leaf]),
+        SysctlKey::Iface {
+            family,
+            iface,
+            leaf,
+        } => p.extend(["net", family, "conf", iface, leaf]),
     }
-    if p.components().any(|c| !matches!(c, Component::RootDir | Component::Normal(_))) {
+    if p.components()
+        .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
         return Err(PrivArgError::InvalidPath(key.to_owned()));
     }
     Ok(p)
@@ -708,7 +734,14 @@ pub fn sysctl_proc_path(key: &str) -> Result<PathBuf, PrivArgError> {
 pub fn sysctl_cli_key(key: &str) -> Result<String, PrivArgError> {
     match parse_sysctl_key(key).ok_or_else(|| PrivArgError::SysctlNotAllowed(key.to_owned()))? {
         SysctlKey::Global(k) => Ok(k.to_owned()),
-        SysctlKey::Iface { family, iface, leaf } => Ok(format!("net.{family}.conf.{}.{leaf}", iface.replace('.', "/"))),
+        SysctlKey::Iface {
+            family,
+            iface,
+            leaf,
+        } => Ok(format!(
+            "net.{family}.conf.{}.{leaf}",
+            iface.replace('.', "/")
+        )),
     }
 }
 
@@ -865,7 +898,11 @@ impl PrivOp {
             | PrivOp::ReadJournal { .. }
             | PrivOp::HostForwardingStatus
             | PrivOp::FallbackVerify => NotRequired,
-            PrivOp::NftApply { table, .. } if NFT_APPROVAL_EXEMPT_TABLES.contains(&table.as_str()) => NotRequired,
+            PrivOp::NftApply { table, .. }
+                if NFT_APPROVAL_EXEMPT_TABLES.contains(&table.as_str()) =>
+            {
+                NotRequired
+            }
             PrivOp::FallbackActivate { .. } | PrivOp::FallbackDeactivate => PreApprovedByPolicy,
             _ => Required,
         }
@@ -946,7 +983,13 @@ impl PrivOp {
                 }
             }
             PrivOp::SetSysctl { key, value } => validate_sysctl(key, value),
-            PrivOp::ShutdownForeignVm { kind, id, uri, owner, project } => {
+            PrivOp::ShutdownForeignVm {
+                kind,
+                id,
+                uri,
+                owner,
+                project,
+            } => {
                 validate_foreign_vm_id(*kind, id)?;
                 if let Some(p) = project
                     && (!kind.has_projects() || !re_match(&PROJECT_RE, p) || p.contains(".."))
@@ -994,7 +1037,9 @@ impl PrivOp {
     pub fn validate_admission(&self, upgradable: &[String]) -> Result<(), PrivArgError> {
         self.validate()?;
         if let PrivOp::InstallPackages { names } = self {
-            names.iter().try_for_each(|n| package_allowed(n, upgradable))?;
+            names
+                .iter()
+                .try_for_each(|n| package_allowed(n, upgradable))?;
         }
         Ok(())
     }
@@ -1118,7 +1163,8 @@ impl ApprovalKey {
     }
 
     fn mac(&self) -> Result<Hmac<Sha256>, TokenError> {
-        <Hmac<Sha256> as KeyInit>::new_from_slice(self.0.expose()).map_err(|_| TokenError::KeyTooShort)
+        <Hmac<Sha256> as KeyInit>::new_from_slice(self.0.expose())
+            .map_err(|_| TokenError::KeyTooShort)
     }
 
     fn tag(&self, message: &str) -> Result<String, TokenError> {
@@ -1180,7 +1226,9 @@ pub struct ApprovalToken {
 }
 
 fn is_lower_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A fresh 128-bit nonce as 32 lowercase hex characters.
@@ -1227,7 +1275,13 @@ impl ApprovalToken {
         now: UtcTimestamp,
     ) -> Result<Self, TokenError> {
         let h = canonical_hash(subject).map_err(|e| TokenError::Serialize(e.to_string()))?;
-        Self::sign_hash(key, purpose, &h, &new_nonce(), now.plus_millis(APPROVAL_TTL_MS))
+        Self::sign_hash(
+            key,
+            purpose,
+            &h,
+            &new_nonce(),
+            now.plus_millis(APPROVAL_TTL_MS),
+        )
     }
 
     /// Issues a token for one privileged operation.
@@ -1266,7 +1320,12 @@ impl ApprovalToken {
     }
 
     /// Verifies the token for one privileged operation.
-    pub fn verify_op(&self, key: &ApprovalKey, op: &PrivOp, now: UtcTimestamp) -> Result<(), TokenError> {
+    pub fn verify_op(
+        &self,
+        key: &ApprovalKey,
+        op: &PrivOp,
+        now: UtcTimestamp,
+    ) -> Result<(), TokenError> {
         self.verify(key, ApprovalPurpose::PrivOp, op, now)
     }
 }
@@ -1292,7 +1351,10 @@ pub struct PolicyGrant {
 
 impl PolicyGrant {
     fn mac_message(revision: u64, issued_at: UtcTimestamp) -> String {
-        format!("vopnsense-policy-v1\nfail_open\n{revision}\n{}", issued_at.as_millis())
+        format!(
+            "vopnsense-policy-v1\nfail_open\n{revision}\n{}",
+            issued_at.as_millis()
+        )
     }
 
     /// Issues a fail-open grant for `revision`.
@@ -1448,7 +1510,10 @@ impl PrivRequest {
             .map_err(|e| (PrivErrorCode::InvalidArgument, e.to_string()))?;
         let mut raise_floor = None;
         if self.op.approval_requirement() == ApprovalRequirement::PreApprovedByPolicy {
-            let grant = self.policy_grant.as_ref().ok_or_else(|| deny(TokenError::PolicyGrantMissing))?;
+            let grant = self
+                .policy_grant
+                .as_ref()
+                .ok_or_else(|| deny(TokenError::PolicyGrantMissing))?;
             grant.verify(ctx.key).map_err(deny)?;
             if grant.revision < ctx.state.policy_floor {
                 return Err(deny(TokenError::PolicyGrantSuperseded));
@@ -1587,7 +1652,11 @@ impl HostForwardingStatus {
     /// * `net.ipv4.ip_forward` when no per-bridge IPv4 reading is present
     ///   (the per-ingress-device value cannot be checked).
     pub fn bridge_forwarding_enabled(&self) -> bool {
-        let readings = || self.forwarding.iter().filter_map(|r| Some((parse_sysctl_key(&r.key)?, r.value.as_deref()?)));
+        let readings = || {
+            self.forwarding
+                .iter()
+                .filter_map(|r| Some((parse_sysctl_key(&r.key)?, r.value.as_deref()?)))
+        };
         let on = |v: &str| v.trim() != "0";
         let per_bridge_v4 = readings().any(|(k, _)| {
             matches!(k, SysctlKey::Iface { family: "ipv4", iface, leaf: "forwarding" } if iface.starts_with("br-"))
@@ -1598,7 +1667,10 @@ impl HostForwardingStatus {
                     SysctlKey::Global("net.ipv6.conf.all.forwarding") => true,
                     SysctlKey::Global("net.ipv4.ip_forward") => !per_bridge_v4,
                     SysctlKey::Global(_) => false,
-                    SysctlKey::Iface { leaf: "force_forwarding", .. } => true,
+                    SysctlKey::Iface {
+                        leaf: "force_forwarding",
+                        ..
+                    } => true,
                     SysctlKey::Iface { iface, .. } => iface.starts_with("br-"),
                 }
         })
@@ -1609,11 +1681,17 @@ impl HostForwardingStatus {
     /// (`value: None`).
     pub fn forwarding_unknown(&self) -> bool {
         let relevant = |key: &str| match parse_sysctl_key(key) {
-            Some(SysctlKey::Global(g)) => g == "net.ipv4.ip_forward" || g == "net.ipv6.conf.all.forwarding",
+            Some(SysctlKey::Global(g)) => {
+                g == "net.ipv4.ip_forward" || g == "net.ipv6.conf.all.forwarding"
+            }
             Some(SysctlKey::Iface { .. }) => true,
             None => false,
         };
-        !self.forwarding.iter().any(|r| relevant(&r.key)) || self.forwarding.iter().any(|r| r.value.is_none() && relevant(&r.key))
+        !self.forwarding.iter().any(|r| relevant(&r.key))
+            || self
+                .forwarding
+                .iter()
+                .any(|r| r.value.is_none() && relevant(&r.key))
     }
 
     /// True only when it is established that nothing on the host forwards
@@ -1622,7 +1700,10 @@ impl HostForwardingStatus {
     /// forwarding reading is known and none enables forwarding. An unknown
     /// state is never reported as disabled.
     pub fn forwarding_disabled(&self) -> bool {
-        self.boot_guard_loaded && !self.fallback_loaded && !self.forwarding_unknown() && !self.bridge_forwarding_enabled()
+        self.boot_guard_loaded
+            && !self.fallback_loaded
+            && !self.forwarding_unknown()
+            && !self.bridge_forwarding_enabled()
     }
 }
 
@@ -1689,7 +1770,10 @@ impl FallbackVerifyReport {
 
     /// Required checks that are missing from the report.
     pub fn missing(&self) -> Vec<FallbackCheckKind> {
-        REQUIRED_FALLBACK_CHECKS.into_iter().filter(|k| self.get(*k).is_none()).collect()
+        REQUIRED_FALLBACK_CHECKS
+            .into_iter()
+            .filter(|k| self.get(*k).is_none())
+            .collect()
     }
 
     /// Result of `check`, if it ran.
@@ -1856,14 +1940,20 @@ mod tests {
     }
 
     fn nic(pci: &str, mac: &str, name: &str) -> NicIdentity {
-        NicIdentity { pci_path: pci.into(), perm_mac: mac.parse().expect("mac"), name: name.into(), kind: vop_domain::network::NicKind::Ethernet }
+        NicIdentity {
+            pci_path: pci.into(),
+            perm_mac: mac.parse().expect("mac"),
+            name: name.into(),
+            kind: vop_domain::network::NicKind::Ethernet,
+        }
     }
 
     #[test]
     fn every_op_validates_and_round_trips() {
         let mut names = std::collections::HashSet::new();
         for op in all_ops() {
-            op.validate().unwrap_or_else(|e| panic!("{} rejected: {e}", op.name()));
+            op.validate()
+                .unwrap_or_else(|e| panic!("{} rejected: {e}", op.name()));
             let json = serde_json::to_string(&op).expect("ser");
             let back: PrivOp = serde_json::from_str(&json).expect("de");
             assert_eq!(back, op);
@@ -1877,7 +1967,10 @@ mod tests {
     #[test]
     fn approval_table() {
         use ApprovalRequirement::*;
-        let req: Vec<(&str, ApprovalRequirement)> = all_ops().iter().map(|o| (o.name(), o.approval_requirement())).collect();
+        let req: Vec<(&str, ApprovalRequirement)> = all_ops()
+            .iter()
+            .map(|o| (o.name(), o.approval_requirement()))
+            .collect();
         let expect = [
             ("create_runtime_root", Required),
             ("install_packages", Required),
@@ -1900,7 +1993,10 @@ mod tests {
         ];
         assert_eq!(req, expect.to_vec());
         for t in NFT_APPROVAL_EXEMPT_TABLES {
-            let op = PrivOp::NftApply { table: t.into(), ruleset: format!("table inet {t} {{}}") };
+            let op = PrivOp::NftApply {
+                table: t.into(),
+                ruleset: format!("table inet {t} {{}}"),
+            };
             assert!(!op.approval_required());
             op.validate().expect("valid");
         }
@@ -1918,36 +2014,112 @@ mod tests {
         assert!(validate_package_name(&"a".repeat(129)).is_err());
         package_allowed("ovmf", &[]).expect("prereq");
         package_allowed("openssl", &["openssl".to_owned()]).expect("upgradable");
-        assert_eq!(package_allowed("nmap", &[]), Err(PrivArgError::PackageNotAllowed("nmap".into())));
-        assert!(PrivOp::InstallPackages { names: vec![] }.validate().is_err());
-        assert!(PrivOp::InstallPackages { names: vec!["x y".into()] }.validate().is_err());
-        assert!(PrivOp::InstallPackages { names: vec!["ab".into(); 513] }.validate().is_err());
+        assert_eq!(
+            package_allowed("nmap", &[]),
+            Err(PrivArgError::PackageNotAllowed("nmap".into()))
+        );
+        assert!(
+            PrivOp::InstallPackages { names: vec![] }
+                .validate()
+                .is_err()
+        );
+        assert!(
+            PrivOp::InstallPackages {
+                names: vec!["x y".into()]
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PrivOp::InstallPackages {
+                names: vec!["ab".into(); 513]
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
     fn nft_rules() {
         assert!(validate_table_name("vopnsense_fallback").is_ok());
-        for bad in ["filter", "vopnsense_", "vopnsense-x", "VOPNSENSE_X", "vopnsense_x;"] {
+        for bad in [
+            "filter",
+            "vopnsense_",
+            "vopnsense-x",
+            "VOPNSENSE_X",
+            "vopnsense_x;",
+        ] {
             assert!(validate_table_name(bad).is_err(), "{bad}");
         }
         let t = "vopnsense_fallback";
         assert!(validate_ruleset(t, "table inet vopnsense_fallback { }").is_ok());
-        assert!(validate_ruleset(t, "delete table inet vopnsense_fallback\ntable inet vopnsense_fallback{}").is_ok());
+        assert!(
+            validate_ruleset(
+                t,
+                "delete table inet vopnsense_fallback\ntable inet vopnsense_fallback{}"
+            )
+            .is_ok()
+        );
         assert!(validate_ruleset(t, "table vopnsense_fallback {}").is_ok());
-        assert!(validate_ruleset(t, "flush table inet vopnsense_fallback\ntable inet vopnsense_fallback {}\n").is_ok());
+        assert!(
+            validate_ruleset(
+                t,
+                "flush table inet vopnsense_fallback\ntable inet vopnsense_fallback {}\n"
+            )
+            .is_ok()
+        );
         assert!(validate_ruleset(t, "destroy table vopnsense_fallback").is_ok());
         assert!(validate_ruleset(t, "# comment { with } braces \"x\"\ntable inet vopnsense_fallback { chain c { comment \"}{ include\"; } }").is_ok());
         assert!(validate_ruleset(t, "table inet \\\n vopnsense_fallback {}").is_ok());
-        assert!(validate_ruleset(t, "table inet vopnsense_fallback { chain c { ct mark set 1; add @s { ip saddr } } }").is_ok());
-        assert!(matches!(validate_ruleset(t, "table inet vopnsense_fallback {}\nadd rule inet filter input drop"), Err(PrivArgError::RulesetRejected(_))));
-        assert!(matches!(validate_ruleset(t, "table inet vopnsense_fallback {}\nflush chain ip nat postrouting"), Err(PrivArgError::RulesetRejected(_))));
-        assert!(matches!(validate_ruleset(t, "table inet vopnsense_fallback {}\nlist ruleset"), Err(PrivArgError::RulesetRejected(_))));
-        assert_eq!(validate_ruleset(t, "  "), Err(PrivArgError::Empty("ruleset")));
-        assert!(matches!(validate_ruleset(t, "flush ruleset; table inet vopnsense_fallback {}"), Err(PrivArgError::RulesetRejected(_))));
-        assert!(matches!(validate_ruleset(t, "include \"/etc/x\"\ntable inet vopnsense_fallback {}"), Err(PrivArgError::RulesetRejected(_))));
-        assert!(matches!(validate_ruleset(t, "table inet filter { }"), Err(PrivArgError::RulesetRejected(_))));
-        assert!(matches!(validate_ruleset(t, "add rule inet x y drop"), Err(PrivArgError::RulesetRejected(_))));
-        assert!(matches!(validate_ruleset(t, "table"), Err(PrivArgError::RulesetRejected(_))));
+        assert!(
+            validate_ruleset(
+                t,
+                "table inet vopnsense_fallback { chain c { ct mark set 1; add @s { ip saddr } } }"
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_ruleset(
+                t,
+                "table inet vopnsense_fallback {}\nadd rule inet filter input drop"
+            ),
+            Err(PrivArgError::RulesetRejected(_))
+        ));
+        assert!(matches!(
+            validate_ruleset(
+                t,
+                "table inet vopnsense_fallback {}\nflush chain ip nat postrouting"
+            ),
+            Err(PrivArgError::RulesetRejected(_))
+        ));
+        assert!(matches!(
+            validate_ruleset(t, "table inet vopnsense_fallback {}\nlist ruleset"),
+            Err(PrivArgError::RulesetRejected(_))
+        ));
+        assert_eq!(
+            validate_ruleset(t, "  "),
+            Err(PrivArgError::Empty("ruleset"))
+        );
+        assert!(matches!(
+            validate_ruleset(t, "flush ruleset; table inet vopnsense_fallback {}"),
+            Err(PrivArgError::RulesetRejected(_))
+        ));
+        assert!(matches!(
+            validate_ruleset(t, "include \"/etc/x\"\ntable inet vopnsense_fallback {}"),
+            Err(PrivArgError::RulesetRejected(_))
+        ));
+        assert!(matches!(
+            validate_ruleset(t, "table inet filter { }"),
+            Err(PrivArgError::RulesetRejected(_))
+        ));
+        assert!(matches!(
+            validate_ruleset(t, "add rule inet x y drop"),
+            Err(PrivArgError::RulesetRejected(_))
+        ));
+        assert!(matches!(
+            validate_ruleset(t, "table"),
+            Err(PrivArgError::RulesetRejected(_))
+        ));
         // Allowlist grammar: only table blocks and table flush/delete/destroy.
         let foreign = [
             "rename chain ip filter input pwned",
@@ -1971,7 +2143,13 @@ mod tests {
         ];
         for stmt in foreign {
             let script = format!("table inet vopnsense_fallback {{}}\n{stmt}");
-            assert!(matches!(validate_ruleset(t, &script), Err(PrivArgError::RulesetRejected(_))), "{stmt}");
+            assert!(
+                matches!(
+                    validate_ruleset(t, &script),
+                    Err(PrivArgError::RulesetRejected(_))
+                ),
+                "{stmt}"
+            );
             let same_line = format!("table inet vopnsense_fallback {{}}; {stmt}");
             assert!(validate_ruleset(t, &same_line).is_err(), "{stmt}");
         }
@@ -1988,13 +2166,29 @@ mod tests {
             "table inet extra vopnsense_fallback {}",
             "table foo vopnsense_fallback {}",
         ] {
-            assert!(matches!(validate_ruleset(t, bad), Err(PrivArgError::RulesetRejected(_))), "{bad:?}");
+            assert!(
+                matches!(
+                    validate_ruleset(t, bad),
+                    Err(PrivArgError::RulesetRejected(_))
+                ),
+                "{bad:?}"
+            );
         }
-        let deep = format!("table inet vopnsense_fallback {}{}", "{".repeat(NFT_MAX_DEPTH + 1), "}".repeat(NFT_MAX_DEPTH + 1));
+        let deep = format!(
+            "table inet vopnsense_fallback {}{}",
+            "{".repeat(NFT_MAX_DEPTH + 1),
+            "}".repeat(NFT_MAX_DEPTH + 1)
+        );
         assert!(validate_ruleset(t, &deep).is_err());
-        assert_eq!(validate_ruleset(t, "# only a comment\n;;"), Err(PrivArgError::Empty("ruleset")));
+        assert_eq!(
+            validate_ruleset(t, "# only a comment\n;;"),
+            Err(PrivArgError::Empty("ruleset"))
+        );
         let huge = format!("table inet {t} {{}} #{}", "x".repeat(MAX_RULESET_LEN));
-        assert_eq!(validate_ruleset(t, &huge), Err(PrivArgError::TooLarge("ruleset")));
+        assert_eq!(
+            validate_ruleset(t, &huge),
+            Err(PrivArgError::TooLarge("ruleset"))
+        );
         assert!(validate_ruleset("bad", "table inet bad {}").is_err());
     }
 
@@ -2030,31 +2224,87 @@ mod tests {
             "net.ipv6.confbr-lan.forwarding",
             "",
         ] {
-            assert_eq!(validate_sysctl(bad, "1"), Err(PrivArgError::SysctlNotAllowed(bad.into())), "{bad}");
+            assert_eq!(
+                validate_sysctl(bad, "1"),
+                Err(PrivArgError::SysctlNotAllowed(bad.into())),
+                "{bad}"
+            );
             assert!(sysctl_proc_path(bad).is_err(), "{bad}");
             assert!(sysctl_cli_key(bad).is_err(), "{bad}");
         }
-        assert_eq!(validate_sysctl("net.ipv4.ip_forward", "2"), Err(PrivArgError::InvalidSysctlValue("2".into())));
+        assert_eq!(
+            validate_sysctl("net.ipv4.ip_forward", "2"),
+            Err(PrivArgError::InvalidSysctlValue("2".into()))
+        );
     }
 
     #[test]
     fn sysctl_forwarding_keys_and_proc_paths() {
         let cases = [
-            ("net.ipv4.ip_forward", "/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward"),
-            ("net.ipv6.conf.all.forwarding", "/proc/sys/net/ipv6/conf/all/forwarding", "net.ipv6.conf.all.forwarding"),
-            ("net.ipv6.conf.br-wan.forwarding", "/proc/sys/net/ipv6/conf/br-wan/forwarding", "net.ipv6.conf.br-wan.forwarding"),
-            ("net.ipv6.conf.br-lan.force_forwarding", "/proc/sys/net/ipv6/conf/br-lan/force_forwarding", "net.ipv6.conf.br-lan.force_forwarding"),
-            ("net.ipv6.conf.br-lan.20.forwarding", "/proc/sys/net/ipv6/conf/br-lan.20/forwarding", "net.ipv6.conf.br-lan/20.forwarding"),
-            ("net.ipv6.conf.br-lan.4094.force_forwarding", "/proc/sys/net/ipv6/conf/br-lan.4094/force_forwarding", "net.ipv6.conf.br-lan/4094.force_forwarding"),
-            ("net.ipv4.conf.br-lan.30.forwarding", "/proc/sys/net/ipv4/conf/br-lan.30/forwarding", "net.ipv4.conf.br-lan/30.forwarding"),
-            ("net.ipv4.conf.vop-ppp0.forwarding", "/proc/sys/net/ipv4/conf/vop-ppp0/forwarding", "net.ipv4.conf.vop-ppp0.forwarding"),
-            ("net.ipv6.conf.vop-ppp0.forwarding", "/proc/sys/net/ipv6/conf/vop-ppp0/forwarding", "net.ipv6.conf.vop-ppp0.forwarding"),
-            ("net.bridge.bridge-nf-call-iptables", "/proc/sys/net/bridge/bridge-nf-call-iptables", "net.bridge.bridge-nf-call-iptables"),
+            (
+                "net.ipv4.ip_forward",
+                "/proc/sys/net/ipv4/ip_forward",
+                "net.ipv4.ip_forward",
+            ),
+            (
+                "net.ipv6.conf.all.forwarding",
+                "/proc/sys/net/ipv6/conf/all/forwarding",
+                "net.ipv6.conf.all.forwarding",
+            ),
+            (
+                "net.ipv6.conf.br-wan.forwarding",
+                "/proc/sys/net/ipv6/conf/br-wan/forwarding",
+                "net.ipv6.conf.br-wan.forwarding",
+            ),
+            (
+                "net.ipv6.conf.br-lan.force_forwarding",
+                "/proc/sys/net/ipv6/conf/br-lan/force_forwarding",
+                "net.ipv6.conf.br-lan.force_forwarding",
+            ),
+            (
+                "net.ipv6.conf.br-lan.20.forwarding",
+                "/proc/sys/net/ipv6/conf/br-lan.20/forwarding",
+                "net.ipv6.conf.br-lan/20.forwarding",
+            ),
+            (
+                "net.ipv6.conf.br-lan.4094.force_forwarding",
+                "/proc/sys/net/ipv6/conf/br-lan.4094/force_forwarding",
+                "net.ipv6.conf.br-lan/4094.force_forwarding",
+            ),
+            (
+                "net.ipv4.conf.br-lan.30.forwarding",
+                "/proc/sys/net/ipv4/conf/br-lan.30/forwarding",
+                "net.ipv4.conf.br-lan/30.forwarding",
+            ),
+            (
+                "net.ipv4.conf.vop-ppp0.forwarding",
+                "/proc/sys/net/ipv4/conf/vop-ppp0/forwarding",
+                "net.ipv4.conf.vop-ppp0.forwarding",
+            ),
+            (
+                "net.ipv6.conf.vop-ppp0.forwarding",
+                "/proc/sys/net/ipv6/conf/vop-ppp0/forwarding",
+                "net.ipv6.conf.vop-ppp0.forwarding",
+            ),
+            (
+                "net.bridge.bridge-nf-call-iptables",
+                "/proc/sys/net/bridge/bridge-nf-call-iptables",
+                "net.bridge.bridge-nf-call-iptables",
+            ),
         ];
         for (key, path, cli) in cases {
             validate_sysctl(key, "1").expect(key);
-            PrivOp::SetSysctl { key: key.into(), value: "0".into() }.validate().expect(key);
-            assert_eq!(sysctl_proc_path(key).expect(key), PathBuf::from(path), "{key}");
+            PrivOp::SetSysctl {
+                key: key.into(),
+                value: "0".into(),
+            }
+            .validate()
+            .expect(key);
+            assert_eq!(
+                sysctl_proc_path(key).expect(key),
+                PathBuf::from(path),
+                "{key}"
+            );
             assert_eq!(sysctl_cli_key(key).expect(key), cli, "{key}");
         }
         assert!(is_vop_forwarding_iface("br-wan.7"));
@@ -2064,7 +2314,10 @@ mod tests {
 
     #[test]
     fn forwarding_status_and_fallback_report() {
-        let r = |key: &str, value: Option<&str>| SysctlReading { key: key.into(), value: value.map(str::to_owned) };
+        let r = |key: &str, value: Option<&str>| SysctlReading {
+            key: key.into(),
+            value: value.map(str::to_owned),
+        };
         let base = |forwarding: Vec<SysctlReading>| HostForwardingStatus {
             boot_guard_loaded: true,
             bridge_table_loaded: false,
@@ -2082,16 +2335,43 @@ mod tests {
             r("not.allowlisted", None),
         ];
         let st = base(off.clone());
-        assert!(!st.forwarding_unknown(), "irrelevant unreadable keys do not matter");
-        assert!(!st.bridge_forwarding_enabled(), "ip_forward is gated by the per-bridge IPv4 values; ppp IPv6 per-device does not route");
+        assert!(
+            !st.forwarding_unknown(),
+            "irrelevant unreadable keys do not matter"
+        );
+        assert!(
+            !st.bridge_forwarding_enabled(),
+            "ip_forward is gated by the per-bridge IPv4 values; ppp IPv6 per-device does not route"
+        );
         assert!(st.forwarding_disabled());
-        assert!(!HostForwardingStatus { boot_guard_loaded: false, ..st.clone() }.forwarding_disabled());
-        assert!(!HostForwardingStatus { fallback_loaded: true, ..st.clone() }.forwarding_disabled());
+        assert!(
+            !HostForwardingStatus {
+                boot_guard_loaded: false,
+                ..st.clone()
+            }
+            .forwarding_disabled()
+        );
+        assert!(
+            !HostForwardingStatus {
+                fallback_loaded: true,
+                ..st.clone()
+            }
+            .forwarding_disabled()
+        );
         // Each of these alone enables forwarding.
         for (key, why) in [
-            ("net.ipv6.conf.all.forwarding", "ip6_forward routes on all.forwarding"),
-            ("net.ipv6.conf.vop-ppp0.force_forwarding", "force_forwarding on a vop interface"),
-            ("net.ipv6.conf.br-lan.20.force_forwarding", "force_forwarding on a VLAN device"),
+            (
+                "net.ipv6.conf.all.forwarding",
+                "ip6_forward routes on all.forwarding",
+            ),
+            (
+                "net.ipv6.conf.vop-ppp0.force_forwarding",
+                "force_forwarding on a vop interface",
+            ),
+            (
+                "net.ipv6.conf.br-lan.20.force_forwarding",
+                "force_forwarding on a VLAN device",
+            ),
             ("net.ipv4.conf.br-lan.forwarding", "per-bridge IPv4"),
             ("net.ipv6.conf.br-wan.forwarding", "per-bridge IPv6"),
         ] {
@@ -2099,45 +2379,94 @@ mod tests {
             f.retain(|x| x.key != key);
             f.push(r(key, Some("1")));
             let s = base(f);
-            assert!(s.bridge_forwarding_enabled() && !s.forwarding_disabled(), "{why}");
+            assert!(
+                s.bridge_forwarding_enabled() && !s.forwarding_disabled(),
+                "{why}"
+            );
         }
         // ip_forward=1 without any per-bridge IPv4 reading counts as enabled.
-        let s = base(vec![r("net.ipv4.ip_forward", Some("1")), r("net.ipv6.conf.all.forwarding", Some("0"))]);
+        let s = base(vec![
+            r("net.ipv4.ip_forward", Some("1")),
+            r("net.ipv6.conf.all.forwarding", Some("0")),
+        ]);
         assert!(s.bridge_forwarding_enabled() && !s.forwarding_disabled());
-        let s = base(vec![r("net.ipv4.ip_forward", Some("0")), r("net.ipv6.conf.all.forwarding", Some("0"))]);
+        let s = base(vec![
+            r("net.ipv4.ip_forward", Some("0")),
+            r("net.ipv6.conf.all.forwarding", Some("0")),
+        ]);
         assert!(s.forwarding_disabled());
         // Unreadable forwarding keys make the state unknown, never disabled.
-        for key in ["net.ipv6.conf.all.forwarding", "net.ipv4.ip_forward", "net.ipv6.conf.br-wan.forwarding"] {
+        for key in [
+            "net.ipv6.conf.all.forwarding",
+            "net.ipv4.ip_forward",
+            "net.ipv6.conf.br-wan.forwarding",
+        ] {
             let mut f = off.clone();
             f.retain(|x| x.key != key);
             f.push(r(key, None));
             let s = base(f);
-            assert!(s.forwarding_unknown() && !s.forwarding_disabled(), "{key} unreadable");
+            assert!(
+                s.forwarding_unknown() && !s.forwarding_disabled(),
+                "{key} unreadable"
+            );
         }
         assert!(base(vec![]).forwarding_unknown() && !base(vec![]).forwarding_disabled());
-        assert!(!base(vec![r("net.bridge.bridge-nf-call-iptables", Some("0"))]).forwarding_disabled(), "no forwarding reading");
-        let old: HostForwardingStatus = serde_json::from_str(r#"{"boot_guard_loaded":true,"fallback_loaded":true}"#).expect("d");
+        assert!(
+            !base(vec![r("net.bridge.bridge-nf-call-iptables", Some("0"))]).forwarding_disabled(),
+            "no forwarding reading"
+        );
+        let old: HostForwardingStatus =
+            serde_json::from_str(r#"{"boot_guard_loaded":true,"fallback_loaded":true}"#)
+                .expect("d");
         assert!(old.forwarding.is_empty() && !old.forwarding_disabled());
         assert!(!HostForwardingStatus::default().forwarding_disabled());
 
-        let ok = |check| FallbackCheckResult { check, passed: true, detail: String::new() };
+        let ok = |check| FallbackCheckResult {
+            check,
+            passed: true,
+            detail: String::new(),
+        };
         let mut rep = FallbackVerifyReport::default();
         assert!(!rep.passed(), "no checks is not a pass");
         assert_eq!(rep.missing(), REQUIRED_FALLBACK_CHECKS.to_vec());
         rep.checks = vec![
-            FallbackCheckResult { check: FallbackCheckKind::WanAddress, passed: true, detail: "203.0.113.5/24".into() },
-            FallbackCheckResult { check: FallbackCheckKind::DnsmasqRunning, passed: false, detail: "inactive".into() },
+            FallbackCheckResult {
+                check: FallbackCheckKind::WanAddress,
+                passed: true,
+                detail: "203.0.113.5/24".into(),
+            },
+            FallbackCheckResult {
+                check: FallbackCheckKind::DnsmasqRunning,
+                passed: false,
+                detail: "inactive".into(),
+            },
         ];
         assert!(!rep.passed());
-        assert!(rep.get(FallbackCheckKind::WanAddress).is_some_and(|c| c.passed));
+        assert!(
+            rep.get(FallbackCheckKind::WanAddress)
+                .is_some_and(|c| c.passed)
+        );
         assert!(rep.get(FallbackCheckKind::Forwarding).is_none());
         rep.checks[1].passed = true;
-        assert!(!rep.passed(), "partial report (upstream gateway, LAN addresses missing)");
-        assert_eq!(rep.missing(), vec![FallbackCheckKind::UpstreamGateway, FallbackCheckKind::LanAddresses]);
+        assert!(
+            !rep.passed(),
+            "partial report (upstream gateway, LAN addresses missing)"
+        );
+        assert_eq!(
+            rep.missing(),
+            vec![
+                FallbackCheckKind::UpstreamGateway,
+                FallbackCheckKind::LanAddresses
+            ]
+        );
         rep.checks.push(ok(FallbackCheckKind::UpstreamGateway));
         rep.checks.push(ok(FallbackCheckKind::LanAddresses));
         assert!(rep.passed() && rep.missing().is_empty());
-        rep.checks.push(FallbackCheckResult { check: FallbackCheckKind::FallbackTable, passed: false, detail: "absent".into() });
+        rep.checks.push(FallbackCheckResult {
+            check: FallbackCheckKind::FallbackTable,
+            passed: false,
+            detail: "absent".into(),
+        });
         assert!(!rep.passed(), "an optional check that ran must pass");
         rep.checks.pop();
         rep.checks.push(ok(FallbackCheckKind::Forwarding));
@@ -2145,18 +2474,35 @@ mod tests {
         rep.checks.push(ok(FallbackCheckKind::WanAddress));
         assert!(!rep.passed(), "duplicate kinds are rejected");
         rep.checks.pop();
-        assert_eq!(serde_json::to_value(FallbackCheckKind::UpstreamGateway).expect("v"), "upstream_gateway");
+        assert_eq!(
+            serde_json::to_value(FallbackCheckKind::UpstreamGateway).expect("v"),
+            "upstream_gateway"
+        );
         let st = base(off);
 
-        let leases = Leases { collected_at: UtcTimestamp(3), wan_duid: Some("0001".into()), ..Leases::default() };
+        let leases = Leases {
+            collected_at: UtcTimestamp(3),
+            wan_duid: Some("0001".into()),
+            ..Leases::default()
+        };
         for output in [
             PrivOutput::ForwardingStatus { status: st },
             PrivOutput::FallbackChecks { report: rep },
-            PrivOutput::FallbackDeactivated { message: "ok".into(), leases: Some(leases) },
-            PrivOutput::FallbackDeactivated { message: "no leases".into(), leases: None },
+            PrivOutput::FallbackDeactivated {
+                message: "ok".into(),
+                leases: Some(leases),
+            },
+            PrivOutput::FallbackDeactivated {
+                message: "no leases".into(),
+                leases: None,
+            },
         ] {
-            let resp = PrivResponse { request_id: "r".into(), outcome: PrivOutcome::Ok { output } };
-            let back: PrivResponse = serde_json::from_str(&serde_json::to_string(&resp).expect("s")).expect("d");
+            let resp = PrivResponse {
+                request_id: "r".into(),
+                outcome: PrivOutcome::Ok { output },
+            };
+            let back: PrivResponse =
+                serde_json::from_str(&serde_json::to_string(&resp).expect("s")).expect("d");
             assert_eq!(back, resp);
         }
     }
@@ -2165,14 +2511,28 @@ mod tests {
     fn additive_fields_keep_op_hashes() {
         // Optional fields added later are omitted when unset, so tokens
         // issued by an older controller still bind to the same hash.
-        let vm = PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "c1".into(), uri: None, owner: None, project: None };
+        let vm = PrivOp::ShutdownForeignVm {
+            kind: ForeignVmKind::Lxd,
+            id: "c1".into(),
+            uri: None,
+            owner: None,
+            project: None,
+        };
         assert_eq!(
             canonical_json(&vm).expect("c"),
             r#"{"args":{"id":"c1","kind":"lxd","owner":null,"uri":null},"op":"shutdown_foreign_vm"}"#
         );
         let old: PrivOp = serde_json::from_str(r#"{"op":"shutdown_foreign_vm","args":{"id":"c1","kind":"lxd","owner":null,"uri":null}}"#).expect("d");
         assert_eq!(old, vm);
-        let spec = HostTopologySpec { wan_nic: "a".into(), lan_nic: "b".into(), vlan_ids: vec![], lan_untagged: true, wan_mac: None, wan_identity: None, lan_identity: None };
+        let spec = HostTopologySpec {
+            wan_nic: "a".into(),
+            lan_nic: "b".into(),
+            vlan_ids: vec![],
+            lan_untagged: true,
+            wan_mac: None,
+            wan_identity: None,
+            lan_identity: None,
+        };
         let json = canonical_json(&spec).expect("c");
         assert!(!json.contains("identity"), "{json}");
         let back: HostTopologySpec = serde_json::from_str(&json).expect("d");
@@ -2181,11 +2541,32 @@ mod tests {
 
     #[test]
     fn path_rules() {
-        for ok in ["/srv/vopnsense", "/home/op/vopnsense-data", "/var/lib/vopnsense-runtime", "/mnt/data/vop"] {
+        for ok in [
+            "/srv/vopnsense",
+            "/home/op/vopnsense-data",
+            "/var/lib/vopnsense-runtime",
+            "/mnt/data/vop",
+        ] {
             validate_runtime_root_path(Path::new(ok)).expect(ok);
         }
-        for bad in ["relative/x", "/srv", "/", "/etc/vop", "/usr/x", "/srv/../etc", "/srv/./x", "/srv//x", "/srv/x/", "/srv/x\n", "/proc/1", "/tmp/x"] {
-            assert!(validate_runtime_root_path(Path::new(bad)).is_err(), "{bad:?}");
+        for bad in [
+            "relative/x",
+            "/srv",
+            "/",
+            "/etc/vop",
+            "/usr/x",
+            "/srv/../etc",
+            "/srv/./x",
+            "/srv//x",
+            "/srv/x/",
+            "/srv/x\n",
+            "/proc/1",
+            "/tmp/x",
+        ] {
+            assert!(
+                validate_runtime_root_path(Path::new(bad)).is_err(),
+                "{bad:?}"
+            );
         }
         let long = format!("/srv/{}", "a".repeat(5000));
         assert!(validate_runtime_root_path(Path::new(&long)).is_err());
@@ -2199,19 +2580,59 @@ mod tests {
 
     #[test]
     fn unit_ifname_ident_rules() {
-        for ok in ["vopnsensed", "vopnsense-privileged.socket", "libvirtd.service", "systemd-networkd", "virtqemud.socket", "virtqemud.service", "virtqemud"] {
+        for ok in [
+            "vopnsensed",
+            "vopnsense-privileged.socket",
+            "libvirtd.service",
+            "systemd-networkd",
+            "virtqemud.socket",
+            "virtqemud.service",
+            "virtqemud",
+        ] {
             validate_unit(ok).expect(ok);
         }
-        for bad in ["sshd", "vopnsense-", "libvirtd.timer", "systemd-resolved", "vopnsensed; rm", "virtqemud.timer", "virtqemud-ro.socket"] {
+        for bad in [
+            "sshd",
+            "vopnsense-",
+            "libvirtd.timer",
+            "systemd-resolved",
+            "vopnsensed; rm",
+            "virtqemud.timer",
+            "virtqemud-ro.socket",
+        ] {
             assert!(validate_unit(bad).is_err(), "{bad}");
         }
         validate_ifname("br-lan.20").expect("vlan dev");
-        for ok in ["br-wan", "br-lan", "vnet0", "vnet-wan", "vopmgmt0", "vop-probe"] {
+        for ok in [
+            "br-wan",
+            "br-lan",
+            "vnet0",
+            "vnet-wan",
+            "vopmgmt0",
+            "vop-probe",
+        ] {
             validate_bridge_port(ok).expect(ok);
         }
-        for bad in ["enp1s0", "eth0", "wlan0", "br-lan.20", "vnet", "docker0", "lo", "br-x"] {
+        for bad in [
+            "enp1s0",
+            "eth0",
+            "wlan0",
+            "br-lan.20",
+            "vnet",
+            "docker0",
+            "lo",
+            "br-x",
+        ] {
             assert!(validate_bridge_port(bad).is_err(), "{bad}");
-            assert!(PrivOp::SetLinkState { iface: bad.into(), up: false }.validate().is_err(), "{bad}");
+            assert!(
+                PrivOp::SetLinkState {
+                    iface: bad.into(),
+                    up: false
+                }
+                .validate()
+                .is_err(),
+                "{bad}"
+            );
         }
         for bad in ["", "lo", "a/b", "abcdefghijklmnop", "-x"] {
             assert!(validate_ifname(bad).is_err(), "{bad}");
@@ -2224,82 +2645,299 @@ mod tests {
 
     #[test]
     fn op_specific_rejections() {
-        let base = HostTopologySpec { wan_nic: "a".into(), lan_nic: "a".into(), vlan_ids: vec![], lan_untagged: false, wan_mac: None, wan_identity: None, lan_identity: None };
-        let ok = HostTopologySpec { lan_nic: "b".into(), ..base.clone() };
-        PrivOp::ApplyHostTopology { spec: ok.clone() }.validate().expect("ok");
+        let base = HostTopologySpec {
+            wan_nic: "a".into(),
+            lan_nic: "a".into(),
+            vlan_ids: vec![],
+            lan_untagged: false,
+            wan_mac: None,
+            wan_identity: None,
+            lan_identity: None,
+        };
+        let ok = HostTopologySpec {
+            lan_nic: "b".into(),
+            ..base.clone()
+        };
+        PrivOp::ApplyHostTopology { spec: ok.clone() }
+            .validate()
+            .expect("ok");
         let wan = nic("0000:01:00.0", "02:00:00:00:00:11", "a");
-        PrivOp::ApplyHostTopology { spec: HostTopologySpec { wan_identity: Some(wan.clone()), ..ok.clone() } }.validate().expect("identity");
+        PrivOp::ApplyHostTopology {
+            spec: HostTopologySpec {
+                wan_identity: Some(wan.clone()),
+                ..ok.clone()
+            },
+        }
+        .validate()
+        .expect("identity");
         for bad in [
             nic("0000:01:00", "02:00:00:00:00:11", "a"),
             nic("0000:01:00.0", "01:00:5e:00:00:01", "a"),
             nic("0000:01:00.0", "02:00:00:00:00:11", "a/b"),
         ] {
-            assert!(PrivOp::ApplyHostTopology { spec: HostTopologySpec { wan_identity: Some(bad.clone()), ..ok.clone() } }.validate().is_err(), "{bad:?}");
-            assert!(PrivOp::ApplyHostTopology { spec: HostTopologySpec { lan_identity: Some(bad), ..ok.clone() } }.validate().is_err());
+            assert!(
+                PrivOp::ApplyHostTopology {
+                    spec: HostTopologySpec {
+                        wan_identity: Some(bad.clone()),
+                        ..ok.clone()
+                    }
+                }
+                .validate()
+                .is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                PrivOp::ApplyHostTopology {
+                    spec: HostTopologySpec {
+                        lan_identity: Some(bad),
+                        ..ok.clone()
+                    }
+                }
+                .validate()
+                .is_err()
+            );
         }
         // The same physical device cannot be both roles.
-        let same = HostTopologySpec { wan_identity: Some(wan.clone()), lan_identity: Some(nic("0000:01:00.0", "02:00:00:00:00:12", "b")), ..ok.clone() };
-        assert!(PrivOp::ApplyHostTopology { spec: same }.validate().is_err());
-        assert!(PrivOp::ApplyHostTopology { spec: base.clone() }.validate().is_err());
-        let s = HostTopologySpec { lan_nic: "b".into(), vlan_ids: vec![0], ..base.clone() };
-        assert!(PrivOp::ApplyHostTopology { spec: s }.validate().is_err());
-        let s = HostTopologySpec { lan_nic: "b".into(), wan_mac: Some(MacAddr::default()), ..base.clone() };
-        assert!(PrivOp::ApplyHostTopology { spec: s }.validate().is_err());
-        let s = HostTopologySpec { wan_nic: "lo".into(), lan_nic: "b".into(), ..base };
-        assert!(PrivOp::ApplyHostTopology { spec: s }.validate().is_err());
-        assert_eq!(PrivOp::UninstallService { keep_data: false }.validate(), Err(PrivArgError::KeepDataRequired));
-        let vm = |kind, id: &str, uri: Option<&str>, owner: Option<&str>| PrivOp::ShutdownForeignVm {
-            kind,
-            id: id.into(),
-            uri: uri.map(str::to_owned),
-            owner: owner.map(str::to_owned),
-            project: None,
+        let same = HostTopologySpec {
+            wan_identity: Some(wan.clone()),
+            lan_identity: Some(nic("0000:01:00.0", "02:00:00:00:00:12", "b")),
+            ..ok.clone()
         };
-        let in_project = |kind, project: &str| PrivOp::ShutdownForeignVm { kind, id: "vm1".into(), uri: None, owner: None, project: Some(project.into()) };
-        in_project(ForeignVmKind::Incus, "default").validate().expect("incus project");
-        in_project(ForeignVmKind::Lxd, "lab-2").validate().expect("lxd project");
+        assert!(PrivOp::ApplyHostTopology { spec: same }.validate().is_err());
+        assert!(
+            PrivOp::ApplyHostTopology { spec: base.clone() }
+                .validate()
+                .is_err()
+        );
+        let s = HostTopologySpec {
+            lan_nic: "b".into(),
+            vlan_ids: vec![0],
+            ..base.clone()
+        };
+        assert!(PrivOp::ApplyHostTopology { spec: s }.validate().is_err());
+        let s = HostTopologySpec {
+            lan_nic: "b".into(),
+            wan_mac: Some(MacAddr::default()),
+            ..base.clone()
+        };
+        assert!(PrivOp::ApplyHostTopology { spec: s }.validate().is_err());
+        let s = HostTopologySpec {
+            wan_nic: "lo".into(),
+            lan_nic: "b".into(),
+            ..base
+        };
+        assert!(PrivOp::ApplyHostTopology { spec: s }.validate().is_err());
+        assert_eq!(
+            PrivOp::UninstallService { keep_data: false }.validate(),
+            Err(PrivArgError::KeepDataRequired)
+        );
+        let vm =
+            |kind, id: &str, uri: Option<&str>, owner: Option<&str>| PrivOp::ShutdownForeignVm {
+                kind,
+                id: id.into(),
+                uri: uri.map(str::to_owned),
+                owner: owner.map(str::to_owned),
+                project: None,
+            };
+        let in_project = |kind, project: &str| PrivOp::ShutdownForeignVm {
+            kind,
+            id: "vm1".into(),
+            uri: None,
+            owner: None,
+            project: Some(project.into()),
+        };
+        in_project(ForeignVmKind::Incus, "default")
+            .validate()
+            .expect("incus project");
+        in_project(ForeignVmKind::Lxd, "lab-2")
+            .validate()
+            .expect("lxd project");
         for bad in ["", "-x", "a b", "a/b", "a..b", &"p".repeat(64)] {
-            assert!(in_project(ForeignVmKind::Incus, bad).validate().is_err(), "{bad:?}");
+            assert!(
+                in_project(ForeignVmKind::Incus, bad).validate().is_err(),
+                "{bad:?}"
+            );
         }
-        assert!(in_project(ForeignVmKind::Multipass, "default").validate().is_err(), "multipass has no projects");
-        vm(ForeignVmKind::Incus, "win11", None, None).validate().expect("incus");
-        assert!(vm(ForeignVmKind::Incus, "--force", None, None).validate().is_err());
-        assert!(vm(ForeignVmKind::Libvirt, "x", None, None).validate().is_err());
-        assert!(vm(ForeignVmKind::Libvirt, "x", Some("qemu+ssh://h/system"), None).validate().is_err());
-        assert!(vm(ForeignVmKind::Virtualbox, "x", Some("qemu:///system"), None).validate().is_err());
-        assert!(vm(ForeignVmKind::Virtualbox, "", None, None).validate().is_err());
-        assert!(vm(ForeignVmKind::Lxd, "x", None, Some("../root")).validate().is_err());
-        vm(ForeignVmKind::Multipass, "primary", None, None).validate().expect("ok");
-        vm(ForeignVmKind::Vmware, "/home/a/vm.vmx", None, Some("a")).validate().expect("ok");
-        vm(ForeignVmKind::Vmware, "/home/a/Windows 11/Windows 11.vmx", None, Some("a")).validate().expect("spaces in vmx path");
-        vm(ForeignVmKind::Libvirt, "6f1c2a6e-1b7e-4d1a-9a55-6b1a2f3c4d5e", Some("qemu:///system"), None).validate().expect("uuid");
+        assert!(
+            in_project(ForeignVmKind::Multipass, "default")
+                .validate()
+                .is_err(),
+            "multipass has no projects"
+        );
+        vm(ForeignVmKind::Incus, "win11", None, None)
+            .validate()
+            .expect("incus");
+        assert!(
+            vm(ForeignVmKind::Incus, "--force", None, None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            vm(ForeignVmKind::Libvirt, "x", None, None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            vm(
+                ForeignVmKind::Libvirt,
+                "x",
+                Some("qemu+ssh://h/system"),
+                None
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            vm(ForeignVmKind::Virtualbox, "x", Some("qemu:///system"), None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            vm(ForeignVmKind::Virtualbox, "", None, None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            vm(ForeignVmKind::Lxd, "x", None, Some("../root"))
+                .validate()
+                .is_err()
+        );
+        vm(ForeignVmKind::Multipass, "primary", None, None)
+            .validate()
+            .expect("ok");
+        vm(ForeignVmKind::Vmware, "/home/a/vm.vmx", None, Some("a"))
+            .validate()
+            .expect("ok");
+        vm(
+            ForeignVmKind::Vmware,
+            "/home/a/Windows 11/Windows 11.vmx",
+            None,
+            Some("a"),
+        )
+        .validate()
+        .expect("spaces in vmx path");
+        vm(
+            ForeignVmKind::Libvirt,
+            "6f1c2a6e-1b7e-4d1a-9a55-6b1a2f3c4d5e",
+            Some("qemu:///system"),
+            None,
+        )
+        .validate()
+        .expect("uuid");
         // Option and argument injection (VM-002: never --force, never delete).
-        for kind in [ForeignVmKind::Libvirt, ForeignVmKind::Virtualbox, ForeignVmKind::Lxd, ForeignVmKind::Multipass] {
+        for kind in [
+            ForeignVmKind::Libvirt,
+            ForeignVmKind::Virtualbox,
+            ForeignVmKind::Lxd,
+            ForeignVmKind::Multipass,
+        ] {
             let uri = (kind == ForeignVmKind::Libvirt).then_some("qemu:///system");
-            for bad in ["--force", "-f", "vm --force", "a b", "x\ty", "", &"a".repeat(129)] {
-                assert!(vm(kind, bad, uri, None).validate().is_err(), "{kind:?} {bad:?}");
+            for bad in [
+                "--force",
+                "-f",
+                "vm --force",
+                "a b",
+                "x\ty",
+                "",
+                &"a".repeat(129),
+            ] {
+                assert!(
+                    vm(kind, bad, uri, None).validate().is_err(),
+                    "{kind:?} {bad:?}"
+                );
             }
         }
-        for bad in ["vm.vmx", "-x.vmx", "/a/../b.vmx", "/a/./b.vmx", "/a//b.vmx", "/a/b.vmdk", "/a/b\n.vmx"] {
-            assert!(validate_foreign_vm_id(ForeignVmKind::Vmware, bad).is_err(), "{bad:?}");
+        for bad in [
+            "vm.vmx",
+            "-x.vmx",
+            "/a/../b.vmx",
+            "/a/./b.vmx",
+            "/a//b.vmx",
+            "/a/b.vmdk",
+            "/a/b\n.vmx",
+        ] {
+            assert!(
+                validate_foreign_vm_id(ForeignVmKind::Vmware, bad).is_err(),
+                "{bad:?}"
+            );
         }
         for bad in ["Root", "-u", "a b", "../x"] {
-            assert!(vm(ForeignVmKind::Lxd, "x", None, Some(bad)).validate().is_err(), "{bad:?}");
+            assert!(
+                vm(ForeignVmKind::Lxd, "x", None, Some(bad))
+                    .validate()
+                    .is_err(),
+                "{bad:?}"
+            );
         }
-        assert!(PrivOp::SetSysctl { key: "kernel.x".into(), value: "1".into() }.validate().is_err());
-        assert!(PrivOp::ServiceControl { unit: "ssh".into(), action: ServiceAction::Disable }.validate().is_err());
-        assert!(PrivOp::SetLinkState { iface: "lo".into(), up: false }.validate().is_err());
-        assert!(PrivOp::RestoreHostNetwork { capture_id: "../x".into() }.validate().is_err());
-        assert!(PrivOp::FallbackActivate { profile_id: "a/b".into() }.validate().is_err());
-        assert!(PrivOp::InstallRelease { release_id: "".into() }.validate().is_err());
-        assert!(PrivOp::CreateRuntimeRoot { path: "/etc/x".into() }.validate().is_err());
-        assert!(PrivOp::NftApply { table: "filter".into(), ruleset: "table inet filter {}".into() }.validate().is_err());
+        assert!(
+            PrivOp::SetSysctl {
+                key: "kernel.x".into(),
+                value: "1".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PrivOp::ServiceControl {
+                unit: "ssh".into(),
+                action: ServiceAction::Disable
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PrivOp::SetLinkState {
+                iface: "lo".into(),
+                up: false
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PrivOp::RestoreHostNetwork {
+                capture_id: "../x".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PrivOp::FallbackActivate {
+                profile_id: "a/b".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PrivOp::InstallRelease {
+                release_id: "".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PrivOp::CreateRuntimeRoot {
+                path: "/etc/x".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PrivOp::NftApply {
+                table: "filter".into(),
+                ruleset: "table inet filter {}".into()
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
     fn canonical_json_sorts_keys() {
         let v = serde_json::json!({"b": 1, "a": {"d": [3, {"z": 1, "y": "é\""}], "c": null}});
-        assert_eq!(canonical_json(&v).expect("c"), r#"{"a":{"c":null,"d":[3,{"y":"é\"","z":1}]},"b":1}"#);
+        assert_eq!(
+            canonical_json(&v).expect("c"),
+            r#"{"a":{"c":null,"d":[3,{"y":"é\"","z":1}]},"b":1}"#
+        );
         let h = op_hash(&PrivOp::CaptureHostNetwork).expect("h");
         assert_eq!(h.len(), 64);
         assert_eq!(h, op_hash(&PrivOp::CaptureHostNetwork).expect("h"));
@@ -2309,28 +2947,52 @@ mod tests {
     #[test]
     fn token_sign_verify_expiry_and_tamper() {
         let k = key();
-        let op = PrivOp::SetSysctl { key: "net.ipv4.ip_forward".into(), value: "1".into() };
+        let op = PrivOp::SetSysctl {
+            key: "net.ipv4.ip_forward".into(),
+            value: "1".into(),
+        };
         let now = UtcTimestamp(1_000_000);
         let t = ApprovalToken::issue_op(&k, &op, now).expect("issue");
         assert_eq!(t.expires_at, now.plus_millis(APPROVAL_TTL_MS));
         assert_eq!(t.purpose, ApprovalPurpose::PrivOp);
         assert!(is_lower_hex(&t.nonce, 32));
-        assert_ne!(t.nonce, ApprovalToken::issue_op(&k, &op, now).expect("issue").nonce, "fresh nonce");
+        assert_ne!(
+            t.nonce,
+            ApprovalToken::issue_op(&k, &op, now).expect("issue").nonce,
+            "fresh nonce"
+        );
         t.verify_op(&k, &op, now).expect("valid");
-        t.verify_op(&k, &op, now.plus_millis(APPROVAL_TTL_MS - 1)).expect("valid until expiry");
-        assert_eq!(t.verify_op(&k, &op, now.plus_millis(APPROVAL_TTL_MS)), Err(TokenError::Expired));
+        t.verify_op(&k, &op, now.plus_millis(APPROVAL_TTL_MS - 1))
+            .expect("valid until expiry");
+        assert_eq!(
+            t.verify_op(&k, &op, now.plus_millis(APPROVAL_TTL_MS)),
+            Err(TokenError::Expired)
+        );
         // Domain separation: same subject, different purpose.
-        assert_eq!(t.verify(&k, ApprovalPurpose::ConfigPlan, &op, now), Err(TokenError::WrongPurpose));
+        assert_eq!(
+            t.verify(&k, ApprovalPurpose::ConfigPlan, &op, now),
+            Err(TokenError::WrongPurpose)
+        );
         let plan = ApprovalToken::issue(&k, ApprovalPurpose::ConfigPlan, &op, now).expect("plan");
         assert_eq!(plan.verify_op(&k, &op, now), Err(TokenError::WrongPurpose));
         let mut x = plan.clone();
         x.purpose = ApprovalPurpose::PrivOp;
-        assert_eq!(x.verify_op(&k, &op, now), Err(TokenError::BadMac), "purpose is under the MAC");
+        assert_eq!(
+            x.verify_op(&k, &op, now),
+            Err(TokenError::BadMac),
+            "purpose is under the MAC"
+        );
         for p in [ApprovalPurpose::ProtectedExport, ApprovalPurpose::Other] {
-            ApprovalToken::issue(&k, p, &op, now).expect("issue").verify(&k, p, &op, now).expect("valid");
+            ApprovalToken::issue(&k, p, &op, now)
+                .expect("issue")
+                .verify(&k, p, &op, now)
+                .expect("valid");
         }
         // Different operation.
-        let other = PrivOp::SetSysctl { key: "net.ipv4.ip_forward".into(), value: "0".into() };
+        let other = PrivOp::SetSysctl {
+            key: "net.ipv4.ip_forward".into(),
+            value: "0".into(),
+        };
         assert_eq!(t.verify_op(&k, &other, now), Err(TokenError::HashMismatch));
         // Different key.
         let k2 = ApprovalKey::new(vec![8u8; 32]).expect("key");
@@ -2344,7 +3006,11 @@ mod tests {
         assert_eq!(x.verify_op(&k, &other, now), Err(TokenError::BadMac));
         let mut x = t.clone();
         x.nonce = "0".repeat(32);
-        assert_eq!(x.verify_op(&k, &op, now), Err(TokenError::BadMac), "nonce is under the MAC");
+        assert_eq!(
+            x.verify_op(&k, &op, now),
+            Err(TokenError::BadMac),
+            "nonce is under the MAC"
+        );
         let mut x = t.clone();
         x.mac = "zz".into();
         assert_eq!(x.verify_op(&k, &op, now), Err(TokenError::Malformed));
@@ -2355,17 +3021,38 @@ mod tests {
         x.nonce = "XYZ".into();
         assert_eq!(x.verify_op(&k, &op, now), Err(TokenError::Malformed));
         // Too long-lived even if correctly signed.
-        let long = ApprovalToken::sign_hash(&k, ApprovalPurpose::PrivOp, &op_hash(&op).expect("h"), &new_nonce(), now.plus_millis(APPROVAL_TTL_MS * 3)).expect("sign");
+        let long = ApprovalToken::sign_hash(
+            &k,
+            ApprovalPurpose::PrivOp,
+            &op_hash(&op).expect("h"),
+            &new_nonce(),
+            now.plus_millis(APPROVAL_TTL_MS * 3),
+        )
+        .expect("sign");
         assert_eq!(long.verify_op(&k, &op, now), Err(TokenError::TooLongLived));
         // Key length.
-        assert_eq!(ApprovalKey::new(vec![1; 31]).err(), Some(TokenError::KeyTooShort));
+        assert_eq!(
+            ApprovalKey::new(vec![1; 31]).err(),
+            Some(TokenError::KeyTooShort)
+        );
         assert_eq!(format!("{k:?}"), "ApprovalKey(***)");
         let json = serde_json::to_string(&t).expect("ser");
         assert_eq!(serde_json::from_str::<ApprovalToken>(&json).expect("de"), t);
     }
 
-    fn admit(req: &PrivRequest, k: &ApprovalKey, now: UtcTimestamp, up: &[String], st: &mut AdmissionState) -> Result<(), PrivErrorCode> {
-        let mut ctx = AdmissionContext { key: k, now, upgradable: up, state: st };
+    fn admit(
+        req: &PrivRequest,
+        k: &ApprovalKey,
+        now: UtcTimestamp,
+        up: &[String],
+        st: &mut AdmissionState,
+    ) -> Result<(), PrivErrorCode> {
+        let mut ctx = AdmissionContext {
+            key: k,
+            now,
+            upgradable: up,
+            state: st,
+        };
         req.authorize(&mut ctx).map_err(|e| e.0)
     }
 
@@ -2374,22 +3061,63 @@ mod tests {
         let k = key();
         let now = UtcTimestamp(10_000);
         let mut st = AdmissionState::default();
-        let op = PrivOp::CreateRuntimeRoot { path: "/srv/vop".into() };
+        let op = PrivOp::CreateRuntimeRoot {
+            path: "/srv/vop".into(),
+        };
         let r = PrivRequest::new(op.clone(), None);
-        assert_eq!(admit(&r, &k, now, &[], &mut st), Err(PrivErrorCode::ApprovalInvalid));
+        assert_eq!(
+            admit(&r, &k, now, &[], &mut st),
+            Err(PrivErrorCode::ApprovalInvalid)
+        );
         let t = ApprovalToken::issue_op(&k, &op, now).expect("t");
         let r = PrivRequest::new(op, Some(t.clone()));
         admit(&r, &k, now, &[], &mut st).expect("ok");
         // Single use: the same token is refused the second time.
-        assert_eq!(admit(&r, &k, now, &[], &mut st), Err(PrivErrorCode::ApprovalInvalid));
+        assert_eq!(
+            admit(&r, &k, now, &[], &mut st),
+            Err(PrivErrorCode::ApprovalInvalid)
+        );
         assert_eq!(st.replay.len(), 1);
-        let r = PrivRequest::new(PrivOp::CreateRuntimeRoot { path: "/srv/other".into() }, Some(t));
-        assert_eq!(admit(&r, &k, now, &[], &mut st), Err(PrivErrorCode::ApprovalInvalid));
+        let r = PrivRequest::new(
+            PrivOp::CreateRuntimeRoot {
+                path: "/srv/other".into(),
+            },
+            Some(t),
+        );
+        assert_eq!(
+            admit(&r, &k, now, &[], &mut st),
+            Err(PrivErrorCode::ApprovalInvalid)
+        );
         let r = PrivRequest::new(PrivOp::CreateRuntimeRoot { path: "rel".into() }, None);
-        assert_eq!(admit(&r, &k, now, &[], &mut st), Err(PrivErrorCode::InvalidArgument));
-        admit(&PrivRequest::new(PrivOp::CaptureHostNetwork, None), &k, now, &[], &mut st).expect("no approval");
-        let bad = ApprovalToken { purpose: ApprovalPurpose::PrivOp, op_hash: "0".repeat(64), nonce: "0".repeat(32), expires_at: now, mac: "00".into() };
-        assert_eq!(admit(&PrivRequest::new(PrivOp::CaptureHostNetwork, Some(bad)), &k, now, &[], &mut st), Err(PrivErrorCode::ApprovalInvalid));
+        assert_eq!(
+            admit(&r, &k, now, &[], &mut st),
+            Err(PrivErrorCode::InvalidArgument)
+        );
+        admit(
+            &PrivRequest::new(PrivOp::CaptureHostNetwork, None),
+            &k,
+            now,
+            &[],
+            &mut st,
+        )
+        .expect("no approval");
+        let bad = ApprovalToken {
+            purpose: ApprovalPurpose::PrivOp,
+            op_hash: "0".repeat(64),
+            nonce: "0".repeat(32),
+            expires_at: now,
+            mac: "00".into(),
+        };
+        assert_eq!(
+            admit(
+                &PrivRequest::new(PrivOp::CaptureHostNetwork, Some(bad)),
+                &k,
+                now,
+                &[],
+                &mut st
+            ),
+            Err(PrivErrorCode::ApprovalInvalid)
+        );
     }
 
     #[test]
@@ -2397,14 +3125,22 @@ mod tests {
         let k = key();
         let now = UtcTimestamp(10_000);
         let mut st = AdmissionState::default();
-        let install = |names: &[&str]| PrivOp::InstallPackages { names: names.iter().map(|n| (*n).to_owned()).collect() };
+        let install = |names: &[&str]| PrivOp::InstallPackages {
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+        };
         // Syntactically valid and approved, but not allowlisted.
         let op = install(&["openssh-server"]);
         op.validate().expect("syntax ok");
         let t = ApprovalToken::issue_op(&k, &op, now).expect("t");
         let r = PrivRequest::new(op, Some(t));
-        assert_eq!(admit(&r, &k, now, &[], &mut st), Err(PrivErrorCode::InvalidArgument));
-        assert!(st.replay.is_empty(), "a refused request does not consume the token");
+        assert_eq!(
+            admit(&r, &k, now, &[], &mut st),
+            Err(PrivErrorCode::InvalidArgument)
+        );
+        assert!(
+            st.replay.is_empty(),
+            "a refused request does not consume the token"
+        );
         // Allowed once apt reports it upgradable.
         admit(&r, &k, now, &["openssh-server".to_owned()], &mut st).expect("upgradable");
         // Prerequisites are always allowed; one bad name refuses the batch.
@@ -2413,8 +3149,20 @@ mod tests {
         admit(&PrivRequest::new(op, Some(t)), &k, now, &[], &mut st).expect("prereqs");
         let op = install(&["ovmf", "nmap"]);
         let t = ApprovalToken::issue_op(&k, &op, now).expect("t");
-        assert_eq!(admit(&PrivRequest::new(op.clone(), Some(t)), &k, now, &[], &mut st), Err(PrivErrorCode::InvalidArgument));
-        assert_eq!(op.validate_admission(&[]), Err(PrivArgError::PackageNotAllowed("nmap".into())));
+        assert_eq!(
+            admit(
+                &PrivRequest::new(op.clone(), Some(t)),
+                &k,
+                now,
+                &[],
+                &mut st
+            ),
+            Err(PrivErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            op.validate_admission(&[]),
+            Err(PrivArgError::PackageNotAllowed("nmap".into()))
+        );
     }
 
     #[test]
@@ -2422,25 +3170,94 @@ mod tests {
         let k = key();
         let now = UtcTimestamp(10_000);
         let mut st = AdmissionState::default();
-        let act = PrivOp::FallbackActivate { profile_id: "r12".into() };
+        let act = PrivOp::FallbackActivate {
+            profile_id: "r12".into(),
+        };
         // No grant: any controller-uid process could otherwise open the fallback.
-        assert_eq!(admit(&PrivRequest::new(act.clone(), None), &k, now, &[], &mut st), Err(PrivErrorCode::ApprovalInvalid));
-        assert_eq!(admit(&PrivRequest::new(PrivOp::FallbackDeactivate, None), &k, now, &[], &mut st), Err(PrivErrorCode::ApprovalInvalid));
+        assert_eq!(
+            admit(&PrivRequest::new(act.clone(), None), &k, now, &[], &mut st),
+            Err(PrivErrorCode::ApprovalInvalid)
+        );
+        assert_eq!(
+            admit(
+                &PrivRequest::new(PrivOp::FallbackDeactivate, None),
+                &k,
+                now,
+                &[],
+                &mut st
+            ),
+            Err(PrivErrorCode::ApprovalInvalid)
+        );
         let g12 = PolicyGrant::issue(&k, 12, now).expect("grant");
-        admit(&PrivRequest::new(act.clone(), None).with_policy_grant(g12.clone()), &k, now, &[], &mut st).expect("granted");
+        admit(
+            &PrivRequest::new(act.clone(), None).with_policy_grant(g12.clone()),
+            &k,
+            now,
+            &[],
+            &mut st,
+        )
+        .expect("granted");
         assert_eq!(st.policy_floor, 12);
         // Long after issue (no 5-minute expiry) the grant still works.
-        admit(&PrivRequest::new(PrivOp::FallbackDeactivate, None).with_policy_grant(g12.clone()), &k, UtcTimestamp(1_000_000_000), &[], &mut st).expect("standing");
+        admit(
+            &PrivRequest::new(PrivOp::FallbackDeactivate, None).with_policy_grant(g12.clone()),
+            &k,
+            UtcTimestamp(1_000_000_000),
+            &[],
+            &mut st,
+        )
+        .expect("standing");
         // Forged and superseded grants are refused.
-        let forged = PolicyGrant { revision: 99, ..g12.clone() };
-        assert_eq!(admit(&PrivRequest::new(act.clone(), None).with_policy_grant(forged), &k, now, &[], &mut st), Err(PrivErrorCode::ApprovalInvalid));
+        let forged = PolicyGrant {
+            revision: 99,
+            ..g12.clone()
+        };
+        assert_eq!(
+            admit(
+                &PrivRequest::new(act.clone(), None).with_policy_grant(forged),
+                &k,
+                now,
+                &[],
+                &mut st
+            ),
+            Err(PrivErrorCode::ApprovalInvalid)
+        );
         let other_key = ApprovalKey::new(vec![9u8; 32]).expect("key");
         let foreign = PolicyGrant::issue(&other_key, 20, now).expect("grant");
-        assert_eq!(admit(&PrivRequest::new(act.clone(), None).with_policy_grant(foreign), &k, now, &[], &mut st), Err(PrivErrorCode::ApprovalInvalid));
+        assert_eq!(
+            admit(
+                &PrivRequest::new(act.clone(), None).with_policy_grant(foreign),
+                &k,
+                now,
+                &[],
+                &mut st
+            ),
+            Err(PrivErrorCode::ApprovalInvalid)
+        );
         let g15 = PolicyGrant::issue(&k, 15, now).expect("grant");
-        admit(&PrivRequest::new(act.clone(), None).with_policy_grant(g15), &k, now, &[], &mut st).expect("newer");
-        assert_eq!(admit(&PrivRequest::new(act, None).with_policy_grant(g12), &k, now, &[], &mut st), Err(PrivErrorCode::ApprovalInvalid));
-        let bad_mac = PolicyGrant { revision: 15, issued_at: now, mac: "zz".into() };
+        admit(
+            &PrivRequest::new(act.clone(), None).with_policy_grant(g15),
+            &k,
+            now,
+            &[],
+            &mut st,
+        )
+        .expect("newer");
+        assert_eq!(
+            admit(
+                &PrivRequest::new(act, None).with_policy_grant(g12),
+                &k,
+                now,
+                &[],
+                &mut st
+            ),
+            Err(PrivErrorCode::ApprovalInvalid)
+        );
+        let bad_mac = PolicyGrant {
+            revision: 15,
+            issued_at: now,
+            mac: "zz".into(),
+        };
         assert_eq!(bad_mac.verify(&k), Err(TokenError::Malformed));
     }
 
@@ -2460,7 +3277,8 @@ mod tests {
         assert_eq!(g.len(), 1);
         let mut full = ReplayGuard::new();
         for i in 0..MAX_REPLAY_ENTRIES {
-            full.seen.insert(format!("{i:032x}"), UtcTimestamp(i64::MAX));
+            full.seen
+                .insert(format!("{i:032x}"), UtcTimestamp(i64::MAX));
         }
         assert_eq!(full.record(&t2, later), Err(TokenError::ReplayCacheFull));
     }
@@ -2469,14 +3287,30 @@ mod tests {
     fn framing_round_trip_and_errors() {
         let req = PrivRequest::new(PrivOp::ReadJournal { since: None }, None);
         let frame = encode_frame(&req).expect("enc");
-        let (back, used): (PrivRequest, usize) = decode_frame(&frame).expect("dec").expect("complete");
+        let (back, used): (PrivRequest, usize) =
+            decode_frame(&frame).expect("dec").expect("complete");
         assert_eq!(back, req);
         assert_eq!(used, frame.len());
-        assert_eq!(decode_frame::<PrivRequest>(&frame[..3]).expect("partial"), None);
-        assert_eq!(decode_frame::<PrivRequest>(&frame[..frame.len() - 1]).expect("partial"), None);
-        assert_eq!(decode_frame::<PrivRequest>(&[0, 0, 0, 0]).err(), Some(FrameError::Empty));
-        assert!(matches!(decode_frame::<PrivRequest>(&[0xff, 0xff, 0xff, 0xff]), Err(FrameError::TooLarge(_))));
-        assert!(matches!(decode_frame::<PrivRequest>(&[0, 0, 0, 1, b'x']), Err(FrameError::Json(_))));
+        assert_eq!(
+            decode_frame::<PrivRequest>(&frame[..3]).expect("partial"),
+            None
+        );
+        assert_eq!(
+            decode_frame::<PrivRequest>(&frame[..frame.len() - 1]).expect("partial"),
+            None
+        );
+        assert_eq!(
+            decode_frame::<PrivRequest>(&[0, 0, 0, 0]).err(),
+            Some(FrameError::Empty)
+        );
+        assert!(matches!(
+            decode_frame::<PrivRequest>(&[0xff, 0xff, 0xff, 0xff]),
+            Err(FrameError::TooLarge(_))
+        ));
+        assert!(matches!(
+            decode_frame::<PrivRequest>(&[0, 0, 0, 1, b'x']),
+            Err(FrameError::Json(_))
+        ));
         let huge = "x".repeat(MAX_FRAME_LEN + 1);
         assert!(matches!(encode_frame(&huge), Err(FrameError::TooLarge(_))));
 
@@ -2499,13 +3333,28 @@ mod tests {
         };
         let err = PrivResponse {
             request_id: "x".into(),
-            outcome: PrivOutcome::Err { code: PrivErrorCode::AuthorizationDenied, message: "peer uid 0".into() },
+            outcome: PrivOutcome::Err {
+                code: PrivErrorCode::AuthorizationDenied,
+                message: "peer uid 0".into(),
+            },
         };
         let cap = PrivResponse {
             request_id: "y".into(),
-            outcome: PrivOutcome::Ok { output: PrivOutput::Captured { capture_id: "c".into(), path: "/srv/v/host-capture/c".into() } },
+            outcome: PrivOutcome::Ok {
+                output: PrivOutput::Captured {
+                    capture_id: "c".into(),
+                    path: "/srv/v/host-capture/c".into(),
+                },
+            },
         };
-        let done = PrivResponse { request_id: "z".into(), outcome: PrivOutcome::Ok { output: PrivOutput::Done { message: "ok".into() } } };
+        let done = PrivResponse {
+            request_id: "z".into(),
+            outcome: PrivOutcome::Ok {
+                output: PrivOutput::Done {
+                    message: "ok".into(),
+                },
+            },
+        };
         let mut dec = FrameDecoder::new();
         let mut stream = Vec::new();
         for r in [&resp, &err, &cap, &done] {

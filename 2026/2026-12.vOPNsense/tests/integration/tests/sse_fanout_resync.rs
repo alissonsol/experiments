@@ -24,7 +24,10 @@ fn publish(h: &Itest, n: usize) -> Vec<u64> {
         .map(|_| {
             h.ctx
                 .bus
-                .publish(DomainEvent::Attention(AttentionItem::for_alarm(AlarmId::new(), h.clock.now())))
+                .publish(DomainEvent::Attention(AttentionItem::for_alarm(
+                    AlarmId::new(),
+                    h.clock.now(),
+                )))
         })
         .collect()
 }
@@ -32,7 +35,9 @@ fn publish(h: &Itest, n: usize) -> Vec<u64> {
 async fn ids(sse: &mut Sse, n: usize) -> Vec<u64> {
     let mut out = Vec::with_capacity(n);
     while out.len() < n {
-        let Some(ev) = sse.next(Duration::from_secs(10)).await else { break };
+        let Some(ev) = sse.next(Duration::from_secs(10)).await else {
+            break;
+        };
         if ev.event == "attention" {
             out.push(ev.id.and_then(|i| i.parse().ok()).unwrap_or(0));
         }
@@ -45,7 +50,9 @@ async fn fan_out_filter_and_replay() {
     let h = Itest::new().await.expect("harness");
     let mut a = Sse::open(&h.api_socket, STREAM).await.expect("a");
     let mut b = Sse::open(&h.api_socket, STREAM).await.expect("b");
-    let mut only_state = Sse::open(&h.api_socket, &format!("{STREAM}?kind=state")).await.expect("filtered");
+    let mut only_state = Sse::open(&h.api_socket, &format!("{STREAM}?kind=state"))
+        .await
+        .expect("filtered");
     assert_eq!((a.status, b.status, only_state.status), (200, 200, 200));
     // The streams are registered once the handler ran; give it a moment.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -59,14 +66,23 @@ async fn fan_out_filter_and_replay() {
         vop_domain::security::Component::Controller,
         "state change for the filtered stream",
     );
-    let first = only_state.next(Duration::from_secs(10)).await.expect("filtered event");
+    let first = only_state
+        .next(Duration::from_secs(10))
+        .await
+        .expect("filtered event");
     assert_ne!(first.event, "attention", "{first:?}");
 
     // A reconnecting client resumes from its last id.
     drop(b);
     let resume_from = sent[249];
-    let mut c = Sse::open(&h.api_socket, &format!("{STREAM}?since={resume_from}")).await.expect("resume");
-    assert_eq!(ids(&mut c, 250).await, sent[250..].to_vec(), "replay after reconnect");
+    let mut c = Sse::open(&h.api_socket, &format!("{STREAM}?since={resume_from}"))
+        .await
+        .expect("resume");
+    assert_eq!(
+        ids(&mut c, 250).await,
+        sent[250..].to_vec(),
+        "replay after reconnect"
+    );
     let more = publish(&h, 3);
     assert_eq!(ids(&mut c, 3).await, more, "live after replay");
     assert_eq!(ids(&mut a, 3).await, more);
@@ -113,10 +129,18 @@ async fn lagging_subscriber_gets_resync_then_live_events() {
     }
     let resync = resync.expect("resync frame");
     let notice = resync.json();
-    assert!(notice["reason"].as_str().is_some_and(|r| r.contains("lagged")), "{notice}");
+    assert!(
+        notice["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("lagged")),
+        "{notice}"
+    );
     let skipped = notice["skipped"].as_u64().expect("skipped count");
     assert!(skipped > 0, "{notice}");
-    assert!(before < total, "the slow client did not receive everything ({before})");
+    assert!(
+        before < total,
+        "the slow client did not receive everything ({before})"
+    );
     assert!(
         before as u64 + skipped <= total as u64,
         "delivered {before} + skipped {skipped} > published {total}"
@@ -134,5 +158,7 @@ async fn lagging_subscriber_gets_resync_then_live_events() {
     // The reading subscriber was not affected by the slow one.
     assert!(fast_seen + fast_resyncs > 0);
     assert_eq!(ids(&mut fast, 1).await.last().copied(), Some(marker));
-    eprintln!("fast: {fast_seen} events, {fast_resyncs} resyncs; slow: {before} before resync, {skipped} skipped");
+    eprintln!(
+        "fast: {fast_seen} events, {fast_resyncs} resyncs; slow: {before} before resync, {skipped} skipped"
+    );
 }

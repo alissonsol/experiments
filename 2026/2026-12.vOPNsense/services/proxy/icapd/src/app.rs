@@ -92,10 +92,20 @@ pub async fn start(cfg: IcapdConfig, adapters: Adapters) -> Result<Running, AppE
     }
     let paths = cfg.paths.clone();
     let verdicts = Arc::new(VerdictStore::open(&paths.verdicts_db)?);
-    let quarantine = Arc::new(QuarantineStore::open(&paths.quarantine_dir, cfg.limits.quarantine_quota)?);
+    let quarantine = Arc::new(QuarantineStore::open(
+        &paths.quarantine_dir,
+        cfg.limits.quarantine_quota,
+    )?);
     let events: Arc<dyn EventSink> = match adapters.events {
         Some(e) => e,
-        None => Arc::new(EventLog::open(&paths.events_log, cfg.telemetry.max_bytes, cfg.telemetry.keep).map_err(io("event log"))?),
+        None => Arc::new(
+            EventLog::open(
+                &paths.events_log,
+                cfg.telemetry.max_bytes,
+                cfg.telemetry.keep,
+            )
+            .map_err(io("event log"))?,
+        ),
     };
     let flows = Arc::new(FlowTable::new());
     let limits = cfg.server_limits();
@@ -113,7 +123,9 @@ pub async fn start(cfg: IcapdConfig, adapters: Adapters) -> Result<Running, AppE
         clock: adapters.clock,
     }));
 
-    let listener = TcpListener::bind(listen).await.map_err(io("icap listener"))?;
+    let listener = TcpListener::bind(listen)
+        .await
+        .map_err(io("icap listener"))?;
     let icap_addr = listener.local_addr().map_err(io("icap listener"))?;
     if let Some(dir) = paths.eve_socket.parent() {
         std::fs::create_dir_all(dir).map_err(io("eve socket directory"))?;
@@ -131,7 +143,11 @@ pub async fn start(cfg: IcapdConfig, adapters: Adapters) -> Result<Running, AppE
         }
     }));
     let e2 = engine.clone();
-    tasks.push(tokio::spawn(serve_eve(eve, flows.clone(), Arc::new(move |a: crate::eve::EveAlert| e2.report_unmatched_alert(&a)))));
+    tasks.push(tokio::spawn(serve_eve(
+        eve,
+        flows.clone(),
+        Arc::new(move |a: crate::eve::EveAlert| e2.report_unmatched_alert(&a)),
+    )));
     let backend: Arc<dyn ControlBackend> = engine.clone();
     tasks.push(tokio::spawn(serve_control(control, backend)));
     let e3 = engine.clone();
@@ -147,5 +163,11 @@ pub async fn start(cfg: IcapdConfig, adapters: Adapters) -> Result<Running, AppE
         }
     }));
     tracing::info!(%icap_addr, mode = ?engine.config().mode, "vop-icapd started");
-    Ok(Running { icap_addr, engine, flows, shutdown: tx, tasks })
+    Ok(Running {
+        icap_addr,
+        engine,
+        flows,
+        shutdown: tx,
+        tasks,
+    })
 }

@@ -10,7 +10,9 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use vop_domain::UtcTimestamp;
-use vop_domain::versions::{Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus};
+use vop_domain::versions::{
+    Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus,
+};
 
 use super::Finding;
 use crate::error::{MaintenanceError, MaintenanceResult};
@@ -19,7 +21,8 @@ static SA_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"FreeBSD-SA-(\d{2}):(\d{2})\.([A-Za-z0-9_-]+)").ok());
 static DATE_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"\b(\d{4}-\d{2}-\d{2})\b").ok());
 static ROW_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"(?i)<tr[\s>]").ok());
-static REL_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"(\d+\.\d+)-RELEASE(?:-p(\d+))?").ok());
+static REL_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"(\d+\.\d+)-RELEASE(?:-p(\d+))?").ok());
 static CVE_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"CVE-\d{4}-\d{4,7}").ok());
 
 /// An entry of the advisory index.
@@ -54,9 +57,14 @@ pub fn parse_sa_list(html: &str) -> MaintenanceResult<Vec<SaListEntry>> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for chunk in chunks {
-        let date = date_re.captures(chunk).and_then(|c| c.get(1)).map(|d| d.as_str().to_owned());
+        let date = date_re
+            .captures(chunk)
+            .and_then(|c| c.get(1))
+            .map(|d| d.as_str().to_owned());
         for c in sa.captures_iter(chunk) {
-            let (Some(y), Some(n), Some(t)) = (c.get(1), c.get(2), c.get(3)) else { continue };
+            let (Some(y), Some(n), Some(t)) = (c.get(1), c.get(2), c.get(3)) else {
+                continue;
+            };
             // `FreeBSD-SA-26:12.openssl.asc`: the regex stops at the dot.
             let id = format!("FreeBSD-SA-{}:{}.{}", y.as_str(), n.as_str(), t.as_str());
             if seen.insert(id.clone()) {
@@ -121,7 +129,11 @@ pub fn parse_sa_asc(text: &str) -> MaintenanceResult<SaDetail> {
     let id = text
         .lines()
         .map(str::trim)
-        .find_map(|l| l.split_whitespace().next().filter(|w| w.starts_with("FreeBSD-SA-")))
+        .find_map(|l| {
+            l.split_whitespace()
+                .next()
+                .filter(|w| w.starts_with("FreeBSD-SA-"))
+        })
         .ok_or_else(|| MaintenanceError::parse("FreeBSD advisory", "missing advisory ID"))?
         .to_owned();
     let mut topic = String::new();
@@ -205,7 +217,14 @@ mod tests {
     fn parses_index() {
         let l = parse_sa_list(include_str!("../testdata/freebsd_advisories.html")).unwrap();
         let ids: Vec<&str> = l.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["FreeBSD-SA-26:12.openssl", "FreeBSD-SA-26:11.pf", "FreeBSD-SA-26:10.ktrace"]);
+        assert_eq!(
+            ids,
+            vec![
+                "FreeBSD-SA-26:12.openssl",
+                "FreeBSD-SA-26:11.pf",
+                "FreeBSD-SA-26:10.ktrace"
+            ]
+        );
         assert_eq!(l[1].date.as_deref(), Some("2026-11-18"));
         assert_eq!(l[1].topic, "pf");
         assert!(parse_sa_list("<html></html>").is_err());
@@ -226,7 +245,10 @@ mod tests {
         assert_eq!(l[1].date.as_deref(), Some("2026-11-18"));
         // Plain list without table rows and without dates.
         let l = parse_sa_list("FreeBSD-SA-26:10.ktrace\nFreeBSD-SA-26:09.libc\n").unwrap();
-        assert_eq!(l.iter().map(|e| e.topic.as_str()).collect::<Vec<_>>(), vec!["ktrace", "libc"]);
+        assert_eq!(
+            l.iter().map(|e| e.topic.as_str()).collect::<Vec<_>>(),
+            vec!["ktrace", "libc"]
+        );
         assert!(l.iter().all(|e| e.date.is_none()));
     }
 
@@ -238,13 +260,28 @@ mod tests {
         assert_eq!(sa.cves, vec!["CVE-2026-31337", "CVE-2026-31338"]);
         assert_eq!(sa.corrected.len(), 2);
         let g = FreebsdRelease::parse("FreeBSD 15.0-RELEASE-p2").unwrap();
-        assert_eq!(g, FreebsdRelease { major: 15, minor: 0, patch: 2 });
+        assert_eq!(
+            g,
+            FreebsdRelease {
+                major: 15,
+                minor: 0,
+                patch: 2
+            }
+        );
         let f = to_finding(&sa, g, UtcTimestamp(1));
         assert_eq!(f.advisory.remediation, RemediationStatus::UpdateAvailable);
         assert_eq!(f.advisory.affected_versions, "< 15.0-RELEASE-p3");
-        let f = to_finding(&sa, FreebsdRelease::parse("15.0-RELEASE-p3").unwrap(), UtcTimestamp(1));
+        let f = to_finding(
+            &sa,
+            FreebsdRelease::parse("15.0-RELEASE-p3").unwrap(),
+            UtcTimestamp(1),
+        );
         assert_eq!(f.advisory.remediation, RemediationStatus::Resolved);
-        let f = to_finding(&sa, FreebsdRelease::parse("16.0-RELEASE").unwrap(), UtcTimestamp(1));
+        let f = to_finding(
+            &sa,
+            FreebsdRelease::parse("16.0-RELEASE").unwrap(),
+            UtcTimestamp(1),
+        );
         assert_eq!(f.advisory.applicable, Applicability::Unassessed);
         assert!(parse_sa_asc("nothing here").is_err());
         assert_eq!(FreebsdRelease::parse("nope"), None);

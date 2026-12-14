@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vop_contracts::privileged::{
-    ApprovalKey, ApprovalToken, PolicyGrant, PrivErrorCode, PrivOp, PrivOutcome, PrivOutput, PrivRequest, PrivResponse,
+    ApprovalKey, ApprovalToken, PolicyGrant, PrivErrorCode, PrivOp, PrivOutcome, PrivOutput,
+    PrivRequest, PrivResponse,
 };
 use vop_domain::units::UtcTimestamp;
 use vopnsense_privileged::neighbor::RecordingAnnouncer;
@@ -52,10 +53,15 @@ impl Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         // the helper refuses state directories with group/other-writable
         // ancestors; make the test root independent of the umask
-        std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("chmod");
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("chmod");
         let paths = HelperPaths::under(dir.path());
         std::fs::create_dir_all(paths.install_toml.parent().expect("etc")).expect("mkdir");
-        std::fs::write(&paths.install_toml, "runtime_root = \"/srv/vopnsense\"\n").expect("install.toml");
+        std::fs::write(&paths.install_toml, "runtime_root = \"/srv/vopnsense\"\n")
+            .expect("install.toml");
         std::fs::create_dir_all(dir.path().join("srv/vopnsense")).expect("runtime root");
         let exec = Arc::new(FakeExecutor::new());
         let announcer = Arc::new(announcer);
@@ -63,9 +69,19 @@ impl Harness {
         cfg.journal_max_bytes = 1 << 20;
         cfg.link_verify_attempts = 3;
         cfg.link_verify_interval = std::time::Duration::from_millis(1);
-        let accounts = StaticAccounts(HashMap::from([("alice".to_owned(), 1001), ("root".to_owned(), 0)]));
+        let accounts = StaticAccounts(HashMap::from([
+            ("alice".to_owned(), 1001),
+            ("root".to_owned(), 0),
+        ]));
         let helper = Arc::new(
-            Helper::new(cfg, exec.clone(), announcer.clone(), Arc::new(accounts), Arc::new(now)).expect("helper"),
+            Helper::new(
+                cfg,
+                exec.clone(),
+                announcer.clone(),
+                Arc::new(accounts),
+                Arc::new(now),
+            )
+            .expect("helper"),
         );
         Harness {
             dir,
@@ -91,7 +107,9 @@ impl Harness {
 
     pub async fn approved(&self, op: PrivOp) -> PrivResponse {
         let tok = ApprovalToken::issue_op(&key(), &op, now()).expect("token");
-        self.helper.handle(my_uid(), PrivRequest::new(op, Some(tok))).await
+        self.helper
+            .handle(my_uid(), PrivRequest::new(op, Some(tok)))
+            .await
     }
 
     pub async fn approved_id(&self, id: &str, op: PrivOp) -> PrivResponse {
@@ -102,13 +120,18 @@ impl Harness {
     }
 
     pub async fn unapproved(&self, op: PrivOp) -> PrivResponse {
-        self.helper.handle(my_uid(), PrivRequest::new(op, None)).await
+        self.helper
+            .handle(my_uid(), PrivRequest::new(op, None))
+            .await
     }
 
     pub async fn with_grant(&self, op: PrivOp, revision: u64) -> PrivResponse {
         let grant = PolicyGrant::issue(&key(), revision, now()).expect("grant");
         self.helper
-            .handle(my_uid(), PrivRequest::new(op, None).with_policy_grant(grant))
+            .handle(
+                my_uid(),
+                PrivRequest::new(op, None).with_policy_grant(grant),
+            )
             .await
     }
 

@@ -353,7 +353,9 @@ impl MaintenanceBackend for SystemBackend {
         // backed up separately (with or without its key, design 5.4).
         let g = ctx.ports.guest.client().map_err(|e| e.to_string())?;
         let export = g
-            .export_config(vop_contracts::guest::ConfigExportQuery { include_ca_keys: false })
+            .export_config(vop_contracts::guest::ConfigExportQuery {
+                include_ca_keys: false,
+            })
             .await
             .map_err(|e| e.to_string())?;
         export.verify().map_err(|e| e.to_string())?;

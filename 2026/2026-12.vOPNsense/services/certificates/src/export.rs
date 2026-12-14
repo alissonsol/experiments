@@ -905,17 +905,33 @@ mod tests {
             proxy: None,
             scripts: &s,
         };
-        let pkg = build_package(&req, OffsetDateTime::now_utc()).expect("package with the real scripts");
+        let pkg =
+            build_package(&req, OffsetDateTime::now_utc()).expect("package with the real scripts");
         // Every package file also passes the guest contract's enrollment
         // page check (what guestd applies before publishing the files).
         for f in &pkg.files {
             let page = vop_contracts::guest::EnrollPageFile::from_bytes(&f.name, &f.content);
-            assert_eq!(page.decode_checked().expect("guest enroll-page check"), f.content, "{}", f.name);
+            assert_eq!(
+                page.decode_checked().expect("guest enroll-page check"),
+                f.content,
+                "{}",
+                f.name
+            );
         }
-        assert!(pkg.files.iter().any(|f| f.name == INSTALL_SCRIPT && f.content == s.install));
+        assert!(
+            pkg.files
+                .iter()
+                .any(|f| f.name == INSTALL_SCRIPT && f.content == s.install)
+        );
         for marker in vop_contracts::guest::PRIVATE_KEY_MARKERS {
-            assert!(!String::from_utf8_lossy(&s.install).contains(marker), "install script spells {marker:?} literally");
-            assert!(!String::from_utf8_lossy(&s.remove).contains(marker), "remove script spells {marker:?} literally");
+            assert!(
+                !String::from_utf8_lossy(&s.install).contains(marker),
+                "install script spells {marker:?} literally"
+            );
+            assert!(
+                !String::from_utf8_lossy(&s.remove).contains(marker),
+                "remove script spells {marker:?} literally"
+            );
         }
     }
 

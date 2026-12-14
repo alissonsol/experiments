@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use etherparse::{NetSlice, SlicedPacket, TransportSlice};
 use support::*;
-use vop_contracts::probe::{IcapdEvent, ObjectVerdict, PROBE_HEADER, ProbeResponse, probe_mac, verification_code};
+use vop_contracts::probe::{
+    IcapdEvent, ObjectVerdict, PROBE_HEADER, ProbeResponse, probe_mac, verification_code,
+};
 use vop_domain::cache::QuarantineState;
 use vop_domain::config::IdsMode;
 use vop_domain::events::ProxyResult;
@@ -37,8 +39,12 @@ fn body(n: usize, marker: Option<&[u8]>) -> Vec<u8> {
 
 fn res_head(len: Option<usize>, extra: &str) -> String {
     match len {
-        Some(n) => format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {n}\r\n{extra}\r\n"),
-        None => format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n{extra}\r\n"),
+        Some(n) => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {n}\r\n{extra}\r\n"
+        ),
+        None => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n{extra}\r\n"
+        ),
     }
 }
 
@@ -46,15 +52,25 @@ fn res_head(len: Option<usize>, extra: &str) -> String {
 async fn options_advertise_capabilities() {
     let h = harness(IdsMode::Ids, |_| {}).await;
     let mut c = h.client().await;
-    c.send(b"OPTIONS icap://127.0.0.1:1345/resp ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n").await;
+    c.send(b"OPTIONS icap://127.0.0.1:1345/resp ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        .await;
     let r = c.read_resp().await;
     assert_eq!(r.status, 200);
-    for needle in ["Methods: RESPMOD", "Preview: 0", "Transfer-Preview: *", "Allow: 204", "Max-Connections: 128", "ISTag: \"vop-p1\""] {
+    for needle in [
+        "Methods: RESPMOD",
+        "Preview: 0",
+        "Transfer-Preview: *",
+        "Allow: 204",
+        "Max-Connections: 128",
+        "ISTag: \"vop-p1\"",
+    ] {
         assert!(r.head.contains(needle), "{needle} in {}", r.head);
     }
-    c.send(b"OPTIONS icap://127.0.0.1:1345/req ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n").await;
+    c.send(b"OPTIONS icap://127.0.0.1:1345/req ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        .await;
     assert!(c.read_resp().await.head.contains("Methods: REQMOD"));
-    c.send(b"OPTIONS icap://127.0.0.1:1345/nope ICAP/1.0\r\n\r\n").await;
+    c.send(b"OPTIONS icap://127.0.0.1:1345/nope ICAP/1.0\r\n\r\n")
+        .await;
     assert_eq!(c.read_resp().await.status, 404);
     h.running.shutdown().await;
 }
@@ -70,7 +86,12 @@ async fn clean_exchange_streams_with_preview_records_verdict_and_pcap() {
     assert_eq!(h.running.engine.pending(), 1);
     // RESPMOD with Preview: 0 — wait for 100 Continue, then stream.
     let data = body(100_000, None);
-    c.send(&x.respmod(&res_head(Some(data.len()), "ETag: \"v1\"\r\n"), "Preview: 0\r\n", false)).await;
+    c.send(&x.respmod(
+        &res_head(Some(data.len()), "ETag: \"v1\"\r\n"),
+        "Preview: 0\r\n",
+        false,
+    ))
+    .await;
     c.send(b"0\r\n\r\n").await;
     let cont = c.read_head().await;
     assert_eq!(cont.status, 100);
@@ -88,8 +109,25 @@ async fn clean_exchange_streams_with_preview_records_verdict_and_pcap() {
     assert_eq!(t.last().unwrap().bytes_to_client, Bytes(100_000));
     // Verdict bound to the versions.
     let v = h.wait_event(|e| matches!(e, IcapdEvent::Verdict(_))).await;
-    let IcapdEvent::Verdict(ObjectVerdict { payload_rules_version, size, filename, etag, .. }) = v else { unreachable!() };
-    assert_eq!((payload_rules_version.as_str(), size, filename.as_str(), etag.as_deref()), ("r1", Bytes(100_000), "file.bin", Some("\"v1\"")));
+    let IcapdEvent::Verdict(ObjectVerdict {
+        payload_rules_version,
+        size,
+        filename,
+        etag,
+        ..
+    }) = v
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (
+            payload_rules_version.as_str(),
+            size,
+            filename.as_str(),
+            etag.as_deref()
+        ),
+        ("r1", Bytes(100_000), "file.bin", Some("\"v1\""))
+    );
 
     // The pcap re-parses: checksums valid, sequence numbers continuous.
     let frames = read_pcap(&std::fs::read(&h.pcap).unwrap()).unwrap();
@@ -98,12 +136,25 @@ async fn clean_exchange_streams_with_preview_records_verdict_and_pcap() {
     let mut payload_to_client = 0usize;
     for f in &frames {
         let p = SlicedPacket::from_ethernet(f).unwrap();
-        let (Some(NetSlice::Ipv4(ip)), Some(TransportSlice::Tcp(tcp))) = (&p.net, &p.transport) else { panic!("ipv4 tcp") };
-        assert_eq!(ip.header().to_header().calc_header_checksum(), ip.header().header_checksum());
-        assert_eq!(tcp.calc_checksum_ipv4(ip.header().source(), ip.header().destination()).unwrap(), tcp.checksum());
+        let (Some(NetSlice::Ipv4(ip)), Some(TransportSlice::Tcp(tcp))) = (&p.net, &p.transport)
+        else {
+            panic!("ipv4 tcp")
+        };
+        assert_eq!(
+            ip.header().to_header().calc_header_checksum(),
+            ip.header().header_checksum()
+        );
+        assert_eq!(
+            tcp.calc_checksum_ipv4(ip.header().source(), ip.header().destination())
+                .unwrap(),
+            tcp.checksum()
+        );
         let key = (
             std::net::SocketAddr::new(ip.header().source_addr().into(), tcp.source_port()),
-            std::net::SocketAddr::new(ip.header().destination_addr().into(), tcp.destination_port()),
+            std::net::SocketAddr::new(
+                ip.header().destination_addr().into(),
+                tcp.destination_port(),
+            ),
         );
         assert!(tcp.payload().len() <= 1460);
         if let Some(n) = next.get(&key) {
@@ -117,10 +168,15 @@ async fn clean_exchange_streams_with_preview_records_verdict_and_pcap() {
     }
     assert!(payload_to_client >= 100_000);
     let first = SlicedPacket::from_ethernet(&frames[0]).unwrap();
-    let Some(TransportSlice::Tcp(syn)) = first.transport else { panic!() };
+    let Some(TransportSlice::Tcp(syn)) = first.transport else {
+        panic!()
+    };
     assert!(syn.syn());
     assert_eq!((syn.source_port(), syn.destination_port()), (40001, 443));
-    assert_eq!(syn.sequence_number(), vop_icapd::replay::synthetic_isn(&x.txid, b'c'));
+    assert_eq!(
+        syn.sequence_number(),
+        vop_icapd::replay::synthetic_isn(&x.txid, b'c')
+    );
     h.running.shutdown().await;
 }
 
@@ -130,18 +186,28 @@ async fn ids_mode_alerts_and_delivers() {
     let mut c = h.client().await;
     let x = Exchange::get(2, "http://plain.example/evil");
     let data = body(20_000, Some(SIG_BODY));
-    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
     c.send(&chunks(&data, 4000)).await;
     c.send(b"0\r\n\r\n").await;
     let r = c.read_resp().await;
     assert!(r.complete);
     assert_eq!(r.body, data);
     let s = h.security();
-    let a = s.iter().find(|e| e.action == Action::Alerted).expect("alert event");
+    let a = s
+        .iter()
+        .find(|e| e.action == Action::Alerted)
+        .expect("alert event");
     assert_eq!(a.rule.as_ref().unwrap().sid, SID_BODY);
     assert_eq!(a.request_id.as_deref(), Some(x.txid.as_str()));
     assert_eq!(a.src.unwrap().to_string(), "192.168.1.20:40002");
-    assert_eq!(h.transactions().last().unwrap().outcome, InspectionOutcome::Alerted { sid: SID_BODY, rev: 1 });
+    assert_eq!(
+        h.transactions().last().unwrap().outcome,
+        InspectionOutcome::Alerted {
+            sid: SID_BODY,
+            rev: 1
+        }
+    );
     h.running.shutdown().await;
 }
 
@@ -153,21 +219,41 @@ async fn ips_mode_terminates_response_without_final_chunk() {
     c.send(&x.reqmod("")).await;
     assert_eq!(c.read_resp().await.status, 204);
     let data = body(60_000, Some(SIG_BODY));
-    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
     c.send(&chunks(&data, 2000)).await;
     c.send(b"0\r\n\r\n").await;
     let r = c.read_resp().await;
     assert_eq!(r.status, 200);
     assert!(!r.complete, "aborted: no final chunk");
     assert!(r.body.len() < data.len());
-    let ev = h.wait_event(|e| matches!(e, IcapdEvent::Security(s) if s.action == Action::Terminated)).await;
-    let IcapdEvent::Security(s) = ev else { unreachable!() };
-    assert_eq!(s.outcome, InspectionOutcome::IpsBlocked { sid: SID_BODY, rev: 1 });
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::Security(s) if s.action == Action::Terminated))
+        .await;
+    let IcapdEvent::Security(s) = ev else {
+        unreachable!()
+    };
+    assert_eq!(
+        s.outcome,
+        InspectionOutcome::IpsBlocked {
+            sid: SID_BODY,
+            rev: 1
+        }
+    );
     assert_eq!(s.bytes_before_action, Some(Bytes(r.body.len() as u64)));
-    assert!(h.purger.urls().contains(&"http://plain.example/evil".to_owned()));
+    assert!(
+        h.purger
+            .urls()
+            .contains(&"http://plain.example/evil".to_owned())
+    );
     // The blocking verdict is remembered: a later request purges again.
     let store = VerdictStore::open(&h.cfg.paths.verdicts_db).unwrap();
-    assert!(store.get(&cache_key_hash("GET", "http://plain.example/evil")).unwrap().is_some());
+    assert!(
+        store
+            .get(&cache_key_hash("GET", "http://plain.example/evil"))
+            .unwrap()
+            .is_some()
+    );
     h.running.shutdown().await;
 }
 
@@ -180,7 +266,8 @@ async fn ips_mode_never_drops_on_untrusted_rule_metadata() {
     c.send(&x.reqmod("")).await;
     assert_eq!(c.read_resp().await.status, 204);
     let data = body(20_000, Some(SIG_BODY));
-    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
     c.send(&chunks(&data, 2000)).await;
     c.send(b"0\r\n\r\n").await;
     let r = c.read_resp().await;
@@ -189,11 +276,17 @@ async fn ips_mode_never_drops_on_untrusted_rule_metadata() {
     let ev = h
         .wait_event(|e| matches!(e, IcapdEvent::Security(s) if matches!(&s.outcome, InspectionOutcome::ScanError { detail } if detail.contains("untrusted rule metadata"))))
         .await;
-    let IcapdEvent::Security(s) = ev else { unreachable!() };
+    let IcapdEvent::Security(s) = ev else {
+        unreachable!()
+    };
     assert_eq!(s.action, Action::Allowed);
     assert_eq!(s.request_id.as_deref(), Some(x.txid.as_str()));
     assert!(h.security().iter().all(|e| e.action != Action::Terminated));
-    assert!(h.security().iter().all(|e| !matches!(e.outcome, InspectionOutcome::IpsBlocked { .. })));
+    assert!(
+        h.security()
+            .iter()
+            .all(|e| !matches!(e.outcome, InspectionOutcome::IpsBlocked { .. }))
+    );
     // Unmatched alerts with untrusted metadata are recorded too.
     h.suricata.stray_alerts.store(1, Ordering::SeqCst);
     h.wait_event(|e| matches!(e, IcapdEvent::Security(s) if s.request_id.is_none() && matches!(s.outcome, InspectionOutcome::ScanError { .. })))
@@ -213,7 +306,12 @@ async fn ips_request_block_returns_403_before_origin() {
     assert!(r.http.contains("X-Vop-Reason: ips-blocked"));
     assert!(r.complete);
     let s = h.security();
-    assert!(s.iter().any(|e| e.action == Action::Blocked && e.outcome == InspectionOutcome::IpsBlocked { sid: SID_URL, rev: 1 }));
+    assert!(s.iter().any(|e| e.action == Action::Blocked
+        && e.outcome
+            == InspectionOutcome::IpsBlocked {
+                sid: SID_URL,
+                rev: 1
+            }));
     // A request-side alert that is not an approved drop only alerts.
     let y = Exchange::get(5, "http://plain.example/VOP-SOFT-ALERT");
     c.send(&y.reqmod("")).await;
@@ -232,18 +330,26 @@ async fn tail_hold_releases_final_part_only_after_flow_end() {
     let mut c = h.client().await;
     let x = Exchange::get(6, "http://plain.example/big");
     let data = body(40_000, None);
-    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
     c.send(&chunks(&data, 1000)).await;
     let mut r = c.read_head().await;
     assert_eq!(r.status, 200);
     c.read_chunks(&mut r, Duration::from_millis(300)).await;
     assert!(!r.complete);
-    assert_eq!(r.body.len(), data.len() - 8192, "last hold-window bytes are held");
+    assert_eq!(
+        r.body.len(),
+        data.len() - 8192,
+        "last hold-window bytes are held"
+    );
     let t0 = Instant::now();
     c.send(b"0\r\n\r\n").await;
     c.read_chunks(&mut r, LONG).await;
     assert!(r.complete);
-    assert!(t0.elapsed() >= Duration::from_millis(350), "final chunk waited for the flow end");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(350),
+        "final chunk waited for the flow end"
+    );
     assert_eq!(r.body, data);
     h.running.shutdown().await;
 }
@@ -255,20 +361,24 @@ async fn deadline_without_flow_end_terminates_as_scan_error() {
     let mut c = h.client().await;
     let x = Exchange::get(7, "http://plain.example/slow");
     let data = body(10_000, None);
-    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
     c.send(&chunks(&data, 1000)).await;
     c.send(b"0\r\n\r\n").await;
     let r = c.read_resp().await;
     assert!(!r.complete);
     assert_eq!(r.body.len(), data.len() - 4096);
     let ev = h.wait_event(|e| matches!(e, IcapdEvent::Security(s) if matches!(s.outcome, InspectionOutcome::ScanError { .. }))).await;
-    let IcapdEvent::Security(s) = ev else { unreachable!() };
+    let IcapdEvent::Security(s) = ev else {
+        unreachable!()
+    };
     assert_eq!(s.action, Action::Terminated);
     assert_eq!(s.bytes_before_action, Some(Bytes(5904)));
     // Null-body response under the same conditions is refused with a 403.
     let y = Exchange::get(8, "http://plain.example/empty");
     c = h.client().await;
-    c.send(&y.respmod("HTTP/1.1 304 Not Modified\r\n\r\n", "", true)).await;
+    c.send(&y.respmod("HTTP/1.1 304 Not Modified\r\n\r\n", "", true))
+        .await;
     let r = c.read_resp().await;
     assert!(r.http.contains("X-Vop-Reason: scan-error"));
     h.running.shutdown().await;
@@ -279,10 +389,13 @@ async fn null_body_responses_get_204_or_echo() {
     let h = harness(IdsMode::Ids, |_| {}).await;
     let mut c = h.client().await;
     let x = Exchange::get(9, "http://plain.example/nm");
-    c.send(&x.respmod("HTTP/1.1 304 Not Modified\r\n\r\n", "", true)).await;
+    c.send(&x.respmod("HTTP/1.1 304 Not Modified\r\n\r\n", "", true))
+        .await;
     assert_eq!(c.read_resp().await.status, 204);
     let y = Exchange::get(10, "http://plain.example/nm2");
-    let msg = String::from_utf8(y.respmod("HTTP/1.1 304 Not Modified\r\n\r\n", "", true)).unwrap().replace("Allow: 204\r\n", "");
+    let msg = String::from_utf8(y.respmod("HTTP/1.1 304 Not Modified\r\n\r\n", "", true))
+        .unwrap()
+        .replace("Allow: 204\r\n", "");
     c.send(msg.as_bytes()).await;
     let r = c.read_resp().await;
     assert_eq!(r.status, 200);
@@ -296,7 +409,12 @@ async fn known_oversize_is_refused_and_quarantined_then_range_refused() {
     let mut c = h.client().await;
     let x = Exchange::get(11, "http://cdn.example/huge.iso");
     let data = body(30_000, None);
-    c.send(&x.respmod(&res_head(Some(data.len()), "ETag: \"z\"\r\n"), "Preview: 0\r\n", false)).await;
+    c.send(&x.respmod(
+        &res_head(Some(data.len()), "ETag: \"z\"\r\n"),
+        "Preview: 0\r\n",
+        false,
+    ))
+    .await;
     c.send(b"0\r\n\r\n").await;
     // icapd asks for the body (to quarantine it) and answers 403 with no body.
     assert_eq!(c.read_head().await.status, 100);
@@ -306,13 +424,26 @@ async fn known_oversize_is_refused_and_quarantined_then_range_refused() {
     assert!(r.http.contains("Content-Length: 0"));
     c.send(&chunks(&data, 5000)).await;
     c.send(b"0\r\n\r\n").await;
-    let q = h.wait_event(|e| matches!(e, IcapdEvent::Quarantine(_))).await;
-    let IcapdEvent::Quarantine(item) = q else { unreachable!() };
+    let q = h
+        .wait_event(|e| matches!(e, IcapdEvent::Quarantine(_)))
+        .await;
+    let IcapdEvent::Quarantine(item) = q else {
+        unreachable!()
+    };
     assert_eq!(item.size, Bytes(30_000));
     assert_eq!(item.state, QuarantineState::Quarantined);
-    let t = h.wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.result == ProxyResult::Quarantined)).await;
-    let IcapdEvent::Transaction(t) = t else { unreachable!() };
-    assert_eq!((t.bytes_to_client, t.bytes_from_origin), (Bytes(0), Bytes(30_000)));
+    let t = h
+        .wait_event(
+            |e| matches!(e, IcapdEvent::Transaction(t) if t.result == ProxyResult::Quarantined),
+        )
+        .await;
+    let IcapdEvent::Transaction(t) = t else {
+        unreachable!()
+    };
+    assert_eq!(
+        (t.bytes_to_client, t.bytes_from_origin),
+        (Bytes(0), Bytes(30_000))
+    );
     // Range request for the quarantined object: zero-body 403.
     let mut c2 = h.client().await;
     let mut y = Exchange::get(12, "http://cdn.example/huge.iso");
@@ -323,7 +454,12 @@ async fn known_oversize_is_refused_and_quarantined_then_range_refused() {
     assert!(r.http.contains("Content-Length: 0"));
     // Not eligible (Set-Cookie): refused without quarantine.
     let z = Exchange::get(13, "http://cdn.example/private.iso");
-    c2.send(&z.respmod(&res_head(Some(data.len()), "Set-Cookie: a=b\r\n"), "", false)).await;
+    c2.send(&z.respmod(
+        &res_head(Some(data.len()), "Set-Cookie: a=b\r\n"),
+        "",
+        false,
+    ))
+    .await;
     let r = c2.read_resp().await;
     assert!(r.http.contains("oversize-quarantine"));
     use vop_icapd::control::ControlBackend;
@@ -346,13 +482,23 @@ async fn late_oversize_aborts_records_prefix_and_quarantines() {
     c.send(b"0\r\n\r\n").await;
     let r = c.read_resp().await;
     assert!(!r.complete);
-    assert_eq!(r.body.len(), 8000, "prefix released before discovery (limit minus window)");
+    assert_eq!(
+        r.body.len(),
+        8000,
+        "prefix released before discovery (limit minus window)"
+    );
     let ev = h.wait_event(|e| matches!(e, IcapdEvent::Security(s) if matches!(s.outcome, InspectionOutcome::LimitExceededLate { .. }))).await;
-    let IcapdEvent::Security(s) = ev else { unreachable!() };
+    let IcapdEvent::Security(s) = ev else {
+        unreachable!()
+    };
     assert_eq!(s.bytes_before_action, Some(Bytes(8000)));
     assert_eq!(s.action, Action::Terminated);
-    let q = h.wait_event(|e| matches!(e, IcapdEvent::Quarantine(_))).await;
-    let IcapdEvent::Quarantine(item) = q else { unreachable!() };
+    let q = h
+        .wait_event(|e| matches!(e, IcapdEvent::Quarantine(_)))
+        .await;
+    let IcapdEvent::Quarantine(item) = q else {
+        unreachable!()
+    };
     assert_eq!(item.size, Bytes(25_000));
     h.running.shutdown().await;
 }
@@ -368,7 +514,8 @@ async fn quarantine_quota_evicts_lru_and_reinspection_via_control() {
         let mut c = h.client().await;
         let x = Exchange::get(n, &format!("http://cdn.example/{name}.iso"));
         let data = body(20_000, None);
-        c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+        c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+            .await;
         let r = c.read_resp().await;
         assert!(r.http.contains("oversize-quarantine"));
         c.send(&chunks(&data, 5000)).await;
@@ -381,11 +528,17 @@ async fn quarantine_quota_evicts_lru_and_reinspection_via_control() {
     assert_eq!(st, 200);
     let items = list["items"].as_array().unwrap().clone();
     assert_eq!(items.len(), 2);
-    assert!(items.iter().all(|i| !i["sanitized_url"].as_str().unwrap().ends_with("a.iso")));
+    assert!(
+        items
+            .iter()
+            .all(|i| !i["sanitized_url"].as_str().unwrap().ends_with("a.iso"))
+    );
     assert_eq!(list["used"], 40_000);
     // Still above the running limit: reinspection keeps it quarantined.
     let id = items[0]["id"].as_str().unwrap().to_owned();
-    let (st, r) = h.control("POST", &format!("/v1/quarantine/{id}/reinspect"), "").await;
+    let (st, r) = h
+        .control("POST", &format!("/v1/quarantine/{id}/reinspect"), "")
+        .await;
     assert_eq!(st, 200);
     assert_eq!(r["state"], "quarantined");
     assert_eq!(r["last_outcome"]["kind"], "limit_exceeded_known");
@@ -397,16 +550,41 @@ async fn quarantine_quota_evicts_lru_and_reinspection_via_control() {
     assert_eq!(st, 200, "{lim}");
     let lim: vop_contracts::guest::EffectiveLimits = serde_json::from_value(lim).unwrap();
     assert!(lim.verified(), "{:?}", lim.mismatches);
-    assert_eq!((lim.clamav_version.as_str(), lim.signature_version.as_str()), ("1.4.1", "27500"));
-    let (_, a) = h.control("POST", "/v1/scan-fixture", r#"{"kind":"random","size":1000}"#).await;
+    assert_eq!(
+        (lim.clamav_version.as_str(), lim.signature_version.as_str()),
+        ("1.4.1", "27500")
+    );
+    let (_, a) = h
+        .control(
+            "POST",
+            "/v1/scan-fixture",
+            r#"{"kind":"random","size":1000}"#,
+        )
+        .await;
     assert_eq!(a["verdict"], "clean");
-    let (_, b) = h.control("POST", "/v1/scan-fixture", &format!(r#"{{"kind":"random","size":{}}}"#, CLAMD_MAX + 1)).await;
+    let (_, b) = h
+        .control(
+            "POST",
+            "/v1/scan-fixture",
+            &format!(r#"{{"kind":"random","size":{}}}"#, CLAMD_MAX + 1),
+        )
+        .await;
     assert_eq!(b["verdict"], "limit_exceeded");
-    let (_, g) = h.control("POST", "/v1/scan-fixture", r#"{"kind":"nested_gzip","depth":17}"#).await;
+    let (_, g) = h
+        .control(
+            "POST",
+            "/v1/scan-fixture",
+            r#"{"kind":"nested_gzip","depth":17}"#,
+        )
+        .await;
     assert_eq!(g["verdict"], "limit_exceeded");
-    let (st, _) = h.control("DELETE", &format!("/v1/quarantine/{id}"), "").await;
+    let (st, _) = h
+        .control("DELETE", &format!("/v1/quarantine/{id}"), "")
+        .await;
     assert_eq!(st, 204);
-    let (st, _) = h.control("DELETE", &format!("/v1/quarantine/{id}"), "").await;
+    let (st, _) = h
+        .control("DELETE", &format!("/v1/quarantine/{id}"), "")
+        .await;
     assert_eq!(st, 404);
     h.running.shutdown().await;
 }
@@ -415,21 +593,35 @@ async fn quarantine_quota_evicts_lru_and_reinspection_via_control() {
 async fn reinspection_clean_releases_and_malware_deletes() {
     let h = harness(IdsMode::Ids, |c| c.limits.effective_av_limit = 10_000).await;
     let mut ids = Vec::new();
-    for (n, name, marker) in [(30u32, "ok.iso", None), (31, "bad.iso", Some(&b"EICAR-TEST"[..]))] {
+    for (n, name, marker) in [
+        (30u32, "ok.iso", None),
+        (31, "bad.iso", Some(&b"EICAR-TEST"[..])),
+    ] {
         let mut c = h.client().await;
         let x = Exchange::get(n, &format!("http://cdn.example/{name}"));
         let data = body(20_000, marker);
-        c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+        c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+            .await;
         let _ = c.read_resp().await;
         c.send(&chunks(&data, 5000)).await;
         c.send(b"0\r\n\r\n").await;
-        let q = h.wait_event(|e| matches!(e, IcapdEvent::Quarantine(i) if i.sanitized_url.ends_with(name))).await;
-        let IcapdEvent::Quarantine(i) = q else { unreachable!() };
+        let q = h
+            .wait_event(
+                |e| matches!(e, IcapdEvent::Quarantine(i) if i.sanitized_url.ends_with(name)),
+            )
+            .await;
+        let IcapdEvent::Quarantine(i) = q else {
+            unreachable!()
+        };
         ids.push(i.id);
     }
     use vop_icapd::control::ControlBackend;
     let r = h.running.engine.quarantine_reinspect(ids[0]).await.unwrap();
-    assert_eq!(r.state, QuarantineState::Quarantined, "20 000 bytes still exceed the 10 000 limit");
+    assert_eq!(
+        r.state,
+        QuarantineState::Quarantined,
+        "20 000 bytes still exceed the 10 000 limit"
+    );
     h.running.shutdown().await;
 
     // Restart with a raised verified limit over the same store:
@@ -444,7 +636,11 @@ async fn reinspection_clean_releases_and_malware_deletes() {
     assert_eq!(ok.state, QuarantineState::CleanVerified);
     let bad = e2.quarantine_reinspect(ids[1]).await.unwrap();
     assert_eq!(bad.state, QuarantineState::MalwareDeleted);
-    assert!(h2.purger.urls().contains(&"http://cdn.example/bad.iso".to_owned()));
+    assert!(
+        h2.purger
+            .urls()
+            .contains(&"http://cdn.example/bad.iso".to_owned())
+    );
     // The next request for the clean object is a normal (inspected) miss.
     let mut c = h2.client().await;
     let x = Exchange::get(32, "http://cdn.example/ok.iso");
@@ -472,12 +668,26 @@ async fn probe_responder_cases() {
     let r = c.read_resp().await;
     assert!(r.http.starts_with("HTTP/1.1 200 OK"), "{}", r.http);
     let key = hex::decode(KEY_HEX).unwrap();
-    let mac = probe_mac(&key, ARM, "192.168.1.20".parse().unwrap(), &"ab".repeat(32), CLI).unwrap();
-    assert!(r.http.contains(&format!("{PROBE_HEADER}: {}", hex::encode(mac))));
+    let mac = probe_mac(
+        &key,
+        ARM,
+        "192.168.1.20".parse().unwrap(),
+        &"ab".repeat(32),
+        CLI,
+    )
+    .unwrap();
+    assert!(
+        r.http
+            .contains(&format!("{PROBE_HEADER}: {}", hex::encode(mac)))
+    );
     let pr: ProbeResponse = serde_json::from_slice(&r.body).unwrap();
     assert!(pr.inspected && pr.nonce == CLI);
-    let ev = h.wait_event(|e| matches!(e, IcapdEvent::ProbeCompleted(_))).await;
-    let IcapdEvent::ProbeCompleted(pc) = ev else { unreachable!() };
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::ProbeCompleted(_)))
+        .await;
+    let IcapdEvent::ProbeCompleted(pc) = ev else {
+        unreachable!()
+    };
     assert_eq!(pc.code, verification_code(&mac));
     // Unarmed client.
     c.send(&probe(41, "192.168.1.99", host).reqmod("")).await;
@@ -485,14 +695,21 @@ async fn probe_responder_cases() {
     assert!(r.http.starts_with("HTTP/1.1 403"));
     assert!(String::from_utf8_lossy(&r.body).contains("not_armed"));
     // Wrong host: not a probe, passes through.
-    c.send(&probe(42, "192.168.1.20", "example.com").reqmod("")).await;
+    c.send(&probe(42, "192.168.1.20", "example.com").reqmod(""))
+        .await;
     assert_eq!(c.read_resp().await.status, 204);
     // Expired arming.
     h.clock.set(now + 120_000);
     c.send(&probe(43, "192.168.1.20", host).reqmod("")).await;
     let r = c.read_resp().await;
     assert!(String::from_utf8_lossy(&r.body).contains("expired"));
-    assert_eq!(h.events().iter().filter(|e| matches!(e, IcapdEvent::ProbeCompleted(_))).count(), 1);
+    assert_eq!(
+        h.events()
+            .iter()
+            .filter(|e| matches!(e, IcapdEvent::ProbeCompleted(_)))
+            .count(),
+        1
+    );
     h.running.shutdown().await;
 }
 
@@ -521,8 +738,12 @@ async fn verdict_reuse_purges_stale_and_reports_cached_hits() {
     c.send(&Exchange::get(50, url).reqmod("")).await;
     assert_eq!(c.read_resp().await.status, 204);
     assert!(h.purger.urls().is_empty(), "{:?}", h.purger.urls());
-    let ev = h.wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.result == ProxyResult::Hit)).await;
-    let IcapdEvent::Transaction(t) = ev else { unreachable!() };
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.result == ProxyResult::Hit))
+        .await;
+    let IcapdEvent::Transaction(t) = ev else {
+        unreachable!()
+    };
     assert!(matches!(t.outcome, InspectionOutcome::CachedVerdict { .. }));
     // Rules updated: the stale verdict causes a PURGE and is forgotten.
     // Same length as "r1": change detection must not rely on the size.
@@ -539,7 +760,8 @@ async fn uninspectable_and_request_bodies() {
     let h = harness(IdsMode::Ids, |c| c.limits.max_request_body = 1000).await;
     let mut c = h.client().await;
     let x = Exchange::get(60, "http://plain.example/z");
-    c.send(&x.respmod(&res_head(Some(10), "Content-Encoding: zstd\r\n"), "", false)).await;
+    c.send(&x.respmod(&res_head(Some(10), "Content-Encoding: zstd\r\n"), "", false))
+        .await;
     let r = c.read_resp().await;
     assert!(r.http.contains("X-Vop-Reason: uninspectable"));
     // WebSocket upgrade request.
@@ -551,7 +773,10 @@ async fn uninspectable_and_request_bodies() {
     // POST with a body: replayed, echoed when 204 is not allowed.
     let mut post = Exchange::get(62, "http://plain.example/up");
     post.request = "POST http://plain.example/up HTTP/1.1\r\nHost: plain.example\r\nContent-Length: 11\r\n\r\n".into();
-    let msg = String::from_utf8(post.reqmod("")).unwrap().replace("Allow: 204\r\n", "").replace("null-body", "req-body");
+    let msg = String::from_utf8(post.reqmod(""))
+        .unwrap()
+        .replace("Allow: 204\r\n", "")
+        .replace("null-body", "req-body");
     c.send(msg.as_bytes()).await;
     c.send(&chunks(b"hello world", 4)).await;
     c.send(b"0\r\n\r\n").await;
@@ -561,7 +786,9 @@ async fn uninspectable_and_request_bodies() {
     // Upload above the inspected maximum: refused.
     let mut big = post.clone();
     big.txid = "192.168.1.20-40063-63".into();
-    let msg = String::from_utf8(big.reqmod("")).unwrap().replace("null-body", "req-body");
+    let msg = String::from_utf8(big.reqmod(""))
+        .unwrap()
+        .replace("null-body", "req-body");
     c.send(msg.as_bytes()).await;
     c.send(&chunks(&[b'x'; 2000], 500)).await;
     c.send(b"0\r\n\r\n").await;
@@ -573,8 +800,12 @@ async fn uninspectable_and_request_bodies() {
 async fn unmatched_alerts_and_tuple_reuse() {
     let h = harness(IdsMode::Ids, |_| {}).await;
     h.suricata.stray_alerts.store(1, Ordering::SeqCst);
-    let ev = h.wait_event(|e| matches!(e, IcapdEvent::Security(s) if s.request_id.is_none())).await;
-    let IcapdEvent::Security(s) = ev else { unreachable!() };
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::Security(s) if s.request_id.is_none()))
+        .await;
+    let IcapdEvent::Security(s) = ev else {
+        unreachable!()
+    };
     assert_eq!(s.src.unwrap().to_string(), "10.66.0.1:1");
     // Two REQMODs on the same client connection tuple: the idle first one
     // (e.g. a cache hit) is preempted and closed.
@@ -591,7 +822,8 @@ async fn unmatched_alerts_and_tuple_reuse() {
     h.wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.txid == a.txid && t.result == ProxyResult::Incomplete)).await;
     // RESPMOD for the preempted one still gets a complete, fresh replay.
     let data = body(3000, None);
-    c.send(&a.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&a.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
     c.send(&chunks(&data, 1000)).await;
     c.send(b"0\r\n\r\n").await;
     // b holds the tuple idle: a preempts it.
@@ -612,15 +844,27 @@ async fn untrusted_txid_variant_still_correlates_without_being_the_key() {
     assert_eq!(c.read_resp().await.status, 204);
     assert_eq!(h.running.engine.pending(), 1);
     let data = body(3000, None);
-    c.send(&x.respmod(&res_head(Some(data.len()), ""), "X-Squid-Txn: 991\r\n", false)).await;
+    c.send(&x.respmod(
+        &res_head(Some(data.len()), ""),
+        "X-Squid-Txn: 991\r\n",
+        false,
+    ))
+    .await;
     c.send(&chunks(&data, 1000)).await;
     c.send(b"0\r\n\r\n").await;
     let r = c.read_resp().await;
     assert!(r.complete);
-    assert_eq!(h.running.engine.pending(), 0, "RESPMOD found the REQMOD state");
+    assert_eq!(
+        h.running.engine.pending(),
+        0,
+        "RESPMOD found the REQMOD state"
+    );
     let t = h.transactions();
     let t = t.last().unwrap();
-    assert!(t.txid.starts_with("d-") && t.txid != x.txid, "scoped, derived key");
+    assert!(
+        t.txid.starts_with("d-") && t.txid != x.txid,
+        "scoped, derived key"
+    );
     assert_eq!(t.client_addr.unwrap().to_string(), "192.168.1.20");
     h.running.shutdown().await;
 }
@@ -635,26 +879,38 @@ async fn shipped_include_header_set_replays_the_real_client_port() {
     assert_eq!(c.read_resp().await.status, 204);
     assert_eq!(h.running.engine.pending(), 1);
     let data = body(2000, None);
-    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
     c.send(&chunks(&data, 1000)).await;
     c.send(b"0\r\n\r\n").await;
     let r = c.read_resp().await;
     assert!(r.complete);
-    assert_eq!(h.running.engine.pending(), 0, "RESPMOD found the REQMOD state");
+    assert_eq!(
+        h.running.engine.pending(),
+        0,
+        "RESPMOD found the REQMOD state"
+    );
     let t = h.transactions();
     let t = t.last().unwrap();
     // Without Squid's own %>p the id is not trusted as the key ...
     assert!(t.txid.starts_with("d-") && t.txid != x.txid, "{}", t.txid);
     assert_eq!(t.client_addr.unwrap().to_string(), "192.168.1.20");
-    assert_eq!(t.treatment, vop_domain::enrollment::FlowTreatment::ExplicitInterception);
+    assert_eq!(
+        t.treatment,
+        vop_domain::enrollment::FlowTreatment::ExplicitInterception
+    );
     // ... but the replay carries the real client port 40081, not a hash.
     let frames = read_pcap(&std::fs::read(&h.pcap).unwrap()).unwrap();
     let ports: Vec<(u16, u16)> = frames
         .iter()
-        .filter_map(|f| match SlicedPacket::from_ethernet(f).unwrap().transport {
-            Some(TransportSlice::Tcp(tcp)) if tcp.syn() && !tcp.ack() => Some((tcp.source_port(), tcp.destination_port())),
-            _ => None,
-        })
+        .filter_map(
+            |f| match SlicedPacket::from_ethernet(f).unwrap().transport {
+                Some(TransportSlice::Tcp(tcp)) if tcp.syn() && !tcp.ack() => {
+                    Some((tcp.source_port(), tcp.destination_port()))
+                }
+                _ => None,
+            },
+        )
         .collect();
     assert!(ports.contains(&(40081, 80)), "{ports:?}");
     h.running.shutdown().await;
@@ -672,35 +928,65 @@ async fn scan_error_outside_mandatory_scope_is_delivered_but_never_clean() {
     let mut c = h.client().await;
     let x = Exchange::get(90, "http://plain.example/partial.bin");
     let data = body(10_000, None);
-    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
     c.send(&chunks(&data, 1000)).await;
     c.send(b"0\r\n\r\n").await;
     let r = c.read_resp().await;
     assert!(r.complete, "delivered outside mandatory scope");
     assert_eq!(r.body, data);
-    let ev = h.wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.txid == x.txid)).await;
-    let IcapdEvent::Transaction(t) = ev else { unreachable!() };
-    assert!(matches!(t.outcome, InspectionOutcome::ScanError { .. }), "{:?}", t.outcome);
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.txid == x.txid))
+        .await;
+    let IcapdEvent::Transaction(t) = ev else {
+        unreachable!()
+    };
+    assert!(
+        matches!(t.outcome, InspectionOutcome::ScanError { .. }),
+        "{:?}",
+        t.outcome
+    );
     assert_ne!(t.outcome, InspectionOutcome::Clean);
-    assert_eq!(t.reason.as_deref(), Some("scan-error-outside-mandatory-scope"));
+    assert_eq!(
+        t.reason.as_deref(),
+        Some("scan-error-outside-mandatory-scope")
+    );
     let s = h.security();
-    let se = s.iter().find(|e| e.request_id.as_deref() == Some(x.txid.as_str())).expect("security event");
+    let se = s
+        .iter()
+        .find(|e| e.request_id.as_deref() == Some(x.txid.as_str()))
+        .expect("security event");
     assert_eq!(se.action, Action::Allowed);
     assert!(matches!(se.outcome, InspectionOutcome::ScanError { .. }));
     assert!(se.description.contains("outside mandatory scope"));
     // No verdict recorded: a later hit is not covered.
-    assert!(!h.events().iter().any(|e| matches!(e, IcapdEvent::Verdict(_))));
+    assert!(
+        !h.events()
+            .iter()
+            .any(|e| matches!(e, IcapdEvent::Verdict(_)))
+    );
     let store = VerdictStore::open(&h.cfg.paths.verdicts_db).unwrap();
-    assert!(store.get(&cache_key_hash("GET", "http://plain.example/partial.bin")).unwrap().is_none());
+    assert!(
+        store
+            .get(&cache_key_hash("GET", "http://plain.example/partial.bin"))
+            .unwrap()
+            .is_none()
+    );
     // Null-body response: 204, also reported as a scan error.
     let y = Exchange::get(91, "http://plain.example/nm");
-    c.send(&y.respmod("HTTP/1.1 304 Not Modified\r\n\r\n", "", true)).await;
+    c.send(&y.respmod("HTTP/1.1 304 Not Modified\r\n\r\n", "", true))
+        .await;
     assert_eq!(c.read_resp().await.status, 204);
-    let ev = h.wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.txid == y.txid)).await;
-    let IcapdEvent::Transaction(t) = ev else { unreachable!() };
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.txid == y.txid))
+        .await;
+    let IcapdEvent::Transaction(t) = ev else {
+        unreachable!()
+    };
     assert!(matches!(t.outcome, InspectionOutcome::ScanError { .. }));
     // Without mandatory scope a key without a verdict is not purged.
-    c.send(&Exchange::get(92, "http://plain.example/other").reqmod("")).await;
+    c.send(&Exchange::get(92, "http://plain.example/other").reqmod(""))
+        .await;
     assert_eq!(c.read_resp().await.status, 204);
     assert!(h.purger.urls().is_empty(), "{:?}", h.purger.urls());
     h.running.shutdown().await;
@@ -719,20 +1005,25 @@ async fn eve_http_record_ends_the_hold_without_flow_record() {
     let x = Exchange::get(93, "http://plain.example/fast.bin");
     let data = body(20_000, None);
     let t0 = Instant::now();
-    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
     c.send(&chunks(&data, 2000)).await;
     c.send(b"0\r\n\r\n").await;
     let r = c.read_resp().await;
     assert!(r.complete);
     assert_eq!(r.body, data);
-    assert!(t0.elapsed() < Duration::from_millis(2500), "did not wait for the deadline");
+    assert!(
+        t0.elapsed() < Duration::from_millis(2500),
+        "did not wait for the deadline"
+    );
     let t = h.transactions();
     assert_eq!(t.last().unwrap().outcome, InspectionOutcome::Clean);
     h.wait_event(|e| matches!(e, IcapdEvent::Verdict(_))).await;
     // A blocking alert still terminates (the http marker never releases it).
     let y = Exchange::get(94, "http://plain.example/evil2");
     let data = body(30_000, Some(SIG_BODY));
-    c.send(&y.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+    c.send(&y.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
     c.send(&chunks(&data, 2000)).await;
     c.send(b"0\r\n\r\n").await;
     assert!(!c.read_resp().await.complete);
@@ -751,13 +1042,31 @@ async fn request_side_alert_without_respmod_is_reported() {
     let ev = h
         .wait_event(|e| matches!(e, IcapdEvent::Security(s) if s.action == Action::Alerted && s.request_id.as_deref() == Some(x.txid.as_str())))
         .await;
-    let IcapdEvent::Security(s) = ev else { unreachable!() };
+    let IcapdEvent::Security(s) = ev else {
+        unreachable!()
+    };
     assert_eq!(s.category, EventCategory::PayloadIds);
-    assert_eq!(s.outcome, InspectionOutcome::Alerted { sid: SID_SOFT, rev: 1 });
-    let ev = h.wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.txid == x.txid)).await;
-    let IcapdEvent::Transaction(t) = ev else { unreachable!() };
+    assert_eq!(
+        s.outcome,
+        InspectionOutcome::Alerted {
+            sid: SID_SOFT,
+            rev: 1
+        }
+    );
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.txid == x.txid))
+        .await;
+    let IcapdEvent::Transaction(t) = ev else {
+        unreachable!()
+    };
     assert_eq!(t.result, ProxyResult::Incomplete);
-    assert_eq!(t.outcome, InspectionOutcome::Alerted { sid: SID_SOFT, rev: 1 });
+    assert_eq!(
+        t.outcome,
+        InspectionOutcome::Alerted {
+            sid: SID_SOFT,
+            rev: 1
+        }
+    );
     assert_eq!(h.running.flows.len(), 0, "lease released");
     // Pending flow answered without replay (uninspectable RESPMOD): its
     // request-side alert is still reported.
@@ -765,7 +1074,8 @@ async fn request_side_alert_without_respmod_is_reported() {
     c.send(&y.reqmod("")).await;
     assert_eq!(c.read_resp().await.status, 204);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    c.send(&y.respmod(&res_head(Some(10), "Content-Encoding: zstd\r\n"), "", false)).await;
+    c.send(&y.respmod(&res_head(Some(10), "Content-Encoding: zstd\r\n"), "", false))
+        .await;
     assert!(c.read_resp().await.http.contains("uninspectable"));
     h.wait_event(|e| matches!(e, IcapdEvent::Security(s) if s.action == Action::Alerted && s.request_id.as_deref() == Some(y.txid.as_str()))).await;
     h.running.shutdown().await;
@@ -778,7 +1088,11 @@ async fn unrecorded_key_is_purged_before_a_possible_hit() {
     let mut c = h.client().await;
     c.send(&Exchange::get(97, url).reqmod("")).await;
     assert_eq!(c.read_resp().await.status, 204);
-    assert_eq!(h.purger.urls(), vec![url.to_owned()], "no verdict row ⇒ PURGE (Squid answers 404 on a real miss)");
+    assert_eq!(
+        h.purger.urls(),
+        vec![url.to_owned()],
+        "no verdict row ⇒ PURGE (Squid answers 404 on a real miss)"
+    );
     // POST is never cached: no purge.
     let mut post = Exchange::get(98, "http://plain.example/form");
     post.request = "POST http://plain.example/form HTTP/1.1\r\nHost: plain.example\r\n\r\n".into();
@@ -800,10 +1114,22 @@ async fn range_of_known_oversized_representation_is_refused() {
     assert!(r.http.contains("X-Vop-Reason: oversize-quarantine"));
     assert!(r.http.contains("Content-Length: 0"));
     assert!(r.body.is_empty());
-    let ev = h.wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.txid == x.txid)).await;
-    let IcapdEvent::Transaction(t) = ev else { unreachable!() };
-    assert_eq!((t.result, t.outcome), (ProxyResult::Rejected, InspectionOutcome::LimitExceededKnown));
-    assert!(!h.events().iter().any(|e| matches!(e, IcapdEvent::Quarantine(_))), "partial bodies are never quarantined");
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.txid == x.txid))
+        .await;
+    let IcapdEvent::Transaction(t) = ev else {
+        unreachable!()
+    };
+    assert_eq!(
+        (t.result, t.outcome),
+        (ProxyResult::Rejected, InspectionOutcome::LimitExceededKnown)
+    );
+    assert!(
+        !h.events()
+            .iter()
+            .any(|e| matches!(e, IcapdEvent::Quarantine(_))),
+        "partial bodies are never quarantined"
+    );
     // A small range of a small object streams normally.
     let mut c = h.client().await;
     let y = Exchange::get(100, "http://cdn.example/small.bin");
@@ -825,31 +1151,58 @@ async fn missing_ips_policy_is_reported_once_per_transition() {
     std::fs::remove_file(&h.cfg.paths.drop_policy).unwrap();
     let mut c = h.client().await;
     for _ in 0..2 {
-        c.send(b"OPTIONS icap://127.0.0.1:1345/req ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n").await;
+        c.send(b"OPTIONS icap://127.0.0.1:1345/req ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+            .await;
         assert!(c.read_resp().await.head.contains("ISTag: \"vop-none\""));
     }
     let (_, status) = h.control("GET", "/v1/status", "").await;
     assert_eq!(status["ips_policy_missing"], true);
-    let missing = |e: &vop_domain::security::SecurityEvent| e.category == EventCategory::FailurePolicy && e.description.contains("IPS drop policy");
-    assert_eq!(h.security().iter().filter(|e| missing(e) && e.severity == Severity::High).count(), 1);
+    let missing = |e: &vop_domain::security::SecurityEvent| {
+        e.category == EventCategory::FailurePolicy && e.description.contains("IPS drop policy")
+    };
+    assert_eq!(
+        h.security()
+            .iter()
+            .filter(|e| missing(e) && e.severity == Severity::High)
+            .count(),
+        1
+    );
     std::fs::write(&h.cfg.paths.drop_policy, policy).unwrap();
     let (_, status) = h.control("GET", "/v1/status", "").await;
     assert_eq!(status["ips_policy_missing"], false);
-    assert_eq!(h.security().iter().filter(|e| missing(e) && e.severity == Severity::Info).count(), 1);
+    assert_eq!(
+        h.security()
+            .iter()
+            .filter(|e| missing(e) && e.severity == Severity::Info)
+            .count(),
+        1
+    );
     // Verdict versions missing: verdicts are not recorded, reported once.
     std::fs::remove_file(&h.cfg.paths.versions).unwrap();
     for n in [101, 102] {
         let x = Exchange::get(n, &format!("http://plain.example/v{n}"));
         let data = body(2000, None);
-        c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false)).await;
+        c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+            .await;
         c.send(&chunks(&data, 1000)).await;
         c.send(b"0\r\n\r\n").await;
         assert!(c.read_resp().await.complete);
     }
     let (_, status) = h.control("GET", "/v1/status", "").await;
     assert_eq!(status["verdict_versions_missing"], true);
-    assert_eq!(h.security().iter().filter(|e| e.category == EventCategory::FailurePolicy && e.description.contains("versions")).count(), 1);
-    assert!(!h.events().iter().any(|e| matches!(e, IcapdEvent::Verdict(_))));
+    assert_eq!(
+        h.security()
+            .iter()
+            .filter(|e| e.category == EventCategory::FailurePolicy
+                && e.description.contains("versions"))
+            .count(),
+        1
+    );
+    assert!(
+        !h.events()
+            .iter()
+            .any(|e| matches!(e, IcapdEvent::Verdict(_)))
+    );
     h.running.shutdown().await;
 }
 
@@ -861,7 +1214,10 @@ async fn reload_revalidates_the_state_files() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["policy_version"], "p1");
     assert_eq!(r["versions"]["payload_rules_version"], "r1");
-    assert_eq!((r["probe_key"].as_bool(), r["ca_fingerprint"].as_bool()), (Some(true), Some(true)));
+    assert_eq!(
+        (r["probe_key"].as_bool(), r["ca_fingerprint"].as_bool()),
+        (Some(true), Some(true))
+    );
     // Invalid files are reported (key material never is); a valid policy
     // written by guestd takes effect at once.
     std::fs::write(&h.cfg.paths.drop_policy, r#"{"version":"p2","drop":[]}"#).unwrap();
@@ -873,14 +1229,31 @@ async fn reload_revalidates_the_state_files() {
     assert_eq!(r["ok"], false, "{r}");
     assert_eq!(r["policy_version"], "p2");
     assert_eq!(r["errors"].as_array().unwrap().len(), 4, "{r}");
-    assert!(!r.to_string().contains("deadbeef"), "no key material in the report");
+    assert!(
+        !r.to_string().contains("deadbeef"),
+        "no key material in the report"
+    );
     // Missing files are not errors.
-    for p in [&h.cfg.paths.drop_policy, &h.cfg.paths.versions, &h.cfg.paths.probe_key, &h.cfg.paths.ca_fingerprint, &h.cfg.paths.probe_arm] {
+    for p in [
+        &h.cfg.paths.drop_policy,
+        &h.cfg.paths.versions,
+        &h.cfg.paths.probe_key,
+        &h.cfg.paths.ca_fingerprint,
+        &h.cfg.paths.probe_arm,
+    ] {
         std::fs::remove_file(p).unwrap();
     }
     let report = h.running.engine.reload_files();
     assert!(report.ok, "{report:?}");
-    assert_eq!((report.policy_version, report.versions, report.probe_key, report.ca_fingerprint), (None, None, false, false));
+    assert_eq!(
+        (
+            report.policy_version,
+            report.versions,
+            report.probe_key,
+            report.ca_fingerprint
+        ),
+        (None, None, false, false)
+    );
     std::fs::write(&h.cfg.paths.drop_policy, "{").unwrap();
     assert!(!h.running.engine.reload_files().ok);
     h.running.shutdown().await;

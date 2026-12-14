@@ -291,7 +291,10 @@ impl fmt::Display for HealthStatus {
             Self::NoSpace {
                 available,
                 required,
-            } => write!(f, "no space ({available} bytes available, {required} required)"),
+            } => write!(
+                f,
+                "no space ({available} bytes available, {required} required)"
+            ),
             Self::IoError { detail } => write!(f, "I/O error ({detail})"),
         }
     }
@@ -318,9 +321,8 @@ pub fn validate_root_path(path: &Path, policy: &RootPolicy) -> StorageResult<()>
     if path.parent().is_none() {
         return Err(invalid("the filesystem root cannot be the runtime root"));
     }
-    let canonical = nearest_existing_ancestor(path).and_then(|(anc, rest)| {
-        fs::canonicalize(&anc).ok().map(|c| c.join(rest))
-    });
+    let canonical = nearest_existing_ancestor(path)
+        .and_then(|(anc, rest)| fs::canonicalize(&anc).ok().map(|c| c.join(rest)));
     for prefix in &policy.forbidden_prefixes {
         let canon_prefix = fs::canonicalize(prefix).unwrap_or_else(|_| prefix.clone());
         let hit = path.starts_with(prefix)
@@ -637,7 +639,12 @@ impl RuntimeRoot {
 
     /// Full health classification (run on open and on every health tick).
     pub fn health_check(&self) -> HealthStatus {
-        health_check(&self.path, self.marker.uuid, self.probe.as_ref(), &self.policy)
+        health_check(
+            &self.path,
+            self.marker.uuid,
+            self.probe.as_ref(),
+            &self.policy,
+        )
     }
 
     /// Filesystem facts for the root (free space, read-only flag).
@@ -797,7 +804,11 @@ mod tests {
         let leftovers: Vec<_> = fs::read_dir(root.path())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(HEALTH_PROBE_PREFIX))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(HEALTH_PROBE_PREFIX)
+            })
             .collect();
         assert!(leftovers.is_empty());
     }
@@ -840,7 +851,10 @@ mod tests {
                 RootPolicy::default(),
             )
             .unwrap_err();
-            assert!(matches!(err, StorageError::UnsupportedFilesystem { .. }), "{err}");
+            assert!(
+                matches!(err, StorageError::UnsupportedFilesystem { .. }),
+                "{err}"
+            );
         }
         probe.set(
             tmp.path(),
@@ -883,7 +897,11 @@ mod tests {
         // Unknown filesystem probe failure.
         let empty_probe = Arc::new(FakeFsProbe::new());
         assert!(matches!(
-            RuntimeRoot::initialize_new_with(tmp.path().join("r"), empty_probe, RootPolicy::default()),
+            RuntimeRoot::initialize_new_with(
+                tmp.path().join("r"),
+                empty_probe,
+                RootPolicy::default()
+            ),
             Err(StorageError::Io { .. })
         ));
     }
@@ -934,8 +952,8 @@ mod tests {
         let status = root.health_check();
         assert_eq!(status.code(), "missing");
         assert!(status.to_string().contains("missing"));
-        let err = RuntimeRoot::open_with(&path, uuid, probe.clone(), RootPolicy::default())
-            .unwrap_err();
+        let err =
+            RuntimeRoot::open_with(&path, uuid, probe.clone(), RootPolicy::default()).unwrap_err();
         assert!(matches!(
             err,
             StorageError::RootUnhealthy {
@@ -1023,7 +1041,10 @@ mod tests {
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o555)).unwrap();
         let status = root.health_check();
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(matches!(status, HealthStatus::PermissionDenied { .. }), "{status}");
+        assert!(
+            matches!(status, HealthStatus::PermissionDenied { .. }),
+            "{status}"
+        );
         assert_eq!(status.code(), "permission-denied");
         assert!(status.to_string().contains("permission denied"));
 
@@ -1033,7 +1054,10 @@ mod tests {
         let status = root.health_check();
         let guard = root.guard();
         fs::set_permissions(&marker, fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(matches!(status, HealthStatus::PermissionDenied { .. }), "{status}");
+        assert!(
+            matches!(status, HealthStatus::PermissionDenied { .. }),
+            "{status}"
+        );
         assert!(matches!(
             guard,
             Err(StorageError::RootUnhealthy {
@@ -1068,7 +1092,12 @@ mod tests {
 
         // Probe failure (e.g. stale mount) is classified, not panicking.
         let empty = Arc::new(FakeFsProbe::new());
-        let status = health_check(root.path(), root.uuid(), empty.as_ref(), &RootPolicy::default());
+        let status = health_check(
+            root.path(),
+            root.uuid(),
+            empty.as_ref(),
+            &RootPolicy::default(),
+        );
         assert_eq!(status.code(), "missing");
         assert!(matches!(
             RuntimeRoot::open_with(root.path(), root.uuid(), empty, RootPolicy::default()),
@@ -1085,8 +1114,14 @@ mod tests {
             available_bytes: 5,
             total_bytes: 10,
         };
-        assert_eq!(HealthStatus::from_io(&mk(libc::EROFS), "w", None, 0), HealthStatus::ReadOnly);
-        assert_eq!(HealthStatus::from_io(&mk(libc::EPERM), "w", None, 0).code(), "permission-denied");
+        assert_eq!(
+            HealthStatus::from_io(&mk(libc::EROFS), "w", None, 0),
+            HealthStatus::ReadOnly
+        );
+        assert_eq!(
+            HealthStatus::from_io(&mk(libc::EPERM), "w", None, 0).code(),
+            "permission-denied"
+        );
         assert_eq!(
             HealthStatus::from_io(&mk(libc::ENOSPC), "w", Some(space), 7),
             HealthStatus::NoSpace {
@@ -1094,7 +1129,10 @@ mod tests {
                 required: 7
             }
         );
-        assert_eq!(HealthStatus::from_io(&mk(libc::EDQUOT), "w", None, 1).code(), "no-space");
+        assert_eq!(
+            HealthStatus::from_io(&mk(libc::EDQUOT), "w", None, 1).code(),
+            "no-space"
+        );
         let other = HealthStatus::from_io(&mk(libc::EIO), "w", None, 0);
         assert_eq!(other.code(), "io-error");
         assert!(other.to_string().contains("I/O error"));
@@ -1119,7 +1157,10 @@ mod tests {
         );
         let err = RuntimeRoot::open_with(root.path(), root.uuid(), probe, RootPolicy::default())
             .unwrap_err();
-        assert!(matches!(err, StorageError::UnsupportedFilesystem { .. }), "{err}");
+        assert!(
+            matches!(err, StorageError::UnsupportedFilesystem { .. }),
+            "{err}"
+        );
         assert!(err.to_string().contains("tmpfs"));
     }
 
@@ -1127,11 +1168,15 @@ mod tests {
     fn resolve_write_read_and_layout_repair() {
         let tmp = tempfile::tempdir().unwrap();
         let (root, _) = init(tmp.path());
-        root.write_file("state/hello.toml", b"a = 1\n", 0o640).unwrap();
+        root.write_file("state/hello.toml", b"a = 1\n", 0o640)
+            .unwrap();
         assert_eq!(root.read_file("state/hello.toml").unwrap(), b"a = 1\n");
         assert!(root.read_file("state/none").is_err());
         for bad in ["", "/etc/passwd", "../x", "state/../../x", "./x"] {
-            assert!(matches!(root.resolve(bad), Err(StorageError::PathEscape(_))), "{bad}");
+            assert!(
+                matches!(root.resolve(bad), Err(StorageError::PathEscape(_))),
+                "{bad}"
+            );
         }
         fs::remove_dir_all(root.dir(Subdir::Evidence)).unwrap();
         let created = root.ensure_layout().unwrap();
@@ -1173,7 +1218,11 @@ mod tests {
         assert_eq!(p.forbidden_prefixes, vec![PathBuf::from("/home/u/git")]);
         assert_eq!(p.min_free_bytes, 0);
         assert!(RootPolicy::from_home(None).forbidden_prefixes.is_empty());
-        assert!(RootPolicy::from_home(Some(PathBuf::from("rel"))).forbidden_prefixes.is_empty());
+        assert!(
+            RootPolicy::from_home(Some(PathBuf::from("rel")))
+                .forbidden_prefixes
+                .is_empty()
+        );
 
         // The convenience constructors apply the environment policy.
         let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
@@ -1182,8 +1231,13 @@ mod tests {
         if !home.is_absolute() {
             return;
         }
-        assert_eq!(RootPolicy::from_env(), RootPolicy::from_home(Some(home.clone())));
-        let target = home.join("git").join(format!("vop-storage-test-{}", Uuid::new_v4()));
+        assert_eq!(
+            RootPolicy::from_env(),
+            RootPolicy::from_home(Some(home.clone()))
+        );
+        let target = home
+            .join("git")
+            .join(format!("vop-storage-test-{}", Uuid::new_v4()));
         assert!(matches!(
             RuntimeRoot::open(&target, Uuid::new_v4()),
             Err(StorageError::InvalidRootPath { .. })
@@ -1192,7 +1246,10 @@ mod tests {
             RuntimeRoot::initialize_new(&target),
             Err(StorageError::InvalidRootPath { .. })
         ));
-        assert!(!target.exists(), "validation must run before anything is created");
+        assert!(
+            !target.exists(),
+            "validation must run before anything is created"
+        );
     }
 
     #[test]
@@ -1207,7 +1264,12 @@ mod tests {
         let stale = path.join(format!(".{MARKER_FILE}.abc123{}", atomic::TEMP_SUFFIX));
         fs::write(&stale, b"{").unwrap();
         assert!(matches!(
-            health_check(&path, Uuid::new_v4(), probe.as_ref(), &RootPolicy::default()),
+            health_check(
+                &path,
+                Uuid::new_v4(),
+                probe.as_ref(),
+                &RootPolicy::default()
+            ),
             HealthStatus::Missing { .. }
         ));
         let root =

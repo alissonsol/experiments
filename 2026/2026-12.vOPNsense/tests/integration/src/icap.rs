@@ -36,7 +36,11 @@ pub const SID_EVIL: u32 = 9_100_001;
 pub const SOURCE: &str = "vop-itest";
 
 /// Well-known clamd sockets of Ubuntu/FreeBSD packages.
-pub const CLAMD_SOCKETS: [&str; 3] = ["/run/clamav/clamd.ctl", "/var/run/clamav/clamd.ctl", "/var/run/clamav/clamd.sock"];
+pub const CLAMD_SOCKETS: [&str; 3] = [
+    "/run/clamav/clamd.ctl",
+    "/var/run/clamav/clamd.ctl",
+    "/var/run/clamav/clamd.sock",
+];
 
 /// The first clamd socket that exists on this machine, if any.
 pub fn installed_clamd() -> Option<PathBuf> {
@@ -71,7 +75,12 @@ fn be16(b: &[u8], at: usize) -> Option<u16> {
 }
 
 fn be32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes([*b.get(at)?, *b.get(at + 1)?, *b.get(at + 2)?, *b.get(at + 3)?]))
+    Some(u32::from_be_bytes([
+        *b.get(at)?,
+        *b.get(at + 1)?,
+        *b.get(at + 2)?,
+        *b.get(at + 3)?,
+    ]))
 }
 
 fn ipv4_checksum_ok(h: &[u8]) -> bool {
@@ -108,7 +117,12 @@ pub fn decode(frame: &[u8]) -> Option<TcpFrame> {
             let len = usize::from(be16(ip, 4)?);
             let s: [u8; 16] = ip.get(8..24)?.try_into().ok()?;
             let d: [u8; 16] = ip.get(24..40)?.try_into().ok()?;
-            (IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(d)), ip.get(40..40 + len)?, true)
+            (
+                IpAddr::V6(Ipv6Addr::from(s)),
+                IpAddr::V6(Ipv6Addr::from(d)),
+                ip.get(40..40 + len)?,
+                true,
+            )
         }
         _ => return None,
     };
@@ -138,7 +152,9 @@ pub fn check_sequence_continuity(frames: &[TcpFrame]) -> Result<usize, String> {
         {
             return Err(format!("{key:?}: expected seq {n}, got {}", f.seq));
         }
-        let adv = u32::try_from(f.payload.len()).unwrap_or(u32::MAX) + u32::from(f.syn) + u32::from(f.fin);
+        let adv = u32::try_from(f.payload.len()).unwrap_or(u32::MAX)
+            + u32::from(f.syn)
+            + u32::from(f.fin);
         next.insert(key, f.seq.wrapping_add(adv));
     }
     Ok(next.len())
@@ -186,12 +202,38 @@ pub async fn fake_suricata(mem: Arc<MemorySink>, eve: PathBuf) {
         for f in frames.iter().skip(seen).filter_map(|f| decode(f)) {
             if f.syn && !f.has_ack {
                 next_id += 1;
-                flows.insert(FlowKey { client: f.src, server: f.dst }, Flow { id: next_id, data: Vec::new(), alerted: false, ended: false });
+                flows.insert(
+                    FlowKey {
+                        client: f.src,
+                        server: f.dst,
+                    },
+                    Flow {
+                        id: next_id,
+                        data: Vec::new(),
+                        alerted: false,
+                        ended: false,
+                    },
+                );
                 continue;
             }
-            let fwd = FlowKey { client: f.src, server: f.dst };
-            let (key, from_server) = if flows.contains_key(&fwd) { (fwd, false) } else { (FlowKey { client: f.dst, server: f.src }, true) };
-            let Some(st) = flows.get_mut(&key) else { continue };
+            let fwd = FlowKey {
+                client: f.src,
+                server: f.dst,
+            };
+            let (key, from_server) = if flows.contains_key(&fwd) {
+                (fwd, false)
+            } else {
+                (
+                    FlowKey {
+                        client: f.dst,
+                        server: f.src,
+                    },
+                    true,
+                )
+            };
+            let Some(st) = flows.get_mut(&key) else {
+                continue;
+            };
             if st.ended {
                 continue;
             }
@@ -271,7 +313,8 @@ impl IcapHarness {
         )?;
         std::fs::write(&cfg.paths.probe_key, "07".repeat(32))?;
         std::fs::write(&cfg.paths.ca_fingerprint, "ab".repeat(32))?;
-        cfg.validate().map_err(|e| io::Error::other(e.to_string()))?;
+        cfg.validate()
+            .map_err(|e| io::Error::other(e.to_string()))?;
         let mem = Arc::new(MemorySink::new());
         let pcap = p.join("replay.pcap");
         let sink = Arc::new(TeeSink {
@@ -284,7 +327,10 @@ impl IcapHarness {
             Adapters {
                 sink,
                 purger: purger.clone(),
-                scanner: Arc::new(UnixClamd::new(cfg.paths.clamd_socket.clone(), Duration::from_secs(30))),
+                scanner: Arc::new(UnixClamd::new(
+                    cfg.paths.clamd_socket.clone(),
+                    Duration::from_secs(30),
+                )),
                 clock: Arc::new(ManualClock::new(1_797_000_000_000)),
                 events: None,
             },
@@ -292,7 +338,13 @@ impl IcapHarness {
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
         tokio::spawn(fake_suricata(mem, cfg.paths.eve_socket.clone()));
-        Ok(IcapHarness { running, dir, pcap, cfg, purger })
+        Ok(IcapHarness {
+            running,
+            dir,
+            pcap,
+            cfg,
+            purger,
+        })
     }
 
     /// A scripted ICAP client connected to the service.
@@ -303,7 +355,8 @@ impl IcapHarness {
     /// The replay as decoded TCP frames (from the pcap file).
     pub fn replay(&self) -> io::Result<Vec<TcpFrame>> {
         let bytes = std::fs::read(&self.pcap)?;
-        let frames = vop_icapd::replay::read_pcap(&bytes).map_err(|e| io::Error::other(e.to_string()))?;
+        let frames =
+            vop_icapd::replay::read_pcap(&bytes).map_err(|e| io::Error::other(e.to_string()))?;
         Ok(frames.iter().filter_map(|f| decode(f)).collect())
     }
 
@@ -317,7 +370,11 @@ impl IcapHarness {
     }
 
     /// Waits up to `secs` for an event-log line satisfying `pred`.
-    pub async fn wait_event(&self, secs: u64, pred: impl Fn(&serde_json::Value) -> bool) -> Option<serde_json::Value> {
+    pub async fn wait_event(
+        &self,
+        secs: u64,
+        pred: impl Fn(&serde_json::Value) -> bool,
+    ) -> Option<serde_json::Value> {
         let deadline = std::time::Instant::now() + Duration::from_secs(secs);
         loop {
             if let Some(e) = self.event_lines().into_iter().find(|e| pred(e)) {
@@ -331,13 +388,23 @@ impl IcapHarness {
     }
 
     /// One request to the control socket (HTTP/1.1, connection close).
-    pub async fn control(&self, method: &str, path: &str, body: &str) -> io::Result<(u16, serde_json::Value)> {
+    pub async fn control(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> io::Result<(u16, serde_json::Value)> {
         control(&self.cfg.paths.control_socket, method, path, body).await
     }
 }
 
 /// One HTTP/1.1 request over a Unix socket with `Connection: close`.
-pub async fn control(socket: &Path, method: &str, path: &str, body: &str) -> io::Result<(u16, serde_json::Value)> {
+pub async fn control(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> io::Result<(u16, serde_json::Value)> {
     let mut s = UnixStream::connect(socket).await?;
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: icapd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -347,8 +414,15 @@ pub async fn control(socket: &Path, method: &str, path: &str, body: &str) -> io:
     let mut out = String::new();
     s.read_to_string(&mut out).await?;
     let (head, body) = out.split_once("\r\n\r\n").unwrap_or((out.as_str(), ""));
-    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    Ok((status, serde_json::from_str(body).unwrap_or(serde_json::Value::Null)))
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Ok((
+        status,
+        serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+    ))
 }
 
 /// One HTTP exchange as Squid describes it to the ICAP service.
@@ -369,7 +443,11 @@ pub struct Exchange {
 impl Exchange {
     /// `GET url` from 192.168.1.30.
     pub fn get(n: u16, url: &str) -> Self {
-        let host = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("example.test");
+        let host = url
+            .split("://")
+            .nth(1)
+            .and_then(|r| r.split('/').next())
+            .unwrap_or("example.test");
         let port = 41000 + n;
         Exchange {
             txid: format!("192.168.1.30-{port}-{n}"),
@@ -452,7 +530,10 @@ impl IcapClient {
     /// Connects.
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
         let (r, w) = TcpStream::connect(addr).await?.into_split();
-        Ok(IcapClient { r: BufReader::new(r), w })
+        Ok(IcapClient {
+            r: BufReader::new(r),
+            w,
+        })
     }
 
     /// Sends raw bytes.
@@ -478,8 +559,16 @@ impl IcapClient {
             }
             head.push_str(&l);
         }
-        let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let mut resp = IcapResp { status, head: head.clone(), ..IcapResp::default() };
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut resp = IcapResp {
+            status,
+            head: head.clone(),
+            ..IcapResp::default()
+        };
         if status == 100 || status == 0 {
             return Ok(resp);
         }
@@ -514,7 +603,8 @@ impl IcapClient {
                 Ok(Some(l)) => l,
                 _ => return,
             };
-            let Ok(size) = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16) else {
+            let Ok(size) = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)
+            else {
                 return;
             };
             if size == 0 {
@@ -548,8 +638,32 @@ mod tests {
         let mut f = vec![0u8; 14];
         f[12] = 0x08;
         let total = 20 + 20 + payload.len();
-        let mut ip = vec![0x45, 0, (total >> 8) as u8, total as u8, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2];
-        let mut sum: u32 = ip.chunks(2).map(|c| u32::from(u16::from_be_bytes([c[0], c[1]]))).sum();
+        let mut ip = vec![
+            0x45,
+            0,
+            (total >> 8) as u8,
+            total as u8,
+            0,
+            0,
+            0,
+            0,
+            64,
+            6,
+            0,
+            0,
+            10,
+            0,
+            0,
+            1,
+            10,
+            0,
+            0,
+            2,
+        ];
+        let mut sum: u32 = ip
+            .chunks(2)
+            .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+            .sum();
         while sum > 0xffff {
             sum = (sum & 0xffff) + (sum >> 16);
         }
@@ -612,10 +726,16 @@ mod tests {
 
     #[test]
     fn chunk_encoding_and_exchange() {
-        assert_eq!(chunks(b"abcde", 2), b"2\r\nab\r\n2\r\ncd\r\n1\r\ne\r\n".to_vec());
+        assert_eq!(
+            chunks(b"abcde", 2),
+            b"2\r\nab\r\n2\r\ncd\r\n1\r\ne\r\n".to_vec()
+        );
         let x = Exchange::get(3, "http://h.example/a");
         let r = String::from_utf8(x.reqmod()).expect("utf8");
-        assert!(r.contains("X-Vop-Client-Port: 41003") && r.contains("Host: h.example"), "{r}");
+        assert!(
+            r.contains("X-Vop-Client-Port: 41003") && r.contains("Host: h.example"),
+            "{r}"
+        );
         let s = String::from_utf8(x.respmod("HTTP/1.1 200 OK\r\n\r\n")).expect("utf8");
         assert!(s.contains("res-body="), "{s}");
         assert!(installed_clamd().is_none_or(|p| p.exists()));

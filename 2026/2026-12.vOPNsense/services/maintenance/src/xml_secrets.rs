@@ -38,9 +38,14 @@ pub const CA_PRV_LABEL: &str = "ca/prv";
 /// Element content: text or CDATA sections.
 const CONTENT: &str = r"((?:[^<]+|<!\[CDATA\[.*?\]\]>)*)";
 
-static CA_BLOCK_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"(?s)<ca(?:\s[^>]*)?>.*?</ca\s*>").ok());
-static PRV_RE: Lazy<Option<Regex>> =
-    Lazy::new(|| Regex::new(&format!(r"(?s)<(prv)((?:\s[^>]*)?)>{CONTENT}</\s*(prv)\s*>")).ok());
+static CA_BLOCK_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"(?s)<ca(?:\s[^>]*)?>.*?</ca\s*>").ok());
+static PRV_RE: Lazy<Option<Regex>> = Lazy::new(|| {
+    Regex::new(&format!(
+        r"(?s)<(prv)((?:\s[^>]*)?)>{CONTENT}</\s*(prv)\s*>"
+    ))
+    .ok()
+});
 static SECRET_RE: Lazy<Option<Regex>> = Lazy::new(|| {
     Regex::new(&format!(
         r"(?is)<({})((?:\s[^>]*)?)>{CONTENT}</\s*([A-Za-z0-9_.:-]+)\s*>",
@@ -83,7 +88,9 @@ fn strip_with(re: &Regex, text: &str, names: &mut Vec<String>) -> String {
 fn verify_empty(text: &str, only_prv: bool) -> MaintenanceResult<()> {
     let re = OPEN_RE.as_ref().ok_or_else(unavailable)?;
     for c in re.captures_iter(text) {
-        let (Some(whole), Some(name)) = (c.get(0), c.get(1)) else { continue };
+        let (Some(whole), Some(name)) = (c.get(0), c.get(1)) else {
+            continue;
+        };
         if only_prv && !name.as_str().eq_ignore_ascii_case("prv") {
             continue;
         }
@@ -105,8 +112,12 @@ fn verify_empty(text: &str, only_prv: bool) -> MaintenanceResult<()> {
 /// Strips secrets from `xml` according to `scope`. Returns the stripped
 /// document and the sorted, deduplicated labels of what was removed
 /// (`ca/prv` for CA keys, element names for [`StripScope::AllSecrets`]).
-pub fn strip_xml_secrets(xml: &[u8], scope: StripScope) -> MaintenanceResult<(Vec<u8>, Vec<String>)> {
-    let text = std::str::from_utf8(xml).map_err(|_| MaintenanceError::invalid("xml", "not UTF-8"))?;
+pub fn strip_xml_secrets(
+    xml: &[u8],
+    scope: StripScope,
+) -> MaintenanceResult<(Vec<u8>, Vec<String>)> {
+    let text =
+        std::str::from_utf8(xml).map_err(|_| MaintenanceError::invalid("xml", "not UTF-8"))?;
     let mut names = Vec::new();
     let out = match scope {
         StripScope::CaPrivateKeys => {
@@ -146,7 +157,8 @@ pub fn strip_xml_secrets(xml: &[u8], scope: StripScope) -> MaintenanceResult<(Ve
 
 /// True for configuration members treated as XML.
 pub fn is_xml_member(rel: &str) -> bool {
-    rel.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xml"))
+    rel.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xml"))
 }
 
 #[cfg(test)]
@@ -181,7 +193,10 @@ mod tests {
         assert_eq!(names, vec![CA_PRV_LABEL]);
         assert!(!s.contains("LS0tLS1CRUdJTiBQUklWQVRF"));
         assert!(s.contains("<prv></prv>\n  </ca>"));
-        assert!(s.contains("<crt>Q0VSVElGSUNBVEU=</crt>"), "certificate kept");
+        assert!(
+            s.contains("<crt>Q0VSVElGSUNBVEU=</crt>"),
+            "certificate kept"
+        );
         // Outside <ca>: unchanged in this scope.
         assert!(s.contains("webgui-key-material") && s.contains("pppoe-secret-pw"));
         assert!(s.contains("<cache><prv>not-a-ca-block</prv></cache>"));
@@ -191,7 +206,15 @@ mod tests {
     fn strips_all_secrets() {
         let (out, names) = strip_xml_secrets(CONFIG.as_bytes(), StripScope::AllSecrets).unwrap();
         let s = String::from_utf8(out).unwrap();
-        for secret in ["hashhashhash", "pppoe-secret-pw", "LS0tLS1CRUdJTiBQUklWQVRF", "webgui-key-material", "wg-private-key", "radius-shared", "not-a-ca-block"] {
+        for secret in [
+            "hashhashhash",
+            "pppoe-secret-pw",
+            "LS0tLS1CRUdJTiBQUklWQVRF",
+            "webgui-key-material",
+            "wg-private-key",
+            "radius-shared",
+            "not-a-ca-block",
+        ] {
             assert!(!s.contains(secret), "{secret} left in {s}");
         }
         assert_eq!(names, vec!["password", "privkey", "prv", "secret"]);

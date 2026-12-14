@@ -150,11 +150,17 @@ mod tests {
         assert_eq!(l.dhcp4.len(), 3);
         assert_eq!(l.dhcp4[0].network, "LAN");
         assert_eq!(l.dhcp4[0].hostname, None);
-        assert_eq!(l.dhcp4[0].expires_at, UtcTimestamp::from_secs(1_797_170_400));
+        assert_eq!(
+            l.dhcp4[0].expires_at,
+            UtcTimestamp::from_secs(1_797_170_400)
+        );
         assert_eq!(l.dhcp4[1].hostname.as_deref(), Some("laptop"));
         assert_eq!(l.dhcp4[1].client_id.as_deref(), Some("01020000000021"));
         assert_eq!(l.dhcp4[1].expires_at, NEVER);
-        assert_eq!(l.dhcp4[2].network, "br-lan.20", "unnamed interface labels the lease");
+        assert_eq!(
+            l.dhcp4[2].network, "br-lan.20",
+            "unnamed interface labels the lease"
+        );
         assert_eq!(l.dhcp6.len(), 1);
         assert_eq!(l.dhcp6[0].iaid, 305_419_896);
         assert_eq!(l.dhcp6[0].duid, "00030001020000000021");
@@ -166,7 +172,11 @@ mod tests {
         // The shared contract sentinel: 9999-12-31T23:59:59Z.
         assert_eq!(NEVER, vop_contracts::guest::LEASE_NEVER_EXPIRES);
         assert_eq!(NEVER.as_millis(), 253_402_300_799_000);
-        let (l, _) = parse_dnsmasq_leases("0 02:00:00:00:00:21 192.168.1.121 * *", &state(), UtcTimestamp::from_secs(1));
+        let (l, _) = parse_dnsmasq_leases(
+            "0 02:00:00:00:00:21 192.168.1.121 * *",
+            &state(),
+            UtcTimestamp::from_secs(1),
+        );
         assert_eq!(l.dhcp4[0].expires_at.as_millis() / 1000, 253_402_300_799);
     }
 
@@ -178,7 +188,10 @@ mod tests {
         let (l, skipped) = parse_dnsmasq_leases(text, &state(), UtcTimestamp::from_secs(1));
         assert_eq!(skipped, 0);
         assert_eq!(l.dhcp4[0].client_id.as_deref(), Some("01abcd"));
-        assert_eq!(l.dhcp4[1].client_id, None, "a bare separator is no client id");
+        assert_eq!(
+            l.dhcp4[1].client_id, None,
+            "a bare separator is no client id"
+        );
         assert_eq!(l.dhcp6[0].duid, "00030a0b");
     }
 
@@ -187,7 +200,10 @@ mod tests {
     /// in format: hex IDs are re-split into `:`-separated octets and the
     /// expiry is written in seconds.
     fn guestd_line4(l: &Lease4) -> String {
-        let id = l.client_id.as_deref().map_or_else(|| "*".to_owned(), colon_pairs);
+        let id = l
+            .client_id
+            .as_deref()
+            .map_or_else(|| "*".to_owned(), colon_pairs);
         format!(
             "{} {} {} {} {}",
             l.expires_at.as_millis() / 1000,
@@ -199,7 +215,13 @@ mod tests {
     }
 
     fn guestd_line6(l: &Lease6) -> String {
-        format!("{} {} {} * {}", l.expires_at.as_millis() / 1000, l.iaid, l.ip, colon_pairs(&l.duid))
+        format!(
+            "{} {} {} * {}",
+            l.expires_at.as_millis() / 1000,
+            l.iaid,
+            l.ip,
+            colon_pairs(&l.duid)
+        )
     }
 
     fn colon_pairs(hex: &str) -> String {

@@ -207,7 +207,10 @@ mod tests {
 
     #[test]
     fn actor_display() {
-        let a = Actor { uid: 1000, user: "op".into() };
+        let a = Actor {
+            uid: 1000,
+            user: "op".into(),
+        };
         assert_eq!(a.to_string(), "op (uid 1000)");
         json_round_trip(&a);
     }

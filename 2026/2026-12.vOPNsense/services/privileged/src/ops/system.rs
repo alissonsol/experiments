@@ -29,7 +29,11 @@ pub(crate) fn link_master(json: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) async fn set_link_state(ctx: &OpContext, iface: &str, up: bool) -> Result<PrivOutput, OpError> {
+pub(super) async fn set_link_state(
+    ctx: &OpContext,
+    iface: &str,
+    up: bool,
+) -> Result<PrivOutput, OpError> {
     if !is_vop_bridge(iface) {
         let out = ctx.run(commands::ip_link_show(iface), &[]).await?;
         match link_master(&out.stdout_text()) {
@@ -42,16 +46,28 @@ pub(super) async fn set_link_state(ctx: &OpContext, iface: &str, up: bool) -> Re
         }
     }
     ctx.run(commands::ip_link_state(iface, up), &[]).await?;
-    Ok(done(format!("{iface} set {}", if up { "up" } else { "down" })))
+    Ok(done(format!(
+        "{iface} set {}",
+        if up { "up" } else { "down" }
+    )))
 }
 
-pub(super) async fn service_control(ctx: &OpContext, unit: &str, action: ServiceAction) -> Result<PrivOutput, OpError> {
+pub(super) async fn service_control(
+    ctx: &OpContext,
+    unit: &str,
+    action: ServiceAction,
+) -> Result<PrivOutput, OpError> {
     check_service_unit(unit)?;
-    ctx.run(commands::systemctl_action(action, unit), &[]).await?;
+    ctx.run(commands::systemctl_action(action, unit), &[])
+        .await?;
     Ok(done(format!("{unit}: {action:?} done")))
 }
 
-pub(super) async fn set_sysctl(ctx: &OpContext, key: &str, value: &str) -> Result<PrivOutput, OpError> {
+pub(super) async fn set_sysctl(
+    ctx: &OpContext,
+    key: &str,
+    value: &str,
+) -> Result<PrivOutput, OpError> {
     check_sysctl(key, value)?;
     ctx.run(commands::sysctl_write(key, value), &[]).await?;
     Ok(done(format!("{key} = {value}")))
@@ -67,7 +83,10 @@ mod tests {
         assert!(is_vop_bridge("vopmgmt0"));
         assert!(!is_vop_bridge("vopmgmt10"));
         assert!(!is_vop_bridge("vnet-lan"));
-        assert_eq!(link_master(r#"[{"ifname":"vnet3","master":"br-lan"}]"#).as_deref(), Some("br-lan"));
+        assert_eq!(
+            link_master(r#"[{"ifname":"vnet3","master":"br-lan"}]"#).as_deref(),
+            Some("br-lan")
+        );
         assert_eq!(link_master(r#"[{"ifname":"vnet3"}]"#), None);
         assert_eq!(link_master("garbage"), None);
     }

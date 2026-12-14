@@ -63,7 +63,12 @@ pub struct Attribution {
 /// Hooks the controller provides for attribution and rule lookup.
 pub trait EventContext {
     /// Attributes an address (seen on `vlan`, at `at`) to a client.
-    fn attribute(&self, _addr: IpAddr, _vlan: Option<u16>, _at: UtcTimestamp) -> Option<Attribution> {
+    fn attribute(
+        &self,
+        _addr: IpAddr,
+        _vlan: Option<u16>,
+        _at: UtcTimestamp,
+    ) -> Option<Attribution> {
         None
     }
 
@@ -104,7 +109,10 @@ pub fn is_fail_closed_descr(descr: &str) -> bool {
 pub fn is_fail_closed_block(e: &SecurityEvent) -> bool {
     e.component == vop_domain::security::Component::Firewall
         && e.action.is_blocking()
-        && e.rule.as_ref().and_then(|r| r.msg.as_deref()).is_some_and(is_fail_closed_descr)
+        && e.rule
+            .as_ref()
+            .and_then(|r| r.msg.as_deref())
+            .is_some_and(is_fail_closed_descr)
 }
 
 /// Context without attribution or lookup.
@@ -133,14 +141,21 @@ impl StaticContext {
                 .or_insert_with(|| Some(r.source.clone()));
         }
         StaticContext {
-            sids: sids.into_iter().filter_map(|(k, v)| v.map(|o| (k, o))).collect(),
+            sids: sids
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|o| (k, o)))
+                .collect(),
             clients: Vec::new(),
             pf_rules: BTreeMap::new(),
         }
     }
 
     /// Maps a pf rule label (filterlog tracker) to its `vop:` descr.
-    pub fn with_pf_rule(mut self, tracker: impl Into<String>, descr: impl Into<String>) -> StaticContext {
+    pub fn with_pf_rule(
+        mut self,
+        tracker: impl Into<String>,
+        descr: impl Into<String>,
+    ) -> StaticContext {
         self.pf_rules.insert(tracker.into(), descr.into());
         self
     }
@@ -153,8 +168,16 @@ impl StaticContext {
 }
 
 impl EventContext for StaticContext {
-    fn attribute(&self, addr: IpAddr, _vlan: Option<u16>, _at: UtcTimestamp) -> Option<Attribution> {
-        self.clients.iter().find(|(n, _)| n.contains(addr)).map(|(_, a)| a.clone())
+    fn attribute(
+        &self,
+        addr: IpAddr,
+        _vlan: Option<u16>,
+        _at: UtcTimestamp,
+    ) -> Option<Attribution> {
+        self.clients
+            .iter()
+            .find(|(n, _)| n.contains(addr))
+            .map(|(_, a)| a.clone())
     }
 
     fn rule_source(&self, _gid: u32, sid: u32) -> Option<RuleOrigin> {
@@ -248,7 +271,9 @@ impl Normalized {
     /// all of them keyed by `id`).
     pub fn event(&self) -> Option<&SecurityEvent> {
         match self {
-            Normalized::Security(e) | Normalized::Observation(e) | Normalized::DropDetail(e) => Some(e),
+            Normalized::Security(e) | Normalized::Observation(e) | Normalized::DropDetail(e) => {
+                Some(e)
+            }
             _ => None,
         }
     }
@@ -268,7 +293,10 @@ pub struct StreamPosition {
 impl StreamPosition {
     /// Position of a stream record.
     pub fn of(rec: &StreamRecord) -> StreamPosition {
-        StreamPosition { inode: rec.inode, offset: rec.offset }
+        StreamPosition {
+            inode: rec.inode,
+            offset: rec.offset,
+        }
     }
 }
 
@@ -300,12 +328,22 @@ pub enum NormalizeError {
 pub fn parse_timestamp(text: &str) -> Option<UtcTimestamp> {
     let t = text.trim();
     let b = t.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !(b[10] == b'T' || b[10] == b' ') || b[13] != b':' || b[16] != b':' {
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !(b[10] == b'T' || b[10] == b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let num = |r: std::ops::Range<usize>| -> Option<u32> {
         let s = t.get(r)?;
-        if s.bytes().all(|c| c.is_ascii_digit()) { s.parse().ok() } else { None }
+        if s.bytes().all(|c| c.is_ascii_digit()) {
+            s.parse().ok()
+        } else {
+            None
+        }
     };
     let year = i32::try_from(num(0..4)?).ok()?;
     let month = Month::try_from(u8::try_from(num(5..7)?).ok()?).ok()?;
@@ -346,7 +384,9 @@ pub fn parse_timestamp(text: &str) -> Option<UtcTimestamp> {
     };
     let date = Date::from_calendar_date(year, month, day).ok()?;
     let time = Time::from_hms_nano(hour, minute, second, nanos).ok()?;
-    Some(UtcTimestamp::from_datetime(PrimitiveDateTime::new(date, time).assume_offset(offset)))
+    Some(UtcTimestamp::from_datetime(
+        PrimitiveDateTime::new(date, time).assume_offset(offset),
+    ))
 }
 
 /// Normalises one guestd stream record. Non-data records yield nothing.
@@ -359,12 +399,21 @@ pub fn normalize_stream_record(
         return Ok(Vec::new());
     }
     match rec.source {
-        StreamSource::EveNetwork => eve::normalize_eve_line(&rec.payload, EveInstance::Network, ingest_ts, ctx).map(|n| vec![n]),
-        StreamSource::EvePayload => eve::normalize_eve_line(&rec.payload, EveInstance::Payload, ingest_ts, ctx).map(|n| vec![n]),
-        StreamSource::Filterlog => {
-            filterlog::normalize_filterlog_line(&rec.payload, Some(StreamPosition::of(rec)), ingest_ts, ctx)
-                .map(|e| vec![Normalized::Security(Box::new(e))])
+        StreamSource::EveNetwork => {
+            eve::normalize_eve_line(&rec.payload, EveInstance::Network, ingest_ts, ctx)
+                .map(|n| vec![n])
         }
+        StreamSource::EvePayload => {
+            eve::normalize_eve_line(&rec.payload, EveInstance::Payload, ingest_ts, ctx)
+                .map(|n| vec![n])
+        }
+        StreamSource::Filterlog => filterlog::normalize_filterlog_line(
+            &rec.payload,
+            Some(StreamPosition::of(rec)),
+            ingest_ts,
+            ctx,
+        )
+        .map(|e| vec![Normalized::Security(Box::new(e))]),
         other => Err(NormalizeError::UnsupportedSource(other)),
     }
 }
@@ -393,14 +442,30 @@ mod tests {
     fn timestamps() {
         let base = parse_timestamp("2026-12-13T10:15:42Z").expect("z");
         assert_eq!(base, ts());
-        assert_eq!(parse_timestamp("2026-12-13T10:15:42.123456+0000"), Some(UtcTimestamp(base.0 + 123)));
-        assert_eq!(parse_timestamp("2026-12-13T11:15:42.5+01:00"), Some(UtcTimestamp(base.0 + 500)));
+        assert_eq!(
+            parse_timestamp("2026-12-13T10:15:42.123456+0000"),
+            Some(UtcTimestamp(base.0 + 123))
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-13T11:15:42.5+01:00"),
+            Some(UtcTimestamp(base.0 + 500))
+        );
         assert_eq!(parse_timestamp("2026-12-13T05:15:42-0500"), Some(base));
         assert_eq!(parse_timestamp("2026-12-13 10:15:42"), Some(base));
-        assert_eq!(parse_timestamp("2026-12-13T10:15:42.1234567891Z"), Some(UtcTimestamp(base.0 + 123)));
+        assert_eq!(
+            parse_timestamp("2026-12-13T10:15:42.1234567891Z"),
+            Some(UtcTimestamp(base.0 + 123))
+        );
         for bad in [
-            "", "2026-13-13T10:15:42Z", "2026-12-13X10:15:42Z", "2026-12-13T10:15:42.Z", "2026-12-13T10:15:42+1",
-            "2026-12-13T10:15:42*0000", "2026-12-32T10:15:42Z", "2026-12-13T25:15:42Z", "20a6-12-13T10:15:42Z",
+            "",
+            "2026-13-13T10:15:42Z",
+            "2026-12-13X10:15:42Z",
+            "2026-12-13T10:15:42.Z",
+            "2026-12-13T10:15:42+1",
+            "2026-12-13T10:15:42*0000",
+            "2026-12-32T10:15:42Z",
+            "2026-12-13T25:15:42Z",
+            "20a6-12-13T10:15:42Z",
             "2026-12-13T10:15:42+99:00",
         ] {
             assert_eq!(parse_timestamp(bad), None, "{bad}");
@@ -417,13 +482,29 @@ mod tests {
             ],
             ts(),
         );
-        let a = Attribution { client_id: Some(ClientId::new()), ..Attribution::default() };
-        let ctx = StaticContext::from_inventory(&inv).with_client("192.168.1.0/24".parse().expect("n"), a.clone());
+        let a = Attribution {
+            client_id: Some(ClientId::new()),
+            ..Attribution::default()
+        };
+        let ctx = StaticContext::from_inventory(&inv)
+            .with_client("192.168.1.0/24".parse().expect("n"), a.clone());
         assert_eq!(ctx.rule_source(1, 1), Some(RuleOrigin::EtOpen));
         assert_eq!(ctx.rule_source(1, 2), None);
-        assert_eq!(ctx.attribute("192.168.1.9".parse().expect("ip"), None, ts()), Some(a.clone()));
-        assert_eq!(ctx.attribute("10.0.0.1".parse().expect("ip"), None, ts()), None);
-        let got = attribute_endpoints(&ctx, Some("8.8.8.8:53".parse().expect("sa")), Some("192.168.1.9:1".parse().expect("sa")), None, ts());
+        assert_eq!(
+            ctx.attribute("192.168.1.9".parse().expect("ip"), None, ts()),
+            Some(a.clone())
+        );
+        assert_eq!(
+            ctx.attribute("10.0.0.1".parse().expect("ip"), None, ts()),
+            None
+        );
+        let got = attribute_endpoints(
+            &ctx,
+            Some("8.8.8.8:53".parse().expect("sa")),
+            Some("192.168.1.9:1".parse().expect("sa")),
+            None,
+            ts(),
+        );
         assert_eq!(got, Some(a));
         assert_eq!(NoContext.request_for_flow(EveInstance::Payload, 1), None);
         assert_eq!(NoContext.rule_source(1, 1), None);
@@ -438,7 +519,11 @@ mod tests {
             kind: StreamKind::Heartbeat,
             payload: String::new(),
         };
-        assert!(normalize_stream_record(&rec, ts(), &NoContext).expect("hb").is_empty());
+        assert!(
+            normalize_stream_record(&rec, ts(), &NoContext)
+                .expect("hb")
+                .is_empty()
+        );
         rec.kind = StreamKind::Data;
         assert_eq!(
             normalize_stream_record(&rec, ts(), &NoContext),
@@ -447,7 +532,17 @@ mod tests {
         assert!(NormalizeError::Field("x").to_string().contains('x'));
         let n = Normalized::Ignored("stats".into());
         assert!(n.event().is_none());
-        assert_eq!(StreamPosition::of(&rec), StreamPosition { inode: 1, offset: 2 });
-        assert!(NormalizeError::NoDedupeKey.to_string().contains("timestamp"));
+        assert_eq!(
+            StreamPosition::of(&rec),
+            StreamPosition {
+                inode: 1,
+                offset: 2
+            }
+        );
+        assert!(
+            NormalizeError::NoDedupeKey
+                .to_string()
+                .contains("timestamp")
+        );
     }
 }

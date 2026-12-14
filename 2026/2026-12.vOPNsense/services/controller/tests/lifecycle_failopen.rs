@@ -21,12 +21,21 @@ fn pos(ops: &[String], name: &str) -> usize {
 #[tokio::test]
 async fn fail_open_entry_and_exit() {
     let dir = tempfile::tempdir().expect("tmp");
-    let h = Harness::new(dir.path(), Mode::Normal).await.expect("harness");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
     let mut cfg = valid_config();
     cfg.failure.policy = FailurePolicy::FailOpen;
     cfg.failure.disclosures_acknowledged = FailOpenDisclosure::ALL.to_vec();
-    let op = h.activate(&dir.path().join("root"), cfg).await.expect("activate");
-    assert_eq!(op.state, vop_domain::operation::OperationState::Succeeded, "{op:?}");
+    let op = h
+        .activate(&dir.path().join("root"), cfg)
+        .await
+        .expect("activate");
+    assert_eq!(
+        op.state,
+        vop_domain::operation::OperationState::Succeeded,
+        "{op:?}"
+    );
     let ctx = h.ctx().clone();
     assert!(
         h.until(10, |h| {
@@ -46,11 +55,24 @@ async fn fail_open_entry_and_exit() {
     let starts = h.app.hypervisor.domain(uuid).map_or(0, |d| d.starts);
     h.app.hypervisor.inject_crash(uuid);
     assert!(
-        h.until(20, |h| h.priv_ops().split_off(before).iter().any(|o| o == "fallback_deactivate")).await,
+        h.until(20, |h| h
+            .priv_ops()
+            .split_off(before)
+            .iter()
+            .any(|o| o == "fallback_deactivate"))
+            .await,
         "{:?}",
         h.priv_ops().split_off(before)
     );
-    assert!(h.until(20, |h| h.app.hypervisor.domain(uuid).is_some_and(|d| d.starts > starts) && h.links_up()).await);
+    assert!(
+        h.until(20, |h| h
+            .app
+            .hypervisor
+            .domain(uuid)
+            .is_some_and(|d| d.starts > starts)
+            && h.links_up())
+            .await
+    );
     let ops = h.priv_ops().split_off(before);
     let act = pos(&ops, "fallback_activate");
     let ver = pos(&ops, "fallback_verify");
@@ -62,13 +84,22 @@ async fn fail_open_entry_and_exit() {
             .privileged
             .requests()
             .iter()
-            .filter(|r| matches!(r.op, vop_contracts::privileged::PrivOp::FallbackActivate { .. }))
+            .filter(|r| matches!(
+                r.op,
+                vop_contracts::privileged::PrivOp::FallbackActivate { .. }
+            ))
             .all(|r| r.policy_grant.is_some())
     );
-    assert!(h.until(10, |h| h.fakes.guest.imported().len() > imported).await, "leases imported");
+    assert!(
+        h.until(10, |h| h.fakes.guest.imported().len() > imported)
+            .await,
+        "leases imported"
+    );
     let (_, ev) = h.call("GET", "/failure/events", None).await;
     assert!(
-        ev["events"].as_array().is_some_and(|e| e.iter().any(|x| x["policy"] == "fail_open")),
+        ev["events"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|x| x["policy"] == "fail_open")),
         "{ev}"
     );
     ctx.areas.lifecycle.stop();

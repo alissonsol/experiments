@@ -70,7 +70,8 @@ pub const FALLBACK_DROPIN_NAME: &str = "50-vopnsense-fallback.conf";
 /// Prefix of the fallback VLAN device files.
 pub const FALLBACK_FILE_PREFIX: &str = "90-vopnsense-fallback-";
 /// The topology bridge files the drop-ins extend.
-pub const BRIDGE_NETWORK_FILES: [&str; 2] = ["90-vopnsense-br-wan.network", "90-vopnsense-br-lan.network"];
+pub const BRIDGE_NETWORK_FILES: [&str; 2] =
+    ["90-vopnsense-br-wan.network", "90-vopnsense-br-lan.network"];
 
 /// Bridge MAC to set (gateway identity).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,7 +158,10 @@ pub struct HelperProfile {
 }
 
 fn valid_token(s: &str, max: usize) -> bool {
-    !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._+-".contains(&b))
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@._+-".contains(&b))
 }
 
 /// The helper's WAN mode for `cfg`.
@@ -197,21 +201,42 @@ pub fn helper_profile(
     sysctls: Vec<SysctlSetting>,
 ) -> Result<HelperProfile> {
     let nets = protected_nets(cfg);
-    let networks = nets.iter().map(|n| NetworkIface { iface: n.host_if.clone(), name: n.name.to_owned() }).collect();
+    let networks = nets
+        .iter()
+        .map(|n| NetworkIface {
+            iface: n.host_if.clone(),
+            name: n.name.to_owned(),
+        })
+        .collect();
     let addresses: Vec<IfaceAddr> = nets
         .iter()
-        .flat_map(|n| gateway_cidrs(cfg, n).into_iter().map(|cidr| IfaceAddr { iface: n.host_if.clone(), cidr }))
+        .flat_map(|n| {
+            gateway_cidrs(cfg, n).into_iter().map(|cidr| IfaceAddr {
+                iface: n.host_if.clone(),
+                cidr,
+            })
+        })
         .collect();
     let announce = addresses
         .iter()
-        .map(|a| Announce { iface: a.iface.clone(), ip: a.cidr.addr(), mac: lan_mac })
+        .map(|a| Announce {
+            iface: a.iface.clone(),
+            ip: a.cidr.addr(),
+            mac: lan_mac,
+        })
         .collect();
     Ok(HelperProfile {
         schema: PROFILE_SCHEMA,
         vm_taps: vec![TAP_WAN.to_owned(), TAP_LAN.to_owned()],
         bridge_macs: vec![
-            BridgeMac { iface: BR_WAN.to_owned(), mac: wan_mac },
-            BridgeMac { iface: BR_LAN.to_owned(), mac: lan_mac },
+            BridgeMac {
+                iface: BR_WAN.to_owned(),
+                mac: wan_mac,
+            },
+            BridgeMac {
+                iface: BR_LAN.to_owned(),
+                mac: lan_mac,
+            },
         ],
         addresses,
         announce,
@@ -232,7 +257,9 @@ pub fn map_networkd(files: &[RenderedFile]) -> Result<Vec<RenderedFile>> {
         if BRIDGE_NETWORK_FILES.contains(&name) {
             let mut u = UnitFile::parse(&f.content)?;
             u.sections.retain(|s| s.name != "Match");
-            u.comments.push(format!("Fail-open drop-in for the topology file {name} (design 13.3)."));
+            u.comments.push(format!(
+                "Fail-open drop-in for the topology file {name} (design 13.3)."
+            ));
             let rel = format!("{NETWORKD_SUBDIR}/{name}.d/{FALLBACK_DROPIN_NAME}");
             let install = PathBuf::from(format!("{NETWORKD_DIR}/{name}.d/{FALLBACK_DROPIN_NAME}"));
             out.push(RenderedFile::new(rel, Some(install), 0o644, u.render()?));
@@ -245,7 +272,10 @@ pub fn map_networkd(files: &[RenderedFile]) -> Result<Vec<RenderedFile>> {
                 f.content.clone(),
             ));
         } else {
-            return Err(NetworkError::invalid("networkd", format!("unexpected fallback file {name}")));
+            return Err(NetworkError::invalid(
+                "networkd",
+                format!("unexpected fallback file {name}"),
+            ));
         }
     }
     Ok(out)
@@ -256,7 +286,10 @@ pub fn map_networkd(files: &[RenderedFile]) -> Result<Vec<RenderedFile>> {
 /// `\` (it writes the password into a quoted pppd option).
 pub fn pppoe_secret_content(password: &Secret<String>) -> Result<Secret<String>> {
     let pw = password.expose();
-    if pw.is_empty() || pw.chars().count() > 256 || pw.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+    if pw.is_empty()
+        || pw.chars().count() > 256
+        || pw.chars().any(|c| c.is_control() || c == '"' || c == '\\')
+    {
         return Err(NetworkError::invalid(
             "pppoe password",
             "must be 1-256 characters without control characters, quotes or backslashes",
@@ -273,7 +306,10 @@ mod tests {
     #[test]
     fn wan_modes() {
         assert_eq!(helper_wan(&dual_stack()).expect("dhcp"), HelperWan::Dhcp);
-        assert_eq!(helper_wan(&static_wan()).expect("static"), HelperWan::Static);
+        assert_eq!(
+            helper_wan(&static_wan()).expect("static"),
+            HelperWan::Static
+        );
         let HelperWan::Pppoe { user, mtu, nic, .. } = helper_wan(&pppoe()).expect("pppoe") else {
             panic!("pppoe")
         };
@@ -299,7 +335,12 @@ mod tests {
         let w = helper_wan(&c).expect("pppoe");
         assert_eq!(
             w,
-            HelperWan::Pppoe { user: "user@isp.example".into(), mtu: Some(1400), nic: None, service: Some("isp-1".into()) }
+            HelperWan::Pppoe {
+                user: "user@isp.example".into(),
+                mtu: Some(1400),
+                nic: None,
+                service: Some("isp-1".into())
+            }
         );
         let json = serde_json::to_value(&w).expect("json");
         assert_eq!(json["mode"], "pppoe");
@@ -308,14 +349,31 @@ mod tests {
 
     #[test]
     fn profile_addresses() {
-        let p = helper_profile(&static_wan(), guest_wan_mac(), guest_lan_mac(), Vec::new()).expect("profile");
+        let p = helper_profile(&static_wan(), guest_wan_mac(), guest_lan_mac(), Vec::new())
+            .expect("profile");
         assert_eq!(p.schema, 1);
         assert_eq!(p.vm_taps, vec!["vop-wan", "vop-lan"]);
-        assert!(p.addresses.iter().any(|a| a.cidr.to_string() == "2001:db8:100:1::1/64"));
+        assert!(
+            p.addresses
+                .iter()
+                .any(|a| a.cidr.to_string() == "2001:db8:100:1::1/64")
+        );
         assert_eq!(p.announce.len(), p.addresses.len());
-        assert!(p.networks.iter().any(|n| n.iface == "br-lan" && !n.name.is_empty()));
-        assert!(p.addresses.iter().all(|a| p.networks.iter().any(|n| n.iface == a.iface)));
-        assert!(p.announce.iter().all(|a| p.addresses.iter().any(|x| x.iface == a.iface && x.cidr.addr() == a.ip)));
+        assert!(
+            p.networks
+                .iter()
+                .any(|n| n.iface == "br-lan" && !n.name.is_empty())
+        );
+        assert!(
+            p.addresses
+                .iter()
+                .all(|a| p.networks.iter().any(|n| n.iface == a.iface))
+        );
+        assert!(p.announce.iter().all(|a| {
+            p.addresses
+                .iter()
+                .any(|x| x.iface == a.iface && x.cidr.addr() == a.ip)
+        }));
     }
 
     #[test]
@@ -326,7 +384,12 @@ mod tests {
             0o644,
             "[Match]\nName=br-wan\n\n[Network]\nDHCP=ipv4\n".into(),
         );
-        let vlan = RenderedFile::new("networkd/90-vopnsense-br-lan.20.netdev", None, 0o644, "[NetDev]\nName=br-lan.20\n".into());
+        let vlan = RenderedFile::new(
+            "networkd/90-vopnsense-br-lan.20.netdev",
+            None,
+            0o644,
+            "[NetDev]\nName=br-lan.20\n".into(),
+        );
         let ppp = RenderedFile::new(
             "networkd/90-vopnsense-vop-ppp0.network",
             None,
@@ -335,26 +398,50 @@ mod tests {
         );
         let m = map_networkd(&[br, vlan, ppp]).expect("map");
         assert_eq!(m.len(), 3);
-        assert_eq!(m[0].rel_path, "networkd/90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf");
+        assert_eq!(
+            m[0].rel_path,
+            "networkd/90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf"
+        );
         assert!(!m[0].content.contains("[Match]"));
         assert!(m[0].content.contains("DHCP=ipv4"));
         assert_eq!(
             m[0].install_path.as_deref(),
-            Some(std::path::Path::new("/etc/systemd/network/90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf"))
+            Some(std::path::Path::new(
+                "/etc/systemd/network/90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf"
+            ))
         );
-        assert_eq!(m[1].rel_path, "networkd/90-vopnsense-fallback-br-lan.20.netdev");
-        assert_eq!(m[2].rel_path, "networkd/90-vopnsense-fallback-vop-ppp0.network");
+        assert_eq!(
+            m[1].rel_path,
+            "networkd/90-vopnsense-fallback-br-lan.20.netdev"
+        );
+        assert_eq!(
+            m[2].rel_path,
+            "networkd/90-vopnsense-fallback-vop-ppp0.network"
+        );
         let odd = RenderedFile::new("networkd/10-other.network", None, 0o644, String::new());
         assert!(map_networkd(&[odd]).is_err());
-        let bad = RenderedFile::new("networkd/90-vopnsense-br-lan.network", None, 0o644, "garbage".into());
+        let bad = RenderedFile::new(
+            "networkd/90-vopnsense-br-lan.network",
+            None,
+            0o644,
+            "garbage".into(),
+        );
         assert!(map_networkd(&[bad]).is_err());
     }
 
     #[test]
     fn secret_content() {
-        assert_eq!(pppoe_secret_content(&Secret::new("pw".into())).expect("ok").expose(), "pw\n");
+        assert_eq!(
+            pppoe_secret_content(&Secret::new("pw".into()))
+                .expect("ok")
+                .expose(),
+            "pw\n"
+        );
         for bad in ["", "a\"b", "a\\b", "a\nb"] {
-            assert!(pppoe_secret_content(&Secret::new(bad.into())).is_err(), "{bad:?}");
+            assert!(
+                pppoe_secret_content(&Secret::new(bad.into())).is_err(),
+                "{bad:?}"
+            );
         }
         assert!(pppoe_secret_content(&Secret::new("x".repeat(257))).is_err());
     }

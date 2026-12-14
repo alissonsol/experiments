@@ -52,7 +52,10 @@ impl Firmware for ApiFirmware {
     }
 
     async fn reset_mirror(&self) -> Result<(), String> {
-        self.0.firmware_reset_mirror().await.map_err(|e| e.to_string())
+        self.0
+            .firmware_reset_mirror()
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -83,13 +86,20 @@ impl ProvisionIo for SysProvisionIo {
         Ok(Box::new(s))
     }
 
-    async fn store_secrets(&self, root: &Path, items: Vec<(String, Secret<String>)>) -> Result<(), String> {
+    async fn store_secrets(
+        &self,
+        root: &Path,
+        items: Vec<(String, Secret<String>)>,
+    ) -> Result<(), String> {
         let path = root.join(SECRET_STORE);
         let svc = self.secrets.clone();
         tokio::task::spawn_blocking(move || {
             // Read-modify-write under the shared service's lock
             // (`secrets.enc.lock`), like every other writer.
-            let items = items.into_iter().map(|(id, v)| (id, v.expose().as_bytes().to_vec())).collect();
+            let items = items
+                .into_iter()
+                .map(|(id, v)| (id, v.expose().as_bytes().to_vec()))
+                .collect();
             svc.put_all(&path, items).map_err(|e| e.to_string())
         })
         .await
@@ -104,13 +114,27 @@ impl ProvisionIo for SysProvisionIo {
             .map_err(|e| e.to_string())?
     }
 
-    fn connect_guest(&self, link: &GuestLink, addr: SocketAddr, ca_pem: &str, cert_pem: &str, key_pem: &str) -> Result<(), String> {
+    fn connect_guest(
+        &self,
+        link: &GuestLink,
+        addr: SocketAddr,
+        ca_pem: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<(), String> {
         link.connect_mtls(addr.ip(), addr.port(), ca_pem, cert_pem, key_pem)
             .map_err(|e| e.to_string())
     }
 
-    fn connect_api(&self, link: &OpnApiLink, addr: SocketAddr, creds: ApiCredentials, pin: [u8; 32]) -> Result<Arc<dyn Firmware>, String> {
-        let client = OpnApiClient::connect_pinned(https_base(addr)?, creds, pin).map_err(|e| e.to_string())?;
+    fn connect_api(
+        &self,
+        link: &OpnApiLink,
+        addr: SocketAddr,
+        creds: ApiCredentials,
+        pin: [u8; 32],
+    ) -> Result<Arc<dyn Firmware>, String> {
+        let client = OpnApiClient::connect_pinned(https_base(addr)?, creds, pin)
+            .map_err(|e| e.to_string())?;
         link.set(client);
         let c = link.client().map_err(|e| e.to_string())?;
         Ok(Arc::new(ApiFirmware(c)))
@@ -130,7 +154,10 @@ impl ProvisionIo for SysProvisionIo {
         if !out.status.success() {
             return Err(format!(
                 "tar failed: {}",
-                String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default()
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .last()
+                    .unwrap_or_default()
             ));
         }
         if out.stdout.len() > MAX_CATALOGUE_TEXT {

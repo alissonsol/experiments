@@ -516,9 +516,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let app = AppContext::fake(&dir.path().join("state")).expect("fake");
         let ctx = &app.ctx;
-        let probe = Arc::new(vop_storage::fsprobe::FakeFsProbe::ext4(dir.path(), u64::MAX / 4));
+        let probe = Arc::new(vop_storage::fsprobe::FakeFsProbe::ext4(
+            dir.path(),
+            u64::MAX / 4,
+        ));
         let policy = vop_storage::runtime_root::RootPolicy::new(None, None, 0);
-        ctx.set_runtime_root(RuntimeRoot::initialize_new_with(dir.path().join("root"), probe, policy).expect("root"));
+        ctx.set_runtime_root(
+            RuntimeRoot::initialize_new_with(dir.path().join("root"), probe, policy).expect("root"),
+        );
         let op = crate::testkit::operator();
         let d = ctx
             .config_txn
@@ -544,7 +549,14 @@ mod tests {
             .expect("approve");
         let id = ctx
             .config_txn
-            .apply(&op, crate::ops::Origin::Gui, d.id, &ApplyDraft { plan_hash: plan.plan_hash })
+            .apply(
+                &op,
+                crate::ops::Origin::Gui,
+                d.id,
+                &ApplyDraft {
+                    plan_hash: plan.plan_hash,
+                },
+            )
             .await
             .expect("apply");
         ctx.ops.wait(id).await.expect("op");

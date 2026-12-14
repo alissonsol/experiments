@@ -85,11 +85,16 @@ pub async fn runtime_root(
     JsonBody(req): JsonBody<RuntimeRootRequest>,
 ) -> ApiResult<Response> {
     if ctx.setup.read().activated {
-        return Err(invalid_state("the runtime root cannot change after activation"));
+        return Err(invalid_state(
+            "the runtime root cannot change after activation",
+        ));
     }
     let path = PathBuf::from(req.path.trim());
     if !path.is_absolute() {
-        return Err(ApiFailure::new(ApiErrorCode::ValidationFailed, "the runtime root must be an absolute path"));
+        return Err(ApiFailure::new(
+            ApiErrorCode::ValidationFailed,
+            "the runtime root must be an absolute path",
+        ));
     }
     vop_storage::runtime_root::validate_root_path(&path, &root_policy(&ctx))
         .map_err(|e| ApiFailure::new(ApiErrorCode::ValidationFailed, e.to_string()))?;
@@ -118,7 +123,11 @@ pub async fn runtime_root(
                     }
                     Err(e) => return Err(StepError::new(e.to_string())),
                 };
-                cx.report(format!("runtime root {} ({})", root.path().display(), root.uuid()));
+                cx.report(format!(
+                    "runtime root {} ({})",
+                    root.path().display(),
+                    root.uuid()
+                ));
                 c.set_runtime_root(root);
                 Ok(())
             }
@@ -135,7 +144,10 @@ pub async fn activate(
     if !confirm::matches(Some(&req.confirmation), confirm::ACTIVATE) {
         return Err(ApiFailure::new(
             ApiErrorCode::ValidationFailed,
-            format!("type {} to activate vOPNsense; forwarding moves to the VM", confirm::ACTIVATE),
+            format!(
+                "type {} to activate vOPNsense; forwarding moves to the VM",
+                confirm::ACTIVATE
+            ),
         ));
     }
     let root = ctx
@@ -149,7 +161,10 @@ pub async fn activate(
     }
     let pre = host::evaluate_prerequisites(&ctx).await;
     if pre.blocks() {
-        return Err(invalid_state(format!("prerequisites missing: {}", pre.blocking.join("; "))));
+        return Err(invalid_state(format!(
+            "prerequisites missing: {}",
+            pre.blocking.join("; ")
+        )));
     }
     if ctx.is_setup() {
         let id = submit_handover(&ctx, &op, root.path().to_path_buf())?;
@@ -165,12 +180,18 @@ pub async fn activate(
             confirmation: Some(confirm::APPLY.to_owned()),
         },
     )?;
-    let id = ctx.ops.submit(plan(&ctx, &op, draft.config, req.draft, req.plan_hash))?;
+    let id = ctx
+        .ops
+        .submit(plan(&ctx, &op, draft.config, req.draft, req.plan_hash))?;
     ctx.setup.write().activation = Some(id);
     Ok(api::accepted(id))
 }
 
-fn submit_handover(ctx: &AppState, op: &Operator, root: PathBuf) -> Result<vop_domain::ids::OperationId, crate::error::ApiFailure> {
+fn submit_handover(
+    ctx: &AppState,
+    op: &Operator,
+    root: PathBuf,
+) -> Result<vop_domain::ids::OperationId, crate::error::ApiFailure> {
     let c = ctx.clone();
     let spec = OpSpec::new("setup.activate", ResourceDomain::Network)
         .by(Some(op.actor.clone()), op.origin)
@@ -180,7 +201,11 @@ fn submit_handover(ctx: &AppState, op: &Operator, root: PathBuf) -> Result<vop_d
             let root = root.clone();
             async move {
                 let ports = c.areas.lifecycle.ports(&c);
-                ports.installer.install_service(&root).await.map_err(StepError::new)?;
+                ports
+                    .installer
+                    .install_service(&root)
+                    .await
+                    .map_err(StepError::new)?;
                 cx.report("system service installed; activation continues in vopnsensed");
                 Ok(())
             }
@@ -196,7 +221,8 @@ struct Shared {
 }
 
 fn root_of(c: &AppState) -> Result<RuntimeRoot, StepError> {
-    c.runtime_root().ok_or_else(|| StepError::new("no runtime root"))
+    c.runtime_root()
+        .ok_or_else(|| StepError::new("no runtime root"))
 }
 
 /// The managed domain identity (generated once, VM-001).
@@ -220,7 +246,13 @@ fn identity(c: &AppState, root: &RuntimeRoot) -> Result<DomainIdentity, StepErro
 }
 
 /// The activation plan (D09).
-fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, plan_hash: String) -> OpSpec {
+fn plan(
+    ctx: &AppState,
+    op: &Operator,
+    cfg: DesiredConfig,
+    draft: RevisionId,
+    plan_hash: String,
+) -> OpSpec {
     let sh = Arc::new(Shared::default());
     let cfg = Arc::new(cfg);
     let mut spec = OpSpec::new("setup.activate", ResourceDomain::Network)
@@ -244,7 +276,8 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
         let (c, cf) = (c.clone(), cf.clone());
         async move {
             let actor = support::actor_of(&cx)?;
-            let lim = exclusivity::ensure_exclusive(&c, &cx, &actor, cf.qualification_profile).await?;
+            let lim =
+                exclusivity::ensure_exclusive(&c, &cx, &actor, cf.qualification_profile).await?;
             if !lim.is_empty() {
                 cx.report(format!("limitations: {}", lim.join("; ")));
             }
@@ -256,7 +289,9 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
     spec = spec.step(read_only("capture host network", move |cx| {
         let (c, s) = (c.clone(), s.clone());
         async move {
-            let cap = network::capture(&c, "pre-activation", true).await.map_err(StepError::new)?;
+            let cap = network::capture(&c, "pre-activation", true)
+                .await
+                .map_err(StepError::new)?;
             cx.report(format!("capture {}", cap.id));
             *s.capture.lock() = Some(cap.id);
             Ok(())
@@ -285,9 +320,14 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
         let (c, s, cf) = (c.clone(), s.clone(), cf.clone());
         async move {
             let root = root_of(&c)?;
-            let img = s.image.lock().clone().ok_or_else(|| StepError::new("no image"))?;
+            let img = s
+                .image
+                .lock()
+                .clone()
+                .ok_or_else(|| StepError::new("no image"))?;
             let hv = c.ports.hypervisor.clone();
-            let mgmt = MgmtNetworkSpec::from_mgmt_cfg(&cf.mgmt).map_err(|e| StepError::new(e.to_string()))?;
+            let mgmt = MgmtNetworkSpec::from_mgmt_cfg(&cf.mgmt)
+                .map_err(|e| StepError::new(e.to_string()))?;
             vop_virt::hypervisor::ensure_mgmt_network(hv.as_ref(), &mgmt)
                 .await
                 .map_err(|e| StepError::new(e.to_string()))?;
@@ -302,7 +342,12 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
                 .await
                 .map_err(StepError::new)?;
             cx.report(format!("domain {}: {out:?}", id.uuid));
-            capabilities::mark(&c, vop_domain::capability::CapabilityId::Hypervisor, true, "domain defined");
+            capabilities::mark(
+                &c,
+                vop_domain::capability::CapabilityId::Hypervisor,
+                true,
+                "domain defined",
+            );
             Ok(())
         }
     }));
@@ -310,7 +355,13 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
     // Undo steps run with the requesting operator's authority (the undo
     // context carries no actor).
     let undo_actor = op.actor.clone();
-    let (c, cf, c2, s, ua) = (ctx.clone(), cfg.clone(), ctx.clone(), sh.clone(), undo_actor.clone());
+    let (c, cf, c2, s, ua) = (
+        ctx.clone(),
+        cfg.clone(),
+        ctx.clone(),
+        sh.clone(),
+        undo_actor.clone(),
+    );
     spec = spec.step(
         step("apply host bridge topology", move |cx| {
             let (c, cf) = (c.clone(), cf.clone());
@@ -323,7 +374,9 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
                     &c,
                     &actor,
                     ApprovalKind::Activation,
-                    PrivOp::ApplyHostTopology { spec: topo.to_spec(cf.wan.mac) },
+                    PrivOp::ApplyHostTopology {
+                        spec: topo.to_spec(cf.wan.mac),
+                    },
                     "activation: host bridge topology",
                 )
                 .await
@@ -357,7 +410,9 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
             let (c, cf) = (c.clone(), cf.clone());
             async move {
                 let nics = support::host_nics(&c, &cf).await.map_err(StepError::new)?;
-                recovery::boot_guard_on(&c, &nics).await.map_err(StepError::new)
+                recovery::boot_guard_on(&c, &nics)
+                    .await
+                    .map_err(StepError::new)
             }
         })
         .with_undo(step_fn(move |_| {
@@ -371,10 +426,20 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
         step("start VM with links down", move |_| {
             let c = c.clone();
             async move {
-                let uuid = support::vm_uuid(&c).ok_or_else(|| StepError::new("the VM is not defined"))?;
-                let st = c.ports.hypervisor.domain_state(uuid).await.map_err(|e| StepError::new(e.to_string()))?;
+                let uuid =
+                    support::vm_uuid(&c).ok_or_else(|| StepError::new("the VM is not defined"))?;
+                let st = c
+                    .ports
+                    .hypervisor
+                    .domain_state(uuid)
+                    .await
+                    .map_err(|e| StepError::new(e.to_string()))?;
                 if !st.is_active() {
-                    c.ports.hypervisor.start(uuid).await.map_err(|e| StepError::new(e.to_string()))?;
+                    c.ports
+                        .hypervisor
+                        .start(uuid)
+                        .await
+                        .map_err(|e| StepError::new(e.to_string()))?;
                 }
                 Ok(())
             }
@@ -391,8 +456,13 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
             let (c, cf, s) = (c.clone(), cf.clone(), s.clone());
             async move {
                 let root = root_of(&c)?;
-                let uuid = support::vm_uuid(&c).ok_or_else(|| StepError::new("the VM is not defined"))?;
-                let image = s.image.lock().clone().ok_or_else(|| StepError::new("no image"))?;
+                let uuid =
+                    support::vm_uuid(&c).ok_or_else(|| StepError::new("the VM is not defined"))?;
+                let image = s
+                    .image
+                    .lock()
+                    .clone()
+                    .ok_or_else(|| StepError::new("no image"))?;
                 let ports = c.areas.lifecycle.ports(&c);
                 let t = c.areas.lifecycle.tuning();
                 let req = BootstrapRequest {
@@ -420,7 +490,9 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
                 })
                 .await;
                 if !ok {
-                    return Err(StepError::new("vop-guestd did not answer after the bootstrap"));
+                    return Err(StepError::new(
+                        "vop-guestd did not answer after the bootstrap",
+                    ));
                 }
                 capabilities::heartbeat(&c, true);
                 Ok(())
@@ -446,7 +518,8 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
         async move {
             match crate::areas::proxy_ca_cache::ca::distribute_now(&c, Some(&cf)).await {
                 Ok(Some(m)) => cx.report(m),
-                Ok(None) => cx.report("the inspection CA is not available yet; it is distributed once wired"),
+                Ok(None) => cx
+                    .report("the inspection CA is not available yet; it is distributed once wired"),
                 // Routing does not depend on it: the distribution stays
                 // pending (alarm) and is retried by the CA area.
                 Err(e) => cx.report(format!("inspection CA distribution pending: {}", e.0)),
@@ -488,7 +561,9 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
             async move {
                 capabilities::register(&c, &cf);
                 startup::supervise(&c);
-                recovery::start(&c, &cf, true).await.map_err(StepError::new)?;
+                recovery::start(&c, &cf, true)
+                    .await
+                    .map_err(StepError::new)?;
                 let t = c.areas.lifecycle.tuning();
                 let l = c.clone();
                 let ok = support::wait_until(t.activation_health_timeout, t.poll, || {
@@ -502,7 +577,9 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
                 })
                 .await;
                 if !ok {
-                    return Err(StepError::new("the guest was not verified healthy; links stay down"));
+                    return Err(StepError::new(
+                        "the guest was not verified healthy; links stay down",
+                    ));
                 }
                 cx.report("links up, boot guard released");
                 Ok(())
@@ -539,7 +616,9 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, draft: RevisionId, pl
 }
 
 async fn stop_for_rollback(c: &AppState, actor: &vop_domain::ids::Actor) -> Result<(), StepError> {
-    let Some(uuid) = support::vm_uuid(c) else { return Ok(()) };
+    let Some(uuid) = support::vm_uuid(c) else {
+        return Ok(());
+    };
     recovery::stop(c);
     c.areas.lifecycle.expect_stop();
     let t = c.areas.lifecycle.tuning();
@@ -588,31 +667,68 @@ mod tests {
         let ctx = app.ctx.clone();
         let f = fakes::install(&ctx).await.expect("fakes");
         let req = |p: &str| JsonBody(RuntimeRootRequest { path: p.into() });
-        assert!(runtime_root(State(ctx.clone()), op(), req("relative")).await.is_err());
-        let bad = ActivateRequest { draft: RevisionId(1), plan_hash: "h".into(), confirmation: "ACTIVATE".into() };
-        assert!(activate(State(ctx.clone()), op(), JsonBody(bad.clone())).await.is_err(), "no root");
+        assert!(
+            runtime_root(State(ctx.clone()), op(), req("relative"))
+                .await
+                .is_err()
+        );
+        let bad = ActivateRequest {
+            draft: RevisionId(1),
+            plan_hash: "h".into(),
+            confirmation: "ACTIVATE".into(),
+        };
+        assert!(
+            activate(State(ctx.clone()), op(), JsonBody(bad.clone()))
+                .await
+                .is_err(),
+            "no root"
+        );
         let root = dir.path().join("root");
-        let resp = runtime_root(State(ctx.clone()), op(), req(root.to_str().expect("utf8"))).await.expect("root");
+        let resp = runtime_root(State(ctx.clone()), op(), req(root.to_str().expect("utf8")))
+            .await
+            .expect("root");
         assert_eq!(resp.status(), 202);
-        assert!(support::wait_until(std::time::Duration::from_secs(5), std::time::Duration::from_millis(10), || {
-            let c = ctx.clone();
-            async move { c.runtime_root().is_some() }
-        })
-        .await);
+        assert!(
+            support::wait_until(
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(10),
+                || {
+                    let c = ctx.clone();
+                    async move { c.runtime_root().is_some() }
+                }
+            )
+            .await
+        );
         let uuid = ctx.runtime_root().expect("root").uuid();
         // Reopening keeps the identity.
         assert_eq!(open_or_init(&ctx, &root).expect("reopen").uuid(), uuid);
-        let wrong = ActivateRequest { confirmation: "activate".into(), ..bad.clone() };
-        assert!(activate(State(ctx.clone()), op(), JsonBody(wrong)).await.is_err());
+        let wrong = ActivateRequest {
+            confirmation: "activate".into(),
+            ..bad.clone()
+        };
+        assert!(
+            activate(State(ctx.clone()), op(), JsonBody(wrong))
+                .await
+                .is_err()
+        );
         f.host.missing_package("ovmf");
-        assert!(activate(State(ctx.clone()), op(), JsonBody(bad.clone())).await.is_err(), "prerequisites");
+        assert!(
+            activate(State(ctx.clone()), op(), JsonBody(bad.clone()))
+                .await
+                .is_err(),
+            "prerequisites"
+        );
         f.host.satisfy_packages();
-        let resp = activate(State(ctx.clone()), op(), JsonBody(bad)).await.expect("handover");
+        let resp = activate(State(ctx.clone()), op(), JsonBody(bad))
+            .await
+            .expect("handover");
         assert_eq!(resp.status(), 202);
         let id = ctx.setup.read().activation.expect("op");
         let done = ctx.ops.wait(id).await.expect("done");
         assert_eq!(done.state, OperationState::Succeeded);
         assert_eq!(f.installer.installs.lock().as_slice(), &[root]);
-        assert!(!permission_denied(&StorageError::NotEmpty { path: "/x".into() }));
+        assert!(!permission_denied(&StorageError::NotEmpty {
+            path: "/x".into()
+        }));
     }
 }

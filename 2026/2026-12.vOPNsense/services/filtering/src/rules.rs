@@ -62,7 +62,13 @@ impl RuleOrigin {
         let n: String = name
             .chars()
             .map(|c| c.to_ascii_lowercase())
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         RuleOrigin::Custom(if n.is_empty() { "local".into() } else { n })
     }
@@ -95,12 +101,22 @@ impl RuleOrigin {
     /// messages say, so a local rule whose `msg` starts with `ET ` can never
     /// pose as an ET Open rule (and inherit an ET approval).
     pub fn classify(file_name: &str) -> RuleOrigin {
-        let base = file_name.rsplit('/').next().unwrap_or(file_name).to_ascii_lowercase();
+        let base = file_name
+            .rsplit('/')
+            .next()
+            .unwrap_or(file_name)
+            .to_ascii_lowercase();
         let stem = base.strip_suffix(".rules").unwrap_or(&base);
-        if stem.starts_with("emerging") || stem.starts_with("et-open") || stem.starts_with("et_open") {
+        if stem.starts_with("emerging")
+            || stem.starts_with("et-open")
+            || stem.starts_with("et_open")
+        {
             return RuleOrigin::EtOpen;
         }
-        if stem.contains("sslblacklist") || stem.contains("sslipblacklist") || stem.contains("sslbl") {
+        if stem.contains("sslblacklist")
+            || stem.contains("sslipblacklist")
+            || stem.contains("sslbl")
+        {
             return RuleOrigin::AbuseChSslbl;
         }
         if stem.contains("urlhaus") {
@@ -152,7 +168,9 @@ impl FromStr for RuleOrigin {
             other => match other.strip_prefix("custom_") {
                 Some(n)
                     if !n.is_empty()
-                        && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') =>
+                        && n.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                        }) =>
                 {
                     RuleOrigin::Custom(n.to_owned())
                 }
@@ -216,7 +234,11 @@ impl RuleAction {
     pub fn is_blocking(self) -> bool {
         matches!(
             self,
-            RuleAction::Drop | RuleAction::Reject | RuleAction::Rejectsrc | RuleAction::Rejectdst | RuleAction::Rejectboth
+            RuleAction::Drop
+                | RuleAction::Reject
+                | RuleAction::Rejectsrc
+                | RuleAction::Rejectdst
+                | RuleAction::Rejectboth
         )
     }
 
@@ -463,7 +485,8 @@ pub fn parse_rule(text: &str, line: usize) -> Result<ParsedRule, RuleParseError>
     let body = body.strip_suffix(')').ok_or(RuleParseError::Options)?;
     let head = split_header(&text[..open]);
     let action_word = head.first().map(String::as_str).unwrap_or_default();
-    let action = RuleAction::parse(action_word).ok_or_else(|| RuleParseError::Action(action_word.to_owned()))?;
+    let action = RuleAction::parse(action_word)
+        .ok_or_else(|| RuleParseError::Action(action_word.to_owned()))?;
     if head.len() != 7 || !matches!(head[4].as_str(), "->" | "<>" | "=>") {
         return Err(RuleParseError::Header(text[..open].trim().to_owned()));
     }
@@ -493,7 +516,10 @@ pub fn parse_rule(text: &str, line: usize) -> Result<ParsedRule, RuleParseError>
     let mut have_sid = false;
     for raw in split_options(body) {
         let (name, value) = match find_unescaped(&raw, ':') {
-            Some(i) => (raw[..i].trim().to_owned(), Some(raw[i + 1..].trim().to_owned())),
+            Some(i) => (
+                raw[..i].trim().to_owned(),
+                Some(raw[i + 1..].trim().to_owned()),
+            ),
             None => (raw.trim().to_owned(), None),
         };
         let v = value.as_deref();
@@ -505,7 +531,9 @@ pub fn parse_rule(text: &str, line: usize) -> Result<ParsedRule, RuleParseError>
             }
             "gid" => rule.gid = parse_u32(v, "gid")?,
             "rev" => rule.rev = parse_u32(v, "rev")?,
-            "classtype" => rule.classtype = v.map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()),
+            "classtype" => {
+                rule.classtype = v.map(|x| x.trim().to_owned()).filter(|x| !x.is_empty())
+            }
             "priority" => {
                 rule.priority = Some(
                     v.and_then(|x| x.trim().parse::<u8>().ok())
@@ -519,13 +547,17 @@ pub fn parse_rule(text: &str, line: usize) -> Result<ParsedRule, RuleParseError>
                         continue;
                     }
                     let (k, val) = item.split_once(char::is_whitespace).unwrap_or((item, ""));
-                    rule.metadata.push((k.trim().to_owned(), val.trim().to_owned()));
+                    rule.metadata
+                        .push((k.trim().to_owned(), val.trim().to_owned()));
                 }
             }
             "reference" => {
                 let r = v.unwrap_or_default();
                 let (sys, id) = r.split_once(',').unwrap_or((r, ""));
-                rule.references.push(RuleReference { system: sys.trim().to_owned(), id: id.trim().to_owned() });
+                rule.references.push(RuleReference {
+                    system: sys.trim().to_owned(),
+                    id: id.trim().to_owned(),
+                });
             }
             _ => {}
         }
@@ -561,7 +593,11 @@ fn looks_like_rule(text: &str) -> bool {
 /// false`; comments that are not rules are skipped; malformed active
 /// rules are reported in [`RuleFile::errors`] without stopping the parse.
 pub fn parse_rules(text: &str, file_name: &str) -> RuleFile {
-    let mut out = RuleFile { file_name: file_name.to_owned(), rules: Vec::new(), errors: Vec::new() };
+    let mut out = RuleFile {
+        file_name: file_name.to_owned(),
+        rules: Vec::new(),
+        errors: Vec::new(),
+    };
     let mut pending = String::new();
     let mut start = 0usize;
     for (idx, raw_line) in text.lines().enumerate() {
@@ -588,7 +624,12 @@ pub fn parse_rules(text: &str, file_name: &str) -> RuleFile {
             if enabled {
                 out.errors.push(LineError {
                     line: start,
-                    error: RuleParseError::Action(body.split_whitespace().next().unwrap_or_default().to_owned()),
+                    error: RuleParseError::Action(
+                        body.split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ),
                 });
             }
             continue;
@@ -610,7 +651,15 @@ pub fn parse_rules(text: &str, file_name: &str) -> RuleFile {
 }
 
 /// Options that describe a rule rather than its detection logic.
-const DESCRIPTIVE_OPTIONS: [&str; 7] = ["msg", "sid", "rev", "gid", "classtype", "metadata", "reference"];
+const DESCRIPTIVE_OPTIONS: [&str; 7] = [
+    "msg",
+    "sid",
+    "rev",
+    "gid",
+    "classtype",
+    "metadata",
+    "reference",
+];
 
 impl ParsedRule {
     /// SHA-256 (hex) of the detection logic: header plus every option
@@ -619,7 +668,11 @@ impl ParsedRule {
     pub fn body_hash(&self) -> String {
         let mut h = Sha256::new();
         h.update(self.header.to_string().as_bytes());
-        for o in self.options.iter().filter(|o| !DESCRIPTIVE_OPTIONS.contains(&o.name.as_str())) {
+        for o in self
+            .options
+            .iter()
+            .filter(|o| !DESCRIPTIVE_OPTIONS.contains(&o.name.as_str()))
+        {
             h.update(b"\x00");
             h.update(o.to_string().as_bytes());
         }
@@ -628,7 +681,10 @@ impl ParsedRule {
 
     /// First metadata value for `key`.
     pub fn metadata_value(&self, key: &str) -> Option<&str> {
-        self.metadata.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.metadata
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     /// True if the rule carries metadata keys reserved for the controller
@@ -651,10 +707,19 @@ impl ParsedRule {
     pub fn render_with(&self, action: RuleAction, extra_metadata: &[(&str, &str)]) -> String {
         let clean = |s: &str| -> String {
             s.chars()
-                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect()
         };
-        let extra: Vec<String> = extra_metadata.iter().map(|(k, v)| format!("{} {}", clean(k), clean(v))).collect();
+        let extra: Vec<String> = extra_metadata
+            .iter()
+            .map(|(k, v)| format!("{} {}", clean(k), clean(v)))
+            .collect();
         let mut opts: Vec<String> = Vec::with_capacity(self.options.len() + 1);
         let mut added = extra.is_empty();
         let has_metadata = self.options.iter().any(|o| o.name == "metadata");
@@ -667,7 +732,9 @@ impl ParsedRule {
                     .split(',')
                     .map(str::trim)
                     .filter(|item| !item.is_empty())
-                    .filter(|item| !is_reserved_key(item.split_whitespace().next().unwrap_or_default()))
+                    .filter(|item| {
+                        !is_reserved_key(item.split_whitespace().next().unwrap_or_default())
+                    })
                     .map(str::to_owned)
                     .collect();
                 if !added {
@@ -688,7 +755,12 @@ impl ParsedRule {
         if !added {
             opts.push(format!("metadata:{}", extra.join(", ")));
         }
-        format!("{} {} ({};)", action.keyword(), self.header, opts.join("; "))
+        format!(
+            "{} {} ({};)",
+            action.keyword(),
+            self.header,
+            opts.join("; ")
+        )
     }
 }
 
@@ -698,7 +770,8 @@ pub const RESERVED_METADATA_PREFIX: &str = "vop_";
 
 fn is_reserved_key(k: &str) -> bool {
     k.len() >= RESERVED_METADATA_PREFIX.len()
-        && k.as_bytes()[..RESERVED_METADATA_PREFIX.len()].eq_ignore_ascii_case(RESERVED_METADATA_PREFIX.as_bytes())
+        && k.as_bytes()[..RESERVED_METADATA_PREFIX.len()]
+            .eq_ignore_ascii_case(RESERVED_METADATA_PREFIX.as_bytes())
 }
 
 #[cfg(test)]
@@ -739,10 +812,19 @@ alert tcp any any -> any any (msg:"no sid"; content:"x";)
         assert_eq!(disabled.sid, 2000001);
 
         let (_, esc) = &f.rules[2];
-        assert_eq!(esc.msg.as_deref(), Some("ET DNS Query \"evil;test\" domain"));
+        assert_eq!(
+            esc.msg.as_deref(),
+            Some("ET DNS Query \"evil;test\" domain")
+        );
         assert_eq!(esc.priority, Some(1));
         assert_eq!(esc.references.len(), 2);
-        assert_eq!(esc.references[0], RuleReference { system: "url".into(), id: "example.org/a".into() });
+        assert_eq!(
+            esc.references[0],
+            RuleReference {
+                system: "url".into(),
+                id: "example.org/a".into()
+            }
+        );
         assert_eq!(esc.references[1].system, "cve");
 
         let (_, multi) = &f.rules[3];
@@ -759,15 +841,42 @@ alert tcp any any -> any any (msg:"no sid"; content:"x";)
 
     #[test]
     fn rejects_malformed() {
-        assert_eq!(parse_rule("alert tcp any any -> any any", 1), Err(RuleParseError::Options));
-        assert_eq!(parse_rule("alert tcp any any -> any any (sid:1;", 1), Err(RuleParseError::Options));
-        assert!(matches!(parse_rule("bogus tcp any any -> any any (sid:1;)", 1), Err(RuleParseError::Action(_))));
-        assert!(matches!(parse_rule("alert tcp any any any any (sid:1;)", 1), Err(RuleParseError::Header(_))));
-        assert!(matches!(parse_rule("alert tcp any any >> any any (sid:1;)", 1), Err(RuleParseError::Header(_))));
-        assert_eq!(parse_rule("alert tcp any any -> any any (sid:x;)", 1), Err(RuleParseError::Sid));
-        assert_eq!(parse_rule("alert tcp any any -> any any (sid:0;)", 1), Err(RuleParseError::Sid));
-        assert_eq!(parse_rule("alert tcp any any -> any any (sid:1; rev:x;)", 1), Err(RuleParseError::Number("rev")));
-        assert_eq!(parse_rule("alert tcp any any -> any any (sid:1; gid:;)", 1), Err(RuleParseError::Number("gid")));
+        assert_eq!(
+            parse_rule("alert tcp any any -> any any", 1),
+            Err(RuleParseError::Options)
+        );
+        assert_eq!(
+            parse_rule("alert tcp any any -> any any (sid:1;", 1),
+            Err(RuleParseError::Options)
+        );
+        assert!(matches!(
+            parse_rule("bogus tcp any any -> any any (sid:1;)", 1),
+            Err(RuleParseError::Action(_))
+        ));
+        assert!(matches!(
+            parse_rule("alert tcp any any any any (sid:1;)", 1),
+            Err(RuleParseError::Header(_))
+        ));
+        assert!(matches!(
+            parse_rule("alert tcp any any >> any any (sid:1;)", 1),
+            Err(RuleParseError::Header(_))
+        ));
+        assert_eq!(
+            parse_rule("alert tcp any any -> any any (sid:x;)", 1),
+            Err(RuleParseError::Sid)
+        );
+        assert_eq!(
+            parse_rule("alert tcp any any -> any any (sid:0;)", 1),
+            Err(RuleParseError::Sid)
+        );
+        assert_eq!(
+            parse_rule("alert tcp any any -> any any (sid:1; rev:x;)", 1),
+            Err(RuleParseError::Number("rev"))
+        );
+        assert_eq!(
+            parse_rule("alert tcp any any -> any any (sid:1; gid:;)", 1),
+            Err(RuleParseError::Number("gid"))
+        );
         assert_eq!(
             parse_rule("alert tcp any any -> any any (sid:1; priority:999;)", 1),
             Err(RuleParseError::Number("priority"))
@@ -777,8 +886,21 @@ alert tcp any any -> any any (msg:"no sid"; content:"x";)
 
     #[test]
     fn actions_and_ips_semantics() {
-        for a in ["alert", "drop", "reject", "rejectsrc", "rejectdst", "rejectboth", "pass", "config"] {
-            let r = parse_rule(&format!("{a} ip any any <> any any (sid:5; rev:2; gid:3;)"), 1).expect("parse");
+        for a in [
+            "alert",
+            "drop",
+            "reject",
+            "rejectsrc",
+            "rejectdst",
+            "rejectboth",
+            "pass",
+            "config",
+        ] {
+            let r = parse_rule(
+                &format!("{a} ip any any <> any any (sid:5; rev:2; gid:3;)"),
+                1,
+            )
+            .expect("parse");
             assert_eq!(r.action.keyword(), a);
             assert_eq!(r.gid, 3);
         }
@@ -790,21 +912,57 @@ alert tcp any any -> any any (msg:"no sid"; content:"x";)
 
     #[test]
     fn origin_classification() {
-        assert_eq!(RuleOrigin::classify("rules/emerging-malware.rules"), RuleOrigin::EtOpen);
-        assert_eq!(RuleOrigin::classify("abuse.ch.sslblacklist.rules"), RuleOrigin::AbuseChSslbl);
-        assert_eq!(RuleOrigin::classify("abuse.ch.sslipblacklist.rules"), RuleOrigin::AbuseChSslbl);
-        assert_eq!(RuleOrigin::classify("abuse.ch.urlhaus.rules"), RuleOrigin::AbuseChUrlhaus);
-        assert_eq!(RuleOrigin::classify("threatfox_suricata.rules"), RuleOrigin::AbuseChThreatfox);
+        assert_eq!(
+            RuleOrigin::classify("rules/emerging-malware.rules"),
+            RuleOrigin::EtOpen
+        );
+        assert_eq!(
+            RuleOrigin::classify("abuse.ch.sslblacklist.rules"),
+            RuleOrigin::AbuseChSslbl
+        );
+        assert_eq!(
+            RuleOrigin::classify("abuse.ch.sslipblacklist.rules"),
+            RuleOrigin::AbuseChSslbl
+        );
+        assert_eq!(
+            RuleOrigin::classify("abuse.ch.urlhaus.rules"),
+            RuleOrigin::AbuseChUrlhaus
+        );
+        assert_eq!(
+            RuleOrigin::classify("threatfox_suricata.rules"),
+            RuleOrigin::AbuseChThreatfox
+        );
         assert_eq!(RuleOrigin::classify("vop-test.rules"), RuleOrigin::VopTest);
-        assert_eq!(RuleOrigin::classify("My Local.rules"), RuleOrigin::Custom("my_local".into()));
+        assert_eq!(
+            RuleOrigin::classify("My Local.rules"),
+            RuleOrigin::Custom("my_local".into())
+        );
         // Message text never decides the origin of an inventory rule.
-        let f = parse_rules(r#"alert tcp any any -> any any (msg:"ET FOO"; sid:5; rev:99;)"#, "local.rules");
+        let f = parse_rules(
+            r#"alert tcp any any -> any any (msg:"ET FOO"; sid:5; rev:99;)"#,
+            "local.rules",
+        );
         assert_eq!(f.rules[0].0, RuleOrigin::Custom("local".into()));
-        assert_eq!(RuleOrigin::guess_from_msg("ET FOO"), Some(RuleOrigin::EtOpen));
-        assert_eq!(RuleOrigin::guess_from_msg("SSLBL: Malicious cert"), Some(RuleOrigin::AbuseChSslbl));
-        assert_eq!(RuleOrigin::guess_from_msg("URLhaus Known malware"), Some(RuleOrigin::AbuseChUrlhaus));
-        assert_eq!(RuleOrigin::guess_from_msg("ThreatFox botnet C2"), Some(RuleOrigin::AbuseChThreatfox));
-        assert_eq!(RuleOrigin::guess_from_msg("VOPNSENSE TEST a"), Some(RuleOrigin::VopTest));
+        assert_eq!(
+            RuleOrigin::guess_from_msg("ET FOO"),
+            Some(RuleOrigin::EtOpen)
+        );
+        assert_eq!(
+            RuleOrigin::guess_from_msg("SSLBL: Malicious cert"),
+            Some(RuleOrigin::AbuseChSslbl)
+        );
+        assert_eq!(
+            RuleOrigin::guess_from_msg("URLhaus Known malware"),
+            Some(RuleOrigin::AbuseChUrlhaus)
+        );
+        assert_eq!(
+            RuleOrigin::guess_from_msg("ThreatFox botnet C2"),
+            Some(RuleOrigin::AbuseChThreatfox)
+        );
+        assert_eq!(
+            RuleOrigin::guess_from_msg("VOPNSENSE TEST a"),
+            Some(RuleOrigin::VopTest)
+        );
         assert_eq!(RuleOrigin::guess_from_msg("local"), None);
         assert_eq!(RuleOrigin::custom("??"), RuleOrigin::Custom("__".into()));
         assert_eq!(RuleOrigin::custom(""), RuleOrigin::Custom("local".into()));
@@ -838,9 +996,21 @@ alert tcp any any -> any any (msg:"no sid"; content:"x";)
 
     #[test]
     fn body_hash_ignores_descriptive_options() {
-        let a = parse_rule(r#"alert tcp any any -> any any (msg:"a"; content:"x"; sid:1; rev:1; classtype:a;)"#, 1).expect("a");
-        let b = parse_rule(r#"alert tcp any any -> any any (msg:"b"; content:"x"; sid:1; rev:9; metadata:k v;)"#, 1).expect("b");
-        let c = parse_rule(r#"alert tcp any any -> any any (msg:"a"; content:"y"; sid:1; rev:1;)"#, 1).expect("c");
+        let a = parse_rule(
+            r#"alert tcp any any -> any any (msg:"a"; content:"x"; sid:1; rev:1; classtype:a;)"#,
+            1,
+        )
+        .expect("a");
+        let b = parse_rule(
+            r#"alert tcp any any -> any any (msg:"b"; content:"x"; sid:1; rev:9; metadata:k v;)"#,
+            1,
+        )
+        .expect("b");
+        let c = parse_rule(
+            r#"alert tcp any any -> any any (msg:"a"; content:"y"; sid:1; rev:1;)"#,
+            1,
+        )
+        .expect("c");
         assert_eq!(a.body_hash(), b.body_hash());
         assert_ne!(a.body_hash(), c.body_hash());
     }
@@ -852,7 +1022,10 @@ alert tcp any any -> any any (msg:"no sid"; content:"x";)
             1,
         )
         .expect("parse");
-        let out = with_meta.render_with(RuleAction::Alert, &[("vop_action", "drop"), ("vop_source", "et_open")]);
+        let out = with_meta.render_with(
+            RuleAction::Alert,
+            &[("vop_action", "drop"), ("vop_source", "et_open")],
+        );
         assert_eq!(
             out,
             r#"alert http any any -> any any (msg:"x\;y"; content:"a"; metadata:former_category POLICY, vop_action drop, vop_source et_open; sid:7; rev:2;)"#
@@ -861,12 +1034,20 @@ alert tcp any any -> any any (msg:"no sid"; content:"x";)
         assert_eq!(reparsed.metadata_value("vop_action"), Some("drop"));
         assert_eq!(reparsed.body_hash(), with_meta.body_hash());
 
-        let meta_last = parse_rule(r#"alert tcp any any -> any any (msg:"m"; sid:9; rev:1; metadata:a b;)"#, 1).expect("parse");
+        let meta_last = parse_rule(
+            r#"alert tcp any any -> any any (msg:"m"; sid:9; rev:1; metadata:a b;)"#,
+            1,
+        )
+        .expect("parse");
         assert_eq!(
             meta_last.render_with(RuleAction::Alert, &[("k", "v")]),
             r#"alert tcp any any -> any any (msg:"m"; sid:9; rev:1; metadata:a b, k v;)"#
         );
-        let no_meta = parse_rule(r#"alert tcp any any -> any any (msg:"m"; sid:8; rev:1;)"#, 1).expect("parse");
+        let no_meta = parse_rule(
+            r#"alert tcp any any -> any any (msg:"m"; sid:8; rev:1;)"#,
+            1,
+        )
+        .expect("parse");
         assert_eq!(
             no_meta.render_with(RuleAction::Alert, &[("vop_action", "a b")]),
             r#"alert tcp any any -> any any (msg:"m"; metadata:vop_action a_b; sid:8; rev:1;)"#
@@ -877,10 +1058,23 @@ alert tcp any any -> any any (msg:"no sid"; content:"x";)
         );
         let mut odd = no_meta.clone();
         odd.options.retain(|o| o.name != "sid");
-        assert!(odd.render_with(RuleAction::Alert, &[("k", "v")]).ends_with("rev:1; metadata:k v;)"));
+        assert!(
+            odd.render_with(RuleAction::Alert, &[("k", "v")])
+                .ends_with("rev:1; metadata:k v;)")
+        );
         let mut empty_meta = no_meta.clone();
-        empty_meta.options.insert(0, RuleOption { name: "metadata".into(), value: None });
-        assert!(empty_meta.render_with(RuleAction::Alert, &[("k", "v")]).contains("(metadata:k v; msg"));
+        empty_meta.options.insert(
+            0,
+            RuleOption {
+                name: "metadata".into(),
+                value: None,
+            },
+        );
+        assert!(
+            empty_meta
+                .render_with(RuleAction::Alert, &[("k", "v")])
+                .contains("(metadata:k v; msg")
+        );
     }
 
     #[test]
@@ -891,23 +1085,37 @@ alert tcp any any -> any any (msg:"no sid"; content:"x";)
         )
         .expect("parse");
         assert!(forged.has_reserved_metadata());
-        let out = forged.render_with(RuleAction::Alert, &[("vop_action", "alert"), ("vop_source", "custom_local")]);
+        let out = forged.render_with(
+            RuleAction::Alert,
+            &[("vop_action", "alert"), ("vop_source", "custom_local")],
+        );
         assert_eq!(
             out,
             r#"alert http any any -> any any (msg:"x"; content:"a"; metadata:former_category X, vop_action alert, vop_source custom_local; sid:7; rev:2;)"#
         );
         let back = parse_rule(&out, 1).expect("reparse");
-        let vop: Vec<&(String, String)> = back.metadata.iter().filter(|(k, _)| k.starts_with("vop_")).collect();
+        let vop: Vec<&(String, String)> = back
+            .metadata
+            .iter()
+            .filter(|(k, _)| k.starts_with("vop_"))
+            .collect();
         assert_eq!(vop.len(), 2);
         assert_eq!(back.metadata_value("vop_action"), Some("alert"));
 
-        let only_forged =
-            parse_rule(r#"alert tcp any any -> any any (msg:"x"; metadata:vop_action drop; sid:8; rev:1;)"#, 1).expect("parse");
+        let only_forged = parse_rule(
+            r#"alert tcp any any -> any any (msg:"x"; metadata:vop_action drop; sid:8; rev:1;)"#,
+            1,
+        )
+        .expect("parse");
         assert_eq!(
             only_forged.render_with(RuleAction::Alert, &[]),
             r#"alert tcp any any -> any any (msg:"x"; sid:8; rev:1;)"#
         );
-        assert!(!parse_rule(r#"alert tcp any any -> any any (sid:9; metadata:vo x;)"#, 1).expect("p").has_reserved_metadata());
+        assert!(
+            !parse_rule(r#"alert tcp any any -> any any (sid:9; metadata:vo x;)"#, 1)
+                .expect("p")
+                .has_reserved_metadata()
+        );
     }
 
     #[test]

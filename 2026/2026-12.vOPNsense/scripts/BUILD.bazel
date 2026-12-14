@@ -1,6 +1,20 @@
-# Structural target only. Replace or extend with implementation targets.
+# Requirements: DEV-005, CERT-003
+# Scripts. :skeleton is every script and its documentation (release-tree
+# checks and test data for Rust and shell tests through //:scripts_files);
+# :client_release is share/client/ of //:release (the Windows CA enrollment
+# scripts, build.sh stage_release).
+
 filegroup(
     name = "skeleton",
-    srcs = glob(["README.md", "**/*.sh", "**/*.ps1", "**/*.md"], exclude = ["BUILD.bazel"]),
+    srcs = glob(
+        ["README.md", "**/*.sh", "**/*.ps1", "**/*.md", "**/*.txt"],
+        exclude = ["BUILD.bazel", "dev/live-vm/driver/**"],
+    ),
+    visibility = ["//:__pkg__"],
+)
+
+filegroup(
+    name = "client_release",
+    srcs = glob(["client/*.ps1"]),
     visibility = ["//:__pkg__"],
 )

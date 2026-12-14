@@ -29,22 +29,38 @@ impl TapSink {
     #[cfg(target_os = "freebsd")]
     pub fn open(name: &str) -> io::Result<Self> {
         if !valid_ifname(name) || !name.starts_with("tap") {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid tap device name"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid tap device name",
+            ));
         }
-        let file = std::fs::OpenOptions::new().write(true).open(format!("/dev/{name}"))?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/dev/{name}"))?;
         // Fixed argv, validated name: `ifconfig tapN up`.
-        let status = std::process::Command::new("/sbin/ifconfig").arg(name).arg("up").status()?;
+        let status = std::process::Command::new("/sbin/ifconfig")
+            .arg(name)
+            .arg("up")
+            .status()?;
         if !status.success() {
-            tracing::warn!(device = name, "ifconfig up failed; expecting rc.d to bring the tap up");
+            tracing::warn!(
+                device = name,
+                "ifconfig up failed; expecting rc.d to bring the tap up"
+            );
         }
-        Ok(TapSink { file: Mutex::new(file) })
+        Ok(TapSink {
+            file: Mutex::new(file),
+        })
     }
 
     /// Not available on this platform.
     #[cfg(not(target_os = "freebsd"))]
     pub fn open(name: &str) -> io::Result<Self> {
         let _ = valid_ifname(name);
-        Err(io::Error::new(io::ErrorKind::Unsupported, "tap(4) replay is only available on FreeBSD"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "tap(4) replay is only available on FreeBSD",
+        ))
     }
 }
 
@@ -61,7 +77,10 @@ impl FrameSink for TapSink {
 
     #[cfg(not(target_os = "freebsd"))]
     fn send(&self, _frame: &[u8]) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "tap(4) replay is only available on FreeBSD"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "tap(4) replay is only available on FreeBSD",
+        ))
     }
 }
 

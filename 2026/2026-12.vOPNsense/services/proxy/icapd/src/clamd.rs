@@ -82,7 +82,10 @@ pub fn parse_reply(raw: &[u8]) -> Result<ClamdVerdict, ClamdError> {
         }
         return Ok(ClamdVerdict::Error(msg));
     }
-    Err(ClamdError::Protocol(format!("unexpected reply ({} bytes)", line.len())))
+    Err(ClamdError::Protocol(format!(
+        "unexpected reply ({} bytes)",
+        line.len()
+    )))
 }
 
 async fn read_reply<S: AsyncRead + Unpin>(s: &mut S) -> Result<Vec<u8>, ClamdError> {
@@ -102,7 +105,11 @@ async fn read_reply<S: AsyncRead + Unpin>(s: &mut S) -> Result<Vec<u8>, ClamdErr
 }
 
 /// Streams `data` through `INSTREAM` on an open clamd connection.
-pub async fn instream<S, R>(stream: &mut S, data: &mut R, timeout: Duration) -> Result<ClamdVerdict, ClamdError>
+pub async fn instream<S, R>(
+    stream: &mut S,
+    data: &mut R,
+    timeout: Duration,
+) -> Result<ClamdVerdict, ClamdError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + Unpin + ?Sized,
@@ -133,14 +140,19 @@ where
             (Ok(()), Ok(_)) => Err(ClamdError::Protocol("no reply".into())),
         }
     };
-    tokio::time::timeout(timeout, fut).await.map_err(|_| ClamdError::Timeout)?
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| ClamdError::Timeout)?
 }
 
 /// Antivirus scanner used for reinspection and the limits probe.
 #[async_trait]
 pub trait AvScanner: Send + Sync {
     /// Scans a byte stream.
-    async fn scan(&self, data: &mut (dyn AsyncRead + Send + Unpin)) -> Result<ClamdVerdict, ClamdError>;
+    async fn scan(
+        &self,
+        data: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<ClamdVerdict, ClamdError>;
     /// Raw `VERSION` reply (`ClamAV <engine>/<signatures>/<date>`).
     async fn version(&self) -> Result<String, ClamdError>;
 }
@@ -154,13 +166,18 @@ where
         stream.write_all(b"zVERSION\0").await?;
         stream.flush().await?;
         let raw = read_reply(stream).await?;
-        let text = String::from_utf8_lossy(&raw).trim_end_matches(['\0', '\n', '\r']).trim().to_owned();
+        let text = String::from_utf8_lossy(&raw)
+            .trim_end_matches(['\0', '\n', '\r'])
+            .trim()
+            .to_owned();
         if text.is_empty() {
             return Err(ClamdError::Protocol("empty version reply".into()));
         }
         Ok(text)
     };
-    tokio::time::timeout(timeout, fut).await.map_err(|_| ClamdError::Timeout)?
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| ClamdError::Timeout)?
 }
 
 /// Splits a `VERSION` reply into `(engine version, signature version)`;
@@ -168,7 +185,10 @@ where
 pub fn parse_version(raw: &str) -> (String, String) {
     let mut parts = raw.trim().splitn(3, '/');
     let engine = parts.next().unwrap_or("").trim();
-    let engine = engine.strip_prefix("ClamAV").map_or(engine, str::trim).to_owned();
+    let engine = engine
+        .strip_prefix("ClamAV")
+        .map_or(engine, str::trim)
+        .to_owned();
     let sigs = parts.next().unwrap_or("").trim().to_owned();
     (engine, sigs)
 }
@@ -181,16 +201,37 @@ mod tests {
     #[test]
     fn replies() {
         assert_eq!(parse_reply(b"stream: OK\0").unwrap(), ClamdVerdict::Clean);
-        assert_eq!(parse_reply(b"stream: Eicar-Signature FOUND\0").unwrap(), ClamdVerdict::Found("Eicar-Signature".into()));
-        assert!(matches!(parse_reply(b"stream: Heuristics.Limits.Exceeded.MaxFileSize FOUND\0").unwrap(), ClamdVerdict::LimitExceeded(_)));
-        assert!(matches!(parse_reply(b"INSTREAM size limit exceeded. ERROR\0").unwrap(), ClamdVerdict::LimitExceeded(_)));
-        assert_eq!(parse_reply(b"Can't allocate memory ERROR\n").unwrap(), ClamdVerdict::Error("Can't allocate memory".into()));
+        assert_eq!(
+            parse_reply(b"stream: Eicar-Signature FOUND\0").unwrap(),
+            ClamdVerdict::Found("Eicar-Signature".into())
+        );
+        assert!(matches!(
+            parse_reply(b"stream: Heuristics.Limits.Exceeded.MaxFileSize FOUND\0").unwrap(),
+            ClamdVerdict::LimitExceeded(_)
+        ));
+        assert!(matches!(
+            parse_reply(b"INSTREAM size limit exceeded. ERROR\0").unwrap(),
+            ClamdVerdict::LimitExceeded(_)
+        ));
+        assert_eq!(
+            parse_reply(b"Can't allocate memory ERROR\n").unwrap(),
+            ClamdVerdict::Error("Can't allocate memory".into())
+        );
         assert!(parse_reply(b"\0").is_err());
         assert!(parse_reply(b"what").is_err());
         assert_eq!(ClamdVerdict::Clean.outcome(), InspectionOutcome::Clean);
-        assert_eq!(ClamdVerdict::Found("x".into()).outcome().kind_name(), "malware_detected");
-        assert_eq!(ClamdVerdict::LimitExceeded("x".into()).outcome(), InspectionOutcome::LimitExceededKnown);
-        assert_eq!(ClamdVerdict::Error("x".into()).outcome().kind_name(), "scan_error");
+        assert_eq!(
+            ClamdVerdict::Found("x".into()).outcome().kind_name(),
+            "malware_detected"
+        );
+        assert_eq!(
+            ClamdVerdict::LimitExceeded("x".into()).outcome(),
+            InspectionOutcome::LimitExceededKnown
+        );
+        assert_eq!(
+            ClamdVerdict::Error("x".into()).outcome().kind_name(),
+            "scan_error"
+        );
     }
 
     async fn fake_clamd(mut s: tokio::io::DuplexStream, reply: &'static [u8]) -> Vec<u8> {
@@ -218,7 +259,9 @@ mod tests {
         let (mut client, server) = duplex(1 << 20);
         let payload = vec![7u8; CHUNK * 2 + 5];
         let srv = tokio::spawn(fake_clamd(server, b"stream: OK\0"));
-        let v = instream(&mut client, &mut payload.as_slice(), Duration::from_secs(5)).await.unwrap();
+        let v = instream(&mut client, &mut payload.as_slice(), Duration::from_secs(5))
+            .await
+            .unwrap();
         assert_eq!(v, ClamdVerdict::Clean);
         assert_eq!(srv.await.unwrap(), payload);
     }
@@ -228,20 +271,29 @@ mod tests {
         // Server answers immediately and closes: the reply wins.
         let (mut client, mut server) = duplex(64);
         tokio::spawn(async move {
-            server.write_all(b"INSTREAM size limit exceeded. ERROR\0").await.unwrap();
+            server
+                .write_all(b"INSTREAM size limit exceeded. ERROR\0")
+                .await
+                .unwrap();
         });
         let big = vec![0u8; 1 << 20];
-        let v = instream(&mut client, &mut big.as_slice(), Duration::from_secs(5)).await.unwrap();
+        let v = instream(&mut client, &mut big.as_slice(), Duration::from_secs(5))
+            .await
+            .unwrap();
         assert!(matches!(v, ClamdVerdict::LimitExceeded(_)));
         // Server closes without a reply.
         let (mut client, server) = duplex(1 << 16);
         tokio::spawn(async move {
             let mut s = server;
             let mut sink = Vec::new();
-            let _ = tokio::time::timeout(Duration::from_millis(100), s.read_to_end(&mut sink)).await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(100), s.read_to_end(&mut sink)).await;
         });
         let r = instream(&mut client, &mut &b"abc"[..], Duration::from_millis(500)).await;
-        assert!(matches!(r, Err(ClamdError::Protocol(_)) | Err(ClamdError::Timeout) | Err(ClamdError::Io(_))));
+        assert!(matches!(
+            r,
+            Err(ClamdError::Protocol(_)) | Err(ClamdError::Timeout) | Err(ClamdError::Io(_))
+        ));
         // Silent server: timeout.
         let (mut client, _server) = duplex(1 << 16);
         let r = instream(&mut client, &mut &b"abc"[..], Duration::from_millis(50)).await;
@@ -250,8 +302,14 @@ mod tests {
 
     #[tokio::test]
     async fn version_exchange_and_parse() {
-        assert_eq!(parse_version("ClamAV 1.4.1/27500/Mon Dec  1 09:00:00 2026"), ("1.4.1".into(), "27500".into()));
-        assert_eq!(parse_version("ClamAV 1.4.1"), ("1.4.1".into(), String::new()));
+        assert_eq!(
+            parse_version("ClamAV 1.4.1/27500/Mon Dec  1 09:00:00 2026"),
+            ("1.4.1".into(), "27500".into())
+        );
+        assert_eq!(
+            parse_version("ClamAV 1.4.1"),
+            ("1.4.1".into(), String::new())
+        );
         let (mut a, mut b) = duplex(1024);
         let srv = tokio::spawn(async move {
             let mut cmd = [0u8; 9];
@@ -259,7 +317,10 @@ mod tests {
             assert_eq!(&cmd, b"zVERSION\0");
             b.write_all(b"ClamAV 1.4.1/27500/x\0").await.unwrap();
         });
-        assert_eq!(version(&mut a, Duration::from_secs(5)).await.unwrap(), "ClamAV 1.4.1/27500/x");
+        assert_eq!(
+            version(&mut a, Duration::from_secs(5)).await.unwrap(),
+            "ClamAV 1.4.1/27500/x"
+        );
         srv.await.unwrap();
         let (mut a, mut b) = duplex(1024);
         tokio::spawn(async move {
@@ -269,6 +330,9 @@ mod tests {
         });
         assert!(version(&mut a, Duration::from_secs(5)).await.is_err());
         let (mut a, _b) = duplex(1024);
-        assert!(matches!(version(&mut a, Duration::from_millis(20)).await, Err(ClamdError::Timeout)));
+        assert!(matches!(
+            version(&mut a, Duration::from_millis(20)).await,
+            Err(ClamdError::Timeout)
+        ));
     }
 }

@@ -41,7 +41,11 @@ pub struct IcapResponseHead {
 impl IcapResponseHead {
     /// New head with a null body.
     pub fn new(status: u16) -> Self {
-        IcapResponseHead { status, headers: Headers::new(), encapsulated: Encapsulated::null() }
+        IcapResponseHead {
+            status,
+            headers: Headers::new(),
+            encapsulated: Encapsulated::null(),
+        }
     }
 
     /// Sets the encapsulated sections from `(part, length)` pairs: offsets
@@ -63,7 +67,9 @@ impl IcapResponseHead {
         out.extend_from_slice(format!("ISTag: \"{istag}\"\r\n").as_bytes());
         self.headers.write_to(&mut out);
         if self.status != 100 {
-            out.extend_from_slice(format!("Encapsulated: {}\r\n", self.encapsulated.to_value()).as_bytes());
+            out.extend_from_slice(
+                format!("Encapsulated: {}\r\n", self.encapsulated.to_value()).as_bytes(),
+            );
         }
         out.extend_from_slice(b"\r\n");
         out
@@ -92,7 +98,8 @@ pub fn options_response(opts: &ServiceOptions, max_connections: usize) -> IcapRe
     let mut r = IcapResponseHead::new(200);
     r.headers.push("Methods", opts.method.as_str());
     r.headers.push("Service", opts.service.clone());
-    r.headers.push("Max-Connections", max_connections.to_string());
+    r.headers
+        .push("Max-Connections", max_connections.to_string());
     r.headers.push("Options-TTL", opts.ttl_secs.to_string());
     if opts.allow_204 {
         r.headers.push("Allow", "204");
@@ -113,10 +120,14 @@ mod tests {
     #[test]
     fn heads_and_options() {
         let h = IcapResponseHead::new(204).to_bytes("t1");
-        assert_eq!(h, b"ICAP/1.0 204 No Content\r\nISTag: \"t1\"\r\nEncapsulated: null-body=0\r\n\r\n");
+        assert_eq!(
+            h,
+            b"ICAP/1.0 204 No Content\r\nISTag: \"t1\"\r\nEncapsulated: null-body=0\r\n\r\n"
+        );
         let c = IcapResponseHead::new(100).to_bytes("t");
         assert_eq!(c, b"ICAP/1.0 100 Continue\r\nISTag: \"t\"\r\n\r\n");
-        let s = IcapResponseHead::new(200).with_sections(&[(EncapPart::ResHdr, 40), (EncapPart::ResBody, 0)]);
+        let s = IcapResponseHead::new(200)
+            .with_sections(&[(EncapPart::ResHdr, 40), (EncapPart::ResBody, 0)]);
         assert_eq!(s.encapsulated.to_value(), "res-hdr=0, res-body=40");
         let o = options_response(
             &ServiceOptions {
@@ -130,10 +141,19 @@ mod tests {
             64,
         );
         let text = String::from_utf8(o.to_bytes("x")).unwrap();
-        for needle in ["Methods: RESPMOD", "Preview: 0", "Transfer-Preview: *", "Allow: 204", "Max-Connections: 64", "ISTag: \"x\""] {
+        for needle in [
+            "Methods: RESPMOD",
+            "Preview: 0",
+            "Transfer-Preview: *",
+            "Allow: 204",
+            "Max-Connections: 64",
+            "ISTag: \"x\"",
+        ] {
             assert!(text.contains(needle), "{needle}");
         }
-        for code in [100, 200, 204, 400, 404, 405, 408, 413, 500, 501, 503, 505, 999] {
+        for code in [
+            100, 200, 204, 400, 404, 405, 408, 413, 500, 501, 503, 505, 999,
+        ] {
             assert!(!reason(code).is_empty());
         }
     }

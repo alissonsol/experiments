@@ -446,7 +446,15 @@ impl HealthAssessment {
     pub fn confirmed_down(&self) -> Vec<GuestService> {
         self.services
             .iter()
-            .filter(|(_, s)| matches!(s, ServiceStatus::Down { confirmed: true, .. }))
+            .filter(|(_, s)| {
+                matches!(
+                    s,
+                    ServiceStatus::Down {
+                        confirmed: true,
+                        ..
+                    }
+                )
+            })
             .map(|(svc, _)| *svc)
             .collect()
     }
@@ -590,9 +598,13 @@ impl HealthMonitor {
         } else if let Some(r) = self.libvirt.unexpected_down() {
             Some(r)
         } else if hb_suspect && !running {
-            Some(format!("guest heartbeat missed {hb_misses}× and libvirt state is {vm_state:?}"))
+            Some(format!(
+                "guest heartbeat missed {hb_misses}× and libvirt state is {vm_state:?}"
+            ))
         } else if arp_misses >= cfg.arp_vm_down_misses && !running {
-            Some(format!("ARP/ND probe missed {arp_misses}× and libvirt state is {vm_state:?}"))
+            Some(format!(
+                "ARP/ND probe missed {arp_misses}× and libvirt state is {vm_state:?}"
+            ))
         } else if storage_failed && hb_suspect {
             Some("runtime storage failed and the guest heartbeat stopped".to_owned())
         } else {
@@ -653,7 +665,13 @@ impl HealthMonitor {
             }
             if !guest_agent_suspect {
                 for (svc, st) in &services {
-                    if matches!(st, ServiceStatus::Down { confirmed: true, .. }) {
+                    if matches!(
+                        st,
+                        ServiceStatus::Down {
+                            confirmed: true,
+                            ..
+                        }
+                    ) {
                         observed.push(ObservedFailure::ServiceDown { service: *svc });
                     }
                 }
@@ -710,7 +728,11 @@ mod tests {
             collected_at: UtcTimestamp(0),
             services: all
                 .iter()
-                .map(|n| ServiceHealth { name: *n, running: !down.contains(n), detail: String::new() })
+                .map(|n| ServiceHealth {
+                    name: *n,
+                    running: !down.contains(n),
+                    detail: String::new(),
+                })
                 .collect(),
             pf_enabled: pf,
             pf_states: 0,
@@ -723,17 +745,33 @@ mod tests {
     }
 
     fn running() -> LibvirtEvent {
-        LibvirtEvent { state: VmRunState::Running, expected: true, detail: String::new() }
+        LibvirtEvent {
+            state: VmRunState::Running,
+            expected: true,
+            detail: String::new(),
+        }
     }
 
     #[test]
     fn service_name_mapping() {
-        assert_eq!(map_service_name(GuestServiceName::SuricataPayload), Some(GuestService::PayloadSuricata));
-        assert_eq!(map_service_name(GuestServiceName::SuricataNetwork), Some(GuestService::NetworkSuricata));
+        assert_eq!(
+            map_service_name(GuestServiceName::SuricataPayload),
+            Some(GuestService::PayloadSuricata)
+        );
+        assert_eq!(
+            map_service_name(GuestServiceName::SuricataNetwork),
+            Some(GuestService::NetworkSuricata)
+        );
         assert_eq!(map_service_name(GuestServiceName::Unbound), None);
         assert_eq!(map_service_name(GuestServiceName::Dhcp), None);
         assert_eq!(map_service_name(GuestServiceName::Freshclam), None);
-        for n in [GuestServiceName::Squid, GuestServiceName::Icapd, GuestServiceName::CIcap, GuestServiceName::Clamd, GuestServiceName::Pf] {
+        for n in [
+            GuestServiceName::Squid,
+            GuestServiceName::Icapd,
+            GuestServiceName::CIcap,
+            GuestServiceName::Clamd,
+            GuestServiceName::Pf,
+        ] {
             assert!(map_service_name(n).is_some());
         }
     }
@@ -767,15 +805,49 @@ mod tests {
         let mut l = LibvirtTracker::default();
         assert_eq!(l.state(), VmRunState::Unknown);
         assert_eq!(l.unexpected_down(), None);
-        l.record(&LibvirtEvent { state: VmRunState::Crashed, expected: false, detail: "panic".into() }, at(5));
-        assert!(l.unexpected_down().is_some_and(|r| r.contains("crashed") && r.contains("panic")));
+        l.record(
+            &LibvirtEvent {
+                state: VmRunState::Crashed,
+                expected: false,
+                detail: "panic".into(),
+            },
+            at(5),
+        );
+        assert!(
+            l.unexpected_down()
+                .is_some_and(|r| r.contains("crashed") && r.contains("panic"))
+        );
         assert_eq!(l.changed_at(), Some(at(5)));
-        l.record(&LibvirtEvent { state: VmRunState::ShutOff, expected: true, detail: String::new() }, at(6));
+        l.record(
+            &LibvirtEvent {
+                state: VmRunState::ShutOff,
+                expected: true,
+                detail: String::new(),
+            },
+            at(6),
+        );
         assert_eq!(l.unexpected_down(), None);
         assert!(l.expected_down());
-        l.record(&LibvirtEvent { state: VmRunState::Paused, expected: false, detail: String::new() }, at(7));
-        assert_eq!(l.unexpected_down().as_deref(), Some("libvirt: VM paused unexpectedly"));
-        l.record(&LibvirtEvent { state: VmRunState::ShutOff, expected: false, detail: String::new() }, at(8));
+        l.record(
+            &LibvirtEvent {
+                state: VmRunState::Paused,
+                expected: false,
+                detail: String::new(),
+            },
+            at(7),
+        );
+        assert_eq!(
+            l.unexpected_down().as_deref(),
+            Some("libvirt: VM paused unexpectedly")
+        );
+        l.record(
+            &LibvirtEvent {
+                state: VmRunState::ShutOff,
+                expected: false,
+                detail: String::new(),
+            },
+            at(8),
+        );
         assert!(l.unexpected_down().is_some_and(|r| r.contains("shut off")));
     }
 
@@ -783,35 +855,65 @@ mod tests {
     fn service_tracker_states() {
         let cfg = HealthConfig::default();
         let mut s = ServiceTracker::default();
-        assert_eq!(s.status(GuestService::Squid, at(0), &cfg), ServiceStatus::Unknown);
+        assert_eq!(
+            s.status(GuestService::Squid, at(0), &cfg),
+            ServiceStatus::Unknown
+        );
         s.observe(&health(&[], true), at(0), &cfg);
-        assert_eq!(s.status(GuestService::Squid, at(1), &cfg), ServiceStatus::Up { since: at(0) });
+        assert_eq!(
+            s.status(GuestService::Squid, at(1), &cfg),
+            ServiceStatus::Up { since: at(0) }
+        );
         assert_eq!(s.pf_enabled(), Some(true));
         s.observe(&health(&[GuestServiceName::Squid], true), at(2_000), &cfg);
         assert_eq!(
             s.status(GuestService::Squid, at(2_000), &cfg),
-            ServiceStatus::Down { since: at(2_000), confirmed: false }
+            ServiceStatus::Down {
+                since: at(2_000),
+                confirmed: false
+            }
         );
         s.observe(&health(&[GuestServiceName::Squid], true), at(4_000), &cfg);
         assert_eq!(
             s.status(GuestService::Squid, at(4_000), &cfg),
-            ServiceStatus::Down { since: at(2_000), confirmed: true }
+            ServiceStatus::Down {
+                since: at(2_000),
+                confirmed: true
+            }
         );
         s.observe(&health(&[], true), at(6_000), &cfg);
-        assert_eq!(s.status(GuestService::Squid, at(6_000), &cfg), ServiceStatus::Up { since: at(6_000) });
+        assert_eq!(
+            s.status(GuestService::Squid, at(6_000), &cfg),
+            ServiceStatus::Up { since: at(6_000) }
+        );
         s.observe(&health(&[], true), at(8_000), &cfg);
-        assert_eq!(s.status(GuestService::Squid, at(8_000), &cfg), ServiceStatus::Up { since: at(6_000) });
-        assert_eq!(s.status(GuestService::Squid, at(20_000), &cfg), ServiceStatus::Stale);
+        assert_eq!(
+            s.status(GuestService::Squid, at(8_000), &cfg),
+            ServiceStatus::Up { since: at(6_000) }
+        );
+        assert_eq!(
+            s.status(GuestService::Squid, at(20_000), &cfg),
+            ServiceStatus::Stale
+        );
         // pf counts as down when disabled even if the service runs.
         s.observe(&health(&[], false), at(9_000), &cfg);
-        assert!(matches!(s.status(GuestService::Pf, at(9_000), &cfg), ServiceStatus::Down { .. }));
+        assert!(matches!(
+            s.status(GuestService::Pf, at(9_000), &cfg),
+            ServiceStatus::Down { .. }
+        ));
         // Routing is never tracked from guestd reports.
-        assert_eq!(s.status(GuestService::Routing, at(9_000), &cfg), ServiceStatus::Unknown);
+        assert_eq!(
+            s.status(GuestService::Routing, at(9_000), &cfg),
+            ServiceStatus::Unknown
+        );
         // A service missing from the report is down.
         let mut h = health(&[], true);
         h.services.retain(|x| x.name != GuestServiceName::Clamd);
         s.observe(&h, at(10_000), &cfg);
-        assert!(matches!(s.status(GuestService::Clamd, at(10_000), &cfg), ServiceStatus::Down { .. }));
+        assert!(matches!(
+            s.status(GuestService::Clamd, at(10_000), &cfg),
+            ServiceStatus::Down { .. }
+        ));
         s.reset();
         assert_eq!(s.pf_enabled(), None);
     }
@@ -821,7 +923,10 @@ mod tests {
         m.observe(Observation::Libvirt(running()), at(0));
         m.observe(Observation::Heartbeat { ok: true }, at(now));
         m.observe(Observation::ArpProbe { ok: true }, at(now));
-        m.observe(Observation::GuestHealth(Box::new(health(&[], true))), at(now));
+        m.observe(
+            Observation::GuestHealth(Box::new(health(&[], true))),
+            at(now),
+        );
         m
     }
 
@@ -856,12 +961,23 @@ mod tests {
     #[test]
     fn heartbeat_loss_with_vm_not_running_is_vm_failure() {
         let mut m = healthy_monitor(0);
-        m.observe(Observation::Libvirt(LibvirtEvent { state: VmRunState::Unknown, expected: false, detail: String::new() }), at(10));
+        m.observe(
+            Observation::Libvirt(LibvirtEvent {
+                state: VmRunState::Unknown,
+                expected: false,
+                detail: String::new(),
+            }),
+            at(10),
+        );
         for i in 1..=3 {
             m.observe(Observation::Heartbeat { ok: false }, at(i * 1_000));
         }
         let a = m.assess(at(3_000));
-        assert!(a.vm_failure.as_deref().is_some_and(|r| r.contains("heartbeat")));
+        assert!(
+            a.vm_failure
+                .as_deref()
+                .is_some_and(|r| r.contains("heartbeat"))
+        );
         assert_eq!(a.observed, vec![ObservedFailure::Vm]);
     }
 
@@ -874,7 +990,9 @@ mod tests {
         }
         let a = m.assess(at(5_000));
         assert!(a.routing_fault);
-        assert!(a.observed.contains(&ObservedFailure::ServiceDown { service: GuestService::Routing }));
+        assert!(a.observed.contains(&ObservedFailure::ServiceDown {
+            service: GuestService::Routing
+        }));
         // Disabling ARP evaluation clears the fault and ignores misses.
         m.set_arp_enabled(false);
         assert!(!m.arp_enabled());
@@ -882,7 +1000,14 @@ mod tests {
         assert!(!m.assess(at(6_000)).routing_fault);
         m.set_arp_enabled(true);
         // VM not running + 3 ARP misses = VM failure.
-        m.observe(Observation::Libvirt(LibvirtEvent { state: VmRunState::Unknown, expected: false, detail: String::new() }), at(6_000));
+        m.observe(
+            Observation::Libvirt(LibvirtEvent {
+                state: VmRunState::Unknown,
+                expected: false,
+                detail: String::new(),
+            }),
+            at(6_000),
+        );
         for i in 7..=9 {
             m.observe(Observation::ArpProbe { ok: false }, at(i * 1_000));
             m.observe(Observation::Heartbeat { ok: true }, at(i * 1_000));
@@ -894,7 +1019,14 @@ mod tests {
     #[test]
     fn expected_stop_is_not_a_failure() {
         let mut m = healthy_monitor(0);
-        m.observe(Observation::Libvirt(LibvirtEvent { state: VmRunState::ShutOff, expected: true, detail: String::new() }), at(10));
+        m.observe(
+            Observation::Libvirt(LibvirtEvent {
+                state: VmRunState::ShutOff,
+                expected: true,
+                detail: String::new(),
+            }),
+            at(10),
+        );
         let a = m.assess(at(10_000));
         assert_eq!(a.vm_failure, None);
         assert!(a.vm_expected_down);
@@ -904,38 +1036,74 @@ mod tests {
     #[test]
     fn conditions_and_storage() {
         let mut m = healthy_monitor(0);
-        m.observe(Observation::Condition { failure: ObservedFailure::CacheDir, active: true }, at(1));
-        m.observe(Observation::Condition { failure: ObservedFailure::CacheDir, active: true }, at(2));
+        m.observe(
+            Observation::Condition {
+                failure: ObservedFailure::CacheDir,
+                active: true,
+            },
+            at(1),
+        );
+        m.observe(
+            Observation::Condition {
+                failure: ObservedFailure::CacheDir,
+                active: true,
+            },
+            at(2),
+        );
         let a = m.assess(at(500));
         assert_eq!(a.conditions, vec![ObservedFailure::CacheDir]);
         assert!(a.has_condition(&ObservedFailure::CacheDir));
-        m.observe(Observation::Condition { failure: ObservedFailure::CacheDir, active: false }, at(3));
+        m.observe(
+            Observation::Condition {
+                failure: ObservedFailure::CacheDir,
+                active: false,
+            },
+            at(3),
+        );
         assert!(m.assess(at(500)).conditions.is_empty());
-        m.observe(Observation::Condition { failure: ObservedFailure::RuntimeStorage, active: true }, at(4));
+        m.observe(
+            Observation::Condition {
+                failure: ObservedFailure::RuntimeStorage,
+                active: true,
+            },
+            at(4),
+        );
         assert_eq!(m.assess(at(500)).vm_failure, None);
         for i in 1..=3 {
             m.observe(Observation::Heartbeat { ok: false }, at(i * 1_000));
         }
         let a = m.assess(at(3_000));
         assert!(a.vm_failure.is_some());
-        assert_eq!(a.observed, vec![ObservedFailure::Vm, ObservedFailure::RuntimeStorage]);
+        assert_eq!(
+            a.observed,
+            vec![ObservedFailure::Vm, ObservedFailure::RuntimeStorage]
+        );
     }
 
     #[test]
     fn inspection_verification_period_and_ips_set() {
         let mut m = healthy_monitor(0);
-        m.observe(Observation::GuestHealth(Box::new(health(&[GuestServiceName::Clamd], true))), at(2_000));
+        m.observe(
+            Observation::GuestHealth(Box::new(health(&[GuestServiceName::Clamd], true))),
+            at(2_000),
+        );
         m.observe(Observation::Heartbeat { ok: true }, at(2_000));
         let a = m.assess(at(2_000));
         assert_eq!(a.inspection_verified_since, None);
         assert!(a.any_down(&[GuestService::Clamd]));
         assert!(!a.any_down(&[GuestService::Squid]));
-        m.observe(Observation::GuestHealth(Box::new(health(&[], true))), at(4_000));
+        m.observe(
+            Observation::GuestHealth(Box::new(health(&[], true))),
+            at(4_000),
+        );
         m.observe(Observation::Heartbeat { ok: true }, at(4_000));
         let a = m.assess(at(4_000));
         assert_eq!(a.inspection_verified_since, Some(at(4_000)));
         // In IDS mode network Suricata is not inspection; in IPS mode it is.
-        m.observe(Observation::GuestHealth(Box::new(health(&[GuestServiceName::SuricataNetwork], true))), at(5_000));
+        m.observe(
+            Observation::GuestHealth(Box::new(health(&[GuestServiceName::SuricataNetwork], true))),
+            at(5_000),
+        );
         m.observe(Observation::Heartbeat { ok: true }, at(5_000));
         assert!(m.assess(at(5_000)).inspection_verified_since.is_some());
         m.set_ids_mode(IdsMode::Ips);
@@ -947,20 +1115,32 @@ mod tests {
     #[test]
     fn liveness_is_separate_from_inspection_and_ids_mode_network_ids_does_not_gate_health() {
         let mut m = healthy_monitor(0);
-        m.observe(Observation::GuestHealth(Box::new(health(&[GuestServiceName::Clamd], true))), at(1_000));
+        m.observe(
+            Observation::GuestHealth(Box::new(health(&[GuestServiceName::Clamd], true))),
+            at(1_000),
+        );
         m.observe(Observation::Heartbeat { ok: true }, at(1_000));
         let a = m.assess(at(1_000));
-        assert!(a.guest_live, "an inspection service down keeps the guest live");
+        assert!(
+            a.guest_live,
+            "an inspection service down keeps the guest live"
+        );
         assert!(!a.guest_healthy);
         // IDS mode: network Suricata down is degraded only.
-        m.observe(Observation::GuestHealth(Box::new(health(&[GuestServiceName::SuricataNetwork], true))), at(2_000));
+        m.observe(
+            Observation::GuestHealth(Box::new(health(&[GuestServiceName::SuricataNetwork], true))),
+            at(2_000),
+        );
         m.observe(Observation::Heartbeat { ok: true }, at(2_000));
         assert!(m.assess(at(2_000)).guest_healthy);
         m.set_ids_mode(IdsMode::Ips);
         let a = m.assess(at(2_000));
         assert!(a.guest_live && !a.guest_healthy);
         // pf disabled: not live.
-        m.observe(Observation::GuestHealth(Box::new(health(&[], false))), at(3_000));
+        m.observe(
+            Observation::GuestHealth(Box::new(health(&[], false))),
+            at(3_000),
+        );
         m.observe(Observation::Heartbeat { ok: true }, at(3_000));
         assert!(!m.assess(at(3_000)).guest_live);
     }
@@ -968,8 +1148,14 @@ mod tests {
     #[test]
     fn guest_agent_fault_suppresses_stale_service_reports() {
         let mut m = healthy_monitor(0);
-        m.observe(Observation::GuestHealth(Box::new(health(&[GuestServiceName::Squid], true))), at(1_000));
-        m.observe(Observation::GuestHealth(Box::new(health(&[GuestServiceName::Squid], true))), at(2_000));
+        m.observe(
+            Observation::GuestHealth(Box::new(health(&[GuestServiceName::Squid], true))),
+            at(1_000),
+        );
+        m.observe(
+            Observation::GuestHealth(Box::new(health(&[GuestServiceName::Squid], true))),
+            at(2_000),
+        );
         for i in 1..=3 {
             m.observe(Observation::Heartbeat { ok: false }, at(i * 1_000));
         }

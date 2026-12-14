@@ -12,11 +12,11 @@
 //! All types round-trip through JSON and TOML (no `None` inside arrays, no
 //! integers above `i64::MAX`, tagged enums use a `kind` field).
 
+use crate::ids::RevisionId;
 use crate::network::{MacAddr, NicIdentity, PortRange, Proto};
 use crate::policy::FailurePolicy;
 use crate::secret::SecretRef;
 use crate::units::{Bytes, UtcTimestamp};
-use crate::ids::RevisionId;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -112,7 +112,9 @@ impl DesiredConfig {
 
     /// Looks up a protected network by name.
     pub fn network(&self, name: &str) -> Option<&NetCfg> {
-        self.protected_networks().into_iter().find(|n| n.name == name)
+        self.protected_networks()
+            .into_iter()
+            .find(|n| n.name == name)
     }
 
     /// Every secret reference in the configuration with its field path.
@@ -1232,9 +1234,18 @@ pub(crate) mod tests {
         assert_eq!(c.resources.system_disk, Bytes::from_gib(40));
         assert_eq!(c.av.approved_limits, None);
         assert!(c.av.alert_exceeds_max);
-        assert_eq!(c.lan.untagged.as_ref().map(|n| n.name.as_str()), Some("LAN"));
+        assert_eq!(
+            c.lan.untagged.as_ref().map(|n| n.name.as_str()),
+            Some("LAN")
+        );
         assert_eq!(c.wan.mode4, WanMode::Dhcp4 { client_id: None });
-        assert_eq!(c.wan.v6, Wan6::Dhcp6Pd { prefix_len: 56, request_na: true });
+        assert_eq!(
+            c.wan.v6,
+            Wan6::Dhcp6Pd {
+                prefix_len: 56,
+                request_na: true
+            }
+        );
         assert_eq!(c.revision, RevisionId(0));
     }
 
@@ -1252,7 +1263,10 @@ pub(crate) mod tests {
             gw: "2001:db8::1".parse().expect("a"),
             prefix: Some("2001:db8:1::/48".parse().expect("n")),
         };
-        c.wan.custom_dhcp_options.push(DhcpOption { code: 60, value: "vendor".into() });
+        c.wan.custom_dhcp_options.push(DhcpOption {
+            code: 60,
+            value: "vendor".into(),
+        });
         c.firewall.port_forwards.push(PortForward {
             id: "pf1".into(),
             proto: Proto::Tcp,
@@ -1264,12 +1278,16 @@ pub(crate) mod tests {
         });
         c.exclusions.entries.push(ExclusionEntry {
             category: ExclusionCategory::BankingFinance,
-            target: ExclusionTarget::Domain { name: "bank.example".into() },
+            target: ExclusionTarget::Domain {
+                name: "bank.example".into(),
+            },
             reason: "bank".into(),
         });
         c.exclusions.entries.push(ExclusionEntry {
             category: ExclusionCategory::Custom,
-            target: ExclusionTarget::Cidr { net: "203.0.113.0/24".parse().expect("n") },
+            target: ExclusionTarget::Cidr {
+                net: "203.0.113.0/24".parse().expect("n"),
+            },
             reason: "x".into(),
         });
         c.av.approved_limits = Some(AvLimits::proposal(Bytes::from_mib(100)));
@@ -1278,7 +1296,8 @@ pub(crate) mod tests {
         toml_round_trip(&DesiredConfig::default());
         toml_round_trip(&valid_config());
         // Partial documents fill in defaults.
-        let partial: DesiredConfig = serde_json::from_str(r#"{"cache":{"enabled":false}}"#).expect("de");
+        let partial: DesiredConfig =
+            serde_json::from_str(r#"{"cache":{"enabled":false}}"#).expect("de");
         assert!(!partial.cache.enabled);
         assert_eq!(partial.cache.max_object, DEFAULT_CACHE_MAX_OBJECT);
         assert_eq!(partial.telemetry, TelemetryCfg::default());
@@ -1286,14 +1305,24 @@ pub(crate) mod tests {
 
     fn arb_wan_mode() -> impl Strategy<Value = WanMode> {
         prop_oneof![
-            proptest::option::of("[a-z0-9]{1,12}").prop_map(|client_id| WanMode::Dhcp4 { client_id }),
+            proptest::option::of("[a-z0-9]{1,12}")
+                .prop_map(|client_id| WanMode::Dhcp4 { client_id }),
             (any::<u32>(), 1u8..=30, any::<u32>()).prop_map(|(a, l, g)| WanMode::Static4 {
                 addr: Ipv4Net::new(Ipv4Addr::from(a), l).unwrap_or_default(),
                 gw: Ipv4Addr::from(g),
             }),
-            ("[a-z]{1,8}", "[a-z0-9-]{1,16}", proptest::option::of("[a-z]{1,8}")).prop_map(|(user, r, service)| {
-                WanMode::Pppoe { user, secret: SecretRef::new(r), service }
-            }),
+            (
+                "[a-z]{1,8}",
+                "[a-z0-9-]{1,16}",
+                proptest::option::of("[a-z]{1,8}")
+            )
+                .prop_map(|(user, r, service)| {
+                    WanMode::Pppoe {
+                        user,
+                        secret: SecretRef::new(r),
+                        service,
+                    }
+                }),
         ]
     }
 
@@ -1324,10 +1353,17 @@ pub(crate) mod tests {
     fn helpers() {
         let c = valid_config();
         assert_eq!(c.protected_networks().len(), 2);
-        assert_eq!(c.network("IoT").map(|n| n.v4), Some(Some("192.168.20.0/24".parse().expect("n"))));
+        assert_eq!(
+            c.network("IoT").map(|n| n.v4),
+            Some(Some("192.168.20.0/24".parse().expect("n")))
+        );
         assert!(c.network("nope").is_none());
         let mut p = c.clone();
-        p.wan.mode4 = WanMode::Pppoe { user: "u".into(), secret: SecretRef::new("real"), service: None };
+        p.wan.mode4 = WanMode::Pppoe {
+            user: "u".into(),
+            secret: SecretRef::new("real"),
+            service: None,
+        };
         match p.without_secret_refs().wan.mode4 {
             WanMode::Pppoe { secret, .. } => assert_eq!(secret.as_str(), "<redacted>"),
             other => panic!("unexpected {other:?}"),
@@ -1347,7 +1383,14 @@ pub(crate) mod tests {
         assert_eq!(r.vcpus, 8);
         assert_eq!(r.memory, Bytes::from_gib(14));
         assert_eq!(r.nic_queues(), 8);
-        assert_eq!(VmResources { vcpus: 0, ..r.clone() }.nic_queues(), 1);
+        assert_eq!(
+            VmResources {
+                vcpus: 0,
+                ..r.clone()
+            }
+            .nic_queues(),
+            1
+        );
         assert_eq!(VmResources { vcpus: 4, ..r }.nic_queues(), 4);
     }
 
@@ -1377,17 +1420,28 @@ pub(crate) mod tests {
         let mut q = p.clone();
         q.max_file_size = Bytes(5);
         assert_eq!(q.effective(), Bytes(5));
-        assert_eq!(AvLimits::budget(Bytes::from_gib(16), Bytes::from_gib(8), 4), Bytes::from_mib(512));
-        assert_eq!(AvLimits::budget(Bytes::from_gib(16), Bytes::from_gib(8), 32), Bytes::from_mib(128));
-        assert_eq!(AvLimits::budget(Bytes::from_gib(1), Bytes::from_gib(8), 4), Bytes::ZERO);
+        assert_eq!(
+            AvLimits::budget(Bytes::from_gib(16), Bytes::from_gib(8), 4),
+            Bytes::from_mib(512)
+        );
+        assert_eq!(
+            AvLimits::budget(Bytes::from_gib(16), Bytes::from_gib(8), 32),
+            Bytes::from_mib(128)
+        );
+        assert_eq!(
+            AvLimits::budget(Bytes::from_gib(1), Bytes::from_gib(8), 4),
+            Bytes::ZERO
+        );
     }
 
     #[test]
     fn disclosures_and_exclusions() {
         let mut f = FailureCfg::default();
-        f.disclosures_acknowledged.push(FailOpenDisclosure::AbsentProtections);
+        f.disclosures_acknowledged
+            .push(FailOpenDisclosure::AbsentProtections);
         assert!(!f.fail_open_disclosed());
-        f.disclosures_acknowledged.push(FailOpenDisclosure::ExplicitProxyUnavailable);
+        f.disclosures_acknowledged
+            .push(FailOpenDisclosure::ExplicitProxyUnavailable);
         assert!(f.fail_open_disclosed());
         let mut e = ExclusionPolicy::default();
         assert!(!e.is_approved());

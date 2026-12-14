@@ -49,12 +49,12 @@ pub mod content;
 pub mod trust;
 
 pub use content::{
-    AvSignatureVersion, ConfigExport, ConfigExportQuery, GuestContentVersions, IdsRuleFile, IdsRuleFiles,
-    IdsRulesetVersion,
+    AvSignatureVersion, ConfigExport, ConfigExportQuery, GuestContentVersions, IdsRuleFile,
+    IdsRuleFiles, IdsRulesetVersion,
 };
 pub use trust::{
-    InspectionCaCert, InspectionCaEntry, InspectionCaKey, InspectionTrustResult, InspectionTrustStatus,
-    InspectionTrustUpdate, inspection_ca_refid,
+    InspectionCaCert, InspectionCaEntry, InspectionCaKey, InspectionTrustResult,
+    InspectionTrustStatus, InspectionTrustUpdate, inspection_ca_refid,
 };
 
 /// Guest agent API paths.
@@ -225,7 +225,10 @@ impl XmlSection {
             return Err(GuestContractError::XpathNotOwned(self.xpath.clone()));
         }
         let t = self.xml.trim();
-        if !(t.starts_with('<') && t.ends_with('>')) || t.contains("<!DOCTYPE") || t.contains("<!ENTITY") {
+        if !(t.starts_with('<') && t.ends_with('>'))
+            || t.contains("<!DOCTYPE")
+            || t.contains("<!ENTITY")
+        {
             return Err(GuestContractError::InvalidXml(self.xpath.clone()));
         }
         Ok(())
@@ -246,7 +249,8 @@ pub struct ConfigctlAction {
 fn configctl_token_ok(t: &str) -> bool {
     !t.is_empty()
         && t.len() <= 64
-        && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
         && !t.starts_with('-')
 }
 
@@ -344,7 +348,9 @@ pub fn validate_alias_name(name: &str) -> Result<(), GuestContractError> {
     let ok = name.len() <= 31
         && name.len() > 4
         && name.starts_with("vop_")
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     if ok {
         Ok(())
     } else {
@@ -601,10 +607,14 @@ impl Checkpoint {
         let mut c = Checkpoint::default();
         for item in q.split(',').filter(|s| !s.is_empty()) {
             let mut parts = item.split(':');
-            let (Some(s), Some(i), Some(o), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            let (Some(s), Some(i), Some(o), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
                 continue;
             };
-            let Ok(source) = serde_json::from_value::<StreamSource>(serde_json::Value::String(s.to_owned())) else {
+            let Ok(source) =
+                serde_json::from_value::<StreamSource>(serde_json::Value::String(s.to_owned()))
+            else {
                 continue;
             };
             if let (Ok(inode), Ok(offset)) = (i.parse(), o.parse()) {
@@ -852,13 +862,24 @@ impl ProbeArm {
             .iter()
             .any(|a| a.is_unspecified() || a.is_loopback() || a.is_multicast())
         {
-            return Err(GuestContractError::InvalidProbe("invalid client address".into()));
+            return Err(GuestContractError::InvalidProbe(
+                "invalid client address".into(),
+            ));
         }
-        if self.nonce.len() != 32 || !self.nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            return Err(GuestContractError::InvalidProbe("nonce must be 128-bit lowercase hex".into()));
+        if self.nonce.len() != 32
+            || !self
+                .nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(GuestContractError::InvalidProbe(
+                "nonce must be 128-bit lowercase hex".into(),
+            ));
         }
         if self.ttl_secs == 0 || self.ttl_secs > PROBE_MAX_TTL_SECS {
-            return Err(GuestContractError::InvalidProbe("ttl must be 1–900 s".into()));
+            return Err(GuestContractError::InvalidProbe(
+                "ttl must be 1–900 s".into(),
+            ));
         }
         Ok(())
     }
@@ -887,7 +908,11 @@ pub struct EnrollPageFile {
 }
 
 /// Markers of private key material that must never be served (AT-34).
-pub const PRIVATE_KEY_MARKERS: [&str; 3] = ["PRIVATE KEY-----", "BEGIN OPENSSH PRIVATE", "PuTTY-User-Key-File"];
+pub const PRIVATE_KEY_MARKERS: [&str; 3] = [
+    "PRIVATE KEY-----",
+    "BEGIN OPENSSH PRIVATE",
+    "PuTTY-User-Key-File",
+];
 
 impl EnrollPageFile {
     /// Builds a file entry from raw content.
@@ -948,14 +973,20 @@ impl EnrollPageUpdate {
     /// Validates the update, including every file.
     pub fn validate(&self) -> Result<(), GuestContractError> {
         if self.enabled && self.networks.is_empty() {
-            return Err(GuestContractError::InvalidEnrollPage("enabled without networks".into()));
+            return Err(GuestContractError::InvalidEnrollPage(
+                "enabled without networks".into(),
+            ));
         }
         if self.port == 0 {
             return Err(GuestContractError::InvalidEnrollPage("port 0".into()));
         }
         for n in &self.networks {
             let iface = n.interface.to_ascii_lowercase();
-            if iface == "vtnet0" || iface == "vtnet2" || iface.starts_with("vtnet0_") || iface == "wan" {
+            if iface == "vtnet0"
+                || iface == "vtnet2"
+                || iface.starts_with("vtnet0_")
+                || iface == "wan"
+            {
                 return Err(GuestContractError::InvalidEnrollPage(format!(
                     "{} is a WAN or management interface",
                     n.interface
@@ -979,7 +1010,9 @@ impl EnrollPageUpdate {
 // ------------------------------------------------------- limit provenance
 
 /// How one effective AV limit was established (AV-002).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema,
+)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub enum LimitProvenance {
@@ -1005,7 +1038,9 @@ impl LimitProvenance {
 }
 
 /// Per-field provenance of [`AvLimits`] (same field names).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema,
+)]
 #[serde(default)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct AvLimitsProvenance {
@@ -1054,7 +1089,11 @@ impl AvLimitsProvenance {
 
     /// Names of the fields that were not probed.
     pub fn unprobed_fields(&self) -> Vec<&'static str> {
-        self.fields().into_iter().filter(|(_, p)| !p.is_probed()).map(|(n, _)| n).collect()
+        self.fields()
+            .into_iter()
+            .filter(|(_, p)| !p.is_probed())
+            .map(|(n, _)| n)
+            .collect()
     }
 }
 
@@ -1069,12 +1108,16 @@ impl AvLimitsProvenance {
 pub fn cache_key_hash(method: &str, absolute_url: &str) -> String {
     let m = method.trim().to_ascii_uppercase();
     let m = if m == "HEAD" { "GET" } else { m.as_str() };
-    hex::encode(Sha256::digest(format!("{m} {}", absolute_url.trim()).as_bytes()))
+    hex::encode(Sha256::digest(
+        format!("{m} {}", absolute_url.trim()).as_bytes(),
+    ))
 }
 
 /// True if `s` has the shape of a [`cache_key_hash`] (64 lowercase hex).
 pub fn is_cache_key_hash(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 // ------------------------------------------------------------------- NDP
@@ -1198,14 +1241,22 @@ impl GuestFileTarget {
             GuestFileTarget::SquidCacheInclude => "/usr/local/etc/squid/vop_cache.conf",
             GuestFileTarget::SquidSignedUrlList => "/usr/local/etc/squid/vop_signed_url.txt",
             GuestFileTarget::SuricataThreshold => "/usr/local/etc/suricata/threshold.config",
-            GuestFileTarget::PayloadSuricataThreshold => "/usr/local/etc/vopnsense/payload-suricata/threshold.config",
-            GuestFileTarget::PayloadSuricataYaml => "/usr/local/vopnsense/etc/suricata-payload.yaml",
-            GuestFileTarget::PayloadSuricataRules => "/usr/local/etc/vopnsense/payload-suricata/rules/vop-payload.rules",
+            GuestFileTarget::PayloadSuricataThreshold => {
+                "/usr/local/etc/vopnsense/payload-suricata/threshold.config"
+            }
+            GuestFileTarget::PayloadSuricataYaml => {
+                "/usr/local/vopnsense/etc/suricata-payload.yaml"
+            }
+            GuestFileTarget::PayloadSuricataRules => {
+                "/usr/local/etc/vopnsense/payload-suricata/rules/vop-payload.rules"
+            }
             GuestFileTarget::IcapdDropPolicy => "/usr/local/vopnsense/etc/payload-drop-policy.json",
             GuestFileTarget::VerdictVersions => "/var/db/vopnsense/verdict-versions.json",
             GuestFileTarget::ProbeKey => "/usr/local/vopnsense/etc/probe.key",
             GuestFileTarget::CaFingerprint => "/usr/local/vopnsense/etc/inspection-ca.sha256",
-            GuestFileTarget::UnboundOverrides => "/usr/local/etc/unbound.opnsense.d/vopnsense-overrides.conf",
+            GuestFileTarget::UnboundOverrides => {
+                "/usr/local/etc/unbound.opnsense.d/vopnsense-overrides.conf"
+            }
             GuestFileTarget::IcapdConfig => crate::names::ICAPD_CONFIG_PATH,
         }
     }
@@ -1256,7 +1307,9 @@ impl GuestFileTarget {
 
     fn content_kind(self) -> ContentKind {
         match self {
-            GuestFileTarget::IcapdDropPolicy | GuestFileTarget::VerdictVersions => ContentKind::JsonObject,
+            GuestFileTarget::IcapdDropPolicy | GuestFileTarget::VerdictVersions => {
+                ContentKind::JsonObject
+            }
             GuestFileTarget::ProbeKey => ContentKind::HexKey,
             GuestFileTarget::CaFingerprint => ContentKind::Fingerprint,
             _ => ContentKind::Text,
@@ -1329,7 +1382,9 @@ impl GuestFileWrite {
             return Err(err("SHA-256 mismatch"));
         }
         if self.mode & !0o777 != 0 || self.mode & 0o133 != 0 {
-            return Err(err("mode must be a non-executable mode without group/other write"));
+            return Err(err(
+                "mode must be a non-executable mode without group/other write",
+            ));
         }
         if self.mode & 0o400 == 0 {
             return Err(err("mode must be owner-readable"));
@@ -1380,7 +1435,10 @@ pub struct GuestFileWriteRequest {
 impl GuestFileWriteRequest {
     /// Validates count, total size, uniqueness, every file and reload.
     pub fn validate(&self) -> Result<(), GuestContractError> {
-        let err = |reason: String| GuestContractError::InvalidFileWrite { target: "request".into(), reason };
+        let err = |reason: String| GuestContractError::InvalidFileWrite {
+            target: "request".into(),
+            reason,
+        };
         if self.files.is_empty() {
             return Err(err("no files".into()));
         }
@@ -1483,11 +1541,15 @@ impl PfKillStates {
             return Err(GuestContractError::InvalidKillStates("no address".into()));
         }
         if self.addrs.len() > KILL_STATES_MAX {
-            return Err(GuestContractError::InvalidKillStates(format!("more than {KILL_STATES_MAX} entries")));
+            return Err(GuestContractError::InvalidKillStates(format!(
+                "more than {KILL_STATES_MAX} entries"
+            )));
         }
         let unique: std::collections::BTreeSet<_> = self.addrs.iter().collect();
         if unique.len() != self.addrs.len() {
-            return Err(GuestContractError::InvalidKillStates("duplicate entries".into()));
+            return Err(GuestContractError::InvalidKillStates(
+                "duplicate entries".into(),
+            ));
         }
         self.addrs.iter().try_for_each(validate_kill_entry)
     }
@@ -1560,14 +1622,25 @@ impl PurgeTarget {
     /// at most [`PURGE_URL_MAX_LEN`] bytes, without whitespace or control
     /// characters (it is passed as one argv element).
     pub fn validate(&self) -> Result<(), GuestContractError> {
-        let m_ok = !self.method.is_empty() && self.method.len() <= 16 && self.method.bytes().all(|b| b.is_ascii_uppercase());
+        let m_ok = !self.method.is_empty()
+            && self.method.len() <= 16
+            && self.method.bytes().all(|b| b.is_ascii_uppercase());
         if !m_ok {
-            return Err(GuestContractError::InvalidPurge(format!("invalid method {:?}", self.method)));
+            return Err(GuestContractError::InvalidPurge(format!(
+                "invalid method {:?}",
+                self.method
+            )));
         }
-        let rest = self.url.strip_prefix("http://").or_else(|| self.url.strip_prefix("https://"));
+        let rest = self
+            .url
+            .strip_prefix("http://")
+            .or_else(|| self.url.strip_prefix("https://"));
         let u_ok = rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
             && self.url.len() <= PURGE_URL_MAX_LEN
-            && !self.url.chars().any(|c| c.is_whitespace() || c.is_control());
+            && !self
+                .url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control());
         if !u_ok {
             return Err(GuestContractError::InvalidPurge("invalid URL".into()));
         }
@@ -1623,8 +1696,11 @@ enum CachePurgeWire {
 impl From<CachePurgeWire> for CachePurgeRequest {
     fn from(w: CachePurgeWire) -> Self {
         match w {
-            CachePurgeWire::Tagged(CachePurgeTagged::Targets { targets }) => CachePurgeRequest::Targets { targets },
-            CachePurgeWire::Tagged(CachePurgeTagged::All { confirm }) | CachePurgeWire::Legacy(CachePurgeLegacy { confirm }) => {
+            CachePurgeWire::Tagged(CachePurgeTagged::Targets { targets }) => {
+                CachePurgeRequest::Targets { targets }
+            }
+            CachePurgeWire::Tagged(CachePurgeTagged::All { confirm })
+            | CachePurgeWire::Legacy(CachePurgeLegacy { confirm }) => {
                 CachePurgeRequest::All { confirm }
             }
         }
@@ -1642,13 +1718,17 @@ impl CachePurgeRequest {
     pub fn validate(&self) -> Result<(), GuestContractError> {
         match self {
             CachePurgeRequest::All { confirm: true } => Ok(()),
-            CachePurgeRequest::All { confirm: false } => Err(GuestContractError::InvalidPurge("not confirmed".into())),
+            CachePurgeRequest::All { confirm: false } => {
+                Err(GuestContractError::InvalidPurge("not confirmed".into()))
+            }
             CachePurgeRequest::Targets { targets } => {
                 if targets.is_empty() {
                     return Err(GuestContractError::InvalidPurge("no targets".into()));
                 }
                 if targets.len() > PURGE_TARGETS_MAX {
-                    return Err(GuestContractError::InvalidPurge(format!("more than {PURGE_TARGETS_MAX} targets")));
+                    return Err(GuestContractError::InvalidPurge(format!(
+                        "more than {PURGE_TARGETS_MAX} targets"
+                    )));
                 }
                 targets.iter().try_for_each(PurgeTarget::validate)
             }
@@ -1694,7 +1774,9 @@ pub struct CachePurgeResult {
 impl CachePurgeResult {
     /// Targets whose purge failed (neither purged nor absent).
     pub fn failures(&self) -> impl Iterator<Item = &PurgeTargetResult> {
-        self.targets.iter().filter(|t| matches!(t.outcome, PurgeOutcome::Failed { .. }))
+        self.targets
+            .iter()
+            .filter(|t| matches!(t.outcome, PurgeOutcome::Failed { .. }))
     }
 }
 
@@ -1708,43 +1790,107 @@ mod tests {
 
     #[test]
     fn owned_xpaths() {
-        for ok in ["interfaces/wan", "interfaces/opt12", "OPNsense/IDS", "system/ssh", "nat/rule"] {
+        for ok in [
+            "interfaces/wan",
+            "interfaces/opt12",
+            "OPNsense/IDS",
+            "system/ssh",
+            "nat/rule",
+        ] {
             assert!(is_owned_xpath(ok), "{ok}");
         }
-        for bad in ["interfaces/opt", "interfaces/optx", "system/users", "", "OPNsense/IDS/x"] {
+        for bad in [
+            "interfaces/opt",
+            "interfaces/optx",
+            "system/users",
+            "",
+            "OPNsense/IDS/x",
+        ] {
             assert!(!is_owned_xpath(bad), "{bad}");
         }
-        let s = XmlSection { xpath: "unbound".into(), xml: "<unbound><enable>1</enable></unbound>".into() };
+        let s = XmlSection {
+            xpath: "unbound".into(),
+            xml: "<unbound><enable>1</enable></unbound>".into(),
+        };
         s.validate().expect("ok");
-        assert!(XmlSection { xpath: "system/user".into(), xml: s.xml.clone() }.validate().is_err());
-        assert!(XmlSection { xpath: "unbound".into(), xml: "text".into() }.validate().is_err());
-        assert!(XmlSection { xpath: "unbound".into(), xml: "<!DOCTYPE x [<!ENTITY a 'b'>]><x/>".into() }.validate().is_err());
+        assert!(
+            XmlSection {
+                xpath: "system/user".into(),
+                xml: s.xml.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            XmlSection {
+                xpath: "unbound".into(),
+                xml: "text".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            XmlSection {
+                xpath: "unbound".into(),
+                xml: "<!DOCTYPE x [<!ENTITY a 'b'>]><x/>".into()
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
     fn config_apply_and_configctl() {
         let a = ConfigctlAction::new("interface", "reconfigure", &["vtnet1_vlan20"]);
-        assert_eq!(a.command_line(), "configctl interface reconfigure vtnet1_vlan20");
+        assert_eq!(
+            a.command_line(),
+            "configctl interface reconfigure vtnet1_vlan20"
+        );
         a.validate().expect("ok");
-        for bad in [ConfigctlAction::new("filter", "reload;rm", &[]), ConfigctlAction::new("x", "y", &["-f"]), ConfigctlAction::new("", "y", &[])] {
+        for bad in [
+            ConfigctlAction::new("filter", "reload;rm", &[]),
+            ConfigctlAction::new("x", "y", &["-f"]),
+            ConfigctlAction::new("", "y", &[]),
+        ] {
             assert!(bad.validate().is_err());
         }
         let apply = ConfigApply {
-            sections: vec![XmlSection { xpath: "vlans".into(), xml: "<vlans/>".into() }],
+            sections: vec![XmlSection {
+                xpath: "vlans".into(),
+                xml: "<vlans/>".into(),
+            }],
             reloads: vec![a, ConfigctlAction::new("filter", "reload", &[])],
         };
         apply.validate().expect("ok");
-        let back: ConfigApply = serde_json::from_str(&serde_json::to_string(&apply).expect("s")).expect("d");
+        let back: ConfigApply =
+            serde_json::from_str(&serde_json::to_string(&apply).expect("s")).expect("d");
         assert_eq!(back, apply);
-        let bad = ConfigApply { sections: vec![XmlSection { xpath: "system/user".into(), xml: "<x/>".into() }], reloads: vec![] };
-        assert!(matches!(bad.validate(), Err(GuestContractError::XpathNotOwned(_))));
+        let bad = ConfigApply {
+            sections: vec![XmlSection {
+                xpath: "system/user".into(),
+                xml: "<x/>".into(),
+            }],
+            reloads: vec![],
+        };
+        assert!(matches!(
+            bad.validate(),
+            Err(GuestContractError::XpathNotOwned(_))
+        ));
         let r = ConfigApplyResult {
             applied: false,
             backup: "/conf/backup/config-1.xml".into(),
-            reloads: vec![ReloadResult { action: "configctl filter reload".into(), ok: false, detail: "x".into() }],
+            reloads: vec![ReloadResult {
+                action: "configctl filter reload".into(),
+                ok: false,
+                detail: "x".into(),
+            }],
             rolled_back: true,
         };
-        assert_eq!(serde_json::from_str::<ConfigApplyResult>(&serde_json::to_string(&r).expect("s")).expect("d"), r);
+        assert_eq!(
+            serde_json::from_str::<ConfigApplyResult>(&serde_json::to_string(&r).expect("s"))
+                .expect("d"),
+            r
+        );
     }
 
     #[test]
@@ -1752,12 +1898,26 @@ mod tests {
         for ok in ["vop_enrolled4", "vop_inspect_down6", "vop_x"] {
             validate_alias_name(ok).expect(ok);
         }
-        for bad in ["vop_", "enrolled", "vop_Enrolled", "vop_a-b", "vop_aaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        for bad in [
+            "vop_",
+            "enrolled",
+            "vop_Enrolled",
+            "vop_a-b",
+            "vop_aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
             assert!(validate_alias_name(bad).is_err(), "{bad}");
         }
-        let u = AliasUpdate { name: "vop_enrolled4".into(), entries: vec!["192.168.1.10/32".parse().expect("n")], persist: true, kill_removed_states: true };
+        let u = AliasUpdate {
+            name: "vop_enrolled4".into(),
+            entries: vec!["192.168.1.10/32".parse().expect("n")],
+            persist: true,
+            kill_removed_states: true,
+        };
         u.validate().expect("ok");
-        assert_eq!(serde_json::from_str::<AliasUpdate>(&serde_json::to_string(&u).expect("s")).expect("d"), u);
+        assert_eq!(
+            serde_json::from_str::<AliasUpdate>(&serde_json::to_string(&u).expect("s")).expect("d"),
+            u
+        );
     }
 
     #[test]
@@ -1765,13 +1925,29 @@ mod tests {
         let h = GuestHealth {
             collected_at: UtcTimestamp(1),
             services: vec![
-                ServiceHealth { name: GuestServiceName::Squid, running: true, detail: String::new() },
-                ServiceHealth { name: GuestServiceName::Clamd, running: false, detail: "down".into() },
+                ServiceHealth {
+                    name: GuestServiceName::Squid,
+                    running: true,
+                    detail: String::new(),
+                },
+                ServiceHealth {
+                    name: GuestServiceName::Clamd,
+                    running: false,
+                    detail: "down".into(),
+                },
             ],
             pf_enabled: true,
             pf_states: 1234,
-            interfaces: vec![IfaceCarrier { name: "vtnet0".into(), carrier: true, speed_mbps: Some(10_000) }],
-            disks: vec![DiskUse { mount: "/".into(), total: Bytes::from_gib(40), used: Bytes::from_gib(3) }],
+            interfaces: vec![IfaceCarrier {
+                name: "vtnet0".into(),
+                carrier: true,
+                speed_mbps: Some(10_000),
+            }],
+            disks: vec![DiskUse {
+                mount: "/".into(),
+                total: Bytes::from_gib(40),
+                used: Bytes::from_gib(3),
+            }],
             bundle_version: "0.1.0".into(),
             freebsd_version: "15.0".into(),
             opnsense_version: "26.7".into(),
@@ -1784,7 +1960,13 @@ mod tests {
     }
 
     fn rec(source: StreamSource, inode: u64, offset: u64, kind: StreamKind) -> StreamRecord {
-        StreamRecord { source, inode, offset, kind, payload: "{}".into() }
+        StreamRecord {
+            source,
+            inode,
+            offset,
+            kind,
+            payload: "{}".into(),
+        }
     }
 
     #[test]
@@ -1804,7 +1986,12 @@ mod tests {
         let q = c.to_query();
         assert_eq!(q, "eve_network:11:5,squid_access:3:7");
         assert_eq!(Checkpoint::from_query(&q), c);
-        assert_eq!(Checkpoint::from_query("bogus:1:2,eve_payload:x:1,eve_payload:1,ndp:4:5:6,,ndp:1:2").positions.len(), 1);
+        assert_eq!(
+            Checkpoint::from_query("bogus:1:2,eve_payload:x:1,eve_payload:1,ndp:4:5:6,,ndp:1:2")
+                .positions
+                .len(),
+            1
+        );
         json_round_trip(&c);
         assert_eq!(a.position_key(), "eve_network:10:100");
         json_round_trip(&a);
@@ -1830,12 +2017,31 @@ mod tests {
             state: CacheEntryState::Reusable,
             residency_verified_at: Some(UtcTimestamp(2)),
         };
-        json_round_trip(&CacheInventoryPage { objects: vec![obj], next_cursor: Some("c2".into()), generated_at: UtcTimestamp(3), complete: false });
-        json_round_trip(&QuarantineList { items: vec![], used: Bytes(0), quota: Bytes::from_gib(10) });
-        let rm = CacheRemove { keys: vec!["k".into()] };
-        assert_eq!(serde_json::from_str::<CacheRemove>(&serde_json::to_string(&rm).expect("s")).expect("d"), rm);
+        json_round_trip(&CacheInventoryPage {
+            objects: vec![obj],
+            next_cursor: Some("c2".into()),
+            generated_at: UtcTimestamp(3),
+            complete: false,
+        });
+        json_round_trip(&QuarantineList {
+            items: vec![],
+            used: Bytes(0),
+            quota: Bytes::from_gib(10),
+        });
+        let rm = CacheRemove {
+            keys: vec!["k".into()],
+        };
+        assert_eq!(
+            serde_json::from_str::<CacheRemove>(&serde_json::to_string(&rm).expect("s"))
+                .expect("d"),
+            rm
+        );
         let pa = CachePurgeAll { confirm: true };
-        assert_eq!(serde_json::from_str::<CachePurgeAll>(&serde_json::to_string(&pa).expect("s")).expect("d"), pa);
+        assert_eq!(
+            serde_json::from_str::<CachePurgeAll>(&serde_json::to_string(&pa).expect("s"))
+                .expect("d"),
+            pa
+        );
 
         let l = AvLimits::proposal(Bytes::from_mib(100));
         let mut e = EffectiveLimits {
@@ -1852,24 +2058,60 @@ mod tests {
         e.observed = AvLimits::proposal(Bytes::ZERO);
         assert!(!e.verified());
         e.observed = l;
-        e.mismatches.push(LimitMismatch { field: "max_file_size".into(), configured: "1".into(), observed: "2".into() });
+        e.mismatches.push(LimitMismatch {
+            field: "max_file_size".into(),
+            configured: "1".into(),
+            observed: "2".into(),
+        });
         assert!(!e.allows_proxy_profiles());
         json_round_trip(&e);
 
         json_round_trip(&PkgAuditReport {
             ran_at: UtcTimestamp(1),
-            vulnerable: vec![PkgVulnerability { package: "squid".into(), version: "6".into(), vuxml_id: "x".into(), cves: vec!["CVE-1".into()], description: "d".into() }],
+            vulnerable: vec![PkgVulnerability {
+                package: "squid".into(),
+                version: "6".into(),
+                vuxml_id: "x".into(),
+                cves: vec!["CVE-1".into()],
+                description: "d".into(),
+            }],
         });
         let leases = Leases {
             collected_at: UtcTimestamp(10),
             dhcp4: vec![
-                Lease4 { network: "LAN".into(), mac: "02:00:00:00:00:01".parse().expect("m"), ip: "192.168.1.100".parse().expect("a"), hostname: None, client_id: None, expires_at: UtcTimestamp(5) },
-                Lease4 { network: "LAN".into(), mac: "02:00:00:00:00:02".parse().expect("m"), ip: "192.168.1.101".parse().expect("a"), hostname: Some("pc".into()), client_id: Some("01ab".into()), expires_at: UtcTimestamp(50) },
+                Lease4 {
+                    network: "LAN".into(),
+                    mac: "02:00:00:00:00:01".parse().expect("m"),
+                    ip: "192.168.1.100".parse().expect("a"),
+                    hostname: None,
+                    client_id: None,
+                    expires_at: UtcTimestamp(5),
+                },
+                Lease4 {
+                    network: "LAN".into(),
+                    mac: "02:00:00:00:00:02".parse().expect("m"),
+                    ip: "192.168.1.101".parse().expect("a"),
+                    hostname: Some("pc".into()),
+                    client_id: Some("01ab".into()),
+                    expires_at: UtcTimestamp(50),
+                },
             ],
-            dhcp6: vec![Lease6 { network: "LAN".into(), duid: "0001".into(), iaid: 1, ip: "fd00::5".parse().expect("a"), expires_at: UtcTimestamp(50) }],
+            dhcp6: vec![Lease6 {
+                network: "LAN".into(),
+                duid: "0001".into(),
+                iaid: 1,
+                ip: "fd00::5".parse().expect("a"),
+                expires_at: UtcTimestamp(50),
+            }],
             static_maps: vec![StaticMap {
                 network: "LAN".into(),
-                reservation: Reservation { mac: "02:00:00:00:00:03".parse().expect("m"), ip: "192.168.1.5".parse().expect("a"), hostname: None, duid: None, ipv6: None },
+                reservation: Reservation {
+                    mac: "02:00:00:00:00:03".parse().expect("m"),
+                    ip: "192.168.1.5".parse().expect("a"),
+                    hostname: None,
+                    duid: None,
+                    ipv6: None,
+                },
             }],
             wan_client_id: Some("01".into()),
             wan_duid: None,
@@ -1882,9 +2124,17 @@ mod tests {
 
     #[test]
     fn probe_arm_validation() {
-        let ok = ProbeArm { client_addrs: vec!["192.168.1.10".parse().expect("a")], nonce: "0123456789abcdef0123456789abcdef".into(), ttl_secs: 900, ca_generation: Some(2) };
+        let ok = ProbeArm {
+            client_addrs: vec!["192.168.1.10".parse().expect("a")],
+            nonce: "0123456789abcdef0123456789abcdef".into(),
+            ttl_secs: 900,
+            ca_generation: Some(2),
+        };
         ok.validate().expect("ok");
-        assert_eq!(serde_json::from_str::<ProbeArm>(&serde_json::to_string(&ok).expect("s")).expect("d"), ok);
+        assert_eq!(
+            serde_json::from_str::<ProbeArm>(&serde_json::to_string(&ok).expect("s")).expect("d"),
+            ok
+        );
         let mut p = ok.clone();
         p.client_addrs.clear();
         assert!(p.validate().is_err());
@@ -1900,19 +2150,38 @@ mod tests {
         // The largest probe lifetime a valid configuration allows arms a
         // valid probe, and the smallest too.
         let mut cfg = vop_domain::config::DesiredConfig::default();
-        for ttl in [vop_domain::config::PROBE_TTL_MIN_SECS, vop_domain::config::PROBE_TTL_MAX_SECS] {
+        for ttl in [
+            vop_domain::config::PROBE_TTL_MIN_SECS,
+            vop_domain::config::PROBE_TTL_MAX_SECS,
+        ] {
             cfg.enrollment.probe_ttl_secs = ttl;
-            assert!(!cfg.validate().iter().any(|i| i.path == "enrollment.probe_ttl_secs"), "{ttl}");
-            ProbeArm { ttl_secs: cfg.enrollment.probe_ttl_secs, ..ok.clone() }.validate().expect("valid probe");
+            assert!(
+                !cfg.validate()
+                    .iter()
+                    .any(|i| i.path == "enrollment.probe_ttl_secs"),
+                "{ttl}"
+            );
+            ProbeArm {
+                ttl_secs: cfg.enrollment.probe_ttl_secs,
+                ..ok.clone()
+            }
+            .validate()
+            .expect("valid probe");
         }
     }
 
     #[test]
     fn enroll_page_files_and_update() {
-        let crt = EnrollPageFile::from_bytes("vOPNsense-CA-1.crt", b"-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n");
+        let crt = EnrollPageFile::from_bytes(
+            "vOPNsense-CA-1.crt",
+            b"-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n",
+        );
         assert_eq!(crt.decode_checked().expect("ok").len(), 58);
         let key = EnrollPageFile::from_bytes("x.pem", b"-----BEGIN RSA PRIVATE KEY-----\n");
-        assert!(matches!(key.decode_checked(), Err(GuestContractError::InvalidFile { .. })));
+        assert!(matches!(
+            key.decode_checked(),
+            Err(GuestContractError::InvalidFile { .. })
+        ));
         let mut bad_hash = crt.clone();
         bad_hash.sha256 = "00".repeat(32);
         assert!(bad_hash.decode_checked().is_err());
@@ -1924,10 +2193,24 @@ mod tests {
             f.name = name.into();
             assert!(f.decode_checked().is_err(), "{name}");
         }
-        let lan = EnrollPageNetwork { name: "LAN".into(), interface: "vtnet1".into(), gateway: "192.168.1.1".parse().expect("a") };
-        let upd = EnrollPageUpdate { enabled: true, networks: vec![lan.clone()], port: 8089, files: vec![crt.clone()], disable_at: Some(UtcTimestamp(5)) };
+        let lan = EnrollPageNetwork {
+            name: "LAN".into(),
+            interface: "vtnet1".into(),
+            gateway: "192.168.1.1".parse().expect("a"),
+        };
+        let upd = EnrollPageUpdate {
+            enabled: true,
+            networks: vec![lan.clone()],
+            port: 8089,
+            files: vec![crt.clone()],
+            disable_at: Some(UtcTimestamp(5)),
+        };
         upd.validate().expect("ok");
-        assert_eq!(serde_json::from_str::<EnrollPageUpdate>(&serde_json::to_string(&upd).expect("s")).expect("d"), upd);
+        assert_eq!(
+            serde_json::from_str::<EnrollPageUpdate>(&serde_json::to_string(&upd).expect("s"))
+                .expect("d"),
+            upd
+        );
         let mut u = upd.clone();
         u.networks.clear();
         assert!(u.validate().is_err());
@@ -1936,7 +2219,10 @@ mod tests {
         assert!(u.validate().is_err());
         for iface in ["vtnet0", "vtnet2", "vtnet0_vlan5", "WAN"] {
             let mut u = upd.clone();
-            u.networks = vec![EnrollPageNetwork { interface: iface.into(), ..lan.clone() }];
+            u.networks = vec![EnrollPageNetwork {
+                interface: iface.into(),
+                ..lan.clone()
+            }];
             assert!(u.validate().is_err(), "{iface}");
         }
         let mut u = upd.clone();
@@ -1945,7 +2231,17 @@ mod tests {
         let mut u = upd;
         u.files.push(key);
         assert!(u.validate().is_err());
-        assert!(EnrollPageUpdate { enabled: false, networks: vec![], port: 8089, files: vec![], disable_at: None }.validate().is_ok());
+        assert!(
+            EnrollPageUpdate {
+                enabled: false,
+                networks: vec![],
+                port: 8089,
+                files: vec![],
+                disable_at: None
+            }
+            .validate()
+            .is_ok()
+        );
     }
 
     proptest! {
@@ -1978,7 +2274,12 @@ mod extension_tests {
     fn owned_xpaths_cover_release_sections() {
         for p in ["gateways", "staticroutes", "ppps", "OPNsense/unboundplus"] {
             assert!(is_owned_xpath(p), "{p}");
-            XmlSection { xpath: p.into(), xml: "<x/>".into() }.validate().expect(p);
+            XmlSection {
+                xpath: p.into(),
+                xml: "<x/>".into(),
+            }
+            .validate()
+            .expect(p);
         }
         assert!(!is_owned_xpath("OPNsense/unboundplus/general"));
     }
@@ -1996,7 +2297,10 @@ mod extension_tests {
         assert!(is_cache_key_hash(kat));
         assert!(!is_cache_key_hash(&kat.to_uppercase()));
         assert!(!is_cache_key_hash("abc"));
-        let t = PurgeTarget { method: "GET".into(), url: "http://example.com/a?b".into() };
+        let t = PurgeTarget {
+            method: "GET".into(),
+            url: "http://example.com/a?b".into(),
+        };
         assert_eq!(t.key_hash(), kat);
     }
 
@@ -2016,7 +2320,10 @@ mod extension_tests {
             kind: StreamKind::Data,
             payload: serde_json::to_string(&o).expect("s"),
         };
-        assert_eq!(serde_json::from_str::<NdpObservation>(&rec.payload).expect("d"), o);
+        assert_eq!(
+            serde_json::from_str::<NdpObservation>(&rec.payload).expect("d"),
+            o
+        );
     }
 
     #[test]
@@ -2025,19 +2332,37 @@ mod extension_tests {
         let mut names = std::collections::BTreeSet::new();
         for t in GuestFileTarget::ALL {
             let p = t.path();
-            assert!(p.starts_with('/') && !p.contains("..") && !p.contains("//"), "{p}");
+            assert!(
+                p.starts_with('/') && !p.contains("..") && !p.contains("//"),
+                "{p}"
+            );
             assert!(paths.insert(p), "duplicate path {p}");
             assert!(names.insert(t.as_str()));
             assert_eq!(GuestFileTarget::from_path(p), Some(t));
-            assert_eq!(serde_json::to_value(t).expect("v"), serde_json::json!(t.as_str()));
+            assert_eq!(
+                serde_json::to_value(t).expect("v"),
+                serde_json::json!(t.as_str())
+            );
             assert_eq!(t.to_string(), t.as_str());
             assert!(t.max_len() >= 4096);
         }
         assert_eq!(GuestFileTarget::from_path("/etc/passwd"), None);
-        assert_eq!(GuestFileTarget::SquidCacheInclude.path(), "/usr/local/etc/squid/vop_cache.conf");
-        assert_eq!(GuestFileTarget::SuricataThreshold.path(), "/usr/local/etc/suricata/threshold.config");
-        assert_eq!(GuestFileTarget::IcapdDropPolicy.path(), "/usr/local/vopnsense/etc/payload-drop-policy.json");
-        assert_eq!(GuestFileTarget::UnboundOverrides.path(), "/usr/local/etc/unbound.opnsense.d/vopnsense-overrides.conf");
+        assert_eq!(
+            GuestFileTarget::SquidCacheInclude.path(),
+            "/usr/local/etc/squid/vop_cache.conf"
+        );
+        assert_eq!(
+            GuestFileTarget::SuricataThreshold.path(),
+            "/usr/local/etc/suricata/threshold.config"
+        );
+        assert_eq!(
+            GuestFileTarget::IcapdDropPolicy.path(),
+            "/usr/local/vopnsense/etc/payload-drop-policy.json"
+        );
+        assert_eq!(
+            GuestFileTarget::UnboundOverrides.path(),
+            "/usr/local/etc/unbound.opnsense.d/vopnsense-overrides.conf"
+        );
         assert_eq!(GuestFileTarget::ProbeKey.default_mode(), 0o640);
         assert_eq!(GuestFileTarget::SquidCacheInclude.default_mode(), 0o644);
     }
@@ -2054,7 +2379,15 @@ mod extension_tests {
         assert!(serde_json::from_value::<GuestFileWrite>(serde_json::json!({"target": "squid_cache_include", "content": "!!", "mode": 420, "sha256": ""})).is_err());
         assert!(serde_json::from_value::<GuestFileWrite>(serde_json::json!({"target": "etc_passwd", "content": "", "mode": 420, "sha256": ""})).is_err());
 
-        let reject = |f: &GuestFileWrite| assert!(matches!(f.validate(), Err(GuestContractError::InvalidFileWrite { .. })), "{f:?}");
+        let reject = |f: &GuestFileWrite| {
+            assert!(
+                matches!(
+                    f.validate(),
+                    Err(GuestContractError::InvalidFileWrite { .. })
+                ),
+                "{f:?}"
+            )
+        };
         let mut f = ok.clone();
         f.sha256 = "00".repeat(32);
         reject(&f);
@@ -2066,27 +2399,69 @@ mod extension_tests {
         let mut f = ok.clone();
         f.mode = 0o600;
         f.validate().expect("0600 ok");
-        reject(&GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, vec![0xff, 0xfe]));
-        reject(&GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, "a\0b"));
-        reject(&GuestFileWrite::new(GuestFileTarget::IcapdConfig, "-----BEGIN PRIVATE KEY-----\n"));
-        reject(&GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, vec![b'a'; GUEST_FILE_MAX_LEN + 1]));
-        GuestFileWrite::new(GuestFileTarget::PayloadSuricataRules, vec![b'a'; GUEST_FILE_MAX_LEN + 1]).validate().expect("rules may be larger");
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::SquidCacheInclude,
+            vec![0xff, 0xfe],
+        ));
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::SquidCacheInclude,
+            "a\0b",
+        ));
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::IcapdConfig,
+            "-----BEGIN PRIVATE KEY-----\n",
+        ));
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::SquidCacheInclude,
+            vec![b'a'; GUEST_FILE_MAX_LEN + 1],
+        ));
+        GuestFileWrite::new(
+            GuestFileTarget::PayloadSuricataRules,
+            vec![b'a'; GUEST_FILE_MAX_LEN + 1],
+        )
+        .validate()
+        .expect("rules may be larger");
 
         // JSON targets.
-        GuestFileWrite::new(GuestFileTarget::IcapdDropPolicy, r#"{"version":"1","drop":[]}"#).validate().expect("json");
-        reject(&GuestFileWrite::new(GuestFileTarget::IcapdDropPolicy, "[1]"));
-        reject(&GuestFileWrite::new(GuestFileTarget::VerdictVersions, "nope"));
+        GuestFileWrite::new(
+            GuestFileTarget::IcapdDropPolicy,
+            r#"{"version":"1","drop":[]}"#,
+        )
+        .validate()
+        .expect("json");
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::IcapdDropPolicy,
+            "[1]",
+        ));
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::VerdictVersions,
+            "nope",
+        ));
         // Probe key: hex, secret, never world-readable, never printed.
         let key = GuestFileWrite::new(GuestFileTarget::ProbeKey, format!("{}\n", "ab".repeat(32)));
         key.validate().expect("key");
-        assert!(!format!("{key:?}").contains("abab"), "content is not printed");
+        assert!(
+            !format!("{key:?}").contains("abab"),
+            "content is not printed"
+        );
         let mut world = key.clone();
         world.mode = 0o644;
         reject(&world);
-        reject(&GuestFileWrite::new(GuestFileTarget::ProbeKey, "ab".repeat(16)));
-        reject(&GuestFileWrite::new(GuestFileTarget::ProbeKey, format!("{}x", "ab".repeat(32))));
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::ProbeKey,
+            "ab".repeat(16),
+        ));
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::ProbeKey,
+            format!("{}x", "ab".repeat(32)),
+        ));
         // CA fingerprint.
-        GuestFileWrite::new(GuestFileTarget::CaFingerprint, format!("{}\n", "AB:".repeat(31) + "AB")).validate().expect("fp");
+        GuestFileWrite::new(
+            GuestFileTarget::CaFingerprint,
+            format!("{}\n", "AB:".repeat(31) + "AB"),
+        )
+        .validate()
+        .expect("fp");
         reject(&GuestFileWrite::new(GuestFileTarget::CaFingerprint, "abc"));
     }
 
@@ -2094,25 +2469,67 @@ mod extension_tests {
     fn file_write_request_validation() {
         let a = GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, "a\n");
         let b = GuestFileWrite::new(GuestFileTarget::SquidSignedUrlList, "b\n");
-        let req = GuestFileWriteRequest { files: vec![a.clone(), b], reloads: vec![ConfigctlAction::new("proxy", "reconfigure", &[])] };
+        let req = GuestFileWriteRequest {
+            files: vec![a.clone(), b],
+            reloads: vec![ConfigctlAction::new("proxy", "reconfigure", &[])],
+        };
         req.validate().expect("ok");
         json_round_trip(&req);
-        let no_reloads: GuestFileWriteRequest = serde_json::from_value(serde_json::json!({"files": [serde_json::to_value(&a).expect("v")]})).expect("d");
+        let no_reloads: GuestFileWriteRequest = serde_json::from_value(
+            serde_json::json!({"files": [serde_json::to_value(&a).expect("v")]}),
+        )
+        .expect("d");
         assert!(no_reloads.reloads.is_empty());
         let bad = |r: GuestFileWriteRequest| assert!(r.validate().is_err());
-        bad(GuestFileWriteRequest { files: vec![], reloads: vec![] });
-        bad(GuestFileWriteRequest { files: vec![a.clone(), a.clone()], reloads: vec![] });
-        bad(GuestFileWriteRequest { files: vec![a.clone(); GUEST_FILES_MAX_COUNT + 1], reloads: vec![] });
-        bad(GuestFileWriteRequest { files: vec![a.clone()], reloads: vec![ConfigctlAction::new("proxy", "x;y", &[])] });
+        bad(GuestFileWriteRequest {
+            files: vec![],
+            reloads: vec![],
+        });
+        bad(GuestFileWriteRequest {
+            files: vec![a.clone(), a.clone()],
+            reloads: vec![],
+        });
+        bad(GuestFileWriteRequest {
+            files: vec![a.clone(); GUEST_FILES_MAX_COUNT + 1],
+            reloads: vec![],
+        });
+        bad(GuestFileWriteRequest {
+            files: vec![a.clone()],
+            reloads: vec![ConfigctlAction::new("proxy", "x;y", &[])],
+        });
         let big = |t| GuestFileWrite::new(t, vec![b'a'; GUEST_RULES_FILE_MAX_LEN]);
         bad(GuestFileWriteRequest {
-            files: vec![big(GuestFileTarget::PayloadSuricataRules), GuestFileWrite::new(GuestFileTarget::SquidCacheInclude, vec![b'a'; GUEST_FILE_MAX_LEN]), GuestFileWrite::new(GuestFileTarget::SquidVopInclude, vec![b'a'; GUEST_FILE_MAX_LEN]), GuestFileWrite::new(GuestFileTarget::IcapdConfig, vec![b'a'; GUEST_FILE_MAX_LEN]), GuestFileWrite::new(GuestFileTarget::UnboundOverrides, vec![b'a'; GUEST_FILE_MAX_LEN]), GuestFileWrite::new(GuestFileTarget::SquidNoInspectSni, vec![b'a'; 1])],
+            files: vec![
+                big(GuestFileTarget::PayloadSuricataRules),
+                GuestFileWrite::new(
+                    GuestFileTarget::SquidCacheInclude,
+                    vec![b'a'; GUEST_FILE_MAX_LEN],
+                ),
+                GuestFileWrite::new(
+                    GuestFileTarget::SquidVopInclude,
+                    vec![b'a'; GUEST_FILE_MAX_LEN],
+                ),
+                GuestFileWrite::new(GuestFileTarget::IcapdConfig, vec![b'a'; GUEST_FILE_MAX_LEN]),
+                GuestFileWrite::new(
+                    GuestFileTarget::UnboundOverrides,
+                    vec![b'a'; GUEST_FILE_MAX_LEN],
+                ),
+                GuestFileWrite::new(GuestFileTarget::SquidNoInspectSni, vec![b'a'; 1]),
+            ],
             reloads: vec![],
         });
         json_round_trip(&GuestFileWriteResult {
             applied: true,
-            files: vec![GuestFileWritten { target: GuestFileTarget::SquidCacheInclude, sha256: a.sha256.clone(), changed: false }],
-            reloads: vec![ReloadResult { action: "configctl proxy reconfigure".into(), ok: true, detail: String::new() }],
+            files: vec![GuestFileWritten {
+                target: GuestFileTarget::SquidCacheInclude,
+                sha256: a.sha256.clone(),
+                changed: false,
+            }],
+            reloads: vec![ReloadResult {
+                action: "configctl proxy reconfigure".into(),
+                ok: true,
+                detail: String::new(),
+            }],
             rolled_back: false,
         });
     }
@@ -2120,15 +2537,27 @@ mod extension_tests {
     #[test]
     fn kill_states_validation() {
         let k = PfKillStates {
-            addrs: ["192.168.1.10/32", "10.0.0.0/8", "2001:db8::1/128", "2001:db8::/32", "fd00:1:2::/48"]
-                .iter()
-                .map(|s| s.parse().expect("n"))
-                .collect(),
+            addrs: [
+                "192.168.1.10/32",
+                "10.0.0.0/8",
+                "2001:db8::1/128",
+                "2001:db8::/32",
+                "fd00:1:2::/48",
+            ]
+            .iter()
+            .map(|s| s.parse().expect("n"))
+            .collect(),
         };
         k.validate().expect("ok");
         json_round_trip(&k);
         assert!(PfKillStates { addrs: vec![] }.validate().is_err());
-        assert!(PfKillStates { addrs: vec![k.addrs[0]; 2] }.validate().is_err());
+        assert!(
+            PfKillStates {
+                addrs: vec![k.addrs[0]; 2]
+            }
+            .validate()
+            .is_err()
+        );
         for bad in [
             "0.0.0.0/0",
             "::/0",
@@ -2141,43 +2570,100 @@ mod extension_tests {
             "224.0.0.1/32",
             "ff02::1/128",
         ] {
-            let k = PfKillStates { addrs: vec![bad.parse().expect("n")] };
-            assert!(matches!(k.validate(), Err(GuestContractError::InvalidKillStates(_))), "{bad}");
+            let k = PfKillStates {
+                addrs: vec![bad.parse().expect("n")],
+            };
+            assert!(
+                matches!(k.validate(), Err(GuestContractError::InvalidKillStates(_))),
+                "{bad}"
+            );
         }
-        let many: Vec<IpNet> = (0..=KILL_STATES_MAX as u32).map(|i| IpNet::from(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)))).collect();
-        assert!(matches!(PfKillStates { addrs: many }.validate(), Err(GuestContractError::InvalidKillStates(_))));
+        let many: Vec<IpNet> = (0..=KILL_STATES_MAX as u32)
+            .map(|i| IpNet::from(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i))))
+            .collect();
+        assert!(matches!(
+            PfKillStates { addrs: many }.validate(),
+            Err(GuestContractError::InvalidKillStates(_))
+        ));
         json_round_trip(&PfKillStatesResult { killed: 3 });
     }
 
     #[test]
     fn cache_admission_round_trip() {
-        let a = CacheAdmission { state: CacheAdmissionState::Stop, since: UtcTimestamp(9) };
+        let a = CacheAdmission {
+            state: CacheAdmissionState::Stop,
+            since: UtcTimestamp(9),
+        };
         json_round_trip(&a);
-        assert_eq!(serde_json::to_value(a).expect("v"), serde_json::json!({"state": "stop", "since": 9}));
-        json_round_trip(&CacheAdmissionStatus { state: CacheAdmissionState::Allow, since: UtcTimestamp(1), changed: true });
+        assert_eq!(
+            serde_json::to_value(a).expect("v"),
+            serde_json::json!({"state": "stop", "since": 9})
+        );
+        json_round_trip(&CacheAdmissionStatus {
+            state: CacheAdmissionState::Allow,
+            since: UtcTimestamp(1),
+            changed: true,
+        });
     }
 
     #[test]
     fn cache_purge_validation() {
-        let t = PurgeTarget { method: "GET".into(), url: "https://cdn.example/f.iso".into() };
-        let req = CachePurgeRequest::Targets { targets: vec![t.clone()] };
+        let t = PurgeTarget {
+            method: "GET".into(),
+            url: "https://cdn.example/f.iso".into(),
+        };
+        let req = CachePurgeRequest::Targets {
+            targets: vec![t.clone()],
+        };
         req.validate().expect("ok");
         json_round_trip(&req);
         assert_eq!(serde_json::to_value(&req).expect("v")["kind"], "targets");
         let all: CachePurgeRequest = CachePurgeAll { confirm: true }.into();
         all.validate().expect("confirmed");
         json_round_trip(&all);
-        assert_eq!(serde_json::to_value(&all).expect("v"), serde_json::json!({"kind": "all", "confirm": true}));
+        assert_eq!(
+            serde_json::to_value(&all).expect("v"),
+            serde_json::json!({"kind": "all", "confirm": true})
+        );
         // The legacy CachePurgeAll body is the same request.
         let legacy = serde_json::to_string(&CachePurgeAll { confirm: true }).expect("s");
-        assert_eq!(serde_json::from_str::<CachePurgeRequest>(&legacy).expect("legacy"), CachePurgeRequest::All { confirm: true });
-        assert_eq!(serde_json::from_str::<CachePurgeRequest>(r#"{"confirm":false}"#).expect("legacy"), CachePurgeRequest::All { confirm: false });
-        for bad in [r#"{"kind":"bogus","confirm":true}"#, r#"{"confirm":true,"extra":1}"#, r#"{"kind":"targets"}"#, r#"{}"#, "[]"] {
-            assert!(serde_json::from_str::<CachePurgeRequest>(bad).is_err(), "{bad}");
+        assert_eq!(
+            serde_json::from_str::<CachePurgeRequest>(&legacy).expect("legacy"),
+            CachePurgeRequest::All { confirm: true }
+        );
+        assert_eq!(
+            serde_json::from_str::<CachePurgeRequest>(r#"{"confirm":false}"#).expect("legacy"),
+            CachePurgeRequest::All { confirm: false }
+        );
+        for bad in [
+            r#"{"kind":"bogus","confirm":true}"#,
+            r#"{"confirm":true,"extra":1}"#,
+            r#"{"kind":"targets"}"#,
+            r#"{}"#,
+            "[]",
+        ] {
+            assert!(
+                serde_json::from_str::<CachePurgeRequest>(bad).is_err(),
+                "{bad}"
+            );
         }
-        assert!(CachePurgeRequest::All { confirm: false }.validate().is_err());
-        assert!(CachePurgeRequest::Targets { targets: vec![] }.validate().is_err());
-        assert!(CachePurgeRequest::Targets { targets: vec![t.clone(); PURGE_TARGETS_MAX + 1] }.validate().is_err());
+        assert!(
+            CachePurgeRequest::All { confirm: false }
+                .validate()
+                .is_err()
+        );
+        assert!(
+            CachePurgeRequest::Targets { targets: vec![] }
+                .validate()
+                .is_err()
+        );
+        assert!(
+            CachePurgeRequest::Targets {
+                targets: vec![t.clone(); PURGE_TARGETS_MAX + 1]
+            }
+            .validate()
+            .is_err()
+        );
         for (m, u) in [
             ("get", "https://x/"),
             ("", "https://x/"),
@@ -2187,16 +2673,43 @@ mod extension_tests {
             ("GET", "https://x/a b"),
             ("GET", "https://x/\n"),
         ] {
-            let p = PurgeTarget { method: m.into(), url: u.into() };
-            assert!(matches!(p.validate(), Err(GuestContractError::InvalidPurge(_))), "{m} {u}");
+            let p = PurgeTarget {
+                method: m.into(),
+                url: u.into(),
+            };
+            assert!(
+                matches!(p.validate(), Err(GuestContractError::InvalidPurge(_))),
+                "{m} {u}"
+            );
         }
-        assert!(PurgeTarget { method: "GET".into(), url: format!("http://x/{}", "a".repeat(PURGE_URL_MAX_LEN)) }.validate().is_err());
+        assert!(
+            PurgeTarget {
+                method: "GET".into(),
+                url: format!("http://x/{}", "a".repeat(PURGE_URL_MAX_LEN))
+            }
+            .validate()
+            .is_err()
+        );
         let res = CachePurgeResult {
             all: false,
             targets: vec![
-                PurgeTargetResult { key_hash: t.key_hash(), target: t.clone(), outcome: PurgeOutcome::Purged },
-                PurgeTargetResult { key_hash: t.key_hash(), target: t.clone(), outcome: PurgeOutcome::NotFound },
-                PurgeTargetResult { key_hash: t.key_hash(), target: t, outcome: PurgeOutcome::Failed { detail: "403".into() } },
+                PurgeTargetResult {
+                    key_hash: t.key_hash(),
+                    target: t.clone(),
+                    outcome: PurgeOutcome::Purged,
+                },
+                PurgeTargetResult {
+                    key_hash: t.key_hash(),
+                    target: t.clone(),
+                    outcome: PurgeOutcome::NotFound,
+                },
+                PurgeTargetResult {
+                    key_hash: t.key_hash(),
+                    target: t,
+                    outcome: PurgeOutcome::Failed {
+                        detail: "403".into(),
+                    },
+                },
             ],
         };
         assert_eq!(res.failures().count(), 1);
@@ -2218,12 +2731,20 @@ mod extension_tests {
         };
         assert!(!e.fully_probed());
         assert_eq!(e.provenance.unprobed_fields().len(), 7);
-        e.provenance = AvLimitsProvenance::uniform(LimitProvenance::Probed { at: UtcTimestamp(1) });
+        e.provenance = AvLimitsProvenance::uniform(LimitProvenance::Probed {
+            at: UtcTimestamp(1),
+        });
         assert!(e.fully_probed());
         e.provenance.max_scan_time_ms = LimitProvenance::Configured;
         assert_eq!(e.provenance.unprobed_fields(), vec!["max_scan_time_ms"]);
         json_round_trip(&e);
-        assert_eq!(serde_json::to_value(LimitProvenance::Probed { at: UtcTimestamp(5) }).expect("v"), serde_json::json!({"kind": "probed", "at": 5}));
+        assert_eq!(
+            serde_json::to_value(LimitProvenance::Probed {
+                at: UtcTimestamp(5)
+            })
+            .expect("v"),
+            serde_json::json!({"kind": "probed", "at": 5})
+        );
         // Reports from older guests carry neither field.
         let mut v = serde_json::to_value(&e).expect("v");
         let obj = v.as_object_mut().expect("obj");
@@ -2232,7 +2753,8 @@ mod extension_tests {
         let old: EffectiveLimits = serde_json::from_value(v).expect("d");
         assert_eq!(old.provenance, AvLimitsProvenance::default());
         assert!(old.supported_formats.is_empty());
-        let partial: AvLimitsProvenance = serde_json::from_str(r#"{"max_files":{"kind":"configured"}}"#).expect("d");
+        let partial: AvLimitsProvenance =
+            serde_json::from_str(r#"{"max_files":{"kind":"configured"}}"#).expect("d");
         assert_eq!(partial.max_files, LimitProvenance::Configured);
         assert_eq!(partial.stream_max_length, LimitProvenance::Unverified);
     }
@@ -2241,7 +2763,10 @@ mod extension_tests {
     fn leases_iaid_defaults() {
         let l: Leases = serde_json::from_str(r#"{"collected_at":0,"dhcp4":[],"dhcp6":[],"static_maps":[],"wan_client_id":null,"wan_duid":"0001"}"#).expect("d");
         assert_eq!((l.wan_iaid_na, l.wan_iaid_pd), (0, 0));
-        let l = Leases { wan_iaid_pd: 1, ..l };
+        let l = Leases {
+            wan_iaid_pd: 1,
+            ..l
+        };
         json_round_trip(&l);
     }
 }

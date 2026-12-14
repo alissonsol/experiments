@@ -311,7 +311,9 @@ struct RsaSpy(AtomicU32);
 impl RsaKeySource for RsaSpy {
     fn generate_rsa_pkcs8(&self, _bits: u32) -> Result<PrivateKeyDer, vop_certs::CertError> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Err(vop_certs::CertError::KeyGeneration("no RSA keys in tests".into()))
+        Err(vop_certs::CertError::KeyGeneration(
+            "no RSA keys in tests".into(),
+        ))
     }
 }
 
@@ -342,11 +344,15 @@ async fn a_daemon_started_before_activation_provisions_the_configured_ca() {
     cfg.ca.algorithm = CaAlgorithm::EcdsaP384;
     let op = h.activate(cfg).await.expect("activate");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
-    assert_eq!(spy.0.load(Ordering::SeqCst), 0, "a default RSA CA was requested");
+    assert_eq!(
+        spy.0.load(Ordering::SeqCst),
+        0,
+        "a default RSA CA was requested"
+    );
     let ups = h.guest.trust_updates();
     let first = ups.first().expect("pushed");
-    let der = vop_certs::keys::cert_der_from_bytes(first.trusted[0].cert_pem.as_bytes())
-        .expect("der");
+    let der =
+        vop_certs::keys::cert_der_from_bytes(first.trusted[0].cert_pem.as_bytes()).expect("der");
     let key = vop_certs::keys::key_from_pem(&first.signing.as_ref().expect("signing").key_pem)
         .expect("key");
     let report = vop_certs::ca::validate_pair(

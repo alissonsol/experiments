@@ -94,7 +94,10 @@ pub struct WanIdentity {
 pub fn wan_identity(cfg: &DesiredConfig, leases: &Leases, wan_mac: MacAddr) -> WanIdentity {
     let mut limitations = Vec::new();
     let mac_id = format!("01:{wan_mac}");
-    let client = match (&cfg.wan.mode4, leases.wan_client_id.as_deref().and_then(normalize_hex_id)) {
+    let client = match (
+        &cfg.wan.mode4,
+        leases.wan_client_id.as_deref().and_then(normalize_hex_id),
+    ) {
         (WanMode::Dhcp4 { .. }, Some(id)) if id == mac_id => ClientIdentity::Mac,
         (WanMode::Dhcp4 { .. }, Some(id)) if id.starts_with("ff:") => {
             let parts: Vec<&str> = id.split(':').collect();
@@ -132,17 +135,30 @@ pub fn wan_identity(cfg: &DesiredConfig, leases: &Leases, wan_mac: MacAddr) -> W
             parsed
         }
         (Wan6::Dhcp6Pd { .. }, None) => {
-            limitations.push("no guest DHCPv6 DUID recorded yet; the delegated prefix may change in fail-open".into());
+            limitations.push(
+                "no guest DHCPv6 DUID recorded yet; the delegated prefix may change in fail-open"
+                    .into(),
+            );
             None
         }
         _ => None,
     };
-    WanIdentity { client, duid, limitations }
+    WanIdentity {
+        client,
+        duid,
+        limitations,
+    }
 }
 
 fn add_dhcp6(u: &mut UnitFile, cfg: &DesiredConfig, id: &WanIdentity) {
-    if let Wan6::Dhcp6Pd { prefix_len, request_na } = cfg.wan.v6 {
-        u.section("IPv6AcceptRA").set("UseDNS", "yes").set("DHCPv6Client", "always");
+    if let Wan6::Dhcp6Pd {
+        prefix_len,
+        request_na,
+    } = cfg.wan.v6
+    {
+        u.section("IPv6AcceptRA")
+            .set("UseDNS", "yes")
+            .set("DHCPv6Client", "always");
         let s = u.section("DHCPv6");
         s.set("PrefixDelegationHint", format!("::/{prefix_len}"))
             .set("UseDelegatedPrefix", "yes")
@@ -151,7 +167,8 @@ fn add_dhcp6(u: &mut UnitFile, cfg: &DesiredConfig, id: &WanIdentity) {
             .set("WithoutRA", "solicit")
             .set("IAID", GUEST_DHCP6_IAID.to_string());
         if let Some(d) = &id.duid {
-            s.set("DUIDType", d.kind.to_string()).set("DUIDRawData", d.raw.clone());
+            s.set("DUIDType", d.kind.to_string())
+                .set("DUIDRawData", d.raw.clone());
         }
     }
 }
@@ -167,8 +184,16 @@ fn dhcp_mode(v4: bool, v6: bool) -> &'static str {
 
 /// `.network` for the layer-3 WAN interface (`br-wan`, `br-wan.<vid>` or
 /// the PPPoE link), with addressing per mode.
-fn wan_l3_network(cfg: &DesiredConfig, w: &WanIfaces, id: &WanIdentity, limitations: &mut Vec<String>) -> Result<UnitFile> {
-    let mut u = UnitFile::new(format!("Fail-open WAN addressing on {} (design 13.3).", w.l3));
+fn wan_l3_network(
+    cfg: &DesiredConfig,
+    w: &WanIfaces,
+    id: &WanIdentity,
+    limitations: &mut Vec<String>,
+) -> Result<UnitFile> {
+    let mut u = UnitFile::new(format!(
+        "Fail-open WAN addressing on {} (design 13.3).",
+        w.l3
+    ));
     u.section("Match").set("Name", w.l3.clone());
     u.section("Link").set("RequiredForOnline", "no");
     let v4_dhcp = matches!(cfg.wan.mode4, WanMode::Dhcp4 { .. });
@@ -196,7 +221,9 @@ fn wan_l3_network(cfg: &DesiredConfig, w: &WanIfaces, id: &WanIdentity, limitati
     }
     if v4_dhcp {
         let s = u.section("DHCPv4");
-        s.set("UseDNS", "yes").set("UseRoutes", "yes").set("SendHostname", "no");
+        s.set("UseDNS", "yes")
+            .set("UseRoutes", "yes")
+            .set("SendHostname", "no");
         match &id.client {
             ClientIdentity::Mac => {
                 s.set("ClientIdentifier", "mac");
@@ -217,7 +244,9 @@ fn wan_l3_network(cfg: &DesiredConfig, w: &WanIfaces, id: &WanIdentity, limitati
                 (77, true) => {
                     s.set("UserClass", o.value.clone());
                 }
-                (code, true) if !matches!(code, 0 | 1 | 3 | 6 | 12 | 50 | 51 | 53 | 54 | 55 | 61 | 255) => {
+                (code, true)
+                    if !matches!(code, 0 | 1 | 3 | 6 | 12 | 50 | 51 | 53 | 54 | 55 | 61 | 255) =>
+                {
                     s.set("SendOption", format!("{code}:string:{}", o.value));
                 }
                 (code, _) => limitations.push(format!(
@@ -245,9 +274,13 @@ pub fn render_wan_networkd(
     // br-wan replacement: guest WAN MAC (gateway/ISP identity).
     let separate_l3 = w.l3 != BR_WAN;
     if separate_l3 {
-        let mut u = UnitFile::new("Fail-open br-wan: guest WAN MAC; carries the WAN VLAN or PPPoE session (design 13.3).");
+        let mut u = UnitFile::new(
+            "Fail-open br-wan: guest WAN MAC; carries the WAN VLAN or PPPoE session (design 13.3).",
+        );
         u.section("Match").set("Name", BR_WAN);
-        u.section("Link").set("MACAddress", wan_mac.to_string()).set("RequiredForOnline", "no");
+        u.section("Link")
+            .set("MACAddress", wan_mac.to_string())
+            .set("RequiredForOnline", "no");
         let s = u.section("Network");
         if let Some(vid) = cfg.wan.vlan {
             s.set("VLAN", format!("{BR_WAN}.{vid}"));
@@ -259,7 +292,12 @@ pub fn render_wan_networkd(
             .set("ConfigureWithoutCarrier", "yes");
         files.push(networkd_file("br-wan.network", &u)?);
         if let Some(vid) = cfg.wan.vlan {
-            let n = vlan_netdev(&w.link, vid, wan_mac, "Fail-open WAN VLAN device (NET-003).")?;
+            let n = vlan_netdev(
+                &w.link,
+                vid,
+                wan_mac,
+                "Fail-open WAN VLAN device (NET-003).",
+            )?;
             files.push(networkd_file(&format!("{}.netdev", w.link), &n)?);
             if w.pppoe {
                 let mut u = UnitFile::new("Fail-open WAN VLAN link carrying the PPPoE session.");
@@ -278,7 +316,8 @@ pub fn render_wan_networkd(
     if !separate_l3 {
         // The addressing lives on br-wan itself: add the MAC there.
         if let Some(link) = l3.sections.iter_mut().find(|s| s.name == "Link") {
-            link.entries.insert(0, ("MACAddress".into(), wan_mac.to_string()));
+            link.entries
+                .insert(0, ("MACAddress".into(), wan_mac.to_string()));
         }
         files.push(networkd_file("br-wan.network", &l3)?);
     } else {
@@ -296,7 +335,13 @@ mod tests {
     #[test]
     fn duid_parse() {
         let d = Duid::parse("00:01:00:01:2c:3d").expect("duid");
-        assert_eq!(d, Duid { kind: 1, raw: "00:01:2c:3d".into() });
+        assert_eq!(
+            d,
+            Duid {
+                kind: 1,
+                raw: "00:01:2c:3d".into()
+            }
+        );
         assert_eq!(Duid::parse("0001"), None);
         assert_eq!(Duid::parse("xx"), None);
     }
@@ -311,7 +356,16 @@ mod tests {
         let mut l = leases();
         l.wan_client_id = Some("ff:00:00:00:01:00:02:00:00:ab:11:22".into());
         let id = wan_identity(&cfg, &l, guest_wan_mac());
-        assert_eq!(id.client, ClientIdentity::Duid { iaid: 1, duid: Duid { kind: 2, raw: "00:00:ab:11:22".into() } });
+        assert_eq!(
+            id.client,
+            ClientIdentity::Duid {
+                iaid: 1,
+                duid: Duid {
+                    kind: 2,
+                    raw: "00:00:ab:11:22".into()
+                }
+            }
+        );
         l.wan_client_id = Some("ff:00:00:00:01:00:02".into());
         let id = wan_identity(&cfg, &l, guest_wan_mac());
         assert_eq!(id.client, ClientIdentity::Mac);
@@ -325,7 +379,11 @@ mod tests {
         l.wan_duid = None;
         l.wan_client_id = None;
         let id = wan_identity(&cfg, &l, guest_wan_mac());
-        assert!(id.limitations.iter().any(|x| x.contains("no guest DHCPv6 DUID")));
+        assert!(
+            id.limitations
+                .iter()
+                .any(|x| x.contains("no guest DHCPv6 DUID"))
+        );
         let id = wan_identity(&pppoe(), &leases(), guest_wan_mac());
         assert_eq!(id.client, ClientIdentity::Mac);
         let id = wan_identity(&static_wan(), &leases(), guest_wan_mac());
@@ -336,11 +394,26 @@ mod tests {
     fn dhcp_files_and_options() {
         let mut cfg = dual_stack();
         cfg.wan.custom_dhcp_options = vec![
-            DhcpOption { code: 60, value: "vendor-x".into() },
-            DhcpOption { code: 77, value: "uc".into() },
-            DhcpOption { code: 125, value: "abc".into() },
-            DhcpOption { code: 61, value: "nope".into() },
-            DhcpOption { code: 90, value: "has space".into() },
+            DhcpOption {
+                code: 60,
+                value: "vendor-x".into(),
+            },
+            DhcpOption {
+                code: 77,
+                value: "uc".into(),
+            },
+            DhcpOption {
+                code: 125,
+                value: "abc".into(),
+            },
+            DhcpOption {
+                code: 61,
+                value: "nope".into(),
+            },
+            DhcpOption {
+                code: 90,
+                value: "has space".into(),
+            },
         ];
         let id = wan_identity(&cfg, &leases(), guest_wan_mac());
         let mut lim = Vec::new();
@@ -357,7 +430,10 @@ mod tests {
         assert_eq!(lim.len(), 2);
         assert_eq!(u.get("DHCPv6", "PrefixDelegationHint"), Some("::/56"));
         assert_eq!(u.get("DHCPv6", "DUIDType"), Some("1"));
-        assert_eq!(u.get("DHCPv6", "DUIDRawData"), Some("00:01:2c:3d:4e:5f:52:54:00:aa:00:01"));
+        assert_eq!(
+            u.get("DHCPv6", "DUIDRawData"),
+            Some("00:01:2c:3d:4e:5f:52:54:00:aa:00:01")
+        );
         assert_eq!(u.get("DHCPv6", "IAID"), Some("0"), "guest dhcp6c IA_PD 0");
         let mut l = leases();
         l.wan_client_id = Some("ff:00:00:00:01:00:02:00:00:ab:11:22".into());
@@ -397,8 +473,13 @@ mod tests {
         let mut c = pppoe();
         c.wan.vlan = None;
         c.wan.v6 = Wan6::None;
-        let files = render_wan_networkd(&c, &wan_identity(&c, &leases(), guest_wan_mac()), guest_wan_mac(), &mut lim)
-            .expect("render");
+        let files = render_wan_networkd(
+            &c,
+            &wan_identity(&c, &leases(), guest_wan_mac()),
+            guest_wan_mac(),
+            &mut lim,
+        )
+        .expect("render");
         assert_eq!(files.len(), 2);
     }
 
@@ -407,11 +488,19 @@ mod tests {
         let cfg = static_wan();
         let id = wan_identity(&cfg, &leases(), guest_wan_mac());
         let mut lim = Vec::new();
-        let files = render_wan_networkd(&cfg, &id, "02:aa:bb:cc:dd:01".parse().expect("m"), &mut lim).expect("render");
+        let files =
+            render_wan_networkd(&cfg, &id, "02:aa:bb:cc:dd:01".parse().expect("m"), &mut lim)
+                .expect("render");
         let u = UnitFile::parse(&files[0].content).expect("parse");
         assert_eq!(u.get("Network", "DHCP"), Some("no"));
-        assert_eq!(u.get_all("Address", "Address"), vec!["203.0.113.10/29", "2001:db8:ffff::2/64"]);
-        assert_eq!(u.get_all("Route", "Gateway"), vec!["203.0.113.9", "2001:db8:ffff::1"]);
+        assert_eq!(
+            u.get_all("Address", "Address"),
+            vec!["203.0.113.10/29", "2001:db8:ffff::2/64"]
+        );
+        assert_eq!(
+            u.get_all("Route", "Gateway"),
+            vec!["203.0.113.9", "2001:db8:ffff::1"]
+        );
         assert!(u.sections_named("DHCPv4").is_empty());
     }
 }

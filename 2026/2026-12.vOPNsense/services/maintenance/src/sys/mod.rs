@@ -115,8 +115,16 @@ pub fn host_ubuntu_release() -> MaintenanceResult<crate::updates::apt::UbuntuRel
             Err(e) => last = Some((p, e)),
         }
     }
-    let (p, e) = last.unwrap_or_else(|| (OS_RELEASE_PATHS[0], std::io::Error::from(std::io::ErrorKind::NotFound)));
-    Err(MaintenanceError::Io { path: p.into(), source: e })
+    let (p, e) = last.unwrap_or_else(|| {
+        (
+            OS_RELEASE_PATHS[0],
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        )
+    });
+    Err(MaintenanceError::Io {
+        path: p.into(),
+        source: e,
+    })
 }
 
 /// In-memory fake: answers by argv; records every call.

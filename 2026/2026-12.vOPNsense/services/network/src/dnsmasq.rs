@@ -17,14 +17,19 @@
 use crate::error::{NetworkError, Result};
 use crate::files::{GENERATED_HEADER, RenderedFile};
 use crate::helper_profile::{DNSMASQ_CONF_FILE, DNSMASQ_LEASES_FILE};
-use crate::model::{DNSMASQ_CONF_PATH, DNSMASQ_LEASEFILE, PPP_RESOLV_PATH, ProtectedNet, RESOLVED_UPSTREAM_PATH, protected_nets};
+use crate::model::{
+    DNSMASQ_CONF_PATH, DNSMASQ_LEASEFILE, PPP_RESOLV_PATH, ProtectedNet, RESOLVED_UPSTREAM_PATH,
+    protected_nets,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use vop_contracts::guest::Leases;
 use vop_domain::UtcTimestamp;
-use vop_domain::config::{DesiredConfig, DnsMode, RaMode, Reservation, V6Addressing, Wan6, WanMode};
+use vop_domain::config::{
+    DesiredConfig, DnsMode, RaMode, Reservation, V6Addressing, Wan6, WanMode,
+};
 use vop_domain::network::MacAddr;
 use vop_domain::validation::is_valid_hostname;
 
@@ -47,11 +52,18 @@ pub struct DnsmasqFiles {
 /// hex or is outside 1–130 octets.
 pub fn normalize_hex_id(s: &str) -> Option<String> {
     let digits: String = s.chars().filter(|c| *c != ':' && *c != '-').collect();
-    if digits.is_empty() || !digits.len().is_multiple_of(2) || digits.len() > 260 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+    if digits.is_empty()
+        || !digits.len().is_multiple_of(2)
+        || digits.len() > 260
+        || !digits.chars().all(|c| c.is_ascii_hexdigit())
+    {
         return None;
     }
     let lower = digits.to_ascii_lowercase();
-    let octets: Vec<&str> = (0..lower.len()).step_by(2).filter_map(|i| lower.get(i..i + 2)).collect();
+    let octets: Vec<&str> = (0..lower.len())
+        .step_by(2)
+        .filter_map(|i| lower.get(i..i + 2))
+        .collect();
     Some(octets.join(":"))
 }
 
@@ -65,7 +77,11 @@ fn iid(a: Ipv6Addr) -> Ipv6Addr {
 }
 
 fn netmask(prefix: u8) -> Ipv4Addr {
-    let bits = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
+    let bits = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix.min(32)))
+    };
     Ipv4Addr::from(bits)
 }
 
@@ -86,11 +102,20 @@ fn host_entries<'a>(cfg: &'a DesiredConfig, leases: &'a Leases) -> Vec<HostEntry
         }
     }
     for sm in &leases.static_maps {
-        let Some(n) = protected_nets(cfg).into_iter().find(|n| n.name == sm.network) else {
+        let Some(n) = protected_nets(cfg)
+            .into_iter()
+            .find(|n| n.name == sm.network)
+        else {
             continue;
         };
-        if n.contains(IpAddr::V4(sm.reservation.ip)) && sm.reservation.mac.is_valid_unicast() && seen.insert(sm.reservation.mac) {
-            out.push(HostEntry { net: n.name, r: &sm.reservation });
+        if n.contains(IpAddr::V4(sm.reservation.ip))
+            && sm.reservation.mac.is_valid_unicast()
+            && seen.insert(sm.reservation.mac)
+        {
+            out.push(HostEntry {
+                net: n.name,
+                r: &sm.reservation,
+            });
         }
     }
     out
@@ -111,14 +136,23 @@ fn upstream_lines(cfg: &DesiredConfig, out: &mut String, notes: &mut Vec<String>
             }
         }
         _ => {
-            let file = if matches!(cfg.wan.mode4, WanMode::Pppoe { .. }) { PPP_RESOLV_PATH } else { RESOLVED_UPSTREAM_PATH };
+            let file = if matches!(cfg.wan.mode4, WanMode::Pppoe { .. }) {
+                PPP_RESOLV_PATH
+            } else {
+                RESOLVED_UPSTREAM_PATH
+            };
             let _ = writeln!(out, "resolv-file={file}");
-            if matches!(cfg.wan.mode4, WanMode::Static4 { .. }) && !matches!(cfg.wan.v6, Wan6::Dhcp6Pd { .. }) {
+            if matches!(cfg.wan.mode4, WanMode::Static4 { .. })
+                && !matches!(cfg.wan.v6, Wan6::Dhcp6Pd { .. })
+            {
                 notes.push(
                     "the static WAN learns no ISP resolver; fallback DNS uses the host's own upstream resolvers".into(),
                 );
             }
-            notes.push("the fallback forwards DNS to upstream resolvers instead of resolving recursively".into());
+            notes.push(
+                "the fallback forwards DNS to upstream resolvers instead of resolving recursively"
+                    .into(),
+            );
         }
     }
 }
@@ -138,13 +172,33 @@ fn v6_range_line(n: &ProtectedNet<'_>, lease: u32) -> Option<String> {
         V6Addressing::Track { .. } => "::".to_owned(),
         V6Addressing::Static { prefix, .. } => prefix.trunc().network().to_string(),
     };
-    let join = |parts: Vec<String>| parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(",");
+    let join = |parts: Vec<String>| {
+        parts
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let line = match (v6.ra, &v6.dhcp6_range) {
-        (RaMode::Stateful, Some(r)) => join(vec![fmt_addr(r.start), fmt_addr(r.end), prefix_part, plen.to_string()]),
-        (RaMode::Assisted, Some(r)) => {
-            join(vec![fmt_addr(r.start), fmt_addr(r.end), prefix_part, "slaac".into(), plen.to_string()])
-        }
-        _ => join(vec![base, prefix_part, "ra-stateless".into(), plen.to_string()]),
+        (RaMode::Stateful, Some(r)) => join(vec![
+            fmt_addr(r.start),
+            fmt_addr(r.end),
+            prefix_part,
+            plen.to_string(),
+        ]),
+        (RaMode::Assisted, Some(r)) => join(vec![
+            fmt_addr(r.start),
+            fmt_addr(r.end),
+            prefix_part,
+            "slaac".into(),
+            plen.to_string(),
+        ]),
+        _ => join(vec![
+            base,
+            prefix_part,
+            "ra-stateless".into(),
+            plen.to_string(),
+        ]),
     };
     Some(format!("dhcp-range=set:{t},{line},{lease}s"))
 }
@@ -153,7 +207,9 @@ fn v6_range_line(n: &ProtectedNet<'_>, lease: u32) -> Option<String> {
 pub fn render_conf(cfg: &DesiredConfig, leases: &Leases) -> Result<(String, Vec<String>)> {
     let nets = protected_nets(cfg);
     if nets.is_empty() {
-        return Err(NetworkError::Unsupported("no protected network for the fallback DHCP/DNS service".into()));
+        return Err(NetworkError::Unsupported(
+            "no protected network for the fallback DHCP/DNS service".into(),
+        ));
     }
     let domain = cfg.dns.local_domain.trim_end_matches('.');
     if !is_valid_hostname(domain) {
@@ -162,7 +218,9 @@ pub fn render_conf(cfg: &DesiredConfig, leases: &Leases) -> Result<(String, Vec<
     let mut notes = Vec::new();
     let mut o = String::new();
     o.push_str(GENERATED_HEADER);
-    o.push_str("\n# Fail-open DHCP, DNS and RA on the protected networks only (design 13.3, FAIL-004).\n");
+    o.push_str(
+        "\n# Fail-open DHCP, DNS and RA on the protected networks only (design 13.3, FAIL-004).\n",
+    );
     o.push_str("port=53\nbind-dynamic\nexcept-interface=lo\n");
     for n in &nets {
         let _ = writeln!(o, "interface={}", n.host_if);
@@ -179,7 +237,11 @@ pub fn render_conf(cfg: &DesiredConfig, leases: &Leases) -> Result<(String, Vec<
     for n in &nets {
         let t = tag(n.name);
         let _ = writeln!(o, "\n# Network {} on {}", n.name, n.host_if);
-        let lease = n.net.dhcp4.as_ref().map_or(DEFAULT_V6_LEASE_SECS, |d| d.lease_secs);
+        let lease = n
+            .net
+            .dhcp4
+            .as_ref()
+            .map_or(DEFAULT_V6_LEASE_SECS, |d| d.lease_secs);
         if let (Some(d), Some(v4), Some(gw)) = (&n.net.dhcp4, n.net.v4, n.net.gw4)
             && d.enabled
         {
@@ -192,17 +254,40 @@ pub fn render_conf(cfg: &DesiredConfig, leases: &Leases) -> Result<(String, Vec<
                 d.lease_secs
             );
             let _ = writeln!(o, "dhcp-option=tag:{t},option:router,{gw}");
-            let dns4: Vec<String> = n.net.dns_servers.iter().filter(|a| a.is_ipv4()).map(ToString::to_string).collect();
-            let dns4 = if dns4.is_empty() { gw.to_string() } else { dns4.join(",") };
+            let dns4: Vec<String> = n
+                .net
+                .dns_servers
+                .iter()
+                .filter(|a| a.is_ipv4())
+                .map(ToString::to_string)
+                .collect();
+            let dns4 = if dns4.is_empty() {
+                gw.to_string()
+            } else {
+                dns4.join(",")
+            };
             let _ = writeln!(o, "dhcp-option=tag:{t},option:dns-server,{dns4}");
-            let dom = d.domain.as_deref().filter(|x| is_valid_hostname(x)).unwrap_or(domain);
+            let dom = d
+                .domain
+                .as_deref()
+                .filter(|x| is_valid_hostname(x))
+                .unwrap_or(domain);
             let _ = writeln!(o, "dhcp-option=tag:{t},option:domain-name,{dom}");
         }
         if let Some(line) = v6_range_line(n, lease) {
             let _ = writeln!(o, "{line}");
-            let dns6: Vec<String> =
-                n.net.dns_servers.iter().filter(|a| a.is_ipv6()).map(|a| format!("[{a}]")).collect();
-            let dns6 = if dns6.is_empty() { "[::]".to_owned() } else { dns6.join(",") };
+            let dns6: Vec<String> = n
+                .net
+                .dns_servers
+                .iter()
+                .filter(|a| a.is_ipv6())
+                .map(|a| format!("[{a}]"))
+                .collect();
+            let dns6 = if dns6.is_empty() {
+                "[::]".to_owned()
+            } else {
+                dns6.join(",")
+            };
             let _ = writeln!(o, "dhcp-option=tag:{t}6,option6:dns-server,{dns6}");
         }
         for h in hosts.iter().filter(|h| h.net == n.name) {
@@ -215,7 +300,11 @@ pub fn render_conf(cfg: &DesiredConfig, leases: &Leases) -> Result<(String, Vec<
                     let _ = writeln!(o, "dhcp-host={},{}", h.r.mac, h.r.ip);
                 }
             }
-            let v6 = match (h.r.ipv6, h.r.duid.as_deref().and_then(normalize_hex_id), n.net.v6.as_ref()) {
+            let v6 = match (
+                h.r.ipv6,
+                h.r.duid.as_deref().and_then(normalize_hex_id),
+                n.net.v6.as_ref(),
+            ) {
                 (Some(a), Some(duid), Some(v6)) => {
                     let addr = match &v6.addressing {
                         V6Addressing::Track { .. } => iid(a),
@@ -226,7 +315,10 @@ pub fn render_conf(cfg: &DesiredConfig, leases: &Leases) -> Result<(String, Vec<
                     matches!(v6.addressing, V6Addressing::Static { .. }).then_some(a)
                 }
                 (Some(_), None, _) => {
-                    notes.push(format!("reservation {} has an invalid DUID; its IPv6 mapping is not served", h.r.mac));
+                    notes.push(format!(
+                        "reservation {} has an invalid DUID; its IPv6 mapping is not served",
+                        h.r.mac
+                    ));
                     None
                 }
                 _ => None,
@@ -237,8 +329,15 @@ pub fn render_conf(cfg: &DesiredConfig, leases: &Leases) -> Result<(String, Vec<
             }
         }
     }
-    if leases.dhcp6.iter().any(|l| l.expires_at > leases.collected_at) {
-        notes.push("DHCPv6 leases are not imported; stateful DHCPv6 clients re-request their addresses".into());
+    if leases
+        .dhcp6
+        .iter()
+        .any(|l| l.expires_at > leases.collected_at)
+    {
+        notes.push(
+            "DHCPv6 leases are not imported; stateful DHCPv6 clients re-request their addresses"
+                .into(),
+        );
     }
     Ok((o, notes))
 }
@@ -255,7 +354,10 @@ pub fn render_leasefile(cfg: &DesiredConfig, leases: &Leases, now: UtcTimestamp)
         let Some(n) = nets.iter().find(|n| n.name == l.network) else {
             continue;
         };
-        if !n.net.dhcp4.as_ref().is_some_and(|d| d.enabled) || !n.contains(IpAddr::V4(l.ip)) || !l.mac.is_valid_unicast() {
+        if !n.net.dhcp4.as_ref().is_some_and(|d| d.enabled)
+            || !n.contains(IpAddr::V4(l.ip))
+            || !l.mac.is_valid_unicast()
+        {
             continue;
         }
         let secs = l.expires_at.as_millis().div_euclid(1000);
@@ -267,7 +369,11 @@ pub fn render_leasefile(cfg: &DesiredConfig, leases: &Leases, now: UtcTimestamp)
             .as_deref()
             .filter(|h| is_valid_hostname(h) && !h.contains('.'))
             .unwrap_or("*");
-        let cid = l.client_id.as_deref().and_then(normalize_hex_id).unwrap_or_else(|| "*".into());
+        let cid = l
+            .client_id
+            .as_deref()
+            .and_then(normalize_hex_id)
+            .unwrap_or_else(|| "*".into());
         expiry.insert(l.ip, secs);
         by_ip.insert(l.ip, format!("{secs} {} {} {host} {cid}", l.mac, l.ip));
     }
@@ -280,10 +386,19 @@ pub fn render_leasefile(cfg: &DesiredConfig, leases: &Leases, now: UtcTimestamp)
 }
 
 /// Renders both dnsmasq files.
-pub fn render_dnsmasq(cfg: &DesiredConfig, leases: &Leases, now: UtcTimestamp) -> Result<DnsmasqFiles> {
+pub fn render_dnsmasq(
+    cfg: &DesiredConfig,
+    leases: &Leases,
+    now: UtcTimestamp,
+) -> Result<DnsmasqFiles> {
     let (conf, limitations) = render_conf(cfg, leases)?;
     Ok(DnsmasqFiles {
-        conf: RenderedFile::new(DNSMASQ_CONF_FILE, Some(PathBuf::from(DNSMASQ_CONF_PATH)), 0o600, conf),
+        conf: RenderedFile::new(
+            DNSMASQ_CONF_FILE,
+            Some(PathBuf::from(DNSMASQ_CONF_PATH)),
+            0o600,
+            conf,
+        ),
         leases: RenderedFile::new(
             DNSMASQ_LEASES_FILE,
             Some(PathBuf::from(DNSMASQ_LEASEFILE)),
@@ -311,7 +426,10 @@ mod tests {
     }
 
     fn values<'a>(d: &'a [(String, String)], k: &str) -> Vec<&'a str> {
-        d.iter().filter(|(x, _)| x == k).map(|(_, v)| v.as_str()).collect()
+        d.iter()
+            .filter(|(x, _)| x == k)
+            .map(|(_, v)| v.as_str())
+            .collect()
     }
 
     #[test]
@@ -331,7 +449,10 @@ mod tests {
     fn semantic_dual_stack() {
         let f = render_dnsmasq(&dual_stack(), &leases(), NOW).expect("render");
         let d = directives(&f.conf.content);
-        assert_eq!(values(&d, "interface"), vec!["br-lan", "br-lan.20", "br-lan.30"]);
+        assert_eq!(
+            values(&d, "interface"),
+            vec!["br-lan", "br-lan.20", "br-lan.30"]
+        );
         assert_eq!(values(&d, "except-interface"), vec!["lo"]);
         assert!(values(&d, "listen-address").is_empty());
         assert_eq!(values(&d, "resolv-file"), vec![RESOLVED_UPSTREAM_PATH]);
@@ -340,7 +461,9 @@ mod tests {
         assert!(ranges.contains(&"set:vop_LAN,192.168.1.100,192.168.1.199,255.255.255.0,86400s"));
         assert!(ranges.contains(&"set:vop_LAN6,::,constructor:br-lan,ra-stateless,64,86400s"));
         assert!(ranges.contains(&"set:vop_IoT6,::1000,::1fff,constructor:br-lan.20,64,3600s"));
-        assert!(ranges.contains(&"set:vop_Guest6,::100,::1ff,constructor:br-lan.30,slaac,64,1800s"));
+        assert!(
+            ranges.contains(&"set:vop_Guest6,::100,::1ff,constructor:br-lan.30,slaac,64,1800s")
+        );
         let opts = values(&d, "dhcp-option");
         assert!(opts.contains(&"tag:vop_Guest,option:dns-server,9.9.9.9"));
         assert!(opts.contains(&"tag:vop_Guest6,option6:dns-server,[2620:fe::fe]"));
@@ -349,7 +472,10 @@ mod tests {
         assert!(hosts.contains(&"02:00:00:00:10:10,192.168.1.10,nas"));
         assert!(hosts.contains(&"id:00:01:00:01:2c:3d:4e:5f:02:00:00:00:10:10,[::10],nas"));
         assert!(hosts.contains(&"02:00:00:00:00:51,192.168.20.10,hub"));
-        assert!(!hosts.iter().any(|h| h.contains("192.168.1.99")), "config reservation wins");
+        assert!(
+            !hosts.iter().any(|h| h.contains("192.168.1.99")),
+            "config reservation wins"
+        );
         assert!(values(&d, "host-record").contains(&"nas.home.arpa,nas,192.168.1.10"));
         assert!(f.limitations.iter().any(|l| l.contains("DHCPv6 leases")));
         // Lease file.
@@ -359,7 +485,11 @@ mod tests {
         assert!(lines[1].ends_with("02:00:00:00:00:21 192.168.1.121 laptop 01:02:00:00:00:00:21"));
         assert!(lines[2].ends_with("192.168.20.150 bulb *"));
         assert!(lines[3].ends_with("192.168.30.60 * *"));
-        let exp: i64 = lines[1].split(' ').next().and_then(|s| s.parse().ok()).expect("expiry");
+        let exp: i64 = lines[1]
+            .split(' ')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .expect("expiry");
         assert_eq!(exp, NOW.as_millis() / 1000 + 3600);
     }
 
@@ -373,11 +503,20 @@ mod tests {
         let f = render_dnsmasq(&s, &Leases::default(), NOW).expect("static");
         let d = directives(&f.conf.content);
         assert_eq!(values(&d, "no-resolv").len(), 1);
-        assert_eq!(values(&d, "server"), vec!["1.1.1.1", "2606:4700:4700::1111"]);
+        assert_eq!(
+            values(&d, "server"),
+            vec!["1.1.1.1", "2606:4700:4700::1111"]
+        );
         assert!(f.limitations.iter().any(|l| l.contains("DNS over TLS")));
         let ranges = values(&d, "dhcp-range");
-        assert!(ranges.contains(&"set:vop_Lab6,2001:db8:100:10::,ra-stateless,64,86400s"), "{ranges:?}");
-        assert!(!ranges.iter().any(|r| r.starts_with("set:vop_Lab,")), "no DHCPv4 on Lab");
+        assert!(
+            ranges.contains(&"set:vop_Lab6,2001:db8:100:10::,ra-stateless,64,86400s"),
+            "{ranges:?}"
+        );
+        assert!(
+            !ranges.iter().any(|r| r.starts_with("set:vop_Lab,")),
+            "no DHCPv4 on Lab"
+        );
         assert!(f.leases.content.is_empty());
         let mut r = static_wan();
         r.dns.mode = DnsMode::Recursive;
@@ -415,10 +554,19 @@ mod tests {
         }
         let f = render_dnsmasq(&s, &Leases::default(), NOW).expect("static v6 hosts");
         let d = directives(&f.conf.content);
-        assert!(values(&d, "dhcp-range").contains(&"set:vop_Lab6,2001:db8:100:10::100,2001:db8:100:10::1ff,64,86400s"));
-        assert!(values(&d, "dhcp-host").contains(&"id:00:03:00:01:02:00:00:00:aa:01,[2001:db8:100:10::5],srv"));
+        assert!(
+            values(&d, "dhcp-range")
+                .contains(&"set:vop_Lab6,2001:db8:100:10::100,2001:db8:100:10::1ff,64,86400s")
+        );
+        assert!(
+            values(&d, "dhcp-host")
+                .contains(&"id:00:03:00:01:02:00:00:00:aa:01,[2001:db8:100:10::5],srv")
+        );
         assert!(values(&d, "dhcp-host").contains(&"02:00:00:00:aa:02,198.51.100.6"));
-        assert!(values(&d, "host-record").contains(&"srv.home.arpa,srv,198.51.100.5,2001:db8:100:10::5"));
+        assert!(
+            values(&d, "host-record")
+                .contains(&"srv.home.arpa,srv,198.51.100.5,2001:db8:100:10::5")
+        );
         assert!(f.limitations.iter().any(|l| l.contains("invalid DUID")));
     }
 

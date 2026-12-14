@@ -195,7 +195,12 @@ pub struct Operation {
 
 impl Operation {
     /// A new queued operation with the given step names.
-    pub fn new(kind: impl Into<String>, domain: ResourceDomain, steps: &[&str], at: UtcTimestamp) -> Self {
+    pub fn new(
+        kind: impl Into<String>,
+        domain: ResourceDomain,
+        steps: &[&str],
+        at: UtcTimestamp,
+    ) -> Self {
         Operation {
             id: OperationId::new(),
             kind: kind.into(),
@@ -277,7 +282,12 @@ mod tests {
 
     #[test]
     fn progress_and_terminal_states() {
-        let mut op = Operation::new("config.apply", ResourceDomain::Network, &["a", "b", "c", "d"], UtcTimestamp(0));
+        let mut op = Operation::new(
+            "config.apply",
+            ResourceDomain::Network,
+            &["a", "b", "c", "d"],
+            UtcTimestamp(0),
+        );
         assert_eq!(op.computed_progress(), 0);
         op.steps[0].state = StepState::Done;
         op.steps[1].state = StepState::Skipped;
@@ -291,7 +301,9 @@ mod tests {
         assert_eq!(op.duration_ms(), None);
         op.ended_at = Some(UtcTimestamp(7_000));
         assert_eq!(op.duration_ms(), Some(7_000));
-        op.rollback = Some(RollbackOutcome::Partial { details: "x".into() });
+        op.rollback = Some(RollbackOutcome::Partial {
+            details: "x".into(),
+        });
         json_round_trip(&op);
         let mut empty = Operation::new("diag", ResourceDomain::Independent, &[], UtcTimestamp(0));
         assert_eq!(empty.computed_progress(), 0);
@@ -310,6 +322,8 @@ mod tests {
             assert_eq!(OperationOutcome::from_state(s).is_some(), t);
         }
         json_round_trip(&RollbackOutcome::Complete);
-        json_round_trip(&RollbackOutcome::NotPossible { details: "apt".into() });
+        json_round_trip(&RollbackOutcome::NotPossible {
+            details: "apt".into(),
+        });
     }
 }

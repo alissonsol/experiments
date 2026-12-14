@@ -75,7 +75,9 @@ pub struct OpContext {
 
 impl std::fmt::Debug for OpContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OpContext").field("cfg", &self.cfg).finish_non_exhaustive()
+        f.debug_struct("OpContext")
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
     }
 }
 
@@ -100,7 +102,11 @@ impl Warnings {
 
 impl OpContext {
     /// Runs `spec` after the argv guard; a non-zero exit is an error.
-    pub(crate) async fn run(&self, spec: CommandSpec, allow: &[&str]) -> Result<CommandOutput, OpError> {
+    pub(crate) async fn run(
+        &self,
+        spec: CommandSpec,
+        allow: &[&str],
+    ) -> Result<CommandOutput, OpError> {
         check_argv(spec.program, &spec.args, allow)?;
         let out = self.exec.run(&spec).await?;
         if out.success() {
@@ -169,10 +175,9 @@ impl OpContext {
 
     /// The runtime root, or an error before installation.
     pub(crate) fn runtime_root(&self) -> Result<std::path::PathBuf, OpError> {
-        self.cfg
-            .paths
-            .runtime_root()
-            .ok_or_else(|| OpError::Failed("runtime root is not configured (install.toml missing)".into()))
+        self.cfg.paths.runtime_root().ok_or_else(|| {
+            OpError::Failed("runtime root is not configured (install.toml missing)".into())
+        })
     }
 
     /// Package names from `apt list --upgradable`.
@@ -191,20 +196,40 @@ impl OpContext {
         match op {
             PrivOp::CreateRuntimeRoot { path } => runtime_root::create(self, path).await,
             PrivOp::InstallPackages { names } => apt::install(self, request_id, names).await,
-            PrivOp::AptUpgrade { mode, phased } => apt::upgrade(self, request_id, *mode, *phased).await,
+            PrivOp::AptUpgrade { mode, phased } => {
+                apt::upgrade(self, request_id, *mode, *phased).await
+            }
             PrivOp::CaptureHostNetwork => hostnet::capture(self).await,
             PrivOp::ApplyHostTopology { spec } => hostnet::apply_topology(self, spec).await,
             PrivOp::RestoreHostNetwork { capture_id } => hostnet::restore(self, capture_id).await,
             PrivOp::NftApply { table, ruleset } => nft::apply(self, table, ruleset).await,
-            PrivOp::FallbackActivate { profile_id } => fallback::activate(self, profile_id, redactor).await,
+            PrivOp::FallbackActivate { profile_id } => {
+                fallback::activate(self, profile_id, redactor).await
+            }
             PrivOp::FallbackDeactivate => fallback::deactivate(self).await,
             PrivOp::SetLinkState { iface, up } => system::set_link_state(self, iface, *up).await,
-            PrivOp::ServiceControl { unit, action } => system::service_control(self, unit, *action).await,
+            PrivOp::ServiceControl { unit, action } => {
+                system::service_control(self, unit, *action).await
+            }
             PrivOp::InstallRelease { release_id } => release::install(self, release_id).await,
             PrivOp::UninstallService { keep_data } => release::uninstall(self, *keep_data).await,
             PrivOp::SetSysctl { key, value } => system::set_sysctl(self, key, value).await,
-            PrivOp::ShutdownForeignVm { kind, id, uri, owner, project } => {
-                foreign_vm::shutdown(self, *kind, id, uri.as_deref(), owner.as_deref(), project.as_deref()).await
+            PrivOp::ShutdownForeignVm {
+                kind,
+                id,
+                uri,
+                owner,
+                project,
+            } => {
+                foreign_vm::shutdown(
+                    self,
+                    *kind,
+                    id,
+                    uri.as_deref(),
+                    owner.as_deref(),
+                    project.as_deref(),
+                )
+                .await
             }
             PrivOp::HostForwardingStatus => status::forwarding_status(self).await,
             PrivOp::FallbackVerify => status::fallback_verify(self).await,

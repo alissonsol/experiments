@@ -39,7 +39,9 @@ use vop_domain::events::{DomainEvent, ProxyTransaction};
 use vop_domain::ids::ClientId;
 use vop_domain::security::InspectionOutcome;
 use vop_domain::units::Bytes;
-use vop_filtering::events::{Attribution, EventContext, Normalized, StaticContext, normalize_stream_record};
+use vop_filtering::events::{
+    Attribution, EventContext, Normalized, StaticContext, normalize_stream_record,
+};
 use vop_filtering::inventory::Inventory;
 use vop_filtering::net::Cidr;
 use vop_telemetry::{IngestHandle, StreamCursor, TelemetryError, TelemetryRecord};
@@ -117,12 +119,17 @@ pub struct Ingestor {
 
 impl std::fmt::Debug for Ingestor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Ingestor").field("counters", &*self.counters.lock()).finish_non_exhaustive()
+        f.debug_struct("Ingestor")
+            .field("counters", &*self.counters.lock())
+            .finish_non_exhaustive()
     }
 }
 
 /// Attribution context: SID sources from the inventory, client addresses.
-pub fn event_context(inv: Option<&Inventory>, clients: &BTreeMap<ClientId, Vec<IpAddr>>) -> StaticContext {
+pub fn event_context(
+    inv: Option<&Inventory>,
+    clients: &BTreeMap<ClientId, Vec<IpAddr>>,
+) -> StaticContext {
     let mut c = inv.map(StaticContext::from_inventory).unwrap_or_default();
     for (id, addrs) in clients {
         for a in addrs {
@@ -158,7 +165,11 @@ pub fn url_host(url: &str) -> String {
     if let Some(v6) = authority.strip_prefix('[') {
         return v6.split(']').next().unwrap_or("").to_owned();
     }
-    authority.split(':').next().unwrap_or("").to_ascii_lowercase()
+    authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 /// The proxy transaction of an access log record that `vop-icapd` does not
@@ -167,7 +178,10 @@ pub fn url_host(url: &str) -> String {
 pub fn access_transaction(a: &AccessRecord, rec: &StreamRecord) -> Option<ProxyTransaction> {
     let class = a.class();
     let (treatment, reason) = match class {
-        AccessClass::Tunnel => (FlowTreatment::ApprovedTunnel, Some("approved tunnel".to_owned())),
+        AccessClass::Tunnel => (
+            FlowTreatment::ApprovedTunnel,
+            Some("approved tunnel".to_owned()),
+        ),
         AccessClass::Denied | AccessClass::Error => (
             FlowTreatment::TransparentInterception,
             Some(a.err_code.clone().unwrap_or_else(|| format!("{:?}", a.tag))),
@@ -273,7 +287,10 @@ impl Ingestor {
             vop_telemetry::checkpoint::advance(&mut cp, StreamCursor::of(rec));
         }
         if rec.kind != StreamKind::Data {
-            return self.ingest.submit_stream(Vec::new(), StreamCursor::of(rec)).await;
+            return self
+                .ingest
+                .submit_stream(Vec::new(), StreamCursor::of(rec))
+                .await;
         }
         if let Some(tx) = &self.fanout {
             // No subscriber is not an error.
@@ -372,9 +389,7 @@ impl Ingestor {
                     f.enroll_download();
                 }
             }
-            StreamSource::SquidStore
-            | StreamSource::Clamd
-            | StreamSource::DhcpLeases => {}
+            StreamSource::SquidStore | StreamSource::Clamd | StreamSource::DhcpLeases => {}
         }
         out
     }
@@ -457,7 +472,12 @@ pub const CONTEXT_REFRESH: Duration = Duration::from_secs(30);
 
 /// Calls `refresh` every `every` and whenever `changed` is notified
 /// (client events, rule updates), until `cancel`.
-pub async fn refresh_loop(cancel: CancellationToken, every: Duration, changed: Arc<tokio::sync::Notify>, refresh: impl Fn() + Send) {
+pub async fn refresh_loop(
+    cancel: CancellationToken,
+    every: Duration,
+    changed: Arc<tokio::sync::Notify>,
+    refresh: impl Fn() + Send,
+) {
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,

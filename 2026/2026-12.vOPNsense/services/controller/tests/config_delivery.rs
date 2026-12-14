@@ -46,7 +46,10 @@ async fn the_rule_inventory_comes_from_the_guest_rule_files() {
     let ctx = h.ctx();
     // Without a source the sync reports the missing contract.
     let e = sync_ids_rules(ctx).await.expect_err("unavailable");
-    assert_eq!(e.code, vop_contracts::errors::ApiErrorCode::ServiceUnavailable);
+    assert_eq!(
+        e.code,
+        vop_contracts::errors::ApiErrorCode::ServiceUnavailable
+    );
     assert!(ctx.areas.config_security.ids.inventory().is_none());
 
     // Before any apply the network IDS runs alert-only.
@@ -56,8 +59,16 @@ async fn the_rule_inventory_comes_from_the_guest_rule_files() {
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     {
         let rec = h.ports.rec.lock();
-        let ids = rec.applies[0].sections.iter().find(|s| s.xpath == "OPNsense/IDS").expect("IDS section");
-        assert!(ids.xml.contains("<ips>0</ips>"), "no inventory: alert-only: {}", ids.xml);
+        let ids = rec.applies[0]
+            .sections
+            .iter()
+            .find(|s| s.xpath == "OPNsense/IDS")
+            .expect("IDS section");
+        assert!(
+            ids.xml.contains("<ips>0</ips>"),
+            "no inventory: alert-only: {}",
+            ids.xml
+        );
     }
     let cov = h.call("GET", "/filtering/coverage", None).await;
     assert!(cov.text.contains("no IDS rule inventory"), "{}", cov.text);
@@ -65,20 +76,41 @@ async fn the_rule_inventory_comes_from_the_guest_rule_files() {
     // A rule update builds the inventory and pushes only the IDS part.
     h.ports.reset();
     h.ports.set_rule_files(Some(rule_files(RULES)));
-    let report = sync_ids_rules(ctx).await.expect("sync").expect("new inventory");
+    let report = sync_ids_rules(ctx)
+        .await
+        .expect("sync")
+        .expect("new inventory");
     assert_eq!(report.rules, 2);
     assert_eq!(report.review_queue.len(), 2);
     let ops = ctx.ops.list(50).expect("ops");
-    let push = ops.iter().find(|o| o.kind == "ids.policy").expect("policy push");
+    let push = ops
+        .iter()
+        .find(|o| o.kind == "ids.policy")
+        .expect("policy push");
     let push = ctx.ops.wait(push.id).await.expect("op");
     assert_eq!(push.state, OperationState::Succeeded, "{push:?}");
     {
         let rec = h.ports.rec.lock();
-        let sections: Vec<&str> = rec.applies[0].sections.iter().map(|s| s.xpath.as_str()).collect();
-        assert_eq!(sections, ["OPNsense/IDS"], "only the IDS section is re-delivered");
+        let sections: Vec<&str> = rec.applies[0]
+            .sections
+            .iter()
+            .map(|s| s.xpath.as_str())
+            .collect();
+        assert_eq!(
+            sections,
+            ["OPNsense/IDS"],
+            "only the IDS section is re-delivered"
+        );
         let ids = &rec.applies[0].sections[0].xml;
-        assert!(ids.contains("<ips>1</ips>") && !ids.contains("<action>drop</action>"), "{ids}");
-        let reloads: Vec<String> = rec.applies[1].reloads.iter().map(|r| r.command_line().trim_start_matches("configctl ").to_owned()).collect();
+        assert!(
+            ids.contains("<ips>1</ips>") && !ids.contains("<action>drop</action>"),
+            "{ids}"
+        );
+        let reloads: Vec<String> = rec.applies[1]
+            .reloads
+            .iter()
+            .map(|r| r.command_line().trim_start_matches("configctl ").to_owned())
+            .collect();
         assert_eq!(reloads, ["ids restart"]);
     }
     // The record keeps the other sections' digests.
@@ -88,7 +120,10 @@ async fn the_rule_inventory_comes_from_the_guest_rule_files() {
     // The same files again change nothing (no new version, no push).
     let before = ctx.areas.config_security.ids.inventory().map(|i| i.version);
     assert!(sync_ids_rules(ctx).await.expect("sync").is_none());
-    assert_eq!(ctx.areas.config_security.ids.inventory().map(|i| i.version), before);
+    assert_eq!(
+        ctx.areas.config_security.ids.inventory().map(|i| i.version),
+        before
+    );
     let inv = h.call("GET", "/ids/inventory", None).await;
     assert_eq!(inv.body["pending_review"], 2, "{}", inv.text);
 }
@@ -120,8 +155,15 @@ async fn interface_changes_need_confirmation_and_dns_changes_do_not() {
     dns.dns.local_domain = "other.example".into();
     let p = plan_of(dns).await;
     assert!(!p.is_disruptive(), "{p:?}");
-    let r = p.steps.iter().find(|s| s.name == "service-reloads").expect("reloads");
-    assert!(r.description.contains("unbound restart") && !r.description.contains("interface"), "{r:?}");
+    let r = p
+        .steps
+        .iter()
+        .find(|s| s.name == "service-reloads")
+        .expect("reloads");
+    assert!(
+        r.description.contains("unbound restart") && !r.description.contains("interface"),
+        "{r:?}"
+    );
 
     let mut lan = valid_config();
     lan.vlans[0].net.v4 = "192.168.21.0/24".parse().ok();
@@ -131,7 +173,11 @@ async fn interface_changes_need_confirmation_and_dns_changes_do_not() {
         d.pool_end = "192.168.21.199".parse().expect("ip");
     }
     let p = plan_of(lan).await;
-    let r = p.steps.iter().find(|s| s.name == "service-reloads").expect("reloads");
+    let r = p
+        .steps
+        .iter()
+        .find(|s| s.name == "service-reloads")
+        .expect("reloads");
     assert!(r.description.contains("interface reconfigure"), "{r:?}");
 }
 
@@ -142,13 +188,19 @@ async fn a_required_service_missing_from_the_health_report_fails_verification() 
     let (rev1, op) = h.apply(valid_config()).await;
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     // Suricata failed to start and is not listed at all.
-    h.ports.set_health(Ok(healthy(&[GuestServiceName::Unbound, GuestServiceName::Dhcp])));
+    h.ports.set_health(Ok(healthy(&[
+        GuestServiceName::Unbound,
+        GuestServiceName::Dhcp,
+    ])));
     let mut cfg = valid_config();
     cfg.dns.local_domain = "x.example".into();
     let (_, op) = h.apply(cfg).await;
     assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
     assert!(format!("{op:?}").contains("SuricataNetwork"), "{op:?}");
-    assert_eq!(records::applied_revision(&h.ctx().db).expect("db"), Some(rev1));
+    assert_eq!(
+        records::applied_revision(&h.ctx().db).expect("db"),
+        Some(rev1)
+    );
 }
 
 #[tokio::test]
@@ -176,7 +228,10 @@ async fn an_unrenderable_previous_revision_is_named_in_the_partial_rollback() {
     assert_eq!(op.state, OperationState::Failed, "{op:?}");
     match &op.rollback {
         Some(RollbackOutcome::Partial { details }) => {
-            assert!(details.contains(&format!("previous revision {rev1} cannot be rendered")), "{details}");
+            assert!(
+                details.contains(&format!("previous revision {rev1} cannot be rendered")),
+                "{details}"
+            );
         }
         other => panic!("unexpected rollback {other:?}"),
     }
@@ -191,8 +246,10 @@ async fn unenforced_exception_controls_are_refused() {
             .call(
                 "POST",
                 "/exceptions",
-                Some(json!({"scope": {"kind": "domain", "name": "example.com"}, "control": control,
-                            "value": "x", "reason": "test", "expires_at": null})),
+                Some(
+                    json!({"scope": {"kind": "domain", "name": "example.com"}, "control": control,
+                            "value": "x", "reason": "test", "expires_at": null}),
+                ),
             )
             .await;
         assert_eq!(a.status, 422, "{control}: {}", a.text);
@@ -207,27 +264,52 @@ async fn a_rejected_review_leaves_no_approval_record() {
     let dir = tempfile::tempdir().expect("tmp");
     let h = Harness::new(dir.path());
     h.ports.set_rule_files(Some(rule_files(RULES)));
-    sync_ids_rules(h.ctx()).await.expect("sync").expect("inventory");
+    sync_ids_rules(h.ctx())
+        .await
+        .expect("sync")
+        .expect("inventory");
     wait_pushes(&h).await;
     let count = |h: &Harness| -> i64 {
         h.ctx()
             .db
-            .with(|d| d.conn().query_row("SELECT count(*) FROM approval", [], |r| r.get(0)))
+            .with(|d| {
+                d.conn()
+                    .query_row("SELECT count(*) FROM approval", [], |r| r.get(0))
+            })
             .expect("count")
     };
     let before = count(&h);
     let stale = h
-        .call("POST", "/ids/rules/review", Some(json!({"version": "old", "decisions": [{"sid": 2000001, "action": "drop"}]})))
+        .call(
+            "POST",
+            "/ids/rules/review",
+            Some(json!({"version": "old", "decisions": [{"sid": 2000001, "action": "drop"}]})),
+        )
         .await;
     assert_eq!(stale.status, 409, "{}", stale.text);
-    let version = h.ctx().areas.config_security.ids.inventory().expect("inv").version;
+    let version = h
+        .ctx()
+        .areas
+        .config_security
+        .ids
+        .inventory()
+        .expect("inv")
+        .version;
     let unknown = h
-        .call("POST", "/ids/rules/review", Some(json!({"version": version, "decisions": [{"sid": 7, "action": "drop"}]})))
+        .call(
+            "POST",
+            "/ids/rules/review",
+            Some(json!({"version": version, "decisions": [{"sid": 7, "action": "drop"}]})),
+        )
         .await;
     assert_eq!(unknown.status, 422, "{}", unknown.text);
     assert_eq!(count(&h), before, "no approval for rejected reviews");
     let ok = h
-        .call("POST", "/ids/rules/review", Some(json!({"version": version, "decisions": [{"sid": 2000001, "action": "drop"}]})))
+        .call(
+            "POST",
+            "/ids/rules/review",
+            Some(json!({"version": version, "decisions": [{"sid": 2000001, "action": "drop"}]})),
+        )
         .await;
     assert_eq!(h.wait(&ok).await.state, OperationState::Succeeded);
     assert_eq!(count(&h), before + 1, "the accepted review is audited");
@@ -239,18 +321,27 @@ async fn a_disruptive_ids_mode_plan_is_left_for_the_approve_path() {
     let h = Harness::new(dir.path());
     // With an inventory the IDS section follows the mode.
     h.ports.set_rule_files(Some(rule_files(RULES)));
-    sync_ids_rules(h.ctx()).await.expect("sync").expect("inventory");
+    sync_ids_rules(h.ctx())
+        .await
+        .expect("sync")
+        .expect("inventory");
     wait_pushes(&h).await;
     let (_, op) = h.apply(valid_config()).await;
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     // Without the record of what the guest has, every section counts as
     // changed: the delivery reconfigures WAN and LAN.
     records::restore_current(&h.ctx().db, None, h.ctx().clock.now()).expect("clear");
-    let a = h.call("PUT", "/ids/mode", Some(json!({"mode": "ips"}))).await;
+    let a = h
+        .call("PUT", "/ids/mode", Some(json!({"mode": "ips"})))
+        .await;
     assert_eq!(a.status, 409, "{}", a.text);
     assert!(a.text.contains("typed confirmation"), "{}", a.text);
     let cfg = h.call("GET", "/config", None).await;
-    assert_eq!(cfg.body["config"]["ids"]["mode"], "ids", "nothing applied: {}", cfg.text);
+    assert_eq!(
+        cfg.body["config"]["ids"]["mode"], "ids",
+        "nothing applied: {}",
+        cfg.text
+    );
 
     // With the record (written again by the next apply), the mode switch
     // restarts Suricata only and is applied directly.
@@ -259,7 +350,9 @@ async fn a_disruptive_ids_mode_plan_is_left_for_the_approve_path() {
     let (_, op) = h.apply(again).await;
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     h.ports.reset();
-    let a = h.call("PUT", "/ids/mode", Some(json!({"mode": "ips"}))).await;
+    let a = h
+        .call("PUT", "/ids/mode", Some(json!({"mode": "ips"})))
+        .await;
     assert_eq!(h.wait(&a).await.state, OperationState::Succeeded);
     let reloads: Vec<String> = h
         .ports
@@ -267,7 +360,11 @@ async fn a_disruptive_ids_mode_plan_is_left_for_the_approve_path() {
         .lock()
         .applies
         .iter()
-        .flat_map(|x| x.reloads.iter().map(|r| format!("{} {}", r.service, r.action)))
+        .flat_map(|x| {
+            x.reloads
+                .iter()
+                .map(|r| format!("{} {}", r.service, r.action))
+        })
         .collect();
     assert_eq!(reloads, ["ids restart"]);
 }
@@ -278,16 +375,32 @@ async fn protected_exports_are_downloaded_once() {
     let h = Harness::new(dir.path());
     let (_, op) = h.apply(valid_config()).await;
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
-    let unknown = h.call("GET", &format!("/config/exports/{}", uuid::Uuid::new_v4()), None).await;
+    let unknown = h
+        .call(
+            "GET",
+            &format!("/config/exports/{}", uuid::Uuid::new_v4()),
+            None,
+        )
+        .await;
     assert_eq!(unknown.status, 404, "{}", unknown.text);
 
     let a = h
-        .call("POST", "/config/export", Some(json!({"passphrase": "correct horse battery", "format": "toml"})))
+        .call(
+            "POST",
+            "/config/export",
+            Some(json!({"passphrase": "correct horse battery", "format": "toml"})),
+        )
         .await;
     assert_eq!(a.status, 202, "{}", a.text);
     let op_id = a.body["operation_id"].as_str().expect("op").to_owned();
-    let early = h.call("GET", &format!("/config/exports/{op_id}"), None).await;
-    assert_eq!(early.status, 409, "not ready while waiting for approval: {}", early.text);
+    let early = h
+        .call("GET", &format!("/config/exports/{op_id}"), None)
+        .await;
+    assert_eq!(
+        early.status, 409,
+        "not ready while waiting for approval: {}",
+        early.text
+    );
     let pending = h.call("GET", "/approvals", None).await;
     let approval = pending.body["approvals"]
         .as_array()
@@ -296,7 +409,11 @@ async fn protected_exports_are_downloaded_once() {
         .unwrap_or_else(|| panic!("no protected export approval: {}", pending.text));
     let aid = approval["id"].as_str().expect("approval id").to_owned();
     let ok = h
-        .call("POST", &format!("/approvals/{aid}/approve"), Some(json!({"confirmation": null, "comment": null})))
+        .call(
+            "POST",
+            &format!("/approvals/{aid}/approve"),
+            Some(json!({"confirmation": null, "comment": null})),
+        )
         .await;
     assert!(ok.status < 300, "{}", ok.text);
     let op = h.wait(&a).await;
@@ -308,9 +425,13 @@ async fn protected_exports_are_downloaded_once() {
     let bundle = unseal(&sealed, "correct horse battery").expect("unseal");
     assert!(bundle.config.contains("local_domain") || !bundle.config.is_empty());
 
-    let got = h.call("GET", &format!("/config/exports/{op_id}"), None).await;
+    let got = h
+        .call("GET", &format!("/config/exports/{op_id}"), None)
+        .await;
     assert_eq!(got.status, 200, "{}", got.text);
     assert!(!path.exists(), "deleted after the download");
-    let again = h.call("GET", &format!("/config/exports/{op_id}"), None).await;
+    let again = h
+        .call("GET", &format!("/config/exports/{op_id}"), None)
+        .await;
     assert_eq!(again.status, 404, "{}", again.text);
 }

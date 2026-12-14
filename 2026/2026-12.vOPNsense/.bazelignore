@@ -1,0 +1,10 @@
+# Requirements: DEV-005
+# Not Bazel packages: pnpm installs (symlinked workspace packages carry copies
+# of BUILD.bazel files), Cargo output and release staging.
+node_modules
+ui/web/node_modules
+ui/shared/node_modules
+ui/native/src-ui/node_modules
+target
+dist
+scripts/dev/live-vm/driver/target

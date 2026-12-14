@@ -23,7 +23,9 @@ pub(super) async fn shutdown(
 ) -> Result<PrivOutput, OpError> {
     let session = kind == ForeignVmKind::Libvirt && uri == Some("qemu:///session");
     if session && owner.is_none() {
-        return Err(OpError::Invalid("a qemu:///session VM requires its owner".into()));
+        return Err(OpError::Invalid(
+            "a qemu:///session VM requires its owner".into(),
+        ));
     }
     let owner = match owner {
         Some(user) => {
@@ -31,15 +33,19 @@ pub(super) async fn shutdown(
                 .accounts
                 .uid_of(user)
                 .ok_or_else(|| OpError::Invalid(format!("unknown user {user:?}")))?;
-            if uid == 0 {
-                None
-            } else {
-                Some((user, uid))
-            }
+            if uid == 0 { None } else { Some((user, uid)) }
         }
         None => None,
     };
-    ctx.run(commands::shutdown_foreign_vm(kind, id, uri, owner, project), &[]).await?;
-    let scope = project.map(|p| format!(" in project {p}")).unwrap_or_default();
-    Ok(done(format!("graceful shutdown requested for {kind:?} VM {id}{scope}")))
+    ctx.run(
+        commands::shutdown_foreign_vm(kind, id, uri, owner, project),
+        &[],
+    )
+    .await?;
+    let scope = project
+        .map(|p| format!(" in project {p}"))
+        .unwrap_or_default();
+    Ok(done(format!(
+        "graceful shutdown requested for {kind:?} VM {id}{scope}"
+    )))
 }

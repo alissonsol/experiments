@@ -178,7 +178,10 @@ impl Inventory {
     /// revision (ties keep the first seen) and are listed in
     /// [`Inventory::duplicates`]; duplicates that come from different
     /// files are also listed in [`Inventory::conflicts`].
-    pub fn build(rules: impl IntoIterator<Item = InventoryRule>, created_at: UtcTimestamp) -> Inventory {
+    pub fn build(
+        rules: impl IntoIterator<Item = InventoryRule>,
+        created_at: UtcTimestamp,
+    ) -> Inventory {
         let mut map: BTreeMap<RuleKey, InventoryRule> = BTreeMap::new();
         let mut dups = BTreeSet::new();
         let mut files: BTreeMap<RuleKey, BTreeSet<String>> = BTreeMap::new();
@@ -187,7 +190,9 @@ impl Inventory {
             match map.get(&k) {
                 Some(existing) => {
                     dups.insert(k.clone());
-                    let f = files.entry(k.clone()).or_insert_with(|| BTreeSet::from([existing.file.clone()]));
+                    let f = files
+                        .entry(k.clone())
+                        .or_insert_with(|| BTreeSet::from([existing.file.clone()]));
                     f.insert(r.file.clone());
                     if r.rev > existing.rev {
                         map.insert(k, r);
@@ -202,11 +207,21 @@ impl Inventory {
         let conflicts: Vec<RuleConflict> = files
             .into_iter()
             .filter(|(_, f)| f.len() > 1)
-            .map(|(key, f)| RuleConflict { key, files: f.into_iter().collect() })
+            .map(|(key, f)| RuleConflict {
+                key,
+                files: f.into_iter().collect(),
+            })
             .collect();
         let content_hash = hash_rules(&rules, &conflicts);
         let version = format!("ids-{}-{}", compact_ts(created_at), &content_hash[..8]);
-        Inventory { version, created_at, content_hash, rules, duplicates: dups.into_iter().collect(), conflicts }
+        Inventory {
+            version,
+            created_at,
+            content_hash,
+            rules,
+            duplicates: dups.into_iter().collect(),
+            conflicts,
+        }
     }
 
     /// SID → keys index (a SID may exist in several sources).
@@ -221,9 +236,11 @@ impl Inventory {
     /// Builds an inventory from parsed rule files.
     pub fn from_rule_files(files: &[RuleFile], created_at: UtcTimestamp) -> Inventory {
         Inventory::build(
-            files
-                .iter()
-                .flat_map(|f| f.rules.iter().map(move |(o, r)| InventoryRule::from_parsed(o, r, &f.file_name))),
+            files.iter().flat_map(|f| {
+                f.rules
+                    .iter()
+                    .map(move |(o, r)| InventoryRule::from_parsed(o, r, &f.file_name))
+            }),
             created_at,
         )
     }
@@ -243,7 +260,11 @@ impl Inventory {
 
     /// Every key with the given SID (a SID may exist in several sources).
     pub fn keys_for_sid(&self, sid: u32) -> Vec<RuleKey> {
-        self.rules.iter().filter(|r| r.sid == sid).map(InventoryRule::key).collect()
+        self.rules
+            .iter()
+            .filter(|r| r.sid == sid)
+            .map(InventoryRule::key)
+            .collect()
     }
 
     /// Rule counts per source.
@@ -260,7 +281,8 @@ impl Inventory {
     pub fn counts_by_classtype(&self) -> BTreeMap<String, u64> {
         let mut m = BTreeMap::new();
         for r in self.rules.iter().filter(|r| r.enabled) {
-            *m.entry(r.classtype.clone().unwrap_or_else(|| "unclassified".into())).or_insert(0) += 1;
+            *m.entry(r.classtype.clone().unwrap_or_else(|| "unclassified".into()))
+                .or_insert(0) += 1;
         }
         m
     }
@@ -272,7 +294,8 @@ impl Inventory {
 
     /// Parses and verifies the content hash.
     pub fn from_json(text: &str) -> Result<Inventory, InventoryError> {
-        let inv: Inventory = serde_json::from_str(text).map_err(|e| InventoryError::Json(e.to_string()))?;
+        let inv: Inventory =
+            serde_json::from_str(text).map_err(|e| InventoryError::Json(e.to_string()))?;
         if hash_rules(&inv.rules, &inv.conflicts) != inv.content_hash {
             return Err(InventoryError::Hash(inv.version));
         }
@@ -393,8 +416,13 @@ pub struct InventoryDiff {
 /// Diffs `current` against the `previous` inventory and the stored
 /// policy. Without a previous inventory, a policy row whose revision
 /// differs is treated as an unverifiable identity change (conservative).
-pub fn diff(previous: Option<&Inventory>, current: &Inventory, policy: &[RulePolicyRecord]) -> InventoryDiff {
-    let policy_map: BTreeMap<RuleKey, &RulePolicyRecord> = policy.iter().map(|p| (p.key(), p)).collect();
+pub fn diff(
+    previous: Option<&Inventory>,
+    current: &Inventory,
+    policy: &[RulePolicyRecord],
+) -> InventoryDiff {
+    let policy_map: BTreeMap<RuleKey, &RulePolicyRecord> =
+        policy.iter().map(|p| (p.key(), p)).collect();
     let mut out = InventoryDiff::default();
     for rule in &current.rules {
         let key = rule.key();
@@ -419,7 +447,13 @@ pub fn diff(previous: Option<&Inventory>, current: &Inventory, policy: &[RulePol
                         },
                     });
                 } else if old_rev != rule.rev || p.body_hash != rule.body_hash {
-                    out.changed.push(RuleChange { key, kind: ChangeKind::ContentOnly { old_rev, new_rev: rule.rev } });
+                    out.changed.push(RuleChange {
+                        key,
+                        kind: ChangeKind::ContentOnly {
+                            old_rev,
+                            new_rev: rule.rev,
+                        },
+                    });
                 } else {
                     out.unchanged += 1;
                 }
@@ -444,9 +478,19 @@ pub fn diff(previous: Option<&Inventory>, current: &Inventory, policy: &[RulePol
     }
     let mut removed: BTreeSet<RuleKey> = BTreeSet::new();
     if let Some(p) = previous {
-        removed.extend(p.rules.iter().map(InventoryRule::key).filter(|k| current.get(k).is_none()));
+        removed.extend(
+            p.rules
+                .iter()
+                .map(InventoryRule::key)
+                .filter(|k| current.get(k).is_none()),
+        );
     }
-    removed.extend(policy_map.keys().filter(|k| current.get(k).is_none()).cloned());
+    removed.extend(
+        policy_map
+            .keys()
+            .filter(|k| current.get(k).is_none())
+            .cloned(),
+    );
     out.removed = removed.into_iter().collect();
     out
 }
@@ -489,44 +533,83 @@ pub struct PolicyUpdate {
 }
 
 /// Applies a diff to the policy (design 14.2).
-pub fn reconcile(policy: &[RulePolicyRecord], diff: &InventoryDiff, current: &Inventory) -> PolicyUpdate {
-    let policy_map: BTreeMap<RuleKey, &RulePolicyRecord> = policy.iter().map(|p| (p.key(), p)).collect();
-    let mut out = PolicyUpdate { removed: diff.removed.clone(), ..PolicyUpdate::default() };
+pub fn reconcile(
+    policy: &[RulePolicyRecord],
+    diff: &InventoryDiff,
+    current: &Inventory,
+) -> PolicyUpdate {
+    let policy_map: BTreeMap<RuleKey, &RulePolicyRecord> =
+        policy.iter().map(|p| (p.key(), p)).collect();
+    let mut out = PolicyUpdate {
+        removed: diff.removed.clone(),
+        ..PolicyUpdate::default()
+    };
     for key in &diff.new {
         if let Some(rule) = current.get(key) {
             out.upserts.push(RulePolicyRecord::unreviewed(rule));
-            out.review_queue.push(ReviewItem { key: key.clone(), reason: ReviewReason::New, reverted_drop: false });
+            out.review_queue.push(ReviewItem {
+                key: key.clone(),
+                reason: ReviewReason::New,
+                reverted_drop: false,
+            });
         }
     }
     for ch in &diff.changed {
-        let Some(rule) = current.get(&ch.key) else { continue };
+        let Some(rule) = current.get(&ch.key) else {
+            continue;
+        };
         let existing = policy_map.get(&ch.key).copied();
         match &ch.kind {
             ChangeKind::ContentOnly { .. } => {
                 let rec = match existing {
-                    Some(r) => RulePolicyRecord { rev: rule.rev, ..r.clone() },
+                    Some(r) => RulePolicyRecord {
+                        rev: rule.rev,
+                        ..r.clone()
+                    },
                     None => RulePolicyRecord::unreviewed(rule),
                 };
                 if !rec.reviewed {
-                    out.review_queue.push(ReviewItem { key: ch.key.clone(), reason: ReviewReason::New, reverted_drop: false });
+                    out.review_queue.push(ReviewItem {
+                        key: ch.key.clone(),
+                        reason: ReviewReason::New,
+                        reverted_drop: false,
+                    });
                 }
                 out.upserts.push(rec);
             }
             ChangeKind::IdentityChanged { unverifiable, .. } => {
-                let reverted_drop = existing.is_some_and(|r| r.reviewed && r.action == PolicyAction::Drop);
-                out.upserts.push(RulePolicyRecord { scope: existing.and_then(|r| r.scope.clone()), ..RulePolicyRecord::unreviewed(rule) });
+                let reverted_drop =
+                    existing.is_some_and(|r| r.reviewed && r.action == PolicyAction::Drop);
+                out.upserts.push(RulePolicyRecord {
+                    scope: existing.and_then(|r| r.scope.clone()),
+                    ..RulePolicyRecord::unreviewed(rule)
+                });
                 out.review_queue.push(ReviewItem {
                     key: ch.key.clone(),
-                    reason: if *unverifiable { ReviewReason::Unverifiable } else { ReviewReason::IdentityChanged },
+                    reason: if *unverifiable {
+                        ReviewReason::Unverifiable
+                    } else {
+                        ReviewReason::IdentityChanged
+                    },
                     reverted_drop,
                 });
             }
         }
     }
     for c in &current.conflicts {
-        if !out.review_queue.iter().any(|q| q.key == c.key && q.reason == ReviewReason::SourceConflict) {
-            let reverted_drop = policy_map.get(&c.key).is_some_and(|r| r.reviewed && r.action == PolicyAction::Drop);
-            out.review_queue.push(ReviewItem { key: c.key.clone(), reason: ReviewReason::SourceConflict, reverted_drop });
+        if !out
+            .review_queue
+            .iter()
+            .any(|q| q.key == c.key && q.reason == ReviewReason::SourceConflict)
+        {
+            let reverted_drop = policy_map
+                .get(&c.key)
+                .is_some_and(|r| r.reviewed && r.action == PolicyAction::Drop);
+            out.review_queue.push(ReviewItem {
+                key: c.key.clone(),
+                reason: ReviewReason::SourceConflict,
+                reverted_drop,
+            });
         }
     }
     out
@@ -561,8 +644,14 @@ pub fn to_api(
             }
         })
         .collect();
-    let pending_review = u32::try_from(rules.iter().filter(|r| r.pending_review).count()).unwrap_or(u32::MAX);
-    IdsInventory { mode, version: inv.version.clone(), rules, pending_review }
+    let pending_review =
+        u32::try_from(rules.iter().filter(|r| r.pending_review).count()).unwrap_or(u32::MAX);
+    IdsInventory {
+        mode,
+        version: inv.version.clone(),
+        rules,
+        pending_review,
+    }
 }
 
 #[cfg(test)]
@@ -577,19 +666,35 @@ mod tests {
         let newer = inv_rule(RuleOrigin::EtOpen, 2, 3, "b", Some("c"));
         let tie = inv_rule(RuleOrigin::EtOpen, 2, 3, "tie", Some("c"));
         let inv = Inventory::build(
-            vec![older, inv_rule(RuleOrigin::AbuseChSslbl, 9, 1, "s", None), newer, tie, inv_rule(RuleOrigin::EtOpen, 1, 1, "a", None)],
+            vec![
+                older,
+                inv_rule(RuleOrigin::AbuseChSslbl, 9, 1, "s", None),
+                newer,
+                tie,
+                inv_rule(RuleOrigin::EtOpen, 1, 1, "a", None),
+            ],
             ts(),
         );
         assert_eq!(inv.rules.len(), 3);
         assert_eq!(inv.rules[0].sid, 1);
-        assert_eq!(inv.get(&RuleKey::new(RuleOrigin::EtOpen, 2)).map(|r| r.rev), Some(3));
-        assert_eq!(inv.get(&RuleKey::new(RuleOrigin::EtOpen, 2)).map(|r| r.msg.as_str()), Some("b"));
+        assert_eq!(
+            inv.get(&RuleKey::new(RuleOrigin::EtOpen, 2)).map(|r| r.rev),
+            Some(3)
+        );
+        assert_eq!(
+            inv.get(&RuleKey::new(RuleOrigin::EtOpen, 2))
+                .map(|r| r.msg.as_str()),
+            Some("b")
+        );
         assert_eq!(inv.duplicates, vec![RuleKey::new(RuleOrigin::EtOpen, 2)]);
         assert!(inv.version.starts_with("ids-20261213T101542Z-"));
         assert_eq!(inv.file_name(), "ids_inventory_20261213T101542Z.json");
         assert_eq!(inv.counts_by_source().get("et_open"), Some(&2));
         assert_eq!(inv.counts_by_classtype().get("unclassified"), Some(&2));
-        assert_eq!(inv.keys_for_sid(9), vec![RuleKey::new(RuleOrigin::AbuseChSslbl, 9)]);
+        assert_eq!(
+            inv.keys_for_sid(9),
+            vec![RuleKey::new(RuleOrigin::AbuseChSslbl, 9)]
+        );
         assert!(inv.get(&RuleKey::new(RuleOrigin::VopTest, 1)).is_none());
         assert_eq!(RuleKey::new(RuleOrigin::EtOpen, 5).to_string(), "et_open:5");
         assert_eq!(inv.conflicts.len(), 1, "older came from another file");
@@ -628,8 +733,14 @@ mod tests {
         let text = inv.to_json().expect("json");
         assert_eq!(Inventory::from_json(&text).expect("parse"), inv);
         let tampered = text.replace("\"msg\": \"a\"", "\"msg\": \"z\"");
-        assert!(matches!(Inventory::from_json(&tampered), Err(InventoryError::Hash(_))));
-        assert!(matches!(Inventory::from_json("{"), Err(InventoryError::Json(_))));
+        assert!(matches!(
+            Inventory::from_json(&tampered),
+            Err(InventoryError::Hash(_))
+        ));
+        assert!(matches!(
+            Inventory::from_json("{"),
+            Err(InventoryError::Json(_))
+        ));
     }
 
     fn approved_drop(r: &InventoryRule) -> RulePolicyRecord {
@@ -650,8 +761,22 @@ mod tests {
         let c1 = inv_rule(RuleOrigin::EtOpen, 3, 1, "c", None);
         let gone = inv_rule(RuleOrigin::EtOpen, 4, 1, "gone", None);
         let same = inv_rule(RuleOrigin::EtOpen, 6, 1, "same", None);
-        let prev = Inventory::build(vec![a1.clone(), b1.clone(), c1.clone(), gone.clone(), same.clone()], ts());
-        let policy = vec![approved_drop(&a1), approved_drop(&b1), RulePolicyRecord::unreviewed(&c1), approved_drop(&gone)];
+        let prev = Inventory::build(
+            vec![
+                a1.clone(),
+                b1.clone(),
+                c1.clone(),
+                gone.clone(),
+                same.clone(),
+            ],
+            ts(),
+        );
+        let policy = vec![
+            approved_drop(&a1),
+            approved_drop(&b1),
+            RulePolicyRecord::unreviewed(&c1),
+            approved_drop(&gone),
+        ];
 
         // a: content-only (rev bump), b: classtype changed, c: body changed same rev, d: new.
         let mut a2 = a1.clone();
@@ -669,21 +794,47 @@ mod tests {
         assert_eq!(df.removed, vec![RuleKey::new(RuleOrigin::EtOpen, 4)]);
         assert_eq!(df.unchanged, 1);
         assert_eq!(df.changed.len(), 3);
-        assert_eq!(df.changed[0].kind, ChangeKind::ContentOnly { old_rev: 1, new_rev: 2 });
+        assert_eq!(
+            df.changed[0].kind,
+            ChangeKind::ContentOnly {
+                old_rev: 1,
+                new_rev: 2
+            }
+        );
         assert!(matches!(
             df.changed[1].kind,
-            ChangeKind::IdentityChanged { classtype_changed: true, msg_changed: false, unverifiable: false, .. }
+            ChangeKind::IdentityChanged {
+                classtype_changed: true,
+                msg_changed: false,
+                unverifiable: false,
+                ..
+            }
         ));
-        assert_eq!(df.changed[2].kind, ChangeKind::ContentOnly { old_rev: 1, new_rev: 1 });
+        assert_eq!(
+            df.changed[2].kind,
+            ChangeKind::ContentOnly {
+                old_rev: 1,
+                new_rev: 1
+            }
+        );
 
         let up = reconcile(&policy, &df, &cur);
         assert_eq!(up.removed, df.removed);
-        let get = |sid: u32| up.upserts.iter().find(|r| r.sid == sid).cloned().expect("upsert");
+        let get = |sid: u32| {
+            up.upserts
+                .iter()
+                .find(|r| r.sid == sid)
+                .cloned()
+                .expect("upsert")
+        };
         let a = get(1);
         assert_eq!((a.rev, a.reviewed, a.action), (2, true, PolicyAction::Drop));
         assert_eq!(a.approved_by.as_deref(), Some("op"));
         let b = get(2);
-        assert_eq!((b.rev, b.reviewed, b.action), (2, false, PolicyAction::Alert));
+        assert_eq!(
+            (b.rev, b.reviewed, b.action),
+            (2, false, PolicyAction::Alert)
+        );
         assert_eq!(b.approved_by, None);
         assert_eq!(b.scope.as_deref(), Some("all"));
         let c = get(3);
@@ -691,11 +842,18 @@ mod tests {
         let d = get(5);
         assert!(!d.reviewed);
         assert_eq!(d.action, PolicyAction::Alert);
-        let reasons: Vec<(u32, ReviewReason, bool)> =
-            up.review_queue.iter().map(|q| (q.key.sid, q.reason, q.reverted_drop)).collect();
+        let reasons: Vec<(u32, ReviewReason, bool)> = up
+            .review_queue
+            .iter()
+            .map(|q| (q.key.sid, q.reason, q.reverted_drop))
+            .collect();
         assert_eq!(
             reasons,
-            vec![(5, ReviewReason::New, false), (2, ReviewReason::IdentityChanged, true), (3, ReviewReason::New, false)]
+            vec![
+                (5, ReviewReason::New, false),
+                (2, ReviewReason::IdentityChanged, true),
+                (3, ReviewReason::New, false)
+            ]
         );
     }
 
@@ -709,7 +867,15 @@ mod tests {
         let cur = Inventory::build(vec![r1, r2b], ts());
         let df = diff(None, &cur, &policy);
         assert_eq!(df.unchanged, 1);
-        assert!(matches!(df.changed[0].kind, ChangeKind::IdentityChanged { unverifiable: true, old_rev: 1, new_rev: 5, .. }));
+        assert!(matches!(
+            df.changed[0].kind,
+            ChangeKind::IdentityChanged {
+                unverifiable: true,
+                old_rev: 1,
+                new_rev: 5,
+                ..
+            }
+        ));
         let up = reconcile(&policy, &df, &cur);
         assert_eq!(up.review_queue[0].reason, ReviewReason::Unverifiable);
         assert!(up.review_queue[0].reverted_drop);
@@ -723,8 +889,20 @@ mod tests {
         let df = InventoryDiff {
             new: vec![RuleKey::new(RuleOrigin::EtOpen, 99)],
             changed: vec![
-                RuleChange { key: r.key(), kind: ChangeKind::ContentOnly { old_rev: 1, new_rev: 2 } },
-                RuleChange { key: RuleKey::new(RuleOrigin::EtOpen, 98), kind: ChangeKind::ContentOnly { old_rev: 1, new_rev: 2 } },
+                RuleChange {
+                    key: r.key(),
+                    kind: ChangeKind::ContentOnly {
+                        old_rev: 1,
+                        new_rev: 2,
+                    },
+                },
+                RuleChange {
+                    key: RuleKey::new(RuleOrigin::EtOpen, 98),
+                    kind: ChangeKind::ContentOnly {
+                        old_rev: 1,
+                        new_rev: 2,
+                    },
+                },
             ],
             removed: vec![],
             unchanged: 0,

@@ -538,18 +538,21 @@ pub const RESTORED_ALARM: &str = "ca-restored";
 /// generation, signing) is queued for distribution, which the background
 /// loop pushes and retries. Returns the generation number (an already
 /// active identical certificate is kept as is).
-pub fn install_restored(ctx: &crate::app::AppContext, cert_pem: &[u8], key_pem: &[u8]) -> Result<u32, String> {
+pub fn install_restored(
+    ctx: &crate::app::AppContext,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<u32, String> {
     let area = &ctx.areas.proxy_ca_cache;
     let der = vop_certs::keys::cert_der_from_bytes(cert_pem).map_err(|e| e.to_string())?;
-    let key_text = std::str::from_utf8(key_pem).map_err(|_| "the restored CA key is not PEM text".to_owned())?;
+    let key_text = std::str::from_utf8(key_pem)
+        .map_err(|_| "the restored CA key is not PEM text".to_owned())?;
     let key = vop_certs::keys::key_from_pem(key_text).map_err(|e| e.to_string())?;
     let fp = Fingerprint::of_der(&der).hex();
-    let warning_days = ctx
-        .config_txn
-        .applied()
-        .ok()
-        .flatten()
-        .map_or_else(|| DesiredConfig::default().ca.expiry_warning_days, |(_, c, _)| c.ca.expiry_warning_days);
+    let warning_days = ctx.config_txn.applied().ok().flatten().map_or_else(
+        || DesiredConfig::default().ca.expiry_warning_days,
+        |(_, c, _)| c.ca.expiry_warning_days,
+    );
     let now = ctx.clock.now();
     let report = vop_certs::ca::validate_pair(&der, Some(&key), &fp, to_odt(now), warning_days)
         .map_err(|e| format!("the restored inspection CA is not usable: {e}"))?;
@@ -599,7 +602,12 @@ pub fn install_restored(ctx: &crate::app::AppContext, cert_pem: &[u8], key_pem: 
             Ok(generation)
         })
         .map_err(|f| f.0.message)??;
-    let rotation_file = area.ca.backend.lock().as_ref().and_then(|b| b.rotation_file.clone());
+    let rotation_file = area
+        .ca
+        .backend
+        .lock()
+        .as_ref()
+        .and_then(|b| b.rotation_file.clone());
     let was_stopped = {
         let mut rt = area.ca.rt.lock();
         rt.packages.clear();
@@ -1282,19 +1290,15 @@ async fn push_trust_raw(
         None
     };
     let update = trust_update(ctx, trusted, signing)?;
-    let port = ctx
-        .areas
-        .proxy_ca_cache
-        .ca
-        .trust
-        .read()
-        .clone();
+    let port = ctx.areas.proxy_ca_cache.ca.trust.read().clone();
     let port = port.ok_or_else(|| StepError::new("the guest trust-store port is not available"))?;
     port.apply(&update)
         .await
         .map_err(|e| StepError::new(format!("guest trust store: {e}")))?;
     match (fp_first, signing) {
-        (Some(r), _) => r.map_err(|e| StepError::new(format!("probe fingerprint withdrawal: {}", e.0)))?,
+        (Some(r), _) => {
+            r.map_err(|e| StepError::new(format!("probe fingerprint withdrawal: {}", e.0)))?
+        }
         (None, Some(g)) => {
             let fp = generation_fp(ctx, Some(g))
                 .map_err(|f| StepError::from(f.0))?
@@ -1393,7 +1397,10 @@ pub fn seed_trust(ctx: &AppState) -> bool {
 /// being activated as `cfg`), so the proxy model can reference the
 /// signing CA. `Ok(None)` when no CA backend or trust
 /// port is installed.
-pub async fn distribute_now(ctx: &AppState, cfg: Option<&DesiredConfig>) -> Result<Option<String>, StepError> {
+pub async fn distribute_now(
+    ctx: &AppState,
+    cfg: Option<&DesiredConfig>,
+) -> Result<Option<String>, StepError> {
     let ca = &ctx.areas.proxy_ca_cache.ca;
     if !ca.is_installed() || ca.trust.read().is_none() {
         return Ok(None);

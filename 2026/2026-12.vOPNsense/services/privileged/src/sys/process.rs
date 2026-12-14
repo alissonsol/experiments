@@ -58,7 +58,10 @@ mod tests {
     async fn runs_fixed_argv() {
         let e = TokioExecutor;
         let out = e
-            .run(&CommandSpec::new("/usr/bin/printf", ["%s|", "a b", "$HOME"]))
+            .run(&CommandSpec::new(
+                "/usr/bin/printf",
+                ["%s|", "a b", "$HOME"],
+            ))
             .await
             .expect("printf");
         assert_eq!(out.stdout_text(), "a b|$HOME|");
@@ -69,12 +72,17 @@ mod tests {
         let text = out.stdout_text();
         assert!(text.contains("X_VOP=1") && !text.contains("HOME="));
         assert!(matches!(
-            e.run(&CommandSpec::new("/nonexistent/prog", Vec::<String>::new())).await,
+            e.run(&CommandSpec::new("/nonexistent/prog", Vec::<String>::new()))
+                .await,
             Err(ExecError::NotFound(_))
         ));
-        let slow = CommandSpec::new("/usr/bin/sleep", ["5"]).with_timeout(Duration::from_millis(100));
+        let slow =
+            CommandSpec::new("/usr/bin/sleep", ["5"]).with_timeout(Duration::from_millis(100));
         assert!(matches!(e.run(&slow).await, Err(ExecError::Timeout(_))));
-        let f = e.run(&CommandSpec::new("/usr/bin/false", Vec::<String>::new())).await.expect("false");
+        let f = e
+            .run(&CommandSpec::new("/usr/bin/false", Vec::<String>::new()))
+            .await
+            .expect("false");
         assert_eq!(f.status, 1);
     }
 }

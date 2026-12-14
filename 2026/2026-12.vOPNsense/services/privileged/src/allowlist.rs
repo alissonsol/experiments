@@ -27,11 +27,13 @@ use vop_contracts::privileged::{validate_sysctl, validate_unit};
 
 use crate::error::OpError;
 
-static TRANSIENT_SUFFIX_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,47}$").ok());
+static TRANSIENT_SUFFIX_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,47}$").ok());
 static FALLBACK_IFACE_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"^br-(wan|lan)(\.[0-9]{1,4})?$").ok());
-static FALLBACK_NETWORKD_RE: Lazy<Option<Regex>> =
-    Lazy::new(|| Regex::new(r"^90-vopnsense-fallback-[a-z0-9][a-z0-9.-]{0,40}\.(network|netdev)$").ok());
+static FALLBACK_NETWORKD_RE: Lazy<Option<Regex>> = Lazy::new(|| {
+    Regex::new(r"^90-vopnsense-fallback-[a-z0-9][a-z0-9.-]{0,40}\.(network|netdev)$").ok()
+});
 static RELEASE_UNIT_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"^vopnsense(d|-[a-z0-9][a-z0-9-]*)\.(service|socket|timer)$").ok());
 
@@ -63,13 +65,19 @@ impl WriteRoots {
     /// lies strictly under one of the roots (or is one of them).
     pub fn check(&self, path: &Path) -> Result<(), OpError> {
         if !path.is_absolute() {
-            return Err(OpError::Refused(format!("{} is not absolute", path.display())));
+            return Err(OpError::Refused(format!(
+                "{} is not absolute",
+                path.display()
+            )));
         }
         if path
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
         {
-            return Err(OpError::Refused(format!("{} contains . or ..", path.display())));
+            return Err(OpError::Refused(format!(
+                "{} contains . or ..",
+                path.display()
+            )));
         }
         if self.0.iter().any(|r| path.starts_with(r)) {
             Ok(())
@@ -97,7 +105,9 @@ pub fn check_sysctl(key: &str, value: &str) -> Result<(), OpError> {
 /// `vopnsense-<kind>-<suffix>`; `kind` is `apt` or `fallback`.
 pub fn transient_unit(kind: &str, suffix: &str) -> Result<String, OpError> {
     if !matches!(kind, "apt" | "fallback") || !re_match(&TRANSIENT_SUFFIX_RE, suffix) {
-        return Err(OpError::Invalid(format!("invalid transient unit vopnsense-{kind}-{suffix}")));
+        return Err(OpError::Invalid(format!(
+            "invalid transient unit vopnsense-{kind}-{suffix}"
+        )));
     }
     Ok(format!("vopnsense-{kind}-{suffix}"))
 }
@@ -132,7 +142,9 @@ pub fn check_fallback_iface(iface: &str) -> Result<(), OpError> {
     if re_match(&FALLBACK_IFACE_RE, iface) {
         Ok(())
     } else {
-        Err(OpError::Invalid(format!("fallback interface {iface:?} is not allowed")))
+        Err(OpError::Invalid(format!(
+            "fallback interface {iface:?} is not allowed"
+        )))
     }
 }
 
@@ -147,7 +159,9 @@ pub fn check_fallback_networkd_name(name: &str) -> Result<(), OpError> {
     if re_match(&FALLBACK_NETWORKD_RE, name) {
         Ok(())
     } else {
-        Err(OpError::Invalid(format!("fallback networkd file {name:?} is not allowed")))
+        Err(OpError::Invalid(format!(
+            "fallback networkd file {name:?} is not allowed"
+        )))
     }
 }
 
@@ -156,10 +170,14 @@ pub fn check_fallback_networkd_name(name: &str) -> Result<(), OpError> {
 /// drop-in of one of the two bridge files.
 pub fn check_fallback_networkd_rel(rel: &str) -> Result<(), OpError> {
     if let Some((dir, name)) = rel.split_once('/') {
-        if crate::render::is_vopnsense_dropin_dir(dir) && name == crate::render::FALLBACK_DROPIN_NAME {
+        if crate::render::is_vopnsense_dropin_dir(dir)
+            && name == crate::render::FALLBACK_DROPIN_NAME
+        {
             return Ok(());
         }
-        return Err(OpError::Invalid(format!("fallback networkd file {rel:?} is not allowed")));
+        return Err(OpError::Invalid(format!(
+            "fallback networkd file {rel:?} is not allowed"
+        )));
     }
     check_fallback_networkd_name(rel)
 }
@@ -209,7 +227,8 @@ pub const DNSMASQ_ALLOWED_OPTIONS: [&str; 34] = [
 /// Upstream resolver lists `resolv-file=` may name: systemd-resolved's
 /// upstream list (DHCP/static WAN) and the list pppd writes with
 /// `usepeerdns` (PPPoE WAN). Both contain only `nameserver` lines.
-pub const DNSMASQ_RESOLV_FILES: [&str; 2] = ["/run/systemd/resolve/resolv.conf", "/etc/ppp/resolv.conf"];
+pub const DNSMASQ_RESOLV_FILES: [&str; 2] =
+    ["/run/systemd/resolve/resolv.conf", "/etc/ppp/resolv.conf"];
 
 /// Validates a dnsmasq configuration text line by line against
 /// [`DNSMASQ_ALLOWED_OPTIONS`] (plus `resolv-file=` with one of
@@ -222,9 +241,14 @@ pub fn check_dnsmasq_conf(text: &str) -> Result<String, OpError> {
             continue;
         }
         if line.chars().any(char::is_control) {
-            return Err(OpError::Invalid(format!("dnsmasq.conf line {}: control characters", n + 1)));
+            return Err(OpError::Invalid(format!(
+                "dnsmasq.conf line {}: control characters",
+                n + 1
+            )));
         }
-        let (key, value) = line.split_once('=').map_or((line, ""), |(k, v)| (k.trim(), v.trim()));
+        let (key, value) = line
+            .split_once('=')
+            .map_or((line, ""), |(k, v)| (k.trim(), v.trim()));
         if key == "resolv-file" {
             if !DNSMASQ_RESOLV_FILES.contains(&value) {
                 return Err(OpError::Invalid(format!(
@@ -270,14 +294,20 @@ const FORBIDDEN_PROGRAMS: [&str; 2] = ["do-release-upgrade", "sh"];
 pub fn check_argv(program: &str, args: &[String], allow: &[&str]) -> Result<(), OpError> {
     let base = program.rsplit('/').next().unwrap_or(program);
     if FORBIDDEN_PROGRAMS.contains(&base) || !program.starts_with('/') {
-        return Err(OpError::Refused(format!("program {program} is not allowed")));
+        return Err(OpError::Refused(format!(
+            "program {program} is not allowed"
+        )));
     }
     for a in args {
         if a.contains("do-release-upgrade") {
-            return Err(OpError::Refused("release upgrades are never performed".into()));
+            return Err(OpError::Refused(
+                "release upgrades are never performed".into(),
+            ));
         }
         if FORBIDDEN_ARGS.contains(&a.as_str()) && !allow.contains(&a.as_str()) {
-            return Err(OpError::Refused(format!("argument {a:?} is not allowed here")));
+            return Err(OpError::Refused(format!(
+                "argument {a:?} is not allowed here"
+            )));
         }
     }
     Ok(())
@@ -289,10 +319,19 @@ mod tests {
 
     #[test]
     fn write_roots() {
-        let r = WriteRoots::new([PathBuf::from("/etc/systemd/network"), PathBuf::from("/var/lib/vopnsense")]);
-        assert!(r.check(Path::new("/etc/systemd/network/90-vopnsense-x.network")).is_ok());
+        let r = WriteRoots::new([
+            PathBuf::from("/etc/systemd/network"),
+            PathBuf::from("/var/lib/vopnsense"),
+        ]);
+        assert!(
+            r.check(Path::new("/etc/systemd/network/90-vopnsense-x.network"))
+                .is_ok()
+        );
         assert!(r.check(Path::new("/var/lib/vopnsense")).is_ok());
-        assert!(r.check(Path::new("/etc/systemd/network/../../shadow")).is_err());
+        assert!(
+            r.check(Path::new("/etc/systemd/network/../../shadow"))
+                .is_err()
+        );
         assert!(r.check(Path::new("/etc/systemd/networkd")).is_err());
         assert!(r.check(Path::new("relative")).is_err());
         assert!(r.check(Path::new("/etc/passwd")).is_err());
@@ -306,7 +345,10 @@ mod tests {
         assert!(check_service_unit("vopnsensed").is_ok());
         assert!(check_service_unit("vopnsense-privileged.socket").is_ok());
         assert!(check_service_unit("ssh.service").is_err());
-        assert_eq!(transient_unit("apt", "abc-1").ok().as_deref(), Some("vopnsense-apt-abc-1"));
+        assert_eq!(
+            transient_unit("apt", "abc-1").ok().as_deref(),
+            Some("vopnsense-apt-abc-1")
+        );
         assert!(transient_unit("apt", "../x").is_err());
         assert!(transient_unit("other", "x").is_err());
         assert_eq!(unit_suffix_from_request("Req_42-ab"), "req42-ab");
@@ -325,9 +367,15 @@ mod tests {
         assert!(check_fallback_iface("eth0").is_err());
         assert!(check_fallback_networkd_name("90-vopnsense-fallback-br-lan.20.network").is_ok());
         assert!(check_fallback_networkd_name("90-vopnsense-fallback-x.link").is_err());
-        assert!(check_fallback_networkd_rel("90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf").is_ok());
+        assert!(
+            check_fallback_networkd_rel("90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf")
+                .is_ok()
+        );
         assert!(check_fallback_networkd_rel("90-vopnsense-br-wan.network.d/other.conf").is_err());
-        assert!(check_fallback_networkd_rel("10-netplan-x.network.d/50-vopnsense-fallback.conf").is_err());
+        assert!(
+            check_fallback_networkd_rel("10-netplan-x.network.d/50-vopnsense-fallback.conf")
+                .is_err()
+        );
         assert!(check_fallback_networkd_rel("90-vopnsense-fallback-br-lan.20.netdev").is_ok());
         assert!(is_fallback_vlan("br-lan.20"));
         assert!(!is_fallback_vlan("br-lan"));
@@ -337,7 +385,9 @@ mod tests {
 
     #[test]
     fn dnsmasq_conf() {
-        let ok = check_dnsmasq_conf("# c\ninterface=br-lan\n\nbind-interfaces\ndhcp-range=10.0.0.10,10.0.0.200,12h\n");
+        let ok = check_dnsmasq_conf(
+            "# c\ninterface=br-lan\n\nbind-interfaces\ndhcp-range=10.0.0.10,10.0.0.200,12h\n",
+        );
         assert_eq!(
             ok.ok().as_deref(),
             Some("interface=br-lan\nbind-interfaces\ndhcp-range=10.0.0.10,10.0.0.200,12h\n")

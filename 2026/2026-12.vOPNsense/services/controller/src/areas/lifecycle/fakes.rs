@@ -6,8 +6,8 @@
 //! integration tests. Nothing here touches the host.
 
 use super::ports::{
-    ConsolePort, GateSummary, HostPort, InstallerPort, LifecyclePorts, PrereqSummary,
-    PreparedImage, Provisioner, Reporter, BootstrapRequest,
+    BootstrapRequest, ConsolePort, GateSummary, HostPort, InstallerPort, LifecyclePorts,
+    PreparedImage, PrereqSummary, Provisioner, Reporter,
 };
 use crate::app::AppState;
 use crate::guest::{GuestLink, OpnApiLink};
@@ -238,7 +238,9 @@ impl FakeHost {
             candidate: Some("1.0".into()),
             satisfied: false,
         });
-        s.prereq.blocking.push(format!("{package} is not installed"));
+        s.prereq
+            .blocking
+            .push(format!("{package} is not installed"));
         s.prereq.install_plan = Some(PrivOp::InstallPackages {
             names: vec![package.into()],
         });
@@ -397,7 +399,12 @@ impl FakeProvisioner {
 
 #[async_trait]
 impl Provisioner for FakeProvisioner {
-    async fn prepare_image(&self, root: &Path, _cfg: &DesiredConfig, report: Reporter) -> Result<PreparedImage, String> {
+    async fn prepare_image(
+        &self,
+        root: &Path,
+        _cfg: &DesiredConfig,
+        report: Reporter,
+    ) -> Result<PreparedImage, String> {
         self.enter("prepare_image")?;
         report("image verified".into());
         Ok(PreparedImage {
@@ -417,13 +424,25 @@ impl Provisioner for FakeProvisioner {
         self.enter("prepare_disks")
     }
 
-    async fn bootstrap(&self, _req: &BootstrapRequest, link: &GuestLink, _opn: &OpnApiLink, report: Reporter) -> Result<(), String> {
+    async fn bootstrap(
+        &self,
+        _req: &BootstrapRequest,
+        link: &GuestLink,
+        _opn: &OpnApiLink,
+        report: Reporter,
+    ) -> Result<(), String> {
         self.enter("bootstrap")?;
         report("first boot done".into());
         self.connect(link).map(|_| ())
     }
 
-    async fn reconnect(&self, _root: &Path, _cfg: &DesiredConfig, link: &GuestLink, _opn: &OpnApiLink) -> Result<bool, String> {
+    async fn reconnect(
+        &self,
+        _root: &Path,
+        _cfg: &DesiredConfig,
+        link: &GuestLink,
+        _opn: &OpnApiLink,
+    ) -> Result<bool, String> {
         self.enter("reconnect")?;
         self.connect(link)
     }
@@ -508,13 +527,19 @@ async fn g_alias(
     axum::Json(serde_json::json!({})).into_response()
 }
 
-async fn g_kill(State((st, _)): State<GuestShared>, axum::Json(k): axum::Json<PfKillStates>) -> Response {
+async fn g_kill(
+    State((st, _)): State<GuestShared>,
+    axum::Json(k): axum::Json<PfKillStates>,
+) -> Response {
     let killed = u64::try_from(k.addrs.len()).unwrap_or(0);
     st.lock().killed.push(k);
     axum::Json(PfKillStatesResult { killed }).into_response()
 }
 
-async fn g_import(State((st, _)): State<GuestShared>, axum::Json(l): axum::Json<Leases>) -> Response {
+async fn g_import(
+    State((st, _)): State<GuestShared>,
+    axum::Json(l): axum::Json<Leases>,
+) -> Response {
     st.lock().imported.push(l);
     axum::Json(serde_json::json!({})).into_response()
 }
@@ -523,7 +548,10 @@ async fn g_leases(State((st, _)): State<GuestShared>) -> Response {
     axum::Json(st.lock().leases.clone()).into_response()
 }
 
-async fn g_admission(State((st, _)): State<GuestShared>, axum::Json(a): axum::Json<CacheAdmission>) -> Response {
+async fn g_admission(
+    State((st, _)): State<GuestShared>,
+    axum::Json(a): axum::Json<CacheAdmission>,
+) -> Response {
     st.lock().admission.push(a);
     axum::Json(CacheAdmissionStatus {
         state: a.state,
@@ -755,7 +783,12 @@ impl Harness {
     }
 
     /// `method /api/v1<path>` as the admin operator over the socket.
-    pub async fn call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+    pub async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
         let mut b = axum::http::Request::builder()
@@ -764,7 +797,9 @@ impl Harness {
         if body.is_some() {
             b = b.header("content-type", "application/json");
         }
-        let Ok(mut req) = b.body(axum::body::Body::from(body.map(|v| v.to_string()).unwrap_or_default())) else {
+        let Ok(mut req) = b.body(axum::body::Body::from(
+            body.map(|v| v.to_string()).unwrap_or_default(),
+        )) else {
             return (0, serde_json::Value::Null);
         };
         req.extensions_mut().insert(crate::auth::ConnInfo::Uds {
@@ -780,11 +815,17 @@ impl Harness {
             .await
             .map(|b| b.to_bytes())
             .unwrap_or_default();
-        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
     }
 
     /// Creates and plans a draft of `cfg`; returns its id and plan hash.
-    pub async fn planned_draft(&self, cfg: DesiredConfig) -> Result<(vop_domain::ids::RevisionId, String), String> {
+    pub async fn planned_draft(
+        &self,
+        cfg: DesiredConfig,
+    ) -> Result<(vop_domain::ids::RevisionId, String), String> {
         let ctx = self.ctx();
         let d = ctx
             .config_txn
@@ -801,7 +842,10 @@ impl Harness {
     }
 
     /// Waits for operation `id` (given as the JSON of `OperationAccepted`).
-    pub async fn wait_op(&self, accepted: &serde_json::Value) -> Option<vop_domain::operation::Operation> {
+    pub async fn wait_op(
+        &self,
+        accepted: &serde_json::Value,
+    ) -> Option<vop_domain::operation::Operation> {
         let id: vop_domain::ids::OperationId =
             serde_json::from_value(accepted.get("operation_id")?.clone()).ok()?;
         tokio::time::timeout(std::time::Duration::from_secs(60), self.ctx().ops.wait(id))
@@ -866,7 +910,11 @@ impl Harness {
     /// Activates `cfg` through `POST /setup/activate` (runtime root under
     /// `root`, every approval of the flow granted) and waits for the
     /// operation.
-    pub async fn activate(&self, root: &Path, cfg: DesiredConfig) -> Result<vop_domain::operation::Operation, String> {
+    pub async fn activate(
+        &self,
+        root: &Path,
+        cfg: DesiredConfig,
+    ) -> Result<vop_domain::operation::Operation, String> {
         if self.ctx().runtime_root().is_none() {
             self.runtime_root(root)?;
         }
@@ -881,7 +929,9 @@ impl Harness {
         if status != 202 {
             return Err(format!("activate: {status} {body}"));
         }
-        self.wait_op(&body).await.ok_or_else(|| "activation did not finish".to_owned())
+        self.wait_op(&body)
+            .await
+            .ok_or_else(|| "activation did not finish".to_owned())
     }
 
     /// Decides every pending approval (`approve` or `deny`) through the
@@ -889,12 +939,18 @@ impl Harness {
     pub async fn decide_pending(&self, approve: bool) -> usize {
         let (_, body) = self.call("GET", "/approvals", None).await;
         let mut n = 0;
-        let items = body.get("approvals").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        let items = body
+            .get("approvals")
+            .and_then(|a| a.as_array())
+            .cloned()
+            .unwrap_or_default();
         for a in items {
             if !a.get("decision").is_none_or(serde_json::Value::is_null) {
                 continue;
             }
-            let Some(id) = a.get("id").and_then(|v| v.as_str()) else { continue };
+            let Some(id) = a.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
             let verb = if approve { "approve" } else { "deny" };
             let (s, _) = self
                 .call(
@@ -924,7 +980,12 @@ mod tests {
         let c = link.client().expect("client");
         assert!(c.health().await.expect("health").pf_enabled);
         g.set_service(GuestServiceName::Squid, false);
-        assert!(!c.health().await.expect("health").is_running(GuestServiceName::Squid));
+        assert!(
+            !c.health()
+                .await
+                .expect("health")
+                .is_running(GuestServiceName::Squid)
+        );
         g.set_health(None);
         assert!(c.health().await.is_err());
         assert!(g.health_calls() >= 3);
@@ -955,7 +1016,10 @@ mod tests {
         assert!(h.prerequisites().await.blocks());
         h.satisfy_packages();
         assert!(!h.prerequisites().await.blocks());
-        h.queue_exclusivity(vec![exclusivity_with(vec![foreign_vm("win")]), exclusivity_inaccessible()]);
+        h.queue_exclusivity(vec![
+            exclusivity_with(vec![foreign_vm("win")]),
+            exclusivity_inaccessible(),
+        ]);
         assert_eq!(h.exclusivity(None).await.conflicts.len(), 1);
         assert!(!h.exclusivity(None).await.verified);
         assert!(!h.exclusivity(None).await.verified, "last report repeats");
@@ -967,15 +1031,19 @@ mod tests {
         assert!(h.mgmt_discovery().await.routes.is_empty());
         let c = FakeConsole::default();
         assert!(c.tail(5).await.is_err());
-        c.lines.lock().extend(["a".to_owned(), "b".to_owned(), "c".to_owned()]);
+        c.lines
+            .lock()
+            .extend(["a".to_owned(), "b".to_owned(), "c".to_owned()]);
         let t = c.tail(2).await.expect("tail");
         assert!(t.truncated);
         assert_eq!(t.lines, vec!["b", "c"]);
         let i = FakeInstaller::default();
-        i.install_service(Path::new("/srv/x")).await.expect("install");
+        i.install_service(Path::new("/srv/x"))
+            .await
+            .expect("install");
         i.deny.store(true, Ordering::SeqCst);
         assert!(i.install_service(Path::new("/srv/x")).await.is_err());
-                assert!(forwarding(true, true).fallback_loaded);
+        assert!(forwarding(true, true).fallback_loaded);
         assert!(fallback_passed().passed());
     }
 }

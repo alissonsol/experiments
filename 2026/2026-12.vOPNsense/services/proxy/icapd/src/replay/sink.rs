@@ -44,7 +44,10 @@ impl MemorySink {
 
 impl FrameSink for MemorySink {
     fn send(&self, frame: &[u8]) -> io::Result<()> {
-        self.frames.lock().map_err(|_| io::Error::other("poisoned"))?.push(frame.to_vec());
+        self.frames
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?
+            .push(frame.to_vec());
         Ok(())
     }
 }
@@ -86,13 +89,21 @@ impl PcapSink {
         out.write_all(&SNAPLEN.to_le_bytes())?;
         out.write_all(&LINKTYPE_ETHERNET.to_le_bytes())?;
         out.flush()?;
-        Ok(PcapSink { state: Mutex::new(PcapState { out, ts_us: start_us }) })
+        Ok(PcapSink {
+            state: Mutex::new(PcapState {
+                out,
+                ts_us: start_us,
+            }),
+        })
     }
 }
 
 impl FrameSink for PcapSink {
     fn send(&self, frame: &[u8]) -> io::Result<()> {
-        let mut st = self.state.lock().map_err(|_| io::Error::other("poisoned"))?;
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?;
         let len = u32::try_from(frame.len()).map_err(|_| io::Error::other("frame too large"))?;
         let secs = u32::try_from(st.ts_us / 1_000_000).unwrap_or(u32::MAX);
         let usecs = (st.ts_us % 1_000_000) as u32;
@@ -121,7 +132,9 @@ pub enum PcapError {
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at + 4).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes)
+    b.get(at..at + 4)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
 }
 
 /// Parses a pcap file written by [`PcapSink`] into frames.
@@ -165,11 +178,17 @@ mod tests {
         s.send(&[0xaa; 60]).unwrap();
         s.send(&[0xbb; 70]).unwrap();
         let bytes = std::fs::read(&p).unwrap();
-        assert_eq!(read_pcap(&bytes).unwrap(), vec![vec![0xaa; 60], vec![0xbb; 70]]);
+        assert_eq!(
+            read_pcap(&bytes).unwrap(),
+            vec![vec![0xaa; 60], vec![0xbb; 70]]
+        );
         // Second record's timestamp rolled over to the next second.
         assert_eq!(u32_at(&bytes, 24 + 16 + 60), Some(2));
         assert_eq!(read_pcap(&bytes[..10]), Err(PcapError::Header));
-        assert_eq!(read_pcap(&bytes[..bytes.len() - 1]), Err(PcapError::Truncated));
+        assert_eq!(
+            read_pcap(&bytes[..bytes.len() - 1]),
+            Err(PcapError::Truncated)
+        );
         let mut other = bytes.clone();
         other[20] = 101;
         assert_eq!(read_pcap(&other), Err(PcapError::LinkType(101)));

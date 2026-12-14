@@ -32,12 +32,17 @@ pub struct Hooks {
 pub fn install(ctx: &AppState) {
     ctx.areas
         .config_security
-        .set_lifecycle_hooks(Arc::new(Hooks { ctx: Arc::downgrade(ctx) }));
+        .set_lifecycle_hooks(Arc::new(Hooks {
+            ctx: Arc::downgrade(ctx),
+        }));
 }
 
 /// Identity key of the role NICs of `cfg`.
 pub fn nic_key(cfg: &DesiredConfig) -> Option<(String, String)> {
-    Some((cfg.interfaces.wan.as_ref()?.stable_id(), cfg.interfaces.lan.as_ref()?.stable_id()))
+    Some((
+        cfg.interfaces.wan.as_ref()?.stable_id(),
+        cfg.interfaces.lan.as_ref()?.stable_id(),
+    ))
 }
 
 #[async_trait]
@@ -61,7 +66,9 @@ impl LifecycleHooks for Hooks {
         let id = vm::identity(&ctx).ok_or("the VM is not defined")?;
         let root = ctx.runtime_root().ok_or("no runtime root")?;
         let wan = support::current_config(&ctx).and_then(|c| c.wan.mac);
-        vm::define_domain(&ctx, root.path(), id, resources, wan).await.map(|_| ())
+        vm::define_domain(&ctx, root.path(), id, resources, wan)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -79,12 +86,18 @@ mod tests {
         let ctx = app.ctx.clone();
         let _f = fakes::install(&ctx).await.expect("fakes");
         install(&ctx);
-        let h = Hooks { ctx: Arc::downgrade(&ctx) };
+        let h = Hooks {
+            ctx: Arc::downgrade(&ctx),
+        };
         let cfg = crate::testkit::valid_config();
         // Nothing resolved or defined yet.
         assert!(h.host_nics(&cfg).is_none());
         assert!(h.guest_macs().is_none());
-        assert!(h.define_vm(&crate::testkit::operator(), &cfg.resources).await.is_err());
+        assert!(
+            h.define_vm(&crate::testkit::operator(), &cfg.resources)
+                .await
+                .is_err()
+        );
         let nics = support::host_nics(&ctx, &cfg).await.expect("nics");
         assert_eq!(h.host_nics(&cfg), Some(nics));
         let mut other = cfg.clone();
@@ -104,17 +117,35 @@ mod tests {
             .expect("store");
         let (wan, lan) = h.guest_macs().expect("macs");
         assert_ne!(wan, lan);
-        assert!(h.define_vm(&crate::testkit::operator(), &cfg.resources).await.is_err(), "no runtime root");
-        let probe = Arc::new(vop_storage::fsprobe::FakeFsProbe::ext4(dir.path(), u64::MAX / 4));
+        assert!(
+            h.define_vm(&crate::testkit::operator(), &cfg.resources)
+                .await
+                .is_err(),
+            "no runtime root"
+        );
+        let probe = Arc::new(vop_storage::fsprobe::FakeFsProbe::ext4(
+            dir.path(),
+            u64::MAX / 4,
+        ));
         let policy = vop_storage::RootPolicy::new(None, None, 0);
-        let root = vop_storage::RuntimeRoot::initialize_new_with(dir.path().join("root"), probe, policy).expect("root");
+        let root =
+            vop_storage::RuntimeRoot::initialize_new_with(dir.path().join("root"), probe, policy)
+                .expect("root");
         ctx.set_runtime_root(root);
-        h.define_vm(&crate::testkit::operator(), &cfg.resources).await.expect("define");
-        h.define_vm(&crate::testkit::operator(), &cfg.resources).await.expect("update in place");
+        h.define_vm(&crate::testkit::operator(), &cfg.resources)
+            .await
+            .expect("define");
+        h.define_vm(&crate::testkit::operator(), &cfg.resources)
+            .await
+            .expect("update in place");
         drop(ctx);
         drop(app);
         assert!(h.guest_macs().is_none(), "controller gone");
         assert!(h.host_nics(&cfg).is_none());
-        assert!(h.define_vm(&crate::testkit::operator(), &cfg.resources).await.is_err());
+        assert!(
+            h.define_vm(&crate::testkit::operator(), &cfg.resources)
+                .await
+                .is_err()
+        );
     }
 }

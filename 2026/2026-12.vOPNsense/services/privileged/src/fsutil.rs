@@ -59,7 +59,10 @@ pub fn read_no_follow(path: &Path, max_len: u64) -> io::Result<Vec<u8>> {
         .open(path)?;
     let meta = f.metadata()?;
     if !meta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
     }
     if meta.len() > max_len {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
@@ -128,7 +131,11 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<(String, PathBuf, EntryKind)>> {
         } else {
             EntryKind::Other
         };
-        out.push((entry.file_name().to_string_lossy().into_owned(), entry.path(), kind));
+        out.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+            kind,
+        ));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
@@ -168,7 +175,10 @@ mod tests {
         atomic_write(&p, b"one", 0o600).expect("write");
         atomic_write(&p, b"two", 0o640).expect("rewrite");
         assert_eq!(read_text_no_follow(&p, 10).expect("read"), "two");
-        assert_eq!(fs::metadata(&p).expect("meta").permissions().mode() & 0o777, 0o640);
+        assert_eq!(
+            fs::metadata(&p).expect("meta").permissions().mode() & 0o777,
+            0o640
+        );
         assert!(read_no_follow(&p, 2).is_err());
         // a symlink at the target is replaced, not followed
         let victim = d.path().join("victim");
@@ -192,20 +202,40 @@ mod tests {
         let sub = d.path().join("a/b");
         ensure_real_dir(&sub, 0o700).expect("mkdir");
         ensure_real_dir(&sub, 0o700).expect("idempotent");
-        assert_eq!(fs::metadata(&sub).expect("m").permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(&sub).expect("m").permissions().mode() & 0o777,
+            0o700
+        );
         fs::write(d.path().join("file"), "x").expect("f");
         assert!(ensure_real_dir(&d.path().join("file"), 0o700).is_err());
         symlink(&sub, d.path().join("ln")).expect("ln");
         assert!(ensure_real_dir(&d.path().join("ln"), 0o700).is_err());
         let l = list_dir(d.path()).expect("list");
         let kinds: Vec<_> = l.iter().map(|(n, _, k)| (n.as_str(), *k)).collect();
-        assert_eq!(kinds, vec![("a", EntryKind::Dir), ("file", EntryKind::File), ("ln", EntryKind::Symlink)]);
-        assert!(list_dir(&d.path().join("none")).expect("missing").is_empty());
+        assert_eq!(
+            kinds,
+            vec![
+                ("a", EntryKind::Dir),
+                ("file", EntryKind::File),
+                ("ln", EntryKind::Symlink)
+            ]
+        );
+        assert!(
+            list_dir(&d.path().join("none"))
+                .expect("missing")
+                .is_empty()
+        );
         assert!(list_dir(&d.path().join("file")).is_err());
         assert!(remove_file_if_exists(&d.path().join("ln")).expect("rm"));
         assert!(!remove_file_if_exists(&d.path().join("ln")).expect("rm2"));
         assert!(exists_no_follow(&d.path().join("file")));
-        assert_eq!(under_sysroot(Path::new("/r"), Path::new("/etc/x")), PathBuf::from("/r/etc/x"));
-        assert_eq!(under_sysroot(Path::new("/r"), Path::new("x")), PathBuf::from("/r/x"));
+        assert_eq!(
+            under_sysroot(Path::new("/r"), Path::new("/etc/x")),
+            PathBuf::from("/r/etc/x")
+        );
+        assert_eq!(
+            under_sysroot(Path::new("/r"), Path::new("x")),
+            PathBuf::from("/r/x")
+        );
     }
 }

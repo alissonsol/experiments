@@ -63,7 +63,12 @@ pub struct HoldCfg {
 
 impl Default for HoldCfg {
     fn default() -> Self {
-        HoldCfg { window: 256 * 1024, flow_close_deadline_ms: 2000, request_verdict_wait_ms: 50, http_end_grace_ms: 250 }
+        HoldCfg {
+            window: 256 * 1024,
+            flow_close_deadline_ms: 2000,
+            request_verdict_wait_ms: 50,
+            http_end_grace_ms: 250,
+        }
     }
 }
 
@@ -173,7 +178,11 @@ pub struct ReplayCfg {
 
 impl Default for ReplayCfg {
     fn default() -> Self {
-        ReplayCfg { device: "tap0".into(), pcap: None, home_net: Vec::new() }
+        ReplayCfg {
+            device: "tap0".into(),
+            pcap: None,
+            home_net: Vec::new(),
+        }
     }
 }
 
@@ -202,7 +211,10 @@ pub struct TelemetryCfg {
 
 impl Default for TelemetryCfg {
     fn default() -> Self {
-        TelemetryCfg { max_bytes: 16 * 1024 * 1024, keep: 5 }
+        TelemetryCfg {
+            max_bytes: 16 * 1024 * 1024,
+            keep: 5,
+        }
     }
 }
 
@@ -218,7 +230,10 @@ pub struct SquidCfg {
 
 impl Default for SquidCfg {
     fn default() -> Self {
-        SquidCfg { purge_addr: SocketAddr::from(([127, 0, 0, 1], 3128)), explicit_port: 3128 }
+        SquidCfg {
+            purge_addr: SocketAddr::from(([127, 0, 0, 1], 3128)),
+            explicit_port: 3128,
+        }
     }
 }
 
@@ -232,7 +247,9 @@ pub struct ProbeCfg {
 
 impl Default for ProbeCfg {
     fn default() -> Self {
-        ProbeCfg { host: DEFAULT_PROBE_HOST.into() }
+        ProbeCfg {
+            host: DEFAULT_PROBE_HOST.into(),
+        }
     }
 }
 
@@ -301,7 +318,10 @@ impl IcapdConfig {
 
     /// Loads `path`.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read { path: path.to_owned(), source })?;
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
         Self::parse(&text)
     }
 
@@ -314,7 +334,10 @@ impl IcapdConfig {
         if self.max_connections == 0 {
             return v("max_connections must be > 0");
         }
-        if self.limits.effective_av_limit == 0 || self.limits.max_icap_head < 1024 || self.limits.max_encapsulated_headers < 1024 {
+        if self.limits.effective_av_limit == 0
+            || self.limits.max_icap_head < 1024
+            || self.limits.max_encapsulated_headers < 1024
+        {
             return v("limits too small");
         }
         if self.limits.effective_av_limit > self.clamav.effective().0 {
@@ -323,7 +346,12 @@ impl IcapdConfig {
         if self.hold.flow_close_deadline_ms == 0 || self.hold.flow_close_deadline_ms > 60_000 {
             return v("flow_close_deadline_ms must be 1..=60000");
         }
-        if self.istag_prefix.is_empty() || !self.istag_prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        if self.istag_prefix.is_empty()
+            || !self
+                .istag_prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             return v("istag_prefix must be alphanumeric");
         }
         if self.istag_prefix.len() > MAX_ISTAG_PREFIX {
@@ -336,17 +364,33 @@ impl IcapdConfig {
             let Ok(n) = net.trim().parse::<ipnet::IpNet>() else {
                 return v("replay.home_net entries must be CIDRs");
             };
-            if PLACEHOLDER_NETS.iter().filter_map(|p| p.parse::<ipnet::IpNet>().ok()).any(|p| nets_overlap(&n, &p)) {
-                return v("replay.home_net overlaps the synthetic placeholder ranges (198.18.0.0/15, 2001:db8:7670::/48)");
+            if PLACEHOLDER_NETS
+                .iter()
+                .filter_map(|p| p.parse::<ipnet::IpNet>().ok())
+                .any(|p| nets_overlap(&n, &p))
+            {
+                return v(
+                    "replay.home_net overlaps the synthetic placeholder ranges (198.18.0.0/15, 2001:db8:7670::/48)",
+                );
             }
         }
         if self.replay.device.is_empty()
             || self.replay.device.len() > 15
-            || !self.replay.device.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !self
+                .replay
+                .device
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric())
         {
             return v("replay.device must be an interface name");
         }
-        if self.probe.host.is_empty() || !self.probe.host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+        if self.probe.host.is_empty()
+            || !self
+                .probe
+                .host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
             return v("probe.host invalid");
         }
         if self.telemetry.max_bytes < 4096 {
@@ -360,7 +404,9 @@ impl IcapdConfig {
     /// (logged at startup and by `check-config`).
     pub fn warnings(&self) -> Vec<String> {
         let mut w = Vec::new();
-        if self.hold.http_end_grace_ms == 0 && self.hold.flow_close_deadline_ms < STOCK_TCP_CLOSED_TIMEOUT_S * 1000 {
+        if self.hold.http_end_grace_ms == 0
+            && self.hold.flow_close_deadline_ms < STOCK_TCP_CLOSED_TIMEOUT_S * 1000
+        {
             w.push(format!(
                 "hold.http_end_grace_ms = 0 makes the eve `flow` record the only end-of-inspection marker, but \
                  hold.flow_close_deadline_ms = {} is below the stock flow-timeouts.tcp.closed ({} s): the payload \
@@ -381,7 +427,8 @@ impl IcapdConfig {
     pub fn server_limits(&self) -> ServerLimits {
         ServerLimits {
             max_head: usize::try_from(self.limits.max_icap_head).unwrap_or(usize::MAX),
-            max_encap_headers: usize::try_from(self.limits.max_encapsulated_headers).unwrap_or(usize::MAX),
+            max_encap_headers: usize::try_from(self.limits.max_encapsulated_headers)
+                .unwrap_or(usize::MAX),
             read_timeout: Duration::from_millis(self.limits.read_timeout_ms),
             idle_timeout: Duration::from_millis(self.limits.idle_timeout_ms),
             max_connections: self.max_connections as usize,
@@ -406,11 +453,26 @@ mod tests {
         assert_eq!(p.eve_socket, Path::new(names::PAYLOAD_EVE_SOCKET));
         assert_eq!(p.probe_arm, Path::new(names::PROBE_ARM_STATE_PATH));
         // Files the controller delivers through guestd's POST /v1/files.
-        assert_eq!(GuestFileTarget::from_path(&p.drop_policy.to_string_lossy()), Some(GuestFileTarget::IcapdDropPolicy));
-        assert_eq!(GuestFileTarget::from_path(&p.versions.to_string_lossy()), Some(GuestFileTarget::VerdictVersions));
-        assert_eq!(GuestFileTarget::from_path(&p.probe_key.to_string_lossy()), Some(GuestFileTarget::ProbeKey));
-        assert_eq!(GuestFileTarget::from_path(&p.ca_fingerprint.to_string_lossy()), Some(GuestFileTarget::CaFingerprint));
-        assert_eq!(GuestFileTarget::from_path(DEFAULT_CONFIG_PATH), Some(GuestFileTarget::IcapdConfig));
+        assert_eq!(
+            GuestFileTarget::from_path(&p.drop_policy.to_string_lossy()),
+            Some(GuestFileTarget::IcapdDropPolicy)
+        );
+        assert_eq!(
+            GuestFileTarget::from_path(&p.versions.to_string_lossy()),
+            Some(GuestFileTarget::VerdictVersions)
+        );
+        assert_eq!(
+            GuestFileTarget::from_path(&p.probe_key.to_string_lossy()),
+            Some(GuestFileTarget::ProbeKey)
+        );
+        assert_eq!(
+            GuestFileTarget::from_path(&p.ca_fingerprint.to_string_lossy()),
+            Some(GuestFileTarget::CaFingerprint)
+        );
+        assert_eq!(
+            GuestFileTarget::from_path(DEFAULT_CONFIG_PATH),
+            Some(GuestFileTarget::IcapdConfig)
+        );
     }
 
     #[test]
@@ -425,8 +487,14 @@ mod tests {
         assert_eq!(ex.limits.effective_av_limit, 128 * 1024 * 1024);
         assert_eq!(ex.clamav.effective(), Bytes::from_mib(128));
         assert_eq!(ex.clamav.max_recursion, 16);
-        assert_eq!(d.paths.control_socket, PathBuf::from("/var/run/vopnsense/icapd-control.sock"));
-        assert_eq!(d.paths.probe_arm, PathBuf::from("/var/run/vopnsense/probe-arm.json"));
+        assert_eq!(
+            d.paths.control_socket,
+            PathBuf::from("/var/run/vopnsense/icapd-control.sock")
+        );
+        assert_eq!(
+            d.paths.probe_arm,
+            PathBuf::from("/var/run/vopnsense/probe-arm.json")
+        );
         assert_eq!(ex.replay.pcap, None);
         let l = ex.server_limits();
         assert_eq!(l.max_connections, 64);
@@ -435,9 +503,18 @@ mod tests {
 
     #[test]
     fn rejects_bad_values() {
-        assert!(matches!(IcapdConfig::parse("bogus = 1"), Err(ConfigError::Invalid(_))));
-        assert!(matches!(IcapdConfig::parse("[hold]\nwindoww = 1"), Err(ConfigError::Invalid(_))));
-        assert!(matches!(IcapdConfig::parse("listen = "), Err(ConfigError::Syntax(_))));
+        assert!(matches!(
+            IcapdConfig::parse("bogus = 1"),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert!(matches!(
+            IcapdConfig::parse("[hold]\nwindoww = 1"),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert!(matches!(
+            IcapdConfig::parse("listen = "),
+            Err(ConfigError::Syntax(_))
+        ));
         for doc in [
             "listen = \"0.0.0.0:1345\"",
             "max_connections = 0",
@@ -455,10 +532,16 @@ mod tests {
             "[replay]\nhome_net = [\"2001:db8::/32\"]",
             "[replay]\nhome_net = [\"198.19.4.0/24\"]",
         ] {
-            assert!(matches!(IcapdConfig::parse(doc), Err(ConfigError::Validation(_))), "{doc}");
+            assert!(
+                matches!(IcapdConfig::parse(doc), Err(ConfigError::Validation(_))),
+                "{doc}"
+            );
         }
         let dir = tempfile::tempdir().unwrap();
-        assert!(matches!(IcapdConfig::load(&dir.path().join("none.toml")), Err(ConfigError::Read { .. })));
+        assert!(matches!(
+            IcapdConfig::load(&dir.path().join("none.toml")),
+            Err(ConfigError::Read { .. })
+        ));
         let p = dir.path().join("ok.toml");
         std::fs::write(&p, "mode = \"ips\"\n").unwrap();
         assert_eq!(IcapdConfig::load(&p).unwrap().mode, IdsMode::Ips);

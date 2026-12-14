@@ -262,7 +262,10 @@ async fn status_login_url_and_lists_against_the_controller() {
         .expect("lifecycle fakes");
     let (code, out, _) = exec(parse(&["host", "check", "--json"]), &s.env, &sys).await;
     assert_eq!(code, 0);
-    assert!(out.contains("qemu-system-x86") && !out.contains("\"local\":true"), "{out}");
+    assert!(
+        out.contains("qemu-system-x86") && !out.contains("\"local\":true"),
+        "{out}"
+    );
     // Not authorized.
     s.app
         .as_ref()

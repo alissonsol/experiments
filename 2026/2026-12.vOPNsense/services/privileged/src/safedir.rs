@@ -50,9 +50,9 @@ fn components(rel: &Path) -> io::Result<Vec<String>> {
     for c in rel.components() {
         match c {
             Component::Normal(s) => {
-                let s = s
-                    .to_str()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path is not UTF-8"))?;
+                let s = s.to_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "path is not UTF-8")
+                })?;
                 check_component(s)?;
                 out.push(s.to_owned());
             }
@@ -158,20 +158,31 @@ impl DirHandle {
     /// True when the child `name` exists (without following symlinks).
     pub fn exists(&self, name: &str) -> bool {
         check_component(name).is_ok()
-            && nix::sys::stat::fstatat(&self.fd, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW).is_ok()
+            && nix::sys::stat::fstatat(&self.fd, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
+                .is_ok()
     }
 
     /// Atomically writes the child file `name`: a new temp file
     /// (`O_CREAT | O_EXCL | O_NOFOLLOW`) gets `mode`, the optional owner
     /// and the content, is `fsync`ed, then renamed over `name`.
-    pub fn write(&self, name: &str, bytes: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
+    pub fn write(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        mode: u32,
+        owner: Option<(u32, u32)>,
+    ) -> io::Result<()> {
         check_component(name)?;
         let tmp = format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple());
         let result = (|| {
             let fd = openat(
                 &self.fd,
                 tmp.as_str(),
-                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                OFlag::O_WRONLY
+                    | OFlag::O_CREAT
+                    | OFlag::O_EXCL
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC,
                 mode_of(mode),
             )
             .map_err(nix_io)?;
@@ -206,7 +217,10 @@ impl DirHandle {
         let f = File::from(fd);
         let meta = f.metadata()?;
         if !meta.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
         }
         if meta.len() > max_len {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
@@ -223,10 +237,9 @@ impl DirHandle {
     /// resolved without following symlinks).
     pub fn read_path(&self, rel: &Path, max_len: u64) -> io::Result<Vec<u8>> {
         let parent = rel.parent().unwrap_or(Path::new(""));
-        let name = rel
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no UTF-8 file name"))?;
+        let name = rel.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "path has no UTF-8 file name")
+        })?;
         self.open_path(parent, None)?.read(name, max_len)
     }
 }
@@ -261,7 +274,10 @@ pub fn check_private_tree(path: &Path) -> io::Result<()> {
     while let Some(dir) = cur {
         let m = fs::metadata(dir)?;
         if m.uid() != 0 && m.uid() != euid {
-            return Err(insecure(path, &format!("ancestor {} is owned by uid {}", dir.display(), m.uid())));
+            return Err(insecure(
+                path,
+                &format!("ancestor {} is owned by uid {}", dir.display(), m.uid()),
+            ));
         }
         if m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0 {
             return Err(insecure(
@@ -281,7 +297,10 @@ pub fn ensure_private_dir(path: &Path, mode: u32) -> io::Result<()> {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
-                fs::DirBuilder::new().recursive(true).mode(0o755).create(parent)?;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(parent)?;
             }
             fs::DirBuilder::new().mode(mode).create(path)?;
             fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
@@ -309,12 +328,17 @@ mod tests {
         b.write("f", b"hello", 0o640, None).expect("write");
         assert_eq!(b.read("f", 10).expect("read"), b"hello");
         assert!(b.read("f", 2).is_err());
-        assert_eq!(fs::metadata(d.path().join("b/f")).expect("m").mode() & 0o777, 0o640);
+        assert_eq!(
+            fs::metadata(d.path().join("b/f")).expect("m").mode() & 0o777,
+            0o640
+        );
         assert!(b.exists("f"));
         assert!(!b.exists("g"));
         assert!(!b.exists("../b"));
         // nested paths
-        let deep = root.open_path(Path::new("x/y/z"), Some(0o700)).expect("deep");
+        let deep = root
+            .open_path(Path::new("x/y/z"), Some(0o700))
+            .expect("deep");
         deep.write("n", b"1", 0o600, None).expect("w");
         assert_eq!(root.read_path(Path::new("x/y/z/n"), 10).expect("rp"), b"1");
         assert!(root.open_path(Path::new("../x"), None).is_err());
@@ -364,7 +388,8 @@ mod tests {
         let victim = d.path().join("victim");
         fs::write(&victim, "keep").expect("victim");
         symlink(&victim, d.path().join("out")).expect("ln");
-        h.write("out", b"leases", 0o640, Some((uid, gid))).expect("write");
+        h.write("out", b"leases", 0o640, Some((uid, gid)))
+            .expect("write");
         assert_eq!(fs::read_to_string(&victim).expect("v"), "keep");
         let m = fs::symlink_metadata(d.path().join("out")).expect("m");
         assert!(m.is_file());

@@ -33,7 +33,11 @@ pub(super) async fn upgradable(ctx: &OpContext) -> Result<Vec<String>, OpError> 
     Ok(parse_upgradable(&out.stdout_text()))
 }
 
-pub(super) async fn install(ctx: &OpContext, request_id: &str, names: &[String]) -> Result<PrivOutput, OpError> {
+pub(super) async fn install(
+    ctx: &OpContext,
+    request_id: &str,
+    names: &[String],
+) -> Result<PrivOutput, OpError> {
     let unit = transient_unit("apt", &unit_suffix_from_request(request_id))?;
     let mut w = Warnings::default();
     ctx.run_tolerant(commands::apt_update(&format!("{unit}-update")), &[], &mut w)
@@ -42,10 +46,17 @@ pub(super) async fn install(ctx: &OpContext, request_id: &str, names: &[String])
     Ok(done(format!("installed {}{}", names.join(" "), w.suffix())))
 }
 
-pub(super) async fn upgrade(ctx: &OpContext, request_id: &str, mode: AptMode, phased: bool) -> Result<PrivOutput, OpError> {
+pub(super) async fn upgrade(
+    ctx: &OpContext,
+    request_id: &str,
+    mode: AptMode,
+    phased: bool,
+) -> Result<PrivOutput, OpError> {
     let unit = transient_unit("apt", &unit_suffix_from_request(request_id))?;
-    ctx.run(commands::apt_update(&format!("{unit}-update")), &[]).await?;
-    ctx.run(commands::apt_upgrade(&unit, mode, phased), &[]).await?;
+    ctx.run(commands::apt_update(&format!("{unit}-update")), &[])
+        .await?;
+    ctx.run(commands::apt_upgrade(&unit, mode, phased), &[])
+        .await?;
     Ok(done(format!(
         "{} completed (phased updates {})",
         match mode {

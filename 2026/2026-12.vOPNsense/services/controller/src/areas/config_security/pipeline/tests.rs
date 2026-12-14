@@ -16,21 +16,39 @@ fn d(path: &str, before: Option<&str>, after: Option<&str>) -> ConfigDiff {
 fn diffs_map_to_stages() {
     assert_eq!(stages(&[]), Stages::default());
     let s = stages(&[d("dns.local_domain", Some("a"), Some("b"))]);
-    assert_eq!((s.host, s.vm, s.guest, s.guest_impact), (false, false, true, Some(ImpactKind::Reload)));
-    let s = stages(&[d("lan.untagged", Some("null"), Some("{}")), d("dns.dot", None, None)]);
+    assert_eq!(
+        (s.host, s.vm, s.guest, s.guest_impact),
+        (false, false, true, Some(ImpactKind::Reload))
+    );
+    let s = stages(&[
+        d("lan.untagged", Some("null"), Some("{}")),
+        d("dns.dot", None, None),
+    ]);
     assert!(s.host && s.guest);
     assert_eq!(s.guest_impact, Some(ImpactKind::BriefInterruption));
     let s = stages(&[d("lan.untagged.v4", Some("a"), Some("b"))]);
     assert!(!s.host && s.guest);
     let s = stages(&[d("resources.memory", Some("1"), Some("2"))]);
     assert_eq!((s.host, s.vm, s.guest), (false, true, false));
-    let s = stages(&[d("vlans", None, Some("[]")), d("interfaces.wan", None, None)]);
+    let s = stages(&[
+        d("vlans", None, Some("[]")),
+        d("interfaces.wan", None, None),
+    ]);
     assert_eq!(s.guest_impact, Some(ImpactKind::ForwardingInterruption));
     let s = stages(&[d("wan.mode4", None, None)]);
     assert_eq!(s.guest_impact, Some(ImpactKind::BriefInterruption));
-    assert_eq!(stages(&[d("ids.mode", Some("ids"), Some("ips"))]).guest_impact, Some(ImpactKind::BriefInterruption));
-    assert_eq!(stages(&[d("ids.sources", None, None)]).guest_impact, Some(ImpactKind::Reload));
-    assert_eq!(stages(&[d("telemetry.retention_days", None, None)]), Stages::default());
+    assert_eq!(
+        stages(&[d("ids.mode", Some("ids"), Some("ips"))]).guest_impact,
+        Some(ImpactKind::BriefInterruption)
+    );
+    assert_eq!(
+        stages(&[d("ids.sources", None, None)]).guest_impact,
+        Some(ImpactKind::Reload)
+    );
+    assert_eq!(
+        stages(&[d("telemetry.retention_days", None, None)]),
+        Stages::default()
+    );
 }
 
 #[test]
@@ -65,7 +83,10 @@ fn planned_steps_follow_the_stages() {
         ..Stages::default()
     };
     let none = PlannedReloads::default();
-    assert_eq!(plan_steps(brief, 1, &[], &none)[0].expected_interruption_ms, Some(3_000));
+    assert_eq!(
+        plan_steps(brief, 1, &[], &none)[0].expected_interruption_ms,
+        Some(3_000)
+    );
     let record = plan_steps(Stages::default(), 1, &[], &none);
     assert_eq!(record.len(), 1);
     assert_eq!(record[0].name, "record");
@@ -83,7 +104,10 @@ fn planned_steps_follow_the_stages() {
         impact: Some(ImpactKind::ForwardingInterruption),
     };
     let steps = plan_steps(reload_only, 1, &[], &planned);
-    let reload = steps.iter().find(|s| s.name == "service-reloads").expect("reloads");
+    let reload = steps
+        .iter()
+        .find(|s| s.name == "service-reloads")
+        .expect("reloads");
     assert_eq!(reload.impact, ImpactKind::ForwardingInterruption);
     assert!(reload.description.contains("interface reconfigure lan"));
     assert_eq!(steps[0].impact, ImpactKind::ForwardingInterruption);
@@ -92,8 +116,14 @@ fn planned_steps_follow_the_stages() {
         impact: Some(ImpactKind::None),
     };
     let steps = plan_steps(reload_only, 1, &[], &nothing);
-    let reload = steps.iter().find(|s| s.name == "service-reloads").expect("reloads");
-    assert_eq!((reload.impact, reload.description.as_str()), (ImpactKind::None, "no guest service needs a reload"));
+    let reload = steps
+        .iter()
+        .find(|s| s.name == "service-reloads")
+        .expect("reloads");
+    assert_eq!(
+        (reload.impact, reload.description.as_str()),
+        (ImpactKind::None, "no guest service needs a reload")
+    );
 }
 
 #[test]
@@ -102,18 +132,42 @@ fn reload_impact_follows_the_interfaces_and_ids_mode() {
     let map = InterfaceMap::assign(&cfg, None).expect("map");
     let a = |svc: &str, act: &str, args: &[&str]| ConfigctlAction::new(svc, act, args);
     assert_eq!(reload_impact(&[], &map, IdsMode::Ids), ImpactKind::None);
-    assert_eq!(reload_impact(&[a("filter", "reload", &[])], &map, IdsMode::Ids), ImpactKind::Reload);
     assert_eq!(
-        reload_impact(&[a("interface", "reconfigure", &[&map.wan.key])], &map, IdsMode::Ids),
+        reload_impact(&[a("filter", "reload", &[])], &map, IdsMode::Ids),
+        ImpactKind::Reload
+    );
+    assert_eq!(
+        reload_impact(
+            &[a("interface", "reconfigure", &[&map.wan.key])],
+            &map,
+            IdsMode::Ids
+        ),
         ImpactKind::ForwardingInterruption
     );
     assert_eq!(
-        reload_impact(&[a("interface", "reconfigure", &[&map.mgmt.key])], &map, IdsMode::Ids),
+        reload_impact(
+            &[a("interface", "reconfigure", &[&map.mgmt.key])],
+            &map,
+            IdsMode::Ids
+        ),
         ImpactKind::BriefInterruption
     );
-    assert_eq!(reload_impact(&[a("interface", "routes", &["configure"])], &map, IdsMode::Ids), ImpactKind::BriefInterruption);
-    assert_eq!(reload_impact(&[a("ids", "restart", &[])], &map, IdsMode::Ids), ImpactKind::Reload);
-    assert_eq!(reload_impact(&[a("ids", "restart", &[])], &map, IdsMode::Ips), ImpactKind::BriefInterruption);
+    assert_eq!(
+        reload_impact(
+            &[a("interface", "routes", &["configure"])],
+            &map,
+            IdsMode::Ids
+        ),
+        ImpactKind::BriefInterruption
+    );
+    assert_eq!(
+        reload_impact(&[a("ids", "restart", &[])], &map, IdsMode::Ids),
+        ImpactKind::Reload
+    );
+    assert_eq!(
+        reload_impact(&[a("ids", "restart", &[])], &map, IdsMode::Ips),
+        ImpactKind::BriefInterruption
+    );
     let p = PlannedReloads::of(&[a("ids", "restart", &[])], &map, IdsMode::Ips);
     assert_eq!(p.commands, ["configctl ids restart"]);
 }
@@ -131,7 +185,10 @@ fn failed_applies_name_the_failed_reloads() {
         rolled_back: false,
     };
     let e = check_apply("service reload", &r).expect_err("failed");
-    assert_eq!(e.to_string(), "service reload failed: filter reload (exit 1)");
+    assert_eq!(
+        e.to_string(),
+        "service reload failed: filter reload (exit 1)"
+    );
 }
 
 #[tokio::test]

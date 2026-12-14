@@ -241,7 +241,9 @@ impl SubKey {
     pub fn open(&self, sealed: &[u8]) -> StorageResult<Zeroizing<Vec<u8>>> {
         let header = self.header()?;
         if sealed.len() < 6 || &sealed[..4] != SEALED_MAGIC {
-            return Err(StorageError::Container("not a sealed vOPNsense container".to_owned()));
+            return Err(StorageError::Container(
+                "not a sealed vOPNsense container".to_owned(),
+            ));
         }
         if sealed[4] != SEALED_VERSION {
             return Err(StorageError::Container(format!(
@@ -280,14 +282,16 @@ impl SubKey {
 pub fn validate_id(id: &str) -> StorageResult<()> {
     let ok = !id.is_empty()
         && id.len() <= MAX_ID_LEN
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
         && id.as_bytes()[0].is_ascii_alphanumeric();
     if ok {
         Ok(())
     } else {
-        Err(StorageError::InvalidInput(format!("invalid secret id {id:?}")))
+        Err(StorageError::InvalidInput(format!(
+            "invalid secret id {id:?}"
+        )))
     }
 }
 
@@ -318,7 +322,9 @@ fn decode_map(bytes: &[u8]) -> StorageResult<SecretMap> {
     let value: Value = ciborium::from_reader(bytes)
         .map_err(|e| StorageError::Container(format!("CBOR decoding failed: {e}")))?;
     let Value::Map(pairs) = value else {
-        return Err(StorageError::Container("secret store is not a CBOR map".to_owned()));
+        return Err(StorageError::Container(
+            "secret store is not a CBOR map".to_owned(),
+        ));
     };
     let mut map = SecretMap::new();
     for (k, v) in pairs {
@@ -330,7 +336,11 @@ fn decode_map(bytes: &[u8]) -> StorageResult<SecretMap> {
                 data.zeroize();
                 return Err(StorageError::Container("secret id is not text".to_owned()));
             }
-            _ => return Err(StorageError::Container("secret value is not bytes".to_owned())),
+            _ => {
+                return Err(StorageError::Container(
+                    "secret value is not bytes".to_owned(),
+                ));
+            }
         }
     }
     Ok(map)
@@ -390,7 +400,9 @@ impl KdfParams {
             || self.t_cost > Self::MAX_T_COST
             || self.p_cost > Self::MAX_P_COST
         {
-            return Err(StorageError::Container("KDF parameters out of range".to_owned()));
+            return Err(StorageError::Container(
+                "KDF parameters out of range".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -467,9 +479,14 @@ fn be_u32(b: &[u8]) -> u32 {
 }
 
 /// Decrypts a blob produced by [`protect_with_passphrase`].
-pub fn unprotect_with_passphrase(blob: &[u8], passphrase: &[u8]) -> StorageResult<Zeroizing<Vec<u8>>> {
+pub fn unprotect_with_passphrase(
+    blob: &[u8],
+    passphrase: &[u8],
+) -> StorageResult<Zeroizing<Vec<u8>>> {
     if blob.len() < EXPORT_HEADER_LEN + NONCE_LEN + 16 || &blob[..4] != EXPORT_MAGIC {
-        return Err(StorageError::Container("not a protected vOPNsense export".to_owned()));
+        return Err(StorageError::Container(
+            "not a protected vOPNsense export".to_owned(),
+        ));
     }
     if blob[4] != EXPORT_VERSION {
         return Err(StorageError::Container(format!(
@@ -490,7 +507,13 @@ pub fn unprotect_with_passphrase(blob: &[u8], passphrase: &[u8]) -> StorageResul
     n.copy_from_slice(nonce_bytes);
     let cipher = ChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_| StorageError::Decrypt)?;
     let pt = cipher
-        .decrypt(&Nonce::from(n), Payload { msg: ct, aad: header })
+        .decrypt(
+            &Nonce::from(n),
+            Payload {
+                msg: ct,
+                aad: header,
+            },
+        )
         .map_err(|_| StorageError::Decrypt)?;
     Ok(Zeroizing::new(pt))
 }
@@ -564,7 +587,9 @@ impl SecretStore {
     /// Inserts or replaces a secret and persists the store atomically.
     pub fn put(&mut self, id: &str, value: impl Into<Vec<u8>>) -> StorageResult<()> {
         validate_id(id)?;
-        let previous = self.entries.insert(id.to_owned(), Zeroizing::new(value.into()));
+        let previous = self
+            .entries
+            .insert(id.to_owned(), Zeroizing::new(value.into()));
         if let Err(e) = self.save() {
             match previous {
                 Some(p) => {
@@ -648,10 +673,10 @@ impl SecretStore {
     /// Existing ids are replaced only when `overwrite` is set; returns the
     /// imported ids.
     pub fn import(&mut self, entries: SecretMap, overwrite: bool) -> StorageResult<Vec<String>> {
-        if !overwrite
-            && let Some(dup) = entries.keys().find(|k| self.entries.contains_key(*k))
-        {
-            return Err(StorageError::Conflict(format!("secret {dup} already exists")));
+        if !overwrite && let Some(dup) = entries.keys().find(|k| self.entries.contains_key(*k)) {
+            return Err(StorageError::Conflict(format!(
+                "secret {dup} already exists"
+            )));
         }
         for id in entries.keys() {
             validate_id(id)?;
@@ -700,7 +725,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(CREDENTIAL_NAME), raw).unwrap();
         let loaded = MasterKey::load_from_credentials_dir(dir.path()).unwrap();
-        assert_eq!(loaded.derive("x").unwrap().expose(), b.derive("x").unwrap().expose());
+        assert_eq!(
+            loaded.derive("x").unwrap().expose(),
+            b.derive("x").unwrap().expose()
+        );
         assert!(MasterKey::load_from_path(&dir.path().join("missing")).is_err());
         assert_eq!(format!("{loaded:?}"), "MasterKey(***)");
     }
@@ -712,7 +740,10 @@ mod tests {
         std::fs::write(dir.path().join(CREDENTIAL_NAME), key.0.as_slice()).unwrap();
         let loaded =
             MasterKey::load_from_credentials_var(Some(dir.path().as_os_str().to_owned())).unwrap();
-        assert_eq!(loaded.derive("a").unwrap().expose(), key.derive("a").unwrap().expose());
+        assert_eq!(
+            loaded.derive("a").unwrap().expose(),
+            key.derive("a").unwrap().expose()
+        );
         assert!(matches!(
             MasterKey::load_from_credentials_var(None),
             Err(StorageError::Key(_))
@@ -727,12 +758,18 @@ mod tests {
         let a = m.derive(labels::INSPECTION_CA).unwrap();
         let b = m.derive(labels::SESSION).unwrap();
         assert_ne!(a.expose(), b.expose());
-        assert_eq!(a.expose(), m.derive(labels::INSPECTION_CA).unwrap().expose());
+        assert_eq!(
+            a.expose(),
+            m.derive(labels::INSPECTION_CA).unwrap().expose()
+        );
         assert_eq!(a.label(), "inspection-ca");
         assert!(format!("{a:?}").contains("***"));
         assert!(!format!("{a:?}").contains(&hex::encode(a.expose())));
         assert_ne!(
-            MasterKey::generate().derive(labels::APPROVAL).unwrap().expose(),
+            MasterKey::generate()
+                .derive(labels::APPROVAL)
+                .unwrap()
+                .expose(),
             m.derive(labels::APPROVAL).unwrap().expose()
         );
     }
@@ -742,7 +779,10 @@ mod tests {
         let m = MasterKey::generate();
         let k = m.derive(labels::INSPECTION_CA).unwrap();
         let sealed = k.seal(b"-----BEGIN PRIVATE KEY-----").unwrap();
-        assert_eq!(&k.open(&sealed).unwrap()[..], b"-----BEGIN PRIVATE KEY-----");
+        assert_eq!(
+            &k.open(&sealed).unwrap()[..],
+            b"-----BEGIN PRIVATE KEY-----"
+        );
         // Random nonces: sealing twice differs.
         assert_ne!(sealed, k.seal(b"-----BEGIN PRIVATE KEY-----").unwrap());
 
@@ -761,7 +801,10 @@ mod tests {
         assert!(matches!(other.open(&sealed), Err(StorageError::Decrypt)));
         // Right master, wrong purpose.
         let wrong_label = m.derive(labels::SESSION).unwrap();
-        assert!(matches!(wrong_label.open(&sealed), Err(StorageError::Container(_))));
+        assert!(matches!(
+            wrong_label.open(&sealed),
+            Err(StorageError::Container(_))
+        ));
         // Malformed containers.
         assert!(matches!(k.open(b"xx"), Err(StorageError::Container(_))));
         let mut v2 = sealed.clone();
@@ -783,10 +826,14 @@ mod tests {
         let m = MasterKey::generate();
         let mut s = SecretStore::create(&path, &m).unwrap();
         assert!(s.ids().is_empty());
-        s.put("opnsense-root-password", b"hunter2-but-longer".to_vec()).unwrap();
+        s.put("opnsense-root-password", b"hunter2-but-longer".to_vec())
+            .unwrap();
         s.put("pppoe-password", "pw").unwrap();
         assert!(s.contains("pppoe-password"));
-        assert!(matches!(s.put("Bad Id", "x"), Err(StorageError::InvalidInput(_))));
+        assert!(matches!(
+            s.put("Bad Id", "x"),
+            Err(StorageError::InvalidInput(_))
+        ));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         // The plaintext does not appear in the file.
@@ -796,14 +843,20 @@ mod tests {
 
         let reopened = SecretStore::open(&path, &m).unwrap();
         assert_eq!(reopened.get("pppoe-password"), Some(&b"pw"[..]));
-        assert_eq!(reopened.ids(), vec!["opnsense-root-password", "pppoe-password"]);
+        assert_eq!(
+            reopened.ids(),
+            vec!["opnsense-root-password", "pppoe-password"]
+        );
         assert_eq!(reopened.path(), path);
         let dbg = format!("{reopened:?}");
         assert!(dbg.contains("pppoe-password") && !dbg.contains("hunter2"));
 
         assert!(s.delete("pppoe-password").unwrap());
         assert!(!s.delete("pppoe-password").unwrap());
-        assert_eq!(SecretStore::open(&path, &m).unwrap().get("pppoe-password"), None);
+        assert_eq!(
+            SecretStore::open(&path, &m).unwrap().get("pppoe-password"),
+            None
+        );
 
         // Wrong key and tampered file.
         assert!(matches!(
@@ -814,10 +867,16 @@ mod tests {
         let mid = raw.len() / 2 + 10;
         raw[mid] ^= 0xff;
         std::fs::write(&path, &raw).unwrap();
-        assert!(matches!(SecretStore::open(&path, &m), Err(StorageError::Decrypt)));
+        assert!(matches!(
+            SecretStore::open(&path, &m),
+            Err(StorageError::Decrypt)
+        ));
 
         // Never silently replaced.
-        assert!(matches!(SecretStore::create(&path, &m), Err(StorageError::Io { .. })));
+        assert!(matches!(
+            SecretStore::create(&path, &m),
+            Err(StorageError::Io { .. })
+        ));
         assert!(SecretStore::open(dir.path().join("none"), &m).is_err());
     }
 
@@ -855,7 +914,9 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(&map["api-key"][..], b"k");
 
-        let partial = s.export_unchecked(Some(&["api-secret"]), PASS, fast()).unwrap();
+        let partial = s
+            .export_unchecked(Some(&["api-secret"]), PASS, fast())
+            .unwrap();
         let map = SecretStore::read_protected_export(&partial, PASS).unwrap();
         assert_eq!(map.keys().collect::<Vec<_>>(), vec!["api-secret"]);
         assert!(matches!(
@@ -864,12 +925,19 @@ mod tests {
         ));
 
         // Import into a store protected by a different master key.
-        let mut other = SecretStore::create(dir.path().join("o.enc"), &MasterKey::generate()).unwrap();
+        let mut other =
+            SecretStore::create(dir.path().join("o.enc"), &MasterKey::generate()).unwrap();
         other.put("api-key", "old").unwrap();
         let map = SecretStore::read_protected_export(&blob, PASS).unwrap();
-        assert!(matches!(other.import(map, false), Err(StorageError::Conflict(_))));
+        assert!(matches!(
+            other.import(map, false),
+            Err(StorageError::Conflict(_))
+        ));
         let map = SecretStore::read_protected_export(&blob, PASS).unwrap();
-        assert_eq!(other.import(map, true).unwrap(), vec!["api-key", "api-secret"]);
+        assert_eq!(
+            other.import(map, true).unwrap(),
+            vec!["api-key", "api-secret"]
+        );
         assert_eq!(other.get("api-key"), Some(&b"k"[..]));
 
         // Wrong passphrase, tampering, bad headers.
@@ -885,14 +953,26 @@ mod tests {
         ));
         let mut v = blob.clone();
         v[4] = 2;
-        assert!(matches!(unprotect_with_passphrase(&v, PASS), Err(StorageError::Container(_))));
-        assert!(matches!(unprotect_with_passphrase(b"VOPX", PASS), Err(StorageError::Container(_))));
+        assert!(matches!(
+            unprotect_with_passphrase(&v, PASS),
+            Err(StorageError::Container(_))
+        ));
+        assert!(matches!(
+            unprotect_with_passphrase(b"VOPX", PASS),
+            Err(StorageError::Container(_))
+        ));
         let mut huge = blob.clone();
         huge[5..9].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(matches!(unprotect_with_passphrase(&huge, PASS), Err(StorageError::Container(_))));
+        assert!(matches!(
+            unprotect_with_passphrase(&huge, PASS),
+            Err(StorageError::Container(_))
+        ));
         let mut tiny = blob.clone();
         tiny[5..9].copy_from_slice(&1u32.to_be_bytes());
-        assert!(matches!(unprotect_with_passphrase(&tiny, PASS), Err(StorageError::Container(_))));
+        assert!(matches!(
+            unprotect_with_passphrase(&tiny, PASS),
+            Err(StorageError::Container(_))
+        ));
         assert!(matches!(
             protect_unchecked(b"x", b"short", fast()),
             Err(StorageError::InvalidInput(_))
@@ -914,10 +994,16 @@ mod tests {
         assert!(floor.validate_for_protect().is_ok());
         for weak in [
             fast(),
-            KdfParams { m_cost_kib: floor.m_cost_kib - 1, ..floor },
+            KdfParams {
+                m_cost_kib: floor.m_cost_kib - 1,
+                ..floor
+            },
             KdfParams { t_cost: 1, ..floor },
         ] {
-            assert!(matches!(weak.validate_for_protect(), Err(StorageError::InvalidInput(_))));
+            assert!(matches!(
+                weak.validate_for_protect(),
+                Err(StorageError::InvalidInput(_))
+            ));
             assert!(matches!(
                 s.export_protected(None, PASS, weak),
                 Err(StorageError::InvalidInput(_))
@@ -928,26 +1014,47 @@ mod tests {
             ));
         }
         for big in [
-            KdfParams { m_cost_kib: KdfParams::MAX_M_COST_KIB + 1, ..floor },
-            KdfParams { t_cost: KdfParams::MAX_T_COST + 1, ..floor },
-            KdfParams { p_cost: KdfParams::MAX_P_COST + 1, ..floor },
+            KdfParams {
+                m_cost_kib: KdfParams::MAX_M_COST_KIB + 1,
+                ..floor
+            },
+            KdfParams {
+                t_cost: KdfParams::MAX_T_COST + 1,
+                ..floor
+            },
+            KdfParams {
+                p_cost: KdfParams::MAX_P_COST + 1,
+                ..floor
+            },
         ] {
-            assert!(matches!(big.validate_for_protect(), Err(StorageError::Container(_))));
+            assert!(matches!(
+                big.validate_for_protect(),
+                Err(StorageError::Container(_))
+            ));
         }
         // An export at the floor round-trips through the public API.
         let blob = s.export_protected(None, PASS, floor).unwrap();
         let map = SecretStore::read_protected_export(&blob, PASS).unwrap();
         assert_eq!(&map["k"][..], b"v");
         let blob = protect_with_passphrase(b"payload", PASS, floor).unwrap();
-        assert_eq!(&unprotect_with_passphrase(&blob, PASS).unwrap()[..], b"payload");
+        assert_eq!(
+            &unprotect_with_passphrase(&blob, PASS).unwrap()[..],
+            b"payload"
+        );
         // A hostile header asking for more than 1 GiB or 8 lanes is refused
         // before any allocation.
         let mut hostile = blob.clone();
         hostile[5..9].copy_from_slice(&(2 * 1024 * 1024u32).to_be_bytes());
-        assert!(matches!(unprotect_with_passphrase(&hostile, PASS), Err(StorageError::Container(_))));
+        assert!(matches!(
+            unprotect_with_passphrase(&hostile, PASS),
+            Err(StorageError::Container(_))
+        ));
         let mut hostile = blob;
         hostile[13..17].copy_from_slice(&16u32.to_be_bytes());
-        assert!(matches!(unprotect_with_passphrase(&hostile, PASS), Err(StorageError::Container(_))));
+        assert!(matches!(
+            unprotect_with_passphrase(&hostile, PASS),
+            Err(StorageError::Container(_))
+        ));
     }
 
     #[test]
@@ -958,16 +1065,20 @@ mod tests {
             out
         };
         assert!(decode_map(&enc(&Value::Integer(1.into()))).is_err());
-        assert!(decode_map(&enc(&Value::Map(vec![(
-            Value::Integer(1.into()),
-            Value::Bytes(vec![1])
-        )])))
-        .is_err());
-        assert!(decode_map(&enc(&Value::Map(vec![(
-            Value::Text("a".into()),
-            Value::Text("b".into())
-        )])))
-        .is_err());
+        assert!(
+            decode_map(&enc(&Value::Map(vec![(
+                Value::Integer(1.into()),
+                Value::Bytes(vec![1])
+            )])))
+            .is_err()
+        );
+        assert!(
+            decode_map(&enc(&Value::Map(vec![(
+                Value::Text("a".into()),
+                Value::Text("b".into())
+            )])))
+            .is_err()
+        );
         assert!(decode_map(b"\xff\xff").is_err());
         // An export whose ids are invalid is rejected.
         let mut m = SecretMap::new();

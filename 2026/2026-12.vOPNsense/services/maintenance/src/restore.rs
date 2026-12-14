@@ -30,8 +30,9 @@ use vop_domain::Secret;
 use vop_storage::secrets::{SecretMap, SecretStore, unprotect_with_passphrase};
 
 use crate::backup::{
-    CA_CERT_MEMBER, CA_KEY_MEMBER, CONFIG_PREFIX, DB_MEMBER, FORMAT, MANIFEST, MANIFEST_MAC, Manifest,
-    ENCRYPTED_SUFFIX, SECRETS_MEMBER, normalize_fingerprint, sha256_hex, validate_member_path,
+    CA_CERT_MEMBER, CA_KEY_MEMBER, CONFIG_PREFIX, DB_MEMBER, ENCRYPTED_SUFFIX, FORMAT, MANIFEST,
+    MANIFEST_MAC, Manifest, SECRETS_MEMBER, normalize_fingerprint, sha256_hex,
+    validate_member_path,
 };
 use crate::error::{MaintenanceError, MaintenanceResult};
 
@@ -76,7 +77,10 @@ pub struct CaKey(SecretMap);
 impl CaKey {
     /// The PEM bytes.
     pub fn expose(&self) -> &[u8] {
-        self.0.get(CA_KEY_ENTRY).map(|v| v.as_slice()).unwrap_or_default()
+        self.0
+            .get(CA_KEY_ENTRY)
+            .map(|v| v.as_slice())
+            .unwrap_or_default()
     }
 }
 
@@ -113,10 +117,16 @@ impl std::fmt::Debug for RestorePlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RestorePlan")
             .field("manifest", &self.manifest)
-            .field("config_files", &self.config_files.keys().collect::<Vec<_>>())
+            .field(
+                "config_files",
+                &self.config_files.keys().collect::<Vec<_>>(),
+            )
             .field("db", &self.db.as_ref().map(Vec::len))
             .field("ca_key", &self.ca_key)
-            .field("secrets", &self.secrets.as_ref().map(|s| s.keys().collect::<Vec<_>>()))
+            .field(
+                "secrets",
+                &self.secrets.as_ref().map(|s| s.keys().collect::<Vec<_>>()),
+            )
             .field("ca_change", &self.ca_change)
             .field("authenticated", &self.authenticated)
             .finish()
@@ -151,16 +161,22 @@ fn read_member<R: Read + std::io::Seek>(
     name: &str,
     limit: u64,
 ) -> MaintenanceResult<Vec<u8>> {
-    let f = z.by_name(name).map_err(|_| MaintenanceError::InvalidBackup(format!("missing member {name}")))?;
+    let f = z
+        .by_name(name)
+        .map_err(|_| MaintenanceError::InvalidBackup(format!("missing member {name}")))?;
     if f.size() > limit {
-        return Err(MaintenanceError::InvalidBackup(format!("member {name} is too large")));
+        return Err(MaintenanceError::InvalidBackup(format!(
+            "member {name} is too large"
+        )));
     }
     let mut buf = Vec::new();
     f.take(limit + 1)
         .read_to_end(&mut buf)
         .map_err(|e| MaintenanceError::Zip(e.to_string()))?;
     if buf.len() as u64 > limit {
-        return Err(MaintenanceError::InvalidBackup(format!("member {name} is too large")));
+        return Err(MaintenanceError::InvalidBackup(format!(
+            "member {name} is too large"
+        )));
     }
     Ok(buf)
 }
@@ -169,10 +185,13 @@ fn read_member<R: Read + std::io::Seek>(
 pub fn read_manifest(bytes: &[u8]) -> MaintenanceResult<Manifest> {
     let mut z = zip::ZipArchive::new(Cursor::new(bytes))?;
     let raw = read_member(&mut z, MANIFEST, MAX_MANIFEST_SIZE)?;
-    let m: Manifest =
-        serde_json::from_slice(&raw).map_err(|e| MaintenanceError::InvalidBackup(format!("manifest: {e}")))?;
+    let m: Manifest = serde_json::from_slice(&raw)
+        .map_err(|e| MaintenanceError::InvalidBackup(format!("manifest: {e}")))?;
     if m.format != FORMAT {
-        return Err(MaintenanceError::InvalidBackup(format!("unsupported format {}", m.format)));
+        return Err(MaintenanceError::InvalidBackup(format!(
+            "unsupported format {}",
+            m.format
+        )));
     }
     Ok(m)
 }
@@ -201,17 +220,27 @@ fn check_versions(m: &Manifest, ctx: &RestoreContext) -> MaintenanceResult<()> {
 }
 
 /// Checks member count and declared sizes before anything is read.
-fn check_sizes<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, manifest: &Manifest) -> MaintenanceResult<()> {
+fn check_sizes<R: Read + std::io::Seek>(
+    z: &mut zip::ZipArchive<R>,
+    manifest: &Manifest,
+) -> MaintenanceResult<()> {
     if manifest.members.len() > MAX_MEMBERS || z.len() > MAX_MEMBERS + 2 {
-        return Err(MaintenanceError::InvalidBackup("too many members".to_owned()));
+        return Err(MaintenanceError::InvalidBackup(
+            "too many members".to_owned(),
+        ));
     }
-    let listed: u64 = manifest.members.values().fold(0u64, |a, e| a.saturating_add(e.size));
+    let listed: u64 = manifest
+        .members
+        .values()
+        .fold(0u64, |a, e| a.saturating_add(e.size));
     let mut declared = 0u64;
     for i in 0..z.len() {
         declared = declared.saturating_add(z.by_index_raw(i)?.size());
     }
     if listed > MAX_TOTAL_SIZE || declared > MAX_TOTAL_SIZE.saturating_add(2 * MAX_MANIFEST_SIZE) {
-        return Err(MaintenanceError::InvalidBackup("backup is too large".to_owned()));
+        return Err(MaintenanceError::InvalidBackup(
+            "backup is too large".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -234,14 +263,20 @@ pub fn validate_restore(
         .collect::<Result<_, _>>()?;
     for n in &names {
         if n != MANIFEST && n != MANIFEST_MAC && !manifest.members.contains_key(n) {
-            return Err(MaintenanceError::InvalidBackup(format!("unlisted member {n}")));
+            return Err(MaintenanceError::InvalidBackup(format!(
+                "unlisted member {n}"
+            )));
         }
     }
     let mut data: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total = 0u64;
     for (name, entry) in &manifest.members {
         validate_member_path(name)?;
-        let buf = read_member(&mut z, name, MAX_MEMBER_SIZE.min(MAX_TOTAL_SIZE.saturating_sub(total)))?;
+        let buf = read_member(
+            &mut z,
+            name,
+            MAX_MEMBER_SIZE.min(MAX_TOTAL_SIZE.saturating_sub(total)),
+        )?;
         total = total.saturating_add(buf.len() as u64);
         if buf.len() as u64 != entry.size || sha256_hex(&buf) != entry.sha256 {
             return Err(MaintenanceError::HashMismatch { path: name.clone() });
@@ -250,9 +285,13 @@ pub fn validate_restore(
     }
     check_versions(&manifest, ctx)?;
     for name in &manifest.encrypted_members {
-        let ok = name.starts_with(CONFIG_PREFIX) && name.ends_with(ENCRYPTED_SUFFIX) && data.contains_key(name);
+        let ok = name.starts_with(CONFIG_PREFIX)
+            && name.ends_with(ENCRYPTED_SUFFIX)
+            && data.contains_key(name);
         if !ok {
-            return Err(MaintenanceError::InvalidBackup(format!("bad encrypted member {name}")));
+            return Err(MaintenanceError::InvalidBackup(format!(
+                "bad encrypted member {name}"
+            )));
         }
     }
 
@@ -260,12 +299,16 @@ pub fn validate_restore(
     let mut ca_key = None;
     let mut authenticated = false;
     if manifest.encrypted {
-        let pass = passphrase.ok_or(MaintenanceError::PassphraseRequired("this encrypted backup"))?;
+        let pass = passphrase.ok_or(MaintenanceError::PassphraseRequired(
+            "this encrypted backup",
+        ))?;
         let pass = pass.expose().as_bytes();
         let mac = read_member(&mut z, MANIFEST_MAC, MAX_MANIFEST_SIZE)?;
         let digest = unprotect_with_passphrase(&mac, pass)?;
         if digest.as_slice() != Sha256::digest(&manifest_raw).as_slice() {
-            return Err(MaintenanceError::HashMismatch { path: MANIFEST.to_owned() });
+            return Err(MaintenanceError::HashMismatch {
+                path: MANIFEST.to_owned(),
+            });
         }
         authenticated = true;
         if let Some(blob) = data.get(SECRETS_MEMBER) {
@@ -273,15 +316,23 @@ pub fn validate_restore(
         }
         if let Some(blob) = data.get(CA_KEY_MEMBER) {
             let mut m = SecretMap::new();
-            m.insert(CA_KEY_ENTRY.to_owned(), unprotect_with_passphrase(blob, pass)?);
+            m.insert(
+                CA_KEY_ENTRY.to_owned(),
+                unprotect_with_passphrase(blob, pass)?,
+            );
             ca_key = Some(CaKey(m));
         }
         for name in &manifest.encrypted_members {
             if let Some(blob) = data.remove(name) {
                 let plain = unprotect_with_passphrase(&blob, pass)?;
-                let plain_name = name.strip_suffix(ENCRYPTED_SUFFIX).unwrap_or(name).to_owned();
+                let plain_name = name
+                    .strip_suffix(ENCRYPTED_SUFFIX)
+                    .unwrap_or(name)
+                    .to_owned();
                 if data.contains_key(&plain_name) {
-                    return Err(MaintenanceError::InvalidBackup(format!("duplicate member {plain_name}")));
+                    return Err(MaintenanceError::InvalidBackup(format!(
+                        "duplicate member {plain_name}"
+                    )));
                 }
                 data.insert(plain_name, plain.to_vec());
             }
@@ -295,15 +346,21 @@ pub fn validate_restore(
             "protected members in a backup not marked encrypted".to_owned(),
         ));
     } else if passphrase.is_some() {
-        tracing::warn!("passphrase supplied for a backup without a sealed manifest; restore is not authenticated");
+        tracing::warn!(
+            "passphrase supplied for a backup without a sealed manifest; restore is not authenticated"
+        );
     }
     if manifest.includes_ca_key && ca_key.is_none() {
-        return Err(MaintenanceError::InvalidBackup("CA key announced but missing".to_owned()));
+        return Err(MaintenanceError::InvalidBackup(
+            "CA key announced but missing".to_owned(),
+        ));
     }
     if let Some(db) = data.get(DB_MEMBER)
         && !db.starts_with(b"SQLite format 3\0")
     {
-        return Err(MaintenanceError::InvalidBackup("db.sqlite is not a SQLite database".to_owned()));
+        return Err(MaintenanceError::InvalidBackup(
+            "db.sqlite is not a SQLite database".to_owned(),
+        ));
     }
 
     // CA identity: recomputed from the certificate itself (CERT-005).
@@ -321,13 +378,18 @@ pub fn validate_restore(
         }
         _ => {
             return Err(MaintenanceError::InvalidBackup(
-                "CA certificate and manifest fingerprint must both be present or both absent".to_owned(),
+                "CA certificate and manifest fingerprint must both be present or both absent"
+                    .to_owned(),
             ));
         }
     };
     let ca_change = restored_fp.and_then(|restored| {
-        let active = ctx.active_ca_fingerprint.as_deref().map(normalize_fingerprint);
-        (active.as_deref() != Some(restored.as_str())).then_some(CaIdentityChange { active, restored })
+        let active = ctx
+            .active_ca_fingerprint
+            .as_deref()
+            .map(normalize_fingerprint);
+        (active.as_deref() != Some(restored.as_str()))
+            .then_some(CaIdentityChange { active, restored })
     });
 
     let mut config_files = BTreeMap::new();
@@ -392,10 +454,15 @@ mod tests {
 
     const PASS: &str = "correct horse battery staple";
     const XML: &str = "<opnsense><ca><crt>Q0VSVA==</crt><prv>Q0FLRVk=</prv></ca></opnsense>\n";
-    const CA_KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIIEvQ-test-only\n-----END PRIVATE KEY-----\n";
+    const CA_KEY: &[u8] =
+        b"-----BEGIN PRIVATE KEY-----\nMIIEvQ-test-only\n-----END PRIVATE KEY-----\n";
 
     fn kdf() -> KdfParams {
-        KdfParams { m_cost_kib: KdfParams::MIN_PROTECT_M_COST_KIB, t_cost: KdfParams::MIN_PROTECT_T_COST, p_cost: 1 }
+        KdfParams {
+            m_cost_kib: KdfParams::MIN_PROTECT_M_COST_KIB,
+            t_cost: KdfParams::MIN_PROTECT_T_COST,
+            p_cost: 1,
+        }
     }
 
     fn ca_pem() -> Vec<u8> {
@@ -424,11 +491,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mk = MasterKey::from_bytes([9u8; 32]);
         let mut store = SecretStore::create(dir.path().join("secrets.enc"), &mk).unwrap();
-        store.put("opnsense-api-secret", b"s3cr3t-api".to_vec()).unwrap();
+        store
+            .put("opnsense-api-secret", b"s3cr3t-api".to_vec())
+            .unwrap();
         store.put("pppoe-password", b"pppoe-pw".to_vec()).unwrap();
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE audit(id INTEGER PRIMARY KEY, action TEXT); INSERT INTO audit(action) VALUES ('x');").unwrap();
-        Fixture { _dir: dir, store, conn }
+        Fixture {
+            _dir: dir,
+            store,
+            conn,
+        }
     }
 
     fn full_backup(f: &Fixture, pass: &Secret<String>) -> Vec<u8> {
@@ -457,7 +530,11 @@ mod tests {
     }
 
     /// Rebuilds a zip, applying `edit` to each (name, data) pair.
-    fn rewrite(bytes: &[u8], edit: impl Fn(&str, Vec<u8>) -> Option<Vec<u8>>, extra: Option<(&str, &[u8])>) -> Vec<u8> {
+    fn rewrite(
+        bytes: &[u8],
+        edit: impl Fn(&str, Vec<u8>) -> Option<Vec<u8>>,
+        extra: Option<(&str, &[u8])>,
+    ) -> Vec<u8> {
         let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
         let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for i in 0..z.len() {
@@ -488,24 +565,42 @@ mod tests {
         assert!(plan.ca_change.is_none(), "same CA fingerprint");
         assert_eq!(plan.ca_key.as_ref().unwrap().expose(), CA_KEY);
         let s = plan.secrets.as_ref().unwrap();
-        assert_eq!(s.get("opnsense-api-secret").unwrap().as_slice(), b"s3cr3t-api");
+        assert_eq!(
+            s.get("opnsense-api-secret").unwrap().as_slice(),
+            b"s3cr3t-api"
+        );
         assert_eq!(plan.config_files["revision.toml"], b"a = 1\n");
-        assert_eq!(plan.config_files["opnsense/config.xml"], XML.as_bytes(), "encrypted XML decrypted");
+        assert_eq!(
+            plan.config_files["opnsense/config.xml"],
+            XML.as_bytes(),
+            "encrypted XML decrypted"
+        );
         assert!(plan.authenticated);
         assert_eq!(plan.required_confirmation(), RESTORE_CONFIRMATION);
         plan.check_confirmation("RESTORE").unwrap();
         assert!(plan.check_confirmation("restore").is_err());
         let dbg = format!("{plan:?}");
-        assert!(!dbg.contains("s3cr3t") && !dbg.contains("PRIVATE KEY"), "{dbg}");
+        assert!(
+            !dbg.contains("s3cr3t") && !dbg.contains("PRIVATE KEY"),
+            "{dbg}"
+        );
 
         let staging = tempfile::tempdir().unwrap();
         let written = stage_files(&plan, staging.path()).unwrap();
         assert_eq!(written.len(), 4);
-        assert_eq!(std::fs::read(staging.path().join("config/opnsense/config.xml")).unwrap(), XML.as_bytes());
+        assert_eq!(
+            std::fs::read(staging.path().join("config/opnsense/config.xml")).unwrap(),
+            XML.as_bytes()
+        );
         let db = rusqlite::Connection::open(staging.path().join(DB_MEMBER)).unwrap();
-        let n: i64 = db.query_row("SELECT count(*) FROM audit", [], |r| r.get(0)).unwrap();
+        let n: i64 = db
+            .query_row("SELECT count(*) FROM audit", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 1);
-        assert_eq!(std::fs::read(staging.path().join("config/revision.toml")).unwrap(), b"a = 1\n");
+        assert_eq!(
+            std::fs::read(staging.path().join("config/revision.toml")).unwrap(),
+            b"a = 1\n"
+        );
         // No secret material is staged.
         assert!(!staging.path().join(SECRETS_MEMBER).exists());
     }
@@ -516,8 +611,14 @@ mod tests {
         let pass = Secret::new(PASS.to_owned());
         let bytes = full_backup(&f, &pass);
         let wrong = Secret::new("not the right passphrase".to_owned());
-        assert!(matches!(validate_restore(&bytes, Some(&wrong), &ctx()), Err(MaintenanceError::WrongPassphrase)));
-        assert!(matches!(validate_restore(&bytes, None, &ctx()), Err(MaintenanceError::PassphraseRequired(_))));
+        assert!(matches!(
+            validate_restore(&bytes, Some(&wrong), &ctx()),
+            Err(MaintenanceError::WrongPassphrase)
+        ));
+        assert!(matches!(
+            validate_restore(&bytes, None, &ctx()),
+            Err(MaintenanceError::PassphraseRequired(_))
+        ));
     }
 
     #[test]
@@ -526,13 +627,19 @@ mod tests {
         let pass = Secret::new(PASS.to_owned());
         let bytes = full_backup(&f, &pass);
         // Member content changed.
-        let t = rewrite(&bytes, |n, mut b| {
-            if n == "config/revision.toml" {
-                b[0] = b'b';
-            }
-            Some(b)
-        }, None);
-        assert!(matches!(validate_restore(&t, Some(&pass), &ctx()), Err(MaintenanceError::HashMismatch { path }) if path == "config/revision.toml"));
+        let t = rewrite(
+            &bytes,
+            |n, mut b| {
+                if n == "config/revision.toml" {
+                    b[0] = b'b';
+                }
+                Some(b)
+            },
+            None,
+        );
+        assert!(
+            matches!(validate_restore(&t, Some(&pass), &ctx()), Err(MaintenanceError::HashMismatch { path }) if path == "config/revision.toml")
+        );
         // Member and manifest rewritten consistently: caught by the sealed digest.
         let mut m = read_manifest(&bytes).unwrap();
         let new = b"a = 2\n".to_vec();
@@ -540,18 +647,30 @@ mod tests {
             e.sha256 = sha256_hex(&new);
         }
         let mbytes = render_manifest(&m).unwrap();
-        let t = rewrite(&bytes, |n, b| match n {
-            "config/revision.toml" => Some(new.clone()),
-            MANIFEST => Some(mbytes.clone()),
-            _ => Some(b),
-        }, None);
-        assert!(matches!(validate_restore(&t, Some(&pass), &ctx()), Err(MaintenanceError::HashMismatch { path }) if path == MANIFEST));
+        let t = rewrite(
+            &bytes,
+            |n, b| match n {
+                "config/revision.toml" => Some(new.clone()),
+                MANIFEST => Some(mbytes.clone()),
+                _ => Some(b),
+            },
+            None,
+        );
+        assert!(
+            matches!(validate_restore(&t, Some(&pass), &ctx()), Err(MaintenanceError::HashMismatch { path }) if path == MANIFEST)
+        );
         // Extra member.
         let t = rewrite(&bytes, |_, b| Some(b), Some(("evil.sh", b"rm -rf /")));
-        assert!(matches!(validate_restore(&t, Some(&pass), &ctx()), Err(MaintenanceError::InvalidBackup(_))));
+        assert!(matches!(
+            validate_restore(&t, Some(&pass), &ctx()),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
         // Missing member.
         let t = rewrite(&bytes, |n, b| (n != DB_MEMBER).then_some(b), None);
-        assert!(matches!(validate_restore(&t, Some(&pass), &ctx()), Err(MaintenanceError::InvalidBackup(_))));
+        assert!(matches!(
+            validate_restore(&t, Some(&pass), &ctx()),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
         // Missing MAC.
         let t = rewrite(&bytes, |n, b| (n != MANIFEST_MAC).then_some(b), None);
         assert!(validate_restore(&t, Some(&pass), &ctx()).is_err());
@@ -569,11 +688,15 @@ mod tests {
         let plan = validate_restore(&bytes, Some(&pass), &c).unwrap();
         assert_eq!(
             plan.ca_change,
-            Some(CaIdentityChange { active: Some("112233".into()), restored: ca_fp() })
+            Some(CaIdentityChange {
+                active: Some("112233".into()),
+                restored: ca_fp()
+            })
         );
         assert_eq!(plan.required_confirmation(), RESTORE_CA_CHANGE_CONFIRMATION);
         assert!(plan.check_confirmation(RESTORE_CONFIRMATION).is_err());
-        plan.check_confirmation(RESTORE_CA_CHANGE_CONFIRMATION).unwrap();
+        plan.check_confirmation(RESTORE_CA_CHANGE_CONFIRMATION)
+            .unwrap();
         c.active_ca_fingerprint = None;
         let plan = validate_restore(&bytes, Some(&pass), &c).unwrap();
         assert_eq!(plan.ca_change.unwrap().active, None);
@@ -583,7 +706,11 @@ mod tests {
         plain_backup(None, None, edit)
     }
 
-    fn plain_backup(ca_cert: Option<Vec<u8>>, pass: Option<&Secret<String>>, edit: impl Fn(&mut Manifest)) -> Vec<u8> {
+    fn plain_backup(
+        ca_cert: Option<Vec<u8>>,
+        pass: Option<&Secret<String>>,
+        edit: impl Fn(&mut Manifest),
+    ) -> Vec<u8> {
         let mut versions = BTreeMap::new();
         versions.insert("vopnsense".to_owned(), "0.1.0".to_owned());
         let input = BackupInput {
@@ -605,7 +732,11 @@ mod tests {
         let (bytes, mut m) = create_backup(&input).unwrap();
         edit(&mut m);
         let mb = render_manifest(&m).unwrap();
-        rewrite(&bytes, |n, b| Some(if n == MANIFEST { mb.clone() } else { b }), None)
+        rewrite(
+            &bytes,
+            |n, b| Some(if n == MANIFEST { mb.clone() } else { b }),
+            None,
+        )
     }
 
     #[test]
@@ -616,45 +747,100 @@ mod tests {
         let newer = plain_with(|m| {
             m.versions.insert("vopnsense".into(), "0.2.0".into());
         });
-        assert!(matches!(validate_restore(&newer, None, &ctx()), Err(MaintenanceError::Incompatible(_))));
+        assert!(matches!(
+            validate_restore(&newer, None, &ctx()),
+            Err(MaintenanceError::Incompatible(_))
+        ));
         let schema = plain_with(|m| m.db_schema_version = Some(4));
-        assert!(matches!(validate_restore(&schema, None, &ctx()), Err(MaintenanceError::Incompatible(_))));
+        assert!(matches!(
+            validate_restore(&schema, None, &ctx()),
+            Err(MaintenanceError::Incompatible(_))
+        ));
         let badver = plain_with(|m| {
             m.versions.insert("vopnsense".into(), "x".into());
         });
-        assert!(matches!(validate_restore(&badver, None, &ctx()), Err(MaintenanceError::InvalidBackup(_))));
+        assert!(matches!(
+            validate_restore(&badver, None, &ctx()),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
         let mut c = ctx();
         c.vopnsense_version = "bad".into();
         assert!(validate_restore(&ok, None, &c).is_err());
         let fmt = plain_with(|m| m.format = "vopbak/9".into());
-        assert!(matches!(read_manifest(&fmt), Err(MaintenanceError::InvalidBackup(_))));
+        assert!(matches!(
+            read_manifest(&fmt),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
         let ca = plain_with(|m| m.includes_ca_key = true);
-        assert!(matches!(validate_restore(&ca, None, &ctx()), Err(MaintenanceError::InvalidBackup(_))));
+        assert!(matches!(
+            validate_restore(&ca, None, &ctx()),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
         let bad_db = {
             let b = plain_with(|_| {});
             let data = b"not sqlite".to_vec();
             let mut m = read_manifest(&b).unwrap();
-            m.members.insert(DB_MEMBER.into(), crate::backup::MemberEntry { sha256: sha256_hex(&data), size: data.len() as u64 });
+            m.members.insert(
+                DB_MEMBER.into(),
+                crate::backup::MemberEntry {
+                    sha256: sha256_hex(&data),
+                    size: data.len() as u64,
+                },
+            );
             let mb = render_manifest(&m).unwrap();
-            rewrite(&b, |n, x| Some(if n == MANIFEST { mb.clone() } else { x }), Some((DB_MEMBER, &data)))
+            rewrite(
+                &b,
+                |n, x| Some(if n == MANIFEST { mb.clone() } else { x }),
+                Some((DB_MEMBER, &data)),
+            )
         };
-        assert!(matches!(validate_restore(&bad_db, None, &ctx()), Err(MaintenanceError::InvalidBackup(_))));
-        let manifest_garbage = rewrite(&ok, |n, b| Some(if n == MANIFEST { b"{".to_vec() } else { b }), None);
+        assert!(matches!(
+            validate_restore(&bad_db, None, &ctx()),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
+        let manifest_garbage = rewrite(
+            &ok,
+            |n, b| Some(if n == MANIFEST { b"{".to_vec() } else { b }),
+            None,
+        );
         assert!(read_manifest(&manifest_garbage).is_err());
         let enc_member = {
             let data = b"x".to_vec();
             let mut m = read_manifest(&ok).unwrap();
-            m.members.insert(SECRETS_MEMBER.into(), crate::backup::MemberEntry { sha256: sha256_hex(&data), size: 1 });
+            m.members.insert(
+                SECRETS_MEMBER.into(),
+                crate::backup::MemberEntry {
+                    sha256: sha256_hex(&data),
+                    size: 1,
+                },
+            );
             let mb = render_manifest(&m).unwrap();
-            rewrite(&ok, |n, x| Some(if n == MANIFEST { mb.clone() } else { x }), Some((SECRETS_MEMBER, &data)))
+            rewrite(
+                &ok,
+                |n, x| Some(if n == MANIFEST { mb.clone() } else { x }),
+                Some((SECRETS_MEMBER, &data)),
+            )
         };
-        assert!(matches!(validate_restore(&enc_member, None, &ctx()), Err(MaintenanceError::InvalidBackup(_))));
+        assert!(matches!(
+            validate_restore(&enc_member, None, &ctx()),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
         let traversal = {
             let data = b"x".to_vec();
             let mut m = read_manifest(&ok).unwrap();
-            m.members.insert("config/../x".into(), crate::backup::MemberEntry { sha256: sha256_hex(&data), size: 1 });
+            m.members.insert(
+                "config/../x".into(),
+                crate::backup::MemberEntry {
+                    sha256: sha256_hex(&data),
+                    size: 1,
+                },
+            );
             let mb = render_manifest(&m).unwrap();
-            rewrite(&ok, |n, x| Some(if n == MANIFEST { mb.clone() } else { x }), Some(("config/../x", &data)))
+            rewrite(
+                &ok,
+                |n, x| Some(if n == MANIFEST { mb.clone() } else { x }),
+                Some(("config/../x", &data)),
+            )
         };
         assert!(validate_restore(&traversal, None, &ctx()).is_err());
     }
@@ -665,15 +851,22 @@ mod tests {
         let mut m = read_manifest(bytes).unwrap();
         m.members.insert(
             CA_CERT_MEMBER.into(),
-            crate::backup::MemberEntry { sha256: sha256_hex(new_pem), size: new_pem.len() as u64 },
+            crate::backup::MemberEntry {
+                sha256: sha256_hex(new_pem),
+                size: new_pem.len() as u64,
+            },
         );
         m.ca_fingerprint_sha256 = listed_fp;
         let mb = render_manifest(&m).unwrap();
-        rewrite(bytes, |n, b| match n {
-            MANIFEST => Some(mb.clone()),
-            CA_CERT_MEMBER => Some(new_pem.to_vec()),
-            _ => Some(b),
-        }, None)
+        rewrite(
+            bytes,
+            |n, b| match n {
+                MANIFEST => Some(mb.clone()),
+                CA_CERT_MEMBER => Some(new_pem.to_vec()),
+                _ => Some(b),
+            },
+            None,
+        )
     }
 
     #[test]
@@ -686,19 +879,33 @@ mod tests {
         // Tamper: foreign certificate, manifest fingerprint set to the active one.
         let foreign = crate::pem::tests::pem_of(b"attacker CA DER");
         let t = swap_ca(&ok, &foreign, Some(ca_fp()));
-        assert!(matches!(validate_restore(&t, None, &ctx()), Err(MaintenanceError::InvalidBackup(m)) if m.contains("fingerprint")));
+        assert!(
+            matches!(validate_restore(&t, None, &ctx()), Err(MaintenanceError::InvalidBackup(m)) if m.contains("fingerprint"))
+        );
         // Consistent foreign CA: reported as an identity change.
         let t = swap_ca(&ok, &foreign, Some(sha256_hex(b"attacker CA DER")));
         let plan = validate_restore(&t, None, &ctx()).unwrap();
-        assert_eq!(plan.ca_change.as_ref().map(|c| c.restored.clone()), Some(sha256_hex(b"attacker CA DER")));
+        assert_eq!(
+            plan.ca_change.as_ref().map(|c| c.restored.clone()),
+            Some(sha256_hex(b"attacker CA DER"))
+        );
         assert_eq!(plan.required_confirmation(), RESTORE_CA_CHANGE_CONFIRMATION);
         // Fingerprint without certificate, certificate without fingerprint, garbage certificate.
         let t = plain_with(|m| m.ca_fingerprint_sha256 = Some(ca_fp()));
-        assert!(matches!(validate_restore(&t, None, &ctx()), Err(MaintenanceError::InvalidBackup(_))));
+        assert!(matches!(
+            validate_restore(&t, None, &ctx()),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
         let t = swap_ca(&ok, &ca_pem(), None);
-        assert!(matches!(validate_restore(&t, None, &ctx()), Err(MaintenanceError::InvalidBackup(_))));
+        assert!(matches!(
+            validate_restore(&t, None, &ctx()),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
         let t = swap_ca(&ok, b"CERT", Some(ca_fp()));
-        assert!(matches!(validate_restore(&t, None, &ctx()), Err(MaintenanceError::InvalidBackup(_))));
+        assert!(matches!(
+            validate_restore(&t, None, &ctx()),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
     }
 
     #[test]
@@ -712,13 +919,20 @@ mod tests {
         let mut m = read_manifest(&sealed).unwrap();
         m.encrypted = false;
         let mb = render_manifest(&m).unwrap();
-        let downgraded = rewrite(&sealed, |n, b| match n {
-            MANIFEST => Some(mb.clone()),
-            MANIFEST_MAC => None,
-            _ => Some(b),
-        }, None);
+        let downgraded = rewrite(
+            &sealed,
+            |n, b| match n {
+                MANIFEST => Some(mb.clone()),
+                MANIFEST_MAC => None,
+                _ => Some(b),
+            },
+            None,
+        );
         let plan = validate_restore(&downgraded, Some(&pass), &ctx()).unwrap();
-        assert!(!plan.authenticated, "the GUI must show the backup as not authenticated");
+        assert!(
+            !plan.authenticated,
+            "the GUI must show the backup as not authenticated"
+        );
         assert!(format!("{plan:?}").contains("authenticated: false"));
     }
 
@@ -727,29 +941,60 @@ mod tests {
         let ok = plain_with(|_| {});
         let data = b"x".to_vec();
         let mut m = read_manifest(&ok).unwrap();
-        m.members.insert("config/a.xml.enc".into(), crate::backup::MemberEntry { sha256: sha256_hex(&data), size: 1 });
+        m.members.insert(
+            "config/a.xml.enc".into(),
+            crate::backup::MemberEntry {
+                sha256: sha256_hex(&data),
+                size: 1,
+            },
+        );
         m.encrypted_members = vec!["config/a.xml.enc".into()];
         let mb = render_manifest(&m).unwrap();
-        let t = rewrite(&ok, |n, x| Some(if n == MANIFEST { mb.clone() } else { x }), Some(("config/a.xml.enc", &data)));
-        assert!(matches!(validate_restore(&t, None, &ctx()), Err(MaintenanceError::InvalidBackup(_))));
+        let t = rewrite(
+            &ok,
+            |n, x| Some(if n == MANIFEST { mb.clone() } else { x }),
+            Some(("config/a.xml.enc", &data)),
+        );
+        assert!(matches!(
+            validate_restore(&t, None, &ctx()),
+            Err(MaintenanceError::InvalidBackup(_))
+        ));
         // Encrypted member names must be listed config members.
         let t = plain_with(|m| m.encrypted_members = vec!["db.sqlite".into()]);
-        assert!(matches!(validate_restore(&t, None, &ctx()), Err(MaintenanceError::InvalidBackup(m)) if m.contains("bad encrypted")));
+        assert!(
+            matches!(validate_restore(&t, None, &ctx()), Err(MaintenanceError::InvalidBackup(m)) if m.contains("bad encrypted"))
+        );
     }
 
     #[test]
     fn size_and_count_guards() {
         let huge = plain_with(|m| {
             for i in 0..5u64 {
-                m.members.insert(format!("config/h{i}"), crate::backup::MemberEntry { sha256: String::new(), size: MAX_MEMBER_SIZE });
+                m.members.insert(
+                    format!("config/h{i}"),
+                    crate::backup::MemberEntry {
+                        sha256: String::new(),
+                        size: MAX_MEMBER_SIZE,
+                    },
+                );
             }
         });
-        assert!(matches!(validate_restore(&huge, None, &ctx()), Err(MaintenanceError::InvalidBackup(m)) if m.contains("too large")));
+        assert!(
+            matches!(validate_restore(&huge, None, &ctx()), Err(MaintenanceError::InvalidBackup(m)) if m.contains("too large"))
+        );
         let many = plain_with(|m| {
             for i in 0..=MAX_MEMBERS {
-                m.members.insert(format!("config/m{i}"), crate::backup::MemberEntry { sha256: String::new(), size: 0 });
+                m.members.insert(
+                    format!("config/m{i}"),
+                    crate::backup::MemberEntry {
+                        sha256: String::new(),
+                        size: 0,
+                    },
+                );
             }
         });
-        assert!(matches!(validate_restore(&many, None, &ctx()), Err(MaintenanceError::InvalidBackup(m)) if m.contains("too many")));
+        assert!(
+            matches!(validate_restore(&many, None, &ctx()), Err(MaintenanceError::InvalidBackup(m)) if m.contains("too many"))
+        );
     }
 }

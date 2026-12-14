@@ -41,8 +41,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use vop_contracts::privileged::{
-    FrameDecoder, FrameError, JournalEntry, JournalOutcome, PREREQUISITE_PACKAGES, PrivErrorCode, PrivOp,
-    PrivOutcome, PrivOutput, PrivRequest, PrivResponse, encode_frame, op_hash,
+    FrameDecoder, FrameError, JournalEntry, JournalOutcome, PREREQUISITE_PACKAGES, PrivErrorCode,
+    PrivOp, PrivOutcome, PrivOutput, PrivRequest, PrivResponse, encode_frame, op_hash,
 };
 
 /// Maximum bytes per packet on the wire.
@@ -87,7 +87,9 @@ impl LockClass {
             | PrivOp::InstallRelease { .. }
             | PrivOp::UninstallService { .. }
             | PrivOp::ShutdownForeignVm { .. } => LockClass::System,
-            PrivOp::ReadJournal { .. } | PrivOp::HostForwardingStatus | PrivOp::FallbackVerify => LockClass::None,
+            PrivOp::ReadJournal { .. } | PrivOp::HostForwardingStatus | PrivOp::FallbackVerify => {
+                LockClass::None
+            }
         }
     }
 }
@@ -165,7 +167,9 @@ pub struct Helper {
 
 impl std::fmt::Debug for Helper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Helper").field("ctx", &self.ctx).finish_non_exhaustive()
+        f.debug_struct("Helper")
+            .field("ctx", &self.ctx)
+            .finish_non_exhaustive()
     }
 }
 
@@ -201,7 +205,8 @@ impl Helper {
         clock: Clock,
     ) -> Result<Self, HelperError> {
         let paths = &cfg.paths;
-        ensure_private_dir(&paths.state_dir, 0o700).map_err(|e| HelperError::InsecureStateDir(e.to_string()))?;
+        ensure_private_dir(&paths.state_dir, 0o700)
+            .map_err(|e| HelperError::InsecureStateDir(e.to_string()))?;
         for f in [&paths.journal, &paths.state_file] {
             let dir = f.parent().unwrap_or(Path::new("/"));
             check_private_tree(dir).map_err(|e| HelperError::InsecureStateDir(e.to_string()))?;
@@ -251,8 +256,16 @@ impl Helper {
         let _g = self.network_lock.lock().await;
         let result = crate::ops::apply_boot_guard(&self.ctx).await;
         let (status, outcome, detail) = match &result {
-            Ok(true) => (BootGuardStatus::Applied, JournalOutcome::Applied, "boot guard applied".to_owned()),
-            Ok(false) => (BootGuardStatus::Absent, JournalOutcome::Applied, "no persisted boot guard".to_owned()),
+            Ok(true) => (
+                BootGuardStatus::Applied,
+                JournalOutcome::Applied,
+                "boot guard applied".to_owned(),
+            ),
+            Ok(false) => (
+                BootGuardStatus::Absent,
+                JournalOutcome::Applied,
+                "no persisted boot guard".to_owned(),
+            ),
             Err(e) => (
                 BootGuardStatus::Failed(e.to_string()),
                 JournalOutcome::Failed,
@@ -316,7 +329,14 @@ impl Helper {
         Some(err_response("", PrivErrorCode::AuthorizationDenied, msg))
     }
 
-    fn journal(&self, peer_uid: u32, req: &PrivRequest, hash: &str, outcome: JournalOutcome, detail: &str) {
+    fn journal(
+        &self,
+        peer_uid: u32,
+        req: &PrivRequest,
+        hash: &str,
+        outcome: JournalOutcome,
+        detail: &str,
+    ) {
         self.journal_entry(JournalEntry {
             ts: (self.ctx.clock)(),
             request_id: req.request_id.clone(),
@@ -333,7 +353,11 @@ impl Helper {
         let PrivOp::InstallPackages { names } = op else {
             return Vec::new();
         };
-        if op.validate().is_err() || names.iter().all(|n| PREREQUISITE_PACKAGES.contains(&n.as_str())) {
+        if op.validate().is_err()
+            || names
+                .iter()
+                .all(|n| PREREQUISITE_PACKAGES.contains(&n.as_str()))
+        {
             return Vec::new();
         }
         match self.ctx.upgradable().await {
@@ -354,17 +378,22 @@ impl Helper {
         }
         if peer_uid != self.ctx.cfg.controller_uid {
             let msg = format!("peer uid {peer_uid} is not the controller");
-            tracing::warn!(peer_uid, op = req.op.name(), "privileged request from foreign uid denied");
+            tracing::warn!(
+                peer_uid,
+                op = req.op.name(),
+                "privileged request from foreign uid denied"
+            );
             self.journal(peer_uid, &req, &hash, JournalOutcome::Denied, &msg);
             return err_response(&req.request_id, PrivErrorCode::AuthorizationDenied, msg);
         }
         let upgradable = self.upgradable_for(&req.op).await;
         let now = (self.ctx.clock)();
-        let admitted = self
-            .admission
-            .lock()
-            .await
-            .authorize(&req, &self.ctx.cfg.approval_key, now, &upgradable);
+        let admitted = self.admission.lock().await.authorize(
+            &req,
+            &self.ctx.cfg.approval_key,
+            now,
+            &upgradable,
+        );
         if let Err((code, msg)) = admitted {
             let msg = redactor_base.redact(&msg);
             let outcome = if code == PrivErrorCode::InvalidArgument {
@@ -379,7 +408,9 @@ impl Helper {
         let mut redactor = redactor_base;
         let result = {
             let _guard = self.lock(LockClass::of(&req.op)).await;
-            self.ctx.dispatch(&req.request_id, &req.op, &mut redactor).await
+            self.ctx
+                .dispatch(&req.request_id, &req.op, &mut redactor)
+                .await
         };
         match result {
             Ok(output) => {
@@ -407,12 +438,18 @@ impl Helper {
 }
 
 /// Sends one framed message, split into packets.
-pub async fn send_message<C: PacketConn + ?Sized, T: serde::Serialize>(conn: &C, msg: &T) -> Result<(), ProtocolError> {
+pub async fn send_message<C: PacketConn + ?Sized, T: serde::Serialize>(
+    conn: &C,
+    msg: &T,
+) -> Result<(), ProtocolError> {
     let frame = encode_frame(msg)?;
     for chunk in frame.chunks(PACKET_CHUNK) {
         let n = conn.send(chunk).await?;
         if n != chunk.len() {
-            return Err(ProtocolError::Io(io::Error::new(io::ErrorKind::WriteZero, "short send")));
+            return Err(ProtocolError::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short send",
+            )));
         }
     }
     Ok(())
@@ -441,17 +478,25 @@ pub async fn recv_message<C: PacketConn + ?Sized, T: serde::de::DeserializeOwned
 }
 
 /// Client side: sends `req` and waits for the response.
-pub async fn call<C: PacketConn + ?Sized>(conn: &C, req: &PrivRequest) -> Result<PrivResponse, ProtocolError> {
+pub async fn call<C: PacketConn + ?Sized>(
+    conn: &C,
+    req: &PrivRequest,
+) -> Result<PrivResponse, ProtocolError> {
     send_message(conn, req).await?;
     let mut dec = FrameDecoder::new();
-    recv_message(conn, &mut dec).await?.ok_or(ProtocolError::Closed)
+    recv_message(conn, &mut dec)
+        .await?
+        .ok_or(ProtocolError::Closed)
 }
 
 /// Serves one connection until the peer closes it, a protocol error
 /// occurs or the connection idles out. A peer that is not the controller
 /// gets one `AuthorizationDenied` response and the connection is closed
 /// before anything is read.
-pub async fn serve_connection<C: PacketConn>(helper: Arc<Helper>, conn: C) -> Result<(), ProtocolError> {
+pub async fn serve_connection<C: PacketConn>(
+    helper: Arc<Helper>,
+    conn: C,
+) -> Result<(), ProtocolError> {
     let (_keep, stop) = tokio::sync::watch::channel(false);
     serve_connection_until(helper, conn, stop).await
 }
@@ -571,26 +616,47 @@ mod tests {
             }),
             "captured c"
         );
-        assert_eq!(output_detail(&PrivOutput::Journal { entries: vec![] }), "0 entries");
+        assert_eq!(
+            output_detail(&PrivOutput::Journal { entries: vec![] }),
+            "0 entries"
+        );
     }
 
     #[test]
     fn lock_classes() {
         use vop_contracts::privileged::{AptMode, ServiceAction};
         assert_eq!(
-            LockClass::of(&PrivOp::AptUpgrade { mode: AptMode::Safe, phased: false }),
+            LockClass::of(&PrivOp::AptUpgrade {
+                mode: AptMode::Safe,
+                phased: false
+            }),
             LockClass::Package
         );
-        assert_eq!(LockClass::of(&PrivOp::InstallPackages { names: vec![] }), LockClass::Package);
-        assert_eq!(LockClass::of(&PrivOp::FallbackDeactivate), LockClass::Network);
         assert_eq!(
-            LockClass::of(&PrivOp::NftApply { table: "vopnsense_failclosed".into(), ruleset: String::new() }),
+            LockClass::of(&PrivOp::InstallPackages { names: vec![] }),
+            LockClass::Package
+        );
+        assert_eq!(
+            LockClass::of(&PrivOp::FallbackDeactivate),
             LockClass::Network
         );
         assert_eq!(
-            LockClass::of(&PrivOp::ServiceControl { unit: "vopnsensed".into(), action: ServiceAction::Restart }),
+            LockClass::of(&PrivOp::NftApply {
+                table: "vopnsense_failclosed".into(),
+                ruleset: String::new()
+            }),
+            LockClass::Network
+        );
+        assert_eq!(
+            LockClass::of(&PrivOp::ServiceControl {
+                unit: "vopnsensed".into(),
+                action: ServiceAction::Restart
+            }),
             LockClass::System
         );
-        assert_eq!(LockClass::of(&PrivOp::ReadJournal { since: None }), LockClass::None);
+        assert_eq!(
+            LockClass::of(&PrivOp::ReadJournal { since: None }),
+            LockClass::None
+        );
     }
 }

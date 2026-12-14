@@ -14,7 +14,9 @@
 use std::path::Path;
 
 fn packaging(rel: &str) -> Option<String> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging").join(rel);
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging")
+        .join(rel);
     std::fs::read_to_string(p).ok()
 }
 
@@ -27,9 +29,10 @@ fn normalized_lines(text: &str) -> Vec<String> {
 
 #[test]
 fn packaging_contract_is_met() {
-    let (Some(tmpfiles), Some(unit)) =
-        (packaging("systemd/vopnsense.tmpfiles"), packaging("systemd/vopnsense-privileged.service"))
-    else {
+    let (Some(tmpfiles), Some(unit)) = (
+        packaging("systemd/vopnsense.tmpfiles"),
+        packaging("systemd/vopnsense-privileged.service"),
+    ) else {
         eprintln!("skipped: packaging/systemd is not available");
         return;
     };
@@ -41,24 +44,38 @@ fn packaging_contract_is_met() {
         "d /etc/nftables.d 0755 root root -",
     ];
     for r in required {
-        assert!(lines.iter().any(|l| l == r), "vopnsense.tmpfiles lacks {r:?}");
+        assert!(
+            lines.iter().any(|l| l == r),
+            "vopnsense.tmpfiles lacks {r:?}"
+        );
     }
     // the helper's fragment lists exactly these and is carried verbatim
     if let Some(fragment) = packaging("host/vopnsense-privileged.tmpfiles") {
         let frag = normalized_lines(&fragment);
-        assert_eq!(frag, required.map(str::to_owned).to_vec(), "packaging/host fragment drifted");
+        assert_eq!(
+            frag,
+            required.map(str::to_owned).to_vec(),
+            "packaging/host fragment drifted"
+        );
         for l in &frag {
-            assert!(lines.contains(l), "vopnsense.tmpfiles lacks fragment line {l:?}");
+            assert!(
+                lines.contains(l),
+                "vopnsense.tmpfiles lacks fragment line {l:?}"
+            );
         }
     }
-    if let (Some(fragment), Some(sysusers)) =
-        (packaging("host/vopnsense-privileged.sysusers"), packaging("systemd/vopnsense.sysusers"))
-    {
+    if let (Some(fragment), Some(sysusers)) = (
+        packaging("host/vopnsense-privileged.sysusers"),
+        packaging("systemd/vopnsense.sysusers"),
+    ) {
         let installed = normalized_lines(&sysusers);
         for l in normalized_lines(&fragment) {
             let user = l.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
             assert_eq!(user, "u vopnsense");
-            assert!(installed.iter().any(|i| i.starts_with("u vopnsense ")), "vopnsense.sysusers lacks {l:?}");
+            assert!(
+                installed.iter().any(|i| i.starts_with("u vopnsense ")),
+                "vopnsense.sysusers lacks {l:?}"
+            );
         }
     }
     let unit_lines = normalized_lines(&unit);
@@ -70,7 +87,11 @@ fn packaging_contract_is_met() {
     };
     assert!(has("RuntimeDirectory", "vopnsense-privileged"));
     assert!(has("RuntimeDirectoryMode", "0700"));
-    for p in ["/etc/systemd/network", "/var/lib/vopnsense", "/etc/nftables.d"] {
+    for p in [
+        "/etc/systemd/network",
+        "/var/lib/vopnsense",
+        "/etc/nftables.d",
+    ] {
         assert!(has("ReadWritePaths", p), "ReadWritePaths lacks {p}");
     }
     for p in ["-/etc/netplan", "-/etc/ppp"] {
@@ -85,7 +106,10 @@ fn packaging_contract_is_met() {
         "ReadWritePaths lacks /etc/NetworkManager (conf.d and system-connections)"
     );
     for cap in ["CAP_NET_ADMIN", "CAP_NET_RAW"] {
-        assert!(has("CapabilityBoundingSet", cap), "CapabilityBoundingSet lacks {cap}");
+        assert!(
+            has("CapabilityBoundingSet", cap),
+            "CapabilityBoundingSet lacks {cap}"
+        );
     }
 }
 
@@ -111,5 +135,8 @@ fn runtime_directory_survives_helper_restarts() {
         .iter()
         .filter_map(|l| l.strip_prefix("RuntimeDirectoryPreserve="))
         .any(|v| v.trim() == "yes");
-    assert!(preserved, "vopnsense-privileged.service lacks RuntimeDirectoryPreserve=yes");
+    assert!(
+        preserved,
+        "vopnsense-privileged.service lacks RuntimeDirectoryPreserve=yes"
+    );
 }

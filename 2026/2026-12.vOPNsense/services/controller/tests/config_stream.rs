@@ -12,14 +12,24 @@ use vop_contracts::guest::{NdpObservation, StreamKind, StreamRecord, StreamSourc
 use vop_contracts::probe::IcapdEvent;
 use vop_domain::UtcTimestamp;
 use vop_domain::events::DomainEvent;
-use vopnsensed::areas::config_security::testing::{Harness, RecordingForward, ScriptedConnection, ScriptedStream};
+use vopnsensed::areas::config_security::testing::{
+    Harness, RecordingForward, ScriptedConnection, ScriptedStream,
+};
 
 fn rfc3339(t: UtcTimestamp) -> String {
-    let dt = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(t.as_millis()) * 1_000_000).expect("ts");
-    dt.format(&time::format_description::well_known::Rfc3339).expect("fmt")
+    let dt = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(t.as_millis()) * 1_000_000)
+        .expect("ts");
+    dt.format(&time::format_description::well_known::Rfc3339)
+        .expect("fmt")
 }
 
-fn rec(source: StreamSource, inode: u64, offset: u64, kind: StreamKind, payload: String) -> StreamRecord {
+fn rec(
+    source: StreamSource,
+    inode: u64,
+    offset: u64,
+    kind: StreamKind,
+    payload: String,
+) -> StreamRecord {
     StreamRecord {
         source,
         inode,
@@ -56,13 +66,17 @@ fn icapd_security(h: &Harness, t: UtcTimestamp) -> String {
 async fn until(what: &str, f: impl Fn() -> bool) {
     let start = Instant::now();
     while !f() {
-        assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out waiting for {what}"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
 fn checkpoint_file(dir: &std::path::Path) -> std::path::PathBuf {
-    dir.join("telemetry").join(vop_telemetry::checkpoint::CHECKPOINT_FILE)
+    dir.join("telemetry")
+        .join(vop_telemetry::checkpoint::CHECKPOINT_FILE)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -70,11 +84,41 @@ async fn stream_ingestion_resumes_from_the_checkpoint_and_deduplicates() {
     let dir = tempfile::tempdir().expect("tmp");
     let h = Harness::new(dir.path());
     let t = UtcTimestamp::from_millis(h.ctx().clock.now().as_millis() - 30_000);
-    let r1 = rec(StreamSource::EveNetwork, 5, 100, StreamKind::Data, eve(t, 2_000_001));
-    let r2 = rec(StreamSource::EveNetwork, 5, 200, StreamKind::Data, eve(t, 2_000_002));
-    let hb = rec(StreamSource::EveNetwork, 0, 0, StreamKind::Heartbeat, String::new());
-    let bad = rec(StreamSource::EveNetwork, 5, 250, StreamKind::Data, "{not json".into());
-    let icap = rec(StreamSource::Icapd, 9, 10, StreamKind::Data, icapd_security(&h, t));
+    let r1 = rec(
+        StreamSource::EveNetwork,
+        5,
+        100,
+        StreamKind::Data,
+        eve(t, 2_000_001),
+    );
+    let r2 = rec(
+        StreamSource::EveNetwork,
+        5,
+        200,
+        StreamKind::Data,
+        eve(t, 2_000_002),
+    );
+    let hb = rec(
+        StreamSource::EveNetwork,
+        0,
+        0,
+        StreamKind::Heartbeat,
+        String::new(),
+    );
+    let bad = rec(
+        StreamSource::EveNetwork,
+        5,
+        250,
+        StreamKind::Data,
+        "{not json".into(),
+    );
+    let icap = rec(
+        StreamSource::Icapd,
+        9,
+        10,
+        StreamKind::Data,
+        icapd_security(&h, t),
+    );
     let tunnel = rec(
         StreamSource::SquidAccess,
         11,
@@ -98,16 +142,43 @@ async fn stream_ingestion_resumes_from_the_checkpoint_and_deduplicates() {
         })
         .expect("json"),
     );
-    let page = rec(StreamSource::EnrollPage, 13, 10, StreamKind::Data, "GET /ca.pem".into());
-    let store_log = rec(StreamSource::SquidStore, 14, 10, StreamKind::Data, "RELEASE ...".into());
-    let rotated = rec(StreamSource::EveNetwork, 6, 0, StreamKind::Rotated, String::new());
+    let page = rec(
+        StreamSource::EnrollPage,
+        13,
+        10,
+        StreamKind::Data,
+        "GET /ca.pem".into(),
+    );
+    let store_log = rec(
+        StreamSource::SquidStore,
+        14,
+        10,
+        StreamKind::Data,
+        "RELEASE ...".into(),
+    );
+    let rotated = rec(
+        StreamSource::EveNetwork,
+        6,
+        0,
+        StreamKind::Rotated,
+        String::new(),
+    );
     let stream = Arc::new(ScriptedStream::new(vec![
         ScriptedConnection {
             records: vec![r1.clone(), hb, r2.clone(), bad],
             error: Some("connection reset".into()),
         },
         ScriptedConnection {
-            records: vec![r1.clone(), r2.clone(), icap, tunnel, ndp, page, store_log, rotated],
+            records: vec![
+                r1.clone(),
+                r2.clone(),
+                icap,
+                tunnel,
+                ndp,
+                page,
+                store_log,
+                rotated,
+            ],
             error: None,
         },
     ]));
@@ -160,7 +231,12 @@ async fn stream_ingestion_resumes_from_the_checkpoint_and_deduplicates() {
     assert_eq!(security, 3, "published once each");
 
     let events = h.call("GET", "/filtering/events", None).await;
-    assert_eq!(events.body["events"].as_array().map(Vec::len), Some(3), "{}", events.text);
+    assert_eq!(
+        events.body["events"].as_array().map(Vec::len),
+        Some(3),
+        "{}",
+        events.text
+    );
 
     h.ctx().shutdown.cancel();
     until("checkpoint file", || checkpoint_file(dir.path()).exists()).await;
@@ -178,12 +254,25 @@ async fn stream_ingestion_resumes_from_the_checkpoint_and_deduplicates() {
     vopnsensed::areas::config_security::start(h2.ctx().clone()).await;
     until("reconnect", || !stream2.opened.lock().is_empty()).await;
     let cp = stream2.opened.lock()[0].clone();
-    assert_eq!(cp.positions.get(&StreamSource::EveNetwork).map(|p| p.inode), Some(6), "{cp:?}");
-    assert_eq!(cp.positions.get(&StreamSource::Icapd).map(|p| p.offset), Some(10), "{cp:?}");
+    assert_eq!(
+        cp.positions.get(&StreamSource::EveNetwork).map(|p| p.inode),
+        Some(6),
+        "{cp:?}"
+    );
+    assert_eq!(
+        cp.positions.get(&StreamSource::Icapd).map(|p| p.offset),
+        Some(10),
+        "{cp:?}"
+    );
     until("replay", || area2.ingest_counters().records >= 2).await;
     let t2 = area2.telemetry().expect("telemetry");
     t2.ingest.flush().await.expect("flush");
     let events = h2.call("GET", "/filtering/events", None).await;
-    assert_eq!(events.body["events"].as_array().map(Vec::len), Some(3), "no duplicates: {}", events.text);
+    assert_eq!(
+        events.body["events"].as_array().map(Vec::len),
+        Some(3),
+        "no duplicates: {}",
+        events.text
+    );
     h2.ctx().shutdown.cancel();
 }

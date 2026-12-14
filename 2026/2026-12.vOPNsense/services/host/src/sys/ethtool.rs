@@ -32,16 +32,29 @@ pub struct EthtoolNicProbe;
 
 impl NicProbe for EthtoolNicProbe {
     fn permanent_mac(&self, ifname: &str) -> io::Result<Option<MacAddr>> {
-        validate_ifname(ifname).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let sock = socket(AddressFamily::Inet, SockType::Datagram, SockFlag::SOCK_CLOEXEC, None).map_err(io::Error::from)?;
-        let mut req = EthtoolPermAddr { cmd: ETHTOOL_GPERMADDR, size: MAX_ADDR_LEN as u32, data: [0; MAX_ADDR_LEN] };
+        validate_ifname(ifname)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let sock = socket(
+            AddressFamily::Inet,
+            SockType::Datagram,
+            SockFlag::SOCK_CLOEXEC,
+            None,
+        )
+        .map_err(io::Error::from)?;
+        let mut req = EthtoolPermAddr {
+            cmd: ETHTOOL_GPERMADDR,
+            size: MAX_ADDR_LEN as u32,
+            data: [0; MAX_ADDR_LEN],
+        };
         let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
         for (dst, src) in name.iter_mut().zip(ifname.bytes()) {
             *dst = src as libc::c_char;
         }
         let mut ifr = libc::ifreq {
             ifr_name: name,
-            ifr_ifru: libc::__c_anonymous_ifr_ifru { ifru_data: (&raw mut req).cast::<libc::c_char>() },
+            ifr_ifru: libc::__c_anonymous_ifr_ifru {
+                ifru_data: (&raw mut req).cast::<libc::c_char>(),
+            },
         };
         // SAFETY: `ifr` is a fully initialized `struct ifreq` whose name is
         // NUL-terminated (validated length <= 15 < IFNAMSIZ) and whose
@@ -70,9 +83,17 @@ mod tests {
 
     #[test]
     fn rejects_bad_names_and_handles_loopback() {
-        assert_eq!(EthtoolNicProbe.permanent_mac("../x").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            EthtoolNicProbe.permanent_mac("../x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
         // loopback has no permanent address (or the ioctl is unsupported
         // in a restricted sandbox); either way no MAC is returned.
-        assert!(EthtoolNicProbe.permanent_mac("lo").map(|m| m.is_none()).unwrap_or(true));
+        assert!(
+            EthtoolNicProbe
+                .permanent_mac("lo")
+                .map(|m| m.is_none())
+                .unwrap_or(true)
+        );
     }
 }

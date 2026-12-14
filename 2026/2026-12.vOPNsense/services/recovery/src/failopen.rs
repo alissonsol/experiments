@@ -43,7 +43,12 @@ pub fn entry_steps(_class: FailureClass) -> Vec<Step> {
 
 /// Exit steps once guest health is independently verified (design 13.3).
 pub fn exit_steps() -> Vec<Step> {
-    vec![Step::Deactivate, Step::ImportLeases, Step::LinksUp, Step::VerifyRouting]
+    vec![
+        Step::Deactivate,
+        Step::ImportLeases,
+        Step::LinksUp,
+        Step::VerifyRouting,
+    ]
 }
 
 #[cfg(test)]
@@ -51,7 +56,10 @@ mod tests {
     use super::*;
 
     fn enrolled() -> EnrolledSet {
-        EnrolledSet { v4: vec!["10.0.0.9/32".parse().expect("v4")], v6: vec!["2001:db8::9/128".parse().expect("v6")] }
+        EnrolledSet {
+            v4: vec!["10.0.0.9/32".parse().expect("v4")],
+            v6: vec!["2001:db8::9/128".parse().expect("v6")],
+        }
     }
 
     #[test]
@@ -60,13 +68,30 @@ mod tests {
         assert!(t.enrolled4.is_empty() && t.enrolled6.is_empty());
         assert_eq!(t.failopen.len(), 2);
         assert!(t.inspect_down().is_empty());
-        assert_eq!(tables(&[FailureClass::IdsIps], &enrolled()), TableState::normal(&enrolled()));
+        assert_eq!(
+            tables(&[FailureClass::IdsIps], &enrolled()),
+            TableState::normal(&enrolled())
+        );
     }
 
     #[test]
     fn steps() {
-        assert_eq!(entry_steps(FailureClass::Vm), vec![Step::CutLinks, Step::Activate, Step::VerifyOpen]);
-        assert_eq!(entry_steps(FailureClass::FirewallRouting), vec![Step::CutLinks, Step::Activate, Step::VerifyOpen]);
-        assert_eq!(exit_steps(), vec![Step::Deactivate, Step::ImportLeases, Step::LinksUp, Step::VerifyRouting]);
+        assert_eq!(
+            entry_steps(FailureClass::Vm),
+            vec![Step::CutLinks, Step::Activate, Step::VerifyOpen]
+        );
+        assert_eq!(
+            entry_steps(FailureClass::FirewallRouting),
+            vec![Step::CutLinks, Step::Activate, Step::VerifyOpen]
+        );
+        assert_eq!(
+            exit_steps(),
+            vec![
+                Step::Deactivate,
+                Step::ImportLeases,
+                Step::LinksUp,
+                Step::VerifyRouting
+            ]
+        );
     }
 }

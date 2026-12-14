@@ -16,10 +16,10 @@ use vop_domain::policy::{FailureAction, FailureClass, FailurePolicy, ObservedFai
 use vop_domain::security::Component;
 
 use crate::classify::Signal;
-use vop_contracts::names;
 use crate::health::LibvirtEvent;
 use crate::ports::{FallbackVerifyReport, HostForwardingStatus, PortError, RestartPermit};
 use crate::timing::{BootTiming, FailureEventRecord};
+use vop_contracts::names;
 
 /// pf table holding IPv4 sources blocked during a fail-closed inspection
 /// outage (pre-installed `block quick on N from <vop_inspect_down4>` rule,
@@ -239,7 +239,12 @@ pub struct AlarmRequest {
 
 impl AlarmRequest {
     /// Builds a request.
-    pub fn new(code: &str, severity: AlarmSeverity, component: Component, message: impl Into<String>) -> Self {
+    pub fn new(
+        code: &str,
+        severity: AlarmSeverity,
+        component: Component,
+        message: impl Into<String>,
+    ) -> Self {
         AlarmRequest {
             code: code.to_owned(),
             severity,
@@ -427,7 +432,10 @@ impl Action {
         match self {
             Action::FallbackActivate { .. }
             | Action::SetVmLinks { up: true }
-            | Action::NftApply { purpose: NftPurpose::BridgeNormal, .. } => true,
+            | Action::NftApply {
+                purpose: NftPurpose::BridgeNormal,
+                ..
+            } => true,
             Action::UpdateAlias(u) => u.name != ALIAS_FAILOPEN,
             _ => false,
         }
@@ -441,8 +449,16 @@ mod tests {
     #[test]
     fn enrolled_set() {
         let e = EnrolledSet {
-            v4: vec!["192.0.2.10/32".parse().unwrap_or_else(|_| Ipv4Net::default())],
-            v6: vec!["2001:db8::10/128".parse().unwrap_or_else(|_| Ipv6Net::default())],
+            v4: vec![
+                "192.0.2.10/32"
+                    .parse()
+                    .unwrap_or_else(|_| Ipv4Net::default()),
+            ],
+            v6: vec![
+                "2001:db8::10/128"
+                    .parse()
+                    .unwrap_or_else(|_| Ipv6Net::default()),
+            ],
         };
         assert_eq!(e.all().len(), 2);
         assert!(matches!(e.all()[0], IpNet::V4(_)));
@@ -451,21 +467,52 @@ mod tests {
 
     #[test]
     fn alarm_conversion_and_restart_permit() {
-        let a = AlarmRequest::new("x", AlarmSeverity::Critical, Component::Hypervisor, "m").into_alarm(UtcTimestamp(5));
+        let a = AlarmRequest::new("x", AlarmSeverity::Critical, Component::Hypervisor, "m")
+            .into_alarm(UtcTimestamp(5));
         assert_eq!(a.code, "x");
         assert_eq!(a.raised_at, UtcTimestamp(5));
-        assert_eq!(RestartOutcome::from_permit(RestartPermit::Allowed { attempt: 2 }), Some(2));
-        assert_eq!(RestartOutcome::from_permit(RestartPermit::LimitReached), None);
+        assert_eq!(
+            RestartOutcome::from_permit(RestartPermit::Allowed { attempt: 2 }),
+            Some(2)
+        );
+        assert_eq!(
+            RestartOutcome::from_permit(RestartPermit::LimitReached),
+            None
+        );
     }
 
     #[test]
     fn forwarding_classification() {
-        assert!(Action::FallbackActivate { profile_id: "p".into() }.may_enable_forwarding());
+        assert!(
+            Action::FallbackActivate {
+                profile_id: "p".into()
+            }
+            .may_enable_forwarding()
+        );
         assert!(Action::SetVmLinks { up: true }.may_enable_forwarding());
         assert!(!Action::SetVmLinks { up: false }.may_enable_forwarding());
-        assert!(Action::NftApply { purpose: NftPurpose::BridgeNormal, table: NftTable::default() }.may_enable_forwarding());
-        assert!(!Action::NftApply { purpose: NftPurpose::BootGuard, table: NftTable::default() }.may_enable_forwarding());
-        let upd = |name: &str| Action::UpdateAlias(AliasUpdate { name: name.into(), entries: vec![], persist: false, kill_removed_states: false });
+        assert!(
+            Action::NftApply {
+                purpose: NftPurpose::BridgeNormal,
+                table: NftTable::default()
+            }
+            .may_enable_forwarding()
+        );
+        assert!(
+            !Action::NftApply {
+                purpose: NftPurpose::BootGuard,
+                table: NftTable::default()
+            }
+            .may_enable_forwarding()
+        );
+        let upd = |name: &str| {
+            Action::UpdateAlias(AliasUpdate {
+                name: name.into(),
+                entries: vec![],
+                persist: false,
+                kill_removed_states: false,
+            })
+        };
         assert!(upd(ALIAS_INSPECT_DOWN4).may_enable_forwarding());
         assert!(!upd(ALIAS_FAILOPEN).may_enable_forwarding());
         assert!(!Action::VerifyRouting.may_enable_forwarding());

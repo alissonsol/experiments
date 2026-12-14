@@ -69,7 +69,13 @@ impl Stamp {
         };
         #[cfg(not(unix))]
         let (ino, dev, ctime) = (0, 0, (0, 0));
-        Stamp { mtime: md.modified().unwrap_or(SystemTime::UNIX_EPOCH), len: md.len(), ino, dev, ctime }
+        Stamp {
+            mtime: md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            len: md.len(),
+            ino,
+            dev,
+            ctime,
+        }
     }
 }
 
@@ -95,7 +101,10 @@ pub struct JsonFile<T> {
 impl<T: DeserializeOwned> JsonFile<T> {
     /// Watches `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        JsonFile { path: path.into(), cache: Mutex::new(None) }
+        JsonFile {
+            path: path.into(),
+            cache: Mutex::new(None),
+        }
     }
 
     /// Path.
@@ -111,7 +120,10 @@ impl<T: DeserializeOwned> JsonFile<T> {
 
     /// Current content (re-read if changed).
     pub fn get(&self) -> Result<Arc<T>, FileError> {
-        let io = |source| FileError::Io { path: self.path.clone(), source };
+        let io = |source| FileError::Io {
+            path: self.path.clone(),
+            source,
+        };
         let md = std::fs::metadata(&self.path).map_err(io)?;
         let stamp = Stamp::of(&md);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -131,9 +143,17 @@ impl<T: DeserializeOwned> JsonFile<T> {
             e.read_at = read_at;
             return Ok(e.value.clone());
         }
-        let v: T = serde_json::from_slice(&bytes).map_err(|source| FileError::Json { path: self.path.clone(), source })?;
+        let v: T = serde_json::from_slice(&bytes).map_err(|source| FileError::Json {
+            path: self.path.clone(),
+            source,
+        })?;
         let v = Arc::new(v);
-        *cache = Some(Entry { stamp, read_at, digest: d, value: v.clone() });
+        *cache = Some(Entry {
+            stamp,
+            read_at,
+            digest: d,
+            value: v.clone(),
+        });
         Ok(v)
     }
 }
@@ -147,25 +167,44 @@ fn racy(mtime: SystemTime, read_at: SystemTime) -> bool {
 /// Loads the probe MAC key: lowercase/uppercase hex text (≥ 64 hex
 /// characters) or raw bytes (≥ 32 bytes).
 pub fn load_probe_key(path: &Path) -> Result<Secret<Vec<u8>>, FileError> {
-    let bytes = std::fs::read(path).map_err(|source| FileError::Io { path: path.to_owned(), source })?;
+    let bytes = std::fs::read(path).map_err(|source| FileError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
     let text = std::str::from_utf8(&bytes).ok().map(str::trim);
     let key = match text {
-        Some(t) if t.len() >= 2 * PROBE_KEY_MIN_LEN && t.len().is_multiple_of(2) && t.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            hex::decode(t).map_err(|_| FileError::Invalid { path: path.to_owned(), msg: "bad hex" })?
+        Some(t)
+            if t.len() >= 2 * PROBE_KEY_MIN_LEN
+                && t.len().is_multiple_of(2)
+                && t.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            hex::decode(t).map_err(|_| FileError::Invalid {
+                path: path.to_owned(),
+                msg: "bad hex",
+            })?
         }
         _ => bytes,
     };
     if key.len() < PROBE_KEY_MIN_LEN {
-        return Err(FileError::Invalid { path: path.to_owned(), msg: "probe key too short" });
+        return Err(FileError::Invalid {
+            path: path.to_owned(),
+            msg: "probe key too short",
+        });
     }
     Ok(Secret::new(key))
 }
 
 /// Loads the CA fingerprint file (first token; colons allowed).
 pub fn load_ca_fp(path: &Path) -> Result<String, FileError> {
-    let text = std::fs::read_to_string(path).map_err(|source| FileError::Io { path: path.to_owned(), source })?;
+    let text = std::fs::read_to_string(path).map_err(|source| FileError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
     let token = text.split_whitespace().next().unwrap_or("");
-    normalize_fp(token).map_err(|_| FileError::Invalid { path: path.to_owned(), msg: "not a SHA-256 fingerprint" })
+    normalize_fp(token).map_err(|_| FileError::Invalid {
+        path: path.to_owned(),
+        msg: "not a SHA-256 fingerprint",
+    })
 }
 
 #[cfg(test)]
@@ -179,23 +218,43 @@ mod tests {
         let p = dir.path().join("v.json");
         let f: JsonFile<VerdictVersions> = JsonFile::new(&p);
         assert!(matches!(f.get(), Err(FileError::Io { .. })));
-        std::fs::write(&p, r#"{"payload_rules_version":"r1","av_sig_version":"a","policy_version":"p"}"#).unwrap();
+        std::fs::write(
+            &p,
+            r#"{"payload_rules_version":"r1","av_sig_version":"a","policy_version":"p"}"#,
+        )
+        .unwrap();
         assert_eq!(f.get().unwrap().payload_rules_version, "r1");
         assert_eq!(f.get().unwrap().payload_rules_version, "r1");
         // Same length, rewritten in place within the timestamp granularity.
-        std::fs::write(&p, r#"{"payload_rules_version":"r2","av_sig_version":"a","policy_version":"p"}"#).unwrap();
+        std::fs::write(
+            &p,
+            r#"{"payload_rules_version":"r2","av_sig_version":"a","policy_version":"p"}"#,
+        )
+        .unwrap();
         assert_eq!(f.get().unwrap().payload_rules_version, "r2");
         // Atomic replace (new inode), same length.
         let tmp = dir.path().join("v.tmp");
-        std::fs::write(&tmp, r#"{"payload_rules_version":"r3","av_sig_version":"a","policy_version":"p"}"#).unwrap();
+        std::fs::write(
+            &tmp,
+            r#"{"payload_rules_version":"r3","av_sig_version":"a","policy_version":"p"}"#,
+        )
+        .unwrap();
         std::fs::rename(&tmp, &p).unwrap();
         assert_eq!(f.get().unwrap().payload_rules_version, "r3");
-        std::fs::write(&p, r#"{"payload_rules_version":"r22","av_sig_version":"a","policy_version":"p"}"#).unwrap();
+        std::fs::write(
+            &p,
+            r#"{"payload_rules_version":"r22","av_sig_version":"a","policy_version":"p"}"#,
+        )
+        .unwrap();
         assert_eq!(f.get().unwrap().payload_rules_version, "r22");
         std::fs::write(&p, "nope").unwrap();
         assert!(matches!(f.get(), Err(FileError::Json { .. })));
         assert_eq!(f.path(), p.as_path());
-        std::fs::write(&p, r#"{"payload_rules_version":"r9","av_sig_version":"a","policy_version":"p"}"#).unwrap();
+        std::fs::write(
+            &p,
+            r#"{"payload_rules_version":"r9","av_sig_version":"a","policy_version":"p"}"#,
+        )
+        .unwrap();
         let a = f.get().unwrap();
         f.invalidate();
         let b = f.get().unwrap();
@@ -210,7 +269,11 @@ mod tests {
         assert!(!racy(now - Duration::from_secs(10), now));
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("v.json");
-        std::fs::write(&p, r#"{"payload_rules_version":"r1","av_sig_version":"a","policy_version":"p"}"#).unwrap();
+        std::fs::write(
+            &p,
+            r#"{"payload_rules_version":"r1","av_sig_version":"a","policy_version":"p"}"#,
+        )
+        .unwrap();
         let old = std::fs::File::options().write(true).open(&p).unwrap();
         old.set_modified(now - Duration::from_secs(3600)).unwrap();
         drop(old);

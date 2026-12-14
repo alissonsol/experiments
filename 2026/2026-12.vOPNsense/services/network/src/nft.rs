@@ -19,8 +19,8 @@
 use crate::error::{NetworkError, Result};
 use crate::files::GENERATED_HEADER;
 use crate::model::{
-    BR_LAN, BR_WAN, HostNics, MGMT_BRIDGE, ProtectedNet, TAP_LAN, TAP_WAN, nat_sources, protected_nets, wan_has_v6,
-    wan_ifaces,
+    BR_LAN, BR_WAN, HostNics, MGMT_BRIDGE, ProtectedNet, TAP_LAN, TAP_WAN, nat_sources,
+    protected_nets, wan_has_v6, wan_ifaces,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -74,7 +74,9 @@ impl NftTable {
     /// block, or empty for a removal) and validates it.
     fn build(family: NftFamily, name: &str, purpose: &str, body: &str) -> Result<Self> {
         let f = family.as_str();
-        let mut ruleset = format!("{GENERATED_HEADER}\n# {purpose}\ntable {f} {name} {{\n}}\ndelete table {f} {name}\n");
+        let mut ruleset = format!(
+            "{GENERATED_HEADER}\n# {purpose}\ntable {f} {name} {{\n}}\ndelete table {f} {name}\n"
+        );
         ruleset.push_str(body);
         validate_ruleset(name, &ruleset).map_err(|e| NetworkError::RulesetRejected {
             table: name.to_owned(),
@@ -148,7 +150,13 @@ fn q(name: &str) -> String {
 fn set_of<S: AsRef<str>>(names: &[S]) -> String {
     match names {
         [one] => q(one.as_ref()),
-        many => format!("{{ {} }}", many.iter().map(|n| q(n.as_ref())).collect::<Vec<_>>().join(", ")),
+        many => format!(
+            "{{ {} }}",
+            many.iter()
+                .map(|n| q(n.as_ref()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -182,12 +190,18 @@ fn l4_only(proto: Proto) -> &'static str {
 
 /// Only identifiers that are safe inside an nft comment are used.
 fn safe_id(id: &str) -> Option<&str> {
-    let ok = !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
     ok.then_some(id)
 }
 
 fn comment(prefix: &str, id: &str) -> String {
-    safe_id(id).map(|i| format!(" comment \"vop:{prefix}:{i}\"")).unwrap_or_default()
+    safe_id(id)
+        .map(|i| format!(" comment \"vop:{prefix}:{i}\""))
+        .unwrap_or_default()
 }
 
 /// Normal-operation bridge confinement (design 12.1). `probe_port` is the
@@ -208,7 +222,11 @@ pub fn bridge_table(nics: &HostNics, probe_port: Option<&str>) -> Result<NftTabl
     if let Some(p) = probe_port {
         validate_bridge_port(p).map_err(|_| NetworkError::InvalidInterface(p.to_owned()))?;
         for (a, b) in [(p, TAP_LAN), (TAP_LAN, p)] {
-            t.line(format!("iifname {} oifname {} ether type arp accept", q(a), q(b)));
+            t.line(format!(
+                "iifname {} oifname {} ether type arp accept",
+                q(a),
+                q(b)
+            ));
             t.line(format!(
                 "iifname {} oifname {} icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept",
                 q(a),
@@ -283,21 +301,35 @@ pub fn boot_guard_off() -> Result<NftTable> {
 }
 
 fn net_for(nets: &[ProtectedNet<'_>], addr: IpAddr) -> Option<String> {
-    nets.iter().find(|n| n.contains(addr)).map(|n| n.host_if.clone())
+    nets.iter()
+        .find(|n| n.contains(addr))
+        .map(|n| n.host_if.clone())
 }
 
 /// Port-forward DNAT lines (prerouting) and filter lines (forward).
-fn port_forward_lines(pf: &PortForward, wan: &str, nets: &[ProtectedNet<'_>]) -> Result<(Vec<String>, Vec<String>)> {
-    let m = dport_match(pf.proto)
-        .ok_or_else(|| NetworkError::Unsupported(format!("port forward {} needs TCP and/or UDP", pf.id)))?;
+fn port_forward_lines(
+    pf: &PortForward,
+    wan: &str,
+    nets: &[ProtectedNet<'_>],
+) -> Result<(Vec<String>, Vec<String>)> {
+    let m = dport_match(pf.proto).ok_or_else(|| {
+        NetworkError::Unsupported(format!("port forward {} needs TCP and/or UDP", pf.id))
+    })?;
     let w = pf.wan_port;
     if !w.is_valid() || pf.dst_port == 0 {
-        return Err(NetworkError::Unsupported(format!("port forward {} has an invalid port range", pf.id)));
+        return Err(NetworkError::Unsupported(format!(
+            "port forward {} has an invalid port range",
+            pf.id
+        )));
     }
     let last = u32::from(pf.dst_port) + w.len() - 1;
-    let dst_end = u16::try_from(last)
-        .map_err(|_| NetworkError::Unsupported(format!("port forward {} target range exceeds 65535", pf.id)))?;
-    let dst_range = PortRange { start: pf.dst_port, end: dst_end };
+    let dst_end = u16::try_from(last).map_err(|_| {
+        NetworkError::Unsupported(format!("port forward {} target range exceeds 65535", pf.id))
+    })?;
+    let dst_range = PortRange {
+        start: pf.dst_port,
+        end: dst_end,
+    };
     let oif = net_for(nets, pf.dst)
         .map(|i| format!(" oifname {}", q(&i)))
         .unwrap_or_default();
@@ -309,18 +341,31 @@ fn port_forward_lines(pf: &PortForward, wan: &str, nets: &[ProtectedNet<'_>]) ->
             let src = match pf.src_restrict {
                 Some(ipnet::IpNet::V4(n)) => format!(" ip saddr {}", n.trunc()),
                 Some(ipnet::IpNet::V6(_)) => {
-                    return Err(NetworkError::Unsupported(format!("port forward {}: source family differs", pf.id)));
+                    return Err(NetworkError::Unsupported(format!(
+                        "port forward {}: source family differs",
+                        pf.id
+                    )));
                 }
                 None => String::new(),
             };
             if w.len() == 1 {
-                nat.push(format!("iifname {}{src} {m} {w} dnat ip to {dst}:{}{c}", q(wan), pf.dst_port));
+                nat.push(format!(
+                    "iifname {}{src} {m} {w} dnat ip to {dst}:{}{c}",
+                    q(wan),
+                    pf.dst_port
+                ));
             } else if w.start == pf.dst_port {
-                nat.push(format!("iifname {}{src} {m} {w} dnat ip to {dst}{c}", q(wan)));
+                nat.push(format!(
+                    "iifname {}{src} {m} {w} dnat ip to {dst}{c}",
+                    q(wan)
+                ));
             } else if w.len() <= MAX_EXPANDED_PORTS {
                 for (i, port) in (w.start..=w.end).enumerate() {
                     let target = u32::from(pf.dst_port) + i as u32;
-                    nat.push(format!("iifname {}{src} {m} {port} dnat ip to {dst}:{target}{c}", q(wan)));
+                    nat.push(format!(
+                        "iifname {}{src} {m} {port} dnat ip to {dst}:{target}{c}",
+                        q(wan)
+                    ));
                 }
             } else {
                 return Err(NetworkError::Unsupported(format!(
@@ -345,11 +390,17 @@ fn port_forward_lines(pf: &PortForward, wan: &str, nets: &[ProtectedNet<'_>]) ->
             let src = match pf.src_restrict {
                 Some(ipnet::IpNet::V6(n)) => format!(" ip6 saddr {}", n.trunc()),
                 Some(ipnet::IpNet::V4(_)) => {
-                    return Err(NetworkError::Unsupported(format!("port forward {}: source family differs", pf.id)));
+                    return Err(NetworkError::Unsupported(format!(
+                        "port forward {}: source family differs",
+                        pf.id
+                    )));
                 }
                 None => String::new(),
             };
-            fwd.push(format!("iifname {}{oif}{src} ip6 daddr {dst} {m} {w} accept{c}", q(wan)));
+            fwd.push(format!(
+                "iifname {}{oif}{src} ip6 daddr {dst} {m} {w} accept{c}",
+                q(wan)
+            ));
         }
     }
     Ok((nat, fwd))
@@ -371,7 +422,9 @@ fn port_forward_lines(pf: &PortForward, wan: &str, nets: &[ProtectedNet<'_>]) ->
 pub fn fallback_table(cfg: &DesiredConfig) -> Result<NftTable> {
     let nets = protected_nets(cfg);
     if nets.is_empty() {
-        return Err(NetworkError::Unsupported("no protected network to route".into()));
+        return Err(NetworkError::Unsupported(
+            "no protected network to route".into(),
+        ));
     }
     let wan = wan_ifaces(cfg);
     let lans: Vec<String> = nets.iter().map(|n| n.host_if.clone()).collect();
@@ -388,7 +441,11 @@ pub fn fallback_table(cfg: &DesiredConfig) -> Result<NftTable> {
         .filter(|n| n.net.dhcp4.as_ref().is_some_and(|d| d.enabled))
         .map(|n| n.host_if.clone())
         .collect();
-    let v6_ifs: Vec<String> = nets.iter().filter(|n| n.net.v6.is_some()).map(|n| n.host_if.clone()).collect();
+    let v6_ifs: Vec<String> = nets
+        .iter()
+        .filter(|n| n.net.v6.is_some())
+        .map(|n| n.host_if.clone())
+        .collect();
 
     let mut t = Text::new();
     t.open(format!("table inet {TABLE_FALLBACK}"));
@@ -400,12 +457,17 @@ pub fn fallback_table(cfg: &DesiredConfig) -> Result<NftTable> {
     t.line("ct state established,related accept");
     t.line("ct state invalid drop");
     if !dhcp4_ifs.is_empty() {
-        t.line(format!("iifname {} udp dport 67 accept", set_of(&dhcp4_ifs)));
+        t.line(format!(
+            "iifname {} udp dport 67 accept",
+            set_of(&dhcp4_ifs)
+        ));
     }
     if !v6_ifs.is_empty() {
         t.line(format!("iifname {} udp dport 547 accept", set_of(&v6_ifs)));
     }
-    t.line(format!("iifname {lan_set} meta l4proto {{ tcp, udp }} th dport 53 accept"));
+    t.line(format!(
+        "iifname {lan_set} meta l4proto {{ tcp, udp }} th dport 53 accept"
+    ));
     t.line(format!(
         "iifname {lan_set} icmp type {{ echo-request, destination-unreachable, time-exceeded, parameter-problem }} accept"
     ));
@@ -443,7 +505,10 @@ pub fn fallback_table(cfg: &DesiredConfig) -> Result<NftTable> {
     // 12.1), even with host-wide ip_forward=1 during fail-open.
     t.line(format!("iifname {} counter drop", q(MGMT_BRIDGE)));
     t.line(format!("oifname {} counter drop", q(MGMT_BRIDGE)));
-    t.line(format!("iifname != {0} oifname != {0} accept", set_of(&ours)));
+    t.line(format!(
+        "iifname != {0} oifname != {0} accept",
+        set_of(&ours)
+    ));
     t.line("ct state established,related accept");
     t.line("ct state invalid drop");
     for e in &cfg.firewall.inter_vlan_exceptions {
@@ -451,7 +516,10 @@ pub fn fallback_table(cfg: &DesiredConfig) -> Result<NftTable> {
             nets.iter().find(|n| n.name == e.src_net),
             nets.iter().find(|n| n.name == e.dst_net),
         ) else {
-            return Err(NetworkError::Unsupported(format!("exception {} refers to an unknown network", e.id)));
+            return Err(NetworkError::Unsupported(format!(
+                "exception {} refers to an unknown network",
+                e.id
+            )));
         };
         let ports = match (dport_match(e.proto), e.ports.is_empty()) {
             (None, _) => String::new(),
@@ -478,8 +546,12 @@ pub fn fallback_table(cfg: &DesiredConfig) -> Result<NftTable> {
     if wan.pppoe {
         t.open("chain mss_clamp");
         t.line("type filter hook forward priority mangle; policy accept;");
-        t.line(format!("oifname {w} tcp flags syn / syn,rst tcp option maxseg size set rt mtu"));
-        t.line(format!("iifname {w} tcp flags syn / syn,rst tcp option maxseg size set rt mtu"));
+        t.line(format!(
+            "oifname {w} tcp flags syn / syn,rst tcp option maxseg size set rt mtu"
+        ));
+        t.line(format!(
+            "iifname {w} tcp flags syn / syn,rst tcp option maxseg size set rt mtu"
+        ));
         t.close();
     }
 
@@ -495,7 +567,11 @@ pub fn fallback_table(cfg: &DesiredConfig) -> Result<NftTable> {
     let nat_src = nat_sources(cfg);
     if !nat_src.is_empty() {
         let srcs: Vec<String> = nat_src.iter().map(|(_, n)| n.to_string()).collect();
-        let set = if srcs.len() == 1 { srcs[0].clone() } else { format!("{{ {} }}", srcs.join(", ")) };
+        let set = if srcs.len() == 1 {
+            srcs[0].clone()
+        } else {
+            format!("{{ {} }}", srcs.join(", "))
+        };
         t.open("chain postrouting");
         t.line("type nat hook postrouting priority srcnat; policy accept;");
         t.line(format!("oifname {w} ip saddr {set} masquerade"));
@@ -514,11 +590,20 @@ mod tests {
     use crate::test_fixtures::{dual_stack, static_wan};
     use vop_domain::config::InterVlanException;
 
-    fn pf(proto: Proto, wan: (u16, u16), dst: &str, dst_port: u16, src: Option<&str>) -> PortForward {
+    fn pf(
+        proto: Proto,
+        wan: (u16, u16),
+        dst: &str,
+        dst_port: u16,
+        src: Option<&str>,
+    ) -> PortForward {
         PortForward {
             id: "t".into(),
             proto,
-            wan_port: PortRange { start: wan.0, end: wan.1 },
+            wan_port: PortRange {
+                start: wan.0,
+                end: wan.1,
+            },
             dst: dst.parse().expect("a"),
             dst_port,
             src_restrict: src.map(|s| s.parse().expect("n")),
@@ -551,37 +636,114 @@ mod tests {
     fn port_forward_variants() {
         let cfg = dual_stack();
         let nets = protected_nets(&cfg);
-        let (nat, fwd) = port_forward_lines(&pf(Proto::Udp, (5000, 5002), "192.168.1.20", 6000, None), "br-wan", &nets)
-            .expect("shifted");
+        let (nat, fwd) = port_forward_lines(
+            &pf(Proto::Udp, (5000, 5002), "192.168.1.20", 6000, None),
+            "br-wan",
+            &nets,
+        )
+        .expect("shifted");
         assert_eq!(nat.len(), 3);
         assert!(nat[2].contains("udp dport 5002 dnat ip to 192.168.1.20:6002"));
         assert!(fwd[0].contains("udp dport 6000-6002 ct status dnat accept"));
-        assert!(port_forward_lines(&pf(Proto::Tcp, (1000, 2000), "192.168.1.20", 3000, None), "br-wan", &nets).is_err());
-        assert!(port_forward_lines(&pf(Proto::Any, (80, 80), "192.168.1.20", 80, None), "br-wan", &nets).is_err());
-        assert!(port_forward_lines(&pf(Proto::Tcp, (0, 0), "192.168.1.20", 80, None), "br-wan", &nets).is_err());
-        assert!(port_forward_lines(&pf(Proto::Tcp, (80, 81), "192.168.1.20", 65535, None), "br-wan", &nets).is_err());
-        assert!(port_forward_lines(&pf(Proto::Tcp, (80, 80), "192.168.1.20", 80, Some("2001:db8::/64")), "br-wan", &nets).is_err());
+        assert!(
+            port_forward_lines(
+                &pf(Proto::Tcp, (1000, 2000), "192.168.1.20", 3000, None),
+                "br-wan",
+                &nets
+            )
+            .is_err()
+        );
+        assert!(
+            port_forward_lines(
+                &pf(Proto::Any, (80, 80), "192.168.1.20", 80, None),
+                "br-wan",
+                &nets
+            )
+            .is_err()
+        );
+        assert!(
+            port_forward_lines(
+                &pf(Proto::Tcp, (0, 0), "192.168.1.20", 80, None),
+                "br-wan",
+                &nets
+            )
+            .is_err()
+        );
+        assert!(
+            port_forward_lines(
+                &pf(Proto::Tcp, (80, 81), "192.168.1.20", 65535, None),
+                "br-wan",
+                &nets
+            )
+            .is_err()
+        );
+        assert!(
+            port_forward_lines(
+                &pf(
+                    Proto::Tcp,
+                    (80, 80),
+                    "192.168.1.20",
+                    80,
+                    Some("2001:db8::/64")
+                ),
+                "br-wan",
+                &nets
+            )
+            .is_err()
+        );
         // Unknown target network: no oifname restriction.
-        let (_, fwd) = port_forward_lines(&pf(Proto::Tcp, (80, 80), "10.9.9.9", 80, None), "br-wan", &nets).expect("x");
+        let (_, fwd) = port_forward_lines(
+            &pf(Proto::Tcp, (80, 80), "10.9.9.9", 80, None),
+            "br-wan",
+            &nets,
+        )
+        .expect("x");
         assert!(!fwd[0].contains("oifname"));
         // IPv6 pinholes (no NAT66).
         let s = static_wan();
         let nets = protected_nets(&s);
         let (nat, fwd) = port_forward_lines(
-            &pf(Proto::Tcp, (443, 443), "2001:db8:100:10::5", 443, Some("2001:db8:ff::/48")),
+            &pf(
+                Proto::Tcp,
+                (443, 443),
+                "2001:db8:100:10::5",
+                443,
+                Some("2001:db8:ff::/48"),
+            ),
             "br-wan",
             &nets,
         )
         .expect("v6");
         assert!(nat.is_empty());
         assert!(fwd[0].contains("oifname \"br-lan.10\" ip6 saddr 2001:db8:ff::/48 ip6 daddr 2001:db8:100:10::5 tcp dport 443 accept"));
-        assert!(port_forward_lines(&pf(Proto::Tcp, (443, 443), "2001:db8:100:10::5", 8443, None), "br-wan", &nets).is_err());
         assert!(
-            port_forward_lines(&pf(Proto::Tcp, (443, 443), "2001:db8:100:10::5", 443, Some("10.0.0.0/8")), "br-wan", &nets)
-                .is_err()
+            port_forward_lines(
+                &pf(Proto::Tcp, (443, 443), "2001:db8:100:10::5", 8443, None),
+                "br-wan",
+                &nets
+            )
+            .is_err()
         );
-        let (_, fwd) =
-            port_forward_lines(&pf(Proto::Tcp, (443, 443), "2001:db8:100:10::5", 443, None), "br-wan", &nets).expect("v6");
+        assert!(
+            port_forward_lines(
+                &pf(
+                    Proto::Tcp,
+                    (443, 443),
+                    "2001:db8:100:10::5",
+                    443,
+                    Some("10.0.0.0/8")
+                ),
+                "br-wan",
+                &nets
+            )
+            .is_err()
+        );
+        let (_, fwd) = port_forward_lines(
+            &pf(Proto::Tcp, (443, 443), "2001:db8:100:10::5", 443, None),
+            "br-wan",
+            &nets,
+        )
+        .expect("v6");
         assert!(!fwd[0].contains("saddr"));
     }
 
@@ -604,25 +766,40 @@ mod tests {
             ports: vec![],
             descr: String::new(),
         });
-        c.firewall.port_forwards.push(pf(Proto::Udp, (5000, 5001), "192.168.1.20", 6000, None));
+        c.firewall
+            .port_forwards
+            .push(pf(Proto::Udp, (5000, 5001), "192.168.1.20", 6000, None));
         let t = fallback_table(&c).expect("table");
         // Management is never routed, and the drops precede every accept.
         let fwd = &t.ruleset[t.ruleset.find("chain forward").expect("fwd")..];
-        let mgmt_in = fwd.find("iifname \"vopmgmt0\" counter drop").expect("mgmt in");
-        let mgmt_out = fwd.find("oifname \"vopmgmt0\" counter drop").expect("mgmt out");
+        let mgmt_in = fwd
+            .find("iifname \"vopmgmt0\" counter drop")
+            .expect("mgmt in");
+        let mgmt_out = fwd
+            .find("oifname \"vopmgmt0\" counter drop")
+            .expect("mgmt out");
         let first_accept = fwd.find("accept").expect("accept");
         assert!(mgmt_in < first_accept && mgmt_out < first_accept);
         // Static-route destinations behind LAN are masqueraded (NET-004).
         assert!(t.ruleset.contains("10.20.0.0/16"));
-        assert!(t.ruleset.contains("iifname \"br-lan.30\" oifname \"br-lan\" accept comment \"vop:exc:any\""));
-        assert!(t.ruleset.contains("iifname \"br-lan.20\" oifname \"br-lan\" meta l4proto udp accept"));
+        assert!(
+            t.ruleset.contains(
+                "iifname \"br-lan.30\" oifname \"br-lan\" accept comment \"vop:exc:any\""
+            )
+        );
+        assert!(
+            t.ruleset
+                .contains("iifname \"br-lan.20\" oifname \"br-lan\" meta l4proto udp accept")
+        );
         let pos = |s: &str| t.ruleset.find(s).expect(s);
         assert!(pos("vop:exc:any") < pos("counter drop\n\t\tiifname \"br-wan\""));
         let mut bad = dual_stack();
         bad.firewall.inter_vlan_exceptions[0].dst_net = "Nope".into();
         assert!(fallback_table(&bad).is_err());
         let mut bad = dual_stack();
-        bad.firewall.port_forwards.push(pf(Proto::Any, (1, 1), "192.168.1.20", 1, None));
+        bad.firewall
+            .port_forwards
+            .push(pf(Proto::Any, (1, 1), "192.168.1.20", 1, None));
         assert!(fallback_table(&bad).is_err());
         let mut none = dual_stack();
         none.lan.untagged = None;

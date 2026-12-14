@@ -26,7 +26,10 @@ pub fn check_vid(vid: u16) -> Result<()> {
     if (1..=4094).contains(&vid) {
         Ok(())
     } else {
-        Err(NetworkError::invalid("vlan", format!("VLAN ID {vid} is outside 1–4094")))
+        Err(NetworkError::invalid(
+            "vlan",
+            format!("VLAN ID {vid} is outside 1–4094"),
+        ))
     }
 }
 
@@ -36,7 +39,10 @@ pub fn add_bridge_vlans(unit: &mut UnitFile, vids: &[u16], untagged: bool) -> Re
     for v in vids {
         check_vid(*v)?;
         if untagged && *v == UNTAGGED_PVID {
-            return Err(NetworkError::invalid("vlan", "VLAN 1 is the untagged LAN and cannot also be tagged"));
+            return Err(NetworkError::invalid(
+                "vlan",
+                "VLAN 1 is the untagged LAN and cannot also be tagged",
+            ));
         }
         unit.section("BridgeVLAN").set("VLAN", v.to_string());
     }
@@ -53,7 +59,10 @@ pub fn add_bridge_vlans(unit: &mut UnitFile, vids: &[u16], untagged: bool) -> Re
 pub fn vlan_netdev(name: &str, vid: u16, mac: MacAddr, comment: &str) -> Result<UnitFile> {
     check_vid(vid)?;
     let mut u = UnitFile::new(comment);
-    u.section("NetDev").set("Name", name).set("Kind", "vlan").set("MACAddress", mac.to_string());
+    u.section("NetDev")
+        .set("Name", name)
+        .set("Kind", "vlan")
+        .set("MACAddress", mac.to_string());
     u.section("VLAN").set("Id", vid.to_string());
     Ok(u)
 }

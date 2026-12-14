@@ -35,7 +35,9 @@
 use crate::clock::Clock;
 use crate::events::{Action, ActionResult, Event, RestartOutcome};
 use crate::policy::{RecoveryEngine, RecoveryStatus};
-use crate::ports::{EventSink, GuestPort, PortError, PrivilegedPort, RestartLimiter, RestartPermit, VmPort};
+use crate::ports::{
+    EventSink, GuestPort, PortError, PrivilegedPort, RestartLimiter, RestartPermit, VmPort,
+};
 use crate::timing::FailureEventRecord;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -170,7 +172,9 @@ fn lane_of(a: &Action) -> Lane {
         | Action::VerifyRouting => Lane::Host,
         Action::UpdateAlias(_) | Action::KillStates { .. } | Action::ImportLeases(_) => Lane::Guest,
         Action::SetCacheAdmission { .. } => Lane::Cache,
-        Action::BlockConfigChanges { .. } | Action::Emit(_) | Action::RecordFailureEvent(_) => Lane::Sink,
+        Action::BlockConfigChanges { .. } | Action::Emit(_) | Action::RecordFailureEvent(_) => {
+            Lane::Sink
+        }
     }
 }
 
@@ -237,12 +241,18 @@ impl Executor {
                     Err(e) => Err(PortError::Failed(e.to_string())),
                 };
                 self.note_err("update_alias", &r);
-                Some(ActionResult::AliasUpdated { name: u.name, result: r })
+                Some(ActionResult::AliasUpdated {
+                    name: u.name,
+                    result: r,
+                })
             }
             Action::KillStates { sources } => {
                 let (requests, rejected) = crate::tables::kill_requests(&sources);
                 if !rejected.is_empty() {
-                    tracing::warn!(?rejected, "state kill entries outside the contract limits were not sent");
+                    tracing::warn!(
+                        ?rejected,
+                        "state kill entries outside the contract limits were not sent"
+                    );
                 }
                 let mut r = Ok(());
                 for req in requests {
@@ -269,7 +279,9 @@ impl Executor {
                 self.note_err("set_links", &r);
                 Some(ActionResult::LinksSet { up, result: r })
             }
-            Action::RestartVm { automatic, reason } => Some(ActionResult::Restart(self.restart(automatic, &reason).await)),
+            Action::RestartVm { automatic, reason } => Some(ActionResult::Restart(
+                self.restart(automatic, &reason).await,
+            )),
             Action::RecordRestartOutcome { success } => {
                 let now = self.clock.now().utc;
                 let r = timed(t, p.limiter.record_outcome(now, success)).await;
@@ -310,7 +322,9 @@ impl Executor {
                     // Without the limiter an attempt cannot be counted, so
                     // no restart is performed (VM-005).
                     self.summary.port_errors += 1;
-                    return RestartOutcome::Failed { detail: format!("restart limiter unavailable: {e}") };
+                    return RestartOutcome::Failed {
+                        detail: format!("restart limiter unavailable: {e}"),
+                    };
                 }
             }
         } else {
@@ -320,7 +334,9 @@ impl Executor {
         self.note_err("restart_links_down", &r);
         match r {
             Ok(()) => RestartOutcome::Started { attempt },
-            Err(e) => RestartOutcome::Failed { detail: e.to_string() },
+            Err(e) => RestartOutcome::Failed {
+                detail: e.to_string(),
+            },
         }
     }
 
@@ -401,7 +417,12 @@ pub struct RecoveryRuntime {
 
 impl RecoveryRuntime {
     /// Builds a runtime around an engine.
-    pub fn new(engine: RecoveryEngine, ports: Ports, clock: Arc<dyn Clock>, opts: RuntimeOptions) -> Self {
+    pub fn new(
+        engine: RecoveryEngine,
+        ports: Ports,
+        clock: Arc<dyn Clock>,
+        opts: RuntimeOptions,
+    ) -> Self {
         RecoveryRuntime {
             engine,
             inline: Executor::new(ports, clock.clone(), opts),
@@ -416,20 +437,35 @@ impl RecoveryRuntime {
         let (tx, rx) = mpsc::channel(self.opts.channel_capacity.max(1));
         let (status_tx, status_rx) = watch::channel(self.engine.status());
         let join = tokio::spawn(self.run(rx, status_tx));
-        (RecoveryHandle { events: tx, status: status_rx }, join)
+        (
+            RecoveryHandle {
+                events: tx,
+                status: status_rx,
+            },
+            join,
+        )
     }
 
     /// Runs until every input sender is dropped. The loop only stamps
     /// inputs, runs the engine and dispatches actions to the lanes; it
     /// never awaits a port.
-    pub async fn run(mut self, mut rx: mpsc::Receiver<Event>, status: watch::Sender<RecoveryStatus>) -> RuntimeSummary {
+    pub async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<Event>,
+        status: watch::Sender<RecoveryStatus>,
+    ) -> RuntimeSummary {
         let (res_tx, mut res_rx) = mpsc::unbounded_channel::<ActionResult>();
         let mut senders = Vec::with_capacity(LANES);
         let mut workers = Vec::with_capacity(LANES);
         for lane in [Lane::Host, Lane::Guest, Lane::Cache, Lane::Sink] {
             let (tx, lane_rx) = mpsc::unbounded_channel();
             let exec = Executor::new(self.inline.ports.clone(), self.clock.clone(), self.opts);
-            workers.push(tokio::spawn(lane_worker(exec, lane_rx, res_tx.clone(), lane == Lane::Sink)));
+            workers.push(tokio::spawn(lane_worker(
+                exec,
+                lane_rx,
+                res_tx.clone(),
+                lane == Lane::Sink,
+            )));
             senders.push(tx);
         }
         drop(res_tx);
@@ -496,7 +532,10 @@ impl RecoveryRuntime {
             steps += 1;
             if steps > self.opts.max_feedback_steps {
                 self.summary.feedback_overflows += 1;
-                tracing::warn!(dropped = queue.len() + 1, "recovery feedback loop limit reached");
+                tracing::warn!(
+                    dropped = queue.len() + 1,
+                    "recovery feedback loop limit reached"
+                );
                 break;
             }
             self.summary.inputs += 1;
@@ -538,14 +577,48 @@ mod tests {
     #[test]
     fn lanes() {
         assert_eq!(lane_of(&Action::FallbackVerify), Lane::Host);
-        assert_eq!(lane_of(&Action::NftApply { purpose: NftPurpose::BootGuard, table: NftTable::default() }), Lane::Host);
-        assert_eq!(lane_of(&Action::RecordRestartOutcome { success: true }), Lane::Host);
-        assert_eq!(lane_of(&Action::UpdateAlias(AliasUpdate { name: "vop_x".into(), entries: vec![], persist: true, kill_removed_states: false })), Lane::Guest);
-        assert_eq!(lane_of(&Action::KillStates { sources: vec![] }), Lane::Guest);
+        assert_eq!(
+            lane_of(&Action::NftApply {
+                purpose: NftPurpose::BootGuard,
+                table: NftTable::default()
+            }),
+            Lane::Host
+        );
+        assert_eq!(
+            lane_of(&Action::RecordRestartOutcome { success: true }),
+            Lane::Host
+        );
+        assert_eq!(
+            lane_of(&Action::UpdateAlias(AliasUpdate {
+                name: "vop_x".into(),
+                entries: vec![],
+                persist: true,
+                kill_removed_states: false
+            })),
+            Lane::Guest
+        );
+        assert_eq!(
+            lane_of(&Action::KillStates { sources: vec![] }),
+            Lane::Guest
+        );
         assert_eq!(lane_of(&Action::ImportLeases(Box::default())), Lane::Guest);
-        assert_eq!(lane_of(&Action::SetCacheAdmission { enabled: false }), Lane::Cache);
-        assert_eq!(lane_of(&Action::Emit(RecoveryEvent::AlarmCleared { code: "x".into() })), Lane::Sink);
-        assert_eq!(lane_of(&Action::BlockConfigChanges { blocked: true, reason: String::new() }), Lane::Sink);
+        assert_eq!(
+            lane_of(&Action::SetCacheAdmission { enabled: false }),
+            Lane::Cache
+        );
+        assert_eq!(
+            lane_of(&Action::Emit(RecoveryEvent::AlarmCleared {
+                code: "x".into()
+            })),
+            Lane::Sink
+        );
+        assert_eq!(
+            lane_of(&Action::BlockConfigChanges {
+                blocked: true,
+                reason: String::new()
+            }),
+            Lane::Sink
+        );
     }
 
     #[tokio::test]
@@ -553,17 +626,43 @@ mod tests {
         use crate::sys::fake::FakePorts;
         let fakes = FakePorts::new();
         let clock: Arc<dyn Clock> = Arc::new(crate::clock::ManualClock::default());
-        let mut ex = Executor::new(Ports::from_one(Arc::new(fakes.clone())), clock, RuntimeOptions::default());
+        let mut ex = Executor::new(
+            Ports::from_one(Arc::new(fakes.clone())),
+            clock,
+            RuntimeOptions::default(),
+        );
         let n = |s: &str| s.parse::<ipnet::IpNet>().expect("net");
-        let r = ex.execute(Action::KillStates { sources: vec![n("::/0"), n("10.0.0.5/32"), n("2001:db8::/48")] }).await;
+        let r = ex
+            .execute(Action::KillStates {
+                sources: vec![n("::/0"), n("10.0.0.5/32"), n("2001:db8::/48")],
+            })
+            .await;
         assert_eq!(r, Some(ActionResult::StatesKilled(Ok(()))));
-        assert_eq!(fakes.with(|s| s.killed.clone()), vec![n("10.0.0.5/32"), n("2001:db8::/48")]);
+        assert_eq!(
+            fakes.with(|s| s.killed.clone()),
+            vec![n("10.0.0.5/32"), n("2001:db8::/48")]
+        );
         // nothing valid: no request at all
-        let r = ex.execute(Action::KillStates { sources: vec![n("0.0.0.0/0")] }).await;
+        let r = ex
+            .execute(Action::KillStates {
+                sources: vec![n("0.0.0.0/0")],
+            })
+            .await;
         assert_eq!(r, Some(ActionResult::StatesKilled(Ok(()))));
-        assert_eq!(fakes.calls().iter().filter(|c| c.starts_with("guest.kill_states")).count(), 1);
+        assert_eq!(
+            fakes
+                .calls()
+                .iter()
+                .filter(|c| c.starts_with("guest.kill_states"))
+                .count(),
+            1
+        );
         fakes.fail("guest.kill_states");
-        let r = ex.execute(Action::KillStates { sources: vec![n("10.0.0.6/32")] }).await;
+        let r = ex
+            .execute(Action::KillStates {
+                sources: vec![n("10.0.0.6/32")],
+            })
+            .await;
         assert!(matches!(r, Some(ActionResult::StatesKilled(Err(_)))));
         assert_eq!(ex.summary.port_errors, 1);
     }

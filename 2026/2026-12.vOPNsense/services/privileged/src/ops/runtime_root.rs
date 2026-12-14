@@ -18,10 +18,16 @@ pub(super) async fn create(ctx: &OpContext, logical: &Path) -> Result<PrivOutput
     let path = ctx.cfg.paths.host_path(logical);
     let existed = match std::fs::symlink_metadata(&path) {
         Ok(m) if m.file_type().is_symlink() => {
-            return Err(OpError::Refused(format!("{} is a symlink", logical.display())));
+            return Err(OpError::Refused(format!(
+                "{} is a symlink",
+                logical.display()
+            )));
         }
         Ok(m) if !m.is_dir() => {
-            return Err(OpError::Refused(format!("{} exists and is not a directory", logical.display())));
+            return Err(OpError::Refused(format!(
+                "{} exists and is not a directory",
+                logical.display()
+            )));
         }
         Ok(_) => {
             let non_empty = std::fs::read_dir(&path)

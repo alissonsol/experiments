@@ -81,11 +81,22 @@ impl PackageCheck {
         let cand = self.candidate.as_deref().unwrap_or("unknown");
         match &self.state {
             PackageState::Ok => format!("{} {inst} is installed", self.name),
-            PackageState::UpdateAvailable => format!("{} {inst} is installed; {cand} is available", self.name),
-            PackageState::Missing => format!("{} is not installed (candidate {cand}); approve the installation", self.name),
-            PackageState::Broken => format!("{} {inst} is not fully installed; approve the reinstallation", self.name),
+            PackageState::UpdateAvailable => {
+                format!("{} {inst} is installed; {cand} is available", self.name)
+            }
+            PackageState::Missing => format!(
+                "{} is not installed (candidate {cand}); approve the installation",
+                self.name
+            ),
+            PackageState::Broken => format!(
+                "{} {inst} is not fully installed; approve the reinstallation",
+                self.name
+            ),
             PackageState::BelowMinimum { minimum } => {
-                format!("{} {inst} is older than the required {minimum} (candidate {cand}); approve the update", self.name)
+                format!(
+                    "{} {inst} is older than the required {minimum} (candidate {cand}); approve the update",
+                    self.name
+                )
             }
             PackageState::Unavailable => format!(
                 "{} has no candidate in the local package lists; approve the installation (the package lists are refreshed first); if it stays unavailable, enable the Ubuntu main and universe repositories",
@@ -141,7 +152,11 @@ pub struct PlanOptions {
 
 impl Default for PlanOptions {
     fn default() -> Self {
-        Self { include_optional: false, include_updates: false, include_unavailable: true }
+        Self {
+            include_optional: false,
+            include_updates: false,
+            include_unavailable: true,
+        }
     }
 }
 
@@ -158,16 +173,25 @@ pub struct PrerequisiteReport {
     pub notes: Vec<String>,
 }
 
-fn package_state(req: &RequiredPackage, inst: Option<&InstalledPackage>, cand: Option<&str>, candidates_known: bool) -> PackageState {
+fn package_state(
+    req: &RequiredPackage,
+    inst: Option<&InstalledPackage>,
+    cand: Option<&str>,
+    candidates_known: bool,
+) -> PackageState {
     match inst {
         Some(p) if p.is_installed() => {
             if let Some(min) = &req.min_version
                 && compare_versions(&p.version, min) == Ordering::Less
             {
-                return PackageState::BelowMinimum { minimum: min.clone() };
+                return PackageState::BelowMinimum {
+                    minimum: min.clone(),
+                };
             }
             match cand {
-                Some(c) if compare_versions(c, &p.version) == Ordering::Greater => PackageState::UpdateAvailable,
+                Some(c) if compare_versions(c, &p.version) == Ordering::Greater => {
+                    PackageState::UpdateAvailable
+                }
                 _ => PackageState::Ok,
             }
         }
@@ -182,13 +206,18 @@ pub fn evaluate(i: &PrereqInputs<'_>) -> PrerequisiteReport {
     let mut notes = Vec::new();
     let empty = BTreeMap::new();
     let installed = i.installed.unwrap_or_else(|| {
-        notes.push("the dpkg database could not be read; every package is reported as missing".into());
+        notes.push(
+            "the dpkg database could not be read; every package is reported as missing".into(),
+        );
         &empty
     });
     let no_cands = BTreeMap::new();
     let candidates_known = i.candidates.is_some();
     let candidates = i.candidates.unwrap_or_else(|| {
-        notes.push("apt candidate versions are unknown (apt-cache failed); updates cannot be assessed".into());
+        notes.push(
+            "apt candidate versions are unknown (apt-cache failed); updates cannot be assessed"
+                .into(),
+        );
         &no_cands
     });
     let packages = i
@@ -196,8 +225,12 @@ pub fn evaluate(i: &PrereqInputs<'_>) -> PrerequisiteReport {
         .iter()
         .map(|req| {
             let inst = installed.get(&req.name);
-            let cand = candidates.get(&req.name).and_then(|p| p.candidate.as_deref());
-            let installed_version = inst.filter(|p| p.is_installed() || p.is_broken()).map(|p| p.version.clone());
+            let cand = candidates
+                .get(&req.name)
+                .and_then(|p| p.candidate.as_deref());
+            let installed_version = inst
+                .filter(|p| p.is_installed() || p.is_broken())
+                .map(|p| p.version.clone());
             PackageCheck {
                 state: package_state(req, inst, cand, candidates_known),
                 name: req.name.clone(),
@@ -213,7 +246,13 @@ pub fn evaluate(i: &PrereqInputs<'_>) -> PrerequisiteReport {
     if let Some(gate) = i.gate {
         for c in gate.checks.iter().filter(|c| c.status != CheckStatus::Pass) {
             conditions.push(Condition {
-                id: format!("gate.{}", serde_json::to_value(c.id).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()),
+                id: format!(
+                    "gate.{}",
+                    serde_json::to_value(c.id)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                ),
                 blocking: true,
                 message: c.detail.clone(),
                 remedy: c.remedy.clone(),
@@ -228,7 +267,10 @@ pub fn evaluate(i: &PrereqInputs<'_>) -> PrerequisiteReport {
                 // are on the helper's ServiceControl allowlist.
                 let ops: Vec<PrivOp> = [ServiceAction::Enable, ServiceAction::Restart]
                     .into_iter()
-                    .map(|action| PrivOp::ServiceControl { unit: s.libvirt_unit.clone(), action })
+                    .map(|action| PrivOp::ServiceControl {
+                        unit: s.libvirt_unit.clone(),
+                        action,
+                    })
                     .filter(|op| op.validate().is_ok())
                     .collect();
                 conditions.push(Condition {
@@ -262,7 +304,12 @@ pub fn evaluate(i: &PrereqInputs<'_>) -> PrerequisiteReport {
         }
         None => notes.push("systemd unit state could not be read".into()),
     }
-    PrerequisiteReport { packages, conditions, candidates_known, notes }
+    PrerequisiteReport {
+        packages,
+        conditions,
+        candidates_known,
+        notes,
+    }
 }
 
 impl PrerequisiteReport {
@@ -277,7 +324,12 @@ impl PrerequisiteReport {
             .iter()
             .filter(|p| p.blocks())
             .map(PackageCheck::message)
-            .chain(self.conditions.iter().filter(|c| c.blocking).map(|c| format!("{}; {}", c.message, c.remedy)))
+            .chain(
+                self.conditions
+                    .iter()
+                    .filter(|c| c.blocking)
+                    .map(|c| format!("{}; {}", c.message, c.remedy)),
+            )
             .collect()
     }
 
@@ -285,7 +337,12 @@ impl PrerequisiteReport {
     pub fn missing(&self) -> Vec<&PackageCheck> {
         self.packages
             .iter()
-            .filter(|p| matches!(p.state, PackageState::Missing | PackageState::Broken | PackageState::Unavailable))
+            .filter(|p| {
+                matches!(
+                    p.state,
+                    PackageState::Missing | PackageState::Broken | PackageState::Unavailable
+                )
+            })
             .collect()
     }
 
@@ -294,13 +351,21 @@ impl PrerequisiteReport {
     pub fn outdated(&self) -> Vec<&PackageCheck> {
         self.packages
             .iter()
-            .filter(|p| matches!(p.state, PackageState::UpdateAvailable | PackageState::BelowMinimum { .. }))
+            .filter(|p| {
+                matches!(
+                    p.state,
+                    PackageState::UpdateAvailable | PackageState::BelowMinimum { .. }
+                )
+            })
             .collect()
     }
 
     /// Packages that are fine.
     pub fn ok(&self) -> Vec<&PackageCheck> {
-        self.packages.iter().filter(|p| p.state.satisfied()).collect()
+        self.packages
+            .iter()
+            .filter(|p| p.state.satisfied())
+            .collect()
     }
 
     /// The package install/update operation for approval, or `None` when
@@ -314,7 +379,9 @@ impl PrerequisiteReport {
             .filter(|p| {
                 let wanted = p.blocking || opts.include_optional;
                 match p.state {
-                    PackageState::Missing | PackageState::Broken | PackageState::BelowMinimum { .. } => wanted,
+                    PackageState::Missing
+                    | PackageState::Broken
+                    | PackageState::BelowMinimum { .. } => wanted,
                     PackageState::Unavailable => wanted && opts.include_unavailable,
                     PackageState::UpdateAvailable => opts.include_updates && wanted,
                     PackageState::Ok => false,
@@ -331,7 +398,10 @@ impl PrerequisiteReport {
 
     /// Service operations that remedy conditions.
     pub fn service_plan(&self) -> Vec<PrivOp> {
-        self.conditions.iter().flat_map(|c| c.remedy_ops.iter().cloned()).collect()
+        self.conditions
+            .iter()
+            .flat_map(|c| c.remedy_ops.iter().cloned())
+            .collect()
     }
 
     /// API view (`GET /host/prerequisites`): package items as observed,
@@ -368,7 +438,9 @@ mod tests {
 
     fn gate(ok: bool) -> HostGate {
         evaluate_gate(&GateInputs {
-            os_release: Ok(parse_os_release(include_str!("../tests/fixtures/os-release.ubuntu-26.04"))),
+            os_release: Ok(parse_os_release(include_str!(
+                "../tests/fixtures/os-release.ubuntu-26.04"
+            ))),
             arch: Some("x86_64".into()),
             cpu_virt: Some(VirtExtension::Vmx),
             dev_kvm: ok,
@@ -391,18 +463,54 @@ mod tests {
     fn fresh_server() {
         let req = required_packages();
         let inst = parse_dpkg_query(include_str!("../tests/fixtures/dpkg-query.fresh-server"));
-        let cand = parse_apt_policy(include_str!("../tests/fixtures/apt-cache-policy.fresh-server"));
-        let svc = ServiceReadiness { libvirt_installed: false, libvirt_active: false, networkd_active: false, ..ready_services() };
+        let cand = parse_apt_policy(include_str!(
+            "../tests/fixtures/apt-cache-policy.fresh-server"
+        ));
+        let svc = ServiceReadiness {
+            libvirt_installed: false,
+            libvirt_active: false,
+            networkd_active: false,
+            ..ready_services()
+        };
         let g = gate(true);
-        let r = evaluate(&PrereqInputs { required: &req, installed: Some(&inst), candidates: Some(&cand), gate: Some(&g), services: Some(&svc) });
-        let st = |n: &str| r.packages.iter().find(|p| p.name == n).unwrap().state.clone();
+        let r = evaluate(&PrereqInputs {
+            required: &req,
+            installed: Some(&inst),
+            candidates: Some(&cand),
+            gate: Some(&g),
+            services: Some(&svc),
+        });
+        let st = |n: &str| {
+            r.packages
+                .iter()
+                .find(|p| p.name == n)
+                .unwrap()
+                .state
+                .clone()
+        };
         assert_eq!(st("qemu-system-x86"), PackageState::Missing);
         assert_eq!(st("qemu-utils"), PackageState::UpdateAvailable);
-        assert_eq!(st("ovmf"), PackageState::Missing, "rc (config files only) is not installed");
+        assert_eq!(
+            st("ovmf"),
+            PackageState::Missing,
+            "rc (config files only) is not installed"
+        );
         assert_eq!(st("ppp"), PackageState::Broken);
-        assert_eq!(st("dnsmasq-base"), PackageState::Broken, "iH: half-installed");
-        assert_eq!(st("libvirt-clients"), PackageState::Broken, "iiR: reinst-required");
-        assert_eq!(st("libvirt-daemon-system"), PackageState::Broken, "iF: half-configured");
+        assert_eq!(
+            st("dnsmasq-base"),
+            PackageState::Broken,
+            "iH: half-installed"
+        );
+        assert_eq!(
+            st("libvirt-clients"),
+            PackageState::Broken,
+            "iiR: reinst-required"
+        );
+        assert_eq!(
+            st("libvirt-daemon-system"),
+            PackageState::Broken,
+            "iF: half-configured"
+        );
         assert_eq!(st("zstd"), PackageState::UpdateAvailable);
         assert_eq!(st("bridge-utils"), PackageState::Missing);
         assert_eq!(st("libwebkit2gtk-4.1-0"), PackageState::Unavailable);
@@ -411,26 +519,65 @@ mod tests {
         let missing: Vec<_> = r.missing().iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             missing,
-            vec!["qemu-system-x86", "libvirt-daemon-system", "libvirt-clients", "ovmf", "dnsmasq-base", "ppp", "bridge-utils", "libwebkit2gtk-4.1-0"]
+            vec![
+                "qemu-system-x86",
+                "libvirt-daemon-system",
+                "libvirt-clients",
+                "ovmf",
+                "dnsmasq-base",
+                "ppp",
+                "bridge-utils",
+                "libwebkit2gtk-4.1-0"
+            ]
         );
         assert_eq!(r.outdated().len(), 2);
-        assert_eq!(r.ok().len(), 8, "ok list includes the two packages with updates");
+        assert_eq!(
+            r.ok().len(),
+            8,
+            "ok list includes the two packages with updates"
+        );
         let plan = r.install_plan(PlanOptions::default()).unwrap();
         assert_eq!(
             plan,
             PrivOp::InstallPackages {
-                names: vec!["qemu-system-x86", "libvirt-daemon-system", "libvirt-clients", "ovmf", "dnsmasq-base", "ppp"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect()
+                names: vec![
+                    "qemu-system-x86",
+                    "libvirt-daemon-system",
+                    "libvirt-clients",
+                    "ovmf",
+                    "dnsmasq-base",
+                    "ppp"
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect()
             }
         );
         plan.validate_admission(&[]).unwrap();
-        let all = PlanOptions { include_optional: true, include_updates: true, ..PlanOptions::default() };
-        let PrivOp::InstallPackages { names } = r.install_plan(all).unwrap() else { panic!() };
-        assert!(names.contains(&"bridge-utils".into()) && names.contains(&"zstd".into()) && names.contains(&"qemu-utils".into()));
-        assert!(names.contains(&"libwebkit2gtk-4.1-0".into()), "unavailable: the helper refreshes the lists first");
-        let PrivOp::InstallPackages { names } = r.install_plan(PlanOptions { include_unavailable: false, ..all }).unwrap() else {
+        let all = PlanOptions {
+            include_optional: true,
+            include_updates: true,
+            ..PlanOptions::default()
+        };
+        let PrivOp::InstallPackages { names } = r.install_plan(all).unwrap() else {
+            panic!()
+        };
+        assert!(
+            names.contains(&"bridge-utils".into())
+                && names.contains(&"zstd".into())
+                && names.contains(&"qemu-utils".into())
+        );
+        assert!(
+            names.contains(&"libwebkit2gtk-4.1-0".into()),
+            "unavailable: the helper refreshes the lists first"
+        );
+        let PrivOp::InstallPackages { names } = r
+            .install_plan(PlanOptions {
+                include_unavailable: false,
+                ..all
+            })
+            .unwrap()
+        else {
             panic!()
         };
         assert!(!names.contains(&"libwebkit2gtk-4.1-0".into()));
@@ -440,7 +587,11 @@ mod tests {
         assert_eq!(r.service_plan().len(), 1);
         let reasons = r.blocking_reasons();
         assert_eq!(reasons.len(), 6);
-        assert!(reasons.iter().any(|m| m.contains("ppp 2.5.2-1+1.2 is not fully installed")));
+        assert!(
+            reasons
+                .iter()
+                .any(|m| m.contains("ppp 2.5.2-1+1.2 is not fully installed"))
+        );
         let api = r.to_api();
         assert_eq!(api.items.len(), 16);
         assert!(api.conditions.is_empty());
@@ -454,13 +605,30 @@ mod tests {
         let inst = parse_dpkg_query(include_str!("../tests/fixtures/dpkg-query.ready"));
         let svc = ready_services();
         let g = gate(true);
-        let r = evaluate(&PrereqInputs { required: &req, installed: Some(&inst), candidates: None, gate: Some(&g), services: Some(&svc) });
+        let r = evaluate(&PrereqInputs {
+            required: &req,
+            installed: Some(&inst),
+            candidates: None,
+            gate: Some(&g),
+            services: Some(&svc),
+        });
         assert!(!r.blocks_activation(), "{:?}", r.blocking_reasons());
         assert!(!r.candidates_known);
         assert_eq!(r.notes.len(), 1);
-        assert!(r.install_plan(PlanOptions { include_optional: true, include_updates: true, include_unavailable: true }).is_none());
+        assert!(
+            r.install_plan(PlanOptions {
+                include_optional: true,
+                include_updates: true,
+                include_unavailable: true
+            })
+            .is_none()
+        );
         assert!(r.to_api().satisfied());
-        assert!(r.packages.iter().all(|p| p.message().contains("is installed")));
+        assert!(
+            r.packages
+                .iter()
+                .all(|p| p.message().contains("is installed"))
+        );
     }
 
     #[test]
@@ -468,28 +636,72 @@ mod tests {
         let mut req = required_packages();
         req[0].min_version = Some("1:11.0".into());
         let inst = parse_dpkg_query(include_str!("../tests/fixtures/dpkg-query.ready"));
-        let cand = parse_apt_policy("qemu-system-x86:\n  Installed: 1:10.2.1+ds-1ubuntu3.4\n  Candidate: 1:11.0.0-1\n");
-        let svc = ServiceReadiness { libvirt_active: false, networkd_masked: true, ..ready_services() };
+        let cand = parse_apt_policy(
+            "qemu-system-x86:\n  Installed: 1:10.2.1+ds-1ubuntu3.4\n  Candidate: 1:11.0.0-1\n",
+        );
+        let svc = ServiceReadiness {
+            libvirt_active: false,
+            networkd_masked: true,
+            ..ready_services()
+        };
         let g = gate(false);
-        let r = evaluate(&PrereqInputs { required: &req, installed: Some(&inst), candidates: Some(&cand), gate: Some(&g), services: Some(&svc) });
-        assert_eq!(r.packages[0].state, PackageState::BelowMinimum { minimum: "1:11.0".into() });
-        assert!(r.packages[0].message().contains("older than the required 1:11.0"));
+        let r = evaluate(&PrereqInputs {
+            required: &req,
+            installed: Some(&inst),
+            candidates: Some(&cand),
+            gate: Some(&g),
+            services: Some(&svc),
+        });
+        assert_eq!(
+            r.packages[0].state,
+            PackageState::BelowMinimum {
+                minimum: "1:11.0".into()
+            }
+        );
+        assert!(
+            r.packages[0]
+                .message()
+                .contains("older than the required 1:11.0")
+        );
         // known candidates but package absent from apt-cache output → Unavailable never for installed ones
-        assert!(r.packages.iter().skip(1).all(|p| p.state == PackageState::Ok));
+        assert!(
+            r.packages
+                .iter()
+                .skip(1)
+                .all(|p| p.state == PackageState::Ok)
+        );
         let ids: Vec<_> = r.conditions.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, vec!["gate.kvm_device", "service.libvirt", "service.networkd_masked"]);
+        assert_eq!(
+            ids,
+            vec![
+                "gate.kvm_device",
+                "service.libvirt",
+                "service.networkd_masked"
+            ]
+        );
         assert!(r.conditions.iter().all(|c| c.blocking));
         assert_eq!(
             r.service_plan(),
             vec![
-                PrivOp::ServiceControl { unit: "libvirtd.service".into(), action: ServiceAction::Enable },
-                PrivOp::ServiceControl { unit: "libvirtd.service".into(), action: ServiceAction::Restart },
+                PrivOp::ServiceControl {
+                    unit: "libvirtd.service".into(),
+                    action: ServiceAction::Enable
+                },
+                PrivOp::ServiceControl {
+                    unit: "libvirtd.service".into(),
+                    action: ServiceAction::Restart
+                },
             ]
         );
         for op in r.service_plan() {
             op.validate().unwrap();
         }
-        assert_eq!(r.install_plan(PlanOptions::default()), Some(PrivOp::InstallPackages { names: vec!["qemu-system-x86".into()] }));
+        assert_eq!(
+            r.install_plan(PlanOptions::default()),
+            Some(PrivOp::InstallPackages {
+                names: vec!["qemu-system-x86".into()]
+            })
+        );
         let api = r.to_api();
         assert_eq!(api.conditions.len(), 3);
         assert!(!api.satisfied());
@@ -501,40 +713,109 @@ mod tests {
         let svc = evaluate_services(&parse_systemctl_show(
             "Id=virtqemud.socket\nLoadState=loaded\nActiveState=inactive\n\nId=systemd-networkd.service\nLoadState=loaded\nActiveState=active\n",
         ));
-        let r = evaluate(&PrereqInputs { required: &req, installed: None, candidates: None, gate: None, services: Some(&svc) });
+        let r = evaluate(&PrereqInputs {
+            required: &req,
+            installed: None,
+            candidates: None,
+            gate: None,
+            services: Some(&svc),
+        });
         assert_eq!(r.notes.len(), 2);
         assert!(r.packages.iter().all(|p| p.state == PackageState::Missing));
-        let lv = r.conditions.iter().find(|c| c.id == "service.libvirt").unwrap();
+        let lv = r
+            .conditions
+            .iter()
+            .find(|c| c.id == "service.libvirt")
+            .unwrap();
         assert!(lv.message.contains("virtqemud.socket"));
         assert_eq!(
             lv.remedy_ops,
             vec![
-                PrivOp::ServiceControl { unit: "virtqemud.socket".into(), action: ServiceAction::Enable },
-                PrivOp::ServiceControl { unit: "virtqemud.socket".into(), action: ServiceAction::Restart },
+                PrivOp::ServiceControl {
+                    unit: "virtqemud.socket".into(),
+                    action: ServiceAction::Enable
+                },
+                PrivOp::ServiceControl {
+                    unit: "virtqemud.socket".into(),
+                    action: ServiceAction::Restart
+                },
             ]
         );
-        let bogus = ServiceReadiness { libvirt_active: false, libvirt_unit: "not a unit".into(), ..svc.clone() };
-        let r = evaluate(&PrereqInputs { required: &req, installed: None, candidates: None, gate: None, services: Some(&bogus) });
-        assert!(r.conditions.iter().find(|c| c.id == "service.libvirt").unwrap().remedy_ops.is_empty());
-        let r = evaluate(&PrereqInputs { required: &req, installed: None, candidates: None, gate: None, services: None });
+        let bogus = ServiceReadiness {
+            libvirt_active: false,
+            libvirt_unit: "not a unit".into(),
+            ..svc.clone()
+        };
+        let r = evaluate(&PrereqInputs {
+            required: &req,
+            installed: None,
+            candidates: None,
+            gate: None,
+            services: Some(&bogus),
+        });
+        assert!(
+            r.conditions
+                .iter()
+                .find(|c| c.id == "service.libvirt")
+                .unwrap()
+                .remedy_ops
+                .is_empty()
+        );
+        let r = evaluate(&PrereqInputs {
+            required: &req,
+            installed: None,
+            candidates: None,
+            gate: None,
+            services: None,
+        });
         assert!(r.notes.iter().any(|n| n.contains("systemd unit state")));
         assert!(r.conditions.is_empty());
         // a single broken package message and unavailable message
-        let pc = PackageCheck { name: "x".into(), blocking: false, state: PackageState::Unavailable, installed: None, candidate: None, purpose: String::new() };
+        let pc = PackageCheck {
+            name: "x".into(),
+            blocking: false,
+            state: PackageState::Unavailable,
+            installed: None,
+            candidate: None,
+            purpose: String::new(),
+        };
         assert!(pc.message().contains("refreshed first") && !pc.blocks());
         // a blocking unavailable package on a host with stale lists is planned
         let blocking = PrerequisiteReport {
-            packages: vec![PackageCheck { name: "qemu-system-x86".into(), blocking: true, ..pc.clone() }],
+            packages: vec![PackageCheck {
+                name: "qemu-system-x86".into(),
+                blocking: true,
+                ..pc.clone()
+            }],
             conditions: Vec::new(),
             candidates_known: true,
             notes: Vec::new(),
         };
         assert!(blocking.blocks_activation());
-        assert_eq!(blocking.install_plan(PlanOptions::default()), Some(PrivOp::InstallPackages { names: vec!["qemu-system-x86".into()] }));
-        assert_eq!(blocking.install_plan(PlanOptions { include_unavailable: false, ..PlanOptions::default() }), None);
-        let pc = PackageCheck { state: PackageState::Missing, ..pc };
+        assert_eq!(
+            blocking.install_plan(PlanOptions::default()),
+            Some(PrivOp::InstallPackages {
+                names: vec!["qemu-system-x86".into()]
+            })
+        );
+        assert_eq!(
+            blocking.install_plan(PlanOptions {
+                include_unavailable: false,
+                ..PlanOptions::default()
+            }),
+            None
+        );
+        let pc = PackageCheck {
+            state: PackageState::Missing,
+            ..pc
+        };
         assert!(pc.message().contains("candidate unknown"));
-        let pc = PackageCheck { state: PackageState::UpdateAvailable, installed: Some("1".into()), candidate: Some("2".into()), ..pc };
+        let pc = PackageCheck {
+            state: PackageState::UpdateAvailable,
+            installed: Some("1".into()),
+            candidate: Some("2".into()),
+            ..pc
+        };
         assert_eq!(pc.message(), "x 1 is installed; 2 is available");
     }
 }

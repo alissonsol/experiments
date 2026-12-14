@@ -56,7 +56,10 @@ impl BlockReason {
     /// True if the page must carry no body (AV-005: quarantined and known
     /// oversized objects release no body bytes at all).
     pub fn zero_body(self) -> bool {
-        matches!(self, BlockReason::OversizeQuarantine | BlockReason::Quarantined)
+        matches!(
+            self,
+            BlockReason::OversizeQuarantine | BlockReason::Quarantined
+        )
     }
 }
 
@@ -70,7 +73,11 @@ pub fn block_page(reason: BlockReason) -> (HttpResponseHead, Option<Vec<u8>>) {
         h.headers.push("Content-Length", "0");
         (h, None)
     } else {
-        let body = format!("Blocked by vOPNsense inspection policy ({}).\n", reason.as_str()).into_bytes();
+        let body = format!(
+            "Blocked by vOPNsense inspection policy ({}).\n",
+            reason.as_str()
+        )
+        .into_bytes();
         h.headers.push("Content-Type", "text/plain; charset=utf-8");
         h.headers.push("Content-Length", body.len().to_string());
         (h, Some(body))
@@ -119,7 +126,14 @@ pub fn exceeds_late(streamed: u64, limit: u64) -> bool {
 fn cache_control_has(h: &crate::icap::Headers, directive: &str) -> bool {
     h.get_all("Cache-Control")
         .flat_map(|v| v.split(','))
-        .any(|d| d.trim().split('=').next().unwrap_or("").trim().eq_ignore_ascii_case(directive))
+        .any(|d| {
+            d.trim()
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case(directive)
+        })
 }
 
 /// True if the exchange is cache-eligible and so may be quarantined.
@@ -133,7 +147,10 @@ pub fn cache_eligible(req: &HttpRequestHead, res: &HttpResponseHead) -> bool {
         && !cache_control_has(&req.headers, "no-store")
         && !cache_control_has(&res.headers, "no-store")
         && !cache_control_has(&res.headers, "private")
-        && !res.headers.get_all("Vary").any(|v| v.split(',').any(|x| x.trim() == "*"))
+        && !res
+            .headers
+            .get_all("Vary")
+            .any(|v| v.split(',').any(|x| x.trim() == "*"))
 }
 
 /// Reason a response cannot be inspected (SEC-005), if any.
@@ -156,7 +173,11 @@ pub fn uninspectable_request(req: &HttpRequestHead) -> Option<String> {
     if req.headers.has_token("Connection", "upgrade") || req.headers.contains("Upgrade") {
         return Some("protocol upgrade request".into());
     }
-    if req.headers.get("Content-Type").is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/grpc")) {
+    if req.headers.get("Content-Type").is_some_and(|ct| {
+        ct.trim()
+            .to_ascii_lowercase()
+            .starts_with("application/grpc")
+    }) {
         return Some("gRPC streaming".into());
     }
     None
@@ -167,7 +188,10 @@ mod tests {
     use super::*;
 
     fn req(extra: &str) -> HttpRequestHead {
-        HttpRequestHead::parse(format!("GET http://h/x HTTP/1.1\r\nHost: h\r\n{extra}\r\n").as_bytes()).unwrap()
+        HttpRequestHead::parse(
+            format!("GET http://h/x HTTP/1.1\r\nHost: h\r\n{extra}\r\n").as_bytes(),
+        )
+        .unwrap()
     }
     fn res(extra: &str) -> HttpResponseHead {
         HttpResponseHead::parse(format!("HTTP/1.1 200 OK\r\n{extra}\r\n").as_bytes()).unwrap()
@@ -181,7 +205,10 @@ mod tests {
         assert_eq!(h.headers.get("Content-Length"), Some("0"));
         assert!(b.is_none());
         let (h, b) = block_page(BlockReason::IpsBlocked);
-        assert_eq!(h.headers.get("Content-Length").map(str::to_owned), b.as_ref().map(|b| b.len().to_string()));
+        assert_eq!(
+            h.headers.get("Content-Length").map(str::to_owned),
+            b.as_ref().map(|b| b.len().to_string())
+        );
         for r in [
             BlockReason::OversizeQuarantine,
             BlockReason::Quarantined,
@@ -207,9 +234,16 @@ mod tests {
     #[test]
     fn content_range_complete_length() {
         let r = |cr: &str| res(&format!("Content-Range: {cr}\r\n"));
-        assert_eq!(complete_length(&r("bytes 0-1048575/5000000000")), Some(5_000_000_000));
+        assert_eq!(
+            complete_length(&r("bytes 0-1048575/5000000000")),
+            Some(5_000_000_000)
+        );
         assert_eq!(complete_length(&r("bytes */5000")), Some(5000));
-        assert_eq!(complete_length(&r("BYTES 1 - 2 / 30")), Some(30), "case and whitespace tolerated");
+        assert_eq!(
+            complete_length(&r("BYTES 1 - 2 / 30")),
+            Some(30),
+            "case and whitespace tolerated"
+        );
         assert_eq!(complete_length(&r("bytes 1-2/30")), Some(30));
         assert_eq!(complete_length(&r("bytes 0-99/*")), None);
         assert_eq!(complete_length(&r("bytes 0-99")), None);
@@ -217,7 +251,10 @@ mod tests {
         assert_eq!(complete_length(&r("bytes a-b/100")), None);
         assert_eq!(complete_length(&r("bytes 0-/100")), None);
         assert_eq!(complete_length(&r("bytes 0-1/-5")), None);
-        assert_eq!(complete_length(&r("bytes 0-1/99999999999999999999999")), None);
+        assert_eq!(
+            complete_length(&r("bytes 0-1/99999999999999999999999")),
+            None
+        );
         assert_eq!(complete_length(&r("bytes")), None);
         assert_eq!(complete_length(&res("")), None);
         assert!(is_known_oversize_range(&r("bytes 0-9/11"), 10));
@@ -227,14 +264,26 @@ mod tests {
 
     #[test]
     fn eligibility() {
-        assert!(cache_eligible(&req(""), &res("Cache-Control: max-age=60\r\n")));
+        assert!(cache_eligible(
+            &req(""),
+            &res("Cache-Control: max-age=60\r\n")
+        ));
         assert!(!cache_eligible(&req("Cookie: a=b\r\n"), &res("")));
         assert!(!cache_eligible(&req("Authorization: x\r\n"), &res("")));
         assert!(!cache_eligible(&req("Range: bytes=0-1\r\n"), &res("")));
-        assert!(!cache_eligible(&req("Cache-Control: no-store\r\n"), &res("")));
+        assert!(!cache_eligible(
+            &req("Cache-Control: no-store\r\n"),
+            &res("")
+        ));
         assert!(!cache_eligible(&req(""), &res("Set-Cookie: a=b\r\n")));
-        assert!(!cache_eligible(&req(""), &res("Cache-Control: private, max-age=5\r\n")));
-        assert!(!cache_eligible(&req(""), &res("Cache-Control: no-store\r\n")));
+        assert!(!cache_eligible(
+            &req(""),
+            &res("Cache-Control: private, max-age=5\r\n")
+        ));
+        assert!(!cache_eligible(
+            &req(""),
+            &res("Cache-Control: no-store\r\n")
+        ));
         assert!(!cache_eligible(&req(""), &res("Vary: Accept, *\r\n")));
         let mut post = req("");
         post.method = "POST".into();
@@ -247,12 +296,18 @@ mod tests {
     #[test]
     fn uninspectable() {
         assert!(uninspectable_response(&res("Content-Encoding: gzip, br\r\n")).is_none());
-        assert!(uninspectable_response(&res("Content-Encoding: zstd\r\n")).unwrap().contains("zstd"));
+        assert!(
+            uninspectable_response(&res("Content-Encoding: zstd\r\n"))
+                .unwrap()
+                .contains("zstd")
+        );
         let mut up = res("");
         up.status = 101;
         assert!(uninspectable_response(&up).is_some());
         assert!(uninspectable_request(&req("")).is_none());
-        assert!(uninspectable_request(&req("Connection: Upgrade\r\nUpgrade: websocket\r\n")).is_some());
+        assert!(
+            uninspectable_request(&req("Connection: Upgrade\r\nUpgrade: websocket\r\n")).is_some()
+        );
         assert!(uninspectable_request(&req("Content-Type: application/grpc+proto\r\n")).is_some());
         let mut c = req("");
         c.method = "CONNECT".into();

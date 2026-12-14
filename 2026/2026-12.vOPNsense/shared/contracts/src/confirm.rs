@@ -86,7 +86,10 @@ mod tests {
     /// ends with `suffix` (empty: every name).
     fn rust_consts(src: &str, suffix: &str) -> Vec<String> {
         let re = regex::Regex::new(r#"pub const ([A-Z_]+): &str = "([^"]*)";"#).expect("re");
-        re.captures_iter(src).filter(|c| c[1].ends_with(suffix)).map(|c| c[2].to_owned()).collect()
+        re.captures_iter(src)
+            .filter(|c| c[1].ends_with(suffix))
+            .map(|c| c[2].to_owned())
+            .collect()
     }
 
     fn repo_file(rel: &str) -> Option<String> {
@@ -105,13 +108,22 @@ mod tests {
             let found = rust_consts(&src, "");
             assert!(!found.is_empty());
             for p in found {
-                assert!(phrases.contains(p.as_str()), "controller phrase {p:?} is not in vop_contracts::confirm::ALL");
+                assert!(
+                    phrases.contains(p.as_str()),
+                    "controller phrase {p:?} is not in vop_contracts::confirm::ALL"
+                );
             }
         }
-        for rel in ["services/maintenance/src/restore.rs", "services/maintenance/src/updates/mod.rs"] {
+        for rel in [
+            "services/maintenance/src/restore.rs",
+            "services/maintenance/src/updates/mod.rs",
+        ] {
             if let Some(src) = repo_file(rel) {
                 for p in rust_consts(&src, "_CONFIRMATION") {
-                    assert!(phrases.contains(p.as_str()), "{rel} phrase {p:?} is not in vop_contracts::confirm::ALL");
+                    assert!(
+                        phrases.contains(p.as_str()),
+                        "{rel} phrase {p:?} is not in vop_contracts::confirm::ALL"
+                    );
                 }
             }
         }
@@ -121,7 +133,12 @@ mod tests {
             let mut n = 0;
             for c in re.captures_iter(&ts) {
                 n += 1;
-                assert!(keyed.contains(&(&c[1], &c[2])), "GUI phrase {}: {:?} differs from vop_contracts::confirm::ALL", &c[1], &c[2]);
+                assert!(
+                    keyed.contains(&(&c[1], &c[2])),
+                    "GUI phrase {}: {:?} differs from vop_contracts::confirm::ALL",
+                    &c[1],
+                    &c[2]
+                );
             }
             assert!(n > 0, "no phrases parsed from confirmations.ts");
         }
@@ -132,7 +149,10 @@ mod tests {
         assert!(matches(Some(" APPLY "), APPLY));
         assert!(!matches(Some("apply"), APPLY));
         assert!(!matches(None, APPLY));
-        assert!(matches(Some("RESTORE AND CHANGE CA IDENTITY"), RESTORE_CA_CHANGE));
+        assert!(matches(
+            Some("RESTORE AND CHANGE CA IDENTITY"),
+            RESTORE_CA_CHANGE
+        ));
         assert!(!matches(Some("RESTORE"), RESTORE_CA_CHANGE));
     }
 }

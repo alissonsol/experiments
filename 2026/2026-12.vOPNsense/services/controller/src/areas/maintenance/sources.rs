@@ -229,16 +229,30 @@ mod tests {
         let r = ids_rules_version_report(Ok(&v), Ok(true));
         assert_eq!(r.result.expect("ok").installed.as_deref(), Some("10915"));
         let r = av_signatures_version_report(Ok(&v), Err("x".into()));
-        assert_eq!(r.result.expect("ok").installed.as_deref(), Some("27500 (ClamAV 1.4.1)"));
+        assert_eq!(
+            r.result.expect("ok").installed.as_deref(),
+            Some("27500 (ClamAV 1.4.1)")
+        );
         if let Some(a) = v.av_signatures.as_mut() {
             a.signature_version = None;
         }
         let r = av_signatures_version_report(Ok(&v), Err("x".into()));
-        assert_eq!(r.result.expect("ok").installed.as_deref(), Some("ClamAV 1.4.1"));
+        assert_eq!(
+            r.result.expect("ok").installed.as_deref(),
+            Some("ClamAV 1.4.1")
+        );
         v.ids_rules = None;
         v.av_signatures = None;
-        assert!(ids_rules_version_report(Ok(&v), Err("api".into())).result.is_err());
-        assert!(av_signatures_version_report(Err("no guest".into()), Err("no guest".into())).result.is_err());
+        assert!(
+            ids_rules_version_report(Ok(&v), Err("api".into()))
+                .result
+                .is_err()
+        );
+        assert!(
+            av_signatures_version_report(Err("no guest".into()), Err("no guest".into()))
+                .result
+                .is_err()
+        );
     }
     use crate::areas::maintenance::testing::record;
     use vop_contracts::guest::ServiceHealth;

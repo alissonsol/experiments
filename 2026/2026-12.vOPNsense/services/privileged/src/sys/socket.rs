@@ -9,8 +9,8 @@ use crate::server::{PacketConn, PacketListener};
 use async_trait::async_trait;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::socket::{
-    AddressFamily, Backlog, MsgFlags, SockFlag, SockType, UnixAddr, accept4, bind, connect, getsockopt, listen,
-    recv, send, socket, sockopt,
+    AddressFamily, Backlog, MsgFlags, SockFlag, SockType, UnixAddr, accept4, bind, connect,
+    getsockopt, listen, recv, send, socket, sockopt,
 };
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -109,7 +109,11 @@ impl PacketListener for SeqPacketListener {
         loop {
             let mut guard = self.fd.readable().await?;
             match guard.try_io(|inner| {
-                accept4(inner.get_ref(), SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC).map_err(nix_err)
+                accept4(
+                    inner.get_ref(),
+                    SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+                )
+                .map_err(nix_err)
             }) {
                 Ok(res) => return SeqPacketConn::from_fd(res?),
                 Err(_would_block) => continue,
@@ -149,7 +153,9 @@ impl PacketConn for SeqPacketConn {
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let mut guard = self.fd.readable().await?;
-            match guard.try_io(|inner| recv(inner.get_ref().as_raw_fd(), buf, MsgFlags::empty()).map_err(nix_err)) {
+            match guard.try_io(|inner| {
+                recv(inner.get_ref().as_raw_fd(), buf, MsgFlags::empty()).map_err(nix_err)
+            }) {
                 Ok(res) => return res,
                 Err(_would_block) => continue,
             }
@@ -159,7 +165,9 @@ impl PacketConn for SeqPacketConn {
     async fn send(&self, buf: &[u8]) -> io::Result<usize> {
         loop {
             let mut guard = self.fd.writable().await?;
-            match guard.try_io(|inner| send(inner.get_ref().as_raw_fd(), buf, MsgFlags::MSG_NOSIGNAL).map_err(nix_err)) {
+            match guard.try_io(|inner| {
+                send(inner.get_ref().as_raw_fd(), buf, MsgFlags::MSG_NOSIGNAL).map_err(nix_err)
+            }) {
                 Ok(res) => return res,
                 Err(_would_block) => continue,
             }

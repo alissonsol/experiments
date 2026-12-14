@@ -11,7 +11,9 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 use vop_domain::UtcTimestamp;
-use vop_domain::versions::{CheckStatus, QualificationRecord, QualificationStatus, VersionInventoryEntry};
+use vop_domain::versions::{
+    CheckStatus, QualificationRecord, QualificationStatus, VersionInventoryEntry,
+};
 
 use crate::advisories::GateResult;
 use crate::error::{MaintenanceError, MaintenanceResult};
@@ -118,7 +120,10 @@ fn tokenize(s: &str) -> Vec<Token<'_>> {
 
 fn is_prerelease_word(w: &str) -> bool {
     let w = w.to_ascii_lowercase();
-    matches!(w.as_str(), "a" | "alpha" | "b" | "beta" | "pre" | "rc" | "r" | "devel")
+    matches!(
+        w.as_str(),
+        "a" | "alpha" | "b" | "beta" | "pre" | "rc" | "r" | "devel"
+    )
 }
 
 /// Compares two FreeBSD `pkg`/OPNsense versions: epoch, then the version
@@ -496,7 +501,10 @@ mod tests {
     fn debian_ordering() {
         assert_eq!(compare_debian("1.0~rc1", "1.0"), Less);
         assert_eq!(compare_debian("1:1.0", "2.0"), Greater);
-        assert_eq!(compare_debian("12.0.0-1ubuntu2.1", "12.0.0-1ubuntu2"), Greater);
+        assert_eq!(
+            compare_debian("12.0.0-1ubuntu2.1", "12.0.0-1ubuntu2"),
+            Greater
+        );
         assert_eq!(compare_debian("3.5.0-1ubuntu2", "3.5.0-1ubuntu10"), Less);
         assert_eq!(compare_debian("1.0a", "1.0+"), Less);
         assert_eq!(compare_debian("1.00", "1.0"), Equal);
@@ -508,10 +516,16 @@ mod tests {
 
     #[test]
     fn semver_and_dispatch() {
-        assert_eq!(compare(VersionScheme::Semver, "v1.2.3", "1.10.0").unwrap(), Less);
+        assert_eq!(
+            compare(VersionScheme::Semver, "v1.2.3", "1.10.0").unwrap(),
+            Less
+        );
         assert!(compare(VersionScheme::Semver, "1.2", "1.0.0").is_err());
         assert!(compare(VersionScheme::Semver, "1.2.0", "x").is_err());
-        assert_eq!(compare(VersionScheme::Pkg, "26.7.1", "26.7_2").unwrap(), Greater);
+        assert_eq!(
+            compare(VersionScheme::Pkg, "26.7.1", "26.7_2").unwrap(),
+            Greater
+        );
         assert_eq!(compare(VersionScheme::Debian, "1", "1").unwrap(), Equal);
         assert_eq!(opnsense_series("26.7.1_2"), Some((26, 7)));
         assert_eq!(opnsense_series("27.1"), Some((27, 1)));
@@ -531,7 +545,12 @@ mod tests {
         }
     }
 
-    fn obs(component: &str, installed: &str, available: Option<&str>, policy: CompatPolicy) -> Observation {
+    fn obs(
+        component: &str,
+        installed: &str,
+        available: Option<&str>,
+        policy: CompatPolicy,
+    ) -> Observation {
         Observation {
             component: component.into(),
             installed: Some(installed.into()),
@@ -550,21 +569,56 @@ mod tests {
             record("26.7.3", QualificationStatus::Incompatible),
         ];
         let now = UtcTimestamp(1000);
-        let e = inventory_entry(&obs("opnsense", "26.7.1", Some("26.7.2"), CompatPolicy::Matrix), &matrix, Some(&matrix[0]), now);
+        let e = inventory_entry(
+            &obs("opnsense", "26.7.1", Some("26.7.2"), CompatPolicy::Matrix),
+            &matrix,
+            Some(&matrix[0]),
+            now,
+        );
         assert_eq!(e.compatible, Some(true));
         assert!(e.qualified);
         assert_eq!(version_state(&e), VersionState::UpdateCompatible);
-        let e = inventory_entry(&obs("opnsense", "26.7.1", Some("26.7.3"), CompatPolicy::Matrix), &matrix, Some(&matrix[0]), now);
+        let e = inventory_entry(
+            &obs("opnsense", "26.7.1", Some("26.7.3"), CompatPolicy::Matrix),
+            &matrix,
+            Some(&matrix[0]),
+            now,
+        );
         assert_eq!(e.compatible, Some(false));
         assert_eq!(version_state(&e), VersionState::UpdateIncompatible);
-        let e = inventory_entry(&obs("opnsense", "26.7.1", None, CompatPolicy::Matrix), &matrix, Some(&matrix[0]), now);
+        let e = inventory_entry(
+            &obs("opnsense", "26.7.1", None, CompatPolicy::Matrix),
+            &matrix,
+            Some(&matrix[0]),
+            now,
+        );
         assert_eq!(version_state(&e), VersionState::Qualified);
-        let e = inventory_entry(&obs("ubuntu:libvirt0", "12.0", Some("12.1"), CompatPolicy::WithinRelease), &matrix, None, now);
+        let e = inventory_entry(
+            &obs(
+                "ubuntu:libvirt0",
+                "12.0",
+                Some("12.1"),
+                CompatPolicy::WithinRelease,
+            ),
+            &matrix,
+            None,
+            now,
+        );
         assert_eq!(e.compatible, Some(true));
         assert!(!e.qualified);
-        let e = inventory_entry(&obs("npm:x", "1.0.0", Some("1.1.0"), CompatPolicy::Untracked), &matrix, None, now);
+        let e = inventory_entry(
+            &obs("npm:x", "1.0.0", Some("1.1.0"), CompatPolicy::Untracked),
+            &matrix,
+            None,
+            now,
+        );
         assert_eq!(version_state(&e), VersionState::UpdateUnchecked);
-        let e = inventory_entry(&obs("npm:x", "1.0.0", None, CompatPolicy::Untracked), &matrix, None, now);
+        let e = inventory_entry(
+            &obs("npm:x", "1.0.0", None, CompatPolicy::Untracked),
+            &matrix,
+            None,
+            now,
+        );
         assert_eq!(version_state(&e), VersionState::Installed);
         let mut o = obs("os-squid", "7.1", Some("7.1"), CompatPolicy::Matrix);
         o.matrix_component = Some("squid".into());
@@ -573,7 +627,10 @@ mod tests {
         assert_eq!(e.compatible, Some(true));
         let mut o = obs("x", "1", None, CompatPolicy::Untracked);
         o.installed = None;
-        assert_eq!(version_state(&inventory_entry(&o, &matrix, None, now)), VersionState::NotInstalled);
+        assert_eq!(
+            version_state(&inventory_entry(&o, &matrix, None, now)),
+            VersionState::NotInstalled
+        );
         assert_eq!(matrix_compatible(&matrix, "nope", "1"), None);
         assert_eq!(matrix_compatible(&matrix, "freebsd", "14.3"), Some(false));
         assert_eq!(matrix_field(&matrix[0], "nope"), None);
@@ -601,7 +658,10 @@ mod tests {
         let f2 = record_check_failure(Some(&f1), "opnsense", "fw", "dns", UtcTimestamp(30));
         assert_eq!(
             f2.status,
-            CheckStatus::CheckFailed { error: "dns".into(), last_success: Some(UtcTimestamp(10)) }
+            CheckStatus::CheckFailed {
+                error: "dns".into(),
+                last_success: Some(UtcTimestamp(10))
+            }
         );
         let f3 = record_check_failure(None, "x", "s", "e", UtcTimestamp(1));
         assert_eq!(f3.installed, None);
@@ -611,9 +671,18 @@ mod tests {
     #[test]
     fn running_qualification_rules() {
         let r = record("26.7.1", QualificationStatus::Qualified);
-        let pass = GateResult { blocking: vec![], non_blocking: vec![] };
-        assert_eq!(running_qualification(Some(&r), &pass), QualificationStatus::Qualified);
-        assert_eq!(running_qualification(None, &pass), QualificationStatus::Candidate);
+        let pass = GateResult {
+            blocking: vec![],
+            non_blocking: vec![],
+        };
+        assert_eq!(
+            running_qualification(Some(&r), &pass),
+            QualificationStatus::Qualified
+        );
+        assert_eq!(
+            running_qualification(None, &pass),
+            QualificationStatus::Candidate
+        );
         let low = record("26.7.1", QualificationStatus::Candidate);
         let fail = GateResult {
             blocking: vec![crate::advisories::BlockingFinding {
@@ -624,14 +693,22 @@ mod tests {
             }],
             non_blocking: vec![],
         };
-        assert_eq!(running_qualification(Some(&r), &fail), QualificationStatus::FunctionallyVerified);
-        assert_eq!(running_qualification(Some(&low), &fail), QualificationStatus::Candidate);
+        assert_eq!(
+            running_qualification(Some(&r), &fail),
+            QualificationStatus::FunctionallyVerified
+        );
+        assert_eq!(
+            running_qualification(Some(&low), &fail),
+            QualificationStatus::Candidate
+        );
     }
 
     #[test]
     fn vuxml_unknown_finding_caps_badge() {
         use crate::advisories::{ComponentEvidence, qualification_gate};
-        use vop_domain::versions::{Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus};
+        use vop_domain::versions::{
+            Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus,
+        };
         let now = UtcTimestamp(86_400_000);
         let a = Advisory {
             id: "vuxml-0001".into(),
@@ -649,21 +726,31 @@ mod tests {
             version: "7.1".into(),
             checked: vec![(AdvisorySource::Vuxml, now)],
         }];
-        let gate = qualification_gate(&comps, std::slice::from_ref(&a), now, crate::advisories::DEFAULT_MAX_EVIDENCE_AGE_MS);
+        let gate = qualification_gate(
+            &comps,
+            std::slice::from_ref(&a),
+            now,
+            crate::advisories::DEFAULT_MAX_EVIDENCE_AGE_MS,
+        );
         // The gate blocks it and the badge follows the gate.
         assert!(!gate.passes());
         let r = record("26.7.1", QualificationStatus::Qualified);
-        assert_ne!(running_qualification(Some(&r), &gate), QualificationStatus::Qualified);
+        assert_ne!(
+            running_qualification(Some(&r), &gate),
+            QualificationStatus::Qualified
+        );
     }
 
     mod domain_rule {
         use super::super::*;
         use super::record;
-        use crate::advisories::{ComponentEvidence, DEFAULT_MAX_EVIDENCE_AGE_MS, qualification_gate};
+        use crate::advisories::{
+            ComponentEvidence, DEFAULT_MAX_EVIDENCE_AGE_MS, qualification_gate,
+        };
         use proptest::prelude::*;
         use vop_domain::versions::{
-            Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus, effective_qualification,
-            effective_qualification_at,
+            Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus,
+            effective_qualification, effective_qualification_at,
         };
 
         fn advisory() -> impl Strategy<Value = Advisory> {
@@ -674,24 +761,37 @@ mod tests {
                 Just(AdvisorySeverity::High),
                 Just(AdvisorySeverity::Critical),
             ];
-            let app = prop_oneof![Just(Applicability::Applicable), Just(Applicability::NotApplicable), Just(Applicability::Unassessed)];
+            let app = prop_oneof![
+                Just(Applicability::Applicable),
+                Just(Applicability::NotApplicable),
+                Just(Applicability::Unassessed)
+            ];
             let rem = prop_oneof![
                 Just(RemediationStatus::Unresolved),
                 Just(RemediationStatus::UpdateAvailable),
                 Just(RemediationStatus::Mitigated),
                 Just(RemediationStatus::Resolved),
             ];
-            (sev, proptest::option::of(0.0f32..10.0), app, rem, any::<bool>()).prop_map(|(severity, cvss, applicable, remediation, assessed)| Advisory {
-                id: "CVE-2026-0001".into(),
-                source: AdvisorySource::Osv,
-                component: "squid".into(),
-                severity,
-                cvss,
-                applicable,
-                affected_versions: "< 7.1".into(),
-                remediation,
-                assessed_at: assessed.then_some(UtcTimestamp(1)),
-            })
+            (
+                sev,
+                proptest::option::of(0.0f32..10.0),
+                app,
+                rem,
+                any::<bool>(),
+            )
+                .prop_map(|(severity, cvss, applicable, remediation, assessed)| {
+                    Advisory {
+                        id: "CVE-2026-0001".into(),
+                        source: AdvisorySource::Osv,
+                        component: "squid".into(),
+                        severity,
+                        cvss,
+                        applicable,
+                        affected_versions: "< 7.1".into(),
+                        remediation,
+                        assessed_at: assessed.then_some(UtcTimestamp(1)),
+                    }
+                })
         }
 
         proptest! {
@@ -741,7 +841,11 @@ mod tests {
                 Some(crate::advisories::BlockingReason::Unassessed)
             );
             // An unresolved critical one is named as such.
-            let c = Advisory { severity: AdvisorySeverity::Critical, remediation: RemediationStatus::Unresolved, ..a };
+            let c = Advisory {
+                severity: AdvisorySeverity::Critical,
+                remediation: RemediationStatus::Unresolved,
+                ..a
+            };
             assert_eq!(
                 crate::advisories::blocking_reason(&c, now, DEFAULT_MAX_EVIDENCE_AGE_MS),
                 Some(crate::advisories::BlockingReason::UnresolvedCritical)

@@ -313,7 +313,9 @@ mod tests {
             ObservedFailure::GuestAgent,
             ObservedFailure::CacheDir,
             ObservedFailure::Vm,
-            ObservedFailure::CarrierLoss { iface: "enp1s0".into() },
+            ObservedFailure::CarrierLoss {
+                iface: "enp1s0".into(),
+            },
             ObservedFailure::RuntimeStorage,
             ObservedFailure::SingleObjectScanFailure,
             ObservedFailure::MalwareBlock,
@@ -339,28 +341,83 @@ mod tests {
         use FailureAction as A;
         use FailureClass as C;
         let cls = |f: ObservedFailure, m| classify(&f, m).map(|c| (c.class, c.action));
-        assert_eq!(cls(ObservedFailure::Gui, IdsMode::Ids), Some((C::GuiControlTelemetry, A::ReportOnly)));
-        assert_eq!(cls(ObservedFailure::GuestAgent, IdsMode::Ips), Some((C::GuiControlTelemetry, A::ReportOnly)));
-        assert_eq!(cls(ObservedFailure::CacheDir, IdsMode::Ids), Some((C::Cache, A::DisableCacheAdmission)));
-        for s in [GuestService::Squid, GuestService::Icapd, GuestService::CIcap, GuestService::Clamd, GuestService::PayloadSuricata] {
+        assert_eq!(
+            cls(ObservedFailure::Gui, IdsMode::Ids),
+            Some((C::GuiControlTelemetry, A::ReportOnly))
+        );
+        assert_eq!(
+            cls(ObservedFailure::GuestAgent, IdsMode::Ips),
+            Some((C::GuiControlTelemetry, A::ReportOnly))
+        );
+        assert_eq!(
+            cls(ObservedFailure::CacheDir, IdsMode::Ids),
+            Some((C::Cache, A::DisableCacheAdmission))
+        );
+        for s in [
+            GuestService::Squid,
+            GuestService::Icapd,
+            GuestService::CIcap,
+            GuestService::Clamd,
+            GuestService::PayloadSuricata,
+        ] {
             assert_eq!(
                 cls(ObservedFailure::ServiceDown { service: s }, IdsMode::Ids),
                 Some((C::ProxyInspection, A::ApplyPolicy))
             );
         }
-        let ns = ObservedFailure::ServiceDown { service: GuestService::NetworkSuricata };
-        assert_eq!(cls(ns.clone(), IdsMode::Ips), Some((C::IdsIps, A::ApplyPolicy)));
-        assert_eq!(cls(ns, IdsMode::Ids), Some((C::IdsIps, A::DegradedAlertOnly)));
-        assert_eq!(cls(ObservedFailure::ServiceDown { service: GuestService::Pf }, IdsMode::Ids), Some((C::FirewallRouting, A::ApplyPolicy)));
-        assert_eq!(cls(ObservedFailure::ServiceDown { service: GuestService::Routing }, IdsMode::Ids), Some((C::FirewallRouting, A::ApplyPolicy)));
-        assert_eq!(cls(ObservedFailure::Vm, IdsMode::Ids), Some((C::Vm, A::ApplyPolicyAndRestart)));
-        assert_eq!(cls(ObservedFailure::CarrierLoss { iface: "x".into() }, IdsMode::Ids), Some((C::LinkLoss, A::ReportNoFallback)));
-        assert_eq!(cls(ObservedFailure::RuntimeStorage, IdsMode::Ids), Some((C::RuntimeStorage, A::RuntimeStorageProcedure)));
+        let ns = ObservedFailure::ServiceDown {
+            service: GuestService::NetworkSuricata,
+        };
+        assert_eq!(
+            cls(ns.clone(), IdsMode::Ips),
+            Some((C::IdsIps, A::ApplyPolicy))
+        );
+        assert_eq!(
+            cls(ns, IdsMode::Ids),
+            Some((C::IdsIps, A::DegradedAlertOnly))
+        );
+        assert_eq!(
+            cls(
+                ObservedFailure::ServiceDown {
+                    service: GuestService::Pf
+                },
+                IdsMode::Ids
+            ),
+            Some((C::FirewallRouting, A::ApplyPolicy))
+        );
+        assert_eq!(
+            cls(
+                ObservedFailure::ServiceDown {
+                    service: GuestService::Routing
+                },
+                IdsMode::Ids
+            ),
+            Some((C::FirewallRouting, A::ApplyPolicy))
+        );
+        assert_eq!(
+            cls(ObservedFailure::Vm, IdsMode::Ids),
+            Some((C::Vm, A::ApplyPolicyAndRestart))
+        );
+        assert_eq!(
+            cls(
+                ObservedFailure::CarrierLoss { iface: "x".into() },
+                IdsMode::Ids
+            ),
+            Some((C::LinkLoss, A::ReportNoFallback))
+        );
+        assert_eq!(
+            cls(ObservedFailure::RuntimeStorage, IdsMode::Ids),
+            Some((C::RuntimeStorage, A::RuntimeStorageProcedure))
+        );
     }
 
     #[test]
     fn non_failures_are_never_classified() {
-        for f in [ObservedFailure::SingleObjectScanFailure, ObservedFailure::MalwareBlock, ObservedFailure::IpsDrop] {
+        for f in [
+            ObservedFailure::SingleObjectScanFailure,
+            ObservedFailure::MalwareBlock,
+            ObservedFailure::IpsDrop,
+        ] {
             assert_eq!(classify(&f, IdsMode::Ips), None);
             assert_eq!(classify(&f, IdsMode::Ids), None);
         }
@@ -370,7 +427,10 @@ mod tests {
     fn every_failure_round_trips_and_classifies_deterministically() {
         for f in all_failures() {
             json_round_trip(&f);
-            assert_eq!(classify(&f, IdsMode::Ids), classify(&f.clone(), IdsMode::Ids));
+            assert_eq!(
+                classify(&f, IdsMode::Ids),
+                classify(&f.clone(), IdsMode::Ids)
+            );
             if let Some(c) = classify(&f, IdsMode::Ips) {
                 json_round_trip(&c);
             }
@@ -381,12 +441,23 @@ mod tests {
     fn absent_protection_sets() {
         assert_eq!(
             absent_protections(FailureClass::ProxyInspection),
-            vec![CapabilityId::TlsInspection, CapabilityId::IdsPayload, CapabilityId::Antivirus, CapabilityId::Cache]
+            vec![
+                CapabilityId::TlsInspection,
+                CapabilityId::IdsPayload,
+                CapabilityId::Antivirus,
+                CapabilityId::Cache
+            ]
         );
         assert_eq!(absent_protections(FailureClass::Vm).len(), 6);
         assert_eq!(absent_protections(FailureClass::FirewallRouting).len(), 6);
-        assert_eq!(absent_protections(FailureClass::IdsIps), vec![CapabilityId::IdsNetwork]);
-        assert_eq!(absent_protections(FailureClass::Cache), vec![CapabilityId::Cache]);
+        assert_eq!(
+            absent_protections(FailureClass::IdsIps),
+            vec![CapabilityId::IdsNetwork]
+        );
+        assert_eq!(
+            absent_protections(FailureClass::Cache),
+            vec![CapabilityId::Cache]
+        );
         assert!(absent_protections(FailureClass::LinkLoss).is_empty());
         assert!(absent_protections(FailureClass::GuiControlTelemetry).is_empty());
         assert!(absent_protections(FailureClass::RuntimeStorage).is_empty());
@@ -397,7 +468,9 @@ mod tests {
     fn exceptions() {
         let mut e = Exception {
             id: ExceptionId::new(),
-            scope: ExceptionScope::Domain { name: "Bank.example.".into() },
+            scope: ExceptionScope::Domain {
+                name: "Bank.example.".into(),
+            },
             control: ControlKind::HttpsInspection,
             value: String::new(),
             author: "op".into(),
@@ -416,13 +489,19 @@ mod tests {
         json_round_trip(&e);
         e.expires_at = None;
         assert!(e.is_active(UtcTimestamp(i64::MAX)));
-        e.scope = ExceptionScope::Network { cidr: "10.0.0.0/8".parse().expect("n") };
+        e.scope = ExceptionScope::Network {
+            cidr: "10.0.0.0/8".parse().expect("n"),
+        };
         assert!(e.matches_addr("10.1.2.3".parse().expect("a")));
         assert!(!e.matches_domain("x"));
         json_round_trip(&e);
-        e.scope = ExceptionScope::Ip { addr: "10.0.0.1".parse().expect("a") };
+        e.scope = ExceptionScope::Ip {
+            addr: "10.0.0.1".parse().expect("a"),
+        };
         assert!(e.matches_addr("10.0.0.1".parse().expect("a")));
-        e.scope = ExceptionScope::Client { client_id: ClientId::new() };
+        e.scope = ExceptionScope::Client {
+            client_id: ClientId::new(),
+        };
         assert!(!e.matches_addr("10.0.0.1".parse().expect("a")));
         json_round_trip(&e);
         json_round_trip(&ControlKind::IdsRule);

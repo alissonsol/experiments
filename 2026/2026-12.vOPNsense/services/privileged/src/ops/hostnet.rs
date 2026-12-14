@@ -31,10 +31,12 @@ use super::{OpContext, Warnings, done};
 use crate::allowlist::check_sysctl;
 use crate::commands;
 use crate::error::OpError;
-use crate::fsutil::{EntryKind, atomic_write, ensure_real_dir, list_dir, read_no_follow, read_text_no_follow};
+use crate::fsutil::{
+    EntryKind, atomic_write, ensure_real_dir, list_dir, read_no_follow, read_text_no_follow,
+};
 use crate::render::{
-    FALLBACK_DROPIN_NAME, NM_UNMANAGED_FILE, is_vopnsense_dropin_dir, is_vopnsense_networkd_file, networkd_files,
-    nm_unmanaged,
+    FALLBACK_DROPIN_NAME, NM_UNMANAGED_FILE, is_vopnsense_dropin_dir, is_vopnsense_networkd_file,
+    networkd_files, nm_unmanaged,
 };
 use crate::safedir::DirHandle;
 use serde::{Deserialize, Serialize};
@@ -150,13 +152,18 @@ fn copy_tree(
     }
     for (name, path, kind) in list_dir(&src.join(rel)).map_err(|e| OpError::io(src, e))? {
         if files.len() >= MAX_FILES {
-            return Err(OpError::Failed(format!("{} has too many files", src.display())));
+            return Err(OpError::Failed(format!(
+                "{} has too many files",
+                src.display()
+            )));
         }
         let r = rel.join(&name);
         let rel_text = r.to_string_lossy().into_owned();
         match kind {
             EntryKind::Dir => {
-                let sub = dst.ensure_dir(&name, 0o700).map_err(|e| OpError::io(&dst.path().join(&name), e))?;
+                let sub = dst
+                    .ensure_dir(&name, 0o700)
+                    .map_err(|e| OpError::io(&dst.path().join(&name), e))?;
                 copy_tree(src, &r, &sub, depth + 1, files)?;
             }
             EntryKind::File => {
@@ -221,7 +228,9 @@ pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
         n += 1;
     }
     let dir_path = base.path().join(&id);
-    let dir = base.create_dir(&id, 0o700).map_err(|e| OpError::io(&dir_path, e))?;
+    let dir = base
+        .create_dir(&id, 0o700)
+        .map_err(|e| OpError::io(&dir_path, e))?;
 
     let mut sources = Vec::new();
     for (i, src) in ctx.cfg.paths.capture_sources.iter().enumerate() {
@@ -245,8 +254,14 @@ pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
     let specs = [
         (commands::ip_json(&["addr", "show"]), "ip-addr.json"),
         (commands::ip_json(&["link", "show"]), "ip-link.json"),
-        (commands::ip_json(&["route", "show", "table", "all"]), "ip-route4.json"),
-        (commands::ip_json(&["-6", "route", "show", "table", "all"]), "ip-route6.json"),
+        (
+            commands::ip_json(&["route", "show", "table", "all"]),
+            "ip-route4.json",
+        ),
+        (
+            commands::ip_json(&["-6", "route", "show", "table", "all"]),
+            "ip-route6.json",
+        ),
         (commands::nft_list_ruleset(), "nft-ruleset.nft"),
     ];
     let mut failures = 0;
@@ -306,13 +321,20 @@ fn write_if_changed(ctx: &OpContext, path: &Path, content: &str) -> Result<bool,
 }
 
 /// The NICs whose master is not their bridge (`(nic, bridge, master)`).
-async fn unenslaved_ports(ctx: &OpContext, spec: &HostTopologySpec) -> Result<Vec<(String, String, String)>, OpError> {
+async fn unenslaved_ports(
+    ctx: &OpContext,
+    spec: &HostTopologySpec,
+) -> Result<Vec<(String, String, String)>, OpError> {
     let mut bad = Vec::new();
     for (nic, bridge) in [(&spec.wan_nic, "br-wan"), (&spec.lan_nic, "br-lan")] {
         let out = ctx.run(commands::ip_link_show(nic), &[]).await?;
         let master = link_master(&out.stdout_text());
         if master.as_deref() != Some(bridge) {
-            bad.push((nic.clone(), bridge.to_owned(), master.unwrap_or_else(|| "none".into())));
+            bad.push((
+                nic.clone(),
+                bridge.to_owned(),
+                master.unwrap_or_else(|| "none".into()),
+            ));
         }
     }
     Ok(bad)
@@ -365,7 +387,10 @@ fn link_perm_mac(json: &str) -> Option<MacAddr> {
 /// link`). A renamed or replaced NIC is refused before anything is written
 /// (NET-002: no substitution).
 async fn verify_identities(ctx: &OpContext, spec: &HostTopologySpec) -> Result<(), OpError> {
-    for (nic, id) in [(&spec.wan_nic, &spec.wan_identity), (&spec.lan_nic, &spec.lan_identity)] {
+    for (nic, id) in [
+        (&spec.wan_nic, &spec.wan_identity),
+        (&spec.lan_nic, &spec.lan_identity),
+    ] {
         let Some(id) = id else { continue };
         let udev = ctx.run(commands::udevadm_net_properties(nic), &[]).await?;
         let path = udev_id_path(&udev.stdout_text());
@@ -384,7 +409,10 @@ async fn verify_identities(ctx: &OpContext, spec: &HostTopologySpec) -> Result<(
     Ok(())
 }
 
-pub(super) async fn apply_topology(ctx: &OpContext, spec: &HostTopologySpec) -> Result<PrivOutput, OpError> {
+pub(super) async fn apply_topology(
+    ctx: &OpContext,
+    spec: &HostTopologySpec,
+) -> Result<PrivOutput, OpError> {
     verify_identities(ctx, spec).await?;
     let paths = &ctx.cfg.paths;
     let files = networkd_files(spec);
@@ -392,7 +420,9 @@ pub(super) async fn apply_topology(ctx: &OpContext, spec: &HostTopologySpec) -> 
     for f in &files {
         changed |= write_if_changed(ctx, &paths.networkd_dir.join(&f.name), &f.content)?;
     }
-    for (name, path, kind) in list_dir(&paths.networkd_dir).map_err(|e| OpError::io(&paths.networkd_dir, e))? {
+    for (name, path, kind) in
+        list_dir(&paths.networkd_dir).map_err(|e| OpError::io(&paths.networkd_dir, e))?
+    {
         let stale = is_vopnsense_networkd_file(&name)
             && !name.starts_with("90-vopnsense-fallback-")
             && !files.iter().any(|f| f.name == name);
@@ -419,7 +449,8 @@ pub(super) async fn apply_topology(ctx: &OpContext, spec: &HostTopologySpec) -> 
         &[],
     )
     .await?;
-    ctx.run_optional(commands::nmcli_reload_conf(), &[], &mut w).await;
+    ctx.run_optional(commands::nmcli_reload_conf(), &[], &mut w)
+        .await;
     verify_ports(ctx, spec).await?;
     Ok(done(format!("host topology applied{}", w.suffix())))
 }
@@ -449,20 +480,30 @@ fn restore_source(
     let mut restored = 0;
     let current = list_dir(&src.path).map_err(|e| OpError::io(&src.path, e))?;
     for (name, path, kind) in &current {
-        let captured = src.files.iter().any(|f| f.rel == *name || f.rel.starts_with(&format!("{name}/")));
-        let ours_file = (is_vopnsense_networkd_file(name) || name == NM_UNMANAGED_FILE) && *kind != EntryKind::Dir;
+        let captured = src
+            .files
+            .iter()
+            .any(|f| f.rel == *name || f.rel.starts_with(&format!("{name}/")));
+        let ours_file = (is_vopnsense_networkd_file(name) || name == NM_UNMANAGED_FILE)
+            && *kind != EntryKind::Dir;
         let ours_dropin = is_vopnsense_dropin_dir(name) && *kind == EntryKind::Dir;
         if ours_file && !captured {
             ctx.remove_file(path)?;
         } else if ours_dropin && !captured {
             remove_our_dropin(ctx, path)?;
         } else if !captured && !ours_file && !ours_dropin {
-            w.push(format!("{} was added after the capture and was left in place", path.display()));
+            w.push(format!(
+                "{} was added after the capture and was left in place",
+                path.display()
+            ));
         }
     }
     for f in &src.files {
         let Some(rel) = safe_rel(&f.rel) else {
-            return Err(OpError::Invalid(format!("unsafe captured path {:?}", f.rel)));
+            return Err(OpError::Invalid(format!(
+                "unsafe captured path {:?}",
+                f.rel
+            )));
         };
         let target = src.path.join(&rel);
         ctx.cfg.paths.write_roots().check(&target)?;
@@ -471,15 +512,19 @@ fn restore_source(
         }
         match &f.link_target {
             Some(link) => {
-                crate::fsutil::remove_file_if_exists(&target).map_err(|e| OpError::io(&target, e))?;
+                crate::fsutil::remove_file_if_exists(&target)
+                    .map_err(|e| OpError::io(&target, e))?;
                 std::os::unix::fs::symlink(link, &target).map_err(|e| OpError::io(&target, e))?;
             }
             None => {
-                let stored = stored.ok_or_else(|| OpError::Invalid(format!("captured file {} is missing", f.rel)))?;
+                let stored = stored.ok_or_else(|| {
+                    OpError::Invalid(format!("captured file {} is missing", f.rel))
+                })?;
                 let bytes = stored
                     .read_path(&rel, MAX_FILE)
                     .map_err(|e| OpError::io(&stored.path().join(&rel), e))?;
-                atomic_write(&target, &bytes, f.mode & 0o7777).map_err(|e| OpError::io(&target, e))?;
+                atomic_write(&target, &bytes, f.mode & 0o7777)
+                    .map_err(|e| OpError::io(&target, e))?;
             }
         }
         restored += 1;
@@ -491,14 +536,20 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
     let paths = &ctx.cfg.paths;
     let base = capture_base(ctx)?;
     let dir_path = base.path().join(capture_id);
-    let dir = base.open_dir(capture_id).map_err(|e| OpError::io(&dir_path, e))?;
+    let dir = base
+        .open_dir(capture_id)
+        .map_err(|e| OpError::io(&dir_path, e))?;
     check_owned(&dir, "capture directory")?;
     let mp = dir_path.join("manifest.json");
-    let manifest: CaptureManifest =
-        serde_json::from_slice(&dir.read("manifest.json", MAX_FILE).map_err(|e| OpError::io(&mp, e))?)
-            .map_err(|e| OpError::Invalid(format!("capture manifest: {e}")))?;
+    let manifest: CaptureManifest = serde_json::from_slice(
+        &dir.read("manifest.json", MAX_FILE)
+            .map_err(|e| OpError::io(&mp, e))?,
+    )
+    .map_err(|e| OpError::Invalid(format!("capture manifest: {e}")))?;
     if manifest.schema != CAPTURE_SCHEMA || manifest.capture_id != capture_id {
-        return Err(OpError::Invalid("capture manifest does not match the capture".into()));
+        return Err(OpError::Invalid(
+            "capture manifest does not match the capture".into(),
+        ));
     }
     // validate the whole manifest before changing anything
     for src in &manifest.sources {
@@ -509,7 +560,10 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
             )));
         }
         if let Some(f) = src.files.iter().find(|f| safe_rel(&f.rel).is_none()) {
-            return Err(OpError::Invalid(format!("unsafe captured path {:?}", f.rel)));
+            return Err(OpError::Invalid(format!(
+                "unsafe captured path {:?}",
+                f.rel
+            )));
         }
     }
     let mut w = Warnings::default();
@@ -517,7 +571,10 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
     for (i, src) in manifest.sources.iter().enumerate() {
         let rel = Path::new("files").join(i.to_string());
         let stored = if src.files.iter().any(|f| f.link_target.is_none()) {
-            Some(dir.open_path(&rel, None).map_err(|e| OpError::io(&dir_path.join(&rel), e))?)
+            Some(
+                dir.open_path(&rel, None)
+                    .map_err(|e| OpError::io(&dir_path.join(&rel), e))?,
+            )
         } else {
             None
         };
@@ -529,7 +586,9 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
             continue;
         }
         for (name, path, kind) in list_dir(d).map_err(|e| OpError::io(d, e))? {
-            if (is_vopnsense_networkd_file(&name) || name == NM_UNMANAGED_FILE) && kind != EntryKind::Dir {
+            if (is_vopnsense_networkd_file(&name) || name == NM_UNMANAGED_FILE)
+                && kind != EntryKind::Dir
+            {
                 ctx.remove_file(&path)?;
             } else if is_vopnsense_dropin_dir(&name) && kind == EntryKind::Dir {
                 remove_our_dropin(ctx, &path)?;
@@ -539,11 +598,16 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
     let topo: Option<TopologyRecord> = read_no_follow(&paths.topology_file(), 64 * 1024)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
-    ctx.run_tolerant(commands::networkctl_delete(&["br-wan", "br-lan"]), &["delete"], &mut w)
-        .await;
+    ctx.run_tolerant(
+        commands::networkctl_delete(&["br-wan", "br-lan"]),
+        &["delete"],
+        &mut w,
+    )
+    .await;
     // the restored /etc/netplan must be rendered again before networkd
     // reloads (skipped on hosts without netplan)
-    ctx.run_optional(commands::netplan_generate(), &[], &mut w).await;
+    ctx.run_optional(commands::netplan_generate(), &[], &mut w)
+        .await;
     ctx.run(commands::networkctl_reload(), &[]).await?;
     if let Some(t) = &topo {
         ctx.run_tolerant(
@@ -553,10 +617,12 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
         )
         .await;
     }
-    ctx.run_optional(commands::nmcli_reload(), &[], &mut w).await;
+    ctx.run_optional(commands::nmcli_reload(), &[], &mut w)
+        .await;
     for (key, value) in &manifest.sysctls {
         if check_sysctl(key, value).is_ok() {
-            ctx.run_tolerant(commands::sysctl_write(key, value), &[], &mut w).await;
+            ctx.run_tolerant(commands::sysctl_write(key, value), &[], &mut w)
+                .await;
         }
     }
     ctx.remove_file(&paths.topology_file())?;
@@ -572,18 +638,30 @@ mod tests {
 
     #[test]
     fn ids_and_paths() {
-        assert_eq!(capture_id(UtcTimestamp::from_millis(1_797_157_500_123)), "20261213T102500123Z");
+        assert_eq!(
+            capture_id(UtcTimestamp::from_millis(1_797_157_500_123)),
+            "20261213T102500123Z"
+        );
         assert!(capture_id(UtcTimestamp::from_millis(i64::MAX)).starts_with("ts"));
         assert!(safe_rel("a/b.yaml").is_some());
         assert!(safe_rel("../x").is_none());
         assert!(safe_rel("/etc/x").is_none());
         assert!(safe_rel("").is_none());
         assert!(safe_rel("a/./b").is_some_and(|p| p == Path::new("a/b")));
-        assert_eq!(udev_id_path("ID_NET_NAME=x\nID_PATH=pci-0000:01:00.0\n").as_deref(), Some("pci-0000:01:00.0"));
+        assert_eq!(
+            udev_id_path("ID_NET_NAME=x\nID_PATH=pci-0000:01:00.0\n").as_deref(),
+            Some("pci-0000:01:00.0")
+        );
         assert_eq!(udev_id_path("X=1\n"), None);
         let m = |s: &str| s.parse::<MacAddr>().ok();
-        assert_eq!(link_perm_mac(r#"[{"address":"02:00:00:00:00:01","permaddr":"00:11:22:33:44:55"}]"#), m("00:11:22:33:44:55"));
-        assert_eq!(link_perm_mac(r#"[{"address":"00:11:22:33:44:56"}]"#), m("00:11:22:33:44:56"));
+        assert_eq!(
+            link_perm_mac(r#"[{"address":"02:00:00:00:00:01","permaddr":"00:11:22:33:44:55"}]"#),
+            m("00:11:22:33:44:55")
+        );
+        assert_eq!(
+            link_perm_mac(r#"[{"address":"00:11:22:33:44:56"}]"#),
+            m("00:11:22:33:44:56")
+        );
         assert_eq!(link_perm_mac("[]"), None);
     }
 }

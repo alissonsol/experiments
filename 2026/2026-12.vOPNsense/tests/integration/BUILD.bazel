@@ -11,11 +11,17 @@ vop_rust_crate(
         "//shared/domain:lib",
         "//shared/contracts:lib",
         "//shared/storage:lib",
+        "//services/certificates:lib",
         "//services/controller:lib",
         "//services/opnsense/guestd:lib",
         "//services/proxy/icapd:lib",
         "//services/privileged:lib",
     ],
+    # The harness runs the real privileged helper in-process; it refuses
+    # world-writable ancestors without the sticky bit, and the hermetic
+    # sandbox /tmp is 0777 non-sticky, so run against the host /tmp (as
+    # //services/privileged does).
+    itest_tags = ["no-sandbox"],
 )
 
 # Structural target (aggregated by the parent skeleton).

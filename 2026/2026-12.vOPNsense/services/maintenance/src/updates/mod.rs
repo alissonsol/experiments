@@ -102,7 +102,13 @@ pub struct Classification {
 }
 
 impl Classification {
-    fn new(kind: UpdateKind, disruptive: bool, secs: Option<u32>, virtualization: bool, reason: &str) -> Self {
+    fn new(
+        kind: UpdateKind,
+        disruptive: bool,
+        secs: Option<u32>,
+        virtualization: bool,
+        reason: &str,
+    ) -> Self {
         let approval = match kind {
             UpdateKind::IdsRules | UpdateKind::AvSignatures => ApprovalRequirement::Automatic,
             _ if disruptive => ApprovalRequirement::TypedConfirmation,
@@ -159,13 +165,23 @@ const VIRT_PACKAGES: [&str; 7] = [
 pub fn classify_ubuntu_package(name: &str) -> Classification {
     let k = UpdateKind::UbuntuPackage;
     if matches_any(name, &REBOOT_PACKAGES) {
-        Classification::new(k, true, Some(HOST_REBOOT_SECS), false, "host reboot needed to take effect")
+        Classification::new(
+            k,
+            true,
+            Some(HOST_REBOOT_SECS),
+            false,
+            "host reboot needed to take effect",
+        )
     } else if matches_any(name, &VIRT_PACKAGES) {
         let reboot = name == "amd64-microcode";
         Classification::new(
             k,
             true,
-            Some(if reboot { HOST_REBOOT_SECS } else { VM_RESTART_SECS }),
+            Some(if reboot {
+                HOST_REBOOT_SECS
+            } else {
+                VM_RESTART_SECS
+            }),
             !reboot,
             if reboot {
                 "host reboot needed to take effect"
@@ -180,18 +196,47 @@ pub fn classify_ubuntu_package(name: &str) -> Classification {
 
 /// Guest packages whose update restarts a required service.
 const GUEST_SERVICE_PACKAGES: [&str; 8] = [
-    "squid", "suricata", "c-icap", "clamav", "os-squid", "os-c-icap", "os-clamav", "opnsense",
+    "squid",
+    "suricata",
+    "c-icap",
+    "clamav",
+    "os-squid",
+    "os-c-icap",
+    "os-clamav",
+    "opnsense",
 ];
 
 /// Classifies the pending OPNsense firmware update.
 pub fn classify_firmware(status: &FirmwareStatus) -> Classification {
     let k = UpdateKind::OpnsenseFirmware;
     if status.needs_reboot {
-        Classification::new(k, true, Some(GUEST_REBOOT_SECS), false, "guest reboot: forwarding stops during the reboot")
-    } else if status.packages.iter().any(|p| matches_any(&p.name, &GUEST_SERVICE_PACKAGES)) {
-        Classification::new(k, true, Some(SERVICE_RESTART_SECS), false, "required guest services restart")
+        Classification::new(
+            k,
+            true,
+            Some(GUEST_REBOOT_SECS),
+            false,
+            "guest reboot: forwarding stops during the reboot",
+        )
+    } else if status
+        .packages
+        .iter()
+        .any(|p| matches_any(&p.name, &GUEST_SERVICE_PACKAGES))
+    {
+        Classification::new(
+            k,
+            true,
+            Some(SERVICE_RESTART_SECS),
+            false,
+            "required guest services restart",
+        )
     } else {
-        Classification::new(k, false, None, false, "library updates only, no service restart")
+        Classification::new(
+            k,
+            false,
+            None,
+            false,
+            "library updates only, no service restart",
+        )
     }
 }
 
@@ -199,9 +244,13 @@ pub fn classify_firmware(status: &FirmwareStatus) -> Classification {
 pub fn classify_kind(kind: UpdateKind) -> Classification {
     match kind {
         UpdateKind::UbuntuPackage => classify_ubuntu_package(""),
-        UpdateKind::OpnsenseFirmware => {
-            Classification::new(kind, true, Some(GUEST_REBOOT_SECS), false, "guest firmware update")
-        }
+        UpdateKind::OpnsenseFirmware => Classification::new(
+            kind,
+            true,
+            Some(GUEST_REBOOT_SECS),
+            false,
+            "guest firmware update",
+        ),
         UpdateKind::OpnsenseMajorUpgrade => Classification::new(
             kind,
             true,
@@ -209,8 +258,20 @@ pub fn classify_kind(kind: UpdateKind) -> Classification {
             false,
             "major OPNsense upgrade: guest reboot, qualification required",
         ),
-        UpdateKind::IdsRules => Classification::new(kind, false, None, false, "rules reload without interruption; new rules alert only"),
-        UpdateKind::AvSignatures => Classification::new(kind, false, None, false, "signature reload without interruption"),
+        UpdateKind::IdsRules => Classification::new(
+            kind,
+            false,
+            None,
+            false,
+            "rules reload without interruption; new rules alert only",
+        ),
+        UpdateKind::AvSignatures => Classification::new(
+            kind,
+            false,
+            None,
+            false,
+            "signature reload without interruption",
+        ),
         UpdateKind::GuestBundle => Classification::new(
             kind,
             true,
@@ -259,7 +320,11 @@ pub fn ubuntu_items(
                 policy: CompatPolicy::WithinRelease,
                 matrix_component: None,
             };
-            item(format!("ubuntu:{}", p.name), inventory_entry(&obs, &[], None, now), &c)
+            item(
+                format!("ubuntu:{}", p.name),
+                inventory_entry(&obs, &[], None, now),
+                &c,
+            )
         })
         .collect()
 }
@@ -290,7 +355,11 @@ pub fn firmware_items(
             // A downgrade is never applied silently (UPD-003).
             entry.compatible = Some(false);
         }
-        out.push(item("opnsense:firmware".to_owned(), entry, &classify_firmware(status)));
+        out.push(item(
+            "opnsense:firmware".to_owned(),
+            entry,
+            &classify_firmware(status),
+        ));
     }
     if let Some(major) = &status.major_upgrade {
         let obs = Observation {
@@ -325,7 +394,9 @@ pub fn component_item(
         UpdateKind::AvSignatures => ("av:signatures", "clamav-signatures"),
         UpdateKind::GuestBundle => ("guest:bundle", "guest_bundle"),
         UpdateKind::VopnsenseRelease => ("vopnsense:release", "vopnsense"),
-        UpdateKind::UbuntuPackage | UpdateKind::OpnsenseFirmware | UpdateKind::OpnsenseMajorUpgrade => {
+        UpdateKind::UbuntuPackage
+        | UpdateKind::OpnsenseFirmware
+        | UpdateKind::OpnsenseMajorUpgrade => {
             return None;
         }
     };
@@ -355,7 +426,9 @@ pub enum ApplyError {
     #[error("update item {0} is applied automatically")]
     Automatic(String),
     /// Incompatible candidate (UPD-003).
-    #[error("update item {0} is incompatible with the qualification matrix; the current combination is kept")]
+    #[error(
+        "update item {0} is incompatible with the qualification matrix; the current combination is kept"
+    )]
     Incompatible(String),
     /// A disruptive item needs the typed confirmation.
     #[error("disruptive items need the typed confirmation")]
@@ -459,7 +532,10 @@ pub fn verify_ubuntu_applied(
     let mut check = UbuntuApplyCheck::default();
     for name in &plan.ubuntu_packages {
         let id = format!("ubuntu:{name}");
-        let before = offered.iter().find(|i| i.id == id).and_then(|i| i.entry.installed.as_deref());
+        let before = offered
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| i.entry.installed.as_deref());
         let still_old = after
             .iter()
             .any(|p| p.name == *name && before.is_none_or(|b| p.installed == b));
@@ -503,7 +579,8 @@ pub fn validate_apply(
             .iter()
             .find(|i| i.id == *id)
             .ok_or_else(|| ApplyError::UnknownItem((*id).to_owned()))?;
-        let kind = UpdateKind::of_id(id).ok_or_else(|| ApplyError::UnknownItem((*id).to_owned()))?;
+        let kind =
+            UpdateKind::of_id(id).ok_or_else(|| ApplyError::UnknownItem((*id).to_owned()))?;
         if !it.requires_approval {
             return Err(ApplyError::Automatic((*id).to_owned()));
         }
@@ -520,7 +597,8 @@ pub fn validate_apply(
             .saturating_add(it.expected_interruption_secs.unwrap_or(0));
         match kind {
             UpdateKind::UbuntuPackage => {
-                plan.ubuntu_packages.push(id.trim_start_matches("ubuntu:").to_owned());
+                plan.ubuntu_packages
+                    .push(id.trim_start_matches("ubuntu:").to_owned());
             }
             UpdateKind::OpnsenseFirmware => plan.opnsense_firmware = true,
             UpdateKind::OpnsenseMajorUpgrade => plan.opnsense_major = it.entry.available.clone(),
@@ -531,10 +609,15 @@ pub fn validate_apply(
             }
         }
     }
-    if plan.disruptive && req.confirmation.as_deref().map(str::trim) != Some(DISRUPTIVE_CONFIRMATION) {
+    if plan.disruptive
+        && req.confirmation.as_deref().map(str::trim) != Some(DISRUPTIVE_CONFIRMATION)
+    {
         return Err(ApplyError::ConfirmationRequired);
     }
-    let offered_ubuntu = offered.iter().filter(|i| i.id.starts_with("ubuntu:")).count();
+    let offered_ubuntu = offered
+        .iter()
+        .filter(|i| i.id.starts_with("ubuntu:"))
+        .count();
     plan.ubuntu_kept_back = plan
         .ubuntu_packages
         .iter()
@@ -570,7 +653,10 @@ mod tests {
             guest_bundle: "0.1.0".into(),
             status: s,
         };
-        vec![r("26.7.1", QualificationStatus::Qualified), r("26.7.2", QualificationStatus::FunctionallyVerified)]
+        vec![
+            r("26.7.1", QualificationStatus::Qualified),
+            r("26.7.2", QualificationStatus::FunctionallyVerified),
+        ]
     }
 
     #[test]
@@ -608,23 +694,64 @@ mod tests {
         }
         assert_eq!(UpdateKind::of_id("ubuntu:-bad;rm"), None);
         assert_eq!(UpdateKind::of_id("x"), None);
-        assert_eq!(classify_kind(UpdateKind::IdsRules).approval, ApprovalRequirement::Automatic);
-        assert_eq!(classify_kind(UpdateKind::AvSignatures).approval, ApprovalRequirement::Automatic);
-        assert_eq!(classify_kind(UpdateKind::VopnsenseRelease).approval, ApprovalRequirement::Approval);
-        assert_eq!(classify_kind(UpdateKind::GuestBundle).approval, ApprovalRequirement::TypedConfirmation);
+        assert_eq!(
+            classify_kind(UpdateKind::IdsRules).approval,
+            ApprovalRequirement::Automatic
+        );
+        assert_eq!(
+            classify_kind(UpdateKind::AvSignatures).approval,
+            ApprovalRequirement::Automatic
+        );
+        assert_eq!(
+            classify_kind(UpdateKind::VopnsenseRelease).approval,
+            ApprovalRequirement::Approval
+        );
+        assert_eq!(
+            classify_kind(UpdateKind::GuestBundle).approval,
+            ApprovalRequirement::TypedConfirmation
+        );
     }
 
     fn offered() -> Vec<UpdateItem> {
-        let pkgs = apt::parse_apt_list_upgradable(include_str!("../testdata/apt_list_upgradable.txt")).unwrap();
+        let pkgs =
+            apt::parse_apt_list_upgradable(include_str!("../testdata/apt_list_upgradable.txt"))
+                .unwrap();
         let mut items = ubuntu_items(&pkgs, &["tzdata".to_owned()], false, now());
         assert!(!items.iter().any(|i| i.id == "ubuntu:tzdata"));
-        let fw = opnsense::parse_firmware_status(include_str!("../testdata/opnsense_firmware_status.json")).unwrap();
+        let fw = opnsense::parse_firmware_status(include_str!(
+            "../testdata/opnsense_firmware_status.json"
+        ))
+        .unwrap();
         let m = matrix();
         items.extend(firmware_items(&fw, &m, Some(&m[0]), now()));
-        items.extend(component_item(UpdateKind::IdsRules, Some("r1".into()), Some("r2".into()), None, now()));
-        items.extend(component_item(UpdateKind::AvSignatures, Some("27000".into()), Some("27001".into()), None, now()));
-        items.extend(component_item(UpdateKind::GuestBundle, Some("0.1.0".into()), Some("0.1.1".into()), Some(true), now()));
-        items.extend(component_item(UpdateKind::VopnsenseRelease, Some("0.1.0".into()), Some("0.2.0".into()), Some(false), now()));
+        items.extend(component_item(
+            UpdateKind::IdsRules,
+            Some("r1".into()),
+            Some("r2".into()),
+            None,
+            now(),
+        ));
+        items.extend(component_item(
+            UpdateKind::AvSignatures,
+            Some("27000".into()),
+            Some("27001".into()),
+            None,
+            now(),
+        ));
+        items.extend(component_item(
+            UpdateKind::GuestBundle,
+            Some("0.1.0".into()),
+            Some("0.1.1".into()),
+            Some(true),
+            now(),
+        ));
+        items.extend(component_item(
+            UpdateKind::VopnsenseRelease,
+            Some("0.1.0".into()),
+            Some("0.2.0".into()),
+            Some(false),
+            now(),
+        ));
         assert!(component_item(UpdateKind::UbuntuPackage, None, None, None, now()).is_none());
         items
     }
@@ -640,7 +767,8 @@ mod tests {
         let rules = items.iter().find(|i| i.id == "ids:rules").unwrap();
         assert!(!rules.requires_approval && !rules.disruptive);
         let tz = ubuntu_items(
-            &apt::parse_apt_list_upgradable(include_str!("../testdata/apt_list_upgradable.txt")).unwrap(),
+            &apt::parse_apt_list_upgradable(include_str!("../testdata/apt_list_upgradable.txt"))
+                .unwrap(),
             &["tzdata".to_owned()],
             true,
             now(),
@@ -650,7 +778,10 @@ mod tests {
 
     #[test]
     fn firmware_classification_variants() {
-        let mut fw = opnsense::parse_firmware_status(include_str!("../testdata/opnsense_firmware_status.json")).unwrap();
+        let mut fw = opnsense::parse_firmware_status(include_str!(
+            "../testdata/opnsense_firmware_status.json"
+        ))
+        .unwrap();
         fw.needs_reboot = false;
         let c = classify_firmware(&fw);
         assert_eq!(c.expected_interruption_secs, Some(SERVICE_RESTART_SECS));
@@ -664,7 +795,10 @@ mod tests {
         });
         let items = firmware_items(&fw, &matrix(), None, now());
         assert_eq!(items[0].entry.compatible, Some(false));
-        let major = opnsense::parse_firmware_status(include_str!("../testdata/opnsense_firmware_status_major.json")).unwrap();
+        let major = opnsense::parse_firmware_status(include_str!(
+            "../testdata/opnsense_firmware_status_major.json"
+        ))
+        .unwrap();
         let items = firmware_items(&major, &matrix(), None, now());
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "opnsense:major");
@@ -680,81 +814,180 @@ mod tests {
         };
         // No kept-back packages in this offer.
         let u = UbuntuOffer::default();
-        assert_eq!(validate_apply(&req(&[], None), &items, &u), Err(ApplyError::Empty));
-        assert_eq!(validate_apply(&req(&["ubuntu:nope"], None), &items, &u), Err(ApplyError::UnknownItem("ubuntu:nope".into())));
-        assert_eq!(validate_apply(&req(&["ids:rules"], None), &items, &u), Err(ApplyError::Automatic("ids:rules".into())));
+        assert_eq!(
+            validate_apply(&req(&[], None), &items, &u),
+            Err(ApplyError::Empty)
+        );
+        assert_eq!(
+            validate_apply(&req(&["ubuntu:nope"], None), &items, &u),
+            Err(ApplyError::UnknownItem("ubuntu:nope".into()))
+        );
+        assert_eq!(
+            validate_apply(&req(&["ids:rules"], None), &items, &u),
+            Err(ApplyError::Automatic("ids:rules".into()))
+        );
         assert_eq!(
             validate_apply(&req(&["vopnsense:release"], None), &items, &u),
             Err(ApplyError::Incompatible("vopnsense:release".into()))
         );
-        assert_eq!(validate_apply(&req(&["ubuntu:libvirt0"], None), &items, &u), Err(ApplyError::ConfirmationRequired));
-        assert_eq!(validate_apply(&req(&["ubuntu:libvirt0"], Some("yes")), &items, &u), Err(ApplyError::ConfirmationRequired));
+        assert_eq!(
+            validate_apply(&req(&["ubuntu:libvirt0"], None), &items, &u),
+            Err(ApplyError::ConfirmationRequired)
+        );
+        assert_eq!(
+            validate_apply(&req(&["ubuntu:libvirt0"], Some("yes")), &items, &u),
+            Err(ApplyError::ConfirmationRequired)
+        );
 
         let p = validate_apply(&req(&["ubuntu:openssl"], None), &items, &u).unwrap();
         assert!(!p.disruptive && !p.ubuntu_all && !p.backup_first);
-        assert_eq!(p.host_ops(), vec![PrivOp::InstallPackages { names: vec!["openssl".into()] }]);
+        assert_eq!(
+            p.host_ops(),
+            vec![PrivOp::InstallPackages {
+                names: vec!["openssl".into()]
+            }]
+        );
 
-        let ubuntu: Vec<&str> = items.iter().filter(|i| i.id.starts_with("ubuntu:")).map(|i| i.id.as_str()).collect();
+        let ubuntu: Vec<&str> = items
+            .iter()
+            .filter(|i| i.id.starts_with("ubuntu:"))
+            .map(|i| i.id.as_str())
+            .collect();
         let p = validate_apply(&req(&ubuntu, Some(DISRUPTIVE_CONFIRMATION)), &items, &u).unwrap();
         assert!(p.ubuntu_all && p.disruptive && p.backup_first && !p.guest_snapshot_first);
-        assert_eq!(p.host_ops(), vec![PrivOp::AptUpgrade { mode: AptMode::Safe, phased: false }]);
-        let phased = UbuntuOffer { include_phased: true, kept_back: vec![] };
-        let p = validate_apply(&req(&ubuntu, Some(DISRUPTIVE_CONFIRMATION)), &items, &phased).unwrap();
+        assert_eq!(
+            p.host_ops(),
+            vec![PrivOp::AptUpgrade {
+                mode: AptMode::Safe,
+                phased: false
+            }]
+        );
+        let phased = UbuntuOffer {
+            include_phased: true,
+            kept_back: vec![],
+        };
+        let p = validate_apply(
+            &req(&ubuntu, Some(DISRUPTIVE_CONFIRMATION)),
+            &items,
+            &phased,
+        )
+        .unwrap();
         assert!(p.ubuntu_include_phased);
-        assert_eq!(p.host_ops(), vec![PrivOp::AptUpgrade { mode: AptMode::Safe, phased: true }]);
+        assert_eq!(
+            p.host_ops(),
+            vec![PrivOp::AptUpgrade {
+                mode: AptMode::Safe,
+                phased: true
+            }]
+        );
 
-        let p = validate_apply(&req(&["opnsense:firmware", "guest:bundle"], Some(DISRUPTIVE_CONFIRMATION)), &items, &u).unwrap();
+        let p = validate_apply(
+            &req(
+                &["opnsense:firmware", "guest:bundle"],
+                Some(DISRUPTIVE_CONFIRMATION),
+            ),
+            &items,
+            &u,
+        )
+        .unwrap();
         assert!(p.opnsense_firmware && p.guest_bundle && p.guest_snapshot_first && p.backup_first);
-        assert_eq!(p.expected_interruption_secs, GUEST_REBOOT_SECS + SERVICE_RESTART_SECS);
+        assert_eq!(
+            p.expected_interruption_secs,
+            GUEST_REBOOT_SECS + SERVICE_RESTART_SECS
+        );
         assert!(p.host_ops().is_empty());
 
         // Major upgrade: rejected unless the matrix lists it.
-        let major = opnsense::parse_firmware_status(include_str!("../testdata/opnsense_firmware_status_major.json")).unwrap();
+        let major = opnsense::parse_firmware_status(include_str!(
+            "../testdata/opnsense_firmware_status_major.json"
+        ))
+        .unwrap();
         let mut m = matrix();
         let mut items2 = firmware_items(&major, &m, None, now());
-        assert!(matches!(validate_apply(&req(&["opnsense:major"], Some(DISRUPTIVE_CONFIRMATION)), &items2, &u), Err(ApplyError::Incompatible(_))));
+        assert!(matches!(
+            validate_apply(
+                &req(&["opnsense:major"], Some(DISRUPTIVE_CONFIRMATION)),
+                &items2,
+                &u
+            ),
+            Err(ApplyError::Incompatible(_))
+        ));
         items2[0].entry.compatible = None;
-        assert!(matches!(validate_apply(&req(&["opnsense:major"], Some(DISRUPTIVE_CONFIRMATION)), &items2, &u), Err(ApplyError::Incompatible(_))));
+        assert!(matches!(
+            validate_apply(
+                &req(&["opnsense:major"], Some(DISRUPTIVE_CONFIRMATION)),
+                &items2,
+                &u
+            ),
+            Err(ApplyError::Incompatible(_))
+        ));
         m[1].opnsense = "27.1".into();
         let items2 = firmware_items(&major, &m, None, now());
-        let p = validate_apply(&req(&["opnsense:major"], Some(DISRUPTIVE_CONFIRMATION)), &items2, &u).unwrap();
+        let p = validate_apply(
+            &req(&["opnsense:major"], Some(DISRUPTIVE_CONFIRMATION)),
+            &items2,
+            &u,
+        )
+        .unwrap();
         assert_eq!(p.opnsense_major.as_deref(), Some("27.1"));
         assert!(p.guest_snapshot_first);
 
         // A malformed id that is "offered" is still refused.
         let mut odd = items.clone();
         odd[0].id = "weird".into();
-        assert!(matches!(validate_apply(&req(&["weird"], None), &odd, &u), Err(ApplyError::UnknownItem(_))));
+        assert!(matches!(
+            validate_apply(&req(&["weird"], None), &odd, &u),
+            Err(ApplyError::UnknownItem(_))
+        ));
         // A rules item wrongly flagged as approval-required is still automatic.
         let mut odd = items.clone();
         for i in &mut odd {
             i.requires_approval = true;
         }
-        assert!(matches!(validate_apply(&req(&["av:signatures"], None), &odd, &u), Err(ApplyError::Automatic(_))));
-        let p = validate_apply(&req(&["vopnsense:release"], None), &{
-            let mut v = items.clone();
-            for i in &mut v {
-                if i.id == "vopnsense:release" {
-                    i.entry.compatible = Some(true);
+        assert!(matches!(
+            validate_apply(&req(&["av:signatures"], None), &odd, &u),
+            Err(ApplyError::Automatic(_))
+        ));
+        let p = validate_apply(
+            &req(&["vopnsense:release"], None),
+            &{
+                let mut v = items.clone();
+                for i in &mut v {
+                    if i.id == "vopnsense:release" {
+                        i.entry.compatible = Some(true);
+                    }
                 }
-            }
-            v
-        }, &u)
+                v
+            },
+            &u,
+        )
         .unwrap();
         assert!(p.vopnsense_release && p.backup_first && !p.disruptive);
     }
 
     #[test]
     fn kept_back_packages_are_installed_by_name_and_verified() {
-        let pkgs = apt::parse_apt_list_upgradable(include_str!("../testdata/apt_list_upgradable.txt")).unwrap();
-        let sim = apt::parse_apt_simulation(include_str!("../testdata/apt_simulate_upgrade.txt")).unwrap();
+        let pkgs =
+            apt::parse_apt_list_upgradable(include_str!("../testdata/apt_list_upgradable.txt"))
+                .unwrap();
+        let sim = apt::parse_apt_simulation(include_str!("../testdata/apt_simulate_upgrade.txt"))
+            .unwrap();
         let items = ubuntu_items(&pkgs, &sim.phased_deferred, false, now());
-        let offer = UbuntuOffer { include_phased: false, kept_back: sim.kept_back.clone() };
+        let offer = UbuntuOffer {
+            include_phased: false,
+            kept_back: sim.kept_back.clone(),
+        };
         let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
         assert!(ids.contains(&"ubuntu:linux-image-generic".to_owned()));
-        let req = ApplyUpdates { items: ids, confirmation: Some(DISRUPTIVE_CONFIRMATION.into()) };
+        let req = ApplyUpdates {
+            items: ids,
+            confirmation: Some(DISRUPTIVE_CONFIRMATION.into()),
+        };
         let p = validate_apply(&req, &items, &offer).unwrap();
-        assert!(!p.ubuntu_all, "kept-back package selected: apt-get upgrade would skip it");
+        assert!(
+            !p.ubuntu_all,
+            "kept-back package selected: apt-get upgrade would skip it"
+        );
         assert_eq!(p.ubuntu_kept_back, vec!["linux-image-generic"]);
         match p.host_ops().as_slice() {
             [PrivOp::InstallPackages { names }] => {

@@ -18,7 +18,11 @@ use vop_icapd::replay::{FrameSink, PcapSink};
 use vop_icapd::sys::{SquidPurger, SystemClock, TapSink, UnixClamd};
 
 #[derive(Parser)]
-#[command(name = "vop-icapd", version, about = "vOPNsense ICAP service (payload IDS/IPS replay, oversize, quarantine, probe)")]
+#[command(
+    name = "vop-icapd",
+    version,
+    about = "vOPNsense ICAP service (payload IDS/IPS replay, oversize, quarantine, probe)"
+)]
 struct Cli {
     /// Configuration file.
     #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
@@ -38,7 +42,10 @@ enum Command {
 fn sink(cfg: &IcapdConfig) -> std::io::Result<Arc<dyn FrameSink>> {
     match &cfg.replay.pcap {
         Some(p) => {
-            let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
+            let start = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0);
             Ok(Arc::new(PcapSink::create(p, start)?))
         }
         None => Ok(Arc::new(TapSink::open(&cfg.replay.device)?)),
@@ -48,8 +55,14 @@ fn sink(cfg: &IcapdConfig) -> std::io::Result<Arc<dyn FrameSink>> {
 async fn run(cfg: IcapdConfig) -> Result<(), String> {
     let adapters = Adapters {
         sink: sink(&cfg).map_err(|e| format!("replay sink: {e}"))?,
-        purger: Arc::new(SquidPurger::new(cfg.squid.purge_addr, Duration::from_secs(5))),
-        scanner: Arc::new(UnixClamd::new(cfg.paths.clamd_socket.clone(), Duration::from_secs(300))),
+        purger: Arc::new(SquidPurger::new(
+            cfg.squid.purge_addr,
+            Duration::from_secs(5),
+        )),
+        scanner: Arc::new(UnixClamd::new(
+            cfg.paths.clamd_socket.clone(),
+            Duration::from_secs(300),
+        )),
         clock: Arc::new(SystemClock),
         events: None,
     };
@@ -75,7 +88,9 @@ async fn run(cfg: IcapdConfig) -> Result<(), String> {
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
@@ -95,7 +110,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Run => {
-            let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(rt) => rt,
                 Err(e) => {
                     eprintln!("vop-icapd: runtime: {e}");

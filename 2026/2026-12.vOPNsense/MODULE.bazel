@@ -39,4 +39,18 @@ crate.from_cargo(
         "x86_64-unknown-freebsd",
     ],
 )
+
+# Release builds of the native GUI: `tauri build` (and build.sh's Cargo
+# pipeline, --features tauri/custom-protocol) enable tauri's custom-protocol
+# feature, which forwards to tauri-macros. Without it the Bazel-built
+# //ui/native:vopnsense-native would be a dev-mode build. tauri is used only by
+# ui/native, so the feature is set here for every Bazel build of the crate.
+crate.annotation(
+    crate = "tauri",
+    crate_features = ["custom-protocol"],
+)
+crate.annotation(
+    crate = "tauri-macros",
+    crate_features = ["custom-protocol"],
+)
 use_repo(crate, "crates")

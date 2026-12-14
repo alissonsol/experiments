@@ -56,12 +56,28 @@ mod tests {
             .await;
         println!("gate: {:?}", gate.reasons());
         println!("errors: {:?}", inv.errors);
-        println!("cpu: {:?}", inv.cpu.as_ref().map(|c| (&c.model_name, c.cores, c.threads)));
+        println!(
+            "cpu: {:?}",
+            inv.cpu
+                .as_ref()
+                .map(|c| (&c.model_name, c.cores, c.threads))
+        );
         for n in &inv.nics {
-            println!("nic {} {:?} {:?} {:?} {:?}", n.name, n.kind, n.identity.as_ref().map(|i| i.stable_id()), n.max_link_speed_mbps, n.notes);
+            println!(
+                "nic {} {:?} {:?} {:?} {:?}",
+                n.name,
+                n.kind,
+                n.identity.as_ref().map(|i| i.stable_id()),
+                n.max_link_speed_mbps,
+                n.notes
+            );
         }
         let pre = d.prerequisites(&crate::packages::required_packages()).await;
-        println!("prereq blocks: {} {:?}", pre.blocks_activation(), pre.blocking_reasons());
+        println!(
+            "prereq blocks: {} {:?}",
+            pre.blocks_activation(),
+            pre.blocking_reasons()
+        );
         assert!(inv.cpu.is_some() && inv.memory.is_some());
     }
 }

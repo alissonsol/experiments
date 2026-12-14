@@ -39,21 +39,35 @@ fn pick(c: char, key: &str, table: &[(char, f64)]) -> MaintenanceResult<f64> {
         .iter()
         .find(|(k, _)| *k == c)
         .map(|(_, v)| *v)
-        .ok_or_else(|| MaintenanceError::parse("CVSS vector", format!("invalid value {c} for {key}")))
+        .ok_or_else(|| {
+            MaintenanceError::parse("CVSS vector", format!("invalid value {c} for {key}"))
+        })
 }
 
 /// Computes the CVSS v3.x base score of `vector`.
 pub fn base_score_v3(vector: &str) -> MaintenanceResult<f32> {
     let vector = vector.trim();
     if !(vector.starts_with("CVSS:3.1/") || vector.starts_with("CVSS:3.0/")) {
-        return Err(MaintenanceError::parse("CVSS vector", "not a CVSS v3 vector"));
+        return Err(MaintenanceError::parse(
+            "CVSS vector",
+            "not a CVSS v3 vector",
+        ));
     }
     let scope_changed = match metric(vector, "S")? {
         'U' => false,
         'C' => true,
-        c => return Err(MaintenanceError::parse("CVSS vector", format!("invalid value {c} for S"))),
+        c => {
+            return Err(MaintenanceError::parse(
+                "CVSS vector",
+                format!("invalid value {c} for S"),
+            ));
+        }
     };
-    let av = pick(metric(vector, "AV")?, "AV", &[('N', 0.85), ('A', 0.62), ('L', 0.55), ('P', 0.2)])?;
+    let av = pick(
+        metric(vector, "AV")?,
+        "AV",
+        &[('N', 0.85), ('A', 0.62), ('L', 0.55), ('P', 0.2)],
+    )?;
     let ac = pick(metric(vector, "AC")?, "AC", &[('L', 0.77), ('H', 0.44)])?;
     let pr_table: [(char, f64); 3] = if scope_changed {
         [('N', 0.85), ('L', 0.68), ('H', 0.5)]

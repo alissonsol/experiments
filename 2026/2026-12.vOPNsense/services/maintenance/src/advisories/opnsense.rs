@@ -10,7 +10,9 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use vop_domain::UtcTimestamp;
-use vop_domain::versions::{Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus};
+use vop_domain::versions::{
+    Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus,
+};
 
 use super::Finding;
 use crate::error::{MaintenanceError, MaintenanceResult};
@@ -19,7 +21,8 @@ use crate::versions::compare_pkg;
 static VERSION_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"^(\d{2}\.\d{1,2}(?:\.\d+)?(?:_\d+)?)(?:\s*\(.*\))?$").ok());
 static CVE_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"CVE-\d{4}-\d{4,7}").ok());
-static SA_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"FreeBSD-SA-\d{2}:\d{2}\.[A-Za-z0-9_-]+").ok());
+static SA_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"FreeBSD-SA-\d{2}:\d{2}\.[A-Za-z0-9_-]+").ok());
 static TAG_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"(?s)<[^>]*>").ok());
 
 /// One security entry of the changelog.
@@ -105,7 +108,10 @@ pub fn parse_changelog(input: &str) -> MaintenanceResult<Vec<ChangelogEntry>> {
         }
     }
     if headings == 0 {
-        return Err(MaintenanceError::parse("OPNsense changelog", "no release heading found"));
+        return Err(MaintenanceError::parse(
+            "OPNsense changelog",
+            "no release heading found",
+        ));
     }
     Ok(out)
 }
@@ -123,7 +129,13 @@ pub fn to_findings(entries: &[ChangelogEntry], installed: &str, now: UtcTimestam
                 .or_else(|| e.cves.first())
                 .cloned()
                 .unwrap_or_else(|| format!("opnsense-{}-{}", e.version, n + 1));
-            let mut aliases: Vec<String> = e.cves.iter().chain(e.sas.iter()).filter(|a| **a != id).cloned().collect();
+            let mut aliases: Vec<String> = e
+                .cves
+                .iter()
+                .chain(e.sas.iter())
+                .filter(|a| **a != id)
+                .cloned()
+                .collect();
             aliases.dedup();
             Finding {
                 advisory: Advisory {
@@ -159,10 +171,17 @@ mod tests {
     #[test]
     fn parses_html_changelog() {
         let e = parse_changelog(include_str!("../testdata/opnsense_changelog.html")).unwrap();
-        let summary: Vec<(&str, bool)> = e.iter().map(|x| (x.version.as_str(), x.critical)).collect();
+        let summary: Vec<(&str, bool)> =
+            e.iter().map(|x| (x.version.as_str(), x.critical)).collect();
         assert_eq!(
             summary,
-            vec![("26.7.2", false), ("26.7.2", false), ("26.7.2", true), ("26.7.1", false), ("26.7", false)]
+            vec![
+                ("26.7.2", false),
+                ("26.7.2", false),
+                ("26.7.2", true),
+                ("26.7.1", false),
+                ("26.7", false)
+            ]
         );
         assert_eq!(e[0].sas, vec!["FreeBSD-SA-26:12.openssl"]);
         assert_eq!(e[1].cves, vec!["CVE-2026-1001", "CVE-2026-1002"]);
@@ -172,7 +191,10 @@ mod tests {
         assert_eq!(f[0].advisory.id, "FreeBSD-SA-26:12.openssl");
         assert_eq!(f[0].aliases, vec!["CVE-2026-31337"]);
         assert_eq!(f[2].advisory.severity, AdvisorySeverity::Critical);
-        assert_eq!(f[2].advisory.remediation, RemediationStatus::UpdateAvailable);
+        assert_eq!(
+            f[2].advisory.remediation,
+            RemediationStatus::UpdateAvailable
+        );
         assert_eq!(f[3].advisory.id, "opnsense-26.7.1-4");
         assert_eq!(f[3].advisory.remediation, RemediationStatus::Resolved);
         assert_eq!(f[4].advisory.remediation, RemediationStatus::Resolved);
@@ -189,7 +211,10 @@ mod tests {
         assert!(parse_changelog("").is_err());
         assert!(parse_changelog("<html><body>503 Service Unavailable</body></html>").is_err());
         let none = parse_changelog("26.7.3\n\no ui: cosmetic fix\n").unwrap();
-        assert!(none.is_empty(), "a release without security entries is a valid empty result");
+        assert!(
+            none.is_empty(),
+            "a release without security entries is a valid empty result"
+        );
         assert_eq!(decode_entities("a &amp;lt; b"), "a &lt; b");
     }
 }

@@ -52,7 +52,10 @@ fn ignorable(h: &HostNet) -> bool {
         }
         IpNet::V6(n) => {
             let a = n.addr();
-            a.is_loopback() || a.is_multicast() || a.is_unspecified() || (a.segments()[0] & 0xffc0) == 0xfe80
+            a.is_loopback()
+                || a.is_multicast()
+                || a.is_unspecified()
+                || (a.segments()[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -61,10 +64,28 @@ fn ignorable(h: &HostNet) -> bool {
 pub fn in_use_networks(cfg: &DesiredConfig, discovery: &MgmtDiscovery) -> Vec<(IpNet, String)> {
     let mut out = Vec::new();
     for r in discovery.routes.iter().filter(|h| !ignorable(h)) {
-        out.push((r.net.trunc(), format!("host route{}", r.dev.as_ref().map(|d| format!(" via {d}")).unwrap_or_default())));
+        out.push((
+            r.net.trunc(),
+            format!(
+                "host route{}",
+                r.dev
+                    .as_ref()
+                    .map(|d| format!(" via {d}"))
+                    .unwrap_or_default()
+            ),
+        ));
     }
     for a in discovery.addresses.iter().filter(|h| !ignorable(h)) {
-        out.push((a.net.trunc(), format!("host address{}", a.dev.as_ref().map(|d| format!(" on {d}")).unwrap_or_default())));
+        out.push((
+            a.net.trunc(),
+            format!(
+                "host address{}",
+                a.dev
+                    .as_ref()
+                    .map(|d| format!(" on {d}"))
+                    .unwrap_or_default()
+            ),
+        ));
     }
     for n in cfg.protected_networks() {
         if let Some(v4) = n.v4 {
@@ -114,7 +135,9 @@ pub fn propose(cfg: &DesiredConfig, discovery: &MgmtDiscovery, ula_seed: &[u8]) 
     let mut rejected = Vec::new();
     let mut chosen = None;
     for c in MGMT_CANDIDATES {
-        let Ok(net) = c.parse::<IpNet>() else { continue };
+        let Ok(net) = c.parse::<IpNet>() else {
+            continue;
+        };
         match conflict(&net, &used) {
             Some(why) => rejected.push(why),
             None => {
@@ -139,7 +162,10 @@ pub fn propose(cfg: &DesiredConfig, discovery: &MgmtDiscovery, ula_seed: &[u8]) 
             }
         }
     }
-    MgmtProposal { proposal: chosen, rejected }
+    MgmtProposal {
+        proposal: chosen,
+        rejected,
+    }
 }
 
 /// Conflicts of the currently configured management network with the
@@ -162,7 +188,10 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn h(net: &str, dev: Option<&str>) -> HostNet {
-        HostNet { net: net.parse().expect("net"), dev: dev.map(Into::into) }
+        HostNet {
+            net: net.parse().expect("net"),
+            dev: dev.map(Into::into),
+        }
     }
 
     #[test]
@@ -184,11 +213,13 @@ mod tests {
     #[test]
     fn conflicts_and_ignored() {
         let mut cfg = static_wan();
-        cfg.lan.untagged.as_mut().expect("lan").static_routes.push(vop_domain::config::StaticRoute {
-            dest: "172.31.0.0/16".parse().expect("n"),
-            via: "192.168.1.254".parse().expect("a"),
-            descr: "x".into(),
-        });
+        cfg.lan.untagged.as_mut().expect("lan").static_routes.push(
+            vop_domain::config::StaticRoute {
+                dest: "172.31.0.0/16".parse().expect("n"),
+                via: "192.168.1.254".parse().expect("a"),
+                descr: "x".into(),
+            },
+        );
         let d = MgmtDiscovery {
             routes: vec![
                 h("0.0.0.0/0", Some("enp1s0")),
@@ -212,7 +243,11 @@ mod tests {
         assert!(p.rejected[0].contains("host route via tun0"));
         assert!(p.rejected[1].contains("static route on LAN"));
         let all = MgmtDiscovery {
-            routes: vec![h("10.0.0.0/8", None), h("172.16.0.0/12", None), h("192.168.0.0/16", None)],
+            routes: vec![
+                h("10.0.0.0/8", None),
+                h("172.16.0.0/12", None),
+                h("192.168.0.0/16", None),
+            ],
             addresses: vec![],
         };
         let p = propose(&cfg, &all, b"seed");
@@ -224,18 +259,27 @@ mod tests {
         c.mgmt.v6 = Some(ula_prefix(b"seed", 0));
         let conflicts = check_current(&c, &d);
         assert_eq!(conflicts.len(), 2, "{conflicts:?}");
-        assert!(check_current(&c, &all).iter().any(|x| x.starts_with("10.255.253.0/30")));
+        assert!(
+            check_current(&c, &all)
+                .iter()
+                .any(|x| x.starts_with("10.255.253.0/30"))
+        );
     }
 
     fn arb_net() -> impl Strategy<Value = IpNet> {
         prop_oneof![
-            (any::<u32>(), 8u8..=32).prop_map(|(a, l)| IpNet::V4(ipnet::Ipv4Net::new(Ipv4Addr::from(a), l).unwrap_or_default())),
+            (any::<u32>(), 8u8..=32).prop_map(|(a, l)| IpNet::V4(
+                ipnet::Ipv4Net::new(Ipv4Addr::from(a), l).unwrap_or_default()
+            )),
             (any::<u32>(), 8u8..=32).prop_map(|(a, l)| {
                 // Bias towards the candidate ranges.
-                let base = [0x0aff_fd00u32, 0xac1f_fd00, 0xc0a8_fd00][(a % 3) as usize] | (a & 0xff);
+                let base =
+                    [0x0aff_fd00u32, 0xac1f_fd00, 0xc0a8_fd00][(a % 3) as usize] | (a & 0xff);
                 IpNet::V4(ipnet::Ipv4Net::new(Ipv4Addr::from(base), l).unwrap_or_default())
             }),
-            (any::<u128>(), 7u8..=128).prop_map(|(a, l)| IpNet::V6(Ipv6Net::new(Ipv6Addr::from(a), l).unwrap_or_default())),
+            (any::<u128>(), 7u8..=128).prop_map(|(a, l)| IpNet::V6(
+                Ipv6Net::new(Ipv6Addr::from(a), l).unwrap_or_default()
+            )),
         ]
     }
 

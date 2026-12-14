@@ -49,11 +49,19 @@ fn webgui_sha(script: &str) -> Option<String> {
 async fn fetch_bundle(script: &str) -> bool {
     let Some(url) = Regex::new(r"(?m)^\s*'(https://[^']*/bundle/[^']*)'")
         .ok()
-        .and_then(|re| re.captures(script).and_then(|c| c.get(1)).map(|m| m.as_str().to_owned()))
+        .and_then(|re| {
+            re.captures(script)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_owned())
+        })
     else {
         return false;
     };
-    let Ok(client) = reqwest::Client::builder().no_proxy().tls_danger_accept_invalid_certs(true).build() else {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .tls_danger_accept_invalid_certs(true)
+        .build()
+    else {
         return false;
     };
     match client.get(url).send().await {
@@ -73,13 +81,19 @@ async fn console(io: DuplexStream, behaviour: Behaviour, password: String) {
     let mut script = Vec::new();
     let end = Regex::new(r#"^(.*); echo __VOP_""END_(\d+)_\$\?__$"#).expect("re");
     let hexre = Regex::new(r"= ([0-9a-f]{64}) \]").expect("re");
-    let _ = w.write_all(b"\r\nFreeBSD/amd64 (OPNsense.localdomain) (ttyu0)\r\n\r\nlogin: ").await;
+    let _ = w
+        .write_all(b"\r\nFreeBSD/amd64 (OPNsense.localdomain) (ttyu0)\r\n\r\nlogin: ")
+        .await;
     while let Ok(Some(line)) = lines.next_line().await {
         let line = line.trim_end_matches('\r').to_owned();
         let mut out = String::new();
         match state {
             "login" => {
-                out.push_str(if line == "root" { "Password:" } else { "login: " });
+                out.push_str(if line == "root" {
+                    "Password:"
+                } else {
+                    "login: "
+                });
                 if line == "root" {
                     state = "password";
                 }
@@ -106,7 +120,9 @@ async fn console(io: DuplexStream, behaviour: Behaviour, password: String) {
                 }
                 if let Some(h) = heredoc.as_mut() {
                     if line == "VOP_EOF" {
-                        chunk = base64::engine::general_purpose::STANDARD.decode(h.concat()).unwrap_or_default();
+                        chunk = base64::engine::general_purpose::STANDARD
+                            .decode(h.concat())
+                            .unwrap_or_default();
                         heredoc = None;
                     } else {
                         h.push(line.clone());
@@ -139,7 +155,10 @@ async fn console(io: DuplexStream, behaviour: Behaviour, password: String) {
                             (0, String::new())
                         }
                         c if c.starts_with("[ \"$(b64decode") => {
-                            let want = hexre.captures(c).and_then(|m| m.get(1)).map_or("", |m| m.as_str());
+                            let want = hexre
+                                .captures(c)
+                                .and_then(|m| m.get(1))
+                                .map_or("", |m| m.as_str());
                             if hex::encode(Sha256::digest(&chunk)) == want {
                                 script.extend_from_slice(&chunk);
                                 (0, String::new())
@@ -190,7 +209,11 @@ impl HttpFetch for FakeFetch {
         }
     }
 
-    async fn get_stream(&self, url: &reqwest::Url, _offset: u64) -> Result<FetchResponse, FetchError> {
+    async fn get_stream(
+        &self,
+        url: &reqwest::Url,
+        _offset: u64,
+    ) -> Result<FetchResponse, FetchError> {
         let (status, body) = match self.get(url) {
             Some(b) => (200, b),
             None => (404, Vec::new()),
@@ -263,7 +286,10 @@ impl FakeIo {
         let bundle = dir.join("vop-guest-1.0.0-freebsd15-amd64.tar.zst");
         std::fs::write(&bundle, b"guest bundle contents").expect("bundle");
         let firmware = Arc::new(FakeFirmware::default());
-        *firmware.offered.lock() = vop_opnsense::compat::REQUIRED_PLUGINS.iter().map(|s| (*s).to_owned()).collect();
+        *firmware.offered.lock() = vop_opnsense::compat::REQUIRED_PLUGINS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
         FakeIo {
             bundle: Some(bundle),
             console: Mutex::new(std::collections::VecDeque::new()),
@@ -318,7 +344,11 @@ impl ProvisionIo for FakeIo {
             .ok_or_else(|| "console socket missing".to_owned())
     }
 
-    async fn store_secrets(&self, _root: &Path, items: Vec<(String, Secret<String>)>) -> Result<(), String> {
+    async fn store_secrets(
+        &self,
+        _root: &Path,
+        items: Vec<(String, Secret<String>)>,
+    ) -> Result<(), String> {
         if self.fail_store {
             return Err("master key unavailable".into());
         }
@@ -334,7 +364,14 @@ impl ProvisionIo for FakeIo {
         Ok(self.secrets.lock().get(id).cloned().map(Secret::new))
     }
 
-    fn connect_guest(&self, link: &GuestLink, addr: SocketAddr, ca_pem: &str, cert_pem: &str, key_pem: &str) -> Result<(), String> {
+    fn connect_guest(
+        &self,
+        link: &GuestLink,
+        addr: SocketAddr,
+        ca_pem: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<(), String> {
         {
             let mut n = self.fail_guest_connects.lock();
             if *n > 0 {
@@ -342,16 +379,31 @@ impl ProvisionIo for FakeIo {
                 return Err("connection refused".into());
             }
         }
-        if !ca_pem.contains("BEGIN CERTIFICATE") || !cert_pem.contains("BEGIN CERTIFICATE") || !key_pem.contains("PRIVATE KEY") {
+        if !ca_pem.contains("BEGIN CERTIFICATE")
+            || !cert_pem.contains("BEGIN CERTIFICATE")
+            || !key_pem.contains("PRIVATE KEY")
+        {
             return Err("bad mTLS material".into());
         }
         self.guest_addrs.lock().push(addr);
         let base = reqwest::Url::parse(&self.guest_url).map_err(|e| e.to_string())?;
-        link.set(base, reqwest::Client::builder().no_proxy().build().map_err(|e| e.to_string())?);
+        link.set(
+            base,
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .map_err(|e| e.to_string())?,
+        );
         Ok(())
     }
 
-    fn connect_api(&self, _link: &OpnApiLink, addr: SocketAddr, creds: ApiCredentials, _pin: [u8; 32]) -> Result<Arc<dyn Firmware>, String> {
+    fn connect_api(
+        &self,
+        _link: &OpnApiLink,
+        addr: SocketAddr,
+        creds: ApiCredentials,
+        _pin: [u8; 32],
+    ) -> Result<Arc<dyn Firmware>, String> {
         if creds.key.len() != 80 || creds.secret.expose().len() != 80 {
             return Err("bad API credentials".into());
         }
@@ -394,7 +446,12 @@ fn recorder() -> (Reporter, Arc<Mutex<Vec<String>>>) {
 fn pkg_line(name: &str, deps: &[&str], body: &[u8]) -> String {
     let d: serde_json::Map<String, serde_json::Value> = deps
         .iter()
-        .map(|x| ((*x).to_owned(), serde_json::json!({"origin": format!("x/{x}"), "version": "1.0"})))
+        .map(|x| {
+            (
+                (*x).to_owned(),
+                serde_json::json!({"origin": format!("x/{x}"), "version": "1.0"}),
+            )
+        })
         .collect();
     serde_json::json!({
         "name": name,
@@ -418,10 +475,21 @@ fn mirror(fetch: &FakeFetch) -> (reqwest::Url, String) {
         let deps: &[&str] = if name == "os-squid" { &["squid"] } else { &[] };
         yaml.push_str(&pkg_line(name, deps, &body));
         yaml.push('\n');
-        fetch.add(repo.join(&format!("All/{name}-1.0.pkg")).expect("u").as_str(), &body);
+        fetch.add(
+            repo.join(&format!("All/{name}-1.0.pkg"))
+                .expect("u")
+                .as_str(),
+            &body,
+        );
     }
-    fetch.add(repo.join("packagesite.pkg").expect("u").as_str(), b"catalogue archive");
-    fetch.add(repo.join("meta.conf").expect("u").as_str(), b"version = 2;\n");
+    fetch.add(
+        repo.join("packagesite.pkg").expect("u").as_str(),
+        b"catalogue archive",
+    );
+    fetch.add(
+        repo.join("meta.conf").expect("u").as_str(),
+        b"version = 2;\n",
+    );
     (mirror, yaml)
 }
 
@@ -446,19 +514,27 @@ fn sha512_crypt_matches_the_reference_vectors() {
         "$6$rounds=1400$anotherlongsalts$POfYwTEok97VWcjxIiSOjiykti.o/pQs.wPvMxQ6Fm7I6IoYN3CmLs66x9t0oSwbtEW7o7UmJEiDwGqd8p4ur1"
     );
     assert_eq!(
-        sha512_crypt(b"the minimum number is still observed", "roundstoolow", Some(10)),
+        sha512_crypt(
+            b"the minimum number is still observed",
+            "roundstoolow",
+            Some(10)
+        ),
         "$6$rounds=1000$roundstoolow$kUMsbe306n21p9R.FRkW3IGn.S9NPN0x50YhH1xhLsPuWGsUSklZt58jaTfF4ZEQpyUNGc0dqbpBYYBaHHrsX."
     );
     let h = hash_password("secret");
     assert!(h.starts_with("$6$") && h.len() == 3 + 16 + 1 + 86, "{h}");
     assert_ne!(h, hash_password("secret"), "fresh salt");
-    assert_eq!(String::from(ProvisionError::BundleNotFetched), "the guest did not fetch the vOPNsense bundle");
+    assert_eq!(
+        String::from(ProvisionError::BundleNotFetched),
+        "the guest did not fetch the vOPNsense bundle"
+    );
 }
 
 #[test]
 fn material_renders_the_initial_document() {
     let cfg = crate::testkit::valid_config();
-    let m = GuestMaterial::generate(Uuid::new_v4(), &cfg, OffsetDateTime::now_utc()).expect("material");
+    let m =
+        GuestMaterial::generate(Uuid::new_v4(), &cfg, OffsetDateTime::now_utc()).expect("material");
     let dbg = format!("{m:?}");
     assert!(dbg.contains("GuestMaterial") && !dbg.contains(m.api_secret.expose().as_str()));
     let ids: Vec<String> = m.secrets().into_iter().map(|(k, _)| k).collect();
@@ -468,11 +544,21 @@ fn material_renders_the_initial_document() {
     assert_eq!(ids.len(), 5);
     assert!(m.guestd_tls().key_pem.expose().contains("PRIVATE KEY"));
     let caps = vop_opnsense::compat::lookup(VERSION).expect("caps");
-    let doc = initial_document(&cfg, caps, &m, None, Some("http://10.255.253.1:47480/pkgcache".into())).expect("doc");
+    let doc = initial_document(
+        &cfg,
+        caps,
+        &m,
+        None,
+        Some("http://10.255.253.1:47480/pkgcache".into()),
+    )
+    .expect("doc");
     let text = doc.expose();
     assert!(text.contains(&m.api_key));
     assert!(text.contains("pkgcache"));
-    assert!(!text.contains(m.root_password.expose().as_str()), "only the hash");
+    assert!(
+        !text.contains(m.root_password.expose().as_str()),
+        "only the hash"
+    );
     assert!(matches!(
         initial_document(&cfg, caps, &m, None, Some("not a url/".into())),
         Err(ProvisionError::Render(_))
@@ -492,22 +578,32 @@ async fn preflight_fills_the_cache_and_bootstrap_provisions_the_guest() {
     let cfg = crate::testkit::valid_config();
     let (report, log) = recorder();
 
-    let s = preflight_packages(&io, &fetch, &mirror_url, &root, &cfg, VERSION, &report).await.expect("preflight");
+    let s = preflight_packages(&io, &fetch, &mirror_url, &root, &cfg, VERSION, &report)
+        .await
+        .expect("preflight");
     assert_eq!(s.series, "26.7");
     assert_eq!(s.packages.len(), 4);
     assert_eq!(s.fetched, 6, "4 packages + meta.conf + packagesite.pkg");
-    let again = preflight_packages(&io, &fetch, &mirror_url, &root, &cfg, VERSION, &report).await.expect("again");
+    let again = preflight_packages(&io, &fetch, &mirror_url, &root, &cfg, VERSION, &report)
+        .await
+        .expect("again");
     assert_eq!(again.fetched, 2, "verified packages are kept");
 
     io.attach(Behaviour::Normal);
     let req = request(&root, cfg.clone());
     let (g, o) = (GuestLink::new(), OpnApiLink::new());
-    let facts = bootstrap(&io, &req, &g, &o, &report).await.expect("bootstrap");
+    let facts = bootstrap(&io, &req, &g, &o, &report)
+        .await
+        .expect("bootstrap");
     assert_eq!(facts.opnsense_version, "26.7_1");
     assert_eq!(facts.plugins.len(), 3);
     assert!(g.is_connected());
     assert_eq!(io.firmware.installed.lock().len(), 3);
-    assert_eq!(*io.firmware.resets.lock(), 1, "mirror restored after the offline install");
+    assert_eq!(
+        *io.firmware.resets.lock(),
+        1,
+        "mirror restored after the offline install"
+    );
     assert_eq!(io.guest_addrs.lock()[0].port(), cfg.mgmt.guestd_port);
     assert_eq!(io.api_addrs.lock()[0].port(), cfg.mgmt.opnsense_api_port);
     let secrets = io.secrets.lock().clone();
@@ -524,12 +620,23 @@ async fn preflight_fills_the_cache_and_bootstrap_provisions_the_guest() {
 
     // A restarted controller reconnects both links.
     let (g2, o2) = (GuestLink::new(), OpnApiLink::new());
-    assert!(reconnect(&io, &root, &cfg, &g2, &o2).await.expect("reconnect"));
+    assert!(
+        reconnect(&io, &root, &cfg, &g2, &o2)
+            .await
+            .expect("reconnect")
+    );
     assert!(g2.is_connected());
     io.secrets.lock().remove(secret_ids::API_SECRET);
-    assert!(!reconnect(&io, &root, &cfg, &GuestLink::new(), &o2).await.expect("no secret"));
+    assert!(
+        !reconnect(&io, &root, &cfg, &GuestLink::new(), &o2)
+            .await
+            .expect("no secret")
+    );
     std::fs::write(root.join(FACTS_FILE), b"{").expect("corrupt");
-    assert!(matches!(reconnect(&io, &root, &cfg, &g2, &o2).await, Err(ProvisionError::Store(_))));
+    assert!(matches!(
+        reconnect(&io, &root, &cfg, &g2, &o2).await,
+        Err(ProvisionError::Store(_))
+    ));
 }
 
 #[tokio::test]
@@ -541,14 +648,28 @@ async fn bootstrap_without_a_cache_uses_the_official_mirror() {
     io.attach(Behaviour::Normal);
     let (report, log) = recorder();
     let req = request(dir.path(), crate::testkit::valid_config());
-    let facts = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await.expect("bootstrap");
+    let facts = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report)
+        .await
+        .expect("bootstrap");
     assert_eq!(facts.plugins.len(), 3);
-    assert_eq!(io.firmware.installed.lock().len(), 3, "only the missing two installed");
+    assert_eq!(
+        io.firmware.installed.lock().len(),
+        3,
+        "only the missing two installed"
+    );
     assert_eq!(*io.firmware.resets.lock(), 0);
     assert!(log.lock().iter().any(|l| l.contains("official mirror")));
-    assert!(!reconnect(&io, &dir.path().join("elsewhere"), &req.config, &GuestLink::new(), &OpnApiLink::new())
+    assert!(
+        !reconnect(
+            &io,
+            &dir.path().join("elsewhere"),
+            &req.config,
+            &GuestLink::new(),
+            &OpnApiLink::new()
+        )
         .await
-        .expect("never provisioned"));
+        .expect("never provisioned")
+    );
 }
 
 #[tokio::test]
@@ -565,14 +686,21 @@ async fn console_and_bundle_failures_stop_the_bootstrap() {
     assert!(matches!(run().await, Err(ProvisionError::Console(e)) if e.contains("console socket")));
     io.attach(Behaviour::RefuseLogin);
     assert!(matches!(run().await, Err(ProvisionError::Console(_))));
-    assert!(dir.path().join(TRANSCRIPT_FILE).is_file(), "transcript kept after a failure");
+    assert!(
+        dir.path().join(TRANSCRIPT_FILE).is_file(),
+        "transcript kept after a failure"
+    );
     io.attach(Behaviour::WrongWebgui);
-    assert!(matches!(run().await, Err(ProvisionError::Console(e)) if e.to_lowercase().contains("fingerprint")));
+    assert!(
+        matches!(run().await, Err(ProvisionError::Console(e)) if e.to_lowercase().contains("fingerprint"))
+    );
     io.attach(Behaviour::SkipBundle);
     let mut short = req.clone();
     short.stage_timeout = Duration::from_secs(2);
     assert_eq!(
-        bootstrap(&io, &short, &GuestLink::new(), &OpnApiLink::new(), &r).await.err(),
+        bootstrap(&io, &short, &GuestLink::new(), &OpnApiLink::new(), &r)
+            .await
+            .err(),
         Some(ProvisionError::BundleNotFetched)
     );
 }
@@ -592,7 +720,10 @@ async fn guest_and_plugin_failures_are_reported() {
         bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &r).await,
         Err(ProvisionError::Guest(_))
     ));
-    assert!(GuestFacts::load(dir.path()).expect("facts").is_some(), "facts saved before the plugins");
+    assert!(
+        GuestFacts::load(dir.path()).expect("facts").is_some(),
+        "facts saved before the plugins"
+    );
     guest.set_health(Some(crate::areas::lifecycle::fakes::healthy_guest()));
 
     *io.firmware.fail_install.lock() = true;
@@ -620,7 +751,10 @@ async fn inputs_are_checked_before_the_guest_is_touched() {
 
     let mut req = request(dir.path(), crate::testkit::valid_config());
     req.image.version = "1.0".into();
-    assert_eq!(bootstrap(&io, &req, &g, &o, &r).await.err(), Some(ProvisionError::UnknownRelease("1.0".into())));
+    assert_eq!(
+        bootstrap(&io, &req, &g, &o, &r).await.err(),
+        Some(ProvisionError::UnknownRelease("1.0".into()))
+    );
 
     let mut cfg = crate::testkit::valid_config();
     cfg.wan.mode4 = WanMode::Pppoe {
@@ -629,12 +763,21 @@ async fn inputs_are_checked_before_the_guest_is_touched() {
         service: None,
     };
     let req = request(dir.path(), cfg);
-    assert!(matches!(bootstrap(&io, &req, &g, &o, &r).await, Err(ProvisionError::Missing(m)) if m.contains("PPPoE")));
+    assert!(
+        matches!(bootstrap(&io, &req, &g, &o, &r).await, Err(ProvisionError::Missing(m)) if m.contains("PPPoE"))
+    );
     io.fail_store = true;
-    io.secrets.lock().insert("pppoe".into(), "isp-password".into());
-    assert!(matches!(bootstrap(&io, &req, &g, &o, &r).await, Err(ProvisionError::Store(_))));
+    io.secrets
+        .lock()
+        .insert("pppoe".into(), "isp-password".into());
+    assert!(matches!(
+        bootstrap(&io, &req, &g, &o, &r).await,
+        Err(ProvisionError::Store(_))
+    ));
     io.bundle = None;
-    assert!(matches!(bootstrap(&io, &req, &g, &o, &r).await, Err(ProvisionError::Missing(m)) if m.contains("bundle")));
+    assert!(
+        matches!(bootstrap(&io, &req, &g, &o, &r).await, Err(ProvisionError::Missing(m)) if m.contains("bundle"))
+    );
     assert!(io.secrets.lock().len() == 1, "nothing stored");
 }
 
@@ -650,7 +793,9 @@ async fn preflight_failures() {
     let (mirror_url, yaml) = mirror(&fetch);
 
     assert_eq!(
-        preflight_packages(&io, &fetch, &mirror_url, root, &cfg, "1.0", &r).await.err(),
+        preflight_packages(&io, &fetch, &mirror_url, root, &cfg, "1.0", &r)
+            .await
+            .err(),
         Some(ProvisionError::UnknownRelease("1.0".into()))
     );
     // Catalogue unparsable.
@@ -663,13 +808,19 @@ async fn preflight_failures() {
     io.yaml = yaml;
     let caps = vop_opnsense::compat::lookup(VERSION).expect("caps");
     let repo = pkgcache::repo_url(&mirror_url, caps).expect("repo");
-    fetch.add(repo.join("All/squid-1.0.pkg").expect("u").as_str(), b"tampered");
+    fetch.add(
+        repo.join("All/squid-1.0.pkg").expect("u").as_str(),
+        b"tampered",
+    );
     assert!(matches!(
         preflight_packages(&io, &fetch, &mirror_url, root, &cfg, VERSION, &r).await,
         Err(ProvisionError::Preflight(m)) if m.contains("checksum")
     ));
     // A required file missing upstream.
-    fetch.files.lock().remove(repo.join("All/squid-1.0.pkg").expect("u").as_str());
+    fetch
+        .files
+        .lock()
+        .remove(repo.join("All/squid-1.0.pkg").expect("u").as_str());
     assert!(matches!(
         preflight_packages(&io, &fetch, &mirror_url, root, &cfg, VERSION, &r).await,
         Err(ProvisionError::Preflight(m)) if m.contains("404")
@@ -693,10 +844,18 @@ fn the_guest_bundle_matches_the_freebsd_major_and_the_newest_version() {
         p("README"),
         p("vop-guest-3.0.0-freebsd15-amd64.tar"),
     ];
-    assert_eq!(select_guest_bundle(shipped.clone(), 15), Ok(p("vop-guest-1.10.0-freebsd15-amd64.tar.zst")));
-    assert_eq!(select_guest_bundle(shipped.clone(), 14), Ok(p("vop-guest-2.0.0-freebsd14-amd64.tar.zst")));
+    assert_eq!(
+        select_guest_bundle(shipped.clone(), 15),
+        Ok(p("vop-guest-1.10.0-freebsd15-amd64.tar.zst"))
+    );
+    assert_eq!(
+        select_guest_bundle(shipped.clone(), 14),
+        Ok(p("vop-guest-2.0.0-freebsd14-amd64.tar.zst"))
+    );
     assert!(select_guest_bundle(shipped, 16).is_err_and(|e| e.contains("FreeBSD 16")));
-    assert!(select_guest_bundle(vec![p("README")], 15).is_err_and(|e| e.contains("no guest bundle")));
+    assert!(
+        select_guest_bundle(vec![p("README")], 15).is_err_and(|e| e.contains("no guest bundle"))
+    );
     assert!(select_guest_bundle(Vec::new(), 15).is_err());
 }
 
@@ -712,7 +871,9 @@ async fn a_retry_after_a_plugin_failure_resumes_without_the_console() {
     io.yaml = yaml;
     let cfg = crate::testkit::valid_config();
     let (report, log) = recorder();
-    preflight_packages(&io, &fetch, &mirror_url, &root, &cfg, VERSION, &report).await.expect("preflight");
+    preflight_packages(&io, &fetch, &mirror_url, &root, &cfg, VERSION, &report)
+        .await
+        .expect("preflight");
     let req = request(&root, cfg);
 
     // First run: the plugins fail after the guest rebooted with the new
@@ -721,13 +882,21 @@ async fn a_retry_after_a_plugin_failure_resumes_without_the_console() {
     io.attach(Behaviour::Normal);
     let r = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await;
     assert!(matches!(r, Err(ProvisionError::Plugins(_))), "{r:?}");
-    assert_eq!(*io.firmware.resets.lock(), 1, "mirror restored on the error path");
-    let root_pw = io.secret_value(secret_ids::ROOT_PASSWORD).expect("root password");
+    assert_eq!(
+        *io.firmware.resets.lock(),
+        1,
+        "mirror restored on the error path"
+    );
+    let root_pw = io
+        .secret_value(secret_ids::ROOT_PASSWORD)
+        .expect("root password");
     let api = io.secret_value(secret_ids::API_SECRET).expect("api secret");
 
     // Retry: no console needed, the stored credentials are kept.
     *io.firmware.fail_install.lock() = false;
-    let facts = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await.expect("resume");
+    let facts = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report)
+        .await
+        .expect("resume");
     assert_eq!(facts.plugins.len(), 3);
     assert_eq!(io.secret_value(secret_ids::ROOT_PASSWORD), Some(root_pw));
     assert_eq!(io.secret_value(secret_ids::API_SECRET), Some(api));
@@ -753,18 +922,27 @@ async fn an_unreachable_guest_is_bootstrapped_again_with_its_stored_root_passwor
     let (report, log) = recorder();
     let req = request(dir.path(), crate::testkit::valid_config());
     io.attach(Behaviour::Normal);
-    bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await.expect("first");
-    let old = io.secret_value(secret_ids::ROOT_PASSWORD).expect("root password");
+    bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report)
+        .await
+        .expect("first");
+    let old = io
+        .secret_value(secret_ids::ROOT_PASSWORD)
+        .expect("root password");
 
     // guestd does not answer: the console is used again; the default
     // password is refused, the stored one logs in.
     *io.fail_guest_connects.lock() = 1;
     io.attach_with(Behaviour::Normal, &old);
     io.attach_with(Behaviour::Normal, &old);
-    bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await.expect("again");
+    bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report)
+        .await
+        .expect("again");
     let new = io.secret_value(secret_ids::ROOT_PASSWORD).expect("new");
     assert_ne!(new, old);
-    assert_eq!(io.secret_value(secret_ids::ROOT_PASSWORD_PREVIOUS), Some(old.clone()));
+    assert_eq!(
+        io.secret_value(secret_ids::ROOT_PASSWORD_PREVIOUS),
+        Some(old.clone())
+    );
     let text = log.lock().join("\n");
     assert!(text.contains("vop-guestd does not answer"), "{text}");
     assert!(text.contains("earlier run"), "{text}");
@@ -778,7 +956,10 @@ async fn an_unreachable_guest_is_bootstrapped_again_with_its_stored_root_passwor
     let r = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await;
     assert!(matches!(r, Err(ProvisionError::Console(_))), "{r:?}");
     assert_eq!(io.secret_value(secret_ids::ROOT_PASSWORD), Some(new));
-    assert_eq!(io.secret_value(secret_ids::ROOT_PASSWORD_PREVIOUS), Some(old));
+    assert_eq!(
+        io.secret_value(secret_ids::ROOT_PASSWORD_PREVIOUS),
+        Some(old)
+    );
 }
 
 #[test]
@@ -787,23 +968,47 @@ fn console_failures_are_classified() {
     for e in [
         E::Timeout(Stage::Login),
         E::Closed(Stage::Upload),
-        E::Command { stage: Stage::Verify, status: 1 },
+        E::Command {
+            stage: Stage::Verify,
+            status: 1,
+        },
         E::LoginRefused,
         E::ScriptDigest,
         E::Config("x".into()),
-        E::ChunkFailed { index: 0, attempts: 3 },
-        E::FreeBsdMismatch { expected: 15, found: 14 },
-        E::SeriesMismatch { expected: "26.7".into(), found: "26.1".into() },
-        E::Probe { what: "uname", output: String::new() },
+        E::ChunkFailed {
+            index: 0,
+            attempts: 3,
+        },
+        E::FreeBsdMismatch {
+            expected: 15,
+            found: 14,
+        },
+        E::SeriesMismatch {
+            expected: "26.7".into(),
+            found: "26.1".into(),
+        },
+        E::Probe {
+            what: "uname",
+            output: String::new(),
+        },
     ] {
         assert!(guest_untouched(&e), "{e}");
     }
     for e in [
         E::Timeout(Stage::Execute),
-        E::Io { stage: Stage::Execute, source: std::io::Error::other("x") },
+        E::Io {
+            stage: Stage::Execute,
+            source: std::io::Error::other("x"),
+        },
         E::MissingFingerprint,
-        E::ScriptFailed { step: "config".into(), errors: vec![] },
-        E::WebguiFingerprintMismatch { expected: "a".into(), reported: "b".into() },
+        E::ScriptFailed {
+            step: "config".into(),
+            errors: vec![],
+        },
+        E::WebguiFingerprintMismatch {
+            expected: "a".into(),
+            reported: "b".into(),
+        },
     ] {
         assert!(!guest_untouched(&e), "{e}");
     }

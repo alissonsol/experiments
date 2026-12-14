@@ -380,7 +380,10 @@ pub struct CapacityReport {
 }
 
 /// The CACHE-005 reserve: `max(20 GiB, 10 % × total, override)`.
-pub fn compute_reserve(host_fs_total: Bytes, reserve_override: Option<Bytes>) -> (Bytes, ReserveBasis) {
+pub fn compute_reserve(
+    host_fs_total: Bytes,
+    reserve_override: Option<Bytes>,
+) -> (Bytes, ReserveBasis) {
     let ten = host_fs_total.percent(10);
     let (mut reserve, mut basis) = if ten > MIN_HOST_RESERVE {
         (ten, ReserveBasis::TenPercent)
@@ -508,14 +511,24 @@ mod tests {
         assert_eq!(m.byte_hit_ratio(), Some(0.25));
         assert_eq!(m.savings_estimate(), Bytes(250));
         json_round_trip(&m.report());
-        let over = CacheMetrics { eligible_completed: 1, hits_completed: 5, ..CacheMetrics::default() };
+        let over = CacheMetrics {
+            eligible_completed: 1,
+            hits_completed: 5,
+            ..CacheMetrics::default()
+        };
         assert_eq!(over.request_hit_ratio(), Some(1.0));
     }
 
     #[test]
     fn reserve_rules() {
-        assert_eq!(compute_reserve(Bytes::from_gib(100), None), (MIN_HOST_RESERVE, ReserveBasis::Minimum20Gib));
-        assert_eq!(compute_reserve(Bytes::from_gib(1000), None), (Bytes::from_gib(100), ReserveBasis::TenPercent));
+        assert_eq!(
+            compute_reserve(Bytes::from_gib(100), None),
+            (MIN_HOST_RESERVE, ReserveBasis::Minimum20Gib)
+        );
+        assert_eq!(
+            compute_reserve(Bytes::from_gib(1000), None),
+            (Bytes::from_gib(100), ReserveBasis::TenPercent)
+        );
         assert_eq!(
             compute_reserve(Bytes::from_gib(1000), Some(Bytes::from_gib(150))),
             (Bytes::from_gib(150), ReserveBasis::OperatorOverride)
@@ -536,7 +549,12 @@ mod tests {
         assert_eq!(r.host_available, Bytes::from_gib(820));
         assert_eq!(r.binding, BindingConstraint::HostCapacity);
         assert_eq!(r.quarantine_quota, Bytes::from_gib(82));
-        assert_eq!(r.squid_cache_dir, Bytes::from_gib(820).percent(90).saturating_sub(Bytes::from_gib(82)));
+        assert_eq!(
+            r.squid_cache_dir,
+            Bytes::from_gib(820)
+                .percent(90)
+                .saturating_sub(Bytes::from_gib(82))
+        );
         assert!(r.admission_allowed);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         json_round_trip(&r);
@@ -552,7 +570,10 @@ mod tests {
         assert!(r.warnings.contains(&CapacityWarning::BelowTwiceMaxObject));
         // A ceiling above what is available: host capacity binds.
         i.operator_ceiling = Some(Bytes::from_gib(5000));
-        assert_eq!(compute_capacity(&i).binding, BindingConstraint::HostCapacity);
+        assert_eq!(
+            compute_capacity(&i).binding,
+            BindingConstraint::HostCapacity
+        );
         // Tiny disk: nothing left.
         let mut s = inputs(60);
         s.host_fs_free = Bytes::from_gib(10);
@@ -562,7 +583,14 @@ mod tests {
         assert!(r.warnings.contains(&CapacityWarning::FreeBelowReserve));
         assert!(r.warnings.contains(&CapacityWarning::MaxObjectExceedsStore));
         assert!(!r.admission_allowed);
-        assert_eq!(compute_capacity(&CapacityInputs { quarantine_quota_pct: 255, ..inputs(1000) }).quarantine_quota, Bytes::from_gib(820));
+        assert_eq!(
+            compute_capacity(&CapacityInputs {
+                quarantine_quota_pct: 255,
+                ..inputs(1000)
+            })
+            .quarantine_quota,
+            Bytes::from_gib(820)
+        );
     }
 
     #[test]
@@ -598,19 +626,41 @@ mod tests {
 
     #[test]
     fn sorting_and_residency() {
-        let mut v = vec![obj("b", "z.example", 3, 1, None), obj("a", "a.example", 1, 5, Some(9)), obj("c", "m.example", 2, 5, Some(3))];
+        let mut v = vec![
+            obj("b", "z.example", 3, 1, None),
+            obj("a", "a.example", 1, 5, Some(9)),
+            obj("c", "m.example", 2, 5, Some(3)),
+        ];
         sort_objects(&mut v, CacheSortKey::Size, false);
-        assert_eq!(v.iter().map(|o| o.key_hash.as_str()).collect::<String>(), "acb");
+        assert_eq!(
+            v.iter().map(|o| o.key_hash.as_str()).collect::<String>(),
+            "acb"
+        );
         sort_objects(&mut v, CacheSortKey::Origin, true);
-        assert_eq!(v.iter().map(|o| o.key_hash.as_str()).collect::<String>(), "bca");
+        assert_eq!(
+            v.iter().map(|o| o.key_hash.as_str()).collect::<String>(),
+            "bca"
+        );
         sort_objects(&mut v, CacheSortKey::Requests, false);
-        assert_eq!(v.iter().map(|o| o.key_hash.as_str()).collect::<String>(), "bac");
+        assert_eq!(
+            v.iter().map(|o| o.key_hash.as_str()).collect::<String>(),
+            "bac"
+        );
         sort_objects(&mut v, CacheSortKey::LastRequest, false);
-        assert_eq!(v.iter().map(|o| o.key_hash.as_str()).collect::<String>(), "bca");
+        assert_eq!(
+            v.iter().map(|o| o.key_hash.as_str()).collect::<String>(),
+            "bca"
+        );
         sort_objects(&mut v, CacheSortKey::Name, false);
-        assert_eq!(v.iter().map(|o| o.key_hash.as_str()).collect::<String>(), "abc");
+        assert_eq!(
+            v.iter().map(|o| o.key_hash.as_str()).collect::<String>(),
+            "abc"
+        );
         sort_objects(&mut v, CacheSortKey::Retrieved, true);
-        assert_eq!(v.iter().map(|o| o.key_hash.as_str()).collect::<String>(), "bca");
+        assert_eq!(
+            v.iter().map(|o| o.key_hash.as_str()).collect::<String>(),
+            "bca"
+        );
         assert!(v[0].is_verified_resident());
         let mut u = v[0].clone();
         u.residency_verified_at = None;
@@ -622,7 +672,9 @@ mod tests {
         for f in [
             Freshness::Stale,
             Freshness::RevalidationRequired,
-            Freshness::Revalidated { at: UtcTimestamp(5) },
+            Freshness::Revalidated {
+                at: UtcTimestamp(5),
+            },
             Freshness::Unknown,
         ] {
             json_round_trip(&f);

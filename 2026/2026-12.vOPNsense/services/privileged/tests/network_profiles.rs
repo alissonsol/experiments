@@ -15,14 +15,18 @@ mod common;
 use common::*;
 use std::fs;
 use std::path::{Path, PathBuf};
-use vop_contracts::privileged::{FallbackCheckKind, PrivOp, PrivOutcome, PrivOutput, REQUIRED_FALLBACK_CHECKS};
+use vop_contracts::privileged::{
+    FallbackCheckKind, PrivOp, PrivOutcome, PrivOutput, REQUIRED_FALLBACK_CHECKS,
+};
 use vopnsense_privileged::CommandOutput;
 use vopnsense_privileged::commands::*;
 
 const PPPOE_PASSWORD: &str = "fixture-pppoe-pw";
 
 fn fixture(case: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/network-profiles").join(case)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/testdata/network-profiles")
+        .join(case)
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -43,7 +47,8 @@ fn install(h: &Harness, case: &str, id: &str) -> (PathBuf, serde_json::Value) {
     let dir = h.runtime_root().join("fallback").join(id);
     copy_tree(&fixture(case), &dir);
     let profile: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("profile.json")).expect("profile")).expect("json");
+        serde_json::from_str(&fs::read_to_string(dir.join("profile.json")).expect("profile"))
+            .expect("json");
     if profile["wan"]["mode"] == "pppoe" {
         fs::write(dir.join("pppoe.secret"), format!("{PPPOE_PASSWORD}\n")).expect("secret");
     }
@@ -67,7 +72,11 @@ fn install(h: &Harness, case: &str, id: &str) -> (PathBuf, serde_json::Value) {
 
 fn strings(v: &serde_json::Value, field: &str) -> Vec<String> {
     v.as_array()
-        .map(|a| a.iter().filter_map(|x| x[field].as_str().map(str::to_owned)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x[field].as_str().map(str::to_owned))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -84,13 +93,28 @@ async fn activate_and_deactivate(case: &str) {
     let h = Harness::new();
     let id = format!("r42-{}", case.replace('_', "-"));
     let (dir, profile) = install(&h, case, &id);
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: id.clone() }, 1).await;
-    assert_eq!(ok_message(&r), format!("fallback profile {id} active"), "{case}");
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: id.clone(),
+            },
+            1,
+        )
+        .await;
+    assert_eq!(
+        ok_message(&r),
+        format!("fallback profile {id} active"),
+        "{case}"
+    );
     let argvs = h.argvs();
     let pos = |argv: &[String]| argvs.iter().position(|a| a == argv);
 
     // nft: fallback table first, then the fail-open bridge table
-    let scratch = |t: &str| h.p(&format!("var/lib/vopnsense/privileged/privileged-scratch/{t}.nft"));
+    let scratch = |t: &str| {
+        h.p(&format!(
+            "var/lib/vopnsense/privileged/privileged-scratch/{t}.nft"
+        ))
+    };
     let fb = pos(&v(&[NFT, "-f", &scratch("vopnsense_fallback")])).expect("fallback table");
     let br = pos(&v(&[NFT, "-f", &scratch("vopnsense_bridge")])).expect("bridge table");
     assert!(fb < br, "{case}");
@@ -104,7 +128,11 @@ async fn activate_and_deactivate(case: &str) {
     let mut installed = 0;
     for e in walk(&dir.join("networkd")) {
         let rel = e.strip_prefix(dir.join("networkd")).expect("rel");
-        assert!(nd.join(rel).is_file(), "{case}: {} not installed", rel.display());
+        assert!(
+            nd.join(rel).is_file(),
+            "{case}: {} not installed",
+            rel.display()
+        );
         installed += 1;
     }
     assert!(installed >= 2, "{case}");
@@ -126,14 +154,21 @@ async fn activate_and_deactivate(case: &str) {
             assert!(reload < wait && wait < at, "{case}: {iface}");
         }
     }
-    assert_eq!(h.announcer.sent().len(), profile["announce"].as_array().expect("announce").len());
+    assert_eq!(
+        h.announcer.sent().len(),
+        profile["announce"].as_array().expect("announce").len()
+    );
 
     // dnsmasq with the profile's configuration (no lease/pid file in it)
     let run = h.p("run/vopnsense-privileged/fallback");
     let conf = fs::read_to_string(format!("{run}/dnsmasq.conf")).expect("conf");
     assert!(conf.contains("dhcp-range="), "{case}");
-    assert!(argvs.iter().any(|a| a.first().map(String::as_str) == Some(SYSTEMD_RUN)
-        && a.contains(&"--unit=vopnsense-fallback-dnsmasq".to_owned())));
+    assert!(
+        argvs
+            .iter()
+            .any(|a| a.first().map(String::as_str) == Some(SYSTEMD_RUN)
+                && a.contains(&"--unit=vopnsense-fallback-dnsmasq".to_owned()))
+    );
 
     // WAN
     if profile["wan"]["mode"] == "pppoe" {
@@ -141,15 +176,25 @@ async fn activate_and_deactivate(case: &str) {
         let nic = profile["wan"]["nic"].as_str().unwrap_or("br-wan");
         assert!(opts.contains(&format!("nic-{nic}\n")), "{opts}");
         assert!(opts.contains("ifname vop-ppp0\n"));
-        assert!(opts.contains(&format!("user \"{}\"\n", profile["wan"]["user"].as_str().expect("user"))));
+        assert!(opts.contains(&format!(
+            "user \"{}\"\n",
+            profile["wan"]["user"].as_str().expect("user")
+        )));
         if let Some(svc) = profile["wan"]["service"].as_str() {
             assert!(opts.contains(&format!("rp_pppoe_service \"{svc}\"\n")));
         }
-        assert!(argvs.iter().any(|a| a.contains(&"--unit=vopnsense-fallback-pppd".to_owned())));
+        assert!(
+            argvs
+                .iter()
+                .any(|a| a.contains(&"--unit=vopnsense-fallback-pppd".to_owned()))
+        );
         assert!(!h.journal_text().contains(PPPOE_PASSWORD));
         assert!(!format!("{r:?}").contains(PPPOE_PASSWORD));
     } else {
-        assert!(pos(&v(&[NETWORKCTL, "reconfigure", "br-wan"])).is_some(), "{case}");
+        assert!(
+            pos(&v(&[NETWORKCTL, "reconfigure", "br-wan"])).is_some(),
+            "{case}"
+        );
     }
 
     // forwarding: read before, written after everything else
@@ -170,18 +215,34 @@ async fn activate_and_deactivate(case: &str) {
     let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
     let leases = deactivated_leases(&r).expect("leases returned");
     let seed = fs::read_to_string(dir.join("dnsmasq.leases")).unwrap_or_default();
-    assert_eq!(leases.dhcp4.len() + leases.dhcp6.len(), seed.lines().filter(|l| !l.trim().is_empty()).count(), "{case}");
+    assert_eq!(
+        leases.dhcp4.len() + leases.dhcp6.len(),
+        seed.lines().filter(|l| !l.trim().is_empty()).count(),
+        "{case}"
+    );
     let names = strings(&profile["networks"], "name");
     assert!(!names.is_empty(), "{case}: profile names its networks");
-    assert!(leases.dhcp4.iter().all(|l| names.contains(&l.network)), "{case}: {:?}", leases.dhcp4);
-    assert_eq!(ok_message(&r), format!("fallback profile {id} deactivated"), "{case}");
+    assert!(
+        leases.dhcp4.iter().all(|l| names.contains(&l.network)),
+        "{case}: {:?}",
+        leases.dhcp4
+    );
+    assert_eq!(
+        ok_message(&r),
+        format!("fallback profile {id} deactivated"),
+        "{case}"
+    );
     let argvs = h.argvs();
     let pos = |argv: &[String]| argvs.iter().position(|a| a == argv);
     let restore = pos(&v(&[NFT, "-f", &scratch("vopnsense_bridge")])).expect("bridge restored");
-    let del = pos(&v(&[NFT, "delete", "table", "inet", "vopnsense_fallback"])).expect("fallback removed");
+    let del =
+        pos(&v(&[NFT, "delete", "table", "inet", "vopnsense_fallback"])).expect("fallback removed");
     assert!(restore < del);
     for k in &keys {
-        assert!(pos(&v(&[SYSCTL, "-w", &format!("{}=0", slash(k))])).is_some(), "{case}: {k}");
+        assert!(
+            pos(&v(&[SYSCTL, "-w", &format!("{}=0", slash(k))])).is_some(),
+            "{case}: {k}"
+        );
     }
     assert!(walk(&nd).is_empty(), "{case}: {:?}", walk(&nd));
     assert!(dir.join("dnsmasq.leases.final").is_file());
@@ -193,17 +254,32 @@ async fn activate_and_deactivate(case: &str) {
 /// fake `sysctl` still reads `0`, so only the forwarding check fails.
 async fn query_status(h: &Harness, case: &str, profile: &serde_json::Value) {
     // no fixture has a WAN VLAN without PPPoE
-    let wan = if profile["wan"]["mode"] == "pppoe" { "vop-ppp0" } else { "br-wan" }.to_owned();
+    let wan = if profile["wan"]["mode"] == "pppoe" {
+        "vop-ppp0"
+    } else {
+        "br-wan"
+    }
+    .to_owned();
     h.exec.on(
         &[IP, "-j", "addr", "show", "dev", &wan],
-        CommandOutput::ok(r#"[{"addr_info":[{"local":"203.0.113.5","prefixlen":24,"scope":"global"}]}]"#),
+        CommandOutput::ok(
+            r#"[{"addr_info":[{"local":"203.0.113.5","prefixlen":24,"scope":"global"}]}]"#,
+        ),
     );
-    let mut by_iface: std::collections::BTreeMap<String, Vec<serde_json::Value>> = Default::default();
+    let mut by_iface: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+        Default::default();
     for a in profile["addresses"].as_array().expect("addresses") {
-        let (addr, prefix) = a["cidr"].as_str().expect("cidr").split_once('/').expect("prefix");
-        by_iface.entry(a["iface"].as_str().expect("iface").to_owned()).or_default().push(serde_json::json!({
-            "local": addr, "prefixlen": prefix.parse::<u8>().expect("len"), "scope": "global"
-        }));
+        let (addr, prefix) = a["cidr"]
+            .as_str()
+            .expect("cidr")
+            .split_once('/')
+            .expect("prefix");
+        by_iface
+            .entry(a["iface"].as_str().expect("iface").to_owned())
+            .or_default()
+            .push(serde_json::json!({
+                "local": addr, "prefixlen": prefix.parse::<u8>().expect("len"), "scope": "global"
+            }));
     }
     for (iface, info) in &by_iface {
         h.exec.on(
@@ -213,35 +289,69 @@ async fn query_status(h: &Harness, case: &str, profile: &serde_json::Value) {
     }
     h.exec.on(
         &[IP, "-j", "-4", "route", "show", "default"],
-        CommandOutput::ok(format!(r#"[{{"dst":"default","gateway":"203.0.113.1","dev":"{wan}"}}]"#)),
+        CommandOutput::ok(format!(
+            r#"[{{"dst":"default","gateway":"203.0.113.1","dev":"{wan}"}}]"#
+        )),
     );
-    h.exec.on(&[SYSTEMCTL, "--no-ask-password", "is-active"], CommandOutput::ok("active\n"));
+    h.exec.on(
+        &[SYSTEMCTL, "--no-ask-password", "is-active"],
+        CommandOutput::ok("active\n"),
+    );
 
     let r = h.unapproved(PrivOp::FallbackVerify).await;
-    let PrivOutcome::Ok { output: PrivOutput::FallbackChecks { report } } = &r.outcome else {
+    let PrivOutcome::Ok {
+        output: PrivOutput::FallbackChecks { report },
+    } = &r.outcome
+    else {
         panic!("{case}: {r:?}")
     };
     for k in REQUIRED_FALLBACK_CHECKS {
-        let c = report.get(k).unwrap_or_else(|| panic!("{case}: {k:?} missing"));
+        let c = report
+            .get(k)
+            .unwrap_or_else(|| panic!("{case}: {k:?} missing"));
         assert!(c.passed, "{case}: {c:?}");
     }
-    assert!(report.get(FallbackCheckKind::FallbackTable).is_some_and(|c| c.passed));
-    let fwd = report.get(FallbackCheckKind::Forwarding).expect("forwarding check");
-    assert!(!fwd.passed && fwd.detail.contains("expected 1"), "{case}: {fwd:?}");
+    assert!(
+        report
+            .get(FallbackCheckKind::FallbackTable)
+            .is_some_and(|c| c.passed)
+    );
+    let fwd = report
+        .get(FallbackCheckKind::Forwarding)
+        .expect("forwarding check");
+    assert!(
+        !fwd.passed && fwd.detail.contains("expected 1"),
+        "{case}: {fwd:?}"
+    );
     assert!(!report.passed());
 
     let r = h.unapproved(PrivOp::HostForwardingStatus).await;
-    let PrivOutcome::Ok { output: PrivOutput::ForwardingStatus { status } } = &r.outcome else {
+    let PrivOutcome::Ok {
+        output: PrivOutput::ForwardingStatus { status },
+    } = &r.outcome
+    else {
         panic!("{case}: {r:?}")
     };
     assert!(status.boot_guard_loaded && status.fallback_loaded && status.bridge_table_loaded);
-    assert!(!status.forwarding_disabled(), "the fallback table is loaded");
+    assert!(
+        !status.forwarding_disabled(),
+        "the fallback table is loaded"
+    );
     let keys: Vec<&str> = status.forwarding.iter().map(|r| r.key.as_str()).collect();
-    assert!(keys.contains(&"net.ipv6.conf.all.forwarding") && keys.contains(&"net.ipv6.conf.br-lan.force_forwarding"), "{keys:?}");
+    assert!(
+        keys.contains(&"net.ipv6.conf.all.forwarding")
+            && keys.contains(&"net.ipv6.conf.br-lan.force_forwarding"),
+        "{keys:?}"
+    );
     for vlan in by_iface.keys().filter(|i| i.contains('.')) {
         let k = format!("net.ipv6.conf.{vlan}.force_forwarding");
         assert!(keys.contains(&k.as_str()), "{case}: {k}");
-        assert!(h.argvs().contains(&v(&[SYSCTL, "-e", "-n", &format!("net/ipv6/conf/{vlan}/force_forwarding")])));
+        assert!(h.argvs().contains(&v(&[
+            SYSCTL,
+            "-e",
+            "-n",
+            &format!("net/ipv6/conf/{vlan}/force_forwarding")
+        ])));
     }
 }
 
@@ -281,10 +391,27 @@ async fn bridge_tables_must_come_in_pairs() {
     let h = Harness::new();
     let (dir, _) = install(&h, "dual_stack", "r1-pair");
     fs::remove_file(dir.join("bridge-restore.nft")).expect("rm");
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1-pair".into() }, 1).await;
-    assert!(err_message(&r).contains("must be provided together"), "{r:?}");
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1-pair".into(),
+            },
+            1,
+        )
+        .await;
+    assert!(
+        err_message(&r).contains("must be provided together"),
+        "{r:?}"
+    );
     assert!(h.argvs().is_empty());
     fs::write(dir.join("bridge-restore.nft"), "table inet other {\n}\n").expect("w");
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1-pair".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1-pair".into(),
+            },
+            1,
+        )
+        .await;
     assert!(err_message(&r).contains("bridge-restore.nft"), "{r:?}");
 }

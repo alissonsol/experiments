@@ -12,7 +12,8 @@
 use std::net::IpAddr;
 
 use vop_contracts::probe::{
-    PROBE_HEADER, PROBE_PATH, ProbeCompleted, ProbeResponse, normalize_fp, probe_mac, validate_nonce, verification_code,
+    PROBE_HEADER, PROBE_PATH, ProbeCompleted, ProbeResponse, normalize_fp, probe_mac,
+    validate_nonce, verification_code,
 };
 use vop_domain::units::UtcTimestamp;
 
@@ -96,41 +97,78 @@ fn json_head(status: u16, reason: &str, len: usize) -> HttpResponseHead {
 fn reject(r: ProbeReject) -> ProbeAnswer {
     let (status, phrase, why) = r.status();
     let body = format!("{{\"vop_probe\":0,\"error\":\"{why}\"}}").into_bytes();
-    ProbeAnswer::Reject { head: json_head(status, phrase, body.len()), body, reason: r }
+    ProbeAnswer::Reject {
+        head: json_head(status, phrase, body.len()),
+        body,
+        reason: r,
+    }
 }
 
 /// True if `req` targets the probe host.
 pub fn is_probe_host(req: &HttpRequestHead, probe_host: &str) -> bool {
-    req.host().is_some_and(|h| h.eq_ignore_ascii_case(probe_host))
+    req.host()
+        .is_some_and(|h| h.eq_ignore_ascii_case(probe_host))
 }
 
 /// Answers a probe request.
-pub fn answer(probe_host: &str, req: &HttpRequestHead, client: Option<IpAddr>, now: UtcTimestamp, inputs: &ProbeInputs<'_>) -> ProbeAnswer {
+pub fn answer(
+    probe_host: &str,
+    req: &HttpRequestHead,
+    client: Option<IpAddr>,
+    now: UtcTimestamp,
+    inputs: &ProbeInputs<'_>,
+) -> ProbeAnswer {
     if !is_probe_host(req, probe_host) {
         return ProbeAnswer::NotProbe;
     }
     if req.method != "GET" || req.path() != PROBE_PATH {
         return reject(ProbeReject::BadRequest);
     }
-    let Some(client_nonce) = req.query_param("nonce").filter(|n| validate_nonce(n).is_ok()) else {
+    let Some(client_nonce) = req
+        .query_param("nonce")
+        .filter(|n| validate_nonce(n).is_ok())
+    else {
         return reject(ProbeReject::BadRequest);
     };
-    let Some(client) = client else { return reject(ProbeReject::NotArmed) };
-    let candidates: Vec<&ArmEntry> =
-        inputs.arms.map(|a| a.arms.iter().filter(|e| e.client_addrs.contains(&client)).collect()).unwrap_or_default();
+    let Some(client) = client else {
+        return reject(ProbeReject::NotArmed);
+    };
+    let candidates: Vec<&ArmEntry> = inputs
+        .arms
+        .map(|a| {
+            a.arms
+                .iter()
+                .filter(|e| e.client_addrs.contains(&client))
+                .collect()
+        })
+        .unwrap_or_default();
     if candidates.is_empty() {
         return reject(ProbeReject::NotArmed);
     }
-    let Some(arm) = candidates.into_iter().filter(|e| e.expires_at > now).max_by_key(|e| e.expires_at) else {
+    let Some(arm) = candidates
+        .into_iter()
+        .filter(|e| e.expires_at > now)
+        .max_by_key(|e| e.expires_at)
+    else {
         return reject(ProbeReject::Expired);
     };
     let fp = inputs.ca_fp.and_then(|f| normalize_fp(f).ok());
-    let (Some(fp), Some(key)) = (fp, inputs.key) else { return reject(ProbeReject::Unavailable) };
+    let (Some(fp), Some(key)) = (fp, inputs.key) else {
+        return reject(ProbeReject::Unavailable);
+    };
     let Ok(mac) = probe_mac(key, &arm.nonce, client, &fp, client_nonce) else {
         return reject(ProbeReject::Unavailable);
     };
-    let resp = ProbeResponse { vop_probe: 1, nonce: client_nonce.to_owned(), ca_fp: fp.clone(), inspected: true, client };
-    let Ok(body) = serde_json::to_vec(&resp) else { return reject(ProbeReject::Unavailable) };
+    let resp = ProbeResponse {
+        vop_probe: 1,
+        nonce: client_nonce.to_owned(),
+        ca_fp: fp.clone(),
+        inspected: true,
+        client,
+    };
+    let Ok(body) = serde_json::to_vec(&resp) else {
+        return reject(ProbeReject::Unavailable);
+    };
     let mut head = json_head(200, "OK", body.len());
     head.headers.push(PROBE_HEADER, hex::encode(mac));
     let completed = ProbeCompleted {
@@ -141,7 +179,11 @@ pub fn answer(probe_host: &str, req: &HttpRequestHead, client: Option<IpAddr>, n
         ca_fp: fp,
         code: verification_code(&mac),
     };
-    ProbeAnswer::Answer { head, body, completed }
+    ProbeAnswer::Answer {
+        head,
+        body,
+        completed,
+    }
 }
 
 #[cfg(test)]
@@ -171,7 +213,10 @@ mod tests {
     }
 
     fn req(target: &str) -> HttpRequestHead {
-        HttpRequestHead::parse(format!("GET {target} HTTP/1.1\r\nHost: {DEFAULT_PROBE_HOST}\r\n\r\n").as_bytes()).unwrap()
+        HttpRequestHead::parse(
+            format!("GET {target} HTTP/1.1\r\nHost: {DEFAULT_PROBE_HOST}\r\n\r\n").as_bytes(),
+        )
+        .unwrap()
     }
 
     fn run(target: &str, client: &str, now: i64, a: &ArmState) -> ProbeAnswer {
@@ -181,23 +226,43 @@ mod tests {
             &req(target),
             client.parse().ok(),
             UtcTimestamp(now),
-            &ProbeInputs { arms: Some(a), key: Some(&KEY), ca_fp: Some(&f) },
+            &ProbeInputs {
+                arms: Some(a),
+                key: Some(&KEY),
+                ca_fp: Some(&f),
+            },
         )
     }
 
     #[test]
     fn happy_path_matches_contract_mac() {
         let a = arms(10_000);
-        let ProbeAnswer::Answer { head, body, completed } = run(&format!("https://{DEFAULT_PROBE_HOST}/probe?nonce={CLI}"), "192.168.1.20", 5_000, &a) else {
+        let ProbeAnswer::Answer {
+            head,
+            body,
+            completed,
+        } = run(
+            &format!("https://{DEFAULT_PROBE_HOST}/probe?nonce={CLI}"),
+            "192.168.1.20",
+            5_000,
+            &a,
+        )
+        else {
             panic!("expected answer")
         };
         let mac = probe_mac(&KEY, ARM, "192.168.1.20".parse().unwrap(), &fp(), CLI).unwrap();
-        assert_eq!(head.headers.get(PROBE_HEADER), Some(hex::encode(mac).as_str()));
+        assert_eq!(
+            head.headers.get(PROBE_HEADER),
+            Some(hex::encode(mac).as_str())
+        );
         let r: ProbeResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!((r.vop_probe, r.nonce.as_str(), r.inspected), (1, CLI, true));
         assert_eq!(completed.code, verification_code(&mac));
         assert_eq!(completed.arm_nonce, ARM);
-        assert_eq!(head.headers.get("Content-Length"), Some(body.len().to_string().as_str()));
+        assert_eq!(
+            head.headers.get("Content-Length"),
+            Some(body.len().to_string().as_str())
+        );
     }
 
     #[test]
@@ -211,52 +276,178 @@ mod tests {
             other => panic!("expected reject, got {other:?}"),
         };
         let ok = format!("/probe?nonce={CLI}");
-        assert_eq!(reason(run(&ok, "192.168.1.99", 5_000, &a)), ProbeReject::NotArmed);
-        assert_eq!(reason(run(&ok, "192.168.1.20", 10_000, &a)), ProbeReject::Expired);
-        assert_eq!(reason(run("/other", "192.168.1.20", 5_000, &a)), ProbeReject::BadRequest);
-        assert_eq!(reason(run("/probe?nonce=XYZ", "192.168.1.20", 5_000, &a)), ProbeReject::BadRequest);
-        assert_eq!(reason(run(&ok, "not-an-ip", 5_000, &a)), ProbeReject::NotArmed);
+        assert_eq!(
+            reason(run(&ok, "192.168.1.99", 5_000, &a)),
+            ProbeReject::NotArmed
+        );
+        assert_eq!(
+            reason(run(&ok, "192.168.1.20", 10_000, &a)),
+            ProbeReject::Expired
+        );
+        assert_eq!(
+            reason(run("/other", "192.168.1.20", 5_000, &a)),
+            ProbeReject::BadRequest
+        );
+        assert_eq!(
+            reason(run("/probe?nonce=XYZ", "192.168.1.20", 5_000, &a)),
+            ProbeReject::BadRequest
+        );
+        assert_eq!(
+            reason(run(&ok, "not-an-ip", 5_000, &a)),
+            ProbeReject::NotArmed
+        );
         let mut post = req(&ok);
         post.method = "POST".into();
         let f = fp();
-        let inputs = ProbeInputs { arms: Some(&a), key: Some(&KEY), ca_fp: Some(&f) };
-        assert_eq!(reason(answer(DEFAULT_PROBE_HOST, &post, Some("192.168.1.20".parse().unwrap()), UtcTimestamp(1), &inputs)), ProbeReject::BadRequest);
-        let nokey = ProbeInputs { arms: Some(&a), key: None, ca_fp: Some(&f) };
-        assert_eq!(reason(answer(DEFAULT_PROBE_HOST, &req(&ok), Some("192.168.1.20".parse().unwrap()), UtcTimestamp(1), &nokey)), ProbeReject::Unavailable);
-        let shortkey = ProbeInputs { arms: Some(&a), key: Some(&[1u8; 4]), ca_fp: Some(&f) };
-        assert_eq!(reason(answer(DEFAULT_PROBE_HOST, &req(&ok), Some("192.168.1.20".parse().unwrap()), UtcTimestamp(1), &shortkey)), ProbeReject::Unavailable);
-        let noarms = ProbeInputs { arms: None, key: Some(&KEY), ca_fp: Some(&f) };
-        assert_eq!(reason(answer(DEFAULT_PROBE_HOST, &req(&ok), Some("192.168.1.20".parse().unwrap()), UtcTimestamp(1), &noarms)), ProbeReject::NotArmed);
-        for r in [ProbeReject::NotArmed, ProbeReject::Expired, ProbeReject::BadRequest, ProbeReject::Unavailable] {
+        let inputs = ProbeInputs {
+            arms: Some(&a),
+            key: Some(&KEY),
+            ca_fp: Some(&f),
+        };
+        assert_eq!(
+            reason(answer(
+                DEFAULT_PROBE_HOST,
+                &post,
+                Some("192.168.1.20".parse().unwrap()),
+                UtcTimestamp(1),
+                &inputs
+            )),
+            ProbeReject::BadRequest
+        );
+        let nokey = ProbeInputs {
+            arms: Some(&a),
+            key: None,
+            ca_fp: Some(&f),
+        };
+        assert_eq!(
+            reason(answer(
+                DEFAULT_PROBE_HOST,
+                &req(&ok),
+                Some("192.168.1.20".parse().unwrap()),
+                UtcTimestamp(1),
+                &nokey
+            )),
+            ProbeReject::Unavailable
+        );
+        let shortkey = ProbeInputs {
+            arms: Some(&a),
+            key: Some(&[1u8; 4]),
+            ca_fp: Some(&f),
+        };
+        assert_eq!(
+            reason(answer(
+                DEFAULT_PROBE_HOST,
+                &req(&ok),
+                Some("192.168.1.20".parse().unwrap()),
+                UtcTimestamp(1),
+                &shortkey
+            )),
+            ProbeReject::Unavailable
+        );
+        let noarms = ProbeInputs {
+            arms: None,
+            key: Some(&KEY),
+            ca_fp: Some(&f),
+        };
+        assert_eq!(
+            reason(answer(
+                DEFAULT_PROBE_HOST,
+                &req(&ok),
+                Some("192.168.1.20".parse().unwrap()),
+                UtcTimestamp(1),
+                &noarms
+            )),
+            ProbeReject::NotArmed
+        );
+        for r in [
+            ProbeReject::NotArmed,
+            ProbeReject::Expired,
+            ProbeReject::BadRequest,
+            ProbeReject::Unavailable,
+        ] {
             assert!(r.status().0 >= 400);
         }
     }
 
     #[test]
     fn wrong_host_is_not_a_probe_and_guestd_file_format() {
-        let other = HttpRequestHead::parse(format!("GET /probe?nonce={CLI} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes()).unwrap();
+        let other = HttpRequestHead::parse(
+            format!("GET /probe?nonce={CLI} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
         let a = arms(10_000);
-        let inputs = ProbeInputs { arms: Some(&a), key: Some(&KEY), ca_fp: None };
-        assert_eq!(answer(DEFAULT_PROBE_HOST, &other, Some("192.168.1.20".parse().unwrap()), UtcTimestamp(1), &inputs), ProbeAnswer::NotProbe);
+        let inputs = ProbeInputs {
+            arms: Some(&a),
+            key: Some(&KEY),
+            ca_fp: None,
+        };
+        assert_eq!(
+            answer(
+                DEFAULT_PROBE_HOST,
+                &other,
+                Some("192.168.1.20".parse().unwrap()),
+                UtcTimestamp(1),
+                &inputs
+            ),
+            ProbeAnswer::NotProbe
+        );
         // No active fingerprint: unavailable, even with a CA generation set.
         let mut a2 = arms(10_000);
         a2.arms[0].ca_generation = Some(2);
         let probe = req(&format!("/probe?nonce={CLI}"));
-        let r = answer(DEFAULT_PROBE_HOST, &probe, Some("192.168.1.20".parse().unwrap()), UtcTimestamp(1), &inputs);
-        assert!(matches!(r, ProbeAnswer::Reject { reason: ProbeReject::Unavailable, .. }));
+        let r = answer(
+            DEFAULT_PROBE_HOST,
+            &probe,
+            Some("192.168.1.20".parse().unwrap()),
+            UtcTimestamp(1),
+            &inputs,
+        );
+        assert!(matches!(
+            r,
+            ProbeAnswer::Reject {
+                reason: ProbeReject::Unavailable,
+                ..
+            }
+        ));
         let f = "CD".repeat(32);
-        let inputs = ProbeInputs { arms: Some(&a2), key: Some(&KEY), ca_fp: Some(&f) };
-        let ProbeAnswer::Answer { completed, .. } = answer(DEFAULT_PROBE_HOST, &probe, Some("192.168.1.20".parse().unwrap()), UtcTimestamp(1), &inputs)
-        else {
+        let inputs = ProbeInputs {
+            arms: Some(&a2),
+            key: Some(&KEY),
+            ca_fp: Some(&f),
+        };
+        let ProbeAnswer::Answer { completed, .. } = answer(
+            DEFAULT_PROBE_HOST,
+            &probe,
+            Some("192.168.1.20".parse().unwrap()),
+            UtcTimestamp(1),
+            &inputs,
+        ) else {
             panic!("answer")
         };
-        assert_eq!(completed.ca_fp, "cd".repeat(32), "the active fingerprint, normalized");
+        assert_eq!(
+            completed.ca_fp,
+            "cd".repeat(32),
+            "the active fingerprint, normalized"
+        );
         // Exactly what vop-guestd's ArmState serializes.
         let guestd = r#"{"version":1,"arms":[{"nonce":"n","client_addrs":["::1"],"armed_at":1,"expires_at":5,"ca_generation":null,"future":true}]}"#;
         let parsed: ArmState = serde_json::from_str(guestd).unwrap();
-        assert_eq!((parsed.version, parsed.arms[0].armed_at, parsed.arms[0].ca_generation), (1, UtcTimestamp(1), None));
+        assert_eq!(
+            (
+                parsed.version,
+                parsed.arms[0].armed_at,
+                parsed.arms[0].ca_generation
+            ),
+            (1, UtcTimestamp(1), None)
+        );
         // Files of older writers without version, armed_at or ca_generation.
-        let old: ArmState = serde_json::from_str(r#"{"arms":[{"nonce":"n","client_addrs":["::1"],"expires_at":5}]}"#).unwrap();
-        assert_eq!((old.version, old.arms[0].armed_at, old.arms[0].ca_generation), (0, UtcTimestamp::default(), None));
+        let old: ArmState = serde_json::from_str(
+            r#"{"arms":[{"nonce":"n","client_addrs":["::1"],"expires_at":5}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (old.version, old.arms[0].armed_at, old.arms[0].ca_generation),
+            (0, UtcTimestamp::default(), None)
+        );
     }
 }

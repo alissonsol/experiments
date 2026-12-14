@@ -48,7 +48,9 @@ use crate::events::{
     RecoveryEvent, RestartOutcome,
 };
 use crate::failclosed::ProtectedNetworks;
-use crate::health::{HealthAssessment, HealthConfig, HealthMonitor, Observation, ServiceStatus, VmRunState};
+use crate::health::{
+    HealthAssessment, HealthConfig, HealthMonitor, Observation, ServiceStatus, VmRunState,
+};
 use crate::tables::{TABLE_NAMES, TableChange, TableState, change, diff};
 use crate::timing::Reentry;
 use crate::timing::{BootTiming, DeadlineReport, FailureEventRecord, evaluate};
@@ -162,7 +164,11 @@ impl Default for RecoveryConfig {
 impl RecoveryConfig {
     /// Configuration for a desired configuration, with the boot-guard and
     /// normal bridge tables rendered by `vop-network`.
-    pub fn from_desired(cfg: &DesiredConfig, boot_guard: NftTable, bridge_normal: NftTable) -> Self {
+    pub fn from_desired(
+        cfg: &DesiredConfig,
+        boot_guard: NftTable,
+        bridge_normal: NftTable,
+    ) -> Self {
         RecoveryConfig {
             policy: cfg.failure.policy,
             ids_mode: cfg.ids.mode,
@@ -185,7 +191,10 @@ impl RecoveryConfig {
             }
         }
         let timings = [
-            ("inspection_recovery_hold_ms", self.inspection_recovery_hold_ms),
+            (
+                "inspection_recovery_hold_ms",
+                self.inspection_recovery_hold_ms,
+            ),
             ("restart_success_window_ms", self.restart_success_window_ms),
             ("retry_backoff_ms", self.retry_backoff_ms),
             ("boot_health_timeout_ms", self.boot_health_timeout_ms),
@@ -407,7 +416,10 @@ impl Outage {
         self.exiting = false;
         self.record.exit_start = None;
         self.record.health_verified = None;
-        self.record.notes.push(format!("resumed at {} after episode {episode}", now.utc.to_rfc3339()));
+        self.record.notes.push(format!(
+            "resumed at {} after episode {episode}",
+            now.utc.to_rfc3339()
+        ));
     }
 
     fn settled(&self, desired: &TableState) -> bool {
@@ -558,19 +570,38 @@ pub struct RecoveryEngine {
     last_routing_exit: Option<(Stamp, u64)>,
 }
 
-fn alarm(code: &str, severity: AlarmSeverity, component: Component, msg: impl Into<String>) -> Action {
-    Action::Emit(RecoveryEvent::Alarm(AlarmRequest::new(code, severity, component, msg)))
+fn alarm(
+    code: &str,
+    severity: AlarmSeverity,
+    component: Component,
+    msg: impl Into<String>,
+) -> Action {
+    Action::Emit(RecoveryEvent::Alarm(AlarmRequest::new(
+        code, severity, component, msg,
+    )))
 }
 
 /// Actions for one step. Empty when the step has nothing to do (no leases
 /// to copy) or cannot be performed (no fallback profile).
-fn step_actions(cfg: &RecoveryConfig, profile: Option<&str>, leases: Option<&Leases>, step: Step) -> Vec<Action> {
+fn step_actions(
+    cfg: &RecoveryConfig,
+    profile: Option<&str>,
+    leases: Option<&Leases>,
+    step: Step,
+) -> Vec<Action> {
     match step {
         Step::CutLinks => vec![Action::SetVmLinks { up: false }],
-        Step::Guard => vec![Action::NftApply { purpose: NftPurpose::BootGuard, table: cfg.boot_guard.clone() }],
+        Step::Guard => vec![Action::NftApply {
+            purpose: NftPurpose::BootGuard,
+            table: cfg.boot_guard.clone(),
+        }],
         Step::VerifyClosed => vec![Action::VerifyHostForwarding],
         Step::Activate => profile
-            .map(|p| vec![Action::FallbackActivate { profile_id: p.to_owned() }])
+            .map(|p| {
+                vec![Action::FallbackActivate {
+                    profile_id: p.to_owned(),
+                }]
+            })
             .unwrap_or_default(),
         Step::VerifyOpen => vec![Action::FallbackVerify],
         Step::Deactivate => vec![Action::FallbackDeactivate],
@@ -578,13 +609,19 @@ fn step_actions(cfg: &RecoveryConfig, profile: Option<&str>, leases: Option<&Lea
             .map(|l| vec![Action::ImportLeases(Box::new(l.clone()))])
             .unwrap_or_default(),
         Step::LinksUp => vec![Action::SetVmLinks { up: true }],
-        Step::ReleaseGuard => vec![Action::NftApply { purpose: NftPurpose::BridgeNormal, table: cfg.bridge_normal.clone() }],
+        Step::ReleaseGuard => vec![Action::NftApply {
+            purpose: NftPurpose::BridgeNormal,
+            table: cfg.bridge_normal.clone(),
+        }],
         Step::VerifyRouting => vec![Action::VerifyRouting],
     }
 }
 
 fn absent_union(classes: &[FailureClass]) -> Vec<CapabilityId> {
-    let mut v: Vec<CapabilityId> = classes.iter().flat_map(|c| absent_protections(*c)).collect();
+    let mut v: Vec<CapabilityId> = classes
+        .iter()
+        .flat_map(|c| absent_protections(*c))
+        .collect();
     v.sort();
     v.dedup();
     v
@@ -598,8 +635,15 @@ impl RecoveryEngine {
         let (mode, boot) = if cfg.start_in_boot {
             monitor.set_arp_enabled(false);
             (
-                Mode::Boot(Boot { started: now, runner: None, live_since: None }),
-                BootTiming { started: Some(now), ..BootTiming::default() },
+                Mode::Boot(Boot {
+                    started: now,
+                    runner: None,
+                    live_since: None,
+                }),
+                BootTiming {
+                    started: Some(now),
+                    ..BootTiming::default()
+                },
             )
         } else {
             (Mode::Normal, BootTiming::default())
@@ -614,7 +658,12 @@ impl RecoveryEngine {
             guard_on: cfg.start_in_boot,
             mode,
             reported: Vec::new(),
-            cache: CacheAdmission { wanted: true, applied: true, inflight: false, retry_at: None },
+            cache: CacheAdmission {
+                wanted: true,
+                applied: true,
+                inflight: false,
+                retry_at: None,
+            },
             storage_failed: false,
             error: None,
             seq: 0,
@@ -655,7 +704,11 @@ impl RecoveryEngine {
     }
 
     /// FAIL-005 deadline report for an episode (current or finished).
-    pub fn deadline_report(&self, failure_id: &str, injected: Option<UtcTimestamp>) -> Option<DeadlineReport> {
+    pub fn deadline_report(
+        &self,
+        failure_id: &str,
+        injected: Option<UtcTimestamp>,
+    ) -> Option<DeadlineReport> {
         let suspended = match &self.mode {
             Mode::Episode(e) => e.suspended.as_ref().map(|o| &o.record),
             _ => None,
@@ -709,14 +762,18 @@ impl RecoveryEngine {
                         "service-wide inspection outage ({what}): enrolled clients routed without inspection"
                     ),
                 };
-                s.active_failure = Some(ActiveFailure { policy: o.record.effective, reason });
+                s.active_failure = Some(ActiveFailure {
+                    policy: o.record.effective,
+                    reason,
+                });
                 if o.exiting {
                     s.recovering = Some("restoring inspection tables".into());
                 }
                 s.owns_enrolled_tables = true;
                 s.fallback_active = o.fallback_active;
                 if o.bringup.is_some() {
-                    s.recovering = Some("bringing the guest links up under the outage policy".into());
+                    s.recovering =
+                        Some("bringing the guest links up under the outage policy".into());
                 }
                 self.fill_record(&mut s, &o.record);
             }
@@ -727,16 +784,23 @@ impl RecoveryEngine {
                     _ => "guest firewall/routing failure",
                 };
                 let reason = match (e.record.effective, e.stage) {
-                    (FailurePolicy::FailClosed, _) if e.record.policy == FailurePolicy::FailOpen => {
+                    (FailurePolicy::FailClosed, _)
+                        if e.record.policy == FailurePolicy::FailOpen =>
+                    {
                         format!("{what}: fail-open fallback unavailable, nothing forwards")
                     }
                     (FailurePolicy::FailClosed, _) => format!("{what}: nothing forwards"),
-                    (FailurePolicy::FailOpen, Stage::Entering) => format!("{what}: activating host fallback"),
+                    (FailurePolicy::FailOpen, Stage::Entering) => {
+                        format!("{what}: activating host fallback")
+                    }
                     (FailurePolicy::FailOpen, _) => {
                         format!("{what}: host fallback routing without inspection")
                     }
                 };
-                s.active_failure = Some(ActiveFailure { policy: e.record.effective, reason });
+                s.active_failure = Some(ActiveFailure {
+                    policy: e.record.effective,
+                    reason,
+                });
                 s.recovering = match (e.stage, e.restart) {
                     (Stage::Exiting, _) => Some("restoring normal routing and inspection".into()),
                     (_, RestartState::Awaiting { attempt, .. }) => {
@@ -773,7 +837,8 @@ impl RecoveryEngine {
             Event::Libvirt(ev) => self.monitor.observe(Observation::Libvirt(ev), now),
             Event::GuestHealth(h) => self.monitor.observe(Observation::GuestHealth(h), now),
             Event::Condition { failure, active } => {
-                self.monitor.observe(Observation::Condition { failure, active }, now);
+                self.monitor
+                    .observe(Observation::Condition { failure, active }, now);
             }
             Event::Signal(signal) => out.push(Action::Emit(RecoveryEvent::NotAFailure { signal })),
             Event::EnrolledChanged(e) => self.enrolled = e,
@@ -820,11 +885,21 @@ impl RecoveryEngine {
         {
             self.error = None;
             e.restart = RestartState::Requested;
-            e.record.notes.push(format!("operator restart at {}", now.utc.to_rfc3339()));
+            e.record
+                .notes
+                .push(format!("operator restart at {}", now.utc.to_rfc3339()));
             let reason = "operator-initiated restart".to_owned();
-            out.push(Action::Emit(RecoveryEvent::RestartRequested { automatic: false, reason: reason.clone() }));
-            out.push(Action::RestartVm { automatic: false, reason });
-            out.push(Action::Emit(RecoveryEvent::AlarmCleared { code: "restart-limit-reached".into() }));
+            out.push(Action::Emit(RecoveryEvent::RestartRequested {
+                automatic: false,
+                reason: reason.clone(),
+            }));
+            out.push(Action::RestartVm {
+                automatic: false,
+                reason,
+            });
+            out.push(Action::Emit(RecoveryEvent::AlarmCleared {
+                code: "restart-limit-reached".into(),
+            }));
         }
     }
 
@@ -852,7 +927,9 @@ impl RecoveryEngine {
                 }
             }
             ActionResult::Restart(o) => self.on_restart_result(o, now, out),
-            ActionResult::AliasUpdated { name, result } => self.on_alias_result(&name, result.map_err(|e| e.to_string()), now, out),
+            ActionResult::AliasUpdated { name, result } => {
+                self.on_alias_result(&name, result.map_err(|e| e.to_string()), now, out)
+            }
             ActionResult::StatesKilled(result) => {
                 if let Mode::Outage(o) = &mut self.mode {
                     match result {
@@ -899,16 +976,34 @@ impl RecoveryEngine {
                 };
                 if !handled {
                     let step = if up { Step::LinksUp } else { Step::CutLinks };
-                    self.step_result(step, result.is_ok(), result.err().map(|e| e.to_string()), now, out);
+                    self.step_result(
+                        step,
+                        result.is_ok(),
+                        result.err().map(|e| e.to_string()),
+                        now,
+                        out,
+                    );
                 }
             }
             ActionResult::FallbackActivated(r) => {
-                self.step_result(Step::Activate, r.is_ok(), r.err().map(|e| e.to_string()), now, out);
+                self.step_result(
+                    Step::Activate,
+                    r.is_ok(),
+                    r.err().map(|e| e.to_string()),
+                    now,
+                    out,
+                );
             }
             ActionResult::FallbackVerified(r) => {
                 let (ok, detail) = match r {
                     Ok(c) if c.passed() => (true, None),
-                    Ok(c) => (false, Some(format!("fallback checks failed: {}", crate::ports::report_failures(&c)))),
+                    Ok(c) => (
+                        false,
+                        Some(format!(
+                            "fallback checks failed: {}",
+                            crate::ports::report_failures(&c)
+                        )),
+                    ),
                     Err(e) => (false, Some(e.to_string())),
                 };
                 self.step_result(Step::VerifyOpen, ok, detail, now, out);
@@ -919,7 +1014,13 @@ impl RecoveryEngine {
                     (Ok(Some(l)), Mode::Outage(o)) => o.leases = Some(l.clone()),
                     _ => {}
                 }
-                self.step_result(Step::Deactivate, r.is_ok(), r.err().map(|e| e.to_string()), now, out);
+                self.step_result(
+                    Step::Deactivate,
+                    r.is_ok(),
+                    r.err().map(|e| e.to_string()),
+                    now,
+                    out,
+                );
             }
             ActionResult::NftApplied { purpose, result } => {
                 if result.is_ok() {
@@ -929,7 +1030,13 @@ impl RecoveryEngine {
                     NftPurpose::BootGuard => Step::Guard,
                     NftPurpose::BridgeNormal => Step::ReleaseGuard,
                 };
-                self.step_result(step, result.is_ok(), result.err().map(|e| e.to_string()), now, out);
+                self.step_result(
+                    step,
+                    result.is_ok(),
+                    result.err().map(|e| e.to_string()),
+                    now,
+                    out,
+                );
             }
             ActionResult::HostForwarding(r) => {
                 let (ok, detail) = match r {
@@ -962,7 +1069,14 @@ impl RecoveryEngine {
         }
     }
 
-    fn step_result(&mut self, step: Step, ok: bool, detail: Option<String>, now: Stamp, out: &mut Vec<Action>) {
+    fn step_result(
+        &mut self,
+        step: Step,
+        ok: bool,
+        detail: Option<String>,
+        now: Stamp,
+        out: &mut Vec<Action>,
+    ) {
         let backoff = self.cfg.retry_backoff_ms;
         let vm_running = self.monitor.libvirt().state() == VmRunState::Running;
         match &mut self.mode {
@@ -988,7 +1102,12 @@ impl RecoveryEngine {
                         }
                         Step::Guard => e.record.activation_end = Some(now),
                         Step::VerifyOpen | Step::VerifyClosed => {
-                            if let Some(re) = e.record.reentries.last_mut().filter(|r| r.verified.is_none()) {
+                            if let Some(re) = e
+                                .record
+                                .reentries
+                                .last_mut()
+                                .filter(|r| r.verified.is_none())
+                            {
                                 re.verified = Some(now);
                             } else if e.record.verified.is_none() {
                                 e.record.verified = Some(now);
@@ -1006,7 +1125,9 @@ impl RecoveryEngine {
                         e.fallback_failures += 1;
                         if e.fallback_failures >= self.cfg.fallback_max_attempts {
                             e.record.effective = FailurePolicy::FailClosed;
-                            e.record.notes.push(format!("fallback activation failed: {detail}"));
+                            e.record
+                                .notes
+                                .push(format!("fallback activation failed: {detail}"));
                             e.runner = Runner::new(vec![Step::Guard, Step::VerifyClosed]);
                             out.push(alarm(
                                 "fallback-activation-failed",
@@ -1032,18 +1153,25 @@ impl RecoveryEngine {
                         // Best effort: a domain that is not running has no
                         // live links; the restart replaces it with links
                         // down anyway.
-                        e.record.notes.push(format!("link cut not confirmed ({detail}); domain not running"));
+                        e.record.notes.push(format!(
+                            "link cut not confirmed ({detail}); domain not running"
+                        ));
                         e.runner.ok();
                     }
                     Step::VerifyOpen => {
                         e.runner.fail(now, backoff);
-                        if !e.verify_alarm && now.since(e.record.detected) >= self.cfg.fallback_verify_alarm_ms {
+                        if !e.verify_alarm
+                            && now.since(e.record.detected) >= self.cfg.fallback_verify_alarm_ms
+                        {
                             e.verify_alarm = true;
                             out.push(alarm(
                                 "fallback-unverified",
                                 AlarmSeverity::Critical,
                                 Component::Fallback,
-                                format!("fail-open fallback not verified after {} s: {detail}", self.cfg.fallback_verify_alarm_ms / 1000),
+                                format!(
+                                    "fail-open fallback not verified after {} s: {detail}",
+                                    self.cfg.fallback_verify_alarm_ms / 1000
+                                ),
                             ));
                         }
                     }
@@ -1081,8 +1209,14 @@ impl RecoveryEngine {
         }
         match o {
             RestartOutcome::Started { attempt } => {
-                e.restart = RestartState::Awaiting { since: now, attempt };
-                e.record.notes.push(format!("restart attempt {attempt} at {}", now.utc.to_rfc3339()));
+                e.restart = RestartState::Awaiting {
+                    since: now,
+                    attempt,
+                };
+                e.record.notes.push(format!(
+                    "restart attempt {attempt} at {}",
+                    now.utc.to_rfc3339()
+                ));
                 self.monitor.forget_guest();
             }
             RestartOutcome::LimitReached => {
@@ -1090,12 +1224,21 @@ impl RecoveryEngine {
                 let reason = "VM restart limit reached (3 attempts in 10 minutes); operator intervention required".to_owned();
                 self.error = Some(reason.clone());
                 e.record.notes.push(reason.clone());
-                out.push(Action::Emit(RecoveryEvent::RestartLimitReached { reason: reason.clone() }));
-                out.push(alarm("restart-limit-reached", AlarmSeverity::Critical, Component::Hypervisor, reason));
+                out.push(Action::Emit(RecoveryEvent::RestartLimitReached {
+                    reason: reason.clone(),
+                }));
+                out.push(alarm(
+                    "restart-limit-reached",
+                    AlarmSeverity::Critical,
+                    Component::Hypervisor,
+                    reason,
+                ));
                 out.push(Action::RecordFailureEvent(Box::new(e.record.clone())));
             }
             RestartOutcome::Failed { detail } => {
-                e.restart = RestartState::Pending { not_before: now.plus_ms(backoff) };
+                e.restart = RestartState::Pending {
+                    not_before: now.plus_ms(backoff),
+                };
                 out.push(alarm(
                     "restart-attempt-failed",
                     AlarmSeverity::Warning,
@@ -1106,7 +1249,13 @@ impl RecoveryEngine {
         }
     }
 
-    fn on_alias_result(&mut self, name: &str, result: Result<(), String>, now: Stamp, out: &mut Vec<Action>) {
+    fn on_alias_result(
+        &mut self,
+        name: &str,
+        result: Result<(), String>,
+        now: Stamp,
+        out: &mut Vec<Action>,
+    ) {
         let backoff = self.cfg.retry_backoff_ms;
         let Mode::Outage(o) = &mut self.mode else {
             return;
@@ -1137,12 +1286,18 @@ impl RecoveryEngine {
                         r.rewind_to(Step::LinksUp);
                     }
                     self.monitor.set_arp_enabled(false);
-                    o.record.notes.push(format!("{name} update failed ({e}); VM links cut"));
+                    o.record
+                        .notes
+                        .push(format!("{name} update failed ({e}); VM links cut"));
                     out.push(Action::SetVmLinks { up: false });
                 }
                 out.push(alarm(
                     "guest-table-update-failed",
-                    if closed_block { AlarmSeverity::Critical } else { AlarmSeverity::Warning },
+                    if closed_block {
+                        AlarmSeverity::Critical
+                    } else {
+                        AlarmSeverity::Warning
+                    },
                     Component::GuestAgent,
                     format!("guest table {name} could not be updated: {e}"),
                 ));
@@ -1192,7 +1347,13 @@ impl RecoveryEngine {
         }
     }
 
-    fn update_reported(&mut self, a: &HealthAssessment, classified: &[ClassifiedFailure], now: Stamp, out: &mut Vec<Action>) {
+    fn update_reported(
+        &mut self,
+        a: &HealthAssessment,
+        classified: &[ClassifiedFailure],
+        now: Stamp,
+        out: &mut Vec<Action>,
+    ) {
         // While booting or during a VM episode the guest-side observations
         // are consequences of the guest not running; only host-side
         // conditions are reported then.
@@ -1206,7 +1367,10 @@ impl RecoveryEngine {
         // Cleared.
         let mut i = 0;
         while i < self.reported.len() {
-            if current.iter().any(|c| c.observed == self.reported[i].record.observed) {
+            if current
+                .iter()
+                .any(|c| c.observed == self.reported[i].record.observed)
+            {
                 i += 1;
                 continue;
             }
@@ -1218,7 +1382,9 @@ impl RecoveryEngine {
                 class: r.record.class,
                 observed: r.record.observed.clone(),
             }));
-            out.push(Action::Emit(RecoveryEvent::AlarmCleared { code: r.alarm_code.to_owned() }));
+            out.push(Action::Emit(RecoveryEvent::AlarmCleared {
+                code: r.alarm_code.to_owned(),
+            }));
             out.push(Action::RecordFailureEvent(Box::new(r.record.clone())));
             match r.record.class {
                 FailureClass::Cache => self.cache.wanted = true,
@@ -1236,12 +1402,25 @@ impl RecoveryEngine {
 
         // New.
         for c in current {
-            if self.reported.iter().any(|r| r.record.observed == c.observed) {
+            if self
+                .reported
+                .iter()
+                .any(|r| r.record.observed == c.observed)
+            {
                 continue;
             }
-            let Some(code) = Self::report_meta(c) else { continue };
+            let Some(code) = Self::report_meta(c) else {
+                continue;
+            };
             let id = self.next_id(now);
-            let mut record = FailureEventRecord::new(id, c.class, c.observed.clone(), c.action, self.policy, now);
+            let mut record = FailureEventRecord::new(
+                id,
+                c.class,
+                c.observed.clone(),
+                c.action,
+                self.policy,
+                now,
+            );
             record.absent_protections = match c.action {
                 FailureAction::DisableCacheAdmission => vec![CapabilityId::Cache],
                 FailureAction::DegradedAlertOnly => vec![CapabilityId::IdsNetwork],
@@ -1293,7 +1472,10 @@ impl RecoveryEngine {
                 _ => {}
             }
             out.push(Action::RecordFailureEvent(Box::new(record.clone())));
-            self.reported.push(Reported { record, alarm_code: code });
+            self.reported.push(Reported {
+                record,
+                alarm_code: code,
+            });
         }
     }
 
@@ -1305,13 +1487,22 @@ impl RecoveryEngine {
         }
     }
 
-    fn policy_failures(classified: &[ClassifiedFailure]) -> (Option<&ClassifiedFailure>, Vec<&ClassifiedFailure>) {
-        let enforcement = classified
-            .iter()
-            .find(|c| invokes_policy(c.action) && matches!(c.class, FailureClass::Vm | FailureClass::FirewallRouting));
+    fn policy_failures(
+        classified: &[ClassifiedFailure],
+    ) -> (Option<&ClassifiedFailure>, Vec<&ClassifiedFailure>) {
+        let enforcement = classified.iter().find(|c| {
+            invokes_policy(c.action)
+                && matches!(c.class, FailureClass::Vm | FailureClass::FirewallRouting)
+        });
         let inspection = classified
             .iter()
-            .filter(|c| invokes_policy(c.action) && matches!(c.class, FailureClass::ProxyInspection | FailureClass::IdsIps))
+            .filter(|c| {
+                invokes_policy(c.action)
+                    && matches!(
+                        c.class,
+                        FailureClass::ProxyInspection | FailureClass::IdsIps
+                    )
+            })
             .collect();
         (enforcement, inspection)
     }
@@ -1329,16 +1520,29 @@ impl RecoveryEngine {
 
     // ------------------------------------------------------------------ boot
 
-    fn eval_boot(&mut self, a: &HealthAssessment, classified: &[ClassifiedFailure], now: Stamp, out: &mut Vec<Action>) {
+    fn eval_boot(
+        &mut self,
+        a: &HealthAssessment,
+        classified: &[ClassifiedFailure],
+        now: Stamp,
+        out: &mut Vec<Action>,
+    ) {
         let timeout = self.cfg.boot_health_timeout_ms;
         let grace = self.cfg.inspection_grace_ms;
         let (enforcement, _) = Self::policy_failures(classified);
         let vm_failure = enforcement.filter(|c| c.class == FailureClass::Vm).cloned();
         let gaps = self.inspection_gaps(a);
-        let Mode::Boot(b) = &mut self.mode else { return };
+        let Mode::Boot(b) = &mut self.mode else {
+            return;
+        };
         let in_flight = b.runner.as_ref().is_some_and(Runner::in_flight);
         if let Some(c) = vm_failure.filter(|_| !in_flight) {
-            self.start_episode(&c, now, out, Some("boot: VM failed before full protection".into()));
+            self.start_episode(
+                &c,
+                now,
+                out,
+                Some("boot: VM failed before full protection".into()),
+            );
             return;
         }
         if b.runner.is_none() {
@@ -1360,7 +1564,13 @@ impl RecoveryEngine {
                     );
                     self.outage_with_bringup(
                         &gaps,
-                        BringUp { steps: failclosed::exit_steps(), suspended: None, fallback_active: false, from_boot: true, note },
+                        BringUp {
+                            steps: failclosed::exit_steps(),
+                            suspended: None,
+                            fallback_active: false,
+                            from_boot: true,
+                            note,
+                        },
                         now,
                         out,
                     );
@@ -1372,7 +1582,12 @@ impl RecoveryEngine {
                     class: FailureClass::Vm,
                     action: FailureAction::ApplyPolicyAndRestart,
                 };
-                self.start_episode(&c, now, out, Some(format!("boot: guest not live within {} s", timeout / 1000)));
+                self.start_episode(
+                    &c,
+                    now,
+                    out,
+                    Some(format!("boot: guest not live within {} s", timeout / 1000)),
+                );
                 return;
             }
         }
@@ -1380,7 +1595,9 @@ impl RecoveryEngine {
         if r.is_done() {
             self.boot.operational = Some(now);
             self.monitor.set_arp_enabled(true);
-            out.push(Action::Emit(RecoveryEvent::BootCompleted { timing: self.boot }));
+            out.push(Action::Emit(RecoveryEvent::BootCompleted {
+                timing: self.boot,
+            }));
             self.mode = Mode::Normal;
             return;
         }
@@ -1390,7 +1607,12 @@ impl RecoveryEngine {
             return;
         }
         if let Some(step) = r.due(now) {
-            out.extend(step_actions(&self.cfg, self.fallback_profile.as_deref(), None, step));
+            out.extend(step_actions(
+                &self.cfg,
+                self.fallback_profile.as_deref(),
+                None,
+                step,
+            ));
         }
     }
 
@@ -1425,7 +1647,13 @@ impl RecoveryEngine {
     /// Enters (or resumes) an inspection outage whose guest links are still
     /// down: the outage tables are applied first, then `steps` bring the
     /// guest up (only while it is live).
-    fn outage_with_bringup(&mut self, gaps: &[ClassifiedFailure], b: BringUp, now: Stamp, out: &mut Vec<Action>) {
+    fn outage_with_bringup(
+        &mut self,
+        gaps: &[ClassifiedFailure],
+        b: BringUp,
+        now: Stamp,
+        out: &mut Vec<Action>,
+    ) {
         match b.suspended {
             Some(mut o) => {
                 for c in gaps {
@@ -1464,7 +1692,14 @@ impl RecoveryEngine {
     fn start_outage(&mut self, classes: &[ClassifiedFailure], now: Stamp, out: &mut Vec<Action>) {
         let Some(first) = classes.first() else { return };
         let id = self.next_id(now);
-        let mut record = FailureEventRecord::new(id, first.class, first.observed.clone(), first.action, self.policy, now);
+        let mut record = FailureEventRecord::new(
+            id,
+            first.class,
+            first.observed.clone(),
+            first.action,
+            self.policy,
+            now,
+        );
         let class_list: Vec<FailureClass> = {
             let mut v: Vec<FailureClass> = classes.iter().map(|c| c.class).collect();
             v.dedup();
@@ -1503,14 +1738,24 @@ impl RecoveryEngine {
         }));
     }
 
-    fn eval_outage(&mut self, a: &HealthAssessment, classified: &[ClassifiedFailure], now: Stamp, out: &mut Vec<Action>) {
+    fn eval_outage(
+        &mut self,
+        a: &HealthAssessment,
+        classified: &[ClassifiedFailure],
+        now: Stamp,
+        out: &mut Vec<Action>,
+    ) {
         let (enforcement, inspection) = Self::policy_failures(classified);
         if let Some(c) = enforcement {
             let c = c.clone();
             let prev = std::mem::replace(&mut self.mode, Mode::Normal);
             let suspended = match prev {
                 Mode::Outage(mut o) => {
-                    o.record.notes.push(format!("suspended by {:?} at {}", c.class, now.utc.to_rfc3339()));
+                    o.record.notes.push(format!(
+                        "suspended by {:?} at {}",
+                        c.class,
+                        now.utc.to_rfc3339()
+                    ));
                     o.suspend();
                     out.push(Action::RecordFailureEvent(Box::new(o.record.clone())));
                     Some(o)
@@ -1542,7 +1787,9 @@ impl RecoveryEngine {
         let hold = self.cfg.inspection_recovery_hold_ms;
         let enrolled = self.enrolled.clone();
         let protected = self.protected.clone();
-        let Mode::Outage(o) = &mut self.mode else { return };
+        let Mode::Outage(o) = &mut self.mode else {
+            return;
+        };
 
         // Sticky classes: an outage only ends through verification.
         for c in &inspection {
@@ -1570,7 +1817,9 @@ impl RecoveryEngine {
             o.exiting = false;
             o.record.exit_start = None;
             o.record.health_verified = None;
-            o.record.notes.push(format!("relapse during exit at {}", now.utc.to_rfc3339()));
+            o.record
+                .notes
+                .push(format!("relapse during exit at {}", now.utc.to_rfc3339()));
         } else if !o.exiting
             && !failing_now
             && a.inspection_verified_for(hold)
@@ -1620,7 +1869,9 @@ impl RecoveryEngine {
             }
             if !o.kill_pending.is_empty() && o.kill_sent.is_empty() {
                 o.kill_sent = std::mem::take(&mut o.kill_pending);
-                out.push(Action::KillStates { sources: o.kill_sent.clone() });
+                out.push(Action::KillStates {
+                    sources: o.kill_sent.clone(),
+                });
             }
             if o.bringup.is_none()
                 && o.links == Links::Cut
@@ -1642,7 +1893,11 @@ impl RecoveryEngine {
             if r.is_done() {
                 o.bringup = None;
             } else {
-                let health_ok = if o.exiting { a.guest_healthy } else { a.guest_live };
+                let health_ok = if o.exiting {
+                    a.guest_healthy
+                } else {
+                    a.guest_live
+                };
                 if tables_settled && health_ok {
                     for _ in 0..r.steps.len() {
                         let Some(step) = r.due(now) else { break };
@@ -1680,7 +1935,9 @@ impl RecoveryEngine {
             if o.from_boot && self.boot.operational.is_none() {
                 self.boot.guest_healthy.get_or_insert(now);
                 self.boot.operational = Some(now);
-                out.push(Action::Emit(RecoveryEvent::BootCompleted { timing: self.boot }));
+                out.push(Action::Emit(RecoveryEvent::BootCompleted {
+                    timing: self.boot,
+                }));
             }
             out.push(Action::Emit(RecoveryEvent::PolicyExited {
                 failure_id: rec.id.clone(),
@@ -1697,10 +1954,17 @@ impl RecoveryEngine {
 
     // -------------------------------------------------------------- episodes
 
-    fn start_episode(&mut self, c: &ClassifiedFailure, now: Stamp, out: &mut Vec<Action>, note: Option<String>) {
+    fn start_episode(
+        &mut self,
+        c: &ClassifiedFailure,
+        now: Stamp,
+        out: &mut Vec<Action>,
+        note: Option<String>,
+    ) {
         let id = self.next_id(now);
         let policy = self.policy;
-        let mut record = FailureEventRecord::new(id, c.class, c.observed.clone(), c.action, policy, now);
+        let mut record =
+            FailureEventRecord::new(id, c.class, c.observed.clone(), c.action, policy, now);
         record.absent_protections = absent_protections(c.class);
         record.activation_start = Some(now);
         if let Some(n) = note {
@@ -1708,7 +1972,9 @@ impl RecoveryEngine {
         }
         let steps = match policy {
             FailurePolicy::FailClosed => failclosed::entry_steps(c.class),
-            FailurePolicy::FailOpen if self.fallback_profile.is_some() => failopen::entry_steps(c.class),
+            FailurePolicy::FailOpen if self.fallback_profile.is_some() => {
+                failopen::entry_steps(c.class)
+            }
             FailurePolicy::FailOpen => {
                 record.effective = FailurePolicy::FailClosed;
                 record.notes.push("no fallback profile available".into());
@@ -1731,8 +1997,12 @@ impl RecoveryEngine {
         // after the previous exit doubles the wait (flapping hysteresis).
         let hold = self.cfg.inspection_recovery_hold_ms;
         let (exit_backoff_ms, exit_not_before) = match (c.class, self.last_routing_exit) {
-            (FailureClass::FirewallRouting, Some((t, prev))) if now.since(t) < self.cfg.max_exit_backoff_ms => {
-                let b = prev.saturating_mul(2).clamp(hold, self.cfg.max_exit_backoff_ms);
+            (FailureClass::FirewallRouting, Some((t, prev)))
+                if now.since(t) < self.cfg.max_exit_backoff_ms =>
+            {
+                let b = prev
+                    .saturating_mul(2)
+                    .clamp(hold, self.cfg.max_exit_backoff_ms);
                 (b, Some(now.plus_ms(b)))
             }
             (FailureClass::FirewallRouting, _) => (hold, Some(now.plus_ms(hold))),
@@ -1769,13 +2039,23 @@ impl RecoveryEngine {
         let storage_failed = self.storage_failed;
         let error = self.error.is_some();
         let libvirt_changed = self.monitor.libvirt().changed_at();
-        let Mode::Episode(e) = &mut self.mode else { return };
+        let Mode::Episode(e) = &mut self.mode else {
+            return;
+        };
         match e.restart {
-            RestartState::Pending { not_before } if now >= not_before && !storage_failed && !error => {
+            RestartState::Pending { not_before }
+                if now >= not_before && !storage_failed && !error =>
+            {
                 let reason = format!("automatic recovery of {}", e.record.id);
                 e.restart = RestartState::Requested;
-                out.push(Action::Emit(RecoveryEvent::RestartRequested { automatic: true, reason: reason.clone() }));
-                out.push(Action::RestartVm { automatic: true, reason });
+                out.push(Action::Emit(RecoveryEvent::RestartRequested {
+                    automatic: true,
+                    reason: reason.clone(),
+                }));
+                out.push(Action::RestartVm {
+                    automatic: true,
+                    reason,
+                });
             }
             RestartState::Awaiting { since, attempt } => {
                 if a.guest_healthy {
@@ -1784,8 +2064,12 @@ impl RecoveryEngine {
                 } else if now.since(since) >= window
                     || (a.vm_failure.is_some() && libvirt_changed.is_some_and(|t| t > since))
                 {
-                    e.record.notes.push(format!("restart attempt {attempt} unsuccessful"));
-                    e.restart = RestartState::Pending { not_before: now.plus_ms(backoff) };
+                    e.record
+                        .notes
+                        .push(format!("restart attempt {attempt} unsuccessful"));
+                    e.restart = RestartState::Pending {
+                        not_before: now.plus_ms(backoff),
+                    };
                     out.push(Action::RecordRestartOutcome { success: false });
                     out.push(alarm(
                         "restart-attempt-failed",
@@ -1803,13 +2087,20 @@ impl RecoveryEngine {
         let max_backoff = self.cfg.max_exit_backoff_ms;
         let hold = self.cfg.inspection_recovery_hold_ms;
         let has_profile = self.fallback_profile.is_some();
-        let Mode::Episode(e) = &mut self.mode else { return };
+        let Mode::Episode(e) = &mut self.mode else {
+            return;
+        };
         e.exit_backoff_ms = (e.exit_backoff_ms.saturating_mul(2)).clamp(hold, max_backoff);
         e.exit_not_before = Some(now.plus_ms(e.exit_backoff_ms));
         e.record.exit_start = None;
         e.record.health_verified = None;
-        e.record.reentries.push(Reentry { at: now, verified: None });
-        e.record.notes.push(format!("relapse at {}: {reason}", now.utc.to_rfc3339()));
+        e.record.reentries.push(Reentry {
+            at: now,
+            verified: None,
+        });
+        e.record
+            .notes
+            .push(format!("relapse at {}: {reason}", now.utc.to_rfc3339()));
         let mut steps = vec![Step::CutLinks];
         if e.record.effective == FailurePolicy::FailOpen && has_profile {
             if !e.fallback_active {
@@ -1823,7 +2114,9 @@ impl RecoveryEngine {
         }
         e.runner = Runner::new(steps);
         e.stage = Stage::Entering;
-        if e.record.class == FailureClass::Vm && matches!(e.restart, RestartState::Succeeded | RestartState::NotNeeded) {
+        if e.record.class == FailureClass::Vm
+            && matches!(e.restart, RestartState::Succeeded | RestartState::NotNeeded)
+        {
             e.restart = RestartState::Pending { not_before: now };
         }
         self.monitor.set_arp_enabled(false);
@@ -1875,16 +2168,27 @@ impl RecoveryEngine {
         }));
         out.push(Action::RecordFailureEvent(Box::new(rec.clone())));
         if self.error.take().is_some() {
-            out.push(Action::Emit(RecoveryEvent::AlarmCleared { code: "restart-limit-reached".into() }));
+            out.push(Action::Emit(RecoveryEvent::AlarmCleared {
+                code: "restart-limit-reached".into(),
+            }));
         }
         if rec.class == FailureClass::FirewallRouting {
             self.last_routing_exit = Some((now, e.exit_backoff_ms));
         }
         self.push_history(rec.clone());
-        let note = format!("continued from episode {} with the guest links down", rec.id);
+        let note = format!(
+            "continued from episode {} with the guest links down",
+            rec.id
+        );
         self.outage_with_bringup(
             &gaps,
-            BringUp { steps, suspended: e.suspended.take(), fallback_active: e.fallback_active, from_boot: false, note },
+            BringUp {
+                steps,
+                suspended: e.suspended.take(),
+                fallback_active: e.fallback_active,
+                from_boot: false,
+                note,
+            },
             now,
             out,
         );
@@ -1895,19 +2199,28 @@ impl RecoveryEngine {
 
     fn eval_episode(&mut self, a: &HealthAssessment, now: Stamp, out: &mut Vec<Action>) {
         let exit_deadline = self.cfg.exit_verify_deadline_ms;
-        let Mode::Episode(e) = &mut self.mode else { return };
+        let Mode::Episode(e) = &mut self.mode else {
+            return;
+        };
 
         // Relapse while exiting: the guest failed again (no step in flight,
         // so the fallback state is known).
         if e.stage == Stage::Exiting && !e.runner.in_flight() {
             let severe = a.vm_failure.is_some()
-                || a.confirmed_down().iter().any(|s| matches!(s, GuestService::Pf | GuestService::Routing));
+                || a.confirmed_down()
+                    .iter()
+                    .any(|s| matches!(s, GuestService::Pf | GuestService::Routing));
             let verify_timeout = e.runner.current() == Some(Step::VerifyRouting)
                 && e.runner.attempts > 0
-                && e.record.health_verified.or(e.record.exit_start).is_some_and(|t| now.since(t) >= exit_deadline);
+                && e.record
+                    .health_verified
+                    .or(e.record.exit_start)
+                    .is_some_and(|t| now.since(t) >= exit_deadline);
             if severe || verify_timeout {
                 let reason = if severe {
-                    a.vm_failure.clone().unwrap_or_else(|| "guest firewall/routing down".to_owned())
+                    a.vm_failure
+                        .clone()
+                        .unwrap_or_else(|| "guest firewall/routing down".to_owned())
                 } else {
                     "routing not verified within the restore deadline".to_owned()
                 };
@@ -1916,11 +2229,18 @@ impl RecoveryEngine {
             }
         }
 
-        let Mode::Episode(e) = &mut self.mode else { return };
+        let Mode::Episode(e) = &mut self.mode else {
+            return;
+        };
         match e.stage {
             Stage::Entering if e.runner.is_done() => {
                 e.stage = Stage::Held;
-                if let Some(re) = e.record.reentries.last_mut().filter(|r| r.verified.is_none()) {
+                if let Some(re) = e
+                    .record
+                    .reentries
+                    .last_mut()
+                    .filter(|r| r.verified.is_none())
+                {
                     re.verified = Some(now);
                 } else if e.record.verified.is_none() {
                     e.record.verified = Some(now);
@@ -1939,7 +2259,10 @@ impl RecoveryEngine {
                 out.push(Action::RecordFailureEvent(Box::new(e.record.clone())));
             }
             Stage::Held => {
-                let restart_ok = !matches!(e.restart, RestartState::Requested | RestartState::Pending { .. });
+                let restart_ok = !matches!(
+                    e.restart,
+                    RestartState::Requested | RestartState::Pending { .. }
+                );
                 let not_before_ok = e.exit_not_before.is_none_or(|t| now >= t);
                 // FAIL-005 restore reference: the first instant guest health
                 // is independently verified, before the exit hysteresis.
@@ -1953,7 +2276,9 @@ impl RecoveryEngine {
                 } else {
                     e.live_since = None;
                 }
-                let live_long = e.live_since.is_some_and(|t| now.since(t) >= self.cfg.inspection_grace_ms);
+                let live_long = e
+                    .live_since
+                    .is_some_and(|t| now.since(t) >= self.cfg.inspection_grace_ms);
                 if !a.guest_healthy && live_long && restart_ok && not_before_ok {
                     // The guest enforces again but inspection is incomplete:
                     // an inspection outage (FAIL-002), not a VM failure.
@@ -1968,7 +2293,10 @@ impl RecoveryEngine {
                         if self.guard_on {
                             // Guard loaded at boot or by an earlier closed
                             // phase: release it after the links are up.
-                            let at = steps.iter().position(|s| *s == Step::VerifyRouting).unwrap_or(steps.len());
+                            let at = steps
+                                .iter()
+                                .position(|s| *s == Step::VerifyRouting)
+                                .unwrap_or(steps.len());
                             steps.insert(at, Step::ReleaseGuard);
                         }
                         steps
@@ -1990,7 +2318,9 @@ impl RecoveryEngine {
                 }));
                 out.push(Action::RecordFailureEvent(Box::new(rec.clone())));
                 if self.error.take().is_some() {
-                    out.push(Action::Emit(RecoveryEvent::AlarmCleared { code: "restart-limit-reached".into() }));
+                    out.push(Action::Emit(RecoveryEvent::AlarmCleared {
+                        code: "restart-limit-reached".into(),
+                    }));
                 }
                 if rec.class == FailureClass::FirewallRouting {
                     self.last_routing_exit = Some((now, e.exit_backoff_ms));
@@ -2019,14 +2349,22 @@ impl RecoveryEngine {
         // Issue the next step. Bring-up steps need verified guest health at
         // the moment they are issued (fail-closed invariant).
         let backoff = self.cfg.retry_backoff_ms;
-        let Mode::Episode(e) = &mut self.mode else { return };
+        let Mode::Episode(e) = &mut self.mode else {
+            return;
+        };
         for _ in 0..e.runner.steps.len().max(1) {
-            let needs_health = matches!(e.runner.current(), Some(Step::LinksUp | Step::ReleaseGuard));
+            let needs_health =
+                matches!(e.runner.current(), Some(Step::LinksUp | Step::ReleaseGuard));
             if e.stage == Stage::Held || (needs_health && !a.guest_healthy) {
                 break;
             }
             let Some(step) = e.runner.due(now) else { break };
-            let actions = step_actions(&self.cfg, self.fallback_profile.as_deref(), e.leases.as_ref(), step);
+            let actions = step_actions(
+                &self.cfg,
+                self.fallback_profile.as_deref(),
+                e.leases.as_ref(),
+                step,
+            );
             if !actions.is_empty() {
                 out.extend(actions);
                 break;
@@ -2042,8 +2380,13 @@ impl RecoveryEngine {
         }
         // Restart once the first enforcement/fallback step completed (or
         // after 30 s), so that activation is not delayed by the restart.
-        let Mode::Episode(e) = &mut self.mode else { return };
-        if e.stage != Stage::Entering || e.record.activation_end.is_some() || now.since(e.record.detected) >= 30_000 {
+        let Mode::Episode(e) = &mut self.mode else {
+            return;
+        };
+        if e.stage != Stage::Entering
+            || e.record.activation_end.is_some()
+            || now.since(e.record.detected) >= 30_000
+        {
             self.eval_restart(a, now, out);
         }
     }

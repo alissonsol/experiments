@@ -133,7 +133,10 @@ mod tests {
     fn severity_log_levels() {
         assert_eq!(AlarmSeverity::Info.tracing_level(), tracing::Level::INFO);
         assert_eq!(AlarmSeverity::Warning.tracing_level(), tracing::Level::WARN);
-        assert_eq!(AlarmSeverity::Critical.tracing_level(), tracing::Level::ERROR);
+        assert_eq!(
+            AlarmSeverity::Critical.tracing_level(),
+            tracing::Level::ERROR
+        );
     }
 
     #[test]
@@ -146,10 +149,16 @@ mod tests {
             UtcTimestamp(1),
         );
         assert!(a.is_active() && !a.is_acknowledged());
-        let op = Actor { uid: 1000, user: "op".into() };
+        let op = Actor {
+            uid: 1000,
+            user: "op".into(),
+        };
         a.acknowledge(op.clone(), UtcTimestamp(2)).expect("ack");
         assert!(a.is_active(), "acknowledgement must not clear");
-        assert_eq!(a.acknowledge(op, UtcTimestamp(3)), Err(AlarmError::AlreadyAcknowledged));
+        assert_eq!(
+            a.acknowledge(op, UtcTimestamp(3)),
+            Err(AlarmError::AlreadyAcknowledged)
+        );
         a.clear(UtcTimestamp(4)).expect("clear");
         assert!(!a.is_active());
         assert_eq!(a.clear(UtcTimestamp(5)), Err(AlarmError::AlreadyCleared));

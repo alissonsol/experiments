@@ -30,10 +30,15 @@ async fn four_crashes_within_ten_minutes_is_error() {
         let starts = h.vm_starts();
         assert!(h.crash_vm());
         assert!(
-            h.until(20, |h| h.vm_starts() > starts && h.links_up()).await,
+            h.until(20, |h| h.vm_starts() > starts && h.links_up())
+                .await,
             "restart {i} with links raised again"
         );
-        assert!(h.until(10, |h| h.shown_state() != Shown::Error).await, "{:?}", h.ctx.state.snapshot());
+        assert!(
+            h.until(10, |h| h.shown_state() != Shown::Error).await,
+            "{:?}",
+            h.ctx.state.snapshot()
+        );
     }
     assert!(h.crash_vm());
     assert!(
@@ -42,9 +47,20 @@ async fn four_crashes_within_ten_minutes_is_error() {
         h.ctx.state.snapshot()
     );
     assert!(!h.vm_running(), "no fourth restart");
-    assert_eq!(h.vm_starts(), first_start + 3, "exactly three automatic restarts");
+    assert_eq!(
+        h.vm_starts(),
+        first_start + 3,
+        "exactly three automatic restarts"
+    );
     assert!(
-        h.until(10, |h| h.ctx.state.snapshot().alarms.iter().any(|a| a.code == "restart-limit-reached")).await,
+        h.until(10, |h| h
+            .ctx
+            .state
+            .snapshot()
+            .alarms
+            .iter()
+            .any(|a| a.code == "restart-limit-reached"))
+            .await,
         "{:?}",
         h.ctx.state.snapshot().alarms
     );
@@ -54,16 +70,24 @@ async fn four_crashes_within_ten_minutes_is_error() {
     let (s, ev) = h.json("GET", "/failure/events", None).await;
     assert_eq!(s, 200);
     assert!(
-        ev["events"].as_array().is_some_and(|e| e.iter().any(|x| x["class"] == "vm")),
+        ev["events"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|x| x["class"] == "vm")),
         "{ev}"
     );
     let (s, st) = h.json("GET", "/state", None).await;
     assert_eq!(s, 200);
     assert_eq!(st["state"], "error", "{st}");
     // Fail-closed never enabled host forwarding through the helper.
-    assert!(!h.priv_ops().iter().any(|o| o == "fallback_activate"), "{:?}", h.priv_ops());
+    assert!(
+        !h.priv_ops().iter().any(|o| o == "fallback_activate"),
+        "{:?}",
+        h.priv_ops()
+    );
     // The operator restart clears the limit; recovery brings the VM back.
-    let (s, body) = h.json("POST", "/vm/restart", Some(serde_json::json!({}))).await;
+    let (s, body) = h
+        .json("POST", "/vm/restart", Some(serde_json::json!({})))
+        .await;
     assert_eq!(s, 202, "{body}");
     let op = h.wait_accepted(&body).await.expect("restart op");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");

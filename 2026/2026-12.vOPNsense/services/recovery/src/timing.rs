@@ -222,7 +222,12 @@ pub struct DeadlineResult {
 }
 
 impl DeadlineResult {
-    fn new(kind: DeadlineKind, limit_ms: Option<u64>, measured_ms: Option<u64>, reference: Reference) -> Self {
+    fn new(
+        kind: DeadlineKind,
+        limit_ms: Option<u64>,
+        measured_ms: Option<u64>,
+        reference: Reference,
+    ) -> Self {
         let met = match (limit_ms, measured_ms) {
             (Some(l), Some(m)) => Some(m <= l),
             _ => None,
@@ -237,7 +242,12 @@ impl DeadlineResult {
         }
     }
 
-    fn missed(kind: DeadlineKind, limit_ms: Option<u64>, reference: Reference, detail: &str) -> Self {
+    fn missed(
+        kind: DeadlineKind,
+        limit_ms: Option<u64>,
+        reference: Reference,
+        detail: &str,
+    ) -> Self {
         DeadlineResult {
             kind,
             limit_ms,
@@ -309,11 +319,21 @@ pub fn evaluate(record: &FailureEventRecord, injected: Option<UtcTimestamp>) -> 
                 "fail-open selected but the fallback was unavailable; the host stayed closed",
             ));
             let (m, r) = measure_from_failure(record.verified);
-            results.push(DeadlineResult::new(DeadlineKind::FailClosedEnforcement, None, m, r));
+            results.push(DeadlineResult::new(
+                DeadlineKind::FailClosedEnforcement,
+                None,
+                m,
+                r,
+            ));
         }
         (FailurePolicy::FailClosed, _) => {
             let (m, r) = measure_from_failure(record.verified);
-            results.push(DeadlineResult::new(DeadlineKind::FailClosedEnforcement, None, m, r));
+            results.push(DeadlineResult::new(
+                DeadlineKind::FailClosedEnforcement,
+                None,
+                m,
+                r,
+            ));
         }
     }
     for re in &record.reentries {
@@ -322,7 +342,12 @@ pub fn evaluate(record: &FailureEventRecord, injected: Option<UtcTimestamp>) -> 
             FailurePolicy::FailClosed => DeadlineKind::FailClosedEnforcement,
         };
         let limit = (kind == DeadlineKind::FailOpenActivation).then_some(FAIL_OPEN_DEADLINE_MS);
-        results.push(DeadlineResult::new(kind, limit, re.verified.map(|v| v.since(re.at)), Reference::Relapse));
+        results.push(DeadlineResult::new(
+            kind,
+            limit,
+            re.verified.map(|v| v.since(re.at)),
+            Reference::Relapse,
+        ));
     }
     let restore_from = match (record.health_verified, record.exit_start) {
         (Some(h), _) => Some((h, Reference::HealthVerified)),
@@ -331,7 +356,12 @@ pub fn evaluate(record: &FailureEventRecord, injected: Option<UtcTimestamp>) -> 
     };
     if let Some((start, reference)) = restore_from {
         let measured = record.exit_end.map(|e| e.since(start));
-        results.push(DeadlineResult::new(DeadlineKind::Restore, Some(RESTORE_DEADLINE_MS), measured, reference));
+        results.push(DeadlineResult::new(
+            DeadlineKind::Restore,
+            Some(RESTORE_DEADLINE_MS),
+            measured,
+            reference,
+        ));
     }
     DeadlineReport {
         failure_id: record.id.clone(),
@@ -372,7 +402,12 @@ impl BootTiming {
             (Some(r), Some(o)) => Some(o.since(r)),
             _ => None,
         };
-        DeadlineResult::new(DeadlineKind::Boot, Some(BOOT_DEADLINE_MS), measured, Reference::Readiness)
+        DeadlineResult::new(
+            DeadlineKind::Boot,
+            Some(BOOT_DEADLINE_MS),
+            measured,
+            Reference::Readiness,
+        )
     }
 }
 
@@ -441,14 +476,27 @@ mod tests {
         assert_eq!(rs.as_ref().and_then(|x| x.measured_ms), Some(90_000));
         assert_eq!(rs.as_ref().and_then(|x| x.met), Some(true));
         r.exit_end = Some(at(221_000));
-        assert_eq!(evaluate(&r, None).get(DeadlineKind::Restore).and_then(|x| x.met), Some(false));
-        assert_eq!(evaluate(&r, None).get(DeadlineKind::Restore).map(|x| x.reference), Some(Reference::ExitStart));
+        assert_eq!(
+            evaluate(&r, None)
+                .get(DeadlineKind::Restore)
+                .and_then(|x| x.met),
+            Some(false)
+        );
+        assert_eq!(
+            evaluate(&r, None)
+                .get(DeadlineKind::Restore)
+                .map(|x| x.reference),
+            Some(Reference::ExitStart)
+        );
         // Health verified before the exit hysteresis: measured from there.
         r.health_verified = Some(at(60_000));
         r.exit_end = Some(at(190_000));
         let rs = evaluate(&r, None).get(DeadlineKind::Restore).cloned();
         assert_eq!(rs.as_ref().and_then(|x| x.measured_ms), Some(130_000));
-        assert_eq!(rs.as_ref().map(|x| x.reference), Some(Reference::HealthVerified));
+        assert_eq!(
+            rs.as_ref().map(|x| x.reference),
+            Some(Reference::HealthVerified)
+        );
         assert_eq!(rs.as_ref().and_then(|x| x.met), Some(false));
     }
 
@@ -461,8 +509,16 @@ mod tests {
         let fo = rep.get(DeadlineKind::FailOpenActivation).cloned();
         assert_eq!(fo.as_ref().and_then(|x| x.met), Some(false));
         assert_eq!(fo.as_ref().and_then(|x| x.measured_ms), None);
-        assert!(fo.as_ref().and_then(|x| x.detail.clone()).is_some_and(|d| d.contains("unavailable")));
-        assert_eq!(rep.get(DeadlineKind::FailClosedEnforcement).and_then(|x| x.measured_ms), Some(2_000));
+        assert!(
+            fo.as_ref()
+                .and_then(|x| x.detail.clone())
+                .is_some_and(|d| d.contains("unavailable"))
+        );
+        assert_eq!(
+            rep.get(DeadlineKind::FailClosedEnforcement)
+                .and_then(|x| x.measured_ms),
+            Some(2_000)
+        );
         assert!(!rep.all_met());
     }
 
@@ -470,17 +526,30 @@ mod tests {
     fn reentries_are_measured_separately() {
         let mut r = rec(FailurePolicy::FailOpen);
         r.verified = Some(at(20_000));
-        r.reentries.push(Reentry { at: at(100_000), verified: Some(at(170_000)) });
-        r.reentries.push(Reentry { at: at(200_000), verified: None });
+        r.reentries.push(Reentry {
+            at: at(100_000),
+            verified: Some(at(170_000)),
+        });
+        r.reentries.push(Reentry {
+            at: at(200_000),
+            verified: None,
+        });
         let rep = evaluate(&r, None);
-        let re: Vec<&DeadlineResult> = rep.results.iter().filter(|x| x.reference == Reference::Relapse).collect();
+        let re: Vec<&DeadlineResult> = rep
+            .results
+            .iter()
+            .filter(|x| x.reference == Reference::Relapse)
+            .collect();
         assert_eq!(re.len(), 2);
         assert_eq!(re[0].measured_ms, Some(70_000));
         assert_eq!(re[0].met, Some(false));
         assert_eq!(re[1].met, None);
         assert!(!rep.all_met());
         let mut c = rec(FailurePolicy::FailClosed);
-        c.reentries.push(Reentry { at: at(1), verified: Some(at(2)) });
+        c.reentries.push(Reentry {
+            at: at(1),
+            verified: Some(at(2)),
+        });
         assert!(evaluate(&c, None).all_met());
     }
 

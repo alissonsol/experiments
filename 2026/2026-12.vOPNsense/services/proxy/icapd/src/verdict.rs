@@ -66,7 +66,10 @@ impl From<DropPolicyFile> for DropPolicy {
 impl DropPolicy {
     /// Rule source of an alert: rule metadata first, then the sid map.
     pub fn source_of(&self, alert: &EveAlert) -> Option<String> {
-        alert.source.clone().or_else(|| self.sid_sources.get(&alert.sid).cloned())
+        alert
+            .source
+            .clone()
+            .or_else(|| self.sid_sources.get(&alert.sid).cloned())
     }
 
     /// True if `(source, sid)` is an approved drop.
@@ -104,7 +107,9 @@ impl DropPolicy {
 
     /// First alert that blocks under `mode`, if any.
     pub fn first_block<'a>(&self, mode: IdsMode, obs: &'a FlowObservation) -> Option<&'a EveAlert> {
-        obs.alerts.iter().find(|a| self.decide(mode, a) == AlertDecision::Block)
+        obs.alerts
+            .iter()
+            .find(|a| self.decide(mode, a) == AlertDecision::Block)
     }
 
     /// Final verdict of a flow once the response is complete.
@@ -114,7 +119,9 @@ impl DropPolicy {
             return FinalVerdict::Block(self.rule_ref(b));
         }
         if !ended {
-            return FinalVerdict::ScanError("payload inspection did not complete before the deadline".into());
+            return FinalVerdict::ScanError(
+                "payload inspection did not complete before the deadline".into(),
+            );
         }
         FinalVerdict::Release
     }
@@ -151,7 +158,11 @@ pub struct TailHold {
 impl TailHold {
     /// New buffer holding back the last `window` bytes.
     pub fn new(window: usize) -> Self {
-        TailHold { window, buf: BytesMut::new(), released: 0 }
+        TailHold {
+            window,
+            buf: BytesMut::new(),
+            released: 0,
+        }
     }
 
     /// Adds data; returns the bytes that may be released now.
@@ -214,7 +225,11 @@ mod tests {
         assert_eq!(p.decide(IdsMode::Ips, &a), AlertDecision::Block);
         a.metadata_error = Some("vop_source has 2 values".into());
         a.source = None;
-        assert_eq!(p.decide(IdsMode::Ips, &a), AlertDecision::Alert, "sid map fallback must not drop either");
+        assert_eq!(
+            p.decide(IdsMode::Ips, &a),
+            AlertDecision::Alert,
+            "sid map fallback must not drop either"
+        );
     }
 
     fn policy() -> DropPolicy {
@@ -230,11 +245,28 @@ mod tests {
         let p = policy();
         assert_eq!(p.version, "p7");
         assert_eq!(p.drop_count(), 1);
-        assert_eq!(p.decide(IdsMode::Ids, &alert(100, None)), AlertDecision::Alert);
-        assert_eq!(p.decide(IdsMode::Ips, &alert(100, None)), AlertDecision::Block);
-        assert_eq!(p.decide(IdsMode::Ips, &alert(200, None)), AlertDecision::Alert);
-        assert_eq!(p.decide(IdsMode::Ips, &alert(100, Some("abuse.ch"))), AlertDecision::Alert, "source must match");
-        assert_eq!(p.decide(IdsMode::Ips, &alert(300, None)), AlertDecision::Alert, "unknown source never drops");
+        assert_eq!(
+            p.decide(IdsMode::Ids, &alert(100, None)),
+            AlertDecision::Alert
+        );
+        assert_eq!(
+            p.decide(IdsMode::Ips, &alert(100, None)),
+            AlertDecision::Block
+        );
+        assert_eq!(
+            p.decide(IdsMode::Ips, &alert(200, None)),
+            AlertDecision::Alert
+        );
+        assert_eq!(
+            p.decide(IdsMode::Ips, &alert(100, Some("abuse.ch"))),
+            AlertDecision::Alert,
+            "source must match"
+        );
+        assert_eq!(
+            p.decide(IdsMode::Ips, &alert(300, None)),
+            AlertDecision::Alert,
+            "unknown source never drops"
+        );
         assert_eq!(p.rule_ref(&alert(300, None)).source, "unknown");
         assert_eq!(p.rule_ref(&alert(100, Some("x"))).source, "x");
     }
@@ -244,15 +276,22 @@ mod tests {
         let p = policy();
         let mut obs = FlowObservation::default();
         assert_eq!(p.finalize(IdsMode::Ips, &obs, true), FinalVerdict::Release);
-        assert!(matches!(p.finalize(IdsMode::Ips, &obs, false), FinalVerdict::ScanError(_)));
+        assert!(matches!(
+            p.finalize(IdsMode::Ips, &obs, false),
+            FinalVerdict::ScanError(_)
+        ));
         obs.alerts.push(alert(200, None));
         assert_eq!(p.finalize(IdsMode::Ips, &obs, true), FinalVerdict::Release);
         obs.alerts.push(alert(100, None));
-        assert!(matches!(p.finalize(IdsMode::Ips, &obs, false), FinalVerdict::Block(r) if r.sid == 100));
+        assert!(
+            matches!(p.finalize(IdsMode::Ips, &obs, false), FinalVerdict::Block(r) if r.sid == 100)
+        );
         assert_eq!(p.finalize(IdsMode::Ids, &obs, true), FinalVerdict::Release);
         assert_eq!(p.first_block(IdsMode::Ips, &obs).map(|a| a.sid), Some(100));
         assert_eq!(DropPolicy::default().drop_count(), 0);
-        let back: DropPolicyFile = serde_json::from_str(&serde_json::to_string(&DropPolicyFile::default()).unwrap()).unwrap();
+        let back: DropPolicyFile =
+            serde_json::from_str(&serde_json::to_string(&DropPolicyFile::default()).unwrap())
+                .unwrap();
         assert_eq!(back, DropPolicyFile::default());
     }
 

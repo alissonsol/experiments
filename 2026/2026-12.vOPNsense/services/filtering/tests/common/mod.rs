@@ -30,8 +30,12 @@ pub fn golden(name: &str, actual: &str) {
         std::fs::write(&p, actual).expect("write golden");
         return;
     }
-    let expected = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read golden {}: {e}", p.display()));
-    assert_eq!(actual, expected, "golden {name} differs (rerun with UPDATE_GOLDEN=1 after review)");
+    let expected =
+        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read golden {}: {e}", p.display()));
+    assert_eq!(
+        actual, expected,
+        "golden {name} differs (rerun with UPDATE_GOLDEN=1 after review)"
+    );
 }
 
 pub fn ts() -> UtcTimestamp {
@@ -45,7 +49,11 @@ pub fn yaml_paths(text: &str) -> BTreeMap<String, Vec<String>> {
     let mut stack: Vec<(usize, String)> = Vec::new();
     for raw in text.lines() {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('%') || trimmed == "---" {
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('%')
+            || trimmed == "---"
+        {
             continue;
         }
         let indent = raw.len() - raw.trim_start().len();
@@ -72,7 +80,9 @@ pub fn yaml_paths(text: &str) -> BTreeMap<String, Vec<String>> {
         } else if let Some((k, v)) = content.split_once(": ") {
             out.entry(path(&stack, Some(k))).or_default().push(unq(v));
         } else {
-            out.entry(path(&stack, None)).or_default().push(unq(content));
+            out.entry(path(&stack, None))
+                .or_default()
+                .push(unq(content));
         }
     }
     out
@@ -98,10 +108,17 @@ pub fn xml_leaves(xml: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
                 }
                 let mut p = stack.clone();
                 p.push(open);
-                out.entry(p.join("/")).or_default().push(std::mem::take(&mut text));
+                out.entry(p.join("/"))
+                    .or_default()
+                    .push(std::mem::take(&mut text));
             } else {
                 let self_closing = tag.ends_with('/');
-                let name = tag.trim_end_matches('/').split_whitespace().next().ok_or("empty tag")?.to_owned();
+                let name = tag
+                    .trim_end_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .ok_or("empty tag")?
+                    .to_owned();
                 if stack.is_empty() {
                     roots += 1;
                 }
@@ -122,7 +139,10 @@ pub fn xml_leaves(xml: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
             }
             for (i, _) in t.match_indices('&') {
                 let ent = &t[i..];
-                if !["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"].iter().any(|e| ent.starts_with(e)) {
+                if !["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"]
+                    .iter()
+                    .any(|e| ent.starts_with(e))
+                {
                     return Err("bare ampersand".into());
                 }
             }

@@ -14,8 +14,8 @@ use vop_domain::UtcTimestamp;
 use vop_domain::versions::VersionInventoryEntry;
 
 use super::apt::{
-    AptSimulation, UbuntuRelease, UpgradablePackage, check_simulation_release, check_upgradable_release,
-    parse_apt_list_upgradable, parse_apt_simulation,
+    AptSimulation, UbuntuRelease, UpgradablePackage, check_simulation_release,
+    check_upgradable_release, parse_apt_list_upgradable, parse_apt_simulation,
 };
 use super::{UbuntuOffer, ubuntu_items};
 use crate::error::{MaintenanceError, MaintenanceResult};
@@ -95,7 +95,12 @@ pub async fn discover_ubuntu(
     let sim_text = run_ok(runner, &apt_simulate_command(include_phased)).await?;
     let simulation = parse_apt_simulation(&sim_text)?;
     check_simulation_release(release, &simulation)?;
-    let items = ubuntu_items(&upgradable, &simulation.phased_deferred, include_phased, now);
+    let items = ubuntu_items(
+        &upgradable,
+        &simulation.phased_deferred,
+        include_phased,
+        now,
+    );
     Ok(UbuntuDiscovery {
         upgradable,
         simulation,
@@ -141,7 +146,11 @@ pub fn assemble_report(
                     items.push(i.clone());
                 }
             }
-            SourceOutcome::Failed { component, source, error } => {
+            SourceOutcome::Failed {
+                component,
+                source,
+                error,
+            } => {
                 let prev = previous.iter().find(|p| &p.component == component);
                 inventory.push(record_check_failure(prev, component, source, error, now));
             }
@@ -184,20 +193,34 @@ mod tests {
     #[tokio::test]
     async fn discovers_ubuntu_updates() {
         let f = fake(LIST, SIM, false);
-        let d = discover_ubuntu(&f, &UbuntuRelease::default(), false, UtcTimestamp(1)).await.unwrap();
+        let d = discover_ubuntu(&f, &UbuntuRelease::default(), false, UtcTimestamp(1))
+            .await
+            .unwrap();
         assert_eq!(d.upgradable.len(), 7);
         assert_eq!(d.items.len(), 6, "tzdata deferred by phasing");
-        assert_eq!(d.offer(), UbuntuOffer { include_phased: false, kept_back: vec!["linux-image-generic".into()] });
+        assert_eq!(
+            d.offer(),
+            UbuntuOffer {
+                include_phased: false,
+                kept_back: vec!["linux-image-generic".into()]
+            }
+        );
         let calls = f.calls();
         assert_eq!(calls[0], vec!["/usr/bin/apt", "list", "--upgradable"]);
         assert_eq!(calls[1].last().map(String::as_str), Some("upgrade"));
-        assert!(calls.iter().all(|c| !c.iter().any(|a| a.contains("release-upgrade"))));
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.iter().any(|a| a.contains("release-upgrade")))
+        );
     }
 
     #[tokio::test]
     async fn phased_included() {
         let f = fake(LIST, SIM, true);
-        let d = discover_ubuntu(&f, &UbuntuRelease::default(), true, UtcTimestamp(1)).await.unwrap();
+        let d = discover_ubuntu(&f, &UbuntuRelease::default(), true, UtcTimestamp(1))
+            .await
+            .unwrap();
         assert_eq!(d.items.len(), 7);
         assert!(d.offer().include_phased);
         assert!(f.calls()[1].contains(&"APT::Get::Always-Include-Phased-Updates=true".to_owned()));
@@ -206,26 +229,40 @@ mod tests {
     #[tokio::test]
     async fn rejects_release_upgrade_and_failures() {
         let f = fake(LIST, SIM_REL, false);
-        let e = discover_ubuntu(&f, &UbuntuRelease::default(), false, UtcTimestamp(1)).await.unwrap_err();
+        let e = discover_ubuntu(&f, &UbuntuRelease::default(), false, UtcTimestamp(1))
+            .await
+            .unwrap_err();
         assert!(matches!(e, MaintenanceError::ReleaseUpgrade(_)));
 
         let f = FakeCommandRunner::new();
         let l = argv(&apt_list_command());
         f.push(
             &l.iter().map(String::as_str).collect::<Vec<_>>(),
-            Ok(CommandOutput { status: Some(100), stdout: String::new(), stderr: "E: lock\nE: failed".into() }),
+            Ok(CommandOutput {
+                status: Some(100),
+                stdout: String::new(),
+                stderr: "E: lock\nE: failed".into(),
+            }),
         );
-        let e = discover_ubuntu(&f, &UbuntuRelease::default(), false, UtcTimestamp(1)).await.unwrap_err();
+        let e = discover_ubuntu(&f, &UbuntuRelease::default(), false, UtcTimestamp(1))
+            .await
+            .unwrap_err();
         assert!(e.to_string().contains("E: failed"), "{e}");
         // No answer configured at all.
         let f = FakeCommandRunner::new();
-        assert!(discover_ubuntu(&f, &UbuntuRelease::default(), false, UtcTimestamp(1)).await.is_err());
+        assert!(
+            discover_ubuntu(&f, &UbuntuRelease::default(), false, UtcTimestamp(1))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn report_assembly_keeps_failures() {
         let f = fake(LIST, SIM, false);
-        let d = discover_ubuntu(&f, &UbuntuRelease::default(), false, UtcTimestamp(5)).await.unwrap();
+        let d = discover_ubuntu(&f, &UbuntuRelease::default(), false, UtcTimestamp(5))
+            .await
+            .unwrap();
         let prev = vec![VersionInventoryEntry {
             component: "opnsense".into(),
             installed: Some("26.7.1".into()),
@@ -254,7 +291,10 @@ mod tests {
         let opn = inv.iter().find(|e| e.component == "opnsense").unwrap();
         assert_eq!(
             opn.status,
-            CheckStatus::CheckFailed { error: "mirror unreachable".into(), last_success: Some(UtcTimestamp(1)) }
+            CheckStatus::CheckFailed {
+                error: "mirror unreachable".into(),
+                last_success: Some(UtcTimestamp(1))
+            }
         );
         assert_eq!(opn.installed.as_deref(), Some("26.7.1"));
         assert_eq!(inv.len(), 7);

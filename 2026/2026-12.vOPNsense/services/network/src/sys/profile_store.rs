@@ -12,7 +12,6 @@
 use crate::error::{NetworkError, Result};
 use crate::fallback_render::FallbackProfile;
 use crate::helper_profile::{PPPOE_SECRET_FILE, pppoe_secret_content};
-use vop_domain::Secret;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
@@ -20,6 +19,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
+use vop_domain::Secret;
 
 /// Number of non-current profiles kept by [`FsProfileStore`] (for a
 /// rollback or an activation racing a regeneration).
@@ -58,7 +58,10 @@ fn io_err(path: &Path, e: &std::io::Error) -> NetworkError {
 fn safe_rel(rel: &str) -> Result<PathBuf> {
     let p = PathBuf::from(rel);
     if rel.is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_))) {
-        return Err(NetworkError::invalid("rel_path", format!("{rel:?} is not a safe relative path")));
+        return Err(NetworkError::invalid(
+            "rel_path",
+            format!("{rel:?} is not a safe relative path"),
+        ));
     }
     Ok(p)
 }
@@ -66,7 +69,11 @@ fn safe_rel(rel: &str) -> Result<PathBuf> {
 /// Creates `dir` (and missing parents) with [`DIR_MODE`] and enforces the
 /// mode on `dir` itself.
 fn make_dir(dir: &Path) -> Result<()> {
-    fs::DirBuilder::new().recursive(true).mode(DIR_MODE).create(dir).map_err(|e| io_err(dir, &e))?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(DIR_MODE)
+        .create(dir)
+        .map_err(|e| io_err(dir, &e))?;
     fs::set_permissions(dir, fs::Permissions::from_mode(DIR_MODE)).map_err(|e| io_err(dir, &e))
 }
 
@@ -84,14 +91,17 @@ fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         .mode(mode)
         .open(path)
         .map_err(|e| io_err(path, &e))?;
-    f.set_permissions(fs::Permissions::from_mode(mode)).map_err(|e| io_err(path, &e))?;
+    f.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|e| io_err(path, &e))?;
     f.write_all(bytes).map_err(|e| io_err(path, &e))?;
     f.sync_all().map_err(|e| io_err(path, &e))
 }
 
 /// fsyncs a directory so renames inside it are durable.
 fn sync_dir(dir: &Path) -> Result<()> {
-    fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| io_err(dir, &e))
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io_err(dir, &e))
 }
 
 /// File-system store under `<runtime root>/fallback`.
@@ -125,7 +135,11 @@ impl FsProfileStore {
         for entry in rd.flatten() {
             if entry.file_name().to_string_lossy().starts_with(TMP_PREFIX) {
                 let p = entry.path();
-                let r = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+                let r = if p.is_dir() {
+                    fs::remove_dir_all(&p)
+                } else {
+                    fs::remove_file(&p)
+                };
                 r.map_err(|e| io_err(&p, &e))?;
             }
         }
@@ -142,7 +156,9 @@ impl FsProfileStore {
             if name.starts_with('.') || !entry.path().is_dir() || self.dir(&name).is_err() {
                 continue;
             }
-            let at = fs::metadata(&meta).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+            let at = fs::metadata(&meta)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
             v.push((at, name));
         }
         v.sort_by(|a, b| b.cmp(a));
@@ -152,7 +168,11 @@ impl FsProfileStore {
     /// Deletes every stored profile except `current` and the
     /// [`KEEP_PREVIOUS`] most recent others.
     fn prune(&self, current: &str) -> Result<()> {
-        let old = self.stored()?.into_iter().filter(|(_, id)| id != current).skip(KEEP_PREVIOUS);
+        let old = self
+            .stored()?
+            .into_iter()
+            .filter(|(_, id)| id != current)
+            .skip(KEEP_PREVIOUS);
         for (_, id) in old {
             let p = self.base.join(&id);
             fs::remove_dir_all(&p).map_err(|e| io_err(&p, &e))?;
@@ -168,14 +188,27 @@ impl ProfileStore for FsProfileStore {
         make_dir(&self.base)?;
         self.remove_temporaries()?;
         if !dir.join(BUNDLE_JSON).exists() {
-            let tmp = self.base.join(format!("{TMP_PREFIX}{}-{}", profile.profile_id, std::process::id()));
+            let tmp = self.base.join(format!(
+                "{TMP_PREFIX}{}-{}",
+                profile.profile_id,
+                std::process::id()
+            ));
             make_dir(&tmp)?;
             for f in &profile.files {
-                write_file(&tmp.join(safe_rel(&f.rel_path)?), f.content.as_bytes(), f.mode)?;
+                write_file(
+                    &tmp.join(safe_rel(&f.rel_path)?),
+                    f.content.as_bytes(),
+                    f.mode,
+                )?;
             }
-            let json = serde_json::to_vec_pretty(profile).map_err(|e| NetworkError::invalid("profile", e.to_string()))?;
+            let json = serde_json::to_vec_pretty(profile)
+                .map_err(|e| NetworkError::invalid("profile", e.to_string()))?;
             write_file(&tmp.join(BUNDLE_JSON), &json, META_MODE)?;
-            write_file(&tmp.join("SHA256SUMS"), profile.manifest().as_bytes(), META_MODE)?;
+            write_file(
+                &tmp.join("SHA256SUMS"),
+                profile.manifest().as_bytes(),
+                META_MODE,
+            )?;
             if dir.exists() {
                 fs::remove_dir_all(&dir).map_err(|e| io_err(&dir, &e))?;
             }
@@ -193,8 +226,8 @@ impl ProfileStore for FsProfileStore {
     fn load(&self, profile_id: &str) -> Result<FallbackProfile> {
         let path = self.dir(profile_id)?.join(BUNDLE_JSON);
         let bytes = fs::read(&path).map_err(|e| io_err(&path, &e))?;
-        let p: FallbackProfile =
-            serde_json::from_slice(&bytes).map_err(|e| NetworkError::invalid(BUNDLE_JSON, e.to_string()))?;
+        let p: FallbackProfile = serde_json::from_slice(&bytes)
+            .map_err(|e| NetworkError::invalid(BUNDLE_JSON, e.to_string()))?;
         p.verify_checksums()?;
         Ok(p)
     }
@@ -232,33 +265,50 @@ pub struct MemProfileStore {
 impl MemProfileStore {
     /// The `pppoe.secret` content written for `profile_id`, if any.
     pub fn pppoe_secret(&self, profile_id: &str) -> Option<Secret<String>> {
-        self.secrets.lock().ok().and_then(|g| g.get(profile_id).cloned())
+        self.secrets
+            .lock()
+            .ok()
+            .and_then(|g| g.get(profile_id).cloned())
     }
 }
 
 impl ProfileStore for MemProfileStore {
     fn save(&self, profile: &FallbackProfile) -> Result<PathBuf> {
         profile.verify_checksums()?;
-        let mut g = self.inner.lock().map_err(|_| NetworkError::invalid("store", "poisoned"))?;
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| NetworkError::invalid("store", "poisoned"))?;
         g.0.insert(profile.profile_id.clone(), profile.clone());
         g.1 = Some(profile.profile_id.clone());
         Ok(PathBuf::from(format!("mem:{}", profile.profile_id)))
     }
 
     fn load(&self, profile_id: &str) -> Result<FallbackProfile> {
-        let g = self.inner.lock().map_err(|_| NetworkError::invalid("store", "poisoned"))?;
-        g.0.get(profile_id).cloned().ok_or_else(|| NetworkError::invalid("profile_id", "unknown profile"))
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| NetworkError::invalid("store", "poisoned"))?;
+        g.0.get(profile_id)
+            .cloned()
+            .ok_or_else(|| NetworkError::invalid("profile_id", "unknown profile"))
     }
 
     fn current(&self) -> Result<Option<String>> {
-        let g = self.inner.lock().map_err(|_| NetworkError::invalid("store", "poisoned"))?;
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| NetworkError::invalid("store", "poisoned"))?;
         Ok(g.1.clone())
     }
 
     fn write_pppoe_secret(&self, profile_id: &str, password: &Secret<String>) -> Result<()> {
         self.load(profile_id)?;
         let content = pppoe_secret_content(password)?;
-        let mut g = self.secrets.lock().map_err(|_| NetworkError::invalid("store", "poisoned"))?;
+        let mut g = self
+            .secrets
+            .lock()
+            .map_err(|_| NetworkError::invalid("store", "poisoned"))?;
         g.insert(profile_id.to_owned(), content);
         Ok(())
     }
@@ -289,7 +339,10 @@ mod tests {
         assert_eq!(store.current().expect("cur"), None);
         let p = profile();
         let at = store.save(&p).expect("save");
-        assert!(at.join("networkd/90-vopnsense-br-lan.network.d/50-vopnsense-fallback.conf").is_file());
+        assert!(
+            at.join("networkd/90-vopnsense-br-lan.network.d/50-vopnsense-fallback.conf")
+                .is_file()
+        );
         assert!(at.join("profile.json").is_file());
         assert!(at.join("SHA256SUMS").is_file());
         assert_eq!(store.save(&p).expect("again"), at);
@@ -306,18 +359,40 @@ mod tests {
         assert_eq!(mode(&at), 0o700);
         assert_eq!(mode(&at.join("networkd")), 0o700);
         for f in &p.files {
-            assert_eq!(mode(&at.join(&f.rel_path)), f.mode & 0o777, "{}", f.rel_path);
+            assert_eq!(
+                mode(&at.join(&f.rel_path)),
+                f.mode & 0o777,
+                "{}",
+                f.rel_path
+            );
         }
         assert_eq!(mode(&at.join(BUNDLE_JSON)), 0o600);
         assert_eq!(mode(&at.join("profile.json")), 0o600);
         assert_eq!(mode(&dir.path().join("fallback/current")), 0o600);
         // PPPoE secret: validated, 0600, only for stored profiles.
-        store.write_pppoe_secret(&p.profile_id, &Secret::new("pw-1".into())).expect("secret");
-        assert_eq!(fs::read_to_string(at.join("pppoe.secret")).expect("read"), "pw-1\n");
+        store
+            .write_pppoe_secret(&p.profile_id, &Secret::new("pw-1".into()))
+            .expect("secret");
+        assert_eq!(
+            fs::read_to_string(at.join("pppoe.secret")).expect("read"),
+            "pw-1\n"
+        );
         assert_eq!(mode(&at.join("pppoe.secret")), 0o600);
-        assert!(store.write_pppoe_secret(&p.profile_id, &Secret::new("a\"b".into())).is_err());
-        assert!(store.write_pppoe_secret("r1-missing", &Secret::new("pw".into())).is_err());
-        assert!(store.write_pppoe_secret("../x", &Secret::new("pw".into())).is_err());
+        assert!(
+            store
+                .write_pppoe_secret(&p.profile_id, &Secret::new("a\"b".into()))
+                .is_err()
+        );
+        assert!(
+            store
+                .write_pppoe_secret("r1-missing", &Secret::new("pw".into()))
+                .is_err()
+        );
+        assert!(
+            store
+                .write_pppoe_secret("../x", &Secret::new("pw".into()))
+                .is_err()
+        );
         assert!(safe_rel("../x").is_err());
         assert!(safe_rel("/etc/x").is_err());
         assert!(safe_rel("").is_err());
@@ -332,7 +407,8 @@ mod tests {
         for i in 0..5 {
             let mut p = profile();
             p.files[0].content.push_str(&format!("# variant {i}\n"));
-            p.checksums.insert(p.files[0].rel_path.clone(), p.files[0].sha256());
+            p.checksums
+                .insert(p.files[0].rel_path.clone(), p.files[0].sha256());
             p.manifest_sha256 = crate::files::sha256_hex(p.manifest().as_bytes());
             p.profile_id = format!("r42-v{i}");
             // A crash leftover and a stray file must not survive a save.
@@ -341,7 +417,12 @@ mod tests {
             assert!(!base.join(".tmp-crash").exists());
             ids.push(p.profile_id);
         }
-        let left: Vec<String> = store.stored().expect("stored").into_iter().map(|(_, id)| id).collect();
+        let left: Vec<String> = store
+            .stored()
+            .expect("stored")
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
         assert_eq!(left.len(), 1 + KEEP_PREVIOUS, "{left:?}");
         assert!(left.contains(&"r42-v4".to_owned()));
         assert_eq!(store.current().expect("cur").as_deref(), Some("r42-v4"));
@@ -361,9 +442,19 @@ mod tests {
         assert_eq!(s.current().expect("cur"), Some(p.profile_id.clone()));
         assert_eq!(s.load(&p.profile_id).expect("load"), p);
         assert!(s.load("x").is_err());
-        s.write_pppoe_secret(&p.profile_id, &Secret::new("pw".into())).expect("secret");
-        assert_eq!(s.pppoe_secret(&p.profile_id).map(|x| x.expose().clone()), Some("pw\n".to_owned()));
-        assert!(s.write_pppoe_secret("x", &Secret::new("pw".into())).is_err());
-        assert!(s.write_pppoe_secret(&p.profile_id, &Secret::new(String::new())).is_err());
+        s.write_pppoe_secret(&p.profile_id, &Secret::new("pw".into()))
+            .expect("secret");
+        assert_eq!(
+            s.pppoe_secret(&p.profile_id).map(|x| x.expose().clone()),
+            Some("pw\n".to_owned())
+        );
+        assert!(
+            s.write_pppoe_secret("x", &Secret::new("pw".into()))
+                .is_err()
+        );
+        assert!(
+            s.write_pppoe_secret(&p.profile_id, &Secret::new(String::new()))
+                .is_err()
+        );
     }
 }

@@ -86,7 +86,8 @@ pub async fn status(State(ctx): State<AppState>) -> ApiResult<Json<VmStatus>> {
 }
 
 fn defined(ctx: &AppState) -> Result<Uuid, ApiFailure> {
-    support::vm_uuid(ctx).ok_or_else(|| invalid_state("the VM has not been created; activate first"))
+    support::vm_uuid(ctx)
+        .ok_or_else(|| invalid_state("the VM has not been created; activate first"))
 }
 
 fn applied_config(ctx: &AppState) -> Result<DesiredConfig, ApiFailure> {
@@ -158,9 +159,15 @@ pub async fn reconnect_guest(ctx: &AppState, cfg: &DesiredConfig) {
     if ctx.ports.guest.is_connected() {
         return;
     }
-    let Some(root) = ctx.runtime_root() else { return };
+    let Some(root) = ctx.runtime_root() else {
+        return;
+    };
     let ports = ctx.areas.lifecycle.ports(ctx);
-    match ports.provisioner.reconnect(root.path(), cfg, &ctx.ports.guest, &ctx.ports.opn_api).await {
+    match ports
+        .provisioner
+        .reconnect(root.path(), cfg, &ctx.ports.guest, &ctx.ports.opn_api)
+        .await
+    {
         Ok(true) => tracing::info!("guest link reconnected"),
         Ok(false) => tracing::warn!("no stored guest credentials"),
         Err(e) => tracing::warn!(error = %e, "guest link not reconnected"),
@@ -231,7 +238,11 @@ fn ensure_busy_free(ctx: &AppState) -> Result<(), ApiFailure> {
 }
 
 /// `POST /vm/start`.
-pub async fn start(State(ctx): State<AppState>, op: Operator, _req: JsonBody<VmActionRequest>) -> ApiResult<Response> {
+pub async fn start(
+    State(ctx): State<AppState>,
+    op: Operator,
+    _req: JsonBody<VmActionRequest>,
+) -> ApiResult<Response> {
     let uuid = defined(&ctx)?;
     applied_config(&ctx)?;
     ensure_busy_free(&ctx)?;
@@ -249,7 +260,11 @@ pub async fn start(State(ctx): State<AppState>, op: Operator, _req: JsonBody<VmA
 }
 
 /// `POST /vm/stop`.
-pub async fn stop(State(ctx): State<AppState>, op: Operator, _req: JsonBody<VmActionRequest>) -> ApiResult<Response> {
+pub async fn stop(
+    State(ctx): State<AppState>,
+    op: Operator,
+    _req: JsonBody<VmActionRequest>,
+) -> ApiResult<Response> {
     let uuid = defined(&ctx)?;
     ensure_busy_free(&ctx)?;
     let c = ctx.clone();
@@ -274,7 +289,11 @@ pub async fn stop(State(ctx): State<AppState>, op: Operator, _req: JsonBody<VmAc
 }
 
 /// `POST /vm/restart`.
-pub async fn restart(State(ctx): State<AppState>, op: Operator, _req: JsonBody<VmActionRequest>) -> ApiResult<Response> {
+pub async fn restart(
+    State(ctx): State<AppState>,
+    op: Operator,
+    _req: JsonBody<VmActionRequest>,
+) -> ApiResult<Response> {
     let uuid = defined(&ctx)?;
     applied_config(&ctx)?;
     ensure_busy_free(&ctx)?;
@@ -290,7 +309,11 @@ pub async fn restart(State(ctx): State<AppState>, op: Operator, _req: JsonBody<V
         let s = spec("vm.restart", &op).step(step("operator restart", move |_| {
             let c = c.clone();
             async move {
-                c.areas.lifecycle.limiter(&c).reset().map_err(StepError::new)?;
+                c.areas
+                    .lifecycle
+                    .limiter(&c)
+                    .reset()
+                    .map_err(StepError::new)?;
                 if !c.areas.lifecycle.send(Event::OperatorRestart).await {
                     return Err(StepError::new("recovery is not running"));
                 }
@@ -309,7 +332,10 @@ pub async fn restart(State(ctx): State<AppState>, op: Operator, _req: JsonBody<V
 
 /// The operator confirmation of a forced stop (`FORCE STOP` typed in the
 /// GUI, mapped to the hypervisor's own phrase).
-pub fn force_confirmation(actor: &Actor, typed: Option<&str>) -> Result<OperatorConfirmation, ApiFailure> {
+pub fn force_confirmation(
+    actor: &Actor,
+    typed: Option<&str>,
+) -> Result<OperatorConfirmation, ApiFailure> {
     if !confirm::matches(typed, confirm::FORCE_STOP) {
         return Err(ApiFailure::new(
             ApiErrorCode::ValidationFailed,
@@ -325,7 +351,11 @@ pub fn force_confirmation(actor: &Actor, typed: Option<&str>) -> Result<Operator
 }
 
 /// `POST /vm/force-stop`.
-pub async fn force_stop(State(ctx): State<AppState>, op: Operator, JsonBody(req): JsonBody<VmActionRequest>) -> ApiResult<Response> {
+pub async fn force_stop(
+    State(ctx): State<AppState>,
+    op: Operator,
+    JsonBody(req): JsonBody<VmActionRequest>,
+) -> ApiResult<Response> {
     let typed = req.confirmation;
     let conf = force_confirmation(&op.actor, typed.as_deref())?;
     let uuid = defined(&ctx)?;
@@ -348,8 +378,9 @@ pub async fn force_stop(State(ctx): State<AppState>, op: Operator, JsonBody(req)
                     capabilities::guest_lost(&c, "VM force-stopped by the operator");
                     c.ports.guest.clear();
                     guard_after_stop(&c).await;
-                    c.state
-                        .set_operator_stopped(Some("the VM was force-stopped by an operator".into()));
+                    c.state.set_operator_stopped(Some(
+                        "the VM was force-stopped by an operator".into(),
+                    ));
                     Ok(())
                 }
             }),
@@ -371,7 +402,13 @@ pub async fn console_tail(State(ctx): State<AppState>) -> ApiResult<Json<Console
 /// `GET /vm/foreign`.
 pub async fn foreign(State(ctx): State<AppState>) -> ApiResult<Json<ForeignVmReport>> {
     let ports = ctx.areas.lifecycle.ports(&ctx);
-    Ok(Json(ports.host.exclusivity(support::vm_uuid(&ctx)).await.to_api()))
+    Ok(Json(
+        ports
+            .host
+            .exclusivity(support::vm_uuid(&ctx))
+            .await
+            .to_api(),
+    ))
 }
 
 /// One VM-003 check: a running foreign VM raises an alarm (cleared when
@@ -426,9 +463,17 @@ mod tests {
         let Json(t) = console_tail(State(ctx.clone())).await.expect("tail");
         assert_eq!(t.lines, vec!["login:"]);
         assert_eq!(check_foreign(&ctx).await, 0);
-        f.host.queue_exclusivity(vec![fakes::exclusivity_with(vec![fakes::foreign_vm("win11")])]);
+        f.host
+            .queue_exclusivity(vec![fakes::exclusivity_with(vec![fakes::foreign_vm(
+                "win11",
+            )])]);
         assert_eq!(check_foreign(&ctx).await, 1);
-        assert!(ctx.state.alarms().iter().any(|a| a.code == FOREIGN_VM_ALARM && a.is_active()));
+        assert!(
+            ctx.state
+                .alarms()
+                .iter()
+                .any(|a| a.code == FOREIGN_VM_ALARM && a.is_active())
+        );
         let Json(r) = foreign(State(ctx.clone())).await.expect("foreign");
         assert_eq!(r.vms.len(), 1);
         let a = crate::testkit::operator();
@@ -440,10 +485,40 @@ mod tests {
             via: crate::auth::Via::Socket,
             origin: crate::ops::Origin::Gui,
         };
-        assert!(start(State(ctx.clone()), op.clone(), JsonBody(VmActionRequest::default())).await.is_err(), "not defined");
-        assert!(stop(State(ctx.clone()), op.clone(), JsonBody(VmActionRequest::default())).await.is_err());
-        assert!(restart(State(ctx.clone()), op.clone(), JsonBody(VmActionRequest::default())).await.is_err());
-        let bad = JsonBody(VmActionRequest { confirmation: Some("FORCE STOP".into()) });
-        assert!(force_stop(State(ctx.clone()), op, bad).await.is_err(), "not defined");
+        assert!(
+            start(
+                State(ctx.clone()),
+                op.clone(),
+                JsonBody(VmActionRequest::default())
+            )
+            .await
+            .is_err(),
+            "not defined"
+        );
+        assert!(
+            stop(
+                State(ctx.clone()),
+                op.clone(),
+                JsonBody(VmActionRequest::default())
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            restart(
+                State(ctx.clone()),
+                op.clone(),
+                JsonBody(VmActionRequest::default())
+            )
+            .await
+            .is_err()
+        );
+        let bad = JsonBody(VmActionRequest {
+            confirmation: Some("FORCE STOP".into()),
+        });
+        assert!(
+            force_stop(State(ctx.clone()), op, bad).await.is_err(),
+            "not defined"
+        );
     }
 }

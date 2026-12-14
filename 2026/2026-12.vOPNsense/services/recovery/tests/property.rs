@@ -21,17 +21,17 @@ mod common;
 use common::{Sim, config, health};
 use ipnet::IpNet;
 use proptest::prelude::*;
+use std::collections::HashMap;
 use vop_contracts::guest::GuestServiceName;
 use vop_domain::UtcTimestamp;
 use vop_domain::policy::{FailurePolicy, ObservedFailure};
 use vop_recovery::events::{
-    ALIAS_ENROLLED4, ALIAS_ENROLLED6, ALIAS_FAILOPEN, ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6, ActionResult, NftPurpose,
-    RestartOutcome,
+    ALIAS_ENROLLED4, ALIAS_ENROLLED6, ALIAS_FAILOPEN, ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6,
+    ActionResult, NftPurpose, RestartOutcome,
 };
 use vop_recovery::failclosed::all_sources;
-use vop_recovery::policy::RecoveryPhase;
-use std::collections::HashMap;
 use vop_recovery::health::{LibvirtEvent, VmRunState};
+use vop_recovery::policy::RecoveryPhase;
 use vop_recovery::ports::{FallbackVerifyReport, PortError, forwarding_status};
 use vop_recovery::{Action, EnrolledSet, Event, RecoveryEngine, Stamp};
 
@@ -68,8 +68,12 @@ fn op() -> impl Strategy<Value = Op> {
 
 fn enrolled(n: u8) -> EnrolledSet {
     EnrolledSet {
-        v4: (0..n).map(|i| format!("192.168.1.{}/32", 10 + i).parse().expect("v4")).collect(),
-        v6: (0..n / 2).map(|i| format!("2001:db8::{}/128", 10 + i).parse().expect("v6")).collect(),
+        v4: (0..n)
+            .map(|i| format!("192.168.1.{}/32", 10 + i).parse().expect("v4"))
+            .collect(),
+        v6: (0..n / 2)
+            .map(|i| format!("2001:db8::{}/128", 10 + i).parse().expect("v6"))
+            .collect(),
     }
 }
 
@@ -87,11 +91,19 @@ fn down_list(mask: u8) -> Vec<GuestServiceName> {
     if mask < 128 {
         return Vec::new();
     }
-    all.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, n)| *n).collect()
+    all.iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, n)| *n)
+        .collect()
 }
 
 fn err(ok: bool) -> Result<(), PortError> {
-    if ok { Ok(()) } else { Err(PortError::Failed("x".into())) }
+    if ok {
+        Ok(())
+    } else {
+        Err(PortError::Failed("x".into()))
+    }
 }
 
 fn result(kind: u8, ok: bool) -> ActionResult {
@@ -99,19 +111,51 @@ fn result(kind: u8, ok: bool) -> ActionResult {
         0 => ActionResult::FallbackActivated(err(ok)),
         1 => ActionResult::FallbackVerified(err(ok).map(|()| FallbackVerifyReport::default())),
         2 => ActionResult::FallbackDeactivated(err(ok).map(|()| None)),
-        3 => ActionResult::NftApplied { purpose: if ok { NftPurpose::BootGuard } else { NftPurpose::BridgeNormal }, result: Ok(()) },
+        3 => ActionResult::NftApplied {
+            purpose: if ok {
+                NftPurpose::BootGuard
+            } else {
+                NftPurpose::BridgeNormal
+            },
+            result: Ok(()),
+        },
         4 => ActionResult::HostForwarding(Ok(forwarding_status(ok, false, false))),
-        5 => ActionResult::AliasUpdated { name: ALIAS_INSPECT_DOWN4.into(), result: err(ok) },
-        13 => ActionResult::AliasUpdated { name: ALIAS_INSPECT_DOWN6.into(), result: err(ok) },
-        14 => ActionResult::AliasUpdated { name: ALIAS_ENROLLED4.into(), result: err(ok) },
+        5 => ActionResult::AliasUpdated {
+            name: ALIAS_INSPECT_DOWN4.into(),
+            result: err(ok),
+        },
+        13 => ActionResult::AliasUpdated {
+            name: ALIAS_INSPECT_DOWN6.into(),
+            result: err(ok),
+        },
+        14 => ActionResult::AliasUpdated {
+            name: ALIAS_ENROLLED4.into(),
+            result: err(ok),
+        },
         6 => ActionResult::StatesKilled(err(ok)),
-        7 => ActionResult::LinksSet { up: ok, result: Ok(()) },
-        8 => ActionResult::LinksSet { up: !ok, result: Err(PortError::Timeout) },
-        9 => ActionResult::Restart(if ok { RestartOutcome::Started { attempt: 1 } } else { RestartOutcome::LimitReached }),
+        7 => ActionResult::LinksSet {
+            up: ok,
+            result: Ok(()),
+        },
+        8 => ActionResult::LinksSet {
+            up: !ok,
+            result: Err(PortError::Timeout),
+        },
+        9 => ActionResult::Restart(if ok {
+            RestartOutcome::Started { attempt: 1 }
+        } else {
+            RestartOutcome::LimitReached
+        }),
         10 => ActionResult::RoutingVerified(Ok(ok)),
         11 => ActionResult::LeasesImported(err(ok)),
-        12 => ActionResult::CacheAdmissionSet { enabled: ok, result: err(ok) },
-        _ => ActionResult::LinksSet { up: true, result: err(ok) },
+        12 => ActionResult::CacheAdmissionSet {
+            enabled: ok,
+            result: err(ok),
+        },
+        _ => ActionResult::LinksSet {
+            up: true,
+            result: err(ok),
+        },
     }
 }
 
@@ -122,12 +166,26 @@ fn event(op: &Op, cur_enrolled: &mut EnrolledSet) -> Option<Event> {
         Op::Arp(ok) => Event::ArpProbe { ok: *ok },
         Op::Health(m, pf) => Event::GuestHealth(Box::new(health(&down_list(*m), *pf || *m < 200))),
         Op::Libvirt(s, e) => Event::Libvirt(LibvirtEvent {
-            state: [VmRunState::Running, VmRunState::Paused, VmRunState::ShutOff, VmRunState::Crashed, VmRunState::Unknown][*s as usize],
+            state: [
+                VmRunState::Running,
+                VmRunState::Paused,
+                VmRunState::ShutOff,
+                VmRunState::Crashed,
+                VmRunState::Unknown,
+            ][*s as usize],
             expected: *e,
             detail: String::new(),
         }),
         Op::Condition(c, a) => Event::Condition {
-            failure: [ObservedFailure::RuntimeStorage, ObservedFailure::CacheDir, ObservedFailure::Gui, ObservedFailure::CarrierLoss { iface: "wan0".into() }][*c as usize].clone(),
+            failure: [
+                ObservedFailure::RuntimeStorage,
+                ObservedFailure::CacheDir,
+                ObservedFailure::Gui,
+                ObservedFailure::CarrierLoss {
+                    iface: "wan0".into(),
+                },
+            ][*c as usize]
+                .clone(),
             active: *a,
         },
         Op::Enrolled(n) => {
@@ -136,7 +194,9 @@ fn event(op: &Op, cur_enrolled: &mut EnrolledSet) -> Option<Event> {
         }
         Op::Result(k, ok) => Event::Result(result(*k, *ok)),
         Op::OperatorRestart => Event::OperatorRestart,
-        Op::Profile => Event::FallbackProfileReady { profile_id: "p1".into() },
+        Op::Profile => Event::FallbackProfileReady {
+            profile_id: "p1".into(),
+        },
         Op::Tick => Event::Tick,
     })
 }
@@ -176,7 +236,16 @@ fn world_op() -> impl Strategy<Value = WorldOp> {
 }
 
 const FAIL_KEYS: [&str; 10] = [
-    "guard", "release", "host_forwarding", "update_alias", "kill_states", "links_up", "links_down", "verify_routing", "restart", "limiter",
+    "guard",
+    "release",
+    "host_forwarding",
+    "update_alias",
+    "kill_states",
+    "links_up",
+    "links_down",
+    "verify_routing",
+    "restart",
+    "limiter",
 ];
 
 proptest! {

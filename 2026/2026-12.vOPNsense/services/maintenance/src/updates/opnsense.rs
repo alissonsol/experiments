@@ -97,7 +97,9 @@ impl FirmwareStatus {
 
     /// True if the update contains downgrades.
     pub fn has_downgrades(&self) -> bool {
-        self.packages.iter().any(|p| p.action == PackageAction::Downgrade)
+        self.packages
+            .iter()
+            .any(|p| p.action == PackageAction::Downgrade)
     }
 }
 
@@ -118,26 +120,41 @@ fn flag(v: &Value, key: &str) -> bool {
     }
 }
 
-fn packages(v: &Value, key: &str, action: PackageAction, out: &mut Vec<FirmwarePackage>) -> MaintenanceResult<()> {
+fn packages(
+    v: &Value,
+    key: &str,
+    action: PackageAction,
+    out: &mut Vec<FirmwarePackage>,
+) -> MaintenanceResult<()> {
     let Some(list) = v.get(key) else {
         return Ok(());
     };
     let Value::Array(items) = list else {
-        return Err(MaintenanceError::parse("firmware status", format!("{key} is not an array")));
+        return Err(MaintenanceError::parse(
+            "firmware status",
+            format!("{key} is not an array"),
+        ));
     };
     for item in items {
-        let name = text(item, "name")
-            .ok_or_else(|| MaintenanceError::parse("firmware status", format!("{key} entry without name")))?;
+        let name = text(item, "name").ok_or_else(|| {
+            MaintenanceError::parse("firmware status", format!("{key} entry without name"))
+        })?;
         let (current, new) = match action {
             PackageAction::Upgrade | PackageAction::Downgrade => {
                 (text(item, "current_version"), text(item, "new_version"))
             }
-            PackageAction::New => (None, text(item, "version").or_else(|| text(item, "new_version"))),
+            PackageAction::New => (
+                None,
+                text(item, "version").or_else(|| text(item, "new_version")),
+            ),
             PackageAction::Reinstall => {
                 let v = text(item, "version").or_else(|| text(item, "current_version"));
                 (v.clone(), v)
             }
-            PackageAction::Remove => (text(item, "version").or_else(|| text(item, "current_version")), None),
+            PackageAction::Remove => (
+                text(item, "version").or_else(|| text(item, "current_version")),
+                None,
+            ),
         };
         out.push(FirmwarePackage {
             name,
@@ -151,9 +168,13 @@ fn packages(v: &Value, key: &str, action: PackageAction, out: &mut Vec<FirmwareP
 
 /// Parses the JSON body of `/api/core/firmware/status`.
 pub fn parse_firmware_status(json: &str) -> MaintenanceResult<FirmwareStatus> {
-    let v: Value = serde_json::from_str(json).map_err(|e| MaintenanceError::parse("firmware status", e))?;
+    let v: Value =
+        serde_json::from_str(json).map_err(|e| MaintenanceError::parse("firmware status", e))?;
     if !v.is_object() {
-        return Err(MaintenanceError::parse("firmware status", "not a JSON object"));
+        return Err(MaintenanceError::parse(
+            "firmware status",
+            "not a JSON object",
+        ));
     }
     let state = match text(&v, "status").as_deref() {
         Some("none") => FirmwareState::None,
@@ -170,15 +191,28 @@ pub fn parse_firmware_status(json: &str) -> MaintenanceResult<FirmwareStatus> {
     let mut pkgs = Vec::new();
     packages(&v, "upgrade_packages", PackageAction::Upgrade, &mut pkgs)?;
     packages(&v, "new_packages", PackageAction::New, &mut pkgs)?;
-    packages(&v, "reinstall_packages", PackageAction::Reinstall, &mut pkgs)?;
+    packages(
+        &v,
+        "reinstall_packages",
+        PackageAction::Reinstall,
+        &mut pkgs,
+    )?;
     packages(&v, "remove_packages", PackageAction::Remove, &mut pkgs)?;
-    packages(&v, "downgrade_packages", PackageAction::Downgrade, &mut pkgs)?;
+    packages(
+        &v,
+        "downgrade_packages",
+        PackageAction::Downgrade,
+        &mut pkgs,
+    )?;
     let product = v.get("product");
-    let product_version = text(&v, "product_version")
-        .or_else(|| product.and_then(|p| text(p, "product_version")));
+    let product_version =
+        text(&v, "product_version").or_else(|| product.and_then(|p| text(p, "product_version")));
     let product_latest = product.and_then(|p| text(p, "product_latest"));
     let repository_ok = text(&v, "connection").as_deref() != Some("error")
-        && !matches!(text(&v, "repository").as_deref(), Some("error" | "untrusted" | "revoked" | "incomplete"))
+        && !matches!(
+            text(&v, "repository").as_deref(),
+            Some("error" | "untrusted" | "revoked" | "incomplete")
+        )
         && state != FirmwareState::Error;
     Ok(FirmwareStatus {
         state,
@@ -226,7 +260,8 @@ pub const LOG_TAIL_LINES: usize = 20;
 /// also scanned for `***DONE***`/`***REBOOT***` markers, which older
 /// releases print before the status flips.
 pub fn parse_upgrade_status(json: &str) -> MaintenanceResult<UpgradeProgress> {
-    let v: Value = serde_json::from_str(json).map_err(|e| MaintenanceError::parse("upgrade status", e))?;
+    let v: Value =
+        serde_json::from_str(json).map_err(|e| MaintenanceError::parse("upgrade status", e))?;
     let log = text(&v, "log").unwrap_or_default();
     let mut state = match text(&v, "status").as_deref() {
         Some("running") => UpgradeProgressState::Running,
@@ -234,7 +269,10 @@ pub fn parse_upgrade_status(json: &str) -> MaintenanceResult<UpgradeProgress> {
         Some("reboot") => UpgradeProgressState::Reboot,
         Some("error") => UpgradeProgressState::Error,
         other => {
-            return Err(MaintenanceError::parse("upgrade status", format!("unknown status {other:?}")));
+            return Err(MaintenanceError::parse(
+                "upgrade status",
+                format!("unknown status {other:?}"),
+            ));
         }
     };
     if state == UpgradeProgressState::Running {
@@ -258,7 +296,8 @@ mod tests {
 
     #[test]
     fn parses_update_status() {
-        let s = parse_firmware_status(include_str!("../testdata/opnsense_firmware_status.json")).unwrap();
+        let s = parse_firmware_status(include_str!("../testdata/opnsense_firmware_status.json"))
+            .unwrap();
         assert_eq!(s.state, FirmwareState::Update);
         assert_eq!(s.product_version.as_deref(), Some("26.7.1"));
         assert_eq!(s.product_latest.as_deref(), Some("26.7.2"));
@@ -268,22 +307,40 @@ mod tests {
         assert_eq!(s.major_upgrade, None);
         assert_eq!(s.packages.len(), 9);
         let squid = s.package("squid").unwrap();
-        assert_eq!((squid.current.as_deref(), squid.new.as_deref()), (Some("7.1"), Some("7.1_1")));
-        assert_eq!(s.package("py311-legacy").unwrap().action, PackageAction::Remove);
-        assert_eq!(s.package("py311-cryptography-vectors").unwrap().new.as_deref(), Some("45.0.7"));
+        assert_eq!(
+            (squid.current.as_deref(), squid.new.as_deref()),
+            (Some("7.1"), Some("7.1_1"))
+        );
+        assert_eq!(
+            s.package("py311-legacy").unwrap().action,
+            PackageAction::Remove
+        );
+        assert_eq!(
+            s.package("py311-cryptography-vectors")
+                .unwrap()
+                .new
+                .as_deref(),
+            Some("45.0.7")
+        );
         assert!(!s.has_downgrades());
         assert_eq!(s.os_version.as_deref(), Some("FreeBSD 15.0-RELEASE-p2"));
     }
 
     #[test]
     fn parses_major_and_none() {
-        let s = parse_firmware_status(include_str!("../testdata/opnsense_firmware_status_major.json")).unwrap();
+        let s = parse_firmware_status(include_str!(
+            "../testdata/opnsense_firmware_status_major.json"
+        ))
+        .unwrap();
         assert_eq!(s.state, FirmwareState::Upgrade);
         assert_eq!(s.major_upgrade.as_deref(), Some("27.1"));
         assert!(s.major_needs_reboot);
         assert!(!s.needs_reboot);
         assert_eq!(s.target_version(), None);
-        let s = parse_firmware_status(include_str!("../testdata/opnsense_firmware_status_none.json")).unwrap();
+        let s = parse_firmware_status(include_str!(
+            "../testdata/opnsense_firmware_status_none.json"
+        ))
+        .unwrap();
         assert_eq!(s.state, FirmwareState::None);
         assert!(s.packages.is_empty());
     }
@@ -294,7 +351,9 @@ mod tests {
         assert!(parse_firmware_status("nope").is_err());
         assert!(parse_firmware_status(r#"{"status":"weird"}"#).is_err());
         assert!(parse_firmware_status(r#"{"status":"update","upgrade_packages":{}}"#).is_err());
-        assert!(parse_firmware_status(r#"{"status":"update","upgrade_packages":[{"x":1}]}"#).is_err());
+        assert!(
+            parse_firmware_status(r#"{"status":"update","upgrade_packages":[{"x":1}]}"#).is_err()
+        );
         let s = parse_firmware_status(
             r#"{"status":"error","connection":"error","needs_reboot":true,
                 "reinstall_packages":[{"name":"a","version":"1"}],
@@ -305,23 +364,41 @@ mod tests {
         assert!(s.needs_reboot);
         assert!(s.has_downgrades());
         assert_eq!(s.package("a").unwrap().current.as_deref(), Some("1"));
-        let s = parse_firmware_status(r#"{"status":"none","repository":"untrusted","needs_reboot":"x"}"#).unwrap();
+        let s = parse_firmware_status(
+            r#"{"status":"none","repository":"untrusted","needs_reboot":"x"}"#,
+        )
+        .unwrap();
         assert!(!s.repository_ok);
         assert!(!s.needs_reboot);
     }
 
     #[test]
     fn parses_upgrade_progress() {
-        let p = parse_upgrade_status(include_str!("../testdata/opnsense_upgradestatus.json")).unwrap();
+        let p =
+            parse_upgrade_status(include_str!("../testdata/opnsense_upgradestatus.json")).unwrap();
         assert_eq!(p.state, UpgradeProgressState::Running);
-        assert_eq!(p.log_tail.last().map(String::as_str), Some("[1/7] Upgrading curl from 8.17.0 to 8.17.0_1..."));
+        assert_eq!(
+            p.log_tail.last().map(String::as_str),
+            Some("[1/7] Upgrading curl from 8.17.0 to 8.17.0_1...")
+        );
         let p = parse_upgrade_status(r#"{"status":"running","log":"x\n***REBOOT***\n"}"#).unwrap();
         assert_eq!(p.state, UpgradeProgressState::Reboot);
         let p = parse_upgrade_status(r#"{"status":"running","log":"x\n***DONE***\n"}"#).unwrap();
         assert_eq!(p.state, UpgradeProgressState::Done);
-        assert_eq!(parse_upgrade_status(r#"{"status":"done"}"#).unwrap().state, UpgradeProgressState::Done);
-        assert_eq!(parse_upgrade_status(r#"{"status":"reboot"}"#).unwrap().state, UpgradeProgressState::Reboot);
-        assert_eq!(parse_upgrade_status(r#"{"status":"error"}"#).unwrap().state, UpgradeProgressState::Error);
+        assert_eq!(
+            parse_upgrade_status(r#"{"status":"done"}"#).unwrap().state,
+            UpgradeProgressState::Done
+        );
+        assert_eq!(
+            parse_upgrade_status(r#"{"status":"reboot"}"#)
+                .unwrap()
+                .state,
+            UpgradeProgressState::Reboot
+        );
+        assert_eq!(
+            parse_upgrade_status(r#"{"status":"error"}"#).unwrap().state,
+            UpgradeProgressState::Error
+        );
         assert!(parse_upgrade_status(r#"{"status":"?"}"#).is_err());
         assert!(parse_upgrade_status("{").is_err());
         let long: String = (0..50).map(|i| format!("line {i}\\n")).collect();

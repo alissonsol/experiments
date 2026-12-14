@@ -65,7 +65,11 @@ pub enum ProbeError {
 
 /// Validates a 128-bit nonce in 32 lowercase hex characters.
 pub fn validate_nonce(nonce: &str) -> Result<(), ProbeError> {
-    if nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         Ok(())
     } else {
         Err(ProbeError::InvalidNonce)
@@ -74,7 +78,11 @@ pub fn validate_nonce(nonce: &str) -> Result<(), ProbeError> {
 
 /// Normalizes a SHA-256 fingerprint to 64 lowercase hex characters.
 pub fn normalize_fp(fp: &str) -> Result<String, ProbeError> {
-    let hex: String = fp.chars().filter(|c| *c != ':').collect::<String>().to_ascii_lowercase();
+    let hex: String = fp
+        .chars()
+        .filter(|c| *c != ':')
+        .collect::<String>()
+        .to_ascii_lowercase();
     if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(hex)
     } else {
@@ -97,8 +105,15 @@ pub fn probe_mac(
     validate_nonce(arm_nonce)?;
     validate_nonce(client_nonce)?;
     let fp = normalize_fp(ca_fp)?;
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).map_err(|_| ProbeError::KeyTooShort)?;
-    for part in ["vopnsense-probe-v1", arm_nonce, &client_ip.to_string(), &fp, client_nonce] {
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).map_err(|_| ProbeError::KeyTooShort)?;
+    for part in [
+        "vopnsense-probe-v1",
+        arm_nonce,
+        &client_ip.to_string(),
+        &fp,
+        client_nonce,
+    ] {
         mac.update(&(part.len() as u32).to_be_bytes());
         mac.update(part.as_bytes());
     }
@@ -114,7 +129,11 @@ pub fn verification_code(mac: &[u8; 32]) -> String {
 
 /// Normalizes an operator-typed code (case, spaces and dash insensitive).
 pub fn normalize_code(code: &str) -> Result<String, ProbeError> {
-    let c: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_ascii_uppercase();
+    let c: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect::<String>()
+        .to_ascii_uppercase();
     if c.len() == 8 && c.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(format!("{}-{}", &c[..4], &c[4..]))
     } else {
@@ -124,9 +143,16 @@ pub fn normalize_code(code: &str) -> Result<String, ProbeError> {
 
 /// Constant-time comparison of an operator-typed code with the expected MAC.
 pub fn code_matches(mac: &[u8; 32], typed: &str) -> bool {
-    let Ok(norm) = normalize_code(typed) else { return false };
+    let Ok(norm) = normalize_code(typed) else {
+        return false;
+    };
     let expected = verification_code(mac);
-    expected.as_bytes().iter().zip(norm.as_bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    expected
+        .as_bytes()
+        .iter()
+        .zip(norm.as_bytes())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
         && expected.len() == norm.len()
 }
 
@@ -267,7 +293,8 @@ impl ArmState {
         for a in &mut self.arms {
             a.client_addrs.retain(|ip| !req.client_addrs.contains(ip));
         }
-        self.arms.retain(|a| !a.client_addrs.is_empty() && a.nonce != req.nonce);
+        self.arms
+            .retain(|a| !a.client_addrs.is_empty() && a.nonce != req.nonce);
         let mut addrs = req.client_addrs.clone();
         addrs.sort();
         addrs.dedup();
@@ -291,7 +318,11 @@ impl ArmState {
 
     /// Sorted, deduplicated entries for the `vop_probe_clients` table.
     pub fn table_entries(&self) -> Vec<IpAddr> {
-        let mut v: Vec<IpAddr> = self.arms.iter().flat_map(|a| a.client_addrs.iter().copied()).collect();
+        let mut v: Vec<IpAddr> = self
+            .arms
+            .iter()
+            .flat_map(|a| a.client_addrs.iter().copied())
+            .collect();
         v.sort();
         v.dedup();
         v
@@ -299,7 +330,9 @@ impl ArmState {
 
     /// The unexpired arm for a client address.
     pub fn active_for(&self, ip: IpAddr, now: UtcTimestamp) -> Option<&ArmEntry> {
-        self.arms.iter().find(|a| a.expires_at > now && a.client_addrs.contains(&ip))
+        self.arms
+            .iter()
+            .find(|a| a.expires_at > now && a.client_addrs.contains(&ip))
     }
 }
 
@@ -320,21 +353,52 @@ mod tests {
     #[test]
     fn mac_is_deterministic_and_bound_to_every_input() {
         let m = probe_mac(&KEY, ARM, ip(), FP, CLI).unwrap();
-        assert_eq!(m, probe_mac(&KEY, ARM, ip(), &FP.to_lowercase(), CLI).unwrap());
+        assert_eq!(
+            m,
+            probe_mac(&KEY, ARM, ip(), &FP.to_lowercase(), CLI).unwrap()
+        );
         assert_ne!(m, probe_mac(&[8u8; 32], ARM, ip(), FP, CLI).unwrap());
         assert_ne!(m, probe_mac(&KEY, CLI, ip(), FP, CLI).unwrap());
-        assert_ne!(m, probe_mac(&KEY, ARM, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21)), FP, CLI).unwrap());
-        assert_ne!(m, probe_mac(&KEY, ARM, ip(), &"00".repeat(32), CLI).unwrap());
+        assert_ne!(
+            m,
+            probe_mac(
+                &KEY,
+                ARM,
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21)),
+                FP,
+                CLI
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            m,
+            probe_mac(&KEY, ARM, ip(), &"00".repeat(32), CLI).unwrap()
+        );
         assert_ne!(m, probe_mac(&KEY, ARM, ip(), FP, ARM).unwrap());
     }
 
     #[test]
     fn invalid_inputs_are_rejected() {
-        assert_eq!(probe_mac(&[1u8; 8], ARM, ip(), FP, CLI), Err(ProbeError::KeyTooShort));
-        assert_eq!(probe_mac(&KEY, "xyz", ip(), FP, CLI), Err(ProbeError::InvalidNonce));
-        assert_eq!(probe_mac(&KEY, ARM, ip(), FP, &ARM.to_uppercase()), Err(ProbeError::InvalidNonce));
-        assert_eq!(probe_mac(&KEY, ARM, ip(), "abc", CLI), Err(ProbeError::InvalidFingerprint));
-        assert_eq!(normalize_fp(&"zz".repeat(32)), Err(ProbeError::InvalidFingerprint));
+        assert_eq!(
+            probe_mac(&[1u8; 8], ARM, ip(), FP, CLI),
+            Err(ProbeError::KeyTooShort)
+        );
+        assert_eq!(
+            probe_mac(&KEY, "xyz", ip(), FP, CLI),
+            Err(ProbeError::InvalidNonce)
+        );
+        assert_eq!(
+            probe_mac(&KEY, ARM, ip(), FP, &ARM.to_uppercase()),
+            Err(ProbeError::InvalidNonce)
+        );
+        assert_eq!(
+            probe_mac(&KEY, ARM, ip(), "abc", CLI),
+            Err(ProbeError::InvalidFingerprint)
+        );
+        assert_eq!(
+            normalize_fp(&"zz".repeat(32)),
+            Err(ProbeError::InvalidFingerprint)
+        );
     }
 
     #[test]
@@ -381,8 +445,15 @@ mod tests {
         });
         assert_eq!(IcapdEvent::parse_line(&v.to_line().unwrap()).unwrap(), v);
         assert!(IcapdEvent::parse_line("{\"event\":\"nope\"}").is_err());
-        let r = ProbeResponse { vop_probe: 1, nonce: CLI.into(), ca_fp: "a".into(), inspected: true, client: ip() };
-        let back: ProbeResponse = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        let r = ProbeResponse {
+            vop_probe: 1,
+            nonce: CLI.into(),
+            ca_fp: "a".into(),
+            inspected: true,
+            client: ip(),
+        };
+        let back: ProbeResponse =
+            serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
     }
 }
@@ -393,7 +464,12 @@ mod arm_tests {
     use crate::guest::ProbeArm;
 
     fn req(nonce: &str, addrs: &[&str], ttl: u32) -> ProbeArm {
-        ProbeArm { client_addrs: addrs.iter().map(|a| a.parse().expect("a")).collect(), nonce: nonce.into(), ttl_secs: ttl, ca_generation: Some(2) }
+        ProbeArm {
+            client_addrs: addrs.iter().map(|a| a.parse().expect("a")).collect(),
+            nonce: nonce.into(),
+            ttl_secs: ttl,
+            ca_generation: Some(2),
+        }
     }
 
     #[test]
@@ -401,7 +477,10 @@ mod arm_tests {
         let n1 = "0".repeat(32);
         let n2 = "1".repeat(32);
         let mut s = ArmState::default();
-        let e = s.arm(&req(&n1, &["192.168.1.20", "192.168.1.20", "fd00::20"], 60), UtcTimestamp(1_000));
+        let e = s.arm(
+            &req(&n1, &["192.168.1.20", "192.168.1.20", "fd00::20"], 60),
+            UtcTimestamp(1_000),
+        );
         assert_eq!(s.version, ARM_FILE_VERSION);
         assert_eq!(e.client_addrs.len(), 2);
         assert_eq!(e.expires_at, UtcTimestamp(61_000));
@@ -409,7 +488,11 @@ mod arm_tests {
         s.arm(&req(&n2, &["192.168.1.20"], 120), UtcTimestamp(2_000));
         assert_eq!(s.arms.len(), 2);
         let ip: IpAddr = "192.168.1.20".parse().expect("a");
-        assert_eq!(s.active_for(ip, UtcTimestamp(3_000)).map(|a| a.nonce.as_str()), Some(n2.as_str()));
+        assert_eq!(
+            s.active_for(ip, UtcTimestamp(3_000))
+                .map(|a| a.nonce.as_str()),
+            Some(n2.as_str())
+        );
         assert_eq!(s.table_entries().len(), 2);
         // Re-arming every address of an arm removes it; same nonce replaces.
         s.arm(&req(&n1, &["fd00::20"], 10), UtcTimestamp(3_000));
@@ -418,8 +501,12 @@ mod arm_tests {
         assert!(s.expire(UtcTimestamp(13_000)));
         assert_eq!(s.arms.len(), 1);
         assert!(s.active_for(ip, UtcTimestamp(200_000)).is_none());
-        assert!(s.active_for("10.0.0.1".parse().expect("a"), UtcTimestamp(3_000)).is_none());
-        let back: ArmState = serde_json::from_str(&serde_json::to_string(&s).expect("s")).expect("d");
+        assert!(
+            s.active_for("10.0.0.1".parse().expect("a"), UtcTimestamp(3_000))
+                .is_none()
+        );
+        let back: ArmState =
+            serde_json::from_str(&serde_json::to_string(&s).expect("s")).expect("d");
         assert_eq!(back, s);
     }
 
@@ -427,10 +514,16 @@ mod arm_tests {
     fn tolerant_file_parsing() {
         // The icapd reader accepts files without version, armed_at or
         // ca_generation.
-        let s: ArmState = serde_json::from_str(r#"{"arms":[{"nonce":"ab","client_addrs":["10.0.0.1"],"expires_at":5}]}"#).expect("d");
+        let s: ArmState = serde_json::from_str(
+            r#"{"arms":[{"nonce":"ab","client_addrs":["10.0.0.1"],"expires_at":5}]}"#,
+        )
+        .expect("d");
         assert_eq!(s.version, 0);
         assert_eq!(s.arms[0].armed_at, UtcTimestamp::default());
         assert_eq!(s.arms[0].ca_generation, None);
-        assert_eq!(serde_json::from_str::<ArmState>("{}").expect("d"), ArmState::default());
+        assert_eq!(
+            serde_json::from_str::<ArmState>("{}").expect("d"),
+            ArmState::default()
+        );
     }
 }

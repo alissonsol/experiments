@@ -59,7 +59,9 @@ impl RoleResolution {
     /// Current names when both roles are present.
     pub fn host_nics(&self) -> Option<HostNics> {
         match (&self.wan, &self.lan) {
-            (RoleState::Present { name: w }, RoleState::Present { name: l }) => HostNics::new(w.clone(), l.clone()).ok(),
+            (RoleState::Present { name: w }, RoleState::Present { name: l }) => {
+                HostNics::new(w.clone(), l.clone()).ok()
+            }
             _ => None,
         }
     }
@@ -133,8 +135,18 @@ pub fn validate_network(cfg: &DesiredConfig, inventory: &[NicInfo]) -> Vec<Valid
     let mut v = Vec::new();
     let roles = resolve_roles(cfg, inventory);
     for (path, role, state, other) in [
-        ("interfaces.wan", "WAN", &roles.wan, cfg.interfaces.wan.as_ref()),
-        ("interfaces.lan", "LAN", &roles.lan, cfg.interfaces.lan.as_ref()),
+        (
+            "interfaces.wan",
+            "WAN",
+            &roles.wan,
+            cfg.interfaces.wan.as_ref(),
+        ),
+        (
+            "interfaces.lan",
+            "LAN",
+            &roles.lan,
+            cfg.interfaces.lan.as_ref(),
+        ),
     ] {
         match state {
             RoleState::Unassigned => {}
@@ -185,14 +197,22 @@ pub fn validate_network(cfg: &DesiredConfig, inventory: &[NicInfo]) -> Vec<Valid
     // Management overlap with discovered host addresses (NET-009).
     for n in inventory {
         for a in &n.addresses {
-            let Ok(net) = a.parse::<IpNet>().or_else(|_| a.parse::<IpAddr>().map(IpNet::from)) else { continue };
+            let Ok(net) = a
+                .parse::<IpNet>()
+                .or_else(|_| a.parse::<IpAddr>().map(IpNet::from))
+            else {
+                continue;
+            };
             let mgmt = IpNet::V4(cfg.mgmt.v4.trunc());
             if nets_overlap(&net.trunc(), &mgmt) && n.identity.name != crate::model::MGMT_BRIDGE {
                 v.push(issue(
                     Error,
                     "mgmt.v4",
                     "NET-009",
-                    format!("the management subnet {mgmt} overlaps {a} on {}", n.identity.name),
+                    format!(
+                        "the management subnet {mgmt} overlaps {a} on {}",
+                        n.identity.name
+                    ),
                 ));
             }
         }
@@ -211,7 +231,12 @@ pub fn validate_network(cfg: &DesiredConfig, inventory: &[NicInfo]) -> Vec<Valid
     // Fail-open fallback disclosures (FAIL-004).
     if cfg.failure.policy == FailurePolicy::FailOpen {
         if cfg.dns.mode == DnsMode::Forward && cfg.dns.dot {
-            v.push(issue(Warning, "dns.dot", "FAIL-004", "the fail-open fallback forwards DNS without TLS"));
+            v.push(issue(
+                Warning,
+                "dns.dot",
+                "FAIL-004",
+                "the fail-open fallback forwards DNS without TLS",
+            ));
         }
         if cfg.dns.mode == DnsMode::Recursive
             && matches!(cfg.wan.mode4, WanMode::Static4 { .. })
@@ -235,7 +260,12 @@ mod tests {
 
     fn info(name: &str, pci: &str, mac: &str, kind: NicKind) -> NicInfo {
         NicInfo {
-            identity: NicIdentity { pci_path: pci.into(), perm_mac: mac.parse().expect("m"), name: name.into(), kind },
+            identity: NicIdentity {
+                pci_path: pci.into(),
+                perm_mac: mac.parse().expect("m"),
+                name: name.into(),
+                kind,
+            },
             driver: "igc".into(),
             carrier: Some(true),
             speed_mbps: Some(1000),
@@ -249,8 +279,18 @@ mod tests {
 
     fn inventory() -> Vec<NicInfo> {
         vec![
-            info("enp1s0", "0000:01:00.0", "00:11:22:33:44:01", NicKind::Ethernet),
-            info("enp2s0", "0000:02:00.0", "00:11:22:33:44:02", NicKind::Ethernet),
+            info(
+                "enp1s0",
+                "0000:01:00.0",
+                "00:11:22:33:44:01",
+                NicKind::Ethernet,
+            ),
+            info(
+                "enp2s0",
+                "0000:02:00.0",
+                "00:11:22:33:44:02",
+                NicKind::Ethernet,
+            ),
         ]
     }
 
@@ -258,7 +298,10 @@ mod tests {
     fn roles_present_and_missing() {
         let cfg = dual_stack();
         let r = resolve_roles(&cfg, &inventory());
-        assert_eq!(r.host_nics(), Some(HostNics::new("enp1s0", "enp2s0").expect("n")));
+        assert_eq!(
+            r.host_nics(),
+            Some(HostNics::new("enp1s0", "enp2s0").expect("n"))
+        );
         assert!(r.failed_capabilities().is_empty());
         assert!(validate_network(&cfg, &inventory()).is_empty());
         // Swapped card in the LAN slot, WAN moved slot: no substitution.
@@ -267,7 +310,14 @@ mod tests {
         inv[0].identity.pci_path = "0000:05:00.0".into();
         let r = resolve_roles(&cfg, &inv);
         assert_eq!(r.host_nics(), None);
-        assert_eq!(r.failed_capabilities(), vec![CapabilityId::Wan, CapabilityId::Routing4, CapabilityId::Routing6]);
+        assert_eq!(
+            r.failed_capabilities(),
+            vec![
+                CapabilityId::Wan,
+                CapabilityId::Routing4,
+                CapabilityId::Routing6
+            ]
+        );
         match &r.lan {
             RoleState::Missing { reason, .. } => assert!(reason.contains("different NIC")),
             other => panic!("{other:?}"),
@@ -277,7 +327,9 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let r = resolve_roles(&cfg, &[]);
-        assert!(matches!(&r.wan, RoleState::Missing { reason, .. } if reason.contains("not present")));
+        assert!(
+            matches!(&r.wan, RoleState::Missing { reason, .. } if reason.contains("not present"))
+        );
         let issues = validate_network(&cfg, &[]);
         assert_eq!(issues.iter().filter(|i| i.req == "NET-002").count(), 2);
         let mut c = cfg.clone();
@@ -296,15 +348,26 @@ mod tests {
         inv[1].identity.name = "vnet-x".into();
         inv[1].identity.kind = NicKind::Virtual;
         inv[1].role = Some("wan".into());
-        inv.push(info("enp9s0", "0000:09:00.0", "00:11:22:33:44:09", NicKind::Ethernet));
+        inv.push(info(
+            "enp9s0",
+            "0000:09:00.0",
+            "00:11:22:33:44:09",
+            NicKind::Ethernet,
+        ));
         inv[2].addresses = vec!["10.255.253.2".into(), "garbage".into()];
         let issues = validate_network(&cfg, &inv);
-        let msgs: Vec<String> = issues.iter().map(|i| format!("{} {}", i.path, i.message)).collect();
+        let msgs: Vec<String> = issues
+            .iter()
+            .map(|i| format!("{} {}", i.path, i.message))
+            .collect();
         assert!(msgs.iter().any(|m| m.contains("Wi-Fi")), "{msgs:#?}");
         assert!(msgs.iter().any(|m| m.contains("default route")));
         assert!(msgs.iter().any(|m| m.contains("not a physical Ethernet")));
         assert!(msgs.iter().any(|m| m.contains("reserved")));
-        assert!(msgs.iter().any(|m| m.contains("already assigned the wan role")));
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("already assigned the wan role"))
+        );
         assert!(msgs.iter().any(|m| m.contains("now named vnet-x")));
         assert!(msgs.iter().any(|m| m.starts_with("mgmt.v4")), "{msgs:#?}");
     }
@@ -312,15 +375,17 @@ mod tests {
     #[test]
     fn port_forward_and_fallback_checks() {
         let mut cfg = static_wan();
-        cfg.firewall.port_forwards.push(vop_domain::config::PortForward {
-            id: "v6".into(),
-            proto: vop_domain::network::Proto::Tcp,
-            wan_port: vop_domain::network::PortRange::single(80),
-            dst: "2001:db8:100:10::5".parse().expect("a"),
-            dst_port: 8080,
-            src_restrict: None,
-            descr: "x".into(),
-        });
+        cfg.firewall
+            .port_forwards
+            .push(vop_domain::config::PortForward {
+                id: "v6".into(),
+                proto: vop_domain::network::Proto::Tcp,
+                wan_port: vop_domain::network::PortRange::single(80),
+                dst: "2001:db8:100:10::5".parse().expect("a"),
+                dst_port: 8080,
+                src_restrict: None,
+                descr: "x".into(),
+            });
         cfg.dns.dot = true;
         let issues = validate_network(&cfg, &inventory());
         assert!(issues.iter().any(|i| i.req == "NET-005"));

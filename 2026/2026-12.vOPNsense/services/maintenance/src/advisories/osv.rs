@@ -10,7 +10,9 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use vop_domain::UtcTimestamp;
-use vop_domain::versions::{Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus};
+use vop_domain::versions::{
+    Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus,
+};
 
 use super::Finding;
 use super::cvss::base_score_v3;
@@ -24,7 +26,8 @@ pub const MAX_BATCH: usize = 1000;
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 const SOURCE: &str = "osv.dev";
 
-static OSV_ID_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$").ok());
+static OSV_ID_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$").ok());
 
 /// One package to query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +146,9 @@ impl OsvVuln {
             .iter()
             .filter(|s| s.kind == "CVSS_V3")
             .filter_map(|s| base_score_v3(&s.score).ok())
-            .fold(None, |acc: Option<f32>, s| Some(acc.map_or(s, |a| a.max(s))))
+            .fold(None, |acc: Option<f32>, s| {
+                Some(acc.map_or(s, |a| a.max(s)))
+            })
     }
 
     /// Vendor severity from `database_specific.severity`.
@@ -244,7 +249,10 @@ pub struct OsvClient {
 fn check_base_url(base: &str) -> MaintenanceResult<()> {
     let url = reqwest::Url::parse(base).map_err(|e| MaintenanceError::invalid("base_url", e))?;
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(MaintenanceError::invalid("base_url", "credentials are not allowed"));
+        return Err(MaintenanceError::invalid(
+            "base_url",
+            "credentials are not allowed",
+        ));
     }
     // `host_str` is normalized by the URL parser (lowercase, IPv6 in brackets).
     let host = url.host_str().unwrap_or_default();
@@ -252,7 +260,10 @@ fn check_base_url(base: &str) -> MaintenanceResult<()> {
     match url.scheme() {
         "https" if !host.is_empty() => Ok(()),
         "http" if loopback => Ok(()),
-        _ => Err(MaintenanceError::invalid("base_url", "must be https (or http on loopback for tests)")),
+        _ => Err(MaintenanceError::invalid(
+            "base_url",
+            "must be https (or http on loopback for tests)",
+        )),
     }
 }
 
@@ -302,10 +313,19 @@ impl OsvClient {
             if parsed.results.len() != chunk.len() {
                 return Err(MaintenanceError::parse(
                     "OSV querybatch response",
-                    format!("{} results for {} queries", parsed.results.len(), chunk.len()),
+                    format!(
+                        "{} results for {} queries",
+                        parsed.results.len(),
+                        chunk.len()
+                    ),
                 ));
             }
-            out.extend(parsed.results.into_iter().map(|r| r.vulns.into_iter().map(|v| v.id).collect()));
+            out.extend(
+                parsed
+                    .results
+                    .into_iter()
+                    .map(|r| r.vulns.into_iter().map(|v| v.id).collect()),
+            );
         }
         Ok(out)
     }
@@ -328,7 +348,11 @@ impl OsvClient {
     }
 
     /// Queries all packages and returns one finding per (package, vuln).
-    pub async fn assess(&self, pkgs: &[OsvPackage], now: UtcTimestamp) -> MaintenanceResult<Vec<Finding>> {
+    pub async fn assess(
+        &self,
+        pkgs: &[OsvPackage],
+        now: UtcTimestamp,
+    ) -> MaintenanceResult<Vec<Finding>> {
         let ids = self.query_batch(pkgs).await?;
         let mut cache: BTreeMap<String, OsvVuln> = BTreeMap::new();
         let mut out = Vec::new();
@@ -355,8 +379,16 @@ mod tests {
 
     fn pkgs() -> Vec<OsvPackage> {
         vec![
-            OsvPackage { ecosystem: "crates.io".into(), name: "hyper".into(), version: "1.13.1".into() },
-            OsvPackage { ecosystem: "npm".into(), name: "left-pad".into(), version: "1.3.0".into() },
+            OsvPackage {
+                ecosystem: "crates.io".into(),
+                name: "hyper".into(),
+                version: "1.13.1".into(),
+            },
+            OsvPackage {
+                ecosystem: "npm".into(),
+                name: "left-pad".into(),
+                version: "1.3.0".into(),
+            },
         ]
     }
 
@@ -370,19 +402,28 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/querybatch"))
             .and(body_json(&expected))
-            .respond_with(ResponseTemplate::new(200).set_body_string(include_str!("../testdata/osv_querybatch_response.json")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(include_str!("../testdata/osv_querybatch_response.json")),
+            )
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/v1/vulns/RUSTSEC-2026-0007"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(include_str!("../testdata/osv_vuln_rustsec.json")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(include_str!("../testdata/osv_vuln_rustsec.json")),
+            )
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/v1/vulns/GHSA-abcd-1234-wxyz"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(include_str!("../testdata/osv_vuln_ghsa.json")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(include_str!("../testdata/osv_vuln_ghsa.json")),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -395,7 +436,10 @@ mod tests {
         assert_eq!(r.cvss, Some(9.8));
         assert_eq!(r.remediation, RemediationStatus::UpdateAvailable);
         assert_eq!(r.affected_versions, ">= 1.0.0, < 1.13.2");
-        assert_eq!(super::super::severity_class(r), super::super::SeverityClass::Critical);
+        assert_eq!(
+            super::super::severity_class(r),
+            super::super::SeverityClass::Critical
+        );
         assert!(f[0].aliases.contains(&"CVE-2026-40001".to_owned()));
         let g = &f[1].advisory;
         assert_eq!(g.severity, AdvisorySeverity::Medium);
@@ -407,7 +451,9 @@ mod tests {
         let post = reqs.iter().find(|r| r.method.as_str() == "POST").unwrap();
         let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
         assert_eq!(body, expected);
-        assert!(post.headers.get("cookie").is_none() && post.headers.get("authorization").is_none());
+        assert!(
+            post.headers.get("cookie").is_none() && post.headers.get("authorization").is_none()
+        );
     }
 
     #[tokio::test]
@@ -428,7 +474,10 @@ mod tests {
         assert!(e.to_string().contains("1 results for 2 queries"), "{e}");
         let e = c.vuln("X-1").await.unwrap_err();
         assert!(matches!(e, MaintenanceError::Http { .. }));
-        assert!(matches!(c.vuln("../etc/passwd").await, Err(MaintenanceError::InvalidArgument { .. })));
+        assert!(matches!(
+            c.vuln("../etc/passwd").await,
+            Err(MaintenanceError::InvalidArgument { .. })
+        ));
         assert!(OsvClient::new("http://example.com").is_err());
         for bad in [
             "http://localhost.example.net",
@@ -440,7 +489,12 @@ mod tests {
         ] {
             assert!(OsvClient::new(bad).is_err(), "{bad}");
         }
-        for good in ["https://api.osv.dev", "http://localhost:8080", "http://[::1]:1", "http://127.0.0.1"] {
+        for good in [
+            "https://api.osv.dev",
+            "http://localhost:8080",
+            "http://[::1]:1",
+            "http://127.0.0.1",
+        ] {
             assert!(OsvClient::new(good).is_ok(), "{good}");
         }
         let unreachable = OsvClient::new("http://127.0.0.1:9").unwrap();
@@ -450,7 +504,8 @@ mod tests {
 
     #[test]
     fn vuln_helpers() {
-        let mut v: OsvVuln = serde_json::from_str(include_str!("../testdata/osv_vuln_rustsec.json")).unwrap();
+        let mut v: OsvVuln =
+            serde_json::from_str(include_str!("../testdata/osv_vuln_rustsec.json")).unwrap();
         assert_eq!(v.vendor_severity(), AdvisorySeverity::Unknown);
         v.database_specific = Some(serde_json::json!({"severity": "critical"}));
         assert_eq!(v.vendor_severity(), AdvisorySeverity::Critical);
@@ -458,9 +513,15 @@ mod tests {
         assert_eq!(v.vendor_severity(), AdvisorySeverity::High);
         v.database_specific = Some(serde_json::json!({"severity": "LOW"}));
         assert_eq!(v.vendor_severity(), AdvisorySeverity::Low);
-        v.affected[0].ranges[0].events.push(OsvEvent { last_affected: Some("0.9".into()), ..Default::default() });
+        v.affected[0].ranges[0].events.push(OsvEvent {
+            last_affected: Some("0.9".into()),
+            ..Default::default()
+        });
         assert!(v.affected_text().ends_with("<= 0.9"));
-        v.severity.push(OsvSeverity { kind: "CVSS_V3".into(), score: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H".into() });
+        v.severity.push(OsvSeverity {
+            kind: "CVSS_V3".into(),
+            score: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H".into(),
+        });
         assert_eq!(v.cvss(), Some(10.0));
     }
 }

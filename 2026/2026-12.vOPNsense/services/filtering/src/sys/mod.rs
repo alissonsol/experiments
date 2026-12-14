@@ -51,7 +51,10 @@ impl FsInventoryStore {
     }
 
     fn io(path: &Path, source: std::io::Error) -> StoreError {
-        StoreError::Io { path: path.to_owned(), source }
+        StoreError::Io {
+            path: path.to_owned(),
+            source,
+        }
     }
 }
 
@@ -62,7 +65,8 @@ impl InventoryStore for FsInventoryStore {
         let tmp = self.dir.join(format!(".{name}.tmp"));
         let text = inv.to_json()?;
         let mut f = std::fs::File::create(&tmp).map_err(|e| Self::io(&tmp, e))?;
-        f.write_all(text.as_bytes()).map_err(|e| Self::io(&tmp, e))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| Self::io(&tmp, e))?;
         f.sync_all().map_err(|e| Self::io(&tmp, e))?;
         drop(f);
         std::fs::rename(&tmp, &path).map_err(|e| Self::io(&path, e))?;
@@ -124,7 +128,10 @@ mod tests {
     fn check(store: &dyn InventoryStore) {
         assert!(store.load_latest().expect("empty").is_none());
         let a = Inventory::build(vec![inv_rule(RuleOrigin::EtOpen, 1, 1, "a", None)], ts());
-        let b = Inventory::build(vec![inv_rule(RuleOrigin::EtOpen, 1, 2, "a", None)], UtcTimestamp(ts().0 + 60_000));
+        let b = Inventory::build(
+            vec![inv_rule(RuleOrigin::EtOpen, 1, 2, "a", None)],
+            UtcTimestamp(ts().0 + 60_000),
+        );
         assert_eq!(store.save(&b).expect("save"), b.file_name());
         store.save(&a).expect("save");
         assert_eq!(store.load_latest().expect("load"), Some(b));
@@ -135,6 +142,11 @@ mod tests {
         check(&MemoryInventoryStore::default());
         let dir = tempfile::tempdir().expect("tmp");
         check(&FsInventoryStore::new(dir.path()));
-        assert!(FsInventoryStore::new(dir.path().join("missing")).load_latest().expect("none").is_none());
+        assert!(
+            FsInventoryStore::new(dir.path().join("missing"))
+                .load_latest()
+                .expect("none")
+                .is_none()
+        );
     }
 }

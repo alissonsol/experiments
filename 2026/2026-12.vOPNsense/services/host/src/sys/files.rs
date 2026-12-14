@@ -26,7 +26,10 @@ impl RootFileSource {
     fn resolve(&self, path: &str) -> io::Result<PathBuf> {
         let p = Path::new(path);
         if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path rejected: {path:?}")));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path rejected: {path:?}"),
+            ));
         }
         Ok(self.root.join(p.strip_prefix("/").unwrap_or(p)))
     }
@@ -42,7 +45,8 @@ impl FileSource for RootFileSource {
     }
 
     fn exists(&self, path: &str) -> bool {
-        self.resolve(path).is_ok_and(|p| std::fs::symlink_metadata(p).is_ok())
+        self.resolve(path)
+            .is_ok_and(|p| std::fs::symlink_metadata(p).is_ok())
     }
 
     fn read_dir(&self, path: &str) -> io::Result<Vec<String>> {
@@ -68,12 +72,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("proc/sys/kernel")).unwrap();
         std::fs::write(dir.path().join("proc/sys/kernel/arch"), "x86_64\n").unwrap();
-        std::os::unix::fs::symlink("../../devices/virtual/net/lo", dir.path().join("proc/lnk")).unwrap();
+        std::os::unix::fs::symlink("../../devices/virtual/net/lo", dir.path().join("proc/lnk"))
+            .unwrap();
         let f = RootFileSource::new(dir.path());
-        assert_eq!(f.read_to_string("/proc/sys/kernel/arch").unwrap(), "x86_64\n");
+        assert_eq!(
+            f.read_to_string("/proc/sys/kernel/arch").unwrap(),
+            "x86_64\n"
+        );
         assert!(f.exists("/proc/lnk") && !f.exists("/nope"));
         assert_eq!(f.read_dir("/proc").unwrap(), vec!["lnk", "sys"]);
-        assert_eq!(f.read_link("/proc/lnk").unwrap(), "../../devices/virtual/net/lo");
+        assert_eq!(
+            f.read_link("/proc/lnk").unwrap(),
+            "../../devices/virtual/net/lo"
+        );
         assert!(f.read_bytes("/proc/../etc/shadow").is_err());
         assert!(f.read_bytes("relative").is_err());
         assert!(!f.exists("/proc/../x"));

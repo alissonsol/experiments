@@ -9,8 +9,8 @@ use common::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use vop_contracts::privileged::{
-    AptMode, ForeignVmKind, HostTopologySpec, PrivErrorCode, PrivOp, PrivOutcome, PrivOutput, REQUIRED_FALLBACK_CHECKS,
-    ServiceAction,
+    AptMode, ForeignVmKind, HostTopologySpec, PrivErrorCode, PrivOp, PrivOutcome, PrivOutput,
+    REQUIRED_FALLBACK_CHECKS, ServiceAction,
 };
 use vop_domain::network::{NicIdentity, NicKind};
 use vopnsense_privileged::CommandOutput;
@@ -32,7 +32,11 @@ fn topo() -> HostTopologySpec {
 #[tokio::test]
 async fn create_runtime_root_new_existing_and_refused() {
     let h = Harness::new();
-    let r = h.approved(PrivOp::CreateRuntimeRoot { path: "/srv/newroot".into() }).await;
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/srv/newroot".into(),
+        })
+        .await;
     assert!(ok_message(&r).contains("created"));
     let p = h.p("srv/newroot");
     assert_eq!(
@@ -46,30 +50,54 @@ async fn create_runtime_root_new_existing_and_refused() {
     // existing empty directory: adopted without mkdir
     h.exec.clear_calls();
     fs::create_dir_all(h.root().join("srv/empty")).expect("mkdir");
-    let r = h.approved(PrivOp::CreateRuntimeRoot { path: "/srv/empty".into() }).await;
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/srv/empty".into(),
+        })
+        .await;
     assert!(ok_message(&r).contains("adopted"));
     assert_eq!(h.argvs().len(), 2);
     // non-empty without marker: refused, nothing run
     h.exec.clear_calls();
     fs::create_dir_all(h.root().join("srv/full")).expect("mkdir");
     fs::write(h.root().join("srv/full/data"), "x").expect("w");
-    let r = h.approved(PrivOp::CreateRuntimeRoot { path: "/srv/full".into() }).await;
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/srv/full".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
     assert!(h.argvs().is_empty());
     // with the marker it is accepted
     fs::write(h.root().join("srv/full/.vopnsense-root"), "{}").expect("w");
-    let r = h.approved(PrivOp::CreateRuntimeRoot { path: "/srv/full".into() }).await;
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/srv/full".into(),
+        })
+        .await;
     assert!(ok_message(&r).contains("adopted"));
     // symlink and file are refused
     std::os::unix::fs::symlink(h.root().join("srv/full"), h.root().join("srv/link")).expect("ln");
-    let r = h.approved(PrivOp::CreateRuntimeRoot { path: "/srv/link".into() }).await;
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/srv/link".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
     fs::write(h.root().join("srv/file"), "x").expect("w");
-    let r = h.approved(PrivOp::CreateRuntimeRoot { path: "/srv/file".into() }).await;
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/srv/file".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
     // mkdir failure is reported
     h.exec.on(&[MKDIR], CommandOutput::fail(1, "read-only"));
-    let r = h.approved(PrivOp::CreateRuntimeRoot { path: "/srv/other".into() }).await;
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/srv/other".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     assert!(err_message(&r).contains("read-only"));
 }
@@ -78,7 +106,12 @@ async fn create_runtime_root_new_existing_and_refused() {
 async fn install_packages_exact_argv() {
     let h = Harness::new();
     let r = h
-        .approved_id("req-1", PrivOp::InstallPackages { names: vec!["qemu-utils".into(), "ovmf".into()] })
+        .approved_id(
+            "req-1",
+            PrivOp::InstallPackages {
+                names: vec!["qemu-utils".into(), "ovmf".into()],
+            },
+        )
         .await;
     assert!(ok_message(&r).contains("qemu-utils ovmf"));
     let head = [
@@ -91,7 +124,10 @@ async fn install_packages_exact_argv() {
         "--",
         APT_GET,
     ];
-    let mut update = vec![SYSTEMD_RUN.to_owned(), "--unit=vopnsense-apt-req-1-update".into()];
+    let mut update = vec![
+        SYSTEMD_RUN.to_owned(),
+        "--unit=vopnsense-apt-req-1-update".into(),
+    ];
     update.extend(v(&head[1..]));
     update.extend(v(&["-q", "update"]));
     let mut install = vec![SYSTEMD_RUN.to_owned(), "--unit=vopnsense-apt-req-1".into()];
@@ -110,8 +146,18 @@ async fn install_packages_exact_argv() {
     assert_eq!(h.argvs(), vec![update, install]);
     // a failed update is only a warning
     h.exec.clear_calls();
-    h.exec.once(&[SYSTEMD_RUN, "--unit=vopnsense-apt-req-2-update"], CommandOutput::fail(100, "offline"));
-    let r = h.approved_id("req-2", PrivOp::InstallPackages { names: vec!["zstd".into()] }).await;
+    h.exec.once(
+        &[SYSTEMD_RUN, "--unit=vopnsense-apt-req-2-update"],
+        CommandOutput::fail(100, "offline"),
+    );
+    let r = h
+        .approved_id(
+            "req-2",
+            PrivOp::InstallPackages {
+                names: vec!["zstd".into()],
+            },
+        )
+        .await;
     assert!(ok_message(&r).contains("warnings"));
 }
 
@@ -119,35 +165,69 @@ async fn install_packages_exact_argv() {
 async fn package_allowlist_and_upgradable() {
     let h = Harness::new();
     // not a prerequisite and not upgradable
-    let r = h.approved(PrivOp::InstallPackages { names: vec!["netcat-openbsd".into()] }).await;
+    let r = h
+        .approved(PrivOp::InstallPackages {
+            names: vec!["netcat-openbsd".into()],
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
     assert_eq!(h.argvs(), vec![v(&[APT, "list", "--upgradable"])]);
-    assert!(h.exec.calls()[0].env.contains(&("LC_ALL".to_owned(), "C".to_owned())));
+    assert!(
+        h.exec.calls()[0]
+            .env
+            .contains(&("LC_ALL".to_owned(), "C".to_owned()))
+    );
     // invalid names never reach apt
     h.exec.clear_calls();
-    let r = h.approved(PrivOp::InstallPackages { names: vec!["-oAPT::Update=x".into()] }).await;
+    let r = h
+        .approved(PrivOp::InstallPackages {
+            names: vec!["-oAPT::Update=x".into()],
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
-    let r = h.approved(PrivOp::InstallPackages { names: vec!["qemu-utils; rm -rf /".into()] }).await;
+    let r = h
+        .approved(PrivOp::InstallPackages {
+            names: vec!["qemu-utils; rm -rf /".into()],
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
     assert!(h.argvs().is_empty());
     // upgradable packages are allowed
     h.exec.on(
         &[APT, "list"],
-        CommandOutput::ok("Listing... Done\nnetcat-openbsd/resolute-updates 1.2 amd64 [upgradable from: 1.1]\n"),
+        CommandOutput::ok(
+            "Listing... Done\nnetcat-openbsd/resolute-updates 1.2 amd64 [upgradable from: 1.1]\n",
+        ),
     );
-    let r = h.approved(PrivOp::InstallPackages { names: vec!["netcat-openbsd".into()] }).await;
+    let r = h
+        .approved(PrivOp::InstallPackages {
+            names: vec!["netcat-openbsd".into()],
+        })
+        .await;
     assert!(ok_message(&r).contains("netcat-openbsd"));
     // apt list failing means nothing extra is allowed
     let h2 = Harness::new();
     h2.exec.on(&[APT, "list"], CommandOutput::fail(1, "lock"));
-    let r = h2.approved(PrivOp::InstallPackages { names: vec!["netcat-openbsd".into()] }).await;
+    let r = h2
+        .approved(PrivOp::InstallPackages {
+            names: vec!["netcat-openbsd".into()],
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
 }
 
 #[tokio::test]
 async fn apt_upgrade_exact_argv_and_no_release_upgrade() {
     let h = Harness::new();
-    let r = h.approved_id("u1", PrivOp::AptUpgrade { mode: AptMode::Full, phased: true }).await;
+    let r = h
+        .approved_id(
+            "u1",
+            PrivOp::AptUpgrade {
+                mode: AptMode::Full,
+                phased: true,
+            },
+        )
+        .await;
     assert!(ok_message(&r).contains("dist-upgrade completed (phased updates included)"));
     let argvs = h.argvs();
     assert_eq!(argvs.len(), 2);
@@ -175,16 +255,40 @@ async fn apt_upgrade_exact_argv_and_no_release_upgrade() {
         ])
     );
     h.exec.clear_calls();
-    let r = h.approved_id("u2", PrivOp::AptUpgrade { mode: AptMode::Safe, phased: false }).await;
+    let r = h
+        .approved_id(
+            "u2",
+            PrivOp::AptUpgrade {
+                mode: AptMode::Safe,
+                phased: false,
+            },
+        )
+        .await;
     assert!(ok_message(&r).contains("excluded"));
     let last = h.argvs().pop().expect("argv");
     assert!(last.contains(&"APT::Get::Always-Include-Phased-Updates=false".to_owned()));
     assert_eq!(last.last().map(String::as_str), Some("upgrade"));
-    assert!(h.argvs().iter().flatten().all(|a| !a.contains("release-upgrade")));
+    assert!(
+        h.argvs()
+            .iter()
+            .flatten()
+            .all(|a| !a.contains("release-upgrade"))
+    );
     // update failure aborts the upgrade
     h.exec.clear_calls();
-    h.exec.on(&[SYSTEMD_RUN, "--unit=vopnsense-apt-u3-update"], CommandOutput::fail(100, "x"));
-    let r = h.approved_id("u3", PrivOp::AptUpgrade { mode: AptMode::Safe, phased: false }).await;
+    h.exec.on(
+        &[SYSTEMD_RUN, "--unit=vopnsense-apt-u3-update"],
+        CommandOutput::fail(100, "x"),
+    );
+    let r = h
+        .approved_id(
+            "u3",
+            PrivOp::AptUpgrade {
+                mode: AptMode::Safe,
+                phased: false,
+            },
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     assert_eq!(h.argvs().len(), 1);
 }
@@ -195,31 +299,55 @@ async fn capture_apply_restore_cycle() {
     let netplan = h.root().join("etc/netplan");
     fs::create_dir_all(netplan.join("sub")).expect("mkdir");
     fs::write(netplan.join("01-wifi.yaml"), "password: wifi-secret\n").expect("w");
-    fs::set_permissions(netplan.join("01-wifi.yaml"), fs::Permissions::from_mode(0o600)).expect("chmod");
+    fs::set_permissions(
+        netplan.join("01-wifi.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("chmod");
     fs::write(netplan.join("sub/x.yaml"), "x").expect("w");
     std::os::unix::fs::symlink("01-wifi.yaml", netplan.join("link.yaml")).expect("ln");
-    h.exec.on(&[IP, "-j", "addr"], CommandOutput::ok("[{\"ifname\":\"lo\"}]"));
-    h.exec.on(&[NFT], CommandOutput::fail(1, "nft missing table"));
-    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"], CommandOutput::ok("0\n"));
+    h.exec.on(
+        &[IP, "-j", "addr"],
+        CommandOutput::ok("[{\"ifname\":\"lo\"}]"),
+    );
+    h.exec
+        .on(&[NFT], CommandOutput::fail(1, "nft missing table"));
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"],
+        CommandOutput::ok("0\n"),
+    );
 
     let r = h.unapproved(PrivOp::CaptureHostNetwork).await;
     let (id, path) = match &r.outcome {
-        PrivOutcome::Ok { output: PrivOutput::Captured { capture_id, path } } => (capture_id.clone(), path.clone()),
+        PrivOutcome::Ok {
+            output: PrivOutput::Captured { capture_id, path },
+        } => (capture_id.clone(), path.clone()),
         o => panic!("unexpected {o:?}"),
     };
     assert_eq!(id, "20261213T102500123Z");
     assert!(path.starts_with(h.runtime_root().join("host-capture")));
-    assert_eq!(fs::metadata(&path).expect("m").permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(&path).expect("m").permissions().mode() & 0o777,
+        0o700
+    );
     assert_eq!(
         fs::read_to_string(path.join("ip-addr.json")).expect("addr"),
         "[{\"ifname\":\"lo\"}]"
     );
     let manifest: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(path.join("manifest.json")).expect("manifest")).expect("json");
+        serde_json::from_str(&fs::read_to_string(path.join("manifest.json")).expect("manifest"))
+            .expect("json");
     assert_eq!(manifest["sysctls"]["net.ipv4.ip_forward"], "0");
-    assert!(manifest["commands"][4]["error"].as_str().is_some_and(|e| e.contains("nft missing table")));
+    assert!(
+        manifest["commands"][4]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("nft missing table"))
+    );
     let copied = path.join("files/0/01-wifi.yaml");
-    assert_eq!(fs::metadata(&copied).expect("m").permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&copied).expect("m").permissions().mode() & 0o777,
+        0o600
+    );
     let mut expected = vec![
         v(&[IP, "-j", "addr", "show"]),
         v(&[IP, "-j", "link", "show"]),
@@ -240,7 +368,9 @@ async fn capture_apply_restore_cycle() {
     assert_eq!(h.argvs(), expected);
     // a second capture in the same millisecond gets a distinct id
     let r2 = h.unapproved(PrivOp::CaptureHostNetwork).await;
-    assert!(matches!(&r2.outcome, PrivOutcome::Ok { output: PrivOutput::Captured { capture_id, .. } } if capture_id == "20261213T102500123Z-1"));
+    assert!(
+        matches!(&r2.outcome, PrivOutcome::Ok { output: PrivOutput::Captured { capture_id, .. } } if capture_id == "20261213T102500123Z-1")
+    );
 
     // apply the topology
     h.script_ports("enp1s0", "enp2s0");
@@ -267,7 +397,11 @@ async fn capture_apply_restore_cycle() {
     assert!(nd.join("00-vopnsense-port-enp1s0.network").exists());
     assert!(nd.join("90-vopnsense-fallback-x.network").exists());
     assert!(nd.join("90-vopnsense-br-lan.netdev").exists());
-    let nm = fs::read_to_string(h.root().join("etc/NetworkManager/conf.d/90-vopnsense-unmanaged.conf")).expect("nm");
+    let nm = fs::read_to_string(
+        h.root()
+            .join("etc/NetworkManager/conf.d/90-vopnsense-unmanaged.conf"),
+    )
+    .expect("nm");
     assert!(nm.contains("interface-name:enp1s0;interface-name:enp2s0"));
     // idempotent: unchanged and enslaved → only the read-only check runs
     h.exec.clear_calls();
@@ -275,28 +409,56 @@ async fn capture_apply_restore_cycle() {
     assert_eq!(ok_message(&r), "host topology unchanged");
     assert_eq!(
         h.argvs(),
-        vec![v(&[IP, "-j", "link", "show", "dev", "enp1s0"]), v(&[IP, "-j", "link", "show", "dev", "enp2s0"])]
+        vec![
+            v(&[IP, "-j", "link", "show", "dev", "enp1s0"]),
+            v(&[IP, "-j", "link", "show", "dev", "enp2s0"])
+        ]
     );
     // a fallback drop-in left behind is removed by the restore
     fs::create_dir_all(nd.join("90-vopnsense-br-wan.network.d")).expect("mkdir");
-    fs::write(nd.join("90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf"), "[Network]\nDHCP=yes\n").expect("w");
+    fs::write(
+        nd.join("90-vopnsense-br-wan.network.d/50-vopnsense-fallback.conf"),
+        "[Network]\nDHCP=yes\n",
+    )
+    .expect("w");
 
     // modify captured config and restore
     fs::write(netplan.join("01-wifi.yaml"), "changed").expect("w");
     fs::write(netplan.join("99-new.yaml"), "added later").expect("w");
     fs::remove_file(netplan.join("link.yaml")).expect("rm");
     h.exec.clear_calls();
-    let r = h.approved(PrivOp::RestoreHostNetwork { capture_id: id.clone() }).await;
+    let r = h
+        .approved(PrivOp::RestoreHostNetwork {
+            capture_id: id.clone(),
+        })
+        .await;
     let msg = ok_message(&r);
     assert!(msg.contains("restored from 20261213T102500123Z"), "{msg}");
     assert!(msg.contains("99-new.yaml was added after the capture"));
-    assert_eq!(fs::read_to_string(netplan.join("01-wifi.yaml")).expect("r"), "password: wifi-secret\n");
-    assert_eq!(fs::metadata(netplan.join("01-wifi.yaml")).expect("m").permissions().mode() & 0o777, 0o600);
-    assert_eq!(fs::read_link(netplan.join("link.yaml")).expect("link"), std::path::PathBuf::from("01-wifi.yaml"));
+    assert_eq!(
+        fs::read_to_string(netplan.join("01-wifi.yaml")).expect("r"),
+        "password: wifi-secret\n"
+    );
+    assert_eq!(
+        fs::metadata(netplan.join("01-wifi.yaml"))
+            .expect("m")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_link(netplan.join("link.yaml")).expect("link"),
+        std::path::PathBuf::from("01-wifi.yaml")
+    );
     assert!(!nd.join("90-vopnsense-br-lan.netdev").exists());
     assert!(!nd.join("00-vopnsense-port-enp1s0.network").exists());
     assert!(!nd.join("90-vopnsense-br-wan.network.d").exists());
-    assert!(!h.root().join("etc/NetworkManager/conf.d/90-vopnsense-unmanaged.conf").exists());
+    assert!(
+        !h.root()
+            .join("etc/NetworkManager/conf.d/90-vopnsense-unmanaged.conf")
+            .exists()
+    );
     assert_eq!(
         h.argvs(),
         vec![
@@ -315,32 +477,56 @@ async fn capture_apply_restore_cycle() {
 async fn restore_rejects_bad_ids_and_tampered_manifests() {
     let h = Harness::new();
     for bad in ["../etc", "a/b", ""] {
-        let r = h.approved(PrivOp::RestoreHostNetwork { capture_id: bad.into() }).await;
+        let r = h
+            .approved(PrivOp::RestoreHostNetwork {
+                capture_id: bad.into(),
+            })
+            .await;
         assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument, "{bad}");
     }
-    let r = h.approved(PrivOp::RestoreHostNetwork { capture_id: "missing".into() }).await;
+    let r = h
+        .approved(PrivOp::RestoreHostNetwork {
+            capture_id: "missing".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     // a capture whose manifest points outside the capture sources
     let r = h.unapproved(PrivOp::CaptureHostNetwork).await;
-    let PrivOutcome::Ok { output: PrivOutput::Captured { capture_id, path } } = r.outcome else {
+    let PrivOutcome::Ok {
+        output: PrivOutput::Captured { capture_id, path },
+    } = r.outcome
+    else {
         panic!("capture failed")
     };
     let mp = path.join("manifest.json");
-    let mut m: serde_json::Value = serde_json::from_str(&fs::read_to_string(&mp).expect("r")).expect("json");
+    let mut m: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&mp).expect("r")).expect("json");
     m["sources"][0]["path"] = serde_json::Value::String("/etc/cron.d".into());
     fs::write(&mp, serde_json::to_string(&m).expect("s")).expect("w");
-    let r = h.approved(PrivOp::RestoreHostNetwork { capture_id: capture_id.clone() }).await;
+    let r = h
+        .approved(PrivOp::RestoreHostNetwork {
+            capture_id: capture_id.clone(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
     // traversal inside the manifest
     m["sources"][0]["path"] = serde_json::Value::String(h.p("etc/netplan"));
     m["sources"][0]["files"] = serde_json::json!([{"rel": "../../shadow", "mode": 420}]);
     fs::write(&mp, serde_json::to_string(&m).expect("s")).expect("w");
-    let r = h.approved(PrivOp::RestoreHostNetwork { capture_id: capture_id.clone() }).await;
+    let r = h
+        .approved(PrivOp::RestoreHostNetwork {
+            capture_id: capture_id.clone(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
     // id mismatch
     m["capture_id"] = serde_json::Value::String("other".into());
     fs::write(&mp, serde_json::to_string(&m).expect("s")).expect("w");
-    let r = h.approved(PrivOp::RestoreHostNetwork { capture_id: capture_id.clone() }).await;
+    let r = h
+        .approved(PrivOp::RestoreHostNetwork {
+            capture_id: capture_id.clone(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
     // a group-writable capture directory is not trusted
     fs::set_permissions(&path, fs::Permissions::from_mode(0o770)).expect("chmod");
@@ -361,11 +547,17 @@ async fn capture_without_runtime_root_fails() {
 async fn topology_command_failure_and_missing_nm() {
     let h = Harness::new();
     h.script_ports("enp1s0", "enp2s0");
-    h.exec.on_error(&[NMCLI], vopnsense_privileged::ExecError::NotFound(NMCLI.into()));
+    h.exec.on_error(
+        &[NMCLI],
+        vopnsense_privileged::ExecError::NotFound(NMCLI.into()),
+    );
     let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
     assert_eq!(ok_message(&r), "host topology applied");
     let h = Harness::new();
-    h.exec.on(&[NETWORKCTL, "reload"], CommandOutput::fail(1, "networkd down"));
+    h.exec.on(
+        &[NETWORKCTL, "reload"],
+        CommandOutput::fail(1, "networkd down"),
+    );
     let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     let mut bad = topo();
@@ -374,40 +566,63 @@ async fn topology_command_failure_and_missing_nm() {
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
 }
 
-const BRIDGE_RULESET: &str =
-    "table bridge vopnsense_bridge {\n chain forward { type filter hook forward priority 0; policy drop; }\n}\n";
+const BRIDGE_RULESET: &str = "table bridge vopnsense_bridge {\n chain forward { type filter hook forward priority 0; policy drop; }\n}\n";
 
 #[tokio::test]
 async fn nft_apply_check_then_apply_and_persist() {
     let h = Harness::new();
-    let op = PrivOp::NftApply { table: "vopnsense_bridge".into(), ruleset: BRIDGE_RULESET.into() };
+    let op = PrivOp::NftApply {
+        table: "vopnsense_bridge".into(),
+        ruleset: BRIDGE_RULESET.into(),
+    };
     let r = h.unapproved(op.clone()).await;
     assert_eq!(err_code(&r), PrivErrorCode::ApprovalInvalid);
     assert!(h.argvs().is_empty());
     let r = h.approved(op).await;
     assert_eq!(ok_message(&r), "nftables table vopnsense_bridge applied");
     let scratch = h.p("var/lib/vopnsense/privileged/privileged-scratch/vopnsense_bridge.nft");
-    assert_eq!(h.argvs(), vec![v(&[NFT, "-c", "-f", &scratch]), v(&[NFT, "-f", &scratch])]);
+    assert_eq!(
+        h.argvs(),
+        vec![v(&[NFT, "-c", "-f", &scratch]), v(&[NFT, "-f", &scratch])]
+    );
     assert!(!std::path::Path::new(&scratch).exists());
     let persisted = h.root().join("etc/nftables.d/vopnsense_bridge.nft");
-    assert_eq!(fs::read_to_string(&persisted).expect("persisted"), BRIDGE_RULESET);
-    assert_eq!(fs::metadata(&persisted).expect("m").permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::read_to_string(&persisted).expect("persisted"),
+        BRIDGE_RULESET
+    );
+    assert_eq!(
+        fs::metadata(&persisted).expect("m").permissions().mode() & 0o777,
+        0o600
+    );
 
     // only vopnsense_* tables; foreign tables inside the script are refused
     for (table, ruleset) in [
         ("filter", "table inet filter { }"),
         ("vopnsense_x", "table inet filter { }"),
         ("vopnsense_x", "flush ruleset"),
-        ("vopnsense_x", "table inet vopnsense_x { }\ninclude \"/etc/x\""),
+        (
+            "vopnsense_x",
+            "table inet vopnsense_x { }\ninclude \"/etc/x\"",
+        ),
     ] {
-        let r = h.approved(PrivOp::NftApply { table: table.into(), ruleset: ruleset.into() }).await;
+        let r = h
+            .approved(PrivOp::NftApply {
+                table: table.into(),
+                ruleset: ruleset.into(),
+            })
+            .await;
         assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument, "{ruleset}");
     }
     // nft -c failure: never applied
     h.exec.clear_calls();
-    h.exec.on(&[NFT, "-c"], CommandOutput::fail(1, "syntax error"));
+    h.exec
+        .on(&[NFT, "-c"], CommandOutput::fail(1, "syntax error"));
     let r = h
-        .approved(PrivOp::NftApply { table: "vopnsense_bridge".into(), ruleset: BRIDGE_RULESET.into() })
+        .approved(PrivOp::NftApply {
+            table: "vopnsense_bridge".into(),
+            ruleset: BRIDGE_RULESET.into(),
+        })
         .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     assert_eq!(h.argvs().len(), 1);
@@ -419,7 +634,10 @@ async fn boot_guard_needs_no_approval_and_is_reapplied() {
     assert!(!h.helper.apply_boot_guard().await.expect("none"));
     let guard = "table bridge vopnsense_boot_guard {\n chain forward { type filter hook forward priority -100; policy drop; }\n}\n";
     let r = h
-        .unapproved(PrivOp::NftApply { table: "vopnsense_boot_guard".into(), ruleset: guard.into() })
+        .unapproved(PrivOp::NftApply {
+            table: "vopnsense_boot_guard".into(),
+            ruleset: guard.into(),
+        })
         .await;
     assert!(ok_message(&r).contains("vopnsense_boot_guard"));
     h.exec.clear_calls();
@@ -443,16 +661,35 @@ async fn boot_guard_needs_no_approval_and_is_reapplied() {
     // a persisted file that only deletes the table is a failure, journaled
     fs::write(&persisted, "delete table bridge vopnsense_boot_guard\n").expect("w");
     assert!(h.helper.apply_boot_guard().await.is_err());
-    assert!(matches!(h.helper.boot_guard_status(), BootGuardStatus::Failed(m) if m.contains("does not declare")));
+    assert!(
+        matches!(h.helper.boot_guard_status(), BootGuardStatus::Failed(m) if m.contains("does not declare"))
+    );
     fs::write(&persisted, "flush ruleset").expect("w");
     assert!(h.helper.apply_boot_guard().await.is_err());
-    let entries = h.helper.context().journal.read_since(None, 100).expect("journal");
+    let entries = h
+        .helper
+        .context()
+        .journal
+        .read_since(None, 100)
+        .expect("journal");
     let last = entries.last().expect("entry");
     assert_eq!(last.op, "boot_guard");
-    assert_eq!(last.outcome, vop_contracts::privileged::JournalOutcome::Failed);
-    assert!(entries.iter().any(|e| e.op == "boot_guard" && e.detail == "boot guard applied"));
+    assert_eq!(
+        last.outcome,
+        vop_contracts::privileged::JournalOutcome::Failed
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.op == "boot_guard" && e.detail == "boot guard applied")
+    );
     // other tables: a deleting script removes the persisted file
-    let r = h.approved(PrivOp::NftApply { table: "vopnsense_bridge".into(), ruleset: BRIDGE_RULESET.into() }).await;
+    let r = h
+        .approved(PrivOp::NftApply {
+            table: "vopnsense_bridge".into(),
+            ruleset: BRIDGE_RULESET.into(),
+        })
+        .await;
     assert_eq!(ok_message(&r), "nftables table vopnsense_bridge applied");
     let r = h
         .approved(PrivOp::NftApply {
@@ -460,15 +697,25 @@ async fn boot_guard_needs_no_approval_and_is_reapplied() {
             ruleset: "delete table bridge vopnsense_bridge\n".into(),
         })
         .await;
-    assert_eq!(ok_message(&r), "nftables table vopnsense_bridge applied (not persisted)");
-    assert!(!h.root().join("etc/nftables.d/vopnsense_bridge.nft").exists());
+    assert_eq!(
+        ok_message(&r),
+        "nftables table vopnsense_bridge applied (not persisted)"
+    );
+    assert!(
+        !h.root()
+            .join("etc/nftables.d/vopnsense_bridge.nft")
+            .exists()
+    );
 }
 
 #[tokio::test]
 async fn topology_that_does_not_take_effect_fails() {
     let h = Harness::new();
     // netplan (or another earlier file) keeps enp1s0 out of br-wan
-    h.exec.on(&[IP, "-j", "link", "show", "dev", "enp1s0"], CommandOutput::ok(r#"[{"ifname":"enp1s0"}]"#));
+    h.exec.on(
+        &[IP, "-j", "link", "show", "dev", "enp1s0"],
+        CommandOutput::ok(r#"[{"ifname":"enp1s0"}]"#),
+    );
     h.exec.on(
         &[IP, "-j", "link", "show", "dev", "enp2s0"],
         CommandOutput::ok(r#"[{"ifname":"enp2s0","master":"br-lan"}]"#),
@@ -476,9 +723,16 @@ async fn topology_that_does_not_take_effect_fails() {
     let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     let msg = err_message(&r);
-    assert!(msg.contains("enp1s0 is not a port of br-wan (master: none)"), "{msg}");
+    assert!(
+        msg.contains("enp1s0 is not a port of br-wan (master: none)"),
+        "{msg}"
+    );
     // three attempts (harness), each checking both NICs
-    let checks = h.argvs().iter().filter(|a| a.get(1).is_some_and(|x| x == "-j")).count();
+    let checks = h
+        .argvs()
+        .iter()
+        .filter(|a| a.get(1).is_some_and(|x| x == "-j"))
+        .count();
     assert_eq!(checks, 6);
     // a retry with unchanged files re-runs reload/reconfigure instead of
     // reporting "unchanged"
@@ -488,7 +742,10 @@ async fn topology_that_does_not_take_effect_fails() {
     assert!(h.argvs().contains(&v(&[NETWORKCTL, "reload"])));
     // ip itself failing is an error too
     let h = Harness::new();
-    h.exec.on(&[IP, "-j", "link", "show"], CommandOutput::fail(1, "Device does not exist"));
+    h.exec.on(
+        &[IP, "-j", "link", "show"],
+        CommandOutput::fail(1, "Device does not exist"),
+    );
     let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
 }
@@ -503,21 +760,36 @@ async fn capture_refuses_foreign_capture_base_and_pins_directories() {
     let r = h.unapproved(PrivOp::CaptureHostNetwork).await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     assert!(fs::read_dir(&elsewhere).expect("rd").next().is_none());
-    let r = h.approved(PrivOp::RestoreHostNetwork { capture_id: "x".into() }).await;
+    let r = h
+        .approved(PrivOp::RestoreHostNetwork {
+            capture_id: "x".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     // a group-writable host-capture is not trusted
     fs::remove_file(h.runtime_root().join("host-capture")).expect("rm");
     fs::create_dir(h.runtime_root().join("host-capture")).expect("mkdir");
-    fs::set_permissions(h.runtime_root().join("host-capture"), fs::Permissions::from_mode(0o777)).expect("chmod");
+    fs::set_permissions(
+        h.runtime_root().join("host-capture"),
+        fs::Permissions::from_mode(0o777),
+    )
+    .expect("chmod");
     let r = h.unapproved(PrivOp::CaptureHostNetwork).await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
     // a symlinked stored file inside a capture is not followed on restore
-    fs::set_permissions(h.runtime_root().join("host-capture"), fs::Permissions::from_mode(0o700)).expect("chmod");
+    fs::set_permissions(
+        h.runtime_root().join("host-capture"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("chmod");
     let netplan = h.root().join("etc/netplan");
     fs::create_dir_all(&netplan).expect("mkdir");
     fs::write(netplan.join("a.yaml"), "orig").expect("w");
     let r = h.unapproved(PrivOp::CaptureHostNetwork).await;
-    let PrivOutcome::Ok { output: PrivOutput::Captured { capture_id, path } } = r.outcome else {
+    let PrivOutcome::Ok {
+        output: PrivOutput::Captured { capture_id, path },
+    } = r.outcome
+    else {
         panic!("capture failed")
     };
     let stored = path.join("files/0/a.yaml");
@@ -525,27 +797,62 @@ async fn capture_refuses_foreign_capture_base_and_pins_directories() {
     std::os::unix::fs::symlink("/etc/hostname", &stored).expect("ln");
     let r = h.approved(PrivOp::RestoreHostNetwork { capture_id }).await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
-    assert_eq!(fs::read_to_string(netplan.join("a.yaml")).expect("r"), "orig");
+    assert_eq!(
+        fs::read_to_string(netplan.join("a.yaml")).expect("r"),
+        "orig"
+    );
 }
 
 #[tokio::test]
 async fn link_state_only_for_vopnsense_ports() {
     let h = Harness::new();
-    let r = h.unapproved(PrivOp::SetLinkState { iface: "br-lan".into(), up: true }).await;
+    let r = h
+        .unapproved(PrivOp::SetLinkState {
+            iface: "br-lan".into(),
+            up: true,
+        })
+        .await;
     assert_eq!(ok_message(&r), "br-lan set up");
-    assert_eq!(h.argvs(), vec![v(&[IP, "link", "set", "dev", "br-lan", "up"])]);
+    assert_eq!(
+        h.argvs(),
+        vec![v(&[IP, "link", "set", "dev", "br-lan", "up"])]
+    );
     h.exec.clear_calls();
-    h.exec.on(&[IP, "-j", "link", "show", "dev", "vnet3"], CommandOutput::ok(r#"[{"ifname":"vnet3","master":"br-wan"}]"#));
-    let r = h.unapproved(PrivOp::SetLinkState { iface: "vnet3".into(), up: false }).await;
+    h.exec.on(
+        &[IP, "-j", "link", "show", "dev", "vnet3"],
+        CommandOutput::ok(r#"[{"ifname":"vnet3","master":"br-wan"}]"#),
+    );
+    let r = h
+        .unapproved(PrivOp::SetLinkState {
+            iface: "vnet3".into(),
+            up: false,
+        })
+        .await;
     assert_eq!(ok_message(&r), "vnet3 set down");
     assert_eq!(
         h.argvs(),
-        vec![v(&[IP, "-j", "link", "show", "dev", "vnet3"]), v(&[IP, "link", "set", "dev", "vnet3", "down"])]
+        vec![
+            v(&[IP, "-j", "link", "show", "dev", "vnet3"]),
+            v(&[IP, "link", "set", "dev", "vnet3", "down"])
+        ]
     );
-    h.exec.on(&[IP, "-j", "link", "show", "dev", "vnet4"], CommandOutput::ok(r#"[{"ifname":"vnet4","master":"virbr0"}]"#));
-    let r = h.unapproved(PrivOp::SetLinkState { iface: "vnet4".into(), up: false }).await;
+    h.exec.on(
+        &[IP, "-j", "link", "show", "dev", "vnet4"],
+        CommandOutput::ok(r#"[{"ifname":"vnet4","master":"virbr0"}]"#),
+    );
+    let r = h
+        .unapproved(PrivOp::SetLinkState {
+            iface: "vnet4".into(),
+            up: false,
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
-    let r = h.unapproved(PrivOp::SetLinkState { iface: "eth0".into(), up: false }).await;
+    let r = h
+        .unapproved(PrivOp::SetLinkState {
+            iface: "eth0".into(),
+            up: false,
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
 }
 
@@ -553,29 +860,67 @@ async fn link_state_only_for_vopnsense_ports() {
 async fn service_control_and_sysctl() {
     let h = Harness::new();
     let r = h
-        .approved(PrivOp::ServiceControl { unit: "vopnsensed.service".into(), action: ServiceAction::Restart })
+        .approved(PrivOp::ServiceControl {
+            unit: "vopnsensed.service".into(),
+            action: ServiceAction::Restart,
+        })
         .await;
     assert!(ok_message(&r).contains("Restart"));
-    assert_eq!(h.argvs(), vec![v(&[SYSTEMCTL, "--no-ask-password", "restart", "--", "vopnsensed.service"])]);
+    assert_eq!(
+        h.argvs(),
+        vec![v(&[
+            SYSTEMCTL,
+            "--no-ask-password",
+            "restart",
+            "--",
+            "vopnsensed.service"
+        ])]
+    );
     for unit in ["ssh.service", "vopnsense-x;reboot", "-vopnsensed"] {
-        let r = h.approved(PrivOp::ServiceControl { unit: unit.into(), action: ServiceAction::Disable }).await;
+        let r = h
+            .approved(PrivOp::ServiceControl {
+                unit: unit.into(),
+                action: ServiceAction::Disable,
+            })
+            .await;
         assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument, "{unit}");
     }
     h.exec.clear_calls();
     let r = h
-        .approved(PrivOp::SetSysctl { key: "net.ipv6.conf.br-lan.forwarding".into(), value: "1".into() })
+        .approved(PrivOp::SetSysctl {
+            key: "net.ipv6.conf.br-lan.forwarding".into(),
+            value: "1".into(),
+        })
         .await;
     assert_eq!(ok_message(&r), "net.ipv6.conf.br-lan.forwarding = 1");
-    assert_eq!(h.argvs(), vec![v(&[SYSCTL, "-w", "net/ipv6/conf/br-lan/forwarding=1"])]);
+    assert_eq!(
+        h.argvs(),
+        vec![v(&[SYSCTL, "-w", "net/ipv6/conf/br-lan/forwarding=1"])]
+    );
     // VLAN devices keep their dot: procps must not turn br-lan.20 into br-lan/20
     h.exec.clear_calls();
     let r = h
-        .approved(PrivOp::SetSysctl { key: "net.ipv6.conf.br-lan.20.forwarding".into(), value: "1".into() })
+        .approved(PrivOp::SetSysctl {
+            key: "net.ipv6.conf.br-lan.20.forwarding".into(),
+            value: "1".into(),
+        })
         .await;
     assert_eq!(ok_message(&r), "net.ipv6.conf.br-lan.20.forwarding = 1");
-    assert_eq!(h.argvs(), vec![v(&[SYSCTL, "-w", "net/ipv6/conf/br-lan.20/forwarding=1"])]);
-    for (k, val) in [("kernel.core_pattern", "1"), ("net.ipv6.conf.eth0.forwarding", "1"), ("net.ipv4.ip_forward", "2")] {
-        let r = h.approved(PrivOp::SetSysctl { key: k.into(), value: val.into() }).await;
+    assert_eq!(
+        h.argvs(),
+        vec![v(&[SYSCTL, "-w", "net/ipv6/conf/br-lan.20/forwarding=1"])]
+    );
+    for (k, val) in [
+        ("kernel.core_pattern", "1"),
+        ("net.ipv6.conf.eth0.forwarding", "1"),
+        ("net.ipv4.ip_forward", "2"),
+    ] {
+        let r = h
+            .approved(PrivOp::SetSysctl {
+                key: k.into(),
+                value: val.into(),
+            })
+            .await;
         assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument, "{k}");
     }
 }
@@ -585,35 +930,110 @@ async fn foreign_vm_graceful_only() {
     let h = Harness::new();
     let cases: Vec<(PrivOp, Vec<String>)> = vec![
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "win11".into(), uri: Some("qemu:///system".into()), owner: None, project: None },
-            v(&[VIRSH, "-c", "qemu:///system", "shutdown", "--domain", "win11"]),
+            PrivOp::ShutdownForeignVm {
+                kind: ForeignVmKind::Libvirt,
+                id: "win11".into(),
+                uri: Some("qemu:///system".into()),
+                owner: None,
+                project: None,
+            },
+            v(&[
+                VIRSH,
+                "-c",
+                "qemu:///system",
+                "shutdown",
+                "--domain",
+                "win11",
+            ]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "boxes1".into(), uri: Some("qemu:///session".into()), owner: Some("alice".into()), project: None },
-            v(&[RUNUSER, "-u", "alice", "--", VIRSH, "-c", "qemu:///session", "shutdown", "--domain", "boxes1"]),
+            PrivOp::ShutdownForeignVm {
+                kind: ForeignVmKind::Libvirt,
+                id: "boxes1".into(),
+                uri: Some("qemu:///session".into()),
+                owner: Some("alice".into()),
+                project: None,
+            },
+            v(&[
+                RUNUSER,
+                "-u",
+                "alice",
+                "--",
+                VIRSH,
+                "-c",
+                "qemu:///session",
+                "shutdown",
+                "--domain",
+                "boxes1",
+            ]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Virtualbox, id: "vb".into(), uri: None, owner: Some("alice".into()), project: None },
-            v(&[RUNUSER, "-u", "alice", "--", VBOXMANAGE, "controlvm", "vb", "acpipowerbutton"]),
+            PrivOp::ShutdownForeignVm {
+                kind: ForeignVmKind::Virtualbox,
+                id: "vb".into(),
+                uri: None,
+                owner: Some("alice".into()),
+                project: None,
+            },
+            v(&[
+                RUNUSER,
+                "-u",
+                "alice",
+                "--",
+                VBOXMANAGE,
+                "controlvm",
+                "vb",
+                "acpipowerbutton",
+            ]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Vmware, id: "/home/alice/vm/x.vmx".into(), uri: None, owner: Some("root".into()), project: None },
+            PrivOp::ShutdownForeignVm {
+                kind: ForeignVmKind::Vmware,
+                id: "/home/alice/vm/x.vmx".into(),
+                uri: None,
+                owner: Some("root".into()),
+                project: None,
+            },
             v(&[VMRUN, "-T", "ws", "stop", "/home/alice/vm/x.vmx", "soft"]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "vm1".into(), uri: None, owner: None, project: None },
+            PrivOp::ShutdownForeignVm {
+                kind: ForeignVmKind::Lxd,
+                id: "vm1".into(),
+                uri: None,
+                owner: None,
+                project: None,
+            },
             v(&[LXC, "stop", "vm1"]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "ci-runner".into(), uri: None, owner: None, project: Some("ci".into()) },
+            PrivOp::ShutdownForeignVm {
+                kind: ForeignVmKind::Lxd,
+                id: "ci-runner".into(),
+                uri: None,
+                owner: None,
+                project: Some("ci".into()),
+            },
             v(&[LXC, "stop", "--project", "ci", "ci-runner"]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Incus, id: "win".into(), uri: None, owner: None, project: Some("default".into()) },
+            PrivOp::ShutdownForeignVm {
+                kind: ForeignVmKind::Incus,
+                id: "win".into(),
+                uri: None,
+                owner: None,
+                project: Some("default".into()),
+            },
             v(&[INCUS, "stop", "--project", "default", "win"]),
         ),
         (
-            PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Multipass, id: "mp".into(), uri: None, owner: None, project: None },
+            PrivOp::ShutdownForeignVm {
+                kind: ForeignVmKind::Multipass,
+                id: "mp".into(),
+                uri: None,
+                owner: None,
+                project: None,
+            },
             v(&[MULTIPASS, "stop", "mp"]),
         ),
     ];
@@ -630,19 +1050,61 @@ async fn foreign_vm_graceful_only() {
     );
     // invalid: option injection, missing owner for session, unknown user
     for op in [
-        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "--force".into(), uri: None, owner: None, project: None },
-        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "x".into(), uri: Some("qemu:///session".into()), owner: None, project: None },
-        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Virtualbox, id: "x".into(), uri: None, owner: Some("mallory".into()), project: None },
-        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Libvirt, id: "x".into(), uri: Some("qemu+ssh://h/system".into()), owner: None, project: None },
-        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Incus, id: "x".into(), uri: None, owner: None, project: Some("--force".into()) },
-        PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Multipass, id: "x".into(), uri: None, owner: None, project: Some("p".into()) },
+        PrivOp::ShutdownForeignVm {
+            kind: ForeignVmKind::Lxd,
+            id: "--force".into(),
+            uri: None,
+            owner: None,
+            project: None,
+        },
+        PrivOp::ShutdownForeignVm {
+            kind: ForeignVmKind::Libvirt,
+            id: "x".into(),
+            uri: Some("qemu:///session".into()),
+            owner: None,
+            project: None,
+        },
+        PrivOp::ShutdownForeignVm {
+            kind: ForeignVmKind::Virtualbox,
+            id: "x".into(),
+            uri: None,
+            owner: Some("mallory".into()),
+            project: None,
+        },
+        PrivOp::ShutdownForeignVm {
+            kind: ForeignVmKind::Libvirt,
+            id: "x".into(),
+            uri: Some("qemu+ssh://h/system".into()),
+            owner: None,
+            project: None,
+        },
+        PrivOp::ShutdownForeignVm {
+            kind: ForeignVmKind::Incus,
+            id: "x".into(),
+            uri: None,
+            owner: None,
+            project: Some("--force".into()),
+        },
+        PrivOp::ShutdownForeignVm {
+            kind: ForeignVmKind::Multipass,
+            id: "x".into(),
+            uri: None,
+            owner: None,
+            project: Some("p".into()),
+        },
     ] {
         let r = h.approved(op).await;
         assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
     }
     // a VM shutdown without its own approval is refused
     let r = h
-        .unapproved(PrivOp::ShutdownForeignVm { kind: ForeignVmKind::Lxd, id: "vm1".into(), uri: None, owner: None, project: None })
+        .unapproved(PrivOp::ShutdownForeignVm {
+            kind: ForeignVmKind::Lxd,
+            id: "vm1".into(),
+            uri: None,
+            owner: None,
+            project: None,
+        })
         .await;
     assert_eq!(err_code(&r), PrivErrorCode::ApprovalInvalid);
 }
@@ -660,7 +1122,10 @@ fn stage_release(h: &Harness, id: &str, tamper: bool, extra: bool) {
     let mut sums = String::new();
     for (rel, content) in files {
         fs::write(dir.join(rel), content).expect("w");
-        sums.push_str(&format!("{}  {rel}\n", hex::encode(Sha256::digest(content.as_bytes()))));
+        sums.push_str(&format!(
+            "{}  {rel}\n",
+            hex::encode(Sha256::digest(content.as_bytes()))
+        ));
     }
     fs::write(dir.join("SHA256SUMS"), sums).expect("w");
     if tamper {
@@ -675,81 +1140,174 @@ fn stage_release(h: &Harness, id: &str, tamper: bool, extra: bool) {
 async fn install_release_verified_and_uninstall_keeps_data() {
     let h = Harness::new();
     stage_release(&h, "2026.12.1", false, false);
-    let r = h.approved(PrivOp::InstallRelease { release_id: "2026.12.1".into() }).await;
+    let r = h
+        .approved(PrivOp::InstallRelease {
+            release_id: "2026.12.1".into(),
+        })
+        .await;
     let msg = ok_message(&r);
-    assert!(msg.contains("installed (3 files, units: vopnsensed.service)"), "{msg}");
+    assert!(
+        msg.contains("installed (3 files, units: vopnsensed.service)"),
+        "{msg}"
+    );
     let rel = h.root().join("opt/vopnsense/releases/2026.12.1");
-    assert_eq!(fs::read_to_string(rel.join("bin/vopnsensed")).expect("bin"), "ELF");
-    assert_eq!(fs::metadata(rel.join("bin/vopnsensed")).expect("m").permissions().mode() & 0o777, 0o755);
+    assert_eq!(
+        fs::read_to_string(rel.join("bin/vopnsensed")).expect("bin"),
+        "ELF"
+    );
+    assert_eq!(
+        fs::metadata(rel.join("bin/vopnsensed"))
+            .expect("m")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
     assert_eq!(
         fs::read_link(h.root().join("opt/vopnsense/current")).expect("current"),
         std::path::PathBuf::from("releases/2026.12.1")
     );
-    assert!(h.root().join("etc/systemd/system/vopnsensed.service").exists());
+    assert!(
+        h.root()
+            .join("etc/systemd/system/vopnsensed.service")
+            .exists()
+    );
     assert!(!h.root().join("etc/systemd/system/other.service").exists());
-    assert_eq!(h.argvs(), vec![v(&[SYSTEMCTL, "--no-ask-password", "daemon-reload"])]);
+    assert_eq!(
+        h.argvs(),
+        vec![v(&[SYSTEMCTL, "--no-ask-password", "daemon-reload"])]
+    );
     // installing the same release again only re-activates it
-    let r = h.approved(PrivOp::InstallRelease { release_id: "2026.12.1".into() }).await;
+    let r = h
+        .approved(PrivOp::InstallRelease {
+            release_id: "2026.12.1".into(),
+        })
+        .await;
     assert!(ok_message(&r).contains("re-activated"));
     // tampered or unlisted content is refused and leaves nothing behind
     stage_release(&h, "bad1", true, false);
-    let r = h.approved(PrivOp::InstallRelease { release_id: "bad1".into() }).await;
+    let r = h
+        .approved(PrivOp::InstallRelease {
+            release_id: "bad1".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
     assert!(err_message(&r).contains("SHA-256 mismatch"));
     stage_release(&h, "bad2", false, true);
-    let r = h.approved(PrivOp::InstallRelease { release_id: "bad2".into() }).await;
+    let r = h
+        .approved(PrivOp::InstallRelease {
+            release_id: "bad2".into(),
+        })
+        .await;
     assert!(err_message(&r).contains("not listed"));
-    let left: Vec<_> = fs::read_dir(h.root().join("opt/vopnsense/releases")).expect("ls").collect();
+    let left: Vec<_> = fs::read_dir(h.root().join("opt/vopnsense/releases"))
+        .expect("ls")
+        .collect();
     assert_eq!(left.len(), 1);
     for bad in ["../x", "/abs", "a b"] {
-        let r = h.approved(PrivOp::InstallRelease { release_id: bad.into() }).await;
+        let r = h
+            .approved(PrivOp::InstallRelease {
+                release_id: bad.into(),
+            })
+            .await;
         assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
     }
-    let r = h.approved(PrivOp::InstallRelease { release_id: "absent".into() }).await;
+    let r = h
+        .approved(PrivOp::InstallRelease {
+            release_id: "absent".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
 
     // uninstall
     h.exec.clear_calls();
     fs::write(h.runtime_root().join("data.db"), "keep").expect("w");
-    let r = h.approved(PrivOp::UninstallService { keep_data: false }).await;
+    let r = h
+        .approved(PrivOp::UninstallService { keep_data: false })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
-    let r = h.approved(PrivOp::UninstallService { keep_data: true }).await;
+    let r = h
+        .approved(PrivOp::UninstallService { keep_data: true })
+        .await;
     assert!(ok_message(&r).contains("removed units: vopnsensed.service"));
     assert_eq!(
         h.argvs(),
         vec![
-            v(&[SYSTEMCTL, "--no-ask-password", "disable", "--now", "--", "vopnsensed.service"]),
-            v(&[SYSTEMCTL, "--no-ask-password", "disable", "--", "vopnsense-privileged.socket"]),
+            v(&[
+                SYSTEMCTL,
+                "--no-ask-password",
+                "disable",
+                "--now",
+                "--",
+                "vopnsensed.service"
+            ]),
+            v(&[
+                SYSTEMCTL,
+                "--no-ask-password",
+                "disable",
+                "--",
+                "vopnsense-privileged.socket"
+            ]),
             v(&[SYSTEMCTL, "--no-ask-password", "daemon-reload"]),
         ]
     );
-    assert!(!h.root().join("etc/systemd/system/vopnsensed.service").exists());
+    assert!(
+        !h.root()
+            .join("etc/systemd/system/vopnsensed.service")
+            .exists()
+    );
     assert!(!h.root().join("opt/vopnsense/current").exists());
     assert!(rel.exists());
-    assert_eq!(fs::read_to_string(h.runtime_root().join("data.db")).expect("data"), "keep");
+    assert_eq!(
+        fs::read_to_string(h.runtime_root().join("data.db")).expect("data"),
+        "keep"
+    );
 }
 
 #[tokio::test]
 async fn release_with_conflicting_content_is_refused() {
     let h = Harness::new();
     stage_release(&h, "r1", false, false);
-    let r = h.approved(PrivOp::InstallRelease { release_id: "r1".into() }).await;
+    let r = h
+        .approved(PrivOp::InstallRelease {
+            release_id: "r1".into(),
+        })
+        .await;
     assert!(ok_message(&r).contains("installed"));
     fs::write(h.root().join("opt/vopnsense/releases/r1/SHA256SUMS"), "").expect("w");
-    let r = h.approved(PrivOp::InstallRelease { release_id: "r1".into() }).await;
+    let r = h
+        .approved(PrivOp::InstallRelease {
+            release_id: "r1".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
-    std::os::unix::fs::symlink("/etc", h.root().join("var/lib/vopnsense/staged-releases/lnk")).expect("ln");
-    let r = h.approved(PrivOp::InstallRelease { release_id: "lnk".into() }).await;
+    std::os::unix::fs::symlink(
+        "/etc",
+        h.root().join("var/lib/vopnsense/staged-releases/lnk"),
+    )
+    .expect("ln");
+    let r = h
+        .approved(PrivOp::InstallRelease {
+            release_id: "lnk".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
 }
 
 #[tokio::test]
 async fn read_journal_returns_entries() {
     let h = Harness::new();
-    let _ = h.unapproved(PrivOp::SetLinkState { iface: "br-wan".into(), up: true }).await;
+    let _ = h
+        .unapproved(PrivOp::SetLinkState {
+            iface: "br-wan".into(),
+            up: true,
+        })
+        .await;
     let r = h.unapproved(PrivOp::ReadJournal { since: None }).await;
     match r.outcome {
-        PrivOutcome::Ok { output: PrivOutput::Journal { entries } } => {
+        PrivOutcome::Ok {
+            output: PrivOutput::Journal { entries },
+        } => {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].op, "set_link_state");
             assert_eq!(entries[0].peer_uid, my_uid());
@@ -757,13 +1315,22 @@ async fn read_journal_returns_entries() {
         o => panic!("unexpected {o:?}"),
     }
     let r = h
-        .unapproved(PrivOp::ReadJournal { since: Some(vop_domain::units::UtcTimestamp::from_millis(NOW_MS + 1)) })
+        .unapproved(PrivOp::ReadJournal {
+            since: Some(vop_domain::units::UtcTimestamp::from_millis(NOW_MS + 1)),
+        })
         .await;
-    assert!(matches!(r.outcome, PrivOutcome::Ok { output: PrivOutput::Journal { entries } } if entries.is_empty()));
+    assert!(
+        matches!(r.outcome, PrivOutcome::Ok { output: PrivOutput::Journal { entries } } if entries.is_empty())
+    );
 }
 
 fn nic(pci: &str, mac: &str, name: &str) -> NicIdentity {
-    NicIdentity { pci_path: pci.into(), perm_mac: mac.parse().expect("mac"), name: name.into(), kind: NicKind::Ethernet }
+    NicIdentity {
+        pci_path: pci.into(),
+        perm_mac: mac.parse().expect("mac"),
+        name: name.into(),
+        kind: NicKind::Ethernet,
+    }
 }
 
 #[tokio::test]
@@ -775,54 +1342,123 @@ async fn topology_identities_are_verified_and_matched() {
         ..topo()
     };
     // the LAN NIC name now belongs to another device: refused, nothing written
-    h.exec.on(&[UDEVADM, "info", "--query=property", "/sys/class/net/enp1s0"], CommandOutput::ok("ID_PATH=pci-0000:01:00.0\n"));
-    h.exec.once(&[UDEVADM, "info", "--query=property", "/sys/class/net/enp2s0"], CommandOutput::ok("ID_PATH=pci-0000:03:00.0\n"));
-    h.exec.on(&[UDEVADM, "info", "--query=property", "/sys/class/net/enp2s0"], CommandOutput::ok("ID_PATH=pci-0000:02:00.0\n"));
+    h.exec.on(
+        &[UDEVADM, "info", "--query=property", "/sys/class/net/enp1s0"],
+        CommandOutput::ok("ID_PATH=pci-0000:01:00.0\n"),
+    );
+    h.exec.once(
+        &[UDEVADM, "info", "--query=property", "/sys/class/net/enp2s0"],
+        CommandOutput::ok("ID_PATH=pci-0000:03:00.0\n"),
+    );
+    h.exec.on(
+        &[UDEVADM, "info", "--query=property", "/sys/class/net/enp2s0"],
+        CommandOutput::ok("ID_PATH=pci-0000:02:00.0\n"),
+    );
     h.exec.on(
         &[IP, "-j", "link", "show", "dev", "enp1s0"],
-        CommandOutput::ok(r#"[{"ifname":"enp1s0","address":"00:11:22:33:44:01","master":"br-wan"}]"#),
+        CommandOutput::ok(
+            r#"[{"ifname":"enp1s0","address":"00:11:22:33:44:01","master":"br-wan"}]"#,
+        ),
     );
     h.exec.on(
         &[IP, "-j", "link", "show", "dev", "enp2s0"],
         CommandOutput::ok(r#"[{"ifname":"enp2s0","address":"02:aa:00:00:00:02","permaddr":"00:11:22:33:44:02","master":"br-lan"}]"#),
     );
-    let r = h.approved(PrivOp::ApplyHostTopology { spec: spec.clone() }).await;
+    let r = h
+        .approved(PrivOp::ApplyHostTopology { spec: spec.clone() })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
-    assert!(err_message(&r).contains("enp2s0 is not the selected NIC"), "{r:?}");
+    assert!(
+        err_message(&r).contains("enp2s0 is not the selected NIC"),
+        "{r:?}"
+    );
     let nd = h.root().join("etc/systemd/network");
     assert!(!nd.join("00-vopnsense-port-enp2s0.network").exists());
     // the right devices: applied, port files matched by identity too
     let r = h.approved(PrivOp::ApplyHostTopology { spec }).await;
     assert!(ok_message(&r).starts_with("host topology applied"), "{r:?}");
     let lan = fs::read_to_string(nd.join("00-vopnsense-port-enp2s0.network")).expect("lan port");
-    assert!(lan.contains("Name=enp2s0\nPath=pci-0000:02:00.0\nPermanentMACAddress=00:11:22:33:44:02\n"), "{lan}");
+    assert!(
+        lan.contains("Name=enp2s0\nPath=pci-0000:02:00.0\nPermanentMACAddress=00:11:22:33:44:02\n"),
+        "{lan}"
+    );
     // a wrong permanent MAC is refused as well
-    let other = HostTopologySpec { wan_identity: Some(nic("0000:01:00.0", "00:11:22:33:44:09", "enp1s0")), ..topo() };
+    let other = HostTopologySpec {
+        wan_identity: Some(nic("0000:01:00.0", "00:11:22:33:44:09", "enp1s0")),
+        ..topo()
+    };
     let r = h.approved(PrivOp::ApplyHostTopology { spec: other }).await;
-    assert!(err_message(&r).contains("enp1s0 is not the selected NIC"), "{r:?}");
+    assert!(
+        err_message(&r).contains("enp1s0 is not the selected NIC"),
+        "{r:?}"
+    );
 }
 
 #[tokio::test]
 async fn status_queries_without_fallback() {
     let h = Harness::new();
-    h.exec.on(&[NFT, "list", "table", "inet"], CommandOutput::fail(1, "No such file or directory"));
-    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"], CommandOutput::ok("1\n"));
-    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv6/conf/all/forwarding"], CommandOutput::ok("0\n"));
-    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv4/conf/br-wan/forwarding"], CommandOutput::ok("0\n"));
-    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv4/conf/br-lan/forwarding"], CommandOutput::ok("0\n"));
+    h.exec.on(
+        &[NFT, "list", "table", "inet"],
+        CommandOutput::fail(1, "No such file or directory"),
+    );
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"],
+        CommandOutput::ok("1\n"),
+    );
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/ipv6/conf/all/forwarding"],
+        CommandOutput::ok("0\n"),
+    );
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/ipv4/conf/br-wan/forwarding"],
+        CommandOutput::ok("0\n"),
+    );
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/ipv4/conf/br-lan/forwarding"],
+        CommandOutput::ok("0\n"),
+    );
     // read-only: no approval needed
     let r = h.unapproved(PrivOp::HostForwardingStatus).await;
-    let PrivOutcome::Ok { output: PrivOutput::ForwardingStatus { status } } = &r.outcome else { panic!("{r:?}") };
+    let PrivOutcome::Ok {
+        output: PrivOutput::ForwardingStatus { status },
+    } = &r.outcome
+    else {
+        panic!("{r:?}")
+    };
     assert!(status.boot_guard_loaded && status.bridge_table_loaded && !status.fallback_loaded);
-    assert_eq!(status.forwarding.len(), 4, "absent per-interface keys are left out: {:?}", status.forwarding);
+    assert_eq!(
+        status.forwarding.len(),
+        4,
+        "absent per-interface keys are left out: {:?}",
+        status.forwarding
+    );
     assert!(!status.forwarding_unknown());
-    assert!(status.forwarding_disabled(), "ip_forward=1 but the bridges do not forward");
-    assert!(h.argvs().contains(&v(&[NFT, "list", "table", "bridge", "vopnsense_boot_guard"])));
+    assert!(
+        status.forwarding_disabled(),
+        "ip_forward=1 but the bridges do not forward"
+    );
+    assert!(h.argvs().contains(&v(&[
+        NFT,
+        "list",
+        "table",
+        "bridge",
+        "vopnsense_boot_guard"
+    ])));
 
     let r = h.unapproved(PrivOp::FallbackVerify).await;
-    let PrivOutcome::Ok { output: PrivOutput::FallbackChecks { report } } = &r.outcome else { panic!("{r:?}") };
+    let PrivOutcome::Ok {
+        output: PrivOutput::FallbackChecks { report },
+    } = &r.outcome
+    else {
+        panic!("{r:?}")
+    };
     assert_eq!(report.checks.len(), REQUIRED_FALLBACK_CHECKS.len());
-    assert!(report.checks.iter().all(|c| !c.passed && c.detail == "fallback is not active"));
+    assert!(
+        report
+            .checks
+            .iter()
+            .all(|c| !c.passed && c.detail == "fallback is not active")
+    );
     assert!(!report.passed());
 
     let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;

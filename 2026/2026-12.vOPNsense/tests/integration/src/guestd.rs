@@ -27,9 +27,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use vop_contracts::api;
 use vop_contracts::guest::{
-    AliasUpdate, CacheAdmission, CacheAdmissionStatus, ConfigApplyResult, GuestFileWriteRequest, GuestFileWriteResult,
-    GuestHealth, GuestServiceName, IdsRuleFiles, InspectionCaEntry, InspectionTrustResult, InspectionTrustStatus,
-    InspectionTrustUpdate, Leases, PfKillStates, PfKillStatesResult,
+    AliasUpdate, CacheAdmission, CacheAdmissionStatus, ConfigApplyResult, GuestFileWriteRequest,
+    GuestFileWriteResult, GuestHealth, GuestServiceName, IdsRuleFiles, InspectionCaEntry,
+    InspectionTrustResult, InspectionTrustStatus, InspectionTrustUpdate, Leases, PfKillStates,
+    PfKillStatesResult,
 };
 use vop_domain::config::{DesiredConfig, VmResources};
 use vopnsensed::areas::lifecycle::fakes::healthy_guest;
@@ -72,8 +73,9 @@ impl MtlsMaterial {
     pub fn generate() -> Result<Self, GuestdError> {
         let mut cfg = vopnsensed::testkit::valid_config();
         cfg.mgmt.guest4 = Ipv4Addr::LOCALHOST;
-        let m = GuestMaterial::generate(uuid::Uuid::new_v4(), &cfg, time::OffsetDateTime::now_utc())
-            .map_err(|e| GuestdError::Tls(e.to_string()))?;
+        let m =
+            GuestMaterial::generate(uuid::Uuid::new_v4(), &cfg, time::OffsetDateTime::now_utc())
+                .map_err(|e| GuestdError::Tls(e.to_string()))?;
         let tls = m.guestd_tls();
         Ok(MtlsMaterial {
             ca_pem: tls.ca_pem,
@@ -95,13 +97,17 @@ impl MtlsMaterial {
         for c in CertificateDer::pem_slice_iter(self.ca_pem.as_bytes()) {
             roots.add(c.map_err(|x| e(&x))?).map_err(|x| e(&x))?;
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .map_err(|x| e(&x))?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .map_err(|x| e(&x))?;
         let chain = CertificateDer::pem_slice_iter(self.server_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|x| e(&x))?;
-        let key = PrivateKeyDer::from_pem_slice(self.server_key_pem.as_bytes()).map_err(|x| e(&x))?;
+        let key =
+            PrivateKeyDer::from_pem_slice(self.server_key_pem.as_bytes()).map_err(|x| e(&x))?;
         let cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|x| e(&x))?
@@ -114,8 +120,14 @@ impl MtlsMaterial {
     /// Points `link` at `port` on [`GUEST_ADDR`] over mTLS (the
     /// controller's production connector).
     pub fn connect(&self, link: &GuestLink, port: u16) -> Result<(), String> {
-        link.connect_mtls(GUEST_ADDR, port, &self.ca_pem, &self.client_cert_pem, &self.client_key_pem)
-            .map_err(|e| e.to_string())
+        link.connect_mtls(
+            GUEST_ADDR,
+            port,
+            &self.ca_pem,
+            &self.client_cert_pem,
+            &self.client_key_pem,
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -149,7 +161,9 @@ struct Shared {
 
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, GuestState> {
-        self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.st
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Records the request and returns the scripted failure, if any.
@@ -167,7 +181,11 @@ impl Shared {
         }
         .map(|s| {
             let code = StatusCode::from_u16(s).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            (code, axum::Json(serde_json::json!({"code": "internal", "message": "scripted failure"}))).into_response()
+            (
+                code,
+                axum::Json(serde_json::json!({"code": "internal", "message": "scripted failure"})),
+            )
+                .into_response()
         })
     }
 }
@@ -186,7 +204,11 @@ async fn g_health(State(s): State<Shared>) -> Response {
     }
 }
 
-async fn g_alias(State(s): State<Shared>, AxPath(name): AxPath<String>, axum::Json(u): axum::Json<AliasUpdate>) -> Response {
+async fn g_alias(
+    State(s): State<Shared>,
+    AxPath(name): AxPath<String>,
+    axum::Json(u): axum::Json<AliasUpdate>,
+) -> Response {
     if let Some(r) = s.enter(&Method::PUT, &format!("/v1/aliases/{name}")) {
         return r;
     }
@@ -207,7 +229,11 @@ async fn g_import(State(s): State<Shared>, axum::Json(l): axum::Json<Leases>) ->
     if let Some(r) = s.enter(&Method::POST, vop_contracts::guest::paths::LEASES_IMPORT) {
         return r;
     }
-    let hook = s.on_import.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let hook = s
+        .on_import
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let note = hook.map(|f| f());
     let mut st = s.lock();
     st.imported.push(l);
@@ -225,7 +251,10 @@ async fn g_leases(State(s): State<Shared>) -> Response {
     axum::Json(s.lock().leases.clone()).into_response()
 }
 
-async fn g_admission(State(s): State<Shared>, axum::Json(a): axum::Json<CacheAdmission>) -> Response {
+async fn g_admission(
+    State(s): State<Shared>,
+    axum::Json(a): axum::Json<CacheAdmission>,
+) -> Response {
     if let Some(r) = s.enter(&Method::POST, vop_contracts::guest::paths::CACHE_ADMISSION) {
         return r;
     }
@@ -256,12 +285,21 @@ async fn g_trust(State(s): State<Shared>) -> Response {
 
 /// Replaces the vOPNsense CA entries like guestd: every trusted
 /// certificate, the key on the signing generation only.
-async fn g_set_trust(State(s): State<Shared>, axum::Json(u): axum::Json<InspectionTrustUpdate>) -> Response {
+async fn g_set_trust(
+    State(s): State<Shared>,
+    axum::Json(u): axum::Json<InspectionTrustUpdate>,
+) -> Response {
     if let Some(r) = s.enter(&Method::PUT, vop_contracts::guest::paths::INSPECTION_CA) {
         return r;
     }
     if u.validate().is_err() {
-        return (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(serde_json::json!({"code": "validation_failed", "message": "invalid trust update"}))).into_response();
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(
+                serde_json::json!({"code": "validation_failed", "message": "invalid trust update"}),
+            ),
+        )
+            .into_response();
     }
     let signing = u.signing.as_ref().map(|k| k.generation);
     let status = InspectionTrustStatus {
@@ -289,7 +327,10 @@ async fn g_set_trust(State(s): State<Shared>, axum::Json(u): axum::Json<Inspecti
     .into_response()
 }
 
-async fn g_files(State(s): State<Shared>, axum::Json(req): axum::Json<GuestFileWriteRequest>) -> Response {
+async fn g_files(
+    State(s): State<Shared>,
+    axum::Json(req): axum::Json<GuestFileWriteRequest>,
+) -> Response {
     if let Some(r) = s.enter(&Method::POST, vop_contracts::guest::paths::FILES) {
         return r;
     }
@@ -317,7 +358,11 @@ async fn g_other(State(s): State<Shared>, method: Method, uri: Uri, _body: Bytes
     if let Some(r) = s.enter(&method, uri.path()) {
         return r;
     }
-    (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"code": "not_found", "message": "not emulated"}))).into_response()
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({"code": "not_found", "message": "not emulated"})),
+    )
+        .into_response()
 }
 
 /// The fake guest agent.
@@ -333,7 +378,9 @@ pub struct FakeGuestd {
 
 impl std::fmt::Debug for FakeGuestd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FakeGuestd").field("addr", &self.addr).finish_non_exhaustive()
+        f.debug_struct("FakeGuestd")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
     }
 }
 
@@ -387,9 +434,11 @@ impl FakeGuestd {
                         Ok(stream) => {
                             h.fetch_add(1, Ordering::SeqCst);
                             let svc = hyper_util::service::TowerToHyperService::new(app);
-                            let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                                .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                                .await;
+                            let _ = hyper_util::server::conn::auto::Builder::new(
+                                hyper_util::rt::TokioExecutor::new(),
+                            )
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                            .await;
                         }
                         Err(_) => {
                             r.fetch_add(1, Ordering::SeqCst);
@@ -442,7 +491,10 @@ impl FakeGuestd {
 
     /// Answers `path` with HTTP `status` (`times` times, `None`: always).
     pub fn fail(&self, path: &str, status: u16, times: Option<u32>) {
-        self.shared.lock().faults.insert(path.to_owned(), (status, times));
+        self.shared
+            .lock()
+            .faults
+            .insert(path.to_owned(), (status, times));
     }
 
     /// Removes every scripted failure.
@@ -462,7 +514,11 @@ impl FakeGuestd {
 
     /// Installs the hook run on every lease import.
     pub fn on_import(&self, hook: ImportHook) {
-        *self.shared.on_import.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+        *self
+            .shared
+            .on_import
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
     /// Results of the import hook, one per import received while installed.
@@ -549,17 +605,32 @@ impl MtlsProvisioner {
     /// Makes the stage `name` (`prepare_image`, `prepare_disks`,
     /// `bootstrap`, `reconnect`) fail; `None` clears it.
     pub fn fail(&self, name: Option<&str>) {
-        *self.fail.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = name.map(str::to_owned);
+        *self
+            .fail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = name.map(str::to_owned);
     }
 
     /// Recorded stages.
     pub fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn enter(&self, name: &str) -> Result<(), String> {
-        self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.to_owned());
-        if self.fail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref() == Some(name) {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name.to_owned());
+        if self
+            .fail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            == Some(name)
+        {
             return Err(format!("{name} failed (injected)"));
         }
         Ok(())
@@ -568,7 +639,12 @@ impl MtlsProvisioner {
 
 #[async_trait::async_trait]
 impl Provisioner for MtlsProvisioner {
-    async fn prepare_image(&self, root: &Path, _cfg: &DesiredConfig, report: Reporter) -> Result<PreparedImage, String> {
+    async fn prepare_image(
+        &self,
+        root: &Path,
+        _cfg: &DesiredConfig,
+        report: Reporter,
+    ) -> Result<PreparedImage, String> {
         self.enter("prepare_image")?;
         report("image verified".into());
         Ok(PreparedImage {
@@ -578,19 +654,42 @@ impl Provisioner for MtlsProvisioner {
         })
     }
 
-    async fn prepare_disks(&self, _root: &Path, _image: &PreparedImage, _res: &VmResources, _report: Reporter) -> Result<(), String> {
+    async fn prepare_disks(
+        &self,
+        _root: &Path,
+        _image: &PreparedImage,
+        _res: &VmResources,
+        _report: Reporter,
+    ) -> Result<(), String> {
         self.enter("prepare_disks")
     }
 
-    async fn bootstrap(&self, _req: &BootstrapRequest, link: &GuestLink, _opn: &OpnApiLink, report: Reporter) -> Result<(), String> {
+    async fn bootstrap(
+        &self,
+        _req: &BootstrapRequest,
+        link: &GuestLink,
+        _opn: &OpnApiLink,
+        report: Reporter,
+    ) -> Result<(), String> {
         self.enter("bootstrap")?;
         report("first boot done".into());
-        self.guest.material().connect(link, self.guest.addr().port())
+        self.guest
+            .material()
+            .connect(link, self.guest.addr().port())
     }
 
-    async fn reconnect(&self, _root: &Path, _cfg: &DesiredConfig, link: &GuestLink, _opn: &OpnApiLink) -> Result<bool, String> {
+    async fn reconnect(
+        &self,
+        _root: &Path,
+        _cfg: &DesiredConfig,
+        link: &GuestLink,
+        _opn: &OpnApiLink,
+    ) -> Result<bool, String> {
         self.enter("reconnect")?;
-        self.guest.material().connect(link, self.guest.addr().port()).map(|()| true)
+        self.guest
+            .material()
+            .connect(link, self.guest.addr().port())
+            .map(|()| true)
     }
 }
 

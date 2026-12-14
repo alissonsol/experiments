@@ -16,13 +16,15 @@ use crate::api::{self, API_PREFIX, ENDPOINTS, Endpoint, HttpMethod, Payload, SES
 use crate::errors;
 use std::path::{Path, PathBuf};
 use utoipa::ToSchema;
-use utoipa::openapi::path::{OperationBuilder, ParameterBuilder, ParameterIn, ParameterStyle, PathItemBuilder};
+use utoipa::openapi::path::{
+    OperationBuilder, ParameterBuilder, ParameterIn, ParameterStyle, PathItemBuilder,
+};
 use utoipa::openapi::request_body::RequestBodyBuilder;
 use utoipa::openapi::schema::{ObjectBuilder, Schema, Type};
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityRequirement, SecurityScheme};
 use utoipa::openapi::{
-    ComponentsBuilder, ContentBuilder, InfoBuilder, OpenApi, OpenApiBuilder, PathsBuilder, Ref, RefOr, Required,
-    ResponseBuilder, ResponsesBuilder,
+    ComponentsBuilder, ContentBuilder, InfoBuilder, OpenApi, OpenApiBuilder, PathsBuilder, Ref,
+    RefOr, Required, ResponseBuilder, ResponsesBuilder,
 };
 
 /// Name of the session security scheme.
@@ -30,7 +32,12 @@ pub const SESSION_SCHEME: &str = "vop_session";
 
 /// `vop-domain` types used directly as endpoint payloads. They are
 /// described as opaque objects pointing at their TypeScript bindings.
-pub const DOMAIN_PAYLOADS: [&str; 4] = ["StateSnapshot", "Operation", "UserAttentionPrefs", "CapacityReport"];
+pub const DOMAIN_PAYLOADS: [&str; 4] = [
+    "StateSnapshot",
+    "Operation",
+    "UserAttentionPrefs",
+    "CapacityReport",
+];
 
 type Schemas = Vec<(String, RefOr<Schema>)>;
 
@@ -51,26 +58,123 @@ fn contract_schemas() -> Schemas {
     let mut out = Schemas::new();
     push_all!(
         &mut out,
-        HttpMethod, OperationAccepted, Ack, ValueFreshness, LoginRequest, SessionInfo, EventsQuery,
-        SequencedEvent, EventsPage, CapabilityList, AlarmList, OperationList, AttentionList, AckAllResult,
-        ApprovalList, ApprovalDecisionRequest, ApprovalDecisionResponse, NicInfo, HostInventory, PrerequisiteItem,
-        PrerequisiteReport, RevisionStatus, ConfigView, RevisionSummary, RevisionList, CreateDraft, PatchDraft,
-        DraftView, ValidationReport, ImpactKind, PlanStep, ConfigDiff, Plan, ApproveDraft, ApplyDraft,
-        ImportConfig, ConfigFormat, ExportConfigQuery, ProtectedExportRequest, SetupStep, SetupStatus,
-        RuntimeRootRequest, ActivateRequest, VmState, VmStatus, VmActionRequest, ConsoleTail, ForeignVm,
-        ForeignVmReport, InterfaceStatus, InterfaceList, MgmtProposal, DeactivateRestoreRequest, HostCapture,
-        HostCaptureList, FailureStatus, SetFailurePolicyRequest, FailureEvent, FailureEventList, SortDir,
-        SecurityEventQuery, SecurityEventPage, CountRow, TrafficCounters, FilteringStats, CoverageReport,
-        IdsRuleAction, IdsRuleEntry, IdsInventory, IdsRuleDecision, IdsRuleReview, SetIdsMode, ExceptionList,
-        CreateExceptionRequest, ExceptionRemoved, ClientView, ClientList, AuthorizeClientRequest,
-        VerifyCodeRequest, DeEnrollRequest, ProbeArmed, ProxyTransactionQuery, ProxyTransactionPage,
-        ProxyMetrics, ExclusionsView, CaGenerationState, CaGenerationView, EnrollPageStatus, SetEnrollPage,
-        CaStatus, MarkCompromised, CacheInventoryQuery, CacheInventoryResponse, PurgeCacheRequest,
-        QuarantineView, AvLimitsReport, UpdateItem, UpdatesReport, ApplyUpdates, VersionsReport, AdvisoryList,
-        BackupInfo, BackupList, CreateBackup, RestoreBackup, ExportFormat, ExportDataset,
-        TelemetryExportRequest, TelemetryExportStatus, SetAttentionPreferences, DiagnosticsRequest,
-        DiagnosticsResult, StartupRequest,
-        errors::ApiErrorCode, errors::DiffEntry, errors::ConflictBody, errors::ErrorBody,
+        HttpMethod,
+        OperationAccepted,
+        Ack,
+        ValueFreshness,
+        LoginRequest,
+        SessionInfo,
+        EventsQuery,
+        SequencedEvent,
+        EventsPage,
+        CapabilityList,
+        AlarmList,
+        OperationList,
+        AttentionList,
+        AckAllResult,
+        ApprovalList,
+        ApprovalDecisionRequest,
+        ApprovalDecisionResponse,
+        NicInfo,
+        HostInventory,
+        PrerequisiteItem,
+        PrerequisiteReport,
+        RevisionStatus,
+        ConfigView,
+        RevisionSummary,
+        RevisionList,
+        CreateDraft,
+        PatchDraft,
+        DraftView,
+        ValidationReport,
+        ImpactKind,
+        PlanStep,
+        ConfigDiff,
+        Plan,
+        ApproveDraft,
+        ApplyDraft,
+        ImportConfig,
+        ConfigFormat,
+        ExportConfigQuery,
+        ProtectedExportRequest,
+        SetupStep,
+        SetupStatus,
+        RuntimeRootRequest,
+        ActivateRequest,
+        VmState,
+        VmStatus,
+        VmActionRequest,
+        ConsoleTail,
+        ForeignVm,
+        ForeignVmReport,
+        InterfaceStatus,
+        InterfaceList,
+        MgmtProposal,
+        DeactivateRestoreRequest,
+        HostCapture,
+        HostCaptureList,
+        FailureStatus,
+        SetFailurePolicyRequest,
+        FailureEvent,
+        FailureEventList,
+        SortDir,
+        SecurityEventQuery,
+        SecurityEventPage,
+        CountRow,
+        TrafficCounters,
+        FilteringStats,
+        CoverageReport,
+        IdsRuleAction,
+        IdsRuleEntry,
+        IdsInventory,
+        IdsRuleDecision,
+        IdsRuleReview,
+        SetIdsMode,
+        ExceptionList,
+        CreateExceptionRequest,
+        ExceptionRemoved,
+        ClientView,
+        ClientList,
+        AuthorizeClientRequest,
+        VerifyCodeRequest,
+        DeEnrollRequest,
+        ProbeArmed,
+        ProxyTransactionQuery,
+        ProxyTransactionPage,
+        ProxyMetrics,
+        ExclusionsView,
+        CaGenerationState,
+        CaGenerationView,
+        EnrollPageStatus,
+        SetEnrollPage,
+        CaStatus,
+        MarkCompromised,
+        CacheInventoryQuery,
+        CacheInventoryResponse,
+        PurgeCacheRequest,
+        QuarantineView,
+        AvLimitsReport,
+        UpdateItem,
+        UpdatesReport,
+        ApplyUpdates,
+        VersionsReport,
+        AdvisoryList,
+        BackupInfo,
+        BackupList,
+        CreateBackup,
+        RestoreBackup,
+        ExportFormat,
+        ExportDataset,
+        TelemetryExportRequest,
+        TelemetryExportStatus,
+        SetAttentionPreferences,
+        DiagnosticsRequest,
+        DiagnosticsResult,
+        StartupRequest,
+        errors::ApiErrorCode,
+        errors::DiffEntry,
+        errors::ConflictBody,
+        errors::ErrorBody,
     );
     for name in DOMAIN_PAYLOADS {
         let schema = ObjectBuilder::new().schema_type(Type::Object).description(Some(format!(
@@ -97,22 +201,33 @@ pub fn operation_id(e: &Endpoint) -> String {
     let mut id = e.method.as_str().to_ascii_lowercase();
     for seg in e.path.split('/').filter(|s| !s.is_empty()) {
         id.push('_');
-        id.extend(
-            seg.chars()
-                .filter(|c| !matches!(c, '{' | '}'))
-                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }),
-        );
+        id.extend(seg.chars().filter(|c| !matches!(c, '{' | '}')).map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        }));
     }
     id
 }
 
 fn json_content(schema: &str) -> utoipa::openapi::Content {
-    ContentBuilder::new().schema(Some(Ref::from_schema_name(schema))).build()
+    ContentBuilder::new()
+        .schema(Some(Ref::from_schema_name(schema)))
+        .build()
 }
 
 fn operation(e: &Endpoint) -> utoipa::openapi::path::Operation {
-    let tag = e.path.split('/').find(|s| !s.is_empty()).unwrap_or("api").to_owned();
-    let mut op = OperationBuilder::new().operation_id(Some(operation_id(e))).tag(tag);
+    let tag = e
+        .path
+        .split('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or("api")
+        .to_owned();
+    let mut op = OperationBuilder::new()
+        .operation_id(Some(operation_id(e)))
+        .tag(tag);
     for seg in e.path.split('/') {
         if let Some(name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
             op = op.parameter(
@@ -199,9 +314,13 @@ fn operation(e: &Endpoint) -> utoipa::openapi::path::Operation {
 /// Builds the OpenAPI document for every endpoint in [`ENDPOINTS`].
 pub fn openapi() -> OpenApi {
     let mut paths = PathsBuilder::new();
-    let mut grouped: std::collections::BTreeMap<String, Vec<&Endpoint>> = std::collections::BTreeMap::new();
+    let mut grouped: std::collections::BTreeMap<String, Vec<&Endpoint>> =
+        std::collections::BTreeMap::new();
     for e in ENDPOINTS {
-        grouped.entry(format!("{API_PREFIX}{}", e.path)).or_default().push(e);
+        grouped
+            .entry(format!("{API_PREFIX}{}", e.path))
+            .or_default()
+            .push(e);
     }
     for (path, eps) in grouped {
         let mut item = PathItemBuilder::new();
@@ -274,14 +393,18 @@ mod tests {
 
     #[test]
     fn every_endpoint_is_documented_and_every_ref_resolves() {
-        let doc: serde_json::Value = serde_json::from_str(&openapi_json().expect("json")).expect("parse");
+        let doc: serde_json::Value =
+            serde_json::from_str(&openapi_json().expect("json")).expect("parse");
         let schemas = doc["components"]["schemas"].as_object().expect("schemas");
         let mut ids = BTreeSet::new();
         for e in ENDPOINTS {
             let m = e.method.as_str().to_ascii_lowercase();
             let op = &doc["paths"][e.full_path()][&m];
             assert!(op.is_object(), "{m} {} missing", e.path);
-            assert!(ids.insert(op["operationId"].as_str().expect("id").to_owned()), "duplicate operation id");
+            assert!(
+                ids.insert(op["operationId"].as_str().expect("id").to_owned()),
+                "duplicate operation id"
+            );
             let ok = if e.long_running { "202" } else { "200" };
             assert!(op["responses"][ok].is_object(), "{m} {} lacks {ok}", e.path);
             assert!(op["responses"]["default"].is_object());
@@ -291,7 +414,9 @@ mod tests {
                 }
             }
             let path_params = e.path.matches('{').count();
-            let declared = op["parameters"].as_array().map_or(0, |a| a.iter().filter(|p| p["in"] == "path").count());
+            let declared = op["parameters"]
+                .as_array()
+                .map_or(0, |a| a.iter().filter(|p| p["in"] == "path").count());
             assert_eq!(declared, path_params, "{}", e.path);
         }
         let mut refs = BTreeSet::new();
@@ -300,22 +425,41 @@ mod tests {
             let name = r.strip_prefix("#/components/schemas/").expect("schema ref");
             assert!(schemas.contains_key(name), "dangling {r}");
         }
-        assert_eq!(doc["paths"]["/api/v1/session/login"]["post"]["security"], serde_json::json!([{}]));
+        assert_eq!(
+            doc["paths"]["/api/v1/session/login"]["post"]["security"],
+            serde_json::json!([{}])
+        );
         assert!(doc["components"]["securitySchemes"][SESSION_SCHEME].is_object());
-        assert_eq!(doc["paths"]["/api/v1/events/stream"]["get"]["responses"]["200"]["content"]["text/event-stream"], serde_json::json!({}));
+        assert_eq!(
+            doc["paths"]["/api/v1/events/stream"]["get"]["responses"]["200"]["content"]["text/event-stream"],
+            serde_json::json!({})
+        );
         assert!(doc["paths"]["/api/v1/ca/package"]["get"]["responses"]["200"]["content"]["application/zip"].is_object());
         let q = &doc["paths"]["/api/v1/cache/inventory"]["get"]["parameters"][0];
         assert_eq!(q["in"], "query");
         assert_eq!(q["style"], "form");
-        assert_eq!(q["schema"]["$ref"], "#/components/schemas/CacheInventoryQuery");
-        let accepted = &doc["paths"]["/api/v1/config/drafts/{id}/apply"]["post"]["responses"]["202"];
-        assert_eq!(accepted["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/OperationAccepted");
         assert_eq!(
-            doc["paths"]["/api/v1/session/logout"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            q["schema"]["$ref"],
+            "#/components/schemas/CacheInventoryQuery"
+        );
+        let accepted =
+            &doc["paths"]["/api/v1/config/drafts/{id}/apply"]["post"]["responses"]["202"];
+        assert_eq!(
+            accepted["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/OperationAccepted"
+        );
+        assert_eq!(
+            doc["paths"]["/api/v1/session/logout"]["post"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["$ref"],
             "#/components/schemas/Ack"
         );
         for name in DOMAIN_PAYLOADS {
-            assert!(schemas[name]["description"].as_str().expect("d").contains(&format!("{name}.ts")));
+            assert!(
+                schemas[name]["description"]
+                    .as_str()
+                    .expect("d")
+                    .contains(&format!("{name}.ts"))
+            );
         }
     }
 

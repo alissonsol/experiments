@@ -33,7 +33,12 @@ async fn fail_open_entry_and_exit_sequencing() {
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     assert!(h.until(10, |h| h.links_up()).await);
     assert!(
-        h.until(10, |h| h.root_path.join("fallback").read_dir().is_ok_and(|mut d| d.next().is_some())).await,
+        h.until(10, |h| h
+            .root_path
+            .join("fallback")
+            .read_dir()
+            .is_ok_and(|mut d| d.next().is_some()))
+            .await,
         "fallback profile rendered into the runtime root"
     );
     let (_, f) = h.json("GET", "/failure", None).await;
@@ -44,12 +49,20 @@ async fn fail_open_entry_and_exit_sequencing() {
     h.observe_lease_imports();
     assert!(h.crash_vm());
     assert!(
-        h.until(30, |h| h.priv_ops().split_off(before).iter().any(|o| o == "fallback_deactivate")).await,
+        h.until(30, |h| h
+            .priv_ops()
+            .split_off(before)
+            .iter()
+            .any(|o| o == "fallback_deactivate"))
+            .await,
         "{:?} failed={:?}",
         h.priv_ops().split_off(before),
         h.privileged.failed()
     );
-    assert!(h.until(20, |h| h.vm_starts() > starts && h.links_up()).await);
+    assert!(
+        h.until(20, |h| h.vm_starts() > starts && h.links_up())
+            .await
+    );
     let ops = h.priv_ops().split_off(before);
     let act = pos(&ops, "fallback_activate");
     let ver = pos(&ops, "fallback_verify");
@@ -59,12 +72,21 @@ async fn fail_open_entry_and_exit_sequencing() {
     let reqs = h.privileged.requests();
     assert!(
         reqs.iter()
-            .filter(|r| matches!(r.op, PrivOp::FallbackActivate { .. } | PrivOp::FallbackDeactivate))
+            .filter(|r| matches!(
+                r.op,
+                PrivOp::FallbackActivate { .. } | PrivOp::FallbackDeactivate
+            ))
             .all(|r| r.policy_grant.is_some())
     );
     let journal = h.helper.journal_ops();
-    assert!(journal.iter().any(|j| j == "fallback_activate:applied"), "{journal:?}");
-    assert!(journal.iter().any(|j| j == "fallback_deactivate:applied"), "{journal:?}");
+    assert!(
+        journal.iter().any(|j| j == "fallback_activate:applied"),
+        "{journal:?}"
+    );
+    assert!(
+        journal.iter().any(|j| j == "fallback_deactivate:applied"),
+        "{journal:?}"
+    );
     // The modelled host went through fail-open and back.
     let calls = h.helper.host.calls();
     let dnsmasq_started = calls
@@ -73,26 +95,45 @@ async fn fail_open_entry_and_exit_sequencing() {
         .expect("dnsmasq started");
     let dnsmasq_stopped = calls
         .iter()
-        .rposition(|c| c.iter().any(|a| a == "stop") && c.iter().any(|a| a.starts_with("vopnsense-fallback-dnsmasq")))
+        .rposition(|c| {
+            c.iter().any(|a| a == "stop")
+                && c.iter()
+                    .any(|a| a.starts_with("vopnsense-fallback-dnsmasq"))
+        })
         .expect("dnsmasq stopped");
     assert!(dnsmasq_started < dnsmasq_stopped);
-    assert!(!h.helper.host.table_loaded("inet", "vopnsense_fallback"), "{:?}", h.helper.host.tables());
+    assert!(
+        !h.helper.host.table_loaded("inet", "vopnsense_fallback"),
+        "{:?}",
+        h.helper.host.tables()
+    );
     assert!(!h.helper.host.unit_running("vopnsense-fallback-dnsmasq"));
     // Leases were handed to the guest after the fallback ended and while
     // both VM links were still down (design 13.3 exit order:
     // FallbackDeactivate, lease import, links up).
-    assert!(h.until(10, |h| h.guest.imported().len() > imported).await, "leases imported");
+    assert!(
+        h.until(10, |h| h.guest.imported().len() > imported).await,
+        "leases imported"
+    );
     let notes = h.guest.import_notes();
     assert!(!notes.is_empty(), "import observed");
     for n in &notes {
-        assert_eq!(n["links_up"], false, "lease import with a VM link up: {notes:?}");
+        assert_eq!(
+            n["links_up"], false,
+            "lease import with a VM link up: {notes:?}"
+        );
         let ops: Vec<String> = serde_json::from_value(n["ops"].clone()).expect("ops");
         let ops = ops.split_at(before.min(ops.len())).1;
-        assert!(ops.iter().any(|o| o == "fallback_deactivate"), "import before fallback_deactivate: {ops:?}");
+        assert!(
+            ops.iter().any(|o| o == "fallback_deactivate"),
+            "import before fallback_deactivate: {ops:?}"
+        );
     }
     let (_, ev) = h.json("GET", "/failure/events", None).await;
     assert!(
-        ev["events"].as_array().is_some_and(|e| e.iter().any(|x| x["policy"] == "fail_open")),
+        ev["events"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|x| x["policy"] == "fail_open")),
         "{ev}"
     );
 }

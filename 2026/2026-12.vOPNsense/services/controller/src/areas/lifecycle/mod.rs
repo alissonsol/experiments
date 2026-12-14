@@ -279,11 +279,10 @@ impl Lifecycle {
     /// The persisted lifecycle facts (next to the state database).
     pub fn store(&self, ctx: &AppState) -> &store::Store {
         self.store.get_or_init(|| {
-            let dir = ctx
-                .settings
-                .db_path
-                .parent()
-                .map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
+            let dir = ctx.settings.db_path.parent().map_or_else(
+                || std::path::PathBuf::from("."),
+                std::path::Path::to_path_buf,
+            );
             store::Store::in_dir(&dir)
         })
     }
@@ -335,7 +334,9 @@ impl Lifecycle {
     /// recovery as expected. Crashes are never expected.
     pub fn expect_stop(&self) {
         let w = self.tuning.read().expected_window;
-        self.expected_stops.lock().push(std::time::Instant::now() + w);
+        self.expected_stops
+            .lock()
+            .push(std::time::Instant::now() + w);
     }
 
     /// Consumes one announced stop, if any is still pending.
@@ -396,8 +397,13 @@ impl Lifecycle {
 /// status and the startup reason.
 pub fn refresh_unrecoverable(ctx: &AppState) {
     let l = &ctx.areas.lifecycle;
-    let recovery = l.status.read().as_ref().and_then(|s| s.unrecoverable.clone());
-    ctx.state.set_unrecoverable(recovery.or_else(|| l.startup_error()));
+    let recovery = l
+        .status
+        .read()
+        .as_ref()
+        .and_then(|s| s.unrecoverable.clone());
+    ctx.state
+        .set_unrecoverable(recovery.or_else(|| l.startup_error()));
 }
 
 /// Lifecycle endpoints.
@@ -406,7 +412,10 @@ pub fn routes() -> Router<AppState> {
         .route(paths::HOST_INVENTORY, get(host::inventory))
         .route(paths::HOST_REDISCOVER, post(host::rediscover))
         .route(paths::HOST_PREREQUISITES, get(host::prerequisites))
-        .route(paths::HOST_PREREQUISITES_INSTALL, post(host::install_prerequisites))
+        .route(
+            paths::HOST_PREREQUISITES_INSTALL,
+            post(host::install_prerequisites),
+        )
         .route(paths::SETUP_RUNTIME_ROOT, post(activation::runtime_root))
         .route(paths::SETUP_ACTIVATE, post(activation::activate))
         .route(paths::VM, get(vm::status))
@@ -418,7 +427,10 @@ pub fn routes() -> Router<AppState> {
         .route(paths::VM_FOREIGN, get(vm::foreign))
         .route(paths::NETWORK_INTERFACES, get(network::interfaces))
         .route(paths::NETWORK_MGMT_PROPOSAL, get(network::mgmt_proposal))
-        .route(paths::NETWORK_DEACTIVATE_RESTORE, post(network::deactivate_restore))
+        .route(
+            paths::NETWORK_DEACTIVATE_RESTORE,
+            post(network::deactivate_restore),
+        )
         .route(paths::NETWORK_HOST_CAPTURES, get(network::host_captures))
         .route(paths::FAILURE, get(failure::status))
         .route(paths::FAILURE_POLICY, put(failure::set_policy))
@@ -479,7 +491,10 @@ mod tests {
         ctx.areas
             .lifecycle
             .set_startup_error(ctx, Some("restart limit reached".into()));
-        assert_eq!(ctx.areas.lifecycle.startup_error().as_deref(), Some("restart limit reached"));
+        assert_eq!(
+            ctx.areas.lifecycle.startup_error().as_deref(),
+            Some("restart limit reached")
+        );
         recovery::apply_status(ctx, &st);
         assert!(reason().contains("restart limit reached"), "{}", reason());
         // Recovery's own reason takes precedence while it holds.

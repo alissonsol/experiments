@@ -47,6 +47,21 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# packaging/ part of //:release (build.sh copy_packaging): the top README and
+# the systemd, authorization and client files, at their tree paths.
+filegroup(
+    name = "release_tree",
+    srcs = ["README.md"] + glob(
+        [
+            "systemd/**",
+            "authorization/**",
+            "client/**",
+        ],
+        exclude = _EXCLUDE,
+    ),
+    visibility = ["//visibility:public"],
+)
+
 # Structural target: every packaging source including the documentation.
 filegroup(
     name = "skeleton",
@@ -58,6 +73,7 @@ filegroup(
             "opnsense/**",
             "client/**",
             "libexec/**",
+            "host/**",
         ],
         exclude = ["BUILD.bazel"],
     ),

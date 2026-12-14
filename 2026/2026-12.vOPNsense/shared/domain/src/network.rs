@@ -328,7 +328,13 @@ mod tests {
         assert!(m.is_valid_unicast());
         assert!(!MacAddr::default().is_valid_unicast());
         assert!(MacAddr::new([1, 0, 0, 0, 0, 0]).is_multicast());
-        for bad in ["", "aa:bb", "aa:bb:cc:dd:ee:fg", "aaa:bb:cc:dd:ee:f", "aa:bb:cc:dd:ee:ff:00"] {
+        for bad in [
+            "",
+            "aa:bb",
+            "aa:bb:cc:dd:ee:fg",
+            "aaa:bb:cc:dd:ee:f",
+            "aa:bb:cc:dd:ee:ff:00",
+        ] {
             assert!(bad.parse::<MacAddr>().is_err(), "{bad}");
         }
         json_round_trip(&m);
@@ -398,15 +404,33 @@ mod tests {
         assert!(!v4_usable_host(&net, "192.168.1.0".parse().expect("a")));
         assert!(!v4_usable_host(&net, "192.168.1.255".parse().expect("a")));
         assert!(!v4_usable_host(&net, "192.168.2.1".parse().expect("a")));
-        assert!(v4_usable_host(&n4("10.0.0.0/31"), "10.0.0.0".parse().expect("a")));
+        assert!(v4_usable_host(
+            &n4("10.0.0.0/31"),
+            "10.0.0.0".parse().expect("a")
+        ));
         let v6: Ipv6Net = "2001:db8::/64".parse().expect("n");
         assert!(v6_usable_host(&v6, "2001:db8::1".parse().expect("a")));
         assert!(!v6_usable_host(&v6, "2001:db8::".parse().expect("a")));
         assert!(!v6_usable_host(&v6, "2001:db9::1".parse().expect("a")));
-        assert!(v6_usable_host(&"2001:db8::/127".parse().expect("n"), "2001:db8::".parse().expect("a")));
-        assert!(v4_in_range("10.0.0.5".parse().expect("a"), "10.0.0.1".parse().expect("a"), "10.0.0.9".parse().expect("a")));
-        assert!(!v4_in_range("10.0.0.10".parse().expect("a"), "10.0.0.1".parse().expect("a"), "10.0.0.9".parse().expect("a")));
-        assert!(v6_in_range("::5".parse().expect("a"), "::1".parse().expect("a"), "::9".parse().expect("a")));
+        assert!(v6_usable_host(
+            &"2001:db8::/127".parse().expect("n"),
+            "2001:db8::".parse().expect("a")
+        ));
+        assert!(v4_in_range(
+            "10.0.0.5".parse().expect("a"),
+            "10.0.0.1".parse().expect("a"),
+            "10.0.0.9".parse().expect("a")
+        ));
+        assert!(!v4_in_range(
+            "10.0.0.10".parse().expect("a"),
+            "10.0.0.1".parse().expect("a"),
+            "10.0.0.9".parse().expect("a")
+        ));
+        assert!(v6_in_range(
+            "::5".parse().expect("a"),
+            "::1".parse().expect("a"),
+            "::9".parse().expect("a")
+        ));
         assert!(ip_in_net(&c, "192.168.1.77".parse().expect("a")));
     }
 

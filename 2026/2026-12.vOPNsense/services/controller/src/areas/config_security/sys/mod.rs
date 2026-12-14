@@ -6,37 +6,37 @@
 //! credential) and the fallback profile store under the runtime root.
 
 use super::ingest::{
-    CONTEXT_REFRESH, Forward, Ingestor, RECONNECT_DELAY, RecordSource, StreamPort, event_context, refresh_loop, run_stream,
-    watch_clients,
+    CONTEXT_REFRESH, Forward, Ingestor, RECONNECT_DELAY, RecordSource, StreamPort, event_context,
+    refresh_loop, run_stream, watch_clients,
 };
 use super::ports::{ApplyPorts, LifecycleHooks, PortError, SECRET_STORE_FILE};
-use crate::app::AppState;
-use tokio::sync::broadcast;
-use vop_contracts::guest::{Checkpoint, NdpObservation, StreamRecord};
-use vop_contracts::probe::IcapdEvent;
-use vop_domain::events::DomainEvent;
-use vop_filtering::sys::FsInventoryStore;
-use vop_telemetry::{CheckpointStore, IngestConfig, IngestHandle};
 use crate::app::AppContext;
+use crate::app::AppState;
 use crate::config_txn::SecretInputs;
 use crate::privileged_client::run_approved;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use reqwest::Method;
 use std::sync::{Arc, Weak};
+use tokio::sync::broadcast;
 use vop_contracts::guest::{
     AliasUpdate, ConfigApply, ConfigApplyResult, GuestFileWriteRequest, GuestFileWriteResult,
     GuestHealth, Leases, paths as guest_paths,
 };
+use vop_contracts::guest::{Checkpoint, NdpObservation, StreamRecord};
 use vop_contracts::privileged::{HostTopologySpec, PrivOp};
+use vop_contracts::probe::IcapdEvent;
 use vop_domain::approval::ApprovalKind;
 use vop_domain::config::{DesiredConfig, VmResources};
+use vop_domain::events::DomainEvent;
 use vop_domain::ids::Actor;
 use vop_domain::network::MacAddr;
 use vop_domain::secret::{Secret, SecretRef};
+use vop_filtering::sys::FsInventoryStore;
 use vop_network::sys::{FsProfileStore, ProfileStore};
 use vop_network::{FallbackProfile, HostNics};
 use vop_storage::runtime_root::Subdir;
+use vop_telemetry::{CheckpointStore, IngestConfig, IngestHandle};
 
 /// Production ports over the application context.
 pub struct LivePorts {
@@ -91,9 +91,8 @@ impl LivePorts {
         let value = serde_json::to_value(body).map_err(|e| PortError::Failed(e.to_string()))?;
         let rel = path.trim_start_matches('/');
         let out = ctx.ports.guest.call_json(method, rel, Some(&value)).await?;
-        serde_json::from_value(out).map_err(|e| {
-            PortError::Failed(format!("guest answer for {path} undecodable: {e}"))
-        })
+        serde_json::from_value(out)
+            .map_err(|e| PortError::Failed(format!("guest answer for {path} undecodable: {e}")))
     }
 }
 
@@ -139,7 +138,8 @@ impl ApplyPorts for LivePorts {
         if let Some(n) = self.hooks().and_then(|h| h.host_nics(cfg)) {
             return Ok(n);
         }
-        HostNics::from_config(cfg).map_err(|e| PortError::unavailable("the host NIC roles", e.to_string()))
+        HostNics::from_config(cfg)
+            .map_err(|e| PortError::unavailable("the host NIC roles", e.to_string()))
     }
 
     fn guest_macs(&self) -> Option<(MacAddr, MacAddr)> {
@@ -171,7 +171,9 @@ impl ApplyPorts for LivePorts {
         let svc = ctx.secrets.clone();
         tokio::task::spawn_blocking(move || {
             svc.put_all(&path, items).map_err(|e| match e {
-                crate::secrets::SecretError::MasterKey(m) => PortError::unavailable("the master key", m),
+                crate::secrets::SecretError::MasterKey(m) => {
+                    PortError::unavailable("the master key", m)
+                }
                 other => PortError::Failed(other.to_string()),
             })
         })
@@ -200,7 +202,10 @@ impl ApplyPorts for LivePorts {
 
     async fn define_vm(&self, actor: &Actor, resources: &VmResources) -> Result<(), PortError> {
         match self.hooks() {
-            Some(h) => h.define_vm(actor, resources).await.map_err(PortError::Failed),
+            Some(h) => h
+                .define_vm(actor, resources)
+                .await
+                .map_err(PortError::Failed),
             None => Err(PortError::unavailable(
                 "VM redefinition",
                 "the lifecycle area has not registered its VM hook",
@@ -268,7 +273,10 @@ struct GuestRecords(vop_opnsense::guest_client::RecordStream);
 #[async_trait]
 impl RecordSource for GuestRecords {
     async fn next_record(&mut self) -> Option<Result<StreamRecord, String>> {
-        self.0.next_record().await.map(|r| r.map_err(|e| e.to_string()))
+        self.0
+            .next_record()
+            .await
+            .map(|r| r.map_err(|e| e.to_string()))
     }
 }
 
@@ -317,7 +325,12 @@ impl Forward for AreaForward {
             ctx.areas.proxy_ca_cache.record_page_download();
         }
     }
-    fn squid_line(&self, source: vop_contracts::guest::StreamSource, line: &str, at: vop_domain::UtcTimestamp) {
+    fn squid_line(
+        &self,
+        source: vop_contracts::guest::StreamSource,
+        line: &str,
+        at: vop_domain::UtcTimestamp,
+    ) {
         if let Some(ctx) = self.ctx.upgrade() {
             ctx.areas.proxy_ca_cache.ingest_squid_line(source, line, at);
         }
@@ -382,16 +395,25 @@ async fn rule_sync(ctx: AppState) {
 pub async fn start(ctx: AppState) {
     let area = &ctx.areas.config_security;
     area.install_live_ports(&ctx);
-    if let Err(e) = area.ids.set_store(Arc::new(FsInventoryStore::new(ids_dir(&ctx)))) {
+    if let Err(e) = area
+        .ids
+        .set_store(Arc::new(FsInventoryStore::new(ids_dir(&ctx))))
+    {
         tracing::warn!(error = %e.message, "IDS inventory store not loaded");
     }
     match area.ids.set_rule_texts_dir(ids_dir(&ctx)) {
         Ok(n) => tracing::debug!(rules = n, "IDS rule texts loaded"),
-        Err(e) => tracing::warn!(error = %e.message, "IDS rule texts not loaded; payload rules wait for the next rule update"),
+        Err(e) => {
+            tracing::warn!(error = %e.message, "IDS rule texts not loaded; payload rules wait for the next rule update")
+        }
     }
     let dir = super::export::export_dir(&ctx);
     let _ = tokio::task::spawn_blocking(move || {
-        super::export::prune_exports(&dir, super::export::EXPORT_TTL, std::time::SystemTime::now())
+        super::export::prune_exports(
+            &dir,
+            super::export::EXPORT_TTL,
+            std::time::SystemTime::now(),
+        )
     })
     .await;
     tokio::spawn(rule_sync(ctx.clone()));
@@ -432,15 +454,24 @@ pub async fn start(ctx: AppState) {
     );
     let cancel = ctx.shutdown.clone();
     let changed = area.context_notifier();
-    tokio::spawn(watch_clients(ctx.bus.subscribe(), changed.clone(), cancel.clone()));
+    tokio::spawn(watch_clients(
+        ctx.bus.subscribe(),
+        changed.clone(),
+        cancel.clone(),
+    ));
     {
         let weak = weak.clone();
         let ing = ing.clone();
-        tokio::spawn(refresh_loop(cancel.clone(), CONTEXT_REFRESH, changed, move || {
-            if let Some(ctx) = weak.upgrade() {
-                refresh_context(&ctx, &ing);
-            }
-        }));
+        tokio::spawn(refresh_loop(
+            cancel.clone(),
+            CONTEXT_REFRESH,
+            changed,
+            move || {
+                if let Some(ctx) = weak.upgrade() {
+                    refresh_context(&ctx, &ing);
+                }
+            },
+        ));
     }
     tokio::spawn(async move {
         run_stream(ing, port, cancel, RECONNECT_DELAY, move |i| {
@@ -484,7 +515,10 @@ async fn bus_consumer(ctx: AppState, handle: IngestHandle) {
         };
         match ev {
             Ok(e) => {
-                if matches!(e.event, DomainEvent::SecurityEvent(_) | DomainEvent::ProxyTx(_)) {
+                if matches!(
+                    e.event,
+                    DomainEvent::SecurityEvent(_) | DomainEvent::ProxyTx(_)
+                ) {
                     continue;
                 }
                 if handle.submit_event(&e.event).await.is_err() {

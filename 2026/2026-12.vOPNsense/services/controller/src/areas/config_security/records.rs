@@ -62,7 +62,10 @@ pub struct RenderRecord {
 /// unknown trackers fall back to the tracker text.
 pub fn pf_labels(rules: &vop_contracts::pfrules::RuleSet) -> BTreeMap<String, String> {
     let items = rules.ordered_filter();
-    let descrs: Vec<&str> = items.iter().map(vop_contracts::pfrules::OrderedRule::descr).collect();
+    let descrs: Vec<&str> = items
+        .iter()
+        .map(vop_contracts::pfrules::OrderedRule::descr)
+        .collect();
     let keys = vop_opnsense::config_xml::firewall::item_keys(descrs.iter().copied());
     let mut out = BTreeMap::new();
     for (d, k) in descrs.iter().zip(keys) {
@@ -114,12 +117,22 @@ pub fn store(db: &Db, rec: &RenderRecord, now: UtcTimestamp) -> Result<(), ApiEr
 
 /// Makes `rec` current again (rollback of [`store`]); with `None` the
 /// current record is removed.
-pub fn restore_current(db: &Db, rec: Option<&RenderRecord>, now: UtcTimestamp) -> Result<(), ApiError> {
+pub fn restore_current(
+    db: &Db,
+    rec: Option<&RenderRecord>,
+    now: UtcTimestamp,
+) -> Result<(), ApiError> {
     match rec {
         Some(r) => {
             let json = serde_json::to_string(r).map_err(internal)?;
             db.with(|d| {
-                d.record_applied_state(CURRENT_COMPONENT, db_id(r.revision), "applied", Some(&json), crate::convert::ts(now))
+                d.record_applied_state(
+                    CURRENT_COMPONENT,
+                    db_id(r.revision),
+                    "applied",
+                    Some(&json),
+                    crate::convert::ts(now),
+                )
             })
             .map_err(|e| storage_error(&e))
         }

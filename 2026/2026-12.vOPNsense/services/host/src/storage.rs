@@ -71,7 +71,9 @@ pub fn decode_mount_escapes(s: &str) -> String {
             && i + 3 < b.len()
             && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
         {
-            let v = (b[i + 1] - b'0') as u32 * 64 + (b[i + 2] - b'0') as u32 * 8 + (b[i + 3] - b'0') as u32;
+            let v = (b[i + 1] - b'0') as u32 * 64
+                + (b[i + 2] - b'0') as u32 * 8
+                + (b[i + 3] - b'0') as u32;
             if let Ok(byte) = u8::try_from(v) {
                 out.push(byte);
                 i += 4;
@@ -121,9 +123,32 @@ pub fn parse_mountinfo(text: &str) -> Result<Vec<MountEntry>, MountInfoError> {
 
 /// Pseudo and memory filesystems that carry no persistent storage.
 const PSEUDO_FS: [&str; 26] = [
-    "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "ramfs", "cgroup", "cgroup2", "securityfs", "pstore", "efivarfs",
-    "bpf", "configfs", "debugfs", "tracefs", "fusectl", "hugetlbfs", "mqueue", "autofs", "squashfs", "binfmt_misc",
-    "rpc_pipefs", "nsfs", "overlay", "rootfs", "selinuxfs",
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "tmpfs",
+    "ramfs",
+    "cgroup",
+    "cgroup2",
+    "securityfs",
+    "pstore",
+    "efivarfs",
+    "bpf",
+    "configfs",
+    "debugfs",
+    "tracefs",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "autofs",
+    "squashfs",
+    "binfmt_misc",
+    "rpc_pipefs",
+    "nsfs",
+    "overlay",
+    "rootfs",
+    "selinuxfs",
 ];
 
 /// True for filesystems that represent storage (not pseudo, not snap
@@ -134,7 +159,10 @@ pub fn is_storage_fs(fs_type: &str) -> bool {
 
 /// True for network filesystems.
 pub fn is_network_fs(fs_type: &str) -> bool {
-    matches!(fs_type, "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "9p" | "glusterfs" | "afs")
+    matches!(
+        fs_type,
+        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "9p" | "glusterfs" | "afs"
+    )
 }
 
 /// Capacity of a mounted filesystem.
@@ -171,7 +199,11 @@ impl FakeFsStats {
         if let Ok(mut m) = self.map.lock() {
             m.insert(
                 path.to_owned(),
-                FsCapacity { total: Bytes(total), free: Bytes(available), available: Bytes(available) },
+                FsCapacity {
+                    total: Bytes(total),
+                    free: Bytes(available),
+                    available: Bytes(available),
+                },
             );
         }
         self
@@ -184,7 +216,12 @@ impl FsStats for FakeFsStats {
             .lock()
             .ok()
             .and_then(|m| m.get(path).copied())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{path}: no such filesystem")))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{path}: no such filesystem"),
+                )
+            })
     }
 }
 
@@ -240,7 +277,11 @@ pub fn collect_filesystems(mounts: &[MountEntry], stats: &dyn FsStats) -> Vec<Fi
 /// mount wins, as later mounts shadow earlier ones).
 pub fn mount_for_path<'a>(mounts: &'a [MountEntry], path: &str) -> Option<&'a MountEntry> {
     let covers = |mp: &str| {
-        mp == "/" || path == mp || path.strip_prefix(mp).is_some_and(|rest| rest.starts_with('/'))
+        mp == "/"
+            || path == mp
+            || path
+                .strip_prefix(mp)
+                .is_some_and(|rest| rest.starts_with('/'))
     };
     let mut best: Option<&MountEntry> = None;
     for m in mounts.iter().filter(|m| covers(&m.mount_point)) {
@@ -367,9 +408,15 @@ pub fn collect_block_devices(files: &dyn FileSource) -> io::Result<Vec<BlockDevi
             .read_dir(&base)
             .unwrap_or_default()
             .into_iter()
-            .filter(|p| p.starts_with(name.as_str()) && files.exists(&format!("{base}/{p}/partition")))
+            .filter(|p| {
+                p.starts_with(name.as_str()) && files.exists(&format!("{base}/{p}/partition"))
+            })
             .map(|p| Partition {
-                size: Bytes(read_number::<u64>(files, &format!("{base}/{p}/size")).unwrap_or(0).saturating_mul(512)),
+                size: Bytes(
+                    read_number::<u64>(files, &format!("{base}/{p}/size"))
+                        .unwrap_or(0)
+                        .saturating_mul(512),
+                ),
                 name: p,
             })
             .collect();
@@ -381,8 +428,10 @@ pub fn collect_block_devices(files: &dyn FileSource) -> io::Result<Vec<BlockDevi
             read_only: flag("ro").unwrap_or(false),
             model: read_trimmed(files, &format!("{base}/device/model")),
             dm_name: read_trimmed(files, &format!("{base}/dm/name")),
-            wwid: read_trimmed(files, &format!("{base}/wwid")).or_else(|| read_trimmed(files, &format!("{base}/device/wwid"))),
-            serial: read_trimmed(files, &format!("{base}/device/serial")).or_else(|| read_trimmed(files, &format!("{base}/serial"))),
+            wwid: read_trimmed(files, &format!("{base}/wwid"))
+                .or_else(|| read_trimmed(files, &format!("{base}/device/wwid"))),
+            serial: read_trimmed(files, &format!("{base}/device/serial"))
+                .or_else(|| read_trimmed(files, &format!("{base}/serial"))),
             partitions,
             name,
         });
@@ -411,7 +460,14 @@ mod tests {
         let m = parse_mountinfo(MI).unwrap();
         assert_eq!(m.len(), 29);
         let root = m.iter().find(|e| e.mount_point == "/").unwrap();
-        assert_eq!((root.fs_type.as_str(), root.source.as_str(), root.dev.as_str()), ("ext4", "/dev/nvme0n1p4", "259:4"));
+        assert_eq!(
+            (
+                root.fs_type.as_str(),
+                root.source.as_str(),
+                root.dev.as_str()
+            ),
+            ("ext4", "/dev/nvme0n1p4", "259:4")
+        );
         assert!(!root.read_only());
         let vm = m.iter().find(|e| e.fs_type == "xfs").unwrap();
         assert_eq!(vm.mount_point, "/srv/vm data");
@@ -445,22 +501,43 @@ mod tests {
         let points: Vec<_> = fs.iter().map(|f| f.mount_point.as_str()).collect();
         // bind mount of a different root on the same device is kept;
         // pseudo, tmpfs, squashfs and fuse.portal are excluded.
-        assert_eq!(points, vec!["/", "/boot/efi", "/srv/vm data", "/mnt/bind", "/mnt/nas", "/var/lib/backup"]);
+        assert_eq!(
+            points,
+            vec![
+                "/",
+                "/boot/efi",
+                "/srv/vm data",
+                "/mnt/bind",
+                "/mnt/nas",
+                "/var/lib/backup"
+            ]
+        );
         assert_eq!(fs[0].capacity.unwrap().available, Bytes(400_000_000_000));
         assert!(fs[4].network && fs[4].capacity.is_none() && fs[4].error.is_some());
         assert!(fs[5].read_only);
         // duplicate bind mount of the same root is dropped
         let mut dup = m.clone();
-        dup.push(MountEntry { mount_point: "/again".into(), ..m[1].clone() });
+        dup.push(MountEntry {
+            mount_point: "/again".into(),
+            ..m[1].clone()
+        });
         assert_eq!(collect_filesystems(&dup, &stats).len(), 6);
     }
 
     #[test]
     fn mount_lookup() {
         let m = parse_mountinfo(MI).unwrap();
-        assert_eq!(mount_for_path(&m, "/var/lib/vopnsense").unwrap().mount_point, "/");
+        assert_eq!(
+            mount_for_path(&m, "/var/lib/vopnsense")
+                .unwrap()
+                .mount_point,
+            "/"
+        );
         assert_eq!(mount_for_path(&m, "/srv/vm data/x").unwrap().fs_type, "xfs");
-        assert_eq!(mount_for_path(&m, "/srv/vm datax").unwrap().mount_point, "/");
+        assert_eq!(
+            mount_for_path(&m, "/srv/vm datax").unwrap().mount_point,
+            "/"
+        );
         assert_eq!(mount_for_path(&m, "/boot/efi").unwrap().fs_type, "vfat");
         assert!(mount_for_path(&[], "/x").is_none());
         assert!(is_network_fs("nfs4") && !is_network_fs("ext4"));
@@ -474,7 +551,10 @@ mod tests {
             .file("/sys/block/nvme0n1/queue/rotational", "0\n")
             .file("/sys/block/nvme0n1/removable", "0\n")
             .file("/sys/block/nvme0n1/ro", "0\n")
-            .file("/sys/block/nvme0n1/device/model", "KINGSTON OM8TAP41024K1-A00              \n")
+            .file(
+                "/sys/block/nvme0n1/device/model",
+                "KINGSTON OM8TAP41024K1-A00              \n",
+            )
             .file("/sys/block/nvme0n1/wwid", "eui.0026b7683c5a1e25\n")
             .file("/sys/block/nvme0n1/device/serial", "50026B7683C5A1E2    \n")
             .file("/sys/block/sda/device/model", "ST4000VN006-3CW1\n")
@@ -499,8 +579,21 @@ mod tests {
         let names: Vec<_> = d.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, vec!["dm-0", "nvme0n1", "sda", "vda"]);
         let ids: Vec<_> = d.iter().map(BlockDevice::stable_id).collect();
-        assert_eq!(ids, vec!["dm:vg0-root", "wwid:eui.0026b7683c5a1e25", "serial:ST4000VN006-3CW1/ZW62A1B3", "serial:/vop-data"]);
-        let bare = BlockDevice { wwid: None, serial: None, dm_name: None, ..d[1].clone() };
+        assert_eq!(
+            ids,
+            vec![
+                "dm:vg0-root",
+                "wwid:eui.0026b7683c5a1e25",
+                "serial:ST4000VN006-3CW1/ZW62A1B3",
+                "serial:/vop-data"
+            ]
+        );
+        let bare = BlockDevice {
+            wwid: None,
+            serial: None,
+            dm_name: None,
+            ..d[1].clone()
+        };
         assert_eq!(bare.stable_id(), "name:nvme0n1");
         let nvme = &d[1];
         assert_eq!(nvme.kind, BlockKind::Nvme);
@@ -508,20 +601,34 @@ mod tests {
         assert_eq!(nvme.rotational, Some(false));
         assert_eq!(nvme.model.as_deref(), Some("KINGSTON OM8TAP41024K1-A00"));
         assert_eq!(nvme.partitions.len(), 2);
-        assert_eq!(nvme.partitions[0], Partition { name: "nvme0n1p1".into(), size: Bytes(2_201_600 * 512) });
+        assert_eq!(
+            nvme.partitions[0],
+            Partition {
+                name: "nvme0n1p1".into(),
+                size: Bytes(2_201_600 * 512)
+            }
+        );
         assert_eq!(d[2].rotational, Some(true));
         assert!(d[2].read_only);
         assert_eq!(d[0].kind, BlockKind::DeviceMapper);
         assert_eq!(d[0].dm_name.as_deref(), Some("vg0-root"));
         assert_eq!(d[0].rotational, None);
         assert!(collect_block_devices(&FakeFiles::new()).is_err());
-        for (n, k) in [("vda", BlockKind::Virtio), ("mmcblk0", BlockKind::Mmc), ("md0", BlockKind::Md), ("xyz", BlockKind::Other)] {
+        for (n, k) in [
+            ("vda", BlockKind::Virtio),
+            ("mmcblk0", BlockKind::Mmc),
+            ("md0", BlockKind::Md),
+            ("xyz", BlockKind::Other),
+        ] {
             assert_eq!(BlockKind::from_name(n), k);
         }
     }
 
     #[test]
     fn fake_stats_missing() {
-        assert_eq!(FakeFsStats::new().stat("/").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            FakeFsStats::new().stat("/").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

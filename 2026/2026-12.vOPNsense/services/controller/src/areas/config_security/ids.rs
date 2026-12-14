@@ -38,11 +38,12 @@ use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_domain::UtcTimestamp;
 use vop_domain::config::IdsMode;
 use vop_domain::policy::{ControlKind, Exception, ExceptionScope};
+use vop_filtering::approvals::ReviewOutcome;
 use vop_filtering::approvals::{PolicyContext, PolicyScope, ReviewError, apply_review, decide_all};
 use vop_filtering::inventory::{
-    Inventory, PolicyAction, ReviewItem, ReviewReason, RuleKey, RulePolicyRecord, diff, reconcile, to_api,
+    Inventory, PolicyAction, ReviewItem, ReviewReason, RuleKey, RulePolicyRecord, diff, reconcile,
+    to_api,
 };
-use vop_filtering::approvals::ReviewOutcome;
 use vop_filtering::rules::{ParsedRule, RuleFile, RuleOrigin, parse_rules};
 use vop_filtering::sys::{InventoryStore, MemoryInventoryStore};
 
@@ -80,7 +81,8 @@ pub fn save_rule_texts(dir: &Path, texts: &StoredRuleTexts) -> Result<(), String
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let name = rule_texts_file(&texts.version);
     let json = serde_json::to_vec(texts).map_err(|e| e.to_string())?;
-    vop_storage::atomic::atomic_write_mode(&dir.join(&name), &json, 0o600).map_err(|e| e.to_string())?;
+    vop_storage::atomic::atomic_write_mode(&dir.join(&name), &json, 0o600)
+        .map_err(|e| e.to_string())?;
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in rd.filter_map(Result::ok) {
         let n = entry.file_name().to_string_lossy().into_owned();
@@ -100,7 +102,8 @@ pub fn load_rule_texts(dir: &Path, version: &str) -> Result<Option<StoredRuleTex
     let path = dir.join(rule_texts_file(version));
     match std::fs::read(&path) {
         Ok(b) => {
-            let t: StoredRuleTexts = serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", path.display()))?;
+            let t: StoredRuleTexts =
+                serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", path.display()))?;
             Ok((t.version == version).then_some(t))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -109,7 +112,10 @@ pub fn load_rule_texts(dir: &Path, version: &str) -> Result<Option<StoredRuleTex
 }
 
 fn parse_texts(texts: &[RuleFileText]) -> Vec<RuleFile> {
-    texts.iter().map(|t| parse_rules(&t.text, &t.name)).collect()
+    texts
+        .iter()
+        .map(|t| parse_rules(&t.text, &t.name))
+        .collect()
 }
 
 /// A validated review, ready to be recorded.
@@ -132,7 +138,10 @@ pub struct IdsState {
 impl std::fmt::Debug for IdsState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IdsState")
-            .field("version", &self.inventory.read().as_ref().map(|i| i.version.clone()))
+            .field(
+                "version",
+                &self.inventory.read().as_ref().map(|i| i.version.clone()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -159,7 +168,16 @@ fn review_error(e: &ReviewError) -> ApiError {
 /// Loads every `ids_rule_policy` row. Rows with an unknown source are
 /// skipped.
 pub fn load_policy(db: &Db) -> Result<Vec<RulePolicyRecord>, ApiError> {
-    type Raw = (String, i64, i64, bool, String, Option<String>, Option<i64>, Option<String>);
+    type Raw = (
+        String,
+        i64,
+        i64,
+        bool,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
     let rows: Vec<Raw> = db
         .with(|d| -> rusqlite::Result<Vec<Raw>> {
             let mut st = d.conn().prepare(
@@ -188,7 +206,11 @@ pub fn load_policy(db: &Db) -> Result<Vec<RulePolicyRecord>, ApiError> {
                 sid: u32::try_from(sid).ok()?,
                 rev: u32::try_from(rev).ok()?,
                 reviewed,
-                action: if action == "drop" { PolicyAction::Drop } else { PolicyAction::Alert },
+                action: if action == "drop" {
+                    PolicyAction::Drop
+                } else {
+                    PolicyAction::Alert
+                },
                 approved_by: by,
                 approved_at: at.map(UtcTimestamp::from_millis),
                 scope,
@@ -199,7 +221,11 @@ pub fn load_policy(db: &Db) -> Result<Vec<RulePolicyRecord>, ApiError> {
 
 /// Inserts or replaces policy rows and deletes `removed` in one
 /// transaction.
-pub fn write_policy(db: &Db, upserts: &[RulePolicyRecord], removed: &[RuleKey]) -> Result<(), ApiError> {
+pub fn write_policy(
+    db: &Db,
+    upserts: &[RulePolicyRecord],
+    removed: &[RuleKey],
+) -> Result<(), ApiError> {
     db.with(|d| -> rusqlite::Result<()> {
         let tx = d.conn_mut().transaction()?;
         for r in upserts {
@@ -251,7 +277,10 @@ impl IdsState {
         let Some(t) = loaded else {
             return Ok(0);
         };
-        let rules: Vec<_> = parse_texts(&t.files).into_iter().flat_map(|f| f.rules).collect();
+        let rules: Vec<_> = parse_texts(&t.files)
+            .into_iter()
+            .flat_map(|f| f.rules)
+            .collect();
         let n = rules.len();
         *self.rules.write() = rules;
         Ok(n)
@@ -306,7 +335,12 @@ impl IdsState {
     }
 
     /// Processes a rule update delivered as rule files (design 14.2).
-    pub fn update_rules(&self, db: &Db, files: &[RuleFile], now: UtcTimestamp) -> Result<RuleUpdateReport, ApiError> {
+    pub fn update_rules(
+        &self,
+        db: &Db,
+        files: &[RuleFile],
+        now: UtcTimestamp,
+    ) -> Result<RuleUpdateReport, ApiError> {
         let inv = Inventory::from_rule_files(files, now);
         let store = self.store.read().clone();
         let previous = match self.inventory() {
@@ -320,7 +354,10 @@ impl IdsState {
         write_policy(db, &up.upserts, &up.removed)?;
         let reverted = up.review_queue.iter().filter(|q| q.reverted_drop).count();
         if reverted > 0 {
-            tracing::warn!(reverted, "approved IDS drops reverted to alert by a rule update; review required");
+            tracing::warn!(
+                reverted,
+                "approved IDS drops reverted to alert by a rule update; review required"
+            );
         }
         let report = RuleUpdateReport {
             version: inv.version.clone(),
@@ -367,7 +404,12 @@ impl IdsState {
     }
 
     /// `GET /ids/inventory`.
-    pub fn view(&self, db: &Db, mode: IdsMode, now: UtcTimestamp) -> Result<IdsInventory, ApiError> {
+    pub fn view(
+        &self,
+        db: &Db,
+        mode: IdsMode,
+        now: UtcTimestamp,
+    ) -> Result<IdsInventory, ApiError> {
         let Some(inv) = self.inventory() else {
             return Ok(IdsInventory {
                 mode,
@@ -408,12 +450,26 @@ impl IdsState {
     /// Validates a review against the current inventory without storing
     /// anything (stale version: `409`; unknown or ambiguous SIDs: `422`;
     /// no inventory: invalid state).
-    pub fn prepare_review(&self, approver: &str, review: &IdsRuleReview, now: UtcTimestamp) -> Result<PreparedReview, ApiError> {
-        let inv = self
-            .inventory()
-            .ok_or_else(|| ApiError::new(ApiErrorCode::InvalidState, "no IDS rule inventory has been received yet"))?;
-        let outcome = apply_review(review, &inv, approver, now, &[PolicyScope::Network, PolicyScope::Payload])
-            .map_err(|e| review_error(&e))?;
+    pub fn prepare_review(
+        &self,
+        approver: &str,
+        review: &IdsRuleReview,
+        now: UtcTimestamp,
+    ) -> Result<PreparedReview, ApiError> {
+        let inv = self.inventory().ok_or_else(|| {
+            ApiError::new(
+                ApiErrorCode::InvalidState,
+                "no IDS rule inventory has been received yet",
+            )
+        })?;
+        let outcome = apply_review(
+            review,
+            &inv,
+            approver,
+            now,
+            &[PolicyScope::Network, PolicyScope::Payload],
+        )
+        .map_err(|e| review_error(&e))?;
         Ok(PreparedReview {
             inv,
             approver: approver.to_owned(),
@@ -423,7 +479,10 @@ impl IdsState {
     }
 
     /// Records a validated review.
-    pub fn commit_review(db: &Db, p: PreparedReview) -> Result<(Vec<RulePolicyRecord>, Vec<Exception>), ApiError> {
+    pub fn commit_review(
+        db: &Db,
+        p: PreparedReview,
+    ) -> Result<(Vec<RulePolicyRecord>, Vec<Exception>), ApiError> {
         let PreparedReview {
             inv,
             approver,
@@ -470,7 +529,10 @@ impl IdsState {
                 author: approver.to_owned(),
                 created_at: now,
                 expires_at: None,
-                reason: format!("disabled by the IDS rule review of inventory {}", inv.version),
+                reason: format!(
+                    "disabled by the IDS rule review of inventory {}",
+                    inv.version
+                ),
                 outcome: None,
             };
             exceptions::insert(db, &e)?;
@@ -508,15 +570,26 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         let now = UtcTimestamp::from_millis(1_800_000_000_000);
         let empty = ids.view(&db, IdsMode::Ips, now).expect("view");
         assert!(empty.rules.is_empty() && empty.version.is_empty());
-        let rep = ids.update_rules(&db, &files(RULES_V1), now).expect("update");
+        let rep = ids
+            .update_rules(&db, &files(RULES_V1), now)
+            .expect("update");
         assert_eq!(rep.rules, 2);
         assert_eq!(rep.review_queue.len(), 2);
         assert_eq!(ids.parsed_rules().len(), 2);
         let v = ids.view(&db, IdsMode::Ips, now).expect("view");
         assert_eq!(v.pending_review, 2);
-        assert!(v.rules.iter().all(|r| r.action == IdsRuleAction::Alert && r.pending_review), "{v:?}");
+        assert!(
+            v.rules
+                .iter()
+                .all(|r| r.action == IdsRuleAction::Alert && r.pending_review),
+            "{v:?}"
+        );
         let policy = load_policy(&db).expect("policy");
-        assert!(policy.iter().all(|p| !p.reviewed && p.action == PolicyAction::Alert));
+        assert!(
+            policy
+                .iter()
+                .all(|p| !p.reviewed && p.action == PolicyAction::Alert)
+        );
     }
 
     #[test]
@@ -524,23 +597,43 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         let (_d, db) = db();
         let ids = IdsState::default();
         let now = UtcTimestamp::from_millis(1_800_000_000_000);
-        ids.update_rules(&db, &files(RULES_V1), now).expect("update");
+        ids.update_rules(&db, &files(RULES_V1), now)
+            .expect("update");
         let version = ids.inventory().expect("inv").version;
         let stale = IdsRuleReview {
             version: "ids-old".into(),
             decisions: vec![],
         };
-        assert_eq!(ids.review(&db, "operator", &stale, now).expect_err("stale").code, ApiErrorCode::Conflict);
+        assert_eq!(
+            ids.review(&db, "operator", &stale, now)
+                .expect_err("stale")
+                .code,
+            ApiErrorCode::Conflict
+        );
         let unknown = IdsRuleReview {
             version: version.clone(),
-            decisions: vec![IdsRuleDecision { sid: 9, action: IdsRuleAction::Drop }],
+            decisions: vec![IdsRuleDecision {
+                sid: 9,
+                action: IdsRuleAction::Drop,
+            }],
         };
-        assert_eq!(ids.review(&db, "operator", &unknown, now).expect_err("sid").code, ApiErrorCode::ValidationFailed);
+        assert_eq!(
+            ids.review(&db, "operator", &unknown, now)
+                .expect_err("sid")
+                .code,
+            ApiErrorCode::ValidationFailed
+        );
         let review = IdsRuleReview {
             version,
             decisions: vec![
-                IdsRuleDecision { sid: 2_000_001, action: IdsRuleAction::Drop },
-                IdsRuleDecision { sid: 2_000_002, action: IdsRuleAction::Disable },
+                IdsRuleDecision {
+                    sid: 2_000_001,
+                    action: IdsRuleAction::Drop,
+                },
+                IdsRuleDecision {
+                    sid: 2_000_002,
+                    action: IdsRuleAction::Disable,
+                },
             ],
         };
         let (records, created) = ids.review(&db, "operator", &review, now).expect("review");
@@ -548,7 +641,8 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         assert_eq!(created.len(), 1);
         assert_eq!(created[0].value, "disable:et_open:sid:2000002");
         let ips = ids.view(&db, IdsMode::Ips, now).expect("view");
-        let by_sid = |v: &IdsInventory, sid| v.rules.iter().find(|r| r.sid == sid).map(|r| r.action);
+        let by_sid =
+            |v: &IdsInventory, sid| v.rules.iter().find(|r| r.sid == sid).map(|r| r.action);
         assert_eq!(by_sid(&ips, 2_000_001), Some(IdsRuleAction::Drop));
         assert_eq!(by_sid(&ips, 2_000_002), Some(IdsRuleAction::Disable));
         let ids_mode = ids.view(&db, IdsMode::Ids, now).expect("view");
@@ -561,19 +655,26 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         let (_d, db) = db();
         let ids = IdsState::default();
         let now = UtcTimestamp::from_millis(1_800_000_000_000);
-        ids.update_rules(&db, &files(RULES_V1), now).expect("update");
+        ids.update_rules(&db, &files(RULES_V1), now)
+            .expect("update");
         let version = ids.inventory().expect("inv").version;
         ids.review(
             &db,
             "operator",
             &IdsRuleReview {
                 version,
-                decisions: vec![IdsRuleDecision { sid: 2_000_001, action: IdsRuleAction::Drop }],
+                decisions: vec![IdsRuleDecision {
+                    sid: 2_000_001,
+                    action: IdsRuleAction::Drop,
+                }],
             },
             now,
         )
         .expect("review");
-        let v2 = RULES_V1.replace("drop by default\"; sid:2000001; rev:1", "renamed\"; sid:2000001; rev:2");
+        let v2 = RULES_V1.replace(
+            "drop by default\"; sid:2000001; rev:1",
+            "renamed\"; sid:2000001; rev:2",
+        );
         let rep = ids
             .update_rules(&db, &files(&v2), UtcTimestamp::from_millis(now.0 + 60_000))
             .expect("update");
@@ -595,40 +696,71 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
     fn rule_texts_are_deduplicated_persisted_and_reloaded() {
         let (dir, db) = db();
         let now = UtcTimestamp::from_millis(1_800_000_000_000);
-        let store: Arc<dyn InventoryStore> = Arc::new(vop_filtering::sys::FsInventoryStore::new(dir.path()));
+        let store: Arc<dyn InventoryStore> =
+            Arc::new(vop_filtering::sys::FsInventoryStore::new(dir.path()));
         let ids = IdsState::default();
         ids.set_store(store.clone()).expect("store");
-        assert_eq!(ids.set_rule_texts_dir(dir.path().to_owned()).expect("dir"), 0, "nothing stored yet");
-        let rep = ids.update_rule_texts(&db, &texts(RULES_V1), now).expect("update").expect("new inventory");
+        assert_eq!(
+            ids.set_rule_texts_dir(dir.path().to_owned()).expect("dir"),
+            0,
+            "nothing stored yet"
+        );
+        let rep = ids
+            .update_rule_texts(&db, &texts(RULES_V1), now)
+            .expect("update")
+            .expect("new inventory");
         assert_eq!(rep.rules, 2);
         let version = rep.version.clone();
         assert!(dir.path().join(rule_texts_file(&version)).exists());
         // The same content later changes nothing: pending reviews stay valid.
         let later = UtcTimestamp::from_millis(now.0 + 3_600_000);
-        assert!(ids.update_rule_texts(&db, &texts(RULES_V1), later).expect("same").is_none());
+        assert!(
+            ids.update_rule_texts(&db, &texts(RULES_V1), later)
+                .expect("same")
+                .is_none()
+        );
         assert_eq!(ids.inventory().map(|i| i.version), Some(version.clone()));
 
         // A restarted controller reloads the inventory and its rule texts.
         let restarted = IdsState::default();
         restarted.set_store(store.clone()).expect("store");
-        assert_eq!(restarted.set_rule_texts_dir(dir.path().to_owned()).expect("dir"), 2);
+        assert_eq!(
+            restarted
+                .set_rule_texts_dir(dir.path().to_owned())
+                .expect("dir"),
+            2
+        );
         assert_eq!(restarted.parsed_rules().len(), 2);
 
         // Missing texts are restored by a delivery of the same content.
         std::fs::remove_file(dir.path().join(rule_texts_file(&version))).expect("rm");
         let bare = IdsState::default();
         bare.set_store(store).expect("store");
-        assert_eq!(bare.set_rule_texts_dir(dir.path().to_owned()).expect("dir"), 0);
-        assert!(bare.update_rule_texts(&db, &texts(RULES_V1), later).expect("same").is_none());
+        assert_eq!(
+            bare.set_rule_texts_dir(dir.path().to_owned()).expect("dir"),
+            0
+        );
+        assert!(
+            bare.update_rule_texts(&db, &texts(RULES_V1), later)
+                .expect("same")
+                .is_none()
+        );
         assert_eq!(bare.parsed_rules().len(), 2);
         assert!(dir.path().join(rule_texts_file(&version)).exists());
 
         // A new content version replaces the stored texts of the old one.
         let v2 = RULES_V1.replace("rev:3", "rev:4");
-        let rep2 = ids.update_rule_texts(&db, &texts(&v2), later).expect("v2").expect("changed");
+        let rep2 = ids
+            .update_rule_texts(&db, &texts(&v2), later)
+            .expect("v2")
+            .expect("changed");
         assert_ne!(rep2.version, version);
         assert!(!dir.path().join(rule_texts_file(&version)).exists());
-        assert!(load_rule_texts(dir.path(), &rep2.version).expect("load").is_some());
+        assert!(
+            load_rule_texts(dir.path(), &rep2.version)
+                .expect("load")
+                .is_some()
+        );
     }
 
     #[test]
@@ -637,9 +769,21 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         assert!(load_rule_texts(dir.path(), "v").expect("absent").is_none());
         std::fs::write(dir.path().join(rule_texts_file("v")), b"{").expect("write");
         assert!(load_rule_texts(dir.path(), "v").is_err());
-        let other = StoredRuleTexts { version: "w".into(), files: vec![] };
-        std::fs::write(dir.path().join(rule_texts_file("v")), serde_json::to_vec(&other).expect("json")).expect("write");
-        assert!(load_rule_texts(dir.path(), "v").expect("mismatch").is_none(), "a renamed file is ignored");
+        let other = StoredRuleTexts {
+            version: "w".into(),
+            files: vec![],
+        };
+        std::fs::write(
+            dir.path().join(rule_texts_file("v")),
+            serde_json::to_vec(&other).expect("json"),
+        )
+        .expect("write");
+        assert!(
+            load_rule_texts(dir.path(), "v")
+                .expect("mismatch")
+                .is_none(),
+            "a renamed file is ignored"
+        );
         let file = dir.path().join("plain");
         std::fs::write(&file, b"x").expect("write");
         assert!(save_rule_texts(&file, &other).is_err());
@@ -647,11 +791,19 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         // Without a directory nothing is persisted and nothing fails.
         let (_d, db) = db();
         let ids = IdsState::default();
-        assert!(ids.update_rule_texts(&db, &texts(RULES_V1), UtcTimestamp::from_millis(1)).expect("update").is_some());
+        assert!(
+            ids.update_rule_texts(&db, &texts(RULES_V1), UtcTimestamp::from_millis(1))
+                .expect("update")
+                .is_some()
+        );
         // An unwritable directory is logged, the update still counts.
         let ids = IdsState::default();
         ids.set_rule_texts_dir(file).expect("dir");
-        assert!(ids.update_rule_texts(&db, &texts(RULES_V1), UtcTimestamp::from_millis(1)).expect("update").is_some());
+        assert!(
+            ids.update_rule_texts(&db, &texts(RULES_V1), UtcTimestamp::from_millis(1))
+                .expect("update")
+                .is_some()
+        );
     }
 
     #[test]
@@ -659,11 +811,15 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         let (_d, db) = db();
         let ids = IdsState::default();
         let now = UtcTimestamp::from_millis(1_800_000_000_000);
-        ids.update_rules(&db, &files(RULES_V1), now).expect("update");
+        ids.update_rules(&db, &files(RULES_V1), now)
+            .expect("update");
         let before = load_policy(&db).expect("policy");
         let stale = IdsRuleReview {
             version: "old".into(),
-            decisions: vec![IdsRuleDecision { sid: 2_000_001, action: IdsRuleAction::Drop }],
+            decisions: vec![IdsRuleDecision {
+                sid: 2_000_001,
+                action: IdsRuleAction::Drop,
+            }],
         };
         assert!(ids.prepare_review("op", &stale, now).is_err());
         assert_eq!(load_policy(&db).expect("policy"), before);
@@ -676,12 +832,22 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         let store: Arc<dyn InventoryStore> = Arc::new(MemoryInventoryStore::default());
         let first = IdsState::default();
         first.set_store(store.clone()).expect("store");
-        let two = vec![parse_rules(RULES_V1, "emerging-a.rules"), parse_rules(RULES_V1, "emerging-b.rules")];
+        let two = vec![
+            parse_rules(RULES_V1, "emerging-a.rules"),
+            parse_rules(RULES_V1, "emerging-b.rules"),
+        ];
         let rep = first.update_rules(&db, &two, now).expect("update");
-        assert!(rep.review_queue.iter().any(|q| q.reason == ReviewReason::SourceConflict));
+        assert!(
+            rep.review_queue
+                .iter()
+                .any(|q| q.reason == ReviewReason::SourceConflict)
+        );
         let second = IdsState::default();
         second.set_store(store).expect("store");
-        assert_eq!(second.inventory().map(|i| i.version), first.inventory().map(|i| i.version));
+        assert_eq!(
+            second.inventory().map(|i| i.version),
+            first.inventory().map(|i| i.version)
+        );
         let policy = load_policy(&db).expect("policy");
         let q = second.review_queue(&policy);
         assert!(q.iter().any(|i| i.reason == ReviewReason::SourceConflict));
@@ -689,7 +855,15 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         assert!(IdsState::default().review_queue(&policy).is_empty());
         assert_eq!(
             IdsState::default()
-                .review(&db, "op", &IdsRuleReview { version: String::new(), decisions: vec![] }, now)
+                .review(
+                    &db,
+                    "op",
+                    &IdsRuleReview {
+                        version: String::new(),
+                        decisions: vec![]
+                    },
+                    now
+                )
                 .expect_err("no inventory")
                 .code,
             ApiErrorCode::InvalidState

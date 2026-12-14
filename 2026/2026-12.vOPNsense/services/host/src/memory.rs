@@ -48,9 +48,13 @@ pub struct MemInfoError;
 pub fn parse_meminfo(text: &str) -> Result<MemInfo, MemInfoError> {
     let mut m: BTreeMap<&str, u64> = BTreeMap::new();
     for line in text.lines() {
-        let Some((k, v)) = line.split_once(':') else { continue };
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
         let mut parts = v.split_whitespace();
-        let Some(n) = parts.next().and_then(|n| n.parse::<u64>().ok()) else { continue };
+        let Some(n) = parts.next().and_then(|n| n.parse::<u64>().ok()) else {
+            continue;
+        };
         let value = match parts.next() {
             Some("kB") => n.saturating_mul(1024),
             _ => n,
@@ -61,7 +65,11 @@ pub fn parse_meminfo(text: &str) -> Result<MemInfo, MemInfoError> {
     let get = |k: &str| m.get(k).copied().unwrap_or(0);
     Ok(MemInfo {
         total: Bytes(total),
-        available: Bytes(m.get("MemAvailable").copied().unwrap_or_else(|| get("MemFree"))),
+        available: Bytes(
+            m.get("MemAvailable")
+                .copied()
+                .unwrap_or_else(|| get("MemFree")),
+        ),
         swap_total: Bytes(get("SwapTotal")),
         swap_free: Bytes(get("SwapFree")),
         hugepages_total: get("HugePages_Total"),

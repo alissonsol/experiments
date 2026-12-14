@@ -7,24 +7,28 @@
 //! Domain entities (`StateSnapshot`, `Operation`, `Client`, ...) are sent
 //! as-is from `vop-domain`.
 
+use crate::guest::AvLimitsProvenance;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use ts_rs::TS;
-use crate::guest::AvLimitsProvenance;
 use vop_domain::alarm::Alarm;
 use vop_domain::approval::{Approval, ApprovalDecision};
 use vop_domain::attention::AttentionItem;
-use vop_domain::cache::{CacheMetricsReport, CacheObject, CacheSortKey, CacheEntryState, CapacityReport, QuarantineItem};
+use vop_domain::attention::{SoundChoice, UserAttentionPrefs};
+use vop_domain::cache::{
+    CacheEntryState, CacheMetricsReport, CacheObject, CacheSortKey, CapacityReport, QuarantineItem,
+};
 use vop_domain::capability::Capability;
-use vop_domain::config::{AvLimits, DesiredConfig, ExclusionPolicy, FailOpenDisclosure, IdsMode, InterfaceRoles, MgmtCfg};
+use vop_domain::config::{
+    AvLimits, DesiredConfig, ExclusionPolicy, FailOpenDisclosure, IdsMode, InterfaceRoles, MgmtCfg,
+};
 use vop_domain::enrollment::{Client, ClientBinding, ClientKind};
 use vop_domain::events::{DomainEvent, EventKind, ProxyResult, ProxyTransaction};
 use vop_domain::ids::{ClientId, ExceptionId, OperationId, RevisionId};
 use vop_domain::network::{MacAddr, NicIdentity};
 use vop_domain::operation::Operation;
 use vop_domain::policy::{ControlKind, Exception, ExceptionScope, FailureClass, FailurePolicy};
-use std::collections::BTreeMap;
-use vop_domain::attention::{SoundChoice, UserAttentionPrefs};
 use vop_domain::secret::{SecretInput, SecretRef};
 use vop_domain::security::{Action, Component, SecurityEvent, Severity};
 use vop_domain::units::{BitsPerSecond, Bytes, UtcTimestamp};
@@ -160,7 +164,20 @@ pub mod paths {
 }
 
 /// HTTP method.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    TS,
+    utoipa::ToSchema,
+)]
 #[serde(rename_all = "UPPERCASE")]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub enum HttpMethod {
@@ -272,109 +289,709 @@ use HttpMethod::{Delete, Get, Patch, Post, Put};
 /// Every endpoint of the administrative API (design 20.2) with its
 /// request and response payloads.
 pub const ENDPOINTS: &[Endpoint] = &[
-    ep(Post, paths::SESSION_LOGIN, false, Payload::Json("LoginRequest"), Payload::Json("SessionInfo")),
-    ep(Post, paths::SESSION_LOGOUT, false, Payload::None, Payload::None),
-    ep(Get, paths::SESSION, false, Payload::None, Payload::Json("SessionInfo")),
-    ep(Get, paths::STATE, false, Payload::None, Payload::Json("StateSnapshot")),
-    ep(Get, paths::CAPABILITIES, false, Payload::None, Payload::Json("CapabilityList")),
-    ep(Get, paths::ALARMS, false, Payload::None, Payload::Json("AlarmList")),
+    ep(
+        Post,
+        paths::SESSION_LOGIN,
+        false,
+        Payload::Json("LoginRequest"),
+        Payload::Json("SessionInfo"),
+    ),
+    ep(
+        Post,
+        paths::SESSION_LOGOUT,
+        false,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::SESSION,
+        false,
+        Payload::None,
+        Payload::Json("SessionInfo"),
+    ),
+    ep(
+        Get,
+        paths::STATE,
+        false,
+        Payload::None,
+        Payload::Json("StateSnapshot"),
+    ),
+    ep(
+        Get,
+        paths::CAPABILITIES,
+        false,
+        Payload::None,
+        Payload::Json("CapabilityList"),
+    ),
+    ep(
+        Get,
+        paths::ALARMS,
+        false,
+        Payload::None,
+        Payload::Json("AlarmList"),
+    ),
     ep(Post, paths::ALARM_ACK, false, Payload::None, Payload::None),
-    ep(Get, paths::EVENTS_STREAM, false, Payload::None, Payload::EventStream),
-    ep(Get, paths::EVENTS, false, Payload::Query("EventsQuery"), Payload::Json("EventsPage")),
-    ep(Get, paths::OPERATIONS, false, Payload::None, Payload::Json("OperationList")),
-    ep(Get, paths::OPERATION, false, Payload::None, Payload::Json("Operation")),
-    ep(Post, paths::OPERATION_CANCEL, false, Payload::None, Payload::None),
-    ep(Get, paths::ATTENTION, false, Payload::None, Payload::Json("AttentionList")),
-    ep(Post, paths::ATTENTION_ACK, false, Payload::None, Payload::None),
-    ep(Post, paths::ATTENTION_ACK_ALL, false, Payload::None, Payload::Json("AckAllResult")),
-    ep(Get, paths::ATTENTION_PREFERENCES, false, Payload::None, Payload::Json("UserAttentionPrefs")),
-    ep(Put, paths::ATTENTION_PREFERENCES, false, Payload::Json("SetAttentionPreferences"), Payload::Json("UserAttentionPrefs")),
-    ep(Get, paths::APPROVALS, false, Payload::None, Payload::Json("ApprovalList")),
-    ep(Post, paths::APPROVAL_APPROVE, false, Payload::Json("ApprovalDecisionRequest"), Payload::Json("ApprovalDecisionResponse")),
-    ep(Post, paths::APPROVAL_DENY, false, Payload::Json("ApprovalDecisionRequest"), Payload::Json("ApprovalDecisionResponse")),
-    ep(Get, paths::HOST_INVENTORY, false, Payload::None, Payload::Json("HostInventory")),
-    ep(Post, paths::HOST_REDISCOVER, true, Payload::None, Payload::None),
-    ep(Get, paths::HOST_PREREQUISITES, false, Payload::None, Payload::Json("PrerequisiteReport")),
-    ep(Post, paths::HOST_PREREQUISITES_INSTALL, true, Payload::None, Payload::None),
-    ep(Get, paths::CONFIG, false, Payload::None, Payload::Json("ConfigView")),
-    ep(Get, paths::CONFIG_REVISIONS, false, Payload::None, Payload::Json("RevisionList")),
-    ep(Post, paths::CONFIG_DRAFTS, false, Payload::Json("CreateDraft"), Payload::Json("DraftView")),
-    ep(Patch, paths::CONFIG_DRAFT, false, Payload::Json("PatchDraft"), Payload::Json("DraftView")),
-    ep(Post, paths::CONFIG_DRAFT_VALIDATE, false, Payload::None, Payload::Json("ValidationReport")),
-    ep(Post, paths::CONFIG_DRAFT_PLAN, false, Payload::None, Payload::Json("Plan")),
-    ep(Post, paths::CONFIG_DRAFT_APPROVE, false, Payload::Json("ApproveDraft"), Payload::None),
-    ep(Post, paths::CONFIG_DRAFT_APPLY, true, Payload::Json("ApplyDraft"), Payload::None),
-    ep(Post, paths::CONFIG_DRAFT_DISCARD, false, Payload::None, Payload::None),
-    ep(Post, paths::CONFIG_IMPORT, false, Payload::Json("ImportConfig"), Payload::Json("DraftView")),
-    ep(Get, paths::CONFIG_EXPORT, false, Payload::Query("ExportConfigQuery"), Payload::Binary("application/octet-stream")),
-    ep(Post, paths::CONFIG_EXPORT, true, Payload::Json("ProtectedExportRequest"), Payload::None),
-    ep(Get, paths::CONFIG_EXPORT_ITEM, false, Payload::None, Payload::Binary("application/octet-stream")),
-    ep(Get, paths::SETUP_STATUS, false, Payload::None, Payload::Json("SetupStatus")),
-    ep(Post, paths::SETUP_RUNTIME_ROOT, true, Payload::Json("RuntimeRootRequest"), Payload::None),
-    ep(Post, paths::SETUP_ACTIVATE, true, Payload::Json("ActivateRequest"), Payload::None),
-    ep(Get, paths::VM, false, Payload::None, Payload::Json("VmStatus")),
-    ep(Post, paths::VM_START, true, Payload::Json("VmActionRequest"), Payload::None),
-    ep(Post, paths::VM_STOP, true, Payload::Json("VmActionRequest"), Payload::None),
-    ep(Post, paths::VM_RESTART, true, Payload::Json("VmActionRequest"), Payload::None),
-    ep(Post, paths::VM_FORCE_STOP, true, Payload::Json("VmActionRequest"), Payload::None),
-    ep(Get, paths::VM_CONSOLE_TAIL, false, Payload::None, Payload::Json("ConsoleTail")),
-    ep(Get, paths::VM_FOREIGN, false, Payload::None, Payload::Json("ForeignVmReport")),
-    ep(Get, paths::NETWORK_INTERFACES, false, Payload::None, Payload::Json("InterfaceList")),
-    ep(Get, paths::NETWORK_MGMT_PROPOSAL, false, Payload::None, Payload::Json("MgmtProposal")),
-    ep(Post, paths::NETWORK_DEACTIVATE_RESTORE, true, Payload::Json("DeactivateRestoreRequest"), Payload::None),
-    ep(Get, paths::NETWORK_HOST_CAPTURES, false, Payload::None, Payload::Json("HostCaptureList")),
-    ep(Get, paths::FAILURE, false, Payload::None, Payload::Json("FailureStatus")),
-    ep(Put, paths::FAILURE_POLICY, true, Payload::Json("SetFailurePolicyRequest"), Payload::None),
-    ep(Get, paths::FAILURE_EVENTS, false, Payload::None, Payload::Json("FailureEventList")),
-    ep(Get, paths::FILTERING_EVENTS, false, Payload::Query("SecurityEventQuery"), Payload::Json("SecurityEventPage")),
-    ep(Get, paths::FILTERING_STATS, false, Payload::None, Payload::Json("FilteringStats")),
-    ep(Get, paths::FILTERING_COVERAGE, false, Payload::None, Payload::Json("CoverageReport")),
-    ep(Get, paths::IDS_INVENTORY, false, Payload::None, Payload::Json("IdsInventory")),
-    ep(Post, paths::IDS_RULES_REVIEW, true, Payload::Json("IdsRuleReview"), Payload::None),
-    ep(Put, paths::IDS_MODE, true, Payload::Json("SetIdsMode"), Payload::None),
-    ep(Get, paths::EXCEPTIONS, false, Payload::None, Payload::Json("ExceptionList")),
-    ep(Post, paths::EXCEPTIONS, true, Payload::Json("CreateExceptionRequest"), Payload::None),
+    ep(
+        Get,
+        paths::EVENTS_STREAM,
+        false,
+        Payload::None,
+        Payload::EventStream,
+    ),
+    ep(
+        Get,
+        paths::EVENTS,
+        false,
+        Payload::Query("EventsQuery"),
+        Payload::Json("EventsPage"),
+    ),
+    ep(
+        Get,
+        paths::OPERATIONS,
+        false,
+        Payload::None,
+        Payload::Json("OperationList"),
+    ),
+    ep(
+        Get,
+        paths::OPERATION,
+        false,
+        Payload::None,
+        Payload::Json("Operation"),
+    ),
+    ep(
+        Post,
+        paths::OPERATION_CANCEL,
+        false,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::ATTENTION,
+        false,
+        Payload::None,
+        Payload::Json("AttentionList"),
+    ),
+    ep(
+        Post,
+        paths::ATTENTION_ACK,
+        false,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::ATTENTION_ACK_ALL,
+        false,
+        Payload::None,
+        Payload::Json("AckAllResult"),
+    ),
+    ep(
+        Get,
+        paths::ATTENTION_PREFERENCES,
+        false,
+        Payload::None,
+        Payload::Json("UserAttentionPrefs"),
+    ),
+    ep(
+        Put,
+        paths::ATTENTION_PREFERENCES,
+        false,
+        Payload::Json("SetAttentionPreferences"),
+        Payload::Json("UserAttentionPrefs"),
+    ),
+    ep(
+        Get,
+        paths::APPROVALS,
+        false,
+        Payload::None,
+        Payload::Json("ApprovalList"),
+    ),
+    ep(
+        Post,
+        paths::APPROVAL_APPROVE,
+        false,
+        Payload::Json("ApprovalDecisionRequest"),
+        Payload::Json("ApprovalDecisionResponse"),
+    ),
+    ep(
+        Post,
+        paths::APPROVAL_DENY,
+        false,
+        Payload::Json("ApprovalDecisionRequest"),
+        Payload::Json("ApprovalDecisionResponse"),
+    ),
+    ep(
+        Get,
+        paths::HOST_INVENTORY,
+        false,
+        Payload::None,
+        Payload::Json("HostInventory"),
+    ),
+    ep(
+        Post,
+        paths::HOST_REDISCOVER,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::HOST_PREREQUISITES,
+        false,
+        Payload::None,
+        Payload::Json("PrerequisiteReport"),
+    ),
+    ep(
+        Post,
+        paths::HOST_PREREQUISITES_INSTALL,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::CONFIG,
+        false,
+        Payload::None,
+        Payload::Json("ConfigView"),
+    ),
+    ep(
+        Get,
+        paths::CONFIG_REVISIONS,
+        false,
+        Payload::None,
+        Payload::Json("RevisionList"),
+    ),
+    ep(
+        Post,
+        paths::CONFIG_DRAFTS,
+        false,
+        Payload::Json("CreateDraft"),
+        Payload::Json("DraftView"),
+    ),
+    ep(
+        Patch,
+        paths::CONFIG_DRAFT,
+        false,
+        Payload::Json("PatchDraft"),
+        Payload::Json("DraftView"),
+    ),
+    ep(
+        Post,
+        paths::CONFIG_DRAFT_VALIDATE,
+        false,
+        Payload::None,
+        Payload::Json("ValidationReport"),
+    ),
+    ep(
+        Post,
+        paths::CONFIG_DRAFT_PLAN,
+        false,
+        Payload::None,
+        Payload::Json("Plan"),
+    ),
+    ep(
+        Post,
+        paths::CONFIG_DRAFT_APPROVE,
+        false,
+        Payload::Json("ApproveDraft"),
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::CONFIG_DRAFT_APPLY,
+        true,
+        Payload::Json("ApplyDraft"),
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::CONFIG_DRAFT_DISCARD,
+        false,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::CONFIG_IMPORT,
+        false,
+        Payload::Json("ImportConfig"),
+        Payload::Json("DraftView"),
+    ),
+    ep(
+        Get,
+        paths::CONFIG_EXPORT,
+        false,
+        Payload::Query("ExportConfigQuery"),
+        Payload::Binary("application/octet-stream"),
+    ),
+    ep(
+        Post,
+        paths::CONFIG_EXPORT,
+        true,
+        Payload::Json("ProtectedExportRequest"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::CONFIG_EXPORT_ITEM,
+        false,
+        Payload::None,
+        Payload::Binary("application/octet-stream"),
+    ),
+    ep(
+        Get,
+        paths::SETUP_STATUS,
+        false,
+        Payload::None,
+        Payload::Json("SetupStatus"),
+    ),
+    ep(
+        Post,
+        paths::SETUP_RUNTIME_ROOT,
+        true,
+        Payload::Json("RuntimeRootRequest"),
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::SETUP_ACTIVATE,
+        true,
+        Payload::Json("ActivateRequest"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::VM,
+        false,
+        Payload::None,
+        Payload::Json("VmStatus"),
+    ),
+    ep(
+        Post,
+        paths::VM_START,
+        true,
+        Payload::Json("VmActionRequest"),
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::VM_STOP,
+        true,
+        Payload::Json("VmActionRequest"),
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::VM_RESTART,
+        true,
+        Payload::Json("VmActionRequest"),
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::VM_FORCE_STOP,
+        true,
+        Payload::Json("VmActionRequest"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::VM_CONSOLE_TAIL,
+        false,
+        Payload::None,
+        Payload::Json("ConsoleTail"),
+    ),
+    ep(
+        Get,
+        paths::VM_FOREIGN,
+        false,
+        Payload::None,
+        Payload::Json("ForeignVmReport"),
+    ),
+    ep(
+        Get,
+        paths::NETWORK_INTERFACES,
+        false,
+        Payload::None,
+        Payload::Json("InterfaceList"),
+    ),
+    ep(
+        Get,
+        paths::NETWORK_MGMT_PROPOSAL,
+        false,
+        Payload::None,
+        Payload::Json("MgmtProposal"),
+    ),
+    ep(
+        Post,
+        paths::NETWORK_DEACTIVATE_RESTORE,
+        true,
+        Payload::Json("DeactivateRestoreRequest"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::NETWORK_HOST_CAPTURES,
+        false,
+        Payload::None,
+        Payload::Json("HostCaptureList"),
+    ),
+    ep(
+        Get,
+        paths::FAILURE,
+        false,
+        Payload::None,
+        Payload::Json("FailureStatus"),
+    ),
+    ep(
+        Put,
+        paths::FAILURE_POLICY,
+        true,
+        Payload::Json("SetFailurePolicyRequest"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::FAILURE_EVENTS,
+        false,
+        Payload::None,
+        Payload::Json("FailureEventList"),
+    ),
+    ep(
+        Get,
+        paths::FILTERING_EVENTS,
+        false,
+        Payload::Query("SecurityEventQuery"),
+        Payload::Json("SecurityEventPage"),
+    ),
+    ep(
+        Get,
+        paths::FILTERING_STATS,
+        false,
+        Payload::None,
+        Payload::Json("FilteringStats"),
+    ),
+    ep(
+        Get,
+        paths::FILTERING_COVERAGE,
+        false,
+        Payload::None,
+        Payload::Json("CoverageReport"),
+    ),
+    ep(
+        Get,
+        paths::IDS_INVENTORY,
+        false,
+        Payload::None,
+        Payload::Json("IdsInventory"),
+    ),
+    ep(
+        Post,
+        paths::IDS_RULES_REVIEW,
+        true,
+        Payload::Json("IdsRuleReview"),
+        Payload::None,
+    ),
+    ep(
+        Put,
+        paths::IDS_MODE,
+        true,
+        Payload::Json("SetIdsMode"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::EXCEPTIONS,
+        false,
+        Payload::None,
+        Payload::Json("ExceptionList"),
+    ),
+    ep(
+        Post,
+        paths::EXCEPTIONS,
+        true,
+        Payload::Json("CreateExceptionRequest"),
+        Payload::None,
+    ),
     ep(Delete, paths::EXCEPTION, true, Payload::None, Payload::None),
-    ep(Get, paths::CLIENTS, false, Payload::None, Payload::Json("ClientList")),
-    ep(Post, paths::CLIENTS, true, Payload::Json("AuthorizeClientRequest"), Payload::None),
-    ep(Post, paths::CLIENT_PROBE_ARM, true, Payload::None, Payload::None),
-    ep(Post, paths::CLIENT_VERIFY_CODE, false, Payload::Json("VerifyCodeRequest"), Payload::Json("ClientView")),
-    ep(Post, paths::CLIENT_DE_ENROLL, true, Payload::Json("DeEnrollRequest"), Payload::None),
-    ep(Post, paths::CLIENT_DISABLE, true, Payload::None, Payload::None),
-    ep(Post, paths::CLIENT_ENABLE, true, Payload::None, Payload::None),
-    ep(Get, paths::PROXY_TRANSACTIONS, false, Payload::Query("ProxyTransactionQuery"), Payload::Json("ProxyTransactionPage")),
-    ep(Get, paths::PROXY_METRICS, false, Payload::None, Payload::Json("ProxyMetrics")),
-    ep(Get, paths::PROXY_EXCLUSIONS, false, Payload::None, Payload::Json("ExclusionsView")),
-    ep(Put, paths::PROXY_EXCLUSIONS, true, Payload::Json("ExclusionsView"), Payload::None),
-    ep(Get, paths::CA, false, Payload::None, Payload::Json("CaStatus")),
-    ep(Get, paths::CA_PACKAGE, false, Payload::None, Payload::Binary("application/zip")),
-    ep(Get, paths::CA_DOWNLOAD_PAGE, false, Payload::None, Payload::Json("EnrollPageStatus")),
-    ep(Put, paths::CA_DOWNLOAD_PAGE, true, Payload::Json("SetEnrollPage"), Payload::None),
+    ep(
+        Get,
+        paths::CLIENTS,
+        false,
+        Payload::None,
+        Payload::Json("ClientList"),
+    ),
+    ep(
+        Post,
+        paths::CLIENTS,
+        true,
+        Payload::Json("AuthorizeClientRequest"),
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::CLIENT_PROBE_ARM,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::CLIENT_VERIFY_CODE,
+        false,
+        Payload::Json("VerifyCodeRequest"),
+        Payload::Json("ClientView"),
+    ),
+    ep(
+        Post,
+        paths::CLIENT_DE_ENROLL,
+        true,
+        Payload::Json("DeEnrollRequest"),
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::CLIENT_DISABLE,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::CLIENT_ENABLE,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::PROXY_TRANSACTIONS,
+        false,
+        Payload::Query("ProxyTransactionQuery"),
+        Payload::Json("ProxyTransactionPage"),
+    ),
+    ep(
+        Get,
+        paths::PROXY_METRICS,
+        false,
+        Payload::None,
+        Payload::Json("ProxyMetrics"),
+    ),
+    ep(
+        Get,
+        paths::PROXY_EXCLUSIONS,
+        false,
+        Payload::None,
+        Payload::Json("ExclusionsView"),
+    ),
+    ep(
+        Put,
+        paths::PROXY_EXCLUSIONS,
+        true,
+        Payload::Json("ExclusionsView"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::CA,
+        false,
+        Payload::None,
+        Payload::Json("CaStatus"),
+    ),
+    ep(
+        Get,
+        paths::CA_PACKAGE,
+        false,
+        Payload::None,
+        Payload::Binary("application/zip"),
+    ),
+    ep(
+        Get,
+        paths::CA_DOWNLOAD_PAGE,
+        false,
+        Payload::None,
+        Payload::Json("EnrollPageStatus"),
+    ),
+    ep(
+        Put,
+        paths::CA_DOWNLOAD_PAGE,
+        true,
+        Payload::Json("SetEnrollPage"),
+        Payload::None,
+    ),
     ep(Post, paths::CA_ROTATE, true, Payload::None, Payload::None),
-    ep(Post, paths::CA_ROTATION_COMMIT, true, Payload::None, Payload::None),
-    ep(Post, paths::CA_ROTATION_ABORT, true, Payload::None, Payload::None),
-    ep(Post, paths::CA_COMPROMISED, true, Payload::Json("MarkCompromised"), Payload::None),
-    ep(Get, paths::CACHE_INVENTORY, false, Payload::Query("CacheInventoryQuery"), Payload::Json("CacheInventoryResponse")),
-    ep(Delete, paths::CACHE_OBJECT, true, Payload::None, Payload::None),
-    ep(Post, paths::CACHE_PURGE, true, Payload::Json("PurgeCacheRequest"), Payload::None),
-    ep(Get, paths::CACHE_CAPACITY, false, Payload::None, Payload::Json("CapacityReport")),
-    ep(Get, paths::CACHE_QUARANTINE, false, Payload::None, Payload::Json("QuarantineView")),
-    ep(Post, paths::CACHE_QUARANTINE_REINSPECT, true, Payload::None, Payload::None),
-    ep(Get, paths::AV_LIMITS, false, Payload::None, Payload::Json("AvLimitsReport")),
-    ep(Post, paths::AV_LIMITS_VERIFY, true, Payload::None, Payload::None),
-    ep(Get, paths::UPDATES, false, Payload::None, Payload::Json("UpdatesReport")),
-    ep(Post, paths::UPDATES_CHECK, true, Payload::None, Payload::None),
-    ep(Post, paths::UPDATES_APPLY, true, Payload::Json("ApplyUpdates"), Payload::None),
-    ep(Get, paths::VERSIONS, false, Payload::None, Payload::Json("VersionsReport")),
-    ep(Get, paths::ADVISORIES, false, Payload::None, Payload::Json("AdvisoryList")),
-    ep(Post, paths::BACKUPS, true, Payload::Json("CreateBackup"), Payload::None),
-    ep(Get, paths::BACKUPS, false, Payload::None, Payload::Json("BackupList")),
-    ep(Post, paths::BACKUP_RESTORE, true, Payload::Json("RestoreBackup"), Payload::None),
-    ep(Post, paths::DIAGNOSTICS, true, Payload::Json("DiagnosticsRequest"), Payload::None),
-    ep(Post, paths::TELEMETRY_EXPORT, true, Payload::Json("TelemetryExportRequest"), Payload::None),
-    ep(Get, paths::TELEMETRY_EXPORT_ITEM, false, Payload::None, Payload::Json("TelemetryExportStatus")),
-    ep(Put, paths::STARTUP, true, Payload::Json("StartupRequest"), Payload::None),
-    ep(Get, paths::OPENAPI, false, Payload::None, Payload::Binary("application/json")),
+    ep(
+        Post,
+        paths::CA_ROTATION_COMMIT,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::CA_ROTATION_ABORT,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::CA_COMPROMISED,
+        true,
+        Payload::Json("MarkCompromised"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::CACHE_INVENTORY,
+        false,
+        Payload::Query("CacheInventoryQuery"),
+        Payload::Json("CacheInventoryResponse"),
+    ),
+    ep(
+        Delete,
+        paths::CACHE_OBJECT,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::CACHE_PURGE,
+        true,
+        Payload::Json("PurgeCacheRequest"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::CACHE_CAPACITY,
+        false,
+        Payload::None,
+        Payload::Json("CapacityReport"),
+    ),
+    ep(
+        Get,
+        paths::CACHE_QUARANTINE,
+        false,
+        Payload::None,
+        Payload::Json("QuarantineView"),
+    ),
+    ep(
+        Post,
+        paths::CACHE_QUARANTINE_REINSPECT,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::AV_LIMITS,
+        false,
+        Payload::None,
+        Payload::Json("AvLimitsReport"),
+    ),
+    ep(
+        Post,
+        paths::AV_LIMITS_VERIFY,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::UPDATES,
+        false,
+        Payload::None,
+        Payload::Json("UpdatesReport"),
+    ),
+    ep(
+        Post,
+        paths::UPDATES_CHECK,
+        true,
+        Payload::None,
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::UPDATES_APPLY,
+        true,
+        Payload::Json("ApplyUpdates"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::VERSIONS,
+        false,
+        Payload::None,
+        Payload::Json("VersionsReport"),
+    ),
+    ep(
+        Get,
+        paths::ADVISORIES,
+        false,
+        Payload::None,
+        Payload::Json("AdvisoryList"),
+    ),
+    ep(
+        Post,
+        paths::BACKUPS,
+        true,
+        Payload::Json("CreateBackup"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::BACKUPS,
+        false,
+        Payload::None,
+        Payload::Json("BackupList"),
+    ),
+    ep(
+        Post,
+        paths::BACKUP_RESTORE,
+        true,
+        Payload::Json("RestoreBackup"),
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::DIAGNOSTICS,
+        true,
+        Payload::Json("DiagnosticsRequest"),
+        Payload::None,
+    ),
+    ep(
+        Post,
+        paths::TELEMETRY_EXPORT,
+        true,
+        Payload::Json("TelemetryExportRequest"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::TELEMETRY_EXPORT_ITEM,
+        false,
+        Payload::None,
+        Payload::Json("TelemetryExportStatus"),
+    ),
+    ep(
+        Put,
+        paths::STARTUP,
+        true,
+        Payload::Json("StartupRequest"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::OPENAPI,
+        false,
+        Payload::None,
+        Payload::Binary("application/json"),
+    ),
 ];
 
 /// Finds the endpoint for a request path (relative to [`API_PREFIX`]).
@@ -394,7 +1011,9 @@ pub struct OperationAccepted {
 }
 
 /// Empty acknowledgement body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema,
+)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct Ack {
     /// Always `true`.
@@ -417,7 +1036,11 @@ pub enum ValueFreshness {
 impl ValueFreshness {
     /// Classifies a value collected at `collected_at` with a refresh
     /// interval: stale after twice the interval.
-    pub fn classify(collected_at: Option<UtcTimestamp>, now: UtcTimestamp, refresh_ms: i64) -> ValueFreshness {
+    pub fn classify(
+        collected_at: Option<UtcTimestamp>,
+        now: UtcTimestamp,
+        refresh_ms: i64,
+    ) -> ValueFreshness {
         match collected_at {
             None => ValueFreshness::Unavailable,
             Some(t) if now.millis_since(t) > refresh_ms.saturating_mul(2) => ValueFreshness::Stale,
@@ -429,7 +1052,9 @@ impl ValueFreshness {
 /// Clamps a requested page size to `1..=MAX_PAGE_SIZE` (default when
 /// absent).
 pub fn page_size(requested: Option<u32>) -> u32 {
-    requested.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE)
+    requested
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .clamp(1, MAX_PAGE_SIZE)
 }
 
 // --------------------------------------------------------------- session
@@ -814,7 +1439,9 @@ pub const MIN_PASSPHRASE_LEN: usize = 12;
 
 /// Validates secret values supplied with a draft: well-formed references,
 /// non-empty values of bounded length. Paths are `secrets.<ref>`.
-pub fn validate_secret_inputs(secrets: &BTreeMap<SecretRef, SecretInput<String>>) -> Vec<ValidationIssue> {
+pub fn validate_secret_inputs(
+    secrets: &BTreeMap<SecretRef, SecretInput<String>>,
+) -> Vec<ValidationIssue> {
     let mut out = Vec::new();
     for (r, value) in secrets {
         let path = format!("secrets.{}", r.as_str());
@@ -907,7 +1534,9 @@ impl ValidationReport {
 }
 
 /// Impact class of a plan step (design 9.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub enum ImpactKind {
@@ -974,7 +1603,11 @@ pub struct Plan {
 impl Plan {
     /// The worst impact of all steps.
     pub fn max_impact(&self) -> ImpactKind {
-        self.steps.iter().map(|s| s.impact).max().unwrap_or(ImpactKind::None)
+        self.steps
+            .iter()
+            .map(|s| s.impact)
+            .max()
+            .unwrap_or(ImpactKind::None)
     }
 
     /// Disruptive plans need typed confirmation.
@@ -986,12 +1619,21 @@ impl Plan {
 /// Computes field-level differences between two JSON values (objects are
 /// descended, arrays and scalars compared whole).
 pub fn diff_json(before: &serde_json::Value, after: &serde_json::Value) -> Vec<ConfigDiff> {
-    fn walk(path: &str, a: Option<&serde_json::Value>, b: Option<&serde_json::Value>, out: &mut Vec<ConfigDiff>) {
+    fn walk(
+        path: &str,
+        a: Option<&serde_json::Value>,
+        b: Option<&serde_json::Value>,
+        out: &mut Vec<ConfigDiff>,
+    ) {
         match (a, b) {
             (Some(serde_json::Value::Object(x)), Some(serde_json::Value::Object(y))) => {
                 let keys: std::collections::BTreeSet<&String> = x.keys().chain(y.keys()).collect();
                 for k in keys {
-                    let p = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                    let p = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
                     walk(&p, x.get(k), y.get(k), out);
                 }
             }
@@ -1049,7 +1691,9 @@ pub enum ConfigFormat {
 
 /// `GET /config/export` query: a secret-free export (secret references
 /// are replaced by placeholders).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema,
+)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct ExportConfigQuery {
     /// Format (default TOML).
@@ -1075,7 +1719,9 @@ pub struct ProtectedExportRequest {
 // ----------------------------------------------------------------- setup
 
 /// Setup step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub enum SetupStep {
@@ -1335,7 +1981,9 @@ impl SetFailurePolicyRequest {
     /// Fail-open requires every disclosure.
     pub fn is_complete(&self) -> bool {
         self.policy == FailurePolicy::FailClosed
-            || FailOpenDisclosure::ALL.iter().all(|d| self.acknowledged.contains(d))
+            || FailOpenDisclosure::ALL
+                .iter()
+                .all(|d| self.acknowledged.contains(d))
     }
 }
 
@@ -1372,7 +2020,9 @@ pub struct FailureEventList {
 // ------------------------------------------------------------- filtering
 
 /// Sort order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub enum SortDir {
@@ -1882,7 +2532,9 @@ pub struct CaStatus {
 impl CaStatus {
     /// The signing generation.
     pub fn active(&self) -> Option<&CaGenerationView> {
-        self.generations.iter().find(|g| g.state == CaGenerationState::Active)
+        self.generations
+            .iter()
+            .find(|g| g.state == CaGenerationState::Active)
     }
 }
 
@@ -2199,7 +2851,9 @@ impl SetAttentionPreferences {
             sound: self.sound,
             volume_pct: self.volume_pct,
             repeat_interval_secs: self.repeat_interval_secs,
-            muted_until: self.muted_until.map(|m| vop_domain::attention::clamp_mute(m, now)),
+            muted_until: self
+                .muted_until
+                .map(|m| vop_domain::attention::clamp_mute(m, now)),
         }
     }
 }
@@ -2266,8 +2920,17 @@ mod tests {
     fn endpoints_unique_and_well_formed() {
         let mut seen = BTreeSet::new();
         for e in ENDPOINTS {
-            assert!(seen.insert((e.method, e.path)), "duplicate {:?} {}", e.method, e.path);
-            assert!(e.path.starts_with('/') && !e.path.ends_with('/'), "{}", e.path);
+            assert!(
+                seen.insert((e.method, e.path)),
+                "duplicate {:?} {}",
+                e.method,
+                e.path
+            );
+            assert!(
+                e.path.starts_with('/') && !e.path.ends_with('/'),
+                "{}",
+                e.path
+            );
             assert!(!e.path.contains(':'), "axum syntax uses braces: {}", e.path);
             assert!(e.full_path().starts_with("/api/v1/"));
             if e.method == Get {
@@ -2322,9 +2985,18 @@ mod tests {
     #[test]
     fn freshness_and_paging() {
         let now = UtcTimestamp(10_000);
-        assert_eq!(ValueFreshness::classify(None, now, 2000), ValueFreshness::Unavailable);
-        assert_eq!(ValueFreshness::classify(Some(UtcTimestamp(6000)), now, 2000), ValueFreshness::Fresh);
-        assert_eq!(ValueFreshness::classify(Some(UtcTimestamp(5999)), now, 2000), ValueFreshness::Stale);
+        assert_eq!(
+            ValueFreshness::classify(None, now, 2000),
+            ValueFreshness::Unavailable
+        );
+        assert_eq!(
+            ValueFreshness::classify(Some(UtcTimestamp(6000)), now, 2000),
+            ValueFreshness::Fresh
+        );
+        assert_eq!(
+            ValueFreshness::classify(Some(UtcTimestamp(5999)), now, 2000),
+            ValueFreshness::Stale
+        );
         assert_eq!(page_size(None), DEFAULT_PAGE_SIZE);
         assert_eq!(page_size(Some(0)), 1);
         assert_eq!(page_size(Some(5000)), MAX_PAGE_SIZE);
@@ -2333,7 +3005,11 @@ mod tests {
 
     #[test]
     fn events_query_kinds() {
-        let q = EventsQuery { since: Some(5), kind: Some("alarm, metric,bogus".into()), limit: None };
+        let q = EventsQuery {
+            since: Some(5),
+            kind: Some("alarm, metric,bogus".into()),
+            limit: None,
+        };
         assert_eq!(q.kinds(), vec![EventKind::Alarm, EventKind::Metric]);
         assert!(EventsQuery::default().kinds().is_empty());
         json_round_trip(&q);
@@ -2371,10 +3047,26 @@ mod tests {
 
     #[test]
     fn plan_impact() {
-        let step = |impact| PlanStep { name: "s".into(), description: "d".into(), impact, expected_interruption_ms: None, privileged: false };
-        let mut p = Plan { draft: RevisionId(2), base: Some(RevisionId(1)), diff: vec![], steps: vec![], plan_hash: "h".into(), requires_approval: true };
+        let step = |impact| PlanStep {
+            name: "s".into(),
+            description: "d".into(),
+            impact,
+            expected_interruption_ms: None,
+            privileged: false,
+        };
+        let mut p = Plan {
+            draft: RevisionId(2),
+            base: Some(RevisionId(1)),
+            diff: vec![],
+            steps: vec![],
+            plan_hash: "h".into(),
+            requires_approval: true,
+        };
         assert_eq!(p.max_impact(), ImpactKind::None);
-        p.steps = vec![step(ImpactKind::Reload), step(ImpactKind::BriefInterruption)];
+        p.steps = vec![
+            step(ImpactKind::Reload),
+            step(ImpactKind::BriefInterruption),
+        ];
         assert!(!p.is_disruptive());
         p.steps.push(step(ImpactKind::ForwardingInterruption));
         assert!(p.is_disruptive());
@@ -2383,9 +3075,17 @@ mod tests {
 
     #[test]
     fn validation_report() {
-        let warn = ValidationIssue { path: "a".into(), severity: IssueSeverity::Warning, message: "m".into(), req: "R".into() };
+        let warn = ValidationIssue {
+            path: "a".into(),
+            severity: IssueSeverity::Warning,
+            message: "m".into(),
+            req: "R".into(),
+        };
         assert!(ValidationReport::from_issues(vec![warn.clone()]).valid);
-        let err = ValidationIssue { severity: IssueSeverity::Error, ..warn };
+        let err = ValidationIssue {
+            severity: IssueSeverity::Error,
+            ..warn
+        };
         let r = ValidationReport::from_issues(vec![err]);
         assert!(!r.valid);
         json_round_trip(&r);
@@ -2395,18 +3095,29 @@ mod tests {
 
     #[test]
     fn failure_policy_request() {
-        let mut r = SetFailurePolicyRequest { policy: FailurePolicy::FailOpen, acknowledged: vec![] };
+        let mut r = SetFailurePolicyRequest {
+            policy: FailurePolicy::FailOpen,
+            acknowledged: vec![],
+        };
         assert!(!r.is_complete());
         r.acknowledged = FailOpenDisclosure::ALL.to_vec();
         assert!(r.is_complete());
-        assert!(SetFailurePolicyRequest { policy: FailurePolicy::FailClosed, acknowledged: vec![] }.is_complete());
+        assert!(
+            SetFailurePolicyRequest {
+                policy: FailurePolicy::FailClosed,
+                acknowledged: vec![]
+            }
+            .is_complete()
+        );
         json_round_trip(&r);
     }
 
     #[test]
     fn exception_request() {
         let mut r = CreateExceptionRequest {
-            scope: ExceptionScope::Domain { name: "example.org".into() },
+            scope: ExceptionScope::Domain {
+                name: "example.org".into(),
+            },
             control: ControlKind::IdsRule,
             value: "2000001".into(),
             expires_at: None,
@@ -2425,8 +3136,18 @@ mod tests {
     fn prerequisites() {
         let r = PrerequisiteReport {
             items: vec![
-                PrerequisiteItem { package: "qemu-system-x86".into(), installed: Some("1".into()), candidate: None, satisfied: true },
-                PrerequisiteItem { package: "libvirt-daemon-system".into(), installed: None, candidate: Some("2".into()), satisfied: false },
+                PrerequisiteItem {
+                    package: "qemu-system-x86".into(),
+                    installed: Some("1".into()),
+                    candidate: None,
+                    satisfied: true,
+                },
+                PrerequisiteItem {
+                    package: "libvirt-daemon-system".into(),
+                    installed: None,
+                    candidate: Some("2".into()),
+                    satisfied: false,
+                },
             ],
             conditions: vec![],
         };
@@ -2447,9 +3168,20 @@ mod tests {
             clients: 0,
         };
         let s = CaStatus {
-            generations: vec![g(1, CaGenerationState::Retired), g(2, CaGenerationState::Active), g(3, CaGenerationState::Next)],
+            generations: vec![
+                g(1, CaGenerationState::Retired),
+                g(2, CaGenerationState::Active),
+                g(3, CaGenerationState::Next),
+            ],
             rotation: None,
-            enroll_page: EnrollPageStatus { enabled: false, networks: vec![], port: 8089, urls: vec![], disable_at: None, downloads: 0 },
+            enroll_page: EnrollPageStatus {
+                enabled: false,
+                networks: vec![],
+                port: 8089,
+                urls: vec![],
+                disable_at: None,
+                downloads: 0,
+            },
         };
         assert_eq!(s.active().map(|g| g.generation), Some(2));
         json_round_trip(&s);
@@ -2459,19 +3191,35 @@ mod tests {
     fn write_only_secrets_survive_client_to_server() {
         // A Rust client (vopnsensectl, Tauri bridge) serializes the request;
         // the server deserializes it and must see the real value.
-        let sent = CreateBackup { passphrase: Some(SecretInput::new("correct horse battery".into())), note: Some("n".into()) };
+        let sent = CreateBackup {
+            passphrase: Some(SecretInput::new("correct horse battery".into())),
+            note: Some("n".into()),
+        };
         let wire = serde_json::to_string(&sent).expect("s");
         let got: CreateBackup = serde_json::from_str(&wire).expect("d");
-        assert_eq!(got.passphrase.as_ref().map(|s| s.expose().as_str()), Some("correct horse battery"));
+        assert_eq!(
+            got.passphrase.as_ref().map(|s| s.expose().as_str()),
+            Some("correct horse battery")
+        );
         assert!(!format!("{sent:?}").contains("horse"), "never printed");
-        let login = LoginRequest { ott: SecretInput::new("ab".repeat(32)) };
-        let got: LoginRequest = serde_json::from_str(&serde_json::to_string(&login).expect("s")).expect("d");
+        let login = LoginRequest {
+            ott: SecretInput::new("ab".repeat(32)),
+        };
+        let got: LoginRequest =
+            serde_json::from_str(&serde_json::to_string(&login).expect("s")).expect("d");
         assert_eq!(got.ott.expose(), &"ab".repeat(32));
-        let restore = RestoreBackup { passphrase: Some(SecretInput::new("pw".into())), confirmation: "RESTORE".into() };
+        let restore = RestoreBackup {
+            passphrase: Some(SecretInput::new("pw".into())),
+            confirmation: "RESTORE".into(),
+        };
         json_round_trip(&restore);
-        let r: RestoreBackup = serde_json::from_str(r#"{"passphrase":null,"confirmation":"RESTORE"}"#).expect("d");
+        let r: RestoreBackup =
+            serde_json::from_str(r#"{"passphrase":null,"confirmation":"RESTORE"}"#).expect("d");
         assert!(r.passphrase.is_none());
-        let export = ProtectedExportRequest { format: None, passphrase: SecretInput::new("x".repeat(MIN_PASSPHRASE_LEN)) };
+        let export = ProtectedExportRequest {
+            format: None,
+            passphrase: SecretInput::new("x".repeat(MIN_PASSPHRASE_LEN)),
+        };
         json_round_trip(&export);
         assert!(passphrase_acceptable(&export.passphrase));
         assert!(!passphrase_acceptable(&SecretInput::new("short".into())));
@@ -2481,10 +3229,21 @@ mod tests {
     fn draft_secrets_supply_pppoe_password() {
         use vop_domain::config::WanMode;
         let mut cfg = DesiredConfig::default();
-        cfg.wan.mode4 = WanMode::Pppoe { user: "u".into(), secret: SecretRef::new("pppoe-wan"), service: None };
+        cfg.wan.mode4 = WanMode::Pppoe {
+            user: "u".into(),
+            secret: SecretRef::new("pppoe-wan"),
+            service: None,
+        };
         let mut secrets = BTreeMap::new();
-        secrets.insert(SecretRef::new("pppoe-wan"), SecretInput::new("isp-password".to_owned()));
-        let draft = CreateDraft { base: None, config: Some(cfg), secrets };
+        secrets.insert(
+            SecretRef::new("pppoe-wan"),
+            SecretInput::new("isp-password".to_owned()),
+        );
+        let draft = CreateDraft {
+            base: None,
+            config: Some(cfg),
+            secrets,
+        };
         let wire = serde_json::to_value(&draft).expect("s");
         assert_eq!(wire["secrets"]["pppoe-wan"], "isp-password");
         let got: CreateDraft = serde_json::from_value(wire).expect("d");
@@ -2498,27 +3257,52 @@ mod tests {
         let mut bad = BTreeMap::new();
         bad.insert(SecretRef::new("Bad Ref"), SecretInput::new("x".to_owned()));
         bad.insert(SecretRef::new("empty"), SecretInput::new(String::new()));
-        bad.insert(SecretRef::new("long"), SecretInput::new("x".repeat(MAX_SECRET_VALUE_LEN + 1)));
+        bad.insert(
+            SecretRef::new("long"),
+            SecretInput::new("x".repeat(MAX_SECRET_VALUE_LEN + 1)),
+        );
         let issues = validate_secret_inputs(&bad);
         assert_eq!(issues.len(), 3);
-        assert!(issues.iter().all(|i| i.req == "DAT-003" && i.path.starts_with("secrets.")));
+        assert!(
+            issues
+                .iter()
+                .all(|i| i.req == "DAT-003" && i.path.starts_with("secrets."))
+        );
     }
 
     #[test]
     fn attention_preferences_diagnostics_startup() {
         let now = UtcTimestamp(1_000);
-        let req = SetAttentionPreferences { sound: SoundChoice::Bell, volume_pct: 50, repeat_interval_secs: 20, muted_until: Some(UtcTimestamp(99_999_999)) };
+        let req = SetAttentionPreferences {
+            sound: SoundChoice::Bell,
+            volume_pct: 50,
+            repeat_interval_secs: 20,
+            muted_until: Some(UtcTimestamp(99_999_999)),
+        };
         json_round_trip(&req);
         let p = req.clone().into_prefs(1000, now);
         assert_eq!(p.uid, 1000);
-        assert_eq!(p.muted_until, Some(now.plus_millis(vop_domain::attention::MAX_MUTE_MS)));
+        assert_eq!(
+            p.muted_until,
+            Some(now.plus_millis(vop_domain::attention::MAX_MUTE_MS))
+        );
         assert!(p.validate().is_empty());
-        let unmuted = SetAttentionPreferences { muted_until: None, ..req }.into_prefs(7, now);
+        let unmuted = SetAttentionPreferences {
+            muted_until: None,
+            ..req
+        }
+        .into_prefs(7, now);
         assert_eq!(unmuted.muted_until, None);
         assert!(find_endpoint(Get, paths::ATTENTION_PREFERENCES).is_some());
         let d: DiagnosticsRequest = serde_json::from_str("{}").expect("d");
         assert_eq!(d, DiagnosticsRequest::default());
-        json_round_trip(&DiagnosticsResult { operation_id: OperationId::new(), file_name: "d.tar.zst".into(), size: Bytes(5), sha256: "0".repeat(64), download: "/x".into() });
+        json_round_trip(&DiagnosticsResult {
+            operation_id: OperationId::new(),
+            file_name: "d.tar.zst".into(),
+            size: Bytes(5),
+            sha256: "0".repeat(64),
+            download: "/x".into(),
+        });
         json_round_trip(&StartupRequest { autostart: false });
     }
 
@@ -2537,17 +3321,47 @@ mod tests {
 
     #[test]
     fn misc_round_trips() {
-        json_round_trip(&OperationAccepted { operation_id: OperationId::new() });
+        json_round_trip(&OperationAccepted {
+            operation_id: OperationId::new(),
+        });
         json_round_trip(&Ack { ok: true });
         json_round_trip(&AckAllResult { acknowledged: 3 });
         json_round_trip(&ApprovalDecisionRequest::default());
-        json_round_trip(&ApprovalDecisionResponse { decision: ApprovalDecision::Approved, operation_id: None });
-        json_round_trip(&SetupStatus { step: SetupStep::Configure, runtime_root: Some("/srv/vopnsense".into()), prerequisites_ok: true, draft: Some(RevisionId(1)), activation: None });
-        json_round_trip(&VmStatus { state: VmState::Running, vcpus: 4, memory: Bytes::from_gib(8), memory_actual: None, guest_agent: true, uptime_secs: Some(5), autostart: true });
-        json_round_trip(&ConfigView { revision: Some(RevisionId(3)), config: DesiredConfig::default(), applied_at: None });
+        json_round_trip(&ApprovalDecisionResponse {
+            decision: ApprovalDecision::Approved,
+            operation_id: None,
+        });
+        json_round_trip(&SetupStatus {
+            step: SetupStep::Configure,
+            runtime_root: Some("/srv/vopnsense".into()),
+            prerequisites_ok: true,
+            draft: Some(RevisionId(1)),
+            activation: None,
+        });
+        json_round_trip(&VmStatus {
+            state: VmState::Running,
+            vcpus: 4,
+            memory: Bytes::from_gib(8),
+            memory_actual: None,
+            guest_agent: true,
+            uptime_secs: Some(5),
+            autostart: true,
+        });
+        json_round_trip(&ConfigView {
+            revision: Some(RevisionId(3)),
+            config: DesiredConfig::default(),
+            applied_at: None,
+        });
         json_round_trip(&CreateDraft::default());
-        json_round_trip(&PatchDraft { expected: RevisionId(2), patch: serde_json::json!({"a": 1}), secrets: BTreeMap::new() });
-        json_round_trip(&ImportConfig { content: "x".into(), format: ConfigFormat::Toml });
+        json_round_trip(&PatchDraft {
+            expected: RevisionId(2),
+            patch: serde_json::json!({"a": 1}),
+            secrets: BTreeMap::new(),
+        });
+        json_round_trip(&ImportConfig {
+            content: "x".into(),
+            format: ConfigFormat::Toml,
+        });
         json_round_trip(&FilteringStats {
             from: UtcTimestamp(0),
             to: UtcTimestamp(1),
@@ -2556,9 +3370,17 @@ mod tests {
             excluded: TrafficCounters::default(),
             alerts: 1,
             blocks: 2,
-            failure_fallback: TrafficCounters { bytes: Bytes(10), packets: 1, flows: 1, requests: 0 },
+            failure_fallback: TrafficCounters {
+                bytes: Bytes(10),
+                packets: 1,
+                flows: 1,
+                requests: 0,
+            },
             failure_fallback_blocks: 4,
-            top_rules: vec![CountRow { key: "sid:1".into(), count: 3 }],
+            top_rules: vec![CountRow {
+                key: "sid:1".into(),
+                count: 3,
+            }],
             top_categories: vec![],
             top_clients: vec![],
         });
@@ -2568,14 +3390,19 @@ mod tests {
             "alerts": 0, "blocks": 0, "top_rules": [], "top_categories": [], "top_clients": []
         }))
         .expect("older body");
-        assert_eq!((old.failure_fallback, old.failure_fallback_blocks), (TrafficCounters::default(), 0));
+        assert_eq!(
+            (old.failure_fallback, old.failure_fallback_blocks),
+            (TrafficCounters::default(), 0)
+        );
         let report = AvLimitsReport {
             configured: vop_domain::config::AvLimits::proposal(Bytes::from_mib(64)),
             effective: None,
             verified_at: None,
             mismatches: vec![],
             budget: Bytes::from_mib(64),
-            provenance: Some(AvLimitsProvenance::uniform(crate::guest::LimitProvenance::Configured)),
+            provenance: Some(AvLimitsProvenance::uniform(
+                crate::guest::LimitProvenance::Configured,
+            )),
             supported_formats: vec!["zip".into()],
         };
         json_round_trip(&report);
@@ -2585,8 +3412,22 @@ mod tests {
         obj.remove("supported_formats");
         let old: AvLimitsReport = serde_json::from_value(v).expect("older report");
         assert!(old.provenance.is_none() && old.supported_formats.is_empty());
-        json_round_trip(&TelemetryExportRequest { dataset: ExportDataset::SecurityEvents, format: ExportFormat::Csv, from: None, to: None });
-        json_round_trip(&IdsRuleReview { version: "v".into(), decisions: vec![IdsRuleDecision { sid: 1, action: IdsRuleAction::Drop }] });
-        json_round_trip(&MgmtProposal { proposal: Some(MgmtCfg::default()), rejected: vec!["10.255.253.0/30 overlaps".into()] });
+        json_round_trip(&TelemetryExportRequest {
+            dataset: ExportDataset::SecurityEvents,
+            format: ExportFormat::Csv,
+            from: None,
+            to: None,
+        });
+        json_round_trip(&IdsRuleReview {
+            version: "v".into(),
+            decisions: vec![IdsRuleDecision {
+                sid: 1,
+                action: IdsRuleAction::Drop,
+            }],
+        });
+        json_round_trip(&MgmtProposal {
+            proposal: Some(MgmtCfg::default()),
+            rejected: vec!["10.255.253.0/30 overlaps".into()],
+        });
     }
 }

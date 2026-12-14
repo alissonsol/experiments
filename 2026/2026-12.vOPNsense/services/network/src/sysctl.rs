@@ -72,7 +72,10 @@ pub const BRIDGE_NF_KEYS: [&str; 3] = [
 
 /// Settings applied with the normal topology.
 pub fn topology_sysctls() -> Result<Vec<SysctlSetting>> {
-    BRIDGE_NF_KEYS.iter().map(|k| SysctlSetting::new(*k, "0")).collect()
+    BRIDGE_NF_KEYS
+        .iter()
+        .map(|k| SysctlSetting::new(*k, "0"))
+        .collect()
 }
 
 /// Global IPv6 forwarding key (PPPoE WAN with IPv6 only).
@@ -99,10 +102,18 @@ fn v6_ifaces(cfg: &DesiredConfig) -> Vec<String> {
         out.push(w.link);
     }
     let nets = protected_nets(cfg);
-    if nets.iter().any(|n| n.net.v6.is_some()) && !nets.iter().any(|n| n.host_if == BR_LAN && n.net.v6.is_some()) {
+    if nets.iter().any(|n| n.net.v6.is_some())
+        && !nets
+            .iter()
+            .any(|n| n.host_if == BR_LAN && n.net.v6.is_some())
+    {
         out.push(BR_LAN.to_owned());
     }
-    out.extend(nets.iter().filter(|n| n.net.v6.is_some()).map(|n| n.host_if.clone()));
+    out.extend(
+        nets.iter()
+            .filter(|n| n.net.v6.is_some())
+            .map(|n| n.host_if.clone()),
+    );
     out
 }
 
@@ -124,12 +135,19 @@ pub fn fallback_activation(cfg: &DesiredConfig) -> Result<Vec<SysctlSetting>> {
 /// Settings applied at deactivation: the activation keys in reverse order,
 /// each restored to its captured value (`captured`, keyed by sysctl key;
 /// `0` when unknown).
-pub fn fallback_deactivation(cfg: &DesiredConfig, captured: &BTreeMap<String, String>) -> Result<Vec<SysctlSetting>> {
+pub fn fallback_deactivation(
+    cfg: &DesiredConfig,
+    captured: &BTreeMap<String, String>,
+) -> Result<Vec<SysctlSetting>> {
     fallback_activation(cfg)?
         .into_iter()
         .rev()
         .map(|s| {
-            let value = captured.get(&s.key).map(String::as_str).filter(|v| *v == "0" || *v == "1").unwrap_or("0");
+            let value = captured
+                .get(&s.key)
+                .map(String::as_str)
+                .filter(|v| *v == "0" || *v == "1")
+                .unwrap_or("0");
             SysctlSetting::new(s.key, value)
         })
         .collect()
@@ -182,30 +200,53 @@ mod tests {
         }
         let mut cap = BTreeMap::new();
         cap.insert("net.ipv4.ip_forward".to_owned(), "1".to_owned());
-        cap.insert("net.ipv6.conf.br-wan.forwarding".to_owned(), "bogus".to_owned());
+        cap.insert(
+            "net.ipv6.conf.br-wan.forwarding".to_owned(),
+            "bogus".to_owned(),
+        );
         let d = fallback_deactivation(&dual_stack(), &cap).expect("deactivation");
-        assert_eq!(d.last().map(|s| (s.key.as_str(), s.value.as_str())), Some(("net.ipv4.ip_forward", "1")));
-        assert!(d.iter().filter(|s| s.key != IPV4_FORWARD).all(|s| s.value == "0"));
+        assert_eq!(
+            d.last().map(|s| (s.key.as_str(), s.value.as_str())),
+            Some(("net.ipv4.ip_forward", "1"))
+        );
+        assert!(
+            d.iter()
+                .filter(|s| s.key != IPV4_FORWARD)
+                .all(|s| s.value == "0")
+        );
         assert!(matches!(d[0].priv_op(), PrivOp::SetSysctl { .. }));
         let p = fallback_activation(&pppoe()).expect("pppoe");
         assert!(keys(&p).contains(&"net.ipv6.conf.br-wan.7.force_forwarding"));
-        assert_eq!(keys(&p).last(), Some(&IPV6_ALL_FORWARDING), "PPPoE IPv6 routes through all.forwarding");
+        assert_eq!(
+            keys(&p).last(),
+            Some(&IPV6_ALL_FORWARDING),
+            "PPPoE IPv6 routes through all.forwarding"
+        );
         assert!(fallback_sysctl_limitations(&pppoe()).is_empty());
-        assert!(!keys(&a).contains(&IPV6_ALL_FORWARDING), "only PPPoE needs the global key");
+        assert!(
+            !keys(&a).contains(&IPV6_ALL_FORWARDING),
+            "only PPPoE needs the global key"
+        );
         // IPv4-only: no IPv6 key at all.
         let mut v4 = dual_stack();
         v4.wan.v6 = vop_domain::config::Wan6::None;
         v4.lan.untagged.iter_mut().for_each(|n| n.v6 = None);
         v4.vlans.iter_mut().for_each(|x| x.net.v6 = None);
         assert!(!fallback_needs_ipv6_forwarding(&v4));
-        assert_eq!(keys(&fallback_activation(&v4).expect("v4")), vec![IPV4_FORWARD]);
+        assert_eq!(
+            keys(&fallback_activation(&v4).expect("v4")),
+            vec![IPV4_FORWARD]
+        );
         // A protected network with IPv6 alone also needs forwarding.
         let mut lan6 = v4.clone();
         lan6.vlans[0].net.v6 = dual_stack().vlans[0].net.v6.clone();
         assert!(fallback_needs_ipv6_forwarding(&lan6));
         let mut c = dual_stack();
         c.lan.untagged = None;
-        assert!(keys(&fallback_activation(&c).expect("a")).contains(&"net.ipv6.conf.br-lan.force_forwarding"));
+        assert!(
+            keys(&fallback_activation(&c).expect("a"))
+                .contains(&"net.ipv6.conf.br-lan.force_forwarding")
+        );
         let s = fallback_activation(&static_wan()).expect("static");
         assert_eq!(s.len(), 7);
         assert!(SysctlSetting::new("kernel.panic", "1").is_err());

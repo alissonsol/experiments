@@ -141,8 +141,7 @@ impl Client {
     /// and probe-verified. A `trust_failed` client stays in the table so
     /// its connections fail rather than bypass (PRX-007).
     pub fn is_table_eligible(&self) -> bool {
-        self.status == ClientStatus::Active
-            && self.last_probe_result == Some(ProbeResult::Verified)
+        self.status == ClientStatus::Active && self.last_probe_result == Some(ProbeResult::Verified)
     }
 
     /// The treatment of this client's ordinary web flows.
@@ -322,7 +321,12 @@ pub fn is_stale(last_seen: UtcTimestamp, now: UtcTimestamp, stale_after_ms: i64)
 
 /// True when at least `threshold` trust failures occurred within
 /// `window_ms` before `now` (PRX-007: 3 failures in 5 min).
-pub fn trust_failed(failures: &[UtcTimestamp], now: UtcTimestamp, threshold: u32, window_ms: i64) -> bool {
+pub fn trust_failed(
+    failures: &[UtcTimestamp],
+    now: UtcTimestamp,
+    threshold: u32,
+    window_ms: i64,
+) -> bool {
     let n = failures
         .iter()
         .filter(|t| (0..=window_ms).contains(&now.millis_since(**t)))
@@ -331,7 +335,11 @@ pub fn trust_failed(failures: &[UtcTimestamp], now: UtcTimestamp, threshold: u32
 }
 
 /// Removes stale addresses, returning the remaining ones.
-pub fn remove_stale(addresses: &[ClientAddress], now: UtcTimestamp, stale_after_ms: i64) -> Vec<ClientAddress> {
+pub fn remove_stale(
+    addresses: &[ClientAddress],
+    now: UtcTimestamp,
+    stale_after_ms: i64,
+) -> Vec<ClientAddress> {
     addresses
         .iter()
         .filter(|a| !is_stale(a.last_seen, now, stale_after_ms))
@@ -418,14 +426,18 @@ pub fn compute_table_membership(
             exclude(&mut out, *addr, MembershipExclusion::Unknown);
             continue;
         };
-        let on_net: Vec<&&BoundClient<'_>> =
-            candidates.iter().filter(|c| &c.binding.network_id == net).collect();
+        let on_net: Vec<&&BoundClient<'_>> = candidates
+            .iter()
+            .filter(|c| &c.binding.network_id == net)
+            .collect();
         if on_net.is_empty() {
             exclude(&mut out, *addr, MembershipExclusion::WrongNetwork);
             continue;
         }
-        let eligible: Vec<&&&BoundClient<'_>> =
-            on_net.iter().filter(|c| c.client.is_table_eligible()).collect();
+        let eligible: Vec<&&&BoundClient<'_>> = on_net
+            .iter()
+            .filter(|c| c.client.is_table_eligible())
+            .collect();
         let Some(owner) = eligible.first() else {
             exclude(&mut out, *addr, MembershipExclusion::ClientNotEligible);
             continue;
@@ -477,8 +489,14 @@ mod tests {
     fn fingerprints_normalize() {
         let lower = "ab".repeat(32);
         let colon = vec!["AB"; 32].join(":");
-        assert_eq!(normalize_fingerprint(&colon).as_deref(), Some(lower.as_str()));
-        assert_eq!(normalize_fingerprint(&format!(" {lower} ")).as_deref(), Some(lower.as_str()));
+        assert_eq!(
+            normalize_fingerprint(&colon).as_deref(),
+            Some(lower.as_str())
+        );
+        assert_eq!(
+            normalize_fingerprint(&format!(" {lower} ")).as_deref(),
+            Some(lower.as_str())
+        );
         assert!(normalize_fingerprint("abcd").is_none());
         assert!(normalize_fingerprint(&"zz".repeat(32)).is_none());
         assert!(fingerprint_matches(&colon, &lower));
@@ -544,7 +562,10 @@ mod tests {
         for c in [
             client(ClientStatus::Active, None),
             client(ClientStatus::Active, Some(ProbeResult::Expired)),
-            client(ClientStatus::AuthorizedUnverified, Some(ProbeResult::Verified)),
+            client(
+                ClientStatus::AuthorizedUnverified,
+                Some(ProbeResult::Verified),
+            ),
             client(ClientStatus::Disabled, Some(ProbeResult::Verified)),
             client(ClientStatus::Direct, Some(ProbeResult::Verified)),
             client(ClientStatus::Pending, None),
@@ -560,22 +581,45 @@ mod tests {
         let now = 20 * MIN;
         let o = vec![
             obs("192.168.1.10", M1, "LAN", AddressSource::Dhcp4, now - MIN),
-            obs("192.168.1.10", M2, "LAN", AddressSource::Dhcp4, now - 2 * MIN),
+            obs(
+                "192.168.1.10",
+                M2,
+                "LAN",
+                AddressSource::Dhcp4,
+                now - 2 * MIN,
+            ),
             obs("192.168.1.11", M1, "LAN", AddressSource::Dhcp4, now - MIN),
-            obs("192.168.1.11", M2, "LAN", AddressSource::Dhcp4, now - 11 * MIN),
+            obs(
+                "192.168.1.11",
+                M2,
+                "LAN",
+                AddressSource::Dhcp4,
+                now - 11 * MIN,
+            ),
             obs("192.168.1.12", M1, "LAN", AddressSource::Dhcp4, now + MIN), // future: ignored
             obs("192.168.1.12", M2, "LAN", AddressSource::Dhcp4, now),
         ];
         let c = detect_conflicts(&o, UtcTimestamp(now), 10 * MIN);
-        assert_eq!(c.into_iter().collect::<Vec<_>>(), vec!["192.168.1.10".parse::<IpAddr>().expect("a")]);
+        assert_eq!(
+            c.into_iter().collect::<Vec<_>>(),
+            vec!["192.168.1.10".parse::<IpAddr>().expect("a")]
+        );
     }
 
     #[test]
     fn stale_and_trust_failure() {
         assert!(!is_stale(UtcTimestamp(0), UtcTimestamp(15 * MIN), 15 * MIN));
-        assert!(is_stale(UtcTimestamp(0), UtcTimestamp(15 * MIN + 1), 15 * MIN));
+        assert!(is_stale(
+            UtcTimestamp(0),
+            UtcTimestamp(15 * MIN + 1),
+            15 * MIN
+        ));
         let now = UtcTimestamp(10 * MIN);
-        let f = [UtcTimestamp(9 * MIN), UtcTimestamp(8 * MIN), UtcTimestamp(6 * MIN)];
+        let f = [
+            UtcTimestamp(9 * MIN),
+            UtcTimestamp(8 * MIN),
+            UtcTimestamp(6 * MIN),
+        ];
         assert!(trust_failed(&f, now, 3, 5 * MIN));
         assert!(!trust_failed(&f[..2], now, 3, 5 * MIN));
         assert!(!trust_failed(&[UtcTimestamp(0); 5], now, 3, 5 * MIN));
@@ -603,7 +647,10 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].family, AddressFamily::Ipv4);
         json_round_trip(&addrs[0]);
-        assert_eq!(AddressFamily::of(&"::1".parse().expect("a")), AddressFamily::Ipv6);
+        assert_eq!(
+            AddressFamily::of(&"::1".parse().expect("a")),
+            AddressFamily::Ipv6
+        );
     }
 
     #[test]
@@ -615,8 +662,14 @@ mod tests {
         let pending = client(ClientStatus::AuthorizedUnverified, None);
         let b_pending = binding(&pending, M2, "192.168.1.20", "LAN");
         let clients = vec![
-            BoundClient { client: &active, binding: &b_active },
-            BoundClient { client: &pending, binding: &b_pending },
+            BoundClient {
+                client: &active,
+                binding: &b_active,
+            },
+            BoundClient {
+                client: &pending,
+                binding: &b_pending,
+            },
         ];
         let o = vec![
             obs("192.168.1.10", M1, "LAN", AddressSource::Dhcp4, now - MIN), // member
@@ -624,34 +677,63 @@ mod tests {
             obs("192.168.1.99", M1, "LAN", AddressSource::Dhcp4, now - MIN), // not reserved
             obs("192.168.20.5", M1, "IoT", AddressSource::Dhcp4, now - MIN), // wrong network
             obs("192.168.1.20", M2, "LAN", AddressSource::Dhcp4, now - MIN), // not eligible
-            obs("192.168.1.30", "02:00:00:00:00:09", "LAN", AddressSource::Dhcp4, now - MIN), // unknown
+            obs(
+                "192.168.1.30",
+                "02:00:00:00:00:09",
+                "LAN",
+                AddressSource::Dhcp4,
+                now - MIN,
+            ), // unknown
             obs("fd00::20", M1, "LAN", AddressSource::Ndp, now - 16 * MIN),  // stale
         ];
         let t = compute_table_membership(&clients, &o, &[], UtcTimestamp(now), &cfg);
-        assert_eq!(t.v4.iter().map(|a| a.to_string()).collect::<Vec<_>>(), vec!["192.168.1.10"]);
-        assert_eq!(t.v6.iter().map(|a| a.to_string()).collect::<Vec<_>>(), vec!["fd00::10"]);
+        assert_eq!(
+            t.v4.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            vec!["192.168.1.10"]
+        );
+        assert_eq!(
+            t.v6.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            vec!["fd00::10"]
+        );
         let ex = |a: &str| t.excluded.get(&a.parse::<IpAddr>().expect("a")).copied();
         assert_eq!(ex("192.168.1.99"), Some(MembershipExclusion::NotReserved));
         assert_eq!(ex("192.168.20.5"), Some(MembershipExclusion::WrongNetwork));
-        assert_eq!(ex("192.168.1.20"), Some(MembershipExclusion::ClientNotEligible));
+        assert_eq!(
+            ex("192.168.1.20"),
+            Some(MembershipExclusion::ClientNotEligible)
+        );
         assert_eq!(ex("192.168.1.30"), Some(MembershipExclusion::Unknown));
         assert_eq!(ex("fd00::20"), Some(MembershipExclusion::Stale));
-        assert_eq!(t.owners.get(&"192.168.1.10".parse::<IpAddr>().expect("a")), Some(&active.id));
+        assert_eq!(
+            t.owners.get(&"192.168.1.10".parse::<IpAddr>().expect("a")),
+            Some(&active.id)
+        );
         assert!(t.conflicts.is_empty());
         json_round_trip(&t);
 
         // Managed network: any address with the enrolled MAC is accepted.
-        let t2 = compute_table_membership(&clients, &o, &["LAN".to_owned()], UtcTimestamp(now), &cfg);
+        let t2 =
+            compute_table_membership(&clients, &o, &["LAN".to_owned()], UtcTimestamp(now), &cfg);
         assert!(t2.contains(&"192.168.1.99".parse().expect("a")));
 
         // A conflict removes the address even for an eligible owner.
         let mut o3 = o.clone();
-        o3.push(obs("192.168.1.10", M2, "LAN", AddressSource::Dhcp4, now - 2 * MIN));
+        o3.push(obs(
+            "192.168.1.10",
+            M2,
+            "LAN",
+            AddressSource::Dhcp4,
+            now - 2 * MIN,
+        ));
         let t3 = compute_table_membership(&clients, &o3, &[], UtcTimestamp(now), &cfg);
         assert!(!t3.contains(&"192.168.1.10".parse().expect("a")));
-        assert!(t3.conflicts.contains(&"192.168.1.10".parse::<IpAddr>().expect("a")));
+        assert!(
+            t3.conflicts
+                .contains(&"192.168.1.10".parse::<IpAddr>().expect("a"))
+        );
         assert_eq!(
-            t3.excluded.get(&"192.168.1.10".parse::<IpAddr>().expect("a")),
+            t3.excluded
+                .get(&"192.168.1.10".parse::<IpAddr>().expect("a")),
             Some(&MembershipExclusion::Conflict)
         );
     }
@@ -662,10 +744,19 @@ mod tests {
         let now = 60 * MIN;
         let active = client(ClientStatus::Active, Some(ProbeResult::Verified));
         let b = binding(&active, M1, "192.168.1.10", "LAN");
-        let clients = vec![BoundClient { client: &active, binding: &b }];
+        let clients = vec![BoundClient {
+            client: &active,
+            binding: &b,
+        }];
         let o = vec![
             obs("192.168.1.10", M1, "LAN", AddressSource::Dhcp4, now - MIN),
-            obs("192.168.1.10", M1, "LAN", AddressSource::Dhcp4, now - 40 * MIN),
+            obs(
+                "192.168.1.10",
+                M1,
+                "LAN",
+                AddressSource::Dhcp4,
+                now - 40 * MIN,
+            ),
         ];
         let t = compute_table_membership(&clients, &o, &[], UtcTimestamp(now), &cfg);
         assert!(t.contains(&"192.168.1.10".parse().expect("a")));
@@ -682,7 +773,9 @@ mod tests {
             DirectReason::OptedOut,
             DirectReason::Incompatible,
             DirectReason::ApprovedFlowExclusion,
-            DirectReason::Configured { note: "guest".into() },
+            DirectReason::Configured {
+                note: "guest".into(),
+            },
         ] {
             json_round_trip(&r);
         }

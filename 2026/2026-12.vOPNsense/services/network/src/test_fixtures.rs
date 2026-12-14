@@ -10,8 +10,8 @@
 use std::path::PathBuf;
 use vop_contracts::guest::{Lease4, Lease6, Leases, StaticMap};
 use vop_domain::config::{
-    DesiredConfig, Dhcp4Cfg, Dhcp6Range, DnsMode, FailOpenDisclosure, InterVlanException, NetCfg, PortForward,
-    RaMode, Reservation, StaticRoute, V6Addressing, V6NetCfg, VlanCfg, Wan6, WanMode,
+    DesiredConfig, Dhcp4Cfg, Dhcp6Range, DnsMode, FailOpenDisclosure, InterVlanException, NetCfg,
+    PortForward, RaMode, Reservation, StaticRoute, V6Addressing, V6NetCfg, VlanCfg, Wan6, WanMode,
 };
 use vop_domain::network::{MacAddr, NicIdentity, NicKind, PortRange, Proto};
 use vop_domain::policy::FailurePolicy;
@@ -71,13 +71,20 @@ pub fn dual_stack() -> DesiredConfig {
     c.interfaces.wan = Some(nic("enp1s0", "0000:01:00.0", "00:11:22:33:44:01"));
     c.interfaces.lan = Some(nic("enp2s0", "0000:02:00.0", "00:11:22:33:44:02"));
     c.wan.mode4 = WanMode::Dhcp4 { client_id: None };
-    c.wan.v6 = Wan6::Dhcp6Pd { prefix_len: 56, request_na: true };
+    c.wan.v6 = Wan6::Dhcp6Pd {
+        prefix_len: 56,
+        request_na: true,
+    };
     let mut lan = net(
         "LAN",
         1,
         (100, 199),
         86_400,
-        Some(V6NetCfg { addressing: V6Addressing::Track { pd_subnet_id: 0 }, ra: RaMode::Slaac, dhcp6_range: None }),
+        Some(V6NetCfg {
+            addressing: V6Addressing::Track { pd_subnet_id: 0 },
+            ra: RaMode::Slaac,
+            dhcp6_range: None,
+        }),
     );
     lan.reservations.push(Reservation {
         mac: "02:00:00:00:10:10".parse().expect("mac"),
@@ -107,7 +114,10 @@ pub fn dual_stack() -> DesiredConfig {
         Some(V6NetCfg {
             addressing: V6Addressing::Track { pd_subnet_id: 20 },
             ra: RaMode::Stateful,
-            dhcp6_range: Some(Dhcp6Range { start: "::1000".parse().expect("a"), end: "::1fff".parse().expect("a") }),
+            dhcp6_range: Some(Dhcp6Range {
+                start: "::1000".parse().expect("a"),
+                end: "::1fff".parse().expect("a"),
+            }),
         }),
     );
     let mut guest = net(
@@ -118,10 +128,16 @@ pub fn dual_stack() -> DesiredConfig {
         Some(V6NetCfg {
             addressing: V6Addressing::Track { pd_subnet_id: 30 },
             ra: RaMode::Assisted,
-            dhcp6_range: Some(Dhcp6Range { start: "::100".parse().expect("a"), end: "::1ff".parse().expect("a") }),
+            dhcp6_range: Some(Dhcp6Range {
+                start: "::100".parse().expect("a"),
+                end: "::1ff".parse().expect("a"),
+            }),
         }),
     );
-    guest.dns_servers = vec!["9.9.9.9".parse().expect("a"), "2620:fe::fe".parse().expect("a")];
+    guest.dns_servers = vec![
+        "9.9.9.9".parse().expect("a"),
+        "2620:fe::fe".parse().expect("a"),
+    ];
     if let Some(d) = guest.dhcp4.as_mut() {
         d.domain = Some("guest.home.arpa".into());
     }
@@ -139,7 +155,10 @@ pub fn dual_stack() -> DesiredConfig {
         PortForward {
             id: "game".into(),
             proto: Proto::TcpUdp,
-            wan_port: PortRange { start: 27015, end: 27016 },
+            wan_port: PortRange {
+                start: 27015,
+                end: 27016,
+            },
             dst: "192.168.20.50".parse().expect("a"),
             dst_port: 27015,
             src_restrict: Some("198.51.100.0/24".parse().expect("net")),
@@ -151,7 +170,13 @@ pub fn dual_stack() -> DesiredConfig {
         src_net: "LAN".into(),
         dst_net: "IoT".into(),
         proto: Proto::Tcp,
-        ports: vec![PortRange { start: 8008, end: 8009 }, PortRange::single(8443)],
+        ports: vec![
+            PortRange {
+                start: 8008,
+                end: 8009,
+            },
+            PortRange::single(8443),
+        ],
         descr: "LAN to IoT casting".into(),
     }];
     c.failure.policy = FailurePolicy::FailOpen;
@@ -172,7 +197,10 @@ pub fn pppoe() -> DesiredConfig {
     };
     c.wan.vlan = Some(7);
     c.wan.mtu = Some(1492);
-    c.wan.v6 = Wan6::Dhcp6Pd { prefix_len: 56, request_na: false };
+    c.wan.v6 = Wan6::Dhcp6Pd {
+        prefix_len: 56,
+        request_na: false,
+    };
     c
 }
 
@@ -192,9 +220,16 @@ pub fn static_wan() -> DesiredConfig {
     };
     c.wan.mac = Some("02:aa:bb:cc:dd:01".parse().expect("mac"));
     c.dns.mode = DnsMode::Forward;
-    c.dns.upstreams = vec!["1.1.1.1".parse().expect("a"), "2606:4700:4700::1111".parse().expect("a")];
+    c.dns.upstreams = vec![
+        "1.1.1.1".parse().expect("a"),
+        "2606:4700:4700::1111".parse().expect("a"),
+    ];
     if let Some(lan) = c.lan.untagged.as_mut() {
-        lan.v6 = Some(V6NetCfg { addressing: V6Addressing::Track { pd_subnet_id: 1 }, ra: RaMode::Slaac, dhcp6_range: None });
+        lan.v6 = Some(V6NetCfg {
+            addressing: V6Addressing::Track { pd_subnet_id: 1 },
+            ra: RaMode::Slaac,
+            dhcp6_range: None,
+        });
         lan.reservations.truncate(1);
         lan.reservations[0].ipv6 = None;
         lan.reservations[0].duid = None;
@@ -227,27 +262,72 @@ pub fn static_wan() -> DesiredConfig {
 /// Guest lease snapshot for [`dual_stack`]: active, expired, foreign and
 /// malformed entries.
 pub fn leases() -> Leases {
-    let l4 = |network: &str, mac: &str, ip: &str, host: Option<&str>, cid: Option<&str>, exp: i64| Lease4 {
-        network: network.into(),
-        mac: mac.parse().expect("mac"),
-        ip: ip.parse().expect("ip"),
-        hostname: host.map(Into::into),
-        client_id: cid.map(Into::into),
-        expires_at: NOW.plus_secs(exp),
-    };
+    let l4 =
+        |network: &str, mac: &str, ip: &str, host: Option<&str>, cid: Option<&str>, exp: i64| {
+            Lease4 {
+                network: network.into(),
+                mac: mac.parse().expect("mac"),
+                ip: ip.parse().expect("ip"),
+                hostname: host.map(Into::into),
+                client_id: cid.map(Into::into),
+                expires_at: NOW.plus_secs(exp),
+            }
+        };
     Leases {
         collected_at: NOW,
         dhcp4: vec![
-            l4("LAN", "02:00:00:00:00:21", "192.168.1.121", Some("laptop"), Some("01:02:00:00:00:00:21"), 3_600),
-            l4("LAN", "02:00:00:00:00:20", "192.168.1.120", None, None, 7_200),
-            l4("IoT", "02:00:00:00:00:50", "192.168.20.150", Some("bulb"), Some("zz"), 600),
+            l4(
+                "LAN",
+                "02:00:00:00:00:21",
+                "192.168.1.121",
+                Some("laptop"),
+                Some("01:02:00:00:00:00:21"),
+                3_600,
+            ),
+            l4(
+                "LAN",
+                "02:00:00:00:00:20",
+                "192.168.1.120",
+                None,
+                None,
+                7_200,
+            ),
+            l4(
+                "IoT",
+                "02:00:00:00:00:50",
+                "192.168.20.150",
+                Some("bulb"),
+                Some("zz"),
+                600,
+            ),
             // Expired: dropped.
-            l4("LAN", "02:00:00:00:00:22", "192.168.1.122", Some("old"), None, -10),
+            l4(
+                "LAN",
+                "02:00:00:00:00:22",
+                "192.168.1.122",
+                Some("old"),
+                None,
+                -10,
+            ),
             // Unknown network and an address outside its subnet: dropped.
             l4("DMZ", "02:00:00:00:00:23", "192.168.1.123", None, None, 600),
-            l4("Guest", "02:00:00:00:00:24", "192.168.1.124", None, None, 600),
+            l4(
+                "Guest",
+                "02:00:00:00:00:24",
+                "192.168.1.124",
+                None,
+                None,
+                600,
+            ),
             // Host name that would inject a field: replaced by `*`.
-            l4("Guest", "02:00:00:00:00:25", "192.168.30.60", Some("bad name\nx"), None, 600),
+            l4(
+                "Guest",
+                "02:00:00:00:00:25",
+                "192.168.30.60",
+                Some("bad name\nx"),
+                None,
+                600,
+            ),
         ],
         dhcp6: vec![Lease6 {
             network: "IoT".into(),
@@ -289,7 +369,11 @@ pub fn leases() -> Leases {
 #[test]
 fn fixtures_are_valid() {
     use vop_domain::validation::has_errors;
-    for (name, c) in [("dual", dual_stack()), ("pppoe", pppoe()), ("static", static_wan())] {
+    for (name, c) in [
+        ("dual", dual_stack()),
+        ("pppoe", pppoe()),
+        ("static", static_wan()),
+    ] {
         let issues = c.validate();
         assert!(!has_errors(&issues), "{name}: {issues:#?}");
     }

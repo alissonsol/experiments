@@ -49,15 +49,15 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use vop_contracts::api::paths;
 use vop_contracts::errors::ApiError;
 use vop_contracts::guest::{AliasUpdate, StreamRecord};
 use vop_contracts::names::{VOP_ENROLLED4, VOP_ENROLLED6};
 use vop_domain::ids::ClientId;
-use vop_storage::secrets::KdfParams;
-use tokio::sync::Notify;
 use vop_filtering::net::Cidr;
+use vop_storage::secrets::KdfParams;
 use vop_telemetry::{IngestHandle, Store};
 
 use ports::{ApplyPorts, LifecycleHooks, NoPorts};
@@ -258,10 +258,12 @@ impl ConfigSecurity {
         if let Some(t) = self.telemetry() {
             return Ok(t.store);
         }
-        ctx.areas
-            .maintenance
-            .telemetry_store(ctx)
-            .map_err(|e| ApiError::new(vop_contracts::errors::ApiErrorCode::ServiceUnavailable, format!("telemetry store: {e}")))
+        ctx.areas.maintenance.telemetry_store(ctx).map_err(|e| {
+            ApiError::new(
+                vop_contracts::errors::ApiErrorCode::ServiceUnavailable,
+                format!("telemetry store: {e}"),
+            )
+        })
     }
 
     /// Raw guest stream records, for consumers of sources this area does
@@ -377,9 +379,15 @@ pub fn enrolled_aliases(db: &Db) -> Result<Vec<AliasUpdate>, ApiError> {
 pub async fn sync_ids_rules(ctx: &AppContext) -> Result<Option<ids::RuleUpdateReport>, ApiError> {
     let area = &ctx.areas.config_security;
     let texts = area.ports().ids_rule_files().await.map_err(|e| {
-        ApiError::new(vop_contracts::errors::ApiErrorCode::ServiceUnavailable, e.to_string())
+        ApiError::new(
+            vop_contracts::errors::ApiErrorCode::ServiceUnavailable,
+            e.to_string(),
+        )
     })?;
-    let Some(report) = area.ids.update_rule_texts(&ctx.db, &texts, ctx.clock.now())? else {
+    let Some(report) = area
+        .ids
+        .update_rule_texts(&ctx.db, &texts, ctx.clock.now())?
+    else {
         return Ok(None);
     };
     area.attribution_changed();

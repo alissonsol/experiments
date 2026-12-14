@@ -123,7 +123,12 @@ pub trait Provisioner: Send + Sync + std::fmt::Debug {
     /// Discovers, downloads and verifies the image and fills the offline
     /// plugin package cache through the current uplink (preflight,
     /// IMG-001..003, PRE-003).
-    async fn prepare_image(&self, root: &Path, cfg: &DesiredConfig, report: Reporter) -> Result<PreparedImage, String>;
+    async fn prepare_image(
+        &self,
+        root: &Path,
+        cfg: &DesiredConfig,
+        report: Reporter,
+    ) -> Result<PreparedImage, String>;
     /// Creates the system disk from the image and the cache disk (never
     /// overwrites an existing system disk).
     async fn prepare_disks(
@@ -145,7 +150,13 @@ pub trait Provisioner: Send + Sync + std::fmt::Debug {
     ) -> Result<(), String>;
     /// Reconnects the links to an already provisioned guest (controller
     /// restart). `Ok(false)`: no stored guest credentials.
-    async fn reconnect(&self, root: &Path, cfg: &DesiredConfig, guest: &GuestLink, opn: &OpnApiLink) -> Result<bool, String>;
+    async fn reconnect(
+        &self,
+        root: &Path,
+        cfg: &DesiredConfig,
+        guest: &GuestLink,
+        opn: &OpnApiLink,
+    ) -> Result<bool, String>;
 }
 
 /// Serial console tail (diagnostics).

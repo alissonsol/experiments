@@ -1004,7 +1004,11 @@ mod tests {
                 "adaptation_meta X-Vop-Client-Port \"%>p\"",
                 "adaptation_meta X-Vop-Local-Port \"%lp\"",
             ] {
-                assert_eq!(s.lines().filter(|l| *l == want).count(), 1, "{txid:?}: {want}\n{s}");
+                assert_eq!(
+                    s.lines().filter(|l| *l == want).count(),
+                    1,
+                    "{txid:?}: {want}\n{s}"
+                );
             }
             // Before the ICAP services that receive them.
             let pos = |d: &str| s.find(d).expect("present");

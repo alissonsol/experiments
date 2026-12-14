@@ -27,7 +27,8 @@ pub const MAX_DETAIL_LEN: usize = 4096;
 
 /// `key=value` / `key: value` assignments of secret-looking keys.
 static ASSIGN_RE: Lazy<Option<Regex>> = Lazy::new(|| {
-    Regex::new(r#"(?i)\b(password|passwd|secret|token|psk|passphrase)("?\s*[=:]\s*)("[^"]*"|\S+)"#).ok()
+    Regex::new(r#"(?i)\b(password|passwd|secret|token|psk|passphrase)("?\s*[=:]\s*)("[^"]*"|\S+)"#)
+        .ok()
 });
 /// pppd option style: `password "value"`.
 static OPTION_RE: Lazy<Option<Regex>> =
@@ -61,9 +62,14 @@ impl Redactor {
         for s in &self.secrets {
             out = out.replace(s.as_str(), REDACTED);
         }
-        for re in [&ASSIGN_RE, &OPTION_RE].into_iter().filter_map(|r| r.as_ref()) {
+        for re in [&ASSIGN_RE, &OPTION_RE]
+            .into_iter()
+            .filter_map(|r| r.as_ref())
+        {
             out = re
-                .replace_all(&out, |c: &regex::Captures<'_>| format!("{}{}{REDACTED}", &c[1], &c[2]))
+                .replace_all(&out, |c: &regex::Captures<'_>| {
+                    format!("{}{}{REDACTED}", &c[1], &c[2])
+                })
                 .into_owned();
         }
         out
@@ -147,9 +153,13 @@ impl Journal {
             entry.detail.truncate(end);
             entry.detail.push('…');
         }
-        let mut line = serde_json::to_string(&entry).map_err(|e| JournalError::Serialize(e.to_string()))?;
+        let mut line =
+            serde_json::to_string(&entry).map_err(|e| JournalError::Serialize(e.to_string()))?;
         line.push('\n');
-        let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir).map_err(|e| self.io_err(e))?;
         }
@@ -173,8 +183,15 @@ impl Journal {
 
     /// Entries with `ts >= since` (all when `None`), oldest first, at most
     /// `limit` (the most recent ones). Unparseable lines are skipped.
-    pub fn read_since(&self, since: Option<UtcTimestamp>, limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
-        let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub fn read_since(
+        &self,
+        since: Option<UtcTimestamp>,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, JournalError> {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut files: Vec<PathBuf> = (1..=self.keep).rev().map(|n| self.rotated(n)).collect();
         files.push(self.path.clone());
         let mut out = Vec::new();
@@ -229,11 +246,17 @@ mod tests {
         r.add_secret("s3cr3t-pw");
         r.add_secret("ab");
         r.add_secret("s3cr3t-pw");
-        assert_eq!(r.redact("pppd: auth with s3cr3t-pw failed"), "pppd: auth with *** failed");
+        assert_eq!(
+            r.redact("pppd: auth with s3cr3t-pw failed"),
+            "pppd: auth with *** failed"
+        );
         assert_eq!(r.redact("password \"hunter2\" x"), "password *** x");
         assert_eq!(r.redact("PSK=abc; token: xyz"), "PSK=*** token: ***");
         assert_eq!(r.redact("nothing here"), "nothing here");
-        assert_eq!(r.redact("approval token already used"), "approval token already used");
+        assert_eq!(
+            r.redact("approval token already used"),
+            "approval token already used"
+        );
     }
 
     #[test]
@@ -254,7 +277,9 @@ mod tests {
         assert!(!all.is_empty() && all.len() < 40);
         assert_eq!(all.last().map(|e| e.ts.as_millis()), Some(39));
         assert!(all.windows(2).all(|w| w[0].ts <= w[1].ts));
-        let recent = j.read_since(Some(UtcTimestamp::from_millis(37)), 1000).expect("since");
+        let recent = j
+            .read_since(Some(UtcTimestamp::from_millis(37)), 1000)
+            .expect("since");
         assert_eq!(recent.len(), 3);
         assert_eq!(j.read_since(None, 2).expect("limit").len(), 2);
     }

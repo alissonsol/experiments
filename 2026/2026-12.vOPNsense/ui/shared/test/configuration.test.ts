@@ -435,12 +435,14 @@ describe('configuration pages', () => {
   it('backups: restore keeping the CA, and restore with a CA identity change', async () => {
     m = await mountView('configuration', 'backups');
     await click(m.el, 'Restore');
+    expect(openDialog()?.textContent).toContain('refused unless "Keep the active inspection CA" is checked');
     await answerDialog({ keep_ca: true, confirmation: PHRASES.restore });
     const keep = m.transport.callsTo('POST', '/backups/b1/restore')[0];
     expect(keep?.path).toBe('/backups/b1/restore?keep_ca=true');
     expect(keep?.body).toEqual({ passphrase: null, confirmation: 'RESTORE' });
     await click(m.el, 'Restore with its CA');
     expect(openDialog()?.textContent).toContain('must trust the restored CA again');
+    expect(openDialog()?.textContent).toContain('a backup with the same CA is refused here');
     // The plain RESTORE phrase does not unlock the CA identity change.
     await answerDialog({ passphrase: 'pw', confirmation: PHRASES.restore });
     expect(openDialog()).not.toBeNull();

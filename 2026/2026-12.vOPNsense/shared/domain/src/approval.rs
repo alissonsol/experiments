@@ -160,29 +160,57 @@ mod tests {
     }
 
     fn op() -> Actor {
-        Actor { uid: 1000, user: "op".into() }
+        Actor {
+            uid: 1000,
+            user: "op".into(),
+        }
     }
 
     #[test]
     fn decisions() {
         let mut a = approval(false);
         assert!(a.is_pending(UtcTimestamp(1)));
-        a.decide(ApprovalDecision::Approved, op(), UtcTimestamp(2), None).expect("ok");
+        a.decide(ApprovalDecision::Approved, op(), UtcTimestamp(2), None)
+            .expect("ok");
         assert!(!a.is_pending(UtcTimestamp(3)));
-        assert_eq!(a.decide(ApprovalDecision::Denied, op(), UtcTimestamp(3), None), Err(ApprovalError::AlreadyDecided));
+        assert_eq!(
+            a.decide(ApprovalDecision::Denied, op(), UtcTimestamp(3), None),
+            Err(ApprovalError::AlreadyDecided)
+        );
         json_round_trip(&a);
 
         let mut d = approval(true);
-        assert_eq!(d.decide(ApprovalDecision::Approved, op(), UtcTimestamp(2), Some("yes")), Err(ApprovalError::ConfirmationMismatch));
-        assert_eq!(d.decide(ApprovalDecision::Approved, op(), UtcTimestamp(2), None), Err(ApprovalError::ConfirmationMismatch));
-        d.decide(ApprovalDecision::Approved, op(), UtcTimestamp(2), Some(" interrupt forwarding 30 s ")).expect("ok");
+        assert_eq!(
+            d.decide(
+                ApprovalDecision::Approved,
+                op(),
+                UtcTimestamp(2),
+                Some("yes")
+            ),
+            Err(ApprovalError::ConfirmationMismatch)
+        );
+        assert_eq!(
+            d.decide(ApprovalDecision::Approved, op(), UtcTimestamp(2), None),
+            Err(ApprovalError::ConfirmationMismatch)
+        );
+        d.decide(
+            ApprovalDecision::Approved,
+            op(),
+            UtcTimestamp(2),
+            Some(" interrupt forwarding 30 s "),
+        )
+        .expect("ok");
 
         let mut deny = approval(true);
-        deny.decide(ApprovalDecision::Denied, op(), UtcTimestamp(2), None).expect("deny needs no typing");
+        deny.decide(ApprovalDecision::Denied, op(), UtcTimestamp(2), None)
+            .expect("deny needs no typing");
 
         let mut e = approval(false);
         assert!(!e.is_pending(UtcTimestamp(1000)));
-        assert_eq!(e.decide(ApprovalDecision::Approved, op(), UtcTimestamp(1000), None), Err(ApprovalError::Expired));
+        assert_eq!(
+            e.decide(ApprovalDecision::Approved, op(), UtcTimestamp(1000), None),
+            Err(ApprovalError::Expired)
+        );
         assert_eq!(e.decision, Some(ApprovalDecision::Expired));
     }
 }

@@ -18,11 +18,20 @@ use vopnsensed::testkit::valid_config;
 #[tokio::test]
 async fn deactivate_and_restore() {
     let dir = tempfile::tempdir().expect("tmp");
-    let h = Harness::new(dir.path(), Mode::Normal).await.expect("harness");
-    let op = h.activate(&dir.path().join("root"), valid_config()).await.expect("activate");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let op = h
+        .activate(&dir.path().join("root"), valid_config())
+        .await
+        .expect("activate");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     let (s, _) = h
-        .call("POST", "/network/deactivate-restore", Some(serde_json::json!({"confirmation": "deactivate"})))
+        .call(
+            "POST",
+            "/network/deactivate-restore",
+            Some(serde_json::json!({"confirmation": "deactivate"})),
+        )
         .await;
     assert_eq!(s, 422);
     let (s, _) = h
@@ -35,14 +44,25 @@ async fn deactivate_and_restore() {
     assert_eq!(s, 404);
     let before = h.priv_ops().len();
     let (s, body) = h
-        .call("POST", "/network/deactivate-restore", Some(serde_json::json!({"confirmation": "DEACTIVATE"})))
+        .call(
+            "POST",
+            "/network/deactivate-restore",
+            Some(serde_json::json!({"confirmation": "DEACTIVATE"})),
+        )
         .await;
     assert_eq!(s, 202, "{body}");
     let op = h.wait_op(&body).await.expect("op");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     let ops = h.priv_ops().split_off(before);
-    let restore = ops.iter().position(|o| o == "restore_host_network").expect("restore");
-    for t in ["vopnsense_fallback", "vopnsense_bridge", "vopnsense_boot_guard"] {
+    let restore = ops
+        .iter()
+        .position(|o| o == "restore_host_network")
+        .expect("restore");
+    for t in [
+        "vopnsense_fallback",
+        "vopnsense_bridge",
+        "vopnsense_boot_guard",
+    ] {
         let i = ops
             .iter()
             .position(|o| o == &format!("nft_apply:{t}:remove"))
@@ -51,7 +71,10 @@ async fn deactivate_and_restore() {
     }
     assert!(ops.iter().any(|o| o == "service_control"), "{ops:?}");
     // Always sent (idempotent in the helper), before the restore.
-    let fb = ops.iter().position(|o| o == "fallback_deactivate").expect("fallback_deactivate");
+    let fb = ops
+        .iter()
+        .position(|o| o == "fallback_deactivate")
+        .expect("fallback_deactivate");
     assert!(fb < restore, "{ops:?}");
     assert!(!h.vm_running());
     assert!(h.vm().is_some(), "VM definition kept");
@@ -66,17 +89,27 @@ async fn deactivate_and_restore() {
     let uuid = h.vm().expect("vm");
     let starts = h.app.hypervisor.domain(uuid).map_or(0, |d| d.starts);
     let before = h.priv_ops().len();
-    ctx.state.set_phase(LifecyclePhase::Starting, Some("controller starting".into()));
+    ctx.state
+        .set_phase(LifecyclePhase::Starting, Some("controller starting".into()));
     lifecycle::start(ctx.clone()).await;
     assert!(
-        h.until(5, |h| h.ctx().state.snapshot().state == Shown::ConfigurationRequired).await,
+        h.until(5, |h| h.ctx().state.snapshot().state
+            == Shown::ConfigurationRequired)
+            .await,
         "{:?}",
         h.ctx().state.snapshot()
     );
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert_eq!(h.app.hypervisor.domain(uuid).map_or(0, |d| d.starts), starts, "VM not started");
+    assert_eq!(
+        h.app.hypervisor.domain(uuid).map_or(0, |d| d.starts),
+        starts,
+        "VM not started"
+    );
     let after = h.priv_ops().split_off(before);
-    assert!(!after.iter().any(|o| o.starts_with("nft_apply")), "{after:?}");
+    assert!(
+        !after.iter().any(|o| o.starts_with("nft_apply")),
+        "{after:?}"
+    );
     assert!(!h.ctx().setup.read().activated);
     ctx.areas.lifecycle.stop();
 }
@@ -87,11 +120,16 @@ async fn deactivate_and_restore() {
 #[tokio::test]
 async fn deactivate_during_fail_open_tears_down_the_fallback() {
     let dir = tempfile::tempdir().expect("tmp");
-    let h = Harness::new(dir.path(), Mode::Normal).await.expect("harness");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
     let mut cfg = valid_config();
     cfg.failure.policy = FailurePolicy::FailOpen;
     cfg.failure.disclosures_acknowledged = FailOpenDisclosure::ALL.to_vec();
-    let op = h.activate(&dir.path().join("root"), cfg).await.expect("activate");
+    let op = h
+        .activate(&dir.path().join("root"), cfg)
+        .await
+        .expect("activate");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     let uuid = h.vm().expect("vm");
     let before = h.priv_ops().len();
@@ -99,21 +137,39 @@ async fn deactivate_during_fail_open_tears_down_the_fallback() {
     h.fakes.guest.set_health(None);
     h.app.hypervisor.inject_crash(uuid);
     assert!(
-        h.until(20, |h| h.priv_ops().split_off(before).iter().any(|o| o == "fallback_activate")).await,
+        h.until(20, |h| h
+            .priv_ops()
+            .split_off(before)
+            .iter()
+            .any(|o| o == "fallback_activate"))
+            .await,
         "{:?}",
         h.priv_ops().split_off(before)
     );
-    assert!(h.until(20, Harness::vm_running).await, "recovery restarted the VM");
+    assert!(
+        h.until(20, Harness::vm_running).await,
+        "recovery restarted the VM"
+    );
     let mark = h.priv_ops().len();
     let (s, body) = h
-        .call("POST", "/network/deactivate-restore", Some(serde_json::json!({"confirmation": "DEACTIVATE"})))
+        .call(
+            "POST",
+            "/network/deactivate-restore",
+            Some(serde_json::json!({"confirmation": "DEACTIVATE"})),
+        )
         .await;
     assert_eq!(s, 202, "{body}");
     let op = h.wait_op(&body).await.expect("op");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     let ops = h.priv_ops().split_off(mark);
-    let fb = ops.iter().position(|o| o == "fallback_deactivate").expect("fallback_deactivate");
-    let restore = ops.iter().position(|o| o == "restore_host_network").expect("restore");
+    let fb = ops
+        .iter()
+        .position(|o| o == "fallback_deactivate")
+        .expect("fallback_deactivate");
+    let restore = ops
+        .iter()
+        .position(|o| o == "restore_host_network")
+        .expect("restore");
     assert!(fb < restore, "{ops:?}");
     assert!(!h.vm_running());
     h.ctx().areas.lifecycle.stop();

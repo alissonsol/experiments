@@ -63,7 +63,8 @@ async fn shutdown_signal() {
 async fn run(args: Args) -> anyhow::Result<()> {
     let controller_uid = match args.controller_uid {
         Some(u) => u,
-        None => lookup_uid("vopnsense").ok_or_else(|| anyhow::anyhow!("user vopnsense not found; pass --controller-uid"))?,
+        None => lookup_uid("vopnsense")
+            .ok_or_else(|| anyhow::anyhow!("user vopnsense not found; pass --controller-uid"))?,
     };
     let key = load_approval_key(&args.approval_key)?;
     let paths = HelperPaths::production(args.state_dir, args.journal, args.runtime_root);

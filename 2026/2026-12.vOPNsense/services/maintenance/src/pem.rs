@@ -28,7 +28,10 @@ fn b64_value(c: u8) -> Option<u32> {
 pub fn decode_base64(text: &str) -> MaintenanceResult<Vec<u8>> {
     let err = |d: &str| MaintenanceError::invalid("base64", d);
     let body: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let trimmed = body.strip_suffix(b"==").or_else(|| body.strip_suffix(b"=")).unwrap_or(&body);
+    let trimmed = body
+        .strip_suffix(b"==")
+        .or_else(|| body.strip_suffix(b"="))
+        .unwrap_or(&body);
     if trimmed.contains(&b'=') {
         return Err(err("padding inside the data"));
     }
@@ -50,17 +53,21 @@ pub fn decode_base64(text: &str) -> MaintenanceResult<Vec<u8>> {
 
 /// DER bytes of the first `CERTIFICATE` block of `pem`.
 pub fn certificate_der(pem: &[u8]) -> MaintenanceResult<Vec<u8>> {
-    let text = std::str::from_utf8(pem).map_err(|_| MaintenanceError::invalid("certificate", "not UTF-8 PEM"))?;
+    let text = std::str::from_utf8(pem)
+        .map_err(|_| MaintenanceError::invalid("certificate", "not UTF-8 PEM"))?;
     let start = text
         .find(BEGIN)
         .ok_or_else(|| MaintenanceError::invalid("certificate", "no CERTIFICATE block"))?
         + BEGIN.len();
-    let len = text[start..]
-        .find(END)
-        .ok_or_else(|| MaintenanceError::invalid("certificate", "unterminated CERTIFICATE block"))?;
+    let len = text[start..].find(END).ok_or_else(|| {
+        MaintenanceError::invalid("certificate", "unterminated CERTIFICATE block")
+    })?;
     let der = decode_base64(&text[start..start + len])?;
     if der.is_empty() {
-        return Err(MaintenanceError::invalid("certificate", "empty CERTIFICATE block"));
+        return Err(MaintenanceError::invalid(
+            "certificate",
+            "empty CERTIFICATE block",
+        ));
     }
     Ok(der)
 }
@@ -80,7 +87,9 @@ pub(crate) mod tests {
         const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut s = String::new();
         for c in data.chunks(3) {
-            let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
             for i in 0..4 {
                 if i <= c.len() {
                     s.push(char::from(A[((n >> (18 - 6 * i)) & 63) as usize]));
@@ -108,7 +117,11 @@ pub(crate) mod tests {
     fn base64_round_trip_and_errors() {
         for n in 0..70u8 {
             let data: Vec<u8> = (0..n).map(|i| i.wrapping_mul(37).wrapping_add(n)).collect();
-            assert_eq!(decode_base64(&encode_base64(&data)).unwrap(), data, "len {n}");
+            assert_eq!(
+                decode_base64(&encode_base64(&data)).unwrap(),
+                data,
+                "len {n}"
+            );
         }
         assert_eq!(decode_base64("aGVs\nbG8").unwrap(), b"hello");
         assert!(decode_base64("a").is_err());
@@ -121,14 +134,23 @@ pub(crate) mod tests {
         let der = b"\x30\x82\x01\x0aDER bytes of a test certificate";
         let pem = pem_of(der);
         assert_eq!(certificate_der(&pem).unwrap(), der);
-        assert_eq!(certificate_fingerprint(&pem).unwrap(), hex::encode(Sha256::digest(der)));
+        assert_eq!(
+            certificate_fingerprint(&pem).unwrap(),
+            hex::encode(Sha256::digest(der))
+        );
         let mut with_text = b"subject=CN=x\n".to_vec();
         with_text.extend_from_slice(&pem);
         with_text.extend_from_slice(&pem_of(b"second"));
-        assert_eq!(certificate_fingerprint(&with_text).unwrap(), hex::encode(Sha256::digest(der)));
+        assert_eq!(
+            certificate_fingerprint(&with_text).unwrap(),
+            hex::encode(Sha256::digest(der))
+        );
         assert!(certificate_fingerprint(b"CERT").is_err());
         assert!(certificate_fingerprint(b"-----BEGIN CERTIFICATE-----\nAAAA").is_err());
-        assert!(certificate_fingerprint(b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----").is_err());
+        assert!(
+            certificate_fingerprint(b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----")
+                .is_err()
+        );
         assert!(certificate_fingerprint(b"\xff\xfe").is_err());
     }
 }

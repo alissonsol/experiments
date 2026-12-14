@@ -43,7 +43,10 @@ pub fn severity(class: FailureClass) -> u8 {
 }
 
 /// Classifies one observation (delegates to the shared table).
-pub fn classify_observed(observed: &ObservedFailure, ids_mode: IdsMode) -> Option<ClassifiedFailure> {
+pub fn classify_observed(
+    observed: &ObservedFailure,
+    ids_mode: IdsMode,
+) -> Option<ClassifiedFailure> {
     domain_classify(observed, ids_mode).map(|Classification { class, action }| ClassifiedFailure {
         observed: observed.clone(),
         class,
@@ -74,7 +77,10 @@ pub fn primary(observed: &[ObservedFailure], ids_mode: IdsMode) -> Option<Classi
 
 /// True for actions that invoke the selected failure policy.
 pub fn invokes_policy(action: FailureAction) -> bool {
-    matches!(action, FailureAction::ApplyPolicy | FailureAction::ApplyPolicyAndRestart)
+    matches!(
+        action,
+        FailureAction::ApplyPolicy | FailureAction::ApplyPolicyAndRestart
+    )
 }
 
 /// Per-object or per-flow security signals. None of them is a failure.
@@ -123,7 +129,10 @@ pub fn classify_outcome(outcome: &InspectionOutcome, ids_mode: IdsMode) -> Optio
 }
 
 /// Always `None`: a security event (alert, drop, block) is never a failure.
-pub fn classify_security_event(_event: &SecurityEvent, _ids_mode: IdsMode) -> Option<Classification> {
+pub fn classify_security_event(
+    _event: &SecurityEvent,
+    _ids_mode: IdsMode,
+) -> Option<Classification> {
     classify_signal(&Signal::IpsDrop, IdsMode::Ips)
 }
 
@@ -140,15 +149,25 @@ mod tests {
             ObservedFailure::Vm,
             ObservedFailure::Gui,
             ObservedFailure::IpsDrop,
-            ObservedFailure::ServiceDown { service: GuestService::Squid },
+            ObservedFailure::ServiceDown {
+                service: GuestService::Squid,
+            },
         ];
         let c = classify_all(&obs, IdsMode::Ids);
         let classes: Vec<FailureClass> = c.iter().map(|x| x.class).collect();
         assert_eq!(
             classes,
-            vec![FailureClass::Vm, FailureClass::ProxyInspection, FailureClass::Cache, FailureClass::GuiControlTelemetry]
+            vec![
+                FailureClass::Vm,
+                FailureClass::ProxyInspection,
+                FailureClass::Cache,
+                FailureClass::GuiControlTelemetry
+            ]
         );
-        assert_eq!(primary(&obs, IdsMode::Ids).map(|p| p.class), Some(FailureClass::Vm));
+        assert_eq!(
+            primary(&obs, IdsMode::Ids).map(|p| p.class),
+            Some(FailureClass::Vm)
+        );
         assert_eq!(primary(&[], IdsMode::Ids), None);
         assert!(invokes_policy(FailureAction::ApplyPolicy));
         assert!(invokes_policy(FailureAction::ApplyPolicyAndRestart));
@@ -174,20 +193,35 @@ mod tests {
 
     #[test]
     fn ids_mode_changes_network_suricata_action() {
-        let o = ObservedFailure::ServiceDown { service: GuestService::NetworkSuricata };
-        assert_eq!(classify_observed(&o, IdsMode::Ips).map(|c| c.action), Some(FailureAction::ApplyPolicy));
-        assert_eq!(classify_observed(&o, IdsMode::Ids).map(|c| c.action), Some(FailureAction::DegradedAlertOnly));
+        let o = ObservedFailure::ServiceDown {
+            service: GuestService::NetworkSuricata,
+        };
+        assert_eq!(
+            classify_observed(&o, IdsMode::Ips).map(|c| c.action),
+            Some(FailureAction::ApplyPolicy)
+        );
+        assert_eq!(
+            classify_observed(&o, IdsMode::Ids).map(|c| c.action),
+            Some(FailureAction::DegradedAlertOnly)
+        );
     }
 
     #[test]
     fn per_object_signals_are_never_failures() {
-        for s in [Signal::ObjectDenied, Signal::ObjectScanFailure, Signal::MalwareBlocked, Signal::IpsDrop] {
+        for s in [
+            Signal::ObjectDenied,
+            Signal::ObjectScanFailure,
+            Signal::MalwareBlocked,
+            Signal::IpsDrop,
+        ] {
             assert_eq!(classify_signal(&s, IdsMode::Ips), None);
             assert_eq!(classify_signal(&s, IdsMode::Ids), None);
         }
         let outcomes = vec![
             InspectionOutcome::Clean,
-            InspectionOutcome::MalwareDetected { name: "Eicar".into() },
+            InspectionOutcome::MalwareDetected {
+                name: "Eicar".into(),
+            },
             InspectionOutcome::IpsBlocked { sid: 1, rev: 1 },
             InspectionOutcome::Alerted { sid: 1, rev: 1 },
             InspectionOutcome::Uninspectable { reason: "x".into() },
@@ -200,9 +234,20 @@ mod tests {
         for o in &outcomes {
             assert_eq!(classify_outcome(o, IdsMode::Ips), None);
         }
-        assert_eq!(outcome_signal(&InspectionOutcome::IpsBlocked { sid: 1, rev: 1 }), Some(Signal::IpsDrop));
-        assert_eq!(outcome_signal(&InspectionOutcome::Quarantined), Some(Signal::MalwareBlocked));
-        assert_eq!(outcome_signal(&InspectionOutcome::ScanError { detail: String::new() }), Some(Signal::ObjectScanFailure));
+        assert_eq!(
+            outcome_signal(&InspectionOutcome::IpsBlocked { sid: 1, rev: 1 }),
+            Some(Signal::IpsDrop)
+        );
+        assert_eq!(
+            outcome_signal(&InspectionOutcome::Quarantined),
+            Some(Signal::MalwareBlocked)
+        );
+        assert_eq!(
+            outcome_signal(&InspectionOutcome::ScanError {
+                detail: String::new()
+            }),
+            Some(Signal::ObjectScanFailure)
+        );
         assert_eq!(outcome_signal(&InspectionOutcome::Clean), None);
         let ser = serde_json::to_string(&Signal::IpsDrop).unwrap_or_default();
         assert_eq!(ser, r#"{"kind":"ips_drop"}"#);

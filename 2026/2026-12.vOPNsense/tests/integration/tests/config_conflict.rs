@@ -15,18 +15,30 @@ use vop_itest::{Builder, Itest};
 use vopnsensed::testkit::valid_config;
 
 async fn plan_approve_apply_socket(h: &Itest, id: u64) -> (u16, serde_json::Value) {
-    let (s, plan) = h.json("POST", &format!("/config/drafts/{id}/plan"), None).await;
+    let (s, plan) = h
+        .json("POST", &format!("/config/drafts/{id}/plan"), None)
+        .await;
     if s != 200 {
         return (s, plan);
     }
     let hash = plan["plan_hash"].clone();
     let (s, a) = h
-        .json("POST", &format!("/config/drafts/{id}/approve"), Some(serde_json::json!({"plan_hash": hash, "confirmation": "APPLY"})))
+        .json(
+            "POST",
+            &format!("/config/drafts/{id}/approve"),
+            Some(serde_json::json!({"plan_hash": hash, "confirmation": "APPLY"})),
+        )
         .await;
     if s != 200 {
         return (s, a);
     }
-    let (s, body) = h.json("POST", &format!("/config/drafts/{id}/apply"), Some(serde_json::json!({"plan_hash": hash}))).await;
+    let (s, body) = h
+        .json(
+            "POST",
+            &format!("/config/drafts/{id}/apply"),
+            Some(serde_json::json!({"plan_hash": hash})),
+        )
+        .await;
     if s != 202 {
         return (s, body);
     }
@@ -34,8 +46,24 @@ async fn plan_approve_apply_socket(h: &Itest, id: u64) -> (u16, serde_json::Valu
     (200, serde_json::to_value(op).unwrap_or_default())
 }
 
-async fn browser_json(b: &Browser, method: &str, path: &str, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
-    let r = b.send(method, path, body, Send { csrf: true, ..Send::default() }).await.expect("browser");
+async fn browser_json(
+    b: &Browser,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let r = b
+        .send(
+            method,
+            path,
+            body,
+            Send {
+                csrf: true,
+                ..Send::default()
+            },
+        )
+        .await
+        .expect("browser");
     (r.status, r.json())
 }
 
@@ -44,7 +72,13 @@ async fn concurrent_edits_conflict_with_409() {
     let h = Builder::new().https().start().await.expect("harness");
     let b = h.browser_login().await.expect("browser");
     let cfg = serde_json::to_value(valid_config()).expect("cfg");
-    let (s, d) = h.json("POST", "/config/drafts", Some(serde_json::json!({ "config": cfg }))).await;
+    let (s, d) = h
+        .json(
+            "POST",
+            "/config/drafts",
+            Some(serde_json::json!({ "config": cfg })),
+        )
+        .await;
     assert_eq!(s, 200, "{d}");
     let draft = d["id"].as_u64().expect("id");
 
@@ -59,7 +93,9 @@ async fn concurrent_edits_conflict_with_409() {
         &b,
         "PATCH",
         &path,
-        Some(serde_json::json!({"expected": draft, "patch": {"dns": {"local_domain": "browser.arpa"}}})),
+        Some(
+            serde_json::json!({"expected": draft, "patch": {"dns": {"local_domain": "browser.arpa"}}}),
+        ),
     );
     let ((s1, a), (s2, c)) = tokio::join!(native, browser);
     let mut statuses = [s1, s2];
@@ -71,18 +107,32 @@ async fn concurrent_edits_conflict_with_409() {
     assert_ne!(live, draft);
     // A patch on the superseded draft keeps failing; the live one works.
     let (s, _) = h
-        .json("PATCH", &format!("/config/drafts/{draft}"), Some(serde_json::json!({"expected": draft, "patch": {}})))
+        .json(
+            "PATCH",
+            &format!("/config/drafts/{draft}"),
+            Some(serde_json::json!({"expected": draft, "patch": {}})),
+        )
         .await;
     assert_eq!(s, 409);
     let (s, _) = h
-        .json("PATCH", &format!("/config/drafts/{live}"), Some(serde_json::json!({"expected": draft, "patch": {}})))
+        .json(
+            "PATCH",
+            &format!("/config/drafts/{live}"),
+            Some(serde_json::json!({"expected": draft, "patch": {}})),
+        )
         .await;
     assert_eq!(s, 409, "expected must name the patched draft");
 
     // A second draft on the same (empty) base from the browser.
     let mut other = valid_config();
     other.vlans.clear();
-    let (s, d2) = browser_json(&b, "POST", "/config/drafts", Some(serde_json::json!({ "config": other }))).await;
+    let (s, d2) = browser_json(
+        &b,
+        "POST",
+        "/config/drafts",
+        Some(serde_json::json!({ "config": other })),
+    )
+    .await;
     assert_eq!(s, 200, "{d2}");
     let second = d2["id"].as_u64().expect("id");
 
@@ -100,10 +150,17 @@ async fn concurrent_edits_conflict_with_409() {
     assert_eq!(s, 409, "{e}");
     assert_eq!(e["code"], "conflict");
     let conflict = &e["conflict"];
-    assert_eq!(conflict["current_revision"], serde_json::to_value(applied).expect("id"));
+    assert_eq!(
+        conflict["current_revision"],
+        serde_json::to_value(applied).expect("id")
+    );
     let diff = conflict["diff"].as_array().expect("diff");
     assert!(!diff.is_empty(), "{e}");
-    assert!(diff.iter().any(|d| d["path"].as_str().is_some_and(|p| p.contains("vlans"))), "{e}");
+    assert!(
+        diff.iter()
+            .any(|d| d["path"].as_str().is_some_and(|p| p.contains("vlans"))),
+        "{e}"
+    );
     // Apply without a valid approval is refused (no approval token for the
     // stale plan exists: 428 precondition, or 409 when the base is checked
     // first).
@@ -117,9 +174,20 @@ async fn concurrent_edits_conflict_with_409() {
     assert!(s == 409 || s == 428, "{s}");
     // Creating a draft on a stale base is refused with the diff too.
     let (s, e) = h
-        .json("POST", "/config/drafts", Some(serde_json::json!({"base": 999, "config": valid_config()})))
+        .json(
+            "POST",
+            "/config/drafts",
+            Some(serde_json::json!({"base": 999, "config": valid_config()})),
+        )
         .await;
     assert!(s == 409 || s == 404, "{s} {e}");
     // The applied revision is unchanged by the refused attempts.
-    assert_eq!(h.ctx.config_txn.applied().expect("applied").map(|(id, ..)| id), applied);
+    assert_eq!(
+        h.ctx
+            .config_txn
+            .applied()
+            .expect("applied")
+            .map(|(id, ..)| id),
+        applied
+    );
 }

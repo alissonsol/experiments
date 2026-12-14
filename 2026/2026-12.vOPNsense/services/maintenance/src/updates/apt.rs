@@ -60,8 +60,12 @@ impl UbuntuRelease {
     /// from `VERSION_CODENAME` (or `UBUNTU_CODENAME`) and the version from
     /// `VERSION_ID`. Values may be quoted (`"..."` or `'...'`).
     pub fn from_os_release(text: &str) -> MaintenanceResult<Self> {
-        let parse_err = |detail: String| MaintenanceError::Parse { what: "os-release", detail };
-        let mut fields: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+        let parse_err = |detail: String| MaintenanceError::Parse {
+            what: "os-release",
+            detail,
+        };
+        let mut fields: std::collections::BTreeMap<&str, String> =
+            std::collections::BTreeMap::new();
         for line in text.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -94,8 +98,15 @@ impl UbuntuRelease {
     /// file is read once. Same checks as [`UbuntuRelease::from_os_release`]:
     /// `id` must be `ubuntu`, the codename lowercase ASCII letters and the
     /// version `<digits>.<digits>`.
-    pub fn from_fields(id: &str, codename: Option<&str>, version_id: Option<&str>) -> MaintenanceResult<Self> {
-        let parse_err = |detail: String| MaintenanceError::Parse { what: "os-release", detail };
+    pub fn from_fields(
+        id: &str,
+        codename: Option<&str>,
+        version_id: Option<&str>,
+    ) -> MaintenanceResult<Self> {
+        let parse_err = |detail: String| MaintenanceError::Parse {
+            what: "os-release",
+            detail,
+        };
         if id != "ubuntu" {
             return Err(parse_err(format!("ID is {id:?}, expected \"ubuntu\"")));
         }
@@ -106,13 +117,16 @@ impl UbuntuRelease {
             return Err(parse_err(format!("invalid codename {codename:?}")));
         }
         let version = version_id.ok_or_else(|| parse_err("VERSION_ID missing".into()))?;
-        let valid_version = version
-            .split_once('.')
-            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()));
+        let valid_version = version.split_once('.').is_some_and(|(a, b)| {
+            !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+        });
         if !valid_version {
             return Err(parse_err(format!("invalid VERSION_ID {version:?}")));
         }
-        Ok(Self { codename: codename.to_owned(), version: version.to_owned() })
+        Ok(Self {
+            codename: codename.to_owned(),
+            version: version.to_owned(),
+        })
     }
 
     /// Classifies an archive suite such as `resolute-security`.
@@ -153,7 +167,11 @@ pub fn parse_apt_list_upgradable(text: &str) -> MaintenanceResult<Vec<Upgradable
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with("Listing...") || line.starts_with("WARNING:") || line.starts_with("N: ") {
+        if line.is_empty()
+            || line.starts_with("Listing...")
+            || line.starts_with("WARNING:")
+            || line.starts_with("N: ")
+        {
             continue;
         }
         let err = |d: &str| MaintenanceError::parse(WHAT, format!("line {}: {d}", n + 1));
@@ -166,7 +184,9 @@ pub fn parse_apt_list_upgradable(text: &str) -> MaintenanceResult<Vec<Upgradable
             .trim();
         let mut parts = head.split_whitespace();
         let name_suites = parts.next().ok_or_else(|| err("missing package"))?;
-        let candidate = parts.next().ok_or_else(|| err("missing candidate version"))?;
+        let candidate = parts
+            .next()
+            .ok_or_else(|| err("missing candidate version"))?;
         let arch = parts.next().ok_or_else(|| err("missing architecture"))?;
         let (name, suites) = name_suites
             .split_once('/')
@@ -176,7 +196,11 @@ pub fn parse_apt_list_upgradable(text: &str) -> MaintenanceResult<Vec<Upgradable
         }
         out.push(UpgradablePackage {
             name: name.to_owned(),
-            suites: suites.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+            suites: suites
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
             candidate: candidate.to_owned(),
             arch: arch.to_owned(),
             installed: installed.to_owned(),
@@ -307,7 +331,8 @@ pub fn parse_apt_simulation(text: &str) -> MaintenanceResult<AptSimulation> {
         } else if line == "Inst" || line == "Remv" {
             return Err(err("step without package"));
         } else if let Some(rest) = line.strip_prefix("Inst ") {
-            sim.steps.push(parse_inst(rest).ok_or_else(|| err("malformed Inst line"))?);
+            sim.steps
+                .push(parse_inst(rest).ok_or_else(|| err("malformed Inst line"))?);
         } else if let Some(rest) = line.strip_prefix("Remv ") {
             let mut it = rest.splitn(2, ' ');
             let name = it.next().unwrap_or_default();
@@ -350,9 +375,17 @@ fn parse_inst(rest: &str) -> Option<SimStep> {
         Some(i) => &rel[..i],
         None => rel,
     };
-    let releases = rel.split(", ").filter(|s| !s.trim().is_empty()).map(ReleaseRef::parse).collect();
+    let releases = rel
+        .split(", ")
+        .filter(|s| !s.trim().is_empty())
+        .map(ReleaseRef::parse)
+        .collect();
     Some(SimStep {
-        action: if from.is_some() { SimAction::Upgrade } else { SimAction::Install },
+        action: if from.is_some() {
+            SimAction::Upgrade
+        } else {
+            SimAction::Install
+        },
         name: name.to_owned(),
         from,
         to: Some(to.to_owned()),
@@ -394,19 +427,30 @@ pub fn check_upgradable_release(
 
 /// Rejects a simulated plan that installs anything from another Ubuntu
 /// release (by `Ubuntu:<version>` label or by suite codename).
-pub fn check_simulation_release(release: &UbuntuRelease, sim: &AptSimulation) -> MaintenanceResult<()> {
+pub fn check_simulation_release(
+    release: &UbuntuRelease,
+    sim: &AptSimulation,
+) -> MaintenanceResult<()> {
     for step in &sim.steps {
         for r in &step.releases {
             let ubuntu_label = r.label.as_deref() == Some("Ubuntu");
-            let wrong_version = ubuntu_label && r.version.as_deref().is_some_and(|v| v != release.version);
+            let wrong_version =
+                ubuntu_label && r.version.as_deref().is_some_and(|v| v != release.version);
             let wrong_suite = release.classify_suite(&r.archive) == SuiteClass::OtherRelease
-                || (ubuntu_label && release.classify_suite(&r.archive) != SuiteClass::PinnedRelease);
+                || (ubuntu_label
+                    && release.classify_suite(&r.archive) != SuiteClass::PinnedRelease);
             if wrong_version || wrong_suite {
                 return Err(MaintenanceError::ReleaseUpgrade(format!(
                     "{} would come from {}{}{}, outside Ubuntu {} ({})",
                     step.name,
-                    r.label.as_deref().map(|l| format!("{l}:")).unwrap_or_default(),
-                    r.version.as_deref().map(|v| format!("{v}/")).unwrap_or_default(),
+                    r.label
+                        .as_deref()
+                        .map(|l| format!("{l}:"))
+                        .unwrap_or_default(),
+                    r.version
+                        .as_deref()
+                        .map(|v| format!("{v}/"))
+                        .unwrap_or_default(),
                     r.archive,
                     release.version,
                     release.codename
@@ -432,7 +476,10 @@ mod tests {
     fn parses_apt_list() {
         let pkgs = parse_apt_list_upgradable(LIST).unwrap();
         assert_eq!(pkgs.len(), 7);
-        let k = pkgs.iter().find(|p| p.name == "linux-image-generic").unwrap();
+        let k = pkgs
+            .iter()
+            .find(|p| p.name == "linux-image-generic")
+            .unwrap();
         assert_eq!(k.suites, vec!["resolute-updates", "resolute-security"]);
         assert_eq!(k.candidate, "7.0.0.48.50");
         assert_eq!(k.installed, "7.0.0.47.49");
@@ -452,19 +499,51 @@ mod tests {
     fn release_from_os_release() {
         let text = "PRETTY_NAME=\"Ubuntu 26.04 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\nVERSION=\"26.04 LTS (Resolute Raccoon)\"\nVERSION_CODENAME=resolute\nID=ubuntu\nID_LIKE=debian\nUBUNTU_CODENAME=resolute\n# comment\n\n";
         let r = UbuntuRelease::from_os_release(text).unwrap();
-        assert_eq!(r, UbuntuRelease { codename: "resolute".into(), version: "26.04".into() });
-        assert_eq!(r, UbuntuRelease::default(), "the test default is the discovered 26.04 host");
+        assert_eq!(
+            r,
+            UbuntuRelease {
+                codename: "resolute".into(),
+                version: "26.04".into()
+            }
+        );
+        assert_eq!(
+            r,
+            UbuntuRelease::default(),
+            "the test default is the discovered 26.04 host"
+        );
         // Parsed fields (as vop-host discovers them) give the same value.
-        assert_eq!(UbuntuRelease::from_fields("ubuntu", Some("resolute"), Some("26.04")).unwrap(), r);
-        for (id, c, v) in [("debian", Some("trixie"), Some("13.0")), ("ubuntu", None, Some("26.04")), ("ubuntu", Some("resolute"), None)] {
-            assert!(UbuntuRelease::from_fields(id, c, v).is_err(), "{id} {c:?} {v:?}");
+        assert_eq!(
+            UbuntuRelease::from_fields("ubuntu", Some("resolute"), Some("26.04")).unwrap(),
+            r
+        );
+        for (id, c, v) in [
+            ("debian", Some("trixie"), Some("13.0")),
+            ("ubuntu", None, Some("26.04")),
+            ("ubuntu", Some("resolute"), None),
+        ] {
+            assert!(
+                UbuntuRelease::from_fields(id, c, v).is_err(),
+                "{id} {c:?} {v:?}"
+            );
         }
         // An empty VERSION_CODENAME falls back to UBUNTU_CODENAME.
-        let r2 = UbuntuRelease::from_os_release("ID=ubuntu\nVERSION_CODENAME=\nUBUNTU_CODENAME=resolute\nVERSION_ID=26.04\n").unwrap();
+        let r2 = UbuntuRelease::from_os_release(
+            "ID=ubuntu\nVERSION_CODENAME=\nUBUNTU_CODENAME=resolute\nVERSION_ID=26.04\n",
+        )
+        .unwrap();
         assert_eq!(r2.codename, "resolute");
-        let r = UbuntuRelease::from_os_release("ID='ubuntu'\nUBUNTU_CODENAME=noble\nVERSION_ID='24.04'\n").unwrap();
-        assert_eq!((r.codename.as_str(), r.version.as_str()), ("noble", "24.04"));
-        assert_eq!(r.classify_suite("noble-security"), SuiteClass::PinnedRelease);
+        let r = UbuntuRelease::from_os_release(
+            "ID='ubuntu'\nUBUNTU_CODENAME=noble\nVERSION_ID='24.04'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (r.codename.as_str(), r.version.as_str()),
+            ("noble", "24.04")
+        );
+        assert_eq!(
+            r.classify_suite("noble-security"),
+            SuiteClass::PinnedRelease
+        );
         assert_eq!(r.classify_suite("resolute"), SuiteClass::OtherRelease);
         for bad in [
             "ID=debian\nVERSION_CODENAME=trixie\nVERSION_ID=13.0\n",
@@ -478,7 +557,16 @@ mod tests {
             "ID=ubuntu\ngarbage\n",
         ] {
             let e = UbuntuRelease::from_os_release(bad).unwrap_err();
-            assert!(matches!(e, MaintenanceError::Parse { what: "os-release", .. }), "{bad:?}: {e}");
+            assert!(
+                matches!(
+                    e,
+                    MaintenanceError::Parse {
+                        what: "os-release",
+                        ..
+                    }
+                ),
+                "{bad:?}: {e}"
+            );
         }
     }
 
@@ -517,7 +605,14 @@ mod tests {
         assert_eq!(sim.removed_packages(), vec!["libfoo1"]);
         assert_eq!(
             sim.changed_packages(),
-            vec!["libvirt0", "libvirt-daemon-system", "openssl", "qemu-system-x86", "libnew2", "code"]
+            vec![
+                "libvirt0",
+                "libvirt-daemon-system",
+                "openssl",
+                "qemu-system-x86",
+                "libnew2",
+                "code"
+            ]
         );
         let ssl = sim.steps.iter().find(|s| s.name == "openssl").unwrap();
         assert_eq!(ssl.releases.len(), 2);
@@ -527,7 +622,10 @@ mod tests {
         assert_eq!(new.action, SimAction::Install);
         assert_eq!(new.from, None);
         let rm = &sim.steps[0];
-        assert_eq!((rm.action, rm.from.as_deref()), (SimAction::Remove, Some("2.1-3")));
+        assert_eq!(
+            (rm.action, rm.from.as_deref()),
+            (SimAction::Remove, Some("2.1-3"))
+        );
         let code = sim.steps.iter().find(|s| s.name == "code").unwrap();
         assert_eq!(code.releases[0].label.as_deref(), Some("code"));
         assert_eq!(code.releases[0].archive, "stable");

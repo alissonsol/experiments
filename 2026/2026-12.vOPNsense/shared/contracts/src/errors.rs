@@ -134,7 +134,9 @@ impl ApiErrorCode {
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
-            ApiErrorCode::OperationInProgress | ApiErrorCode::ServiceUnavailable | ApiErrorCode::Timeout
+            ApiErrorCode::OperationInProgress
+                | ApiErrorCode::ServiceUnavailable
+                | ApiErrorCode::Timeout
         )
     }
 }
@@ -228,7 +230,10 @@ impl ApiError {
         let n = issues.len();
         ApiError {
             issues,
-            ..ApiError::new(ApiErrorCode::ValidationFailed, format!("{n} validation issue(s)"))
+            ..ApiError::new(
+                ApiErrorCode::ValidationFailed,
+                format!("{n} validation issue(s)"),
+            )
         }
     }
 
@@ -248,7 +253,10 @@ impl ApiError {
     pub fn busy(op: OperationId) -> Self {
         ApiError {
             operation_id: Some(op),
-            ..ApiError::new(ApiErrorCode::OperationInProgress, "another operation holds this resource")
+            ..ApiError::new(
+                ApiErrorCode::OperationInProgress,
+                "another operation holds this resource",
+            )
         }
     }
 
@@ -326,7 +334,12 @@ mod tests {
         let c = ApiError::conflict(ConflictBody {
             base_revision: RevisionId(3),
             current_revision: RevisionId(4),
-            diff: vec![DiffEntry { path: "dns.mode".into(), base: Some("\"recursive\"".into()), ours: Some("\"forward\"".into()), theirs: None }],
+            diff: vec![DiffEntry {
+                path: "dns.mode".into(),
+                base: Some("\"recursive\"".into()),
+                ours: Some("\"forward\"".into()),
+                theirs: None,
+            }],
         });
         assert_eq!(c.http_status(), 409);
         assert!(c.message.contains("r3") && c.message.contains("r4"));

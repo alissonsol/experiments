@@ -31,7 +31,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::oneshot;
-use vop_contracts::api::{ConfigFormat, ProtectedExportRequest, passphrase_acceptable, MIN_PASSPHRASE_LEN};
+use vop_contracts::api::{
+    ConfigFormat, MIN_PASSPHRASE_LEN, ProtectedExportRequest, passphrase_acceptable,
+};
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_domain::approval::ApprovalKind;
 use vop_domain::ids::{OperationId, RevisionId};
@@ -76,7 +78,9 @@ pub fn prune_exports(dir: &std::path::Path, ttl: Duration, now: SystemTime) -> u
         if expired {
             match std::fs::remove_file(&path) {
                 Ok(()) => removed += 1,
-                Err(e) => tracing::warn!(file = %path.display(), error = %e, "expired protected export not removed"),
+                Err(e) => {
+                    tracing::warn!(file = %path.display(), error = %e, "expired protected export not removed")
+                }
             }
         }
     }
@@ -161,7 +165,10 @@ impl OpStep for WriteExport {
             .ctx
             .upgrade()
             .ok_or_else(|| StepError::new("the controller is shutting down"))?;
-        let config = ctx.config_txn.export(self.format).map_err(StepError::from)?;
+        let config = ctx
+            .config_txn
+            .export(self.format)
+            .map_err(StepError::from)?;
         let applied = ctx.config_txn.applied().map_err(StepError::from)?;
         let area = &ctx.areas.config_security;
         let ports = area.ports();
@@ -172,7 +179,9 @@ impl OpStep for WriteExport {
                     Some(v) => {
                         secrets.insert(r.as_str().to_owned(), v.expose().clone());
                     }
-                    None => cx.report(format!("secret for {path} is not stored; exported as a reference only")),
+                    None => cx.report(format!(
+                        "secret for {path} is not stored; exported as a reference only"
+                    )),
                 }
             }
         }
@@ -260,7 +269,10 @@ pub fn start_protected_export(
                 revision.map_or_else(|| "none".to_owned(), |r| r.to_string())
             ),
             disruptive: false,
-            impact: Some("the export file contains the secret values, encrypted with the passphrase".to_owned()),
+            impact: Some(
+                "the export file contains the secret values, encrypted with the passphrase"
+                    .to_owned(),
+            ),
             requested_by: Some(op.actor.clone()),
             ttl_ms: i64::try_from(wait.as_millis()).ok(),
         },
@@ -287,11 +299,19 @@ pub fn start_protected_export(
 
 /// `GET /config/exports/{id}`: the sealed export of operation `id`,
 /// delivered once (the file is deleted after it was read).
-pub async fn download(State(ctx): State<AppState>, op: Operator, Path(id): Path<uuid::Uuid>) -> ApiResult<Response> {
+pub async fn download(
+    State(ctx): State<AppState>,
+    op: Operator,
+    Path(id): Path<uuid::Uuid>,
+) -> ApiResult<Response> {
     let id = OperationId::from_uuid(id);
     match ctx.ops.get(id)? {
         Some(o) if o.kind == "config.export" && !o.state.is_terminal() => {
-            return Err(ApiError::new(ApiErrorCode::InvalidState, format!("export {id} is not ready yet")).into());
+            return Err(ApiError::new(
+                ApiErrorCode::InvalidState,
+                format!("export {id} is not ready yet"),
+            )
+            .into());
         }
         Some(o) if o.kind == "config.export" => {}
         _ => return Err(ApiError::new(ApiErrorCode::NotFound, format!("export {id}")).into()),
@@ -300,7 +320,10 @@ pub async fn download(State(ctx): State<AppState>, op: Operator, Path(id): Path<
     tracing::info!(export = %id, by = %op.actor, "protected configuration export downloaded");
     Ok((
         [
-            (axum::http::header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/octet-stream".to_owned(),
+            ),
             (
                 axum::http::header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"vopnsense-config-{id}.{EXPORT_EXT}\""),
@@ -338,5 +361,6 @@ pub async fn take_export(dir: &std::path::Path, id: OperationId) -> Result<Vec<u
 pub fn unseal(blob: &[u8], passphrase: &str) -> Result<ExportBundle, ApiError> {
     let plain = vop_storage::secrets::unprotect_with_passphrase(blob, passphrase.as_bytes())
         .map_err(|e| ApiError::new(ApiErrorCode::BadRequest, e.to_string()))?;
-    serde_json::from_slice(&plain).map_err(|e| ApiError::new(ApiErrorCode::BadRequest, e.to_string()))
+    serde_json::from_slice(&plain)
+        .map_err(|e| ApiError::new(ApiErrorCode::BadRequest, e.to_string()))
 }

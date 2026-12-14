@@ -204,13 +204,19 @@ pub fn build_statement(i: &CoverageInputs) -> CoverageStatement {
         m_layers.push(InspectionLayer::Antivirus);
     }
     let excl = if i.approved_exclusions > 0 {
-        format!(", excluding {} approved exclusion(s)", i.approved_exclusions)
+        format!(
+            ", excluding {} approved exclusion(s)",
+            i.approved_exclusions
+        )
     } else {
         String::new()
     };
     entries.push(ScopeEntry {
         scope: ScopeKind::Mandatory,
-        treatments: vec![FlowTreatment::TransparentInterception, FlowTreatment::ExplicitInterception],
+        treatments: vec![
+            FlowTreatment::TransparentInterception,
+            FlowTreatment::ExplicitInterception,
+        ],
         layers: m_layers,
         statement: format!(
             "Mandatory inspection: HTTP/HTTPS of {} enrolled client(s){excl}. {}",
@@ -288,7 +294,10 @@ pub fn build_statement(i: &CoverageInputs) -> CoverageStatement {
         gaps.push("IDS mode: signature matches alert; nothing is blocked by IDS/IPS.".into());
     }
     if i.active_exceptions > 0 {
-        gaps.push(format!("{} approved exception(s) narrow inspection.", i.active_exceptions));
+        gaps.push(format!(
+            "{} approved exception(s) narrow inspection.",
+            i.active_exceptions
+        ));
     }
     for m in &i.unavailable_measurements {
         gaps.push(format!("Measurement unavailable: {m}."));
@@ -373,7 +382,15 @@ impl CoverageCounters {
     /// Adds inspected proxy requests (from icapd/Squid telemetry).
     pub fn record_requests(&mut self, t: Option<FlowTreatment>, requests: u64, bytes: Bytes) {
         let b = self.bucket(t);
-        add(&mut b.inspected, &TrafficCounters { bytes, packets: 0, flows: 0, requests });
+        add(
+            &mut b.inspected,
+            &TrafficCounters {
+                bytes,
+                packets: 0,
+                flows: 0,
+                requests,
+            },
+        );
     }
 
     /// Adds a security event. Alerts and blocks are counted from the
@@ -404,7 +421,10 @@ impl CoverageCounters {
         let security = matches!(e.action, Action::Alerted) || e.action.is_blocking();
         if security && e.category != EventCategory::Firewall {
             if let Some(r) = &e.rule {
-                *self.rules.entry(format!("{}:{}", r.source, r.sid)).or_insert(0) += 1;
+                *self
+                    .rules
+                    .entry(format!("{}:{}", r.source, r.sid))
+                    .or_insert(0) += 1;
                 if let Some(c) = &r.classtype {
                     *self.categories.entry(c.clone()).or_insert(0) += 1;
                 }
@@ -422,16 +442,30 @@ impl CoverageCounters {
 
     /// Total alerts.
     pub fn total_alerts(&self) -> u64 {
-        self.per_treatment.values().chain(std::iter::once(&self.unattributed)).map(|c| c.alerts).sum()
+        self.per_treatment
+            .values()
+            .chain(std::iter::once(&self.unattributed))
+            .map(|c| c.alerts)
+            .sum()
     }
 
     /// Total blocks.
     pub fn total_blocks(&self) -> u64 {
-        self.per_treatment.values().chain(std::iter::once(&self.unattributed)).map(|c| c.blocks).sum()
+        self.per_treatment
+            .values()
+            .chain(std::iter::once(&self.unattributed))
+            .map(|c| c.blocks)
+            .sum()
     }
 
     fn top(map: &BTreeMap<String, u64>, n: usize) -> Vec<CountRow> {
-        let mut v: Vec<CountRow> = map.iter().map(|(k, c)| CountRow { key: k.clone(), count: *c }).collect();
+        let mut v: Vec<CountRow> = map
+            .iter()
+            .map(|(k, c)| CountRow {
+                key: k.clone(),
+                count: *c,
+            })
+            .collect();
         v.sort_by(|a, b| b.count.cmp(&a.count).then(a.key.cmp(&b.key)));
         v.truncate(n);
         v
@@ -466,9 +500,17 @@ impl CoverageCounters {
     /// `failure_fallback_blocks` counts the flows blocked by the
     /// fail-closed failure-policy rules ([`Self::fail_closed_blocks`], as
     /// the contract defines it).
-    pub fn to_filtering_stats(&self, from: UtcTimestamp, to: UtcTimestamp, top_n: usize) -> FilteringStats {
+    pub fn to_filtering_stats(
+        &self,
+        from: UtcTimestamp,
+        to: UtcTimestamp,
+        top_n: usize,
+    ) -> FilteringStats {
         let mut enrolled = TrafficCounters::default();
-        for t in [FlowTreatment::TransparentInterception, FlowTreatment::ExplicitInterception] {
+        for t in [
+            FlowTreatment::TransparentInterception,
+            FlowTreatment::ExplicitInterception,
+        ] {
             let c = self.get(t);
             add(&mut enrolled, &c.inspected);
         }
@@ -531,13 +573,27 @@ mod tests {
             ]
         );
         assert!(s.entries[0].statement.contains("3 enrolled"));
-        assert!(s.entries[0].statement.contains("decrypted payload IPS (approved drop set enforced), antivirus, policy"));
-        assert!(s.entries[0].statement.contains("cannot be inspected is blocked"));
+        assert!(
+            s.entries[0]
+                .statement
+                .contains("decrypted payload IPS (approved drop set enforced), antivirus, policy")
+        );
+        assert!(
+            s.entries[0]
+                .statement
+                .contains("cannot be inspected is blocked")
+        );
         assert!(s.entries[0].statement.contains("excluding 1 approved"));
         assert!(s.entries[2].statement.contains("intentional"));
         assert!(!s.entries[2].layers.contains(&InspectionLayer::PayloadIds));
-        assert_eq!(s.entries[3].layers, vec![InspectionLayer::Firewall, InspectionLayer::MetadataOnly]);
-        assert_eq!(s.gaps, vec!["No-alert status does not establish the absence of threats.".to_owned()]);
+        assert_eq!(
+            s.entries[3].layers,
+            vec![InspectionLayer::Firewall, InspectionLayer::MetadataOnly]
+        );
+        assert_eq!(
+            s.gaps,
+            vec!["No-alert status does not establish the absence of threats.".to_owned()]
+        );
         let r = s.to_report(ts());
         assert_eq!(r.scope.len(), 4);
         assert_eq!(r.generated_at, ts());
@@ -547,9 +603,15 @@ mod tests {
     fn statement_gaps() {
         let mut i = inputs();
         i.ids_mode = IdsMode::Ids;
-        i.network_ids = ServiceState::Unavailable { reason: "suricata stopped".into() };
-        i.payload_ids = ServiceState::Unavailable { reason: "icapd down".into() };
-        i.antivirus = ServiceState::Unavailable { reason: "clamd down".into() };
+        i.network_ids = ServiceState::Unavailable {
+            reason: "suricata stopped".into(),
+        };
+        i.payload_ids = ServiceState::Unavailable {
+            reason: "icapd down".into(),
+        };
+        i.antivirus = ServiceState::Unavailable {
+            reason: "clamd down".into(),
+        };
         i.failure_fallback = Some(FailurePolicy::FailOpen);
         i.active_exceptions = 2;
         i.approved_exclusions = 0;
@@ -559,15 +621,26 @@ mod tests {
         assert_eq!(s.entries.len(), 5);
         assert_eq!(s.entries[0].layers, vec![InspectionLayer::Firewall]);
         assert!(!s.entries[0].statement.contains("excluding"));
-        assert!(!s.entries[0].statement.contains("decrypted payload IDS"), "{}", s.entries[0].statement);
+        assert!(
+            !s.entries[0].statement.contains("decrypted payload IDS"),
+            "{}",
+            s.entries[0].statement
+        );
         assert!(!s.entries[0].statement.contains("antivirus,"));
         assert!(s.entries[0].statement.contains("payload IDS unavailable, antivirus unavailable: mandatory-scope content forwards WITHOUT"));
         assert_eq!(s.entries[4].scope, ScopeKind::FailureFallback);
         assert_eq!(s.entries[4].layers, vec![InspectionLayer::Firewall]);
         let g = s.gaps.join("\n");
         for needle in [
-            "FailOpen", "Network IDS unavailable", "payload IDS unavailable", "Antivirus unavailable", "IDS mode",
-            "2 approved exception", "guest NIC counters", "zstd", "No-alert",
+            "FailOpen",
+            "Network IDS unavailable",
+            "payload IDS unavailable",
+            "Antivirus unavailable",
+            "IDS mode",
+            "2 approved exception",
+            "guest NIC counters",
+            "zstd",
+            "No-alert",
         ] {
             assert!(g.contains(needle), "{needle}");
         }
@@ -604,7 +677,12 @@ mod tests {
         }
     }
 
-    fn event(action: Action, outcome: InspectionOutcome, t: Option<FlowTreatment>, cat: EventCategory) -> SecurityEvent {
+    fn event(
+        action: Action,
+        outcome: InspectionOutcome,
+        t: Option<FlowTreatment>,
+        cat: EventCategory,
+    ) -> SecurityEvent {
         SecurityEvent {
             id: EventId("x".into()),
             source_ts: ts(),
@@ -617,7 +695,13 @@ mod tests {
             proto: None,
             iface: None,
             vlan: None,
-            rule: Some(RuleRef { source: "et_open".into(), sid: 7, rev: 1, msg: None, classtype: Some("trojan".into()) }),
+            rule: Some(RuleRef {
+                source: "et_open".into(),
+                sid: 7,
+                rev: 1,
+                msg: None,
+                classtype: Some("trojan".into()),
+            }),
             description: String::new(),
             action,
             outcome,
@@ -631,20 +715,71 @@ mod tests {
     #[test]
     fn counters_per_treatment() {
         let mut c = CoverageCounters::default();
-        c.record_flow(&flow(EveInstance::Network, Some(FlowTreatment::DirectRoute)));
-        c.record_flow(&flow(EveInstance::Network, Some(FlowTreatment::ApprovedTunnel)));
-        c.record_flow(&flow(EveInstance::Payload, Some(FlowTreatment::TransparentInterception)));
-        c.record_flow(&flow(EveInstance::Network, Some(FlowTreatment::TransparentInterception)));
+        c.record_flow(&flow(
+            EveInstance::Network,
+            Some(FlowTreatment::DirectRoute),
+        ));
+        c.record_flow(&flow(
+            EveInstance::Network,
+            Some(FlowTreatment::ApprovedTunnel),
+        ));
+        c.record_flow(&flow(
+            EveInstance::Payload,
+            Some(FlowTreatment::TransparentInterception),
+        ));
+        c.record_flow(&flow(
+            EveInstance::Network,
+            Some(FlowTreatment::TransparentInterception),
+        ));
         c.record_flow(&flow(EveInstance::Network, None));
         c.record_requests(Some(FlowTreatment::ExplicitInterception), 5, Bytes(50));
         let ti = Some(FlowTreatment::TransparentInterception);
-        c.record_event(&event(Action::Alerted, InspectionOutcome::Alerted { sid: 7, rev: 1 }, ti, EventCategory::PayloadIds));
-        c.record_event(&event(Action::Blocked, InspectionOutcome::IpsBlocked { sid: 7, rev: 1 }, ti, EventCategory::PayloadIds));
-        c.record_event(&event(Action::Terminated, InspectionOutcome::MalwareDetected { name: "Eicar".into() }, ti, EventCategory::Malware));
-        c.record_event(&event(Action::Blocked, InspectionOutcome::Uninspectable { reason: "zstd".into() }, ti, EventCategory::TlsLimitation));
-        c.record_event(&event(Action::Excepted, InspectionOutcome::NotApplicable, None, EventCategory::PolicyException));
-        c.record_event(&event(Action::Allowed, InspectionOutcome::NotApplicable, None, EventCategory::RoutedIds));
-        c.record_event(&event(Action::Blocked, InspectionOutcome::NotApplicable, None, EventCategory::Firewall));
+        c.record_event(&event(
+            Action::Alerted,
+            InspectionOutcome::Alerted { sid: 7, rev: 1 },
+            ti,
+            EventCategory::PayloadIds,
+        ));
+        c.record_event(&event(
+            Action::Blocked,
+            InspectionOutcome::IpsBlocked { sid: 7, rev: 1 },
+            ti,
+            EventCategory::PayloadIds,
+        ));
+        c.record_event(&event(
+            Action::Terminated,
+            InspectionOutcome::MalwareDetected {
+                name: "Eicar".into(),
+            },
+            ti,
+            EventCategory::Malware,
+        ));
+        c.record_event(&event(
+            Action::Blocked,
+            InspectionOutcome::Uninspectable {
+                reason: "zstd".into(),
+            },
+            ti,
+            EventCategory::TlsLimitation,
+        ));
+        c.record_event(&event(
+            Action::Excepted,
+            InspectionOutcome::NotApplicable,
+            None,
+            EventCategory::PolicyException,
+        ));
+        c.record_event(&event(
+            Action::Allowed,
+            InspectionOutcome::NotApplicable,
+            None,
+            EventCategory::RoutedIds,
+        ));
+        c.record_event(&event(
+            Action::Blocked,
+            InspectionOutcome::NotApplicable,
+            None,
+            EventCategory::Firewall,
+        ));
 
         let t = c.get(FlowTreatment::TransparentInterception);
         assert_eq!(t.inspected.bytes, Bytes(1000));
@@ -661,26 +796,60 @@ mod tests {
         assert_eq!(st.enrolled.requests, 5);
         assert_eq!(st.direct.flows, 1);
         assert_eq!(st.excluded.bytes, Bytes(1000));
-        assert_eq!(st.top_rules, vec![CountRow { key: "et_open:7".into(), count: 4 }]);
+        assert_eq!(
+            st.top_rules,
+            vec![CountRow {
+                key: "et_open:7".into(),
+                count: 4
+            }]
+        );
         assert_eq!(st.top_categories[0].count, 4);
         assert_eq!(st.top_clients.len(), 1);
-        assert_eq!(c.get(FlowTreatment::FailureFallback), TreatmentCounters::default());
-        c.record_flow(&flow(EveInstance::Network, Some(FlowTreatment::FailureFallback)));
+        assert_eq!(
+            c.get(FlowTreatment::FailureFallback),
+            TreatmentCounters::default()
+        );
+        c.record_flow(&flow(
+            EveInstance::Network,
+            Some(FlowTreatment::FailureFallback),
+        ));
         assert_eq!(c.failure_fallback().routed.flows, 1);
         let report = c.to_filtering_stats(ts(), ts(), 5);
         assert_eq!(report.failure_fallback.flows, 1);
-        assert_eq!(report.failure_fallback_blocks, 0, "no fail-closed block yet");
+        assert_eq!(
+            report.failure_fallback_blocks, 0,
+            "no fail-closed block yet"
+        );
         // A block of fallback traffic by an IDS rule is not a block *by*
         // the failure policy.
-        c.record_event(&event(Action::Blocked, InspectionOutcome::NotApplicable, Some(FlowTreatment::FailureFallback), EventCategory::RoutedIds));
-        assert_eq!(c.to_filtering_stats(ts(), ts(), 5).failure_fallback_blocks, 0);
+        c.record_event(&event(
+            Action::Blocked,
+            InspectionOutcome::NotApplicable,
+            Some(FlowTreatment::FailureFallback),
+            EventCategory::RoutedIds,
+        ));
+        assert_eq!(
+            c.to_filtering_stats(ts(), ts(), 5).failure_fallback_blocks,
+            0
+        );
         // pf blocks by the fail-closed rules count, whatever the treatment;
         // passes and other pf rules do not.
         let pf = |action: Action, msg: &str| SecurityEvent {
             component: Component::Firewall,
             category: EventCategory::Firewall,
-            rule: Some(RuleRef { source: "pf".into(), sid: 12, rev: 0, msg: Some(msg.into()), classtype: None }),
-            ..event(action, InspectionOutcome::NotApplicable, Some(FlowTreatment::TransparentInterception), EventCategory::Firewall)
+            rule: Some(RuleRef {
+                source: "pf".into(),
+                sid: 12,
+                rev: 0,
+                msg: Some(msg.into()),
+                classtype: None,
+            }),
+            ..event(
+                action,
+                InspectionOutcome::NotApplicable,
+                Some(FlowTreatment::TransparentInterception),
+                EventCategory::Firewall,
+            )
         };
         c.record_event(&pf(Action::Blocked, "vop:prx:inspect-down:lan:inet"));
         c.record_event(&pf(Action::Blocked, "vop:prx:inspect-down:opt2:inet6"));
@@ -700,7 +869,12 @@ mod tests {
     fn record_dispatch_counts_drop_details_once() {
         let mut c = CoverageCounters::default();
         let ti = Some(FlowTreatment::TransparentInterception);
-        let blocked = event(Action::Blocked, InspectionOutcome::IpsBlocked { sid: 7, rev: 1 }, ti, EventCategory::RoutedIds);
+        let blocked = event(
+            Action::Blocked,
+            InspectionOutcome::IpsBlocked { sid: 7, rev: 1 },
+            ti,
+            EventCategory::RoutedIds,
+        );
         c.record(&Normalized::Security(Box::new(blocked.clone())));
         c.record(&Normalized::DropDetail(Box::new(blocked.clone())));
         c.record(&Normalized::DropDetail(Box::new(blocked.clone())));
@@ -708,6 +882,11 @@ mod tests {
         c.record(&Normalized::Flow(Box::new(flow(EveInstance::Payload, ti))));
         c.record(&Normalized::Ignored("stats".into()));
         assert_eq!(c.total_blocks(), 1);
-        assert_eq!(c.get(FlowTreatment::TransparentInterception).inspected.flows, 1);
+        assert_eq!(
+            c.get(FlowTreatment::TransparentInterception)
+                .inspected
+                .flows,
+            1
+        );
     }
 }

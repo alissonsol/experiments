@@ -47,8 +47,14 @@ pub fn validate_rule_file_name(name: &str) -> Result<(), GuestContractError> {
         && name.len() > ".rules".len()
         && name.ends_with(".rules")
         && !name.starts_with('.')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if ok { Ok(()) } else { Err(rules_err(format!("invalid rule file name {name:?}"))) }
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(rules_err(format!("invalid rule file name {name:?}")))
+    }
 }
 
 /// Ruleset digest: SHA-256 over `"<name>\0<sha256>\n"` of every file in
@@ -106,7 +112,11 @@ impl IdsRuleFile {
     /// Builds a file entry with its digest.
     pub fn new(name: impl Into<String>, text: impl Into<String>) -> Self {
         let text = text.into();
-        IdsRuleFile { name: name.into(), sha256: sha256_hex(text.as_bytes()), text }
+        IdsRuleFile {
+            name: name.into(),
+            sha256: sha256_hex(text.as_bytes()),
+            text,
+        }
     }
 }
 
@@ -138,14 +148,20 @@ impl IdsRuleFiles {
             updated_at,
             files: u32::try_from(files.len()).unwrap_or(u32::MAX),
         };
-        IdsRuleFiles { collected_at, version, files }
+        IdsRuleFiles {
+            collected_at,
+            version,
+            files,
+        }
     }
 
     /// Checks names (valid, unique), per-file digests, limits and the
     /// version's digest and count.
     pub fn validate(&self) -> Result<(), GuestContractError> {
         if self.files.len() > IDS_RULE_FILES_MAX {
-            return Err(rules_err(format!("more than {IDS_RULE_FILES_MAX} rule files")));
+            return Err(rules_err(format!(
+                "more than {IDS_RULE_FILES_MAX} rule files"
+            )));
         }
         let mut names = BTreeSet::new();
         let mut total = 0usize;
@@ -165,9 +181,15 @@ impl IdsRuleFiles {
         if total > IDS_RULES_TOTAL_MAX_LEN {
             return Err(rules_err("rule files exceed the total size limit"));
         }
-        let digest = ruleset_digest(self.files.iter().map(|f| (f.name.as_str(), f.sha256.as_str())));
+        let digest = ruleset_digest(
+            self.files
+                .iter()
+                .map(|f| (f.name.as_str(), f.sha256.as_str())),
+        );
         if digest != self.version.digest || self.version.files as usize != self.files.len() {
-            return Err(rules_err("version digest or file count does not match the files"));
+            return Err(rules_err(
+                "version digest or file count does not match the files",
+            ));
         }
         Ok(())
     }
@@ -194,11 +216,21 @@ impl AvSignatureVersion {
         let rest = line.trim().strip_prefix("ClamAV ")?;
         let mut parts = rest.splitn(3, '/');
         let engine = parts.next()?.trim();
-        if engine.is_empty() || !engine.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+        if engine.is_empty()
+            || !engine
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
             return None;
         }
-        let sig = parts.next().map(str::trim).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
-        let date = parts.next().map(|d| d.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|d| !d.is_empty());
+        let sig = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+        let date = parts
+            .next()
+            .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|d| !d.is_empty());
         Some(AvSignatureVersion {
             engine_version: engine.to_owned(),
             signature_version: sig.map(str::to_owned),
@@ -240,9 +272,15 @@ impl ConfigExportQuery {
     /// Parses the `include_ca_keys` query value (absent: false).
     pub fn from_value(v: Option<&str>) -> Result<Self, GuestContractError> {
         match v.map(str::trim) {
-            None | Some("") | Some("false") | Some("0") => Ok(ConfigExportQuery { include_ca_keys: false }),
-            Some("true") | Some("1") => Ok(ConfigExportQuery { include_ca_keys: true }),
-            Some(other) => Err(GuestContractError::InvalidExport(format!("include_ca_keys={other:?} is not a boolean"))),
+            None | Some("") | Some("false") | Some("0") => Ok(ConfigExportQuery {
+                include_ca_keys: false,
+            }),
+            Some("true") | Some("1") => Ok(ConfigExportQuery {
+                include_ca_keys: true,
+            }),
+            Some(other) => Err(GuestContractError::InvalidExport(format!(
+                "include_ca_keys={other:?} is not a boolean"
+            ))),
         }
     }
 }
@@ -278,8 +316,19 @@ impl std::fmt::Debug for ConfigExport {
 
 impl ConfigExport {
     /// Builds an export with its digest.
-    pub fn new(exported_at: UtcTimestamp, ca_keys_included: bool, ca_keys_stripped: u32, xml: String) -> Self {
-        ConfigExport { exported_at, ca_keys_included, ca_keys_stripped, sha256: sha256_hex(xml.as_bytes()), xml }
+    pub fn new(
+        exported_at: UtcTimestamp,
+        ca_keys_included: bool,
+        ca_keys_stripped: u32,
+        xml: String,
+    ) -> Self {
+        ConfigExport {
+            exported_at,
+            ca_keys_included,
+            ca_keys_stripped,
+            sha256: sha256_hex(xml.as_bytes()),
+            xml,
+        }
     }
 
     /// Checks size, digest and the `<opnsense>` root.
@@ -307,10 +356,21 @@ mod tests {
         for ok in ["emerging-scan.rules", "abuse.ch.sslbl.rules", "a_b-1.rules"] {
             validate_rule_file_name(ok).expect(ok);
         }
-        for bad in [".rules", ".hidden.rules", "x.txt", "../x.rules", "a/b.rules", "a b.rules", ""] {
+        for bad in [
+            ".rules",
+            ".hidden.rules",
+            "x.txt",
+            "../x.rules",
+            "a/b.rules",
+            "a b.rules",
+            "",
+        ] {
             assert!(validate_rule_file_name(bad).is_err(), "{bad}");
         }
-        assert!(validate_rule_file_name(&format!("{}.rules", "a".repeat(IDS_RULE_FILE_NAME_MAX))).is_err());
+        assert!(
+            validate_rule_file_name(&format!("{}.rules", "a".repeat(IDS_RULE_FILE_NAME_MAX)))
+                .is_err()
+        );
     }
 
     #[test]
@@ -319,19 +379,29 @@ mod tests {
             UtcTimestamp(5),
             None,
             Some(UtcTimestamp(4)),
-            vec![IdsRuleFile::new("b.rules", "alert ip any any -> any any (sid:2;)\n"), IdsRuleFile::new("a.rules", "")],
+            vec![
+                IdsRuleFile::new("b.rules", "alert ip any any -> any any (sid:2;)\n"),
+                IdsRuleFile::new("a.rules", ""),
+            ],
         );
         files.validate().expect("valid");
         assert_eq!(files.files[0].name, "a.rules", "sorted");
         assert_eq!(files.version.files, 2);
-        assert_eq!(files.version.label(), format!("sha256:{}", &files.version.digest[..12]));
-        let v = IdsRulesetVersion { version: Some("10915".into()), ..files.version.clone() };
+        assert_eq!(
+            files.version.label(),
+            format!("sha256:{}", &files.version.digest[..12])
+        );
+        let v = IdsRulesetVersion {
+            version: Some("10915".into()),
+            ..files.version.clone()
+        };
         assert_eq!(v.label(), "10915");
         // Digest independent of order, sensitive to content.
         let d1 = ruleset_digest([("a", "1"), ("b", "2")]);
         assert_eq!(d1, ruleset_digest([("b", "2"), ("a", "1")]));
         assert_ne!(d1, ruleset_digest([("a", "1"), ("b", "3")]));
-        let back: IdsRuleFiles = serde_json::from_str(&serde_json::to_string(&files).expect("s")).expect("d");
+        let back: IdsRuleFiles =
+            serde_json::from_str(&serde_json::to_string(&files).expect("s")).expect("d");
         assert_eq!(back, files);
 
         let mut tampered = files.clone();
@@ -346,22 +416,40 @@ mod tests {
         let mut bad_version = files.clone();
         bad_version.version.files = 3;
         assert!(bad_version.validate().is_err());
-        let big = IdsRuleFiles::new(UtcTimestamp(0), None, None, vec![IdsRuleFile::new("x.rules", "a".repeat(IDS_RULE_FILE_MAX_LEN + 1))]);
+        let big = IdsRuleFiles::new(
+            UtcTimestamp(0),
+            None,
+            None,
+            vec![IdsRuleFile::new(
+                "x.rules",
+                "a".repeat(IDS_RULE_FILE_MAX_LEN + 1),
+            )],
+        );
         assert!(big.validate().is_err());
-        let many = IdsRuleFiles::new(UtcTimestamp(0), None, None, (0..=IDS_RULE_FILES_MAX).map(|i| IdsRuleFile::new(format!("f{i}.rules"), "")).collect());
+        let many = IdsRuleFiles::new(
+            UtcTimestamp(0),
+            None,
+            None,
+            (0..=IDS_RULE_FILES_MAX)
+                .map(|i| IdsRuleFile::new(format!("f{i}.rules"), ""))
+                .collect(),
+        );
         assert!(many.validate().is_err());
         let total = IdsRuleFiles::new(
             UtcTimestamp(0),
             None,
             None,
-            (0..5).map(|i| IdsRuleFile::new(format!("f{i}.rules"), "a".repeat(IDS_RULE_FILE_MAX_LEN))).collect(),
+            (0..5)
+                .map(|i| IdsRuleFile::new(format!("f{i}.rules"), "a".repeat(IDS_RULE_FILE_MAX_LEN)))
+                .collect(),
         );
         assert!(total.validate().is_err());
     }
 
     #[test]
     fn clamav_version_lines() {
-        let v = AvSignatureVersion::parse("ClamAV 1.4.1/27500/Mon Dec  9 09:35:43 2024\n").expect("full");
+        let v = AvSignatureVersion::parse("ClamAV 1.4.1/27500/Mon Dec  9 09:35:43 2024\n")
+            .expect("full");
         assert_eq!(v.engine_version, "1.4.1");
         assert_eq!(v.signature_version.as_deref(), Some("27500"));
         assert_eq!(v.signature_date.as_deref(), Some("Mon Dec 9 09:35:43 2024"));
@@ -373,21 +461,49 @@ mod tests {
         for bad in ["", "clamav 1.0", "ClamAV ", "ClamAV a b/1"] {
             assert!(AvSignatureVersion::parse(bad).is_none(), "{bad}");
         }
-        let gv = GuestContentVersions { collected_at: UtcTimestamp(1), ids_rules: None, av_signatures: Some(v), errors: vec!["ids: x".into()] };
-        let back: GuestContentVersions = serde_json::from_str(&serde_json::to_string(&gv).expect("s")).expect("d");
+        let gv = GuestContentVersions {
+            collected_at: UtcTimestamp(1),
+            ids_rules: None,
+            av_signatures: Some(v),
+            errors: vec!["ids: x".into()],
+        };
+        let back: GuestContentVersions =
+            serde_json::from_str(&serde_json::to_string(&gv).expect("s")).expect("d");
         assert_eq!(back, gv);
     }
 
     #[test]
     fn config_export_query_and_verify() {
-        assert_eq!(ConfigExportQuery::default().to_query(), "include_ca_keys=false");
-        assert_eq!(ConfigExportQuery { include_ca_keys: true }.to_query(), "include_ca_keys=true");
-        for (v, want) in [(None, false), (Some("false"), false), (Some("0"), false), (Some(""), false), (Some("true"), true), (Some("1"), true)] {
-            assert_eq!(ConfigExportQuery::from_value(v).expect("ok").include_ca_keys, want);
+        assert_eq!(
+            ConfigExportQuery::default().to_query(),
+            "include_ca_keys=false"
+        );
+        assert_eq!(
+            ConfigExportQuery {
+                include_ca_keys: true
+            }
+            .to_query(),
+            "include_ca_keys=true"
+        );
+        for (v, want) in [
+            (None, false),
+            (Some("false"), false),
+            (Some("0"), false),
+            (Some(""), false),
+            (Some("true"), true),
+            (Some("1"), true),
+        ] {
+            assert_eq!(
+                ConfigExportQuery::from_value(v)
+                    .expect("ok")
+                    .include_ca_keys,
+                want
+            );
         }
         assert!(ConfigExportQuery::from_value(Some("yes")).is_err());
 
-        let doc = "<?xml version=\"1.0\"?>\n<opnsense>\n  <ca><prv>x</prv></ca>\n</opnsense>\n".to_owned();
+        let doc = "<?xml version=\"1.0\"?>\n<opnsense>\n  <ca><prv>x</prv></ca>\n</opnsense>\n"
+            .to_owned();
         let e = ConfigExport::new(UtcTimestamp(1), true, 0, doc.clone());
         e.verify().expect("valid");
         let dbg = format!("{e:?}");
@@ -395,10 +511,18 @@ mod tests {
         let mut t = e.clone();
         t.xml.push(' ');
         assert!(t.verify().is_err());
-        assert!(ConfigExport::new(UtcTimestamp(1), false, 0, "<x/>".into()).verify().is_err());
-        let back: ConfigExport = serde_json::from_str(&serde_json::to_string(&e).expect("s")).expect("d");
+        assert!(
+            ConfigExport::new(UtcTimestamp(1), false, 0, "<x/>".into())
+                .verify()
+                .is_err()
+        );
+        let back: ConfigExport =
+            serde_json::from_str(&serde_json::to_string(&e).expect("s")).expect("d");
         assert_eq!(back, e);
-        let big = ConfigExport { xml: "a".repeat(CONFIG_EXPORT_MAX_LEN + 1), ..e };
+        let big = ConfigExport {
+            xml: "a".repeat(CONFIG_EXPORT_MAX_LEN + 1),
+            ..e
+        };
         assert!(big.verify().is_err());
     }
 }

@@ -15,4 +15,6 @@ pub use headers::Headers;
 pub use http::{HttpRequestHead, HttpResponseHead};
 pub use parser::{EncapPart, Encapsulated, IcapRequestHead, Method};
 pub use response::{IcapResponseHead, ServiceOptions};
-pub use server::{IcapError, IcapHandler, IcapServer, RespState, ServerLimits, Transaction, serve_connection};
+pub use server::{
+    IcapError, IcapHandler, IcapServer, RespState, ServerLimits, Transaction, serve_connection,
+};

@@ -7,7 +7,9 @@
 //! unmanaged-device settings on the host are kept.
 
 use crate::files::{GENERATED_HEADER, RenderedFile};
-use crate::model::{BR_LAN, BR_WAN, HostNics, MGMT_BRIDGE, NM_CONF_PATH, PPP_IFNAME, TAP_LAN, TAP_MGMT, TAP_WAN};
+use crate::model::{
+    BR_LAN, BR_WAN, HostNics, MGMT_BRIDGE, NM_CONF_PATH, PPP_IFNAME, TAP_LAN, TAP_MGMT, TAP_WAN,
+};
 use std::path::PathBuf;
 
 /// Device specs marked unmanaged, in order.
@@ -39,7 +41,12 @@ pub fn render_nm_unmanaged(nics: &HostNics) -> RenderedFile {
         specs.join(";")
     );
     let name = NM_CONF_PATH.rsplit('/').next().unwrap_or(NM_CONF_PATH);
-    RenderedFile::new(format!("nm/{name}"), Some(PathBuf::from(NM_CONF_PATH)), 0o644, content)
+    RenderedFile::new(
+        format!("nm/{name}"),
+        Some(PathBuf::from(NM_CONF_PATH)),
+        0o644,
+        content,
+    )
 }
 
 #[cfg(test)]
@@ -51,10 +58,23 @@ mod tests {
         let nics = HostNics::new("enp1s0", "enp2s0").expect("nics");
         let f = render_nm_unmanaged(&nics);
         assert_eq!(f.install_path, Some(PathBuf::from(NM_CONF_PATH)));
-        let line = f.content.lines().find(|l| l.starts_with("unmanaged-devices+=")).expect("line");
-        let specs: Vec<&str> = line.trim_start_matches("unmanaged-devices+=").split(';').collect();
-        for n in ["enp1s0", "enp2s0", "br-wan", "br-lan", "vop-wan", "vop-lan", "vop-mgmt", "vopmgmt0", "vop-ppp0"] {
-            assert!(specs.contains(&format!("interface-name:{n}").as_str()), "{n}");
+        let line = f
+            .content
+            .lines()
+            .find(|l| l.starts_with("unmanaged-devices+="))
+            .expect("line");
+        let specs: Vec<&str> = line
+            .trim_start_matches("unmanaged-devices+=")
+            .split(';')
+            .collect();
+        for n in [
+            "enp1s0", "enp2s0", "br-wan", "br-lan", "vop-wan", "vop-lan", "vop-mgmt", "vopmgmt0",
+            "vop-ppp0",
+        ] {
+            assert!(
+                specs.contains(&format!("interface-name:{n}").as_str()),
+                "{n}"
+            );
         }
         assert!(f.content.contains("[keyfile]"));
     }

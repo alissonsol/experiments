@@ -21,14 +21,20 @@ fn send_frame(iface: &str, frame: &[u8]) -> Result<(), String> {
         return Err("frame too short".into());
     }
     let ifindex = nix::net::if_::if_nametoindex(iface).map_err(|e| format!("{iface}: {e}"))?;
-    let fd = socket(AddressFamily::Packet, SockType::Raw, SockFlag::SOCK_CLOEXEC, None)
-        .map_err(|e| format!("packet socket: {e}"))?;
+    let fd = socket(
+        AddressFamily::Packet,
+        SockType::Raw,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .map_err(|e| format!("packet socket: {e}"))?;
     let mut addr = [0u8; 8];
     addr[..6].copy_from_slice(&frame[..6]);
     let sll = libc::sockaddr_ll {
         sll_family: libc::AF_PACKET as u16,
         sll_protocol: u16::from_be_bytes([frame[12], frame[13]]).to_be(),
-        sll_ifindex: i32::try_from(ifindex).map_err(|_| "interface index out of range".to_owned())?,
+        sll_ifindex: i32::try_from(ifindex)
+            .map_err(|_| "interface index out of range".to_owned())?,
         sll_hatype: 0,
         sll_pkttype: 0,
         sll_halen: 6,
@@ -49,7 +55,10 @@ fn send_frame(iface: &str, frame: &[u8]) -> Result<(), String> {
         )
     };
     if rc < 0 {
-        return Err(format!("sendto on {iface}: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "sendto on {iface}: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(())
 }

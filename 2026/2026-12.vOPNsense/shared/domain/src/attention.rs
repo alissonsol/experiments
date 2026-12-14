@@ -177,7 +177,10 @@ impl AttentionItem {
             AlarmSeverity::Warning
         };
         Some(Self::new(
-            AttentionKind::OperationCompleted { operation_id, outcome },
+            AttentionKind::OperationCompleted {
+                operation_id,
+                outcome,
+            },
             severity,
             ended_at,
         ))
@@ -185,12 +188,20 @@ impl AttentionItem {
 
     /// Item for a critical alarm.
     pub fn for_alarm(alarm_id: AlarmId, at: UtcTimestamp) -> AttentionItem {
-        Self::new(AttentionKind::CriticalAlarm { alarm_id }, AlarmSeverity::Critical, at)
+        Self::new(
+            AttentionKind::CriticalAlarm { alarm_id },
+            AlarmSeverity::Critical,
+            at,
+        )
     }
 
     /// Item for a pending approval.
     pub fn for_approval(approval_id: ApprovalId, at: UtcTimestamp) -> AttentionItem {
-        Self::new(AttentionKind::ApprovalRequired { approval_id }, AlarmSeverity::Warning, at)
+        Self::new(
+            AttentionKind::ApprovalRequired { approval_id },
+            AlarmSeverity::Warning,
+            at,
+        )
     }
 
     fn new(kind: AttentionKind, severity: AlarmSeverity, at: UtcTimestamp) -> AttentionItem {
@@ -242,7 +253,11 @@ impl AttentionItem {
 
 /// Effective repeat interval in ms, clamped to 5–60 s.
 pub fn repeat_interval_ms(prefs: &UserAttentionPrefs) -> i64 {
-    i64::from(prefs.repeat_interval_secs.clamp(MIN_REPEAT_SECS, MAX_REPEAT_SECS)) * 1000
+    i64::from(
+        prefs
+            .repeat_interval_secs
+            .clamp(MIN_REPEAT_SECS, MAX_REPEAT_SECS),
+    ) * 1000
 }
 
 /// Clamps a requested mute end to at most 1 h after `now`.
@@ -256,17 +271,40 @@ mod tests {
     use crate::test_support::json_round_trip;
 
     fn op() -> Actor {
-        Actor { uid: 1, user: "a".into() }
+        Actor {
+            uid: 1,
+            user: "a".into(),
+        }
     }
 
     #[test]
     fn short_operations_are_excluded() {
         let id = OperationId::new();
-        assert!(AttentionItem::for_operation(id, OperationOutcome::Succeeded, UtcTimestamp(0), UtcTimestamp(5_000)).is_none());
-        let ok = AttentionItem::for_operation(id, OperationOutcome::Succeeded, UtcTimestamp(0), UtcTimestamp(5_001)).expect("item");
+        assert!(
+            AttentionItem::for_operation(
+                id,
+                OperationOutcome::Succeeded,
+                UtcTimestamp(0),
+                UtcTimestamp(5_000)
+            )
+            .is_none()
+        );
+        let ok = AttentionItem::for_operation(
+            id,
+            OperationOutcome::Succeeded,
+            UtcTimestamp(0),
+            UtcTimestamp(5_001),
+        )
+        .expect("item");
         assert_eq!(ok.tone(), Tone::Success);
         assert_eq!(ok.severity, AlarmSeverity::Info);
-        let bad = AttentionItem::for_operation(id, OperationOutcome::RolledBack, UtcTimestamp(0), UtcTimestamp(9_000)).expect("item");
+        let bad = AttentionItem::for_operation(
+            id,
+            OperationOutcome::RolledBack,
+            UtcTimestamp(0),
+            UtcTimestamp(9_000),
+        )
+        .expect("item");
         assert_eq!(bad.tone(), Tone::Alert);
         assert_eq!(bad.severity, AlarmSeverity::Warning);
         json_round_trip(&bad);
@@ -275,7 +313,10 @@ mod tests {
     #[test]
     fn sounding_rules() {
         let now = UtcTimestamp(10_000);
-        let mut prefs = UserAttentionPrefs { muted_until: Some(UtcTimestamp(20_000)), ..UserAttentionPrefs::defaults_for(1000) };
+        let mut prefs = UserAttentionPrefs {
+            muted_until: Some(UtcTimestamp(20_000)),
+            ..UserAttentionPrefs::defaults_for(1000)
+        };
         let crit = AttentionItem::for_alarm(AlarmId::new(), now);
         let appr = AttentionItem::for_approval(ApprovalId::new(), now);
         assert!(crit.should_sound(&prefs, now), "critical ignores mute");
@@ -313,7 +354,10 @@ mod tests {
         p.repeat_interval_secs = 600;
         assert_eq!(repeat_interval_ms(&p), 60_000);
         let now = UtcTimestamp(0);
-        assert_eq!(clamp_mute(UtcTimestamp(10_000_000), now), UtcTimestamp(3_600_000));
+        assert_eq!(
+            clamp_mute(UtcTimestamp(10_000_000), now),
+            UtcTimestamp(3_600_000)
+        );
         assert_eq!(clamp_mute(UtcTimestamp(1_000), now), UtcTimestamp(1_000));
     }
 }

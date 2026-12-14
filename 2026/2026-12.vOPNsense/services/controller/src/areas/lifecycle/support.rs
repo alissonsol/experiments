@@ -231,22 +231,43 @@ mod tests {
         assert_eq!(r.values().cloned().collect::<Vec<_>>(), vec!["wan", "lan"]);
         assert!(roles(None).is_empty());
         assert!(vm_uuid(ctx).is_none());
-        let err = priv_call(ctx, PrivOp::RestoreHostNetwork { capture_id: "c".into() })
-            .await
-            .expect_err("needs approval");
+        let err = priv_call(
+            ctx,
+            PrivOp::RestoreHostNetwork {
+                capture_id: "c".into(),
+            },
+        )
+        .await
+        .expect_err("needs approval");
         assert!(err.contains("approval"));
         assert!(priv_call(ctx, PrivOp::CaptureHostNetwork).await.is_ok());
         let ok = priv_approved(
             ctx,
             &crate::testkit::operator(),
             ApprovalKind::Restore,
-            PrivOp::RestoreHostNetwork { capture_id: "cap-1".into() },
+            PrivOp::RestoreHostNetwork {
+                capture_id: "cap-1".into(),
+            },
             "restore",
         )
         .await;
         assert!(ok.is_ok(), "{ok:?}");
-        assert!(wait_until(Duration::from_millis(50), Duration::from_millis(5), || async { true }).await);
-        assert!(!wait_until(Duration::from_millis(20), Duration::from_millis(5), || async { false }).await);
+        assert!(
+            wait_until(
+                Duration::from_millis(50),
+                Duration::from_millis(5),
+                || async { true }
+            )
+            .await
+        );
+        assert!(
+            !wait_until(
+                Duration::from_millis(20),
+                Duration::from_millis(5),
+                || async { false }
+            )
+            .await
+        );
         assert_eq!(invalid_state("x").code(), ApiErrorCode::InvalidState);
         assert_eq!(unavailable("y").code, ApiErrorCode::ServiceUnavailable);
         let cx = crate::ops::StepCx::detached(vop_domain::ids::OperationId::new());

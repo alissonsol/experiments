@@ -38,9 +38,8 @@ pub mod validation;
 pub mod versions;
 
 pub use ids::{
-    Actor,
-    AlarmId, ApprovalId, AttentionId, ClientId, EventId, ExceptionId, OperationId, QuarantineId,
-    RevisionId,
+    Actor, AlarmId, ApprovalId, AttentionId, ClientId, EventId, ExceptionId, OperationId,
+    QuarantineId, RevisionId,
 };
 pub use secret::{Secret, SecretInput, SecretRef};
 pub use units::{BitsPerSecond, Bytes, UtcTimestamp};
@@ -117,7 +116,8 @@ pub(crate) mod test_support {
     {
         let json = serde_json::to_value(value).expect("serialize");
         assert!(json.is_object(), "a TOML document must be a table");
-        let shaped = to_toml_shape(&json, "$").unwrap_or_else(|e| panic!("not TOML-representable: {e}"));
+        let shaped =
+            to_toml_shape(&json, "$").unwrap_or_else(|e| panic!("not TOML-representable: {e}"));
         let back: T = serde_json::from_value(shaped).expect("deserialize TOML-shaped value");
         assert_eq!(&back, value, "TOML-shaped round trip changed the value");
     }
@@ -125,7 +125,10 @@ pub(crate) mod test_support {
     #[test]
     fn toml_shape_rules() {
         use serde_json::json;
-        assert_eq!(to_toml_shape(&json!({"a": null, "b": [1, {"c": null}]}), "$"), Ok(json!({"b": [1, {}]})));
+        assert_eq!(
+            to_toml_shape(&json!({"a": null, "b": [1, {"c": null}]}), "$"),
+            Ok(json!({"b": [1, {}]}))
+        );
         assert!(to_toml_shape(&json!({"a": [null]}), "$").is_err());
         assert!(to_toml_shape(&json!({"a": u64::MAX}), "$").is_err());
         assert!(to_toml_shape(&json!({"a": i64::MAX}), "$").is_ok());

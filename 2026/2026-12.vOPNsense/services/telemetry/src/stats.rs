@@ -232,7 +232,11 @@ pub fn filtering_stats(
             let (a, cat, o, t, n) = row?;
             *agg.by_shape.entry((a, cat, o, t)).or_default() += as_u64(n);
         }
-        let n: i64 = c.query_row(&q_fail_closed, rusqlite::params_from_iter(w.params.iter()), |r| r.get(0))?;
+        let n: i64 = c.query_row(
+            &q_fail_closed,
+            rusqlite::params_from_iter(w.params.iter()),
+            |r| r.get(0),
+        )?;
         agg.fail_closed_blocks += as_u64(n);
         for (q, map) in [(&q_rules, &mut agg.rules), (&q_clients, &mut agg.clients)] {
             let mut stmt = c.prepare(q)?;

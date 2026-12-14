@@ -54,8 +54,18 @@ async fn served_document_equals_committed_and_generated() {
             continue;
         }
         let r = h.call("GET", rel, None).await.expect("get");
-        assert_ne!(r.status, 404, "documented GET {path} is not routed: {}", r.text());
-        assert_ne!(r.status, 405, "documented GET {path} is not routed: {}", r.text());
+        assert_ne!(
+            r.status,
+            404,
+            "documented GET {path} is not routed: {}",
+            r.text()
+        );
+        assert_ne!(
+            r.status,
+            405,
+            "documented GET {path} is not routed: {}",
+            r.text()
+        );
     }
 }
 
@@ -63,7 +73,10 @@ async fn served_document_equals_committed_and_generated() {
 async fn served_over_https_too() {
     let h = Builder::new().https().start().await.expect("harness");
     let b = h.browser_login().await.expect("browser");
-    let r = b.send("GET", "/openapi.json", None, Send::default()).await.expect("openapi");
+    let r = b
+        .send("GET", "/openapi.json", None, Send::default())
+        .await
+        .expect("openapi");
     assert_eq!(r.status, 200);
     assert_eq!(r.text(), committed());
 }

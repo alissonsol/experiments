@@ -136,7 +136,10 @@ mod tests {
         let ys: Vec<i64> = (0..1000).map(|_| jittered_interval_ms(&mut b)).collect();
         assert_eq!(xs, ys, "same seed, same schedule");
         assert!(xs.iter().all(|x| (23 * HOUR_MS..=24 * HOUR_MS).contains(x)));
-        assert!(xs.iter().any(|x| *x < CENTRE_INTERVAL_MS) && xs.iter().any(|x| *x > CENTRE_INTERVAL_MS));
+        assert!(
+            xs.iter().any(|x| *x < CENTRE_INTERVAL_MS)
+                && xs.iter().any(|x| *x > CENTRE_INTERVAL_MS)
+        );
     }
 
     #[test]

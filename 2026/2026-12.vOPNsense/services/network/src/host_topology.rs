@@ -42,7 +42,10 @@ pub struct NicMatch {
 impl NicMatch {
     fn from_identity(name: &str, id: &NicIdentity) -> Result<Self> {
         if !id.pci_path_well_formed() {
-            return Err(NetworkError::invalid("pci_path", format!("{:?} is not a PCI path", id.pci_path)));
+            return Err(NetworkError::invalid(
+                "pci_path",
+                format!("{:?} is not a PCI path", id.pci_path),
+            ));
         }
         Ok(NicMatch {
             name: name.to_owned(),
@@ -68,10 +71,15 @@ impl NicMatch {
         let (Some(mac), Some(pci)) = (&self.perm_mac, &self.pci_path) else {
             return Err(NetworkError::invalid(
                 "interfaces",
-                format!("{}: stable identity (PCI path and permanent MAC) unknown; refusing a name-only match", self.name),
+                format!(
+                    "{}: stable identity (PCI path and permanent MAC) unknown; refusing a name-only match",
+                    self.name
+                ),
             ));
         };
-        u.section("Match").set("PermanentMACAddress", mac.to_string()).set("Path", format!("pci-{pci}"));
+        u.section("Match")
+            .set("PermanentMACAddress", mac.to_string())
+            .set("Path", format!("pci-{pci}"));
         Ok(())
     }
 }
@@ -108,7 +116,10 @@ impl TopologyFiles {
 
     /// Install paths of every file (used by restore, NET-010).
     pub fn install_paths(&self) -> Vec<PathBuf> {
-        self.all().into_iter().filter_map(|f| f.install_path).collect()
+        self.all()
+            .into_iter()
+            .filter_map(|f| f.install_path)
+            .collect()
     }
 }
 
@@ -151,12 +162,20 @@ impl HostTopology {
     pub fn from_spec(spec: &HostTopologySpec) -> Result<Self> {
         let nics = HostNics::new(spec.wan_nic.clone(), spec.lan_nic.clone())?;
         let missing = |role: &str| {
-            NetworkError::invalid("interfaces", format!("{role}: the spec carries no stable NIC identity; refusing a name-only match"))
+            NetworkError::invalid(
+                "interfaces",
+                format!(
+                    "{role}: the spec carries no stable NIC identity; refusing a name-only match"
+                ),
+            )
         };
         let wan_id = spec.wan_identity.as_ref().ok_or_else(|| missing("wan"))?;
         let lan_id = spec.lan_identity.as_ref().ok_or_else(|| missing("lan"))?;
         if wan_id.same_device(lan_id) {
-            return Err(NetworkError::invalid("interfaces", "WAN and LAN identities refer to the same NIC"));
+            return Err(NetworkError::invalid(
+                "interfaces",
+                "WAN and LAN identities refer to the same NIC",
+            ));
         }
         let mut ids = spec.vlan_ids.clone();
         ids.sort_unstable();
@@ -174,8 +193,16 @@ impl HostTopology {
     /// names (`nics`, normally from [`crate::validate::resolve_roles`]).
     /// Ports are matched by their persisted stable identity.
     pub fn from_config(cfg: &DesiredConfig, nics: &HostNics) -> Result<Self> {
-        let wan = cfg.interfaces.wan.as_ref().ok_or(NetworkError::MissingRole("wan"))?;
-        let lan = cfg.interfaces.lan.as_ref().ok_or(NetworkError::MissingRole("lan"))?;
+        let wan = cfg
+            .interfaces
+            .wan
+            .as_ref()
+            .ok_or(NetworkError::MissingRole("wan"))?;
+        let lan = cfg
+            .interfaces
+            .lan
+            .as_ref()
+            .ok_or(NetworkError::MissingRole("lan"))?;
         let ids = vlan_ids(cfg);
         ids.iter().try_for_each(|v| check_vid(*v))?;
         Ok(HostTopology {
@@ -212,7 +239,9 @@ impl HostTopology {
         let mut files = Vec::new();
 
         let mut u = UnitFile::new("WAN bridge: physical WAN NIC <-> VM vtnet0 only (design 12.1).");
-        u.section("NetDev").set("Name", BR_WAN).set("Kind", "bridge");
+        u.section("NetDev")
+            .set("Name", BR_WAN)
+            .set("Kind", "bridge");
         u.section("Bridge").set("STP", "no");
         files.push(networkd_file("br-wan.netdev", &u)?);
 
@@ -221,9 +250,16 @@ impl HostTopology {
         isolated_network(&mut u, None);
         files.push(networkd_file("br-wan.network", &u)?);
 
-        let mut u = UnitFile::new("LAN bridge: VLAN-aware trunk; the bridge itself is in no VLAN (design 12.1).");
-        u.section("NetDev").set("Name", BR_LAN).set("Kind", "bridge");
-        u.section("Bridge").set("STP", "no").set("VLANFiltering", "yes").set("DefaultPVID", "none");
+        let mut u = UnitFile::new(
+            "LAN bridge: VLAN-aware trunk; the bridge itself is in no VLAN (design 12.1).",
+        );
+        u.section("NetDev")
+            .set("Name", BR_LAN)
+            .set("Kind", "bridge");
+        u.section("Bridge")
+            .set("STP", "no")
+            .set("VLANFiltering", "yes")
+            .set("DefaultPVID", "none");
         files.push(networkd_file("br-lan.netdev", &u)?);
 
         let mut u = UnitFile::new("LAN bridge: no host address, no RA, no DHCP (FAIL-003).");
@@ -231,12 +267,18 @@ impl HostTopology {
         isolated_network(&mut u, None);
         files.push(networkd_file("br-lan.network", &u)?);
 
-        let mut u = UnitFile::new(format!("Physical WAN port ({}) attached to br-wan.", self.wan.name));
+        let mut u = UnitFile::new(format!(
+            "Physical WAN port ({}) attached to br-wan.",
+            self.wan.name
+        ));
         self.wan.add_match(&mut u)?;
         isolated_network(&mut u, Some(BR_WAN));
         files.push(networkd_file("wan-port.network", &u)?);
 
-        let mut u = UnitFile::new(format!("Physical LAN port ({}) attached to br-lan as a VLAN trunk.", self.lan.name));
+        let mut u = UnitFile::new(format!(
+            "Physical LAN port ({}) attached to br-lan as a VLAN trunk.",
+            self.lan.name
+        ));
         self.lan.add_match(&mut u)?;
         isolated_network(&mut u, Some(BR_LAN));
         add_bridge_vlans(&mut u, &self.vlan_ids, self.lan_untagged)?;
@@ -247,7 +289,9 @@ impl HostTopology {
         isolated_network(&mut u, Some(BR_WAN));
         files.push(networkd_file("vm-wan.network", &u)?);
 
-        let mut u = UnitFile::new("VM LAN tap (guest vtnet1) attached to br-lan with the same VLANs as the trunk.");
+        let mut u = UnitFile::new(
+            "VM LAN tap (guest vtnet1) attached to br-lan with the same VLANs as the trunk.",
+        );
         u.section("Match").set("Name", TAP_LAN);
         isolated_network(&mut u, Some(BR_LAN));
         add_bridge_vlans(&mut u, &self.vlan_ids, self.lan_untagged)?;
@@ -266,7 +310,11 @@ mod tests {
     use crate::test_fixtures::dual_stack;
 
     fn parse(files: &TopologyFiles, name: &str) -> UnitFile {
-        let f = files.networkd.iter().find(|f| f.file_name() == name).expect(name);
+        let f = files
+            .networkd
+            .iter()
+            .find(|f| f.file_name() == name)
+            .expect(name);
         UnitFile::parse(&f.content).expect("parse")
     }
 
@@ -291,14 +339,20 @@ mod tests {
         let br = parse(&files, "90-vopnsense-br-lan.netdev");
         assert_eq!(br.get("Bridge", "VLANFiltering"), Some("yes"));
         assert_eq!(br.get("Bridge", "DefaultPVID"), Some("none"));
-        for port in ["90-vopnsense-lan-port.network", "90-vopnsense-vm-lan.network"] {
+        for port in [
+            "90-vopnsense-lan-port.network",
+            "90-vopnsense-vm-lan.network",
+        ] {
             let u = parse(&files, port);
             assert_eq!(u.get("Network", "Bridge"), Some("br-lan"));
             assert_eq!(u.get_all("BridgeVLAN", "VLAN"), vec!["20", "30", "1"]);
             assert_eq!(u.get("BridgeVLAN", "PVID"), Some("1"));
         }
         let wp = parse(&files, "90-vopnsense-wan-port.network");
-        assert_eq!(wp.get("Match", "PermanentMACAddress"), Some("00:11:22:33:44:01"));
+        assert_eq!(
+            wp.get("Match", "PermanentMACAddress"),
+            Some("00:11:22:33:44:01")
+        );
         assert_eq!(wp.get("Match", "Path"), Some("pci-0000:01:00.0"));
         assert_eq!(wp.get("Network", "Bridge"), Some("br-wan"));
         assert!(wp.sections_named("BridgeVLAN").is_empty());
@@ -320,28 +374,73 @@ mod tests {
         let spec = t.to_spec(Some("02:00:00:00:00:01".parse().expect("mac")));
         assert!(!spec.lan_untagged);
         assert_eq!(spec.vlan_ids, vec![20, 30]);
-        let (wid, lid) = (cfg.interfaces.wan.clone().expect("w"), cfg.interfaces.lan.clone().expect("l"));
-        assert_eq!(spec.wan_identity.as_ref().map(NicIdentity::stable_id), Some(wid.stable_id()));
-        assert_eq!(spec.lan_identity.as_ref().map(|i| (i.perm_mac, i.name.as_str())), Some((lid.perm_mac, nics.lan.as_str())));
+        let (wid, lid) = (
+            cfg.interfaces.wan.clone().expect("w"),
+            cfg.interfaces.lan.clone().expect("l"),
+        );
+        assert_eq!(
+            spec.wan_identity.as_ref().map(NicIdentity::stable_id),
+            Some(wid.stable_id())
+        );
+        assert_eq!(
+            spec.lan_identity
+                .as_ref()
+                .map(|i| (i.perm_mac, i.name.as_str())),
+            Some((lid.perm_mac, nics.lan.as_str()))
+        );
         let op = vop_contracts::privileged::PrivOp::ApplyHostTopology { spec: spec.clone() };
         op.validate().expect("the helper accepts the identities");
         let from = HostTopology::from_spec(&spec).expect("from spec");
-        assert_eq!(from, t, "the spec with identities reproduces the config topology");
+        assert_eq!(
+            from, t,
+            "the spec with identities reproduces the config topology"
+        );
         let f2 = from.render().expect("render");
         let u = parse(&f2, "90-vopnsense-lan-port.network");
         // Never matched by kernel name alone (NET-002).
         assert_eq!(u.get("Match", "Name"), None);
-        assert_eq!(u.get("Match", "PermanentMACAddress"), Some(lid.perm_mac.to_string().as_str()));
-        let bad = HostTopologySpec { vlan_ids: vec![0], ..spec.clone() };
+        assert_eq!(
+            u.get("Match", "PermanentMACAddress"),
+            Some(lid.perm_mac.to_string().as_str())
+        );
+        let bad = HostTopologySpec {
+            vlan_ids: vec![0],
+            ..spec.clone()
+        };
         assert!(HostTopology::from_spec(&bad).is_err());
-        let same = HostTopologySpec { lan_identity: spec.wan_identity.clone(), ..spec.clone() };
+        let same = HostTopologySpec {
+            lan_identity: spec.wan_identity.clone(),
+            ..spec.clone()
+        };
         assert!(HostTopology::from_spec(&same).is_err(), "same device twice");
         let mut bad_id = lid.clone();
         bad_id.pci_path = "nope".into();
-        assert!(HostTopology::from_spec(&HostTopologySpec { lan_identity: Some(bad_id), ..spec.clone() }).is_err());
-        assert!(HostTopology::from_spec(&HostTopologySpec { wan_identity: None, ..spec.clone() }).is_err(), "no name-only match");
-        assert!(HostTopology::from_spec(&HostTopologySpec { lan_identity: None, ..spec.clone() }).is_err());
-        let bad = HostTopologySpec { lan_nic: "enp1s0".into(), ..spec };
+        assert!(
+            HostTopology::from_spec(&HostTopologySpec {
+                lan_identity: Some(bad_id),
+                ..spec.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            HostTopology::from_spec(&HostTopologySpec {
+                wan_identity: None,
+                ..spec.clone()
+            })
+            .is_err(),
+            "no name-only match"
+        );
+        assert!(
+            HostTopology::from_spec(&HostTopologySpec {
+                lan_identity: None,
+                ..spec.clone()
+            })
+            .is_err()
+        );
+        let bad = HostTopologySpec {
+            lan_nic: "enp1s0".into(),
+            ..spec
+        };
         assert!(HostTopology::from_spec(&bad).is_err());
         // Without a known identity the spec carries none.
         let mut anon = t.clone();

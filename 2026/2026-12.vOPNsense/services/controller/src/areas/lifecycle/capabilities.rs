@@ -85,7 +85,11 @@ pub fn mark(ctx: &AppState, id: C, ok: bool, detail: &str) {
 
 /// Records the guestd heartbeat.
 pub fn heartbeat(ctx: &AppState, ok: bool) {
-    let d = if ok { "guestd answers over the management link" } else { "guestd does not answer" };
+    let d = if ok {
+        "guestd answers over the management link"
+    } else {
+        "guestd does not answer"
+    };
     mark(ctx, C::GuestAgent, ok, d);
     mark(ctx, C::Management, ok, d);
 }
@@ -95,14 +99,23 @@ fn running(h: &GuestHealth, names: &[S]) -> bool {
 }
 
 fn detail(ok: bool, what: &str) -> String {
-    if ok { format!("{what} running") } else { format!("{what} not running") }
+    if ok {
+        format!("{what} running")
+    } else {
+        format!("{what} not running")
+    }
 }
 
 /// Verifies the guest capabilities from `/v1/health`. `links_up` is the
 /// state of the VM's WAN/LAN links (forwarding capabilities need them).
 pub fn from_guest_health(ctx: &AppState, h: &GuestHealth, links_up: bool) {
     let pf = h.pf_enabled && h.is_running(S::Pf);
-    mark(ctx, C::Firewall, pf, if pf { "pf enabled" } else { "pf disabled" });
+    mark(
+        ctx,
+        C::Firewall,
+        pf,
+        if pf { "pf enabled" } else { "pf disabled" },
+    );
     let fwd = pf && links_up;
     let fwd_detail = if !links_up {
         "VM forwarding links are down"
@@ -121,9 +134,17 @@ pub fn from_guest_health(ctx: &AppState, h: &GuestHealth, links_up: bool) {
     mark(ctx, C::Dns, dns, &detail(dns, "Unbound"));
     let checks: [(C, &[S], &str); 6] = [
         (C::IdsNetwork, &[S::SuricataNetwork], "network Suricata"),
-        (C::IdsPayload, &[S::SuricataPayload, S::Icapd], "payload Suricata"),
+        (
+            C::IdsPayload,
+            &[S::SuricataPayload, S::Icapd],
+            "payload Suricata",
+        ),
         (C::Proxy, &[S::Squid], "Squid"),
-        (C::TlsInspection, &[S::Squid, S::Icapd], "Squid and vop-icapd"),
+        (
+            C::TlsInspection,
+            &[S::Squid, S::Icapd],
+            "Squid and vop-icapd",
+        ),
         (C::Icap, &[S::Icapd, S::CIcap], "vop-icapd and c-icap"),
         (C::Antivirus, &[S::Clamd, S::CIcap], "clamd and c-icap"),
     ];
@@ -172,10 +193,7 @@ mod tests {
         let ctx = &app.ctx;
         let mut cfg = crate::testkit::valid_config();
         register(ctx, &cfg);
-        assert_eq!(
-            ctx.state.capability(C::Vlan).map(|c| c.enabled),
-            Some(true)
-        );
+        assert_eq!(ctx.state.capability(C::Vlan).map(|c| c.enabled), Some(true));
         cfg.vlans.clear();
         register(ctx, &cfg);
         assert_eq!(
@@ -197,16 +215,35 @@ mod tests {
         let h = healthy_guest();
         from_guest_health(ctx, &h, true);
         for id in [C::Firewall, C::Routing4, C::Proxy, C::Antivirus, C::Dns] {
-            assert_eq!(ctx.state.capability(id).map(|c| c.status), Some(CapStatus::Verified), "{id:?}");
+            assert_eq!(
+                ctx.state.capability(id).map(|c| c.status),
+                Some(CapStatus::Verified),
+                "{id:?}"
+            );
         }
         from_guest_health(ctx, &h, false);
-        assert_eq!(ctx.state.capability(C::Routing4).map(|c| c.status), Some(CapStatus::Failed));
+        assert_eq!(
+            ctx.state.capability(C::Routing4).map(|c| c.status),
+            Some(CapStatus::Failed)
+        );
         let mut down = h.clone();
         down.pf_enabled = false;
         from_guest_health(ctx, &down, true);
-        assert!(ctx.state.capability(C::Routing4).map(|c| c.detail).unwrap_or_default().contains("pf disabled"));
+        assert!(
+            ctx.state
+                .capability(C::Routing4)
+                .map(|c| c.detail)
+                .unwrap_or_default()
+                .contains("pf disabled")
+        );
         guest_lost(ctx, "gone");
-        assert_eq!(ctx.state.capability(C::GuestAgent).map(|c| c.status), Some(CapStatus::Failed));
-        assert_eq!(ctx.state.capability(C::Proxy).map(|c| c.status), Some(CapStatus::Failed));
+        assert_eq!(
+            ctx.state.capability(C::GuestAgent).map(|c| c.status),
+            Some(CapStatus::Failed)
+        );
+        assert_eq!(
+            ctx.state.capability(C::Proxy).map(|c| c.status),
+            Some(CapStatus::Failed)
+        );
     }
 }

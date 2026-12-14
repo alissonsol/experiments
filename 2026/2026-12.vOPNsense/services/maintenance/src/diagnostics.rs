@@ -56,12 +56,17 @@ fn re(p: &str) -> Option<Regex> {
     Regex::new(p).ok()
 }
 
-static PEM_KEY_RE: Lazy<Option<Regex>> = Lazy::new(|| re(r"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY( BLOCK)?-----"));
+static PEM_KEY_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| re(r"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY( BLOCK)?-----"));
 static PEM_BLOCK_RE: Lazy<Option<Regex>> = Lazy::new(|| {
-    re(r"(?s)-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY( BLOCK)?-----.*?(-----END ([A-Z0-9 ]+ )?PRIVATE KEY( BLOCK)?-----|\z)")
+    re(
+        r"(?s)-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY( BLOCK)?-----.*?(-----END ([A-Z0-9 ]+ )?PRIVATE KEY( BLOCK)?-----|\z)",
+    )
 });
 static ASSIGN_RE: Lazy<Option<Regex>> = Lazy::new(|| {
-    re(r#"(?i)(\b(?:password|passwd|passphrase|pass|pwd|secret|api[_-]?key|api[_-]?secret|apikey|token|psk|client[_-]?secret|private[_-]?key)\b"?\s*[=:]\s*"?)([^"\s,;}&]+)"#)
+    re(
+        r#"(?i)(\b(?:password|passwd|passphrase|pass|pwd|secret|api[_-]?key|api[_-]?secret|apikey|token|psk|client[_-]?secret|private[_-]?key)\b"?\s*[=:]\s*"?)([^"\s,;}&]+)"#,
+    )
 });
 /// Names of XML elements whose text content is a secret (OPNsense
 /// `config.xml`, guest health dumps): matched case-insensitively.
@@ -117,7 +122,12 @@ static TOKEN_RES: Lazy<Vec<Regex>> = Lazy::new(|| {
 
 fn is_marker(v: &str) -> bool {
     let v = v.trim_matches(|c| c == '"' || c == '\'');
-    v.is_empty() || v == REDACTED || v == "***" || v == "<redacted" || v.eq_ignore_ascii_case("null") || v == "none"
+    v.is_empty()
+        || v == REDACTED
+        || v == "***"
+        || v == "<redacted"
+        || v.eq_ignore_ascii_case("null")
+        || v == "none"
 }
 
 /// A generic long token is a secret unless it is plain hex (hashes,
@@ -140,7 +150,9 @@ pub struct SecretScanner {
 
 impl std::fmt::Debug for SecretScanner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SecretScanner").field("known", &self.known.len()).finish()
+        f.debug_struct("SecretScanner")
+            .field("known", &self.known.len())
+            .finish()
     }
 }
 
@@ -206,7 +218,9 @@ impl SecretScanner {
                     let whole = c.get(0).map_or("", |m| m.as_str());
                     match c.get(1) {
                         // bearer/basic: keep the scheme word.
-                        Some(tok) if !is_marker(tok.as_str()) => whole.replacen(tok.as_str(), REDACTED, 1),
+                        Some(tok) if !is_marker(tok.as_str()) => {
+                            whole.replacen(tok.as_str(), REDACTED, 1)
+                        }
                         Some(_) => whole.to_owned(),
                         None if !generic || token_is_secret(whole) => REDACTED.to_owned(),
                         None => whole.to_owned(),
@@ -311,7 +325,11 @@ pub struct DiagnosticsSources {
 }
 
 /// Renders `README.txt` of the bundle.
-pub fn render_readme(req: &DiagnosticsRequest, created_at: UtcTimestamp, files: &[String]) -> String {
+pub fn render_readme(
+    req: &DiagnosticsRequest,
+    created_at: UtcTimestamp,
+    files: &[String],
+) -> String {
     let mut s = String::new();
     s.push_str("vOPNsense diagnostics bundle\n");
     s.push_str("============================\n\n");
@@ -379,13 +397,20 @@ pub fn build_bundle(
         *content = redacted.into_bytes();
     }
     let names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
-    files.insert(0, ("README.txt".to_owned(), render_readme(req, created_at, &names).into_bytes()));
+    files.insert(
+        0,
+        (
+            "README.txt".to_owned(),
+            render_readme(req, created_at, &names).into_bytes(),
+        ),
+    );
 
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, data) in &files {
         zw.start_file(name.as_str(), opts)?;
-        zw.write_all(data).map_err(|e| MaintenanceError::Zip(e.to_string()))?;
+        zw.write_all(data)
+            .map_err(|e| MaintenanceError::Zip(e.to_string()))?;
     }
     let bytes = zw.finish()?.into_inner();
     let findings = scan_bundle(&bytes, &scanner)?;
@@ -407,7 +432,8 @@ pub fn scan_bundle(bytes: &[u8], scanner: &SecretScanner) -> MaintenanceResult<V
         let mut f = z.by_index(i)?;
         let name = f.name()?.into_owned();
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(|e| MaintenanceError::Zip(e.to_string()))?;
+        f.read_to_end(&mut buf)
+            .map_err(|e| MaintenanceError::Zip(e.to_string()))?;
         out.extend(scanner.scan(&name, &buf));
     }
     Ok(out)
@@ -476,24 +502,49 @@ mod tests {
 
     #[test]
     fn bundle_is_redacted_and_clean() {
-        let known = vec![Secret::new(API_SECRET.to_owned()), Secret::new("s3cr3t-root".to_owned())];
-        let bytes = build_bundle(&req(), &sources(), UtcTimestamp::from_secs(1_797_249_600), &known).unwrap();
+        let known = vec![
+            Secret::new(API_SECRET.to_owned()),
+            Secret::new("s3cr3t-root".to_owned()),
+        ];
+        let bytes = build_bundle(
+            &req(),
+            &sources(),
+            UtcTimestamp::from_secs(1_797_249_600),
+            &known,
+        )
+        .unwrap();
         let log = read(&bytes, "logs/vopnsensed.log");
         assert!(!log.contains(API_SECRET));
         assert!(!log.contains("hunter2"));
         assert!(!log.contains("MIIEvQ"));
         assert!(!log.contains("abcDEF123456"));
         assert!(log.contains("Bearer <redacted>"));
-        assert!(log.contains("password_ref = \"opnsense-root\""), "references are kept: {log}");
+        assert!(
+            log.contains("password_ref = \"opnsense-root\""),
+            "references are kept: {log}"
+        );
         let console = read(&bytes, "console-tail.txt");
         assert!(!console.contains("s3cr3t-root"));
         let state = read(&bytes, "state.json");
-        assert!(state.contains("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"), "hashes are not secrets");
+        assert!(
+            state.contains("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"),
+            "hashes are not secrets"
+        );
         let readme = read(&bytes, "README.txt");
         assert_eq!(readme, include_str!("golden/diagnostics_readme.txt"));
-        assert!(scan_bundle(&bytes, &SecretScanner::new(&known)).unwrap().is_empty());
+        assert!(
+            scan_bundle(&bytes, &SecretScanner::new(&known))
+                .unwrap()
+                .is_empty()
+        );
         // Optional parts are left out when not requested.
-        let bytes = build_bundle(&DiagnosticsRequest::default(), &sources(), UtcTimestamp(0), &known).unwrap();
+        let bytes = build_bundle(
+            &DiagnosticsRequest::default(),
+            &sources(),
+            UtcTimestamp(0),
+            &known,
+        )
+        .unwrap();
         let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
         assert!(z.by_name("console-tail.txt").is_err());
         assert!(z.by_name("config/applied.toml").is_err());
@@ -524,9 +575,18 @@ mod tests {
         assert!(!dbg.contains("planted-known-value") && !dbg.contains("AKIA"));
         // Markers and hashes are not findings.
         let clean = "password=<redacted>\nsecret: ***\ntoken=\nsha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\nBearer <redacted>\n";
-        assert!(s.scan("c.txt", clean.as_bytes()).is_empty(), "{:?}", s.scan("c.txt", clean.as_bytes()));
+        assert!(
+            s.scan("c.txt", clean.as_bytes()).is_empty(),
+            "{:?}",
+            s.scan("c.txt", clean.as_bytes())
+        );
         assert!(format!("{s:?}").contains("known: 1"));
-        assert_eq!(SecretScanner::new(&[Secret::new("ab".to_owned())]).known.len(), 0);
+        assert_eq!(
+            SecretScanner::new(&[Secret::new("ab".to_owned())])
+                .known
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -535,20 +595,34 @@ mod tests {
         let mut src = sources();
         let mut content = b"prefix ".to_vec();
         content.extend_from_slice(b"\xffsupersecretvalue");
-        src.logs.push(BundleFile { path: "raw.bin".into(), content });
+        src.logs.push(BundleFile {
+            path: "raw.bin".into(),
+            content,
+        });
         let known = vec![Secret::new("supersecretvalue".to_owned())];
         let bytes = build_bundle(&req(), &src, UtcTimestamp(0), &known).unwrap();
         assert!(!read(&bytes, "logs/raw.bin").contains("supersecretvalue"));
         // The final scan works on the zipped bytes of every file.
         let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
-        zw.start_file("logs/x.log", SimpleFileOptions::default()).unwrap();
+        zw.start_file("logs/x.log", SimpleFileOptions::default())
+            .unwrap();
         zw.write_all(b"user=admin password=hunter2\n").unwrap();
         let bytes = zw.finish().unwrap().into_inner();
         let f = scan_bundle(&bytes, &SecretScanner::new(&[])).unwrap();
-        assert_eq!(f, vec![SecretFinding { file: "logs/x.log".into(), line: 1, kind: SecretKind::PasswordAssignment }]);
+        assert_eq!(
+            f,
+            vec![SecretFinding {
+                file: "logs/x.log".into(),
+                line: 1,
+                kind: SecretKind::PasswordAssignment
+            }]
+        );
         // Invalid log path is refused.
         let mut src = sources();
-        src.logs.push(BundleFile { path: "../etc/shadow".into(), content: vec![] });
+        src.logs.push(BundleFile {
+            path: "../etc/shadow".into(),
+            content: vec![],
+        });
         assert!(build_bundle(&req(), &src, UtcTimestamp(0), &[]).is_err());
     }
 
@@ -571,15 +645,24 @@ mod tests {
     fn redaction_rules() {
         let s = SecretScanner::new(&[]);
         assert_eq!(s.redact("password=abc"), "password=<redacted>");
-        assert_eq!(s.redact("\"api_key\": \"xyz\""), "\"api_key\": \"<redacted>\"");
+        assert_eq!(
+            s.redact("\"api_key\": \"xyz\""),
+            "\"api_key\": \"<redacted>\""
+        );
         assert_eq!(s.redact("password=<redacted>"), "password=<redacted>");
-        assert_eq!(s.redact("Authorization: Basic dXNlcjpwYXNz"), "Authorization: Basic <redacted>");
+        assert_eq!(
+            s.redact("Authorization: Basic dXNlcjpwYXNz"),
+            "Authorization: Basic <redacted>"
+        );
         assert_eq!(s.redact("x AKIAIOSFODNN7EXAMPLE y"), "x <redacted> y");
         assert_eq!(
             s.redact("-----BEGIN EC PRIVATE KEY-----\nabc\n-----END EC PRIVATE KEY-----\nafter"),
             "<redacted private key>\nafter"
         );
-        assert_eq!(s.redact("-----BEGIN PRIVATE KEY-----\ntruncated"), "<redacted private key>");
+        assert_eq!(
+            s.redact("-----BEGIN PRIVATE KEY-----\ntruncated"),
+            "<redacted private key>"
+        );
         let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
         assert_eq!(s.redact(hex), hex);
     }
@@ -591,21 +674,38 @@ mod tests {
             <user><password>x</password></user>\n<PSK type=\"wg\">abc</PSK>\n<prv></prv>\n<prv><redacted></prv>\n\
             <secret>a</other>\n</opnsense>\n";
         let f = s.scan("guest/config.xml", xml.as_bytes());
-        let lines: Vec<usize> = f.iter().filter(|x| x.kind == SecretKind::PasswordAssignment).map(|x| x.line).collect();
+        let lines: Vec<usize> = f
+            .iter()
+            .filter(|x| x.kind == SecretKind::PasswordAssignment)
+            .map(|x| x.line)
+            .collect();
         assert_eq!(lines, vec![4, 7, 8], "{f:?}");
         let r = s.redact(xml);
-        assert!(!r.contains("bXlrZXk") && !r.contains("<password>x<") && !r.contains(">abc<"), "{r}");
-        assert!(r.contains("<prv><redacted></prv>") && r.contains("<PSK type=\"wg\"><redacted></PSK>"));
+        assert!(
+            !r.contains("bXlrZXk") && !r.contains("<password>x<") && !r.contains(">abc<"),
+            "{r}"
+        );
+        assert!(
+            r.contains("<prv><redacted></prv>") && r.contains("<PSK type=\"wg\"><redacted></PSK>")
+        );
         assert!(r.contains("<descr>inspection</descr>"));
-        assert!(s.scan("guest/config.xml", r.as_bytes()).is_empty(), "{:?}", s.scan("x", r.as_bytes()));
+        assert!(
+            s.scan("guest/config.xml", r.as_bytes()).is_empty(),
+            "{:?}",
+            s.scan("x", r.as_bytes())
+        );
         // A bundle carrying the XML is redacted, so it passes.
         let mut src = sources();
-        src.logs.push(BundleFile { path: "guest-health.xml".into(), content: xml.as_bytes().to_vec() });
+        src.logs.push(BundleFile {
+            path: "guest-health.xml".into(),
+            content: xml.as_bytes().to_vec(),
+        });
         let bytes = build_bundle(&req(), &src, UtcTimestamp(0), &[]).unwrap();
         assert!(!read(&bytes, "logs/guest-health.xml").contains("bXlrZXk"));
         // ...while unredacted XML in a zip is blocked by the final scan.
         let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
-        zw.start_file("logs/x.xml", SimpleFileOptions::default()).unwrap();
+        zw.start_file("logs/x.xml", SimpleFileOptions::default())
+            .unwrap();
         zw.write_all(b"<cert><prv>bXlrZXk=</prv></cert>\n").unwrap();
         let bytes = zw.finish().unwrap().into_inner();
         assert_eq!(scan_bundle(&bytes, &s).unwrap().len(), 1);

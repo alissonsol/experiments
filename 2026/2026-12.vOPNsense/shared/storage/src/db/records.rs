@@ -130,7 +130,11 @@ impl RevisionStatus {
         use RevisionStatus::*;
         matches!(
             (self, to),
-            (Draft, Approved) | (Draft, Failed) | (Approved, Applied) | (Approved, Failed) | (Applied, RolledBack)
+            (Draft, Approved)
+                | (Draft, Failed)
+                | (Approved, Applied)
+                | (Approved, Failed)
+                | (Applied, RolledBack)
         )
     }
 }
@@ -428,7 +432,11 @@ fn attention_from_row(row: &Row<'_>) -> rusqlite::Result<AttentionItem> {
     })
 }
 
-fn insert_audit(conn: &rusqlite::Connection, a: &NewAudit, now: OffsetDateTime) -> StorageResult<i64> {
+fn insert_audit(
+    conn: &rusqlite::Connection,
+    a: &NewAudit,
+    now: OffsetDateTime,
+) -> StorageResult<i64> {
     conn.execute(
         "INSERT INTO audit (ts_utc, uid, user, action, target, before_hash, after_hash, outcome)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -470,7 +478,8 @@ impl Database {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let head: Option<i64> = tx.query_row("SELECT max(id) FROM config_revision", [], |r| r.get(0))?;
+        let head: Option<i64> =
+            tx.query_row("SELECT max(id) FROM config_revision", [], |r| r.get(0))?;
         if head != base_revision {
             return Err(StorageError::Conflict(format!(
                 "configuration changed: base revision {base_revision:?}, current head {head:?}"
@@ -670,7 +679,9 @@ impl Database {
             return Err(StorageError::Conflict(format!("approval {id} already {d}")));
         }
         if now >= current.expires_at {
-            return Err(StorageError::InvalidTransition(format!("approval {id} expired")));
+            return Err(StorageError::InvalidTransition(format!(
+                "approval {id} expired"
+            )));
         }
         tx.execute(
             "UPDATE approval SET decided_at = ?1, decided_by = ?2, decision = ?3 WHERE id = ?4",
@@ -708,7 +719,13 @@ impl Database {
         self.conn.execute(
             "INSERT INTO operation (id, kind, started_at, state, progress_pct, requested_by)
              VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-            params![op.id.to_string(), op.kind, to_ms(now), op.state, op.requested_by],
+            params![
+                op.id.to_string(),
+                op.kind,
+                to_ms(now),
+                op.state,
+                op.requested_by
+            ],
         )?;
         Ok(op)
     }
@@ -774,7 +791,14 @@ impl Database {
             "UPDATE operation SET state = ?1, message = ?2, result_json = ?3, ended_at = ?4,
                progress_pct = coalesce(?5, progress_pct)
              WHERE id = ?6 AND state IN ('pending','running')",
-            params![state, message, result_json, to_ms(now), progress, id.to_string()],
+            params![
+                state,
+                message,
+                result_json,
+                to_ms(now),
+                progress,
+                id.to_string()
+            ],
         )?;
         self.check_operation_update(id, n)
     }
@@ -840,7 +864,11 @@ impl Database {
     }
 
     /// Number of attempts in the sliding window `(now - window, now]`.
-    pub fn count_restart_attempts(&self, now: OffsetDateTime, window: Duration) -> StorageResult<u32> {
+    pub fn count_restart_attempts(
+        &self,
+        now: OffsetDateTime,
+        window: Duration,
+    ) -> StorageResult<u32> {
         let since = to_ms(now - window);
         Ok(self.conn.query_row(
             "SELECT count(*) FROM restart_attempt WHERE ts_utc > ?1 AND ts_utc <= ?2",
@@ -851,9 +879,10 @@ impl Database {
 
     /// Deletes attempts at or before `before`; returns the number removed.
     pub fn prune_restart_attempts(&self, before: OffsetDateTime) -> StorageResult<usize> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM restart_attempt WHERE ts_utc <= ?1", [to_ms(before)])?)
+        Ok(self.conn.execute(
+            "DELETE FROM restart_attempt WHERE ts_utc <= ?1",
+            [to_ms(before)],
+        )?)
     }
 
     // ----- attention (design 21.3) ---------------------------------------------------
@@ -1075,7 +1104,10 @@ mod tests {
         for s in [Severity::Info, Severity::Warning, Severity::Critical] {
             assert_eq!(s.as_str().parse::<Severity>().unwrap(), s);
         }
-        assert_eq!("denied".parse::<ApprovalDecision>().unwrap(), ApprovalDecision::Denied);
+        assert_eq!(
+            "denied".parse::<ApprovalDecision>().unwrap(),
+            ApprovalDecision::Denied
+        );
         let err = "bogus".parse::<Severity>().unwrap_err();
         assert!(err.to_string().contains("bogus"));
     }
@@ -1095,7 +1127,9 @@ mod tests {
     fn config_revisions_with_optimistic_concurrency() {
         let (_d, mut db) = db();
         assert_eq!(db.head_revision_id().unwrap(), None);
-        let r1 = db.insert_config_revision(None, &new_rev("a = 1"), T0).unwrap();
+        let r1 = db
+            .insert_config_revision(None, &new_rev("a = 1"), T0)
+            .unwrap();
         assert_eq!(r1.status, RevisionStatus::Draft);
         assert_eq!(r1.parent_id, None);
         assert_eq!(r1.secret_refs, vec!["pppoe-password".to_owned()]);
@@ -1110,12 +1144,17 @@ mod tests {
             .insert_config_revision(Some(r1.id), &new_rev("a = 3"), T0)
             .unwrap_err();
         assert!(matches!(err, StorageError::Conflict(_)), "{err}");
-        let err = db.insert_config_revision(None, &new_rev("a = 3"), T0).unwrap_err();
+        let err = db
+            .insert_config_revision(None, &new_rev("a = 3"), T0)
+            .unwrap_err();
         assert!(matches!(err, StorageError::Conflict(_)));
         assert_eq!(db.head_revision_id().unwrap(), Some(r2.id));
 
         let list = db.list_config_revisions(10).unwrap();
-        assert_eq!(list.iter().map(|r| r.id).collect::<Vec<_>>(), vec![r2.id, r1.id]);
+        assert_eq!(
+            list.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![r2.id, r1.id]
+        );
         assert_eq!(db.list_config_revisions(1).unwrap().len(), 1);
         assert_eq!(db.get_config_revision(r2.id).unwrap().unwrap(), r2);
         assert!(db.get_config_revision(999).unwrap().is_none());
@@ -1125,7 +1164,9 @@ mod tests {
     fn revision_status_updates() {
         use RevisionStatus::*;
         let (_d, mut db) = db();
-        let r = db.insert_config_revision(None, &new_rev("x = 1"), T0).unwrap();
+        let r = db
+            .insert_config_revision(None, &new_rev("x = 1"), T0)
+            .unwrap();
         assert!(matches!(
             db.set_revision_status(r.id, Draft, Applied),
             Err(StorageError::InvalidTransition(_))
@@ -1138,13 +1179,17 @@ mod tests {
         ));
         db.set_revision_status(r.id, Approved, Applied).unwrap();
         db.set_revision_status(r.id, Applied, RolledBack).unwrap();
-        assert_eq!(db.get_config_revision(r.id).unwrap().unwrap().status, RolledBack);
+        assert_eq!(
+            db.get_config_revision(r.id).unwrap().unwrap().status,
+            RolledBack
+        );
         assert!(matches!(
             db.set_revision_status(42, Draft, Approved),
             Err(StorageError::NotFound(_))
         ));
 
-        db.record_applied_state("network", r.id, "ok", None, T0).unwrap();
+        db.record_applied_state("network", r.id, "ok", None, T0)
+            .unwrap();
         db.record_applied_state("network", r.id, "failed", Some("timeout"), T0)
             .unwrap();
         let st = db.get_applied_state("network").unwrap().unwrap();
@@ -1164,9 +1209,18 @@ mod tests {
             .unwrap();
         assert_eq!(db.get_approval(a.id).unwrap().unwrap(), a);
         assert_eq!(db.list_pending_approvals(T0).unwrap().len(), 1);
-        assert!(db.list_pending_approvals(T0 + Duration::minutes(6)).unwrap().is_empty());
+        assert!(
+            db.list_pending_approvals(T0 + Duration::minutes(6))
+                .unwrap()
+                .is_empty()
+        );
         let decided = db
-            .decide_approval(a.id, "admin", ApprovalDecision::Approved, T0 + Duration::minutes(1))
+            .decide_approval(
+                a.id,
+                "admin",
+                ApprovalDecision::Approved,
+                T0 + Duration::minutes(1),
+            )
             .unwrap();
         assert_eq!(decided.decision, Some(ApprovalDecision::Approved));
         assert_eq!(db.get_approval(a.id).unwrap().unwrap(), decided);
@@ -1178,7 +1232,12 @@ mod tests {
             .insert_approval("ca.rotate", "def", "op", Duration::minutes(5), T0)
             .unwrap();
         assert!(matches!(
-            db.decide_approval(b.id, "admin", ApprovalDecision::Approved, T0 + Duration::minutes(5)),
+            db.decide_approval(
+                b.id,
+                "admin",
+                ApprovalDecision::Approved,
+                T0 + Duration::minutes(5)
+            ),
             Err(StorageError::InvalidTransition(_))
         ));
         assert!(matches!(
@@ -1193,7 +1252,8 @@ mod tests {
         let (_d, db) = db();
         let op = db.insert_operation("vm.start", "op", T0).unwrap();
         assert_eq!(db.get_operation(op.id).unwrap().unwrap(), op);
-        db.update_operation_progress(op.id, 50, Some("booting")).unwrap();
+        db.update_operation_progress(op.id, 50, Some("booting"))
+            .unwrap();
         assert!(matches!(
             db.update_operation_progress(op.id, 101, None),
             Err(StorageError::InvalidInput(_))
@@ -1203,8 +1263,14 @@ mod tests {
             Err(StorageError::InvalidTransition(_))
         ));
         let end = T0 + Duration::seconds(30);
-        db.finish_operation(op.id, OperationState::Succeeded, Some("done"), Some("{}"), end)
-            .unwrap();
+        db.finish_operation(
+            op.id,
+            OperationState::Succeeded,
+            Some("done"),
+            Some("{}"),
+            end,
+        )
+        .unwrap();
         let got = db.get_operation(op.id).unwrap().unwrap();
         assert_eq!(got.state, OperationState::Succeeded);
         assert_eq!(got.progress_pct, 100);
@@ -1263,15 +1329,43 @@ mod tests {
             db.record_restart_attempt(T0 + Duration::minutes(m), "crashed", "started")
                 .unwrap();
         }
-        assert_eq!(db.count_restart_attempts(T0 + Duration::minutes(9), window).unwrap(), 3);
+        assert_eq!(
+            db.count_restart_attempts(T0 + Duration::minutes(9), window)
+                .unwrap(),
+            3
+        );
         // Exactly 10 minutes after T0 the first attempt leaves the window.
-        assert_eq!(db.count_restart_attempts(T0 + Duration::minutes(10), window).unwrap(), 2);
-        assert_eq!(db.count_restart_attempts(T0 + Duration::minutes(15), window).unwrap(), 1);
-        assert_eq!(db.count_restart_attempts(T0 + Duration::minutes(30), window).unwrap(), 0);
+        assert_eq!(
+            db.count_restart_attempts(T0 + Duration::minutes(10), window)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.count_restart_attempts(T0 + Duration::minutes(15), window)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.count_restart_attempts(T0 + Duration::minutes(30), window)
+                .unwrap(),
+            0
+        );
         // Attempts in the future of `now` do not count.
-        assert_eq!(db.count_restart_attempts(T0 + Duration::minutes(1), window).unwrap(), 1);
-        assert_eq!(db.prune_restart_attempts(T0 + Duration::minutes(4)).unwrap(), 2);
-        assert_eq!(db.count_restart_attempts(T0 + Duration::minutes(9), window).unwrap(), 1);
+        assert_eq!(
+            db.count_restart_attempts(T0 + Duration::minutes(1), window)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.prune_restart_attempts(T0 + Duration::minutes(4))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.count_restart_attempts(T0 + Duration::minutes(9), window)
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -1296,11 +1390,17 @@ mod tests {
             )
             .unwrap();
         let pending = db.list_unacked_attention().unwrap();
-        assert_eq!(pending.iter().map(|i| i.id).collect::<Vec<_>>(), vec![a.id, b.id]);
+        assert_eq!(
+            pending.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![a.id, b.id]
+        );
 
         let at = T0 + Duration::seconds(5);
         assert!(db.ack_attention(a.id, 1000, "op", at).unwrap());
-        assert!(!db.ack_attention(a.id, 1001, "other", at).unwrap(), "second ack is a no-op");
+        assert!(
+            !db.ack_attention(a.id, 1001, "other", at).unwrap(),
+            "second ack is a no-op"
+        );
         let got = db.get_attention(a.id).unwrap().unwrap();
         assert_eq!(
             got.acknowledged,
@@ -1328,9 +1428,15 @@ mod tests {
         let (_d, db) = db();
         let bad = [
             (AttentionKind::OperationCompleted, None),
-            (AttentionKind::OperationCompleted, Some(OperationState::Running)),
+            (
+                AttentionKind::OperationCompleted,
+                Some(OperationState::Running),
+            ),
             (AttentionKind::CriticalAlarm, Some(OperationState::Failed)),
-            (AttentionKind::ApprovalRequired, Some(OperationState::Succeeded)),
+            (
+                AttentionKind::ApprovalRequired,
+                Some(OperationState::Succeeded),
+            ),
         ];
         for (kind, outcome) in bad {
             assert!(
@@ -1347,7 +1453,13 @@ mod tests {
             OperationState::Cancelled,
         ] {
             let item = db
-                .insert_attention(AttentionKind::OperationCompleted, "op", Some(o), Severity::Warning, T0)
+                .insert_attention(
+                    AttentionKind::OperationCompleted,
+                    "op",
+                    Some(o),
+                    Severity::Warning,
+                    T0,
+                )
                 .unwrap();
             assert_eq!(db.get_attention(item.id).unwrap().unwrap().outcome, Some(o));
         }
@@ -1369,7 +1481,13 @@ mod tests {
         let at = T0 + Duration::seconds(9);
         assert!(db.ack_all_attention(1000, "op", at).unwrap().is_empty());
         let a = db
-            .insert_attention(AttentionKind::ApprovalRequired, "ap-1", None, Severity::Warning, T0)
+            .insert_attention(
+                AttentionKind::ApprovalRequired,
+                "ap-1",
+                None,
+                Severity::Warning,
+                T0,
+            )
             .unwrap();
         let b = db
             .insert_attention(
@@ -1389,14 +1507,25 @@ mod tests {
                 T0 + Duration::seconds(2),
             )
             .unwrap();
-        assert!(db.ack_attention(b.id, 1, "early", T0 + Duration::seconds(3)).unwrap());
+        assert!(
+            db.ack_attention(b.id, 1, "early", T0 + Duration::seconds(3))
+                .unwrap()
+        );
         let acked = db.ack_all_attention(1000, "op", at).unwrap();
         assert_eq!(acked, vec![a.id, c.id]);
         assert!(db.list_unacked_attention().unwrap().is_empty());
         let got = db.get_attention(c.id).unwrap().unwrap();
         assert_eq!(got.acknowledged.unwrap().user, "op");
         // The earlier acknowledgement is untouched.
-        assert_eq!(db.get_attention(b.id).unwrap().unwrap().acknowledged.unwrap().user, "early");
+        assert_eq!(
+            db.get_attention(b.id)
+                .unwrap()
+                .unwrap()
+                .acknowledged
+                .unwrap()
+                .user,
+            "early"
+        );
         let audit = db.list_audit(10).unwrap();
         assert_eq!(audit.len(), 3);
         let mut targets: Vec<_> = audit
@@ -1416,7 +1545,13 @@ mod tests {
     fn ack_all_rolls_back_on_corrupt_row() {
         let (_d, mut db) = db();
         let a = db
-            .insert_attention(AttentionKind::CriticalAlarm, "x", None, Severity::Critical, T0)
+            .insert_attention(
+                AttentionKind::CriticalAlarm,
+                "x",
+                None,
+                Severity::Critical,
+                T0,
+            )
             .unwrap();
         db.conn()
             .execute(
@@ -1428,7 +1563,13 @@ mod tests {
             db.ack_all_attention(1, "u", T0),
             Err(StorageError::InvalidInput(_))
         ));
-        assert!(db.get_attention(a.id).unwrap().unwrap().acknowledged.is_none());
+        assert!(
+            db.get_attention(a.id)
+                .unwrap()
+                .unwrap()
+                .acknowledged
+                .is_none()
+        );
         assert!(db.list_audit(10).unwrap().is_empty());
     }
 

@@ -38,7 +38,13 @@ fn storage_cap(h: &Itest) -> CapStatus {
 }
 
 fn alarm_codes(h: &Itest) -> Vec<String> {
-    h.ctx.state.snapshot().alarms.iter().map(|a| a.code.clone()).collect()
+    h.ctx
+        .state
+        .snapshot()
+        .alarms
+        .iter()
+        .map(|a| a.code.clone())
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -60,19 +66,40 @@ async fn runtime_root_removal_is_error_with_the_selected_policy() {
 
     // Visible: failed capability and critical alarm.
     assert_eq!(storage_cap(&h), CapStatus::Failed);
-    assert!(alarm_codes(&h).iter().any(|c| c == vopnsensed::ticks::ROOT_ALARM), "{:?}", alarm_codes(&h));
+    assert!(
+        alarm_codes(&h)
+            .iter()
+            .any(|c| c == vopnsensed::ticks::ROOT_ALARM),
+        "{:?}",
+        alarm_codes(&h)
+    );
     // Classified by recovery: configuration changes blocked, failure event.
     assert!(
-        h.until(10, |h| h.ctx.areas.lifecycle.config_changes_blocked().is_some()).await,
+        h.until(10, |h| h
+            .ctx
+            .areas
+            .lifecycle
+            .config_changes_blocked()
+            .is_some())
+            .await,
         "configuration changes not blocked; alarms {:?}",
         alarm_codes(&h)
     );
-    assert!(h.until(10, |h| alarm_codes(h).iter().any(|c| c == "runtime-storage-failed")).await, "{:?}", alarm_codes(&h));
+    assert!(
+        h.until(10, |h| alarm_codes(h)
+            .iter()
+            .any(|c| c == "runtime-storage-failed"))
+            .await,
+        "{:?}",
+        alarm_codes(&h)
+    );
     let mut storage_event = false;
     for _ in 0..100 {
         let (s, ev) = h.json("GET", "/failure/events", None).await;
         assert_eq!(s, 200);
-        storage_event = ev["events"].as_array().is_some_and(|e| e.iter().any(|x| x["class"] == "runtime_storage"));
+        storage_event = ev["events"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|x| x["class"] == "runtime_storage"));
         if storage_event {
             break;
         }
@@ -80,7 +107,11 @@ async fn runtime_root_removal_is_error_with_the_selected_policy() {
     }
     assert!(storage_event, "runtime storage failure event recorded");
     // Fail-closed with the root missing ⇒ Error.
-    assert!(h.until(10, |h| h.shown_state() == Shown::Error).await, "{:?}", h.ctx.state.snapshot());
+    assert!(
+        h.until(10, |h| h.shown_state() == Shown::Error).await,
+        "{:?}",
+        h.ctx.state.snapshot()
+    );
     let (_, st) = h.json("GET", "/state", None).await;
     assert_eq!(st["state"], "error", "{st}");
     // Configuration changes through the API are refused.
@@ -100,8 +131,15 @@ async fn runtime_root_removal_is_error_with_the_selected_policy() {
 
     // The heartbeat stops too: the selected policy (fail-closed) applies.
     h.guest.set_health(None);
-    assert!(h.until(30, |h| !h.links_up()).await, "fail-closed takes the links down");
-    assert!(!h.priv_ops().iter().any(|o| o == "fallback_activate"), "{:?}", h.priv_ops());
+    assert!(
+        h.until(30, |h| !h.links_up()).await,
+        "fail-closed takes the links down"
+    );
+    assert!(
+        !h.priv_ops().iter().any(|o| o == "fallback_activate"),
+        "{:?}",
+        h.priv_ops()
+    );
     let (_, f) = h.json("GET", "/failure", None).await;
     assert_eq!(f["policy"], "fail_closed", "{f}");
     assert!(!h.root_path.exists(), "runtime root re-created");
@@ -110,7 +148,12 @@ async fn runtime_root_removal_is_error_with_the_selected_policy() {
     for _ in 0..5 {
         assert!(!check(&h, &flag).await.is_ok());
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(h.shown_state(), Shown::Error, "{:?}", h.ctx.state.snapshot());
+        assert_eq!(
+            h.shown_state(),
+            Shown::Error,
+            "{:?}",
+            h.ctx.state.snapshot()
+        );
     }
 
     // The operator restores the directory: the next check clears the fault.
@@ -118,6 +161,18 @@ async fn runtime_root_removal_is_error_with_the_selected_policy() {
     h.guest.set_health(Some(vop_itest::guestd::healthy()));
     assert!(check(&h, &flag).await.is_ok());
     assert_eq!(storage_cap(&h), CapStatus::Verified);
-    assert!(h.until(10, |h| h.ctx.areas.lifecycle.config_changes_blocked().is_none()).await);
-    assert!(h.until(20, |h| h.shown_state() != Shown::Error).await, "{:?}", h.ctx.state.snapshot());
+    assert!(
+        h.until(10, |h| h
+            .ctx
+            .areas
+            .lifecycle
+            .config_changes_blocked()
+            .is_none())
+            .await
+    );
+    assert!(
+        h.until(20, |h| h.shown_state() != Shown::Error).await,
+        "{:?}",
+        h.ctx.state.snapshot()
+    );
 }

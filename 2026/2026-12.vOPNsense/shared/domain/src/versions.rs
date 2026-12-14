@@ -211,13 +211,19 @@ impl Advisory {
 
     /// Neither resolved nor mitigated.
     pub fn is_unresolved(&self) -> bool {
-        !matches!(self.remediation, RemediationStatus::Resolved | RemediationStatus::Mitigated)
+        !matches!(
+            self.remediation,
+            RemediationStatus::Resolved | RemediationStatus::Mitigated
+        )
     }
 
     /// Applicability backed by evidence: `Unassessed` when the assessment
     /// time is missing, or (with `stale_at = Some((now, max_age_ms))`)
     /// older than `max_age_ms` at `now`.
-    fn evidence_applicability(&self, stale_at: Option<(UtcTimestamp, i64)>) -> (Applicability, bool) {
+    fn evidence_applicability(
+        &self,
+        stale_at: Option<(UtcTimestamp, i64)>,
+    ) -> (Applicability, bool) {
         let missing = match (self.assessed_at, stale_at) {
             (None, _) => true,
             (Some(t), Some((now, max_age))) => now.millis_since(t) > max_age,
@@ -234,12 +240,16 @@ impl Advisory {
         let (applicable, evidence_missing) = self.evidence_applicability(stale_at);
         match applicable {
             Applicability::NotApplicable => false,
-            Applicability::Applicable => self.is_unresolved() && (self.is_critical() || self.severity_unknown()),
+            Applicability::Applicable => {
+                self.is_unresolved() && (self.is_critical() || self.severity_unknown())
+            }
             // Not assessed: a (possibly) critical finding blocks whatever
             // its remediation says; without any assessment evidence an
             // unresolved finding of any severity blocks.
             Applicability::Unassessed => {
-                self.is_critical() || self.severity_unknown() || (evidence_missing && self.is_unresolved())
+                self.is_critical()
+                    || self.severity_unknown()
+                    || (evidence_missing && self.is_unresolved())
             }
         }
     }
@@ -267,7 +277,10 @@ impl Advisory {
 /// Qualification status after applying advisories: any blocking finding
 /// ([`Advisory::blocks_qualification`]) caps the status at
 /// `FunctionallyVerified`.
-pub fn effective_qualification(status: QualificationStatus, advisories: &[Advisory]) -> QualificationStatus {
+pub fn effective_qualification(
+    status: QualificationStatus,
+    advisories: &[Advisory],
+) -> QualificationStatus {
     if advisories.iter().any(Advisory::blocks_qualification) {
         status.min(QualificationStatus::FunctionallyVerified)
     } else {
@@ -283,7 +296,10 @@ pub fn effective_qualification_at(
     now: UtcTimestamp,
     max_age_ms: i64,
 ) -> QualificationStatus {
-    if advisories.iter().any(|a| a.blocks_qualification_at(now, max_age_ms)) {
+    if advisories
+        .iter()
+        .any(|a| a.blocks_qualification_at(now, max_age_ms))
+    {
         status.min(QualificationStatus::FunctionallyVerified)
     } else {
         status
@@ -295,7 +311,12 @@ mod tests {
     use super::*;
     use crate::test_support::json_round_trip;
 
-    fn adv(sev: AdvisorySeverity, cvss: Option<f32>, app: Applicability, rem: RemediationStatus) -> Advisory {
+    fn adv(
+        sev: AdvisorySeverity,
+        cvss: Option<f32>,
+        app: Applicability,
+        rem: RemediationStatus,
+    ) -> Advisory {
         Advisory {
             id: "CVE-2026-0001".into(),
             source: AdvisorySource::Osv,
@@ -326,7 +347,10 @@ mod tests {
         assert!(!adv(S::Low, None, A::Applicable, R::Unresolved).blocks_qualification());
         let mut missing = adv(S::Unknown, None, A::Unassessed, R::Unresolved);
         missing.assessed_at = None;
-        assert!(missing.blocks_qualification(), "missing evidence is not proof of safety");
+        assert!(
+            missing.blocks_qualification(),
+            "missing evidence is not proof of safety"
+        );
         json_round_trip(&missing);
     }
 
@@ -341,7 +365,10 @@ mod tests {
         assert!(adv(S::Unknown, None, A::Applicable, R::UpdateAvailable).blocks_qualification());
         assert!(!adv(S::Unknown, None, A::Applicable, R::Resolved).blocks_qualification());
         assert!(!adv(S::Unknown, None, A::Applicable, R::Mitigated).blocks_qualification());
-        assert!(!adv(S::Unknown, Some(5.0), A::Applicable, R::Unresolved).blocks_qualification(), "a score is severity evidence");
+        assert!(
+            !adv(S::Unknown, Some(5.0), A::Applicable, R::Unresolved).blocks_qualification(),
+            "a score is severity evidence"
+        );
         assert!(adv(S::Unknown, None, A::Unassessed, R::Resolved).blocks_qualification());
         assert!(!adv(S::Unknown, None, A::NotApplicable, R::Unresolved).blocks_qualification());
         // Missing assessment evidence: recorded applicability is not trusted.
@@ -350,12 +377,18 @@ mod tests {
         a.assessed_at = None;
         assert!(a.blocks_qualification(), "unresolved without evidence");
         a.remediation = R::Resolved;
-        assert!(!a.blocks_qualification(), "resolved non-critical without evidence");
+        assert!(
+            !a.blocks_qualification(),
+            "resolved non-critical without evidence"
+        );
         let mut c = adv(S::Critical, None, A::NotApplicable, R::Resolved);
         c.assessed_at = None;
         assert!(c.blocks_qualification(), "critical without evidence");
         let mut u = adv(S::High, None, A::Unassessed, R::UpdateAvailable);
-        assert!(!u.blocks_qualification(), "assessed high, applicability open: not blocking");
+        assert!(
+            !u.blocks_qualification(),
+            "assessed high, applicability open: not blocking"
+        );
         u.assessed_at = None;
         assert!(u.blocks_qualification());
     }
@@ -370,12 +403,34 @@ mod tests {
         let stale = UtcTimestamp(2 + DEFAULT_MAX_EVIDENCE_AGE_MS);
         assert!(!a.blocks_qualification_at(fresh, DEFAULT_MAX_EVIDENCE_AGE_MS));
         assert!(a.blocks_qualification_at(stale, DEFAULT_MAX_EVIDENCE_AGE_MS));
-        assert!(!a.blocks_qualification(), "without a clock only missing evidence counts");
-        assert_eq!(effective_qualification_at(QualificationStatus::Qualified, std::slice::from_ref(&a), fresh, DEFAULT_MAX_EVIDENCE_AGE_MS), QualificationStatus::Qualified);
-        assert_eq!(effective_qualification_at(QualificationStatus::Qualified, &[a], stale, DEFAULT_MAX_EVIDENCE_AGE_MS), QualificationStatus::FunctionallyVerified);
+        assert!(
+            !a.blocks_qualification(),
+            "without a clock only missing evidence counts"
+        );
+        assert_eq!(
+            effective_qualification_at(
+                QualificationStatus::Qualified,
+                std::slice::from_ref(&a),
+                fresh,
+                DEFAULT_MAX_EVIDENCE_AGE_MS
+            ),
+            QualificationStatus::Qualified
+        );
+        assert_eq!(
+            effective_qualification_at(
+                QualificationStatus::Qualified,
+                &[a],
+                stale,
+                DEFAULT_MAX_EVIDENCE_AGE_MS
+            ),
+            QualificationStatus::FunctionallyVerified
+        );
         let low = adv(S::Low, None, A::Applicable, R::Unresolved);
         assert!(low.blocks_qualification_at(stale, DEFAULT_MAX_EVIDENCE_AGE_MS));
-        assert!(!adv(S::Low, None, A::Applicable, R::Resolved).blocks_qualification_at(stale, DEFAULT_MAX_EVIDENCE_AGE_MS));
+        assert!(
+            !adv(S::Low, None, A::Applicable, R::Resolved)
+                .blocks_qualification_at(stale, DEFAULT_MAX_EVIDENCE_AGE_MS)
+        );
     }
 
     #[test]
@@ -386,7 +441,9 @@ mod tests {
         // Everything the previous rule blocked is still blocked.
         let old = |a: &Advisory| {
             if !a.is_critical() {
-                return a.severity == S::Unknown && a.cvss.is_none() && a.applicable == A::Unassessed;
+                return a.severity == S::Unknown
+                    && a.cvss.is_none()
+                    && a.applicable == A::Unassessed;
             }
             match a.applicable {
                 A::NotApplicable => false,
@@ -405,7 +462,13 @@ mod tests {
                                 assert!(a.blocks_qualification(), "{a:?}");
                             }
                             if a.blocks_qualification() {
-                                assert!(a.blocks_qualification_at(UtcTimestamp(1), DEFAULT_MAX_EVIDENCE_AGE_MS), "{a:?}");
+                                assert!(
+                                    a.blocks_qualification_at(
+                                        UtcTimestamp(1),
+                                        DEFAULT_MAX_EVIDENCE_AGE_MS
+                                    ),
+                                    "{a:?}"
+                                );
                             }
                         }
                     }
@@ -416,11 +479,30 @@ mod tests {
 
     #[test]
     fn effective_status() {
-        let ok = adv(AdvisorySeverity::Low, None, Applicability::Applicable, RemediationStatus::Unresolved);
-        let bad = adv(AdvisorySeverity::Critical, None, Applicability::Applicable, RemediationStatus::Unresolved);
-        assert_eq!(effective_qualification(QualificationStatus::Qualified, std::slice::from_ref(&ok)), QualificationStatus::Qualified);
-        assert_eq!(effective_qualification(QualificationStatus::Qualified, &[ok, bad.clone()]), QualificationStatus::FunctionallyVerified);
-        assert_eq!(effective_qualification(QualificationStatus::Candidate, &[bad]), QualificationStatus::Candidate);
+        let ok = adv(
+            AdvisorySeverity::Low,
+            None,
+            Applicability::Applicable,
+            RemediationStatus::Unresolved,
+        );
+        let bad = adv(
+            AdvisorySeverity::Critical,
+            None,
+            Applicability::Applicable,
+            RemediationStatus::Unresolved,
+        );
+        assert_eq!(
+            effective_qualification(QualificationStatus::Qualified, std::slice::from_ref(&ok)),
+            QualificationStatus::Qualified
+        );
+        assert_eq!(
+            effective_qualification(QualificationStatus::Qualified, &[ok, bad.clone()]),
+            QualificationStatus::FunctionallyVerified
+        );
+        assert_eq!(
+            effective_qualification(QualificationStatus::Candidate, &[bad]),
+            QualificationStatus::Candidate
+        );
     }
 
     #[test]
@@ -438,7 +520,10 @@ mod tests {
         assert!(e.update_available());
         e.available = e.installed.clone();
         assert!(!e.update_available());
-        e.status = CheckStatus::CheckFailed { error: "dns".into(), last_success: None };
+        e.status = CheckStatus::CheckFailed {
+            error: "dns".into(),
+            last_success: None,
+        };
         json_round_trip(&e);
         json_round_trip(&QualificationRecord {
             opnsense: "26.7".into(),

@@ -157,9 +157,18 @@ impl EveEvent {
     /// The 5-tuple of the event (as reported).
     pub fn tuple(&self) -> Option<FlowKey> {
         match self {
-            EveEvent::Alert(a) => Some(FlowKey { client: a.src, server: a.dst }),
-            EveEvent::FlowEnd(f) => Some(FlowKey { client: f.src, server: f.dst }),
-            EveEvent::Http(h) => Some(FlowKey { client: h.src, server: h.dst }),
+            EveEvent::Alert(a) => Some(FlowKey {
+                client: a.src,
+                server: a.dst,
+            }),
+            EveEvent::FlowEnd(f) => Some(FlowKey {
+                client: f.src,
+                server: f.dst,
+            }),
+            EveEvent::Http(h) => Some(FlowKey {
+                client: h.src,
+                server: h.dst,
+            }),
             EveEvent::Other => None,
         }
     }
@@ -180,11 +189,15 @@ pub const SINGLE_VALUED_METADATA: [&str; 2] = ["vop_action", "vop_source"];
 
 /// Source and trust of the rule metadata: `(source, error)`.
 fn metadata_source(meta: Option<&serde_json::Value>) -> (Option<String>, Option<String>) {
-    let Some(meta) = meta else { return (None, None) };
+    let Some(meta) = meta else {
+        return (None, None);
+    };
     let errors: Vec<String> = SINGLE_VALUED_METADATA
         .iter()
         .filter_map(|k| match meta.get(*k) {
-            Some(serde_json::Value::Array(a)) if a.len() > 1 => Some(format!("{k} has {} values", a.len())),
+            Some(serde_json::Value::Array(a)) if a.len() > 1 => {
+                Some(format!("{k} has {} values", a.len()))
+            }
             _ => None,
         })
         .collect();
@@ -202,14 +215,27 @@ fn metadata_source(meta: Option<&serde_json::Value>) -> (Option<String>, Option<
 /// Parses one eve JSON line.
 pub fn parse_eve_line(line: &str) -> Result<EveEvent, EveError> {
     let raw: RawEve = serde_json::from_str(line)?;
-    let tcp = raw.proto.as_deref().is_none_or(|p| p.eq_ignore_ascii_case("tcp") || p == "6");
+    let tcp = raw
+        .proto
+        .as_deref()
+        .is_none_or(|p| p.eq_ignore_ascii_case("tcp") || p == "6");
     if !tcp || !matches!(raw.event_type.as_str(), "alert" | "flow" | "http") {
         return Ok(EveEvent::Other);
     }
-    let src = SocketAddr::new(raw.src_ip.ok_or(EveError::Missing("src_ip"))?, raw.src_port.ok_or(EveError::Missing("src_port"))?);
-    let dst = SocketAddr::new(raw.dest_ip.ok_or(EveError::Missing("dest_ip"))?, raw.dest_port.ok_or(EveError::Missing("dest_port"))?);
+    let src = SocketAddr::new(
+        raw.src_ip.ok_or(EveError::Missing("src_ip"))?,
+        raw.src_port.ok_or(EveError::Missing("src_port"))?,
+    );
+    let dst = SocketAddr::new(
+        raw.dest_ip.ok_or(EveError::Missing("dest_ip"))?,
+        raw.dest_port.ok_or(EveError::Missing("dest_port"))?,
+    );
     if raw.event_type == "http" {
-        return Ok(EveEvent::Http(HttpLogged { flow_id: raw.flow_id, src, dst }));
+        return Ok(EveEvent::Http(HttpLogged {
+            flow_id: raw.flow_id,
+            src,
+            dst,
+        }));
     }
     if raw.event_type == "alert" {
         let a = raw.alert.ok_or(EveError::Missing("alert"))?;
@@ -228,14 +254,27 @@ pub fn parse_eve_line(line: &str) -> Result<EveEvent, EveError> {
             timestamp: raw.timestamp,
         }))
     } else {
-        let f = raw.flow.unwrap_or(RawFlow { state: None, reason: None });
-        Ok(EveEvent::FlowEnd(FlowEnd { flow_id: raw.flow_id, src, dst, state: f.state, reason: f.reason }))
+        let f = raw.flow.unwrap_or(RawFlow {
+            state: None,
+            reason: None,
+        });
+        Ok(EveEvent::FlowEnd(FlowEnd {
+            flow_id: raw.flow_id,
+            src,
+            dst,
+            state: f.state,
+            reason: f.reason,
+        }))
     }
 }
 
 /// Feeds every line of one eve connection into `table`; alerts that match
 /// no live flow are passed to `unmatched`.
-pub async fn read_eve_stream<R, F>(reader: R, table: &FlowTable, unmatched: &F) -> std::io::Result<u64>
+pub async fn read_eve_stream<R, F>(
+    reader: R,
+    table: &FlowTable,
+    unmatched: &F,
+) -> std::io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
     F: Fn(EveAlert) + Send + Sync,
@@ -245,7 +284,10 @@ where
     let mut n = 0u64;
     loop {
         line.clear();
-        let read = (&mut r).take(MAX_EVE_LINE as u64 + 1).read_until(b'\n', &mut line).await?;
+        let read = (&mut r)
+            .take(MAX_EVE_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await?;
         if read == 0 {
             return Ok(n);
         }
@@ -256,7 +298,9 @@ where
             r.read_until(b'\n', &mut skip).await?;
             continue;
         }
-        let Ok(text) = std::str::from_utf8(&line) else { continue };
+        let Ok(text) = std::str::from_utf8(&line) else {
+            continue;
+        };
         let text = text.trim();
         if text.is_empty() {
             continue;
@@ -312,8 +356,16 @@ pub mod fixtures {
     use super::FlowKey;
 
     /// An alert line for `key` (direction client → server).
-    pub fn alert_line(flow_id: u64, key: FlowKey, sid: u32, rev: u32, source: Option<&str>) -> String {
-        let meta = source.map_or(String::new(), |s| format!(",\"metadata\":{{\"vop_source\":[\"{s}\"]}}"));
+    pub fn alert_line(
+        flow_id: u64,
+        key: FlowKey,
+        sid: u32,
+        rev: u32,
+        source: Option<&str>,
+    ) -> String {
+        let meta = source.map_or(String::new(), |s| {
+            format!(",\"metadata\":{{\"vop_source\":[\"{s}\"]}}")
+        });
         format!(
             "{{\"timestamp\":\"2026-12-13T10:00:00.000000+0000\",\"flow_id\":{flow_id},\"event_type\":\"alert\",\"src_ip\":\"{}\",\"src_port\":{},\"dest_ip\":\"{}\",\"dest_port\":{},\"proto\":\"TCP\",\"alert\":{{\"action\":\"allowed\",\"gid\":1,\"signature_id\":{sid},\"rev\":{rev},\"signature\":\"VOP TEST {sid}\",\"category\":\"Test\",\"severity\":1{meta}}}}}",
             key.client.ip(),
@@ -352,71 +404,130 @@ mod tests {
     use super::*;
 
     fn key() -> FlowKey {
-        FlowKey { client: "192.168.1.10:50000".parse().unwrap(), server: "93.184.216.34:443".parse().unwrap() }
+        FlowKey {
+            client: "192.168.1.10:50000".parse().unwrap(),
+            server: "93.184.216.34:443".parse().unwrap(),
+        }
     }
 
     #[test]
     fn parses_alerts_and_flows() {
         let a = parse_eve_line(&alert_line(7, key(), 2_000_001, 3, Some("et-open"))).unwrap();
-        let EveEvent::Alert(al) = &a else { panic!("alert") };
+        let EveEvent::Alert(al) = &a else {
+            panic!("alert")
+        };
         assert_eq!((al.sid, al.rev, al.severity), (2_000_001, 3, 1));
         assert_eq!(al.source.as_deref(), Some("et-open"));
         assert_eq!(a.flow_id(), Some(7));
         assert_eq!(a.tuple(), Some(key()));
         let f = parse_eve_line(&flow_line(7, key())).unwrap();
-        let EveEvent::FlowEnd(fe) = &f else { panic!("flow") };
+        let EveEvent::FlowEnd(fe) = &f else {
+            panic!("flow")
+        };
         assert_eq!(fe.state.as_deref(), Some("closed"));
         assert_eq!(f.flow_id(), Some(7));
         assert_eq!(f.tuple(), Some(key()));
-        assert!(matches!(parse_eve_line(r#"{"event_type":"http"}"#), Err(EveError::Missing("src_ip"))));
+        assert!(matches!(
+            parse_eve_line(r#"{"event_type":"http"}"#),
+            Err(EveError::Missing("src_ip"))
+        ));
         let h = parse_eve_line(&http_line(7, key())).unwrap();
-        assert_eq!(h, EveEvent::Http(HttpLogged { flow_id: Some(7), src: key().client, dst: key().server }));
+        assert_eq!(
+            h,
+            EveEvent::Http(HttpLogged {
+                flow_id: Some(7),
+                src: key().client,
+                dst: key().server
+            })
+        );
         assert_eq!((h.flow_id(), h.tuple()), (Some(7), Some(key())));
-        assert_eq!(parse_eve_line(r#"{"event_type":"dns"}"#).unwrap(), EveEvent::Other);
+        assert_eq!(
+            parse_eve_line(r#"{"event_type":"dns"}"#).unwrap(),
+            EveEvent::Other
+        );
         assert_eq!(EveEvent::Other.tuple(), None);
         assert_eq!(EveEvent::Other.flow_id(), None);
-        assert_eq!(parse_eve_line(r#"{"event_type":"alert","proto":"UDP"}"#).unwrap(), EveEvent::Other);
-        assert!(matches!(parse_eve_line(r#"{"event_type":"alert"}"#), Err(EveError::Missing("src_ip"))));
+        assert_eq!(
+            parse_eve_line(r#"{"event_type":"alert","proto":"UDP"}"#).unwrap(),
+            EveEvent::Other
+        );
         assert!(matches!(
-            parse_eve_line(r#"{"event_type":"alert","src_ip":"1.1.1.1","src_port":1,"dest_ip":"2.2.2.2","dest_port":2}"#),
+            parse_eve_line(r#"{"event_type":"alert"}"#),
+            Err(EveError::Missing("src_ip"))
+        ));
+        assert!(matches!(
+            parse_eve_line(
+                r#"{"event_type":"alert","src_ip":"1.1.1.1","src_port":1,"dest_ip":"2.2.2.2","dest_port":2}"#
+            ),
             Err(EveError::Missing("alert"))
         ));
         assert!(parse_eve_line("nope").is_err());
         let f2 = parse_eve_line(r#"{"event_type":"flow","src_ip":"2001:0db8:0000:0000:0000:0000:0000:0001","src_port":1,"dest_ip":"2.2.2.2","dest_port":2}"#).unwrap();
         assert!(matches!(f2, EveEvent::FlowEnd(FlowEnd { state: None, .. })));
         let meta_str = r#"{"event_type":"alert","src_ip":"1.1.1.1","src_port":1,"dest_ip":"2.2.2.2","dest_port":2,"alert":{"signature_id":5,"metadata":{"vop_source":"abuse.ch"}}}"#;
-        let EveEvent::Alert(m) = parse_eve_line(meta_str).unwrap() else { panic!("alert") };
-        assert_eq!((m.source.as_deref(), m.rev, m.severity), (Some("abuse.ch"), 0, 3));
-        assert_eq!(metadata_source(Some(&serde_json::json!({"vop_source": 1}))), (None, None));
+        let EveEvent::Alert(m) = parse_eve_line(meta_str).unwrap() else {
+            panic!("alert")
+        };
+        assert_eq!(
+            (m.source.as_deref(), m.rev, m.severity),
+            (Some("abuse.ch"), 0, 3)
+        );
+        assert_eq!(
+            metadata_source(Some(&serde_json::json!({"vop_source": 1}))),
+            (None, None)
+        );
         assert_eq!(metadata_source(None), (None, None));
     }
 
     #[test]
     fn multi_valued_vop_metadata_is_untrusted() {
         let line = |meta: &str| {
-            format!(r#"{{"event_type":"alert","src_ip":"1.1.1.1","src_port":1,"dest_ip":"2.2.2.2","dest_port":2,"alert":{{"signature_id":5,"metadata":{meta}}}}}"#)
+            format!(
+                r#"{{"event_type":"alert","src_ip":"1.1.1.1","src_port":1,"dest_ip":"2.2.2.2","dest_port":2,"alert":{{"signature_id":5,"metadata":{meta}}}}}"#
+            )
         };
         let parse = |meta: &str| match parse_eve_line(&line(meta)).unwrap() {
             EveEvent::Alert(a) => a,
             other => panic!("{other:?}"),
         };
         let ok = parse(r#"{"vop_action":["drop"],"vop_source":["et_open"],"other":["a","b"]}"#);
-        assert_eq!((ok.source.as_deref(), ok.metadata_error), (Some("et_open"), None));
+        assert_eq!(
+            (ok.source.as_deref(), ok.metadata_error),
+            (Some("et_open"), None)
+        );
         let two_sources = parse(r#"{"vop_action":["drop"],"vop_source":["et_open","custom"]}"#);
         assert_eq!(two_sources.source, None);
-        assert_eq!(two_sources.metadata_error.as_deref(), Some("vop_source has 2 values"));
+        assert_eq!(
+            two_sources.metadata_error.as_deref(),
+            Some("vop_source has 2 values")
+        );
         let two_actions = parse(r#"{"vop_action":["alert","drop"],"vop_source":["et_open"]}"#);
-        assert_eq!(two_actions.source, None, "an untrusted rule has no trusted source");
-        assert_eq!(two_actions.metadata_error.as_deref(), Some("vop_action has 2 values"));
+        assert_eq!(
+            two_actions.source, None,
+            "an untrusted rule has no trusted source"
+        );
+        assert_eq!(
+            two_actions.metadata_error.as_deref(),
+            Some("vop_action has 2 values")
+        );
         let both = parse(r#"{"vop_action":["a","b","c"],"vop_source":["x","y"]}"#);
-        assert_eq!(both.metadata_error.as_deref(), Some("vop_action has 3 values, vop_source has 2 values"));
+        assert_eq!(
+            both.metadata_error.as_deref(),
+            Some("vop_action has 3 values, vop_source has 2 values")
+        );
     }
 
     #[tokio::test]
     async fn stream_reader_correlates_and_reports_unmatched() {
         let table = FlowTable::new();
-        let (lease, _) = table.acquire(key(), "tx", std::time::Duration::from_secs(1)).await.unwrap();
-        let other = FlowKey { client: "10.0.0.1:1".parse().unwrap(), server: "10.0.0.2:2".parse().unwrap() };
+        let (lease, _) = table
+            .acquire(key(), "tx", std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        let other = FlowKey {
+            client: "10.0.0.1:1".parse().unwrap(),
+            server: "10.0.0.2:2".parse().unwrap(),
+        };
         let mut input = String::new();
         input.push_str(&alert_line(1, key(), 10, 1, None));
         input.push_str("\n\nnot json\n");
@@ -427,7 +538,11 @@ mod tests {
         input.push_str(&flow_line(1, key()));
         input.push('\n');
         let unmatched = std::sync::Mutex::new(Vec::new());
-        let n = read_eve_stream(input.as_bytes(), &table, &|a: EveAlert| unmatched.lock().unwrap().push(a.sid)).await.unwrap();
+        let n = read_eve_stream(input.as_bytes(), &table, &|a: EveAlert| {
+            unmatched.lock().unwrap().push(a.sid)
+        })
+        .await
+        .unwrap();
         assert_eq!(n, 3);
         assert_eq!(*unmatched.lock().unwrap(), vec![11]);
         let obs = lease.observation();
@@ -442,12 +557,27 @@ mod tests {
         std::fs::write(&path, b"stale").unwrap();
         let listener = bind_eve_socket(&path).unwrap();
         let table = Arc::new(FlowTable::new());
-        let (lease, _) = table.acquire(key(), "tx", std::time::Duration::from_secs(1)).await.unwrap();
-        tokio::spawn(serve_eve(listener, table.clone(), Arc::new(|_a: EveAlert| {})));
+        let (lease, _) = table
+            .acquire(key(), "tx", std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        tokio::spawn(serve_eve(
+            listener,
+            table.clone(),
+            Arc::new(|_a: EveAlert| {}),
+        ));
         let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
         use tokio::io::AsyncWriteExt;
-        s.write_all(format!("{}\n", flow_line(3, key())).as_bytes()).await.unwrap();
+        s.write_all(format!("{}\n", flow_line(3, key())).as_bytes())
+            .await
+            .unwrap();
         let mut rx = lease.watch();
-        tokio::time::timeout(std::time::Duration::from_secs(5), rx.wait_for(|o| o.ended.is_some())).await.unwrap().unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rx.wait_for(|o| o.ended.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 }

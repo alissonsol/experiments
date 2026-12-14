@@ -14,7 +14,9 @@ use std::sync::Mutex;
 use vop_contracts::probe::IcapdEvent;
 use vop_domain::enrollment::FlowTreatment;
 use vop_domain::ids::EventId;
-use vop_domain::security::{Action, Component, EventCategory, InspectionOutcome, RuleRef, SecurityEvent, Severity};
+use vop_domain::security::{
+    Action, Component, EventCategory, InspectionOutcome, RuleRef, SecurityEvent, Severity,
+};
 use vop_domain::units::{Bytes, UtcTimestamp};
 
 use crate::txn::TxnContext;
@@ -72,7 +74,15 @@ impl EventLog {
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         let size = file.metadata()?.len();
-        Ok(EventLog { path: path.to_owned(), max_bytes, keep, state: Mutex::new(LogState { file: Some(file), size }) })
+        Ok(EventLog {
+            path: path.to_owned(),
+            max_bytes,
+            keep,
+            state: Mutex::new(LogState {
+                file: Some(file),
+                size,
+            }),
+        })
     }
 
     fn rotated(&self, n: u32) -> PathBuf {
@@ -95,20 +105,33 @@ impl EventLog {
             }
             std::fs::rename(&self.path, self.rotated(1))?;
         }
-        st.file = Some(OpenOptions::new().create(true).append(true).open(&self.path)?);
+        st.file = Some(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?,
+        );
         st.size = 0;
         Ok(())
     }
 
     /// Appends one line, rotating first when it would exceed the size.
     pub fn append(&self, line: &str) -> std::io::Result<()> {
-        let mut st = self.state.lock().map_err(|_| std::io::Error::other("poisoned"))?;
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| std::io::Error::other("poisoned"))?;
         let len = line.len() as u64 + 1;
         if st.size > 0 && st.size + len > self.max_bytes {
             self.rotate(&mut st)?;
         }
         if st.file.is_none() {
-            st.file = Some(OpenOptions::new().create(true).append(true).open(&self.path)?);
+            st.file = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
         }
         let mut buf = Vec::with_capacity(line.len() + 1);
         buf.extend_from_slice(line.as_bytes());
@@ -163,8 +186,19 @@ pub struct SecurityParams<'a> {
 /// transaction, outcome kind and rule.
 pub fn security_event(p: SecurityParams<'_>) -> SecurityEvent {
     let txid = p.ctx.map_or("-", |c| c.txid.as_str());
-    let sid = p.rule.as_ref().map_or_else(|| "-".to_owned(), |r| r.sid.to_string());
-    let id = EventId::derive("icapd", &[txid, p.outcome.kind_name(), &sid, &p.now.as_millis().to_string()]);
+    let sid = p
+        .rule
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), |r| r.sid.to_string());
+    let id = EventId::derive(
+        "icapd",
+        &[
+            txid,
+            p.outcome.kind_name(),
+            &sid,
+            &p.now.as_millis().to_string(),
+        ],
+    );
     SecurityEvent {
         id,
         source_ts: p.now,
@@ -184,7 +218,10 @@ pub fn security_event(p: SecurityParams<'_>) -> SecurityEvent {
         client_id: None,
         request_id: p.ctx.map(|c| c.txid.clone()),
         bytes_before_action: p.bytes_before_action.map(Bytes),
-        treatment: Some(p.ctx.map_or(FlowTreatment::TransparentInterception, |c| c.treatment)),
+        treatment: Some(
+            p.ctx
+                .map_or(FlowTreatment::TransparentInterception, |c| c.treatment),
+        ),
     }
 }
 
@@ -219,14 +256,25 @@ mod tests {
         assert!(!dir.path().join("log/icapd.events.3").exists());
         let total: usize = ["", ".1", ".2"]
             .iter()
-            .map(|s| std::fs::read_to_string(format!("{}{s}", p.display())).unwrap().lines().count())
+            .map(|s| {
+                std::fs::read_to_string(format!("{}{s}", p.display()))
+                    .unwrap()
+                    .lines()
+                    .count()
+            })
             .sum();
         assert!(total < 12, "oldest records rotate away");
         let none = EventLog::open(&dir.path().join("k0"), 100, 0).unwrap();
         for i in 0..5 {
             none.append(&format!("{i}-{}", "x".repeat(60))).unwrap();
         }
-        assert!(std::fs::read_to_string(dir.path().join("k0")).unwrap().lines().count() <= 2);
+        assert!(
+            std::fs::read_to_string(dir.path().join("k0"))
+                .unwrap()
+                .lines()
+                .count()
+                <= 2
+        );
     }
 
     #[test]
@@ -242,7 +290,9 @@ mod tests {
             rule: None,
             description: "d".into(),
             action: Action::Terminated,
-            outcome: InspectionOutcome::LimitExceededLate { released: Some(Bytes(5)) },
+            outcome: InspectionOutcome::LimitExceededLate {
+                released: Some(Bytes(5)),
+            },
             bytes_before_action: Some(5),
             now: UtcTimestamp(9),
         });

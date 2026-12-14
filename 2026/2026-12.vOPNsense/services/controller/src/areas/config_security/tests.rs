@@ -39,13 +39,20 @@ async fn ports_selection_and_facts() {
     let (_d, app) = app();
     let area = &app.ctx.areas.config_security;
     assert!(format!("{area:?}").contains("ConfigSecurity"));
-    assert!(area.ports().guest_version().await.is_none(), "unavailable ports before installation");
+    assert!(
+        area.ports().guest_version().await.is_none(),
+        "unavailable ports before installation"
+    );
     area.set_lifecycle_hooks(Arc::new(Hooks));
     area.install_live_ports(&app.ctx);
     area.install_live_ports(&app.ctx);
     area.set_lifecycle_hooks(Arc::new(Hooks));
     let live = area.ports();
-    assert_eq!(live.host_nics(&crate::testkit::valid_config()).map(|n| n.wan), Ok("eth0".to_owned()));
+    assert_eq!(
+        live.host_nics(&crate::testkit::valid_config())
+            .map(|n| n.wan),
+        Ok("eth0".to_owned())
+    );
     let rec = Arc::new(testing::RecordingPorts::default());
     area.set_ports(rec);
     assert_eq!(area.ports().guest_version().await.as_deref(), Some("26.7"));
@@ -55,9 +62,19 @@ async fn ports_selection_and_facts() {
     area.set_cache_dir_mb(Some(10));
     area.set_webgui_certref("cert");
     let f = area.external_facts();
-    assert_eq!((f.ca_refid.as_deref(), f.cache_dir_mb, f.webgui_certref.as_str()), (Some("ca"), Some(10), "cert"));
+    assert_eq!(
+        (
+            f.ca_refid.as_deref(),
+            f.cache_dir_mb,
+            f.webgui_certref.as_str()
+        ),
+        (Some("ca"), Some(10), "cert")
+    );
     assert!(area.telemetry().is_none());
-    assert!(area.query_store(&app.ctx).is_ok(), "falls back to the shared store");
+    assert!(
+        area.query_store(&app.ctx).is_ok(),
+        "falls back to the shared store"
+    );
     assert_eq!(area.ingest_counters(), ingest::IngestCounters::default());
     assert!(area.stream_port().is_none() && area.forward().is_none());
 }
@@ -72,8 +89,16 @@ async fn unavailable_ports_refuse_every_effect() {
     assert!(p.leases().await.is_err());
     assert!(p.host_nics(&cfg).is_err());
     assert!(p.guest_macs().is_none());
-    assert!(p.secret(&vop_domain::secret::SecretRef::new("x")).await.is_none());
-    assert!(p.store_secrets(&crate::config_txn::SecretInputs::new()).await.is_err());
+    assert!(
+        p.secret(&vop_domain::secret::SecretRef::new("x"))
+            .await
+            .is_none()
+    );
+    assert!(
+        p.store_secrets(&crate::config_txn::SecretInputs::new())
+            .await
+            .is_err()
+    );
     let spec: vop_contracts::privileged::HostTopologySpec = vop_network::HostTopology::from_config(
         &cfg,
         &HostNics::new("enp1s0", "enp2s0").expect("nics"),
@@ -99,7 +124,10 @@ async fn unavailable_ports_refuse_every_effect() {
         kill_removed_states: false,
     };
     let e = p.put_alias(&alias).await.expect_err("alias");
-    assert_eq!(e.to_string(), "the controller ports is not available: not installed");
+    assert_eq!(
+        e.to_string(),
+        "the controller ports is not available: not installed"
+    );
     assert_eq!(
         PortError::from(crate::guest::GuestError::NotConnected),
         PortError::unavailable("the guest agent", "not connected")
@@ -193,10 +221,22 @@ fn render_records_restore() {
 fn telemetry_errors_map_to_api_errors() {
     use vop_contracts::errors::ApiErrorCode;
     use vop_telemetry::TelemetryError;
-    assert_eq!(handlers::telemetry_error(&TelemetryError::InvalidCursor).code, ApiErrorCode::BadRequest);
-    assert_eq!(handlers::telemetry_error(&TelemetryError::InvalidQuery("q".into())).code, ApiErrorCode::BadRequest);
-    assert_eq!(handlers::telemetry_error(&TelemetryError::TimestampOutOfRange(1)).code, ApiErrorCode::BadRequest);
-    assert_eq!(handlers::telemetry_error(&TelemetryError::IngestClosed).code, ApiErrorCode::Internal);
+    assert_eq!(
+        handlers::telemetry_error(&TelemetryError::InvalidCursor).code,
+        ApiErrorCode::BadRequest
+    );
+    assert_eq!(
+        handlers::telemetry_error(&TelemetryError::InvalidQuery("q".into())).code,
+        ApiErrorCode::BadRequest
+    );
+    assert_eq!(
+        handlers::telemetry_error(&TelemetryError::TimestampOutOfRange(1)).code,
+        ApiErrorCode::BadRequest
+    );
+    assert_eq!(
+        handlers::telemetry_error(&TelemetryError::IngestClosed).code,
+        ApiErrorCode::Internal
+    );
 }
 
 #[test]
@@ -206,7 +246,9 @@ fn export_bundles_seal_and_unseal() {
         revision: Some(RevisionId(3)),
         format: vop_contracts::api::ConfigFormat::Toml,
         config: "x = 1".into(),
-        secrets: [("pppoe".to_owned(), "pw".to_owned())].into_iter().collect(),
+        secrets: [("pppoe".to_owned(), "pw".to_owned())]
+            .into_iter()
+            .collect(),
     };
     let kdf = vop_storage::secrets::KdfParams {
         m_cost_kib: vop_storage::secrets::KdfParams::MIN_PROTECT_M_COST_KIB,
@@ -216,7 +258,18 @@ fn export_bundles_seal_and_unseal() {
     let blob = export::seal(&b, "passphrase-long", kdf).expect("seal");
     assert_eq!(export::unseal(&blob, "passphrase-long").expect("unseal"), b);
     assert!(export::unseal(b"junk", "passphrase-long").is_err());
-    assert!(export::seal(&b, "p", vop_storage::secrets::KdfParams { m_cost_kib: 8, t_cost: 1, p_cost: 1 }).is_err());
+    assert!(
+        export::seal(
+            &b,
+            "p",
+            vop_storage::secrets::KdfParams {
+                m_cost_kib: 8,
+                t_cost: 1,
+                p_cost: 1
+            }
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -227,12 +280,22 @@ fn expired_exports_are_pruned() {
     std::fs::write(&path, b"sealed").expect("write");
     std::fs::write(dir.path().join("note.txt"), b"x").expect("write");
     let now = std::time::SystemTime::now();
-    assert_eq!(export::prune_exports(dir.path(), export::EXPORT_TTL, now), 0, "fresh exports stay");
+    assert_eq!(
+        export::prune_exports(dir.path(), export::EXPORT_TTL, now),
+        0,
+        "fresh exports stay"
+    );
     let later = now + export::EXPORT_TTL + std::time::Duration::from_secs(1);
-    assert_eq!(export::prune_exports(dir.path(), export::EXPORT_TTL, later), 1);
+    assert_eq!(
+        export::prune_exports(dir.path(), export::EXPORT_TTL, later),
+        1
+    );
     assert!(!path.exists());
     assert!(dir.path().join("note.txt").exists(), "other files stay");
-    assert_eq!(export::prune_exports(&dir.path().join("missing"), export::EXPORT_TTL, later), 0);
+    assert_eq!(
+        export::prune_exports(&dir.path().join("missing"), export::EXPORT_TTL, later),
+        0
+    );
 }
 
 #[test]

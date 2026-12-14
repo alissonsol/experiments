@@ -81,7 +81,11 @@ impl ScanResult {
             ClamdVerdict::LimitExceeded(n) => ("limit_exceeded", Some(n.clone())),
             ClamdVerdict::Error(e) => ("error", Some(e.clone())),
         };
-        ScanResult { verdict: verdict.into(), detail, bytes }
+        ScanResult {
+            verdict: verdict.into(),
+            detail,
+            bytes,
+        }
     }
 }
 
@@ -170,7 +174,10 @@ impl Reply {
     }
 
     fn error(status: u16, msg: &str) -> Reply {
-        Reply { status, body: serde_json::json!({ "error": msg }).to_string().into_bytes() }
+        Reply {
+            status,
+            body: serde_json::json!({ "error": msg }).to_string().into_bytes(),
+        }
     }
 
     fn from_err(e: &ControlError) -> Reply {
@@ -188,7 +195,13 @@ impl Reply {
     pub fn to_bytes(&self, close: bool) -> Vec<u8> {
         let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status)).into_bytes();
         if self.status != 204 {
-            out.extend_from_slice(format!("Content-Type: application/json\r\nContent-Length: {}\r\n", self.body.len()).as_bytes());
+            out.extend_from_slice(
+                format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    self.body.len()
+                )
+                .as_bytes(),
+            );
         }
         if close {
             out.extend_from_slice(b"Connection: close\r\n");
@@ -220,7 +233,10 @@ fn reason(status: u16) -> &'static str {
 /// Routes one request.
 pub async fn route(backend: &dyn ControlBackend, method: &str, path: &str, body: &[u8]) -> Reply {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    let id = |s: &str| s.parse::<QuarantineId>().map_err(|_| ControlError::BadRequest("invalid quarantine id".into()));
+    let id = |s: &str| {
+        s.parse::<QuarantineId>()
+            .map_err(|_| ControlError::BadRequest("invalid quarantine id".into()))
+    };
     match (method, segs.as_slice()) {
         ("GET", ["v1", "status"]) => Reply::json(200, &backend.status().await),
         ("POST", ["v1", "reload"]) => Reply::json(200, &backend.reload()),
@@ -237,18 +253,35 @@ pub async fn route(backend: &dyn ControlBackend, method: &str, path: &str, body:
             Ok(id) => Reply::result(backend.quarantine_reinspect(id).await),
             Err(e) => Reply::from_err(&e),
         },
-        ("DELETE", ["v1", "quarantine", item]) => match id(item).and_then(|id| backend.quarantine_delete(id)) {
-            Ok(()) => Reply { status: 204, body: Vec::new() },
-            Err(e) => Reply::from_err(&e),
-        },
-        (_, ["v1", "status"] | ["v1", "reload"] | ["v1", "limits", "probe"] | ["v1", "scan-fixture"] | ["v1", "quarantine"])
-        | (_, ["v1", "quarantine", _] | ["v1", "quarantine", _, "reinspect"]) => Reply::error(405, "method not allowed"),
+        ("DELETE", ["v1", "quarantine", item]) => {
+            match id(item).and_then(|id| backend.quarantine_delete(id)) {
+                Ok(()) => Reply {
+                    status: 204,
+                    body: Vec::new(),
+                },
+                Err(e) => Reply::from_err(&e),
+            }
+        }
+        (
+            _,
+            ["v1", "status"]
+            | ["v1", "reload"]
+            | ["v1", "limits", "probe"]
+            | ["v1", "scan-fixture"]
+            | ["v1", "quarantine"],
+        )
+        | (_, ["v1", "quarantine", _] | ["v1", "quarantine", _, "reinspect"]) => {
+            Reply::error(405, "method not allowed")
+        }
         _ => Reply::error(404, "no such endpoint"),
     }
 }
 
 /// Scans one fixture with `scanner`.
-pub async fn scan_fixture(scanner: &dyn AvScanner, fixture: &Fixture) -> Result<ScanResult, ControlError> {
+pub async fn scan_fixture(
+    scanner: &dyn AvScanner,
+    fixture: &Fixture,
+) -> Result<ScanResult, ControlError> {
     validate_fixture(fixture)?;
     let unavailable = |e: &dyn std::fmt::Display| ControlError::Unavailable(format!("clamd: {e}"));
     match fixture {
@@ -296,13 +329,22 @@ async fn probe_one(scanner: &dyn AvScanner, f: Fixture) -> Result<Probe, Control
 /// largest clean size, or `effective+1` when no limit was hit; likewise
 /// for the recursion depth). `max_files`, `max_embedded_pe` and
 /// `max_scan_time_ms` are not probed and are copied from `configured`.
-pub async fn probe_limits(scanner: &dyn AvScanner, configured: &AvLimits, now: UtcTimestamp) -> Result<EffectiveLimits, ControlError> {
+pub async fn probe_limits(
+    scanner: &dyn AvScanner,
+    configured: &AvLimits,
+    now: UtcTimestamp,
+) -> Result<EffectiveLimits, ControlError> {
     let limit = configured.effective().0;
     let depth = configured.max_recursion;
     if limit < 2 || limit + 1 > MAX_FIXTURE || depth == 0 || depth + 1 > MAX_DEPTH {
-        return Err(ControlError::BadRequest("configured limits outside the probe range".into()));
+        return Err(ControlError::BadRequest(
+            "configured limits outside the probe range".into(),
+        ));
     }
-    let raw_version = scanner.version().await.map_err(|e| ControlError::Unavailable(format!("clamd version: {e}")))?;
+    let raw_version = scanner
+        .version()
+        .await
+        .map_err(|e| ControlError::Unavailable(format!("clamd version: {e}")))?;
     let (clamav_version, signature_version) = parse_version(&raw_version);
     let below = probe_one(scanner, Fixture::Random { size: limit - 1 }).await?;
     let at = probe_one(scanner, Fixture::Random { size: limit }).await?;
@@ -314,8 +356,13 @@ pub async fn probe_limits(scanner: &dyn AvScanner, configured: &AvLimits, now: U
     let mut mismatches = Vec::new();
     let size_seen = match (below, at, above) {
         (Probe::Clean, Probe::Clean, Probe::Exceeded) => None,
-        (Probe::Clean, Probe::Clean, Probe::Clean) => Some((limit + 1, format!("{} bytes scanned without a limit", limit + 1))),
-        (Probe::Clean, Probe::Exceeded, _) => Some((limit - 1, format!("limit exceeded at {limit} bytes"))),
+        (Probe::Clean, Probe::Clean, Probe::Clean) => Some((
+            limit + 1,
+            format!("{} bytes scanned without a limit", limit + 1),
+        )),
+        (Probe::Clean, Probe::Exceeded, _) => {
+            Some((limit - 1, format!("limit exceeded at {limit} bytes")))
+        }
         (Probe::Exceeded, _, _) => Some((0, format!("limit exceeded at {} bytes", limit - 1))),
     };
     if let Some((value, text)) = size_seen {
@@ -326,18 +373,32 @@ pub async fn probe_limits(scanner: &dyn AvScanner, configured: &AvLimits, now: U
         ] {
             if field.0 == limit {
                 *field = Bytes(value);
-                mismatches.push(LimitMismatch { field: name.into(), configured: limit.to_string(), observed: text.clone() });
+                mismatches.push(LimitMismatch {
+                    field: name.into(),
+                    configured: limit.to_string(),
+                    observed: text.clone(),
+                });
             }
         }
     }
     let rec_seen = match (rec_at, rec_above) {
         (Probe::Clean, Probe::Exceeded) => None,
-        (Probe::Clean, Probe::Clean) => Some((depth + 1, format!("{} nested archives scanned without a limit", depth + 1))),
-        (Probe::Exceeded, _) => Some((depth - 1, format!("limit exceeded at {depth} nested archives"))),
+        (Probe::Clean, Probe::Clean) => Some((
+            depth + 1,
+            format!("{} nested archives scanned without a limit", depth + 1),
+        )),
+        (Probe::Exceeded, _) => Some((
+            depth - 1,
+            format!("limit exceeded at {depth} nested archives"),
+        )),
     };
     if let Some((value, text)) = rec_seen {
         observed.max_recursion = value;
-        mismatches.push(LimitMismatch { field: "max_recursion".into(), configured: depth.to_string(), observed: text });
+        mismatches.push(LimitMismatch {
+            field: "max_recursion".into(),
+            configured: depth.to_string(),
+            observed: text,
+        });
     }
     Ok(EffectiveLimits {
         configured: configured.clone(),
@@ -354,10 +415,12 @@ pub async fn probe_limits(scanner: &dyn AvScanner, configured: &AvLimits, now: U
 /// Validates fixture parameters.
 pub fn validate_fixture(f: &Fixture) -> Result<(), ControlError> {
     match f {
-        Fixture::Random { size } if *size == 0 || *size > MAX_FIXTURE => Err(ControlError::BadRequest("fixture size out of range".into())),
-        Fixture::NestedGzip { depth } if *depth == 0 || *depth > MAX_DEPTH => {
-            Err(ControlError::BadRequest("fixture depth out of range".into()))
+        Fixture::Random { size } if *size == 0 || *size > MAX_FIXTURE => {
+            Err(ControlError::BadRequest("fixture size out of range".into()))
         }
+        Fixture::NestedGzip { depth } if *depth == 0 || *depth > MAX_DEPTH => Err(
+            ControlError::BadRequest("fixture depth out of range".into()),
+        ),
         _ => Ok(()),
     }
 }
@@ -373,12 +436,21 @@ pub struct RandomFixture {
 impl RandomFixture {
     /// Stream of `size` bytes.
     pub fn new(size: u64) -> Self {
-        RandomFixture { remaining: size, counter: 0, block: [0; 32], pos: 32 }
+        RandomFixture {
+            remaining: size,
+            counter: 0,
+            block: [0; 32],
+            pos: 32,
+        }
     }
 }
 
 impl AsyncRead for RandomFixture {
-    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         while buf.remaining() > 0 && self.remaining > 0 {
             if self.pos == 32 {
                 let mut h = Sha256::new();
@@ -388,7 +460,9 @@ impl AsyncRead for RandomFixture {
                 self.counter += 1;
                 self.pos = 0;
             }
-            let n = (32 - self.pos).min(buf.remaining()).min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+            let n = (32 - self.pos)
+                .min(buf.remaining())
+                .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
             let start = self.pos;
             buf.put_slice(&self.block[start..start + n]);
             self.pos += n;
@@ -437,13 +511,17 @@ where
         let mut head = Vec::new();
         loop {
             let mut line = Vec::new();
-            let n = (&mut r).take((MAX_HEAD + 1 - head.len().min(MAX_HEAD)) as u64).read_until(b'\n', &mut line).await?;
+            let n = (&mut r)
+                .take((MAX_HEAD + 1 - head.len().min(MAX_HEAD)) as u64)
+                .read_until(b'\n', &mut line)
+                .await?;
             if n == 0 {
                 return Ok(());
             }
             head.extend_from_slice(&line);
             if head.len() > MAX_HEAD {
-                w.write_all(&Reply::error(431, "request head too large").to_bytes(true)).await?;
+                w.write_all(&Reply::error(431, "request head too large").to_bytes(true))
+                    .await?;
                 return Ok(());
             }
             if line == b"\r\n" || line == b"\n" {
@@ -458,23 +536,27 @@ where
         let req = match HttpRequestHead::parse(&head) {
             Ok(r) => r,
             Err(e) => {
-                w.write_all(&Reply::error(400, &e.to_string()).to_bytes(true)).await?;
+                w.write_all(&Reply::error(400, &e.to_string()).to_bytes(true))
+                    .await?;
                 return Ok(());
             }
         };
         if req.headers.contains("Transfer-Encoding") {
-            w.write_all(&Reply::error(411, "use Content-Length").to_bytes(true)).await?;
+            w.write_all(&Reply::error(411, "use Content-Length").to_bytes(true))
+                .await?;
             return Ok(());
         }
         let len = match req.content_length() {
             Ok(l) => l.unwrap_or(0),
             Err(e) => {
-                w.write_all(&Reply::error(400, &e.to_string()).to_bytes(true)).await?;
+                w.write_all(&Reply::error(400, &e.to_string()).to_bytes(true))
+                    .await?;
                 return Ok(());
             }
         };
         if len > MAX_BODY {
-            w.write_all(&Reply::error(413, "request body too large").to_bytes(true)).await?;
+            w.write_all(&Reply::error(413, "request body too large").to_bytes(true))
+                .await?;
             return Ok(());
         }
         let mut body = vec![0u8; len as usize];
@@ -529,7 +611,10 @@ mod tests {
         let mut n = 0;
         while d.starts_with(&[0x1f, 0x8b]) {
             let mut out = Vec::new();
-            if flate2::read::GzDecoder::new(d.as_slice()).read_to_end(&mut out).is_err() {
+            if flate2::read::GzDecoder::new(d.as_slice())
+                .read_to_end(&mut out)
+                .is_err()
+            {
                 break;
             }
             d = out;
@@ -540,7 +625,10 @@ mod tests {
 
     #[async_trait]
     impl AvScanner for LimitScanner {
-        async fn scan(&self, data: &mut (dyn AsyncRead + Send + Unpin)) -> Result<ClamdVerdict, ClamdError> {
+        async fn scan(
+            &self,
+            data: &mut (dyn AsyncRead + Send + Unpin),
+        ) -> Result<ClamdVerdict, ClamdError> {
             *self.scans.lock().unwrap() += 1;
             let mut v = Vec::new();
             data.read_to_end(&mut v).await?;
@@ -548,10 +636,14 @@ mod tests {
                 return Ok(f.clone());
             }
             if v.len() as u64 > self.limit {
-                return Ok(ClamdVerdict::LimitExceeded("INSTREAM size limit exceeded".into()));
+                return Ok(ClamdVerdict::LimitExceeded(
+                    "INSTREAM size limit exceeded".into(),
+                ));
             }
             if gzip_layers(v) > self.depth {
-                return Ok(ClamdVerdict::LimitExceeded("Heuristics.Limits.Exceeded.MaxRecursion".into()));
+                return Ok(ClamdVerdict::LimitExceeded(
+                    "Heuristics.Limits.Exceeded.MaxRecursion".into(),
+                ));
             }
             Ok(ClamdVerdict::Clean)
         }
@@ -561,7 +653,12 @@ mod tests {
     }
 
     fn scanner(limit: u64, depth: u32) -> LimitScanner {
-        LimitScanner { limit, depth, fail: None, scans: Mutex::new(0) }
+        LimitScanner {
+            limit,
+            depth,
+            fail: None,
+            scans: Mutex::new(0),
+        }
     }
 
     fn limits(size: u64, depth: u32) -> AvLimits {
@@ -576,33 +673,62 @@ mod tests {
     #[tokio::test]
     async fn limits_probe_verifies_and_reports_mismatches() {
         let now = UtcTimestamp(5);
-        let ok = probe_limits(&scanner(5000, 16), &limits(5000, 16), now).await.unwrap();
+        let ok = probe_limits(&scanner(5000, 16), &limits(5000, 16), now)
+            .await
+            .unwrap();
         assert!(ok.verified(), "{:?}", ok.mismatches);
-        assert_eq!((ok.clamav_version.as_str(), ok.signature_version.as_str()), ("1.4.1", "27500"));
+        assert_eq!(
+            (ok.clamav_version.as_str(), ok.signature_version.as_str()),
+            ("1.4.1", "27500")
+        );
         assert_eq!(ok.verified_at, now);
         // clamd enforces less than configured.
-        let low = probe_limits(&scanner(4999, 16), &limits(5000, 16), now).await.unwrap();
+        let low = probe_limits(&scanner(4999, 16), &limits(5000, 16), now)
+            .await
+            .unwrap();
         assert!(!low.verified());
         assert_eq!(low.observed.stream_max_length, Bytes(4999));
-        assert_eq!(low.observed.max_file_size, Bytes(10_000), "non-binding field untouched");
+        assert_eq!(
+            low.observed.max_file_size,
+            Bytes(10_000),
+            "non-binding field untouched"
+        );
         assert_eq!(low.mismatches.len(), 2);
-        let lower = probe_limits(&scanner(100, 16), &limits(5000, 16), now).await.unwrap();
+        let lower = probe_limits(&scanner(100, 16), &limits(5000, 16), now)
+            .await
+            .unwrap();
         assert_eq!(lower.observed.max_scan_size, Bytes(0));
         // clamd does not enforce the configured limit; recursion deviates.
-        let high = probe_limits(&scanner(1 << 20, 20), &limits(5000, 16), now).await.unwrap();
+        let high = probe_limits(&scanner(1 << 20, 20), &limits(5000, 16), now)
+            .await
+            .unwrap();
         assert_eq!(high.observed.stream_max_length, Bytes(5001));
         assert_eq!(high.observed.max_recursion, 17);
         assert!(high.mismatches.iter().any(|m| m.field == "max_recursion"));
-        let shallow = probe_limits(&scanner(5000, 10), &limits(5000, 16), now).await.unwrap();
+        let shallow = probe_limits(&scanner(5000, 10), &limits(5000, 16), now)
+            .await
+            .unwrap();
         assert_eq!(shallow.observed.max_recursion, 15);
         // Errors.
         let mut bad = scanner(5000, 16);
         bad.fail = Some(ClamdVerdict::Error("Can't allocate memory".into()));
-        assert!(matches!(probe_limits(&bad, &limits(5000, 16), now).await, Err(ControlError::Unavailable(_))));
+        assert!(matches!(
+            probe_limits(&bad, &limits(5000, 16), now).await,
+            Err(ControlError::Unavailable(_))
+        ));
         bad.fail = Some(ClamdVerdict::Found("Eicar".into()));
-        assert!(matches!(probe_limits(&bad, &limits(5000, 16), now).await, Err(ControlError::Unavailable(_))));
-        assert!(matches!(probe_limits(&scanner(5000, 16), &limits(1, 16), now).await, Err(ControlError::BadRequest(_))));
-        assert!(matches!(probe_limits(&scanner(5000, 16), &limits(5000, 0), now).await, Err(ControlError::BadRequest(_))));
+        assert!(matches!(
+            probe_limits(&bad, &limits(5000, 16), now).await,
+            Err(ControlError::Unavailable(_))
+        ));
+        assert!(matches!(
+            probe_limits(&scanner(5000, 16), &limits(1, 16), now).await,
+            Err(ControlError::BadRequest(_))
+        ));
+        assert!(matches!(
+            probe_limits(&scanner(5000, 16), &limits(5000, 0), now).await,
+            Err(ControlError::BadRequest(_))
+        ));
     }
 
     struct Fake(LimitScanner);
@@ -610,7 +736,11 @@ mod tests {
     #[async_trait]
     impl ControlBackend for Fake {
         fn reload(&self) -> ReloadReport {
-            ReloadReport { ok: false, errors: vec!["bad policy".into()], ..ReloadReport::default() }
+            ReloadReport {
+                ok: false,
+                errors: vec!["bad policy".into()],
+                ..ReloadReport::default()
+            }
         }
         async fn status(&self) -> serde_json::Value {
             serde_json::json!({"mode":"ids"})
@@ -622,9 +752,16 @@ mod tests {
             probe_limits(&self.0, &limits(5000, 16), UtcTimestamp(1)).await
         }
         fn quarantine_list(&self) -> QuarantineList {
-            QuarantineList { items: vec![], used: Bytes(0), quota: Bytes(1) }
+            QuarantineList {
+                items: vec![],
+                used: Bytes(0),
+                quota: Bytes(1),
+            }
         }
-        async fn quarantine_reinspect(&self, _id: QuarantineId) -> Result<QuarantineItem, ControlError> {
+        async fn quarantine_reinspect(
+            &self,
+            _id: QuarantineId,
+        ) -> Result<QuarantineItem, ControlError> {
             Err(ControlError::NotFound("x".into()))
         }
         fn quarantine_delete(&self, _id: QuarantineId) -> Result<(), ControlError> {
@@ -641,17 +778,54 @@ mod tests {
         let r = route(&f, "POST", "/v1/limits/probe", b"").await;
         let e: EffectiveLimits = serde_json::from_slice(&r.body).unwrap();
         assert!(e.verified());
-        let r = route(&f, "POST", "/v1/scan-fixture", br#"{"kind":"random","size":100}"#).await;
-        assert_eq!(serde_json::from_slice::<ScanResult>(&r.body).unwrap().bytes, 100);
-        assert_eq!(route(&f, "POST", "/v1/scan-fixture", br#"{"kind":"random","size":0}"#).await.status, 400);
-        assert_eq!(route(&f, "POST", "/v1/scan-fixture", b"{").await.status, 400);
+        let r = route(
+            &f,
+            "POST",
+            "/v1/scan-fixture",
+            br#"{"kind":"random","size":100}"#,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_slice::<ScanResult>(&r.body).unwrap().bytes,
+            100
+        );
+        assert_eq!(
+            route(
+                &f,
+                "POST",
+                "/v1/scan-fixture",
+                br#"{"kind":"random","size":0}"#
+            )
+            .await
+            .status,
+            400
+        );
+        assert_eq!(
+            route(&f, "POST", "/v1/scan-fixture", b"{").await.status,
+            400
+        );
         assert_eq!(route(&f, "GET", "/v1/quarantine", b"").await.status, 200);
-        assert_eq!(route(&f, "POST", &format!("/v1/quarantine/{id}/reinspect"), b"").await.status, 404);
-        assert_eq!(route(&f, "POST", "/v1/quarantine/../reinspect", b"").await.status, 400);
+        assert_eq!(
+            route(&f, "POST", &format!("/v1/quarantine/{id}/reinspect"), b"")
+                .await
+                .status,
+            404
+        );
+        assert_eq!(
+            route(&f, "POST", "/v1/quarantine/../reinspect", b"")
+                .await
+                .status,
+            400
+        );
         let d = route(&f, "DELETE", &format!("/v1/quarantine/{id}"), b"").await;
         assert_eq!((d.status, d.body.len()), (204, 0));
         assert_eq!(route(&f, "PUT", "/v1/quarantine", b"").await.status, 405);
-        assert_eq!(route(&f, "GET", &format!("/v1/quarantine/{id}"), b"").await.status, 405);
+        assert_eq!(
+            route(&f, "GET", &format!("/v1/quarantine/{id}"), b"")
+                .await
+                .status,
+            405
+        );
         assert_eq!(route(&f, "GET", "/v2/x", b"").await.status, 404);
         let r = route(&f, "POST", "/v1/reload", b"").await;
         assert_eq!(r.status, 200);
@@ -660,17 +834,39 @@ mod tests {
         assert_eq!(route(&f, "GET", "/v1/reload", b"").await.status, 405);
         assert_eq!(ControlError::Conflict("x".into()).status(), 409);
         assert_eq!(ControlError::Unavailable("x".into()).status(), 503);
-        assert!(String::from_utf8(Reply::error(503, "x").to_bytes(true)).unwrap().contains("Connection: close"));
-        assert!(String::from_utf8(Reply::error(599, "x").to_bytes(false)).unwrap().starts_with("HTTP/1.1 599 Internal"));
+        assert!(
+            String::from_utf8(Reply::error(503, "x").to_bytes(true))
+                .unwrap()
+                .contains("Connection: close")
+        );
+        assert!(
+            String::from_utf8(Reply::error(599, "x").to_bytes(false))
+                .unwrap()
+                .starts_with("HTTP/1.1 599 Internal")
+        );
     }
 
     #[test]
     fn fixtures() {
-        assert!(validate_fixture(&Fixture::Random { size: MAX_FIXTURE + 1 }).is_err());
-        assert!(validate_fixture(&Fixture::NestedGzip { depth: MAX_DEPTH + 1 }).is_err());
+        assert!(
+            validate_fixture(&Fixture::Random {
+                size: MAX_FIXTURE + 1
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fixture(&Fixture::NestedGzip {
+                depth: MAX_DEPTH + 1
+            })
+            .is_err()
+        );
         assert!(validate_fixture(&Fixture::NestedGzip { depth: 2 }).is_ok());
         assert_eq!(gzip_layers(nested_gzip(3).unwrap()), 3);
-        for v in [ClamdVerdict::Found("x".into()), ClamdVerdict::LimitExceeded("y".into()), ClamdVerdict::Error("z".into())] {
+        for v in [
+            ClamdVerdict::Found("x".into()),
+            ClamdVerdict::LimitExceeded("y".into()),
+            ClamdVerdict::Error("z".into()),
+        ] {
             assert!(ScanResult::from_verdict(&v, 1).detail.is_some());
         }
     }
@@ -704,12 +900,32 @@ mod tests {
         let out = exchange(b"GET /v1/status HTTP/1.1\r\nHost: icapd\r\n\r\n\r\nGET /v1/quarantine HTTP/1.1\r\nHost: icapd\r\n\r\n").await;
         assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 2);
         let out = exchange(b"POST /v1/scan-fixture HTTP/1.1\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"kind\":\"random\",\"size\":10}GET /v1/status HTTP/1.1\r\n\r\n").await;
-        assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 1, "closed after Connection: close");
+        assert_eq!(
+            out.matches("HTTP/1.1 200 OK").count(),
+            1,
+            "closed after Connection: close"
+        );
         assert!(out.contains("\"bytes\":10"));
-        assert!(exchange(b"GARBAGE\r\n\r\n").await.starts_with("HTTP/1.1 400"));
-        assert!(exchange(b"POST /v1/x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").await.starts_with("HTTP/1.1 411"));
-        assert!(exchange(b"POST /v1/x HTTP/1.1\r\nContent-Length: x\r\n\r\n").await.starts_with("HTTP/1.1 400"));
-        assert!(exchange(b"POST /v1/x HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n").await.starts_with("HTTP/1.1 413"));
+        assert!(
+            exchange(b"GARBAGE\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+        assert!(
+            exchange(b"POST /v1/x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 411")
+        );
+        assert!(
+            exchange(b"POST /v1/x HTTP/1.1\r\nContent-Length: x\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+        assert!(
+            exchange(b"POST /v1/x HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 413")
+        );
         let mut big = b"GET /v1/status HTTP/1.1\r\nX: ".to_vec();
         big.extend(std::iter::repeat_n(b'a', MAX_HEAD + 10));
         big.extend_from_slice(b"\r\n\r\n");
@@ -726,7 +942,9 @@ mod tests {
         let l = bind_control_socket(&p).unwrap();
         tokio::spawn(serve_control(l, Arc::new(Fake(scanner(5000, 16)))));
         let mut s = tokio::net::UnixStream::connect(&p).await.unwrap();
-        s.write_all(b"GET /v1/status HTTP/1.0\r\n\r\n").await.unwrap();
+        s.write_all(b"GET /v1/status HTTP/1.0\r\n\r\n")
+            .await
+            .unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         assert!(out.ends_with("{\"mode\":\"ids\"}"));

@@ -15,7 +15,9 @@ use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
-use vopnsense_privileged::commands::{IP, NETWORKCTL, NFT, SYSCTL, SYSTEMCTL, SYSTEMD_RUN, UDEVADM};
+use vopnsense_privileged::commands::{
+    IP, NETWORKCTL, NFT, SYSCTL, SYSTEMCTL, SYSTEMD_RUN, UDEVADM,
+};
 use vopnsense_privileged::{CommandOutput, CommandSpec, ExecError, Executor};
 
 /// WAN address handed out by the modelled upstream DHCP server.
@@ -72,7 +74,9 @@ fn ok(s: impl Into<String>) -> CommandOutput {
 
 /// A stable locally administered MAC for a virtual device.
 fn derived_mac(dev: &str) -> String {
-    let h = dev.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let h = dev
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
     let b = h.to_be_bytes();
     format!("02:00:{:02x}:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2], b[3])
 }
@@ -126,12 +130,18 @@ impl HostModel {
 
     /// True when the nftables table `family name` is loaded.
     pub fn table_loaded(&self, family: &str, name: &str) -> bool {
-        lock(&self.st).tables.contains(&(family.to_owned(), name.to_owned()))
+        lock(&self.st)
+            .tables
+            .contains(&(family.to_owned(), name.to_owned()))
     }
 
     /// Loaded nftables tables (`family name`).
     pub fn tables(&self) -> Vec<String> {
-        lock(&self.st).tables.iter().map(|(f, n)| format!("{f} {n}")).collect()
+        lock(&self.st)
+            .tables
+            .iter()
+            .map(|(f, n)| format!("{f} {n}"))
+            .collect()
     }
 
     /// True when the transient unit `unit` (without `.service`) runs.
@@ -157,7 +167,9 @@ impl HostModel {
     fn fault(&self, argv: &[String]) -> Option<CommandOutput> {
         let mut faults = lock(&self.faults);
         let f = faults.iter_mut().find(|f| {
-            f.remaining != Some(0) && argv.len() >= f.prefix.len() && argv[..f.prefix.len()] == f.prefix[..]
+            f.remaining != Some(0)
+                && argv.len() >= f.prefix.len()
+                && argv[..f.prefix.len()] == f.prefix[..]
         })?;
         if let Some(n) = f.remaining.as_mut() {
             *n -= 1;
@@ -184,7 +196,9 @@ impl HostModel {
                 }
             }
             ["delete", "table", family, name] => {
-                lock(&self.st).tables.remove(&((*family).to_owned(), (*name).to_owned()));
+                lock(&self.st)
+                    .tables
+                    .remove(&((*family).to_owned(), (*name).to_owned()));
                 ok("")
             }
             _ => ok(""),
@@ -199,10 +213,16 @@ impl HostModel {
             let words: Vec<&str> = line.split_whitespace().collect();
             match words.as_slice() {
                 ["delete", "table", family, name, ..] | ["destroy", "table", family, name, ..] => {
-                    st.tables.remove(&((*family).to_owned(), name.trim_end_matches(';').to_owned()));
+                    st.tables
+                        .remove(&((*family).to_owned(), name.trim_end_matches(';').to_owned()));
                 }
-                ["table", family, name, ..] | ["add", "table", family, name, ..] | ["create", "table", family, name, ..] => {
-                    st.tables.insert(((*family).to_owned(), name.trim_end_matches(['{', ';']).to_owned()));
+                ["table", family, name, ..]
+                | ["add", "table", family, name, ..]
+                | ["create", "table", family, name, ..] => {
+                    st.tables.insert((
+                        (*family).to_owned(),
+                        name.trim_end_matches(['{', ';']).to_owned(),
+                    ));
                 }
                 _ => {}
             }
@@ -239,7 +259,11 @@ impl HostModel {
             ));
         }
         if dev.starts_with("br-") || dev.starts_with("vnet") || dev.starts_with("vop") {
-            let mac = st.macs.get(dev).cloned().unwrap_or_else(|| derived_mac(dev));
+            let mac = st
+                .macs
+                .get(dev)
+                .cloned()
+                .unwrap_or_else(|| derived_mac(dev));
             return Some(format!(r#"[{{"ifname":"{dev}","address":"{mac}"}}]"#));
         }
         None
@@ -251,10 +275,15 @@ impl HostModel {
             .iter()
             .filter_map(|cidr| {
                 let (a, p) = cidr.split_once('/')?;
-                Some(format!(r#"{{"local":"{a}","prefixlen":{p},"scope":"global"}}"#))
+                Some(format!(
+                    r#"{{"local":"{a}","prefixlen":{p},"scope":"global"}}"#
+                ))
             })
             .collect();
-        format!(r#"[{{"ifname":"{dev}","addr_info":[{}]}}]"#, items.join(","))
+        format!(
+            r#"[{{"ifname":"{dev}","addr_info":[{}]}}]"#,
+            items.join(",")
+        )
     }
 
     fn ip(&self, args: &[String]) -> CommandOutput {
@@ -268,7 +297,9 @@ impl HostModel {
             ["-j", fam, "route", "show", "default"] => {
                 let wan_up = !self.addresses("br-wan").is_empty();
                 if wan_up && *fam == "-4" {
-                    ok(format!(r#"[{{"dst":"default","gateway":"{WAN_GATEWAY}","dev":"br-wan"}}]"#))
+                    ok(format!(
+                        r#"[{{"dst":"default","gateway":"{WAN_GATEWAY}","dev":"br-wan"}}]"#
+                    ))
                 } else {
                     ok("[]")
                 }
@@ -288,7 +319,9 @@ impl HostModel {
                 ok("")
             }
             ["link", "set", "dev", dev, "address", mac] => {
-                lock(&self.st).macs.insert((*dev).to_owned(), (*mac).to_owned());
+                lock(&self.st)
+                    .macs
+                    .insert((*dev).to_owned(), (*mac).to_owned());
                 ok("")
             }
             ["-j", ..] => ok("[]"),
@@ -297,7 +330,10 @@ impl HostModel {
     }
 
     fn udevadm(&self, args: &[String]) -> CommandOutput {
-        let dev = args.last().and_then(|p| p.strip_prefix("/sys/class/net/")).unwrap_or_default();
+        let dev = args
+            .last()
+            .and_then(|p| p.strip_prefix("/sys/class/net/"))
+            .unwrap_or_default();
         let st = lock(&self.st);
         match st.nics.iter().find(|n| n.name == dev) {
             Some(n) => ok(format!("ID_PATH=pci-{}\nINTERFACE={dev}\n", n.pci)),
@@ -316,8 +352,20 @@ impl HostModel {
     }
 
     fn systemctl(&self, args: &[String]) -> CommandOutput {
-        let verbs = ["is-active", "stop", "start", "restart", "reset-failed", "enable", "disable"];
-        let verb = args.iter().find(|a| verbs.contains(&a.as_str())).cloned().unwrap_or_default();
+        let verbs = [
+            "is-active",
+            "stop",
+            "start",
+            "restart",
+            "reset-failed",
+            "enable",
+            "disable",
+        ];
+        let verb = args
+            .iter()
+            .find(|a| verbs.contains(&a.as_str()))
+            .cloned()
+            .unwrap_or_default();
         let units: Vec<String> = args
             .iter()
             .filter(|a| !a.starts_with('-') && !verbs.contains(&a.as_str()))
@@ -329,7 +377,11 @@ impl HostModel {
                 if units.iter().all(|u| st.units.contains(u)) && !units.is_empty() {
                     ok("active\n")
                 } else {
-                    CommandOutput { status: 3, stdout: b"inactive\n".to_vec(), stderr: Vec::new() }
+                    CommandOutput {
+                        status: 3,
+                        stdout: b"inactive\n".to_vec(),
+                        stderr: Vec::new(),
+                    }
                 }
             }
             "stop" => {
@@ -346,7 +398,9 @@ impl HostModel {
     }
 
     fn networkctl(&self, args: &[String]) -> CommandOutput {
-        if args.first().map(String::as_str) == Some("reconfigure") && args.iter().any(|a| a == "br-wan") {
+        if args.first().map(String::as_str) == Some("reconfigure")
+            && args.iter().any(|a| a == "br-wan")
+        {
             lock(&self.st).wan_dhcp = true;
         }
         ok("")
@@ -391,14 +445,34 @@ mod tests {
     async fn nft_tables_follow_scripts() {
         let dir = tempfile::tempdir().expect("tmp");
         let f = dir.path().join("r.nft");
-        std::fs::write(&f, "table bridge vopnsense_boot_guard {\n chain c {\n }\n}\n").expect("w");
+        std::fs::write(
+            &f,
+            "table bridge vopnsense_boot_guard {\n chain c {\n }\n}\n",
+        )
+        .expect("w");
         let m = HostModel::new();
         let path = f.to_string_lossy().into_owned();
         assert!(run(&m, NFT, &["-c", "-f", &path]).await.success());
-        assert!(!run(&m, NFT, &["list", "table", "bridge", "vopnsense_boot_guard"]).await.success());
+        assert!(
+            !run(
+                &m,
+                NFT,
+                &["list", "table", "bridge", "vopnsense_boot_guard"]
+            )
+            .await
+            .success()
+        );
         assert!(run(&m, NFT, &["-f", &path]).await.success());
         assert!(m.table_loaded("bridge", "vopnsense_boot_guard"));
-        assert!(run(&m, NFT, &["list", "table", "bridge", "vopnsense_boot_guard"]).await.success());
+        assert!(
+            run(
+                &m,
+                NFT,
+                &["list", "table", "bridge", "vopnsense_boot_guard"]
+            )
+            .await
+            .success()
+        );
         std::fs::write(&f, "delete table bridge vopnsense_boot_guard\n").expect("w");
         assert!(run(&m, NFT, &["-f", &path]).await.success());
         assert!(m.tables().is_empty());
@@ -414,54 +488,195 @@ mod tests {
     #[tokio::test]
     async fn links_addresses_units_and_faults() {
         let m = HostModel::new();
-        let l = run(&m, IP, &["-j", "link", "show", "dev", "enp1s0"]).await.stdout_text();
-        assert!(l.contains("\"master\":\"br-wan\"") && l.contains("00:11:22:33:44:01"), "{l}");
-        assert!(run(&m, IP, &["-j", "link", "show", "dev", "br-lan.20"]).await.success());
-        let br = run(&m, IP, &["-j", "link", "show", "dev", "br-wan"]).await.stdout_text();
+        let l = run(&m, IP, &["-j", "link", "show", "dev", "enp1s0"])
+            .await
+            .stdout_text();
+        assert!(
+            l.contains("\"master\":\"br-wan\"") && l.contains("00:11:22:33:44:01"),
+            "{l}"
+        );
+        assert!(
+            run(&m, IP, &["-j", "link", "show", "dev", "br-lan.20"])
+                .await
+                .success()
+        );
+        let br = run(&m, IP, &["-j", "link", "show", "dev", "br-wan"])
+            .await
+            .stdout_text();
         assert!(br.contains("\"address\":\"02:00:"), "{br}");
-        run(&m, IP, &["link", "set", "dev", "br-wan", "address", "00:11:22:33:44:99"]).await;
-        assert!(run(&m, IP, &["-j", "link", "show", "dev", "br-wan"]).await.stdout_text().contains("00:11:22:33:44:99"));
-        assert!(!run(&m, IP, &["-j", "link", "show", "dev", "eth9"]).await.success());
-        assert!(run(&m, UDEVADM, &["info", "--query=property", "/sys/class/net/enp2s0"])
+        run(
+            &m,
+            IP,
+            &[
+                "link",
+                "set",
+                "dev",
+                "br-wan",
+                "address",
+                "00:11:22:33:44:99",
+            ],
+        )
+        .await;
+        assert!(
+            run(&m, IP, &["-j", "link", "show", "dev", "br-wan"])
+                .await
+                .stdout_text()
+                .contains("00:11:22:33:44:99")
+        );
+        assert!(
+            !run(&m, IP, &["-j", "link", "show", "dev", "eth9"])
+                .await
+                .success()
+        );
+        assert!(
+            run(
+                &m,
+                UDEVADM,
+                &["info", "--query=property", "/sys/class/net/enp2s0"]
+            )
             .await
             .stdout_text()
-            .contains("pci-0000:02:00.0"));
-        assert!(!run(&m, UDEVADM, &["info", "--query=property", "/sys/class/net/x"]).await.success());
-        run(&m, IP, &["addr", "replace", "192.168.1.1/24", "dev", "br-lan", "nodad"]).await;
-        run(&m, IP, &["addr", "replace", "192.168.1.1/24", "dev", "br-lan"]).await;
+            .contains("pci-0000:02:00.0")
+        );
+        assert!(
+            !run(
+                &m,
+                UDEVADM,
+                &["info", "--query=property", "/sys/class/net/x"]
+            )
+            .await
+            .success()
+        );
+        run(
+            &m,
+            IP,
+            &[
+                "addr",
+                "replace",
+                "192.168.1.1/24",
+                "dev",
+                "br-lan",
+                "nodad",
+            ],
+        )
+        .await;
+        run(
+            &m,
+            IP,
+            &["addr", "replace", "192.168.1.1/24", "dev", "br-lan"],
+        )
+        .await;
         assert_eq!(m.addresses("br-lan"), vec!["192.168.1.1/24"]);
-        assert!(run(&m, IP, &["-j", "addr", "show", "dev", "br-lan"]).await.stdout_text().contains("\"prefixlen\":24"));
+        assert!(
+            run(&m, IP, &["-j", "addr", "show", "dev", "br-lan"])
+                .await
+                .stdout_text()
+                .contains("\"prefixlen\":24")
+        );
         run(&m, IP, &["addr", "del", "192.168.1.1/24", "dev", "br-lan"]).await;
         assert!(m.addresses("br-lan").is_empty());
-        assert_eq!(run(&m, IP, &["-j", "-4", "route", "show", "default"]).await.stdout_text(), "[]");
-        run(&m, SYSTEMD_RUN, &["--unit=vopnsense-fallback-dnsmasq", "--", "/usr/sbin/dnsmasq"]).await;
+        assert_eq!(
+            run(&m, IP, &["-j", "-4", "route", "show", "default"])
+                .await
+                .stdout_text(),
+            "[]"
+        );
+        run(
+            &m,
+            SYSTEMD_RUN,
+            &[
+                "--unit=vopnsense-fallback-dnsmasq",
+                "--",
+                "/usr/sbin/dnsmasq",
+            ],
+        )
+        .await;
         run(&m, NETWORKCTL, &["reconfigure", "br-wan"]).await;
         assert!(m.unit_running("vopnsense-fallback-dnsmasq.service"));
         assert_eq!(m.addresses("br-wan"), vec![WAN_DHCP_ADDR]);
-        assert!(run(&m, IP, &["-j", "-4", "route", "show", "default"]).await.stdout_text().contains(WAN_GATEWAY));
-        assert_eq!(run(&m, IP, &["-j", "-6", "route", "show", "default"]).await.stdout_text(), "[]");
-        let active = run(&m, SYSTEMCTL, &["--no-ask-password", "is-active", "--", "vopnsense-fallback-dnsmasq.service"]).await;
+        assert!(
+            run(&m, IP, &["-j", "-4", "route", "show", "default"])
+                .await
+                .stdout_text()
+                .contains(WAN_GATEWAY)
+        );
+        assert_eq!(
+            run(&m, IP, &["-j", "-6", "route", "show", "default"])
+                .await
+                .stdout_text(),
+            "[]"
+        );
+        let active = run(
+            &m,
+            SYSTEMCTL,
+            &[
+                "--no-ask-password",
+                "is-active",
+                "--",
+                "vopnsense-fallback-dnsmasq.service",
+            ],
+        )
+        .await;
         assert_eq!(active.stdout_text(), "active\n");
-        run(&m, SYSTEMCTL, &["--no-ask-password", "stop", "--", "vopnsense-fallback-dnsmasq.service"]).await;
+        run(
+            &m,
+            SYSTEMCTL,
+            &[
+                "--no-ask-password",
+                "stop",
+                "--",
+                "vopnsense-fallback-dnsmasq.service",
+            ],
+        )
+        .await;
         assert!(!m.unit_running("vopnsense-fallback-dnsmasq"));
         assert!(m.addresses("br-wan").is_empty());
-        let inactive = run(&m, SYSTEMCTL, &["--no-ask-password", "is-active", "--", "x.service"]).await;
+        let inactive = run(
+            &m,
+            SYSTEMCTL,
+            &["--no-ask-password", "is-active", "--", "x.service"],
+        )
+        .await;
         assert_eq!(inactive.status, 3);
         run(&m, SYSTEMD_RUN, &["--unit=apt", "--wait", "--", "apt-get"]).await;
         assert!(!m.unit_running("apt"));
         assert!(run(&m, SYSTEMCTL, &["restart", "--", "x"]).await.success());
         run(&m, SYSCTL, &["-w", "net/ipv4/ip_forward=1"]).await;
         assert_eq!(m.sysctl("net/ipv4/ip_forward").as_deref(), Some("1"));
-        assert_eq!(run(&m, SYSCTL, &["-e", "-n", "net/ipv4/ip_forward"]).await.stdout_text(), "1\n");
-        assert_eq!(run(&m, SYSCTL, &["-e", "-n", "net/x"]).await.stdout_text(), "0\n");
+        assert_eq!(
+            run(&m, SYSCTL, &["-e", "-n", "net/ipv4/ip_forward"])
+                .await
+                .stdout_text(),
+            "1\n"
+        );
+        assert_eq!(
+            run(&m, SYSCTL, &["-e", "-n", "net/x"]).await.stdout_text(),
+            "0\n"
+        );
         assert!(!run(&m, SYSCTL, &["-w", "novalue"]).await.success());
         assert!(run(&m, SYSCTL, &["-a"]).await.success());
-        assert_eq!(run(&m, IP, &["-j", "route", "show", "table", "all"]).await.stdout_text(), "[]");
-        assert!(run(&m, IP, &["link", "set", "dev", "br-wan", "up"]).await.success());
+        assert_eq!(
+            run(&m, IP, &["-j", "route", "show", "table", "all"])
+                .await
+                .stdout_text(),
+            "[]"
+        );
+        assert!(
+            run(&m, IP, &["link", "set", "dev", "br-wan", "up"])
+                .await
+                .success()
+        );
         assert!(run(&m, "/usr/bin/true", &[]).await.success());
-        m.fail(&[NETWORKCTL, "reload"], CommandOutput::fail(1, "networkd down"), Some(1));
+        m.fail(
+            &[NETWORKCTL, "reload"],
+            CommandOutput::fail(1, "networkd down"),
+            Some(1),
+        );
         assert!(!run(&m, NETWORKCTL, &["reload"]).await.success());
-        assert!(run(&m, NETWORKCTL, &["reload"]).await.success(), "fault used up");
+        assert!(
+            run(&m, NETWORKCTL, &["reload"]).await.success(),
+            "fault used up"
+        );
         m.fail(&[NETWORKCTL], CommandOutput::fail(1, "x"), None);
         assert!(!run(&m, NETWORKCTL, &["reload"]).await.success());
         m.clear_faults();

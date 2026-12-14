@@ -70,7 +70,9 @@ pub fn parse_systemctl_show(text: &str) -> Vec<UnitState> {
             flush(&mut cur, &mut has, &mut out);
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         has = true;
         let v = v.trim().to_owned();
         match k.trim() {
@@ -109,16 +111,32 @@ pub struct ServiceReadiness {
 /// Evaluates unit states.
 pub fn evaluate_services(units: &[UnitState]) -> ServiceReadiness {
     let get = |id: &str| units.iter().find(|u| u.id == id);
-    let libvirt_ids = ["libvirtd.service", "libvirtd.socket", "virtqemud.service", "virtqemud.socket"];
-    let libvirt_active = libvirt_ids.iter().filter_map(|i| get(i)).any(UnitState::active);
-    let libvirt_installed = libvirt_ids.iter().filter_map(|i| get(i)).any(UnitState::installed);
+    let libvirt_ids = [
+        "libvirtd.service",
+        "libvirtd.socket",
+        "virtqemud.service",
+        "virtqemud.socket",
+    ];
+    let libvirt_active = libvirt_ids
+        .iter()
+        .filter_map(|i| get(i))
+        .any(UnitState::active);
+    let libvirt_installed = libvirt_ids
+        .iter()
+        .filter_map(|i| get(i))
+        .any(UnitState::installed);
     let modular = get("virtqemud.socket").is_some_and(UnitState::installed)
         && !get("libvirtd.service").is_some_and(UnitState::installed);
     let networkd = get("systemd-networkd.service");
     ServiceReadiness {
         libvirt_active,
         libvirt_installed,
-        libvirt_unit: if modular { "virtqemud.socket" } else { "libvirtd.service" }.to_owned(),
+        libvirt_unit: if modular {
+            "virtqemud.socket"
+        } else {
+            "libvirtd.service"
+        }
+        .to_owned(),
         networkd_active: networkd.is_some_and(UnitState::active),
         networkd_masked: networkd.is_some_and(UnitState::masked),
         network_manager_active: get("NetworkManager.service").is_some_and(UnitState::active),
@@ -154,8 +172,17 @@ mod tests {
         let none = evaluate_services(&[]);
         assert!(!none.libvirt_active && !none.libvirt_installed && !none.networkd_masked);
         let modular = evaluate_services(&[
-            UnitState { id: "virtqemud.socket".into(), load_state: "loaded".into(), active_state: "inactive".into(), ..Default::default() },
-            UnitState { id: "libvirtd.service".into(), load_state: "not-found".into(), ..Default::default() },
+            UnitState {
+                id: "virtqemud.socket".into(),
+                load_state: "loaded".into(),
+                active_state: "inactive".into(),
+                ..Default::default()
+            },
+            UnitState {
+                id: "libvirtd.service".into(),
+                load_state: "not-found".into(),
+                ..Default::default()
+            },
         ]);
         assert!(!modular.libvirt_active && modular.libvirt_installed);
         assert_eq!(modular.libvirt_unit, "virtqemud.socket");

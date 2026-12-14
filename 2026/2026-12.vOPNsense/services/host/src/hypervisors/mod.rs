@@ -52,10 +52,13 @@ use vop_contracts::privileged::{ForeignVmKind, PrivOp};
 
 use crate::source::{CommandError, CommandRunner, CommandSpec, FileSource, tools};
 use crate::storage::parse_mountinfo;
-use parsers::{parse_loginctl_users, parse_lxd_list, parse_multipass_list, parse_vbox_runningvms, parse_virsh_list, parse_vmrun_list};
+use parsers::{
+    parse_loginctl_users, parse_lxd_list, parse_multipass_list, parse_vbox_runningvms,
+    parse_virsh_list, parse_vmrun_list,
+};
 use procscan::{
-    ProcInfo, ProcStatus, VmProcess, VmmOwner, classify, parse_group, parse_passwd, pid_namespace_visibility, proc_visibility,
-    read_processes, self_status,
+    ProcInfo, ProcStatus, VmProcess, VmmOwner, classify, parse_group, parse_passwd,
+    pid_namespace_visibility, proc_visibility, read_processes, self_status,
 };
 
 /// libvirt system URI.
@@ -171,34 +174,75 @@ impl ForeignVmEntry {
     /// [`PrivOp::validate`].
     pub fn shutdown_op(&self) -> Option<PrivOp> {
         let (kind, uri, owner, project) = match self.kind {
-            HypervisorKind::LibvirtSystem => (ForeignVmKind::Libvirt, Some(LIBVIRT_SYSTEM_URI), None, None),
-            HypervisorKind::LibvirtSession => (ForeignVmKind::Libvirt, Some(LIBVIRT_SESSION_URI), self.owner.clone(), None),
-            HypervisorKind::VirtualBox => (ForeignVmKind::Virtualbox, None, self.owner.clone(), None),
+            HypervisorKind::LibvirtSystem => {
+                (ForeignVmKind::Libvirt, Some(LIBVIRT_SYSTEM_URI), None, None)
+            }
+            HypervisorKind::LibvirtSession => (
+                ForeignVmKind::Libvirt,
+                Some(LIBVIRT_SESSION_URI),
+                self.owner.clone(),
+                None,
+            ),
+            HypervisorKind::VirtualBox => {
+                (ForeignVmKind::Virtualbox, None, self.owner.clone(), None)
+            }
             HypervisorKind::Vmware => (ForeignVmKind::Vmware, None, self.owner.clone(), None),
             HypervisorKind::Lxd | HypervisorKind::Incus => {
                 if self.source != EvidenceSource::Cli {
                     return None;
                 }
-                let kind = if self.kind == HypervisorKind::Lxd { ForeignVmKind::Lxd } else { ForeignVmKind::Incus };
-                (kind, None, None, Some(self.project.clone().unwrap_or_else(|| "default".to_owned())))
+                let kind = if self.kind == HypervisorKind::Lxd {
+                    ForeignVmKind::Lxd
+                } else {
+                    ForeignVmKind::Incus
+                };
+                (
+                    kind,
+                    None,
+                    None,
+                    Some(self.project.clone().unwrap_or_else(|| "default".to_owned())),
+                )
             }
             HypervisorKind::Multipass => (ForeignVmKind::Multipass, None, None, None),
             HypervisorKind::RawProcess => return None,
         };
-        let op = PrivOp::ShutdownForeignVm { kind, id: self.id.clone(), uri: uri.map(str::to_owned), owner, project };
+        let op = PrivOp::ShutdownForeignVm {
+            kind,
+            id: self.id.clone(),
+            uri: uri.map(str::to_owned),
+            owner,
+            project,
+        };
         op.validate().is_ok().then_some(op)
     }
 
     /// Operator instruction for a VM without a supported shutdown op.
     pub fn manual_shutdown_hint(&self) -> String {
-        let pid = self.pid.map(|p| format!(" (VMM process {p})")).unwrap_or_default();
+        let pid = self
+            .pid
+            .map(|p| format!(" (VMM process {p})"))
+            .unwrap_or_default();
         match (self.kind, &self.project) {
             (HypervisorKind::Lxd | HypervisorKind::Incus, Some(p)) => {
-                let cli = if self.kind == HypervisorKind::Lxd { "lxc" } else { "incus" };
-                format!("shut it down manually: {cli} stop --project {p} {}", self.id)
+                let cli = if self.kind == HypervisorKind::Lxd {
+                    "lxc"
+                } else {
+                    "incus"
+                };
+                format!(
+                    "shut it down manually: {cli} stop --project {p} {}",
+                    self.id
+                )
             }
-            (HypervisorKind::RawProcess, _) => format!("shut down the guest operating system of {}{pid} manually", self.name),
-            _ => format!("shut down {} manually with {}{pid}", self.name, self.kind.label()),
+            (HypervisorKind::RawProcess, _) => format!(
+                "shut down the guest operating system of {}{pid} manually",
+                self.name
+            ),
+            _ => format!(
+                "shut down {} manually with {}{pid}",
+                self.name,
+                self.kind.label()
+            ),
         }
     }
 }
@@ -277,7 +321,13 @@ impl ExclusivityReport {
         }
         let verified = !inaccessible && conflicts.is_empty();
         let verified_by_scan_only = verified && detectors.iter().any(|d| d.scan_only);
-        Self { verified, verified_by_scan_only, detectors, conflicts, limitations }
+        Self {
+            verified,
+            verified_by_scan_only,
+            detectors,
+            conflicts,
+            limitations,
+        }
     }
 
     /// Exclusivity is verified through management interfaces and a
@@ -289,13 +339,19 @@ impl ExclusivityReport {
 
     /// Detectors that could not verify their environment.
     pub fn inaccessible(&self) -> Vec<&DetectorReport> {
-        self.detectors.iter().filter(|d| matches!(d.status, DetectionStatus::Inaccessible { .. })).collect()
+        self.detectors
+            .iter()
+            .filter(|d| matches!(d.status, DetectionStatus::Inaccessible { .. }))
+            .collect()
     }
 
     /// One graceful-shutdown op per conflicting VM (`None` when the VM must
     /// be shut down by the operator).
     pub fn shutdown_plan(&self) -> Vec<(ForeignVmEntry, Option<PrivOp>)> {
-        self.conflicts.iter().map(|v| (v.clone(), v.shutdown_op())).collect()
+        self.conflicts
+            .iter()
+            .map(|v| (v.clone(), v.shutdown_op()))
+            .collect()
     }
 
     /// API view (`GET /vm/foreign`).
@@ -327,7 +383,10 @@ pub struct OwnVm {
 impl OwnVm {
     /// The default domain name with an optional UUID.
     pub fn new(uuid: Option<String>) -> Self {
-        Self { name: "vOPNsense".into(), uuid }
+        Self {
+            name: "vOPNsense".into(),
+            uuid,
+        }
     }
 
     fn matches_process(&self, p: &VmProcess) -> bool {
@@ -369,7 +428,11 @@ struct Scan {
 }
 
 impl Scan {
-    fn entries(&self, pred: impl Fn(&VmProcess) -> bool, kind: HypervisorKind) -> Vec<ForeignVmEntry> {
+    fn entries(
+        &self,
+        pred: impl Fn(&VmProcess) -> bool,
+        kind: HypervisorKind,
+    ) -> Vec<ForeignVmEntry> {
         self.vms
             .iter()
             .filter(|p| pred(p))
@@ -388,7 +451,9 @@ impl Scan {
 
     /// A process named `comm` (optionally of `uid`) is visible.
     fn has_process(&self, comm: &str, uid: Option<u32>) -> bool {
-        self.procs.iter().any(|p| p.comm == comm && uid.is_none_or(|u| p.uid == u))
+        self.procs
+            .iter()
+            .any(|p| p.comm == comm && uid.is_none_or(|u| p.uid == u))
     }
 }
 
@@ -402,7 +467,14 @@ enum Coverage {
     ControllerUser,
 }
 
-fn decide(kind: HypervisorKind, scope: String, cli: Cli, coverage: Coverage, scanned: Vec<ForeignVmEntry>, scan: &Scan) -> DetectorReport {
+fn decide(
+    kind: HypervisorKind,
+    scope: String,
+    cli: Cli,
+    coverage: Coverage,
+    scanned: Vec<ForeignVmEntry>,
+    scan: &Scan,
+) -> DetectorReport {
     let mut methods = Vec::new();
     let mut notes = Vec::new();
     let mut vms = Vec::new();
@@ -440,34 +512,56 @@ fn decide(kind: HypervisorKind, scope: String, cli: Cli, coverage: Coverage, sca
             k
         })
         .collect();
-    vms.extend(scanned.into_iter().filter(|v| !known.contains(&v.name) && !known.contains(&v.id)));
+    vms.extend(
+        scanned
+            .into_iter()
+            .filter(|v| !known.contains(&v.name) && !known.contains(&v.id)),
+    );
     let mut scan_only = false;
     let status = if !vms.is_empty() {
         DetectionStatus::Detected { vms }
     } else {
         match (&cli, &scan.blocked, coverage) {
             (Cli::NotInstalled, _, _) => DetectionStatus::NotPresent,
-            (Cli::Listed(_) | Cli::DaemonNotRunning(_), None, _) | (Cli::Listed(_) | Cli::DaemonNotRunning(_), Some(_), Coverage::Full) => {
+            (Cli::Listed(_) | Cli::DaemonNotRunning(_), None, _)
+            | (Cli::Listed(_) | Cli::DaemonNotRunning(_), Some(_), Coverage::Full) => {
                 DetectionStatus::NotPresent
             }
-            (Cli::Listed(_) | Cli::DaemonNotRunning(_), Some(b), Coverage::ControllerUser) => DetectionStatus::Inaccessible {
-                reason: format!("only the controller user's VMs could be listed; other users' VMs cannot be seen: {b}"),
-            },
+            (Cli::Listed(_) | Cli::DaemonNotRunning(_), Some(b), Coverage::ControllerUser) => {
+                DetectionStatus::Inaccessible {
+                    reason: format!(
+                        "only the controller user's VMs could be listed; other users' VMs cannot be seen: {b}"
+                    ),
+                }
+            }
             (Cli::Failed(e), None, _) => DetectionStatus::Inaccessible {
-                reason: format!("{e} (the process scan found no VM, but the management interface could not confirm it)"),
+                reason: format!(
+                    "{e} (the process scan found no VM, but the management interface could not confirm it)"
+                ),
             },
-            (Cli::Failed(e), Some(b), _) => DetectionStatus::Inaccessible { reason: format!("{e}; {b}") },
+            (Cli::Failed(e), Some(b), _) => DetectionStatus::Inaccessible {
+                reason: format!("{e}; {b}"),
+            },
             (Cli::ScanOnly(_), None, _) => {
                 scan_only = true;
                 notes.push("verified by the process scan only".to_owned());
                 DetectionStatus::NotPresent
             }
-            (Cli::ScanOnly(why), Some(b), _) => DetectionStatus::Inaccessible { reason: format!("{why}; {b}") },
+            (Cli::ScanOnly(why), Some(b), _) => DetectionStatus::Inaccessible {
+                reason: format!("{why}; {b}"),
+            },
             (Cli::None, None, _) => DetectionStatus::NotPresent,
             (Cli::None, Some(b), _) => DetectionStatus::Inaccessible { reason: b.clone() },
         }
     };
-    DetectorReport { kind, scope, status, methods, scan_only, notes }
+    DetectorReport {
+        kind,
+        scope,
+        status,
+        methods,
+        scan_only,
+        notes,
+    }
 }
 
 async fn run_cli(
@@ -510,7 +604,11 @@ fn virsh_state(state: &str) -> VmRunState {
     }
 }
 
-fn virsh_entries(kind: HypervisorKind, owner: Option<String>, own: Option<&OwnVm>) -> impl FnOnce(Vec<parsers::VirshDomain>) -> Vec<ForeignVmEntry> {
+fn virsh_entries(
+    kind: HypervisorKind,
+    owner: Option<String>,
+    own: Option<&OwnVm>,
+) -> impl FnOnce(Vec<parsers::VirshDomain>) -> Vec<ForeignVmEntry> {
     let own_name = own.map(|o| o.name.clone());
     move |doms| {
         doms.into_iter()
@@ -536,12 +634,27 @@ struct DaemonAccess {
     daemon_comm: &'static str,
 }
 
-const LXD_ACCESS: DaemonAccess = DaemonAccess { socket: "/var/snap/lxd/common/lxd/unix.socket", group: "lxd", daemon_comm: "lxd" };
-const INCUS_ACCESS: DaemonAccess = DaemonAccess { socket: "/var/lib/incus/unix.socket", group: "incus-admin", daemon_comm: "incusd" };
+const LXD_ACCESS: DaemonAccess = DaemonAccess {
+    socket: "/var/snap/lxd/common/lxd/unix.socket",
+    group: "lxd",
+    daemon_comm: "lxd",
+};
+const INCUS_ACCESS: DaemonAccess = DaemonAccess {
+    socket: "/var/lib/incus/unix.socket",
+    group: "incus-admin",
+    daemon_comm: "incusd",
+};
 
 /// Decides whether `lxc`/`incus list` may run without side effects.
 /// `Ok(())` to run; `Err(cli)` with the outcome otherwise.
-fn daemon_cli_gate(files: &dyn FileSource, program: &str, access: &DaemonAccess, me: Option<&ProcStatus>, groups: &BTreeMap<String, u32>, scan: &Scan) -> Result<(), Cli> {
+fn daemon_cli_gate(
+    files: &dyn FileSource,
+    program: &str,
+    access: &DaemonAccess,
+    me: Option<&ProcStatus>,
+    groups: &BTreeMap<String, u32>,
+    scan: &Scan,
+) -> Result<(), Cli> {
     if !files.exists(program) {
         return Err(Cli::NotInstalled);
     }
@@ -557,7 +670,10 @@ fn daemon_cli_gate(files: &dyn FileSource, program: &str, access: &DaemonAccess,
         )));
     }
     let member = me.is_some_and(|m| {
-        m.uid == 0 || groups.get(access.group).is_some_and(|g| m.gid == *g || m.groups.contains(g))
+        m.uid == 0
+            || groups
+                .get(access.group)
+                .is_some_and(|g| m.gid == *g || m.groups.contains(g))
     });
     if !files.exists(access.socket) || !member {
         return Err(Cli::ScanOnly(format!(
@@ -572,10 +688,20 @@ fn daemon_cli_gate(files: &dyn FileSource, program: &str, access: &DaemonAccess,
 /// the host: only read-only CLI listings that cannot start daemons or
 /// create per-user state, and `/proc` reads are used; the LXD installer
 /// stub `/usr/sbin/lxc` is never executed.
-pub async fn detect_foreign_vms(files: &dyn FileSource, cmds: &dyn CommandRunner, own: &OwnVm) -> ExclusivityReport {
+pub async fn detect_foreign_vms(
+    files: &dyn FileSource,
+    cmds: &dyn CommandRunner,
+    own: &OwnVm,
+) -> ExclusivityReport {
     // ---- process scan
-    let users = files.read_to_string("/etc/passwd").map(|t| parse_passwd(&t)).unwrap_or_default();
-    let groups = files.read_to_string("/etc/group").map(|t| parse_group(&t)).unwrap_or_default();
+    let users = files
+        .read_to_string("/etc/passwd")
+        .map(|t| parse_passwd(&t))
+        .unwrap_or_default();
+    let groups = files
+        .read_to_string("/etc/group")
+        .map(|t| parse_group(&t))
+        .unwrap_or_default();
     let mut blocked: Vec<String> = Vec::new();
     match files.read_to_string("/proc/self/mountinfo") {
         Ok(t) => match parse_mountinfo(&t) {
@@ -591,10 +717,17 @@ pub async fn detect_foreign_vms(files: &dyn FileSource, cmds: &dyn CommandRunner
                 blocked.push(format!(
                     "{} process entr{} could not be read (first: {first})",
                     listing.read_errors.len(),
-                    if listing.read_errors.len() == 1 { "y" } else { "ies" }
+                    if listing.read_errors.len() == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    }
                 ));
             }
-            let vms = classify(&listing.procs).into_iter().filter(|p| !own.matches_process(p)).collect();
+            let vms = classify(&listing.procs)
+                .into_iter()
+                .filter(|p| !own.matches_process(p))
+                .collect();
             (listing.procs, vms)
         }
         Err(e) => {
@@ -602,25 +735,57 @@ pub async fn detect_foreign_vms(files: &dyn FileSource, cmds: &dyn CommandRunner
             (Vec::new(), Vec::new())
         }
     };
-    let blocked = (!blocked.is_empty()).then(|| format!("process scan inconclusive: {}", blocked.join("; ")));
-    let scan = Scan { blocked, procs, vms, users };
+    let blocked =
+        (!blocked.is_empty()).then(|| format!("process scan inconclusive: {}", blocked.join("; ")));
+    let scan = Scan {
+        blocked,
+        procs,
+        vms,
+        users,
+    };
     let me_status = self_status(files);
     let me = me_status.as_ref().map(|s| s.uid);
     let mut reports = Vec::new();
 
     // ---- libvirt system
-    let res = run_cli(files, cmds, tools::VIRSH, &["-c", LIBVIRT_SYSTEM_URI, "list", "--all"]).await;
-    let cli = cli_from(res, parse_virsh_list, virsh_entries(HypervisorKind::LibvirtSystem, None, Some(own)));
-    let scanned = scan.entries(|p| p.owner == VmmOwner::LibvirtSystem, HypervisorKind::LibvirtSystem);
-    reports.push(decide(HypervisorKind::LibvirtSystem, HypervisorKind::LibvirtSystem.label().into(), cli, Coverage::Full, scanned, &scan));
+    let res = run_cli(
+        files,
+        cmds,
+        tools::VIRSH,
+        &["-c", LIBVIRT_SYSTEM_URI, "list", "--all"],
+    )
+    .await;
+    let cli = cli_from(
+        res,
+        parse_virsh_list,
+        virsh_entries(HypervisorKind::LibvirtSystem, None, Some(own)),
+    );
+    let scanned = scan.entries(
+        |p| p.owner == VmmOwner::LibvirtSystem,
+        HypervisorKind::LibvirtSystem,
+    );
+    reports.push(decide(
+        HypervisorKind::LibvirtSystem,
+        HypervisorKind::LibvirtSystem.label().into(),
+        cli,
+        Coverage::Full,
+        scanned,
+        &scan,
+    ));
 
     // ---- libvirt session: logged-in users plus owners of session VMMs
-    let logged_in = match run_cli(files, cmds, tools::LOGINCTL, &["list-users", "--no-legend"]).await {
-        Ok(Some(t)) => parse_loginctl_users(&t),
-        _ => Vec::new(),
-    };
+    let logged_in =
+        match run_cli(files, cmds, tools::LOGINCTL, &["list-users", "--no-legend"]).await {
+            Ok(Some(t)) => parse_loginctl_users(&t),
+            _ => Vec::new(),
+        };
     let mut session_uids: BTreeSet<u32> = logged_in.iter().map(|(u, _)| *u).collect();
-    session_uids.extend(scan.vms.iter().filter(|p| p.owner == VmmOwner::LibvirtSession).map(|p| p.uid));
+    session_uids.extend(
+        scan.vms
+            .iter()
+            .filter(|p| p.owner == VmmOwner::LibvirtSession)
+            .map(|p| p.uid),
+    );
     for uid in session_uids {
         let user = logged_in
             .iter()
@@ -629,14 +794,36 @@ pub async fn detect_foreign_vms(files: &dyn FileSource, cmds: &dyn CommandRunner
             .or_else(|| scan.users.get(&uid).cloned())
             .unwrap_or_else(|| format!("uid {uid}"));
         let cli = if Some(uid) == me {
-            let res = run_cli(files, cmds, tools::VIRSH, &["-c", LIBVIRT_SESSION_URI, "list", "--all"]).await;
-            cli_from(res, parse_virsh_list, virsh_entries(HypervisorKind::LibvirtSession, Some(user.clone()), None))
+            let res = run_cli(
+                files,
+                cmds,
+                tools::VIRSH,
+                &["-c", LIBVIRT_SESSION_URI, "list", "--all"],
+            )
+            .await;
+            cli_from(
+                res,
+                parse_virsh_list,
+                virsh_entries(HypervisorKind::LibvirtSession, Some(user.clone()), None),
+            )
         } else {
-            Cli::ScanOnly("another user's libvirt session cannot be queried by the controller".into())
+            Cli::ScanOnly(
+                "another user's libvirt session cannot be queried by the controller".into(),
+            )
         };
-        let scanned = scan.entries(|p| p.owner == VmmOwner::LibvirtSession && p.uid == uid, HypervisorKind::LibvirtSession);
+        let scanned = scan.entries(
+            |p| p.owner == VmmOwner::LibvirtSession && p.uid == uid,
+            HypervisorKind::LibvirtSession,
+        );
         let scope = format!("{} of {user}", HypervisorKind::LibvirtSession.label());
-        reports.push(decide(HypervisorKind::LibvirtSession, scope, cli, Coverage::Full, scanned, &scan));
+        reports.push(decide(
+            HypervisorKind::LibvirtSession,
+            scope,
+            cli,
+            Coverage::Full,
+            scanned,
+            &scan,
+        ));
     }
 
     // ---- VirtualBox (CLI as the controller user; processes of all users)
@@ -665,8 +852,18 @@ pub async fn detect_foreign_vms(files: &dyn FileSource, cmds: &dyn CommandRunner
             "no VBoxSVC runs as the controller user, so it has no running VirtualBox VM; VBoxManage is not run because it would start VBoxSVC".into(),
         )
     };
-    let scanned = scan.entries(|p| p.owner == VmmOwner::VirtualBox, HypervisorKind::VirtualBox);
-    reports.push(decide(HypervisorKind::VirtualBox, "VirtualBox".into(), cli, Coverage::ControllerUser, scanned, &scan));
+    let scanned = scan.entries(
+        |p| p.owner == VmmOwner::VirtualBox,
+        HypervisorKind::VirtualBox,
+    );
+    reports.push(decide(
+        HypervisorKind::VirtualBox,
+        "VirtualBox".into(),
+        cli,
+        Coverage::ControllerUser,
+        scanned,
+        &scan,
+    ));
 
     // ---- VMware
     let res = run_cli(files, cmds, tools::VMRUN, &["list"]).await;
@@ -687,24 +884,51 @@ pub async fn detect_foreign_vms(files: &dyn FileSource, cmds: &dyn CommandRunner
             .collect()
     });
     let scanned = scan.entries(|p| p.owner == VmmOwner::Vmware, HypervisorKind::Vmware);
-    reports.push(decide(HypervisorKind::Vmware, "VMware".into(), cli, Coverage::ControllerUser, scanned, &scan));
+    reports.push(decide(
+        HypervisorKind::Vmware,
+        "VMware".into(),
+        cli,
+        Coverage::ControllerUser,
+        scanned,
+        &scan,
+    ));
 
     // ---- LXD / Incus (VMs only; containers excluded)
     for (kind, program, owner_kind, access) in [
         (HypervisorKind::Lxd, tools::LXC, VmmOwner::Lxd, &LXD_ACCESS),
-        (HypervisorKind::Incus, tools::INCUS, VmmOwner::Incus, &INCUS_ACCESS),
+        (
+            HypervisorKind::Incus,
+            tools::INCUS,
+            VmmOwner::Incus,
+            &INCUS_ACCESS,
+        ),
     ] {
-        let cli = match daemon_cli_gate(files, program, access, me_status.as_ref(), &groups, &scan) {
+        let cli = match daemon_cli_gate(files, program, access, me_status.as_ref(), &groups, &scan)
+        {
             Err(cli) => cli,
             Ok(()) => {
-                let res = run_cli(files, cmds, program, &["list", "--all-projects", "--format", "json"]).await;
+                let res = run_cli(
+                    files,
+                    cmds,
+                    program,
+                    &["list", "--all-projects", "--format", "json"],
+                )
+                .await;
                 cli_from(res, parse_lxd_list, move |vms| {
                     vms.into_iter()
                         .map(|v| ForeignVmEntry {
                             kind,
                             id: v.name.clone(),
-                            name: if v.project == "default" { v.name } else { format!("{} (project {})", v.name, v.project) },
-                            state: if v.status == "Frozen" { VmRunState::Paused } else { VmRunState::Running },
+                            name: if v.project == "default" {
+                                v.name
+                            } else {
+                                format!("{} (project {})", v.name, v.project)
+                            },
+                            state: if v.status == "Frozen" {
+                                VmRunState::Paused
+                            } else {
+                                VmRunState::Running
+                            },
                             owner: None,
                             pid: None,
                             source: EvidenceSource::Cli,
@@ -715,7 +939,14 @@ pub async fn detect_foreign_vms(files: &dyn FileSource, cmds: &dyn CommandRunner
             }
         };
         let scanned = scan.entries(|p| p.owner == owner_kind, kind);
-        let mut r = decide(kind, kind.label().into(), cli, Coverage::Full, scanned, &scan);
+        let mut r = decide(
+            kind,
+            kind.label().into(),
+            cli,
+            Coverage::Full,
+            scanned,
+            &scan,
+        );
         r.notes.push("containers are excluded (VM-002)".into());
         reports.push(r);
     }
@@ -728,7 +959,11 @@ pub async fn detect_foreign_vms(files: &dyn FileSource, cmds: &dyn CommandRunner
                 kind: HypervisorKind::Multipass,
                 id: name.clone(),
                 name,
-                state: if state == "Running" { VmRunState::Running } else { VmRunState::Other(state) },
+                state: if state == "Running" {
+                    VmRunState::Running
+                } else {
+                    VmRunState::Other(state)
+                },
                 owner: None,
                 pid: None,
                 source: EvidenceSource::Cli,
@@ -736,11 +971,24 @@ pub async fn detect_foreign_vms(files: &dyn FileSource, cmds: &dyn CommandRunner
             })
             .collect()
     });
-    let scanned = scan.entries(|p| p.owner == VmmOwner::Multipass, HypervisorKind::Multipass);
-    reports.push(decide(HypervisorKind::Multipass, "Multipass".into(), cli, Coverage::Full, scanned, &scan));
+    let scanned = scan.entries(
+        |p| p.owner == VmmOwner::Multipass,
+        HypervisorKind::Multipass,
+    );
+    reports.push(decide(
+        HypervisorKind::Multipass,
+        "Multipass".into(),
+        cli,
+        Coverage::Full,
+        scanned,
+        &scan,
+    ));
 
     // ---- raw QEMU and other VMMs (process scan only)
-    let scanned = scan.entries(|p| matches!(p.owner, VmmOwner::RawQemu | VmmOwner::OtherVmm(_)), HypervisorKind::RawProcess);
+    let scanned = scan.entries(
+        |p| matches!(p.owner, VmmOwner::RawQemu | VmmOwner::OtherVmm(_)),
+        HypervisorKind::RawProcess,
+    );
     reports.push(decide(
         HypervisorKind::RawProcess,
         "QEMU/KVM processes outside any manager".into(),

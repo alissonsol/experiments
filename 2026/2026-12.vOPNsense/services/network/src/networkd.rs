@@ -27,12 +27,19 @@ impl Section {
 
     /// First value of `key`.
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     /// Every value of `key`.
     pub fn get_all(&self, key: &str) -> Vec<&str> {
-        self.entries.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect()
+        self.entries
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .collect()
     }
 }
 
@@ -46,8 +53,13 @@ pub struct UnitFile {
 }
 
 fn check_token(field: &str, s: &str, allow_space: bool) -> Result<()> {
-    if s.chars().any(|c| c.is_control() || (!allow_space && c.is_whitespace())) {
-        return Err(NetworkError::invalid(field, "contains control characters or whitespace"));
+    if s.chars()
+        .any(|c| c.is_control() || (!allow_space && c.is_whitespace()))
+    {
+        return Err(NetworkError::invalid(
+            field,
+            "contains control characters or whitespace",
+        ));
     }
     Ok(())
 }
@@ -125,10 +137,16 @@ impl UnitFile {
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
-                return Err(NetworkError::invalid(format!("line {}", i + 1), "expected Key=Value"));
+                return Err(NetworkError::invalid(
+                    format!("line {}", i + 1),
+                    "expected Key=Value",
+                ));
             };
             let Some(sec) = f.sections.last_mut() else {
-                return Err(NetworkError::invalid(format!("line {}", i + 1), "entry outside a section"));
+                return Err(NetworkError::invalid(
+                    format!("line {}", i + 1),
+                    "entry outside a section",
+                ));
             };
             sec.set(k.trim(), v.trim());
         }
@@ -142,12 +160,17 @@ impl UnitFile {
 
     /// First value of `key` in the first section named `section`.
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
-        self.sections_named(section).into_iter().find_map(|s| s.get(key))
+        self.sections_named(section)
+            .into_iter()
+            .find_map(|s| s.get(key))
     }
 
     /// Every value of `key` across all sections named `section`.
     pub fn get_all(&self, section: &str, key: &str) -> Vec<&str> {
-        self.sections_named(section).into_iter().flat_map(|s| s.get_all(key)).collect()
+        self.sections_named(section)
+            .into_iter()
+            .flat_map(|s| s.get_all(key))
+            .collect()
     }
 }
 
@@ -160,7 +183,9 @@ mod tests {
         let mut u = UnitFile::new("test file");
         u.section("Match").set("Name", "br-wan");
         u.section("Address").set("Address", "192.0.2.1/24");
-        u.section("Address").set("Address", "2001:db8::1/64").set("DuplicateAddressDetection", "none");
+        u.section("Address")
+            .set("Address", "2001:db8::1/64")
+            .set("DuplicateAddressDetection", "none");
         let text = u.render().expect("render");
         assert!(text.starts_with(GENERATED_HEADER));
         assert!(text.contains("\n[Match]\nName=br-wan\n"));
@@ -168,7 +193,10 @@ mod tests {
         assert_eq!(back.comments, vec!["test file".to_owned()]);
         assert_eq!(back.sections, u.sections);
         assert_eq!(back.get("Match", "Name"), Some("br-wan"));
-        assert_eq!(back.get_all("Address", "Address"), vec!["192.0.2.1/24", "2001:db8::1/64"]);
+        assert_eq!(
+            back.get_all("Address", "Address"),
+            vec!["192.0.2.1/24", "2001:db8::1/64"]
+        );
         assert_eq!(back.get("Nope", "Name"), None);
         assert_eq!(back.sections_named("Address").len(), 2);
     }
@@ -176,7 +204,8 @@ mod tests {
     #[test]
     fn rejects_injection() {
         let mut u = UnitFile::new("x");
-        u.section("Network").set("Description", "a\n[Network]\nDHCP=yes");
+        u.section("Network")
+            .set("Description", "a\n[Network]\nDHCP=yes");
         assert!(u.render().is_err());
         let mut u = UnitFile::new("x");
         u.section("Net work").set("A", "b");

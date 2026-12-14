@@ -35,7 +35,11 @@ pub async fn collect_inventory(ctx: &AppState) -> HostInventory {
     let cfg = support::current_config(ctx);
     let inv = ports
         .host
-        .inventory(root.as_deref(), support::vm_uuid(ctx), &support::roles(cfg.as_ref()))
+        .inventory(
+            root.as_deref(),
+            support::vm_uuid(ctx),
+            &support::roles(cfg.as_ref()),
+        )
         .await;
     ctx.areas.lifecycle.host.lock().inventory = Some(inv.clone());
     inv
@@ -112,7 +116,10 @@ pub async fn prerequisites(State(ctx): State<AppState>) -> ApiResult<Json<Prereq
 
 /// `POST /host/prerequisites/install`: installs the missing packages and
 /// applies the service remedies (approved by the requesting operator).
-pub async fn install_prerequisites(State(ctx): State<AppState>, op: Operator) -> ApiResult<Response> {
+pub async fn install_prerequisites(
+    State(ctx): State<AppState>,
+    op: Operator,
+) -> ApiResult<Response> {
     let gate = ctx.areas.lifecycle.ports(&ctx).host.gate().await;
     if !gate.passed {
         // DEV-001 / design 9: no modification on an unsupported host.
@@ -129,7 +136,10 @@ pub async fn install_prerequisites(State(ctx): State<AppState>, op: Operator) ->
         return Err(invalid_state(if s.blocking.is_empty() {
             "every prerequisite is already satisfied".to_owned()
         } else {
-            format!("nothing can be installed automatically: {}", s.blocking.join("; "))
+            format!(
+                "nothing can be installed automatically: {}",
+                s.blocking.join("; ")
+            )
         }));
     }
     let mut spec = OpSpec::new("host.prerequisites.install", ResourceDomain::Updates)
@@ -190,7 +200,11 @@ mod tests {
             via: crate::auth::Via::Socket,
             origin: crate::ops::Origin::Gui,
         };
-        assert!(install_prerequisites(State(ctx.clone()), op()).await.is_err());
+        assert!(
+            install_prerequisites(State(ctx.clone()), op())
+                .await
+                .is_err()
+        );
         f.host.missing_package("ovmf");
         f.host.fail_gate("Ubuntu 26.04 required");
         let Json(p) = prerequisites(State(ctx.clone())).await.expect("prereq");
@@ -198,24 +212,59 @@ mod tests {
         assert!(p.conditions.iter().any(|c| c.contains("Ubuntu")));
         assert!(!ctx.setup.read().prerequisites_ok);
         // DEV-001: no modification while the OS gate fails.
-        let e = install_prerequisites(State(ctx.clone()), op()).await.expect_err("gate");
+        let e = install_prerequisites(State(ctx.clone()), op())
+            .await
+            .expect_err("gate");
         assert!(e.0.message.contains("not supported"), "{e:?}");
-        assert!(ctx.ops.list(10).expect("ops").iter().all(|o| o.kind != "host.prerequisites.install"));
-        assert!(app.privileged.requests().iter().all(|r| r.op.name() != "install_packages"));
-        let s = ctx.areas.lifecycle.ports(&ctx).prerequisites_and_gate().await;
+        assert!(
+            ctx.ops
+                .list(10)
+                .expect("ops")
+                .iter()
+                .all(|o| o.kind != "host.prerequisites.install")
+        );
+        assert!(
+            app.privileged
+                .requests()
+                .iter()
+                .all(|r| r.op.name() != "install_packages")
+        );
+        let s = ctx
+            .areas
+            .lifecycle
+            .ports(&ctx)
+            .prerequisites_and_gate()
+            .await;
         assert!(s.install_plan.is_none() && s.service_plan.is_empty());
         // Supported OS: the missing package is installed (approved by the
         // requesting operator) and verified.
         f.host.pass_gate();
-        let resp = install_prerequisites(State(ctx.clone()), op()).await.expect("install");
+        let resp = install_prerequisites(State(ctx.clone()), op())
+            .await
+            .expect("install");
         assert_eq!(resp.status(), 202);
         let ops = ctx.ops.list(10).expect("ops");
-        let id = ops.iter().find(|o| o.kind == "host.prerequisites.install").expect("op").id;
+        let id = ops
+            .iter()
+            .find(|o| o.kind == "host.prerequisites.install")
+            .expect("op")
+            .id;
         let done = ctx.ops.wait(id).await.expect("done");
-        assert_ne!(done.state, OperationState::Succeeded, "the fake still reports ovmf missing");
-        assert!(app.privileged.requests().iter().any(|r| r.op.name() == "install_packages"));
+        assert_ne!(
+            done.state,
+            OperationState::Succeeded,
+            "the fake still reports ovmf missing"
+        );
+        assert!(
+            app.privileged
+                .requests()
+                .iter()
+                .any(|r| r.op.name() == "install_packages")
+        );
         f.host.satisfy_packages();
-        let resp = rediscover(State(ctx.clone()), op()).await.expect("rediscover");
+        let resp = rediscover(State(ctx.clone()), op())
+            .await
+            .expect("rediscover");
         assert_eq!(resp.status(), 202);
     }
 }

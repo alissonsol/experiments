@@ -23,7 +23,11 @@ use vop_contracts::privileged::{PrivOutput, validate_ruleset};
 pub const BOOT_GUARD_TABLE: &str = "vopnsense_boot_guard";
 
 /// Checks and applies a validated ruleset for `table` (no persistence).
-pub(super) async fn check_and_load(ctx: &OpContext, table: &str, ruleset: &str) -> Result<(), OpError> {
+pub(super) async fn check_and_load(
+    ctx: &OpContext,
+    table: &str,
+    ruleset: &str,
+) -> Result<(), OpError> {
     let scratch = ctx.cfg.paths.scratch_dir().join(format!("{table}.nft"));
     ctx.write_file(&scratch, ruleset.as_bytes(), 0o600)?;
     let result = async {
@@ -119,7 +123,11 @@ pub fn declares_table(script: &str, table: &str) -> bool {
     declared
 }
 
-pub(super) async fn apply(ctx: &OpContext, table: &str, ruleset: &str) -> Result<PrivOutput, OpError> {
+pub(super) async fn apply(
+    ctx: &OpContext,
+    table: &str,
+    ruleset: &str,
+) -> Result<PrivOutput, OpError> {
     validate_ruleset(table, ruleset).map_err(|e| OpError::Invalid(e.to_string()))?;
     check_and_load(ctx, table, ruleset).await?;
     let persisted = ctx.cfg.paths.nft_dir.join(format!("{table}.nft"));
@@ -132,14 +140,20 @@ pub(super) async fn apply(ctx: &OpContext, table: &str, ruleset: &str) -> Result
         )))
     } else {
         ctx.remove_file(&persisted)?;
-        Ok(done(format!("nftables table {table} applied (not persisted)")))
+        Ok(done(format!(
+            "nftables table {table} applied (not persisted)"
+        )))
     }
 }
 
 /// Re-applies the persisted boot guard (`<nft_dir>/vopnsense_boot_guard.nft`)
 /// if present. Returns whether a guard was applied.
 pub async fn apply_boot_guard(ctx: &OpContext) -> Result<bool, OpError> {
-    let path = ctx.cfg.paths.nft_dir.join(format!("{BOOT_GUARD_TABLE}.nft"));
+    let path = ctx
+        .cfg
+        .paths
+        .nft_dir
+        .join(format!("{BOOT_GUARD_TABLE}.nft"));
     let text = match read_text_no_follow(&path, vop_contracts::privileged::MAX_RULESET_LEN as u64) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -163,13 +177,22 @@ mod tests {
     #[test]
     fn table_declaration_detection() {
         let t = "vopnsense_boot_guard";
-        assert!(declares_table("table bridge vopnsense_boot_guard {\n chain f { }\n}\n", t));
+        assert!(declares_table(
+            "table bridge vopnsense_boot_guard {\n chain f { }\n}\n",
+            t
+        ));
         assert!(declares_table(
             "table bridge vopnsense_boot_guard\ndelete table bridge vopnsense_boot_guard\ntable bridge vopnsense_boot_guard { chain f { type filter hook forward priority 0; policy drop; } }",
             t
         ));
-        assert!(!declares_table("delete table bridge vopnsense_boot_guard\n", t));
-        assert!(!declares_table("flush table bridge vopnsense_boot_guard\n", t));
+        assert!(!declares_table(
+            "delete table bridge vopnsense_boot_guard\n",
+            t
+        ));
+        assert!(!declares_table(
+            "flush table bridge vopnsense_boot_guard\n",
+            t
+        ));
         assert!(!declares_table("table bridge vopnsense_boot_guard\n", t));
         assert!(!declares_table(
             "table bridge vopnsense_boot_guard { }\ndelete table bridge vopnsense_boot_guard;",
@@ -181,6 +204,9 @@ mod tests {
             "# delete table bridge vopnsense_boot_guard\ntable bridge vopnsense_boot_guard { chain c { comment \"}{ delete\"; } } # x",
             t
         ));
-        assert!(declares_table("table bridge vopnsense_boot_guard { chain c { } }", t));
+        assert!(declares_table(
+            "table bridge vopnsense_boot_guard { chain c { } }",
+            t
+        ));
     }
 }

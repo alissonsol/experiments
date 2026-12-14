@@ -60,7 +60,10 @@ pub fn unify_family(client: IpAddr, server: IpAddr) -> (IpAddr, IpAddr) {
         (IpAddr::V6(_), IpAddr::V4(s)) => (client, IpAddr::V6(s.to_ipv6_mapped())),
         (IpAddr::V4(_), IpAddr::V6(s)) => {
             let d = Sha256::digest(s.octets());
-            (client, IpAddr::V4(Ipv4Addr::new(198, 18 | (d[0] & 1), d[1], d[2].max(1))))
+            (
+                client,
+                IpAddr::V4(Ipv4Addr::new(198, 18 | (d[0] & 1), d[1], d[2].max(1))),
+            )
         }
         _ => (client, server),
     }
@@ -160,7 +163,14 @@ impl TcpSynth {
         self.state == State::Closed
     }
 
-    fn frame(&mut self, from_client: bool, seq: u32, ack: Option<u32>, flags: Flags, payload: &[u8]) -> Result<Vec<u8>, SynthError> {
+    fn frame(
+        &mut self,
+        from_client: bool,
+        seq: u32,
+        ack: Option<u32>,
+        flags: Flags,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, SynthError> {
         let (src, dst, smac, dmac) = if from_client {
             (self.key.client, self.key.server, CLIENT_MAC, SERVER_MAC)
         } else {
@@ -182,8 +192,14 @@ impl TcpSynth {
         let builder = PacketBuilder::ethernet2(smac, dmac);
         let mut out = Vec::with_capacity(payload.len() + 80);
         let res = match (src.ip(), dst.ip()) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => builder.ipv4(a.octets(), b.octets(), TTL).tcp_header(tcp).write(&mut out, payload),
-            (IpAddr::V6(a), IpAddr::V6(b)) => builder.ipv6(a.octets(), b.octets(), TTL).tcp_header(tcp).write(&mut out, payload),
+            (IpAddr::V4(a), IpAddr::V4(b)) => builder
+                .ipv4(a.octets(), b.octets(), TTL)
+                .tcp_header(tcp)
+                .write(&mut out, payload),
+            (IpAddr::V6(a), IpAddr::V6(b)) => builder
+                .ipv6(a.octets(), b.octets(), TTL)
+                .tcp_header(tcp)
+                .write(&mut out, payload),
             _ => return Err(SynthError::FamilyMismatch),
         };
         res.map_err(|e| SynthError::Build(e.to_string()))?;
@@ -201,11 +217,35 @@ impl TcpSynth {
         if self.state != State::New {
             return Err(SynthError::State("handshake twice"));
         }
-        let syn = self.frame(true, self.client_isn, None, Flags { syn: true, ..Flags::default() }, &[])?;
+        let syn = self.frame(
+            true,
+            self.client_isn,
+            None,
+            Flags {
+                syn: true,
+                ..Flags::default()
+            },
+            &[],
+        )?;
         self.client_next = self.client_isn.wrapping_add(1);
-        let synack = self.frame(false, self.server_isn, Some(self.client_next), Flags { syn: true, ..Flags::default() }, &[])?;
+        let synack = self.frame(
+            false,
+            self.server_isn,
+            Some(self.client_next),
+            Flags {
+                syn: true,
+                ..Flags::default()
+            },
+            &[],
+        )?;
         self.server_next = self.server_isn.wrapping_add(1);
-        let ack = self.frame(true, self.client_next, Some(self.server_next), Flags::default(), &[])?;
+        let ack = self.frame(
+            true,
+            self.client_next,
+            Some(self.server_next),
+            Flags::default(),
+            &[],
+        )?;
         self.state = State::Established;
         Ok(vec![syn, synack, ack])
     }
@@ -218,16 +258,46 @@ impl TcpSynth {
         for seg in data.chunks(self.mss) {
             let n = seg.len() as u32;
             if from_client {
-                let f = self.frame(true, self.client_next, Some(self.server_next), Flags { psh: true, ..Flags::default() }, seg)?;
+                let f = self.frame(
+                    true,
+                    self.client_next,
+                    Some(self.server_next),
+                    Flags {
+                        psh: true,
+                        ..Flags::default()
+                    },
+                    seg,
+                )?;
                 self.client_next = self.client_next.wrapping_add(n);
-                let a = self.frame(false, self.server_next, Some(self.client_next), Flags::default(), &[])?;
+                let a = self.frame(
+                    false,
+                    self.server_next,
+                    Some(self.client_next),
+                    Flags::default(),
+                    &[],
+                )?;
                 frames.push(f);
                 frames.push(a);
                 self.stats.to_server += u64::from(n);
             } else {
-                let f = self.frame(false, self.server_next, Some(self.client_next), Flags { psh: true, ..Flags::default() }, seg)?;
+                let f = self.frame(
+                    false,
+                    self.server_next,
+                    Some(self.client_next),
+                    Flags {
+                        psh: true,
+                        ..Flags::default()
+                    },
+                    seg,
+                )?;
                 self.server_next = self.server_next.wrapping_add(n);
-                let a = self.frame(true, self.client_next, Some(self.server_next), Flags::default(), &[])?;
+                let a = self.frame(
+                    true,
+                    self.client_next,
+                    Some(self.server_next),
+                    Flags::default(),
+                    &[],
+                )?;
                 frames.push(f);
                 frames.push(a);
                 self.stats.to_client += u64::from(n);
@@ -256,11 +326,35 @@ impl TcpSynth {
             }
             State::Established => {}
         }
-        let sfin = self.frame(false, self.server_next, Some(self.client_next), Flags { fin: true, ..Flags::default() }, &[])?;
+        let sfin = self.frame(
+            false,
+            self.server_next,
+            Some(self.client_next),
+            Flags {
+                fin: true,
+                ..Flags::default()
+            },
+            &[],
+        )?;
         self.server_next = self.server_next.wrapping_add(1);
-        let cfin = self.frame(true, self.client_next, Some(self.server_next), Flags { fin: true, ..Flags::default() }, &[])?;
+        let cfin = self.frame(
+            true,
+            self.client_next,
+            Some(self.server_next),
+            Flags {
+                fin: true,
+                ..Flags::default()
+            },
+            &[],
+        )?;
         self.client_next = self.client_next.wrapping_add(1);
-        let last = self.frame(false, self.server_next, Some(self.client_next), Flags::default(), &[])?;
+        let last = self.frame(
+            false,
+            self.server_next,
+            Some(self.client_next),
+            Flags::default(),
+            &[],
+        )?;
         self.state = State::Closed;
         Ok(vec![sfin, cfin, last])
     }
@@ -271,7 +365,16 @@ impl TcpSynth {
 pub fn placeholder_addr(v6: bool, seed: &str) -> IpAddr {
     let d = Sha256::digest(seed.as_bytes());
     if v6 {
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x7670, 0, 0, 0, u16::from_be_bytes([d[0], d[1]]), u16::from_be_bytes([d[2], d[3]]).max(1)))
+        IpAddr::V6(Ipv6Addr::new(
+            0x2001,
+            0x0db8,
+            0x7670,
+            0,
+            0,
+            0,
+            u16::from_be_bytes([d[0], d[1]]),
+            u16::from_be_bytes([d[2], d[3]]).max(1),
+        ))
     } else {
         IpAddr::V4(Ipv4Addr::new(198, 18 | (d[0] & 1), d[1], d[2].max(1)))
     }
@@ -280,7 +383,10 @@ pub fn placeholder_addr(v6: bool, seed: &str) -> IpAddr {
 /// Builds a [`FlowKey`] from addresses, unifying the family.
 pub fn flow_key(client: SocketAddr, server: SocketAddr) -> FlowKey {
     let (c, s) = unify_family(client.ip(), server.ip());
-    FlowKey { client: SocketAddr::new(c, client.port()), server: SocketAddr::new(s, server.port()) }
+    FlowKey {
+        client: SocketAddr::new(c, client.port()),
+        server: SocketAddr::new(s, server.port()),
+    }
 }
 
 #[cfg(test)]
@@ -289,7 +395,10 @@ mod tests {
     use etherparse::{NetSlice, SlicedPacket, TransportSlice};
 
     fn key4() -> FlowKey {
-        flow_key("192.168.1.10:50000".parse().unwrap(), "93.184.216.34:443".parse().unwrap())
+        flow_key(
+            "192.168.1.10:50000".parse().unwrap(),
+            "93.184.216.34:443".parse().unwrap(),
+        )
     }
 
     #[test]
@@ -303,14 +412,23 @@ mod tests {
     fn family_unification() {
         let v6c: IpAddr = "2001:db8::10".parse().unwrap();
         let v4s: IpAddr = "1.2.3.4".parse().unwrap();
-        assert_eq!(unify_family(v6c, v4s), (v6c, "::ffff:1.2.3.4".parse().unwrap()));
+        assert_eq!(
+            unify_family(v6c, v4s),
+            (v6c, "::ffff:1.2.3.4".parse().unwrap())
+        );
         let (_, s) = unify_family(v4s, v6c);
         assert!(matches!(s, IpAddr::V4(a) if a.octets()[0] == 198));
         assert_eq!(unify_family(v4s, v4s), (v4s, v4s));
         assert!(placeholder_addr(true, "x").is_ipv6());
         assert!(placeholder_addr(false, "x").is_ipv4());
-        let bad = FlowKey { client: "1.1.1.1:1".parse().unwrap(), server: "[::1]:2".parse().unwrap() };
-        assert_eq!(TcpSynth::new(bad, "t").unwrap_err(), SynthError::FamilyMismatch);
+        let bad = FlowKey {
+            client: "1.1.1.1:1".parse().unwrap(),
+            server: "[::1]:2".parse().unwrap(),
+        };
+        assert_eq!(
+            TcpSynth::new(bad, "t").unwrap_err(),
+            SynthError::FamilyMismatch
+        );
     }
 
     #[test]
@@ -335,10 +453,17 @@ mod tests {
         assert_eq!(st.pkts_to_server + st.pkts_to_client, 14);
         // SYN carries the MSS option and checksums verify.
         let p = SlicedPacket::from_ethernet(&hs[0]).unwrap();
-        let (Some(NetSlice::Ipv4(ip)), Some(TransportSlice::Tcp(tcp))) = (p.net, p.transport) else { panic!("v4 tcp") };
+        let (Some(NetSlice::Ipv4(ip)), Some(TransportSlice::Tcp(tcp))) = (p.net, p.transport)
+        else {
+            panic!("v4 tcp")
+        };
         assert!(tcp.syn());
         assert_eq!(tcp.sequence_number(), s.client_isn());
-        assert_eq!(tcp.calc_checksum_ipv4(ip.header().source(), ip.header().destination()).unwrap(), tcp.checksum());
+        assert_eq!(
+            tcp.calc_checksum_ipv4(ip.header().source(), ip.header().destination())
+                .unwrap(),
+            tcp.checksum()
+        );
         assert!(!tcp.options().is_empty());
         let mut never = TcpSynth::new(key4(), "tx2").unwrap();
         assert!(never.close().unwrap().is_empty());
@@ -347,18 +472,33 @@ mod tests {
 
     #[test]
     fn v6_segments_at_1440() {
-        let key = flow_key("[2001:db8::10]:40000".parse().unwrap(), "[2001:db8::1]:80".parse().unwrap());
+        let key = flow_key(
+            "[2001:db8::10]:40000".parse().unwrap(),
+            "[2001:db8::1]:80".parse().unwrap(),
+        );
         let mut s = TcpSynth::new(key, "tx6").unwrap();
         assert_eq!(s.mss(), MSS_V6);
         s.handshake().unwrap();
         let frames = s.server_data(&vec![0u8; 1441]).unwrap();
         let p = SlicedPacket::from_ethernet(&frames[0]).unwrap();
-        let (Some(NetSlice::Ipv6(ip)), Some(TransportSlice::Tcp(tcp))) = (p.net, p.transport) else { panic!("v6 tcp") };
+        let (Some(NetSlice::Ipv6(ip)), Some(TransportSlice::Tcp(tcp))) = (p.net, p.transport)
+        else {
+            panic!("v6 tcp")
+        };
         assert_eq!(tcp.payload().len(), 1440);
-        assert_eq!(tcp.calc_checksum_ipv6(ip.header().source(), ip.header().destination()).unwrap(), tcp.checksum());
+        assert_eq!(
+            tcp.calc_checksum_ipv6(ip.header().source(), ip.header().destination())
+                .unwrap(),
+            tcp.checksum()
+        );
         let p2 = SlicedPacket::from_ethernet(&frames[2]).unwrap();
-        let Some(TransportSlice::Tcp(t2)) = p2.transport else { panic!("tcp") };
+        let Some(TransportSlice::Tcp(t2)) = p2.transport else {
+            panic!("tcp")
+        };
         assert_eq!(t2.payload().len(), 1);
-        assert_eq!(t2.sequence_number(), tcp.sequence_number().wrapping_add(1440));
+        assert_eq!(
+            t2.sequence_number(),
+            tcp.sequence_number().wrapping_add(1440)
+        );
     }
 }

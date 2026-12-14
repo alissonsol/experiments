@@ -61,7 +61,11 @@ fn write_profile(h: &Harness, id: &str, pppoe: bool) -> PathBuf {
         "interface=br-lan\nbind-interfaces\ndhcp-range=192.168.1.100,192.168.1.200,12h\nenable-ra\n",
     )
     .expect("dnsmasq");
-    fs::write(dir.join("dnsmasq.leases"), "1797157000 aa:bb:cc:dd:ee:ff 192.168.1.150 pc *\n").expect("leases");
+    fs::write(
+        dir.join("dnsmasq.leases"),
+        "1797157000 aa:bb:cc:dd:ee:ff 192.168.1.150 pc *\n",
+    )
+    .expect("leases");
     let nd = dir.join("networkd");
     fs::create_dir_all(nd.join(WAN_DROPIN_DIR)).expect("mkdir");
     fs::create_dir_all(nd.join(LAN_DROPIN_DIR)).expect("mkdir");
@@ -70,8 +74,16 @@ fn write_profile(h: &Harness, id: &str, pppoe: bool) -> PathBuf {
         "[Network]\nDHCP=ipv4\n\n[DHCPv4]\nClientIdentifier=duid\nDUIDType=link-layer\n",
     )
     .expect("wan drop-in");
-    fs::write(nd.join(LAN_DROPIN_DIR).join(DROPIN), "[Network]\nVLAN=br-lan.20\n").expect("lan drop-in");
-    fs::write(nd.join(VLAN_NETDEV), "[NetDev]\nName=br-lan.20\nKind=vlan\n\n[VLAN]\nId=20\n").expect("netdev");
+    fs::write(
+        nd.join(LAN_DROPIN_DIR).join(DROPIN),
+        "[Network]\nVLAN=br-lan.20\n",
+    )
+    .expect("lan drop-in");
+    fs::write(
+        nd.join(VLAN_NETDEV),
+        "[NetDev]\nName=br-lan.20\nKind=vlan\n\n[VLAN]\nId=20\n",
+    )
+    .expect("netdev");
     fs::write(
         nd.join(VLAN_NETWORK),
         "[Match]\nName=br-lan.20\n\n[Network]\nLinkLocalAddressing=no\nConfigureWithoutCarrier=yes\n",
@@ -96,7 +108,10 @@ fn script_host(h: &Harness) {
         &[IP, "-j", "link", "show", "dev", "vnet-wan"],
         CommandOutput::ok(r#"[{"ifname":"vnet-wan","master":"br-wan"}]"#),
     );
-    h.exec.on(&[IP, "-j", "link", "show", "dev", "vnet-lan"], CommandOutput::fail(1, "Device does not exist"));
+    h.exec.on(
+        &[IP, "-j", "link", "show", "dev", "vnet-lan"],
+        CommandOutput::fail(1, "Device does not exist"),
+    );
     h.exec.on(&[SYSCTL, "-e", "-n"], CommandOutput::ok("0\n"));
 }
 
@@ -107,12 +122,23 @@ async fn activate_and_deactivate_exact_sequence() {
     script_host(&h);
 
     // policy grant required
-    let r = h.unapproved(PrivOp::FallbackActivate { profile_id: "r12".into() }).await;
+    let r = h
+        .unapproved(PrivOp::FallbackActivate {
+            profile_id: "r12".into(),
+        })
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ApprovalInvalid);
     assert!(err_message(&r).contains("fail-open policy grant required"));
     assert!(h.argvs().is_empty());
 
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r12".into() }, 5).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r12".into(),
+            },
+            5,
+        )
+        .await;
     assert_eq!(ok_message(&r), "fallback profile r12 active");
     let scratch = h.p("var/lib/vopnsense/privileged/privileged-scratch/vopnsense_fallback.nft");
     let run = h.p("run/vopnsense-privileged/fallback");
@@ -127,15 +153,51 @@ async fn activate_and_deactivate_exact_sequence() {
         v(&[IP, "-j", "link", "show", "dev", "vnet-lan"]),
         v(&[NFT, "-c", "-f", &scratch]),
         v(&[NFT, "-f", &scratch]),
-        v(&[IP, "link", "set", "dev", "br-wan", "address", "02:00:00:00:00:01"]),
-        v(&[IP, "link", "set", "dev", "br-lan", "address", "02:00:00:00:00:02"]),
+        v(&[
+            IP,
+            "link",
+            "set",
+            "dev",
+            "br-wan",
+            "address",
+            "02:00:00:00:00:01",
+        ]),
+        v(&[
+            IP,
+            "link",
+            "set",
+            "dev",
+            "br-lan",
+            "address",
+            "02:00:00:00:00:02",
+        ]),
         v(&[NETWORKCTL, "reload"]),
         v(&[IP, "-j", "link", "show", "dev", "br-lan.20"]),
         v(&[IP, "addr", "replace", "192.168.1.1/24", "dev", "br-lan"]),
-        v(&[IP, "addr", "replace", "fd00:1::1/64", "dev", "br-lan", "nodad"]),
+        v(&[
+            IP,
+            "addr",
+            "replace",
+            "fd00:1::1/64",
+            "dev",
+            "br-lan",
+            "nodad",
+        ]),
         v(&[IP, "addr", "replace", "10.0.20.1/24", "dev", "br-lan.20"]),
-        v(&[SYSTEMCTL, "--no-ask-password", "stop", "--", "vopnsense-fallback-dnsmasq.service"]),
-        v(&[SYSTEMCTL, "--no-ask-password", "reset-failed", "--", "vopnsense-fallback-dnsmasq"]),
+        v(&[
+            SYSTEMCTL,
+            "--no-ask-password",
+            "stop",
+            "--",
+            "vopnsense-fallback-dnsmasq.service",
+        ]),
+        v(&[
+            SYSTEMCTL,
+            "--no-ask-password",
+            "reset-failed",
+            "--",
+            "vopnsense-fallback-dnsmasq",
+        ]),
         v(&[
             SYSTEMD_RUN,
             "--unit=vopnsense-fallback-dnsmasq",
@@ -165,17 +227,38 @@ async fn activate_and_deactivate_exact_sequence() {
     assert!(nd.join(VLAN_NETDEV).exists());
     assert!(nd.join(VLAN_NETWORK).exists());
     let conf = format!("{run}/dnsmasq.conf");
-    assert_eq!(fs::metadata(&conf).expect("conf").permissions().mode() & 0o777, 0o600);
-    assert!(fs::read_to_string(format!("{run}/dnsmasq.leases")).expect("leases").contains("192.168.1.150"));
+    assert_eq!(
+        fs::metadata(&conf).expect("conf").permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        fs::read_to_string(format!("{run}/dnsmasq.leases"))
+            .expect("leases")
+            .contains("192.168.1.150")
+    );
 
     // idempotent while active
     h.exec.clear_calls();
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r12".into() }, 5).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r12".into(),
+            },
+            5,
+        )
+        .await;
     assert_eq!(ok_message(&r), "fallback profile r12 already active");
     assert!(h.argvs().is_empty());
     // another profile while active is refused
     write_profile(&h, "r13", false);
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r13".into() }, 6).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r13".into(),
+            },
+            6,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
     // an older grant is superseded (floor is now 6)
     let r = h.with_grant(PrivOp::FallbackDeactivate, 5).await;
@@ -183,19 +266,45 @@ async fn activate_and_deactivate_exact_sequence() {
     assert!(err_message(&r).contains("superseded"));
 
     // deactivate
-    fs::write(format!("{run}/dnsmasq.leases"), "1797157999 aa:bb:cc:dd:ee:ff 192.168.1.150 pc *\n").expect("w");
+    fs::write(
+        format!("{run}/dnsmasq.leases"),
+        "1797157999 aa:bb:cc:dd:ee:ff 192.168.1.150 pc *\n",
+    )
+    .expect("w");
     h.exec.clear_calls();
     let r = h.with_grant(PrivOp::FallbackDeactivate, 6).await;
     assert_eq!(ok_message(&r), "fallback profile r12 deactivated");
     assert_eq!(
         h.argvs(),
         vec![
-            v(&[SYSTEMCTL, "--no-ask-password", "stop", "--", "vopnsense-fallback-dnsmasq.service"]),
+            v(&[
+                SYSTEMCTL,
+                "--no-ask-password",
+                "stop",
+                "--",
+                "vopnsense-fallback-dnsmasq.service"
+            ]),
             v(&[IP, "addr", "del", "192.168.1.1/24", "dev", "br-lan"]),
             v(&[IP, "addr", "del", "fd00:1::1/64", "dev", "br-lan"]),
             v(&[IP, "addr", "del", "10.0.20.1/24", "dev", "br-lan.20"]),
-            v(&[IP, "link", "set", "dev", "br-wan", "address", "aa:00:00:00:00:01"]),
-            v(&[IP, "link", "set", "dev", "br-lan", "address", "aa:00:00:00:00:02"]),
+            v(&[
+                IP,
+                "link",
+                "set",
+                "dev",
+                "br-wan",
+                "address",
+                "aa:00:00:00:00:01"
+            ]),
+            v(&[
+                IP,
+                "link",
+                "set",
+                "dev",
+                "br-lan",
+                "address",
+                "aa:00:00:00:00:02"
+            ]),
             v(&[NETWORKCTL, "reload"]),
             v(&[NETWORKCTL, "delete", "br-lan.20"]),
             v(&[NFT, "delete", "table", "inet", "vopnsense_fallback"]),
@@ -229,27 +338,58 @@ async fn interrupted_activation_resumes_with_original_state() {
     let h = Harness::new();
     write_profile(&h, "r1", false);
     script_host(&h);
-    h.exec.once(&[NETWORKCTL, "reconfigure"], CommandOutput::fail(1, "wan failed"));
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    h.exec.once(
+        &[NETWORKCTL, "reconfigure"],
+        CommandOutput::fail(1, "wan failed"),
+    );
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     assert!(h.paths.fallback_state_file().exists());
     h.exec.clear_calls();
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(ok_message(&r), "fallback profile r1 active");
     // the previous MACs were not re-read (they would now be the fallback's)
-    assert!(!h.argvs().contains(&v(&[IP, "-j", "link", "show", "dev", "br-wan"])));
+    assert!(
+        !h.argvs()
+            .contains(&v(&[IP, "-j", "link", "show", "dev", "br-wan"]))
+    );
     let state: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(h.paths.fallback_state_file()).expect("state")).expect("json");
+        serde_json::from_str(&fs::read_to_string(h.paths.fallback_state_file()).expect("state"))
+            .expect("json");
     assert_eq!(state["prev_macs"][0][1], "aa:00:00:00:00:01");
     assert_eq!(state["complete"], true);
 }
 
 #[tokio::test]
 async fn announcement_failure_is_a_warning() {
-    let h = Harness::build(my_uid(), vopnsense_privileged::neighbor::RecordingAnnouncer::failing());
+    let h = Harness::build(
+        my_uid(),
+        vopnsense_privileged::neighbor::RecordingAnnouncer::failing(),
+    );
     write_profile(&h, "r1", false);
     script_host(&h);
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert!(ok_message(&r).contains("warnings: announce 192.168.1.1 on br-lan"));
 }
 
@@ -260,9 +400,19 @@ async fn pppoe_secret_never_reaches_journal_or_response() {
     script_host(&h);
     h.exec.once(
         &[SYSTEMD_RUN, "--unit=vopnsense-fallback-pppd"],
-        CommandOutput::fail(1, format!("pppd: CHAP authentication failed (password {PPPOE_PASSWORD})")),
+        CommandOutput::fail(
+            1,
+            format!("pppd: CHAP authentication failed (password {PPPOE_PASSWORD})"),
+        ),
     );
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "p1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "p1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     let msg = err_message(&r);
     assert!(!msg.contains(PPPOE_PASSWORD), "{msg}");
@@ -271,17 +421,37 @@ async fn pppoe_secret_never_reaches_journal_or_response() {
     assert!(!journal.is_empty());
     assert!(!journal.contains(PPPOE_PASSWORD));
     assert!(journal.contains("***"));
-    let entries = h.helper.context().journal.read_since(None, 10).expect("entries");
-    assert_eq!(entries.last().map(|e| e.outcome), Some(JournalOutcome::Failed));
+    let entries = h
+        .helper
+        .context()
+        .journal
+        .read_since(None, 10)
+        .expect("entries");
+    assert_eq!(
+        entries.last().map(|e| e.outcome),
+        Some(JournalOutcome::Failed)
+    );
 
     // the options file is root-only and carries the credentials for pppd
-    let opts = h.root().join("run/vopnsense-privileged/fallback/pppoe.options");
-    assert_eq!(fs::metadata(&opts).expect("opts").permissions().mode() & 0o777, 0o600);
-    assert!(fs::read_to_string(&opts).expect("opts").contains(&format!("password \"{PPPOE_PASSWORD}\"")));
+    let opts = h
+        .root()
+        .join("run/vopnsense-privileged/fallback/pppoe.options");
+    assert_eq!(
+        fs::metadata(&opts).expect("opts").permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        fs::read_to_string(&opts)
+            .expect("opts")
+            .contains(&format!("password \"{PPPOE_PASSWORD}\""))
+    );
     let pppd = h
         .argvs()
         .into_iter()
-        .find(|a| a.get(1).is_some_and(|x| x == "--unit=vopnsense-fallback-pppd"))
+        .find(|a| {
+            a.get(1)
+                .is_some_and(|x| x == "--unit=vopnsense-fallback-pppd")
+        })
         .expect("pppd argv");
     assert_eq!(
         pppd,
@@ -297,15 +467,33 @@ async fn pppoe_secret_never_reaches_journal_or_response() {
             "nodetach"
         ])
     );
-    assert!(h.argvs().iter().flatten().all(|a| !a.contains(PPPOE_PASSWORD)));
+    assert!(
+        h.argvs()
+            .iter()
+            .flatten()
+            .all(|a| !a.contains(PPPOE_PASSWORD))
+    );
 
     // retry succeeds; deactivation stops pppd and removes the credentials
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "p1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "p1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(ok_message(&r), "fallback profile p1 active");
     h.exec.clear_calls();
     let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
     assert!(ok_message(&r).contains("deactivated"));
-    assert!(h.argvs().contains(&v(&[SYSTEMCTL, "--no-ask-password", "stop", "--", "vopnsense-fallback-pppd.service"])));
+    assert!(h.argvs().contains(&v(&[
+        SYSTEMCTL,
+        "--no-ask-password",
+        "stop",
+        "--",
+        "vopnsense-fallback-pppd.service"
+    ])));
     assert!(!opts.exists());
     assert!(!h.journal_text().contains(PPPOE_PASSWORD));
 }
@@ -314,24 +502,43 @@ async fn pppoe_secret_never_reaches_journal_or_response() {
 async fn tampered_profiles_are_rejected_before_any_change() {
     type Tamper = Box<dyn Fn(&PathBuf)>;
     let cases: Vec<(&str, Tamper)> = vec![
-        ("dhcp-script", Box::new(|d| fs::write(d.join("dnsmasq.conf"), "dhcp-script=/tmp/x\n").expect("w"))),
-        ("foreign table", Box::new(|d| fs::write(d.join("nftables.nft"), "table inet filter { }\n").expect("w"))),
-        ("networkd name", Box::new(|d| fs::write(d.join("networkd/10-evil.network"), "x").expect("w"))),
+        (
+            "dhcp-script",
+            Box::new(|d| fs::write(d.join("dnsmasq.conf"), "dhcp-script=/tmp/x\n").expect("w")),
+        ),
+        (
+            "foreign table",
+            Box::new(|d| fs::write(d.join("nftables.nft"), "table inet filter { }\n").expect("w")),
+        ),
+        (
+            "networkd name",
+            Box::new(|d| fs::write(d.join("networkd/10-evil.network"), "x").expect("w")),
+        ),
         (
             "competing bridge file",
             Box::new(|d| {
-                fs::write(d.join("networkd/90-vopnsense-fallback-br-wan.network"), "[Match]\nName=br-wan\n").expect("w")
+                fs::write(
+                    d.join("networkd/90-vopnsense-fallback-br-wan.network"),
+                    "[Match]\nName=br-wan\n",
+                )
+                .expect("w")
             }),
         ),
         (
             "drop-in with match",
             Box::new(|d| {
-                fs::write(d.join("networkd").join(WAN_DROPIN_DIR).join(DROPIN), "[Match]\nName=eth0\n").expect("w")
+                fs::write(
+                    d.join("networkd").join(WAN_DROPIN_DIR).join(DROPIN),
+                    "[Match]\nName=eth0\n",
+                )
+                .expect("w")
             }),
         ),
         (
             "foreign drop-in",
-            Box::new(|d| fs::write(d.join("networkd").join(WAN_DROPIN_DIR).join("x.conf"), "").expect("w")),
+            Box::new(|d| {
+                fs::write(d.join("networkd").join(WAN_DROPIN_DIR).join("x.conf"), "").expect("w")
+            }),
         ),
         (
             "foreign directory",
@@ -348,17 +555,34 @@ async fn tampered_profiles_are_rejected_before_any_change() {
             "bad sysctl",
             Box::new(|d| {
                 let t = fs::read_to_string(d.join("profile.json")).expect("r");
-                fs::write(d.join("profile.json"), t.replace("net.ipv4.ip_forward", "kernel.modprobe")).expect("w");
+                fs::write(
+                    d.join("profile.json"),
+                    t.replace("net.ipv4.ip_forward", "kernel.modprobe"),
+                )
+                .expect("w");
             }),
         ),
-        ("garbage json", Box::new(|d| fs::write(d.join("profile.json"), "{").expect("w"))),
-        ("control chars", Box::new(|d| fs::write(d.join("dnsmasq.leases"), "a\u{1b}b").expect("w"))),
+        (
+            "garbage json",
+            Box::new(|d| fs::write(d.join("profile.json"), "{").expect("w")),
+        ),
+        (
+            "control chars",
+            Box::new(|d| fs::write(d.join("dnsmasq.leases"), "a\u{1b}b").expect("w")),
+        ),
     ];
     for (name, tamper) in cases {
         let h = Harness::new();
         let d = write_profile(&h, "t1", false);
         tamper(&d);
-        let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "t1".into() }, 1).await;
+        let r = h
+            .with_grant(
+                PrivOp::FallbackActivate {
+                    profile_id: "t1".into(),
+                },
+                1,
+            )
+            .await;
         assert_ne!(err_code(&r), PrivErrorCode::ApprovalInvalid, "{name}");
         assert!(h.argvs().is_empty(), "{name}: commands ran");
         assert!(!h.paths.fallback_state_file().exists(), "{name}");
@@ -368,17 +592,42 @@ async fn tampered_profiles_are_rejected_before_any_change() {
     let d = write_profile(&h, "t2", true);
     fs::remove_file(d.join("pppoe.secret")).expect("rm");
     std::os::unix::fs::symlink("/etc/hostname", d.join("pppoe.secret")).expect("ln");
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "t2".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "t2".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     assert!(h.argvs().is_empty());
     // missing profile directory
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "absent".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "absent".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     // the fallback directory itself replaced by a symlink
     let h = Harness::new();
     fs::create_dir_all(h.root().join("elsewhere")).expect("mkdir");
-    std::os::unix::fs::symlink(h.root().join("elsewhere"), h.runtime_root().join("fallback")).expect("ln");
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "t3".into() }, 1).await;
+    std::os::unix::fs::symlink(
+        h.root().join("elsewhere"),
+        h.runtime_root().join("fallback"),
+    )
+    .expect("ln");
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "t3".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
 }
 
@@ -414,29 +663,52 @@ async fn fallback_files_apply_next_to_the_topology() {
     assert!(ok_message(&r).starts_with("host topology applied"));
     write_profile(&h, "r1", false);
     script_host(&h);
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(ok_message(&r), "fallback profile r1 active");
     let files = installed_networks(&h);
     // the bridges keep their topology file (the fallback settings are its
     // drop-ins, which networkd merges into it) ...
-    assert_eq!(first_match(&files, "br-wan"), Some("90-vopnsense-br-wan.network"));
-    assert_eq!(first_match(&files, "br-lan"), Some("90-vopnsense-br-lan.network"));
+    assert_eq!(
+        first_match(&files, "br-wan"),
+        Some("90-vopnsense-br-wan.network")
+    );
+    assert_eq!(
+        first_match(&files, "br-lan"),
+        Some("90-vopnsense-br-lan.network")
+    );
     // ... and every fallback .network file is the first match for each link
     // it names: none shares a [Match] Name with an earlier topology file
-    for (name, content) in files.iter().filter(|(n, _)| n.starts_with("90-vopnsense-fallback-")) {
+    for (name, content) in files
+        .iter()
+        .filter(|(n, _)| n.starts_with("90-vopnsense-fallback-"))
+    {
         for link in match_names(content) {
             assert_eq!(first_match(&files, &link), Some(name.as_str()), "{link}");
             assert!(
-                !files
-                    .iter()
-                    .any(|(other, c)| other < name && !other.starts_with("90-vopnsense-fallback-")
-                        && match_names(c).contains(&link)),
+                !files.iter().any(|(other, c)| other < name
+                    && !other.starts_with("90-vopnsense-fallback-")
+                    && match_names(c).contains(&link)),
                 "{name} shares Name={link} with an earlier file"
             );
         }
     }
-    let wan_dropin = h.root().join("etc/systemd/network").join(WAN_DROPIN_DIR).join(DROPIN);
-    assert!(fs::read_to_string(wan_dropin).expect("dropin").contains("DHCP=ipv4"));
+    let wan_dropin = h
+        .root()
+        .join("etc/systemd/network")
+        .join(WAN_DROPIN_DIR)
+        .join(DROPIN);
+    assert!(
+        fs::read_to_string(wan_dropin)
+            .expect("dropin")
+            .contains("DHCP=ipv4")
+    );
     // the topology re-apply keeps the fallback files (they are not stale)
     let r = h
         .approved(PrivOp::ApplyHostTopology {
@@ -452,7 +724,12 @@ async fn fallback_files_apply_next_to_the_topology() {
         })
         .await;
     assert_eq!(ok_message(&r), "host topology unchanged");
-    assert!(h.root().join("etc/systemd/network").join(VLAN_NETWORK).exists());
+    assert!(
+        h.root()
+            .join("etc/systemd/network")
+            .join(VLAN_NETWORK)
+            .exists()
+    );
 }
 
 #[tokio::test]
@@ -462,10 +739,25 @@ async fn shadowed_fallback_file_is_refused() {
     script_host(&h);
     let nd = h.root().join("etc/systemd/network");
     fs::create_dir_all(&nd).expect("mkdir");
-    fs::write(nd.join("05-admin.network"), "[Match]\nName=br-*\n[Network]\nDHCP=yes\n").expect("w");
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    fs::write(
+        nd.join("05-admin.network"),
+        "[Match]\nName=br-*\n[Network]\nDHCP=yes\n",
+    )
+    .expect("w");
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
-    assert!(err_message(&r).contains("05-admin.network matches it first"), "{}", err_message(&r));
+    assert!(
+        err_message(&r).contains("05-admin.network matches it first"),
+        "{}",
+        err_message(&r)
+    );
     assert!(h.argvs().is_empty());
     assert!(!h.paths.fallback_state_file().exists());
 }
@@ -476,19 +768,46 @@ async fn resumed_activation_restarts_transient_units() {
     write_profile(&h, "p1", true);
     script_host(&h);
     // the WAN (pppd) fails after dnsmasq was started
-    h.exec.once(&[SYSTEMD_RUN, "--unit=vopnsense-fallback-pppd"], CommandOutput::fail(1, "no carrier"));
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "p1".into() }, 1).await;
+    h.exec.once(
+        &[SYSTEMD_RUN, "--unit=vopnsense-fallback-pppd"],
+        CommandOutput::fail(1, "no carrier"),
+    );
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "p1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     let run = h.root().join("run/vopnsense-privileged/fallback");
     // dnsmasq handed out a lease meanwhile: the retry keeps it
-    fs::write(run.join("dnsmasq.leases"), "1797157555 aa:bb:cc:dd:ee:01 192.168.1.151 new *\n").expect("w");
+    fs::write(
+        run.join("dnsmasq.leases"),
+        "1797157555 aa:bb:cc:dd:ee:01 192.168.1.151 new *\n",
+    )
+    .expect("w");
     h.exec.clear_calls();
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "p1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "p1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(ok_message(&r), "fallback profile p1 active");
     let calls = h.argvs();
     let pos = |a: &[&str]| calls.iter().position(|c| *c == v(a)).expect("call present");
     for unit in ["vopnsense-fallback-dnsmasq", "vopnsense-fallback-pppd"] {
-        let stop = pos(&[SYSTEMCTL, "--no-ask-password", "stop", "--", &format!("{unit}.service")]);
+        let stop = pos(&[
+            SYSTEMCTL,
+            "--no-ask-password",
+            "stop",
+            "--",
+            &format!("{unit}.service"),
+        ]);
         let reset = pos(&[SYSTEMCTL, "--no-ask-password", "reset-failed", "--", unit]);
         let start = calls
             .iter()
@@ -496,7 +815,11 @@ async fn resumed_activation_restarts_transient_units() {
             .expect("start");
         assert!(stop < reset && reset < start, "{unit}: {calls:?}");
     }
-    assert!(fs::read_to_string(run.join("dnsmasq.leases")).expect("leases").contains("192.168.1.151"));
+    assert!(
+        fs::read_to_string(run.join("dnsmasq.leases"))
+            .expect("leases")
+            .contains("192.168.1.151")
+    );
 }
 
 #[tokio::test]
@@ -505,11 +828,28 @@ async fn newer_profile_replaces_an_interrupted_older_one() {
     write_profile(&h, "r1", false);
     write_profile(&h, "r2", false);
     script_host(&h);
-    h.exec.once(&[NETWORKCTL, "reconfigure"], CommandOutput::fail(1, "wan failed"));
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    h.exec.once(
+        &[NETWORKCTL, "reconfigure"],
+        CommandOutput::fail(1, "wan failed"),
+    );
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
     h.exec.clear_calls();
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r2".into() }, 2).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r2".into(),
+            },
+            2,
+        )
+        .await;
     let msg = ok_message(&r);
     assert!(msg.starts_with("fallback profile r2 active"), "{msg}");
     assert!(msg.contains("interrupted activation of profile r1 was undone"));
@@ -517,7 +857,17 @@ async fn newer_profile_replaces_an_interrupted_older_one() {
     // r1 was undone (original MAC restored) before r2 read the MACs again
     let restore = calls
         .iter()
-        .position(|c| *c == v(&[IP, "link", "set", "dev", "br-wan", "address", "aa:00:00:00:00:01"]))
+        .position(|c| {
+            *c == v(&[
+                IP,
+                "link",
+                "set",
+                "dev",
+                "br-wan",
+                "address",
+                "aa:00:00:00:00:01",
+            ])
+        })
         .expect("restore");
     let reread = calls
         .iter()
@@ -525,7 +875,8 @@ async fn newer_profile_replaces_an_interrupted_older_one() {
         .expect("reread");
     assert!(restore < reread);
     let state: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(h.paths.fallback_state_file()).expect("state")).expect("json");
+        serde_json::from_str(&fs::read_to_string(h.paths.fallback_state_file()).expect("state"))
+            .expect("json");
     assert_eq!(state["profile_id"], "r2");
     assert_eq!(state["complete"], true);
 }
@@ -535,7 +886,14 @@ async fn lease_export_never_follows_symlinks() {
     let h = Harness::new();
     let dir = write_profile(&h, "r1", false);
     script_host(&h);
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(ok_message(&r), "fallback profile r1 active");
     // the controller plants a symlink where the leases will be exported
     let victim = h.root().join("victim-shadow");
@@ -545,7 +903,10 @@ async fn lease_export_never_follows_symlinks() {
     let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
     assert_eq!(ok_message(&r), "fallback profile r1 deactivated");
     assert_eq!(fs::read_to_string(&victim).expect("victim"), "root:secret");
-    assert_eq!(fs::metadata(&victim).expect("m").permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&victim).expect("m").permissions().mode() & 0o777,
+        0o600
+    );
     let m = fs::symlink_metadata(dir.join("dnsmasq.leases.final")).expect("final");
     assert!(m.is_file());
     assert_eq!(m.permissions().mode() & 0o777, 0o640);
@@ -554,7 +915,14 @@ async fn lease_export_never_follows_symlinks() {
     let h = Harness::new();
     write_profile(&h, "r1", false);
     script_host(&h);
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(ok_message(&r), "fallback profile r1 active");
     let fb = h.runtime_root().join("fallback");
     fs::rename(&fb, h.runtime_root().join("fallback.moved")).expect("mv");
@@ -587,7 +955,14 @@ async fn forged_fallback_records_are_rejected() {
         let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
         assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument, "case {i}");
         assert!(h.argvs().is_empty(), "case {i}");
-        let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+        let r = h
+            .with_grant(
+                PrivOp::FallbackActivate {
+                    profile_id: "r1".into(),
+                },
+                1,
+            )
+            .await;
         assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument, "case {i}");
     }
 }
@@ -602,7 +977,14 @@ async fn insecure_run_directory_is_refused() {
     let run = h.root().join("run");
     fs::create_dir_all(&run).expect("mkdir");
     fs::set_permissions(&run, fs::Permissions::from_mode(0o777)).expect("chmod");
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
     assert!(err_message(&r).contains("not a safe helper directory"));
     assert!(h.argvs().is_empty());
@@ -611,7 +993,8 @@ async fn insecure_run_directory_is_refused() {
 /// Adds `key=1` to the profile's sysctls.
 fn add_sysctl(dir: &std::path::Path, key: &str) {
     let path = dir.join("profile.json");
-    let mut p: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+    let mut p: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
     p["sysctls"]
         .as_array_mut()
         .expect("sysctls")
@@ -625,13 +1008,26 @@ async fn kernel_without_force_forwarding_is_refused_before_any_change() {
     let dir = write_profile(&h, "r1", false);
     add_sysctl(&dir, "net.ipv6.conf.br-lan.force_forwarding");
     // `sysctl -e -n` of a missing key succeeds with empty output
-    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv6/conf/br-lan/force_forwarding"], CommandOutput::ok(""));
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/ipv6/conf/br-lan/force_forwarding"],
+        CommandOutput::ok(""),
+    );
     script_host(&h);
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
     let msg = err_message(&r);
     assert!(msg.contains("needs Linux >= 6.17"), "{msg}");
-    assert!(msg.contains("net.ipv6.conf.br-lan.force_forwarding"), "{msg}");
+    assert!(
+        msg.contains("net.ipv6.conf.br-lan.force_forwarding"),
+        "{msg}"
+    );
     // only reads happened: no tap detached, no table loaded, no MAC changed
     for argv in h.argvs() {
         assert!(
@@ -650,18 +1046,40 @@ async fn missing_global_sysctl_is_refused_but_vlan_keys_may_be_absent() {
     // the VLAN device does not exist before activation: its keys are empty
     for leaf in ["forwarding", "force_forwarding"] {
         let key = format!("net/ipv6/conf/br-lan.20/{leaf}");
-        h.exec.on(&[SYSCTL, "-e", "-n", &key], CommandOutput::ok(""));
+        h.exec
+            .on(&[SYSCTL, "-e", "-n", &key], CommandOutput::ok(""));
     }
     script_host(&h);
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r1".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r1".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(ok_message(&r), "fallback profile r1 active");
 
     let h = Harness::new();
     write_profile(&h, "r2", false);
-    h.exec.on(&[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"], CommandOutput::ok("\n"));
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"],
+        CommandOutput::ok("\n"),
+    );
     script_host(&h);
-    let r = h.with_grant(PrivOp::FallbackActivate { profile_id: "r2".into() }, 1).await;
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r2".into(),
+            },
+            1,
+        )
+        .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
-    assert!(err_message(&r).contains("sysctl net.ipv4.ip_forward does not exist"), "{}", err_message(&r));
+    assert!(
+        err_message(&r).contains("sysctl net.ipv4.ip_forward does not exist"),
+        "{}",
+        err_message(&r)
+    );
     assert!(!h.paths.fallback_state_file().exists());
 }

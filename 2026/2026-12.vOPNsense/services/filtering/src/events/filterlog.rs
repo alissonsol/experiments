@@ -21,12 +21,14 @@
 //! Attribution: for `in` the packet entered the firewall from the source's
 //! network, so the source is tried first; for `out` the destination.
 
-use super::{attribute_endpoints, parse_timestamp, EventContext, NormalizeError, StreamPosition};
+use super::{EventContext, NormalizeError, StreamPosition, attribute_endpoints, parse_timestamp};
 use crate::net::vlan_from_iface;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use vop_domain::ids::EventId;
-use vop_domain::security::{Action, Component, EventCategory, InspectionOutcome, RuleRef, SecurityEvent, Severity};
+use vop_domain::security::{
+    Action, Component, EventCategory, InspectionOutcome, RuleRef, SecurityEvent, Severity,
+};
 use vop_domain::units::UtcTimestamp;
 
 /// pf action.
@@ -206,18 +208,38 @@ pub fn parse_filterlog_line(line: &str) -> Result<FilterlogEntry, NormalizeError
             if f.len() < 20 {
                 return Err(err("truncated IPv4 header fields"));
             }
-            (4u8, f[16], opt_num::<u8>(f.get(15)), opt_num::<u32>(f.get(17)), opt_num::<u8>(f.get(11)), f[18], f[19], 20usize)
+            (
+                4u8,
+                f[16],
+                opt_num::<u8>(f.get(15)),
+                opt_num::<u32>(f.get(17)),
+                opt_num::<u8>(f.get(11)),
+                f[18],
+                f[19],
+                20usize,
+            )
         }
         "6" => {
             if f.len() < 17 {
                 return Err(err("truncated IPv6 header fields"));
             }
-            (6u8, f[12], opt_num::<u8>(f.get(13)), opt_num::<u32>(f.get(14)), opt_num::<u8>(f.get(11)), f[15], f[16], 17usize)
+            (
+                6u8,
+                f[12],
+                opt_num::<u8>(f.get(13)),
+                opt_num::<u32>(f.get(14)),
+                opt_num::<u8>(f.get(11)),
+                f[15],
+                f[16],
+                17usize,
+            )
         }
         _ => return Err(err("unsupported IP version")),
     };
     let src: IpAddr = src.parse().map_err(|_| err("invalid source address"))?;
-    let dst: IpAddr = dst.parse().map_err(|_| err("invalid destination address"))?;
+    let dst: IpAddr = dst
+        .parse()
+        .map_err(|_| err("invalid destination address"))?;
     let proto = proto.to_ascii_lowercase();
     let data = &f[data_at.min(f.len())..];
     let mut e = FilterlogEntry {
@@ -249,14 +271,20 @@ pub fn parse_filterlog_line(line: &str) -> Result<FilterlogEntry, NormalizeError
             e.dst_port = opt_num(data.get(1));
             e.data_len = opt_num(data.get(2));
             if e.proto == "tcp" {
-                e.tcp_flags = data.get(3).filter(|x| !x.is_empty()).map(|x| (*x).to_owned());
+                e.tcp_flags = data
+                    .get(3)
+                    .filter(|x| !x.is_empty())
+                    .map(|x| (*x).to_owned());
             }
             if e.src_port.is_none() || e.dst_port.is_none() {
                 return Err(err("missing ports"));
             }
         }
         "icmp" | "ipv6-icmp" | "icmp6" => {
-            e.icmp_type = data.first().filter(|x| !x.is_empty()).map(|x| (*x).to_owned());
+            e.icmp_type = data
+                .first()
+                .filter(|x| !x.is_empty())
+                .map(|x| (*x).to_owned());
         }
         _ => {}
     }
@@ -310,7 +338,9 @@ impl FilterlogEntry {
             Direction::In => "in",
             Direction::Out => "out",
         };
-        let rule_txt = self.rule_number.map_or_else(|| "-".to_owned(), |r| r.to_string());
+        let rule_txt = self
+            .rule_number
+            .map_or_else(|| "-".to_owned(), |r| r.to_string());
         let id = EventId::derive(
             "filterlog",
             &[
@@ -383,7 +413,9 @@ mod tests {
 
     #[test]
     fn syslog_prefixes() {
-        let (t, b) = split_syslog(r#"<134>1 2026-12-13T10:15:42+00:00 fw.local filterlog 123 - [meta sequenceId="1" x="a]b"][e] 1,2"#);
+        let (t, b) = split_syslog(
+            r#"<134>1 2026-12-13T10:15:42+00:00 fw.local filterlog 123 - [meta sequenceId="1" x="a]b"][e] 1,2"#,
+        );
         assert_eq!(t, Some(ts()));
         assert_eq!(b, "1,2");
         let (t, b) = split_syslog("<134>1 2026-12-13T10:15:42Z fw filterlog 1 - - 3,4");
@@ -397,7 +429,10 @@ mod tests {
         assert_eq!(b, "7,8");
         assert_eq!(split_syslog("x filterlog nothing").1, "x filterlog nothing");
         assert_eq!(split_syslog("<134 broken").1, "<134 broken");
-        assert_eq!(split_syslog("<1>1 2026-12-13T10:15:42Z h a p m [unterminated").1, "");
+        assert_eq!(
+            split_syslog("<1>1 2026-12-13T10:15:42Z h a p m [unterminated").1,
+            ""
+        );
         assert_eq!(split_syslog("9,9").1, "9,9");
     }
 
@@ -417,47 +452,81 @@ mod tests {
             "82,,,t,vtnet0,match,block,in,4,0x0,,64,1,0,DF,6,tcp,60,198.51.100.7,203.0.113.2",
             "82,,,t,,match,block,in,4,0x0,,64,1,0,DF,17,udp,60,198.51.100.7,203.0.113.2,1,2,0",
         ] {
-            assert!(matches!(parse_filterlog_line(bad), Err(NormalizeError::Filterlog(_))), "{bad}");
+            assert!(
+                matches!(parse_filterlog_line(bad), Err(NormalizeError::Filterlog(_))),
+                "{bad}"
+            );
         }
-        let other = "82,,,t,vtnet0,match,scrub,out,4,0x0,,64,1,0,DF,112,carp,60,198.51.100.7,224.0.0.18,";
+        let other =
+            "82,,,t,vtnet0,match,scrub,out,4,0x0,,64,1,0,DF,112,carp,60,198.51.100.7,224.0.0.18,";
         let e = parse_filterlog_line(other).expect("carp");
         assert_eq!(e.action, PfAction::Other("scrub".into()));
         assert_eq!(e.direction, Direction::Out);
         let ev = e.to_event(None, ts(), &NoContext).expect_err("no key");
         assert_eq!(ev, NormalizeError::NoDedupeKey);
-        let pos = Some(StreamPosition { inode: 3, offset: 9 });
+        let pos = Some(StreamPosition {
+            inode: 3,
+            offset: 9,
+        });
         let ev = e.to_event(pos, ts(), &NoContext).expect("event");
         assert_eq!(ev.action, Action::Allowed);
         assert!(ev.description.contains("scrub out"));
-        for (a, w) in [("rdr", PfAction::Rdr), ("nat", PfAction::Nat), ("binat", PfAction::Binat)] {
+        for (a, w) in [
+            ("rdr", PfAction::Rdr),
+            ("nat", PfAction::Nat),
+            ("binat", PfAction::Binat),
+        ] {
             let l = other.replace("scrub", a);
             let e = parse_filterlog_line(&l).expect("parse");
             assert_eq!(e.action, w);
-            assert!(e.to_event(pos, ts(), &NoContext).expect("event").description.contains(a));
+            assert!(
+                e.to_event(pos, ts(), &NoContext)
+                    .expect("event")
+                    .description
+                    .contains(a)
+            );
         }
-        let no_rule = "x,,,,vtnet0,match,pass,in,4,0x0,,64,1,0,DF,112,carp,60,198.51.100.7,224.0.0.18,";
-        let ev = parse_filterlog_line(no_rule).expect("p").to_event(pos, ts(), &NoContext).expect("event");
+        let no_rule =
+            "x,,,,vtnet0,match,pass,in,4,0x0,,64,1,0,DF,112,carp,60,198.51.100.7,224.0.0.18,";
+        let ev = parse_filterlog_line(no_rule)
+            .expect("p")
+            .to_event(pos, ts(), &NoContext)
+            .expect("event");
         assert!(ev.rule.is_none());
-        assert!(ev.id.as_str().starts_with("filterlog:-::pos:3:9:"), "{}", ev.id.as_str());
+        assert!(
+            ev.id.as_str().starts_with("filterlog:-::pos:3:9:"),
+            "{}",
+            ev.id.as_str()
+        );
     }
 
     /// The pf rule label resolves to its `vop:` descr through the context;
     /// a block by a fail-closed rule is then a failure-policy block.
     #[test]
     fn rule_descr_from_context_marks_fail_closed_blocks() {
-        use crate::events::{is_fail_closed_block, StaticContext};
+        use crate::events::{StaticContext, is_fail_closed_block};
         let l = "<134>1 2026-12-13T10:15:42Z fw filterlog 1 - - 82,,,abc123,vtnet1,match,block,in,4,0x0,,64,1,0,DF,6,tcp,60,192.168.1.20,203.0.113.2,44321,443,0,S";
         let e = parse_filterlog_line(l).expect("parse");
         let plain = e.to_event(None, ts(), &NoContext).expect("event");
-        assert_eq!(plain.rule.as_ref().and_then(|r| r.msg.as_deref()), Some("abc123"));
+        assert_eq!(
+            plain.rule.as_ref().and_then(|r| r.msg.as_deref()),
+            Some("abc123")
+        );
         assert!(!is_fail_closed_block(&plain));
         let ctx = StaticContext::default().with_pf_rule("abc123", "vop:prx:inspect-down:lan:inet");
         let ev = normalize_filterlog_line(l, None, ts(), &ctx).expect("event");
-        assert_eq!(ev.rule.as_ref().and_then(|r| r.msg.as_deref()), Some("vop:prx:inspect-down:lan:inet"));
+        assert_eq!(
+            ev.rule.as_ref().and_then(|r| r.msg.as_deref()),
+            Some("vop:prx:inspect-down:lan:inet")
+        );
         assert!(is_fail_closed_block(&ev));
         let pass = l.replace(",block,", ",pass,");
-        assert!(!is_fail_closed_block(&normalize_filterlog_line(&pass, None, ts(), &ctx).expect("event")));
+        assert!(!is_fail_closed_block(
+            &normalize_filterlog_line(&pass, None, ts(), &ctx).expect("event")
+        ));
         let other = StaticContext::default().with_pf_rule("abc123", "vop:iso:opt2");
-        assert!(!is_fail_closed_block(&normalize_filterlog_line(l, None, ts(), &other).expect("event")));
+        assert!(!is_fail_closed_block(
+            &normalize_filterlog_line(l, None, ts(), &other).expect("event")
+        ));
     }
 }

@@ -96,7 +96,9 @@ impl VerdictStore {
     fn init(conn: Connection) -> Result<Self, VerdictError> {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(VerdictStore { conn: Mutex::new(conn) })
+        Ok(VerdictStore {
+            conn: Mutex::new(conn),
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -119,19 +121,32 @@ impl VerdictStore {
 
     /// Verdict of `key_hash`.
     pub fn get(&self, key_hash: &str) -> Result<Option<ObjectVerdict>, VerdictError> {
-        let rec: Option<String> =
-            self.lock().query_row("SELECT record FROM verdicts WHERE key_hash = ?1", params![key_hash], |r| r.get(0)).optional()?;
-        rec.map(|r| serde_json::from_str(&r)).transpose().map_err(Into::into)
+        let rec: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT record FROM verdicts WHERE key_hash = ?1",
+                params![key_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        rec.map(|r| serde_json::from_str(&r))
+            .transpose()
+            .map_err(Into::into)
     }
 
     /// Deletes; returns true if a row existed.
     pub fn delete(&self, key_hash: &str) -> Result<bool, VerdictError> {
-        Ok(self.lock().execute("DELETE FROM verdicts WHERE key_hash = ?1", params![key_hash])? > 0)
+        Ok(self.lock().execute(
+            "DELETE FROM verdicts WHERE key_hash = ?1",
+            params![key_hash],
+        )? > 0)
     }
 
     /// Number of verdicts.
     pub fn count(&self) -> Result<u64, VerdictError> {
-        let n: i64 = self.lock().query_row("SELECT COUNT(*) FROM verdicts", [], |r| r.get(0))?;
+        let n: i64 = self
+            .lock()
+            .query_row("SELECT COUNT(*) FROM verdicts", [], |r| r.get(0))?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
@@ -147,13 +162,23 @@ impl VerdictStore {
     }
 
     /// Reuse decision for `key_hash` under the `current` versions.
-    pub fn decide(&self, key_hash: &str, current: &VerdictVersions) -> Result<ReuseDecision, VerdictError> {
-        let Some(v) = self.get(key_hash)? else { return Ok(ReuseDecision::NoRecord) };
+    pub fn decide(
+        &self,
+        key_hash: &str,
+        current: &VerdictVersions,
+    ) -> Result<ReuseDecision, VerdictError> {
+        let Some(v) = self.get(key_hash)? else {
+            return Ok(ReuseDecision::NoRecord);
+        };
         if v.outcome.blocks_mandatory_delivery() {
             return Ok(ReuseDecision::Blocking(v.outcome));
         }
         let rec = versions_of(&v);
-        if rec.is_current(current) { Ok(ReuseDecision::Current(rec)) } else { Ok(ReuseDecision::Stale(rec)) }
+        if rec.is_current(current) {
+            Ok(ReuseDecision::Current(rec))
+        } else {
+            Ok(ReuseDecision::Stale(rec))
+        }
     }
 }
 
@@ -184,7 +209,10 @@ impl RecordingPurger {
 
     /// A purger that always fails.
     pub fn failing() -> Self {
-        RecordingPurger { urls: Mutex::new(Vec::new()), fail: true }
+        RecordingPurger {
+            urls: Mutex::new(Vec::new()),
+            fail: true,
+        }
     }
 
     /// URLs purged.
@@ -199,7 +227,10 @@ impl CachePurger for RecordingPurger {
         if self.fail {
             return Err(PurgeError("refused".into()));
         }
-        self.urls.lock().map_err(|_| PurgeError("poisoned".into()))?.push(url.to_owned());
+        self.urls
+            .lock()
+            .map_err(|_| PurgeError("poisoned".into()))?
+            .push(url.to_owned());
         Ok(())
     }
 }
@@ -231,7 +262,9 @@ pub async fn apply_reuse(
     current: &VerdictVersions,
     purge_unrecorded: bool,
 ) -> Result<ReuseOutcome, PurgeError> {
-    let decision = store.decide(key_hash, current).map_err(|e| PurgeError(e.to_string()))?;
+    let decision = store
+        .decide(key_hash, current)
+        .map_err(|e| PurgeError(e.to_string()))?;
     let reason = match decision {
         ReuseDecision::NoRecord if purge_unrecorded => {
             purger.purge(url).await?;
@@ -243,7 +276,9 @@ pub async fn apply_reuse(
         ReuseDecision::Blocking(o) => format!("recorded {} verdict", o.kind_name()),
     };
     purger.purge(url).await?;
-    store.delete(key_hash).map_err(|e| PurgeError(e.to_string()))?;
+    store
+        .delete(key_hash)
+        .map_err(|e| PurgeError(e.to_string()))?;
     Ok(ReuseOutcome::Purged(reason))
 }
 
@@ -264,7 +299,11 @@ mod tests {
     use vop_domain::units::{Bytes, UtcTimestamp};
 
     fn ver(r: &str) -> VerdictVersions {
-        VerdictVersions { payload_rules_version: r.into(), av_sig_version: "27000".into(), policy_version: "p1".into() }
+        VerdictVersions {
+            payload_rules_version: r.into(),
+            av_sig_version: "27000".into(),
+            policy_version: "p1".into(),
+        }
     }
 
     fn verdict(key: &str, r: &str, outcome: InspectionOutcome) -> ObjectVerdict {
@@ -286,8 +325,14 @@ mod tests {
 
     #[test]
     fn key_hash_rules() {
-        assert_eq!(cache_key_hash("HEAD", "http://h/"), cache_key_hash("get", "http://h/"));
-        assert_ne!(cache_key_hash("POST", "http://h/"), cache_key_hash("GET", "http://h/"));
+        assert_eq!(
+            cache_key_hash("HEAD", "http://h/"),
+            cache_key_hash("get", "http://h/")
+        );
+        assert_ne!(
+            cache_key_hash("POST", "http://h/"),
+            cache_key_hash("GET", "http://h/")
+        );
         assert_eq!(cache_key_hash("GET", "u").len(), 64);
     }
 
@@ -295,14 +340,36 @@ mod tests {
     fn crud_and_decisions() {
         let s = VerdictStore::open_in_memory().unwrap();
         assert_eq!(s.decide("k", &ver("r1")).unwrap(), ReuseDecision::NoRecord);
-        s.put(&verdict("k", "r1", InspectionOutcome::Clean)).unwrap();
-        s.put(&verdict("k", "r1", InspectionOutcome::Alerted { sid: 1, rev: 1 })).unwrap();
+        s.put(&verdict("k", "r1", InspectionOutcome::Clean))
+            .unwrap();
+        s.put(&verdict(
+            "k",
+            "r1",
+            InspectionOutcome::Alerted { sid: 1, rev: 1 },
+        ))
+        .unwrap();
         assert_eq!(s.count().unwrap(), 1);
         assert_eq!(s.count_current(&ver("r1")).unwrap(), 1);
-        assert_eq!(s.decide("k", &ver("r1")).unwrap(), ReuseDecision::Current(ver("r1")));
-        assert_eq!(s.decide("k", &ver("r2")).unwrap(), ReuseDecision::Stale(ver("r1")));
-        s.put(&verdict("m", "r1", InspectionOutcome::MalwareDetected { name: "Eicar".into() })).unwrap();
-        assert!(matches!(s.decide("m", &ver("r1")).unwrap(), ReuseDecision::Blocking(_)));
+        assert_eq!(
+            s.decide("k", &ver("r1")).unwrap(),
+            ReuseDecision::Current(ver("r1"))
+        );
+        assert_eq!(
+            s.decide("k", &ver("r2")).unwrap(),
+            ReuseDecision::Stale(ver("r1"))
+        );
+        s.put(&verdict(
+            "m",
+            "r1",
+            InspectionOutcome::MalwareDetected {
+                name: "Eicar".into(),
+            },
+        ))
+        .unwrap();
+        assert!(matches!(
+            s.decide("m", &ver("r1")).unwrap(),
+            ReuseDecision::Blocking(_)
+        ));
         assert!(s.delete("k").unwrap());
         assert!(!s.delete("k").unwrap());
         assert!(s.get("k").unwrap().is_none());
@@ -310,28 +377,83 @@ mod tests {
         let f = VerdictStore::open(&dir.path().join("sub/verdicts.sqlite")).unwrap();
         f.put(&verdict("z", "r", InspectionOutcome::Clean)).unwrap();
         drop(f);
-        assert!(VerdictStore::open(&dir.path().join("sub/verdicts.sqlite")).unwrap().get("z").unwrap().is_some());
+        assert!(
+            VerdictStore::open(&dir.path().join("sub/verdicts.sqlite"))
+                .unwrap()
+                .get("z")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
     async fn reuse_purges_stale_and_malicious() {
         let s = VerdictStore::open_in_memory().unwrap();
         let p = RecordingPurger::new();
-        assert_eq!(apply_reuse(&s, &p, "k", "http://h/x", &ver("r1"), false).await.unwrap(), ReuseOutcome::Miss);
+        assert_eq!(
+            apply_reuse(&s, &p, "k", "http://h/x", &ver("r1"), false)
+                .await
+                .unwrap(),
+            ReuseOutcome::Miss
+        );
         assert!(p.urls().is_empty());
         // Mandatory scope: no verdict ⇒ purge (fail closed when it fails).
-        assert_eq!(apply_reuse(&s, &p, "k", "http://h/x", &ver("r1"), true).await.unwrap(), ReuseOutcome::Purged(PURGE_UNRECORDED.into()));
+        assert_eq!(
+            apply_reuse(&s, &p, "k", "http://h/x", &ver("r1"), true)
+                .await
+                .unwrap(),
+            ReuseOutcome::Purged(PURGE_UNRECORDED.into())
+        );
         assert_eq!(p.urls(), vec!["http://h/x".to_owned()]);
-        assert!(apply_reuse(&s, &RecordingPurger::failing(), "k", "http://h/x", &ver("r1"), true).await.is_err());
-        s.put(&verdict("k", "r1", InspectionOutcome::Clean)).unwrap();
-        assert_eq!(apply_reuse(&s, &p, "k", "http://h/x", &ver("r1"), true).await.unwrap(), ReuseOutcome::Covered(ver("r1")));
-        assert!(matches!(apply_reuse(&s, &p, "k", "http://h/x", &ver("r2"), true).await.unwrap(), ReuseOutcome::Purged(_)));
-        assert_eq!(p.urls(), vec!["http://h/x".to_owned(), "http://h/x".to_owned()]);
+        assert!(
+            apply_reuse(
+                &s,
+                &RecordingPurger::failing(),
+                "k",
+                "http://h/x",
+                &ver("r1"),
+                true
+            )
+            .await
+            .is_err()
+        );
+        s.put(&verdict("k", "r1", InspectionOutcome::Clean))
+            .unwrap();
+        assert_eq!(
+            apply_reuse(&s, &p, "k", "http://h/x", &ver("r1"), true)
+                .await
+                .unwrap(),
+            ReuseOutcome::Covered(ver("r1"))
+        );
+        assert!(matches!(
+            apply_reuse(&s, &p, "k", "http://h/x", &ver("r2"), true)
+                .await
+                .unwrap(),
+            ReuseOutcome::Purged(_)
+        ));
+        assert_eq!(
+            p.urls(),
+            vec!["http://h/x".to_owned(), "http://h/x".to_owned()]
+        );
         assert!(s.get("k").unwrap().is_none());
-        s.put(&verdict("m", "r1", InspectionOutcome::MalwareDetected { name: "x".into() })).unwrap();
+        s.put(&verdict(
+            "m",
+            "r1",
+            InspectionOutcome::MalwareDetected { name: "x".into() },
+        ))
+        .unwrap();
         let f = RecordingPurger::failing();
-        assert!(apply_reuse(&s, &f, "m", "http://h/m", &ver("r1"), false).await.is_err());
-        assert!(s.get("m").unwrap().is_some(), "verdict kept when purge failed");
-        assert!(matches!(apply_reuse(&s, &p, "m", "http://h/m", &ver("r1"), false).await.unwrap(), ReuseOutcome::Purged(r) if r.contains("malware")));
+        assert!(
+            apply_reuse(&s, &f, "m", "http://h/m", &ver("r1"), false)
+                .await
+                .is_err()
+        );
+        assert!(
+            s.get("m").unwrap().is_some(),
+            "verdict kept when purge failed"
+        );
+        assert!(
+            matches!(apply_reuse(&s, &p, "m", "http://h/m", &ver("r1"), false).await.unwrap(), ReuseOutcome::Purged(r) if r.contains("malware"))
+        );
     }
 }

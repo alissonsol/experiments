@@ -21,7 +21,9 @@ const HOLDER_ENV: &str = "VOP_ITEST_LOCK_HOLDER";
 /// Holder mode: only does something when re-executed by the test below.
 #[test]
 fn lock_holder_child() {
-    let Ok(spec) = std::env::var(HOLDER_ENV) else { return };
+    let Ok(spec) = std::env::var(HOLDER_ENV) else {
+        return;
+    };
     let (dir, name) = spec.split_once('|').expect("dir|name");
     let _lock = InstanceLock::acquire(Path::new(dir)).expect("child lock");
     let _guard = InstanceGuard::acquire(name).expect("child guard");
@@ -42,7 +44,12 @@ impl Holder {
     fn spawn(dir: &Path, name: &str) -> Holder {
         let exe = std::env::current_exe().expect("test binary");
         let mut child = Command::new(exe)
-            .args(["--exact", "lock_holder_child", "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                "lock_holder_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(HOLDER_ENV, format!("{}|{name}", dir.display()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -96,7 +103,11 @@ fn setup_args(state: PathBuf, sock: PathBuf, instance: &str, lock_dir: PathBuf) 
 
 fn admin_accounts() -> Arc<FakeAccounts> {
     let a = Arc::new(FakeAccounts::new());
-    a.add_user(nix::unistd::getuid().as_raw(), "tester", &[vop_contracts::api::ADMIN_GROUP]);
+    a.add_user(
+        nix::unistd::getuid().as_raw(),
+        "tester",
+        &[vop_contracts::api::ADMIN_GROUP],
+    );
     a
 }
 
@@ -106,7 +117,11 @@ fn contention_between_processes() {
         return;
     }
     let dir = tempfile::tempdir().expect("tmp");
-    std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("chmod");
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("chmod");
     let lock_dir = dir.path().join("run");
     let name = format!("vop-itest-{}", uuid::Uuid::new_v4().simple());
     let holder = Holder::spawn(&lock_dir, &name);
@@ -120,13 +135,22 @@ fn contention_between_processes() {
         other => panic!("lock not contended: {other:?}"),
     }
     // The abstract instance socket is taken.
-    assert!(matches!(InstanceGuard::acquire(&name), Err(InstanceError::AlreadyRunning { .. })));
+    assert!(matches!(
+        InstanceGuard::acquire(&name),
+        Err(InstanceError::AlreadyRunning { .. })
+    ));
     // A controller is refused with exit code 75 before touching state.
     let state = dir.path().join("setup");
     let sock = dir.path().join("api.sock");
     let args = setup_args(state.clone(), sock.clone(), &name, lock_dir.clone());
     let err = prepare(&args, admin_accounts()).expect_err("second instance refused");
-    assert!(matches!(err, DaemonError::Instance(InstanceError::AlreadyRunning { .. })), "{err:?}");
+    assert!(
+        matches!(
+            err,
+            DaemonError::Instance(InstanceError::AlreadyRunning { .. })
+        ),
+        "{err:?}"
+    );
     assert_eq!(err.exit_code(), 75);
     assert!(!state.exists(), "state directory untouched");
     assert!(!sock.exists(), "API socket not bound");
@@ -137,12 +161,18 @@ fn contention_between_processes() {
     let written = std::fs::read_to_string(lock.path()).expect("lock file");
     assert_eq!(written.trim(), std::process::id().to_string());
     drop(lock);
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
     rt.block_on(async {
         let prepared = prepare(&args, admin_accounts()).expect("controller starts");
         assert!(prepared.ctx.is_setup());
         // And now the controller itself holds the instance socket.
-        assert!(matches!(InstanceGuard::acquire(&name), Err(InstanceError::AlreadyRunning { .. })));
+        assert!(matches!(
+            InstanceGuard::acquire(&name),
+            Err(InstanceError::AlreadyRunning { .. })
+        ));
         let again = prepare(&args, admin_accounts()).expect_err("refused");
         assert_eq!(again.exit_code(), 75);
         drop(prepared);

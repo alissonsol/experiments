@@ -107,10 +107,17 @@ struct Index {
 
 impl Index {
     fn used(&self) -> u64 {
-        self.items.values().filter(|m| m.item.state != QuarantineState::MalwareDeleted).map(|m| m.item.size.get()).sum()
+        self.items
+            .values()
+            .filter(|m| m.item.state != QuarantineState::MalwareDeleted)
+            .map(|m| m.item.size.get())
+            .sum()
     }
     fn by_key(&self, key: &str) -> Option<&QuarantineMeta> {
-        self.items.values().filter(|m| m.item.key_hash == key).max_by_key(|m| m.item.stored_at)
+        self.items
+            .values()
+            .filter(|m| m.item.key_hash == key)
+            .max_by_key(|m| m.item.stored_at)
     }
 }
 
@@ -174,15 +181,25 @@ impl QuarantineStore {
         let mut index = Index::default();
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_owned();
             if name.ends_with(".part") || name.ends_with(".tmp") {
                 let _ = std::fs::remove_file(&path);
             } else if name.ends_with(".meta.json") {
-                match std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<QuarantineMeta>(&b).ok()) {
+                match std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<QuarantineMeta>(&b).ok())
+                {
                     Some(mut m) => {
                         if m.item.state == QuarantineState::Reinspecting {
                             m.item.state = QuarantineState::Quarantined;
-                            if let Err(e) = serde_json::to_vec_pretty(&m).map_err(std::io::Error::other).and_then(|b| write_atomic(&path, &b)) {
+                            if let Err(e) = serde_json::to_vec_pretty(&m)
+                                .map_err(std::io::Error::other)
+                                .and_then(|b| write_atomic(&path, &b))
+                            {
                                 tracing::warn!(file = %name, error = %e, "interrupted reinspection reset not persisted");
                             }
                         }
@@ -192,7 +209,11 @@ impl QuarantineStore {
                 }
             }
         }
-        Ok(QuarantineStore { dir: dir.to_owned(), quota, index: Mutex::new(index) })
+        Ok(QuarantineStore {
+            dir: dir.to_owned(),
+            quota,
+            index: Mutex::new(index),
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Index> {
@@ -219,7 +240,11 @@ impl QuarantineStore {
     }
 
     /// Starts writing a new object, bounded by `min(cache_max_object, quota)`.
-    pub async fn begin(&self, obj: NewObject, cache_max_object: u64) -> Result<QuarantineWriter, QuarantineError> {
+    pub async fn begin(
+        &self,
+        obj: NewObject,
+        cache_max_object: u64,
+    ) -> Result<QuarantineWriter, QuarantineError> {
         let ceiling = cache_max_object.min(self.quota);
         if obj.declared_length.is_some_and(|n| n > ceiling) {
             return Err(QuarantineError::TooLarge);
@@ -227,12 +252,23 @@ impl QuarantineStore {
         let id = QuarantineId::new();
         let part = self.dir.join(format!("{id}.part"));
         let file = tokio::fs::File::create(&part).await?;
-        Ok(QuarantineWriter { id, part, file, written: 0, ceiling, obj })
+        Ok(QuarantineWriter {
+            id,
+            part,
+            file,
+            written: 0,
+            ceiling,
+            obj,
+        })
     }
 
     /// Completes an object (only complete objects are stored) and evicts
     /// least recently used items to stay within the quota.
-    pub async fn commit(&self, mut w: QuarantineWriter, now: UtcTimestamp) -> Result<QuarantineItem, QuarantineError> {
+    pub async fn commit(
+        &self,
+        mut w: QuarantineWriter,
+        now: UtcTimestamp,
+    ) -> Result<QuarantineItem, QuarantineError> {
         w.file.flush().await?;
         w.file.sync_all().await?;
         drop(w.file);
@@ -269,8 +305,15 @@ impl QuarantineStore {
         let evicted = {
             let mut idx = self.lock();
             // A newer object for the same key replaces older ones.
-            let same: Vec<QuarantineId> =
-                idx.items.values().filter(|m| m.item.key_hash == item.key_hash && m.item.state != QuarantineState::Reinspecting).map(|m| m.item.id).collect();
+            let same: Vec<QuarantineId> = idx
+                .items
+                .values()
+                .filter(|m| {
+                    m.item.key_hash == item.key_hash
+                        && m.item.state != QuarantineState::Reinspecting
+                })
+                .map(|m| m.item.id)
+                .collect();
             for id in &same {
                 idx.items.remove(id);
             }
@@ -280,7 +323,9 @@ impl QuarantineStore {
                 let victim = idx
                     .items
                     .values()
-                    .filter(|m| m.item.id != item.id && m.item.state != QuarantineState::Reinspecting)
+                    .filter(|m| {
+                        m.item.id != item.id && m.item.state != QuarantineState::Reinspecting
+                    })
                     .min_by_key(|m| m.last_access)
                     .map(|m| m.item.id);
                 match victim {
@@ -305,7 +350,10 @@ impl QuarantineStore {
     }
 
     fn persist(&self, meta: &QuarantineMeta) -> Result<(), QuarantineError> {
-        write_atomic(&self.meta_path(meta.item.id), &serde_json::to_vec_pretty(meta)?)?;
+        write_atomic(
+            &self.meta_path(meta.item.id),
+            &serde_json::to_vec_pretty(meta)?,
+        )?;
         Ok(())
     }
 
@@ -328,7 +376,11 @@ impl QuarantineStore {
         let idx = self.lock();
         let mut items: Vec<QuarantineItem> = idx.items.values().map(|m| m.item.clone()).collect();
         items.sort_by_key(|i| std::cmp::Reverse(i.stored_at));
-        QuarantineList { items, used: Bytes(idx.used()), quota: Bytes(self.quota) }
+        QuarantineList {
+            items,
+            used: Bytes(idx.used()),
+            quota: Bytes(self.quota),
+        }
     }
 
     /// Deletes an item.
@@ -351,7 +403,11 @@ impl QuarantineStore {
         }
     }
 
-    fn update(&self, id: QuarantineId, f: impl FnOnce(&mut QuarantineMeta)) -> Result<QuarantineMeta, QuarantineError> {
+    fn update(
+        &self,
+        id: QuarantineId,
+        f: impl FnOnce(&mut QuarantineMeta),
+    ) -> Result<QuarantineMeta, QuarantineError> {
         let meta = {
             let mut idx = self.lock();
             let m = idx.items.get_mut(&id).ok_or(QuarantineError::NotFound)?;
@@ -410,16 +466,23 @@ impl QuarantineStore {
         };
         if meta.item.size.get() > effective_limit {
             // Still impossible with the current verified limits.
-            return finish(QuarantineState::Quarantined, InspectionOutcome::LimitExceededKnown);
+            return finish(
+                QuarantineState::Quarantined,
+                InspectionOutcome::LimitExceededKnown,
+            );
         }
         self.begin_reinspection(id)?;
         let body = self.body_path(id);
         let av = match tokio::fs::File::open(&body).await {
             Ok(mut f) => match scanner.scan(&mut f).await {
                 Ok(v) => v.outcome(),
-                Err(e) => InspectionOutcome::ScanError { detail: e.to_string() },
+                Err(e) => InspectionOutcome::ScanError {
+                    detail: e.to_string(),
+                },
             },
-            Err(e) => InspectionOutcome::ScanError { detail: e.to_string() },
+            Err(e) => InspectionOutcome::ScanError {
+                detail: e.to_string(),
+            },
         };
         let outcome = match av {
             InspectionOutcome::Clean => match replayer.replay_object(&meta, &body).await {
@@ -429,7 +492,9 @@ impl QuarantineStore {
             other => other,
         };
         match outcome {
-            InspectionOutcome::Clean | InspectionOutcome::Alerted { .. } => finish(QuarantineState::CleanVerified, outcome),
+            InspectionOutcome::Clean | InspectionOutcome::Alerted { .. } => {
+                finish(QuarantineState::CleanVerified, outcome)
+            }
             InspectionOutcome::MalwareDetected { .. } | InspectionOutcome::IpsBlocked { .. } => {
                 let _ = std::fs::remove_file(&body);
                 finish(QuarantineState::MalwareDeleted, outcome)
@@ -443,7 +508,11 @@ impl QuarantineStore {
 #[async_trait]
 pub trait PayloadReplayer: Send + Sync {
     /// Replays and returns the payload inspection outcome.
-    async fn replay_object(&self, meta: &QuarantineMeta, body: &Path) -> Result<InspectionOutcome, String>;
+    async fn replay_object(
+        &self,
+        meta: &QuarantineMeta,
+        body: &Path,
+    ) -> Result<InspectionOutcome, String>;
 }
 
 #[cfg(test)]
@@ -473,7 +542,10 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl AvScanner for FakeScanner {
-        async fn scan(&self, data: &mut (dyn AsyncRead + Send + Unpin)) -> Result<ClamdVerdict, ClamdError> {
+        async fn scan(
+            &self,
+            data: &mut (dyn AsyncRead + Send + Unpin),
+        ) -> Result<ClamdVerdict, ClamdError> {
             let mut v = Vec::new();
             data.read_to_end(&mut v).await?;
             if v.is_empty() {
@@ -491,12 +563,21 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl PayloadReplayer for FakeReplayer {
-        async fn replay_object(&self, _meta: &QuarantineMeta, _body: &Path) -> Result<InspectionOutcome, String> {
+        async fn replay_object(
+            &self,
+            _meta: &QuarantineMeta,
+            _body: &Path,
+        ) -> Result<InspectionOutcome, String> {
             self.0.clone()
         }
     }
 
-    async fn store_obj(s: &QuarantineStore, key: &str, size: usize, now: i64) -> Result<QuarantineItem, QuarantineError> {
+    async fn store_obj(
+        s: &QuarantineStore,
+        key: &str,
+        size: usize,
+        now: i64,
+    ) -> Result<QuarantineItem, QuarantineError> {
         let mut w = s.begin(obj(key, Some(size as u64)), u64::MAX).await?;
         w.write(&vec![b'q'; size]).await?;
         assert_eq!(w.written(), size as u64);
@@ -520,14 +601,23 @@ pub(crate) mod tests {
         assert_eq!(s.list().quota, Bytes(250));
         assert_eq!(s.quota(), 250);
         // Too large for the quota: refused up front.
-        assert!(matches!(s.begin(obj("big", Some(300)), u64::MAX).await, Err(QuarantineError::TooLarge)));
+        assert!(matches!(
+            s.begin(obj("big", Some(300)), u64::MAX).await,
+            Err(QuarantineError::TooLarge)
+        ));
         let mut w = s.begin(obj("big", None), 50).await.unwrap();
-        assert!(matches!(w.write(&[0u8; 60]).await, Err(QuarantineError::TooLarge)));
+        assert!(matches!(
+            w.write(&[0u8; 60]).await,
+            Err(QuarantineError::TooLarge)
+        ));
         w.discard().await;
         // Declared length mismatch: incomplete objects are never stored.
         let mut w = s.begin(obj("short", Some(10)), u64::MAX).await.unwrap();
         w.write(b"abc").await.unwrap();
-        assert!(matches!(s.commit(w, UtcTimestamp(5)).await, Err(QuarantineError::State)));
+        assert!(matches!(
+            s.commit(w, UtcTimestamp(5)).await,
+            Err(QuarantineError::State)
+        ));
         // A newer object replaces the older one for the same key.
         let a2 = store_obj(&s, "a", 10, 6).await.unwrap();
         assert!(s.meta(a.id).is_none());
@@ -550,36 +640,100 @@ pub(crate) mod tests {
         let ok = FakeReplayer(Ok(InspectionOutcome::Clean));
         // Still above the limit: stays quarantined.
         let a = store_obj(&s, "a", 100, 1).await.unwrap();
-        let r = s.reinspect(a.id, 50, &clean, &ok, UtcTimestamp(2)).await.unwrap();
-        assert_eq!((r.state, r.last_outcome), (QuarantineState::Quarantined, Some(InspectionOutcome::LimitExceededKnown)));
+        let r = s
+            .reinspect(a.id, 50, &clean, &ok, UtcTimestamp(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.state, r.last_outcome),
+            (
+                QuarantineState::Quarantined,
+                Some(InspectionOutcome::LimitExceededKnown)
+            )
+        );
         assert!(matches!(s.release_clean(a.id), Err(QuarantineError::State)));
         // Clean now: clean_verified, then released by the next request.
-        let r = s.reinspect(a.id, 1000, &clean, &ok, UtcTimestamp(3)).await.unwrap();
+        let r = s
+            .reinspect(a.id, 1000, &clean, &ok, UtcTimestamp(3))
+            .await
+            .unwrap();
         assert_eq!(r.state, QuarantineState::CleanVerified);
-        assert!(matches!(s.reinspect(a.id, 1000, &clean, &ok, UtcTimestamp(3)).await, Err(QuarantineError::State)));
+        assert!(matches!(
+            s.reinspect(a.id, 1000, &clean, &ok, UtcTimestamp(3)).await,
+            Err(QuarantineError::State)
+        ));
         s.release_clean(a.id).unwrap();
-        assert!(matches!(s.release_clean(a.id), Err(QuarantineError::NotFound)));
+        assert!(matches!(
+            s.release_clean(a.id),
+            Err(QuarantineError::NotFound)
+        ));
         // Malware: body deleted.
         let b = store_obj(&s, "b", 100, 4).await.unwrap();
-        let r = s.reinspect(b.id, 1000, &FakeScanner(ClamdVerdict::Found("Eicar".into())), &ok, UtcTimestamp(5)).await.unwrap();
+        let r = s
+            .reinspect(
+                b.id,
+                1000,
+                &FakeScanner(ClamdVerdict::Found("Eicar".into())),
+                &ok,
+                UtcTimestamp(5),
+            )
+            .await
+            .unwrap();
         assert_eq!(r.state, QuarantineState::MalwareDeleted);
         assert!(!s.body_path(b.id).exists());
         // Payload IPS block counts as malicious content.
         let c = store_obj(&s, "c", 100, 6).await.unwrap();
-        let r = s.reinspect(c.id, 1000, &clean, &FakeReplayer(Ok(InspectionOutcome::IpsBlocked { sid: 1, rev: 1 })), UtcTimestamp(7)).await.unwrap();
+        let r = s
+            .reinspect(
+                c.id,
+                1000,
+                &clean,
+                &FakeReplayer(Ok(InspectionOutcome::IpsBlocked { sid: 1, rev: 1 })),
+                UtcTimestamp(7),
+            )
+            .await
+            .unwrap();
         assert_eq!(r.state, QuarantineState::MalwareDeleted);
         // Scanner or replay errors keep it quarantined.
         let d = store_obj(&s, "d", 100, 8).await.unwrap();
-        let r = s.reinspect(d.id, 1000, &clean, &FakeReplayer(Err("eve down".into())), UtcTimestamp(9)).await.unwrap();
+        let r = s
+            .reinspect(
+                d.id,
+                1000,
+                &clean,
+                &FakeReplayer(Err("eve down".into())),
+                UtcTimestamp(9),
+            )
+            .await
+            .unwrap();
         assert_eq!(r.state, QuarantineState::Quarantined);
-        assert!(matches!(r.last_outcome, Some(InspectionOutcome::ScanError { .. })));
+        assert!(matches!(
+            r.last_outcome,
+            Some(InspectionOutcome::ScanError { .. })
+        ));
         std::fs::write(s.body_path(d.id), b"").unwrap();
-        let r = s.reinspect(d.id, 1000, &clean, &ok, UtcTimestamp(10)).await.unwrap();
-        assert!(matches!(r.last_outcome, Some(InspectionOutcome::ScanError { .. })));
+        let r = s
+            .reinspect(d.id, 1000, &clean, &ok, UtcTimestamp(10))
+            .await
+            .unwrap();
+        assert!(matches!(
+            r.last_outcome,
+            Some(InspectionOutcome::ScanError { .. })
+        ));
         std::fs::remove_file(s.body_path(d.id)).unwrap();
-        let r = s.reinspect(d.id, 1000, &clean, &ok, UtcTimestamp(11)).await.unwrap();
-        assert!(matches!(r.last_outcome, Some(InspectionOutcome::ScanError { .. })));
-        assert!(matches!(s.reinspect(QuarantineId::new(), 1, &clean, &ok, UtcTimestamp(1)).await, Err(QuarantineError::NotFound)));
+        let r = s
+            .reinspect(d.id, 1000, &clean, &ok, UtcTimestamp(11))
+            .await
+            .unwrap();
+        assert!(matches!(
+            r.last_outcome,
+            Some(InspectionOutcome::ScanError { .. })
+        ));
+        assert!(matches!(
+            s.reinspect(QuarantineId::new(), 1, &clean, &ok, UtcTimestamp(1))
+                .await,
+            Err(QuarantineError::NotFound)
+        ));
     }
 
     /// A replayer that parks until released (holds the item `reinspecting`).
@@ -587,7 +741,11 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl PayloadReplayer for GateReplayer {
-        async fn replay_object(&self, _meta: &QuarantineMeta, _body: &Path) -> Result<InspectionOutcome, String> {
+        async fn replay_object(
+            &self,
+            _meta: &QuarantineMeta,
+            _body: &Path,
+        ) -> Result<InspectionOutcome, String> {
             self.0.notified().await;
             Ok(InspectionOutcome::Clean)
         }
@@ -600,27 +758,68 @@ pub(crate) mod tests {
         let a = store_obj(&s, "a", 100, 1).await.unwrap();
         let gate = std::sync::Arc::new(GateReplayer(tokio::sync::Notify::new()));
         let (s2, g2) = (s.clone(), gate.clone());
-        let first = tokio::spawn(async move { s2.reinspect(a.id, 1000, &FakeScanner(ClamdVerdict::Clean), g2.as_ref(), UtcTimestamp(2)).await });
+        let first = tokio::spawn(async move {
+            s2.reinspect(
+                a.id,
+                1000,
+                &FakeScanner(ClamdVerdict::Clean),
+                g2.as_ref(),
+                UtcTimestamp(2),
+            )
+            .await
+        });
         for _ in 0..100 {
             if s.meta(a.id).unwrap().item.state == QuarantineState::Reinspecting {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert_eq!(s.meta(a.id).unwrap().item.state, QuarantineState::Reinspecting);
+        assert_eq!(
+            s.meta(a.id).unwrap().item.state,
+            QuarantineState::Reinspecting
+        );
         // A second, concurrent reinspection is refused.
         let ok = FakeReplayer(Ok(InspectionOutcome::Clean));
-        assert!(matches!(s.reinspect(a.id, 1000, &FakeScanner(ClamdVerdict::Clean), &ok, UtcTimestamp(2)).await, Err(QuarantineError::State)));
+        assert!(matches!(
+            s.reinspect(
+                a.id,
+                1000,
+                &FakeScanner(ClamdVerdict::Clean),
+                &ok,
+                UtcTimestamp(2)
+            )
+            .await,
+            Err(QuarantineError::State)
+        ));
         // The process "stops" mid-scan: the persisted state is reinspecting;
         // reopening resets it so it can be reinspected again.
         let reopened = QuarantineStore::open(dir.path(), 10_000).unwrap();
-        assert_eq!(reopened.meta(a.id).unwrap().item.state, QuarantineState::Quarantined);
-        let persisted: QuarantineMeta = serde_json::from_slice(&std::fs::read(reopened.meta_path(a.id)).unwrap()).unwrap();
+        assert_eq!(
+            reopened.meta(a.id).unwrap().item.state,
+            QuarantineState::Quarantined
+        );
+        let persisted: QuarantineMeta =
+            serde_json::from_slice(&std::fs::read(reopened.meta_path(a.id)).unwrap()).unwrap();
         assert_eq!(persisted.item.state, QuarantineState::Quarantined);
-        let r = reopened.reinspect(a.id, 1000, &FakeScanner(ClamdVerdict::Clean), &ok, UtcTimestamp(3)).await.unwrap();
+        let r = reopened
+            .reinspect(
+                a.id,
+                1000,
+                &FakeScanner(ClamdVerdict::Clean),
+                &ok,
+                UtcTimestamp(3),
+            )
+            .await
+            .unwrap();
         assert_eq!(r.state, QuarantineState::CleanVerified);
         gate.0.notify_one();
-        assert_eq!(first.await.unwrap().unwrap().state, QuarantineState::CleanVerified);
-        assert!(matches!(s.begin_reinspection(QuarantineId::new()), Err(QuarantineError::NotFound)));
+        assert_eq!(
+            first.await.unwrap().unwrap().state,
+            QuarantineState::CleanVerified
+        );
+        assert!(matches!(
+            s.begin_reinspection(QuarantineId::new()),
+            Err(QuarantineError::NotFound)
+        ));
     }
 }

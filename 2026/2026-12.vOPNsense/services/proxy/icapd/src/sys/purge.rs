@@ -30,11 +30,22 @@ impl SquidPurger {
 
 /// Validates the URL and builds the request bytes.
 pub fn purge_request(url: &str) -> Result<Vec<u8>, PurgeError> {
-    if url.is_empty() || url.len() > 8192 || url.bytes().any(|b| b <= 0x20 || b == 0x7f) || !url.contains("://") {
+    if url.is_empty()
+        || url.len() > 8192
+        || url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || !url.contains("://")
+    {
         return Err(PurgeError("invalid URL".into()));
     }
-    let host = url.split("://").nth(1).and_then(|r| r.split(['/', '?', '#']).next()).unwrap_or("");
-    Ok(format!("PURGE {url} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").into_bytes())
+    let host = url
+        .split("://")
+        .nth(1)
+        .and_then(|r| r.split(['/', '?', '#']).next())
+        .unwrap_or("");
+    Ok(format!(
+        "PURGE {url} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    )
+    .into_bytes())
 }
 
 /// Interprets Squid's status line.
@@ -56,13 +67,22 @@ impl CachePurger for SquidPurger {
         }
         let req = purge_request(url)?;
         let fut = async {
-            let mut s = TcpStream::connect(self.addr).await.map_err(|e| PurgeError(e.to_string()))?;
-            s.write_all(&req).await.map_err(|e| PurgeError(e.to_string()))?;
+            let mut s = TcpStream::connect(self.addr)
+                .await
+                .map_err(|e| PurgeError(e.to_string()))?;
+            s.write_all(&req)
+                .await
+                .map_err(|e| PurgeError(e.to_string()))?;
             let mut buf = vec![0u8; 512];
-            let n = s.read(&mut buf).await.map_err(|e| PurgeError(e.to_string()))?;
+            let n = s
+                .read(&mut buf)
+                .await
+                .map_err(|e| PurgeError(e.to_string()))?;
             purge_status(&buf[..n])
         };
-        tokio::time::timeout(self.timeout, fut).await.map_err(|_| PurgeError("timeout".into()))?
+        tokio::time::timeout(self.timeout, fut)
+            .await
+            .map_err(|_| PurgeError("timeout".into()))?
     }
 }
 
@@ -91,9 +111,14 @@ mod tests {
             let (mut s, _) = l.accept().await.unwrap();
             let mut buf = vec![0u8; 1024];
             let _ = s.read(&mut buf).await.unwrap();
-            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
         });
-        SquidPurger::new(addr, Duration::from_secs(5)).purge("http://h/x").await.unwrap();
+        SquidPurger::new(addr, Duration::from_secs(5))
+            .purge("http://h/x")
+            .await
+            .unwrap();
         let remote = SquidPurger::new("192.0.2.1:3128".parse().unwrap(), Duration::from_secs(1));
         assert!(remote.purge("http://h/x").await.is_err());
     }

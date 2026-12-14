@@ -5,7 +5,7 @@
 //! derived facts icapd needs (absolute URL, host, Content-Length, chunked,
 //! content coding).
 
-use super::headers::{Headers, HeaderError, split_lines};
+use super::headers::{HeaderError, Headers, split_lines};
 
 /// Error parsing an HTTP head.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -29,7 +29,10 @@ pub enum HttpError {
 
 fn head_text(bytes: &[u8]) -> Result<&str, HttpError> {
     let text = std::str::from_utf8(bytes).map_err(|_| HttpError::NotText)?;
-    let text = text.strip_suffix("\r\n\r\n").or_else(|| text.strip_suffix("\n\n")).unwrap_or(text);
+    let text = text
+        .strip_suffix("\r\n\r\n")
+        .or_else(|| text.strip_suffix("\n\n"))
+        .unwrap_or(text);
     if text.trim().is_empty() {
         return Err(HttpError::Empty);
     }
@@ -114,18 +117,28 @@ impl HttpRequestHead {
         let mut lines = split_lines(text);
         let start = lines.next().ok_or(HttpError::Empty)?;
         let mut parts = start.split(' ');
-        let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        let (Some(method), Some(target), Some(version), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             return Err(HttpError::StartLine);
         };
-        if method.is_empty() || !method.bytes().all(super::headers::is_tchar) || target.is_empty() || !valid_version(version) {
+        if method.is_empty()
+            || !method.bytes().all(super::headers::is_tchar)
+            || target.is_empty()
+            || !valid_version(version)
+        {
             return Err(HttpError::StartLine);
         }
         if target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return Err(HttpError::StartLine);
         }
         let headers = Headers::parse_lines(lines)?;
-        Ok(HttpRequestHead { method: method.to_owned(), target: target.to_owned(), version: version.to_owned(), headers })
+        Ok(HttpRequestHead {
+            method: method.to_owned(),
+            target: target.to_owned(),
+            version: version.to_owned(),
+            headers,
+        })
     }
 
     /// Serializes including the terminating empty line.
@@ -142,13 +155,19 @@ impl HttpRequestHead {
             Some((_, authority, _)) => authority.to_owned(),
             None => self.headers.get("Host")?.to_owned(),
         };
-        let authority = authority.rsplit_once('@').map_or(authority.as_str(), |(_, h)| h);
+        let authority = authority
+            .rsplit_once('@')
+            .map_or(authority.as_str(), |(_, h)| h);
         let host = if let Some(rest) = authority.strip_prefix('[') {
             rest.split_once(']').map(|(h, _)| h)?
         } else {
             authority.split(':').next().unwrap_or("")
         };
-        if host.is_empty() { None } else { Some(host.to_ascii_lowercase()) }
+        if host.is_empty() {
+            None
+        } else {
+            Some(host.to_ascii_lowercase())
+        }
     }
 
     /// Explicit port of the authority, if any.
@@ -166,7 +185,8 @@ impl HttpRequestHead {
 
     /// Scheme (`http`/`https`); origin-form targets default to `http`.
     pub fn scheme(&self) -> String {
-        split_absolute(&self.target).map_or_else(|| "http".to_owned(), |(s, _, _)| s.to_ascii_lowercase())
+        split_absolute(&self.target)
+            .map_or_else(|| "http".to_owned(), |(s, _, _)| s.to_ascii_lowercase())
     }
 
     /// Path and query (origin-form).
@@ -179,7 +199,10 @@ impl HttpRequestHead {
 
     /// Path without the query.
     pub fn path(&self) -> &str {
-        self.path_and_query().split(['?', '#']).next().unwrap_or("/")
+        self.path_and_query()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("/")
     }
 
     /// Value of query parameter `name` (first occurrence, not decoded
@@ -204,7 +227,8 @@ impl HttpRequestHead {
 
     /// Default server port for the request.
     pub fn server_port(&self) -> u16 {
-        self.explicit_port().unwrap_or(if self.scheme() == "https" { 443 } else { 80 })
+        self.explicit_port()
+            .unwrap_or(if self.scheme() == "https" { 443 } else { 80 })
     }
 
     /// Content-Length of the request.
@@ -216,7 +240,11 @@ impl HttpRequestHead {
 /// Splits an absolute-form target into `(scheme, authority, path-and-query)`.
 fn split_absolute(target: &str) -> Option<(&str, &str, &str)> {
     let (scheme, rest) = target.split_once("://")?;
-    if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.') {
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+    {
         return None;
     }
     let idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -231,7 +259,12 @@ pub fn sanitize_url(url: &str) -> String {
         Some((scheme, authority, path)) => {
             let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
             let path = path.split(['?', '#']).next().unwrap_or("/");
-            format!("{}://{}{}", scheme.to_ascii_lowercase(), authority.to_ascii_lowercase(), path)
+            format!(
+                "{}://{}{}",
+                scheme.to_ascii_lowercase(),
+                authority.to_ascii_lowercase(),
+                path
+            )
         }
         None => url.split(['?', '#']).next().unwrap_or("").to_owned(),
     }
@@ -255,12 +288,22 @@ impl HttpResponseHead {
             return Err(HttpError::StartLine);
         }
         let headers = Headers::parse_lines(lines)?;
-        Ok(HttpResponseHead { version: version.to_owned(), status, reason: reason.to_owned(), headers })
+        Ok(HttpResponseHead {
+            version: version.to_owned(),
+            status,
+            reason: reason.to_owned(),
+            headers,
+        })
     }
 
     /// Builds a response head.
     pub fn new(status: u16, reason: &str) -> Self {
-        HttpResponseHead { version: "HTTP/1.1".into(), status, reason: reason.into(), headers: Headers::new() }
+        HttpResponseHead {
+            version: "HTTP/1.1".into(),
+            status,
+            reason: reason.into(),
+            headers: Headers::new(),
+        }
     }
 
     /// Serializes including the terminating empty line.
@@ -295,7 +338,10 @@ mod tests {
         assert_eq!(r.absolute_url(), r.target);
         assert_eq!(sanitize_url(&r.target), "https://example.com:8443/a/b");
 
-        let o = HttpRequestHead::parse(b"POST /up?q HTTP/1.0\nHost: [2001:db8::1]:81\nContent-Length: 5\n\n").unwrap();
+        let o = HttpRequestHead::parse(
+            b"POST /up?q HTTP/1.0\nHost: [2001:db8::1]:81\nContent-Length: 5\n\n",
+        )
+        .unwrap();
         assert_eq!(o.host().as_deref(), Some("2001:db8::1"));
         assert_eq!(o.explicit_port(), Some(81));
         assert_eq!(o.scheme(), "http");
@@ -322,12 +368,30 @@ mod tests {
     fn request_errors() {
         assert_eq!(HttpRequestHead::parse(b"\xff"), Err(HttpError::NotText));
         assert_eq!(HttpRequestHead::parse(b"\r\n\r\n"), Err(HttpError::Empty));
-        assert_eq!(HttpRequestHead::parse(b"GET /\r\n\r\n"), Err(HttpError::StartLine));
-        assert_eq!(HttpRequestHead::parse(b"GET / HTTP/2\r\n\r\n"), Err(HttpError::StartLine));
-        assert_eq!(HttpRequestHead::parse(b"G(T / HTTP/1.1\r\n\r\n"), Err(HttpError::StartLine));
-        assert_eq!(HttpRequestHead::parse(b"GET / HTTP/1.1 x\r\n\r\n"), Err(HttpError::StartLine));
-        assert_eq!(HttpRequestHead::parse(b"GET /\x7f HTTP/1.1\r\n\r\n"), Err(HttpError::StartLine));
-        assert!(matches!(HttpRequestHead::parse(b"GET / HTTP/1.1\r\nbad\r\n\r\n"), Err(HttpError::Header(_))));
+        assert_eq!(
+            HttpRequestHead::parse(b"GET /\r\n\r\n"),
+            Err(HttpError::StartLine)
+        );
+        assert_eq!(
+            HttpRequestHead::parse(b"GET / HTTP/2\r\n\r\n"),
+            Err(HttpError::StartLine)
+        );
+        assert_eq!(
+            HttpRequestHead::parse(b"G(T / HTTP/1.1\r\n\r\n"),
+            Err(HttpError::StartLine)
+        );
+        assert_eq!(
+            HttpRequestHead::parse(b"GET / HTTP/1.1 x\r\n\r\n"),
+            Err(HttpError::StartLine)
+        );
+        assert_eq!(
+            HttpRequestHead::parse(b"GET /\x7f HTTP/1.1\r\n\r\n"),
+            Err(HttpError::StartLine)
+        );
+        assert!(matches!(
+            HttpRequestHead::parse(b"GET / HTTP/1.1\r\nbad\r\n\r\n"),
+            Err(HttpError::Header(_))
+        ));
     }
 
     #[test]
@@ -344,15 +408,28 @@ mod tests {
         assert_eq!(HttpResponseHead::parse(&r.to_bytes()).unwrap(), r);
         let mut n = HttpResponseHead::new(403, "Forbidden");
         n.headers.push("Content-Length", "0");
-        assert!(String::from_utf8(n.to_bytes()).unwrap().starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(
+            String::from_utf8(n.to_bytes())
+                .unwrap()
+                .starts_with("HTTP/1.1 403 Forbidden\r\n")
+        );
         assert!(!is_chunked(&n.headers));
     }
 
     #[test]
     fn response_errors_and_content_length() {
-        assert_eq!(HttpResponseHead::parse(b"HTTP/1.1 20 OK\r\n\r\n"), Err(HttpError::StartLine));
-        assert_eq!(HttpResponseHead::parse(b"HTTP/1.1 600 X\r\n\r\n"), Err(HttpError::StartLine));
-        assert_eq!(HttpResponseHead::parse(b"ICAP/1.0 200 X\r\n\r\n"), Err(HttpError::StartLine));
+        assert_eq!(
+            HttpResponseHead::parse(b"HTTP/1.1 20 OK\r\n\r\n"),
+            Err(HttpError::StartLine)
+        );
+        assert_eq!(
+            HttpResponseHead::parse(b"HTTP/1.1 600 X\r\n\r\n"),
+            Err(HttpError::StartLine)
+        );
+        assert_eq!(
+            HttpResponseHead::parse(b"ICAP/1.0 200 X\r\n\r\n"),
+            Err(HttpError::StartLine)
+        );
         let bad = |v: &str| {
             let h = Headers::parse_lines([format!("Content-Length: {v}").as_str()]).unwrap();
             content_length(&h)

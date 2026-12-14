@@ -97,7 +97,10 @@ pub struct HostInventory {
 impl HostInventory {
     /// Version of an installed package.
     pub fn package_version(&self, name: &str) -> Option<&str> {
-        self.packages.iter().find(|p| p.name == name && p.is_installed()).map(|p| p.version.as_str())
+        self.packages
+            .iter()
+            .find(|p| p.name == name && p.is_installed())
+            .map(|p| p.version.as_str())
     }
 
     /// API view (`GET /host/inventory`). `roles` maps NIC stable IDs to the
@@ -105,7 +108,11 @@ impl HostInventory {
     pub fn to_api(&self, roles: &BTreeMap<String, String>) -> ApiHostInventory {
         ApiHostInventory {
             collected_at: self.collected_at,
-            os: self.os.as_ref().map(OsRelease::display).unwrap_or_else(|| "unknown".into()),
+            os: self
+                .os
+                .as_ref()
+                .map(OsRelease::display)
+                .unwrap_or_else(|| "unknown".into()),
             kernel: self.kernel.clone().unwrap_or_else(|| "unknown".into()),
             cpus: self.cpu.as_ref().map_or(0, |c| c.threads),
             memory: self.memory.as_ref().map_or(Bytes(0), |m| m.total),
@@ -115,12 +122,24 @@ impl HostInventory {
                 .nics
                 .iter()
                 .filter_map(|n| {
-                    let role = n.identity.as_ref().and_then(|i| roles.get(&i.stable_id())).cloned();
+                    let role = n
+                        .identity
+                        .as_ref()
+                        .and_then(|i| roles.get(&i.stable_id()))
+                        .cloned();
                     n.to_api(role)
                 })
                 .collect(),
-            fs_total: self.runtime_root.as_ref().and_then(|r| r.capacity).map(|c| c.total),
-            fs_free: self.runtime_root.as_ref().and_then(|r| r.capacity).map(|c| c.available),
+            fs_total: self
+                .runtime_root
+                .as_ref()
+                .and_then(|r| r.capacity)
+                .map(|c| c.total),
+            fs_free: self
+                .runtime_root
+                .as_ref()
+                .and_then(|r| r.capacity)
+                .map(|c| c.available),
         }
     }
 
@@ -134,7 +153,10 @@ impl HostInventory {
         let mut put = |k: String, v: String| {
             items.insert(k, v);
         };
-        put("os".into(), self.os.as_ref().map(OsRelease::display).unwrap_or_default());
+        put(
+            "os".into(),
+            self.os.as_ref().map(OsRelease::display).unwrap_or_default(),
+        );
         put("kernel".into(), self.kernel.clone().unwrap_or_default());
         put("arch".into(), self.arch.clone().unwrap_or_default());
         if let Some(c) = &self.cpu {
@@ -152,25 +174,61 @@ impl HostInventory {
             if let Some(id) = &n.identity {
                 let k = format!("nic.{}", id.stable_id());
                 put(format!("{k}.driver"), n.driver.clone().unwrap_or_default());
-                put(format!("{k}.device"), format!("{}:{}", n.vendor_id.clone().unwrap_or_default(), n.device_id.clone().unwrap_or_default()));
+                put(
+                    format!("{k}.device"),
+                    format!(
+                        "{}:{}",
+                        n.vendor_id.clone().unwrap_or_default(),
+                        n.device_id.clone().unwrap_or_default()
+                    ),
+                );
                 put(
                     format!("{k}.subsystem"),
-                    format!("{}:{}", n.subsystem_vendor_id.clone().unwrap_or_default(), n.subsystem_device_id.clone().unwrap_or_default()),
+                    format!(
+                        "{}:{}",
+                        n.subsystem_vendor_id.clone().unwrap_or_default(),
+                        n.subsystem_device_id.clone().unwrap_or_default()
+                    ),
                 );
                 put(
                     format!("{k}.model"),
-                    format!("{} {}", n.vendor_name.clone().unwrap_or_default(), n.model_name.clone().unwrap_or_default()).trim().to_owned(),
+                    format!(
+                        "{} {}",
+                        n.vendor_name.clone().unwrap_or_default(),
+                        n.model_name.clone().unwrap_or_default()
+                    )
+                    .trim()
+                    .to_owned(),
                 );
                 put(format!("{k}.offloads"), offloads_summary(&n.offloads));
-                put(format!("{k}.max_speed_mbps"), n.max_link_speed_mbps.map(|s| s.to_string()).unwrap_or_default());
-                put(format!("{k}.mtu"), n.mtu.map(|s| s.to_string()).unwrap_or_default());
+                put(
+                    format!("{k}.max_speed_mbps"),
+                    n.max_link_speed_mbps
+                        .map(|s| s.to_string())
+                        .unwrap_or_default(),
+                );
+                put(
+                    format!("{k}.mtu"),
+                    n.mtu.map(|s| s.to_string()).unwrap_or_default(),
+                );
             }
         }
         for d in &self.storage.block_devices {
-            put(format!("disk.{}", d.stable_id()), format!("{} {} {:?}", d.model.clone().unwrap_or_default(), d.size.0, d.rotational));
+            put(
+                format!("disk.{}", d.stable_id()),
+                format!(
+                    "{} {} {:?}",
+                    d.model.clone().unwrap_or_default(),
+                    d.size.0,
+                    d.rotational
+                ),
+            );
         }
         if let Some(r) = &self.runtime_root {
-            put("runtime_root.fs".into(), format!("{} {} {}", r.mount_point, r.fs_type, r.source));
+            put(
+                "runtime_root.fs".into(),
+                format!("{} {} {}", r.mount_point, r.fs_type, r.source),
+            );
         }
         for p in self.packages.iter().filter(|p| p.is_installed()) {
             put(format!("package.{}", p.name), p.version.clone());
@@ -218,7 +276,11 @@ impl QualificationProfile {
         keys.into_iter()
             .filter_map(|k| {
                 let (b, a) = (previous.items.get(k), self.items.get(k));
-                (b != a).then(|| ProfileChange { key: k.clone(), before: b.cloned(), after: a.cloned() })
+                (b != a).then(|| ProfileChange {
+                    key: k.clone(),
+                    before: b.cloned(),
+                    after: a.cloned(),
+                })
             })
             .collect()
     }

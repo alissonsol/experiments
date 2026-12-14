@@ -221,13 +221,20 @@ mod tests {
                 total_bytes: 2,
             },
         );
-        assert_eq!(fake.probe(Path::new("/srv/a")).map(|i| i.kind()).ok(), Some(FsKind::Ext4));
+        assert_eq!(
+            fake.probe(Path::new("/srv/a")).map(|i| i.kind()).ok(),
+            Some(FsKind::Ext4)
+        );
         assert_eq!(
             fake.probe(Path::new("/srv/nfs/x")).map(|i| i.kind()).ok(),
             Some(FsKind::Network("nfs"))
         );
         assert!(fake.probe(Path::new("/other")).is_err());
         fake.update(Path::new("/srv"), |i| i.read_only = true);
-        assert!(fake.probe(Path::new("/srv/a")).map(|i| i.read_only).unwrap_or(false));
+        assert!(
+            fake.probe(Path::new("/srv/a"))
+                .map(|i| i.read_only)
+                .unwrap_or(false)
+        );
     }
 }

@@ -253,13 +253,21 @@ pub struct RouteToRule {
 impl RouteToRule {
     /// The IPv6 loopback interception rule: TCP from the `source_alias`
     /// table to `destination` port `port`, `route-to (lo0 ::1)`.
-    pub fn loopback6(descr: &str, interface: &str, source_alias: &str, destination: RuleEndpoint, port: u16) -> Self {
+    pub fn loopback6(
+        descr: &str,
+        interface: &str,
+        source_alias: &str,
+        destination: RuleEndpoint,
+        port: u16,
+    ) -> Self {
         RouteToRule {
             descr: descr.to_owned(),
             interface: interface.to_owned(),
             family: IpFamily::Inet6,
             proto: RuleProto::Tcp,
-            source: RuleEndpoint::Alias { name: source_alias.to_owned() },
+            source: RuleEndpoint::Alias {
+                name: source_alias.to_owned(),
+            },
             destination,
             destination_port: PortSpec::Port { port },
             gateway_interface: LOOPBACK_IFACE.to_owned(),
@@ -276,12 +284,24 @@ impl RouteToRule {
         self.source.validate()?;
         self.destination.validate()?;
         validate_port(&self.destination_port)?;
-        if self.destination_port != PortSpec::Any && !matches!(self.proto, RuleProto::Tcp | RuleProto::Udp | RuleProto::TcpUdp) {
+        if self.destination_port != PortSpec::Any
+            && !matches!(
+                self.proto,
+                RuleProto::Tcp | RuleProto::Udp | RuleProto::TcpUdp
+            )
+        {
             return Err(RuleError::Port("ports require tcp/udp".into()));
         }
-        let gateway_family = if self.gateway.is_ipv4() { IpFamily::Inet } else { IpFamily::Inet6 };
+        let gateway_family = if self.gateway.is_ipv4() {
+            IpFamily::Inet
+        } else {
+            IpFamily::Inet6
+        };
         if self.family != gateway_family {
-            return Err(RuleError::Family(format!("{:?} does not match next hop {}", self.family, self.gateway)));
+            return Err(RuleError::Family(format!(
+                "{:?} does not match next hop {}",
+                self.family, self.gateway
+            )));
         }
         check_family(self.family, &[&self.source, &self.destination])
     }
@@ -411,13 +431,23 @@ pub fn validate_descr(d: &str) -> Result<(), RuleError> {
 pub fn validate_alias_name(n: &str) -> Result<(), RuleError> {
     let ok = n.starts_with(VOP_ALIAS_PREFIX)
         && n.len() <= 31
-        && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    if ok { Ok(()) } else { Err(RuleError::AliasName(n.to_owned())) }
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(RuleError::AliasName(n.to_owned()))
+    }
 }
 
 fn validate_iface(i: &str) -> Result<(), RuleError> {
-    let ok = !i.is_empty() && i.len() <= 16 && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if ok { Ok(()) } else { Err(RuleError::Interface(i.to_owned())) }
+    let ok =
+        !i.is_empty() && i.len() <= 16 && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(RuleError::Interface(i.to_owned()))
+    }
 }
 
 fn validate_port(p: &PortSpec) -> Result<(), RuleError> {
@@ -425,7 +455,9 @@ fn validate_port(p: &PortSpec) -> Result<(), RuleError> {
         PortSpec::Any => Ok(()),
         PortSpec::Port { port } if *port > 0 => Ok(()),
         PortSpec::Range { from, to } if *from > 0 && from <= to => Ok(()),
-        PortSpec::Alias { name } => validate_alias_name(name).map_err(|_| RuleError::Port(name.clone())),
+        PortSpec::Alias { name } => {
+            validate_alias_name(name).map_err(|_| RuleError::Port(name.clone()))
+        }
         other => Err(RuleError::Port(format!("{other:?}"))),
     }
 }
@@ -434,8 +466,14 @@ impl RuleEndpoint {
     /// Address family implied by the endpoint, if fixed.
     pub fn family(&self) -> Option<IpFamily> {
         match self {
-            RuleEndpoint::Net { net: IpNet::V4(_) } | RuleEndpoint::Addr { addr: IpAddr::V4(_) } => Some(IpFamily::Inet),
-            RuleEndpoint::Net { net: IpNet::V6(_) } | RuleEndpoint::Addr { addr: IpAddr::V6(_) } => Some(IpFamily::Inet6),
+            RuleEndpoint::Net { net: IpNet::V4(_) }
+            | RuleEndpoint::Addr {
+                addr: IpAddr::V4(_),
+            } => Some(IpFamily::Inet),
+            RuleEndpoint::Net { net: IpNet::V6(_) }
+            | RuleEndpoint::Addr {
+                addr: IpAddr::V6(_),
+            } => Some(IpFamily::Inet6),
             RuleEndpoint::Not { inner } => inner.family(),
             _ => None,
         }
@@ -444,7 +482,8 @@ impl RuleEndpoint {
     fn validate(&self) -> Result<(), RuleError> {
         match self {
             RuleEndpoint::Alias { name } => validate_alias_name(name),
-            RuleEndpoint::InterfaceNet { interface } | RuleEndpoint::InterfaceAddr { interface } => validate_iface(interface),
+            RuleEndpoint::InterfaceNet { interface }
+            | RuleEndpoint::InterfaceAddr { interface } => validate_iface(interface),
             RuleEndpoint::Not { inner } => match **inner {
                 RuleEndpoint::Not { .. } => Err(RuleError::Descr("double negation".into())),
                 _ => inner.validate(),
@@ -461,7 +500,9 @@ fn check_family(f: IpFamily, eps: &[&RuleEndpoint]) -> Result<(), RuleError> {
                 return Err(RuleError::Family(format!("{f:?} vs {ef:?}")));
             }
             if f == IpFamily::Inet46 {
-                return Err(RuleError::Family("inet46 with family-specific address".into()));
+                return Err(RuleError::Family(
+                    "inet46 with family-specific address".into(),
+                ));
             }
         }
     }
@@ -478,7 +519,12 @@ impl FilterRule {
         validate_port(&self.source_port)?;
         validate_port(&self.destination_port)?;
         let has_ports = self.source_port != PortSpec::Any || self.destination_port != PortSpec::Any;
-        if has_ports && !matches!(self.proto, RuleProto::Tcp | RuleProto::Udp | RuleProto::TcpUdp) {
+        if has_ports
+            && !matches!(
+                self.proto,
+                RuleProto::Tcp | RuleProto::Udp | RuleProto::TcpUdp
+            )
+        {
             return Err(RuleError::Port("ports require tcp/udp".into()));
         }
         check_family(self.family, &[&self.source, &self.destination])
@@ -496,10 +542,17 @@ impl RdrRule {
         if self.target_port == 0 {
             return Err(RuleError::Port("target port 0".into()));
         }
-        if !matches!(self.proto, RuleProto::Tcp | RuleProto::Udp | RuleProto::TcpUdp) {
+        if !matches!(
+            self.proto,
+            RuleProto::Tcp | RuleProto::Udp | RuleProto::TcpUdp
+        ) {
             return Err(RuleError::Port("rdr requires tcp/udp".into()));
         }
-        let tf = if self.target.is_ipv4() { IpFamily::Inet } else { IpFamily::Inet6 };
+        let tf = if self.target.is_ipv4() {
+            IpFamily::Inet
+        } else {
+            IpFamily::Inet6
+        };
         if self.family != tf {
             return Err(RuleError::Family("target family".into()));
         }
@@ -513,10 +566,20 @@ impl AliasSpec {
         validate_alias_name(&self.name)?;
         validate_descr(&self.descr)?;
         if self.kind == AliasKind::External && !self.content.is_empty() {
-            return Err(RuleError::AliasName(format!("{}: external alias with static content", self.name)));
+            return Err(RuleError::AliasName(format!(
+                "{}: external alias with static content",
+                self.name
+            )));
         }
-        if self.content.iter().any(|c| c.is_empty() || c.chars().any(|ch| ch.is_whitespace() || ch.is_control())) {
-            return Err(RuleError::AliasName(format!("{}: invalid content", self.name)));
+        if self
+            .content
+            .iter()
+            .any(|c| c.is_empty() || c.chars().any(|ch| ch.is_whitespace() || ch.is_control()))
+        {
+            return Err(RuleError::AliasName(format!(
+                "{}: invalid content",
+                self.name
+            )));
         }
         Ok(())
     }
@@ -583,7 +646,9 @@ mod tests {
             quick: true,
             family: IpFamily::Inet46,
             proto: RuleProto::Any,
-            source: RuleEndpoint::InterfaceNet { interface: "lan".into() },
+            source: RuleEndpoint::InterfaceNet {
+                interface: "lan".into(),
+            },
             source_port: PortSpec::Any,
             destination: RuleEndpoint::Any,
             destination_port: PortSpec::Any,
@@ -606,23 +671,43 @@ mod tests {
         assert!(r.validate().is_err());
         r.destination_port = PortSpec::Port { port: 0 };
         assert!(r.validate().is_err());
-        r.destination_port = PortSpec::Alias { name: "bad name".into() };
+        r.destination_port = PortSpec::Alias {
+            name: "bad name".into(),
+        };
         assert!(r.validate().is_err());
         let mut r = rule(RuleGroup::DefaultPass);
         r.interfaces = vec!["l an".into()];
         assert!(matches!(r.validate(), Err(RuleError::Interface(_))));
         let mut r = rule(RuleGroup::DefaultPass);
-        r.destination = RuleEndpoint::Net { net: "10.0.0.0/8".parse().unwrap() };
+        r.destination = RuleEndpoint::Net {
+            net: "10.0.0.0/8".parse().unwrap(),
+        };
         assert!(matches!(r.validate(), Err(RuleError::Family(_))));
         r.family = IpFamily::Inet;
         assert!(r.validate().is_ok());
         r.family = IpFamily::Inet6;
         assert!(r.validate().is_err());
-        r.destination = RuleEndpoint::Not { inner: Box::new(RuleEndpoint::Not { inner: Box::new(RuleEndpoint::Any) }) };
+        r.destination = RuleEndpoint::Not {
+            inner: Box::new(RuleEndpoint::Not {
+                inner: Box::new(RuleEndpoint::Any),
+            }),
+        };
         assert!(r.validate().is_err());
-        r.destination = RuleEndpoint::Not { inner: Box::new(RuleEndpoint::Alias { name: "vop_x".into() }) };
+        r.destination = RuleEndpoint::Not {
+            inner: Box::new(RuleEndpoint::Alias {
+                name: "vop_x".into(),
+            }),
+        };
         assert!(r.validate().is_ok());
-        assert_eq!(RuleEndpoint::Not { inner: Box::new(RuleEndpoint::Addr { addr: "::1".parse().unwrap() }) }.family(), Some(IpFamily::Inet6));
+        assert_eq!(
+            RuleEndpoint::Not {
+                inner: Box::new(RuleEndpoint::Addr {
+                    addr: "::1".parse().unwrap()
+                })
+            }
+            .family(),
+            Some(IpFamily::Inet6)
+        );
     }
 
     #[test]
@@ -631,11 +716,24 @@ mod tests {
         assert!(validate_alias_name("enrolled").is_err());
         assert!(validate_alias_name("vop_UPPER").is_err());
         assert!(validate_alias_name(&format!("vop_{}", "a".repeat(40))).is_err());
-        let a = AliasSpec { name: "vop_x".into(), kind: AliasKind::External, content: vec!["1.2.3.4".into()], descr: "vop:x".into(), refresh_secs: None };
+        let a = AliasSpec {
+            name: "vop_x".into(),
+            kind: AliasKind::External,
+            content: vec!["1.2.3.4".into()],
+            descr: "vop:x".into(),
+            refresh_secs: None,
+        };
         assert!(a.validate().is_err());
-        let a = AliasSpec { kind: AliasKind::Host, content: vec!["a b".into()], ..a };
+        let a = AliasSpec {
+            kind: AliasKind::Host,
+            content: vec!["a b".into()],
+            ..a
+        };
         assert!(a.validate().is_err());
-        let a = AliasSpec { content: vec!["example.org".into()], ..a };
+        let a = AliasSpec {
+            content: vec!["example.org".into()],
+            ..a
+        };
         assert!(a.validate().is_ok());
     }
 
@@ -646,26 +744,67 @@ mod tests {
             interface: "lan".into(),
             family: IpFamily::Inet,
             proto: RuleProto::Tcp,
-            source: RuleEndpoint::Alias { name: "vop_enrolled4".into() },
-            destination: RuleEndpoint::Not { inner: Box::new(RuleEndpoint::Alias { name: "vop_noinspect_dst4".into() }) },
+            source: RuleEndpoint::Alias {
+                name: "vop_enrolled4".into(),
+            },
+            destination: RuleEndpoint::Not {
+                inner: Box::new(RuleEndpoint::Alias {
+                    name: "vop_noinspect_dst4".into(),
+                }),
+            },
             destination_port: PortSpec::Port { port: 443 },
             target: "127.0.0.1".parse().unwrap(),
             target_port: 3130,
             associated_pass: false,
         };
         assert!(r.validate().is_ok());
-        assert!(RdrRule { family: IpFamily::Inet6, ..r.clone() }.validate().is_err());
-        assert!(RdrRule { target_port: 0, ..r.clone() }.validate().is_err());
-        assert!(RdrRule { proto: RuleProto::Any, ..r.clone() }.validate().is_err());
+        assert!(
+            RdrRule {
+                family: IpFamily::Inet6,
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RdrRule {
+                target_port: 0,
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RdrRule {
+                proto: RuleProto::Any,
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
     fn merge_orders_by_group_and_detects_duplicates() {
-        let a = RuleSet { filter: vec![rule(RuleGroup::DefaultPass), rule(RuleGroup::Quic)], ..Default::default() };
+        let a = RuleSet {
+            filter: vec![rule(RuleGroup::DefaultPass), rule(RuleGroup::Quic)],
+            ..Default::default()
+        };
         let b = RuleSet {
             filter: vec![rule(RuleGroup::FailurePolicy)],
-            aliases: vec![AliasSpec { name: "vop_a".into(), kind: AliasKind::External, content: vec![], descr: "vop:a".into(), refresh_secs: None }],
-            outbound_nat: vec![OutboundNatRule { descr: "vop:nat".into(), interface: "wan".into(), source: "192.168.1.0/24".parse().unwrap(), to_interface_address: true }],
+            aliases: vec![AliasSpec {
+                name: "vop_a".into(),
+                kind: AliasKind::External,
+                content: vec![],
+                descr: "vop:a".into(),
+                refresh_secs: None,
+            }],
+            outbound_nat: vec![OutboundNatRule {
+                descr: "vop:nat".into(),
+                interface: "wan".into(),
+                source: "192.168.1.0/24".parse().unwrap(),
+                to_interface_address: true,
+            }],
             ..Default::default()
         };
         let m = RuleSet::merge([a, b.clone(), b]);
@@ -673,7 +812,10 @@ mod tests {
         assert_eq!(groups[0], RuleGroup::FailurePolicy);
         assert_eq!(*groups.last().unwrap(), RuleGroup::DefaultPass);
         assert!(m.validate().is_err());
-        let ok = RuleSet { aliases: m.aliases[..1].to_vec(), ..m };
+        let ok = RuleSet {
+            aliases: m.aliases[..1].to_vec(),
+            ..m
+        };
         assert!(ok.validate().is_ok());
         let back: RuleSet = serde_json::from_str(&serde_json::to_string(&ok).unwrap()).unwrap();
         assert_eq!(back, ok);
@@ -684,7 +826,11 @@ mod tests {
             "vop:prx:rt6:lan:443",
             "lan",
             "vop_enrolled6",
-            RuleEndpoint::Not { inner: Box::new(RuleEndpoint::Alias { name: "vop_noinspect_dst6".into() }) },
+            RuleEndpoint::Not {
+                inner: Box::new(RuleEndpoint::Alias {
+                    name: "vop_noinspect_dst6".into(),
+                }),
+            },
             443,
         )
     }
@@ -695,35 +841,136 @@ mod tests {
         assert!(r.validate().is_ok());
         assert_eq!(r.gateway_interface, LOOPBACK_IFACE);
         assert_eq!(r.gateway, "::1".parse::<IpAddr>().unwrap());
-        assert!(matches!(RouteToRule { family: IpFamily::Inet, ..r.clone() }.validate(), Err(RuleError::Family(_))));
-        assert!(RouteToRule { family: IpFamily::Inet46, ..r.clone() }.validate().is_err());
-        assert!(RouteToRule { descr: "rt".into(), ..r.clone() }.validate().is_err());
-        assert!(RouteToRule { interface: "l an".into(), ..r.clone() }.validate().is_err());
-        assert!(RouteToRule { gateway_interface: String::new(), ..r.clone() }.validate().is_err());
-        assert!(RouteToRule { proto: RuleProto::Any, ..r.clone() }.validate().is_err());
-        assert!(RouteToRule { destination_port: PortSpec::Port { port: 0 }, ..r.clone() }.validate().is_err());
-        assert!(RouteToRule { source: RuleEndpoint::Alias { name: "bad".into() }, ..r.clone() }.validate().is_err());
-        assert!(RouteToRule { destination: RuleEndpoint::Net { net: "10.0.0.0/8".parse().unwrap() }, ..r.clone() }.validate().is_err());
-        let v4 = RouteToRule { family: IpFamily::Inet, gateway: "127.0.0.1".parse().unwrap(), destination: RuleEndpoint::Any, ..r.clone() };
+        assert!(matches!(
+            RouteToRule {
+                family: IpFamily::Inet,
+                ..r.clone()
+            }
+            .validate(),
+            Err(RuleError::Family(_))
+        ));
+        assert!(
+            RouteToRule {
+                family: IpFamily::Inet46,
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RouteToRule {
+                descr: "rt".into(),
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RouteToRule {
+                interface: "l an".into(),
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RouteToRule {
+                gateway_interface: String::new(),
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RouteToRule {
+                proto: RuleProto::Any,
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RouteToRule {
+                destination_port: PortSpec::Port { port: 0 },
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RouteToRule {
+                source: RuleEndpoint::Alias { name: "bad".into() },
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RouteToRule {
+                destination: RuleEndpoint::Net {
+                    net: "10.0.0.0/8".parse().unwrap()
+                },
+                ..r.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        let v4 = RouteToRule {
+            family: IpFamily::Inet,
+            gateway: "127.0.0.1".parse().unwrap(),
+            destination: RuleEndpoint::Any,
+            ..r.clone()
+        };
         assert!(v4.validate().is_ok());
-        assert!(RouteToRule { proto: RuleProto::Any, destination_port: PortSpec::Any, ..v4 }.validate().is_ok());
+        assert!(
+            RouteToRule {
+                proto: RuleProto::Any,
+                destination_port: PortSpec::Any,
+                ..v4
+            }
+            .validate()
+            .is_ok()
+        );
         let json = serde_json::to_value(&r).unwrap();
-        for k in ["descr", "interface", "family", "proto", "source", "destination", "destination_port", "gateway_interface", "gateway"] {
+        for k in [
+            "descr",
+            "interface",
+            "family",
+            "proto",
+            "source",
+            "destination",
+            "destination_port",
+            "gateway_interface",
+            "gateway",
+        ] {
             assert!(json.get(k).is_some(), "{k}");
         }
         assert_eq!(serde_json::from_value::<RouteToRule>(json).unwrap(), r);
-        let bad = RuleSet { route_to: vec![RouteToRule { descr: "x".into(), ..r }], ..Default::default() };
+        let bad = RuleSet {
+            route_to: vec![RouteToRule {
+                descr: "x".into(),
+                ..r
+            }],
+            ..Default::default()
+        };
         assert!(bad.validate().is_err());
     }
 
     #[test]
     fn route_to_merge_and_order() {
         let a = RuleSet {
-            filter: vec![rule(RuleGroup::DefaultPass), rule(RuleGroup::Quic), rule(RuleGroup::InterVlanIsolation)],
+            filter: vec![
+                rule(RuleGroup::DefaultPass),
+                rule(RuleGroup::Quic),
+                rule(RuleGroup::InterVlanIsolation),
+            ],
             route_to: vec![rt()],
             ..Default::default()
         };
-        let b = RuleSet { filter: vec![rule(RuleGroup::FailurePolicy)], ..Default::default() };
+        let b = RuleSet {
+            filter: vec![rule(RuleGroup::FailurePolicy)],
+            ..Default::default()
+        };
         let m = RuleSet::merge([a, b]);
         assert_eq!(m.route_to.len(), 1);
         let order: Vec<Option<RuleGroup>> = m
@@ -736,16 +983,31 @@ mod tests {
             .collect();
         assert_eq!(
             order,
-            vec![Some(RuleGroup::FailurePolicy), Some(RuleGroup::Quic), None, Some(RuleGroup::InterVlanIsolation), Some(RuleGroup::DefaultPass)]
+            vec![
+                Some(RuleGroup::FailurePolicy),
+                Some(RuleGroup::Quic),
+                None,
+                Some(RuleGroup::InterVlanIsolation),
+                Some(RuleGroup::DefaultPass)
+            ]
         );
         assert_eq!(m.ordered_filter()[2].descr(), "vop:prx:rt6:lan:443");
         assert_eq!(m.ordered_filter()[0].descr(), "vop:test");
         assert!(m.validate().is_ok());
         // Without later groups the route-to rules come last.
-        let only = RuleSet { filter: vec![rule(RuleGroup::FailurePolicy)], route_to: vec![rt()], ..Default::default() };
-        assert!(matches!(only.ordered_filter().last(), Some(OrderedRule::RouteTo(_))));
+        let only = RuleSet {
+            filter: vec![rule(RuleGroup::FailurePolicy)],
+            route_to: vec![rt()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            only.ordered_filter().last(),
+            Some(OrderedRule::RouteTo(_))
+        ));
         // Older documents without `route_to` still parse.
-        let old: RuleSet = serde_json::from_str(r#"{"aliases":[],"filter":[],"rdr":[],"outbound_nat":[]}"#).unwrap();
+        let old: RuleSet =
+            serde_json::from_str(r#"{"aliases":[],"filter":[],"rdr":[],"outbound_nat":[]}"#)
+                .unwrap();
         assert!(old.route_to.is_empty());
         let back: RuleSet = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(back, m);

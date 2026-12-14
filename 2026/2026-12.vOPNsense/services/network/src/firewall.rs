@@ -35,8 +35,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use vop_contracts::pfrules::{
-    AliasKind, AliasSpec, FilterRule, IpFamily, OutboundNatRule, PortSpec, RdrRule, RuleAction, RuleEndpoint,
-    RuleGroup, RuleProto, RuleSet,
+    AliasKind, AliasSpec, FilterRule, IpFamily, OutboundNatRule, PortSpec, RdrRule, RuleAction,
+    RuleEndpoint, RuleGroup, RuleProto, RuleSet,
 };
 use vop_domain::config::{DesiredConfig, Wan6};
 use vop_domain::network::{PortRange, Proto};
@@ -57,7 +57,9 @@ pub struct InterfaceMap {
 }
 
 fn valid_key(k: &str) -> bool {
-    (1..=16).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    (1..=16).contains(&k.len())
+        && k.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 impl InterfaceMap {
@@ -83,19 +85,28 @@ impl InterfaceMap {
         self.networks
             .get(network)
             .map(String::as_str)
-            .ok_or_else(|| NetworkError::InterfaceMap(format!("no interface key for network {network:?}")))
+            .ok_or_else(|| {
+                NetworkError::InterfaceMap(format!("no interface key for network {network:?}"))
+            })
     }
 
     /// Checks key syntax, uniqueness and that every protected network is
     /// mapped.
     pub fn validate(&self, cfg: &DesiredConfig) -> Result<()> {
         let mut seen = BTreeSet::new();
-        for k in std::iter::once(&self.wan).chain(self.mgmt.iter()).chain(self.networks.values()) {
+        for k in std::iter::once(&self.wan)
+            .chain(self.mgmt.iter())
+            .chain(self.networks.values())
+        {
             if !valid_key(k) {
-                return Err(NetworkError::InterfaceMap(format!("invalid interface key {k:?}")));
+                return Err(NetworkError::InterfaceMap(format!(
+                    "invalid interface key {k:?}"
+                )));
             }
             if !seen.insert(k) {
-                return Err(NetworkError::InterfaceMap(format!("interface key {k:?} is used twice")));
+                return Err(NetworkError::InterfaceMap(format!(
+                    "interface key {k:?} is used twice"
+                )));
             }
         }
         for n in cfg.protected_networks() {
@@ -110,7 +121,13 @@ fn descr_id(id: &str) -> String {
     let s: String = id
         .chars()
         .take(64)
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if s.is_empty() { "_".into() } else { s }
 }
@@ -128,7 +145,10 @@ fn pspec(r: PortRange) -> PortSpec {
     if r.start == r.end {
         PortSpec::Port { port: r.start }
     } else {
-        PortSpec::Range { from: r.start, to: r.end }
+        PortSpec::Range {
+            from: r.start,
+            to: r.end,
+        }
     }
 }
 
@@ -144,7 +164,14 @@ fn link_multicast() -> IpNet {
 struct R(FilterRule);
 
 impl R {
-    fn new(group: RuleGroup, descr: String, iface: &str, action: RuleAction, family: IpFamily, proto: RuleProto) -> R {
+    fn new(
+        group: RuleGroup,
+        descr: String,
+        iface: &str,
+        action: RuleAction,
+        family: IpFamily,
+        proto: RuleProto,
+    ) -> R {
         R(FilterRule {
             group,
             descr,
@@ -188,10 +215,26 @@ fn icmp6_link_rules(group: RuleGroup, prefix: &str, iface: &str) -> Vec<FilterRu
     [
         ("self", RuleEndpoint::SelfAddr),
         ("ll", RuleEndpoint::Net { net: link_local() }),
-        ("mc", RuleEndpoint::Net { net: link_multicast() }),
+        (
+            "mc",
+            RuleEndpoint::Net {
+                net: link_multicast(),
+            },
+        ),
     ]
     .into_iter()
-    .map(|(n, e)| R::new(group, format!("{prefix}:icmp6-{n}"), iface, RuleAction::Pass, IpFamily::Inet6, RuleProto::Icmp6).dst(e).0)
+    .map(|(n, e)| {
+        R::new(
+            group,
+            format!("{prefix}:icmp6-{n}"),
+            iface,
+            RuleAction::Pass,
+            IpFamily::Inet6,
+            RuleProto::Icmp6,
+        )
+        .dst(e)
+        .0
+    })
     .collect()
 }
 
@@ -207,9 +250,11 @@ fn pair_family(a: &RuleEndpoint, b: &RuleEndpoint) -> Option<IpFamily> {
 /// The interface subnet of a network followed by its static-route
 /// destinations.
 fn net_endpoints(key: &str, routed: &[IpNet]) -> Vec<RuleEndpoint> {
-    std::iter::once(RuleEndpoint::InterfaceNet { interface: key.to_owned() })
-        .chain(routed.iter().map(|n| RuleEndpoint::Net { net: *n }))
-        .collect()
+    std::iter::once(RuleEndpoint::InterfaceNet {
+        interface: key.to_owned(),
+    })
+    .chain(routed.iter().map(|n| RuleEndpoint::Net { net: *n }))
+    .collect()
 }
 
 /// Builds the base policy rule set (design 12.4) and validates it against
@@ -233,7 +278,9 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
         descr: "vop:admin ports (OPNsense GUI/API, vop-guestd, SSH)".into(),
         refresh_secs: None,
     }];
-    let admin_alias = PortSpec::Alias { name: ADMIN_PORTS_ALIAS.into() };
+    let admin_alias = PortSpec::Alias {
+        name: ADMIN_PORTS_ALIAS.into(),
+    };
 
     for n in &nets {
         let k = map.key_for(n.name)?;
@@ -243,81 +290,161 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
         if n.net.dhcp4.as_ref().is_some_and(|d| d.enabled) {
             for (what, dst) in [
                 ("dhcp4", RuleEndpoint::SelfAddr),
-                ("dhcp4-bcast", RuleEndpoint::Addr { addr: IpAddr::V4(std::net::Ipv4Addr::BROADCAST) }),
+                (
+                    "dhcp4-bcast",
+                    RuleEndpoint::Addr {
+                        addr: IpAddr::V4(std::net::Ipv4Addr::BROADCAST),
+                    },
+                ),
             ] {
                 filter.push(
-                    R::new(Infrastructure, format!("{p}:{what}"), k, Pass, IpFamily::Inet, RuleProto::Udp)
-                        .dst(dst)
-                        .dport(PortSpec::Port { port: 67 })
-                        .0,
+                    R::new(
+                        Infrastructure,
+                        format!("{p}:{what}"),
+                        k,
+                        Pass,
+                        IpFamily::Inet,
+                        RuleProto::Udp,
+                    )
+                    .dst(dst)
+                    .dport(PortSpec::Port { port: 67 })
+                    .0,
                 );
             }
         }
         if n.net.v6.is_some() {
-            for (what, dst) in [("dhcp6", RuleEndpoint::SelfAddr), ("dhcp6-mc", RuleEndpoint::Net { net: link_multicast() })] {
+            for (what, dst) in [
+                ("dhcp6", RuleEndpoint::SelfAddr),
+                (
+                    "dhcp6-mc",
+                    RuleEndpoint::Net {
+                        net: link_multicast(),
+                    },
+                ),
+            ] {
                 filter.push(
-                    R::new(Infrastructure, format!("{p}:{what}"), k, Pass, IpFamily::Inet6, RuleProto::Udp)
-                        .dst(dst)
-                        .dport(PortSpec::Port { port: 547 })
-                        .0,
+                    R::new(
+                        Infrastructure,
+                        format!("{p}:{what}"),
+                        k,
+                        Pass,
+                        IpFamily::Inet6,
+                        RuleProto::Udp,
+                    )
+                    .dst(dst)
+                    .dport(PortSpec::Port { port: 547 })
+                    .0,
                 );
             }
         }
         filter.push(
-            R::new(Infrastructure, format!("{p}:dns"), k, Pass, IpFamily::Inet46, RuleProto::TcpUdp)
-                .dst(RuleEndpoint::SelfAddr)
-                .dport(PortSpec::Port { port: 53 })
-                .0,
+            R::new(
+                Infrastructure,
+                format!("{p}:dns"),
+                k,
+                Pass,
+                IpFamily::Inet46,
+                RuleProto::TcpUdp,
+            )
+            .dst(RuleEndpoint::SelfAddr)
+            .dport(PortSpec::Port { port: 53 })
+            .0,
         );
         filter.push(
-            R::new(Infrastructure, format!("{p}:ntp"), k, Pass, IpFamily::Inet46, RuleProto::Udp)
-                .dst(RuleEndpoint::SelfAddr)
-                .dport(PortSpec::Port { port: 123 })
-                .0,
+            R::new(
+                Infrastructure,
+                format!("{p}:ntp"),
+                k,
+                Pass,
+                IpFamily::Inet46,
+                RuleProto::Udp,
+            )
+            .dst(RuleEndpoint::SelfAddr)
+            .dport(PortSpec::Port { port: 123 })
+            .0,
         );
         if n.net.v6.is_some() {
             filter.extend(icmp6_link_rules(Infrastructure, &p, k));
         }
 
         filter.push(
-            R::new(AdminProtection, format!("vop:admin:{k}"), k, Block, IpFamily::Inet46, RuleProto::Tcp)
-                .dst(RuleEndpoint::SelfAddr)
-                .dport(admin_alias.clone())
-                .log()
-                .0,
+            R::new(
+                AdminProtection,
+                format!("vop:admin:{k}"),
+                k,
+                Block,
+                IpFamily::Inet46,
+                RuleProto::Tcp,
+            )
+            .dst(RuleEndpoint::SelfAddr)
+            .dport(admin_alias.clone())
+            .log()
+            .0,
         );
         filter.push(
-            R::new(AdminProtection, format!("vop:mgmt-isolate:{k}"), k, Block, IpFamily::Inet, RuleProto::Any)
-                .dst(RuleEndpoint::Net { net: IpNet::V4(cfg.mgmt.v4.trunc()) })
-                .log()
-                .0,
+            R::new(
+                AdminProtection,
+                format!("vop:mgmt-isolate:{k}"),
+                k,
+                Block,
+                IpFamily::Inet,
+                RuleProto::Any,
+            )
+            .dst(RuleEndpoint::Net {
+                net: IpNet::V4(cfg.mgmt.v4.trunc()),
+            })
+            .log()
+            .0,
         );
         if let Some(m6) = cfg.mgmt.v6 {
             filter.push(
-                R::new(AdminProtection, format!("vop:mgmt-isolate6:{k}"), k, Block, IpFamily::Inet6, RuleProto::Any)
-                    .dst(RuleEndpoint::Net { net: IpNet::V6(m6.trunc()) })
-                    .log()
-                    .0,
+                R::new(
+                    AdminProtection,
+                    format!("vop:mgmt-isolate6:{k}"),
+                    k,
+                    Block,
+                    IpFamily::Inet6,
+                    RuleProto::Any,
+                )
+                .dst(RuleEndpoint::Net {
+                    net: IpNet::V6(m6.trunc()),
+                })
+                .log()
+                .0,
             );
         }
         for m in nets.iter().filter(|m| m.name != n.name) {
             let mk = map.key_for(m.name)?;
             for dst in net_endpoints(mk, &m.routed()) {
                 let (descr, fam) = match &dst {
-                    RuleEndpoint::Net { net } => (format!("vop:isolate:{k}:{mk}:route:{net}"), pair_family(&dst, &RuleEndpoint::Any)),
+                    RuleEndpoint::Net { net } => (
+                        format!("vop:isolate:{k}:{mk}:route:{net}"),
+                        pair_family(&dst, &RuleEndpoint::Any),
+                    ),
                     _ => (format!("vop:isolate:{k}:{mk}"), Some(IpFamily::Inet46)),
                 };
                 let fam = fam.unwrap_or(IpFamily::Inet46);
-                filter.push(R::new(InterVlanIsolation, descr, k, Block, fam, RuleProto::Any).dst(dst).0);
+                filter.push(
+                    R::new(InterVlanIsolation, descr, k, Block, fam, RuleProto::Any)
+                        .dst(dst)
+                        .0,
+                );
             }
         }
         for src in net_endpoints(k, &n.routed()) {
             let (descr, fam) = match &src {
-                RuleEndpoint::Net { net } => (format!("vop:pass:{k}:route:{net}"), pair_family(&src, &RuleEndpoint::Any)),
+                RuleEndpoint::Net { net } => (
+                    format!("vop:pass:{k}:route:{net}"),
+                    pair_family(&src, &RuleEndpoint::Any),
+                ),
                 _ => (format!("vop:pass:{k}"), Some(IpFamily::Inet46)),
             };
             let fam = fam.unwrap_or(IpFamily::Inet46);
-            filter.push(R::new(DefaultPass, descr, k, Pass, fam, RuleProto::Any).src(src).0);
+            filter.push(
+                R::new(DefaultPass, descr, k, Pass, fam, RuleProto::Any)
+                    .src(src)
+                    .0,
+            );
         }
     }
 
@@ -325,16 +452,29 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
     if let Some(mk) = map.mgmt.as_deref() {
         let mut hosts = vec![(IpFamily::Inet, IpAddr::V4(cfg.mgmt.host4))];
         if let Some(m6) = cfg.mgmt.v6 {
-            hosts.push((IpFamily::Inet6, IpAddr::V6(Ipv6Addr::from(u128::from(m6.trunc().network()) | 1))));
+            hosts.push((
+                IpFamily::Inet6,
+                IpAddr::V6(Ipv6Addr::from(u128::from(m6.trunc().network()) | 1)),
+            ));
         }
         for (fam, host) in hosts {
-            for (what, port) in [("api", cfg.mgmt.opnsense_api_port), ("guestd", cfg.mgmt.guestd_port)] {
+            for (what, port) in [
+                ("api", cfg.mgmt.opnsense_api_port),
+                ("guestd", cfg.mgmt.guestd_port),
+            ] {
                 filter.push(
-                    R::new(AdminProtection, format!("vop:mgmt:{what}"), mk, Pass, fam, RuleProto::Tcp)
-                        .src(RuleEndpoint::Addr { addr: host })
-                        .dst(RuleEndpoint::SelfAddr)
-                        .dport(PortSpec::Port { port })
-                        .0,
+                    R::new(
+                        AdminProtection,
+                        format!("vop:mgmt:{what}"),
+                        mk,
+                        Pass,
+                        fam,
+                        RuleProto::Tcp,
+                    )
+                    .src(RuleEndpoint::Addr { addr: host })
+                    .dst(RuleEndpoint::SelfAddr)
+                    .dport(PortSpec::Port { port })
+                    .0,
                 );
             }
         }
@@ -342,26 +482,58 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
             filter.extend(icmp6_link_rules(AdminProtection, "vop:mgmt", mk));
         }
         filter.push(
-            R::new(AdminProtection, "vop:mgmt:no-forward".into(), mk, Block, IpFamily::Inet46, RuleProto::Any)
-                .dst(RuleEndpoint::Not { inner: Box::new(RuleEndpoint::SelfAddr) })
-                .log()
-                .0,
-        );
-        filter.push(R::new(AdminProtection, "vop:mgmt:deny".into(), mk, Block, IpFamily::Inet46, RuleProto::Any).log().0);
-    }
-    filter.push(
-        R::new(AdminProtection, format!("vop:admin:{wan}"), wan, Block, IpFamily::Inet46, RuleProto::Tcp)
-            .dst(RuleEndpoint::SelfAddr)
-            .dport(admin_alias)
+            R::new(
+                AdminProtection,
+                "vop:mgmt:no-forward".into(),
+                mk,
+                Block,
+                IpFamily::Inet46,
+                RuleProto::Any,
+            )
+            .dst(RuleEndpoint::Not {
+                inner: Box::new(RuleEndpoint::SelfAddr),
+            })
             .log()
             .0,
+        );
+        filter.push(
+            R::new(
+                AdminProtection,
+                "vop:mgmt:deny".into(),
+                mk,
+                Block,
+                IpFamily::Inet46,
+                RuleProto::Any,
+            )
+            .log()
+            .0,
+        );
+    }
+    filter.push(
+        R::new(
+            AdminProtection,
+            format!("vop:admin:{wan}"),
+            wan,
+            Block,
+            IpFamily::Inet46,
+            RuleProto::Tcp,
+        )
+        .dst(RuleEndpoint::SelfAddr)
+        .dport(admin_alias)
+        .log()
+        .0,
     );
 
     // Approved inter-VLAN exceptions (NET-007/008).
     for e in &cfg.firewall.inter_vlan_exceptions {
         let sk = map.key_for(&e.src_net)?;
         let dk = map.key_for(&e.dst_net)?;
-        let routed = |name: &str| nets.iter().find(|n| n.name == name).map(|n| n.routed()).unwrap_or_default();
+        let routed = |name: &str| {
+            nets.iter()
+                .find(|n| n.name == name)
+                .map(|n| n.routed())
+                .unwrap_or_default()
+        };
         let ports: Vec<PortSpec> = if e.ports.is_empty() || e.proto == Proto::Any {
             vec![PortSpec::Any]
         } else {
@@ -369,14 +541,23 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
         };
         for src in net_endpoints(sk, &routed(&e.src_net)) {
             for dst in net_endpoints(dk, &routed(&e.dst_net)) {
-                let Some(fam) = pair_family(&src, &dst) else { continue };
+                let Some(fam) = pair_family(&src, &dst) else {
+                    continue;
+                };
                 for port in &ports {
                     filter.push(
-                        R::new(InterVlanException, format!("vop:exc:{}", descr_id(&e.id)), sk, Pass, fam, rproto(e.proto))
-                            .src(src.clone())
-                            .dst(dst.clone())
-                            .dport(port.clone())
-                            .0,
+                        R::new(
+                            InterVlanException,
+                            format!("vop:exc:{}", descr_id(&e.id)),
+                            sk,
+                            Pass,
+                            fam,
+                            rproto(e.proto),
+                        )
+                        .src(src.clone())
+                        .dst(dst.clone())
+                        .dport(port.clone())
+                        .0,
                     );
                 }
             }
@@ -386,7 +567,9 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
     // Port forwards (NET-007).
     for pf in &cfg.firewall.port_forwards {
         let d = format!("vop:pf:{}", descr_id(&pf.id));
-        let source = pf.src_restrict.map_or(RuleEndpoint::Any, |n| RuleEndpoint::Net { net: n.trunc() });
+        let source = pf
+            .src_restrict
+            .map_or(RuleEndpoint::Any, |n| RuleEndpoint::Net { net: n.trunc() });
         match pf.dst {
             IpAddr::V4(_) => rdr.push(RdrRule {
                 descr: d,
@@ -394,7 +577,9 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
                 family: IpFamily::Inet,
                 proto: rproto(pf.proto),
                 source,
-                destination: RuleEndpoint::InterfaceAddr { interface: wan.to_owned() },
+                destination: RuleEndpoint::InterfaceAddr {
+                    interface: wan.to_owned(),
+                },
                 destination_port: pspec(pf.wan_port),
                 target: pf.dst,
                 target_port: pf.dst_port,
@@ -420,22 +605,36 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
 
     // WAN inbound policy (NET-006/007, NET-005).
     filter.push(
-        R::new(Wan, "vop:wan:block-dns".into(), wan, Block, IpFamily::Inet46, RuleProto::TcpUdp)
-            .dst(RuleEndpoint::SelfAddr)
-            .dport(PortSpec::Port { port: 53 })
-            .log()
-            .0,
+        R::new(
+            Wan,
+            "vop:wan:block-dns".into(),
+            wan,
+            Block,
+            IpFamily::Inet46,
+            RuleProto::TcpUdp,
+        )
+        .dst(RuleEndpoint::SelfAddr)
+        .dport(PortSpec::Port { port: 53 })
+        .log()
+        .0,
     );
     if wan_has_v6(cfg) {
         filter.extend(icmp6_link_rules(Wan, "vop:wan", wan));
     }
     if matches!(cfg.wan.v6, Wan6::Dhcp6Pd { .. }) {
         filter.push(
-            R::new(Wan, "vop:wan:dhcp6-client".into(), wan, Pass, IpFamily::Inet6, RuleProto::Udp)
-                .src(RuleEndpoint::Net { net: link_local() })
-                .sport(PortSpec::Port { port: 547 })
-                .dport(PortSpec::Port { port: 546 })
-                .0,
+            R::new(
+                Wan,
+                "vop:wan:dhcp6-client".into(),
+                wan,
+                Pass,
+                IpFamily::Inet6,
+                RuleProto::Udp,
+            )
+            .src(RuleEndpoint::Net { net: link_local() })
+            .sport(PortSpec::Port { port: 547 })
+            .dport(PortSpec::Port { port: 546 })
+            .0,
         );
     }
 
@@ -456,7 +655,8 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
         outbound_nat,
         route_to: Vec::new(),
     };
-    set.validate().map_err(|e| NetworkError::RuleSet(e.to_string()))?;
+    set.validate()
+        .map_err(|e| NetworkError::RuleSet(e.to_string()))?;
     Ok(set)
 }
 
@@ -490,8 +690,12 @@ mod tests {
         assert!(base_policy(&cfg, &bad).is_err());
         assert_eq!(descr_id("a b/c"), "a_b_c");
         assert_eq!(descr_id(""), "_");
-        let v4 = RuleEndpoint::Net { net: "10.0.0.0/8".parse().expect("n") };
-        let v6 = RuleEndpoint::Net { net: "2001:db8::/32".parse().expect("n") };
+        let v4 = RuleEndpoint::Net {
+            net: "10.0.0.0/8".parse().expect("n"),
+        };
+        let v6 = RuleEndpoint::Net {
+            net: "2001:db8::/32".parse().expect("n"),
+        };
         assert_eq!(pair_family(&v4, &v6), None);
         assert_eq!(pair_family(&v6, &v6), Some(IpFamily::Inet6));
         assert_eq!(pair_family(&RuleEndpoint::Any, &v6), Some(IpFamily::Inet6));
@@ -509,43 +713,99 @@ mod tests {
         assert_eq!(find(&s, "vop:admin:lan")[0].action, RuleAction::Block);
         assert_eq!(find(&s, "vop:admin:wan").len(), 1);
         // Isolation both ways between every pair, exception before it.
-        for (a, b) in [("lan", "opt2"), ("opt2", "lan"), ("opt2", "opt3"), ("opt3", "lan")] {
-            assert_eq!(find(&s, &format!("vop:isolate:{a}:{b}")).len(), 1, "{a}->{b}");
+        for (a, b) in [
+            ("lan", "opt2"),
+            ("opt2", "lan"),
+            ("opt2", "opt3"),
+            ("opt3", "lan"),
+        ] {
+            assert_eq!(
+                find(&s, &format!("vop:isolate:{a}:{b}")).len(),
+                1,
+                "{a}->{b}"
+            );
         }
         let exc = find(&s, "vop:exc:lan-cast");
         // 2 port ranges x (LAN subnet + LAN's routed 10.20.0.0/16) -> IoT.
         assert_eq!(exc.len(), 4);
-        assert_eq!(exc[2].source, RuleEndpoint::Net { net: "10.20.0.0/16".parse().expect("n") });
+        assert_eq!(
+            exc[2].source,
+            RuleEndpoint::Net {
+                net: "10.20.0.0/16".parse().expect("n")
+            }
+        );
         assert_eq!(exc[2].family, IpFamily::Inet);
-        assert_eq!(exc[0].destination, RuleEndpoint::InterfaceNet { interface: "opt2".into() });
-        assert_eq!(exc[0].destination_port, PortSpec::Range { from: 8008, to: 8009 });
+        assert_eq!(
+            exc[0].destination,
+            RuleEndpoint::InterfaceNet {
+                interface: "opt2".into()
+            }
+        );
+        assert_eq!(
+            exc[0].destination_port,
+            PortSpec::Range {
+                from: 8008,
+                to: 8009
+            }
+        );
         let pos = |d: &str| s.filter.iter().position(|r| r.descr == d).expect(d);
         assert!(pos("vop:exc:lan-cast") < pos("vop:isolate:lan:opt2"));
         assert!(pos("vop:isolate:lan:opt2") < pos("vop:pass:lan"));
         assert!(pos("vop:admin:lan") < pos("vop:exc:lan-cast"));
         assert_eq!(s.rdr.len(), 2);
-        assert!(s.rdr.iter().all(|r| r.associated_pass && r.interface == "wan"));
-        assert_eq!(s.rdr[1].source, RuleEndpoint::Net { net: "198.51.100.0/24".parse().expect("n") });
+        assert!(
+            s.rdr
+                .iter()
+                .all(|r| r.associated_pass && r.interface == "wan")
+        );
+        assert_eq!(
+            s.rdr[1].source,
+            RuleEndpoint::Net {
+                net: "198.51.100.0/24".parse().expect("n")
+            }
+        );
         assert_eq!(s.rdr[1].proto, RuleProto::TcpUdp);
-        assert_eq!(find(&s, "vop:wan:block-dns")[0].destination_port, PortSpec::Port { port: 53 });
+        assert_eq!(
+            find(&s, "vop:wan:block-dns")[0].destination_port,
+            PortSpec::Port { port: 53 }
+        );
         assert_eq!(find(&s, "vop:wan:dhcp6-client").len(), 1);
         assert_eq!(find(&s, "vop:wan:icmp6-ll").len(), 1);
         assert_eq!(s.outbound_nat.len(), 4);
-        assert!(s.outbound_nat.iter().any(|n| n.source == "10.20.0.0/16".parse::<IpNet>().expect("n")));
+        assert!(
+            s.outbound_nat
+                .iter()
+                .any(|n| n.source == "10.20.0.0/16".parse::<IpNet>().expect("n"))
+        );
         // Static route 10.20.0.0/16 on LAN (NET-004): own pass on lan,
         // isolated from the other networks.
         let routed: IpNet = "10.20.0.0/16".parse().expect("n");
         let pass = find(&s, "vop:pass:lan:route:10.20.0.0/16");
-        assert_eq!((pass[0].source.clone(), pass[0].family), (RuleEndpoint::Net { net: routed }, IpFamily::Inet));
+        assert_eq!(
+            (pass[0].source.clone(), pass[0].family),
+            (RuleEndpoint::Net { net: routed }, IpFamily::Inet)
+        );
         for k in ["opt2", "opt3"] {
             let iso = find(&s, &format!("vop:isolate:{k}:lan:route:10.20.0.0/16"));
             assert_eq!(iso[0].destination, RuleEndpoint::Net { net: routed });
             assert_eq!(iso[0].action, RuleAction::Block);
-            assert!(pos(&format!("vop:isolate:{k}:lan:route:10.20.0.0/16")) < pos(&format!("vop:pass:{k}")));
+            assert!(
+                pos(&format!("vop:isolate:{k}:lan:route:10.20.0.0/16"))
+                    < pos(&format!("vop:pass:{k}"))
+            );
         }
-        assert!(s.outbound_nat.iter().all(|n| n.interface == "wan" && n.to_interface_address));
+        assert!(
+            s.outbound_nat
+                .iter()
+                .all(|n| n.interface == "wan" && n.to_interface_address)
+        );
         // Management: host-only API/guestd, no forwarding.
-        assert_eq!(find(&s, "vop:mgmt:api")[0].source, RuleEndpoint::Addr { addr: "10.255.253.1".parse().expect("a") });
+        assert_eq!(
+            find(&s, "vop:mgmt:api")[0].source,
+            RuleEndpoint::Addr {
+                addr: "10.255.253.1".parse().expect("a")
+            }
+        );
         assert_eq!(find(&s, "vop:mgmt:no-forward").len(), 1);
         // No rule passes WAN inbound to protected networks except port forwards.
         assert!(!s.filter.iter().any(|r| r.interfaces == ["wan"]
@@ -558,28 +818,35 @@ mod tests {
     fn variants_and_errors() {
         let mut cfg = static_wan();
         cfg.mgmt.v6 = Some("fd00:1:2:3::/64".parse().expect("n"));
-        cfg.firewall.port_forwards.push(vop_domain::config::PortForward {
-            id: "web6".into(),
-            proto: Proto::Tcp,
-            wan_port: PortRange::single(443),
-            dst: "2001:db8:100:10::5".parse().expect("a"),
-            dst_port: 443,
-            src_restrict: None,
-            descr: "x".into(),
-        });
-        cfg.firewall.inter_vlan_exceptions.push(vop_domain::config::InterVlanException {
-            id: "all".into(),
-            src_net: "Lab".into(),
-            dst_net: "LAN".into(),
-            proto: Proto::Any,
-            ports: vec![],
-            descr: "x".into(),
-        });
-        cfg.vlans[0].net.static_routes.push(vop_domain::config::StaticRoute {
-            dest: "2001:db8:100:20::/64".parse().expect("n"),
-            via: "2001:db8:100:10::2".parse().expect("a"),
-            descr: "v6 lab router".into(),
-        });
+        cfg.firewall
+            .port_forwards
+            .push(vop_domain::config::PortForward {
+                id: "web6".into(),
+                proto: Proto::Tcp,
+                wan_port: PortRange::single(443),
+                dst: "2001:db8:100:10::5".parse().expect("a"),
+                dst_port: 443,
+                src_restrict: None,
+                descr: "x".into(),
+            });
+        cfg.firewall
+            .inter_vlan_exceptions
+            .push(vop_domain::config::InterVlanException {
+                id: "all".into(),
+                src_net: "Lab".into(),
+                dst_net: "LAN".into(),
+                proto: Proto::Any,
+                ports: vec![],
+                descr: "x".into(),
+            });
+        cfg.vlans[0]
+            .net
+            .static_routes
+            .push(vop_domain::config::StaticRoute {
+                dest: "2001:db8:100:20::/64".parse().expect("n"),
+                via: "2001:db8:100:10::2".parse().expect("a"),
+                descr: "v6 lab router".into(),
+            });
         if let Some(lan) = cfg.lan.untagged.as_mut() {
             lan.static_routes.push(vop_domain::config::StaticRoute {
                 dest: "10.30.0.0/16".parse().expect("n"),
@@ -591,7 +858,10 @@ mod tests {
         // Lab -> LAN exception: (opt2 net | v6 route) x (lan net | v4 route),
         // minus the v6 -> v4 pair whose families conflict.
         assert_eq!(find(&s, "vop:exc:all").len(), 3);
-        assert_eq!(find(&s, "vop:pass:opt2:route:2001:db8:100:20::/64")[0].family, IpFamily::Inet6);
+        assert_eq!(
+            find(&s, "vop:pass:opt2:route:2001:db8:100:20::/64")[0].family,
+            IpFamily::Inet6
+        );
         assert_eq!(find(&s, "vop:pf:web6")[0].family, IpFamily::Inet6);
         assert_eq!(find(&s, "vop:exc:all")[0].destination_port, PortSpec::Any);
         assert_eq!(find(&s, "vop:mgmt:api").len(), 2);
@@ -626,6 +896,11 @@ mod tests {
         assert!(find(&s, "vop:infra:opt2:dhcp6").is_empty());
         // Infrastructure passes never target another network.
         let s = base_policy(&dual_stack(), &InterfaceMap::standard(&dual_stack())).expect("dual");
-        assert!(s.filter.iter().filter(|r| r.group == RuleGroup::Infrastructure).all(|r| r.destination != RuleEndpoint::Any));
+        assert!(
+            s.filter
+                .iter()
+                .filter(|r| r.group == RuleGroup::Infrastructure)
+                .all(|r| r.destination != RuleEndpoint::Any)
+        );
     }
 }

@@ -16,7 +16,9 @@ use vop_domain::UtcTimestamp;
 
 /// A point in time: monotonic milliseconds plus the UTC wall-clock time
 /// observed at the same instant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct Stamp {
     /// Monotonic milliseconds since an arbitrary, process-local origin.
     pub mono_ms: u64,
@@ -38,7 +40,11 @@ impl Stamp {
 
     /// The stamp `ms` milliseconds later (both clocks advance together).
     pub const fn plus_ms(self, ms: u64) -> Stamp {
-        let delta = if ms > i64::MAX as u64 { i64::MAX } else { ms as i64 };
+        let delta = if ms > i64::MAX as u64 {
+            i64::MAX
+        } else {
+            ms as i64
+        };
         Stamp {
             mono_ms: self.mono_ms.saturating_add(ms),
             utc: UtcTimestamp(self.utc.0.saturating_add(delta)),
@@ -61,26 +67,37 @@ pub struct ManualClock {
 impl ManualClock {
     /// A clock starting at `start`.
     pub fn new(start: Stamp) -> Self {
-        ManualClock { now: Mutex::new(start) }
+        ManualClock {
+            now: Mutex::new(start),
+        }
     }
 
     /// Advances both clocks by `ms` and returns the new time.
     pub fn advance(&self, ms: u64) -> Stamp {
-        let mut guard = self.now.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = guard.plus_ms(ms);
         *guard
     }
 
     /// Sets the time.
     pub fn set(&self, stamp: Stamp) {
-        let mut guard = self.now.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = stamp;
     }
 }
 
 impl Clock for ManualClock {
     fn now(&self) -> Stamp {
-        *self.now.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self
+            .now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

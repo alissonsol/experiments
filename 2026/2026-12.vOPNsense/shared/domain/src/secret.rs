@@ -25,13 +25,16 @@ use ts_rs::TS;
 
 /// Syntax of a secret reference: 1–64 of `[a-z0-9._-]`, starting with a
 /// letter or digit (it is used as a key in `secrets.enc`).
-static SECRET_REF_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").ok());
+static SECRET_REF_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").ok());
 
 /// The marker written in place of a secret value.
 pub const REDACTED: &str = "***";
 
 /// Opaque identifier of a secret held in the encrypted secret store.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, TS)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, TS,
+)]
 #[ts(export, export_to = crate::TS_EXPORT_DIR)]
 pub struct SecretRef(pub String);
 
@@ -189,7 +192,10 @@ mod tests {
         assert_eq!(serde_json::to_string(&s).expect("ser"), "\"***\"");
         assert_eq!(s.expose(), "hunter2");
         // explicit exposure serializes the real value
-        assert_eq!(serde_json::to_string(s.expose()).expect("ser"), "\"hunter2\"");
+        assert_eq!(
+            serde_json::to_string(s.expose()).expect("ser"),
+            "\"hunter2\""
+        );
         assert_eq!(s.clone().into_exposed(), "hunter2");
         let from: Secret<u32> = 5.into();
         assert_eq!(*from.expose(), 5);
@@ -228,7 +234,9 @@ mod tests {
         struct Req {
             pass: SecretInput<String>,
         }
-        let r = Req { pass: SecretInput::new("hunter2".to_owned()) };
+        let r = Req {
+            pass: SecretInput::new("hunter2".to_owned()),
+        };
         assert_eq!(format!("{r:?}"), "Req { pass: *** }");
         assert_eq!(r.pass.to_string(), "***");
         let wire = serde_json::to_string(&r).expect("ser");

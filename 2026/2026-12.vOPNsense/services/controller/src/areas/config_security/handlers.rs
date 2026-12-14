@@ -12,8 +12,8 @@
 
 use super::pipeline::refresh_steps;
 use super::{ConfigSecurity, exceptions};
-use crate::api::extract::{Json, Operator, Path, Query};
 use crate::api::accepted;
+use crate::api::extract::{Json, Operator, Path, Query};
 use crate::app::{AppContext, AppState};
 use crate::approvals::ApprovalSubject;
 use crate::error::ApiResult;
@@ -22,8 +22,8 @@ use async_trait::async_trait;
 use axum::extract::State;
 use axum::response::Response;
 use vop_contracts::api::{
-    ApplyDraft, ApproveDraft, CoverageReport, CreateDraft, CreateExceptionRequest, ExceptionList, FilteringStats,
-    IdsInventory, IdsRuleReview, SecurityEventPage, SecurityEventQuery, SetIdsMode,
+    ApplyDraft, ApproveDraft, CoverageReport, CreateDraft, CreateExceptionRequest, ExceptionList,
+    FilteringStats, IdsInventory, IdsRuleReview, SecurityEventPage, SecurityEventQuery, SetIdsMode,
 };
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_contracts::guest::GuestServiceName;
@@ -47,7 +47,9 @@ pub fn telemetry_error(e: &TelemetryError) -> ApiError {
     match e {
         TelemetryError::InvalidCursor => ApiError::new(ApiErrorCode::BadRequest, "invalid cursor"),
         TelemetryError::InvalidQuery(m) => ApiError::new(ApiErrorCode::BadRequest, m.clone()),
-        TelemetryError::TimestampOutOfRange(_) => ApiError::new(ApiErrorCode::BadRequest, e.to_string()),
+        TelemetryError::TimestampOutOfRange(_) => {
+            ApiError::new(ApiErrorCode::BadRequest, e.to_string())
+        }
         other => ApiError::new(ApiErrorCode::Internal, format!("telemetry: {other}")),
     }
 }
@@ -68,7 +70,9 @@ pub async fn events(
 ) -> ApiResult<axum::Json<SecurityEventPage>> {
     let store = ctx.areas.config_security.query_store(&ctx)?;
     let (f, p) = EventFilter::from_api(&q);
-    Ok(axum::Json(blocking(move || security_events(&store, &f, &p)).await?))
+    Ok(axum::Json(
+        blocking(move || security_events(&store, &f, &p)).await?,
+    ))
 }
 
 /// `GET /filtering/stats` (optional `from`/`to` and the event filters;
@@ -82,7 +86,9 @@ pub async fn stats(
     let (mut f, _) = EventFilter::from_api(&q);
     let to = f.range.to.unwrap_or(now);
     if f.range.from.is_none() {
-        f.range.from = Some(UtcTimestamp::from_millis(to.as_millis() - DEFAULT_STATS_WINDOW_MS));
+        f.range.from = Some(UtcTimestamp::from_millis(
+            to.as_millis() - DEFAULT_STATS_WINDOW_MS,
+        ));
     }
     f.range.to = Some(to);
     let s = blocking(move || filtering_stats(&store, &f, STATS_TOP_N, now)).await?;
@@ -90,10 +96,17 @@ pub async fn stats(
 }
 
 fn applied_config(ctx: &AppContext) -> Result<DesiredConfig, ApiError> {
-    Ok(ctx.config_txn.applied()?.map(|(_, c, _)| c).unwrap_or_default())
+    Ok(ctx
+        .config_txn
+        .applied()?
+        .map(|(_, c, _)| c)
+        .unwrap_or_default())
 }
 
-fn service_state(h: Option<&vop_contracts::guest::GuestHealth>, names: &[GuestServiceName]) -> ServiceState {
+fn service_state(
+    h: Option<&vop_contracts::guest::GuestHealth>,
+    names: &[GuestServiceName],
+) -> ServiceState {
     let Some(h) = h else {
         return ServiceState::Unavailable {
             reason: "the guest agent is not reachable".to_owned(),
@@ -117,14 +130,23 @@ fn service_state(h: Option<&vop_contracts::guest::GuestHealth>, names: &[GuestSe
 fn count_clients(ctx: &AppContext, status: &str) -> Result<u32, ApiError> {
     let n: i64 = ctx
         .db
-        .with(|d| d.conn().query_row("SELECT count(*) FROM client WHERE status = ?1", [status], |r| r.get(0)))
+        .with(|d| {
+            d.conn().query_row(
+                "SELECT count(*) FROM client WHERE status = ?1",
+                [status],
+                |r| r.get(0),
+            )
+        })
         .map_err(crate::error::internal)?;
     Ok(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// The coverage inputs from the applied configuration, the guest health,
 /// the clients and the exceptions.
-pub async fn coverage_inputs(ctx: &AppContext, area: &ConfigSecurity) -> Result<CoverageInputs, ApiError> {
+pub async fn coverage_inputs(
+    ctx: &AppContext,
+    area: &ConfigSecurity,
+) -> Result<CoverageInputs, ApiError> {
     let cfg = applied_config(ctx)?;
     let health = area.ports().guest_health().await.ok();
     let now = ctx.clock.now();
@@ -144,14 +166,25 @@ pub async fn coverage_inputs(ctx: &AppContext, area: &ConfigSecurity) -> Result<
                 .to_owned(),
         );
     }
-    if exceptions.iter().any(|e| e.control != vop_domain::policy::ControlKind::IdsRule) {
-        known_limitations.push("exceptions for controls other than IDS rules are stored but not enforced".to_owned());
+    if exceptions
+        .iter()
+        .any(|e| e.control != vop_domain::policy::ControlKind::IdsRule)
+    {
+        known_limitations.push(
+            "exceptions for controls other than IDS rules are stored but not enforced".to_owned(),
+        );
     }
     Ok(CoverageInputs {
         ids_mode: cfg.ids.mode,
         network_ids: service_state(health.as_ref(), &[GuestServiceName::SuricataNetwork]),
-        payload_ids: service_state(health.as_ref(), &[GuestServiceName::SuricataPayload, GuestServiceName::Icapd]),
-        antivirus: service_state(health.as_ref(), &[GuestServiceName::Clamd, GuestServiceName::CIcap]),
+        payload_ids: service_state(
+            health.as_ref(),
+            &[GuestServiceName::SuricataPayload, GuestServiceName::Icapd],
+        ),
+        antivirus: service_state(
+            health.as_ref(),
+            &[GuestServiceName::Clamd, GuestServiceName::CIcap],
+        ),
         enrolled_clients: count_clients(ctx, "active")?,
         direct_clients: count_clients(ctx, "direct")?,
         approved_exclusions: if cfg.exclusions.is_approved() {
@@ -174,13 +207,19 @@ pub async fn coverage_inputs(ctx: &AppContext, area: &ConfigSecurity) -> Result<
 /// `GET /filtering/coverage`.
 pub async fn coverage(State(ctx): State<AppState>) -> ApiResult<axum::Json<CoverageReport>> {
     let inputs = coverage_inputs(&ctx, &ctx.areas.config_security).await?;
-    Ok(axum::Json(build_statement(&inputs).to_report(ctx.clock.now())))
+    Ok(axum::Json(
+        build_statement(&inputs).to_report(ctx.clock.now()),
+    ))
 }
 
 /// `GET /ids/inventory`.
 pub async fn ids_inventory(State(ctx): State<AppState>) -> ApiResult<axum::Json<IdsInventory>> {
     let mode = applied_config(&ctx)?.ids.mode;
-    Ok(axum::Json(ctx.areas.config_security.ids.view(&ctx.db, mode, ctx.clock.now())?))
+    Ok(axum::Json(ctx.areas.config_security.ids.view(
+        &ctx.db,
+        mode,
+        ctx.clock.now(),
+    )?))
 }
 
 /// A step without external effect (the change is already recorded).
@@ -232,7 +271,8 @@ pub async fn submit_policy_push(
 /// the section). `Ok(None)` before the first apply (the next apply
 /// carries it).
 pub async fn submit_proxy_refresh(ctx: &AppContext) -> Result<Option<OperationId>, ApiError> {
-    let push = super::pipeline::scoped_refresh_steps(ctx, None, super::pipeline::Scope::Proxy).await?;
+    let push =
+        super::pipeline::scoped_refresh_steps(ctx, None, super::pipeline::Scope::Proxy).await?;
     if push.is_empty() {
         return Ok(None);
     }
@@ -242,7 +282,11 @@ pub async fn submit_proxy_refresh(ctx: &AppContext) -> Result<Option<OperationId
     })];
     steps.extend(push);
     ctx.ops
-        .submit(OpSpec::new("proxy.ca", ResourceDomain::GuestConfig).by(None, Origin::System).steps(steps))
+        .submit(
+            OpSpec::new("proxy.ca", ResourceDomain::GuestConfig)
+                .by(None, Origin::System)
+                .steps(steps),
+        )
         .map(Some)
 }
 
@@ -257,13 +301,20 @@ pub async fn ids_review(
         kind: ApprovalKind::IdsRules,
         value: serde_json::to_value(&review).map_err(crate::error::internal)?,
     };
-    let summary = format!("IDS rule review of inventory {} ({} decision(s))", review.version, review.decisions.len());
+    let summary = format!(
+        "IDS rule review of inventory {} ({} decision(s))",
+        review.version,
+        review.decisions.len()
+    );
     let area = &ctx.areas.config_security;
     // Validate first (a stale or invalid review records nothing), then
     // record the audited authorization, then the decisions: every stored
     // decision has its approval and no approval names a rejected review.
-    let prepared = area.ids.prepare_review(&op.actor.user, &review, ctx.clock.now())?;
-    ctx.approvals.authorize_action(&op.actor, ApprovalKind::IdsRules, &subject, &summary)?;
+    let prepared = area
+        .ids
+        .prepare_review(&op.actor.user, &review, ctx.clock.now())?;
+    ctx.approvals
+        .authorize_action(&op.actor, ApprovalKind::IdsRules, &subject, &summary)?;
     let (records, created) = super::ids::IdsState::commit_review(&ctx.db, prepared)?;
     let what = format!(
         "{} rule decision(s) recorded, {} rule(s) disabled by exception",
@@ -276,7 +327,11 @@ pub async fn ids_review(
 
 /// `PUT /ids/mode`: a configuration change (`ids.mode`) planned, approved
 /// by this request and applied.
-pub async fn ids_mode(State(ctx): State<AppState>, op: Operator, Json(req): Json<SetIdsMode>) -> ApiResult<Response> {
+pub async fn ids_mode(
+    State(ctx): State<AppState>,
+    op: Operator,
+    Json(req): Json<SetIdsMode>,
+) -> ApiResult<Response> {
     let id = set_ids_mode(&ctx, &op.actor, op.origin, req.mode).await?;
     Ok(accepted(id))
 }
@@ -285,9 +340,17 @@ pub async fn ids_mode(State(ctx): State<AppState>, op: Operator, Json(req): Json
 /// needs the typed confirmation (it carries other disruptive changes) is
 /// not approved here: the draft stays for the normal approve path and
 /// the request fails with `409`.
-pub async fn set_ids_mode(ctx: &AppContext, actor: &Actor, origin: Origin, mode: IdsMode) -> Result<OperationId, ApiError> {
+pub async fn set_ids_mode(
+    ctx: &AppContext,
+    actor: &Actor,
+    origin: Origin,
+    mode: IdsMode,
+) -> Result<OperationId, ApiError> {
     let applied = ctx.config_txn.applied()?;
-    let mut cfg = applied.as_ref().map(|(_, c, _)| c.clone()).unwrap_or_default();
+    let mut cfg = applied
+        .as_ref()
+        .map(|(_, c, _)| c.clone())
+        .unwrap_or_default();
     cfg.ids.mode = mode;
     let draft = ctx.config_txn.create_draft(
         actor,
@@ -317,7 +380,14 @@ pub async fn set_ids_mode(ctx: &AppContext, actor: &Actor, origin: Origin, mode:
         },
     )?;
     ctx.config_txn
-        .apply(actor, origin, draft.id, &ApplyDraft { plan_hash: plan.plan_hash })
+        .apply(
+            actor,
+            origin,
+            draft.id,
+            &ApplyDraft {
+                plan_hash: plan.plan_hash,
+            },
+        )
         .await
 }
 
@@ -338,7 +408,13 @@ pub async fn create_exception(
     let inv = ctx.areas.config_security.ids.inventory();
     exceptions::validate(&req, now, inv.as_ref())?;
     let e = exceptions::create(&ctx.db, &op.actor.user, &req, now)?;
-    let id = submit_policy_push(&ctx, Some(&op.actor), op.origin, &format!("exception {} recorded", e.id)).await?;
+    let id = submit_policy_push(
+        &ctx,
+        Some(&op.actor),
+        op.origin,
+        &format!("exception {} recorded", e.id),
+    )
+    .await?;
     Ok(accepted(id))
 }
 
@@ -349,6 +425,12 @@ pub async fn delete_exception(
     Path(id): Path<ExceptionId>,
 ) -> ApiResult<Response> {
     exceptions::delete(&ctx.db, id)?;
-    let opid = submit_policy_push(&ctx, Some(&op.actor), op.origin, &format!("exception {id} removed")).await?;
+    let opid = submit_policy_push(
+        &ctx,
+        Some(&op.actor),
+        op.origin,
+        &format!("exception {id} removed"),
+    )
+    .await?;
     Ok(accepted(opid))
 }

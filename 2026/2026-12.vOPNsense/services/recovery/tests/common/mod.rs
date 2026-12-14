@@ -11,11 +11,15 @@ use vop_contracts::guest::{GuestHealth, GuestServiceName, Lease4, Leases, Servic
 use vop_domain::UtcTimestamp;
 use vop_domain::config::IdsMode;
 use vop_domain::policy::FailurePolicy;
-use vop_recovery::events::{ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6, ActionResult, NftPurpose, RestartOutcome};
-use vop_recovery::policy::RecoveryPhase;
+use vop_recovery::events::{
+    ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6, ActionResult, NftPurpose, RestartOutcome,
+};
 use vop_recovery::health::{LibvirtEvent, VmRunState};
+use vop_recovery::policy::RecoveryPhase;
 use vop_recovery::ports::{HostForwardingStatus, PortError, fallback_report, forwarding_status};
-use vop_recovery::{Action, EnrolledSet, Event, NftTable, RecoveryConfig, RecoveryEngine, RecoveryEvent, Stamp};
+use vop_recovery::{
+    Action, EnrolledSet, Event, NftTable, RecoveryConfig, RecoveryEngine, RecoveryEvent, Stamp,
+};
 
 pub const T0_UTC: i64 = 1_765_000_000_000;
 
@@ -23,15 +27,24 @@ pub fn config(policy: FailurePolicy, boot: bool) -> RecoveryConfig {
     RecoveryConfig {
         policy,
         start_in_boot: boot,
-        boot_guard: NftTable { table: "vopnsense_bridge".into(), ruleset: "table bridge vopnsense_bridge { }".into() },
-        bridge_normal: NftTable { table: "vopnsense_bridge".into(), ruleset: "table bridge vopnsense_bridge { }".into() },
+        boot_guard: NftTable {
+            table: "vopnsense_bridge".into(),
+            ruleset: "table bridge vopnsense_bridge { }".into(),
+        },
+        bridge_normal: NftTable {
+            table: "vopnsense_bridge".into(),
+            ruleset: "table bridge vopnsense_bridge { }".into(),
+        },
         ..RecoveryConfig::default()
     }
 }
 
 pub fn enrolled() -> EnrolledSet {
     EnrolledSet {
-        v4: vec!["192.168.1.50/32".parse().expect("v4"), "192.168.1.51/32".parse().expect("v4")],
+        v4: vec![
+            "192.168.1.50/32".parse().expect("v4"),
+            "192.168.1.51/32".parse().expect("v4"),
+        ],
         v6: vec!["2001:db8:1::50/128".parse().expect("v6")],
     }
 }
@@ -53,7 +66,11 @@ pub fn health(down: &[GuestServiceName], pf: bool) -> GuestHealth {
         collected_at: UtcTimestamp(0),
         services: all
             .iter()
-            .map(|n| ServiceHealth { name: *n, running: !down.contains(n), detail: String::new() })
+            .map(|n| ServiceHealth {
+                name: *n,
+                running: !down.contains(n),
+                detail: String::new(),
+            })
             .collect(),
         pf_enabled: pf,
         pf_states: 10,
@@ -66,7 +83,11 @@ pub fn health(down: &[GuestServiceName], pf: bool) -> GuestHealth {
 }
 
 pub fn libvirt(state: VmRunState, expected: bool) -> Event {
-    Event::Libvirt(LibvirtEvent { state, expected, detail: String::new() })
+    Event::Libvirt(LibvirtEvent {
+        state,
+        expected,
+        detail: String::new(),
+    })
 }
 
 pub fn sample_leases() -> Leases {
@@ -164,7 +185,9 @@ impl Sim {
         let mut s = Sim::new(config(policy, false));
         s.send(libvirt(VmRunState::Running, true));
         s.send(Event::EnrolledChanged(enrolled()));
-        s.send(Event::FallbackProfileReady { profile_id: "r1".into() });
+        s.send(Event::FallbackProfileReady {
+            profile_id: "r1".into(),
+        });
         s.run_secs(3);
         s
     }
@@ -190,7 +213,14 @@ impl Sim {
                 }
                 ActionResult::FallbackActivated(r)
             }
-            Action::FallbackVerify => ActionResult::FallbackVerified(self.err("fallback_verify").map(|()| fallback_report(self.fallback_ok, if self.fallback_ok { "" } else { "no upstream" }))),
+            Action::FallbackVerify => {
+                ActionResult::FallbackVerified(self.err("fallback_verify").map(|()| {
+                    fallback_report(
+                        self.fallback_ok,
+                        if self.fallback_ok { "" } else { "no upstream" },
+                    )
+                }))
+            }
             Action::FallbackDeactivate => {
                 let r = self.err("fallback_deactivate");
                 if r.is_ok() {
@@ -206,16 +236,25 @@ impl Sim {
                 if r.is_ok() {
                     self.guard_loaded = *purpose == NftPurpose::BootGuard;
                 }
-                ActionResult::NftApplied { purpose: *purpose, result: r }
+                ActionResult::NftApplied {
+                    purpose: *purpose,
+                    result: r,
+                }
             }
-            Action::VerifyHostForwarding => ActionResult::HostForwarding(self.err("host_forwarding").map(|()| self.forwarding.clone())),
+            Action::VerifyHostForwarding => ActionResult::HostForwarding(
+                self.err("host_forwarding")
+                    .map(|()| self.forwarding.clone()),
+            ),
             Action::UpdateAlias(u) => {
                 let r = self.err("update_alias");
                 if r.is_ok() {
                     self.tables.insert(u.name.clone(), u.entries.len());
                     self.table_entries.insert(u.name.clone(), u.entries.clone());
                 }
-                ActionResult::AliasUpdated { name: u.name.clone(), result: r }
+                ActionResult::AliasUpdated {
+                    name: u.name.clone(),
+                    result: r,
+                }
             }
             Action::KillStates { .. } => ActionResult::StatesKilled(self.err("kill_states")),
             Action::ImportLeases(_) => ActionResult::LeasesImported(self.err("import_leases")),
@@ -224,7 +263,10 @@ impl Sim {
                 if r.is_ok() {
                     self.cache_enabled = *enabled;
                 }
-                ActionResult::CacheAdmissionSet { enabled: *enabled, result: r }
+                ActionResult::CacheAdmissionSet {
+                    enabled: *enabled,
+                    result: r,
+                }
             }
             Action::SetVmLinks { up } => {
                 let r = self.err(if *up { "links_up" } else { "links_down" });
@@ -236,7 +278,9 @@ impl Sim {
             Action::RestartVm { automatic, .. } => {
                 let attempt = if *automatic {
                     if self.fail.contains("limiter") {
-                        return Some(ActionResult::Restart(RestartOutcome::Failed { detail: "limiter unavailable".into() }));
+                        return Some(ActionResult::Restart(RestartOutcome::Failed {
+                            detail: "limiter unavailable".into(),
+                        }));
                     }
                     if self.limiter_used >= self.limiter_budget {
                         return Some(ActionResult::Restart(RestartOutcome::LimitReached));
@@ -247,7 +291,9 @@ impl Sim {
                     0
                 };
                 if self.fail.contains("restart") {
-                    return Some(ActionResult::Restart(RestartOutcome::Failed { detail: "virsh failed".into() }));
+                    return Some(ActionResult::Restart(RestartOutcome::Failed {
+                        detail: "virsh failed".into(),
+                    }));
                 }
                 self.vm_running = true;
                 self.links_up = false;
@@ -258,8 +304,13 @@ impl Sim {
                 ActionResult::Restart(RestartOutcome::Started { attempt })
             }
             Action::RecordRestartOutcome { .. } => return None,
-            Action::VerifyRouting => ActionResult::RoutingVerified(self.err("verify_routing").map(|()| self.routing_ok && self.links_up)),
-            Action::BlockConfigChanges { .. } | Action::Emit(_) | Action::RecordFailureEvent(_) => return None,
+            Action::VerifyRouting => ActionResult::RoutingVerified(
+                self.err("verify_routing")
+                    .map(|()| self.routing_ok && self.links_up),
+            ),
+            Action::BlockConfigChanges { .. } | Action::Emit(_) | Action::RecordFailureEvent(_) => {
+                return None;
+            }
         })
     }
 
@@ -284,11 +335,16 @@ impl Sim {
                 for a in &actions {
                     let bad = match a {
                         Action::FallbackActivate { .. } => true,
-                        Action::SetVmLinks { up: true } | Action::NftApply { purpose: NftPurpose::BridgeNormal, .. } => !ok,
+                        Action::SetVmLinks { up: true }
+                        | Action::NftApply {
+                            purpose: NftPurpose::BridgeNormal,
+                            ..
+                        } => !ok,
                         _ => false,
                     };
                     if bad {
-                        self.violations.push(format!("{} ms: {a:?}", self.now.mono_ms));
+                        self.violations
+                            .push(format!("{} ms: {a:?}", self.now.mono_ms));
                     }
                 }
             }
@@ -308,9 +364,16 @@ impl Sim {
     /// True if every enrolled address is in the guest's block tables.
     pub fn enrolled_blocked(&self) -> bool {
         let empty = Vec::new();
-        let d4 = self.table_entries.get(ALIAS_INSPECT_DOWN4).unwrap_or(&empty);
-        let d6 = self.table_entries.get(ALIAS_INSPECT_DOWN6).unwrap_or(&empty);
-        self.enrolled.v4_nets().iter().all(|n| d4.contains(n)) && self.enrolled.v6_nets().iter().all(|n| d6.contains(n))
+        let d4 = self
+            .table_entries
+            .get(ALIAS_INSPECT_DOWN4)
+            .unwrap_or(&empty);
+        let d6 = self
+            .table_entries
+            .get(ALIAS_INSPECT_DOWN6)
+            .unwrap_or(&empty);
+        self.enrolled.v4_nets().iter().all(|n| d4.contains(n))
+            && self.enrolled.v6_nets().iter().all(|n| d6.contains(n))
     }
 
     /// One simulated second: probes, then a tick.
@@ -330,7 +393,9 @@ impl Sim {
         }
         let hb = self.vm_running && self.guest_up;
         out.extend(self.send(Event::Heartbeat { ok: hb }));
-        let arp = self.arp_override.unwrap_or(hb && self.links_up && self.routing_ok);
+        let arp = self
+            .arp_override
+            .unwrap_or(hb && self.links_up && self.routing_ok);
         out.extend(self.send(Event::ArpProbe { ok: arp }));
         if hb && ms.is_multiple_of(2_000) {
             let h = health(&self.down, self.pf_enabled);

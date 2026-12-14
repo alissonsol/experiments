@@ -32,13 +32,15 @@
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use vop_contracts::guest::{ConfigApply, ConfigctlAction, GuestFileTarget, GuestFileWrite, XmlSection};
-use vop_domain::config::{IdsMode, V6Addressing};
-use vop_domain::policy::ControlKind;
+use vop_contracts::guest::{
+    ConfigApply, ConfigctlAction, GuestFileTarget, GuestFileWrite, XmlSection,
+};
 use vop_contracts::pfrules::RuleSet;
 use vop_contracts::privileged::HostTopologySpec;
 use vop_domain::config::DesiredConfig;
+use vop_domain::config::{IdsMode, V6Addressing};
 use vop_domain::ids::{ClientId, RevisionId};
+use vop_domain::policy::ControlKind;
 use vop_domain::policy::Exception;
 use vop_domain::secret::Secret;
 use vop_domain::units::UtcTimestamp;
@@ -47,12 +49,16 @@ use vop_filtering::exceptions::{CompiledExceptions, compile, render_threshold_co
 use vop_filtering::ids_policy::{IdsPolicyInputs, OPNSENSE_IDS_MODEL_VERSION, render_ids_section};
 use vop_filtering::inventory::{Inventory, RulePolicyRecord};
 use vop_filtering::net::Cidr;
-use vop_filtering::payload_suricata::{PayloadPaths, PayloadSuricataInputs, render_payload_rules, render_payload_yaml};
+use vop_filtering::payload_suricata::{
+    PayloadPaths, PayloadSuricataInputs, render_payload_rules, render_payload_yaml,
+};
 use vop_filtering::rules::{ParsedRule, RuleOrigin};
+use vop_network::HostNics;
 use vop_opnsense::InterfaceMap;
 use vop_opnsense::compat::ReleaseCapabilities;
-use vop_opnsense::config_xml::{ExtraFingerprint, RenderContext, RenderedSections, render_sections};
-use vop_network::HostNics;
+use vop_opnsense::config_xml::{
+    ExtraFingerprint, RenderContext, RenderedSections, render_sections,
+};
 
 /// Certificate refid of the OPNsense web GUI certificate written by the
 /// bootstrap document (the lifecycle area uses the same value).
@@ -158,7 +164,10 @@ pub fn digest_of_map(m: &BTreeMap<String, String>) -> String {
 /// Keys whose digest in `target` differs from `base`, plus keys only in
 /// `base`. Without a base (or with an empty one, written before per-key
 /// digests existed) every key of `target` is changed.
-pub fn changed_keys(target: &BTreeMap<String, String>, base: Option<&BTreeMap<String, String>>) -> BTreeSet<String> {
+pub fn changed_keys(
+    target: &BTreeMap<String, String>,
+    base: Option<&BTreeMap<String, String>>,
+) -> BTreeSet<String> {
     match base {
         Some(b) if !b.is_empty() => target
             .iter()
@@ -174,7 +183,8 @@ pub fn changed_keys(target: &BTreeMap<String, String>, base: Option<&BTreeMap<St
 /// were written. Unknown actions run whenever anything changed.
 pub fn reload_needed(a: &ConfigctlAction, map: &InterfaceMap, changed: &BTreeSet<String>) -> bool {
     let has = |x: &str| changed.contains(x);
-    let any_iface = changed.iter().any(|x| x.starts_with("interfaces/")) || has("vlans") || has("ppps");
+    let any_iface =
+        changed.iter().any(|x| x.starts_with("interfaces/")) || has("vlans") || has("ppps");
     let routing = has("gateways") || has("staticroutes");
     match (a.service.as_str(), a.action.as_str()) {
         ("interface", "reconfigure") => a.args.first().is_some_and(|k| {
@@ -186,9 +196,11 @@ pub fn reload_needed(a: &ConfigctlAction, map: &InterfaceMap, changed: &BTreeSet
         ("filter", _) => {
             any_iface
                 || routing
-                || changed
-                    .iter()
-                    .any(|x| x.starts_with("filter/") || x.starts_with("nat/") || x == "OPNsense/Firewall/Alias")
+                || changed.iter().any(|x| {
+                    x.starts_with("filter/")
+                        || x.starts_with("nat/")
+                        || x == "OPNsense/Firewall/Alias"
+                })
         }
         ("unbound", _) => any_iface || has("unbound") || has("OPNsense/unboundplus"),
         ("dhcpd" | "dhcpd6" | "kea" | "dnsmasq", _) => {
@@ -202,8 +214,15 @@ pub fn reload_needed(a: &ConfigctlAction, map: &InterfaceMap, changed: &BTreeSet
 }
 
 /// The actions of `full` the `changed` sections need, in order.
-pub fn select_reloads(full: &[ConfigctlAction], map: &InterfaceMap, changed: &BTreeSet<String>) -> Vec<ConfigctlAction> {
-    full.iter().filter(|a| reload_needed(a, map, changed)).cloned().collect()
+pub fn select_reloads(
+    full: &[ConfigctlAction],
+    map: &InterfaceMap,
+    changed: &BTreeSet<String>,
+) -> Vec<ConfigctlAction> {
+    full.iter()
+        .filter(|a| reload_needed(a, map, changed))
+        .cloned()
+        .collect()
 }
 
 /// Everything rendered for one revision.
@@ -231,10 +250,19 @@ impl Rendered {
     /// The section body (`POST /v1/config/apply`) without reloads,
     /// refused if a section the contract does not own changed since
     /// `applied`.
-    pub fn sections_apply(&self, applied: Option<&ExtraFingerprint>) -> Result<ConfigApply, RenderFailure> {
+    pub fn sections_apply(
+        &self,
+        applied: Option<&ExtraFingerprint>,
+    ) -> Result<ConfigApply, RenderFailure> {
         let mut body = match applied {
-            Some(fp) => self.sections.to_config_apply_checked(fp).map_err(|e| fail("config.xml", e))?,
-            None => self.sections.to_config_apply().map_err(|e| fail("config.xml", e))?,
+            Some(fp) => self
+                .sections
+                .to_config_apply_checked(fp)
+                .map_err(|e| fail("config.xml", e))?,
+            None => self
+                .sections
+                .to_config_apply()
+                .map_err(|e| fail("config.xml", e))?,
         };
         body.reloads.clear();
         Ok(body)
@@ -251,7 +279,10 @@ impl Rendered {
     /// The previous sections with the reloads that undo the sections of
     /// `replaced` (rollback body; every reload without `replaced`).
     pub fn restore_apply(&self, replaced: Option<&Rendered>) -> Result<ConfigApply, RenderFailure> {
-        let mut body = self.sections.to_config_apply().map_err(|e| fail("config.xml", e))?;
+        let mut body = self
+            .sections
+            .to_config_apply()
+            .map_err(|e| fail("config.xml", e))?;
         if let Some(r) = replaced {
             body.reloads = self.reloads_since(Some(&r.section_digests()));
         }
@@ -263,7 +294,12 @@ impl Rendered {
         self.sections
             .owned
             .iter()
-            .map(|s| (s.xpath.clone(), sha256_hex(&[s.xpath.as_bytes(), s.xml.as_bytes()])))
+            .map(|s| {
+                (
+                    s.xpath.clone(),
+                    sha256_hex(&[s.xpath.as_bytes(), s.xml.as_bytes()]),
+                )
+            })
             .collect()
     }
 
@@ -312,13 +348,17 @@ pub fn network_map(cfg: &DesiredConfig, map: &InterfaceMap) -> vop_network::Inte
 }
 
 /// The `vop-proxy` firewall topology derived from the guest interface map.
-pub fn firewall_topology(cfg: &DesiredConfig, map: &InterfaceMap) -> vop_proxy::topology::FirewallTopology {
+pub fn firewall_topology(
+    cfg: &DesiredConfig,
+    map: &InterfaceMap,
+) -> vop_proxy::topology::FirewallTopology {
     let protected = cfg
         .protected_networks()
         .into_iter()
         .filter_map(|net| {
-            map.assignment_for_network(cfg, &net.name)
-                .map(|a| vop_proxy::topology::ProtectedInterface::from_net(net, &a.key, &a.device, None))
+            map.assignment_for_network(cfg, &net.name).map(|a| {
+                vop_proxy::topology::ProtectedInterface::from_net(net, &a.key, &a.device, None)
+            })
         })
         .collect();
     vop_proxy::topology::FirewallTopology {
@@ -338,7 +378,11 @@ struct IdsPolicy<'a> {
     payload: PolicyDecisions,
 }
 
-fn ids_policy<'a>(cfg: &DesiredConfig, ids: &'a IdsSnapshot, now: UtcTimestamp) -> Option<IdsPolicy<'a>> {
+fn ids_policy<'a>(
+    cfg: &DesiredConfig,
+    ids: &'a IdsSnapshot,
+    now: UtcTimestamp,
+) -> Option<IdsPolicy<'a>> {
     let inv = ids.inventory.as_ref()?;
     let addrs = |c: &ClientId| ids.client_addrs.get(c).cloned().unwrap_or_default();
     let exceptions = compile(&ids.exceptions, now, inv, &addrs);
@@ -346,8 +390,18 @@ fn ids_policy<'a>(cfg: &DesiredConfig, ids: &'a IdsSnapshot, now: UtcTimestamp) 
         mode: cfg.ids.mode,
         scope,
     };
-    let network = decide_all(inv, &ids.policy, ctx(PolicyScope::Network), &exceptions.disabled);
-    let payload = decide_all(inv, &ids.policy, ctx(PolicyScope::Payload), &exceptions.disabled);
+    let network = decide_all(
+        inv,
+        &ids.policy,
+        ctx(PolicyScope::Network),
+        &exceptions.disabled,
+    );
+    let payload = decide_all(
+        inv,
+        &ids.policy,
+        ctx(PolicyScope::Payload),
+        &exceptions.disabled,
+    );
     Some(IdsPolicy {
         inv,
         exceptions,
@@ -399,7 +453,8 @@ pub fn render(
     let map = InterfaceMap::assign(cfg, map_base).map_err(|e| fail("interfaces", e))?;
 
     // Firewall: base policy + interception/enrollment page.
-    let base = vop_network::base_policy(cfg, &network_map(cfg, &map)).map_err(|e| fail("firewall", e))?;
+    let base =
+        vop_network::base_policy(cfg, &network_map(cfg, &map)).map_err(|e| fail("firewall", e))?;
     let topo = firewall_topology(cfg, &map);
     let mut files = Vec::new();
     let mut extra_sections: Vec<XmlSection> = Vec::new();
@@ -407,24 +462,39 @@ pub fn render(
     let proxy = if cfg.exclusions.is_approved() {
         let artifacts = vop_proxy::exclusions::ExclusionArtifacts::from_policy(&cfg.exclusions)
             .map_err(|e| fail("exclusions", e))?;
-        let params = vop_proxy::interception::InterceptionParams::from_config(&cfg.proxy, Default::default());
-        let rules = vop_proxy::proxy_rules(&topo, &params, &artifacts, &cfg.enroll_page).map_err(|e| fail("interception", e))?;
+        let params = vop_proxy::interception::InterceptionParams::from_config(
+            &cfg.proxy,
+            Default::default(),
+        );
+        let rules = vop_proxy::proxy_rules(&topo, &params, &artifacts, &cfg.enroll_page)
+            .map_err(|e| fail("interception", e))?;
         let include = vop_proxy::squid_conf::include_file(
-            &vop_proxy::squid_conf::SquidIncludeParams::from_config(&cfg.proxy, &cfg.enrollment.probe_host, &topo),
+            &vop_proxy::squid_conf::SquidIncludeParams::from_config(
+                &cfg.proxy,
+                &cfg.enrollment.probe_host,
+                &topo,
+            ),
             &Default::default(),
         )
         .map_err(|e| fail("squid include", e))?;
         files.push(include);
         files.push(
-            vop_proxy::squid_conf::noinspect_sni_file(&artifacts.sni_regexes, &artifacts.policy_version)
-                .map_err(|e| fail("squid SNI list", e))?,
+            vop_proxy::squid_conf::noinspect_sni_file(
+                &artifacts.sni_regexes,
+                &artifacts.policy_version,
+            )
+            .map_err(|e| fail("squid SNI list", e))?,
         );
-        let mut overrides = vop_proxy::dns::probe_overrides(&topo, &cfg.enrollment.probe_host).map_err(|e| fail("dns overrides", e))?;
+        let mut overrides = vop_proxy::dns::probe_overrides(&topo, &cfg.enrollment.probe_host)
+            .map_err(|e| fail("dns overrides", e))?;
         overrides.extend(
             vop_proxy::dns::enroll_page_overrides(&topo, &cfg.enroll_page.enabled_networks)
                 .map_err(|e| fail("dns overrides", e))?,
         );
-        files.push(vop_proxy::dns::unbound_overrides_file(&overrides).map_err(|e| fail("dns overrides", e))?);
+        files.push(
+            vop_proxy::dns::unbound_overrides_file(&overrides)
+                .map_err(|e| fail("dns overrides", e))?,
+        );
         match &facts.ca_refid {
             Some(refid) => {
                 let p = vop_proxy::squid_conf::ProxyModelParams::from_config(
@@ -436,9 +506,15 @@ pub fn render(
                     vop_proxy::squid_conf::proxy_model_section(&p, &map.wan.key, &map.mgmt.key)
                         .map_err(|e| fail("proxy model", e))?,
                 );
-                push_reload(&mut extra_reloads, ConfigctlAction::new("proxy", "reconfigure", &[]));
+                push_reload(
+                    &mut extra_reloads,
+                    ConfigctlAction::new("proxy", "reconfigure", &[]),
+                );
             }
-            None => notes.push("proxy model not rendered: no inspection CA is registered in the guest yet".to_owned()),
+            None => notes.push(
+                "proxy model not rendered: no inspection CA is registered in the guest yet"
+                    .to_owned(),
+            ),
         }
         Some(rules)
     } else {
@@ -454,12 +530,15 @@ pub fn render(
             let mut input = vop_cache::squid_cache_conf::CacheConfInput::normal(mb);
             input.enabled = cfg.cache.enabled;
             input.max_object = cfg.cache.max_object;
-            let (f, warnings) = vop_cache::squid_cache_conf::conf_file(&input).map_err(|e| fail("cache include", e))?;
+            let (f, warnings) = vop_cache::squid_cache_conf::conf_file(&input)
+                .map_err(|e| fail("cache include", e))?;
             notes.extend(warnings.iter().map(|w| format!("cache: {w:?}")));
             files.push(vop_cache::signed_url::signed_url_file());
             files.push(f);
         }
-        None => notes.push("cache include not rendered: the guest cache store size is not known yet".to_owned()),
+        None => notes.push(
+            "cache include not rendered: the guest cache store size is not known yet".to_owned(),
+        ),
     }
 
     // IDS.
@@ -470,10 +549,10 @@ pub fn render(
         notes.push("IDS uses the portable pattern matcher: Hyperscan support of the guest CPU is not reported".to_owned());
     }
     if facts.delegated_v6.is_none()
-        && cfg
-            .protected_networks()
-            .iter()
-            .any(|n| n.v6.as_ref().is_some_and(|v| matches!(v.addressing, V6Addressing::Track { .. })))
+        && cfg.protected_networks().iter().any(|n| {
+            n.v6.as_ref()
+                .is_some_and(|v| matches!(v.addressing, V6Addressing::Track { .. }))
+        })
     {
         notes.push("IDS HOME_NET lacks the IPv6 subnets of tracked networks: the delegated prefix is not known yet".to_owned());
     }
@@ -492,7 +571,10 @@ pub fn render(
             })
             .map_err(|e| fail("ids", e))?;
             extra_sections.push(section);
-            push_reload(&mut extra_reloads, ConfigctlAction::new("ids", "restart", &[]));
+            push_reload(
+                &mut extra_reloads,
+                ConfigctlAction::new("ids", "restart", &[]),
+            );
             for a in &p.exceptions.applied {
                 exception_outcomes.insert(a.id.to_string(), a.outcome.clone());
             }
@@ -500,14 +582,20 @@ pub fn render(
                 exception_outcomes.insert(r.id.to_string(), format!("rejected: {}", r.error));
             }
             let threshold = render_threshold_config(&p.exceptions);
-            let mut payload = PayloadSuricataInputs::new(home, cfg.av.approved_limits.as_ref(), &p.inv.version);
+            let mut payload =
+                PayloadSuricataInputs::new(home, cfg.av.approved_limits.as_ref(), &p.inv.version);
             payload.hyperscan = hyperscan;
             match render_payload_yaml(&payload) {
                 Ok(yaml) if !facts.ids.rules.is_empty() => {
                     let payload_rules = render_payload_rules(p.inv, &p.payload, &facts.ids.rules);
                     files.extend(
-                        vop_filtering::guest_files::ids_guest_files(&PayloadPaths::default(), &threshold, &yaml, &payload_rules)
-                            .map_err(|e| fail("payload suricata", e))?,
+                        vop_filtering::guest_files::ids_guest_files(
+                            &PayloadPaths::default(),
+                            &threshold,
+                            &yaml,
+                            &payload_rules,
+                        )
+                        .map_err(|e| fail("payload suricata", e))?,
                     );
                     files.push(GuestFileWrite::new(
                         GuestFileTarget::IcapdDropPolicy,
@@ -515,11 +603,17 @@ pub fn render(
                     ));
                 }
                 Ok(_) => {
-                    files.push(GuestFileWrite::new(GuestFileTarget::SuricataThreshold, threshold));
+                    files.push(GuestFileWrite::new(
+                        GuestFileTarget::SuricataThreshold,
+                        threshold,
+                    ));
                     notes.push("payload suricata not rendered: the rule texts of the last rule update are not loaded".to_owned());
                 }
                 Err(e) => {
-                    files.push(GuestFileWrite::new(GuestFileTarget::SuricataThreshold, threshold));
+                    files.push(GuestFileWrite::new(
+                        GuestFileTarget::SuricataThreshold,
+                        threshold,
+                    ));
                     notes.push(format!("payload suricata not rendered: {e}"));
                 }
             }
@@ -542,7 +636,10 @@ pub fn render(
             })
             .map_err(|e| fail("ids", e))?;
             extra_sections.push(section);
-            push_reload(&mut extra_reloads, ConfigctlAction::new("ids", "restart", &[]));
+            push_reload(
+                &mut extra_reloads,
+                ConfigctlAction::new("ids", "restart", &[]),
+            );
             notes.push(
                 "IDS runs alert-only: no rule inventory has been received yet, so no rule can be reviewed for blocking; \
                  payload inspection rules and IDS exceptions wait for the inventory"
@@ -561,7 +658,10 @@ pub fn render(
             );
         }
     }
-    files.iter().try_for_each(GuestFileWrite::validate).map_err(|e| fail("guest files", e))?;
+    files
+        .iter()
+        .try_for_each(GuestFileWrite::validate)
+        .map_err(|e| fail("guest files", e))?;
 
     // config.xml sections.
     let rctx = RenderContext {

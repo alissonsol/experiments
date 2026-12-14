@@ -99,8 +99,16 @@ impl HostNics {
     /// [`crate::validate::resolve_roles`], which checks the identity
     /// against the discovered inventory first (NET-002).
     pub fn from_config(cfg: &DesiredConfig) -> Result<Self> {
-        let wan = cfg.interfaces.wan.as_ref().ok_or(NetworkError::MissingRole("wan"))?;
-        let lan = cfg.interfaces.lan.as_ref().ok_or(NetworkError::MissingRole("lan"))?;
+        let wan = cfg
+            .interfaces
+            .wan
+            .as_ref()
+            .ok_or(NetworkError::MissingRole("wan"))?;
+        let lan = cfg
+            .interfaces
+            .lan
+            .as_ref()
+            .ok_or(NetworkError::MissingRole("lan"))?;
         HostNics::new(wan.name.clone(), lan.name.clone())
     }
 }
@@ -132,7 +140,11 @@ impl ProtectedNet<'_> {
     /// reached through a router inside this network, treated as part of it
     /// by the firewall and NAT.
     pub fn routed(&self) -> Vec<IpNet> {
-        self.net.static_routes.iter().map(|r| r.dest.trunc()).collect()
+        self.net
+            .static_routes
+            .iter()
+            .map(|r| r.dest.trunc())
+            .collect()
     }
 
     /// IPv4 gateway address with the subnet prefix (`192.168.1.1/24`).
@@ -148,7 +160,9 @@ impl ProtectedNet<'_> {
         match addr {
             IpAddr::V4(a) => self.net.v4.is_some_and(|n| n.trunc().contains(&a)),
             IpAddr::V6(a) => match self.net.v6.as_ref().map(|v| &v.addressing) {
-                Some(vop_domain::config::V6Addressing::Static { prefix, .. }) => prefix.trunc().contains(&a),
+                Some(vop_domain::config::V6Addressing::Static { prefix, .. }) => {
+                    prefix.trunc().contains(&a)
+                }
                 _ => false,
             },
         }
@@ -196,7 +210,11 @@ pub fn wan_ifaces(cfg: &DesiredConfig) -> WanIfaces {
     };
     let pppoe = matches!(cfg.wan.mode4, WanMode::Pppoe { .. });
     WanIfaces {
-        l3: if pppoe { PPP_IFNAME.to_owned() } else { link.clone() },
+        l3: if pppoe {
+            PPP_IFNAME.to_owned()
+        } else {
+            link.clone()
+        },
         link,
         pppoe,
     }
@@ -235,7 +253,10 @@ pub fn nat_sources(cfg: &DesiredConfig) -> Vec<(String, Ipv4Net)> {
 
 /// Every configured protected IPv4 subnet as [`IpNet`].
 pub fn protected_v4_nets(cfg: &DesiredConfig) -> Vec<IpNet> {
-    protected_nets(cfg).into_iter().filter_map(|p| p.net.v4.map(|n| IpNet::V4(n.trunc()))).collect()
+    protected_nets(cfg)
+        .into_iter()
+        .filter_map(|p| p.net.v4.map(|n| IpNet::V4(n.trunc())))
+        .collect()
 }
 
 #[cfg(test)]
@@ -253,25 +274,39 @@ mod tests {
         assert!(HostNics::new("enp1s0", "bad name").is_err());
         assert!(HostNics::new("lo", "enp2s0").is_err());
         let cfg = dual_stack();
-        assert_eq!(HostNics::from_config(&cfg).expect("nics"), HostNics::new("enp1s0", "enp2s0").expect("n"));
+        assert_eq!(
+            HostNics::from_config(&cfg).expect("nics"),
+            HostNics::new("enp1s0", "enp2s0").expect("n")
+        );
         let mut c = cfg.clone();
         c.interfaces.wan = None;
-        assert_eq!(HostNics::from_config(&c), Err(NetworkError::MissingRole("wan")));
+        assert_eq!(
+            HostNics::from_config(&c),
+            Err(NetworkError::MissingRole("wan"))
+        );
         let mut c = cfg;
         c.interfaces.lan = None;
-        assert_eq!(HostNics::from_config(&c), Err(NetworkError::MissingRole("lan")));
+        assert_eq!(
+            HostNics::from_config(&c),
+            Err(NetworkError::MissingRole("lan"))
+        );
     }
 
     #[test]
     fn tap_names_usable_by_libvirt() {
         for tap in VM_TAPS {
             assert!(
-                !LIBVIRT_RESERVED_TAP_PREFIXES.iter().any(|p| tap.starts_with(p)),
+                !LIBVIRT_RESERVED_TAP_PREFIXES
+                    .iter()
+                    .any(|p| tap.starts_with(p)),
                 "{tap} uses a libvirt-reserved prefix"
             );
             validate_ifname(tap).expect("valid ifname");
         }
-        assert_eq!((TAP_WAN, TAP_LAN, TAP_MGMT), ("vop-wan", "vop-lan", "vop-mgmt"));
+        assert_eq!(
+            (TAP_WAN, TAP_LAN, TAP_MGMT),
+            ("vop-wan", "vop-lan", "vop-mgmt")
+        );
     }
 
     #[test]
@@ -279,30 +314,66 @@ mod tests {
         let cfg = dual_stack();
         let nets = protected_nets(&cfg);
         let names: Vec<_> = nets.iter().map(|n| (n.name, n.host_if.as_str())).collect();
-        assert_eq!(names, vec![("LAN", "br-lan"), ("IoT", "br-lan.20"), ("Guest", "br-lan.30")]);
-        assert_eq!(nets[0].gw4_cidr().map(|n| n.to_string()), Some("192.168.1.1/24".into()));
+        assert_eq!(
+            names,
+            vec![
+                ("LAN", "br-lan"),
+                ("IoT", "br-lan.20"),
+                ("Guest", "br-lan.30")
+            ]
+        );
+        assert_eq!(
+            nets[0].gw4_cidr().map(|n| n.to_string()),
+            Some("192.168.1.1/24".into())
+        );
         assert!(nets[0].contains("192.168.1.10".parse().expect("a")));
         assert!(!nets[0].contains("2001:db8::1".parse().expect("a")));
         let w = wan_ifaces(&cfg);
-        assert_eq!((w.link.as_str(), w.l3.as_str(), w.pppoe), ("br-wan", "br-wan", false));
+        assert_eq!(
+            (w.link.as_str(), w.l3.as_str(), w.pppoe),
+            ("br-wan", "br-wan", false)
+        );
         assert!(wan_has_v6(&cfg));
         // Three subnets plus the LAN's static route 10.20.0.0/16 (NET-004).
         let nat = nat_sources(&cfg);
         assert_eq!(nat.len(), 4);
-        assert_eq!(nat[1], ("LAN-route-10.20.0.0/16".to_owned(), "10.20.0.0/16".parse().expect("n")));
-        assert_eq!(nets[0].routed(), vec!["10.20.0.0/16".parse::<IpNet>().expect("n")]);
+        assert_eq!(
+            nat[1],
+            (
+                "LAN-route-10.20.0.0/16".to_owned(),
+                "10.20.0.0/16".parse().expect("n")
+            )
+        );
+        assert_eq!(
+            nets[0].routed(),
+            vec!["10.20.0.0/16".parse::<IpNet>().expect("n")]
+        );
         assert_eq!(protected_v4_nets(&cfg).len(), 3);
         let p = crate::test_fixtures::pppoe();
         let w = wan_ifaces(&p);
-        assert_eq!((w.link.as_str(), w.l3.as_str(), w.pppoe), ("br-wan.7", "vop-ppp0", true));
+        assert_eq!(
+            (w.link.as_str(), w.l3.as_str(), w.pppoe),
+            ("br-wan.7", "vop-ppp0", true)
+        );
         let s = crate::test_fixtures::static_wan();
         assert!(s.network("Lab").is_some());
-        let lab = protected_nets(&s).into_iter().find(|n| n.name == "Lab").expect("lab");
+        let lab = protected_nets(&s)
+            .into_iter()
+            .find(|n| n.name == "Lab")
+            .expect("lab");
         assert!(lab.contains("2001:db8:100:10::5".parse().expect("a")));
         // Public routed subnet is not NATed.
         assert!(nat_sources(&s).iter().all(|(n, _)| n != "Lab"));
-        let none = NetCfg { gw4: None, ..NetCfg::default() };
-        let pn = ProtectedNet { name: "x", vlan: None, host_if: "br-lan".into(), net: &none };
+        let none = NetCfg {
+            gw4: None,
+            ..NetCfg::default()
+        };
+        let pn = ProtectedNet {
+            name: "x",
+            vlan: None,
+            host_if: "br-lan".into(),
+            net: &none,
+        };
         assert_eq!(pn.gw4_cidr(), None);
     }
 }

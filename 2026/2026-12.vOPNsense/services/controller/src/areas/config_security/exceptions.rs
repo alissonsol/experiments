@@ -99,7 +99,17 @@ fn invalid(path: &str, message: impl Into<String>) -> ApiError {
     }])
 }
 
-type Row = (String, String, String, String, String, i64, Option<i64>, String, Option<String>);
+type Row = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<i64>,
+    String,
+    Option<String>,
+);
 
 fn from_row(r: Row) -> Option<Exception> {
     let (id, scope, control, value, author, created, expires, reason, outcome) = r;
@@ -138,7 +148,9 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 pub fn list(db: &Db) -> Result<Vec<Exception>, ApiError> {
     let rows = db
         .with(|d| -> rusqlite::Result<Vec<Row>> {
-            let mut st = d.conn().prepare(&format!("{SELECT} ORDER BY created_at, id"))?;
+            let mut st = d
+                .conn()
+                .prepare(&format!("{SELECT} ORDER BY created_at, id"))?;
             st.query_map([], row)?.collect()
         })
         .map_err(internal)?;
@@ -160,7 +172,11 @@ pub fn get(db: &Db, id: ExceptionId) -> Result<Option<Exception>, ApiError> {
     let r = db
         .with(|d| {
             d.conn()
-                .query_row(&format!("{SELECT} WHERE id = ?1"), params![id.to_string()], row)
+                .query_row(
+                    &format!("{SELECT} WHERE id = ?1"),
+                    params![id.to_string()],
+                    row,
+                )
                 .optional()
         })
         .map_err(internal)?;
@@ -170,12 +186,28 @@ pub fn get(db: &Db, id: ExceptionId) -> Result<Option<Exception>, ApiError> {
 /// Checks a request: reason and value present, a target without spaces,
 /// a future expiry and, for IDS rules, the exception grammar and the SID
 /// in the current inventory.
-pub fn validate(req: &CreateExceptionRequest, now: UtcTimestamp, inv: Option<&Inventory>) -> Result<(), ApiError> {
-    req.validate().map_err(|m| invalid(if m.contains("reason") { "reason" } else { "value" }, m))?;
+pub fn validate(
+    req: &CreateExceptionRequest,
+    now: UtcTimestamp,
+    inv: Option<&Inventory>,
+) -> Result<(), ApiError> {
+    req.validate().map_err(|m| {
+        invalid(
+            if m.contains("reason") {
+                "reason"
+            } else {
+                "value"
+            },
+            m,
+        )
+    })?;
     if let ExceptionScope::Domain { name } = &req.scope
         && (name.trim().is_empty() || name.contains(char::is_whitespace))
     {
-        return Err(invalid("scope.name", "a domain scope needs a domain name without spaces"));
+        return Err(invalid(
+            "scope.name",
+            "a domain scope needs a domain name without spaces",
+        ));
     }
     if req.control != ControlKind::IdsRule {
         return Err(invalid(
@@ -189,17 +221,26 @@ pub fn validate(req: &CreateExceptionRequest, now: UtcTimestamp, inv: Option<&In
     if req.expires_at.is_some_and(|e| e <= now) {
         return Err(invalid("expires_at", "the expiry must be in the future"));
     }
-    let v = vop_filtering::exceptions::parse_value(req.value.trim()).map_err(|e| invalid("value", e.to_string()))?;
+    let v = vop_filtering::exceptions::parse_value(req.value.trim())
+        .map_err(|e| invalid("value", e.to_string()))?;
     if let Some(inv) = inv
         && inv.keys_for_sid(v.sid).is_empty()
     {
-        return Err(invalid("value", format!("sid {} is not in the rule inventory", v.sid)));
+        return Err(invalid(
+            "value",
+            format!("sid {} is not in the rule inventory", v.sid),
+        ));
     }
     Ok(())
 }
 
 /// Stores a new exception authored by `author`.
-pub fn create(db: &Db, author: &str, req: &CreateExceptionRequest, now: UtcTimestamp) -> Result<Exception, ApiError> {
+pub fn create(
+    db: &Db,
+    author: &str,
+    req: &CreateExceptionRequest,
+    now: UtcTimestamp,
+) -> Result<Exception, ApiError> {
     let e = Exception {
         id: ExceptionId::new(),
         scope: req.scope.clone(),
@@ -242,19 +283,32 @@ pub fn insert(db: &Db, e: &Exception) -> Result<(), ApiError> {
 /// Deletes an exception; `NotFound` if it does not exist.
 pub fn delete(db: &Db, id: ExceptionId) -> Result<(), ApiError> {
     let n = db
-        .with(|d| d.conn().execute("DELETE FROM exception WHERE id = ?1", params![id.to_string()]))
+        .with(|d| {
+            d.conn().execute(
+                "DELETE FROM exception WHERE id = ?1",
+                params![id.to_string()],
+            )
+        })
         .map_err(internal)?;
     if n == 0 {
-        return Err(ApiError::new(ApiErrorCode::NotFound, format!("exception {id} not found")));
+        return Err(ApiError::new(
+            ApiErrorCode::NotFound,
+            format!("exception {id} not found"),
+        ));
     }
     Ok(())
 }
 
 /// Records the outcome of applying an exception (SEC-004).
 pub fn set_outcome(db: &Db, id: &str, outcome: &str) -> Result<(), ApiError> {
-    db.with(|d| d.conn().execute("UPDATE exception SET outcome = ?1 WHERE id = ?2", params![outcome, id]))
-        .map(|_| ())
-        .map_err(internal)
+    db.with(|d| {
+        d.conn().execute(
+            "UPDATE exception SET outcome = ?1 WHERE id = ?2",
+            params![outcome, id],
+        )
+    })
+    .map(|_| ())
+    .map_err(internal)
 }
 
 /// Number of exceptions in force at `now`.
@@ -289,10 +343,16 @@ mod tests {
         let now = UtcTimestamp::from_millis(1_800_000_000_000);
         let addr: IpAddr = "192.168.1.20".parse().expect("ip");
         let scopes = [
-            ExceptionScope::Domain { name: "example.org".into() },
+            ExceptionScope::Domain {
+                name: "example.org".into(),
+            },
             ExceptionScope::Ip { addr },
-            ExceptionScope::Network { cidr: "10.0.0.0/8".parse().expect("net") },
-            ExceptionScope::Client { client_id: ClientId::new() },
+            ExceptionScope::Network {
+                cidr: "10.0.0.0/8".parse().expect("net"),
+            },
+            ExceptionScope::Client {
+                client_id: ClientId::new(),
+            },
         ];
         let controls = [
             ControlKind::Fw,
@@ -305,7 +365,15 @@ mod tests {
         let mut made = Vec::new();
         for (i, s) in scopes.iter().enumerate() {
             let c = controls[i % controls.len()];
-            made.push(create(&db, "operator", &req(s.clone(), c, "sid:1 extra words"), now).expect("create"));
+            made.push(
+                create(
+                    &db,
+                    "operator",
+                    &req(s.clone(), c, "sid:1 extra words"),
+                    now,
+                )
+                .expect("create"),
+            );
         }
         for c in controls {
             assert_eq!(parse_control(control_text(c)), Some(c));
@@ -315,9 +383,18 @@ mod tests {
         assert_eq!(all[1].value, "sid:1 extra words");
         assert_eq!(get(&db, made[2].id).expect("get"), Some(made[2].clone()));
         set_outcome(&db, &made[0].id.to_string(), "applied").expect("outcome");
-        assert_eq!(get(&db, made[0].id).expect("get").and_then(|e| e.outcome).as_deref(), Some("applied"));
+        assert_eq!(
+            get(&db, made[0].id)
+                .expect("get")
+                .and_then(|e| e.outcome)
+                .as_deref(),
+            Some("applied")
+        );
         delete(&db, made[0].id).expect("delete");
-        assert_eq!(delete(&db, made[0].id).expect_err("gone").code, ApiErrorCode::NotFound);
+        assert_eq!(
+            delete(&db, made[0].id).expect_err("gone").code,
+            ApiErrorCode::NotFound
+        );
         assert_eq!(active_count(&list(&db).expect("list"), now), 3);
         // An undecodable row is skipped.
         db.with(|d| {
@@ -336,28 +413,48 @@ mod tests {
     #[test]
     fn validation() {
         let now = UtcTimestamp::from_millis(1_800_000_000_000);
-        let net = ExceptionScope::Network { cidr: "0.0.0.0/0".parse().expect("net") };
+        let net = ExceptionScope::Network {
+            cidr: "0.0.0.0/0".parse().expect("net"),
+        };
         let ok = req(net.clone(), ControlKind::IdsRule, "disable:sid:2100498");
         validate(&ok, now, None).expect("ok");
         let mut r = ok.clone();
         r.reason = " ".into();
-        assert_eq!(validate(&r, now, None).expect_err("reason").code, ApiErrorCode::ValidationFailed);
+        assert_eq!(
+            validate(&r, now, None).expect_err("reason").code,
+            ApiErrorCode::ValidationFailed
+        );
         let mut r = ok.clone();
         r.value = String::new();
         assert!(validate(&r, now, None).is_err());
         let mut r = ok.clone();
         r.expires_at = Some(now);
         assert!(validate(&r, now, None).is_err());
-        let r = req(ExceptionScope::Domain { name: "a b".into() }, ControlKind::Av, "x");
+        let r = req(
+            ExceptionScope::Domain { name: "a b".into() },
+            ControlKind::Av,
+            "x",
+        );
         assert!(validate(&r, now, None).is_err());
         let r = req(net.clone(), ControlKind::IdsRule, "sid:notanumber");
         assert!(validate(&r, now, None).is_err());
         let inv = Inventory::build(Vec::new(), now);
         assert!(validate(&ok, now, Some(&inv)).is_err());
-        for c in [ControlKind::Fw, ControlKind::Av, ControlKind::HttpsInspection, ControlKind::Allow, ControlKind::Block] {
+        for c in [
+            ControlKind::Fw,
+            ControlKind::Av,
+            ControlKind::HttpsInspection,
+            ControlKind::Allow,
+            ControlKind::Block,
+        ] {
             let e = validate(&req(net.clone(), c, "x"), now, None).expect_err("not enforced");
             assert_eq!(e.code, ApiErrorCode::ValidationFailed);
-            assert!(e.issues.iter().any(|i| i.path == "control" && i.message.contains(control_text(c))), "{e:?}");
+            assert!(
+                e.issues
+                    .iter()
+                    .any(|i| i.path == "control" && i.message.contains(control_text(c))),
+                "{e:?}"
+            );
         }
     }
 }

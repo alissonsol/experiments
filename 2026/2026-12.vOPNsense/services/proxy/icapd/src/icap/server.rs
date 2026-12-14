@@ -118,7 +118,10 @@ pub struct Conn {
 impl Conn {
     /// Wraps read and write halves.
     pub fn new(reader: BoxRead, writer: BoxWrite) -> Self {
-        Conn { reader: BufReader::with_capacity(64 * 1024, reader), writer }
+        Conn {
+            reader: BufReader::with_capacity(64 * 1024, reader),
+            writer,
+        }
     }
 
     async fn write_flush(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -127,12 +130,21 @@ impl Conn {
     }
 }
 
-async fn with_timeout<T>(d: Duration, f: impl Future<Output = Result<T, IcapError>>) -> Result<T, IcapError> {
-    tokio::time::timeout(d, f).await.map_err(|_| IcapError::Timeout)?
+async fn with_timeout<T>(
+    d: Duration,
+    f: impl Future<Output = Result<T, IcapError>>,
+) -> Result<T, IcapError> {
+    tokio::time::timeout(d, f)
+        .await
+        .map_err(|_| IcapError::Timeout)?
 }
 
 /// Reads one line (including `\n`) into `out`, failing past `limit` total.
-async fn read_line_limited(r: &mut BufReader<BoxRead>, out: &mut Vec<u8>, limit: usize) -> Result<usize, IcapError> {
+async fn read_line_limited(
+    r: &mut BufReader<BoxRead>,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<usize, IcapError> {
     let mut read = 0;
     loop {
         let buf = r.fill_buf().await?;
@@ -163,7 +175,11 @@ async fn read_head(r: &mut BufReader<BoxRead>, limit: usize) -> Result<Option<Ve
         let start = head.len();
         let n = read_line_limited(r, &mut head, limit).await?;
         if n == 0 {
-            return if head.iter().all(|b| *b == b'\r' || *b == b'\n') { Ok(None) } else { Err(IcapError::UnexpectedEof) };
+            return if head.iter().all(|b| *b == b'\r' || *b == b'\n') {
+                Ok(None)
+            } else {
+                Err(IcapError::UnexpectedEof)
+            };
         }
         let line = &head[start..];
         let blank = line == b"\r\n" || line == b"\n";
@@ -238,7 +254,12 @@ impl<'c> Transaction<'c> {
     /// True if a `204` may be sent now (`Allow: 204`, or still in preview).
     pub fn can_204(&self) -> bool {
         self.resp == RespState::NotStarted
-            && (self.allow_204 || (!self.continued && matches!(self.body, BodyState::PreviewEnded | BodyState::Reading { preview: true })))
+            && (self.allow_204
+                || (!self.continued
+                    && matches!(
+                        self.body,
+                        BodyState::PreviewEnded | BodyState::Reading { preview: true }
+                    )))
     }
 
     /// Response state.
@@ -363,7 +384,11 @@ impl<'c> Transaction<'c> {
     }
 
     fn ensure_not_started(&self) -> Result<(), IcapError> {
-        if self.resp == RespState::NotStarted { Ok(()) } else { Err(IcapError::Protocol("response already started")) }
+        if self.resp == RespState::NotStarted {
+            Ok(())
+        } else {
+            Err(IcapError::Protocol("response already started"))
+        }
     }
 
     /// Sends `204 No Content` (unmodified).
@@ -380,11 +405,20 @@ impl<'c> Transaction<'c> {
 
     /// Sends a complete encapsulated HTTP response (REQMOD satisfaction or
     /// RESPMOD replacement) with an optional body.
-    pub async fn respond_http(&mut self, head: &HttpResponseHead, body: Option<&[u8]>) -> Result<(), IcapError> {
+    pub async fn respond_http(
+        &mut self,
+        head: &HttpResponseHead,
+        body: Option<&[u8]>,
+    ) -> Result<(), IcapError> {
         self.ensure_not_started()?;
         let hdr = head.to_bytes();
-        let body_part = if body.is_some() { EncapPart::ResBody } else { EncapPart::NullBody };
-        let r = IcapResponseHead::new(200).with_sections(&[(EncapPart::ResHdr, hdr.len()), (body_part, 0)]);
+        let body_part = if body.is_some() {
+            EncapPart::ResBody
+        } else {
+            EncapPart::NullBody
+        };
+        let r = IcapResponseHead::new(200)
+            .with_sections(&[(EncapPart::ResHdr, hdr.len()), (body_part, 0)]);
         let mut out = r.to_bytes(&self.istag);
         out.extend_from_slice(&hdr);
         if let Some(b) = body {
@@ -398,11 +432,20 @@ impl<'c> Transaction<'c> {
 
     /// Echoes an (unmodified) HTTP request for REQMOD when 204 is not
     /// allowed.
-    pub async fn respond_request(&mut self, head: &HttpRequestHead, body: Option<&[u8]>) -> Result<(), IcapError> {
+    pub async fn respond_request(
+        &mut self,
+        head: &HttpRequestHead,
+        body: Option<&[u8]>,
+    ) -> Result<(), IcapError> {
         self.ensure_not_started()?;
         let hdr = head.to_bytes();
-        let body_part = if body.is_some() { EncapPart::ReqBody } else { EncapPart::NullBody };
-        let r = IcapResponseHead::new(200).with_sections(&[(EncapPart::ReqHdr, hdr.len()), (body_part, 0)]);
+        let body_part = if body.is_some() {
+            EncapPart::ReqBody
+        } else {
+            EncapPart::NullBody
+        };
+        let r = IcapResponseHead::new(200)
+            .with_sections(&[(EncapPart::ReqHdr, hdr.len()), (body_part, 0)]);
         let mut out = r.to_bytes(&self.istag);
         out.extend_from_slice(&hdr);
         if let Some(b) = body {
@@ -416,10 +459,14 @@ impl<'c> Transaction<'c> {
 
     /// Starts a streamed RESPMOD response with `head`; follow with
     /// [`Self::send_body`] and [`Self::finish`] or [`Self::abort`].
-    pub async fn begin_response_stream(&mut self, head: &HttpResponseHead) -> Result<(), IcapError> {
+    pub async fn begin_response_stream(
+        &mut self,
+        head: &HttpResponseHead,
+    ) -> Result<(), IcapError> {
         self.ensure_not_started()?;
         let hdr = head.to_bytes();
-        let r = IcapResponseHead::new(200).with_sections(&[(EncapPart::ResHdr, hdr.len()), (EncapPart::ResBody, 0)]);
+        let r = IcapResponseHead::new(200)
+            .with_sections(&[(EncapPart::ResHdr, hdr.len()), (EncapPart::ResBody, 0)]);
         let mut out = r.to_bytes(&self.istag);
         out.extend_from_slice(&hdr);
         self.conn.write_flush(&out).await?;
@@ -469,11 +516,21 @@ async fn write_error(conn: &mut Conn, status: u16, istag: &str) {
 }
 
 /// Serves one connection until close, error or idle timeout.
-pub async fn serve_connection(handler: Arc<dyn IcapHandler>, reader: BoxRead, writer: BoxWrite, limits: ServerLimits) {
+pub async fn serve_connection(
+    handler: Arc<dyn IcapHandler>,
+    reader: BoxRead,
+    writer: BoxWrite,
+    limits: ServerLimits,
+) {
     let mut conn = Conn::new(reader, writer);
     loop {
         let istag = handler.istag();
-        let head = match tokio::time::timeout(limits.idle_timeout, read_head(&mut conn.reader, limits.max_head)).await {
+        let head = match tokio::time::timeout(
+            limits.idle_timeout,
+            read_head(&mut conn.reader, limits.max_head),
+        )
+        .await
+        {
             Err(_) | Ok(Ok(None)) => return,
             Ok(Err(e)) => {
                 tracing::debug!(error = %e, "icap head read failed");
@@ -555,7 +612,10 @@ async fn process(
     }
     let mut hdrs = vec![0u8; hlen];
     let read = with_timeout(limits.read_timeout, async {
-        conn.reader.read_exact(&mut hdrs).await.map_err(IcapError::from)?;
+        conn.reader
+            .read_exact(&mut hdrs)
+            .await
+            .map_err(IcapError::from)?;
         Ok(())
     })
     .await;
@@ -563,11 +623,18 @@ async fn process(
         write_error(conn, 400, istag).await;
         return Err(());
     }
-    let parse_sections = || -> Result<(Option<HttpRequestHead>, Option<HttpResponseHead>), HttpError> {
-        let req = encap.range(EncapPart::ReqHdr).map(|r| HttpRequestHead::parse(&hdrs[r])).transpose()?;
-        let res = encap.range(EncapPart::ResHdr).map(|r| HttpResponseHead::parse(&hdrs[r])).transpose()?;
-        Ok((req, res))
-    };
+    let parse_sections =
+        || -> Result<(Option<HttpRequestHead>, Option<HttpResponseHead>), HttpError> {
+            let req = encap
+                .range(EncapPart::ReqHdr)
+                .map(|r| HttpRequestHead::parse(&hdrs[r]))
+                .transpose()?;
+            let res = encap
+                .range(EncapPart::ResHdr)
+                .map(|r| HttpResponseHead::parse(&hdrs[r]))
+                .transpose()?;
+            Ok((req, res))
+        };
     let (req_hdr, res_hdr) = match parse_sections() {
         Ok(v) => v,
         Err(_) => {
@@ -577,7 +644,13 @@ async fn process(
     };
     let wants_close = head.wants_close();
     let allow_204 = head.allows_204();
-    let body = if encap.has_body() { BodyState::Reading { preview: preview.is_some() } } else { BodyState::NoBody };
+    let body = if encap.has_body() {
+        BodyState::Reading {
+            preview: preview.is_some(),
+        }
+    } else {
+        BodyState::NoBody
+    };
     let mut tx = Transaction {
         conn,
         head,
@@ -625,7 +698,11 @@ impl IcapServer {
     }
 
     /// Accepts connections until `shutdown` becomes `true`.
-    pub async fn serve(&self, listener: TcpListener, mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
+    pub async fn serve(
+        &self,
+        listener: TcpListener,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> io::Result<()> {
         let sem = Arc::new(Semaphore::new(self.limits.max_connections.max(1)));
         loop {
             tokio::select! {
@@ -732,7 +809,8 @@ mod tests {
                 _ => {
                     let body = tx.read_body_to_vec(10).await?;
                     let req = tx.req_hdr.clone().ok_or(IcapError::Protocol("no req"))?;
-                    tx.respond_request(&req, if tx.has_body() { Some(&body) } else { None }).await
+                    tx.respond_request(&req, if tx.has_body() { Some(&body) } else { None })
+                        .await
                 }
             }
         }
@@ -741,7 +819,12 @@ mod tests {
     fn start(limits: ServerLimits) -> DuplexStream {
         let (client, server) = duplex(1 << 20);
         let (r, w) = tokio::io::split(server);
-        tokio::spawn(serve_connection(Arc::new(Echo), Box::new(r), Box::new(w), limits));
+        tokio::spawn(serve_connection(
+            Arc::new(Echo),
+            Box::new(r),
+            Box::new(w),
+            limits,
+        ));
         client
     }
 
@@ -754,10 +837,16 @@ mod tests {
     fn respmod(body: Option<&[u8]>, extra: &str) -> Vec<u8> {
         let res = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
         let (enc, b) = match body {
-            Some(b) => (format!("res-hdr=0, res-body={}", res.len()), encode_body(b, 3)),
+            Some(b) => (
+                format!("res-hdr=0, res-body={}", res.len()),
+                encode_body(b, 3),
+            ),
             None => (format!("res-hdr=0, null-body={}", res.len()), Vec::new()),
         };
-        let mut out = format!("RESPMOD icap://x/resp ICAP/1.0\r\nHost: x\r\n{extra}Encapsulated: {enc}\r\n\r\n").into_bytes();
+        let mut out = format!(
+            "RESPMOD icap://x/resp ICAP/1.0\r\nHost: x\r\n{extra}Encapsulated: {enc}\r\n\r\n"
+        )
+        .into_bytes();
         out.extend_from_slice(res);
         out.extend_from_slice(&b);
         out
@@ -766,14 +855,24 @@ mod tests {
     #[tokio::test]
     async fn options_and_keep_alive() {
         let mut c = start(ServerLimits::default());
-        c.write_all(b"\r\nOPTIONS icap://x/resp ICAP/1.0\r\nHost: x\r\n\r\n").await.unwrap();
-        c.write_all(&respmod(Some(b"hello world"), "Allow: 204\r\n")).await.unwrap();
-        c.write_all(b"OPTIONS icap://x/req ICAP/1.0\r\nConnection: close\r\n\r\n").await.unwrap();
+        c.write_all(b"\r\nOPTIONS icap://x/resp ICAP/1.0\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        c.write_all(&respmod(Some(b"hello world"), "Allow: 204\r\n"))
+            .await
+            .unwrap();
+        c.write_all(b"OPTIONS icap://x/req ICAP/1.0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
         let out = read_all(&mut c).await;
         assert!(out.starts_with("ICAP/1.0 200 OK\r\nISTag: \"T\"\r\nMethods: RESPMOD"));
         assert!(out.contains("Max-Connections: 128"));
         assert!(out.contains("Encapsulated: res-hdr=0, res-body=45"));
-        let (data, _, _) = crate::icap::chunked::decode_all(out.split("text/plain\r\n\r\n").nth(1).unwrap().as_bytes(), 100).unwrap();
+        let (data, _, _) = crate::icap::chunked::decode_all(
+            out.split("text/plain\r\n\r\n").nth(1).unwrap().as_bytes(),
+            100,
+        )
+        .unwrap();
         assert_eq!(data, b"hello world");
         assert!(out.contains("Methods: REQMOD"));
     }
@@ -798,12 +897,19 @@ mod tests {
         req2.extend_from_slice(b"2\r\nhi\r\n0; ieof\r\n\r\n");
         c.write_all(&req2).await.unwrap();
         // Null body: 204.
-        c.write_all(&respmod(None, "Allow: 204\r\nConnection: close\r\n")).await.unwrap();
+        c.write_all(&respmod(None, "Allow: 204\r\nConnection: close\r\n"))
+            .await
+            .unwrap();
         let out = read_all(&mut c).await;
         assert!(out.contains("3\r\nabc\r\n0\r\n\r\n"));
         assert!(out.contains("2\r\nhi\r\n0\r\n\r\n"));
-        assert!(!out.contains("100 Continue"), "ieof preview must not be continued");
-        assert!(out.ends_with("ICAP/1.0 204 No Content\r\nISTag: \"T\"\r\nEncapsulated: null-body=0\r\n\r\n"));
+        assert!(
+            !out.contains("100 Continue"),
+            "ieof preview must not be continued"
+        );
+        assert!(out.ends_with(
+            "ICAP/1.0 204 No Content\r\nISTag: \"T\"\r\nEncapsulated: null-body=0\r\n\r\n"
+        ));
     }
 
     #[tokio::test]
@@ -819,12 +925,24 @@ mod tests {
     async fn reqmod_variants() {
         let mut c = start(ServerLimits::default());
         let req = b"POST /x HTTP/1.1\r\nHost: h\r\n\r\n";
-        let mut m = format!("REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, req-body={}\r\n\r\n", req.len()).into_bytes();
+        let mut m = format!(
+            "REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, req-body={}\r\n\r\n",
+            req.len()
+        )
+        .into_bytes();
         m.extend_from_slice(req);
         m.extend_from_slice(&encode_body(b"data", 2));
-        let mut n = format!("REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body={}\r\n\r\n", req.len()).into_bytes();
+        let mut n = format!(
+            "REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body={}\r\n\r\n",
+            req.len()
+        )
+        .into_bytes();
         n.extend_from_slice(req);
-        let mut b = format!("REQMOD icap://x/blk ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body={}\r\n\r\n", req.len()).into_bytes();
+        let mut b = format!(
+            "REQMOD icap://x/blk ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body={}\r\n\r\n",
+            req.len()
+        )
+        .into_bytes();
         b.extend_from_slice(req);
         let mut t = format!("REQMOD icap://x/two ICAP/1.0\r\nAllow: 204\r\nConnection: close\r\nEncapsulated: req-hdr=0, req-body={}\r\n\r\n", req.len()).into_bytes();
         t.extend_from_slice(req);
@@ -837,14 +955,19 @@ mod tests {
         assert!(out.contains("4\r\ndata\r\n0\r\n\r\n"));
         assert!(out.contains("Encapsulated: req-hdr=0, null-body=29"));
         assert!(out.contains("HTTP/1.1 403 Forbidden"));
-        assert!(out.ends_with("204 No Content\r\nISTag: \"T\"\r\nEncapsulated: null-body=0\r\n\r\n"));
+        assert!(
+            out.ends_with("204 No Content\r\nISTag: \"T\"\r\nEncapsulated: null-body=0\r\n\r\n")
+        );
     }
 
     async fn expect_status(input: &[u8], limits: ServerLimits, status: &str) {
         let mut c = start(limits);
         c.write_all(input).await.unwrap();
         let out = read_all(&mut c).await;
-        assert!(out.starts_with(&format!("ICAP/1.0 {status}")), "{status}: {out}");
+        assert!(
+            out.starts_with(&format!("ICAP/1.0 {status}")),
+            "{status}: {out}"
+        );
     }
 
     #[tokio::test]
@@ -853,29 +976,81 @@ mod tests {
         expect_status(b"OPTIONS icap://x/zzz ICAP/1.0\r\n\r\n", d(), "404").await;
         expect_status(b"FOO icap://x/req ICAP/1.0\r\n\r\n", d(), "501").await;
         expect_status(b"OPTIONS icap://x/req ICAP/9.9\r\n\r\n", d(), "505").await;
-        expect_status(b"RESPMOD icap://x/req ICAP/1.0\r\nEncapsulated: null-body=0\r\n\r\n", d(), "405").await;
+        expect_status(
+            b"RESPMOD icap://x/req ICAP/1.0\r\nEncapsulated: null-body=0\r\n\r\n",
+            d(),
+            "405",
+        )
+        .await;
         expect_status(b"REQMOD icap://x/req ICAP/1.0\r\n\r\n", d(), "400").await;
-        expect_status(b"REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: res-hdr=0, null-body=3\r\n\r\n", d(), "400").await;
-        expect_status(b"OPTIONS icap://x/req ICAP/1.0\r\nEncapsulated: opt-body=0\r\n\r\n", d(), "400").await;
+        expect_status(
+            b"REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: res-hdr=0, null-body=3\r\n\r\n",
+            d(),
+            "400",
+        )
+        .await;
+        expect_status(
+            b"OPTIONS icap://x/req ICAP/1.0\r\nEncapsulated: opt-body=0\r\n\r\n",
+            d(),
+            "400",
+        )
+        .await;
         expect_status(b"REQMOD icap://x/req ICAP/1.0\r\nPreview: q\r\nEncapsulated: req-hdr=0, null-body=3\r\n\r\n", d(), "400").await;
-        expect_status(b"REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body=5\r\n\r\nGET /", d(), "400").await;
-        expect_status(b"REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body=7\r\n\r\nGARBAGE", d(), "400").await;
-        let small = ServerLimits { max_head: 16, ..ServerLimits::default() };
+        expect_status(
+            b"REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body=5\r\n\r\nGET /",
+            d(),
+            "400",
+        )
+        .await;
+        expect_status(
+            b"REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body=7\r\n\r\nGARBAGE",
+            d(),
+            "400",
+        )
+        .await;
+        let small = ServerLimits {
+            max_head: 16,
+            ..ServerLimits::default()
+        };
         expect_status(b"OPTIONS icap://x/req ICAP/1.0\r\n\r\n", small, "413").await;
-        let small = ServerLimits { max_encap_headers: 4, ..ServerLimits::default() };
-        expect_status(b"REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body=7\r\n\r\nGET / H", small, "413").await;
+        let small = ServerLimits {
+            max_encap_headers: 4,
+            ..ServerLimits::default()
+        };
+        expect_status(
+            b"REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body=7\r\n\r\nGET / H",
+            small,
+            "413",
+        )
+        .await;
         let req = b"GET / HTTP/1.1\r\n\r\n";
-        let mut bad = format!("REQMOD icap://x/bad ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body={}\r\n\r\n", req.len()).into_bytes();
+        let mut bad = format!(
+            "REQMOD icap://x/bad ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body={}\r\n\r\n",
+            req.len()
+        )
+        .into_bytes();
         bad.extend_from_slice(req);
         expect_status(&bad, d(), "500").await;
-        let mut none = format!("REQMOD icap://x/none ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body={}\r\n\r\n", req.len()).into_bytes();
+        let mut none = format!(
+            "REQMOD icap://x/none ICAP/1.0\r\nEncapsulated: req-hdr=0, null-body={}\r\n\r\n",
+            req.len()
+        )
+        .into_bytes();
         none.extend_from_slice(req);
         expect_status(&none, d(), "500").await;
-        let mut big = format!("REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, req-body={}\r\n\r\n", req.len()).into_bytes();
+        let mut big = format!(
+            "REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, req-body={}\r\n\r\n",
+            req.len()
+        )
+        .into_bytes();
         big.extend_from_slice(req);
         big.extend_from_slice(&encode_body(b"more than ten bytes", 50));
         expect_status(&big, d(), "413").await;
-        let mut badchunk = format!("REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, req-body={}\r\n\r\n", req.len()).into_bytes();
+        let mut badchunk = format!(
+            "REQMOD icap://x/req ICAP/1.0\r\nEncapsulated: req-hdr=0, req-body={}\r\n\r\n",
+            req.len()
+        )
+        .into_bytes();
         badchunk.extend_from_slice(req);
         badchunk.extend_from_slice(b"zz\r\n");
         expect_status(&badchunk, d(), "400").await;
@@ -891,10 +1066,17 @@ mod tests {
         assert!(out.is_empty() || out.starts_with("ICAP/1.0 500"));
         // Body read timeout: 408 is impossible after the head was sent, so
         // the stream is closed.
-        let limits = ServerLimits { read_timeout: Duration::from_millis(50), ..ServerLimits::default() };
+        let limits = ServerLimits {
+            read_timeout: Duration::from_millis(50),
+            ..ServerLimits::default()
+        };
         let mut c = start(limits);
         let res = b"HTTP/1.1 200 OK\r\n\r\n";
-        let mut req = format!("RESPMOD icap://x/resp ICAP/1.0\r\nEncapsulated: res-hdr=0, res-body={}\r\n\r\n", res.len()).into_bytes();
+        let mut req = format!(
+            "RESPMOD icap://x/resp ICAP/1.0\r\nEncapsulated: res-hdr=0, res-body={}\r\n\r\n",
+            res.len()
+        )
+        .into_bytes();
         req.extend_from_slice(res);
         req.extend_from_slice(b"5\r\nab");
         c.write_all(&req).await.unwrap();
@@ -902,7 +1084,10 @@ mod tests {
         assert!(out.starts_with("ICAP/1.0 200 OK"));
         assert!(!out.ends_with("0\r\n\r\n"));
         // Idle timeout closes quietly.
-        let limits = ServerLimits { idle_timeout: Duration::from_millis(30), ..ServerLimits::default() };
+        let limits = ServerLimits {
+            idle_timeout: Duration::from_millis(30),
+            ..ServerLimits::default()
+        };
         let mut c = start(limits);
         assert!(read_all(&mut c).await.is_empty());
         assert_eq!(IcapError::Timeout.status(), 408);
@@ -915,10 +1100,18 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
-        let srv = IcapServer::new(Arc::new(Echo), ServerLimits { max_connections: 1, ..ServerLimits::default() });
+        let srv = IcapServer::new(
+            Arc::new(Echo),
+            ServerLimits {
+                max_connections: 1,
+                ..ServerLimits::default()
+            },
+        );
         let task = tokio::spawn(async move { srv.serve(listener, rx).await });
         let mut a = tokio::net::TcpStream::connect(addr).await.unwrap();
-        a.write_all(b"OPTIONS icap://x/resp ICAP/1.0\r\n\r\n").await.unwrap();
+        a.write_all(b"OPTIONS icap://x/resp ICAP/1.0\r\n\r\n")
+            .await
+            .unwrap();
         let mut buf = vec![0u8; 512];
         let n = a.read(&mut buf).await.unwrap();
         assert!(String::from_utf8_lossy(&buf[..n]).starts_with("ICAP/1.0 200"));

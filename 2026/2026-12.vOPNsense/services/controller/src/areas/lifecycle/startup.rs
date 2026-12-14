@@ -29,9 +29,9 @@ use crate::app::AppState;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use vop_domain::alarm::AlarmSeverity;
+use vop_domain::capability::CapabilityId;
 use vop_domain::config::DesiredConfig;
 use vop_domain::security::Component;
-use vop_domain::capability::CapabilityId;
 use vop_domain::state::LifecyclePhase;
 use vop_network::HostNics;
 
@@ -83,7 +83,9 @@ pub async fn verify_bridges(ctx: &AppState, nics: &HostNics) -> Result<(), Strin
     ] {
         let problem = match ports.host.bridge_members(bridge).await {
             None => Some(format!("the host bridge {bridge} does not exist")),
-            Some(m) if !m.iter().any(|x| x == nic) => Some(format!("{nic} is not a port of the host bridge {bridge}")),
+            Some(m) if !m.iter().any(|x| x == nic) => {
+                Some(format!("{nic} is not a port of the host bridge {bridge}"))
+            }
             Some(_) => None,
         };
         if let Some(p) = problem {
@@ -99,8 +101,12 @@ pub async fn verify_bridges(ctx: &AppState, nics: &HostNics) -> Result<(), Strin
         "{}; re-apply the configuration (an approved configuration apply recreates the host bridges)",
         problems.join("; ")
     );
-    ctx.state
-        .raise_alarm(TOPOLOGY_ALARM, AlarmSeverity::Critical, Component::Host, &why);
+    ctx.state.raise_alarm(
+        TOPOLOGY_ALARM,
+        AlarmSeverity::Critical,
+        Component::Host,
+        &why,
+    );
     Err(why)
 }
 
@@ -125,11 +131,19 @@ fn stop_with(ctx: &AppState, phase: LifecyclePhase, reason: String) {
 /// The startup sequence.
 pub async fn run(ctx: AppState) {
     let Some((_, cfg)) = support::applied(&ctx) else {
-        stop_with(&ctx, LifecyclePhase::ConfigurationRequired, "vOPNsense has not been activated".into());
+        stop_with(
+            &ctx,
+            LifecyclePhase::ConfigurationRequired,
+            "vOPNsense has not been activated".into(),
+        );
         return;
     };
     if support::vm_uuid(&ctx).is_none() {
-        stop_with(&ctx, LifecyclePhase::ConfigurationRequired, "activation has not completed (no VM)".into());
+        stop_with(
+            &ctx,
+            LifecyclePhase::ConfigurationRequired,
+            "activation has not completed (no VM)".into(),
+        );
         return;
     }
     // The persisted flag is authoritative: activation sets it last, a
@@ -147,12 +161,15 @@ pub async fn run(ctx: AppState) {
         stop_with(
             &ctx,
             LifecyclePhase::ConfigurationRequired,
-            "vOPNsense is deactivated or its activation has not completed; activate it again".into(),
+            "vOPNsense is deactivated or its activation has not completed; activate it again"
+                .into(),
         );
         return;
     }
-    ctx.state
-        .set_phase(LifecyclePhase::CheckingPrerequisites, Some("checking host prerequisites".into()));
+    ctx.state.set_phase(
+        LifecyclePhase::CheckingPrerequisites,
+        Some("checking host prerequisites".into()),
+    );
     let p = host::evaluate_prerequisites(&ctx).await;
     if p.blocks() {
         let why = p.blocking.join("; ");
@@ -162,7 +179,8 @@ pub async fn run(ctx: AppState) {
         return;
     }
     ctx.state.clear_alarm(PREREQ_ALARM);
-    ctx.state.set_phase(LifecyclePhase::CheckingPrerequisites, None);
+    ctx.state
+        .set_phase(LifecyclePhase::CheckingPrerequisites, None);
     capabilities::register(&ctx, &cfg);
     ctx.state.set_failure_policy(cfg.failure.policy);
     supervise(&ctx);
@@ -180,7 +198,12 @@ pub async fn run(ctx: AppState) {
         // A running VM is still adopted (it keeps whatever forwarding is
         // left); a stopped one stays down until the topology is back.
         let running = match support::vm_uuid(&ctx) {
-            Some(u) => ctx.ports.hypervisor.domain_state(u).await.is_ok_and(|s| s.is_active()),
+            Some(u) => ctx
+                .ports
+                .hypervisor
+                .domain_state(u)
+                .await
+                .is_ok_and(|s| s.is_active()),
             None => false,
         };
         if !running {
@@ -193,7 +216,9 @@ pub async fn run(ctx: AppState) {
         Ok(true) => {
             ctx.areas.lifecycle.set_startup_error(
                 &ctx,
-                Some("the VM restart limit was reached; restart the VM to continue (VM-005)".into()),
+                Some(
+                    "the VM restart limit was reached; restart the VM to continue (VM-005)".into(),
+                ),
             );
             ctx.state.set_phase(LifecyclePhase::Starting, None);
             return;
@@ -207,8 +232,12 @@ pub async fn run(ctx: AppState) {
         }
         Err(e) => {
             let why = format!("startup failed: {e}");
-            ctx.state
-                .raise_alarm(STARTUP_ALARM, AlarmSeverity::Critical, Component::Controller, &why);
+            ctx.state.raise_alarm(
+                STARTUP_ALARM,
+                AlarmSeverity::Critical,
+                Component::Controller,
+                &why,
+            );
             ctx.areas.lifecycle.set_startup_error(&ctx, Some(why));
             ctx.state.set_phase(LifecyclePhase::Starting, None);
         }
@@ -228,11 +257,16 @@ mod tests {
     /// An activated appliance after a controller restart (VM shut off).
     async fn restarted(dir: &std::path::Path) -> Harness {
         let h = Harness::new(dir, Mode::Normal).await.expect("harness");
-        let op = h.activate(&dir.join("root"), valid_config()).await.expect("activate");
+        let op = h
+            .activate(&dir.join("root"), valid_config())
+            .await
+            .expect("activate");
         assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
         h.ctx().areas.lifecycle.stop();
         let uuid = h.vm().expect("vm");
-        h.app.hypervisor.set_state(uuid, vop_virt::DomainState::ShutOff);
+        h.app
+            .hypervisor
+            .set_state(uuid, vop_virt::DomainState::ShutOff);
         h
     }
 
@@ -241,7 +275,9 @@ mod tests {
     }
 
     fn starts(h: &Harness) -> u32 {
-        h.vm().and_then(|u| h.app.hypervisor.domain(u)).map_or(0, |d| d.starts)
+        h.vm()
+            .and_then(|u| h.app.hypervisor.domain(u))
+            .map_or(0, |d| d.starts)
     }
 
     #[tokio::test]
@@ -253,10 +289,18 @@ mod tests {
         h.fakes.host.set_nics(lan_only);
         run(h.ctx().clone()).await;
         assert!(alarmed(&h, NIC_ALARM));
-        assert_eq!(h.ctx().state.capability(CapabilityId::Wan).map(|c| c.status), Some(CapStatus::Failed));
+        assert_eq!(
+            h.ctx()
+                .state
+                .capability(CapabilityId::Wan)
+                .map(|c| c.status),
+            Some(CapStatus::Failed)
+        );
         assert_eq!(starts(&h), before, "no substitution, VM stays down");
         h.fakes.host.set_nics(fakes::inventory_nics());
-        verify_nics(h.ctx(), &valid_config()).await.expect("found again");
+        verify_nics(h.ctx(), &valid_config())
+            .await
+            .expect("found again");
         assert!(!alarmed(&h, NIC_ALARM));
         h.ctx().areas.lifecycle.stop();
     }
@@ -267,22 +311,42 @@ mod tests {
         let h = restarted(dir.path()).await;
         let before = starts(&h);
         h.fakes.host.set_bridge("br-wan", None);
-        h.fakes.host.set_bridge("br-lan", Some(vec!["vnet1".into()]));
+        h.fakes
+            .host
+            .set_bridge("br-lan", Some(vec!["vnet1".into()]));
         run(h.ctx().clone()).await;
-        let a = h.ctx().state.alarms().into_iter().find(|a| a.code == TOPOLOGY_ALARM).expect("alarm");
-        assert!(a.message.contains("br-wan does not exist") && a.message.contains("not a port of the host bridge br-lan"), "{a:?}");
+        let a = h
+            .ctx()
+            .state
+            .alarms()
+            .into_iter()
+            .find(|a| a.code == TOPOLOGY_ALARM)
+            .expect("alarm");
+        assert!(
+            a.message.contains("br-wan does not exist")
+                && a.message.contains("not a port of the host bridge br-lan"),
+            "{a:?}"
+        );
         assert!(a.message.contains("re-apply"), "remedy given");
         assert_eq!(starts(&h), before, "VM stays down");
         assert!(!alarmed(&h, STARTUP_ALARM), "no generic start failure");
         // A running VM is still adopted.
         let uuid = h.vm().expect("vm");
-        h.app.hypervisor.set_state(uuid, vop_virt::DomainState::Running);
+        h.app
+            .hypervisor
+            .set_state(uuid, vop_virt::DomainState::Running);
         run(h.ctx().clone()).await;
         assert!(!alarmed(&h, STARTUP_ALARM));
         // Topology back: the alarm clears.
-        let nics = support::host_nics(h.ctx(), &valid_config()).await.expect("nics");
-        h.fakes.host.set_bridge("br-wan", Some(vec![nics.wan.clone(), "vnet0".into()]));
-        h.fakes.host.set_bridge("br-lan", Some(vec![nics.lan.clone()]));
+        let nics = support::host_nics(h.ctx(), &valid_config())
+            .await
+            .expect("nics");
+        h.fakes
+            .host
+            .set_bridge("br-wan", Some(vec![nics.wan.clone(), "vnet0".into()]));
+        h.fakes
+            .host
+            .set_bridge("br-lan", Some(vec![nics.lan.clone()]));
         verify_bridges(h.ctx(), &nics).await.expect("ok");
         assert!(!alarmed(&h, TOPOLOGY_ALARM));
         h.ctx().areas.lifecycle.stop();
@@ -312,7 +376,13 @@ mod tests {
             lim.try_begin(now, "crash").await.expect("attempt");
         }
         run(h.ctx().clone()).await;
-        assert!(h.ctx().state.inputs().unrecoverable.is_some_and(|r| r.contains("VM-005")));
+        assert!(
+            h.ctx()
+                .state
+                .inputs()
+                .unrecoverable
+                .is_some_and(|r| r.contains("VM-005"))
+        );
         assert_eq!(starts(&h), before);
         h.ctx().areas.lifecycle.stop();
     }
@@ -321,10 +391,18 @@ mod tests {
     async fn a_failed_bring_up_raises_the_startup_alarm() {
         let dir = tempfile::tempdir().expect("tmp");
         let h = restarted(dir.path()).await;
-        h.app.hypervisor.fail_next("start", 1, "qemu failed to start");
+        h.app
+            .hypervisor
+            .fail_next("start", 1, "qemu failed to start");
         run(h.ctx().clone()).await;
         assert!(alarmed(&h, STARTUP_ALARM));
-        assert!(h.ctx().state.inputs().unrecoverable.is_some_and(|r| r.contains("startup failed")));
+        assert!(
+            h.ctx()
+                .state
+                .inputs()
+                .unrecoverable
+                .is_some_and(|r| r.contains("startup failed"))
+        );
         h.ctx().areas.lifecycle.stop();
     }
 
@@ -334,7 +412,12 @@ mod tests {
         let h = restarted(dir.path()).await;
         // A rolled-back or deactivated appliance: applied revision and VM
         // kept, the flag unset.
-        h.ctx().areas.lifecycle.store(h.ctx()).update(|p| p.activated = false).expect("store");
+        h.ctx()
+            .areas
+            .lifecycle
+            .store(h.ctx())
+            .update(|p| p.activated = false)
+            .expect("store");
         let before = starts(&h);
         let ops = h.priv_ops().len();
         run(h.ctx().clone()).await;
@@ -353,7 +436,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let h = restarted(dir.path()).await;
         let uuid = h.vm().expect("vm");
-        h.app.hypervisor.set_state(uuid, vop_virt::DomainState::Running);
+        h.app
+            .hypervisor
+            .set_state(uuid, vop_virt::DomainState::Running);
         let before = starts(&h);
         run(h.ctx().clone()).await;
         assert!(!alarmed(&h, STARTUP_ALARM));

@@ -264,7 +264,10 @@ pub fn derive_state(i: &StateInputs) -> DerivedState {
         .filter(|c| !c.is_fresh_verified(i.now, window))
         .collect();
     if failing.is_empty() {
-        return out(AppState::Operational, "all enabled mandatory capabilities verified");
+        return out(
+            AppState::Operational,
+            "all enabled mandatory capabilities verified",
+        );
     }
     let names: Vec<String> = failing
         .iter()
@@ -282,15 +285,19 @@ pub fn derive_state(i: &StateInputs) -> DerivedState {
             format!("{} {why}", c.id)
         })
         .collect();
-    out(AppState::Degraded, &format!("not verified: {}", names.join(", ")))
+    out(
+        AppState::Degraded,
+        &format!("not verified: {}", names.join(", ")),
+    )
 }
 
 /// Forwarding availability for a state.
 pub fn forwarding_availability(state: AppState) -> Availability {
     match state {
-        AppState::Operational | AppState::Degraded | AppState::Maintenance | AppState::Recovering => {
-            Availability::Available
-        }
+        AppState::Operational
+        | AppState::Degraded
+        | AppState::Maintenance
+        | AppState::Recovering => Availability::Available,
         AppState::FailOpen => Availability::Reduced,
         AppState::FailClosed | AppState::Stopped | AppState::Error => Availability::Unavailable,
         _ => Availability::Unknown,
@@ -329,7 +336,10 @@ mod tests {
     fn base() -> StateInputs {
         StateInputs {
             now: UtcTimestamp(100_000),
-            capabilities: vec![verified(CapabilityId::Firewall, 99_000), verified(CapabilityId::Vm, 99_000)],
+            capabilities: vec![
+                verified(CapabilityId::Firewall, 99_000),
+                verified(CapabilityId::Vm, 99_000),
+            ],
             health_tick_ms: 2_000,
             ..StateInputs::default()
         }
@@ -338,7 +348,10 @@ mod tests {
     #[test]
     fn state_inputs_are_toml_representable() {
         let mut i = base();
-        i.lifecycle = vec![(LifecyclePhase::Updating, "apt".into()), (LifecyclePhase::Provisioning, "guest".into())];
+        i.lifecycle = vec![
+            (LifecyclePhase::Updating, "apt".into()),
+            (LifecyclePhase::Provisioning, "guest".into()),
+        ];
         i.maintenance = Some("window".into());
         toml_round_trip(&i);
         toml_round_trip(&StateInputs::default());
@@ -350,8 +363,10 @@ mod tests {
         assert_eq!(derive_state(&i).state, AppState::Operational);
         // Optional or disabled capabilities do not matter.
         let mut j = i.clone();
-        j.capabilities.push(Capability::unknown(CapabilityId::Cache, true, false));
-        j.capabilities.push(Capability::unknown(CapabilityId::Updates, false, true));
+        j.capabilities
+            .push(Capability::unknown(CapabilityId::Cache, true, false));
+        j.capabilities
+            .push(Capability::unknown(CapabilityId::Updates, false, true));
         assert_eq!(derive_state(&j).state, AppState::Operational);
         // Stale.
         let mut k = i.clone();
@@ -375,7 +390,10 @@ mod tests {
         let d = derive_state(&u);
         assert!(d.reason.contains("unknown") && d.reason.contains("disabled"));
         // No mandatory capability at all: never Operational.
-        let e = StateInputs { capabilities: vec![], ..i };
+        let e = StateInputs {
+            capabilities: vec![],
+            ..i
+        };
         assert_eq!(derive_state(&e).state, AppState::Degraded);
     }
 
@@ -386,18 +404,32 @@ mod tests {
         assert_eq!(derive_state(&i).state, AppState::Stopped);
         i.recovering = Some("guest service restart".into());
         let d = derive_state(&i);
-        assert_eq!((d.state, d.activity), (AppState::Recovering, Some(ActivityKind::Recovery)));
+        assert_eq!(
+            (d.state, d.activity),
+            (AppState::Recovering, Some(ActivityKind::Recovery))
+        );
         i.maintenance = Some("window".into());
         assert_eq!(derive_state(&i).state, AppState::Maintenance);
         i.lifecycle.push((LifecyclePhase::Starting, "boot".into()));
-        i.lifecycle.push((LifecyclePhase::Updating, "update".into()));
+        i.lifecycle
+            .push((LifecyclePhase::Updating, "update".into()));
         let d = derive_state(&i);
         assert_eq!((d.state, d.reason.as_str()), (AppState::Updating, "update"));
-        i.failure = Some(ActiveFailure { policy: FailurePolicy::FailOpen, reason: "vm".into() });
+        i.failure = Some(ActiveFailure {
+            policy: FailurePolicy::FailOpen,
+            reason: "vm".into(),
+        });
         let d = derive_state(&i);
         assert_eq!(d.state, AppState::FailOpen);
-        assert_eq!(d.activity, Some(ActivityKind::Recovery), "overlay coexists with fail-open");
-        i.failure = Some(ActiveFailure { policy: FailurePolicy::FailClosed, reason: "vm".into() });
+        assert_eq!(
+            d.activity,
+            Some(ActivityKind::Recovery),
+            "overlay coexists with fail-open"
+        );
+        i.failure = Some(ActiveFailure {
+            policy: FailurePolicy::FailClosed,
+            reason: "vm".into(),
+        });
         assert_eq!(derive_state(&i).state, AppState::FailClosed);
         i.unrecoverable = Some("restart limit".into());
         assert_eq!(derive_state(&i).state, AppState::Error);
@@ -430,15 +462,42 @@ mod tests {
 
     #[test]
     fn availability_tables() {
-        assert_eq!(forwarding_availability(AppState::Operational), Availability::Available);
-        assert_eq!(forwarding_availability(AppState::FailOpen), Availability::Reduced);
-        assert_eq!(forwarding_availability(AppState::FailClosed), Availability::Unavailable);
-        assert_eq!(forwarding_availability(AppState::Starting), Availability::Unknown);
-        assert_eq!(protection_availability(AppState::Operational), Availability::Available);
-        assert_eq!(protection_availability(AppState::FailOpen), Availability::Reduced);
-        assert_eq!(protection_availability(AppState::FailClosed), Availability::Available);
-        assert_eq!(protection_availability(AppState::Error), Availability::Unavailable);
-        assert_eq!(protection_availability(AppState::Installing), Availability::Unknown);
+        assert_eq!(
+            forwarding_availability(AppState::Operational),
+            Availability::Available
+        );
+        assert_eq!(
+            forwarding_availability(AppState::FailOpen),
+            Availability::Reduced
+        );
+        assert_eq!(
+            forwarding_availability(AppState::FailClosed),
+            Availability::Unavailable
+        );
+        assert_eq!(
+            forwarding_availability(AppState::Starting),
+            Availability::Unknown
+        );
+        assert_eq!(
+            protection_availability(AppState::Operational),
+            Availability::Available
+        );
+        assert_eq!(
+            protection_availability(AppState::FailOpen),
+            Availability::Reduced
+        );
+        assert_eq!(
+            protection_availability(AppState::FailClosed),
+            Availability::Available
+        );
+        assert_eq!(
+            protection_availability(AppState::Error),
+            Availability::Unavailable
+        );
+        assert_eq!(
+            protection_availability(AppState::Installing),
+            Availability::Unknown
+        );
     }
 
     #[test]
@@ -447,7 +506,11 @@ mod tests {
             state: AppState::Degraded,
             reason: "x".into(),
             since: UtcTimestamp(1),
-            activity: Some(ActivityIndicator { kind: ActivityKind::Recovery, reason: "r".into(), since: UtcTimestamp(2) }),
+            activity: Some(ActivityIndicator {
+                kind: ActivityKind::Recovery,
+                reason: "r".into(),
+                since: UtcTimestamp(2),
+            }),
             failure_policy: FailurePolicy::FailClosed,
             capabilities: base().capabilities,
             alarms: vec![],
@@ -468,7 +531,16 @@ mod tests {
             any::<bool>(),
             any::<bool>(),
             any::<bool>(),
-            proptest::collection::vec((0usize..26, any::<bool>(), any::<bool>(), 0u8..5, proptest::option::of(0i64..200_000)), 0..8),
+            proptest::collection::vec(
+                (
+                    0usize..26,
+                    any::<bool>(),
+                    any::<bool>(),
+                    0u8..5,
+                    proptest::option::of(0i64..200_000),
+                ),
+                0..8,
+            ),
         )
             .prop_map(|(unrec, fail, phases, maint, rec, stop, caps)| {
                 const P: [LifecyclePhase; 7] = [
@@ -480,12 +552,22 @@ mod tests {
                     LifecyclePhase::CheckingPrerequisites,
                     LifecyclePhase::Starting,
                 ];
-                const S: [CapStatus; 5] = [CapStatus::Verified, CapStatus::Degraded, CapStatus::Failed, CapStatus::Unknown, CapStatus::Disabled];
+                const S: [CapStatus; 5] = [
+                    CapStatus::Verified,
+                    CapStatus::Degraded,
+                    CapStatus::Failed,
+                    CapStatus::Unknown,
+                    CapStatus::Disabled,
+                ];
                 StateInputs {
                     now: UtcTimestamp(200_000),
                     unrecoverable: unrec.then(|| "e".to_owned()),
                     failure: fail.map(|open| ActiveFailure {
-                        policy: if open { FailurePolicy::FailOpen } else { FailurePolicy::FailClosed },
+                        policy: if open {
+                            FailurePolicy::FailOpen
+                        } else {
+                            FailurePolicy::FailClosed
+                        },
                         reason: "f".into(),
                     }),
                     lifecycle: phases.into_iter().map(|p| (P[p], "l".to_owned())).collect(),

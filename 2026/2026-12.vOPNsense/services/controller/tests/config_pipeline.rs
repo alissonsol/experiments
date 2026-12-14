@@ -25,7 +25,11 @@ fn load_rules(h: &Harness) {
     ctx.areas
         .config_security
         .ids
-        .update_rules(&ctx.db, &[parse_rules(RULES, "emerging-test.rules")], ctx.clock.now())
+        .update_rules(
+            &ctx.db,
+            &[parse_rules(RULES, "emerging-test.rules")],
+            ctx.clock.now(),
+        )
         .expect("rules");
 }
 
@@ -111,33 +115,80 @@ async fn proxy_cache_and_ids_producers_write_their_files() {
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     {
         let rec = h.ports.rec.lock();
-        let targets: Vec<GuestFileTarget> = rec.files.iter().flat_map(|f| f.files.iter().map(|x| x.target)).collect();
-        for t in [GuestFileTarget::SuricataThreshold, GuestFileTarget::IcapdDropPolicy] {
+        let targets: Vec<GuestFileTarget> = rec
+            .files
+            .iter()
+            .flat_map(|f| f.files.iter().map(|x| x.target))
+            .collect();
+        for t in [
+            GuestFileTarget::SuricataThreshold,
+            GuestFileTarget::IcapdDropPolicy,
+        ] {
             assert!(targets.contains(&t), "{t:?} missing in {targets:?}");
         }
         assert!(targets.len() >= 6, "{targets:?}");
-        let sections: Vec<&str> = rec.applies[0].sections.iter().map(|s| s.xpath.as_str()).collect();
+        let sections: Vec<&str> = rec.applies[0]
+            .sections
+            .iter()
+            .map(|s| s.xpath.as_str())
+            .collect();
         assert!(sections.contains(&"OPNsense/IDS"), "{sections:?}");
         assert!(sections.iter().any(|s| s.contains("proxy")), "{sections:?}");
-        let reloads: Vec<String> = rec.applies[1].reloads.iter().map(|r| format!("{} {}", r.service, r.action)).collect();
-        assert!(reloads.contains(&"proxy reconfigure".to_owned()), "{reloads:?}");
+        let reloads: Vec<String> = rec.applies[1]
+            .reloads
+            .iter()
+            .map(|r| format!("{} {}", r.service, r.action))
+            .collect();
+        assert!(
+            reloads.contains(&"proxy reconfigure".to_owned()),
+            "{reloads:?}"
+        );
         assert!(reloads.contains(&"ids restart".to_owned()), "{reloads:?}");
-        let v4 = rec.aliases.iter().find(|a| a.name == "vop_enrolled4").expect("v4");
-        assert_eq!(v4.entries.iter().map(ToString::to_string).collect::<Vec<_>>(), ["192.168.20.50/32"]);
-        let v6 = rec.aliases.iter().find(|a| a.name == "vop_enrolled6").expect("v6");
+        let v4 = rec
+            .aliases
+            .iter()
+            .find(|a| a.name == "vop_enrolled4")
+            .expect("v4");
+        assert_eq!(
+            v4.entries
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["192.168.20.50/32"]
+        );
+        let v6 = rec
+            .aliases
+            .iter()
+            .find(|a| a.name == "vop_enrolled6")
+            .expect("v6");
         assert_eq!(v6.entries.len(), 1);
     }
     let addrs = client_addrs(&h.ctx().db).expect("addrs");
     assert_eq!(addrs.len(), 2, "active clients only");
-    assert_eq!(enrolled_aliases(&h.ctx().db).expect("aliases")[0].entries.len(), 1);
+    assert_eq!(
+        enrolled_aliases(&h.ctx().db).expect("aliases")[0]
+            .entries
+            .len(),
+        1
+    );
     let list = h.call("GET", "/exceptions", None).await;
-    assert!(list.body["exceptions"][0]["outcome"].as_str().is_some_and(|o| !o.is_empty()), "{}", list.text);
+    assert!(
+        list.body["exceptions"][0]["outcome"]
+            .as_str()
+            .is_some_and(|o| !o.is_empty()),
+        "{}",
+        list.text
+    );
     let cov = h.call("GET", "/filtering/coverage", None).await;
     assert_eq!(cov.status, 200, "{}", cov.text);
 
     // Squid not running after a change fails the verification.
     h.ports.reset();
-    let mut down = healthy(&[GuestServiceName::Unbound, GuestServiceName::Dhcp, GuestServiceName::Squid]);
+    let mut down = healthy(&[
+        GuestServiceName::Unbound,
+        GuestServiceName::Dhcp,
+        GuestServiceName::Squid,
+    ]);
     down.services[2].running = false;
     h.ports.set_health(Ok(down));
     let mut cfg = valid_config();
@@ -145,18 +196,29 @@ async fn proxy_cache_and_ids_producers_write_their_files() {
     cfg.dns.local_domain = "other.example".into();
     let (_, op) = h.apply(cfg).await;
     assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
-    assert!(op.message.as_deref().is_some_and(|m| m.contains("Squid")), "{op:?}");
+    assert!(
+        op.message.as_deref().is_some_and(|m| m.contains("Squid")),
+        "{op:?}"
+    );
 }
 
 #[tokio::test]
 async fn vm_resources_and_fallback_profile() {
     let dir = tempfile::tempdir().expect("tmp");
     let h = Harness::new(dir.path());
-    h.ports.set_macs(Some(("52:54:00:00:00:01".parse().expect("mac"), "52:54:00:00:00:02".parse().expect("mac"))));
+    h.ports.set_macs(Some((
+        "52:54:00:00:00:01".parse().expect("mac"),
+        "52:54:00:00:00:02".parse().expect("mac"),
+    )));
     h.ports.fail("leases");
     let (_, op) = h.apply(valid_config()).await;
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
-    assert_eq!(h.ports.rec.lock().fallbacks.len(), 1, "{:?}", h.ports.calls());
+    assert_eq!(
+        h.ports.rec.lock().fallbacks.len(),
+        1,
+        "{:?}",
+        h.ports.calls()
+    );
     h.ports.clear_failures();
     h.ports.reset();
     let mut cfg = valid_config();
@@ -174,7 +236,12 @@ async fn vm_resources_and_fallback_profile() {
     h.ports.reject_once("guest-reload");
     let (_, op) = h.apply(cfg2).await;
     assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
-    assert!(op.message.as_deref().is_some_and(|m| m.contains("restored its backup")), "{op:?}");
+    assert!(
+        op.message
+            .as_deref()
+            .is_some_and(|m| m.contains("restored its backup")),
+        "{op:?}"
+    );
     let rec = h.ports.rec.lock();
     assert_eq!(rec.vms.len(), 2, "defined, then restored");
     assert_eq!(rec.vms[1], cfg.resources);
@@ -198,9 +265,18 @@ async fn rejected_file_writes_restore_the_previous_files() {
     cfg.dns.local_domain = "y.example".into();
     let (_, op) = h.apply(cfg).await;
     assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
-    assert!(op.message.as_deref().is_some_and(|m| m.contains("guest file write failed")), "{op:?}");
+    assert!(
+        op.message
+            .as_deref()
+            .is_some_and(|m| m.contains("guest file write failed")),
+        "{op:?}"
+    );
     let calls = h.ports.calls();
-    assert_eq!(calls, ["guest-config", "guest-files", "guest-config"], "the guest restored the files itself: {calls:?}");
+    assert_eq!(
+        calls,
+        ["guest-config", "guest-files", "guest-config"],
+        "the guest restored the files itself: {calls:?}"
+    );
 
     // A later failure restores the previous content of the files this
     // revision changed (the cache include); unchanged files are not
@@ -213,12 +289,31 @@ async fn rejected_file_writes_restore_the_previous_files() {
     let (_, op) = h.apply(cfg).await;
     assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
     let calls = h.ports.calls();
-    assert_eq!(calls, ["guest-config", "guest-files", "guest-reload", "guest-files", "guest-config"], "{calls:?}");
+    assert_eq!(
+        calls,
+        [
+            "guest-config",
+            "guest-files",
+            "guest-reload",
+            "guest-files",
+            "guest-config"
+        ],
+        "{calls:?}"
+    );
     {
         let rec = h.ports.rec.lock();
         let restored: Vec<GuestFileTarget> = rec.files[1].files.iter().map(|f| f.target).collect();
-        assert_eq!(restored, [GuestFileTarget::SquidCacheInclude], "only the changed file is restored");
-        assert!(rec.files[0].files.iter().any(|f| f.target == GuestFileTarget::SquidCacheInclude));
+        assert_eq!(
+            restored,
+            [GuestFileTarget::SquidCacheInclude],
+            "only the changed file is restored"
+        );
+        assert!(
+            rec.files[0]
+                .files
+                .iter()
+                .any(|f| f.target == GuestFileTarget::SquidCacheInclude)
+        );
     }
     assert_eq!(first.len(), 1);
 }
@@ -230,7 +325,12 @@ async fn unresolved_host_nics_fail_the_host_stage() {
     h.ports.set_nics(None);
     let (_, op) = h.apply(valid_config()).await;
     assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
-    assert!(op.message.as_deref().is_some_and(|m| m.contains("not resolved")), "{op:?}");
+    assert!(
+        op.message
+            .as_deref()
+            .is_some_and(|m| m.contains("not resolved")),
+        "{op:?}"
+    );
     assert!(h.ports.calls().is_empty(), "{:?}", h.ports.calls());
 }
 
@@ -241,8 +341,17 @@ async fn a_rejected_section_write_is_reported_and_nothing_follows() {
     h.ports.reject_once("guest-config");
     let (_, op) = h.apply(valid_config()).await;
     assert_eq!(op.state, OperationState::Failed, "{op:?}");
-    assert!(op.message.as_deref().is_some_and(|m| m.contains("config.xml apply failed")), "{op:?}");
-    assert_eq!(h.ports.calls(), ["host-topology", "guest-config"], "no previous revision to restore");
+    assert!(
+        op.message
+            .as_deref()
+            .is_some_and(|m| m.contains("config.xml apply failed")),
+        "{op:?}"
+    );
+    assert_eq!(
+        h.ports.calls(),
+        ["host-topology", "guest-config"],
+        "no previous revision to restore"
+    );
     let _ = Arc::clone(&h.ports);
 }
 
@@ -253,7 +362,12 @@ async fn a_signing_ca_change_redelivers_only_the_proxy_model() {
     let h = Harness::new(dir.path());
     let area = &h.ctx().areas.config_security;
     // Before the first apply there is nothing to refresh.
-    assert_eq!(handlers::submit_proxy_refresh(h.ctx()).await.expect("refresh"), None);
+    assert_eq!(
+        handlers::submit_proxy_refresh(h.ctx())
+            .await
+            .expect("refresh"),
+        None
+    );
     area.set_ca_refid(Some("vopica1".into()));
     let mut cfg = valid_config();
     cfg.exclusions = approved_exclusions();
@@ -270,22 +384,40 @@ async fn a_signing_ca_change_redelivers_only_the_proxy_model() {
     // A rotation commit changed the signing generation.
     h.ports.reset();
     area.set_ca_refid(Some("vopica2".into()));
-    let id = handlers::submit_proxy_refresh(h.ctx()).await.expect("refresh").expect("op");
+    let id = handlers::submit_proxy_refresh(h.ctx())
+        .await
+        .expect("refresh")
+        .expect("op");
     let op = h.ctx().ops.wait(id).await.expect("op");
     assert_eq!(op.kind, "proxy.ca");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     {
         let rec = h.ports.rec.lock();
-        let sections: Vec<&str> = rec.applies[0].sections.iter().map(|s| s.xpath.as_str()).collect();
+        let sections: Vec<&str> = rec.applies[0]
+            .sections
+            .iter()
+            .map(|s| s.xpath.as_str())
+            .collect();
         assert_eq!(sections, ["OPNsense/proxy"]);
         assert!(rec.applies[0].sections[0].xml.contains("vopica2"));
-        let reloads: Vec<String> = rec.applies.iter().flat_map(|a| a.reloads.iter().map(|r| format!("{} {}", r.service, r.action))).collect();
+        let reloads: Vec<String> = rec
+            .applies
+            .iter()
+            .flat_map(|a| {
+                a.reloads
+                    .iter()
+                    .map(|r| format!("{} {}", r.service, r.action))
+            })
+            .collect();
         assert_eq!(reloads, ["proxy reconfigure"]);
         assert!(rec.files.is_empty(), "no files in the proxy scope");
     }
     let after = records::current(&h.ctx().db).expect("db").expect("record");
     assert_eq!(after.revision, rev);
-    assert_ne!(after.section_digests.get("OPNsense/proxy"), before.section_digests.get("OPNsense/proxy"));
+    assert_ne!(
+        after.section_digests.get("OPNsense/proxy"),
+        before.section_digests.get("OPNsense/proxy")
+    );
     for (k, v) in &before.section_digests {
         if k != "OPNsense/proxy" {
             assert_eq!(after.section_digests.get(k), Some(v), "{k} kept");
@@ -296,7 +428,10 @@ async fn a_signing_ca_change_redelivers_only_the_proxy_model() {
 
     // Unchanged: the refresh writes nothing.
     h.ports.reset();
-    let id = handlers::submit_proxy_refresh(h.ctx()).await.expect("refresh").expect("op");
+    let id = handlers::submit_proxy_refresh(h.ctx())
+        .await
+        .expect("refresh")
+        .expect("op");
     let op = h.ctx().ops.wait(id).await.expect("op");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     assert!(h.ports.rec.lock().applies.is_empty());

@@ -39,10 +39,12 @@ pub struct OsRelease {
 impl OsRelease {
     /// Display name (`PRETTY_NAME`, else `ID VERSION_ID`).
     pub fn display(&self) -> String {
-        self.pretty_name.clone().unwrap_or_else(|| match &self.version_id {
-            Some(v) => format!("{} {v}", self.id),
-            None => self.id.clone(),
-        })
+        self.pretty_name
+            .clone()
+            .unwrap_or_else(|| match &self.version_id {
+                Some(v) => format!("{} {v}", self.id),
+                None => self.id.clone(),
+            })
     }
 }
 
@@ -55,7 +57,9 @@ pub fn parse_os_release(text: &str) -> OsRelease {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((key, raw)) = line.split_once('=') else { continue };
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
         let key = key.trim();
         if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
@@ -78,7 +82,9 @@ pub fn parse_os_release(text: &str) -> OsRelease {
 
 fn unquote(raw: &str) -> String {
     let bytes = raw.as_bytes();
-    let quoted = bytes.len() >= 2 && (bytes[0] == b'"' || bytes[0] == b'\'') && bytes[bytes.len() - 1] == bytes[0];
+    let quoted = bytes.len() >= 2
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
+        && bytes[bytes.len() - 1] == bytes[0];
     if !quoted {
         return raw.to_owned();
     }
@@ -152,7 +158,10 @@ pub struct HostGate {
 impl HostGate {
     /// Failed or unknown checks.
     pub fn failures(&self) -> Vec<&GateCheck> {
-        self.checks.iter().filter(|c| c.status != CheckStatus::Pass).collect()
+        self.checks
+            .iter()
+            .filter(|c| c.status != CheckStatus::Pass)
+            .collect()
     }
 
     /// One-line reasons (`detail — remedy`) of every failed check.
@@ -189,7 +198,11 @@ pub fn evaluate_gate(i: &GateInputs) -> HostGate {
             Some(false) => CheckStatus::Fail,
             None => CheckStatus::Unknown,
         },
-        remedy: if ok == Some(true) { String::new() } else { remedy.to_owned() },
+        remedy: if ok == Some(true) {
+            String::new()
+        } else {
+            remedy.to_owned()
+        },
         detail,
     };
     let reinstall = "install Ubuntu 26.04 LTS (amd64) on the appliance; vOPNsense supports no other distribution";
@@ -257,7 +270,10 @@ pub fn evaluate_gate(i: &GateInputs) -> HostGate {
     };
     let module_ok = match expected {
         Some(m) => i.kvm_modules.iter().any(|x| x == m),
-        None => i.kvm_modules.iter().any(|x| x == "kvm_intel" || x == "kvm_amd"),
+        None => i
+            .kvm_modules
+            .iter()
+            .any(|x| x == "kvm_intel" || x == "kvm_amd"),
     };
     checks.push(check(
         GateCheckId::KvmModule,
@@ -308,7 +324,9 @@ mod tests {
 
     #[test]
     fn parses_quoting_and_junk() {
-        let os = parse_os_release("# c\nNAME='Deb ian'\nBAD LINE\n=x\nK-Y=1\nPRETTY_NAME=\"a \\\"b\\\" \\\\c\"\nVERSION_ID=\nID_LIKE=\"\"\n");
+        let os = parse_os_release(
+            "# c\nNAME='Deb ian'\nBAD LINE\n=x\nK-Y=1\nPRETTY_NAME=\"a \\\"b\\\" \\\\c\"\nVERSION_ID=\nID_LIKE=\"\"\n",
+        );
         assert_eq!(os.id, "linux");
         assert_eq!(os.fields["NAME"], "Deb ian");
         assert_eq!(os.pretty_name.as_deref(), Some("a \"b\" \\c"));
@@ -332,7 +350,9 @@ mod tests {
     #[test]
     fn gate_rejects_other_distributions_and_versions() {
         let mut i = good();
-        i.os_release = Ok(parse_os_release(include_str!("../tests/fixtures/os-release.ubuntu-24.04")));
+        i.os_release = Ok(parse_os_release(include_str!(
+            "../tests/fixtures/os-release.ubuntu-24.04"
+        )));
         let g = evaluate_gate(&i);
         assert!(!g.passed);
         assert_eq!(g.failures().len(), 1);
@@ -344,7 +364,11 @@ mod tests {
         i.os_release = Err("not found".into());
         let g = evaluate_gate(&i);
         assert_eq!(g.failures().len(), 2);
-        assert!(g.failures().iter().all(|c| c.status == CheckStatus::Unknown));
+        assert!(
+            g.failures()
+                .iter()
+                .all(|c| c.status == CheckStatus::Unknown)
+        );
     }
 
     #[test]
@@ -358,7 +382,12 @@ mod tests {
         let ids: Vec<_> = g.failures().iter().map(|c| c.id).collect();
         assert_eq!(
             ids,
-            vec![GateCheckId::Architecture, GateCheckId::CpuVirtualization, GateCheckId::KvmDevice, GateCheckId::KvmModule]
+            vec![
+                GateCheckId::Architecture,
+                GateCheckId::CpuVirtualization,
+                GateCheckId::KvmDevice,
+                GateCheckId::KvmModule
+            ]
         );
         assert!(g.reasons().iter().any(|r| r.contains("firmware")));
         i.arch = None;
@@ -381,9 +410,19 @@ mod tests {
         let g = evaluate_gate(&i);
         assert_eq!(g.checks[5].status, CheckStatus::Pass);
         i.kvm_modules.clear();
-        assert!(evaluate_gate(&i).failures().iter().any(|c| c.remedy.contains("kvm_intel or kvm_amd")));
+        assert!(
+            evaluate_gate(&i)
+                .failures()
+                .iter()
+                .any(|c| c.remedy.contains("kvm_intel or kvm_amd"))
+        );
         i.cpu_virt = Some(VirtExtension::Svm);
-        assert!(evaluate_gate(&i).failures().iter().any(|c| c.remedy.contains("kvm_amd")));
+        assert!(
+            evaluate_gate(&i)
+                .failures()
+                .iter()
+                .any(|c| c.remedy.contains("kvm_amd"))
+        );
     }
 
     #[test]

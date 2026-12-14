@@ -65,13 +65,22 @@ impl HostPort for SysHost {
             .await;
         PrereqSummary {
             report: r.to_api(),
-            blocking: if r.blocks_activation() { r.blocking_reasons() } else { Vec::new() },
+            blocking: if r.blocks_activation() {
+                r.blocking_reasons()
+            } else {
+                Vec::new()
+            },
             install_plan: r.install_plan(PlanOptions::default()),
             service_plan: r.service_plan(),
         }
     }
 
-    async fn inventory(&self, runtime_root: Option<&Path>, own_vm: Option<Uuid>, roles: &BTreeMap<String, String>) -> api::HostInventory {
+    async fn inventory(
+        &self,
+        runtime_root: Option<&Path>,
+        own_vm: Option<Uuid>,
+        roles: &BTreeMap<String, String>,
+    ) -> api::HostInventory {
         let req = InventoryRequest::full(
             vop_domain::UtcTimestamp::now(),
             runtime_root.map(|p| p.display().to_string()),
@@ -106,20 +115,32 @@ impl HostPort for SysHost {
             for n in nics {
                 for a in &n.addresses {
                     if let Ok(net) = a.cidr().parse() {
-                        out.addresses.push(HostNet { net, dev: Some(n.name.clone()) });
+                        out.addresses.push(HostNet {
+                            net,
+                            dev: Some(n.name.clone()),
+                        });
                     }
                 }
             }
         }
         for fam in ["-4", "-6"] {
-            let spec = CommandSpec::new("/usr/sbin/ip", &["-j", fam, "route", "show", "table", "all"]);
-            let Ok(o) = self.deps.commands.run(&spec).await else { continue };
-            let Ok(v) = serde_json::from_str::<Vec<serde_json::Value>>(&o.stdout) else { continue };
+            let spec = CommandSpec::new(
+                "/usr/sbin/ip",
+                &["-j", fam, "route", "show", "table", "all"],
+            );
+            let Ok(o) = self.deps.commands.run(&spec).await else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Vec<serde_json::Value>>(&o.stdout) else {
+                continue;
+            };
             for r in v {
                 let dev = r.get("dev").and_then(|d| d.as_str()).map(str::to_owned);
                 if let Some(dst) = r.get("dst").and_then(|d| d.as_str())
                     && dst != "default"
-                    && let Ok(net) = dst.parse::<ipnet::IpNet>().or_else(|_| dst.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                    && let Ok(net) = dst
+                        .parse::<ipnet::IpNet>()
+                        .or_else(|_| dst.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
                 {
                     out.routes.push(HostNet { net, dev });
                 }
@@ -138,11 +159,18 @@ pub struct SysProvisioner {
 
 #[async_trait]
 impl Provisioner for SysProvisioner {
-    async fn prepare_image(&self, root: &Path, cfg: &DesiredConfig, report: Reporter) -> Result<PreparedImage, String> {
+    async fn prepare_image(
+        &self,
+        root: &Path,
+        cfg: &DesiredConfig,
+        report: Reporter,
+    ) -> Result<PreparedImage, String> {
         use vop_opnsense::{download, images, verify};
         let fetch = vop_opnsense::sys::http::ReqwestFetcher::new().map_err(|e| e.to_string())?;
         let mirror = reqwest::Url::parse(images::DEFAULT_MIRROR).map_err(|e| e.to_string())?;
-        let rel = images::discover_latest(&fetch, &mirror).await.map_err(|e| e.to_string())?;
+        let rel = images::discover_latest(&fetch, &mirror)
+            .await
+            .map_err(|e| e.to_string())?;
         if rel.requires_installer {
             return Err(format!(
                 "OPNsense {} publishes only an installer image; unattended provisioning needs the nano image",
@@ -154,46 +182,90 @@ impl Provisioner for SysProvisioner {
         let plan = download::DownloadPlan::new(rel.files.clone(), &root.join("images"));
         let r = report.clone();
         let progress = move |p: download::Progress| r(format!("{p:?}"));
-        let stored = download::acquire(&fetch, &plan, &keys, download::DEFAULT_MAX_IMAGE_BYTES, &progress)
-            .await
-            .map_err(|e| e.to_string())?;
+        let stored = download::acquire(
+            &fetch,
+            &plan,
+            &keys,
+            download::DEFAULT_MAX_IMAGE_BYTES,
+            &progress,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         let image = PreparedImage {
             version: stored.version.to_string(),
             path: stored.path,
             sha256: stored.sha256,
         };
-        super::provision::preflight_packages(&self.io, &fetch, &mirror, root, cfg, &image.version, &report)
-            .await
-            .map_err(|e| e.to_string())?;
+        super::provision::preflight_packages(
+            &self.io,
+            &fetch,
+            &mirror,
+            root,
+            cfg,
+            &image.version,
+            &report,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(image)
     }
 
-    async fn prepare_disks(&self, root: &Path, image: &PreparedImage, resources: &VmResources, report: Reporter) -> Result<(), String> {
+    async fn prepare_disks(
+        &self,
+        root: &Path,
+        image: &PreparedImage,
+        resources: &VmResources,
+        report: Reporter,
+    ) -> Result<(), String> {
         use vop_virt::disks;
         let paths = vop_virt::domain_xml::DiskPaths::under_runtime_root(root);
         let runner = vop_virt::sys::process::TokioCommandRunner;
         if !paths.system.exists() {
-            let plan = disks::plan_system_disk(&image.path, disks::ImageFormat::Raw, None, &paths.system, false, resources.system_disk)
+            let plan = disks::plan_system_disk(
+                &image.path,
+                disks::ImageFormat::Raw,
+                None,
+                &paths.system,
+                false,
+                resources.system_disk,
+            )
+            .map_err(|e| e.to_string())?;
+            disks::execute_plan(&runner, &plan)
+                .await
                 .map_err(|e| e.to_string())?;
-            disks::execute_plan(&runner, &plan).await.map_err(|e| e.to_string())?;
             report("system disk created".into());
         }
         if resources.cache_disk.get() > 0 && !paths.cache.exists() {
-            let plan = disks::plan_cache_disk_create(&paths.cache, resources.cache_disk).map_err(|e| e.to_string())?;
-            disks::execute_plan(&runner, &plan).await.map_err(|e| e.to_string())?;
+            let plan = disks::plan_cache_disk_create(&paths.cache, resources.cache_disk)
+                .map_err(|e| e.to_string())?;
+            disks::execute_plan(&runner, &plan)
+                .await
+                .map_err(|e| e.to_string())?;
             report("cache disk created".into());
         }
         Ok(())
     }
 
-    async fn bootstrap(&self, req: &BootstrapRequest, guest: &GuestLink, opn: &OpnApiLink, report: Reporter) -> Result<(), String> {
+    async fn bootstrap(
+        &self,
+        req: &BootstrapRequest,
+        guest: &GuestLink,
+        opn: &OpnApiLink,
+        report: Reporter,
+    ) -> Result<(), String> {
         super::provision::bootstrap(&self.io, req, guest, opn, &report)
             .await
             .map(|_| ())
             .map_err(String::from)
     }
 
-    async fn reconnect(&self, root: &Path, cfg: &DesiredConfig, guest: &GuestLink, opn: &OpnApiLink) -> Result<bool, String> {
+    async fn reconnect(
+        &self,
+        root: &Path,
+        cfg: &DesiredConfig,
+        guest: &GuestLink,
+        opn: &OpnApiLink,
+    ) -> Result<bool, String> {
         super::provision::reconnect(&self.io, root, cfg, guest, opn)
             .await
             .map_err(String::from)
@@ -209,11 +281,15 @@ pub struct SysConsole {
 #[async_trait]
 impl ConsolePort for SysConsole {
     async fn tail(&self, max_lines: usize) -> Result<api::ConsoleTail, String> {
-        let tail = Arc::new(std::sync::Mutex::new(vop_virt::console::ConsoleTail::new(max_lines)));
+        let tail = Arc::new(std::sync::Mutex::new(vop_virt::console::ConsoleTail::new(
+            max_lines,
+        )));
         vop_virt::sys::console::read_console(&self.socket, tail.clone(), Duration::from_secs(2))
             .await
             .map_err(|e| e.to_string())?;
-        let t = tail.lock().map_err(|_| "console buffer poisoned".to_owned())?;
+        let t = tail
+            .lock()
+            .map_err(|_| "console buffer poisoned".to_owned())?;
         Ok(t.snapshot())
     }
 }
@@ -227,7 +303,10 @@ pub struct SysInstaller {
 #[async_trait]
 impl InstallerPort for SysInstaller {
     async fn install_service(&self, runtime_root: &Path) -> Result<(), String> {
-        let script = self.script.as_ref().ok_or("the release installer was not found")?;
+        let script = self
+            .script
+            .as_ref()
+            .ok_or("the release installer was not found")?;
         let out = tokio::process::Command::new("/usr/bin/pkexec")
             .arg(script)
             .arg("--runtime-root")
@@ -244,7 +323,10 @@ impl InstallerPort for SysInstaller {
             Some(126 | 127 | 77) => Err("authorization denied (polkit)".into()),
             code => Err(format!(
                 "installer failed ({code:?}): {}",
-                String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default()
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .last()
+                    .unwrap_or_default()
             )),
         }
     }
@@ -265,7 +347,9 @@ pub fn production_ports(ctx: &AppState) -> LifecyclePorts {
     }
     let release_dir = release;
     LifecyclePorts {
-        host: Arc::new(SysHost { deps: ctx.ports.host.clone() }),
+        host: Arc::new(SysHost {
+            deps: ctx.ports.host.clone(),
+        }),
         provisioner: Arc::new(SysProvisioner {
             io: provision::SysProvisionIo {
                 release: release_dir,

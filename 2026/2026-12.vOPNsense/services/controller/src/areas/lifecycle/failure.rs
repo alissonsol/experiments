@@ -19,7 +19,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::response::Response;
 use vop_contracts::api::{
-    ApproveDraft, ApplyDraft, CreateDraft, FailureEvent, FailureEventList, FailureStatus,
+    ApplyDraft, ApproveDraft, CreateDraft, FailureEvent, FailureEventList, FailureStatus,
     SetFailurePolicyRequest,
 };
 use vop_contracts::errors::ApiErrorCode;
@@ -57,7 +57,9 @@ pub async fn status(State(ctx): State<AppState>) -> ApiResult<Json<FailureStatus
     let cfg = support::current_config(&ctx).unwrap_or_default();
     let rs = ctx.areas.lifecycle.recovery_status();
     Ok(Json(FailureStatus {
-        policy: rs.as_ref().map_or(cfg.failure.policy, |s| s.selected_policy),
+        policy: rs
+            .as_ref()
+            .map_or(cfg.failure.policy, |s| s.selected_policy),
         disclosures: cfg.failure.disclosures_acknowledged.clone(),
         active: rs.as_ref().and_then(active_event),
     }))
@@ -94,7 +96,9 @@ pub async fn set_policy(
         ));
     }
     if let Some(why) = ctx.areas.lifecycle.config_changes_blocked() {
-        return Err(support::invalid_state(format!("configuration changes are blocked: {why}")));
+        return Err(support::invalid_state(format!(
+            "configuration changes are blocked: {why}"
+        )));
     }
     let (rev, mut cfg) = support::applied(&ctx)
         .ok_or_else(|| support::invalid_state("no configuration has been applied"))?;
@@ -121,11 +125,22 @@ pub async fn set_policy(
     )?;
     let id = ctx
         .config_txn
-        .apply(&op.actor, op.origin, draft.id, &ApplyDraft { plan_hash: plan.plan_hash })
+        .apply(
+            &op.actor,
+            op.origin,
+            draft.id,
+            &ApplyDraft {
+                plan_hash: plan.plan_hash,
+            },
+        )
         .await?;
     let c = ctx.clone();
     let t = tokio::spawn(async move {
-        if c.ops.wait(id).await.is_some_and(|o| o.state == OperationState::Succeeded) {
+        if c.ops
+            .wait(id)
+            .await
+            .is_some_and(|o| o.state == OperationState::Succeeded)
+        {
             policy_applied(&c, &cfg).await;
         }
     });
@@ -157,15 +172,25 @@ mod tests {
             policy: FailurePolicy::FailOpen,
             acknowledged: vec![FailOpenDisclosure::AbsentProtections],
         };
-        assert!(set_policy(State(ctx.clone()), op.clone(), JsonBody(partial)).await.is_err());
+        assert!(
+            set_policy(State(ctx.clone()), op.clone(), JsonBody(partial))
+                .await
+                .is_err()
+        );
         let full = SetFailurePolicyRequest {
             policy: FailurePolicy::FailOpen,
             acknowledged: FailOpenDisclosure::ALL.to_vec(),
         };
-        let e = set_policy(State(ctx.clone()), op.clone(), JsonBody(full.clone())).await.expect_err("no applied config");
+        let e = set_policy(State(ctx.clone()), op.clone(), JsonBody(full.clone()))
+            .await
+            .expect_err("no applied config");
         assert_eq!(e.code(), ApiErrorCode::InvalidState);
         *ctx.areas.lifecycle.config_block.write() = Some("storage".into());
-        assert!(set_policy(State(ctx.clone()), op, JsonBody(full)).await.is_err());
+        assert!(
+            set_policy(State(ctx.clone()), op, JsonBody(full))
+                .await
+                .is_err()
+        );
         store::upsert_failure_event(
             &ctx.db,
             &FailureEventRow {

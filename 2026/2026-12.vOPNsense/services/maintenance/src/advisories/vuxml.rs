@@ -9,7 +9,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use vop_domain::UtcTimestamp;
-use vop_domain::versions::{Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus};
+use vop_domain::versions::{
+    Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus,
+};
 
 use super::Finding;
 use crate::updates::pkg_audit::PkgAuditPackage;
@@ -87,7 +89,7 @@ pub fn to_findings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::advisories::{SeverityEvidence, SeverityClass, enrich, severity_class};
+    use crate::advisories::{SeverityClass, SeverityEvidence, enrich, severity_class};
     use crate::updates::pkg_audit::{PkgAuditIssue, parse_pkg_audit};
 
     #[test]
@@ -113,19 +115,42 @@ mod tests {
         let mut f = to_findings(&pkgs, &avail, UtcTimestamp(1));
         assert_eq!(f.len(), 3);
         assert_eq!(f[0].advisory.component, "guest:curl");
-        assert_eq!(f[0].advisory.remediation, RemediationStatus::UpdateAvailable);
+        assert_eq!(
+            f[0].advisory.remediation,
+            RemediationStatus::UpdateAvailable
+        );
         assert_eq!(f[1].advisory.remediation, RemediationStatus::Unresolved);
-        assert_eq!(f[2].advisory.applicable, Applicability::Unassessed, "range < 7.0 does not match 7.1");
+        assert_eq!(
+            f[2].advisory.applicable,
+            Applicability::Unassessed,
+            "range < 7.0 does not match 7.1"
+        );
         assert_eq!(severity_class(&f[1].advisory), SeverityClass::Unassessed);
         let mut ev = BTreeMap::new();
-        ev.insert("CVE-2026-2001".to_owned(), SeverityEvidence { severity: AdvisorySeverity::Critical, cvss: Some(9.1) });
+        ev.insert(
+            "CVE-2026-2001".to_owned(),
+            SeverityEvidence {
+                severity: AdvisorySeverity::Critical,
+                cvss: Some(9.1),
+            },
+        );
         enrich(&mut f, &ev);
         assert_eq!(severity_class(&f[1].advisory), SeverityClass::Critical);
         let odd = vec![PkgAuditPackage {
             name: "x".into(),
             version: "1".into(),
-            issues: vec![PkgAuditIssue { affected: vec![], description: String::new(), cves: vec![], url: None }],
+            issues: vec![PkgAuditIssue {
+                affected: vec![],
+                description: String::new(),
+                cves: vec![],
+                url: None,
+            }],
         }];
-        assert_eq!(to_findings(&odd, &BTreeMap::new(), UtcTimestamp(1))[0].advisory.id, "vuxml-x-1");
+        assert_eq!(
+            to_findings(&odd, &BTreeMap::new(), UtcTimestamp(1))[0]
+                .advisory
+                .id,
+            "vuxml-x-1"
+        );
     }
 }

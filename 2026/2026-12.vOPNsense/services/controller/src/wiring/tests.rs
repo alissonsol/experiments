@@ -427,8 +427,8 @@ async fn the_first_generation_follows_the_activated_configuration() {
         .expect("report");
     assert!(m.contains("generations [1]"), "{m}");
     let sent = echo.seen.lock().expect("seen")[0].clone();
-    let der = vop_certs::keys::cert_der_from_bytes(sent.trusted[0].cert_pem.as_bytes())
-        .expect("der");
+    let der =
+        vop_certs::keys::cert_der_from_bytes(sent.trusted[0].cert_pem.as_bytes()).expect("der");
     let key = vop_certs::keys::key_from_pem(&sent.signing.expect("signing").key_pem).expect("key");
     let report = vop_certs::ca::validate_pair(
         &der,

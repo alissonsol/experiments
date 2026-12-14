@@ -38,8 +38,8 @@ use super::{OpContext, Warnings, done};
 use crate::commands::{self, FALLBACK_DNSMASQ_UNIT, FALLBACK_PPPD_UNIT};
 use crate::error::OpError;
 use crate::fallback_profile::{
-    ActiveFallback, BRIDGE_TABLE, FALLBACK_TABLE, FallbackWan, LoadedProfile, PPP_IFNAME, PppoeOptions, load_profile,
-    pppd_options,
+    ActiveFallback, BRIDGE_TABLE, FALLBACK_TABLE, FallbackWan, LoadedProfile, PPP_IFNAME,
+    PppoeOptions, load_profile, pppd_options,
 };
 use crate::fsutil::{EntryKind, list_dir, read_no_follow, read_text_no_follow};
 use crate::journal::Redactor;
@@ -52,13 +52,23 @@ use vop_contracts::privileged::PrivOutput;
 use vop_domain::network::MacAddr;
 
 /// Runtime files of the fallback inside the private run directory.
-const RUN_FILES: [&str; 4] = ["pppoe.options", "dnsmasq.conf", "dnsmasq.leases", "dnsmasq.pid"];
+const RUN_FILES: [&str; 4] = [
+    "pppoe.options",
+    "dnsmasq.conf",
+    "dnsmasq.leases",
+    "dnsmasq.pid",
+];
 /// Name of the exported lease file in the profile directory.
 pub const EXPORTED_LEASES: &str = "dnsmasq.leases.final";
 
 fn mac_from_link_json(json: &str) -> Option<MacAddr> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    v.as_array()?.first()?.get("address")?.as_str()?.parse().ok()
+    v.as_array()?
+        .first()?
+        .get("address")?
+        .as_str()?
+        .parse()
+        .ok()
 }
 
 fn save_state(ctx: &OpContext, st: &ActiveFallback) -> Result<(), OpError> {
@@ -71,8 +81,8 @@ pub(super) fn load_state(ctx: &OpContext) -> Result<Option<ActiveFallback>, OpEr
     let p = ctx.cfg.paths.fallback_state_file();
     match read_no_follow(&p, 1024 * 1024) {
         Ok(b) => {
-            let st: ActiveFallback =
-                serde_json::from_slice(&b).map_err(|e| OpError::Failed(format!("fallback state: {e}")))?;
+            let st: ActiveFallback = serde_json::from_slice(&b)
+                .map_err(|e| OpError::Failed(format!("fallback state: {e}")))?;
             st.validate()?;
             Ok(Some(st))
         }
@@ -95,7 +105,8 @@ fn installed_network_files(dir: &Path) -> Result<Vec<(String, String)>, OpError>
     let mut out = Vec::new();
     for (name, path, kind) in list_dir(dir).map_err(|e| OpError::io(dir, e))? {
         if kind == EntryKind::File && name.ends_with(".network") {
-            let text = read_text_no_follow(&path, 1024 * 1024).map_err(|e| OpError::io(&path, e))?;
+            let text =
+                read_text_no_follow(&path, 1024 * 1024).map_err(|e| OpError::io(&path, e))?;
             out.push((name, text));
         }
     }
@@ -124,13 +135,21 @@ fn check_precedence(ctx: &OpContext, prof: &LoadedProfile) -> Result<(), OpError
 /// same name. Both fail harmlessly when the unit does not exist.
 async fn clear_unit(ctx: &OpContext, unit: &str) {
     let mut ignored = Warnings::default();
-    ctx.run_tolerant(commands::systemctl_stop(&format!("{unit}.service")), &[], &mut ignored)
-        .await;
+    ctx.run_tolerant(
+        commands::systemctl_stop(&format!("{unit}.service")),
+        &[],
+        &mut ignored,
+    )
+    .await;
     ctx.run_tolerant(commands::systemctl_reset_failed(unit), &[], &mut ignored)
         .await;
 }
 
-pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut Redactor) -> Result<PrivOutput, OpError> {
+pub(super) async fn activate(
+    ctx: &OpContext,
+    profile_id: &str,
+    redactor: &mut Redactor,
+) -> Result<PrivOutput, OpError> {
     let mut w = Warnings::default();
     let mut existing = load_state(ctx)?;
     if let Some(active) = &existing {
@@ -145,10 +164,15 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
             // so the newer profile starts from the original host state
             let old = active.clone();
             undo(ctx, &old, false, &mut w).await?;
-            w.push(format!("interrupted activation of profile {} was undone", old.profile_id));
+            w.push(format!(
+                "interrupted activation of profile {} was undone",
+                old.profile_id
+            ));
             existing = None;
         } else if active.complete {
-            return Ok(done(format!("fallback profile {profile_id} already active")));
+            return Ok(done(format!(
+                "fallback profile {profile_id} already active"
+            )));
         }
     }
     let root = ctx.runtime_root()?;
@@ -172,8 +196,9 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
             };
             for b in &p.bridge_macs {
                 let out = ctx.run(commands::ip_link_show(&b.iface), &[]).await?;
-                let mac = mac_from_link_json(&out.stdout_text())
-                    .ok_or_else(|| OpError::Failed(format!("cannot read the MAC of {}", b.iface)))?;
+                let mac = mac_from_link_json(&out.stdout_text()).ok_or_else(|| {
+                    OpError::Failed(format!("cannot read the MAC of {}", b.iface))
+                })?;
                 st.prev_macs.push((b.iface.clone(), mac));
             }
             for s in &p.sysctls {
@@ -190,13 +215,25 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
             st
         }
     };
-    st.addresses = p.addresses.iter().map(|a| (a.iface.clone(), a.cidr)).collect();
+    st.addresses = p
+        .addresses
+        .iter()
+        .map(|a| (a.iface.clone(), a.cidr))
+        .collect();
     st.networkd_files = prof.networkd.iter().map(|(n, _)| n.clone()).collect();
     st.vlan_devices = prof.vlan_devices.clone();
     st.pppoe = matches!(p.wan, FallbackWan::Pppoe { .. });
     st.bridge_restore = prof.bridge.as_ref().map(|(_, restore)| restore.clone());
-    st.sysctls = p.sysctls.iter().map(|s| (s.key.clone(), s.value.clone())).collect();
-    st.networks = p.networks.iter().map(|n| (n.iface.clone(), n.name.clone())).collect();
+    st.sysctls = p
+        .sysctls
+        .iter()
+        .map(|s| (s.key.clone(), s.value.clone()))
+        .collect();
+    st.networks = p
+        .networks
+        .iter()
+        .map(|n| (n.iface.clone(), n.name.clone()))
+        .collect();
     save_state(ctx, &st)?;
 
     // 2. detach VM taps (absent taps are fine)
@@ -216,12 +253,17 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
     }
     // 4. gateway identity: bridge MACs
     for b in &p.bridge_macs {
-        ctx.run(commands::ip_link_address(&b.iface, b.mac), &[]).await?;
+        ctx.run(commands::ip_link_address(&b.iface, b.mac), &[])
+            .await?;
     }
     // 5. networkd: bridge drop-ins (WAN addressing, VLAN lists) and VLAN
     //    device files
     for (rel, content) in &prof.networkd {
-        ctx.write_file(&ctx.cfg.paths.networkd_dir.join(rel), content.as_bytes(), 0o644)?;
+        ctx.write_file(
+            &ctx.cfg.paths.networkd_dir.join(rel),
+            content.as_bytes(),
+            0o644,
+        )?;
     }
     if !prof.networkd.is_empty() {
         ctx.run(commands::networkctl_reload(), &[]).await?;
@@ -233,7 +275,8 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
     }
     // 6. gateway addresses
     for a in &p.addresses {
-        ctx.run(commands::ip_addr_replace(&a.cidr, &a.iface), &[]).await?;
+        ctx.run(commands::ip_addr_replace(&a.cidr, &a.iface), &[])
+            .await?;
     }
     // 7. gratuitous ARP / unsolicited NA
     for a in &p.announce {
@@ -247,13 +290,29 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
     ctx.write_file(&conf, prof.dnsmasq.as_bytes(), 0o600)?;
     // a resumed attempt keeps the leases its dnsmasq already handed out
     if fresh || !leases.exists() {
-        ctx.write_file(&leases, prof.leases.as_deref().unwrap_or("").as_bytes(), 0o600)?;
+        ctx.write_file(
+            &leases,
+            prof.leases.as_deref().unwrap_or("").as_bytes(),
+            0o600,
+        )?;
     }
     clear_unit(ctx, FALLBACK_DNSMASQ_UNIT).await;
-    ctx.run(commands::fallback_dnsmasq(&conf, &leases, &run.join("dnsmasq.pid")), &[])
-        .await?;
+    ctx.run(
+        commands::fallback_dnsmasq(&conf, &leases, &run.join("dnsmasq.pid")),
+        &[],
+    )
+    .await?;
     // 9. WAN
-    if let (FallbackWan::Pppoe { user, mtu, nic, service }, Some(pw)) = (&p.wan, &prof.pppoe_password) {
+    if let (
+        FallbackWan::Pppoe {
+            user,
+            mtu,
+            nic,
+            service,
+        },
+        Some(pw),
+    ) = (&p.wan, &prof.pppoe_password)
+    {
         let opts = run.join("pppoe.options");
         let o = PppoeOptions {
             user,
@@ -265,15 +324,23 @@ pub(super) async fn activate(ctx: &OpContext, profile_id: &str, redactor: &mut R
         clear_unit(ctx, FALLBACK_PPPD_UNIT).await;
         ctx.run(commands::fallback_pppd(&opts), &[]).await?;
     } else {
-        ctx.run(commands::networkctl_reconfigure(&["br-wan".to_owned()]), &[]).await?;
+        ctx.run(
+            commands::networkctl_reconfigure(&["br-wan".to_owned()]),
+            &[],
+        )
+        .await?;
     }
     // 10. forwarding
     for s in &p.sysctls {
-        ctx.run(commands::sysctl_write(&s.key, &s.value), &[]).await?;
+        ctx.run(commands::sysctl_write(&s.key, &s.value), &[])
+            .await?;
     }
     st.complete = true;
     save_state(ctx, &st)?;
-    Ok(done(format!("fallback profile {profile_id} active{}", w.suffix())))
+    Ok(done(format!(
+        "fallback profile {profile_id} active{}",
+        w.suffix()
+    )))
 }
 
 /// The interface of a per-interface key `net.ipv{4,6}.conf.<iface>.<leaf>`
@@ -329,9 +396,16 @@ fn export_leases(ctx: &OpContext, profile_id: &str, bytes: &[u8]) -> std::io::Re
     let root = ctx
         .runtime_root()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))?;
-    let dir = DirHandle::open(&root)?.open_dir("fallback")?.open_dir(profile_id)?;
+    let dir = DirHandle::open(&root)?
+        .open_dir("fallback")?
+        .open_dir(profile_id)?;
     let gid = dir.stat()?.st_gid;
-    dir.write(EXPORTED_LEASES, bytes, 0o640, Some((ctx.cfg.controller_uid, gid)))
+    dir.write(
+        EXPORTED_LEASES,
+        bytes,
+        0o640,
+        Some((ctx.cfg.controller_uid, gid)),
+    )
 }
 
 /// Removes a fallback networkd file and, for a drop-in, its directory when
@@ -351,10 +425,19 @@ fn remove_networkd_file(ctx: &OpContext, rel: &str) -> Result<(), OpError> {
 /// Reverses every step recorded in `st` and removes the record. With
 /// `export`, the final dnsmasq leases are written to the profile directory
 /// and returned parsed.
-async fn undo(ctx: &OpContext, st: &ActiveFallback, export: bool, w: &mut Warnings) -> Result<Option<Leases>, OpError> {
+async fn undo(
+    ctx: &OpContext,
+    st: &ActiveFallback,
+    export: bool,
+    w: &mut Warnings,
+) -> Result<Option<Leases>, OpError> {
     let run = ctx.cfg.paths.fallback_run_dir();
-    ctx.run_tolerant(commands::systemctl_stop(&format!("{FALLBACK_DNSMASQ_UNIT}.service")), &[], w)
-        .await;
+    ctx.run_tolerant(
+        commands::systemctl_stop(&format!("{FALLBACK_DNSMASQ_UNIT}.service")),
+        &[],
+        w,
+    )
+    .await;
     let mut leases = None;
     if export {
         // hand the leases to the controller (it imports them into the guest)
@@ -363,7 +446,8 @@ async fn undo(ctx: &OpContext, st: &ActiveFallback, export: bool, w: &mut Warnin
                 if let Err(e) = export_leases(ctx, &st.profile_id, &bytes) {
                     w.push(format!("leases not exported: {e}"));
                 }
-                let (parsed, skipped) = parse_dnsmasq_leases(&String::from_utf8_lossy(&bytes), st, (ctx.clock)());
+                let (parsed, skipped) =
+                    parse_dnsmasq_leases(&String::from_utf8_lossy(&bytes), st, (ctx.clock)());
                 if skipped > 0 {
                     w.push(format!("{skipped} lease lines skipped"));
                 }
@@ -373,34 +457,47 @@ async fn undo(ctx: &OpContext, st: &ActiveFallback, export: bool, w: &mut Warnin
         }
     }
     if st.pppoe {
-        ctx.run_tolerant(commands::systemctl_stop(&format!("{FALLBACK_PPPD_UNIT}.service")), &[], w)
-            .await;
+        ctx.run_tolerant(
+            commands::systemctl_stop(&format!("{FALLBACK_PPPD_UNIT}.service")),
+            &[],
+            w,
+        )
+        .await;
     }
     for (iface, cidr) in &st.addresses {
-        ctx.run_tolerant(commands::ip_addr_del(cidr, iface), &[], w).await;
+        ctx.run_tolerant(commands::ip_addr_del(cidr, iface), &[], w)
+            .await;
     }
     for (iface, mac) in &st.prev_macs {
-        ctx.run_tolerant(commands::ip_link_address(iface, *mac), &[], w).await;
+        ctx.run_tolerant(commands::ip_link_address(iface, *mac), &[], w)
+            .await;
     }
     for rel in &st.networkd_files {
         remove_networkd_file(ctx, rel)?;
     }
     if !st.networkd_files.is_empty() {
-        ctx.run_tolerant(commands::networkctl_reload(), &[], w).await;
+        ctx.run_tolerant(commands::networkctl_reload(), &[], w)
+            .await;
     }
     if !st.vlan_devices.is_empty() {
         let devs: Vec<&str> = st.vlan_devices.iter().map(String::as_str).collect();
-        ctx.run_tolerant(commands::networkctl_delete(&devs), &["delete"], w).await;
+        ctx.run_tolerant(commands::networkctl_delete(&devs), &["delete"], w)
+            .await;
     }
     if let Some(restore) = &st.bridge_restore
         && let Err(e) = check_and_load(ctx, BRIDGE_TABLE, restore).await
     {
         w.push(format!("normal bridge table not restored: {e}"));
     }
-    ctx.run_tolerant(commands::nft_delete_table("inet", FALLBACK_TABLE), &["delete"], w)
-        .await;
+    ctx.run_tolerant(
+        commands::nft_delete_table("inet", FALLBACK_TABLE),
+        &["delete"],
+        w,
+    )
+    .await;
     for (key, value) in &st.prev_sysctls {
-        ctx.run_tolerant(commands::sysctl_write(key, value), &[], w).await;
+        ctx.run_tolerant(commands::sysctl_write(key, value), &[], w)
+            .await;
     }
     for f in RUN_FILES {
         ctx.remove_file(&run.join(f))?;
@@ -419,7 +516,11 @@ pub(super) async fn deactivate(ctx: &OpContext) -> Result<PrivOutput, OpError> {
     let mut w = Warnings::default();
     let leases = undo(ctx, &st, true, &mut w).await?;
     Ok(PrivOutput::FallbackDeactivated {
-        message: format!("fallback profile {} deactivated{}", st.profile_id, w.suffix()),
+        message: format!(
+            "fallback profile {} deactivated{}",
+            st.profile_id,
+            w.suffix()
+        ),
         leases,
     })
 }

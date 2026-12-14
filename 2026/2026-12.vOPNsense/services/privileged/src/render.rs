@@ -73,7 +73,10 @@ const BRIDGE_NETWORK_COMMON: &str = "[Network]\nLinkLocalAddressing=no\nIPv6Acce
 fn port_match(nic: &str, id: Option<&NicIdentity>) -> String {
     let mut m = format!("[Match]\nName={nic}\n");
     if let Some(id) = id {
-        m.push_str(&format!("Path=pci-{}\nPermanentMACAddress={}\n", id.pci_path, id.perm_mac));
+        m.push_str(&format!(
+            "Path=pci-{}\nPermanentMACAddress={}\n",
+            id.pci_path, id.perm_mac
+        ));
     }
     m
 }
@@ -177,7 +180,10 @@ pub fn glob_match(pattern: &str, name: &str) -> bool {
 /// patterns match `link`. Files without `Name=` are ignored (they match
 /// by other properties this helper cannot evaluate).
 pub fn first_match<'a>(files: &'a [(String, String)], link: &str) -> Option<&'a str> {
-    let mut sorted: Vec<&(String, String)> = files.iter().filter(|(n, _)| n.ends_with(".network")).collect();
+    let mut sorted: Vec<&(String, String)> = files
+        .iter()
+        .filter(|(n, _)| n.ends_with(".network"))
+        .collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     sorted
         .into_iter()
@@ -188,7 +194,10 @@ pub fn first_match<'a>(files: &'a [(String, String)], link: &str) -> Option<&'a 
 /// For each `.network` file of `candidates`, checks that it is the first
 /// match ([`first_match`]) for every link it names when installed next to
 /// `existing`; returns `(candidate, link, winner)` for the first conflict.
-pub fn shadowed(existing: &[(String, String)], candidates: &[(String, String)]) -> Option<(String, String, String)> {
+pub fn shadowed(
+    existing: &[(String, String)],
+    candidates: &[(String, String)],
+) -> Option<(String, String, String)> {
     let mut all: Vec<(String, String)> = existing
         .iter()
         .filter(|(n, _)| !candidates.iter().any(|(c, _)| c == n))
@@ -243,7 +252,9 @@ mod tests {
     }
 
     fn has(f: &RenderedFile, s: &str, k: &str, v: &str) -> bool {
-        parse_ini(&f.content).iter().any(|(a, b, c)| a == s && b == k && c == v)
+        parse_ini(&f.content)
+            .iter()
+            .any(|(a, b, c)| a == s && b == k && c == v)
     }
 
     #[test]
@@ -271,13 +282,24 @@ mod tests {
             .collect();
         assert_eq!(vlans, vec!["20", "30"]);
         assert!(has(&lan, "BridgeVLAN", "PVID", "1"));
-        assert!(has(&get("00-vopnsense-port-enp1s0.network"), "Network", "Bridge", "br-wan"));
+        assert!(has(
+            &get("00-vopnsense-port-enp1s0.network"),
+            "Network",
+            "Bridge",
+            "br-wan"
+        ));
         let mut s = spec();
         s.lan_untagged = false;
         let files = networkd_files(&s);
-        let lan = files.iter().find(|f| f.name == "00-vopnsense-port-enp2s0.network").expect("lan");
+        let lan = files
+            .iter()
+            .find(|f| f.name == "00-vopnsense-port-enp2s0.network")
+            .expect("lan");
         assert!(!lan.content.contains("PVID=1"));
-        let brl = files.iter().find(|f| f.name == "90-vopnsense-br-lan.netdev").expect("brl");
+        let brl = files
+            .iter()
+            .find(|f| f.name == "90-vopnsense-br-lan.netdev")
+            .expect("brl");
         assert!(has(brl, "Bridge", "DefaultPVID", "none"));
         // with identities every port is also matched by PCI path and
         // permanent MAC
@@ -289,11 +311,22 @@ mod tests {
             kind: vop_domain::network::NicKind::Ethernet,
         });
         let files = networkd_files(&s);
-        let lan = files.iter().find(|f| f.name == "00-vopnsense-port-enp2s0.network").expect("lan");
+        let lan = files
+            .iter()
+            .find(|f| f.name == "00-vopnsense-port-enp2s0.network")
+            .expect("lan");
         assert!(has(lan, "Match", "Name", "enp2s0"));
         assert!(has(lan, "Match", "Path", "pci-0000:02:00.0"));
-        assert!(has(lan, "Match", "PermanentMACAddress", "02:00:00:00:00:12"));
-        let wan = files.iter().find(|f| f.name == "00-vopnsense-port-enp1s0.network").expect("wan");
+        assert!(has(
+            lan,
+            "Match",
+            "PermanentMACAddress",
+            "02:00:00:00:00:12"
+        ));
+        let wan = files
+            .iter()
+            .find(|f| f.name == "00-vopnsense-port-enp1s0.network")
+            .expect("wan");
         assert!(!wan.content.contains("Path="));
         let nm = nm_unmanaged(&spec());
         assert!(has(
@@ -316,8 +349,14 @@ mod tests {
                 assert_eq!(match_names(&f.content).len(), 1, "{}", f.name);
             }
         }
-        assert_eq!(match_names("[Match]\nName=a b\n[Network]\nName=c\n"), vec!["a", "b"]);
-        assert_eq!(parse_ini("; c\nnoeq\nk=v"), vec![(String::new(), "k".into(), "v".into())]);
+        assert_eq!(
+            match_names("[Match]\nName=a b\n[Network]\nName=c\n"),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            parse_ini("; c\nnoeq\nk=v"),
+            vec![(String::new(), "k".into(), "v".into())]
+        );
     }
 
     #[test]
@@ -327,15 +366,29 @@ mod tests {
         assert!(!glob_match("br-lan", "br-lan.20"));
         assert!(!glob_match("en?", "enp1"));
         assert!(glob_match("*", ""));
-        let topo: Vec<(String, String)> =
-            networkd_files(&spec()).into_iter().map(|f| (f.name, f.content)).collect();
+        let topo: Vec<(String, String)> = networkd_files(&spec())
+            .into_iter()
+            .map(|f| (f.name, f.content))
+            .collect();
         // netplan's generated file loses against the vOPNsense port file
         let mut with_netplan = topo.clone();
-        with_netplan.push(("10-netplan-enp1s0.network".into(), "[Match]\nName=enp1s0\n".into()));
-        assert_eq!(first_match(&with_netplan, "enp1s0"), Some("00-vopnsense-port-enp1s0.network"));
-        assert_eq!(first_match(&with_netplan, "br-wan"), Some("90-vopnsense-br-wan.network"));
+        with_netplan.push((
+            "10-netplan-enp1s0.network".into(),
+            "[Match]\nName=enp1s0\n".into(),
+        ));
+        assert_eq!(
+            first_match(&with_netplan, "enp1s0"),
+            Some("00-vopnsense-port-enp1s0.network")
+        );
+        assert_eq!(
+            first_match(&with_netplan, "br-wan"),
+            Some("90-vopnsense-br-wan.network")
+        );
         assert_eq!(first_match(&with_netplan, "wlan0"), None);
-        assert_eq!(first_match(&[("a.network".into(), "[Network]\nDHCP=yes\n".into())], "x"), None);
+        assert_eq!(
+            first_match(&[("a.network".into(), "[Network]\nDHCP=yes\n".into())], "x"),
+            None
+        );
         // the old fallback layout (a competing br-wan file) is shadowed by the
         // topology file, which sorts first
         let old = vec![(
@@ -365,11 +418,17 @@ mod tests {
     #[test]
     fn golden() {
         let mut all = String::new();
-        for f in networkd_files(&spec()).into_iter().chain([nm_unmanaged(&spec())]) {
+        for f in networkd_files(&spec())
+            .into_iter()
+            .chain([nm_unmanaged(&spec())])
+        {
             all.push_str(&format!("==> {} <==\n{}", f.name, f.content));
         }
         if std::env::var_os("UPDATE_GOLDEN").is_some() {
-            let p = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/host_topology.golden");
+            let p = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/testdata/host_topology.golden"
+            );
             std::fs::write(p, &all).expect("update golden");
         }
         let expected = include_str!("testdata/host_topology.golden");

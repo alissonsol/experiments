@@ -78,7 +78,9 @@ impl FakePorts {
             restart_budget: 3,
             ..FakeState::default()
         };
-        FakePorts { state: Arc::new(Mutex::new(st)) }
+        FakePorts {
+            state: Arc::new(Mutex::new(st)),
+        }
     }
 
     /// Makes `op` (e.g. `priv.fallback_activate`) fail.
@@ -113,7 +115,11 @@ impl FakePorts {
 
     fn call(&self, op: &str, args: String) -> Result<(), PortError> {
         let mut st = lock(&self.state);
-        st.calls.push(if args.is_empty() { op.to_owned() } else { format!("{op} {args}") });
+        st.calls.push(if args.is_empty() {
+            op.to_owned()
+        } else {
+            format!("{op} {args}")
+        });
         if st.failing.contains(op) {
             Err(PortError::Failed(format!("{op} injected failure")))
         } else {
@@ -147,13 +153,18 @@ impl PrivilegedPort for FakePorts {
 #[async_trait]
 impl GuestPort for FakePorts {
     async fn update_alias(&self, update: &AliasUpdate) -> Result<(), PortError> {
-        self.call("guest.update_alias", format!("{} {}", update.name, update.entries.len()))?;
+        self.call(
+            "guest.update_alias",
+            format!("{} {}", update.name, update.entries.len()),
+        )?;
         lock(&self.state).aliases.push(update.clone());
         Ok(())
     }
     async fn kill_states(&self, request: &PfKillStates) -> Result<u64, PortError> {
         self.call("guest.kill_states", request.addrs.len().to_string())?;
-        lock(&self.state).killed.extend(request.addrs.iter().copied());
+        lock(&self.state)
+            .killed
+            .extend(request.addrs.iter().copied());
         Ok(request.addrs.len() as u64)
     }
     async fn import_leases(&self, leases: &Leases) -> Result<(), PortError> {
@@ -180,14 +191,20 @@ impl VmPort for FakePorts {
 
 #[async_trait]
 impl RestartLimiter for FakePorts {
-    async fn try_begin(&self, _now: UtcTimestamp, _reason: &str) -> Result<RestartPermit, PortError> {
+    async fn try_begin(
+        &self,
+        _now: UtcTimestamp,
+        _reason: &str,
+    ) -> Result<RestartPermit, PortError> {
         self.call("limiter.try_begin", String::new())?;
         let mut st = lock(&self.state);
         if st.restart_attempts >= st.restart_budget {
             Ok(RestartPermit::LimitReached)
         } else {
             st.restart_attempts += 1;
-            Ok(RestartPermit::Allowed { attempt: st.restart_attempts })
+            Ok(RestartPermit::Allowed {
+                attempt: st.restart_attempts,
+            })
         }
     }
     async fn record_outcome(&self, _now: UtcTimestamp, success: bool) -> Result<(), PortError> {
@@ -209,7 +226,11 @@ impl EventSink for FakePorts {
         lock(&self.state).records.push(record.clone());
         Ok(())
     }
-    async fn set_config_changes_blocked(&self, blocked: bool, _reason: &str) -> Result<(), PortError> {
+    async fn set_config_changes_blocked(
+        &self,
+        blocked: bool,
+        _reason: &str,
+    ) -> Result<(), PortError> {
         self.call("sink.block_config", blocked.to_string())?;
         lock(&self.state).config_blocked = Some(blocked);
         Ok(())

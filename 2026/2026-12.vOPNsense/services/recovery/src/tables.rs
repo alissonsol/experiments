@@ -30,7 +30,12 @@ pub const TABLE_NAMES: [&str; 5] = [
 /// tables must re-establish through inspection). Recovery sends the kill
 /// itself through guestd's `POST /v1/pf/kill-states` ([`PfKillStates`])
 /// once the update is in place.
-pub const KILL_ON_ADD: [&str; 4] = [ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6, ALIAS_ENROLLED4, ALIAS_ENROLLED6];
+pub const KILL_ON_ADD: [&str; 4] = [
+    ALIAS_INSPECT_DOWN4,
+    ALIAS_INSPECT_DOWN6,
+    ALIAS_ENROLLED4,
+    ALIAS_ENROLLED6,
+];
 
 /// Contents of the recovery-relevant pf tables.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -62,7 +67,8 @@ impl TableState {
 
     /// Sets both block tables from a mixed list, splitting by family.
     pub fn set_inspect_down(&mut self, block: Vec<IpNet>) {
-        let (v4, v6): (Vec<IpNet>, Vec<IpNet>) = block.into_iter().partition(|n| matches!(n, IpNet::V4(_)));
+        let (v4, v6): (Vec<IpNet>, Vec<IpNet>) =
+            block.into_iter().partition(|n| matches!(n, IpNet::V4(_)));
         self.inspect_down4 = normalized(v4);
         self.inspect_down6 = normalized(v6);
     }
@@ -141,8 +147,15 @@ pub fn update_for(name: &str, entries: &[IpNet]) -> AliasUpdate {
 
 /// The change for one table from `from` to `to` (sent even if equal).
 pub fn change(name: &str, from: &TableState, to: &TableState) -> TableChange {
-    let kill = if KILL_ON_ADD.contains(&name) { added(from.get(name), to.get(name)) } else { Vec::new() };
-    TableChange { update: update_for(name, to.get(name)), kill }
+    let kill = if KILL_ON_ADD.contains(&name) {
+        added(from.get(name), to.get(name))
+    } else {
+        Vec::new()
+    };
+    TableChange {
+        update: update_for(name, to.get(name)),
+        kill,
+    }
 }
 
 /// Changes needed to go from `from` to `to`, in [`TABLE_NAMES`] order.
@@ -164,7 +177,10 @@ pub fn kill_requests(sources: &[IpNet]) -> (Vec<PfKillStates>, Vec<IpNet>) {
     let (ok, rejected): (Vec<IpNet>, Vec<IpNet>) = normalized(sources.to_vec())
         .into_iter()
         .partition(|n| PfKillStates { addrs: vec![*n] }.validate().is_ok());
-    let requests = ok.chunks(KILL_STATES_MAX).map(|c| PfKillStates { addrs: c.to_vec() }).collect();
+    let requests = ok
+        .chunks(KILL_STATES_MAX)
+        .map(|c| PfKillStates { addrs: c.to_vec() })
+        .collect();
     (requests, rejected)
 }
 
@@ -190,19 +206,47 @@ mod tests {
     fn names_are_the_contract_names() {
         use vop_contracts::names;
         assert_eq!(
-            [ALIAS_INSPECT_DOWN4, ALIAS_INSPECT_DOWN6, ALIAS_ENROLLED4, ALIAS_ENROLLED6, ALIAS_FAILOPEN],
-            [names::VOP_INSPECT_DOWN4, names::VOP_INSPECT_DOWN6, names::VOP_ENROLLED4, names::VOP_ENROLLED6, names::VOP_FAILOPEN]
+            [
+                ALIAS_INSPECT_DOWN4,
+                ALIAS_INSPECT_DOWN6,
+                ALIAS_ENROLLED4,
+                ALIAS_ENROLLED6,
+                ALIAS_FAILOPEN
+            ],
+            [
+                names::VOP_INSPECT_DOWN4,
+                names::VOP_INSPECT_DOWN6,
+                names::VOP_ENROLLED4,
+                names::VOP_ENROLLED6,
+                names::VOP_FAILOPEN
+            ]
         );
         assert!(TABLE_NAMES.iter().all(|t| names::PF_TABLES.contains(t)));
     }
 
     #[test]
     fn kill_requests_respect_the_contract() {
-        let (reqs, rejected) = kill_requests(&[net("10.0.0.5/32"), net("::/0"), net("10.0.0.5/32"), net("2001:db8::/48")]);
-        assert_eq!(reqs, vec![PfKillStates { addrs: vec![net("10.0.0.5/32"), net("2001:db8::/48")] }]);
+        let (reqs, rejected) = kill_requests(&[
+            net("10.0.0.5/32"),
+            net("::/0"),
+            net("10.0.0.5/32"),
+            net("2001:db8::/48"),
+        ]);
+        assert_eq!(
+            reqs,
+            vec![PfKillStates {
+                addrs: vec![net("10.0.0.5/32"), net("2001:db8::/48")]
+            }]
+        );
         assert_eq!(rejected, vec![net("::/0")]);
         assert!(reqs.iter().all(|r| r.validate().is_ok()));
-        let many: Vec<IpNet> = (0..(KILL_STATES_MAX as u32 + 1)).map(|i| IpNet::V4(ipnet::Ipv4Net::new(std::net::Ipv4Addr::from(0x0a00_0000 + i), 32).expect("n"))).collect();
+        let many: Vec<IpNet> = (0..(KILL_STATES_MAX as u32 + 1))
+            .map(|i| {
+                IpNet::V4(
+                    ipnet::Ipv4Net::new(std::net::Ipv4Addr::from(0x0a00_0000 + i), 32).expect("n"),
+                )
+            })
+            .collect();
         let (reqs, _) = kill_requests(&many);
         assert_eq!(reqs.len(), 2);
         assert_eq!(kill_requests(&[]), (Vec::new(), Vec::new()));
@@ -210,7 +254,10 @@ mod tests {
 
     #[test]
     fn normal_and_accessors() {
-        let e = EnrolledSet { v4: vec!["10.0.0.5/32".parse().expect("v4")], v6: vec!["2001:db8::5/128".parse().expect("v6")] };
+        let e = EnrolledSet {
+            v4: vec!["10.0.0.5/32".parse().expect("v4")],
+            v6: vec!["2001:db8::5/128".parse().expect("v6")],
+        };
         let mut t = TableState::normal(&e);
         assert_eq!(t.get(ALIAS_ENROLLED4), &[net("10.0.0.5/32")]);
         assert_eq!(t.get(ALIAS_ENROLLED6), &[net("2001:db8::5/128")]);
@@ -221,25 +268,39 @@ mod tests {
         t.set(ALIAS_INSPECT_DOWN6, vec![net("2001:db8::6/128")]);
         t.set("vop_other", vec![net("10.0.0.7/32")]);
         assert_eq!(t.failopen.len(), 1);
-        assert_eq!(t.inspect_down(), vec![net("10.0.0.6/32"), net("2001:db8::6/128")]);
+        assert_eq!(
+            t.inspect_down(),
+            vec![net("10.0.0.6/32"), net("2001:db8::6/128")]
+        );
         t.set(ALIAS_ENROLLED4, vec![]);
         t.set(ALIAS_ENROLLED6, vec![]);
         assert!(t.enrolled4.is_empty() && t.enrolled6.is_empty());
-        t.set_inspect_down(vec![net("2001:db8::9/128"), net("10.0.0.9/32"), net("10.0.0.9/32")]);
+        t.set_inspect_down(vec![
+            net("2001:db8::9/128"),
+            net("10.0.0.9/32"),
+            net("10.0.0.9/32"),
+        ]);
         assert_eq!(t.inspect_down4, vec![net("10.0.0.9/32")]);
         assert_eq!(t.inspect_down6, vec![net("2001:db8::9/128")]);
     }
 
     #[test]
     fn diff_persistence_and_kill_sources() {
-        let e = EnrolledSet { v4: vec!["10.0.0.5/32".parse().expect("v4")], v6: vec![] };
+        let e = EnrolledSet {
+            v4: vec!["10.0.0.5/32".parse().expect("v4")],
+            v6: vec![],
+        };
         let normal = TableState::normal(&e);
         let mut blocked = normal.clone();
         blocked.inspect_down4 = vec![net("10.0.0.5/32")];
         let d = diff(&normal, &blocked);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].update.name, ALIAS_INSPECT_DOWN4);
-        assert_eq!(d[0].kill, vec![net("10.0.0.5/32")], "newly blocked sources lose their states");
+        assert_eq!(
+            d[0].kill,
+            vec![net("10.0.0.5/32")],
+            "newly blocked sources lose their states"
+        );
         assert!(d[0].update.persist);
         assert!(!d[0].update.kill_removed_states);
         let back = diff(&blocked, &normal);
@@ -249,14 +310,30 @@ mod tests {
         open.enrolled4.clear();
         open.failopen = vec![net("10.0.0.5/32")];
         let d = diff(&normal, &open);
-        assert_eq!(d.iter().map(|c| c.update.name.as_str()).collect::<Vec<_>>(), vec![ALIAS_ENROLLED4, ALIAS_FAILOPEN]);
+        assert_eq!(
+            d.iter().map(|c| c.update.name.as_str()).collect::<Vec<_>>(),
+            vec![ALIAS_ENROLLED4, ALIAS_FAILOPEN]
+        );
         assert!(d.iter().all(|c| c.kill.is_empty() && c.update.persist));
-        assert!(d[0].update.kill_removed_states, "same semantics as vop-proxy");
+        assert!(
+            d[0].update.kill_removed_states,
+            "same semantics as vop-proxy"
+        );
         assert!(!d[1].update.kill_removed_states);
         let restore = diff(&open, &normal);
         assert_eq!(restore[0].kill, vec![net("10.0.0.5/32")]);
         assert!(diff(&normal, &normal).is_empty());
-        assert_eq!(change(ALIAS_ENROLLED4, &normal, &normal).update.entries, vec![net("10.0.0.5/32")]);
-        assert_eq!(normalized(vec![net("10.0.0.2/32"), net("10.0.0.1/32"), net("10.0.0.2/32")]), vec![net("10.0.0.1/32"), net("10.0.0.2/32")]);
+        assert_eq!(
+            change(ALIAS_ENROLLED4, &normal, &normal).update.entries,
+            vec![net("10.0.0.5/32")]
+        );
+        assert_eq!(
+            normalized(vec![
+                net("10.0.0.2/32"),
+                net("10.0.0.1/32"),
+                net("10.0.0.2/32")
+            ]),
+            vec![net("10.0.0.1/32"), net("10.0.0.2/32")]
+        );
     }
 }

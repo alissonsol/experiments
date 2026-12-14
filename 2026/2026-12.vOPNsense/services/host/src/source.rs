@@ -52,8 +52,8 @@ pub mod tools {
 
     /// Every program discovery may execute.
     pub const ALL: [&str; 13] = [
-        VIRSH, VBOXMANAGE, VMRUN, LXC, INCUS, MULTIPASS, DPKG_QUERY, APT_CACHE, SYSTEMCTL, IP, ETHTOOL,
-        LOGINCTL, UNAME,
+        VIRSH, VBOXMANAGE, VMRUN, LXC, INCUS, MULTIPASS, DPKG_QUERY, APT_CACHE, SYSTEMCTL, IP,
+        ETHTOOL, LOGINCTL, UNAME,
     ];
 }
 
@@ -71,7 +71,8 @@ pub trait FileSource: Send + Sync {
 
     /// Reads a whole file as UTF-8 text (invalid sequences replaced).
     fn read_to_string(&self, path: &str) -> io::Result<String> {
-        self.read_bytes(path).map(|b| String::from_utf8_lossy(&b).into_owned())
+        self.read_bytes(path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
     }
 
     /// True if the path exists (following symlinks is not required).
@@ -104,7 +105,12 @@ pub fn link_basename(files: &dyn FileSource, path: &str) -> Option<String> {
     files
         .read_link(path)
         .ok()
-        .and_then(|t| t.trim_end_matches('/').rsplit('/').next().map(str::to_owned))
+        .and_then(|t| {
+            t.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .map(str::to_owned)
+        })
         .filter(|s| !s.is_empty())
 }
 
@@ -126,7 +132,8 @@ impl FakeFiles {
 
     /// Adds a text file.
     pub fn file(mut self, path: &str, content: impl AsRef<[u8]>) -> Self {
-        self.files.insert(path.to_owned(), content.as_ref().to_vec());
+        self.files
+            .insert(path.to_owned(), content.as_ref().to_vec());
         self
     }
 
@@ -150,7 +157,8 @@ impl FakeFiles {
 
     /// Adds a file in place.
     pub fn insert_file(&mut self, path: &str, content: impl AsRef<[u8]>) {
-        self.files.insert(path.to_owned(), content.as_ref().to_vec());
+        self.files
+            .insert(path.to_owned(), content.as_ref().to_vec());
     }
 
     fn check_error(&self, path: &str) -> io::Result<()> {
@@ -181,7 +189,9 @@ impl FileSource for FakeFiles {
 
     fn exists(&self, path: &str) -> bool {
         !self.errors.contains_key(path)
-            && (self.files.contains_key(path) || self.links.contains_key(path) || self.is_implied_dir(path))
+            && (self.files.contains_key(path)
+                || self.links.contains_key(path)
+                || self.is_implied_dir(path))
     }
 
     fn read_dir(&self, path: &str) -> io::Result<Vec<String>> {
@@ -242,13 +252,23 @@ impl CommandSpec {
     /// arguments are bounded and free of NUL bytes.
     pub fn validate(&self) -> Result<(), CommandError> {
         if !tools::ALL.contains(&self.program.as_str()) {
-            return Err(CommandError::InvalidCommand(format!("program {:?} is not allowed", self.program)));
+            return Err(CommandError::InvalidCommand(format!(
+                "program {:?} is not allowed",
+                self.program
+            )));
         }
         if self.args.len() > MAX_ARGS {
             return Err(CommandError::InvalidCommand("too many arguments".into()));
         }
-        if let Some(bad) = self.args.iter().find(|a| a.len() > MAX_ARG_LEN || a.contains('\0')) {
-            return Err(CommandError::InvalidCommand(format!("argument rejected: {:?}", truncate(bad, 40))));
+        if let Some(bad) = self
+            .args
+            .iter()
+            .find(|a| a.len() > MAX_ARG_LEN || a.contains('\0'))
+        {
+            return Err(CommandError::InvalidCommand(format!(
+                "argument rejected: {:?}",
+                truncate(bad, 40)
+            )));
         }
         Ok(())
     }
@@ -405,11 +425,19 @@ mod tests {
         assert_eq!(f.read_dir("/a/").unwrap(), vec!["b", "empty", "l"]);
         assert!(f.read_dir("/a/empty").unwrap().is_empty());
         assert!(f.read_dir("/nope").is_err());
-        assert!(f.exists("/a/b") && f.exists("/a/b/c") && f.exists("/a/l") && !f.exists("/a/denied"));
+        assert!(
+            f.exists("/a/b") && f.exists("/a/b/c") && f.exists("/a/l") && !f.exists("/a/denied")
+        );
         assert_eq!(read_trimmed(&f, "/a/b/c").as_deref(), Some("x"));
         assert_eq!(link_basename(&f, "/a/l").as_deref(), Some("y"));
-        assert_eq!(f.read_bytes("/a/denied").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(f.read_dir("/a/denied").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            f.read_bytes("/a/denied").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            f.read_dir("/a/denied").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert!(f.read_link("/a/b/c").is_err());
         assert_eq!(read_number::<u32>(&f, "/a/b/c"), None);
         let mut g = f.clone();
@@ -419,35 +447,75 @@ mod tests {
 
     #[test]
     fn command_spec_validation() {
-        assert!(CommandSpec::new(tools::IP, &["-j", "addr"]).validate().is_ok());
+        assert!(
+            CommandSpec::new(tools::IP, &["-j", "addr"])
+                .validate()
+                .is_ok()
+        );
         assert!(CommandSpec::new("ip", &[]).validate().is_err());
-        assert!(CommandSpec::new("/bin/sh", &["-c", "x"]).validate().is_err());
+        assert!(
+            CommandSpec::new("/bin/sh", &["-c", "x"])
+                .validate()
+                .is_err()
+        );
         assert!(CommandSpec::new(tools::IP, &["a\0b"]).validate().is_err());
         let long = "a".repeat(MAX_ARG_LEN + 1);
-        assert!(CommandSpec::new(tools::IP, &[long.as_str()]).validate().is_err());
+        assert!(
+            CommandSpec::new(tools::IP, &[long.as_str()])
+                .validate()
+                .is_err()
+        );
         let many = vec!["a"; MAX_ARGS + 1];
         assert!(CommandSpec::new(tools::IP, &many).validate().is_err());
-        assert_eq!(CommandSpec::new(tools::IP, &["-j", "addr"]).display(), "/usr/bin/ip -j addr");
+        assert_eq!(
+            CommandSpec::new(tools::IP, &["-j", "addr"]).display(),
+            "/usr/bin/ip -j addr"
+        );
     }
 
     #[test]
     fn output_summary() {
-        assert_eq!(CommandOutput::failed(1, "\n  error: denied\nmore").error_summary(), "error: denied");
+        assert_eq!(
+            CommandOutput::failed(1, "\n  error: denied\nmore").error_summary(),
+            "error: denied"
+        );
         assert_eq!(CommandOutput::failed(3, "").error_summary(), "exit code 3");
-        let sig = CommandOutput { status: None, ..Default::default() };
+        let sig = CommandOutput {
+            status: None,
+            ..Default::default()
+        };
         assert_eq!(sig.error_summary(), "terminated by a signal");
         assert!(CommandOutput::ok("x").success());
     }
 
     #[tokio::test]
     async fn fake_commands_replay() {
-        let f = FakeCommands::new()
-            .ok("/usr/bin/ip -j addr", "[]")
-            .respond("/usr/bin/uname -m", Err(CommandError::Timeout { program: "uname".into(), secs: 1 }));
-        assert_eq!(f.run(&CommandSpec::new(tools::IP, &["-j", "addr"])).await.unwrap().stdout, "[]");
-        assert!(matches!(f.run(&CommandSpec::new(tools::UNAME, &["-m"])).await, Err(CommandError::Timeout { .. })));
-        assert!(matches!(f.run(&CommandSpec::new(tools::VIRSH, &[])).await, Err(CommandError::NotFound(_))));
-        assert!(matches!(f.run(&CommandSpec::new("/bin/sh", &[])).await, Err(CommandError::InvalidCommand(_))));
+        let f = FakeCommands::new().ok("/usr/bin/ip -j addr", "[]").respond(
+            "/usr/bin/uname -m",
+            Err(CommandError::Timeout {
+                program: "uname".into(),
+                secs: 1,
+            }),
+        );
+        assert_eq!(
+            f.run(&CommandSpec::new(tools::IP, &["-j", "addr"]))
+                .await
+                .unwrap()
+                .stdout,
+            "[]"
+        );
+        assert!(matches!(
+            f.run(&CommandSpec::new(tools::UNAME, &["-m"])).await,
+            Err(CommandError::Timeout { .. })
+        ));
+        assert!(matches!(
+            f.run(&CommandSpec::new(tools::VIRSH, &[])).await,
+            Err(CommandError::NotFound(_))
+        ));
+        assert!(matches!(
+            f.run(&CommandSpec::new("/bin/sh", &[])).await,
+            Err(CommandError::InvalidCommand(_))
+        ));
         assert_eq!(f.calls().len(), 3);
     }
 }

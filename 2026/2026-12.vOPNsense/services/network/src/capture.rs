@@ -86,7 +86,11 @@ fn argv(a: &[&str]) -> Vec<String> {
 
 /// Capture identifier for a timestamp: `cap-YYYYMMDDTHHMMSSmmmZ`.
 pub fn capture_id(at: UtcTimestamp) -> String {
-    let digits: String = at.to_rfc3339().chars().filter(char::is_ascii_digit).collect();
+    let digits: String = at
+        .to_rfc3339()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
     let (date, rest) = digits.split_at(digits.len().min(8));
     format!("cap-{date}T{rest}Z")
 }
@@ -94,7 +98,10 @@ pub fn capture_id(at: UtcTimestamp) -> String {
 /// Builds the capture plan for `runtime_root`.
 pub fn capture_plan(runtime_root: &Path, at: UtcTimestamp, reason: &str) -> CapturePlan {
     let id = capture_id(at);
-    let mut sysctls = vec![IPV4_FORWARD.to_owned(), "net.ipv6.conf.all.forwarding".to_owned()];
+    let mut sysctls = vec![
+        IPV4_FORWARD.to_owned(),
+        "net.ipv6.conf.all.forwarding".to_owned(),
+    ];
     sysctls.extend(BRIDGE_NF_KEYS.iter().map(|k| (*k).to_owned()));
     for b in [BR_WAN, BR_LAN] {
         sysctls.push(format!("net.ipv6.conf.{b}.forwarding"));
@@ -105,12 +112,30 @@ pub fn capture_plan(runtime_root: &Path, at: UtcTimestamp, reason: &str) -> Capt
         reason: reason.to_owned(),
         dirs: CAPTURE_DIRS.iter().map(PathBuf::from).collect(),
         commands: vec![
-            CaptureCommand { output: "ip-link.json".into(), argv: argv(&["ip", "-j", "-d", "link", "show"]) },
-            CaptureCommand { output: "ip-addr.json".into(), argv: argv(&["ip", "-j", "address", "show"]) },
-            CaptureCommand { output: "ip-route4.json".into(), argv: argv(&["ip", "-j", "-4", "route", "show", "table", "all"]) },
-            CaptureCommand { output: "ip-route6.json".into(), argv: argv(&["ip", "-j", "-6", "route", "show", "table", "all"]) },
-            CaptureCommand { output: "bridge-vlan.json".into(), argv: argv(&["bridge", "-j", "vlan", "show"]) },
-            CaptureCommand { output: "nft-ruleset.json".into(), argv: argv(&["nft", "-j", "list", "ruleset"]) },
+            CaptureCommand {
+                output: "ip-link.json".into(),
+                argv: argv(&["ip", "-j", "-d", "link", "show"]),
+            },
+            CaptureCommand {
+                output: "ip-addr.json".into(),
+                argv: argv(&["ip", "-j", "address", "show"]),
+            },
+            CaptureCommand {
+                output: "ip-route4.json".into(),
+                argv: argv(&["ip", "-j", "-4", "route", "show", "table", "all"]),
+            },
+            CaptureCommand {
+                output: "ip-route6.json".into(),
+                argv: argv(&["ip", "-j", "-6", "route", "show", "table", "all"]),
+            },
+            CaptureCommand {
+                output: "bridge-vlan.json".into(),
+                argv: argv(&["bridge", "-j", "vlan", "show"]),
+            },
+            CaptureCommand {
+                output: "nft-ruleset.json".into(),
+                argv: argv(&["nft", "-j", "list", "ruleset"]),
+            },
         ],
         sysctls,
     }
@@ -197,18 +222,27 @@ pub fn restore_plan(
     captured_sysctls: &BTreeMap<String, String>,
     disable_autostart: bool,
 ) -> Result<RestorePlan> {
-    validate_ident("capture_id", capture_id).map_err(|e| crate::error::NetworkError::invalid("capture_id", e.to_string()))?;
+    validate_ident("capture_id", capture_id)
+        .map_err(|e| crate::error::NetworkError::invalid("capture_id", e.to_string()))?;
     let mut steps = vec![RestoreStep::StopVm, RestoreStep::FallbackDeactivate];
     for (family, name) in [
         (NftFamily::Inet, TABLE_FALLBACK),
         (NftFamily::Bridge, TABLE_BRIDGE),
         (NftFamily::Bridge, TABLE_BOOT_GUARD),
     ] {
-        steps.push(RestoreStep::RemoveNftTable { table: NftTable::removal(family, name)? });
+        steps.push(RestoreStep::RemoveNftTable {
+            table: NftTable::removal(family, name)?,
+        });
     }
-    steps.push(RestoreStep::RemoveFiles { paths: topology.install_paths() });
-    steps.push(RestoreStep::DeleteLinks { names: vec![BR_WAN.to_owned(), BR_LAN.to_owned()] });
-    steps.push(RestoreStep::RestoreCapture { capture_id: capture_id.to_owned() });
+    steps.push(RestoreStep::RemoveFiles {
+        paths: topology.install_paths(),
+    });
+    steps.push(RestoreStep::DeleteLinks {
+        names: vec![BR_WAN.to_owned(), BR_LAN.to_owned()],
+    });
+    steps.push(RestoreStep::RestoreCapture {
+        capture_id: capture_id.to_owned(),
+    });
     steps.push(RestoreStep::RegenerateNetplan);
     let mut settings = Vec::new();
     for (k, v) in captured_sysctls {
@@ -219,18 +253,26 @@ pub fn restore_plan(
     }
     steps.push(RestoreStep::RestoreSysctls { settings });
     steps.push(RestoreStep::ReloadNetworkServices);
-    steps.push(RestoreStep::Reconfigure { ifaces: vec![nics.wan.clone(), nics.lan.clone()] });
+    steps.push(RestoreStep::Reconfigure {
+        ifaces: vec![nics.wan.clone(), nics.lan.clone()],
+    });
     if disable_autostart {
         steps.push(RestoreStep::DisableAutostart);
     }
     Ok(RestorePlan {
         capture_id: capture_id.to_owned(),
         steps,
-        kept: vec!["OPNsense VM and its disks".into(), "cache".into(), "telemetry".into(), "configuration revisions".into()],
+        kept: vec![
+            "OPNsense VM and its disks".into(),
+            "cache".into(),
+            "telemetry".into(),
+            "configuration revisions".into(),
+        ],
         disclosures: vec![
             "Physical cables must be moved back to the previous router by hand.".into(),
             "A removed router cannot be restored by software.".into(),
-            "Host connectivity returns only as far as the captured configuration provided it.".into(),
+            "Host connectivity returns only as far as the captured configuration provided it."
+                .into(),
         ],
     })
 }
@@ -247,8 +289,14 @@ impl RestorePlan {
             match s {
                 RestoreStep::FallbackDeactivate => ops.push(PrivOp::FallbackDeactivate),
                 RestoreStep::RemoveNftTable { table } => ops.push(table.priv_op()),
-                RestoreStep::RestoreCapture { capture_id } => ops.push(PrivOp::RestoreHostNetwork { capture_id: capture_id.clone() }),
-                RestoreStep::RestoreSysctls { settings } => ops.extend(settings.iter().map(SysctlSetting::priv_op)),
+                RestoreStep::RestoreCapture { capture_id } => {
+                    ops.push(PrivOp::RestoreHostNetwork {
+                        capture_id: capture_id.clone(),
+                    })
+                }
+                RestoreStep::RestoreSysctls { settings } => {
+                    ops.extend(settings.iter().map(SysctlSetting::priv_op))
+                }
                 RestoreStep::DisableAutostart => ops.push(PrivOp::ServiceControl {
                     unit: "vopnsensed.service".into(),
                     action: ServiceAction::Disable,
@@ -279,7 +327,11 @@ mod tests {
         validate_ident("capture_id", &p.capture_id).expect("ident");
         assert!(p.dest_dir.ends_with("host-capture/cap-20261213T120000000Z"));
         assert!(p.dirs.contains(&PathBuf::from("/etc/netplan")));
-        assert!(p.commands.iter().all(|c| !c.argv.iter().any(|a| a.contains(' '))));
+        assert!(
+            p.commands
+                .iter()
+                .all(|c| !c.argv.iter().any(|a| a.contains(' ')))
+        );
         assert!(p.sysctls.contains(&"net.ipv4.ip_forward".to_owned()));
         let s = p.summary(NOW);
         assert_eq!(s.id, p.capture_id);
@@ -290,23 +342,43 @@ mod tests {
     fn restore() {
         let cfg = dual_stack();
         let nics = HostNics::from_config(&cfg).expect("nics");
-        let topo = HostTopology::from_config(&cfg, &nics).expect("t").render().expect("r");
+        let topo = HostTopology::from_config(&cfg, &nics)
+            .expect("t")
+            .render()
+            .expect("r");
         let mut cap = BTreeMap::new();
         cap.insert("net.ipv4.ip_forward".to_owned(), "0\n".to_owned());
         cap.insert("net.ipv6.conf.all.forwarding".to_owned(), "0".to_owned());
         let p = restore_plan("cap-1", &topo, &nics, &cap, true).expect("plan");
         assert_eq!(p.steps[0], RestoreStep::StopVm);
-        assert!(matches!(p.steps.last(), Some(RestoreStep::DisableAutostart)));
+        assert!(matches!(
+            p.steps.last(),
+            Some(RestoreStep::DisableAutostart)
+        ));
         let ops = p.priv_ops();
         assert_eq!(ops[0], PrivOp::FallbackDeactivate);
         assert!(ops.iter().all(|o| o.validate().is_ok()), "{ops:#?}");
-        assert!(ops.contains(&PrivOp::RestoreHostNetwork { capture_id: "cap-1".into() }));
-        assert_eq!(ops.iter().filter(|o| matches!(o, PrivOp::NftApply { .. })).count(), 3);
+        assert!(ops.contains(&PrivOp::RestoreHostNetwork {
+            capture_id: "cap-1".into()
+        }));
+        assert_eq!(
+            ops.iter()
+                .filter(|o| matches!(o, PrivOp::NftApply { .. }))
+                .count(),
+            3
+        );
         // Both captured keys are on the helper allowlist (`all.forwarding`
         // since the IPv6 fallback routing extension).
-        assert_eq!(ops.iter().filter(|o| matches!(o, PrivOp::SetSysctl { .. })).count(), 2);
+        assert_eq!(
+            ops.iter()
+                .filter(|o| matches!(o, PrivOp::SetSysctl { .. }))
+                .count(),
+            2
+        );
         assert!(p.disclosures[0].contains("cables"));
-        let RestoreStep::RemoveFiles { paths } = &p.steps[5] else { panic!("remove files") };
+        let RestoreStep::RemoveFiles { paths } = &p.steps[5] else {
+            panic!("remove files")
+        };
         assert_eq!(paths.len(), 9);
         // Ordering (NET-010): files removed, bridges deleted, capture
         // restored, netplan regenerated, services reloaded, NICs
@@ -318,9 +390,25 @@ mod tests {
         let netplan = pos(&|s| matches!(s, RestoreStep::RegenerateNetplan));
         let reload = pos(&|s| matches!(s, RestoreStep::ReloadNetworkServices));
         let reconf = pos(&|s| matches!(s, RestoreStep::Reconfigure { .. }));
-        assert!(remove < delete && delete < restore && restore < netplan && netplan < reload && reload < reconf);
-        assert_eq!(p.steps[reconf], RestoreStep::Reconfigure { ifaces: vec!["enp1s0".into(), "enp2s0".into()] });
-        assert_eq!(p.steps[delete], RestoreStep::DeleteLinks { names: vec!["br-wan".into(), "br-lan".into()] });
+        assert!(
+            remove < delete
+                && delete < restore
+                && restore < netplan
+                && netplan < reload
+                && reload < reconf
+        );
+        assert_eq!(
+            p.steps[reconf],
+            RestoreStep::Reconfigure {
+                ifaces: vec!["enp1s0".into(), "enp2s0".into()]
+            }
+        );
+        assert_eq!(
+            p.steps[delete],
+            RestoreStep::DeleteLinks {
+                names: vec!["br-wan".into(), "br-lan".into()]
+            }
+        );
         assert_eq!(NETPLAN_GENERATE_ARGV, ["netplan", "generate"]);
         let p = restore_plan("cap-1", &topo, &nics, &cap, false).expect("plan");
         assert!(!p.steps.contains(&RestoreStep::DisableAutostart));

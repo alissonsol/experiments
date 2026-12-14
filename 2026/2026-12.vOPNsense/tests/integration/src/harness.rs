@@ -155,7 +155,9 @@ pub struct Itest {
 
 impl std::fmt::Debug for Itest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Itest").field("dir", &self.dir.path()).finish_non_exhaustive()
+        f.debug_struct("Itest")
+            .field("dir", &self.dir.path())
+            .finish_non_exhaustive()
     }
 }
 
@@ -174,9 +176,13 @@ impl Itest {
         let dir = tempfile::tempdir()?;
         // The helper refuses state directories below group/other-writable
         // ancestors; keep the test root private regardless of the umask.
-        std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?;
         let base = dir.path().to_path_buf();
-        let fake = AppContext::fake_with(&base.join("donor"), b.mode).map_err(|e| HarnessError::App(e.to_string()))?;
+        let fake = AppContext::fake_with(&base.join("donor"), b.mode)
+            .map_err(|e| HarnessError::App(e.to_string()))?;
         let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
         let clock = Arc::new(ManualClock::new(vop_domain::UtcTimestamp::from_millis(
             i64::try_from(now_ms).unwrap_or(0),
@@ -195,7 +201,11 @@ impl Itest {
         accounts.add_user(OPERATOR_UID, "operator", &[b.admin_group.as_str()]);
         accounts.add_user(GUEST_UID, "guest", &["users"]);
         // Registered last: the test uid's entry always reflects `self_admin`.
-        let groups: Vec<&str> = if b.self_admin { vec![b.admin_group.as_str()] } else { vec!["users"] };
+        let groups: Vec<&str> = if b.self_admin {
+            vec![b.admin_group.as_str()]
+        } else {
+            vec!["users"]
+        };
         accounts.add_user(crate::helper::my_uid(), "tester", &groups);
         let ports = Ports {
             hypervisor: fake.hypervisor.clone(),
@@ -206,7 +216,14 @@ impl Itest {
             accounts: accounts.clone(),
         };
         let https = if b.https {
-            Some(vopnsensed::server::bind_loopback("127.0.0.1:0".parse().map_err(|_| HarnessError::App("addr".into()))?).await?)
+            Some(
+                vopnsensed::server::bind_loopback(
+                    "127.0.0.1:0"
+                        .parse()
+                        .map_err(|_| HarnessError::App("addr".into()))?,
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -219,8 +236,10 @@ impl Itest {
         if let Some(p) = https_port {
             settings.https_port = p;
         }
-        let tls = vopnsensed::admin_tls::ephemeral(time::OffsetDateTime::now_utc()).map_err(|e| HarnessError::App(e.to_string()))?;
-        let ctx = AppContext::build(settings, ports, clock.clone(), key, tls, None).map_err(|e| HarnessError::App(e.to_string()))?;
+        let tls = vopnsensed::admin_tls::ephemeral(time::OffsetDateTime::now_utc())
+            .map_err(|e| HarnessError::App(e.to_string()))?;
+        let ctx = AppContext::build(settings, ports, clock.clone(), key, tls, None)
+            .map_err(|e| HarnessError::App(e.to_string()))?;
 
         let guest = FakeGuestd::start().await?;
         let provisioner = Arc::new(MtlsProvisioner::new(guest.clone()));
@@ -241,9 +260,18 @@ impl Itest {
         let router = vopnsensed::api::router(ctx.clone());
         let api_socket = base.join("api.sock");
         let listener = vopnsensed::server::bind_path(&api_socket, None)?;
-        tokio::spawn(vopnsensed::server::serve_unix(listener, router.clone(), ctx.shutdown.clone()));
+        tokio::spawn(vopnsensed::server::serve_unix(
+            listener,
+            router.clone(),
+            ctx.shutdown.clone(),
+        ));
         if let Some(l) = https {
-            tokio::spawn(vopnsensed::server::serve_https(l, ctx.clone(), router, ctx.shutdown.clone()));
+            tokio::spawn(vopnsensed::server::serve_https(
+                l,
+                ctx.clone(),
+                router,
+                ctx.shutdown.clone(),
+            ));
         }
         Ok(Itest {
             dir,
@@ -266,13 +294,30 @@ impl Itest {
     }
 
     /// `method /api/v1<path>` over the Unix socket as the test uid.
-    pub async fn call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> Result<Resp, HttpError> {
-        uds(&self.api_socket, method, &format!("/api/v1{path}"), body, &[]).await
+    pub async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<Resp, HttpError> {
+        uds(
+            &self.api_socket,
+            method,
+            &format!("/api/v1{path}"),
+            body,
+            &[],
+        )
+        .await
     }
 
     /// Like [`Itest::call`] returning `(status, json)`; transport errors
     /// become status 0.
-    pub async fn json(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+    pub async fn json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
         match self.call(method, path, body).await {
             Ok(r) => (r.status, r.json()),
             Err(e) => (0, serde_json::Value::String(e.to_string())),
@@ -309,13 +354,21 @@ impl Itest {
                 },
             )
             .map_err(|e| e.message)?;
-        let p = self.ctx.config_txn.plan(d.id).await.map_err(|e| e.message)?;
+        let p = self
+            .ctx
+            .config_txn
+            .plan(d.id)
+            .await
+            .map_err(|e| e.message)?;
         Ok((d.id, p.plan_hash))
     }
 
     /// Waits up to 60 s for operation `id`.
     pub async fn wait_op(&self, id: OperationId) -> Option<Operation> {
-        tokio::time::timeout(Duration::from_secs(60), self.ctx.ops.wait(id)).await.ok().flatten()
+        tokio::time::timeout(Duration::from_secs(60), self.ctx.ops.wait(id))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Waits for the operation of an `OperationAccepted` body.
@@ -341,7 +394,9 @@ impl Itest {
         if status != 202 {
             return Err(format!("activate: {status} {body}"));
         }
-        self.wait_accepted(&body).await.ok_or_else(|| "activation did not finish".to_owned())
+        self.wait_accepted(&body)
+            .await
+            .ok_or_else(|| "activation did not finish".to_owned())
     }
 
     /// Polls `f` every 10 ms for up to `secs` seconds.
@@ -471,11 +526,23 @@ pub struct Send<'a> {
 impl Browser {
     /// `method /api/v1<path>` with the session cookie; `opts` selects the
     /// CSRF header and header overrides.
-    pub async fn send(&self, method: &str, path: &str, body: Option<serde_json::Value>, opts: Send<'_>) -> Result<Resp, HttpError> {
-        let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| HttpError::Tls(e.to_string()))?;
-        let mut rb = self.client.request(m, format!("{}/api/v1{path}", self.base));
+    pub async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+        opts: Send<'_>,
+    ) -> Result<Resp, HttpError> {
+        let m = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| HttpError::Tls(e.to_string()))?;
+        let mut rb = self
+            .client
+            .request(m, format!("{}/api/v1{path}", self.base));
         if !opts.anonymous {
-            rb = rb.header("cookie", format!("vop_session={}; vop_csrf={}", self.session, self.csrf));
+            rb = rb.header(
+                "cookie",
+                format!("vop_session={}; vop_csrf={}", self.session, self.csrf),
+            );
         }
         if opts.csrf {
             rb = rb.header(vop_contracts::api::CSRF_HEADER, &self.csrf);
@@ -496,7 +563,11 @@ impl Browser {
             headers.append(k.clone(), v.clone());
         }
         let body = r.bytes().await?.to_vec();
-        Ok(Resp { status, headers, body })
+        Ok(Resp {
+            status,
+            headers,
+            body,
+        })
     }
 }
 
@@ -504,15 +575,26 @@ impl Itest {
     /// The one-time login token from `POST /session/login-token` on the
     /// socket (the part after `#ott=`).
     pub async fn login_token(&self) -> Result<String, String> {
-        let r = self.call("POST", vopnsensed::api::SESSION_LOGIN_TOKEN, None).await.map_err(|e| e.to_string())?;
-        let url = r.json()["url"].as_str().map(str::to_owned).ok_or_else(|| format!("login-token: {} {}", r.status, r.text()))?;
-        url.split_once("#ott=").map(|(_, t)| t.to_owned()).ok_or_else(|| format!("no token in {url}"))
+        let r = self
+            .call("POST", vopnsensed::api::SESSION_LOGIN_TOKEN, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let url = r.json()["url"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("login-token: {} {}", r.status, r.text()))?;
+        url.split_once("#ott=")
+            .map(|(_, t)| t.to_owned())
+            .ok_or_else(|| format!("no token in {url}"))
     }
 
     /// An HTTPS client of the loopback listener (trusts the admin CA only).
     pub fn https_client(&self) -> Result<(reqwest::Client, String), String> {
-        let port = self.https_port.ok_or("HTTPS is not served by this harness")?;
-        let client = crate::http::https_client(&self.ctx.admin_tls().ca.cert_der).map_err(|e| e.to_string())?;
+        let port = self
+            .https_port
+            .ok_or("HTTPS is not served by this harness")?;
+        let client = crate::http::https_client(&self.ctx.admin_tls().ca.cert_der)
+            .map_err(|e| e.to_string())?;
         Ok((client, format!("https://127.0.0.1:{port}")))
     }
 
@@ -537,9 +619,16 @@ impl Itest {
         if status != 200 {
             return Err(format!("login: {status}"));
         }
-        let session = crate::http::cookie(&cookies, vop_contracts::api::SESSION_COOKIE).ok_or("no session cookie")?;
-        let csrf = crate::http::cookie(&cookies, vopnsensed::auth::CSRF_COOKIE).ok_or("no csrf cookie")?;
-        Ok(Browser { client, base, session, csrf })
+        let session = crate::http::cookie(&cookies, vop_contracts::api::SESSION_COOKIE)
+            .ok_or("no session cookie")?;
+        let csrf =
+            crate::http::cookie(&cookies, vopnsensed::auth::CSRF_COOKIE).ok_or("no csrf cookie")?;
+        Ok(Browser {
+            client,
+            base,
+            session,
+            csrf,
+        })
     }
 }
 

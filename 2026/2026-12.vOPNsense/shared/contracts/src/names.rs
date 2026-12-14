@@ -124,7 +124,14 @@ mod tests {
 
     #[test]
     fn guest_paths_are_absolute() {
-        for p in [ICAPD_EVENTS_PATH, ICAPD_CONTROL_SOCKET, ICAPD_CONFIG_PATH, PAYLOAD_EVE_SOCKET, GUESTD_CONFIG_PATH, PROBE_ARM_STATE_PATH] {
+        for p in [
+            ICAPD_EVENTS_PATH,
+            ICAPD_CONTROL_SOCKET,
+            ICAPD_CONFIG_PATH,
+            PAYLOAD_EVE_SOCKET,
+            GUESTD_CONFIG_PATH,
+            PROBE_ARM_STATE_PATH,
+        ] {
             assert!(p.starts_with('/') && !p.contains(".."), "{p}");
         }
     }

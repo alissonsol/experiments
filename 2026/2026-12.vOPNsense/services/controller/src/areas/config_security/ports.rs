@@ -96,14 +96,19 @@ pub const NO_RULE_FILE_CONTRACT: &str =
 
 /// The rule files of a `GET /v1/ids/rules` answer (validated: names,
 /// sizes and digests).
-pub fn rule_files_of(files: vop_contracts::guest::IdsRuleFiles) -> Result<Vec<RuleFileText>, PortError> {
+pub fn rule_files_of(
+    files: vop_contracts::guest::IdsRuleFiles,
+) -> Result<Vec<RuleFileText>, PortError> {
     files
         .validate()
         .map_err(|e| PortError::Failed(format!("guest IDS rule files refused: {e}")))?;
     Ok(files
         .files
         .into_iter()
-        .map(|f| RuleFileText { name: f.name, text: f.text })
+        .map(|f| RuleFileText {
+            name: f.name,
+            text: f.text,
+        })
         .collect())
 }
 
@@ -114,7 +119,10 @@ pub trait ApplyPorts: Send + Sync {
     /// The default reports them as unavailable: the guest contract has no
     /// read endpoint for them yet.
     async fn ids_rule_files(&self) -> Result<Vec<RuleFileText>, PortError> {
-        Err(PortError::unavailable("the guest IDS rule files", NO_RULE_FILE_CONTRACT))
+        Err(PortError::unavailable(
+            "the guest IDS rule files",
+            NO_RULE_FILE_CONTRACT,
+        ))
     }
     /// OPNsense version of the guest (selects the release capabilities).
     async fn guest_version(&self) -> Option<String>;
@@ -157,7 +165,10 @@ pub trait ApplyPorts: Send + Sync {
 pub struct NoPorts;
 
 fn none<T>() -> Result<T, PortError> {
-    Err(PortError::unavailable("the controller ports", "not installed"))
+    Err(PortError::unavailable(
+        "the controller ports",
+        "not installed",
+    ))
 }
 
 #[async_trait]
@@ -183,7 +194,11 @@ impl ApplyPorts for NoPorts {
     async fn store_secrets(&self, _secrets: &SecretInputs) -> Result<(), PortError> {
         none()
     }
-    async fn apply_host_topology(&self, _actor: &Actor, _spec: &HostTopologySpec) -> Result<(), PortError> {
+    async fn apply_host_topology(
+        &self,
+        _actor: &Actor,
+        _spec: &HostTopologySpec,
+    ) -> Result<(), PortError> {
         none()
     }
     async fn define_vm(&self, _actor: &Actor, _resources: &VmResources) -> Result<(), PortError> {
@@ -192,7 +207,10 @@ impl ApplyPorts for NoPorts {
     async fn guest_apply(&self, _body: &ConfigApply) -> Result<ConfigApplyResult, PortError> {
         none()
     }
-    async fn guest_files(&self, _body: &GuestFileWriteRequest) -> Result<GuestFileWriteResult, PortError> {
+    async fn guest_files(
+        &self,
+        _body: &GuestFileWriteRequest,
+    ) -> Result<GuestFileWriteResult, PortError> {
         none()
     }
     async fn put_alias(&self, _update: &AliasUpdate) -> Result<(), PortError> {
@@ -215,7 +233,10 @@ mod tests {
             UtcTimestamp::from_millis(0),
             None,
             None,
-            vec![IdsRuleFile::new("emerging-scan.rules", "alert ip any any -> any any (sid:1;)\n")],
+            vec![IdsRuleFile::new(
+                "emerging-scan.rules",
+                "alert ip any any -> any any (sid:1;)\n",
+            )],
         );
         let out = rule_files_of(files.clone()).expect("valid");
         assert_eq!(out.len(), 1);

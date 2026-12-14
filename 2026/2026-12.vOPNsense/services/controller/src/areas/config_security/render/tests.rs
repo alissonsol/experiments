@@ -40,7 +40,10 @@ fn facts() -> RenderFacts {
 
 fn with_rules(f: &mut RenderFacts) {
     let file = parse_rules(RULES, "emerging-test.rules");
-    f.ids.inventory = Some(Inventory::from_rule_files(std::slice::from_ref(&file), now()));
+    f.ids.inventory = Some(Inventory::from_rule_files(
+        std::slice::from_ref(&file),
+        now(),
+    ));
     f.ids.rules = file.rules.clone();
 }
 
@@ -65,20 +68,38 @@ fn producers_are_gated_by_their_facts() {
     let r = render(RevisionId(1), &valid_config(), &f, None, None).expect("render");
     assert!(r.host_spec.is_none());
     assert!(r.files.is_empty());
-    for n in ["host topology not rendered", "cache include not rendered", "IDS runs alert-only"] {
-        assert!(r.notes.iter().any(|x| x.starts_with(n)), "{n}: {:?}", r.notes);
+    for n in [
+        "host topology not rendered",
+        "cache include not rendered",
+        "IDS runs alert-only",
+    ] {
+        assert!(
+            r.notes.iter().any(|x| x.starts_with(n)),
+            "{n}: {:?}",
+            r.notes
+        );
     }
     // Without an inventory the network IDS still runs, alert-only: IDS
     // mode, no rule overrides, nothing dropped.
     let ids = r.sections.get(IDS_XPATH).expect("IDS section");
-    assert!(ids.xml.contains("<ips>0</ips>") && ids.xml.contains("<rules/>"), "{}", ids.xml);
+    assert!(
+        ids.xml.contains("<ips>0</ips>") && ids.xml.contains("<rules/>"),
+        "{}",
+        ids.xml
+    );
     assert!(r.sections.reloads.iter().any(|a| a.service == "ids"));
     assert!(r.file_targets().is_empty());
     let body = r.sections_apply(None).expect("apply");
     assert!(body.reloads.is_empty() && !body.sections.is_empty());
     assert_eq!(r.reload_apply().sections.len(), 0);
     assert!(!r.restore_apply(None).expect("restore").reloads.is_empty());
-    assert!(r.restore_apply(Some(&r)).expect("restore").reloads.is_empty(), "nothing to undo against itself");
+    assert!(
+        r.restore_apply(Some(&r))
+            .expect("restore")
+            .reloads
+            .is_empty(),
+        "nothing to undo against itself"
+    );
     let mut ips = valid_config();
     ips.ids.mode = vop_domain::config::IdsMode::Ips;
     let r_ips = render(RevisionId(1), &ips, &f, None, None).expect("render");
@@ -87,10 +108,20 @@ fn producers_are_gated_by_their_facts() {
         Some(&ids.xml),
         "IPS without an inventory renders the alert-only section"
     );
-    let again = render(RevisionId(1), &valid_config(), &f, Some(&r.map), Some(&r.map)).expect("render");
+    let again = render(
+        RevisionId(1),
+        &valid_config(),
+        &f,
+        Some(&r.map),
+        Some(&r.map),
+    )
+    .expect("render");
     assert_eq!(again.sections_digest(), r.sections_digest());
     assert_eq!(again.files_digest(), r.files_digest());
-    assert!(r.sections_apply(Some(&r.sections.extra_fingerprint())).is_ok());
+    assert!(
+        r.sections_apply(Some(&r.sections.extra_fingerprint()))
+            .is_ok()
+    );
 }
 
 #[test]
@@ -100,7 +131,13 @@ fn approved_exclusions_without_a_ca_render_the_rules_but_no_proxy_model() {
     cfg.exclusions.approved_at = Some(now());
     cfg.exclusions.approved_by = Some("operator".into());
     let r = render(RevisionId(2), &cfg, &facts(), None, None).expect("render");
-    assert!(r.notes.iter().any(|n| n.starts_with("proxy model not rendered")), "{:?}", r.notes);
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.starts_with("proxy model not rendered")),
+        "{:?}",
+        r.notes
+    );
     assert!(r.file_targets().contains(&GuestFileTarget::SquidVopInclude));
 }
 
@@ -140,13 +177,23 @@ fn ids_files_carry_the_payload_drop_policy_and_exception_outcomes() {
         scope: Some("network,payload".into()),
     });
     let client = ClientId::new();
-    f.ids.client_addrs.insert(client, vec!["192.168.20.50".parse().expect("ip")]);
+    f.ids
+        .client_addrs
+        .insert(client, vec!["192.168.20.50".parse().expect("ip")]);
     let ok = exception(ExceptionScope::Client { client_id: client }, "sid:2000002");
-    let unknown_client = exception(ExceptionScope::Client { client_id: ClientId::new() }, "sid:2000002");
+    let unknown_client = exception(
+        ExceptionScope::Client {
+            client_id: ClientId::new(),
+        },
+        "sid:2000002",
+    );
     f.ids.exceptions = vec![ok.clone(), unknown_client.clone()];
     let r = render(RevisionId(4), &cfg, &f, None, None).expect("render");
     let targets = r.file_targets();
-    assert!(targets.contains(&GuestFileTarget::IcapdDropPolicy), "{targets:?}");
+    assert!(
+        targets.contains(&GuestFileTarget::IcapdDropPolicy),
+        "{targets:?}"
+    );
     let policy = r
         .files
         .iter()
@@ -157,17 +204,30 @@ fn ids_files_carry_the_payload_drop_policy_and_exception_outcomes() {
     assert_eq!(v["drop"][0]["sid"], 2_000_001, "{policy}");
     assert_eq!(v["sid_sources"]["2000002"], "et_open");
     assert!(!r.exception_outcomes[&ok.id.to_string()].is_empty());
-    assert!(r.exception_outcomes[&unknown_client.id.to_string()].starts_with("rejected:"), "{:?}", r.exception_outcomes);
+    assert!(
+        r.exception_outcomes[&unknown_client.id.to_string()].starts_with("rejected:"),
+        "{:?}",
+        r.exception_outcomes
+    );
     assert!(r.sections.reloads.iter().any(|a| a.service == "ids"));
 
     // Without the rule texts only the threshold file is written.
     f.ids.rules.clear();
     let r = render(RevisionId(4), &cfg, &f, None, None).expect("render");
-    assert_eq!(r.file_targets().into_iter().collect::<Vec<_>>(), [GuestFileTarget::SuricataThreshold]);
+    assert_eq!(
+        r.file_targets().into_iter().collect::<Vec<_>>(),
+        [GuestFileTarget::SuricataThreshold]
+    );
     // Without approved AV limits neither.
     cfg.av.approved_limits = None;
     let r = render(RevisionId(4), &cfg, &f, None, None).expect("render");
-    assert!(r.notes.iter().any(|n| n.starts_with("payload suricata not rendered")), "{:?}", r.notes);
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.starts_with("payload suricata not rendered")),
+        "{:?}",
+        r.notes
+    );
 }
 
 #[test]
@@ -176,10 +236,21 @@ fn reloads_follow_the_changed_sections() {
     let cfg = valid_config();
     let r = render(RevisionId(1), &cfg, &f, None, None).expect("render");
     let full = r.sections.reloads.clone();
-    assert_eq!(r.reloads_since(None), full, "without a base every reload runs");
+    assert_eq!(
+        r.reloads_since(None),
+        full,
+        "without a base every reload runs"
+    );
     let same = r.section_digests();
-    assert!(r.reloads_since(Some(&same)).is_empty(), "an unchanged re-delivery reloads nothing");
-    assert_eq!(r.reloads_since(Some(&BTreeMap::new())), full, "a record without digests counts as all changed");
+    assert!(
+        r.reloads_since(Some(&same)).is_empty(),
+        "an unchanged re-delivery reloads nothing"
+    );
+    assert_eq!(
+        r.reloads_since(Some(&BTreeMap::new())),
+        full,
+        "a record without digests counts as all changed"
+    );
 
     let only = |x: &[&str]| -> Vec<String> {
         let changed: BTreeSet<String> = x.iter().map(|s| (*s).to_owned()).collect();
@@ -194,19 +265,44 @@ fn reloads_follow_the_changed_sections() {
     assert!(fw.iter().all(|c| c.starts_with("filter")), "{fw:?}");
     assert!(only(&[IDS_XPATH]).iter().all(|c| c.starts_with("ids")));
     let lan = only(&["interfaces/lan"]);
-    assert!(lan.iter().any(|c| c.contains("reconfigure") && c.contains("lan")), "{lan:?}");
-    assert!(!lan.iter().any(|c| c.contains(&format!("reconfigure {}", r.map.wan.key))), "{lan:?}");
-    assert!(lan.iter().any(|c| c.starts_with("filter")) && lan.iter().any(|c| c.starts_with("unbound")));
+    assert!(
+        lan.iter()
+            .any(|c| c.contains("reconfigure") && c.contains("lan")),
+        "{lan:?}"
+    );
+    assert!(
+        !lan.iter()
+            .any(|c| c.contains(&format!("reconfigure {}", r.map.wan.key))),
+        "{lan:?}"
+    );
+    assert!(
+        lan.iter().any(|c| c.starts_with("filter")) && lan.iter().any(|c| c.starts_with("unbound"))
+    );
     let ppp = only(&["ppps"]);
     assert!(ppp.iter().any(|c| c.contains(&r.map.wan.key)), "{ppp:?}");
-    assert!(only(&["system/webgui"]).iter().all(|c| c.starts_with("webgui")));
-    assert!(only(&["OPNsense/Kea"]).iter().all(|c| !c.starts_with("interface")));
-    assert!(only(&["OPNsense/proxy"]).is_empty(), "no proxy reload in this rendering");
+    assert!(
+        only(&["system/webgui"])
+            .iter()
+            .all(|c| c.starts_with("webgui"))
+    );
+    assert!(
+        only(&["OPNsense/Kea"])
+            .iter()
+            .all(|c| !c.starts_with("interface"))
+    );
+    assert!(
+        only(&["OPNsense/proxy"]).is_empty(),
+        "no proxy reload in this rendering"
+    );
     let unknown = ConfigctlAction::new("custom", "run", &[]);
     assert!(reload_needed(&unknown, &r.map, &["x".to_owned()].into()));
     assert!(!reload_needed(&unknown, &r.map, &BTreeSet::new()));
     let p = ConfigctlAction::new("proxy", "reconfigure", &[]);
-    assert!(reload_needed(&p, &r.map, &["OPNsense/proxy".to_owned()].into()));
+    assert!(reload_needed(
+        &p,
+        &r.map,
+        &["OPNsense/proxy".to_owned()].into()
+    ));
 
     // changed_keys reports removed keys too.
     let mut base = same.clone();
@@ -221,15 +317,39 @@ fn platform_facts_reach_the_ids_section_and_notes() {
     let mut f = facts();
     f.hyperscan = None;
     let r = render(RevisionId(1), &cfg, &f, None, None).expect("render");
-    assert!(r.notes.iter().any(|n| n.contains("Hyperscan")), "{:?}", r.notes);
+    assert!(
+        r.notes.iter().any(|n| n.contains("Hyperscan")),
+        "{:?}",
+        r.notes
+    );
     f.hyperscan = Some(true);
     let r = render(RevisionId(1), &cfg, &f, None, None).expect("render");
-    assert!(r.sections.get(IDS_XPATH).expect("ids").xml.contains("<MPMAlgo>hs</MPMAlgo>"));
-    assert!(r.notes.iter().any(|n| n.contains("delegated prefix")), "{:?}", r.notes);
-    assert!(!r.sections.get(IDS_XPATH).expect("ids").xml.contains("2001:db8:100:"));
+    assert!(
+        r.sections
+            .get(IDS_XPATH)
+            .expect("ids")
+            .xml
+            .contains("<MPMAlgo>hs</MPMAlgo>")
+    );
+    assert!(
+        r.notes.iter().any(|n| n.contains("delegated prefix")),
+        "{:?}",
+        r.notes
+    );
+    assert!(
+        !r.sections
+            .get(IDS_XPATH)
+            .expect("ids")
+            .xml
+            .contains("2001:db8:100:")
+    );
     f.delegated_v6 = Some("2001:db8:100::/56".parse().expect("prefix"));
     let r = render(RevisionId(1), &cfg, &f, None, None).expect("render");
-    assert!(!r.notes.iter().any(|n| n.contains("delegated prefix")), "{:?}", r.notes);
+    assert!(
+        !r.notes.iter().any(|n| n.contains("delegated prefix")),
+        "{:?}",
+        r.notes
+    );
     let xml = &r.sections.get(IDS_XPATH).expect("ids").xml;
     assert!(xml.contains("2001:db8:100:"), "{xml}");
 }
@@ -237,11 +357,19 @@ fn platform_facts_reach_the_ids_section_and_notes() {
 #[test]
 fn other_control_exceptions_are_reported_as_not_enforced() {
     let mut f = facts();
-    let mut e = exception(ExceptionScope::Domain { name: "example.com".into() }, "x");
+    let mut e = exception(
+        ExceptionScope::Domain {
+            name: "example.com".into(),
+        },
+        "x",
+    );
     e.control = ControlKind::HttpsInspection;
     f.ids.exceptions = vec![e.clone()];
     let r = render(RevisionId(1), &valid_config(), &f, None, None).expect("render");
-    assert_eq!(r.exception_outcomes[&e.id.to_string()], "not enforced: no producer for the https_inspection control yet");
+    assert_eq!(
+        r.exception_outcomes[&e.id.to_string()],
+        "not enforced: no producer for the https_inspection control yet"
+    );
 }
 
 #[test]

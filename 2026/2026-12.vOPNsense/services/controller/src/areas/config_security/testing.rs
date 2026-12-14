@@ -12,8 +12,9 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vop_contracts::guest::{
-    AliasUpdate, Checkpoint, ConfigApply, ConfigApplyResult, GuestFileWriteRequest, GuestFileWriteResult,
-    GuestHealth, GuestServiceName, Leases, NdpObservation, ReloadResult, ServiceHealth, StreamRecord,
+    AliasUpdate, Checkpoint, ConfigApply, ConfigApplyResult, GuestFileWriteRequest,
+    GuestFileWriteResult, GuestHealth, GuestServiceName, Leases, NdpObservation, ReloadResult,
+    ServiceHealth, StreamRecord,
 };
 use vop_contracts::privileged::HostTopologySpec;
 use vop_contracts::probe::IcapdEvent;
@@ -200,7 +201,11 @@ impl ApplyPorts for RecordingPorts {
             .ok_or_else(|| PortError::unavailable("the guest IDS rule files", "not scripted"))
     }
     async fn guest_version(&self) -> Option<String> {
-        self.health.lock().as_ref().ok().map(|h| h.opnsense_version.clone())
+        self.health
+            .lock()
+            .as_ref()
+            .ok()
+            .map(|h| h.opnsense_version.clone())
     }
     async fn guest_health(&self) -> Result<GuestHealth, PortError> {
         self.call("guest-health")?;
@@ -220,7 +225,12 @@ impl ApplyPorts for RecordingPorts {
         *self.macs.lock()
     }
     async fn secret(&self, r: &SecretRef) -> Option<Secret<String>> {
-        self.rec.lock().secrets.get(r.as_str()).cloned().map(Secret::new)
+        self.rec
+            .lock()
+            .secrets
+            .get(r.as_str())
+            .cloned()
+            .map(Secret::new)
     }
     async fn store_secrets(&self, secrets: &SecretInputs) -> Result<(), PortError> {
         self.call("store-secrets")?;
@@ -230,7 +240,11 @@ impl ApplyPorts for RecordingPorts {
         }
         Ok(())
     }
-    async fn apply_host_topology(&self, _actor: &Actor, spec: &HostTopologySpec) -> Result<(), PortError> {
+    async fn apply_host_topology(
+        &self,
+        _actor: &Actor,
+        spec: &HostTopologySpec,
+    ) -> Result<(), PortError> {
         self.call("host-topology")?;
         self.rec.lock().topologies.push(spec.clone());
         Ok(())
@@ -241,7 +255,11 @@ impl ApplyPorts for RecordingPorts {
         Ok(())
     }
     async fn guest_apply(&self, body: &ConfigApply) -> Result<ConfigApplyResult, PortError> {
-        let name = if body.sections.is_empty() { "guest-reload" } else { "guest-config" };
+        let name = if body.sections.is_empty() {
+            "guest-reload"
+        } else {
+            "guest-config"
+        };
         self.call(name)?;
         self.rec.lock().applies.push(body.clone());
         let mut r = apply_ok(&body.reloads);
@@ -255,7 +273,10 @@ impl ApplyPorts for RecordingPorts {
         }
         Ok(r)
     }
-    async fn guest_files(&self, body: &GuestFileWriteRequest) -> Result<GuestFileWriteResult, PortError> {
+    async fn guest_files(
+        &self,
+        body: &GuestFileWriteRequest,
+    ) -> Result<GuestFileWriteResult, PortError> {
         self.call("guest-files")?;
         self.rec.lock().files.push(body.clone());
         let rejected = self.rejected("guest-files");
@@ -332,7 +353,10 @@ impl StreamPort for ScriptedStream {
         self.opened.lock().push(checkpoint);
         match self.conns.lock().pop_front() {
             Some(c) => Ok(Box::new(Replay(c.records.into(), c.error))),
-            None => Err(PortError::unavailable("the guest stream", "script exhausted")),
+            None => Err(PortError::unavailable(
+                "the guest stream",
+                "script exhausted",
+            )),
         }
     }
 }
@@ -360,7 +384,12 @@ impl Forward for RecordingForward {
     fn enroll_download(&self) {
         *self.downloads.lock() += 1;
     }
-    fn squid_line(&self, source: vop_contracts::guest::StreamSource, line: &str, _at: vop_domain::UtcTimestamp) {
+    fn squid_line(
+        &self,
+        source: vop_contracts::guest::StreamSource,
+        line: &str,
+        _at: vop_domain::UtcTimestamp,
+    ) {
         self.squid.lock().push((source, line.to_owned()));
     }
 }
@@ -403,7 +432,9 @@ impl Harness {
             t_cost: 2,
             p_cost: 1,
         });
-        app.ctx.config_txn.set_pipeline(super::apply_pipeline(&app.ctx));
+        app.ctx
+            .config_txn
+            .set_pipeline(super::apply_pipeline(&app.ctx));
         let router = crate::api::router(app.ctx.clone());
         Harness { app, router, ports }
     }
@@ -417,11 +448,15 @@ impl Harness {
     pub async fn call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> Answer {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
-        let mut b = axum::http::Request::builder().method(method).uri(format!("/api/v1{path}"));
+        let mut b = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/api/v1{path}"));
         if body.is_some() {
             b = b.header("content-type", "application/json");
         }
-        let mut req = match b.body(body.map_or_else(axum::body::Body::empty, |v| axum::body::Body::from(v.to_string()))) {
+        let mut req = match b.body(body.map_or_else(axum::body::Body::empty, |v| {
+            axum::body::Body::from(v.to_string())
+        })) {
             Ok(r) => r,
             Err(e) => panic!("request: {e}"),
         };
@@ -449,10 +484,11 @@ impl Harness {
     /// Waits for the operation named in a `202` answer.
     pub async fn wait(&self, a: &Answer) -> vop_domain::operation::Operation {
         assert_eq!(a.status, 202, "{}", a.text);
-        let id: vop_domain::ids::OperationId = match serde_json::from_value(a.body["operation_id"].clone()) {
-            Ok(i) => i,
-            Err(e) => panic!("operation id: {e}"),
-        };
+        let id: vop_domain::ids::OperationId =
+            match serde_json::from_value(a.body["operation_id"].clone()) {
+                Ok(i) => i,
+                Err(e) => panic!("operation id: {e}"),
+            };
         match self.app.ctx.ops.wait(id).await {
             Some(op) => op,
             None => panic!("operation {id} unknown"),
@@ -465,7 +501,10 @@ impl Harness {
         &self,
         cfg: DesiredConfig,
         secrets: SecretInputs,
-    ) -> (vop_domain::ids::RevisionId, vop_domain::operation::Operation) {
+    ) -> (
+        vop_domain::ids::RevisionId,
+        vop_domain::operation::Operation,
+    ) {
         let actor = crate::testkit::operator();
         let txn = &self.app.ctx.config_txn;
         let draft = match txn.create_draft(
@@ -483,7 +522,9 @@ impl Harness {
             Ok(p) => p,
             Err(e) => panic!("plan: {}", e.message),
         };
-        let confirmation = plan.is_disruptive().then(|| crate::confirm::APPLY.to_owned());
+        let confirmation = plan
+            .is_disruptive()
+            .then(|| crate::confirm::APPLY.to_owned());
         if let Err(e) = txn.approve(
             &actor,
             draft.id,
@@ -499,7 +540,9 @@ impl Harness {
                 &actor,
                 crate::ops::Origin::Ctl,
                 draft.id,
-                &vop_contracts::api::ApplyDraft { plan_hash: plan.plan_hash },
+                &vop_contracts::api::ApplyDraft {
+                    plan_hash: plan.plan_hash,
+                },
             )
             .await
         {
@@ -513,7 +556,13 @@ impl Harness {
     }
 
     /// [`Harness::apply_with`] without secrets.
-    pub async fn apply(&self, cfg: DesiredConfig) -> (vop_domain::ids::RevisionId, vop_domain::operation::Operation) {
+    pub async fn apply(
+        &self,
+        cfg: DesiredConfig,
+    ) -> (
+        vop_domain::ids::RevisionId,
+        vop_domain::operation::Operation,
+    ) {
         self.apply_with(cfg, SecretInputs::new()).await
     }
 }

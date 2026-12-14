@@ -44,7 +44,10 @@ pub fn atomic_write_mode(path: &Path, data: &[u8], mode: u32) -> StorageResult<(
         .map_err(|e| StorageError::io(&dir, e))?;
     let tmp_path = tmp.path().to_path_buf();
     tmp.write_all(data)
-        .and_then(|()| tmp.as_file().set_permissions(fs::Permissions::from_mode(mode)))
+        .and_then(|()| {
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))
+        })
         .and_then(|()| tmp.as_file().sync_all())
         .map_err(|e| StorageError::io(&tmp_path, e))?;
     // On failure `persist` hands the temp file back; dropping it deletes it.
@@ -153,7 +156,10 @@ mod tests {
     #[test]
     fn json_and_toml_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let doc = Doc { name: "x".into(), n: 7 };
+        let doc = Doc {
+            name: "x".into(),
+            n: 7,
+        };
         let j = dir.path().join("d.json");
         let t = dir.path().join("d.toml");
         atomic_write_json(&j, &doc, 0o640).unwrap();
@@ -161,9 +167,15 @@ mod tests {
         assert_eq!(read_json::<Doc>(&j).unwrap(), doc);
         assert_eq!(read_toml::<Doc>(&t).unwrap(), doc);
         fs::write(&j, b"{not json").unwrap();
-        assert!(matches!(read_json::<Doc>(&j), Err(StorageError::Format { .. })));
+        assert!(matches!(
+            read_json::<Doc>(&j),
+            Err(StorageError::Format { .. })
+        ));
         fs::write(&t, b"= broken").unwrap();
-        assert!(matches!(read_toml::<Doc>(&t), Err(StorageError::Format { .. })));
+        assert!(matches!(
+            read_toml::<Doc>(&t),
+            Err(StorageError::Format { .. })
+        ));
         assert!(matches!(
             read_json::<Doc>(&dir.path().join("missing")),
             Err(StorageError::Io { .. })
@@ -192,8 +204,14 @@ mod tests {
     fn missing_parent_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("nope").join("f");
-        assert!(matches!(atomic_write(&p, b"x"), Err(StorageError::Io { .. })));
-        assert!(matches!(atomic_write(Path::new("/"), b"x"), Err(StorageError::InvalidInput(_))));
+        assert!(matches!(
+            atomic_write(&p, b"x"),
+            Err(StorageError::Io { .. })
+        ));
+        assert!(matches!(
+            atomic_write(Path::new("/"), b"x"),
+            Err(StorageError::InvalidInput(_))
+        ));
     }
 
     #[test]

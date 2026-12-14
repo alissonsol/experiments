@@ -412,9 +412,15 @@ mod tests {
         assert_eq!(BitsPerSecond::GBPS.human(), "1.00 Gbit/s");
         assert_eq!(BitsPerSecond(940_000_000).to_string(), "940.00 Mbit/s");
         assert_eq!(BitsPerSecond(u64::MAX).human(), "18446744.07 Tbit/s");
-        assert_eq!(BitsPerSecond::from_transfer(Bytes(125_000_000), 1000), Some(BitsPerSecond::GBPS));
+        assert_eq!(
+            BitsPerSecond::from_transfer(Bytes(125_000_000), 1000),
+            Some(BitsPerSecond::GBPS)
+        );
         assert_eq!(BitsPerSecond::from_transfer(Bytes(1), 0), None);
-        assert_eq!(BitsPerSecond::from_transfer(Bytes(u64::MAX), 1).map(|b| b.get()), Some(u64::MAX));
+        assert_eq!(
+            BitsPerSecond::from_transfer(Bytes(u64::MAX), 1).map(|b| b.get()),
+            Some(u64::MAX)
+        );
     }
 
     #[test]
@@ -426,12 +432,26 @@ mod tests {
         assert_eq!(with_offset, ts);
         assert!(UtcTimestamp::parse_rfc3339("yesterday").is_err());
         assert_eq!(UtcTimestamp::EPOCH.to_rfc3339(), "1970-01-01T00:00:00.000Z");
-        assert_eq!(UtcTimestamp(i64::MAX).to_rfc3339(), format!("{}ms", i64::MAX));
-        assert_eq!(UtcTimestamp(i64::MAX).to_datetime(), Err(TimestampError::OutOfRange));
+        assert_eq!(
+            UtcTimestamp(i64::MAX).to_rfc3339(),
+            format!("{}ms", i64::MAX)
+        );
+        assert_eq!(
+            UtcTimestamp(i64::MAX).to_datetime(),
+            Err(TimestampError::OutOfRange)
+        );
         assert_eq!(UtcTimestamp::from_secs(2).as_millis(), 2000);
-        assert_eq!(UtcTimestamp::from_millis(5).plus_secs(1).minus_millis(1), UtcTimestamp(1004));
-        assert_eq!(UtcTimestamp(i64::MAX).plus_millis(1), UtcTimestamp(i64::MAX));
-        assert!(UtcTimestamp::now() > UtcTimestamp::parse_rfc3339("2020-01-01T00:00:00Z").expect("p"));
+        assert_eq!(
+            UtcTimestamp::from_millis(5).plus_secs(1).minus_millis(1),
+            UtcTimestamp(1004)
+        );
+        assert_eq!(
+            UtcTimestamp(i64::MAX).plus_millis(1),
+            UtcTimestamp(i64::MAX)
+        );
+        assert!(
+            UtcTimestamp::now() > UtcTimestamp::parse_rfc3339("2020-01-01T00:00:00Z").expect("p")
+        );
         let far = OffsetDateTime::from_unix_timestamp(253_402_300_799).expect("max");
         assert!(UtcTimestamp::from_datetime(far).as_millis() > 0);
     }
@@ -440,9 +460,18 @@ mod tests {
     fn timestamp_relative_age() {
         let now = UtcTimestamp::from_secs(1_000_000);
         assert_eq!(now.minus_millis(5_000).age_relative_to(now), "5 s ago");
-        assert_eq!(now.minus_millis(3 * MS_PER_MIN).age_relative_to(now), "3 min ago");
-        assert_eq!(now.minus_millis(2 * MS_PER_HOUR).age_relative_to(now), "2 h ago");
-        assert_eq!(now.minus_millis(4 * MS_PER_DAY).age_relative_to(now), "4 d ago");
+        assert_eq!(
+            now.minus_millis(3 * MS_PER_MIN).age_relative_to(now),
+            "3 min ago"
+        );
+        assert_eq!(
+            now.minus_millis(2 * MS_PER_HOUR).age_relative_to(now),
+            "2 h ago"
+        );
+        assert_eq!(
+            now.minus_millis(4 * MS_PER_DAY).age_relative_to(now),
+            "4 d ago"
+        );
         assert_eq!(now.plus_millis(10_000).age_relative_to(now), "in 10 s");
         assert_eq!(now.millis_since(now.minus_millis(7)), 7);
     }

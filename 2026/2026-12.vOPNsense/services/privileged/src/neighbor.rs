@@ -153,7 +153,10 @@ mod tests {
         assert_eq!(&f[20..22], &[0, 1]);
         assert_eq!(&f[28..32], &[192, 168, 1, 1]);
         assert_eq!(&f[38..42], &[192, 168, 1, 1]);
-        assert_eq!(announcement_frame(MAC, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))), f);
+        assert_eq!(
+            announcement_frame(MAC, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+            f
+        );
     }
 
     #[test]
@@ -178,9 +181,17 @@ mod tests {
     #[tokio::test]
     async fn recorder() {
         let r = RecordingAnnouncer::new();
-        assert!(r.announce("br-lan", "10.0.0.1".parse().expect("ip"), MAC).await.is_ok());
+        assert!(
+            r.announce("br-lan", "10.0.0.1".parse().expect("ip"), MAC)
+                .await
+                .is_ok()
+        );
         assert_eq!(r.sent().len(), 1);
         let f = RecordingAnnouncer::failing();
-        assert!(f.announce("br-lan", "10.0.0.1".parse().expect("ip"), MAC).await.is_err());
+        assert!(
+            f.announce("br-lan", "10.0.0.1".parse().expect("ip"), MAC)
+                .await
+                .is_err()
+        );
     }
 }

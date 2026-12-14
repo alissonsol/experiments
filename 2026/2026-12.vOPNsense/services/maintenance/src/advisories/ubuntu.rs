@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use vop_domain::UtcTimestamp;
-use vop_domain::versions::{Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus};
+use vop_domain::versions::{
+    Advisory, AdvisorySeverity, AdvisorySource, Applicability, RemediationStatus,
+};
 
 use super::osv::OsvPackage;
 use super::{Finding, SeverityEvidence};
@@ -85,9 +87,13 @@ pub fn parse_security_status(json: &str) -> MaintenanceResult<SecurityStatus> {
         #[serde(rename = "_schema_version")]
         schema: Option<String>,
     }
-    let raw: Raw = serde_json::from_str(json).map_err(|e| MaintenanceError::parse("pro security-status", e))?;
+    let raw: Raw = serde_json::from_str(json)
+        .map_err(|e| MaintenanceError::parse("pro security-status", e))?;
     if raw.schema.is_none() && raw.summary.is_none() {
-        return Err(MaintenanceError::parse("pro security-status", "missing _schema_version and summary"));
+        return Err(MaintenanceError::parse(
+            "pro security-status",
+            "missing _schema_version and summary",
+        ));
     }
     Ok(SecurityStatus {
         packages: raw.packages,
@@ -119,7 +125,10 @@ pub fn to_findings(status: &SecurityStatus, now: UtcTimestamp) -> Vec<Finding> {
                     assessed_at: Some(now),
                 },
                 aliases: Vec::new(),
-                summary: format!("{} security update ({}, {})", p.package, p.service_name, p.status),
+                summary: format!(
+                    "{} security update ({}, {})",
+                    p.package, p.service_name, p.status
+                ),
             }
         })
         .collect()
@@ -133,7 +142,10 @@ pub const OSV_ECOSYSTEM: &str = "Ubuntu:26.04:LTS";
 /// from `apt list --upgradable`). Packages without a known installed
 /// version are skipped (they stay Unassessed). Only names and versions
 /// are sent (PRE-004 privacy rule of the OSV client).
-pub fn osv_queries(status: &SecurityStatus, installed: &BTreeMap<String, String>) -> Vec<OsvPackage> {
+pub fn osv_queries(
+    status: &SecurityStatus,
+    installed: &BTreeMap<String, String>,
+) -> Vec<OsvPackage> {
     let mut seen = std::collections::BTreeSet::new();
     status
         .packages
@@ -172,7 +184,9 @@ pub fn link_osv_findings(findings: &mut [Finding], osv: &[Finding]) {
             });
     }
     for f in findings.iter_mut() {
-        let Some(pkg) = f.advisory.component.strip_prefix("ubuntu:") else { continue };
+        let Some(pkg) = f.advisory.component.strip_prefix("ubuntu:") else {
+            continue;
+        };
         let component = format!("{OSV_ECOSYSTEM}:{pkg}");
         for o in osv.iter().filter(|o| o.advisory.component == component) {
             for id in std::iter::once(&o.advisory.id).chain(o.aliases.iter()) {
@@ -191,24 +205,32 @@ mod tests {
 
     #[test]
     fn parses_sample() {
-        let s = parse_security_status(include_str!("../testdata/pro_security_status.json")).unwrap();
+        let s =
+            parse_security_status(include_str!("../testdata/pro_security_status.json")).unwrap();
         assert_eq!(s.packages.len(), 3);
         assert_eq!(s.summary.num_standard_security_updates, 2);
         assert_eq!(s.summary.num_installed_packages, 1532);
         let f = to_findings(&s, UtcTimestamp(3));
         assert_eq!(f[0].advisory.component, "ubuntu:openssl");
-        assert_eq!(f[0].advisory.remediation, RemediationStatus::UpdateAvailable);
+        assert_eq!(
+            f[0].advisory.remediation,
+            RemediationStatus::UpdateAvailable
+        );
         assert_eq!(f[2].advisory.remediation, RemediationStatus::Unresolved);
         assert_eq!(
             super::super::severity_class(&f[0].advisory),
             super::super::SeverityClass::Unassessed
         );
-        assert_eq!(security_status_command().argv(), vec!["/usr/bin/pro", "security-status", "--format", "json"]);
+        assert_eq!(
+            security_status_command().argv(),
+            vec!["/usr/bin/pro", "security-status", "--format", "json"]
+        );
     }
 
     #[test]
     fn osv_enrichment() {
-        let s = parse_security_status(include_str!("../testdata/pro_security_status.json")).unwrap();
+        let s =
+            parse_security_status(include_str!("../testdata/pro_security_status.json")).unwrap();
         let mut installed = BTreeMap::new();
         installed.insert("openssl".to_owned(), "3.5.3-1ubuntu1".to_owned());
         let q = osv_queries(&s, &installed);
@@ -241,10 +263,16 @@ mod tests {
         assert!(f[0].aliases.contains(&"CVE-2026-31337".to_owned()));
         assert_eq!(f[0].advisory.severity, AdvisorySeverity::High);
         assert_eq!(f[0].advisory.cvss, Some(9.1));
-        assert_eq!(super::super::severity_class(&f[0].advisory), super::super::SeverityClass::Critical);
+        assert_eq!(
+            super::super::severity_class(&f[0].advisory),
+            super::super::SeverityClass::Critical
+        );
         // Other packages are untouched and remain Unassessed.
         assert!(f[1].aliases.is_empty());
-        assert_eq!(super::super::severity_class(&f[1].advisory), super::super::SeverityClass::Unassessed);
+        assert_eq!(
+            super::super::severity_class(&f[1].advisory),
+            super::super::SeverityClass::Unassessed
+        );
     }
 
     #[test]

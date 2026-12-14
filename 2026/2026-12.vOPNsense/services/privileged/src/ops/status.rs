@@ -78,7 +78,10 @@ pub(super) async fn forwarding_status(ctx: &OpContext) -> Result<PrivOutput, OpE
             format!("net.ipv6.conf.{iface}.force_forwarding"),
         ] {
             if let Some(value) = read_sysctl(ctx, &key).await {
-                forwarding.push(SysctlReading { key, value: Some(value) });
+                forwarding.push(SysctlReading {
+                    key,
+                    value: Some(value),
+                });
             }
         }
     }
@@ -106,7 +109,11 @@ fn addresses(json: &str) -> Vec<AddrInfo> {
         .filter_map(|a| {
             let local = a.get("local")?.as_str()?.to_owned();
             let prefix = u8::try_from(a.get("prefixlen")?.as_u64()?).ok()?;
-            let scope = a.get("scope").and_then(|s| s.as_str()).unwrap_or_default().to_owned();
+            let scope = a
+                .get("scope")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_owned();
             Some((local, prefix, scope))
         })
         .collect()
@@ -134,7 +141,11 @@ async fn iface_addresses(ctx: &OpContext, iface: &str) -> Vec<AddrInfo> {
 }
 
 fn result(check: FallbackCheckKind, passed: bool, detail: String) -> FallbackCheckResult {
-    FallbackCheckResult { check, passed, detail }
+    FallbackCheckResult {
+        check,
+        passed,
+        detail,
+    }
 }
 
 async fn check_wan_address(ctx: &OpContext, wan: &str) -> FallbackCheckResult {
@@ -145,9 +156,17 @@ async fn check_wan_address(ctx: &OpContext, wan: &str) -> FallbackCheckResult {
         .map(|(a, p, _)| format!("{a}/{p}"))
         .collect();
     if global.is_empty() {
-        result(FallbackCheckKind::WanAddress, false, format!("no global address on {wan}"))
+        result(
+            FallbackCheckKind::WanAddress,
+            false,
+            format!("no global address on {wan}"),
+        )
     } else {
-        result(FallbackCheckKind::WanAddress, true, format!("{wan}: {}", global.join(", ")))
+        result(
+            FallbackCheckKind::WanAddress,
+            true,
+            format!("{wan}: {}", global.join(", ")),
+        )
     }
 }
 
@@ -169,7 +188,11 @@ async fn check_gateway(ctx: &OpContext, wan: &str) -> FallbackCheckResult {
         }
     }
     if found.is_empty() {
-        result(FallbackCheckKind::UpstreamGateway, false, format!("no default route on {wan}"))
+        result(
+            FallbackCheckKind::UpstreamGateway,
+            false,
+            format!("no default route on {wan}"),
+        )
     } else {
         result(FallbackCheckKind::UpstreamGateway, true, found.join("; "))
     }
@@ -177,7 +200,11 @@ async fn check_gateway(ctx: &OpContext, wan: &str) -> FallbackCheckResult {
 
 async fn check_lan_addresses(ctx: &OpContext, wanted: &[(String, IpNet)]) -> FallbackCheckResult {
     if wanted.is_empty() {
-        return result(FallbackCheckKind::LanAddresses, false, "the profile has no gateway address".into());
+        return result(
+            FallbackCheckKind::LanAddresses,
+            false,
+            "the profile has no gateway address".into(),
+        );
     }
     let mut missing = Vec::new();
     let mut cache: Vec<(String, Vec<AddrInfo>)> = Vec::new();
@@ -196,9 +223,17 @@ async fn check_lan_addresses(ctx: &OpContext, wanted: &[(String, IpNet)]) -> Fal
         }
     }
     if missing.is_empty() {
-        result(FallbackCheckKind::LanAddresses, true, format!("{} gateway addresses present", wanted.len()))
+        result(
+            FallbackCheckKind::LanAddresses,
+            true,
+            format!("{} gateway addresses present", wanted.len()),
+        )
     } else {
-        result(FallbackCheckKind::LanAddresses, false, format!("missing: {}", missing.join(", ")))
+        result(
+            FallbackCheckKind::LanAddresses,
+            false,
+            format!("missing: {}", missing.join(", ")),
+        )
     }
 }
 
@@ -210,7 +245,11 @@ async fn check_dnsmasq(ctx: &OpContext) -> FallbackCheckResult {
         .map(|o| o.stdout_text().trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".into());
-    result(FallbackCheckKind::DnsmasqRunning, state == "active", format!("{unit}: {state}"))
+    result(
+        FallbackCheckKind::DnsmasqRunning,
+        state == "active",
+        format!("{unit}: {state}"),
+    )
 }
 
 async fn check_sysctls(ctx: &OpContext, wanted: &[(String, String)]) -> FallbackCheckResult {
@@ -218,11 +257,18 @@ async fn check_sysctls(ctx: &OpContext, wanted: &[(String, String)]) -> Fallback
     for (key, value) in wanted {
         let cur = read_sysctl(ctx, key).await;
         if cur.as_deref() != Some(value.as_str()) {
-            wrong.push(format!("{key}={} (expected {value})", cur.as_deref().unwrap_or("unreadable")));
+            wrong.push(format!(
+                "{key}={} (expected {value})",
+                cur.as_deref().unwrap_or("unreadable")
+            ));
         }
     }
     if wrong.is_empty() {
-        result(FallbackCheckKind::Forwarding, true, format!("{} sysctls in effect", wanted.len()))
+        result(
+            FallbackCheckKind::Forwarding,
+            true,
+            format!("{} sysctls in effect", wanted.len()),
+        )
     } else {
         result(FallbackCheckKind::Forwarding, false, wrong.join(", "))
     }
@@ -250,7 +296,10 @@ pub(super) async fn fallback_verify(ctx: &OpContext) -> Result<PrivOutput, OpErr
     checks.push(result(
         FallbackCheckKind::FallbackTable,
         loaded,
-        format!("inet {FALLBACK_TABLE} {}", if loaded { "loaded" } else { "not loaded" }),
+        format!(
+            "inet {FALLBACK_TABLE} {}",
+            if loaded { "loaded" } else { "not loaded" }
+        ),
     ));
     if !st.sysctls.is_empty() {
         checks.push(check_sysctls(ctx, &st.sysctls).await);
@@ -274,13 +323,34 @@ mod tests {
         let a = addresses(
             r#"[{"ifname":"br-wan","addr_info":[{"family":"inet","local":"203.0.113.5","prefixlen":24,"scope":"global"},{"family":"inet6","local":"fe80::1","prefixlen":64,"scope":"link"},{"local":"x"}]}]"#,
         );
-        assert_eq!(a, vec![("203.0.113.5".into(), 24, "global".into()), ("fe80::1".into(), 64, "link".into())]);
+        assert_eq!(
+            a,
+            vec![
+                ("203.0.113.5".into(), 24, "global".into()),
+                ("fe80::1".into(), 64, "link".into())
+            ]
+        );
         assert!(addresses("not json").is_empty());
-        let r = routes(r#"[{"dst":"default","gateway":"203.0.113.1","dev":"br-wan"},{"dst":"default","dev":"vop-ppp0"},{"dst":"x"}]"#);
-        assert_eq!(r, vec![(Some("203.0.113.1".into()), "br-wan".into()), (None, "vop-ppp0".into())]);
+        let r = routes(
+            r#"[{"dst":"default","gateway":"203.0.113.1","dev":"br-wan"},{"dst":"default","dev":"vop-ppp0"},{"dst":"x"}]"#,
+        );
+        assert_eq!(
+            r,
+            vec![
+                (Some("203.0.113.1".into()), "br-wan".into()),
+                (None, "vop-ppp0".into())
+            ]
+        );
         assert!(routes("").is_empty());
-        let st = ActiveFallback { vlan_devices: vec!["br-lan.20".into()], pppoe: true, ..ActiveFallback::default() };
-        assert_eq!(forwarding_ifaces(Some(&st)), vec!["br-wan", "br-lan", "br-lan.20", "vop-ppp0"]);
+        let st = ActiveFallback {
+            vlan_devices: vec!["br-lan.20".into()],
+            pppoe: true,
+            ..ActiveFallback::default()
+        };
+        assert_eq!(
+            forwarding_ifaces(Some(&st)),
+            vec!["br-wan", "br-lan", "br-lan.20", "vop-ppp0"]
+        );
         assert_eq!(forwarding_ifaces(None), vec!["br-wan", "br-lan"]);
     }
 }

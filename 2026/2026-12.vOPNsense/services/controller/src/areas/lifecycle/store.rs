@@ -94,7 +94,8 @@ impl Store {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(internal)?;
         }
-        vop_storage::atomic::atomic_write_json(&self.path, &p, 0o600).map_err(|e| storage_error(&e))?;
+        vop_storage::atomic::atomic_write_json(&self.path, &p, 0o600)
+            .map_err(|e| storage_error(&e))?;
         *self.cached.lock() = Some(p);
         Ok(r)
     }
@@ -175,15 +176,20 @@ pub fn failure_events(db: &Db, limit: u32) -> Result<Vec<FailureEvent>, ApiError
 pub fn event_of(row: &FailureEventRow) -> FailureEvent {
     let class: Option<FailureClass> = parse_enum(&row.class);
     let policy: FailurePolicy = parse_enum(&row.policy).unwrap_or_default();
-    let absent: Vec<String> = serde_json::from_str::<Vec<serde_json::Value>>(&row.absent_protections_json)
-        .unwrap_or_default()
-        .iter()
-        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
-        .collect();
+    let absent: Vec<String> =
+        serde_json::from_str::<Vec<serde_json::Value>>(&row.absent_protections_json)
+            .unwrap_or_default()
+            .iter()
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+            .collect();
     FailureEvent {
         class: class.unwrap_or(FailureClass::GuiControlTelemetry),
         policy,
-        reason: format!("{} failure ({})", row.class.replace('_', " "), snake(&policy).replace('_', "-")),
+        reason: format!(
+            "{} failure ({})",
+            row.class.replace('_', " "),
+            snake(&policy).replace('_', "-")
+        ),
         started_at: UtcTimestamp::from_millis(row.entered_at),
         ended_at: row.exited_at.map(UtcTimestamp::from_millis),
         absent_protections: absent,

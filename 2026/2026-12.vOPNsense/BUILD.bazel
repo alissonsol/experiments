@@ -1,13 +1,12 @@
 # Requirements: DEV-001, DEV-005
 # Root targets:
-#   //:release     pkg_tar of every product + scripts/, packaging/, docs/, versions.json
+#   //:release     pkg_tar of the release tree (same layout as the Cargo pipeline)
 #   //:all_tests   every unit, integration and contract test (hardware-dependent
 #                  vop-qual suites are tagged "manual" and excluded)
 #   //:skeleton    structural filegroup (build.sh --skeleton)
 
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "strip_prefix")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
-load("//bazel/rules:file_modes.bzl", "executable_files", "non_executable_files")
 load("//bazel/rules:guest_bundle.bzl", "guest_bundle")
 load("//bazel/rules:versions_json.bzl", "versions_json")
 
@@ -64,9 +63,7 @@ GUEST_BINARIES = [
 
 # Optional products, enabled by build settings (build.sh decides):
 #   --//bazel/config:native_gui=true  -> bin/vopnsense-native (//ui/native)
-#   --//bazel/config:web_ui=true      -> share/ui/            (//ui/web:dist)
-# Not yet packaged (add here when their packages exist):
-#   //packaging/client:package_template  -> share/client/
+#   --//bazel/config:web_ui=true      -> share/ui/web/        (//ui/web:dist)
 
 pkg_files(
     name = "release_host_bins",
@@ -94,37 +91,51 @@ pkg_files(
     strip_prefix = strip_prefix.files_only(),
 )
 
-# scripts/, packaging/ and docs/ keep their tree layout. Modes follow the file
-# kind (bazel/rules/file_modes.bzl): *.sh, rc.d/* and bin/* are 0755;
-# documentation, templates and PowerShell scripts are 0644.
-RELEASE_TREES = [
-    ":docs_files",
-    ":packaging_files",
-    ":scripts_files",
-]
-
-executable_files(
-    name = "release_tree_executables",
-    srcs = RELEASE_TREES,
-)
-
-non_executable_files(
-    name = "release_tree_data",
-    srcs = RELEASE_TREES,
-)
-
+# The rest of the layout matches the Cargo pipeline of build.sh (stage_release:
+# copy_packaging, share/client, copy_docs), so both pipelines produce the same
+# release tree:
+#   libexec/vopnsense-install                      (0755)
+#   packaging/README.md, packaging/{systemd,authorization,client}/*  (0644)
+#   share/client/*.ps1                             (0644)
+#   share/doc/*.md, share/doc/vOPNsense.spec.sha256 (0644)
+#   share/doc/api/{README.md,openapi.json}         (0644)
 pkg_files(
-    name = "release_scripts",
-    srcs = [":release_tree_executables"],
+    name = "release_installer",
+    srcs = ["//packaging:installer"],
     attributes = pkg_attributes(mode = "0755"),
-    strip_prefix = strip_prefix.from_root(),
+    prefix = "libexec",
+    strip_prefix = strip_prefix.files_only(),
 )
 
 pkg_files(
-    name = "release_tree_files",
-    srcs = [":release_tree_data"],
+    name = "release_packaging",
+    srcs = ["//packaging:release_tree"],
     attributes = pkg_attributes(mode = "0644"),
     strip_prefix = strip_prefix.from_root(),
+)
+
+pkg_files(
+    name = "release_client_scripts",
+    srcs = ["//scripts:client_release"],
+    attributes = pkg_attributes(mode = "0644"),
+    prefix = "share/client",
+    strip_prefix = strip_prefix.files_only(),
+)
+
+pkg_files(
+    name = "release_docs",
+    srcs = ["//docs:release_docs"],
+    attributes = pkg_attributes(mode = "0644"),
+    prefix = "share/doc",
+    strip_prefix = strip_prefix.files_only(),
+)
+
+pkg_files(
+    name = "release_api_docs",
+    srcs = ["//docs:release_api_docs"],
+    attributes = pkg_attributes(mode = "0644"),
+    prefix = "share/doc/api",
+    strip_prefix = strip_prefix.files_only(),
 )
 
 versions_json(
@@ -142,7 +153,8 @@ pkg_files(
     strip_prefix = strip_prefix.files_only(),
 )
 
-# Browser GUI: //ui/web:dist is a tar of the bundle root; re-root it at share/ui/.
+# Browser GUI: //ui/web:dist is a tar of the bundle root; re-root it at
+# share/ui/web/, where vopnsensed serves it from (<release>/share/ui/web).
 genrule(
     name = "web_ui_release_tar",
     srcs = ["//ui/web:dist"],
@@ -151,8 +163,8 @@ genrule(
 set -eu
 d=$$(mktemp -d)
 trap 'rm -rf "$$d"' EXIT
-mkdir -p "$$d/share/ui"
-tar -xf $(location //ui/web:dist) -C "$$d/share/ui"
+mkdir -p "$$d/share/ui/web"
+tar -xf $(location //ui/web:dist) -C "$$d/share/ui/web"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$$d" -cf $@ share
 """,
     tags = ["manual"],
@@ -161,10 +173,13 @@ tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$$d" -cf $@ s
 pkg_tar(
     name = "release",
     srcs = [
+        ":release_api_docs",
+        ":release_client_scripts",
+        ":release_docs",
         ":release_guest_bundle",
         ":release_host_bins",
-        ":release_scripts",
-        ":release_tree_files",
+        ":release_installer",
+        ":release_packaging",
         ":release_versions",
     ],
     extension = "tar",

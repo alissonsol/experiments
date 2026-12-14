@@ -214,7 +214,12 @@ impl FakeExecutor {
 
     /// Blocks every matching command until `gate` is notified (one
     /// `notify_one` releases one command), then answers with `output`.
-    pub fn on_gated(&self, prefix: &[&str], gate: std::sync::Arc<tokio::sync::Notify>, output: CommandOutput) {
+    pub fn on_gated(
+        &self,
+        prefix: &[&str],
+        gate: std::sync::Arc<tokio::sync::Notify>,
+        output: CommandOutput,
+    ) {
         self.add(prefix, FakeReply::Gate(gate, output), None);
     }
 
@@ -246,7 +251,9 @@ impl Executor for FakeExecutor {
         let mut reply = None;
         if let Ok(mut rules) = self.rules.lock() {
             let idx = rules.iter().position(|r| {
-                r.remaining != Some(0) && argv.len() >= r.prefix.len() && argv[..r.prefix.len()] == r.prefix[..]
+                r.remaining != Some(0)
+                    && argv.len() >= r.prefix.len()
+                    && argv[..r.prefix.len()] == r.prefix[..]
             });
             if let Some(i) = idx {
                 if let Some(n) = rules[i].remaining.as_mut() {
@@ -279,9 +286,20 @@ mod tests {
         f.on_error(&["/usr/bin/y"], ExecError::NotFound("/usr/bin/y".into()));
         let a = CommandSpec::new("/usr/bin/x", ["a"]);
         assert_eq!(f.run(&a).await.map(|o| o.status), Ok(3));
-        assert_eq!(f.run(&a).await.map(|o| o.stdout_text()), Ok("hi".to_owned()));
-        assert!(f.run(&CommandSpec::new("/usr/bin/y", Vec::<String>::new())).await.is_err());
-        assert!(f.run(&CommandSpec::new("/usr/bin/z", ["q"])).await.is_ok_and(|o| o.success()));
+        assert_eq!(
+            f.run(&a).await.map(|o| o.stdout_text()),
+            Ok("hi".to_owned())
+        );
+        assert!(
+            f.run(&CommandSpec::new("/usr/bin/y", Vec::<String>::new()))
+                .await
+                .is_err()
+        );
+        assert!(
+            f.run(&CommandSpec::new("/usr/bin/z", ["q"]))
+                .await
+                .is_ok_and(|o| o.success())
+        );
         assert_eq!(f.argvs().len(), 4);
         assert_eq!(f.argvs()[0], vec!["/usr/bin/x", "a"]);
         f.clear_calls();
@@ -289,7 +307,9 @@ mod tests {
         let gate = std::sync::Arc::new(tokio::sync::Notify::new());
         f.on_gated(&["/usr/bin/g"], gate.clone(), CommandOutput::ok("late"));
         gate.notify_one();
-        let out = f.run(&CommandSpec::new("/usr/bin/g", Vec::<String>::new())).await;
+        let out = f
+            .run(&CommandSpec::new("/usr/bin/g", Vec::<String>::new()))
+            .await;
         assert_eq!(out.map(|o| o.stdout_text()), Ok("late".to_owned()));
     }
 

@@ -33,19 +33,23 @@ pub enum PortError {
     Timeout,
 }
 
-/// Host forwarding state as reported by the privileged helper
-/// (`PrivOp::HostForwardingStatus`, contract type).
-pub use vop_contracts::privileged::HostForwardingStatus;
 /// Fallback verification report (`PrivOp::FallbackVerify`, contract type;
 /// design 13.3 `≤ t0+30 s` checks).
 pub use vop_contracts::privileged::FallbackVerifyReport;
+/// Host forwarding state as reported by the privileged helper
+/// (`PrivOp::HostForwardingStatus`, contract type).
+pub use vop_contracts::privileged::HostForwardingStatus;
 use vop_contracts::privileged::{FallbackCheckKind, SysctlReading};
 
 /// A forwarding status in the helper's shape: guard and fallback table
 /// state plus `net.ipv4.ip_forward`, `net.ipv6.conf.all.forwarding` and
 /// the per-bridge IPv4/IPv6 `forwarding` keys all set to
 /// `bridge_forwarding` (for fakes and tests).
-pub fn forwarding_status(boot_guard_loaded: bool, bridge_forwarding: bool, fallback_loaded: bool) -> HostForwardingStatus {
+pub fn forwarding_status(
+    boot_guard_loaded: bool,
+    bridge_forwarding: bool,
+    fallback_loaded: bool,
+) -> HostForwardingStatus {
     let v = if bridge_forwarding { "1" } else { "0" };
     let forwarding = [
         "net.ipv4.ip_forward",
@@ -56,9 +60,17 @@ pub fn forwarding_status(boot_guard_loaded: bool, bridge_forwarding: bool, fallb
         "net.ipv6.conf.br-lan.forwarding",
     ]
     .into_iter()
-    .map(|k| SysctlReading { key: k.to_owned(), value: Some(v.to_owned()) })
+    .map(|k| SysctlReading {
+        key: k.to_owned(),
+        value: Some(v.to_owned()),
+    })
     .collect();
-    HostForwardingStatus { boot_guard_loaded, bridge_table_loaded: true, fallback_loaded, forwarding }
+    HostForwardingStatus {
+        boot_guard_loaded,
+        bridge_table_loaded: true,
+        fallback_loaded,
+        forwarding,
+    }
 }
 
 /// A report with every required check (and the forwarding check) set to
@@ -70,21 +82,40 @@ pub fn fallback_report(passed: bool, detail: &str) -> FallbackVerifyReport {
         checked_at: UtcTimestamp::default(),
         checks: checks
             .into_iter()
-            .map(|check| vop_contracts::privileged::FallbackCheckResult { check, passed, detail: detail.to_owned() })
+            .map(|check| vop_contracts::privileged::FallbackCheckResult {
+                check,
+                passed,
+                detail: detail.to_owned(),
+            })
             .collect(),
     }
 }
 
 /// Operator summary of the failed and missing checks of a report.
 pub fn report_failures(r: &FallbackVerifyReport) -> String {
-    let name = |k: FallbackCheckKind| serde_json::to_value(k).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let name = |k: FallbackCheckKind| {
+        serde_json::to_value(k)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
     let mut parts: Vec<String> = r
         .checks
         .iter()
         .filter(|c| !c.passed)
-        .map(|c| if c.detail.is_empty() { name(c.check) } else { format!("{}: {}", name(c.check), c.detail) })
+        .map(|c| {
+            if c.detail.is_empty() {
+                name(c.check)
+            } else {
+                format!("{}: {}", name(c.check), c.detail)
+            }
+        })
         .collect();
-    parts.extend(r.missing().into_iter().map(|k| format!("{}: not run", name(k))));
+    parts.extend(
+        r.missing()
+            .into_iter()
+            .map(|k| format!("{}: not run", name(k))),
+    );
     if parts.is_empty() && !r.passed() {
         parts.push("duplicate checks".into());
     }
@@ -172,7 +203,11 @@ pub trait EventSink: Send + Sync {
     async fn record_failure_event(&self, record: &FailureEventRecord) -> Result<(), PortError>;
     /// Blocks or unblocks configuration changes (runtime storage failure
     /// with the VM still healthy, design 5.1).
-    async fn set_config_changes_blocked(&self, blocked: bool, reason: &str) -> Result<(), PortError>;
+    async fn set_config_changes_blocked(
+        &self,
+        blocked: bool,
+        reason: &str,
+    ) -> Result<(), PortError>;
 }
 
 #[cfg(test)]
@@ -186,7 +221,10 @@ mod tests {
         assert!(!forwarding_status(true, true, false).forwarding_disabled());
         assert!(!forwarding_status(true, false, true).forwarding_disabled());
         assert!(!forwarding_status(false, false, false).forwarding_disabled());
-        assert!(!HostForwardingStatus::default().forwarding_disabled(), "unknown forwarding is not disabled");
+        assert!(
+            !HostForwardingStatus::default().forwarding_disabled(),
+            "unknown forwarding is not disabled"
+        );
     }
 
     #[test]
@@ -198,7 +236,9 @@ mod tests {
         assert!(!bad.passed());
         assert!(report_failures(&bad).contains("upstream_gateway: no upstream"));
         let mut partial = fallback_report(true, "");
-        partial.checks.retain(|c| c.check != FallbackCheckKind::DnsmasqRunning);
+        partial
+            .checks
+            .retain(|c| c.check != FallbackCheckKind::DnsmasqRunning);
         assert_eq!(report_failures(&partial), "dnsmasq_running: not run");
         let mut dup = fallback_report(true, "");
         dup.checks.push(dup.checks[0].clone());
@@ -207,7 +247,13 @@ mod tests {
         silent.checks[0].passed = false;
         assert_eq!(report_failures(&silent), "wan_address");
         assert_eq!(PortError::Timeout.to_string(), "timed out");
-        assert_eq!(PortError::Failed("x".into()).to_string(), "operation failed: x");
-        assert_eq!(PortError::Unavailable("y".into()).to_string(), "unavailable: y");
+        assert_eq!(
+            PortError::Failed("x".into()).to_string(),
+            "operation failed: x"
+        );
+        assert_eq!(
+            PortError::Unavailable("y".into()).to_string(),
+            "unavailable: y"
+        );
     }
 }

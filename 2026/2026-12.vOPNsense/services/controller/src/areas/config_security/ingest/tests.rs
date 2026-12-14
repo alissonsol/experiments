@@ -29,9 +29,13 @@ impl TelemetryFx {
         let dir = tempfile::tempdir().expect("tmp");
         let store = Arc::new(vop_telemetry::Store::open(dir.path().join("t")).expect("store"));
         let now = UtcTimestamp::from_millis(1_797_300_000_000);
-        let (handle, _join) =
-            vop_telemetry::ingest::spawn(store, Arc::new(TClock(now.as_millis())), None, vop_telemetry::IngestConfig::default())
-                .expect("spawn");
+        let (handle, _join) = vop_telemetry::ingest::spawn(
+            store,
+            Arc::new(TClock(now.as_millis())),
+            None,
+            vop_telemetry::IngestConfig::default(),
+        )
+        .expect("spawn");
         let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(now));
         TelemetryFx {
             _dir: dir,
@@ -77,7 +81,10 @@ fn srec(source: StreamSource, offset: u64, kind: StreamKind, payload: &str) -> S
 
 #[test]
 fn url_hosts() {
-    assert_eq!(url_host("https://Download.Example.com:8443/a?b#c"), "download.example.com");
+    assert_eq!(
+        url_host("https://Download.Example.com:8443/a?b#c"),
+        "download.example.com"
+    );
     assert_eq!(url_host("bank.example.com:443"), "bank.example.com");
     assert_eq!(url_host("http://user:pw@host.example/x"), "host.example");
     assert_eq!(url_host("https://[2001:db8::1]:443/"), "2001:db8::1");
@@ -108,7 +115,10 @@ fn only_uninspected_access_records_become_transactions() {
     let miss = access(
         "1765584000.123 192.168.1.20 51514 93.184.215.14 443 TCP_MISS/200 1048976 412 GET \"https://download.example.com/pkg/tool-1.2.3.tar.gz\" application/gzip 1765584000.123456-3130-51514 1048576 400 - bump HIER_DIRECT",
     );
-    assert!(access_transaction(&miss, &r).is_none(), "inspected transactions come from icapd");
+    assert!(
+        access_transaction(&miss, &r).is_none(),
+        "inspected transactions come from icapd"
+    );
     let setup = access(
         "1765584068.000 192.168.1.20 40502 93.184.215.14 443 NONE_NONE/200 0 520 CONNECT \"download.example.com:443\" - - 0 0 - bump ORIGINAL_DST",
     );
@@ -122,18 +132,35 @@ fn attribution_context_from_clients() {
     clients.insert(id, vec!["192.168.20.50".parse::<IpAddr>().expect("ip")]);
     let c = event_context(None, &clients);
     let a = c
-        .attribute("192.168.20.50".parse().expect("ip"), None, UtcTimestamp::from_millis(0))
+        .attribute(
+            "192.168.20.50".parse().expect("ip"),
+            None,
+            UtcTimestamp::from_millis(0),
+        )
         .expect("attributed");
     assert_eq!(a.client_id, Some(id));
-    assert!(c.attribute("192.168.20.51".parse().expect("ip"), None, UtcTimestamp::from_millis(0)).is_none());
+    assert!(
+        c.attribute(
+            "192.168.20.51".parse().expect("ip"),
+            None,
+            UtcTimestamp::from_millis(0)
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn pf_labels_name_firewall_rules() {
     let mut labels = BTreeMap::new();
-    labels.insert("abc123".to_owned(), "vop:prx:inspect-down:lan:inet".to_owned());
+    labels.insert(
+        "abc123".to_owned(),
+        "vop:prx:inspect-down:lan:inet".to_owned(),
+    );
     let c = with_pf_labels(event_context(None, &BTreeMap::new()), &labels);
-    assert_eq!(c.pf_rule_descr("abc123").as_deref(), Some("vop:prx:inspect-down:lan:inet"));
+    assert_eq!(
+        c.pf_rule_descr("abc123").as_deref(),
+        Some("vop:prx:inspect-down:lan:inet")
+    );
     assert!(c.pf_rule_descr("other").is_none());
 }
 
@@ -153,8 +180,15 @@ async fn every_source_and_kind_is_handled() {
         "http": {"hostname": "example.com", "url": "/", "http_method": "GET", "status": 200}
     })
     .to_string();
-    let stats = serde_json::json!({"timestamp": "2026-12-13T10:15:42.123456+0000", "event_type": "stats"}).to_string();
-    let tx_line = IcapdEvent::Transaction(proxy_tx("tx-1", UtcTimestamp::from_millis(now.as_millis() - 1000))).to_line().expect("line");
+    let stats =
+        serde_json::json!({"timestamp": "2026-12-13T10:15:42.123456+0000", "event_type": "stats"})
+            .to_string();
+    let tx_line = IcapdEvent::Transaction(proxy_tx(
+        "tx-1",
+        UtcTimestamp::from_millis(now.as_millis() - 1000),
+    ))
+    .to_line()
+    .expect("line");
     let recs = [
         srec(StreamSource::EvePayload, 10, StreamKind::Data, &http),
         srec(StreamSource::EveNetwork, 11, StreamKind::Data, &stats),
@@ -164,9 +198,19 @@ async fn every_source_and_kind_is_handled() {
         srec(StreamSource::SquidAccess, 15, StreamKind::Data, "garbage"),
         srec(StreamSource::Clamd, 16, StreamKind::Data, "stream: OK"),
         srec(StreamSource::DhcpLeases, 17, StreamKind::Data, "{}"),
-        srec(StreamSource::SquidCache, 18, StreamKind::Data, "cache.log line"),
+        srec(
+            StreamSource::SquidCache,
+            18,
+            StreamKind::Data,
+            "cache.log line",
+        ),
         srec(StreamSource::Filterlog, 19, StreamKind::Truncated, ""),
-        srec(StreamSource::Filterlog, 20, StreamKind::Data, "not a filterlog line"),
+        srec(
+            StreamSource::Filterlog,
+            20,
+            StreamKind::Data,
+            "not a filterlog line",
+        ),
         srec(
             StreamSource::SquidAccess,
             21,
@@ -187,7 +231,11 @@ async fn every_source_and_kind_is_handled() {
     assert_eq!(c.parse_errors, 4, "{c:?}");
     assert_eq!(forward.icapd.lock().len(), 1);
     let squid = forward.squid.lock().clone();
-    assert_eq!(squid.len(), 2, "cache.log and the CONNECT setup line: {squid:?}");
+    assert_eq!(
+        squid.len(),
+        2,
+        "cache.log and the CONNECT setup line: {squid:?}"
+    );
     assert_eq!(squid[0].0, StreamSource::SquidCache);
     assert_eq!(squid[1].0, StreamSource::SquidAccess);
     let first = rx.recv().await.expect("fanout");
@@ -200,21 +248,43 @@ async fn every_source_and_kind_is_handled() {
 async fn the_connection_loop_reconnects_and_stops_on_cancel() {
     use crate::areas::config_security::testing::{ScriptedConnection, ScriptedStream};
     let fx = TelemetryFx::new();
-    let ing = Arc::new(Ingestor::new(fx.handle.clone(), fx.bus.clone(), fx.clock.clone()));
+    let ing = Arc::new(Ingestor::new(
+        fx.handle.clone(),
+        fx.bus.clone(),
+        fx.clock.clone(),
+    ));
     let hb = srec(StreamSource::EveNetwork, 0, StreamKind::Heartbeat, "");
     let port = Arc::new(ScriptedStream::new(vec![
-        ScriptedConnection { records: vec![hb.clone()], error: None },
-        ScriptedConnection { records: vec![hb], error: Some("reset".into()) },
+        ScriptedConnection {
+            records: vec![hb.clone()],
+            error: None,
+        },
+        ScriptedConnection {
+            records: vec![hb],
+            error: Some("reset".into()),
+        },
     ]));
     let cancel = CancellationToken::new();
     let refreshed = Arc::new(Mutex::new(0u32));
     let r2 = refreshed.clone();
-    let task = tokio::spawn(run_stream(ing.clone(), port.clone(), cancel.clone(), Duration::from_millis(5), move |_| {
-        *r2.lock() += 1;
-    }));
+    let task = tokio::spawn(run_stream(
+        ing.clone(),
+        port.clone(),
+        cancel.clone(),
+        Duration::from_millis(5),
+        move |_| {
+            *r2.lock() += 1;
+        },
+    ));
     let start = std::time::Instant::now();
-    while ing.counters().last_error.as_deref() != Some("the guest stream is not available: script exhausted") {
-        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", ing.counters());
+    while ing.counters().last_error.as_deref()
+        != Some("the guest stream is not available: script exhausted")
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            ing.counters()
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     cancel.cancel();
@@ -224,13 +294,19 @@ async fn the_connection_loop_reconnects_and_stops_on_cancel() {
     assert_eq!(ing.counters().heartbeats, 2);
 
     // A cancelled token ends a connection read at once.
-    let mut src = crate::areas::config_security::testing::ScriptedStream::new(vec![ScriptedConnection::default()])
-        .open(Checkpoint::default())
-        .await
-        .expect("open");
+    let mut src = crate::areas::config_security::testing::ScriptedStream::new(vec![
+        ScriptedConnection::default(),
+    ])
+    .open(Checkpoint::default())
+    .await
+    .expect("open");
     let done = CancellationToken::new();
     done.cancel();
-    assert!(!ing.read_connection(src.as_mut(), &done).await.expect("read"));
+    assert!(
+        !ing.read_connection(src.as_mut(), &done)
+            .await
+            .expect("read")
+    );
 }
 
 #[tokio::test]
@@ -239,9 +315,14 @@ async fn the_attribution_context_is_refreshed_on_signal_and_timer() {
     let changed = Arc::new(tokio::sync::Notify::new());
     let count = Arc::new(Mutex::new(0u32));
     let c = count.clone();
-    let task = tokio::spawn(refresh_loop(cancel.clone(), Duration::from_millis(20), changed.clone(), move || {
-        *c.lock() += 1;
-    }));
+    let task = tokio::spawn(refresh_loop(
+        cancel.clone(),
+        Duration::from_millis(20),
+        changed.clone(),
+        move || {
+            *c.lock() += 1;
+        },
+    ));
     changed.notify_one();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while *count.lock() < 3 && tokio::time::Instant::now() < deadline {
@@ -272,11 +353,19 @@ async fn client_watch_signals_on_lag_and_ends_with_the_bus() {
         tx.send(ev(i)).expect("send");
     }
     let task = tokio::spawn(watch_clients(rx, changed.clone(), cancel.clone()));
-    tokio::time::timeout(Duration::from_secs(5), changed.notified()).await.expect("lag signalled");
+    tokio::time::timeout(Duration::from_secs(5), changed.notified())
+        .await
+        .expect("lag signalled");
     drop(tx);
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends").expect("join");
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("ends")
+        .expect("join");
     let (_tx, rx) = broadcast::channel::<vop_contracts::api::SequencedEvent>(1);
     let task = tokio::spawn(watch_clients(rx, changed, cancel.clone()));
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("cancelled").expect("join");
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("cancelled")
+        .expect("join");
 }

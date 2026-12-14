@@ -98,38 +98,89 @@ impl FakeSuricata {
         let mut idx = 0usize;
         let mut flows: HashMap<FlowKey, FlowState> = HashMap::new();
         let mut next_id = 1000u64;
-        let rules: [(&[u8], u32); 3] = [(SIG_BODY, SID_BODY), (SIG_URL, SID_URL), (SIG_SOFT, SID_SOFT)];
+        let rules: [(&[u8], u32); 3] = [
+            (SIG_BODY, SID_BODY),
+            (SIG_URL, SID_URL),
+            (SIG_SOFT, SID_SOFT),
+        ];
         loop {
             tokio::time::sleep(Duration::from_millis(5)).await;
             if self.stray_alerts.swap(0, Ordering::SeqCst) > 0 {
-                let k = FlowKey { client: "10.66.0.1:1".parse().unwrap(), server: "10.66.0.2:2".parse().unwrap() };
-                let source = if self.ambiguous_metadata.load(Ordering::SeqCst) { format!("{SOURCE}\",\"x") } else { SOURCE.to_owned() };
-                let _ = conn.write_all(format!("{}\n", alert_line(1, k, SID_SOFT, 1, Some(&source))).as_bytes()).await;
+                let k = FlowKey {
+                    client: "10.66.0.1:1".parse().unwrap(),
+                    server: "10.66.0.2:2".parse().unwrap(),
+                };
+                let source = if self.ambiguous_metadata.load(Ordering::SeqCst) {
+                    format!("{SOURCE}\",\"x")
+                } else {
+                    SOURCE.to_owned()
+                };
+                let _ = conn
+                    .write_all(
+                        format!("{}\n", alert_line(1, k, SID_SOFT, 1, Some(&source))).as_bytes(),
+                    )
+                    .await;
             }
             let frames = self.mem.frames();
             let mut out = String::new();
             let mut ends = Vec::new();
             for f in &frames[idx.min(frames.len())..] {
-                let Ok(p) = SlicedPacket::from_ethernet(f) else { continue };
+                let Ok(p) = SlicedPacket::from_ethernet(f) else {
+                    continue;
+                };
                 let (src, dst) = match &p.net {
-                    Some(NetSlice::Ipv4(ip)) => (ip.header().source_addr().into(), ip.header().destination_addr().into()),
-                    Some(NetSlice::Ipv6(ip)) => (ip.header().source_addr().into(), ip.header().destination_addr().into()),
+                    Some(NetSlice::Ipv4(ip)) => (
+                        ip.header().source_addr().into(),
+                        ip.header().destination_addr().into(),
+                    ),
+                    Some(NetSlice::Ipv6(ip)) => (
+                        ip.header().source_addr().into(),
+                        ip.header().destination_addr().into(),
+                    ),
                     _ => continue,
                 };
-                let Some(TransportSlice::Tcp(tcp)) = &p.transport else { continue };
+                let Some(TransportSlice::Tcp(tcp)) = &p.transport else {
+                    continue;
+                };
                 let s = SocketAddr::new(src, tcp.source_port());
                 let d = SocketAddr::new(dst, tcp.destination_port());
                 if tcp.syn() && !tcp.ack() {
                     next_id += 1;
-                    flows.insert(FlowKey { client: s, server: d }, FlowState { id: next_id, ..FlowState::default() });
+                    flows.insert(
+                        FlowKey {
+                            client: s,
+                            server: d,
+                        },
+                        FlowState {
+                            id: next_id,
+                            ..FlowState::default()
+                        },
+                    );
                     continue;
                 }
-                let (key, to_server) = if flows.contains_key(&FlowKey { client: s, server: d }) {
-                    (FlowKey { client: s, server: d }, true)
+                let (key, to_server) = if flows.contains_key(&FlowKey {
+                    client: s,
+                    server: d,
+                }) {
+                    (
+                        FlowKey {
+                            client: s,
+                            server: d,
+                        },
+                        true,
+                    )
                 } else {
-                    (FlowKey { client: d, server: s }, false)
+                    (
+                        FlowKey {
+                            client: d,
+                            server: s,
+                        },
+                        false,
+                    )
                 };
-                let Some(st) = flows.get_mut(&key) else { continue };
+                let Some(st) = flows.get_mut(&key) else {
+                    continue;
+                };
                 if st.ended {
                     continue;
                 }
@@ -139,7 +190,8 @@ impl FakeSuricata {
                     st.s2c.extend_from_slice(tcp.payload());
                 }
                 for (pat, sid) in rules {
-                    let hit = st.c2s.windows(pat.len()).any(|w| w == pat) || st.s2c.windows(pat.len()).any(|w| w == pat);
+                    let hit = st.c2s.windows(pat.len()).any(|w| w == pat)
+                        || st.s2c.windows(pat.len()).any(|w| w == pat);
                     if hit && !st.alerted.contains(&sid) {
                         st.alerted.push(sid);
                         let k = if to_server { key } else { key.reversed() };
@@ -152,7 +204,11 @@ impl FakeSuricata {
                         out.push('\n');
                     }
                 }
-                if tcp.fin() && !to_server && !st.http_logged && self.http_record.load(Ordering::SeqCst) {
+                if tcp.fin()
+                    && !to_server
+                    && !st.http_logged
+                    && self.http_record.load(Ordering::SeqCst)
+                {
                     st.http_logged = true;
                     out.push_str(&http_line(st.id, key));
                     out.push('\n');
@@ -185,7 +241,9 @@ impl FakeSuricata {
 pub async fn fake_clamd(path: PathBuf, max: u64) {
     let l = UnixListener::bind(&path).unwrap();
     loop {
-        let Ok((mut s, _)) = l.accept().await else { return };
+        let Ok((mut s, _)) = l.accept().await else {
+            return;
+        };
         tokio::spawn(async move {
             let mut cmd = Vec::new();
             loop {
@@ -199,7 +257,9 @@ pub async fn fake_clamd(path: PathBuf, max: u64) {
                 cmd.push(b[0]);
             }
             if cmd == b"zVERSION" {
-                let _ = s.write_all(b"ClamAV 1.4.1/27500/Mon Dec  1 09:00:00 2026\0").await;
+                let _ = s
+                    .write_all(b"ClamAV 1.4.1/27500/Mon Dec  1 09:00:00 2026\0")
+                    .await;
                 return;
             }
             let mut data = Vec::new();
@@ -237,7 +297,10 @@ fn gzip_layers(mut d: Vec<u8>) -> u32 {
     let mut n = 0;
     while d.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
-        if flate2::read::GzDecoder::new(d.as_slice()).read_to_end(&mut out).is_err() {
+        if flate2::read::GzDecoder::new(d.as_slice())
+            .read_to_end(&mut out)
+            .is_err()
+        {
             break;
         }
         d = out;
@@ -266,7 +329,11 @@ pub const KEY_HEX: &str = "07070707070707070707070707070707070707070707070707070
 pub async fn harness(mode: IdsMode, tweak: impl FnOnce(&mut IcapdConfig)) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
-    let mut cfg = IcapdConfig { listen: "127.0.0.1:0".parse().unwrap(), mode, ..IcapdConfig::default() };
+    let mut cfg = IcapdConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        mode,
+        ..IcapdConfig::default()
+    };
     cfg.hold.window = 4096;
     cfg.hold.flow_close_deadline_ms = 1500;
     cfg.hold.request_verdict_wait_ms = 300;
@@ -306,7 +373,10 @@ pub async fn harness(mode: IdsMode, tweak: impl FnOnce(&mut IcapdConfig)) -> Har
 
     let mem = Arc::new(MemorySink::new());
     let pcap = p.join("replay.pcap");
-    let sink = Arc::new(TeeSink { mem: mem.clone(), pcap: PcapSink::create(&pcap, 1_000_000).unwrap() });
+    let sink = Arc::new(TeeSink {
+        mem: mem.clone(),
+        pcap: PcapSink::create(&pcap, 1_000_000).unwrap(),
+    });
     let events = Arc::new(MemoryEvents::new());
     let purger = Arc::new(RecordingPurger::new());
     let clock = Arc::new(ManualClock::new(1_765_600_000_000));
@@ -315,7 +385,10 @@ pub async fn harness(mode: IdsMode, tweak: impl FnOnce(&mut IcapdConfig)) -> Har
         Adapters {
             sink,
             purger: purger.clone(),
-            scanner: Arc::new(UnixClamd::new(cfg.paths.clamd_socket.clone(), Duration::from_secs(5))),
+            scanner: Arc::new(UnixClamd::new(
+                cfg.paths.clamd_socket.clone(),
+                Duration::from_secs(5),
+            )),
             clock: clock.clone(),
             events: Some(events.clone()),
         },
@@ -324,11 +397,27 @@ pub async fn harness(mode: IdsMode, tweak: impl FnOnce(&mut IcapdConfig)) -> Har
     .unwrap();
     let suricata = FakeSuricata::new(mem.clone());
     tokio::spawn(suricata.clone().run(cfg.paths.eve_socket.clone()));
-    Harness { running, dir, mem, pcap, events, purger, clock, suricata, cfg }
+    Harness {
+        running,
+        dir,
+        mem,
+        pcap,
+        events,
+        purger,
+        clock,
+        suricata,
+        cfg,
+    }
 }
 
 pub fn write_versions(path: &Path, rules: &str) {
-    std::fs::write(path, format!(r#"{{"payload_rules_version":"{rules}","av_sig_version":"a1","policy_version":"p1"}}"#)).unwrap();
+    std::fs::write(
+        path,
+        format!(
+            r#"{{"payload_rules_version":"{rules}","av_sig_version":"a1","policy_version":"p1"}}"#
+        ),
+    )
+    .unwrap();
 }
 
 impl Harness {
@@ -341,23 +430,53 @@ impl Harness {
     }
 
     pub fn security(&self) -> Vec<vop_domain::security::SecurityEvent> {
-        self.events().into_iter().filter_map(|e| if let IcapdEvent::Security(s) = e { Some(s) } else { None }).collect()
+        self.events()
+            .into_iter()
+            .filter_map(|e| {
+                if let IcapdEvent::Security(s) = e {
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn transactions(&self) -> Vec<vop_domain::events::ProxyTransaction> {
-        self.events().into_iter().filter_map(|e| if let IcapdEvent::Transaction(t) = e { Some(t) } else { None }).collect()
+        self.events()
+            .into_iter()
+            .filter_map(|e| {
+                if let IcapdEvent::Transaction(t) = e {
+                    Some(t)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// One request to the control socket (HTTP/1.1, connection close).
     pub async fn control(&self, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
-        let mut s = UnixStream::connect(&self.cfg.paths.control_socket).await.unwrap();
-        let req = format!("{method} {path} HTTP/1.1\r\nHost: icapd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let mut s = UnixStream::connect(&self.cfg.paths.control_socket)
+            .await
+            .unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: icapd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
         s.write_all(req.as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         let (head, body) = out.split_once("\r\n\r\n").unwrap();
         let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-        (status, if body.is_empty() { serde_json::Value::Null } else { serde_json::from_str(body).unwrap() })
+        (
+            status,
+            if body.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_str(body).unwrap()
+            },
+        )
     }
 
     pub async fn wait_event(&self, pred: impl Fn(&IcapdEvent) -> bool) -> IcapdEvent {
@@ -419,7 +538,10 @@ impl Exchange {
             .and_then(|rest| rest.split('-').next())
             .map(|p| format!("X-Vop-Client-Port: {p}\r\n"))
             .unwrap_or_default();
-        format!("X-Vop-Txid: {}\r\nX-Client-IP: {}\r\nX-Vop-Server-IP: {}\r\n{port}", self.txid, self.client, self.server)
+        format!(
+            "X-Vop-Txid: {}\r\nX-Client-IP: {}\r\nX-Vop-Server-IP: {}\r\n{port}",
+            self.txid, self.client, self.server
+        )
     }
 
     /// REQMOD without body.
@@ -476,7 +598,10 @@ pub struct IcapClient {
 impl IcapClient {
     pub async fn connect(addr: SocketAddr) -> Self {
         let (r, w) = TcpStream::connect(addr).await.unwrap().into_split();
-        IcapClient { r: BufReader::new(r), w }
+        IcapClient {
+            r: BufReader::new(r),
+            w,
+        }
     }
 
     pub async fn send(&mut self, b: &[u8]) {
@@ -501,14 +626,31 @@ impl IcapClient {
             }
             head.push_str(&l);
         }
-        let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let mut resp = IcapResp { status, head: head.clone(), ..IcapResp::default() };
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut resp = IcapResp {
+            status,
+            head: head.clone(),
+            ..IcapResp::default()
+        };
         if status == 100 || status == 0 {
             return resp;
         }
-        let enc = head.lines().find_map(|l| l.strip_prefix("Encapsulated: ")).unwrap_or("null-body=0").to_owned();
-        let parts: Vec<(String, usize)> =
-            enc.split(", ").map(|p| { let (a, b) = p.split_once('=').unwrap(); (a.to_owned(), b.trim().parse().unwrap()) }).collect();
+        let enc = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Encapsulated: "))
+            .unwrap_or("null-body=0")
+            .to_owned();
+        let parts: Vec<(String, usize)> = enc
+            .split(", ")
+            .map(|p| {
+                let (a, b) = p.split_once('=').unwrap();
+                (a.to_owned(), b.trim().parse().unwrap())
+            })
+            .collect();
         let hlen = parts.last().unwrap().1;
         let mut h = vec![0u8; hlen];
         self.r.read_exact(&mut h).await.unwrap();
@@ -553,7 +695,10 @@ impl IcapClient {
     /// True if the server closed the connection.
     pub async fn closed(&mut self) -> bool {
         let mut b = [0u8; 1];
-        matches!(tokio::time::timeout(Duration::from_secs(5), self.r.read(&mut b)).await, Ok(Ok(0)) | Ok(Err(_)))
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), self.r.read(&mut b)).await,
+            Ok(Ok(0)) | Ok(Err(_))
+        )
     }
 }
 

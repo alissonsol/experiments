@@ -137,7 +137,10 @@ pub enum Action {
 impl Action {
     /// True if the action prevented (further) delivery.
     pub fn is_blocking(self) -> bool {
-        matches!(self, Action::Blocked | Action::Terminated | Action::Quarantined)
+        matches!(
+            self,
+            Action::Blocked | Action::Terminated | Action::Quarantined
+        )
     }
 }
 
@@ -405,7 +408,10 @@ pub(crate) mod tests {
             }),
             description: "test".into(),
             action: Action::Terminated,
-            outcome: InspectionOutcome::IpsBlocked { sid: 2_000_001, rev: 3 },
+            outcome: InspectionOutcome::IpsBlocked {
+                sid: 2_000_001,
+                rev: 3,
+            },
             client_id: Some(ClientId::new()),
             request_id: Some("tx-1".into()),
             bytes_before_action: Some(Bytes(1024)),
@@ -423,22 +429,35 @@ pub(crate) mod tests {
         assert_eq!(e.action_label(), "terminated (bytes delivered unknown)");
         e.action = Action::Alerted;
         assert_eq!(e.action_label(), "alerted");
-        assert_eq!(e.rule.as_ref().map(|r| r.to_string()).as_deref(), Some("et-open:2000001:3"));
+        assert_eq!(
+            e.rule.as_ref().map(|r| r.to_string()).as_deref(),
+            Some("et-open:2000001:3")
+        );
     }
 
     #[test]
     fn outcomes() {
         let all = vec![
             InspectionOutcome::Clean,
-            InspectionOutcome::MalwareDetected { name: "Eicar".into() },
+            InspectionOutcome::MalwareDetected {
+                name: "Eicar".into(),
+            },
             InspectionOutcome::IpsBlocked { sid: 1, rev: 1 },
             InspectionOutcome::Alerted { sid: 1, rev: 1 },
-            InspectionOutcome::Uninspectable { reason: "zstd".into() },
+            InspectionOutcome::Uninspectable {
+                reason: "zstd".into(),
+            },
             InspectionOutcome::LimitExceededKnown,
-            InspectionOutcome::LimitExceededLate { released: Some(Bytes(5)) },
+            InspectionOutcome::LimitExceededLate {
+                released: Some(Bytes(5)),
+            },
             InspectionOutcome::Quarantined,
-            InspectionOutcome::ScanError { detail: "timeout".into() },
-            InspectionOutcome::Excluded { exception_id: ExceptionId::new() },
+            InspectionOutcome::ScanError {
+                detail: "timeout".into(),
+            },
+            InspectionOutcome::Excluded {
+                exception_id: ExceptionId::new(),
+            },
             InspectionOutcome::CachedVerdict {
                 versions: VerdictVersions {
                     payload_rules_version: "r1".into(),
@@ -451,7 +470,9 @@ pub(crate) mod tests {
         let blocking: Vec<bool> = all.iter().map(|o| o.blocks_mandatory_delivery()).collect();
         assert_eq!(
             blocking,
-            vec![false, true, true, false, true, true, true, true, true, false, false, false]
+            vec![
+                false, true, true, false, true, true, true, true, true, false, false, false
+            ]
         );
         let names: std::collections::HashSet<_> = all.iter().map(|o| o.kind_name()).collect();
         assert_eq!(names.len(), all.len());
@@ -465,13 +486,28 @@ pub(crate) mod tests {
     #[test]
     fn no_recorded_verdict_is_uninspectable() {
         let o = InspectionOutcome::no_recorded_verdict(None);
-        assert_eq!(o, InspectionOutcome::Uninspectable { reason: NO_RECORDED_VERDICT.into() });
+        assert_eq!(
+            o,
+            InspectionOutcome::Uninspectable {
+                reason: NO_RECORDED_VERDICT.into()
+            }
+        );
         assert!(o.is_no_recorded_verdict() && o.blocks_mandatory_delivery());
         let d = InspectionOutcome::no_recorded_verdict(Some("unavailable"));
-        assert_eq!(d, InspectionOutcome::Uninspectable { reason: "no recorded verdict (unavailable)".into() });
+        assert_eq!(
+            d,
+            InspectionOutcome::Uninspectable {
+                reason: "no recorded verdict (unavailable)".into()
+            }
+        );
         assert!(d.is_no_recorded_verdict());
         assert_eq!(InspectionOutcome::no_recorded_verdict(Some("")), o);
-        assert!(!InspectionOutcome::Uninspectable { reason: "zstd".into() }.is_no_recorded_verdict());
+        assert!(
+            !InspectionOutcome::Uninspectable {
+                reason: "zstd".into()
+            }
+            .is_no_recorded_verdict()
+        );
         assert!(!InspectionOutcome::Clean.is_no_recorded_verdict());
     }
 

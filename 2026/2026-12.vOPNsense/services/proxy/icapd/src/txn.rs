@@ -112,7 +112,10 @@ pub enum SquidTxid {
 
 /// True for a syntactically acceptable txid.
 pub fn valid_txid(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
 }
 
 /// Parses either Squid txid variant.
@@ -125,21 +128,38 @@ pub fn parse_squid_txid(s: &str) -> Option<SquidTxid> {
     if let Ok(client) = first.parse::<IpAddr>() {
         // IPv6 addresses contain ':' but never '-'.
         let xaction: u64 = last.parse().ok()?;
-        return (mid != 0 && digits(last)).then_some(SquidTxid::MasterXaction { client, client_port: mid, xaction });
+        return (mid != 0 && digits(last)).then_some(SquidTxid::MasterXaction {
+            client,
+            client_port: mid,
+            xaction,
+        });
     }
     let client_port: u16 = last.parse().ok()?;
     let (secs, ms) = first.split_once('.')?;
     if !digits(secs) || !digits(ms) || !digits(last) || client_port == 0 {
         return None;
     }
-    Some(SquidTxid::RequestHeader { local_port: mid, client_port })
+    Some(SquidTxid::RequestHeader {
+        local_port: mid,
+        client_port,
+    })
 }
 
 /// Fallback txid: `d-` + 32 hex of SHA-256 over the client address, the
 /// request line and Squid's transaction note.
-pub fn derive_txid(client: Option<IpAddr>, method: &str, url: &str, squid_txn: Option<&str>) -> String {
+pub fn derive_txid(
+    client: Option<IpAddr>,
+    method: &str,
+    url: &str,
+    squid_txn: Option<&str>,
+) -> String {
     let mut h = Sha256::new();
-    for part in [client.map(|c| c.to_string()).unwrap_or_default().as_str(), method, url, squid_txn.unwrap_or("")] {
+    for part in [
+        client.map(|c| c.to_string()).unwrap_or_default().as_str(),
+        method,
+        url,
+        squid_txn.unwrap_or(""),
+    ] {
         h.update((part.len() as u32).to_be_bytes());
         h.update(part.as_bytes());
     }
@@ -176,7 +196,10 @@ pub struct TxnContext {
 
 fn header_ip(h: &Headers, name: &str) -> Option<IpAddr> {
     let v = h.get(name)?.trim();
-    let v = v.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(v);
+    let v = v
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(v);
     v.parse().ok()
 }
 
@@ -191,35 +214,62 @@ impl TxnContext {
         let meta_client_port = header_port(icap, H_CLIENT_PORT);
         let local_port = header_port(icap, H_LOCAL_PORT);
         let orig_dst_sent = icap.get(H_ORIG_DST).is_some();
-        let orig_dst = header_ip(icap, H_ORIG_DST).filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+        let orig_dst =
+            header_ip(icap, H_ORIG_DST).filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
         let server_ip = header_ip(icap, H_SERVER_IP)
             .or(orig_dst)
             .or_else(|| req.host().and_then(|h| h.parse().ok()));
         let url = req.absolute_url();
         let meta = icap.get(H_TXID).map(str::trim).filter(|t| valid_txid(t));
         let squid_txn = icap.get(H_SQUID_TXN).map(str::trim);
-        let (txid, txid_source, id_port) = match meta.and_then(|t| parse_squid_txid(t).map(|p| (t, p))) {
-            Some((t, SquidTxid::MasterXaction { client, client_port, .. }))
-                if client_ip == Some(client) && meta_client_port == Some(client_port) =>
-            {
-                (t.to_owned(), TxidSource::MasterXaction, Some(client_port))
-            }
-            Some((t, SquidTxid::RequestHeader { .. })) => {
-                let note = format!("{}|{t}", squid_txn.unwrap_or(""));
-                (derive_txid(client_ip, &req.method, &url, Some(&note)), TxidSource::RequestHeader, None)
-            }
-            Some((t, SquidTxid::MasterXaction { client, client_port, .. })) => {
-                // Unverifiable or inconsistent: keep it out of the key space
-                // of trusted ids, but still correlate REQMOD and RESPMOD.
-                // When only Squid's own port is missing (and the address
-                // matches), the embedded %>p is the real client port: use it
-                // for the replay, never for trust.
-                let note = format!("{}|{t}", squid_txn.unwrap_or(""));
-                let replay_port = (client_ip == Some(client) && meta_client_port.is_none()).then_some(client_port);
-                (derive_txid(client_ip, &req.method, &url, Some(&note)), TxidSource::Derived, replay_port)
-            }
-            None => (derive_txid(client_ip, &req.method, &url, squid_txn), TxidSource::Derived, None),
-        };
+        let (txid, txid_source, id_port) =
+            match meta.and_then(|t| parse_squid_txid(t).map(|p| (t, p))) {
+                Some((
+                    t,
+                    SquidTxid::MasterXaction {
+                        client,
+                        client_port,
+                        ..
+                    },
+                )) if client_ip == Some(client) && meta_client_port == Some(client_port) => {
+                    (t.to_owned(), TxidSource::MasterXaction, Some(client_port))
+                }
+                Some((t, SquidTxid::RequestHeader { .. })) => {
+                    let note = format!("{}|{t}", squid_txn.unwrap_or(""));
+                    (
+                        derive_txid(client_ip, &req.method, &url, Some(&note)),
+                        TxidSource::RequestHeader,
+                        None,
+                    )
+                }
+                Some((
+                    t,
+                    SquidTxid::MasterXaction {
+                        client,
+                        client_port,
+                        ..
+                    },
+                )) => {
+                    // Unverifiable or inconsistent: keep it out of the key space
+                    // of trusted ids, but still correlate REQMOD and RESPMOD.
+                    // When only Squid's own port is missing (and the address
+                    // matches), the embedded %>p is the real client port: use it
+                    // for the replay, never for trust.
+                    let note = format!("{}|{t}", squid_txn.unwrap_or(""));
+                    let replay_port = (client_ip == Some(client) && meta_client_port.is_none())
+                        .then_some(client_port);
+                    (
+                        derive_txid(client_ip, &req.method, &url, Some(&note)),
+                        TxidSource::Derived,
+                        replay_port,
+                    )
+                }
+                None => (
+                    derive_txid(client_ip, &req.method, &url, squid_txn),
+                    TxidSource::Derived,
+                    None,
+                ),
+            };
         let client_port = id_port.or(meta_client_port).unwrap_or_else(|| {
             let d = Sha256::digest(txid.as_bytes());
             49_152 + (u16::from_be_bytes([d[0], d[1]]) % 16_384)
@@ -246,14 +296,21 @@ impl TxnContext {
 
     /// Client socket address used for the replay.
     pub fn client_addr(&self) -> SocketAddr {
-        let ip = self.client_ip.unwrap_or_else(|| placeholder_addr(false, &format!("client:{}", self.txid)));
+        let ip = self
+            .client_ip
+            .unwrap_or_else(|| placeholder_addr(false, &format!("client:{}", self.txid)));
         SocketAddr::new(ip, self.client_port)
     }
 
     /// Server socket address used for the replay.
     pub fn server_addr(&self) -> SocketAddr {
         let v6 = self.client_addr().is_ipv6();
-        let ip = self.server_ip.unwrap_or_else(|| placeholder_addr(v6, &format!("server:{}", self.host.as_deref().unwrap_or(""))));
+        let ip = self.server_ip.unwrap_or_else(|| {
+            placeholder_addr(
+                v6,
+                &format!("server:{}", self.host.as_deref().unwrap_or("")),
+            )
+        });
         SocketAddr::new(ip, self.server_port)
     }
 
@@ -307,8 +364,11 @@ impl TxnTable {
     /// Removes and returns transactions older than `max_age` at `now`.
     pub fn take_expired(&self, now: Instant, max_age: Duration) -> Vec<PendingTxn> {
         let mut map = self.lock();
-        let old: Vec<String> =
-            map.iter().filter(|(_, p)| now.saturating_duration_since(p.created) >= max_age).map(|(k, _)| k.clone()).collect();
+        let old: Vec<String> = map
+            .iter()
+            .filter(|(_, p)| now.saturating_duration_since(p.created) >= max_age)
+            .map(|(k, _)| k.clone())
+            .collect();
         old.iter().filter_map(|k| map.remove(k)).collect()
     }
 
@@ -329,7 +389,11 @@ mod tests {
     use crate::replay::FlowTable;
 
     fn req(extra: &str) -> HttpRequestHead {
-        HttpRequestHead::parse(format!("GET https://example.com/a?b HTTP/1.1\r\nHost: example.com\r\n{extra}\r\n").as_bytes()).unwrap()
+        HttpRequestHead::parse(
+            format!("GET https://example.com/a?b HTTP/1.1\r\nHost: example.com\r\n{extra}\r\n")
+                .as_bytes(),
+        )
+        .unwrap()
     }
 
     fn icap(lines: &[&str]) -> Headers {
@@ -338,10 +402,20 @@ mod tests {
 
     #[test]
     fn squid_txid_parsing() {
-        assert_eq!(parse_squid_txid("1765623456.123-3130-51234"), Some(SquidTxid::RequestHeader { local_port: 3130, client_port: 51234 }));
+        assert_eq!(
+            parse_squid_txid("1765623456.123-3130-51234"),
+            Some(SquidTxid::RequestHeader {
+                local_port: 3130,
+                client_port: 51234
+            })
+        );
         assert_eq!(
             parse_squid_txid("2001:db8::7-51234-99"),
-            Some(SquidTxid::MasterXaction { client: "2001:db8::7".parse().unwrap(), client_port: 51234, xaction: 99 })
+            Some(SquidTxid::MasterXaction {
+                client: "2001:db8::7".parse().unwrap(),
+                client_port: 51234,
+                xaction: 99
+            })
         );
         assert_eq!(parse_squid_txid("10.0.0.1-0-99"), None);
         assert_eq!(parse_squid_txid("10.0.0.1-5-x"), None);
@@ -360,18 +434,48 @@ mod tests {
     #[test]
     fn meta_variant() {
         let m = TxnContext::from_icap(
-            &icap(&["X-Vop-Txid: 192.168.1.10-51234-77", "X-Client-IP: 192.168.1.10", "X-Vop-Server-IP: 93.184.216.34", "X-Vop-Client-Port: 51234"]),
+            &icap(&[
+                "X-Vop-Txid: 192.168.1.10-51234-77",
+                "X-Client-IP: 192.168.1.10",
+                "X-Vop-Server-IP: 93.184.216.34",
+                "X-Vop-Client-Port: 51234",
+            ]),
             &req(""),
             3128,
         );
-        assert_eq!((m.txid.as_str(), m.txid_source, m.client_port, m.local_port), ("192.168.1.10-51234-77", TxidSource::MasterXaction, 51234, None));
-        assert_eq!(m.flow_key().to_string(), "tcp 192.168.1.10:51234 -> 93.184.216.34:443");
+        assert_eq!(
+            (m.txid.as_str(), m.txid_source, m.client_port, m.local_port),
+            (
+                "192.168.1.10-51234-77",
+                TxidSource::MasterXaction,
+                51234,
+                None
+            )
+        );
+        assert_eq!(
+            m.flow_key().to_string(),
+            "tcp 192.168.1.10:51234 -> 93.184.216.34:443"
+        );
         // Embedded client differs from X-Client-IP: not trusted.
-        let spoof = TxnContext::from_icap(&icap(&["X-Vop-Txid: 192.168.1.99-51234-77", "X-Client-IP: 192.168.1.10"]), &req(""), 3128);
+        let spoof = TxnContext::from_icap(
+            &icap(&[
+                "X-Vop-Txid: 192.168.1.99-51234-77",
+                "X-Client-IP: 192.168.1.10",
+            ]),
+            &req(""),
+            3128,
+        );
         assert_eq!(spoof.txid_source, TxidSource::Derived);
         assert_ne!(spoof.txid, m.txid);
-        assert_eq!(spoof.client_ip, Some("192.168.1.10".parse().unwrap()), "the embedded address is never adopted");
-        assert_ne!(spoof.client_port, 51234, "an id of another address never supplies the port");
+        assert_eq!(
+            spoof.client_ip,
+            Some("192.168.1.10".parse().unwrap()),
+            "the embedded address is never adopted"
+        );
+        assert_ne!(
+            spoof.client_port, 51234,
+            "an id of another address never supplies the port"
+        );
         // Without X-Client-IP the id cannot be checked: not trusted.
         let bare = TxnContext::from_icap(&icap(&["X-Vop-Txid: 10.9.8.7-4000-1"]), &req(""), 3128);
         assert_eq!(bare.txid_source, TxidSource::Derived);
@@ -382,14 +486,28 @@ mod tests {
 
     #[test]
     fn master_xaction_port_must_match_squid_client_port() {
-        let base = ["X-Vop-Txid: 192.168.1.10-51234-77", "X-Client-IP: 192.168.1.10"];
-        let ok = TxnContext::from_icap(&icap(&[base[0], base[1], "X-Vop-Client-Port: 51234"]), &req(""), 3128);
+        let base = [
+            "X-Vop-Txid: 192.168.1.10-51234-77",
+            "X-Client-IP: 192.168.1.10",
+        ];
+        let ok = TxnContext::from_icap(
+            &icap(&[base[0], base[1], "X-Vop-Client-Port: 51234"]),
+            &req(""),
+            3128,
+        );
         assert_eq!(ok.txid_source, TxidSource::MasterXaction);
         assert_eq!(ok.txid, "192.168.1.10-51234-77");
-        let bad = TxnContext::from_icap(&icap(&[base[0], base[1], "X-Vop-Client-Port: 40000"]), &req(""), 3128);
+        let bad = TxnContext::from_icap(
+            &icap(&[base[0], base[1], "X-Vop-Client-Port: 40000"]),
+            &req(""),
+            3128,
+        );
         assert_eq!(bad.txid_source, TxidSource::Derived);
         assert_ne!(bad.txid, ok.txid);
-        assert_eq!(bad.client_port, 40000, "Squid's own %>p is used for the replay");
+        assert_eq!(
+            bad.client_port, 40000,
+            "Squid's own %>p is used for the replay"
+        );
         // Without Squid's own port (or with an unparsable or zero one) the
         // embedded port cannot be checked: not trusted, never the key; the
         // address matched, so the Squid-generated %>p still feeds the replay.
@@ -404,13 +522,27 @@ mod tests {
     #[test]
     fn request_header_variant_is_never_trusted() {
         let c = TxnContext::from_icap(
-            &icap(&["X-Vop-Txid: 1765623456.123-3130-51234", "X-Client-IP: 192.168.1.10", "X-Vop-Server-IP: 93.184.216.34"]),
+            &icap(&[
+                "X-Vop-Txid: 1765623456.123-3130-51234",
+                "X-Client-IP: 192.168.1.10",
+                "X-Vop-Server-IP: 93.184.216.34",
+            ]),
             &req(""),
             3128,
         );
         assert_eq!(c.txid_source, TxidSource::RequestHeader);
-        assert!(c.txid.starts_with("d-"), "untrusted ids are never used as keys");
-        let other = TxnContext::from_icap(&icap(&["X-Vop-Txid: 1765623456.123-3130-51234", "X-Client-IP: 192.168.1.11"]), &req(""), 3128);
+        assert!(
+            c.txid.starts_with("d-"),
+            "untrusted ids are never used as keys"
+        );
+        let other = TxnContext::from_icap(
+            &icap(&[
+                "X-Vop-Txid: 1765623456.123-3130-51234",
+                "X-Client-IP: 192.168.1.11",
+            ]),
+            &req(""),
+            3128,
+        );
         assert_ne!(other.txid, c.txid, "another client cannot collide");
         assert_ne!(c.client_port, 51234, "embedded client port is not used");
         assert_eq!(c.local_port, None, "embedded local port is not used");
@@ -418,19 +550,31 @@ mod tests {
         assert_eq!(c.host.as_deref(), Some("example.com"));
         // A client-chosen local port cannot select the explicit treatment.
         let e = TxnContext::from_icap(
-            &icap(&["X-Vop-Txid: 1.1-3128-4000", "X-Client-IP: 192.168.1.10", "X-Vop-Orig-Dst: 93.184.216.34"]),
+            &icap(&[
+                "X-Vop-Txid: 1.1-3128-4000",
+                "X-Client-IP: 192.168.1.10",
+                "X-Vop-Orig-Dst: 93.184.216.34",
+            ]),
             &req(""),
             3128,
         );
         assert_eq!(e.treatment, FlowTreatment::TransparentInterception);
         let e = TxnContext::from_icap(
-            &icap(&["X-Vop-Txid: 1.1-3128-4000", "X-Client-IP: 192.168.1.10", "X-Vop-Local-Port: 3129"]),
+            &icap(&[
+                "X-Vop-Txid: 1.1-3128-4000",
+                "X-Client-IP: 192.168.1.10",
+                "X-Vop-Local-Port: 3129",
+            ]),
             &req(""),
             3128,
         );
         assert_eq!(e.treatment, FlowTreatment::TransparentInterception);
         let sq = TxnContext::from_icap(
-            &icap(&["X-Vop-Txid: 1.1-3128-4000", "X-Client-IP: 192.168.1.10", "X-Vop-Client-Port: 4001"]),
+            &icap(&[
+                "X-Vop-Txid: 1.1-3128-4000",
+                "X-Client-IP: 192.168.1.10",
+                "X-Vop-Client-Port: 4001",
+            ]),
             &req(""),
             3128,
         );
@@ -441,12 +585,31 @@ mod tests {
     fn treatment_from_squid_metadata() {
         let t = |lines: &[&str]| TxnContext::from_icap(&icap(lines), &req(""), 3128).treatment;
         let ip = "X-Client-IP: 192.168.1.10";
-        assert_eq!(t(&[ip, "X-Vop-Local-Port: 3128"]), FlowTreatment::ExplicitInterception);
-        assert_eq!(t(&[ip, "X-Vop-Local-Port: 3129"]), FlowTreatment::TransparentInterception);
-        assert_eq!(t(&[ip, "X-Vop-Local-Port: 3128", "X-Vop-Orig-Dst: 93.184.216.34"]), FlowTreatment::TransparentInterception);
-        assert_eq!(t(&[ip, "X-Vop-Orig-Dst: 93.184.216.34"]), FlowTreatment::TransparentInterception);
+        assert_eq!(
+            t(&[ip, "X-Vop-Local-Port: 3128"]),
+            FlowTreatment::ExplicitInterception
+        );
+        assert_eq!(
+            t(&[ip, "X-Vop-Local-Port: 3129"]),
+            FlowTreatment::TransparentInterception
+        );
+        assert_eq!(
+            t(&[
+                ip,
+                "X-Vop-Local-Port: 3128",
+                "X-Vop-Orig-Dst: 93.184.216.34"
+            ]),
+            FlowTreatment::TransparentInterception
+        );
+        assert_eq!(
+            t(&[ip, "X-Vop-Orig-Dst: 93.184.216.34"]),
+            FlowTreatment::TransparentInterception
+        );
         // Sent (transparent port) even if unusable as an address.
-        assert_eq!(t(&[ip, "X-Vop-Orig-Dst: -"]), FlowTreatment::TransparentInterception);
+        assert_eq!(
+            t(&[ip, "X-Vop-Orig-Dst: -"]),
+            FlowTreatment::TransparentInterception
+        );
         // Neither local port nor original destination: the include sends
         // X-Vop-Orig-Dst on transparent ports only, so this is the explicit port.
         assert_eq!(t(&[ip]), FlowTreatment::ExplicitInterception);
@@ -471,16 +634,24 @@ mod tests {
                 skip = false;
                 continue;
             }
-            let Some(rest) = line.strip_prefix("adaptation_meta ") else { continue };
+            let Some(rest) = line.strip_prefix("adaptation_meta ") else {
+                continue;
+            };
             if skip {
                 continue;
             }
             let (name, rest) = rest.split_once(' ').expect("name");
-            let (value, acl) = rest.trim_start_matches('"').split_once('"').expect("quoted value");
+            let (value, acl) = rest
+                .trim_start_matches('"')
+                .split_once('"')
+                .expect("quoted value");
             if acl.trim() == "vop_transparent" && !transparent {
                 continue;
             }
-            assert!(acl.trim().is_empty() || acl.trim() == "vop_transparent", "unexpected ACL in {line:?}");
+            assert!(
+                acl.trim().is_empty() || acl.trim() == "vop_transparent",
+                "unexpected ACL in {line:?}"
+            );
             let value = value
                 .replace("%master_xaction", "77")
                 .replace("%>la", "93.184.216.34")
@@ -501,7 +672,8 @@ mod tests {
     /// treatment follows the listening port.
     #[test]
     fn proxy_include_header_set_end_to_end() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging/opnsense/templates/squid/50-vopnsense.conf.tera");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../packaging/opnsense/templates/squid/50-vopnsense.conf.tera");
         let template = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) => {
@@ -513,41 +685,94 @@ mod tests {
         assert!(template.contains("icap_send_client_ip on"));
         let sends_port = template.contains("adaptation_meta X-Vop-Client-Port \"%>p\"");
         assert!(sends_port, "the include must send X-Vop-Client-Port");
-        assert!(template.contains("adaptation_meta X-Vop-Local-Port \"%lp\""), "the include must send X-Vop-Local-Port");
+        assert!(
+            template.contains("adaptation_meta X-Vop-Local-Port \"%lp\""),
+            "the include must send X-Vop-Local-Port"
+        );
         for transparent in [false, true] {
             let lines = template_headers(&template, transparent);
             let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
             let c = TxnContext::from_icap(&icap(&refs), &req(""), 3128);
-            assert_eq!(c.client_ip, Some("192.168.1.10".parse().unwrap()), "{lines:?}");
+            assert_eq!(
+                c.client_ip,
+                Some("192.168.1.10".parse().unwrap()),
+                "{lines:?}"
+            );
             assert_eq!(c.client_port, 51234, "real %>p in the replay: {lines:?}");
-            let expected = if sends_port { TxidSource::MasterXaction } else { TxidSource::Derived };
+            let expected = if sends_port {
+                TxidSource::MasterXaction
+            } else {
+                TxidSource::Derived
+            };
             assert_eq!(c.txid_source, expected, "{lines:?}");
             if transparent {
-                assert_eq!(c.treatment, FlowTreatment::TransparentInterception, "{lines:?}");
+                assert_eq!(
+                    c.treatment,
+                    FlowTreatment::TransparentInterception,
+                    "{lines:?}"
+                );
                 assert_eq!(c.server_ip, Some("93.184.216.34".parse().unwrap()));
             } else {
-                assert_eq!(c.treatment, FlowTreatment::ExplicitInterception, "{lines:?}");
+                assert_eq!(
+                    c.treatment,
+                    FlowTreatment::ExplicitInterception,
+                    "{lines:?}"
+                );
             }
             // REQMOD and RESPMOD of the exchange correlate.
-            assert_eq!(TxnContext::from_icap(&icap(&refs), &req(""), 3128).txid, c.txid);
+            assert_eq!(
+                TxnContext::from_icap(&icap(&refs), &req(""), 3128).txid,
+                c.txid
+            );
         }
         // The full header set is trusted.
         let full = template_headers(&template, false);
-        assert!(full.iter().any(|h| h == "X-Vop-Local-Port: 3128"), "{full:?}");
+        assert!(
+            full.iter().any(|h| h == "X-Vop-Local-Port: 3128"),
+            "{full:?}"
+        );
         let refs: Vec<&str> = full.iter().map(String::as_str).collect();
         let c = TxnContext::from_icap(&icap(&refs), &req(""), 3128);
-        assert_eq!((c.txid.as_str(), c.txid_source), ("192.168.1.10-51234-77", TxidSource::MasterXaction));
+        assert_eq!(
+            (c.txid.as_str(), c.txid_source),
+            ("192.168.1.10-51234-77", TxidSource::MasterXaction)
+        );
         assert_eq!(c.treatment, FlowTreatment::ExplicitInterception);
     }
 
     #[test]
     fn origin_address_sources() {
-        let ctx = |lines: &[&str]| TxnContext::from_icap(&icap(lines), &req(""), 3128).server_ip.map(|i| i.to_string());
-        let base = ["X-Vop-Txid: 192.168.1.10-51234-77", "X-Client-IP: 192.168.1.10"];
+        let ctx = |lines: &[&str]| {
+            TxnContext::from_icap(&icap(lines), &req(""), 3128)
+                .server_ip
+                .map(|i| i.to_string())
+        };
+        let base = [
+            "X-Vop-Txid: 192.168.1.10-51234-77",
+            "X-Client-IP: 192.168.1.10",
+        ];
         // REQMOD: %<a unknown ("-"), original destination of the intercepted connection.
-        assert_eq!(ctx(&[base[0], base[1], "X-Vop-Server-IP: -", "X-Vop-Orig-Dst: 93.184.216.34"]).as_deref(), Some("93.184.216.34"));
+        assert_eq!(
+            ctx(&[
+                base[0],
+                base[1],
+                "X-Vop-Server-IP: -",
+                "X-Vop-Orig-Dst: 93.184.216.34"
+            ])
+            .as_deref(),
+            Some("93.184.216.34")
+        );
         // RESPMOD: %<a wins.
-        assert_eq!(ctx(&[base[0], base[1], "X-Vop-Server-IP: 1.2.3.4", "X-Vop-Orig-Dst: 93.184.216.34"]).as_deref(), Some("1.2.3.4"));
+        assert_eq!(
+            ctx(&[
+                base[0],
+                base[1],
+                "X-Vop-Server-IP: 1.2.3.4",
+                "X-Vop-Orig-Dst: 93.184.216.34"
+            ])
+            .as_deref(),
+            Some("1.2.3.4")
+        );
         // Unusable original destinations fall back to the placeholder.
         assert_eq!(ctx(&[base[0], base[1], "X-Vop-Orig-Dst: 127.0.0.1"]), None);
         assert_eq!(ctx(&[base[0], base[1], "X-Vop-Orig-Dst: 0.0.0.0"]), None);
@@ -556,38 +781,92 @@ mod tests {
 
     #[test]
     fn http_header_and_derived_variants() {
-        let h = TxnContext::from_icap(&icap(&["X-Vop-Txid: bad txid!", "X-Client-IP: [2001:db8::10]"]), &req("X-Vop-Txid: 5.5-3130-6000\r\n"), 3128);
-        assert_eq!(h.txid_source, TxidSource::Derived, "the HTTP header is client-supplied");
+        let h = TxnContext::from_icap(
+            &icap(&["X-Vop-Txid: bad txid!", "X-Client-IP: [2001:db8::10]"]),
+            &req("X-Vop-Txid: 5.5-3130-6000\r\n"),
+            3128,
+        );
+        assert_eq!(
+            h.txid_source,
+            TxidSource::Derived,
+            "the HTTP header is client-supplied"
+        );
         assert!(h.txid.starts_with("d-"));
         assert!(h.client_addr().is_ipv6());
-        assert!(h.server_addr().is_ipv6(), "placeholder follows the client family");
-        let a = TxnContext::from_icap(&icap(&["X-Client-IP: 192.168.1.10", "X-Squid-Txn: 77"]), &req(""), 3128);
-        let b = TxnContext::from_icap(&icap(&["X-Client-IP: 192.168.1.10", "X-Squid-Txn: 77"]), &req(""), 3128);
+        assert!(
+            h.server_addr().is_ipv6(),
+            "placeholder follows the client family"
+        );
+        let a = TxnContext::from_icap(
+            &icap(&["X-Client-IP: 192.168.1.10", "X-Squid-Txn: 77"]),
+            &req(""),
+            3128,
+        );
+        let b = TxnContext::from_icap(
+            &icap(&["X-Client-IP: 192.168.1.10", "X-Squid-Txn: 77"]),
+            &req(""),
+            3128,
+        );
         assert_eq!(a.txid_source, TxidSource::Derived);
         assert_eq!(a.txid, b.txid, "REQMOD and RESPMOD derive the same id");
         assert!(a.txid.starts_with("d-") && a.txid.len() == 34);
         assert!((49_152..=65_535).contains(&a.client_port));
         assert_eq!(a.local_port, None);
-        let c = TxnContext::from_icap(&icap(&["X-Client-IP: 192.168.1.10", "X-Squid-Txn: 78"]), &req(""), 3128);
+        let c = TxnContext::from_icap(
+            &icap(&["X-Client-IP: 192.168.1.10", "X-Squid-Txn: 78"]),
+            &req(""),
+            3128,
+        );
         assert_ne!(a.txid, c.txid);
-        let anon = TxnContext::from_icap(&icap(&[]), &HttpRequestHead::parse(b"GET http://10.1.2.3:8080/ HTTP/1.1\r\n\r\n").unwrap(), 3128);
+        let anon = TxnContext::from_icap(
+            &icap(&[]),
+            &HttpRequestHead::parse(b"GET http://10.1.2.3:8080/ HTTP/1.1\r\n\r\n").unwrap(),
+            3128,
+        );
         assert_eq!(anon.server_ip, Some("10.1.2.3".parse().unwrap()));
         assert!(anon.client_addr().ip().to_string().starts_with("198.1"));
-        assert_eq!(derive_txid(None, "GET", "u", None), derive_txid(None, "GET", "u", None));
+        assert_eq!(
+            derive_txid(None, "GET", "u", None),
+            derive_txid(None, "GET", "u", None)
+        );
     }
 
     #[tokio::test]
     async fn table_insert_take_expire() {
         let t = TxnTable::new();
         let flows = FlowTable::new();
-        let ctx = TxnContext::from_icap(&icap(&["X-Vop-Txid: 192.168.1.10-4000-1", "X-Client-IP: 192.168.1.10", "X-Vop-Server-IP: 1.2.3.4"]), &req(""), 3128);
-        let (lease, _) = flows.acquire(ctx.flow_key(), &ctx.txid, Duration::from_millis(10)).await.unwrap();
+        let ctx = TxnContext::from_icap(
+            &icap(&[
+                "X-Vop-Txid: 192.168.1.10-4000-1",
+                "X-Client-IP: 192.168.1.10",
+                "X-Vop-Server-IP: 1.2.3.4",
+            ]),
+            &req(""),
+            3128,
+        );
+        let (lease, _) = flows
+            .acquire(ctx.flow_key(), &ctx.txid, Duration::from_millis(10))
+            .await
+            .unwrap();
         let synth = TcpSynth::new(ctx.flow_key(), &ctx.txid).unwrap();
         let now = Instant::now();
-        assert!(t.insert(PendingTxn { ctx: ctx.clone(), synth, lease, reuse: None, created: now }).is_none());
+        assert!(
+            t.insert(PendingTxn {
+                ctx: ctx.clone(),
+                synth,
+                lease,
+                reuse: None,
+                created: now
+            })
+            .is_none()
+        );
         assert_eq!(t.len(), 1);
         assert!(t.take_expired(now, Duration::from_secs(1)).is_empty());
-        assert_eq!(t.take_expired(now + Duration::from_secs(2), Duration::from_secs(1)).len(), 1);
+        assert_eq!(
+            t.take_expired(now + Duration::from_secs(2), Duration::from_secs(1))
+                .len(),
+            1
+        );
         assert!(t.is_empty());
         assert!(t.take(&ctx.txid).is_none());
     }

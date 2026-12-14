@@ -22,13 +22,19 @@ pub struct UnixClamd {
 impl UnixClamd {
     /// Scanner using `path` with a per-scan `timeout`.
     pub fn new(path: impl Into<PathBuf>, timeout: Duration) -> Self {
-        UnixClamd { path: path.into(), timeout }
+        UnixClamd {
+            path: path.into(),
+            timeout,
+        }
     }
 }
 
 #[async_trait]
 impl AvScanner for UnixClamd {
-    async fn scan(&self, data: &mut (dyn AsyncRead + Send + Unpin)) -> Result<ClamdVerdict, ClamdError> {
+    async fn scan(
+        &self,
+        data: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<ClamdVerdict, ClamdError> {
         let mut s = UnixStream::connect(&self.path).await?;
         instream(&mut s, data, self.timeout).await
     }

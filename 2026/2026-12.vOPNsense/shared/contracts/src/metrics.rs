@@ -145,7 +145,12 @@ mod tests {
         assert_eq!(names.len(), ALL.len());
         for (k, n) in ALL {
             assert!(k.bytes().all(|b| b.is_ascii_alphanumeric()), "{k}");
-            assert!(n.contains('.') && n.bytes().all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_'), "{n}");
+            assert!(
+                n.contains('.')
+                    && n.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_'),
+                "{n}"
+            );
         }
     }
 
@@ -153,13 +158,22 @@ mod tests {
     fn telemetry_emits_its_names() {
         // vop-telemetry is the producer of host.* and nic.*; read its source
         // as text (no dependency) so a rename on either side fails here.
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../services/telemetry/src/metrics.rs");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../services/telemetry/src/metrics.rs"
+        );
         let Ok(src) = std::fs::read_to_string(path) else {
             eprintln!("skipping: {path} not available");
             return;
         };
-        for (_, n) in ALL.iter().filter(|(_, n)| n.starts_with("host.") || n.starts_with("nic.")) {
-            assert!(src.contains(&format!("\"{n}\"")), "{n} not emitted by vop-telemetry");
+        for (_, n) in ALL
+            .iter()
+            .filter(|(_, n)| n.starts_with("host.") || n.starts_with("nic."))
+        {
+            assert!(
+                src.contains(&format!("\"{n}\"")),
+                "{n} not emitted by vop-telemetry"
+            );
         }
     }
 }

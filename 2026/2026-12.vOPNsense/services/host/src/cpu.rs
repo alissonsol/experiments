@@ -54,7 +54,9 @@ pub struct CpuInfo {
 impl CpuInfo {
     /// True when the CPU advertises `flag`.
     pub fn has_flag(&self, flag: &str) -> bool {
-        self.flags.binary_search_by(|f| f.as_str().cmp(flag)).is_ok()
+        self.flags
+            .binary_search_by(|f| f.as_str().cmp(flag))
+            .is_ok()
     }
 }
 
@@ -80,13 +82,17 @@ pub fn parse_cpuinfo(text: &str) -> Result<CpuInfo, CpuInfoError> {
         let mut phys: Option<String> = None;
         let mut core: Option<String> = None;
         for line in block.lines() {
-            let Some((k, v)) = line.split_once(':') else { continue };
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
             let (k, v) = (k.trim(), v.trim());
             match k {
                 "processor" => is_proc = true,
                 "vendor_id" if vendor.is_empty() => vendor = v.to_owned(),
                 "model name" if model.is_empty() => model = v.to_owned(),
-                "flags" if flags.is_none() => flags = Some(v.split_whitespace().map(str::to_owned).collect()),
+                "flags" if flags.is_none() => {
+                    flags = Some(v.split_whitespace().map(str::to_owned).collect())
+                }
                 "physical id" => phys = Some(v.to_owned()),
                 "core id" => core = Some(v.to_owned()),
                 _ => {}

@@ -84,7 +84,10 @@ pub fn source_files(source: RuleSource) -> &'static [&'static str] {
             "emerging-web_specific_apps.rules",
             "emerging-worm.rules",
         ],
-        RuleSource::AbuseChSslbl => &["abuse.ch.sslblacklist.rules", "abuse.ch.sslipblacklist.rules"],
+        RuleSource::AbuseChSslbl => &[
+            "abuse.ch.sslblacklist.rules",
+            "abuse.ch.sslipblacklist.rules",
+        ],
         RuleSource::AbuseChUrlhaus => &["abuse.ch.urlhaus.rules"],
         RuleSource::AbuseChThreatfox => &["abuse.ch.threatfox.rules"],
     }
@@ -181,10 +184,19 @@ pub fn overrides(inv: &Inventory, decisions: &PolicyDecisions) -> Vec<RuleOverri
         let decision = decisions.get(&r.key());
         let action = decision.map_or(EffectiveAction::Alert, |d| d.action);
         let o = match action {
-            EffectiveAction::Drop => Some(RuleOverride { sid: r.sid, enabled: true, action: "drop" }),
-            EffectiveAction::Disabled => Some(RuleOverride { sid: r.sid, enabled: false, action: "alert" }),
+            EffectiveAction::Drop => Some(RuleOverride {
+                sid: r.sid,
+                enabled: true,
+                action: "drop",
+            }),
+            EffectiveAction::Disabled => Some(RuleOverride {
+                sid: r.sid,
+                enabled: false,
+                action: "alert",
+            }),
             EffectiveAction::Alert => {
-                let operator_enabled = !r.enabled && decision.is_some_and(|d| d.operator_selected());
+                let operator_enabled =
+                    !r.enabled && decision.is_some_and(|d| d.operator_selected());
                 (r.default_action.is_blocking() || operator_enabled).then_some(RuleOverride {
                     sid: r.sid,
                     enabled: r.enabled || operator_enabled,
@@ -267,7 +279,14 @@ pub fn render_ids_section(i: &IdsPolicyInputs<'_>) -> Result<XmlSection, IdsPoli
         ("UpdateCron", String::new()),
         ("AlertLogrotate", "W0D23".into()),
         ("AlertSaveLogs", "4".into()),
-        ("MPMAlgo", if i.hyperscan { "hs".into() } else { "ac".into() }),
+        (
+            "MPMAlgo",
+            if i.hyperscan {
+                "hs".into()
+            } else {
+                "ac".into()
+            },
+        ),
         ("syslog", "0".into()),
         ("syslog_eve", "0".into()),
         ("LogPayload", "0".into()),
@@ -289,14 +308,17 @@ pub fn render_ids_section(i: &IdsPolicyInputs<'_>) -> Result<XmlSection, IdsPoli
         "  </general>\n",
         "</IDS>\n"
     ));
-    let section = XmlSection { xpath: IDS_XPATH.to_owned(), xml: x };
+    let section = XmlSection {
+        xpath: IDS_XPATH.to_owned(),
+        xml: x,
+    };
     Ok(section)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::approvals::{decide_all, PolicyContext, PolicyScope};
+    use crate::approvals::{PolicyContext, PolicyScope, decide_all};
     use crate::inventory::{PolicyAction, RulePolicyRecord};
     use crate::rules::{RuleAction, RuleOrigin};
     use crate::test_support::{inv_rule, ts};
@@ -316,9 +338,15 @@ mod tests {
             decisions: &d,
             model_version: "1".into(),
         };
-        assert!(matches!(render_ids_section(&i), Err(IdsPolicyError::Interfaces(_))));
+        assert!(matches!(
+            render_ids_section(&i),
+            Err(IdsPolicyError::Interfaces(_))
+        ));
         i.interfaces = vec!["wan;rm".into()];
-        assert!(matches!(render_ids_section(&i), Err(IdsPolicyError::Interfaces(_))));
+        assert!(matches!(
+            render_ids_section(&i),
+            Err(IdsPolicyError::Interfaces(_))
+        ));
         i.interfaces = vec!["wan".into()];
         i.home_net.clear();
         assert_eq!(render_ids_section(&i), Err(IdsPolicyError::EmptyHomeNet));
@@ -337,10 +365,29 @@ mod tests {
             scope: Some("all".into()),
             ..RulePolicyRecord::unreviewed(&r)
         };
-        let ips = decide_all(&inv2, &[rec], PolicyContext { mode: IdsMode::Ips, scope: PolicyScope::Network }, &BTreeSet::new());
-        let bad = IdsPolicyInputs { inventory: &inv2, decisions: &ips, ..i.clone() };
-        assert_eq!(render_ids_section(&bad), Err(IdsPolicyError::DropInIdsMode(5)));
-        assert!(IdsPolicyError::EmptyHomeNet.to_string().contains("home_net"));
+        let ips = decide_all(
+            &inv2,
+            &[rec],
+            PolicyContext {
+                mode: IdsMode::Ips,
+                scope: PolicyScope::Network,
+            },
+            &BTreeSet::new(),
+        );
+        let bad = IdsPolicyInputs {
+            inventory: &inv2,
+            decisions: &ips,
+            ..i.clone()
+        };
+        assert_eq!(
+            render_ids_section(&bad),
+            Err(IdsPolicyError::DropInIdsMode(5))
+        );
+        assert!(
+            IdsPolicyError::EmptyHomeNet
+                .to_string()
+                .contains("home_net")
+        );
     }
 
     #[test]
@@ -353,13 +400,29 @@ mod tests {
         commented_drop.enabled = false;
         commented_drop.default_action = RuleAction::Reject;
         let inv = Inventory::build(vec![shipped_drop, commented, commented_drop], ts());
-        let d = decide_all(&inv, &[], PolicyContext { mode: IdsMode::Ips, scope: PolicyScope::Network }, &BTreeSet::new());
+        let d = decide_all(
+            &inv,
+            &[],
+            PolicyContext {
+                mode: IdsMode::Ips,
+                scope: PolicyScope::Network,
+            },
+            &BTreeSet::new(),
+        );
         let ov = overrides(&inv, &d);
         assert_eq!(
             ov,
             vec![
-                RuleOverride { sid: 7, enabled: true, action: "alert" },
-                RuleOverride { sid: 9, enabled: false, action: "alert" },
+                RuleOverride {
+                    sid: 7,
+                    enabled: true,
+                    action: "alert"
+                },
+                RuleOverride {
+                    sid: 9,
+                    enabled: false,
+                    action: "alert"
+                },
             ]
         );
         // A commented-out rule the operator reviewed is enabled (alert).
@@ -368,10 +431,25 @@ mod tests {
             approved_by: Some("op".into()),
             approved_at: Some(ts()),
             scope: Some("all".into()),
-            ..RulePolicyRecord::unreviewed(inv.get(&crate::inventory::RuleKey::new(RuleOrigin::EtOpen, 8)).expect("8"))
+            ..RulePolicyRecord::unreviewed(
+                inv.get(&crate::inventory::RuleKey::new(RuleOrigin::EtOpen, 8))
+                    .expect("8"),
+            )
         };
-        let d = decide_all(&inv, &[reviewed], PolicyContext { mode: IdsMode::Ips, scope: PolicyScope::Network }, &BTreeSet::new());
-        assert!(overrides(&inv, &d).contains(&RuleOverride { sid: 8, enabled: true, action: "alert" }));
+        let d = decide_all(
+            &inv,
+            &[reviewed],
+            PolicyContext {
+                mode: IdsMode::Ips,
+                scope: PolicyScope::Network,
+            },
+            &BTreeSet::new(),
+        );
+        assert!(overrides(&inv, &d).contains(&RuleOverride {
+            sid: 8,
+            enabled: true,
+            action: "alert"
+        }));
         assert_eq!(stable_uuid("rule", "7"), stable_uuid("rule", "7"));
         assert_ne!(stable_uuid("rule", "7"), stable_uuid("rule", "8"));
         assert_eq!(xml_escape("<a&'\">"), "&lt;a&amp;&apos;&quot;&gt;");

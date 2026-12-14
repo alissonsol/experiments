@@ -88,7 +88,11 @@ impl HelperPaths {
     /// `<base>/privileged`, the controller's release staging directory
     /// `<base>/staged-releases`. `journal` defaults to
     /// `<base>/privileged/privileged-journal.jsonl`.
-    pub fn production(base_state_dir: PathBuf, journal: Option<PathBuf>, runtime_root: Option<PathBuf>) -> Self {
+    pub fn production(
+        base_state_dir: PathBuf,
+        journal: Option<PathBuf>,
+        runtime_root: Option<PathBuf>,
+    ) -> Self {
         let state_dir = base_state_dir.join(PRIVATE_DIR_NAME);
         let journal = journal.unwrap_or_else(|| state_dir.join(JOURNAL_FILE_NAME));
         HelperPaths {
@@ -199,7 +203,9 @@ pub fn parse_install_toml_runtime_root(text: &str) -> Option<PathBuf> {
         if line.starts_with('[') {
             return None;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         if k.trim() != "runtime_root" {
             continue;
         }
@@ -296,20 +302,41 @@ mod tests {
             parse_install_toml_runtime_root("runtime_root = \"/srv/a\\\"b\\\\c\""),
             Some(PathBuf::from("/srv/a\"b\\c"))
         );
-        assert_eq!(parse_install_toml_runtime_root("[s]\nruntime_root = \"/x\""), None);
-        assert_eq!(parse_install_toml_runtime_root("runtime_root = \"rel\""), None);
+        assert_eq!(
+            parse_install_toml_runtime_root("[s]\nruntime_root = \"/x\""),
+            None
+        );
+        assert_eq!(
+            parse_install_toml_runtime_root("runtime_root = \"rel\""),
+            None
+        );
         assert_eq!(parse_install_toml_runtime_root("runtime_root = /x"), None);
-        assert_eq!(parse_install_toml_runtime_root("runtime_root = \"/x\\n\""), None);
+        assert_eq!(
+            parse_install_toml_runtime_root("runtime_root = \"/x\\n\""),
+            None
+        );
         assert_eq!(parse_install_toml_runtime_root("runtime_root = \"/x"), None);
-        assert_eq!(parse_install_toml_runtime_root("other = 1\nnoequals\n"), None);
+        assert_eq!(
+            parse_install_toml_runtime_root("other = 1\nnoequals\n"),
+            None
+        );
     }
 
     #[test]
     fn paths_layout() {
         let p = HelperPaths::production(PathBuf::from("/var/lib/vopnsense"), None, None);
-        assert_eq!(p.state_file, PathBuf::from("/var/lib/vopnsense/privileged/privileged-state.json"));
-        assert_eq!(p.journal, PathBuf::from("/var/lib/vopnsense/privileged/privileged-journal.jsonl"));
-        assert_eq!(p.release_staging_dir, PathBuf::from("/var/lib/vopnsense/staged-releases"));
+        assert_eq!(
+            p.state_file,
+            PathBuf::from("/var/lib/vopnsense/privileged/privileged-state.json")
+        );
+        assert_eq!(
+            p.journal,
+            PathBuf::from("/var/lib/vopnsense/privileged/privileged-journal.jsonl")
+        );
+        assert_eq!(
+            p.release_staging_dir,
+            PathBuf::from("/var/lib/vopnsense/staged-releases")
+        );
         assert_eq!(p.run_dir, PathBuf::from("/run/vopnsense-privileged"));
         assert_eq!(p.host_path(Path::new("/srv/x")), PathBuf::from("/srv/x"));
         let d = tempfile::tempdir().expect("tmp");
@@ -339,14 +366,30 @@ mod tests {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).expect("chmod");
         assert!(load_approval_key(&p).is_ok());
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).expect("chmod");
-        assert!(matches!(load_approval_key(&p), Err(ConfigError::KeyPermissions(_))));
+        assert!(matches!(
+            load_approval_key(&p),
+            Err(ConfigError::KeyPermissions(_))
+        ));
         fs::write(&p, "abcd").expect("w");
         fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).expect("chmod");
-        assert!(matches!(load_approval_key(&p), Err(ConfigError::KeyFormat(_))));
+        assert!(matches!(
+            load_approval_key(&p),
+            Err(ConfigError::KeyFormat(_))
+        ));
         fs::write(&p, "zz".repeat(40)).expect("w");
-        assert!(matches!(load_approval_key(&p), Err(ConfigError::KeyFormat(_))));
-        assert!(matches!(load_approval_key(&d.path().join("none")), Err(ConfigError::KeyRead { .. })));
-        let cfg = HelperConfig::new(1000, ApprovalKey::new(vec![1; 32]).expect("k"), HelperPaths::under(d.path()));
+        assert!(matches!(
+            load_approval_key(&p),
+            Err(ConfigError::KeyFormat(_))
+        ));
+        assert!(matches!(
+            load_approval_key(&d.path().join("none")),
+            Err(ConfigError::KeyRead { .. })
+        ));
+        let cfg = HelperConfig::new(
+            1000,
+            ApprovalKey::new(vec![1; 32]).expect("k"),
+            HelperPaths::under(d.path()),
+        );
         assert_eq!(cfg.controller_user, "vopnsense");
         assert!(cfg.journal_keep > 0);
     }

@@ -1,6 +1,28 @@
-# Structural target only. Replace or extend with implementation targets.
+# Requirements: DEV-005, DEV-006
+# Documentation. :skeleton is every documentation source (also test data for
+# Rust tests through //:docs_files); :release_docs and :release_api_docs are
+# the share/doc/ and share/doc/api/ parts of //:release (build.sh copy_docs).
+
 filegroup(
     name = "skeleton",
-    srcs = glob(["README.md", "*.md", "*.sha256"], exclude = ["BUILD.bazel"]),
+    srcs = glob(
+        ["README.md", "*.md", "*.sha256", "api/**"],
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//:__pkg__"],
+)
+
+filegroup(
+    name = "release_docs",
+    srcs = glob(["*.md", "vOPNsense.spec.sha256"]),
+    visibility = ["//:__pkg__"],
+)
+
+filegroup(
+    name = "release_api_docs",
+    srcs = [
+        "api/README.md",
+        "api/openapi.json",
+    ],
     visibility = ["//:__pkg__"],
 )

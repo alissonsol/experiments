@@ -45,12 +45,21 @@ impl CommandRunner for TokioCommandRunner {
         }
         let child = cmd.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => CommandError::NotFound(spec.program.clone()),
-            _ => CommandError::Io { program: spec.program.clone(), message: e.to_string() },
+            _ => CommandError::Io {
+                program: spec.program.clone(),
+                message: e.to_string(),
+            },
         })?;
         tracing::debug!(command = %spec.display(), "running discovery command");
         match tokio::time::timeout(spec.timeout, child.wait_with_output()).await {
-            Err(_) => Err(CommandError::Timeout { program: spec.program.clone(), secs: spec.timeout.as_secs() }),
-            Ok(Err(e)) => Err(CommandError::Io { program: spec.program.clone(), message: e.to_string() }),
+            Err(_) => Err(CommandError::Timeout {
+                program: spec.program.clone(),
+                secs: spec.timeout.as_secs(),
+            }),
+            Ok(Err(e)) => Err(CommandError::Io {
+                program: spec.program.clone(),
+                message: e.to_string(),
+            }),
             Ok(Ok(out)) => Ok(CommandOutput {
                 status: out.status.code(),
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -69,13 +78,22 @@ mod tests {
     async fn runs_fixed_argv() {
         let r = TokioCommandRunner::new();
         if std::path::Path::new(tools::UNAME).exists() {
-            let out = r.run(&CommandSpec::new(tools::UNAME, &["-m"])).await.unwrap();
+            let out = r
+                .run(&CommandSpec::new(tools::UNAME, &["-m"]))
+                .await
+                .unwrap();
             assert!(out.success());
             assert!(!out.stdout.trim().is_empty());
         }
-        assert!(matches!(r.run(&CommandSpec::new("/bin/sh", &["-c", "true"])).await, Err(CommandError::InvalidCommand(_))));
+        assert!(matches!(
+            r.run(&CommandSpec::new("/bin/sh", &["-c", "true"])).await,
+            Err(CommandError::InvalidCommand(_))
+        ));
         if !std::path::Path::new(tools::VMRUN).exists() {
-            assert!(matches!(r.run(&CommandSpec::new(tools::VMRUN, &["list"])).await, Err(CommandError::NotFound(_))));
+            assert!(matches!(
+                r.run(&CommandSpec::new(tools::VMRUN, &["list"])).await,
+                Err(CommandError::NotFound(_))
+            ));
         }
     }
 }

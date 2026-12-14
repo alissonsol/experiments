@@ -28,7 +28,10 @@ pub struct FlowKey {
 impl FlowKey {
     /// The key with client and server swapped.
     pub fn reversed(&self) -> FlowKey {
-        FlowKey { client: self.server, server: self.client }
+        FlowKey {
+            client: self.server,
+            server: self.client,
+        }
     }
 }
 
@@ -44,7 +47,10 @@ mod tests {
 
     #[test]
     fn key_reverse_and_display() {
-        let k = FlowKey { client: "1.1.1.1:1".parse().unwrap(), server: "2.2.2.2:2".parse().unwrap() };
+        let k = FlowKey {
+            client: "1.1.1.1:1".parse().unwrap(),
+            server: "2.2.2.2:2".parse().unwrap(),
+        };
         assert_eq!(k.reversed().reversed(), k);
         assert_eq!(k.to_string(), "tcp 1.1.1.1:1 -> 2.2.2.2:2");
     }

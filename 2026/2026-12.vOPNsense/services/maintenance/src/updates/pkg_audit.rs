@@ -46,7 +46,10 @@ pub struct PkgAuditPackage {
 
 fn strings(v: Option<&Value>) -> Vec<String> {
     match v {
-        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect(),
         Some(Value::String(s)) => vec![s.clone()],
         _ => Vec::new(),
     }
@@ -61,7 +64,10 @@ pub fn parse_pkg_audit(json: &str) -> MaintenanceResult<Vec<PkgAuditPackage>> {
         return if v.get("pkg_count").is_some() {
             Ok(Vec::new())
         } else {
-            Err(MaintenanceError::parse(WHAT, "missing packages and pkg_count"))
+            Err(MaintenanceError::parse(
+                WHAT,
+                "missing packages and pkg_count",
+            ))
         };
     };
     let Value::Object(map) = pkgs else {
@@ -87,7 +93,12 @@ pub fn parse_pkg_audit(json: &str) -> MaintenanceResult<Vec<PkgAuditPackage>> {
                     url: i.get("url").and_then(Value::as_str).map(str::to_owned),
                 })
                 .collect(),
-            Some(_) => return Err(MaintenanceError::parse(WHAT, format!("{name}: issues is not an array"))),
+            Some(_) => {
+                return Err(MaintenanceError::parse(
+                    WHAT,
+                    format!("{name}: issues is not an array"),
+                ));
+            }
             None => Vec::new(),
         };
         out.push(PkgAuditPackage {
@@ -110,7 +121,10 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].name, "curl");
         assert_eq!(p[0].issues[0].cves, vec!["CVE-2026-1001", "CVE-2026-1002"]);
-        assert_eq!(p[0].issues[0].vuxml_id().as_deref(), Some("1b2c3d4e-c0de-11f0-8000-a8a1599412c6"));
+        assert_eq!(
+            p[0].issues[0].vuxml_id().as_deref(),
+            Some("1b2c3d4e-c0de-11f0-8000-a8a1599412c6")
+        );
         assert_eq!(p[1].issues.len(), 2);
         assert!(p[1].issues[1].cves.is_empty());
         assert_eq!(p[1].issues[0].affected, vec!["< 7.1_1"]);
@@ -126,9 +140,15 @@ mod tests {
         assert!(parse_pkg_audit(r#"{"packages":{"a":{"version":"1","issues":{}}}}"#).is_err());
         let p = parse_pkg_audit(r#"{"packages":{"a":{"version":"1"}}}"#).unwrap();
         assert!(p[0].issues.is_empty());
-        let p = parse_pkg_audit(r#"{"packages":{"a":{"version":"1","issues":[{"cve":"CVE-1"}]}}}"#).unwrap();
+        let p = parse_pkg_audit(r#"{"packages":{"a":{"version":"1","issues":[{"cve":"CVE-1"}]}}}"#)
+            .unwrap();
         assert_eq!(p[0].issues[0].vuxml_id().as_deref(), Some("CVE-1"));
-        let i = PkgAuditIssue { affected: vec![], description: String::new(), cves: vec![], url: None };
+        let i = PkgAuditIssue {
+            affected: vec![],
+            description: String::new(),
+            cves: vec![],
+            url: None,
+        };
         assert_eq!(i.vuxml_id(), None);
     }
 }

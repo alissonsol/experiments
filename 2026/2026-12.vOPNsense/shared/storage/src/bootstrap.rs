@@ -80,7 +80,10 @@ impl InstallToml {
             ("release_path", &self.release_path),
         ] {
             if !p.is_absolute() {
-                return Err(StorageError::format(path, format!("{name} must be absolute")));
+                return Err(StorageError::format(
+                    path,
+                    format!("{name} must be absolute"),
+                ));
             }
         }
         Ok(())
@@ -138,7 +141,10 @@ impl BootstrapMirror {
         }
         let v: Self = atomic::read_toml(&p)?;
         if v.schema != BOOTSTRAP_SCHEMA {
-            return Err(StorageError::format(&p, format!("unsupported schema {}", v.schema)));
+            return Err(StorageError::format(
+                &p,
+                format!("unsupported schema {}", v.schema),
+            ));
         }
         Ok(Some(v))
     }
@@ -187,7 +193,10 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("runtime_root = \"/srv/vopnsense\""));
         assert!(text.contains("2026-12-13T10:00:00Z"));
-        assert_eq!(InstallToml::default_path(), Path::new("/etc/vopnsense/install.toml"));
+        assert_eq!(
+            InstallToml::default_path(),
+            Path::new("/etc/vopnsense/install.toml")
+        );
     }
 
     #[test]
@@ -268,6 +277,9 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join(".data"), b"").unwrap();
         let m = BootstrapMirror::from_install(&sample(), datetime!(2026-12-13 11:00:00 UTC));
-        assert!(matches!(m.write(project.path()), Err(StorageError::Io { .. })));
+        assert!(matches!(
+            m.write(project.path()),
+            Err(StorageError::Io { .. })
+        ));
     }
 }

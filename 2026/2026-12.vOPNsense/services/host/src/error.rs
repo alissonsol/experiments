@@ -42,11 +42,17 @@ pub enum HostError {
 impl HostError {
     /// Builds an [`HostError::Io`].
     pub fn io(path: &str, e: &std::io::Error) -> Self {
-        Self::Io { path: path.to_owned(), message: e.to_string() }
+        Self::Io {
+            path: path.to_owned(),
+            message: e.to_string(),
+        }
     }
 
     /// Builds an [`HostError::Parse`].
     pub fn parse(what: &str, e: impl std::fmt::Display) -> Self {
-        Self::Parse { what: what.to_owned(), message: e.to_string() }
+        Self::Parse {
+            what: what.to_owned(),
+            message: e.to_string(),
+        }
     }
 }

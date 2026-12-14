@@ -10,22 +10,33 @@ use crate::firewall::{InterfaceMap, base_policy};
 use crate::host_topology::HostTopology;
 use crate::model::HostNics;
 use crate::nft::{boot_guard_off, boot_guard_on, bridge_table};
-use crate::test_fixtures::{NOW, dual_stack, guest_lan_mac, guest_wan_mac, leases, pppoe, static_wan};
+use crate::test_fixtures::{
+    NOW, dual_stack, guest_lan_mac, guest_wan_mac, leases, pppoe, static_wan,
+};
 use vop_contracts::privileged::validate_ruleset;
 use vop_domain::config::DesiredConfig;
 
 fn check(name: &str, expected: &str, actual: &str) {
     if std::env::var_os("VOP_UPDATE_GOLDEN").is_some() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/golden").join(name);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/testdata/golden")
+            .join(name);
         std::fs::write(&path, actual).expect("write golden");
         return;
     }
-    assert!(expected == actual, "golden mismatch for {name}; rerun with VOP_UPDATE_GOLDEN=1 and review.\n--- actual ---\n{actual}");
+    assert!(
+        expected == actual,
+        "golden mismatch for {name}; rerun with VOP_UPDATE_GOLDEN=1 and review.\n--- actual ---\n{actual}"
+    );
 }
 
 macro_rules! golden {
     ($name:literal, $actual:expr) => {
-        check($name, include_str!(concat!("testdata/golden/", $name)), &$actual)
+        check(
+            $name,
+            include_str!(concat!("testdata/golden/", $name)),
+            &$actual,
+        )
     };
 }
 
@@ -62,7 +73,12 @@ fn profile_text(cfg: &DesiredConfig) -> String {
     });
     // Rulesets are in the bundle; keep the step JSON short.
     strip_rulesets(&mut steps);
-    let files: Vec<_> = p.files.iter().filter(|f| !f.rel_path.starts_with("restore/")).cloned().collect();
+    let files: Vec<_> = p
+        .files
+        .iter()
+        .filter(|f| !f.rel_path.starts_with("restore/"))
+        .cloned()
+        .collect();
     format!(
         "{}==> steps.json <==\n{}\n",
         bundle(&files),
@@ -74,7 +90,10 @@ fn strip_rulesets(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::Object(m) => {
             if m.contains_key("ruleset") {
-                m.insert("ruleset".into(), serde_json::Value::String("<see nft/*.nft>".into()));
+                m.insert(
+                    "ruleset".into(),
+                    serde_json::Value::String("<see nft/*.nft>".into()),
+                );
             }
             m.values_mut().for_each(strip_rulesets);
         }
@@ -87,7 +106,10 @@ fn strip_rulesets(v: &mut serde_json::Value) {
 fn golden_host_topology() {
     let cfg = dual_stack();
     let nics = HostNics::from_config(&cfg).expect("nics");
-    let files = HostTopology::from_config(&cfg, &nics).expect("t").render().expect("render");
+    let files = HostTopology::from_config(&cfg, &nics)
+        .expect("t")
+        .render()
+        .expect("render");
     golden!("host_topology_dual_stack.txt", bundle(&files.all()));
 }
 
@@ -114,7 +136,11 @@ fn golden_fallback_profiles() {
 
 #[test]
 fn golden_base_policy() {
-    for (name, cfg) in [("dual", dual_stack()), ("pppoe", pppoe()), ("static", static_wan())] {
+    for (name, cfg) in [
+        ("dual", dual_stack()),
+        ("pppoe", pppoe()),
+        ("static", static_wan()),
+    ] {
         let set = base_policy(&cfg, &InterfaceMap::standard(&cfg)).expect(name);
         set.validate().expect("contract");
         let text = serde_json::to_string_pretty(&set).expect("json") + "\n";
@@ -133,7 +159,10 @@ fn golden_base_policy() {
 #[test]
 fn nft_syntax_check_in_private_namespace() {
     use std::process::Command;
-    let usable = Command::new("unshare").args(["-rn", "nft", "--version"]).output().is_ok_and(|o| o.status.success());
+    let usable = Command::new("unshare")
+        .args(["-rn", "nft", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
     if !usable {
         eprintln!("skipped: unshare -rn nft is not available");
         return;
@@ -161,7 +190,13 @@ fn nft_syntax_check_in_private_namespace() {
             .arg(&path)
             .output()
             .expect("run nft");
-        assert!(out.status.success(), "{}: {}\n{}", t.name, String::from_utf8_lossy(&out.stderr), t.ruleset);
+        assert!(
+            out.status.success(),
+            "{}: {}\n{}",
+            t.name,
+            String::from_utf8_lossy(&out.stderr),
+            t.ruleset
+        );
     }
 }
 
@@ -170,10 +205,18 @@ fn nft_syntax_check_in_private_namespace() {
 fn all_networkd_files() -> Vec<crate::files::RenderedFile> {
     let cfg = dual_stack();
     let nics = HostNics::from_config(&cfg).expect("nics");
-    let mut files = HostTopology::from_config(&cfg, &nics).expect("t").render().expect("render").networkd;
+    let mut files = HostTopology::from_config(&cfg, &nics)
+        .expect("t")
+        .render()
+        .expect("render")
+        .networkd;
     for cfg in [dual_stack(), pppoe(), static_wan()] {
         let p = render_fallback_profile(&cfg, &leases(), &ctx()).expect("profile");
-        files.extend(p.files.into_iter().filter(|f| f.rel_path.starts_with("networkd/")));
+        files.extend(
+            p.files
+                .into_iter()
+                .filter(|f| f.rel_path.starts_with("networkd/")),
+        );
     }
     files
 }
@@ -191,7 +234,10 @@ fn networkd_directives_known_to_installed_networkd() {
         return;
     };
     let known = |needle: &str| bin.windows(needle.len()).any(|w| w == needle.as_bytes());
-    assert!(!known("Bogus.NotADirective"), "sanity: the lookup must be able to fail");
+    assert!(
+        !known("Bogus.NotADirective"),
+        "sanity: the lookup must be able to fail"
+    );
     let mut checked = std::collections::BTreeSet::new();
     for f in all_networkd_files() {
         let unit = crate::networkd::UnitFile::parse(&f.content).expect("parse");
@@ -200,12 +246,19 @@ fn networkd_directives_known_to_installed_networkd() {
             for (k, _) in &s.entries {
                 let d = format!("{}.{k}", s.name);
                 if checked.insert(d.clone()) {
-                    assert!(known(&d), "{}: directive {d} unknown to the installed systemd-networkd", f.rel_path);
+                    assert!(
+                        known(&d),
+                        "{}: directive {d} unknown to the installed systemd-networkd",
+                        f.rel_path
+                    );
                 }
             }
         }
     }
-    assert!(checked.contains("DHCPv6.IAID") && checked.contains("BridgeVLAN.PVID"), "{checked:?}");
+    assert!(
+        checked.contains("DHCPv6.IAID") && checked.contains("BridgeVLAN.PVID"),
+        "{checked:?}"
+    );
 }
 
 /// Runs the installed `dnsmasq --test` (syntax check only; no daemon, no
@@ -221,13 +274,28 @@ fn dnsmasq_syntax_check() {
     let dir = tempfile::tempdir().expect("tmp");
     let bad = dir.path().join("bad.conf");
     std::fs::write(&bad, "not-a-dnsmasq-option=1\n").expect("write");
-    let out = Command::new("dnsmasq").arg("--test").arg(format!("--conf-file={}", bad.display())).output().expect("run");
-    assert!(!out.status.success(), "sanity: dnsmasq --test must reject unknown options");
-    for (name, cfg) in [("dual", dual_stack()), ("pppoe", pppoe()), ("static", static_wan())] {
+    let out = Command::new("dnsmasq")
+        .arg("--test")
+        .arg(format!("--conf-file={}", bad.display()))
+        .output()
+        .expect("run");
+    assert!(
+        !out.status.success(),
+        "sanity: dnsmasq --test must reject unknown options"
+    );
+    for (name, cfg) in [
+        ("dual", dual_stack()),
+        ("pppoe", pppoe()),
+        ("static", static_wan()),
+    ] {
         let files = crate::dnsmasq::render_dnsmasq(&cfg, &leases(), NOW).expect(name);
         let path = dir.path().join(format!("{name}.conf"));
         std::fs::write(&path, &files.conf.content).expect("write");
-        let out = Command::new("dnsmasq").arg("--test").arg(format!("--conf-file={}", path.display())).output().expect("run");
+        let out = Command::new("dnsmasq")
+            .arg("--test")
+            .arg(format!("--conf-file={}", path.display()))
+            .output()
+            .expect("run");
         assert!(
             out.status.success(),
             "{name}: {}{}\n{}",
@@ -241,7 +309,8 @@ fn dnsmasq_syntax_check() {
 /// Directory with the profiles `vopnsense-privileged`'s end-to-end test
 /// (`tests/network_profiles.rs`) activates through its fake executor.
 fn privileged_fixture_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../privileged/src/testdata/network-profiles")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../privileged/src/testdata/network-profiles")
 }
 
 /// Every regular file below `dir` as `(relative path, content)`, sorted.
@@ -254,7 +323,11 @@ fn tree(dir: &std::path::Path) -> Vec<(String, String)> {
             if p.is_dir() {
                 stack.push(p);
             } else {
-                let rel = p.strip_prefix(dir).expect("rel").to_string_lossy().into_owned();
+                let rel = p
+                    .strip_prefix(dir)
+                    .expect("rel")
+                    .to_string_lossy()
+                    .into_owned();
                 out.push((rel, std::fs::read_to_string(&p).expect("read")));
             }
         }
@@ -272,7 +345,11 @@ fn tree(dir: &std::path::Path) -> Vec<(String, String)> {
 fn helper_profile_directories_match_privileged_fixtures() {
     use crate::sys::{FsProfileStore, ProfileStore, profile_store::BUNDLE_JSON};
     let update = std::env::var_os("VOP_UPDATE_GOLDEN").is_some();
-    for (name, cfg) in [("dual_stack", dual_stack()), ("pppoe", pppoe()), ("static", static_wan())] {
+    for (name, cfg) in [
+        ("dual_stack", dual_stack()),
+        ("pppoe", pppoe()),
+        ("static", static_wan()),
+    ] {
         let p = render_fallback_profile(&cfg, &leases(), &ctx()).expect(name);
         let root = tempfile::tempdir().expect("tmp");
         let at = FsProfileStore::new(root.path()).save(&p).expect("save");
@@ -291,9 +368,16 @@ fn helper_profile_directories_match_privileged_fixtures() {
         }
         let expected = tree(&fixture);
         let names = |v: &[(String, String)]| v.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&actual), names(&expected), "{name}: file list; rerun with VOP_UPDATE_GOLDEN=1");
+        assert_eq!(
+            names(&actual),
+            names(&expected),
+            "{name}: file list; rerun with VOP_UPDATE_GOLDEN=1"
+        );
         for ((rel, a), (_, e)) in actual.iter().zip(&expected) {
-            assert!(a == e, "{name}/{rel} differs from the privileged fixture; rerun with VOP_UPDATE_GOLDEN=1\n{a}");
+            assert!(
+                a == e,
+                "{name}/{rel} differs from the privileged fixture; rerun with VOP_UPDATE_GOLDEN=1\n{a}"
+            );
         }
     }
 }

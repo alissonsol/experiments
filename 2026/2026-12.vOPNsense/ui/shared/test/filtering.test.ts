@@ -143,22 +143,32 @@ describe('filtering tab', () => {
     expect(m.transport.callsTo('PUT', '/ids/mode')[0]?.body).toEqual({ mode: 'ips' });
   });
 
-  it('a disruptive mode switch asks for APPLY and resends with the confirmation', async () => {
-    const refused = new ApiError(409, { code: 'conflict', message: 'the IDS mode change interrupts forwarding', request_id: null, issues: [], conflict: null, operation_id: null });
-    m = await mountView('filtering', 'rules', {
-      'PUT /ids/mode': (c: { body?: unknown }) => ((c.body as { confirmation?: string }).confirmation === 'APPLY' ? { operation_id: 'op-ids' } : refused),
-    });
+  it('a disruptive mode switch is not resent: it continues in the configuration draft path', async () => {
+    // The controller refuses a disruptive switch with 409 (no diff) and never
+    // accepts a confirmation on PUT /ids/mode; the GUI must not resend.
+    const refused = new ApiError(409, { code: 'conflict', message: 'the IDS mode change of draft 7 interrupts forwarding', request_id: null, issues: [], conflict: null, operation_id: null });
+    m = await mountView('filtering', 'rules', { 'PUT /ids/mode': refused });
     await click(m.el, 'Switch to IPS (blocking)');
     await answerDialog();
-    expect(openDialog()?.textContent).toContain('interrupts forwarding');
-    await answerDialog({ confirmation: 'APPLY' });
-    expect(m.transport.callsTo('PUT', '/ids/mode').map((c) => c.body)).toEqual([{ mode: 'ips' }, { mode: 'ips', confirmation: 'APPLY' }]);
-    expect(text(m.ctx.notify.el)).toContain('op-ids');
-    // Declining the phrase sends nothing more.
-    await click(m.el, 'Switch to IPS (blocking)');
-    await answerDialog();
+    const dlg = openDialog()?.textContent ?? '';
+    expect(dlg).toContain('interrupts forwarding');
+    expect(dlg).toContain('Nothing was changed');
+    expect(dlg).not.toContain('APPLY');
+    // Declining leaves everything as is.
     await answerDialog({}, false);
-    expect(m.transport.callsTo('PUT', '/ids/mode')).toHaveLength(3);
+    expect(m.transport.callsTo('PUT', '/ids/mode')).toHaveLength(1);
+    expect(m.transport.callsTo('POST', '/config/drafts')).toHaveLength(0);
+    expect(m.navigations).toEqual([]);
+    // Continuing puts the mode into the configuration draft and opens the
+    // Inspection section, where plan/approve/apply asks for the phrase.
+    await click(m.el, 'Switch to IPS (blocking)');
+    await answerDialog();
+    await answerDialog();
+    expect(m.transport.callsTo('PUT', '/ids/mode').map((c) => c.body)).toEqual([{ mode: 'ips' }, { mode: 'ips' }]);
+    expect(m.transport.callsTo('POST', '/config/drafts')).toHaveLength(1);
+    expect(m.transport.callsTo('PATCH', '/config/drafts/10')[0]?.body).toEqual({ expected: 10, patch: { ids: { mode: 'ips' } } });
+    expect(m.navigations).toEqual([{ tab: 'configuration', view: 'inspection' }]);
+    expect(m.ctx.config.draft.peek()?.id).toBe(10);
   });
 
   it('a revision conflict or other error of the mode switch is reported unchanged', async () => {

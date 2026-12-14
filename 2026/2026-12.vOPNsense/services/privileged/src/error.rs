@@ -81,9 +81,18 @@ mod tests {
 
     #[test]
     fn codes() {
-        assert_eq!(OpError::Invalid("x".into()).code(), PrivErrorCode::InvalidArgument);
-        assert_eq!(OpError::Refused("x".into()).code(), PrivErrorCode::AuthorizationDenied);
-        assert_eq!(OpError::Failed("x".into()).code(), PrivErrorCode::ExecutionFailed);
+        assert_eq!(
+            OpError::Invalid("x".into()).code(),
+            PrivErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            OpError::Refused("x".into()).code(),
+            PrivErrorCode::AuthorizationDenied
+        );
+        assert_eq!(
+            OpError::Failed("x".into()).code(),
+            PrivErrorCode::ExecutionFailed
+        );
         let e = io_at(Path::new("/x"))(std::io::Error::other("bad"));
         assert_eq!(e.to_string(), "/x: bad");
         let spec = CommandSpec::new("/usr/bin/false", ["a"]);

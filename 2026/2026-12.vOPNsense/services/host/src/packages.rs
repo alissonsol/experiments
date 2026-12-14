@@ -49,10 +49,18 @@ impl DebVersion {
             return Err(err());
         }
         let ok = |c: char| c.is_ascii_alphanumeric() || ".+~-:".contains(c);
-        if !upstream.chars().all(ok) || !revision.chars().all(|c| c.is_ascii_alphanumeric() || "+.~".contains(c)) {
+        if !upstream.chars().all(ok)
+            || !revision
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.~".contains(c))
+        {
             return Err(err());
         }
-        Ok(Self { epoch, upstream: upstream.to_owned(), revision: revision.to_owned() })
+        Ok(Self {
+            epoch,
+            upstream: upstream.to_owned(),
+            revision: revision.to_owned(),
+        })
     }
 }
 
@@ -170,7 +178,8 @@ pub struct InstalledPackage {
 impl InstalledPackage {
     /// Fully installed (`?i`) and not flagged reinst-required (`??R`).
     pub fn is_installed(&self) -> bool {
-        self.status.is_empty() || (self.status.as_bytes().get(1) == Some(&b'i') && !self.reinst_required())
+        self.status.is_empty()
+            || (self.status.as_bytes().get(1) == Some(&b'i') && !self.reinst_required())
     }
 
     /// Present but not usable as installed: half-installed (`H`),
@@ -178,7 +187,11 @@ impl InstalledPackage {
     /// pending (`t`), or any state with the reinst-required error flag
     /// (`R`, third status character, e.g. `iiR`).
     pub fn is_broken(&self) -> bool {
-        self.reinst_required() || matches!(self.status.as_bytes().get(1), Some(b'U' | b'F' | b'H' | b'W' | b't'))
+        self.reinst_required()
+            || matches!(
+                self.status.as_bytes().get(1),
+                Some(b'U' | b'F' | b'H' | b'W' | b't')
+            )
     }
 
     fn reinst_required(&self) -> bool {
@@ -193,7 +206,9 @@ pub fn parse_dpkg_query(text: &str) -> BTreeMap<String, InstalledPackage> {
     let mut out: BTreeMap<String, InstalledPackage> = BTreeMap::new();
     for line in text.lines() {
         let mut cols = line.split('\t');
-        let (Some(name), Some(version)) = (cols.next(), cols.next()) else { continue };
+        let (Some(name), Some(version)) = (cols.next(), cols.next()) else {
+            continue;
+        };
         let name = name.trim().split(':').next().unwrap_or_default().to_owned();
         if name.is_empty() {
             continue;
@@ -230,7 +245,12 @@ pub fn parse_apt_policy(text: &str) -> BTreeMap<String, AptPolicy> {
     let mut current: Option<String> = None;
     for line in text.lines() {
         if !line.starts_with(' ') && line.ends_with(':') && !line.contains(' ') {
-            let name = line.trim_end_matches(':').split(':').next().unwrap_or_default().to_owned();
+            let name = line
+                .trim_end_matches(':')
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
             out.insert(name.clone(), AptPolicy::default());
             current = Some(name);
             continue;
@@ -273,12 +293,32 @@ pub fn required_packages() -> Vec<RequiredPackage> {
         purpose: purpose.to_owned(),
     };
     vec![
-        p("qemu-system-x86", true, "KVM virtual machine monitor for the OPNsense VM"),
-        p("qemu-utils", true, "qemu-img for the VM system and cache disks"),
-        p("libvirt-daemon-system", true, "libvirt daemon managing the OPNsense VM"),
-        p("libvirt-clients", true, "virsh client used by the controller"),
+        p(
+            "qemu-system-x86",
+            true,
+            "KVM virtual machine monitor for the OPNsense VM",
+        ),
+        p(
+            "qemu-utils",
+            true,
+            "qemu-img for the VM system and cache disks",
+        ),
+        p(
+            "libvirt-daemon-system",
+            true,
+            "libvirt daemon managing the OPNsense VM",
+        ),
+        p(
+            "libvirt-clients",
+            true,
+            "virsh client used by the controller",
+        ),
         p("ovmf", true, "UEFI firmware for the VM"),
-        p("nftables", true, "host bridge confinement, fail-closed guard and fail-open fallback"),
+        p(
+            "nftables",
+            true,
+            "host bridge confinement, fail-closed guard and fail-open fallback",
+        ),
         p("dnsmasq-base", true, "DHCP/DNS of the fail-open fallback"),
         p("ppp", true, "PPPoE WAN of the fail-open fallback"),
         p("systemd", true, "systemd-networkd host bridges"),
@@ -286,15 +326,24 @@ pub fn required_packages() -> Vec<RequiredPackage> {
         p("ethtool", true, "NIC link modes and offload settings"),
         p("bridge-utils", false, "optional bridge diagnostics (brctl)"),
         p("zstd", true, "image and backup compression"),
-        p("ca-certificates", true, "TLS trust for update and image downloads"),
-        p("libwebkit2gtk-4.1-0", false, "native GUI runtime (the browser GUI does not need it)"),
+        p(
+            "ca-certificates",
+            true,
+            "TLS trust for update and image downloads",
+        ),
+        p(
+            "libwebkit2gtk-4.1-0",
+            false,
+            "native GUI runtime (the browser GUI does not need it)",
+        ),
         p("polkitd", true, "operator authorization of the installer"),
     ]
 }
 
 /// True when every name is allowed by the privileged helper allowlist.
 pub fn all_in_allowlist(reqs: &[RequiredPackage]) -> bool {
-    reqs.iter().all(|r| PREREQUISITE_PACKAGES.contains(&r.name.as_str()))
+    reqs.iter()
+        .all(|r| PREREQUISITE_PACKAGES.contains(&r.name.as_str()))
 }
 
 #[cfg(test)]
@@ -309,17 +358,36 @@ mod tests {
     #[test]
     fn version_ordering() {
         let ordered = [
-            "0.9", "1.0~rc1", "1.0", "1.0-0ubuntu1", "1.0-1", "1.0-1ubuntu0.1", "1.0-1ubuntu1", "1.0a", "1.0+dfsg", "1.1",
-            "1.10", "1:0.1",
+            "0.9",
+            "1.0~rc1",
+            "1.0",
+            "1.0-0ubuntu1",
+            "1.0-1",
+            "1.0-1ubuntu0.1",
+            "1.0-1ubuntu1",
+            "1.0a",
+            "1.0+dfsg",
+            "1.1",
+            "1.10",
+            "1:0.1",
         ];
         for w in ordered.windows(2) {
             assert!(v(w[0]) < v(w[1]), "{} < {}", w[0], w[1]);
         }
-        assert_eq!(v("1:10.2.1+ds-1ubuntu3.4").cmp(&v("1:10.2.1+ds-1ubuntu3.2")), Ordering::Greater);
-        assert_eq!(v("1.5.7+dfsg-3").cmp(&v("1.5.7+dfsg-3ubuntu0.1")), Ordering::Less);
+        assert_eq!(
+            v("1:10.2.1+ds-1ubuntu3.4").cmp(&v("1:10.2.1+ds-1ubuntu3.2")),
+            Ordering::Greater
+        );
+        assert_eq!(
+            v("1.5.7+dfsg-3").cmp(&v("1.5.7+dfsg-3ubuntu0.1")),
+            Ordering::Less
+        );
         assert_eq!(v("1.01").cmp(&v("1.1")), Ordering::Equal);
         assert_eq!(v("1.0~~").cmp(&v("1.0~")), Ordering::Less);
-        assert_eq!(v("9.5-1ubuntu2+0.0.0~ubuntu25").to_string(), "9.5-1ubuntu2+0.0.0~ubuntu25");
+        assert_eq!(
+            v("9.5-1ubuntu2+0.0.0~ubuntu25").to_string(),
+            "9.5-1ubuntu2+0.0.0~ubuntu25"
+        );
         assert_eq!(v("1:6.19-1").to_string(), "1:6.19-1");
         assert_eq!(v("0:6.19").to_string(), "6.19");
         assert_eq!(compare_versions("2.0", "10.0"), Ordering::Less);
@@ -329,7 +397,10 @@ mod tests {
         }
         let json = serde_json::to_string(&v("1:2.3-4")).unwrap();
         assert_eq!(json, "\"1:2.3-4\"");
-        assert_eq!(serde_json::from_str::<DebVersion>(&json).unwrap(), v("1:2.3-4"));
+        assert_eq!(
+            serde_json::from_str::<DebVersion>(&json).unwrap(),
+            v("1:2.3-4")
+        );
         assert!(serde_json::from_str::<DebVersion>("\"zz\"").is_err());
     }
 
@@ -366,13 +437,26 @@ mod tests {
 
     #[test]
     fn apt_policy() {
-        let p = parse_apt_policy(include_str!("../tests/fixtures/apt-cache-policy.fresh-server"));
-        assert_eq!(p["qemu-system-x86"], AptPolicy { installed: None, candidate: Some("1:10.2.1+ds-1ubuntu3.4".into()) });
+        let p = parse_apt_policy(include_str!(
+            "../tests/fixtures/apt-cache-policy.fresh-server"
+        ));
+        assert_eq!(
+            p["qemu-system-x86"],
+            AptPolicy {
+                installed: None,
+                candidate: Some("1:10.2.1+ds-1ubuntu3.4".into())
+            }
+        );
         assert_eq!(p["zstd"].installed.as_deref(), Some("1.5.7+dfsg-3"));
         assert_eq!(p["libwebkit2gtk-4.1-0"], AptPolicy::default());
         assert_eq!(p.len(), 16);
         assert!(parse_apt_policy("N: Unable to locate package nosuch\n").is_empty());
-        assert_eq!(parse_apt_policy("foo:amd64:\n  Candidate: 1\n")["foo"].candidate.as_deref(), Some("1"));
+        assert_eq!(
+            parse_apt_policy("foo:amd64:\n  Candidate: 1\n")["foo"]
+                .candidate
+                .as_deref(),
+            Some("1")
+        );
     }
 
     #[test]
@@ -380,8 +464,17 @@ mod tests {
         let r = required_packages();
         assert!(all_in_allowlist(&r));
         assert_eq!(r.len(), PREREQUISITE_PACKAGES.len());
-        assert!(!all_in_allowlist(&[RequiredPackage { name: "nmap".into(), blocking: true, min_version: None, purpose: String::new() }]));
-        let optional: Vec<_> = r.iter().filter(|p| !p.blocking).map(|p| p.name.as_str()).collect();
+        assert!(!all_in_allowlist(&[RequiredPackage {
+            name: "nmap".into(),
+            blocking: true,
+            min_version: None,
+            purpose: String::new()
+        }]));
+        let optional: Vec<_> = r
+            .iter()
+            .filter(|p| !p.blocking)
+            .map(|p| p.name.as_str())
+            .collect();
         assert_eq!(optional, vec!["bridge-utils", "libwebkit2gtk-4.1-0"]);
     }
 }

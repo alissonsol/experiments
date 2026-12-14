@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use vop_contracts::privileged::{
-    AdmissionContext, AdmissionState, ApprovalKey, ApprovalPurpose, ApprovalToken, PrivErrorCode, PrivRequest,
-    ReplayGuard,
+    AdmissionContext, AdmissionState, ApprovalKey, ApprovalPurpose, ApprovalToken, PrivErrorCode,
+    PrivRequest, ReplayGuard,
 };
 use vop_domain::units::UtcTimestamp;
 
@@ -78,10 +78,11 @@ impl AdmissionStore {
     pub fn load(path: &Path, now: UtcTimestamp) -> Result<Self, StateError> {
         let persisted = match read_no_follow(path, 64 * 1024 * 1024) {
             Ok(bytes) => {
-                let p: PersistedAdmission = serde_json::from_slice(&bytes).map_err(|e| StateError::Invalid {
-                    path: path.to_path_buf(),
-                    reason: e.to_string(),
-                })?;
+                let p: PersistedAdmission =
+                    serde_json::from_slice(&bytes).map_err(|e| StateError::Invalid {
+                        path: path.to_path_buf(),
+                        reason: e.to_string(),
+                    })?;
                 if p.schema != STATE_SCHEMA {
                     return Err(StateError::Invalid {
                         path: path.to_path_buf(),
@@ -155,18 +156,25 @@ impl AdmissionStore {
         let now_ms = now.as_millis();
         self.persisted.nonces.retain(|_, exp| *exp > now_ms);
         if let Some(t) = &req.approval {
-            self.persisted.nonces.insert(t.nonce.clone(), t.expires_at.as_millis());
+            self.persisted
+                .nonces
+                .insert(t.nonce.clone(), t.expires_at.as_millis());
         }
         self.persisted.policy_floor = self.state.policy_floor;
-        self.save()
-            .map_err(|e| (PrivErrorCode::Internal, format!("cannot persist admission state: {e}")))
+        self.save().map_err(|e| {
+            (
+                PrivErrorCode::Internal,
+                format!("cannot persist admission state: {e}"),
+            )
+        })
     }
 
     fn save(&self) -> Result<(), StateError> {
-        let bytes = serde_json::to_vec_pretty(&self.persisted).map_err(|e| StateError::Invalid {
-            path: self.path.clone(),
-            reason: e.to_string(),
-        })?;
+        let bytes =
+            serde_json::to_vec_pretty(&self.persisted).map_err(|e| StateError::Invalid {
+                path: self.path.clone(),
+                reason: e.to_string(),
+            })?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|source| StateError::Io {
                 path: self.path.clone(),
@@ -220,14 +228,24 @@ mod tests {
         let g7 = PolicyGrant::issue(&key(), 7, now).expect("g");
         let g5 = PolicyGrant::issue(&key(), 5, now).expect("g");
         let mut s = AdmissionStore::load(&p, now).expect("load");
-        s.authorize(&PrivRequest::new(PrivOp::FallbackDeactivate, None).with_policy_grant(g7), &key(), now, &[])
-            .expect("grant");
+        s.authorize(
+            &PrivRequest::new(PrivOp::FallbackDeactivate, None).with_policy_grant(g7),
+            &key(),
+            now,
+            &[],
+        )
+        .expect("grant");
         assert_eq!(s.policy_floor(), 7);
         let mut s2 = AdmissionStore::load(&p, now).expect("reload");
         assert_eq!(s2.policy_floor(), 7);
         assert!(
-            s2.authorize(&PrivRequest::new(PrivOp::FallbackDeactivate, None).with_policy_grant(g5), &key(), now, &[])
-                .is_err()
+            s2.authorize(
+                &PrivRequest::new(PrivOp::FallbackDeactivate, None).with_policy_grant(g5),
+                &key(),
+                now,
+                &[]
+            )
+            .is_err()
         );
     }
 
@@ -236,16 +254,31 @@ mod tests {
         let d = tempfile::tempdir().expect("tmp");
         let p = d.path().join("state.json");
         std::fs::write(&p, "{not json").expect("w");
-        assert!(matches!(AdmissionStore::load(&p, UtcTimestamp::EPOCH), Err(StateError::Invalid { .. })));
+        assert!(matches!(
+            AdmissionStore::load(&p, UtcTimestamp::EPOCH),
+            Err(StateError::Invalid { .. })
+        ));
         std::fs::write(&p, r#"{"schema":99,"policy_floor":0,"nonces":{}}"#).expect("w");
-        assert!(matches!(AdmissionStore::load(&p, UtcTimestamp::EPOCH), Err(StateError::Invalid { .. })));
-        assert!(matches!(AdmissionStore::load(d.path(), UtcTimestamp::EPOCH), Err(StateError::Io { .. })));
+        assert!(matches!(
+            AdmissionStore::load(&p, UtcTimestamp::EPOCH),
+            Err(StateError::Invalid { .. })
+        ));
+        assert!(matches!(
+            AdmissionStore::load(d.path(), UtcTimestamp::EPOCH),
+            Err(StateError::Io { .. })
+        ));
         // a state path whose parent is a file cannot be written: denied
         let f = d.path().join("sub");
-        let mut s = AdmissionStore::load(&f.join("state.json"), UtcTimestamp::EPOCH).expect("absent");
+        let mut s =
+            AdmissionStore::load(&f.join("state.json"), UtcTimestamp::EPOCH).expect("absent");
         std::fs::write(&f, "x").expect("w");
         let err = s
-            .authorize(&PrivRequest::new(PrivOp::CaptureHostNetwork, None), &key(), UtcTimestamp::EPOCH, &[])
+            .authorize(
+                &PrivRequest::new(PrivOp::CaptureHostNetwork, None),
+                &key(),
+                UtcTimestamp::EPOCH,
+                &[],
+            )
             .expect_err("persist");
         assert_eq!(err.0, PrivErrorCode::Internal);
     }

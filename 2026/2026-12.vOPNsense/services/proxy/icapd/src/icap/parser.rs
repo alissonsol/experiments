@@ -87,7 +87,9 @@ impl IcapRequestHead {
         let mut lines = split_lines(text);
         let start = lines.next().ok_or(IcapParseError::RequestLine)?;
         let mut parts = start.split(' ');
-        let (Some(m), Some(uri), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        let (Some(m), Some(uri), Some(version), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
             return Err(IcapParseError::RequestLine);
         };
         let method = match m {
@@ -95,7 +97,9 @@ impl IcapRequestHead {
             "REQMOD" => Method::Reqmod,
             "RESPMOD" => Method::Respmod,
             other if !other.is_empty() && other.bytes().all(super::headers::is_tchar) => {
-                return Err(IcapParseError::UnknownMethod(other.chars().take(32).collect()));
+                return Err(IcapParseError::UnknownMethod(
+                    other.chars().take(32).collect(),
+                ));
             }
             _ => return Err(IcapParseError::RequestLine),
         };
@@ -107,7 +111,13 @@ impl IcapRequestHead {
         }
         let (service, query) = parse_icap_uri(uri)?;
         let headers = Headers::parse_lines(lines)?;
-        Ok(IcapRequestHead { method, uri: uri.to_owned(), service, query, headers })
+        Ok(IcapRequestHead {
+            method,
+            uri: uri.to_owned(),
+            service,
+            query,
+            headers,
+        })
     }
 
     /// `Preview` size, if offered.
@@ -155,7 +165,12 @@ fn parse_icap_uri(uri: &str) -> Result<(String, Option<String>), IcapParseError>
         Some((p, q)) => (p, Some(q.to_owned())),
         None => (path, None),
     };
-    let service = path.trim_start_matches('/').split('/').next().unwrap_or("").to_owned();
+    let service = path
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_owned();
     Ok((service, query))
 }
 
@@ -202,7 +217,10 @@ impl EncapPart {
     }
 
     fn is_body(self) -> bool {
-        matches!(self, EncapPart::ReqBody | EncapPart::ResBody | EncapPart::NullBody | EncapPart::OptBody)
+        matches!(
+            self,
+            EncapPart::ReqBody | EncapPart::ResBody | EncapPart::NullBody | EncapPart::OptBody
+        )
     }
 }
 
@@ -219,13 +237,18 @@ impl Encapsulated {
         let mut parts = Vec::new();
         for item in value.split(',') {
             let item = item.trim();
-            let (name, off) = item.split_once('=').ok_or(IcapParseError::Encapsulated("missing '='"))?;
-            let part = EncapPart::parse(name.trim()).ok_or(IcapParseError::Encapsulated("unknown section"))?;
+            let (name, off) = item
+                .split_once('=')
+                .ok_or(IcapParseError::Encapsulated("missing '='"))?;
+            let part = EncapPart::parse(name.trim())
+                .ok_or(IcapParseError::Encapsulated("unknown section"))?;
             let off = off.trim();
             if off.is_empty() || off.len() > 9 || !off.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(IcapParseError::Encapsulated("bad offset"));
             }
-            let off: usize = off.parse().map_err(|_| IcapParseError::Encapsulated("bad offset"))?;
+            let off: usize = off
+                .parse()
+                .map_err(|_| IcapParseError::Encapsulated("bad offset"))?;
             parts.push((part, off));
         }
         if parts.is_empty() || parts.len() > 3 {
@@ -241,7 +264,9 @@ impl Encapsulated {
         }
         let bodies = parts.iter().filter(|(p, _)| p.is_body()).count();
         if bodies != 1 || !parts.last().is_some_and(|(p, _)| p.is_body()) {
-            return Err(IcapParseError::Encapsulated("exactly one trailing body section required"));
+            return Err(IcapParseError::Encapsulated(
+                "exactly one trailing body section required",
+            ));
         }
         let mut seen = std::collections::HashSet::new();
         if !parts.iter().all(|(p, _)| seen.insert(*p)) {
@@ -252,13 +277,18 @@ impl Encapsulated {
 
     /// The `null-body` value used by bodiless messages.
     pub fn null() -> Self {
-        Encapsulated { parts: vec![(EncapPart::NullBody, 0)] }
+        Encapsulated {
+            parts: vec![(EncapPart::NullBody, 0)],
+        }
     }
 
     /// Validates the sections allowed for `method` (RFC 3507 4.4.1).
     pub fn validate_for(&self, method: Method) -> Result<(), IcapParseError> {
         let ok = self.parts.iter().all(|(p, _)| match method {
-            Method::Reqmod => matches!(p, EncapPart::ReqHdr | EncapPart::ReqBody | EncapPart::NullBody),
+            Method::Reqmod => matches!(
+                p,
+                EncapPart::ReqHdr | EncapPart::ReqBody | EncapPart::NullBody
+            ),
             Method::Respmod => matches!(
                 p,
                 EncapPart::ReqHdr | EncapPart::ResHdr | EncapPart::ResBody | EncapPart::NullBody
@@ -271,7 +301,8 @@ impl Encapsulated {
         if method == Method::Reqmod && !self.has(EncapPart::ReqHdr) {
             return Err(IcapParseError::Encapsulated("REQMOD without req-hdr"));
         }
-        if method == Method::Respmod && !self.has(EncapPart::ResHdr) && self.has(EncapPart::ResBody) {
+        if method == Method::Respmod && !self.has(EncapPart::ResHdr) && self.has(EncapPart::ResBody)
+        {
             return Err(IcapParseError::Encapsulated("res-body without res-hdr"));
         }
         Ok(())
@@ -297,14 +328,21 @@ impl Encapsulated {
 
     /// True if a chunked body follows.
     pub fn has_body(&self) -> bool {
-        self.parts
-            .last()
-            .is_some_and(|(p, _)| matches!(p, EncapPart::ReqBody | EncapPart::ResBody | EncapPart::OptBody))
+        self.parts.last().is_some_and(|(p, _)| {
+            matches!(
+                p,
+                EncapPart::ReqBody | EncapPart::ResBody | EncapPart::OptBody
+            )
+        })
     }
 
     /// Serializes as a header value.
     pub fn to_value(&self) -> String {
-        self.parts.iter().map(|(p, o)| format!("{}={o}", p.as_str())).collect::<Vec<_>>().join(", ")
+        self.parts
+            .iter()
+            .map(|(p, o)| format!("{}={o}", p.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -340,17 +378,35 @@ mod tests {
         assert_eq!(e(b"GET icap://h/x ICAP/1.0\r\n\r\n").status(), 501);
         assert_eq!(e(b"REQMOD icap://h/x ICAP/2.0\r\n\r\n").status(), 505);
         assert_eq!(e(b"REQMOD icap://h/x HTTP/1.1\r\n\r\n").status(), 400);
-        assert_eq!(e(b"REQMOD http://h/x ICAP/1.0\r\n\r\n"), IcapParseError::Uri);
+        assert_eq!(
+            e(b"REQMOD http://h/x ICAP/1.0\r\n\r\n"),
+            IcapParseError::Uri
+        );
         assert_eq!(e(b"REQMOD icap:///x ICAP/1.0\r\n\r\n"), IcapParseError::Uri);
-        assert_eq!(e(b"REQMOD icap://h/x\x7f ICAP/1.0\r\n\r\n"), IcapParseError::Uri);
-        assert_eq!(e(b"REQMOD icap://h/x ICAP/1.0 extra\r\n\r\n"), IcapParseError::RequestLine);
+        assert_eq!(
+            e(b"REQMOD icap://h/x\x7f ICAP/1.0\r\n\r\n"),
+            IcapParseError::Uri
+        );
+        assert_eq!(
+            e(b"REQMOD icap://h/x ICAP/1.0 extra\r\n\r\n"),
+            IcapParseError::RequestLine
+        );
         assert_eq!(e(b"\xff\xfe"), IcapParseError::RequestLine);
         assert_eq!(e(b""), IcapParseError::RequestLine);
-        assert_eq!(e(b"(( icap://h/x ICAP/1.0\r\n\r\n"), IcapParseError::RequestLine);
-        assert!(matches!(e(b"REQMOD icap://h/x ICAP/1.0\r\nbad\r\n\r\n"), IcapParseError::Header(_)));
-        let p = IcapRequestHead::parse(b"REQMOD icap://h/x ICAP/1.0\r\nPreview: x\r\n\r\n").unwrap();
+        assert_eq!(
+            e(b"(( icap://h/x ICAP/1.0\r\n\r\n"),
+            IcapParseError::RequestLine
+        );
+        assert!(matches!(
+            e(b"REQMOD icap://h/x ICAP/1.0\r\nbad\r\n\r\n"),
+            IcapParseError::Header(_)
+        ));
+        let p =
+            IcapRequestHead::parse(b"REQMOD icap://h/x ICAP/1.0\r\nPreview: x\r\n\r\n").unwrap();
         assert_eq!(p.preview(), Err(IcapParseError::Preview));
-        let p = IcapRequestHead::parse(b"REQMOD icap://h/x ICAP/1.0\r\nPreview: 9999999999\r\n\r\n").unwrap();
+        let p =
+            IcapRequestHead::parse(b"REQMOD icap://h/x ICAP/1.0\r\nPreview: 9999999999\r\n\r\n")
+                .unwrap();
         assert_eq!(p.preview(), Err(IcapParseError::Preview));
     }
 
@@ -373,7 +429,12 @@ mod tests {
         assert_eq!(Encapsulated::null().to_value(), "null-body=0");
         assert!(Encapsulated::null().validate_for(Method::Options).is_ok());
         assert!(Encapsulated::null().validate_for(Method::Reqmod).is_err());
-        assert!(Encapsulated::parse("res-body=0").unwrap().validate_for(Method::Respmod).is_err());
+        assert!(
+            Encapsulated::parse("res-body=0")
+                .unwrap()
+                .validate_for(Method::Respmod)
+                .is_err()
+        );
         assert!(Encapsulated::parse("opt-body=0").unwrap().has_body());
 
         for bad in [

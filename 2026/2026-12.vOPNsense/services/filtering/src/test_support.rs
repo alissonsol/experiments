@@ -12,7 +12,13 @@ pub fn ts() -> UtcTimestamp {
 }
 
 /// An inventory rule with the given identity.
-pub fn inv_rule(source: RuleOrigin, sid: u32, rev: u32, msg: &str, classtype: Option<&str>) -> InventoryRule {
+pub fn inv_rule(
+    source: RuleOrigin,
+    sid: u32,
+    rev: u32,
+    msg: &str,
+    classtype: Option<&str>,
+) -> InventoryRule {
     InventoryRule {
         source,
         sid,

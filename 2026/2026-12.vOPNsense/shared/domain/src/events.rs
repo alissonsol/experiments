@@ -390,7 +390,13 @@ mod tests {
         vec![
             DomainEvent::State(snapshot),
             DomainEvent::Capability(Capability::unknown(CapabilityId::Dns, true, true)),
-            DomainEvent::Alarm(Alarm::raise("x", AlarmSeverity::Warning, Component::Controller, "m", UtcTimestamp(1))),
+            DomainEvent::Alarm(Alarm::raise(
+                "x",
+                AlarmSeverity::Warning,
+                Component::Controller,
+                "m",
+                UtcTimestamp(1),
+            )),
             DomainEvent::Operation(OperationProgress {
                 operation_id: OperationId::new(),
                 kind: "vm.start".into(),
@@ -425,11 +431,24 @@ mod tests {
                 interval_ms: 2000,
                 labels: BTreeMap::from([("host".to_owned(), "h".to_owned())]),
             }),
-            DomainEvent::CacheObject(CacheObjectEvent { change: ChangeKind::Added, object: obj }),
-            DomainEvent::Client(ClientEvent { change: ChangeKind::Updated, client }),
-            DomainEvent::Config(ConfigEvent { revision: RevisionId(3), change: ConfigChange::Applied, ts: UtcTimestamp(5) }),
+            DomainEvent::CacheObject(CacheObjectEvent {
+                change: ChangeKind::Added,
+                object: obj,
+            }),
+            DomainEvent::Client(ClientEvent {
+                change: ChangeKind::Updated,
+                client,
+            }),
+            DomainEvent::Config(ConfigEvent {
+                revision: RevisionId(3),
+                change: ConfigChange::Applied,
+                ts: UtcTimestamp(5),
+            }),
             DomainEvent::Attention(AttentionItem::for_alarm(AlarmId::new(), UtcTimestamp(6))),
-            DomainEvent::Resync(ResyncNotice { reason: "lagged".into(), skipped: Some(5) }),
+            DomainEvent::Resync(ResyncNotice {
+                reason: "lagged".into(),
+                skipped: Some(5),
+            }),
         ]
     }
 

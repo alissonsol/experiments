@@ -36,7 +36,9 @@ pub struct Headers(Vec<(String, String)>);
 impl fmt::Debug for Headers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Values may carry cookies or credentials: print names only.
-        f.debug_list().entries(self.0.iter().map(|(n, _)| n)).finish()
+        f.debug_list()
+            .entries(self.0.iter().map(|(n, _)| n))
+            .finish()
     }
 }
 
@@ -76,12 +78,18 @@ impl Headers {
 
     /// First value of `name`.
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.0
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 
     /// Every value of `name`, in order.
     pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.0.iter().filter(move |(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.0
+            .iter()
+            .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 
     /// True if `name` is present.
@@ -92,9 +100,14 @@ impl Headers {
     /// True if any comma-separated element of any `name` value equals
     /// `token` (case-insensitive), e.g. `Connection: close`.
     pub fn has_token(&self, name: &str, token: &str) -> bool {
-        self.get_all(name)
-            .flat_map(|v| v.split(','))
-            .any(|t| t.trim().split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(token))
+        self.get_all(name).flat_map(|v| v.split(',')).any(|t| {
+            t.trim()
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case(token)
+        })
     }
 
     /// Appends a header.
@@ -144,7 +157,10 @@ impl Headers {
 /// Splits a header block into lines, accepting CRLF or bare LF terminators.
 /// The block must not include the terminating empty line.
 pub fn split_lines(block: &str) -> impl Iterator<Item = &str> {
-    block.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).filter(|l| !l.is_empty())
+    block
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .filter(|l| !l.is_empty())
 }
 
 #[cfg(test)]
@@ -153,7 +169,13 @@ mod tests {
 
     #[test]
     fn parse_lookup_and_mutation() {
-        let mut h = Headers::parse_lines(["Host: a", "X-A:  1 ", "x-a: 2", "Connection: keep-alive, Close"]).unwrap();
+        let mut h = Headers::parse_lines([
+            "Host: a",
+            "X-A:  1 ",
+            "x-a: 2",
+            "Connection: keep-alive, Close",
+        ])
+        .unwrap();
         assert_eq!(h.get("HOST"), Some("a"));
         assert_eq!(h.get_all("X-A").collect::<Vec<_>>(), vec!["1", "2"]);
         assert!(h.has_token("connection", "close"));
@@ -168,20 +190,38 @@ mod tests {
         let mut out = Vec::new();
         h.write_to(&mut out);
         assert!(String::from_utf8(out).unwrap().ends_with("New: v\r\n"));
-        assert_eq!(format!("{h:?}"), "[\"Host\", \"Connection\", \"x-a\", \"New\"]");
+        assert_eq!(
+            format!("{h:?}"),
+            "[\"Host\", \"Connection\", \"x-a\", \"New\"]"
+        );
         assert_eq!(h.iter().count(), 4);
         assert!(Headers::new().is_empty());
     }
 
     #[test]
     fn rejects_malformed_lines() {
-        assert_eq!(Headers::parse_lines(["nocolon"]), Err(HeaderError::MissingColon));
+        assert_eq!(
+            Headers::parse_lines(["nocolon"]),
+            Err(HeaderError::MissingColon)
+        );
         assert_eq!(Headers::parse_lines([": v"]), Err(HeaderError::InvalidName));
-        assert_eq!(Headers::parse_lines(["Bad Name: v"]), Err(HeaderError::InvalidName));
-        assert_eq!(Headers::parse_lines(["A: b", " folded"]), Err(HeaderError::ObsFold));
-        assert_eq!(Headers::parse_lines(["A: b\u{1}"]), Err(HeaderError::InvalidValue));
+        assert_eq!(
+            Headers::parse_lines(["Bad Name: v"]),
+            Err(HeaderError::InvalidName)
+        );
+        assert_eq!(
+            Headers::parse_lines(["A: b", " folded"]),
+            Err(HeaderError::ObsFold)
+        );
+        assert_eq!(
+            Headers::parse_lines(["A: b\u{1}"]),
+            Err(HeaderError::InvalidValue)
+        );
         let many: Vec<String> = (0..=MAX_HEADER_LINES).map(|i| format!("H{i}: v")).collect();
-        assert_eq!(Headers::parse_lines(many.iter().map(String::as_str)), Err(HeaderError::TooMany));
+        assert_eq!(
+            Headers::parse_lines(many.iter().map(String::as_str)),
+            Err(HeaderError::TooMany)
+        );
     }
 
     #[test]

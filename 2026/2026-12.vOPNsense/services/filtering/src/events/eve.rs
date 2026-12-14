@@ -35,12 +35,17 @@
 //! plus `tx_id` and, for anomalies and files, the anomaly event or file
 //! identifier, so distinct records of one flow never collide.
 
-use super::{attribute_endpoints, parse_timestamp, EveInstance, EventContext, FlowRecord, NormalizeError, Normalized};
+use super::{
+    EveInstance, EventContext, FlowRecord, NormalizeError, Normalized, attribute_endpoints,
+    parse_timestamp,
+};
 use crate::rules::RuleOrigin;
 use serde_json::Value;
 use std::net::{IpAddr, SocketAddr};
 use vop_domain::ids::EventId;
-use vop_domain::security::{Action, Component, EventCategory, InspectionOutcome, RuleRef, SecurityEvent, Severity};
+use vop_domain::security::{
+    Action, Component, EventCategory, InspectionOutcome, RuleRef, SecurityEvent, Severity,
+};
 use vop_domain::units::UtcTimestamp;
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -53,13 +58,17 @@ fn u(v: &Value, k: &str) -> Option<u64> {
 
 fn endpoint(v: &Value, ip_key: &str, port_key: &str) -> Option<SocketAddr> {
     let ip: IpAddr = s(v, ip_key)?.parse().ok()?;
-    let port = u(v, port_key).and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+    let port = u(v, port_key)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(0);
     Some(SocketAddr::new(ip, port))
 }
 
 fn vlan(v: &Value) -> Option<u16> {
     let first = v.get("vlan")?.as_array()?.first()?.as_u64()?;
-    u16::try_from(first).ok().filter(|id| (1..=4094).contains(id))
+    u16::try_from(first)
+        .ok()
+        .filter(|id| (1..=4094).contains(id))
 }
 
 fn basename(p: &str) -> &str {
@@ -80,7 +89,9 @@ fn src_is_client(v: &Value, event_type: &str) -> bool {
     if event_type == "flow" {
         return true;
     }
-    if let (Some(flow_src), Some(src)) = (v.get("flow").and_then(|f| s(f, "src_ip")), s(v, "src_ip")) {
+    if let (Some(flow_src), Some(src)) =
+        (v.get("flow").and_then(|f| s(f, "src_ip")), s(v, "src_ip"))
+    {
         return flow_src == src;
     }
     s(v, "direction") != Some("to_client")
@@ -102,7 +113,11 @@ struct Common {
 
 impl Common {
     fn attribution(&self, ctx: &dyn EventContext) -> Option<super::Attribution> {
-        let (client, peer) = if self.src_is_client { (self.src, self.dst) } else { (self.dst, self.src) };
+        let (client, peer) = if self.src_is_client {
+            (self.src, self.dst)
+        } else {
+            (self.dst, self.src)
+        };
         attribute_endpoints(ctx, client, peer, self.vlan, self.ts)
     }
 
@@ -155,7 +170,10 @@ fn build_event(
         src: c.src,
         dst: c.dst,
         proto: c.proto.clone(),
-        iface: c.iface.clone().or_else(|| attr.as_ref().and_then(|a| a.iface.clone())),
+        iface: c
+            .iface
+            .clone()
+            .or_else(|| attr.as_ref().and_then(|a| a.iface.clone())),
         vlan: c.vlan.or_else(|| attr.as_ref().and_then(|a| a.vlan)),
         rule,
         description,
@@ -172,15 +190,25 @@ fn rule_ref(alert: &Value, ctx: &dyn EventContext) -> Result<RuleRef, NormalizeE
     let sid = u(alert, "signature_id")
         .and_then(|x| u32::try_from(x).ok())
         .ok_or(NormalizeError::Field("alert.signature_id"))?;
-    let gid = u(alert, "gid").and_then(|x| u32::try_from(x).ok()).unwrap_or(1);
-    let rev = u(alert, "rev").and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
+    let gid = u(alert, "gid")
+        .and_then(|x| u32::try_from(x).ok())
+        .unwrap_or(1);
+    let rev = u(alert, "rev")
+        .and_then(|x| u32::try_from(x).ok())
+        .unwrap_or(0);
     let msg = s(alert, "signature").map(str::to_owned);
     let source = single_meta(alert, "vop_source")
         .and_then(|k| k.parse::<RuleOrigin>().ok())
         .or_else(|| ctx.rule_source(gid, sid))
         .or_else(|| msg.as_deref().and_then(RuleOrigin::guess_from_msg))
         .map_or_else(|| "unknown".to_owned(), |o| o.key());
-    Ok(RuleRef { source, sid, rev, msg, classtype: s(alert, "category").map(str::to_owned) })
+    Ok(RuleRef {
+        source,
+        sid,
+        rev,
+        msg,
+        classtype: s(alert, "category").map(str::to_owned),
+    })
 }
 
 fn severity_of(alert: &Value) -> Severity {
@@ -208,14 +236,17 @@ pub fn normalize_eve(
     ingest_ts: UtcTimestamp,
     ctx: &dyn EventContext,
 ) -> Result<Normalized, NormalizeError> {
-    let event_type = s(v, "event_type").ok_or(NormalizeError::Field("event_type"))?.to_owned();
+    let event_type = s(v, "event_type")
+        .ok_or(NormalizeError::Field("event_type"))?
+        .to_owned();
     let instance = match s(v, "vop_source") {
         Some("network") => EveInstance::Network,
         Some("payload") => EveInstance::Payload,
         _ => default_instance,
     };
     let ts_text = s(v, "timestamp").ok_or(NormalizeError::Field("timestamp"))?;
-    let ts = parse_timestamp(ts_text).ok_or_else(|| NormalizeError::Timestamp(ts_text.to_owned()))?;
+    let ts =
+        parse_timestamp(ts_text).ok_or_else(|| NormalizeError::Timestamp(ts_text.to_owned()))?;
     let c = Common {
         instance,
         event_type: event_type.clone(),
@@ -235,11 +266,26 @@ pub fn normalize_eve(
             let rule = rule_ref(alert, ctx)?;
             let blocked = s(alert, "action") == Some("blocked");
             let (action, outcome) = if blocked {
-                (Action::Blocked, InspectionOutcome::IpsBlocked { sid: rule.sid, rev: rule.rev })
+                (
+                    Action::Blocked,
+                    InspectionOutcome::IpsBlocked {
+                        sid: rule.sid,
+                        rev: rule.rev,
+                    },
+                )
             } else {
-                (Action::Alerted, InspectionOutcome::Alerted { sid: rule.sid, rev: rule.rev })
+                (
+                    Action::Alerted,
+                    InspectionOutcome::Alerted {
+                        sid: rule.sid,
+                        rev: rule.rev,
+                    },
+                )
             };
-            let description = rule.msg.clone().unwrap_or_else(|| format!("signature {}", rule.sid));
+            let description = rule
+                .msg
+                .clone()
+                .unwrap_or_else(|| format!("signature {}", rule.sid));
             let id = c.id(Some(rule.sid), &[]);
             Ok(Normalized::Security(Box::new(build_event(
                 &c,
@@ -259,14 +305,24 @@ pub fn normalize_eve(
                 None => None,
             };
             let severity = v.get("alert").map_or(Severity::Medium, severity_of);
-            let reason = v.get("drop").and_then(|d| s(d, "reason")).unwrap_or("rules");
+            let reason = v
+                .get("drop")
+                .and_then(|d| s(d, "reason"))
+                .unwrap_or("rules");
             let description = match &rule {
-                Some(r) => format!("dropped: {}", r.msg.clone().unwrap_or_else(|| format!("signature {}", r.sid))),
+                Some(r) => format!(
+                    "dropped: {}",
+                    r.msg
+                        .clone()
+                        .unwrap_or_else(|| format!("signature {}", r.sid))
+                ),
                 None => format!("packet dropped by IPS ({reason})"),
             };
-            let outcome = rule.as_ref().map_or(InspectionOutcome::NotApplicable, |r| InspectionOutcome::IpsBlocked {
-                sid: r.sid,
-                rev: r.rev,
+            let outcome = rule.as_ref().map_or(InspectionOutcome::NotApplicable, |r| {
+                InspectionOutcome::IpsBlocked {
+                    sid: r.sid,
+                    rev: r.rev,
+                }
             });
             let id = c.id(rule.as_ref().map(|r| r.sid), &[]);
             // A signature drop is reported by its `blocked` alert record;
@@ -284,13 +340,19 @@ pub fn normalize_eve(
                 ingest_ts,
                 ctx,
             ));
-            Ok(if linked { Normalized::DropDetail(event) } else { Normalized::Security(event) })
+            Ok(if linked {
+                Normalized::DropDetail(event)
+            } else {
+                Normalized::Security(event)
+            })
         }
         "anomaly" => {
             let a = v.get("anomaly").ok_or(NormalizeError::Field("anomaly"))?;
             let kind = s(a, "type").unwrap_or("unknown");
             let ev = s(a, "event").unwrap_or("unknown");
-            let layer = s(a, "layer").map(|l| format!(", layer {l}")).unwrap_or_default();
+            let layer = s(a, "layer")
+                .map(|l| format!(", layer {l}"))
+                .unwrap_or_default();
             let id = c.id(None, &[ev]);
             Ok(Normalized::Security(Box::new(build_event(
                 &c,
@@ -308,7 +370,9 @@ pub fn normalize_eve(
             let h = v.get("http").ok_or(NormalizeError::Field("http"))?;
             let method = s(h, "http_method").unwrap_or("?");
             let host = s(h, "hostname").unwrap_or("?");
-            let status = u(h, "status").map(|x| format!(" status {x}")).unwrap_or_default();
+            let status = u(h, "status")
+                .map(|x| format!(" status {x}"))
+                .unwrap_or_default();
             let id = c.id(None, &[]);
             Ok(Normalized::Observation(Box::new(build_event(
                 &c,
@@ -347,16 +411,27 @@ pub fn normalize_eve(
             let gaps = f.get("gaps").and_then(Value::as_bool).unwrap_or(false);
             let incomplete = gaps || state == "TRUNCATED" || state == "ERROR";
             let outcome = if incomplete && instance == EveInstance::Payload {
-                InspectionOutcome::Uninspectable { reason: format!("payload file {state}{}", if gaps { " with gaps" } else { "" }) }
+                InspectionOutcome::Uninspectable {
+                    reason: format!(
+                        "payload file {state}{}",
+                        if gaps { " with gaps" } else { "" }
+                    ),
+                }
             } else {
                 InspectionOutcome::NotApplicable
             };
-            let file_id = u(f, "file_id").map(|x| x.to_string()).unwrap_or_else(|| name.to_owned());
+            let file_id = u(f, "file_id")
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| name.to_owned());
             let id = c.id(None, &[&file_id]);
             Ok(Normalized::Observation(Box::new(build_event(
                 &c,
                 id,
-                if incomplete { Severity::Low } else { Severity::Info },
+                if incomplete {
+                    Severity::Low
+                } else {
+                    Severity::Info
+                },
                 None,
                 format!("file {name} ({size} bytes, {state})"),
                 Action::Allowed,
@@ -421,22 +496,50 @@ mod tests {
         assert_eq!(e.id.as_str(), format!("eve-network:0:alert:{}:5", ts().0));
         assert_eq!(e.proto.as_deref(), Some("icmp"));
 
-        assert!(matches!(normalize_eve_line("{", EveInstance::Network, ts(), &NoContext), Err(NormalizeError::Json(_))));
+        assert!(matches!(
+            normalize_eve_line("{", EveInstance::Network, ts(), &NoContext),
+            Err(NormalizeError::Json(_))
+        ));
         assert_eq!(
-            normalize_eve_line(r#"{"timestamp":"2026-12-13T10:15:42Z"}"#, EveInstance::Network, ts(), &NoContext),
+            normalize_eve_line(
+                r#"{"timestamp":"2026-12-13T10:15:42Z"}"#,
+                EveInstance::Network,
+                ts(),
+                &NoContext
+            ),
             Err(NormalizeError::Field("event_type"))
         );
         assert_eq!(
-            normalize_eve_line(r#"{"event_type":"alert"}"#, EveInstance::Network, ts(), &NoContext),
+            normalize_eve_line(
+                r#"{"event_type":"alert"}"#,
+                EveInstance::Network,
+                ts(),
+                &NoContext
+            ),
             Err(NormalizeError::Field("timestamp"))
         );
         assert!(matches!(
-            normalize_eve_line(r#"{"event_type":"alert","timestamp":"x"}"#, EveInstance::Network, ts(), &NoContext),
+            normalize_eve_line(
+                r#"{"event_type":"alert","timestamp":"x"}"#,
+                EveInstance::Network,
+                ts(),
+                &NoContext
+            ),
             Err(NormalizeError::Timestamp(_))
         ));
-        for (t, f) in [("alert", "alert"), ("anomaly", "anomaly"), ("http", "http"), ("tls", "tls"), ("fileinfo", "fileinfo"), ("flow", "flow")] {
+        for (t, f) in [
+            ("alert", "alert"),
+            ("anomaly", "anomaly"),
+            ("http", "http"),
+            ("tls", "tls"),
+            ("fileinfo", "fileinfo"),
+            ("flow", "flow"),
+        ] {
             let l = format!(r#"{{"event_type":"{t}","timestamp":"2026-12-13T10:15:42Z"}}"#);
-            assert_eq!(normalize_eve_line(&l, EveInstance::Network, ts(), &NoContext), Err(NormalizeError::Field(f)));
+            assert_eq!(
+                normalize_eve_line(&l, EveInstance::Network, ts(), &NoContext),
+                Err(NormalizeError::Field(f))
+            );
         }
         let l = r#"{"event_type":"alert","timestamp":"2026-12-13T10:15:42Z","alert":{}}"#;
         assert_eq!(
@@ -444,21 +547,31 @@ mod tests {
             Err(NormalizeError::Field("alert.signature_id"))
         );
         let l = r#"{"event_type":"stats","timestamp":"2026-12-13T10:15:42Z"}"#;
-        assert_eq!(normalize_eve_line(l, EveInstance::Network, ts(), &NoContext), Ok(Normalized::Ignored("stats".into())));
+        assert_eq!(
+            normalize_eve_line(l, EveInstance::Network, ts(), &NoContext),
+            Ok(Normalized::Ignored("stats".into()))
+        );
     }
 
     #[test]
     fn drop_without_alert_and_vop_source_override() {
         let l = r#"{"timestamp":"2026-12-13T10:15:42Z","flow_id":9,"event_type":"drop","vop_source":"payload","src_ip":"10.0.0.1","src_port":1,"dest_ip":"10.0.0.2","dest_port":2,"proto":"TCP","vlan":[0],"drop":{"len":60,"reason":"stream memcap"}}"#;
         let n = normalize_eve_line(l, EveInstance::Network, ts(), &NoContext).expect("ok");
-        assert!(matches!(n, Normalized::Security(_)), "a non-signature drop is its own block");
+        assert!(
+            matches!(n, Normalized::Security(_)),
+            "a non-signature drop is its own block"
+        );
         let e = sec(n);
         assert_eq!(e.category, EventCategory::PayloadIds);
         assert_eq!(e.action, Action::Blocked);
         assert_eq!(e.outcome, InspectionOutcome::NotApplicable);
         assert_eq!(e.description, "packet dropped by IPS (stream memcap)");
         assert_eq!(e.vlan, None);
-        for reason in [r#""reason":"rules""#, r#""reason":"flow drop""#, r#""len":1"#] {
+        for reason in [
+            r#""reason":"rules""#,
+            r#""reason":"flow drop""#,
+            r#""len":1"#,
+        ] {
             let l = format!(
                 r#"{{"timestamp":"2026-12-13T10:15:42Z","flow_id":9,"event_type":"drop","src_ip":"10.0.0.1","dest_ip":"10.0.0.2","proto":"TCP","drop":{{{reason}}}}}"#
             );
@@ -475,7 +588,12 @@ mod tests {
     fn attribution_fills_payload_vlan_and_request() {
         struct Ctx(ClientId);
         impl EventContext for Ctx {
-            fn attribute(&self, addr: IpAddr, _v: Option<u16>, _t: UtcTimestamp) -> Option<Attribution> {
+            fn attribute(
+                &self,
+                addr: IpAddr,
+                _v: Option<u16>,
+                _t: UtcTimestamp,
+            ) -> Option<Attribution> {
                 (addr.to_string() == "192.168.20.15").then(|| Attribution {
                     client_id: Some(self.0),
                     treatment: Some(FlowTreatment::TransparentInterception),
@@ -506,19 +624,45 @@ mod tests {
         let server = ClientId::new();
         let client = ClientId::new();
         let ctx = StaticContext::default()
-            .with_client("192.168.1.5/32".parse().expect("n"), Attribution { client_id: Some(server), ..Attribution::default() })
-            .with_client("192.168.20.0/24".parse().expect("n"), Attribution { client_id: Some(client), ..Attribution::default() });
+            .with_client(
+                "192.168.1.5/32".parse().expect("n"),
+                Attribution {
+                    client_id: Some(server),
+                    ..Attribution::default()
+                },
+            )
+            .with_client(
+                "192.168.20.0/24".parse().expect("n"),
+                Attribution {
+                    client_id: Some(client),
+                    ..Attribution::default()
+                },
+            );
         // Response alert: the packet goes server -> client.
         let resp = r#"{"timestamp":"2026-12-13T10:15:42Z","flow_id":1,"event_type":"alert","src_ip":"192.168.1.5","src_port":80,"dest_ip":"192.168.20.15","dest_port":50000,"proto":"TCP","direction":"to_client","alert":{"signature_id":1}}"#;
-        assert_eq!(sec(normalize_eve_line(resp, EveInstance::Payload, ts(), &ctx).expect("ok")).client_id, Some(client));
+        assert_eq!(
+            sec(normalize_eve_line(resp, EveInstance::Payload, ts(), &ctx).expect("ok")).client_id,
+            Some(client)
+        );
         // Flow orientation from the embedded flow object wins.
         let flow_obj = r#"{"timestamp":"2026-12-13T10:15:42Z","flow_id":1,"event_type":"alert","src_ip":"192.168.1.5","dest_ip":"192.168.20.15","proto":"TCP","flow":{"src_ip":"192.168.20.15","dest_ip":"192.168.1.5"},"alert":{"signature_id":1}}"#;
-        assert_eq!(sec(normalize_eve_line(flow_obj, EveInstance::Network, ts(), &ctx).expect("ok")).client_id, Some(client));
+        assert_eq!(
+            sec(normalize_eve_line(flow_obj, EveInstance::Network, ts(), &ctx).expect("ok"))
+                .client_id,
+            Some(client)
+        );
         let flow_same = r#"{"timestamp":"2026-12-13T10:15:42Z","flow_id":1,"event_type":"alert","src_ip":"192.168.1.5","dest_ip":"192.168.20.15","proto":"TCP","flow":{"src_ip":"192.168.1.5"},"alert":{"signature_id":1}}"#;
-        assert_eq!(sec(normalize_eve_line(flow_same, EveInstance::Network, ts(), &ctx).expect("ok")).client_id, Some(server));
+        assert_eq!(
+            sec(normalize_eve_line(flow_same, EveInstance::Network, ts(), &ctx).expect("ok"))
+                .client_id,
+            Some(server)
+        );
         // Request alert: source is the client.
         let req = r#"{"timestamp":"2026-12-13T10:15:42Z","flow_id":1,"event_type":"alert","src_ip":"192.168.20.15","dest_ip":"192.168.1.5","proto":"TCP","direction":"to_server","alert":{"signature_id":1}}"#;
-        assert_eq!(sec(normalize_eve_line(req, EveInstance::Payload, ts(), &ctx).expect("ok")).client_id, Some(client));
+        assert_eq!(
+            sec(normalize_eve_line(req, EveInstance::Payload, ts(), &ctx).expect("ok")).client_id,
+            Some(client)
+        );
     }
 
     #[test]

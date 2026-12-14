@@ -66,7 +66,12 @@ pub fn generation_of_descr(descr: &str) -> Option<u32> {
 /// Lowercase hex SHA-256 without separators, if `s` is a SHA-256
 /// fingerprint (hex, case and `:` separators ignored).
 pub fn normalize_fingerprint(s: &str) -> Option<String> {
-    let hex: String = s.trim().chars().filter(|c| *c != ':').collect::<String>().to_ascii_lowercase();
+    let hex: String = s
+        .trim()
+        .chars()
+        .filter(|c| *c != ':')
+        .collect::<String>()
+        .to_ascii_lowercase();
     (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
 }
 
@@ -107,8 +112,13 @@ pub fn encode_stored_pem(pem: &str) -> String {
 /// Inverse of [`encode_stored_pem`] (whitespace ignored); `None` when the
 /// value is not base64 of UTF-8 text.
 pub fn decode_stored_pem(stored: &str) -> Option<String> {
-    let compact: String = stored.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let bytes = base64::engine::general_purpose::STANDARD.decode(compact.as_bytes()).ok()?;
+    let compact: String = stored
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .ok()?;
     String::from_utf8(bytes).ok()
 }
 
@@ -142,7 +152,11 @@ impl InspectionCaCert {
     pub fn new(generation: u32, cert_pem: impl Into<String>) -> Result<Self, GuestContractError> {
         let cert_pem = cert_pem.into();
         let der = Self::der_of(&cert_pem)?;
-        Ok(InspectionCaCert { generation, sha256: hex::encode(Sha256::digest(&der)), cert_pem })
+        Ok(InspectionCaCert {
+            generation,
+            sha256: hex::encode(Sha256::digest(&der)),
+            cert_pem,
+        })
     }
 
     fn der_of(cert_pem: &str) -> Result<Vec<u8>, GuestContractError> {
@@ -154,7 +168,9 @@ impl InspectionCaCert {
         }
         match pem_block(cert_pem) {
             Ok((label, der)) if label == "CERTIFICATE" => Ok(der),
-            Ok((label, _)) => Err(invalid(format!("expected a CERTIFICATE PEM block, got {label}"))),
+            Ok((label, _)) => Err(invalid(format!(
+                "expected a CERTIFICATE PEM block, got {label}"
+            ))),
             Err(e) => Err(invalid(format!("certificate: {e}"))),
         }
     }
@@ -167,9 +183,14 @@ impl InspectionCaCert {
     /// Checks the PEM and that `sha256` is the certificate's fingerprint.
     pub fn validate(&self) -> Result<(), GuestContractError> {
         let der = Self::der_of(&self.cert_pem)?;
-        let want = self.fingerprint().ok_or_else(|| invalid("sha256 is not a SHA-256 fingerprint"))?;
+        let want = self
+            .fingerprint()
+            .ok_or_else(|| invalid("sha256 is not a SHA-256 fingerprint"))?;
         if hex::encode(Sha256::digest(&der)) != want {
-            return Err(invalid(format!("generation {}: sha256 does not match the certificate", self.generation)));
+            return Err(invalid(format!(
+                "generation {}: sha256 does not match the certificate",
+                self.generation
+            )));
         }
         Ok(())
     }
@@ -227,14 +248,20 @@ pub struct InspectionTrustUpdate {
 impl InspectionTrustUpdate {
     /// An update withdrawing every vOPNsense CA and key.
     pub fn remove_all(reloads: Vec<ConfigctlAction>) -> Self {
-        InspectionTrustUpdate { trusted: Vec::new(), signing: None, reloads }
+        InspectionTrustUpdate {
+            trusted: Vec::new(),
+            signing: None,
+            reloads,
+        }
     }
 
     /// Validates every entry, uniqueness, the signing generation and the
     /// reload actions.
     pub fn validate(&self) -> Result<(), GuestContractError> {
         if self.trusted.len() > INSPECTION_CA_MAX {
-            return Err(invalid(format!("more than {INSPECTION_CA_MAX} CA generations")));
+            return Err(invalid(format!(
+                "more than {INSPECTION_CA_MAX} CA generations"
+            )));
         }
         let mut generations = BTreeSet::new();
         let mut fingerprints = BTreeSet::new();
@@ -244,13 +271,19 @@ impl InspectionTrustUpdate {
                 return Err(invalid(format!("generation {} listed twice", c.generation)));
             }
             if !fingerprints.insert(c.fingerprint()) {
-                return Err(invalid(format!("generation {} repeats another certificate", c.generation)));
+                return Err(invalid(format!(
+                    "generation {} repeats another certificate",
+                    c.generation
+                )));
             }
         }
         if let Some(k) = &self.signing {
             k.validate()?;
             if !generations.contains(&k.generation) {
-                return Err(invalid(format!("signing generation {} is not distributed", k.generation)));
+                return Err(invalid(format!(
+                    "signing generation {} is not distributed",
+                    k.generation
+                )));
             }
         }
         for r in &self.reloads {
@@ -261,7 +294,9 @@ impl InspectionTrustUpdate {
 
     /// `refid` of the signing generation.
     pub fn signing_refid(&self) -> Option<String> {
-        self.signing.as_ref().map(|k| inspection_ca_refid(k.generation))
+        self.signing
+            .as_ref()
+            .map(|k| inspection_ca_refid(k.generation))
     }
 }
 
@@ -295,19 +330,31 @@ impl InspectionTrustStatus {
 
     /// `refid` of the entry holding a key (the signing CA).
     pub fn signing_refid(&self) -> Option<&str> {
-        self.entries.iter().find(|e| e.has_key).map(|e| e.refid.as_str())
+        self.entries
+            .iter()
+            .find(|e| e.has_key)
+            .map(|e| e.refid.as_str())
     }
 
     /// True when the guest holds exactly the certificates and key of
     /// `update`.
     pub fn matches(&self, update: &InspectionTrustUpdate) -> bool {
-        let have: BTreeSet<(u32, String, bool)> =
-            self.entries.iter().map(|e| (e.generation, e.sha256.clone(), e.has_key)).collect();
+        let have: BTreeSet<(u32, String, bool)> = self
+            .entries
+            .iter()
+            .map(|e| (e.generation, e.sha256.clone(), e.has_key))
+            .collect();
         let signing = update.signing.as_ref().map(|k| k.generation);
         let want: BTreeSet<(u32, String, bool)> = update
             .trusted
             .iter()
-            .map(|c| (c.generation, c.fingerprint().unwrap_or_default(), Some(c.generation) == signing))
+            .map(|c| {
+                (
+                    c.generation,
+                    c.fingerprint().unwrap_or_default(),
+                    Some(c.generation) == signing,
+                )
+            })
             .collect();
         have.len() == self.entries.len() && have == want
     }
@@ -350,13 +397,20 @@ mod tests {
     }
 
     fn key(g: u32) -> InspectionCaKey {
-        InspectionCaKey { generation: g, key_pem: pem("PRIVATE KEY", b"secret-key-bytes") }
+        InspectionCaKey {
+            generation: g,
+            key_pem: pem("PRIVATE KEY", b"secret-key-bytes"),
+        }
     }
 
     #[test]
     fn names_and_fingerprints() {
         assert_eq!(inspection_ca_refid(3), "vopica3");
-        assert!(inspection_ca_refid(42).bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert!(
+            inspection_ca_refid(42)
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric())
+        );
         assert_eq!(inspection_ca_descr(3), "vop:inspection-ca:gen3");
         assert_eq!(generation_of_descr("vop:inspection-ca:gen3"), Some(3));
         assert_eq!(generation_of_descr("vop:inspection-ca:x"), None);
@@ -371,17 +425,29 @@ mod tests {
     fn stored_pem_codec() {
         let p = pem("CERTIFICATE", b"cert-1");
         let stored = encode_stored_pem(&p);
-        assert_eq!(decode_stored_pem(&format!(" {stored}\n")).as_deref(), Some(p.as_str()));
+        assert_eq!(
+            decode_stored_pem(&format!(" {stored}\n")).as_deref(),
+            Some(p.as_str())
+        );
         assert_eq!(stored_cert_fingerprint(&stored), cert(1).fingerprint());
-        assert_eq!(stored_cert_fingerprint(&encode_stored_pem(&pem("PRIVATE KEY", b"k"))), None);
+        assert_eq!(
+            stored_cert_fingerprint(&encode_stored_pem(&pem("PRIVATE KEY", b"k"))),
+            None
+        );
         assert_eq!(decode_stored_pem("!!"), None);
-        assert_eq!(decode_stored_pem(&base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe])), None);
+        assert_eq!(
+            decode_stored_pem(&base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe])),
+            None
+        );
     }
 
     #[test]
     fn pem_parsing() {
         let (label, der) = pem_block(&pem("CERTIFICATE", b"abc")).expect("pem");
-        assert_eq!((label.as_str(), der.as_slice()), ("CERTIFICATE", &b"abc"[..]));
+        assert_eq!(
+            (label.as_str(), der.as_slice()),
+            ("CERTIFICATE", &b"abc"[..])
+        );
         assert!(pem_block("nothing").is_err());
         assert!(pem_block("-----BEGIN X-----\nYWJj\n-----END Y-----").is_err());
         assert!(pem_block("-----BEGIN X-----\n!!\n-----END X-----").is_err());
@@ -395,16 +461,30 @@ mod tests {
     fn certificate_validation() {
         let c = cert(1);
         c.validate().expect("valid");
-        assert_eq!(c.fingerprint().expect("fp"), hex::encode(Sha256::digest(b"cert-1")));
-        let upper = InspectionCaCert { sha256: c.sha256.to_ascii_uppercase(), ..c.clone() };
+        assert_eq!(
+            c.fingerprint().expect("fp"),
+            hex::encode(Sha256::digest(b"cert-1"))
+        );
+        let upper = InspectionCaCert {
+            sha256: c.sha256.to_ascii_uppercase(),
+            ..c.clone()
+        };
         upper.validate().expect("case-insensitive");
-        let wrong = InspectionCaCert { sha256: "00".repeat(32), ..c.clone() };
+        let wrong = InspectionCaCert {
+            sha256: "00".repeat(32),
+            ..c.clone()
+        };
         assert!(wrong.validate().is_err());
-        let bad_fp = InspectionCaCert { sha256: "x".into(), ..c.clone() };
+        let bad_fp = InspectionCaCert {
+            sha256: "x".into(),
+            ..c.clone()
+        };
         assert!(bad_fp.validate().is_err());
         assert!(InspectionCaCert::new(1, pem("PUBLIC KEY", b"k")).is_err());
         assert!(InspectionCaCert::new(1, "garbage").is_err());
-        assert!(InspectionCaCert::new(1, pem("CERTIFICATE", b"a") + &pem("PRIVATE KEY", b"k")).is_err());
+        assert!(
+            InspectionCaCert::new(1, pem("CERTIFICATE", b"a") + &pem("PRIVATE KEY", b"k")).is_err()
+        );
         assert!(InspectionCaCert::new(1, "a".repeat(CA_PEM_MAX_LEN + 1)).is_err());
     }
 
@@ -412,15 +492,41 @@ mod tests {
     fn key_validation_and_redaction() {
         key(1).validate().expect("pkcs8");
         for l in KEY_PEM_LABELS {
-            InspectionCaKey { generation: 1, key_pem: pem(l, b"k") }.validate().expect(l);
+            InspectionCaKey {
+                generation: 1,
+                key_pem: pem(l, b"k"),
+            }
+            .validate()
+            .expect(l);
         }
-        let enc = InspectionCaKey { generation: 1, key_pem: pem("ENCRYPTED PRIVATE KEY", b"k") };
+        let enc = InspectionCaKey {
+            generation: 1,
+            key_pem: pem("ENCRYPTED PRIVATE KEY", b"k"),
+        };
         assert!(enc.validate().is_err());
-        assert!(InspectionCaKey { generation: 1, key_pem: "x".into() }.validate().is_err());
-        assert!(InspectionCaKey { generation: 1, key_pem: "x".repeat(CA_PEM_MAX_LEN + 1) }.validate().is_err());
+        assert!(
+            InspectionCaKey {
+                generation: 1,
+                key_pem: "x".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            InspectionCaKey {
+                generation: 1,
+                key_pem: "x".repeat(CA_PEM_MAX_LEN + 1)
+            }
+            .validate()
+            .is_err()
+        );
         let dbg = format!("{:?}", key(1));
         assert!(dbg.contains("redacted") && !dbg.contains("BEGIN"), "{dbg}");
-        let upd = InspectionTrustUpdate { trusted: vec![cert(1)], signing: Some(key(1)), reloads: vec![] };
+        let upd = InspectionTrustUpdate {
+            trusted: vec![cert(1)],
+            signing: Some(key(1)),
+            reloads: vec![],
+        };
         assert!(!format!("{upd:?}").contains("BEGIN PRIVATE"));
     }
 
@@ -442,17 +548,35 @@ mod tests {
         no_reloads.validate().expect("removal is valid");
         assert_eq!(no_reloads.signing_refid(), None);
 
-        let dup = InspectionTrustUpdate { trusted: vec![cert(1), cert(1)], signing: None, reloads: vec![] };
+        let dup = InspectionTrustUpdate {
+            trusted: vec![cert(1), cert(1)],
+            signing: None,
+            reloads: vec![],
+        };
         assert!(dup.validate().is_err());
         let same_cert = InspectionTrustUpdate {
-            trusted: vec![cert(1), InspectionCaCert { generation: 2, ..cert(1) }],
+            trusted: vec![
+                cert(1),
+                InspectionCaCert {
+                    generation: 2,
+                    ..cert(1)
+                },
+            ],
             signing: None,
             reloads: vec![],
         };
         assert!(same_cert.validate().is_err());
-        let foreign = InspectionTrustUpdate { trusted: vec![cert(1)], signing: Some(key(2)), reloads: vec![] };
+        let foreign = InspectionTrustUpdate {
+            trusted: vec![cert(1)],
+            signing: Some(key(2)),
+            reloads: vec![],
+        };
         assert!(foreign.validate().is_err());
-        let many = InspectionTrustUpdate { trusted: (1..=5).map(cert).collect(), signing: None, reloads: vec![] };
+        let many = InspectionTrustUpdate {
+            trusted: (1..=5).map(cert).collect(),
+            signing: None,
+            reloads: vec![],
+        };
         assert!(many.validate().is_err());
         let bad_reload = InspectionTrustUpdate {
             trusted: vec![],
@@ -462,7 +586,10 @@ mod tests {
         assert!(bad_reload.validate().is_err());
         let bad_key = InspectionTrustUpdate {
             trusted: vec![cert(1)],
-            signing: Some(InspectionCaKey { generation: 1, key_pem: "x".into() }),
+            signing: Some(InspectionCaKey {
+                generation: 1,
+                key_pem: "x".into(),
+            }),
             reloads: vec![],
         };
         assert!(bad_key.validate().is_err());
@@ -470,31 +597,49 @@ mod tests {
 
     #[test]
     fn status_matching() {
-        let upd = InspectionTrustUpdate { trusted: vec![cert(1), cert(2)], signing: Some(key(2)), reloads: vec![] };
+        let upd = InspectionTrustUpdate {
+            trusted: vec![cert(1), cert(2)],
+            signing: Some(key(2)),
+            reloads: vec![],
+        };
         let entry = |g: u32, has_key: bool| InspectionCaEntry {
             generation: g,
             refid: inspection_ca_refid(g),
             sha256: cert(g).fingerprint().expect("fp"),
             has_key,
         };
-        let st = InspectionTrustStatus { entries: vec![entry(1, false), entry(2, true)] };
+        let st = InspectionTrustStatus {
+            entries: vec![entry(1, false), entry(2, true)],
+        };
         assert!(st.matches(&upd));
         assert!(!st.key_absent());
         assert_eq!(st.signing_refid(), Some("vopica2"));
-        let st2 = InspectionTrustStatus { entries: vec![entry(1, false), entry(2, false)] };
+        let st2 = InspectionTrustStatus {
+            entries: vec![entry(1, false), entry(2, false)],
+        };
         assert!(!st2.matches(&upd));
         assert!(st2.key_absent());
         assert_eq!(st2.signing_refid(), None);
-        let dup = InspectionTrustStatus { entries: vec![entry(1, false), entry(1, false), entry(2, true)] };
+        let dup = InspectionTrustStatus {
+            entries: vec![entry(1, false), entry(1, false), entry(2, true)],
+        };
         assert!(!dup.matches(&upd));
-        assert!(InspectionTrustStatus::default().matches(&InspectionTrustUpdate::remove_all(vec![])));
+        assert!(
+            InspectionTrustStatus::default().matches(&InspectionTrustUpdate::remove_all(vec![]))
+        );
         let res = InspectionTrustResult {
             status: st,
-            apply: ConfigApplyResult { applied: true, backup: "/conf/backup/x.xml".into(), reloads: vec![], rolled_back: false },
+            apply: ConfigApplyResult {
+                applied: true,
+                backup: "/conf/backup/x.xml".into(),
+                reloads: vec![],
+                rolled_back: false,
+            },
             backups_scrubbed: 0,
             key_files_removed: vec![],
         };
-        let back: InspectionTrustResult = serde_json::from_str(&serde_json::to_string(&res).expect("s")).expect("d");
+        let back: InspectionTrustResult =
+            serde_json::from_str(&serde_json::to_string(&res).expect("s")).expect("d");
         assert_eq!(back, res);
     }
 }
