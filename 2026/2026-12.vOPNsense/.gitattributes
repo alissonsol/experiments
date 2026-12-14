@@ -6,3 +6,4 @@
 *.md text eol=lf
 # The normative spec is an exact archived input; do not normalize its bytes.
 /docs/vOPNsense.spec.md -text
+services/telemetry/src/testdata/export/*.csv -text
