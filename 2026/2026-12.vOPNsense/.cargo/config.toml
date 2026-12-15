@@ -3,8 +3,15 @@
 # (DEV-005); this file only makes the equivalent Cargo commands work, including
 # FreeBSD cross-compilation of the guest binaries:
 #
-#   export VOP_FREEBSD_SYSROOT=${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense/freebsd-15.2-RELEASE-amd64/sysroot
+#   export VOP_FREEBSD_SYSROOT=${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense/freebsd-<FREEBSD_RELEASE>-amd64/sysroot
 #   cargo build --locked --release --target x86_64-unknown-freebsd -p vop-guestd -p vop-icapd
+#
+# <FREEBSD_RELEASE> is the pin in bazel/dependencies/versions.bzl (the guest's
+# release); build.sh extracts and verifies that sysroot. Cargo does not track
+# VOP_FREEBSD_SYSROOT: after changing it, remove target/x86_64-unknown-freebsd
+# (build.sh and scripts/dev/live-vm/run.sh do this automatically through a
+# sysroot stamp, bazel/toolchains/freebsd-guest-lib.sh, and check the FreeBSD
+# ABI note of the binaries).
 #
 # The wrapper drives clang --target=x86_64-unknown-freebsd15 --sysroot=$VOP_FREEBSD_SYSROOT
 # with lld, both as the Rust linker and as the C compiler used by cc-rs

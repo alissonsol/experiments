@@ -36,7 +36,10 @@ pidfile="/var/run/${name}.pid"
 vop_guestd_child_pidfile="/var/run/${name}.child.pid"
 procname="/usr/sbin/daemon"
 command="/usr/sbin/daemon"
-command_args="-r -R 5 -S -T vop-guestd -P ${pidfile} -p ${vop_guestd_child_pidfile} ${vop_guestd_bin} --config ${vop_guestd_config} serve ${vop_guestd_args}"
+# -f: daemon(8) must not keep the caller's stdout/stderr open. vop-guestd
+# starts these services and reads the output of service(8) to EOF; an
+# inherited pipe held that call until its timeout (live OPNsense 26.7).
+command_args="-f -r -R 5 -S -T vop-guestd -P ${pidfile} -p ${vop_guestd_child_pidfile} ${vop_guestd_bin} --config ${vop_guestd_config} serve ${vop_guestd_args}"
 required_files="${vop_guestd_config}"
 start_precmd="vop_guestd_precmd"
 
@@ -57,8 +60,10 @@ start_precmd="vop_guestd_precmd"
 # /var/run/vopnsense with exclusive temporary files and rename).
 vop_ensure_icapd_group()
 {
+	# Fixed ID below 2000: OPNsense's account sync deletes groups from
+	# 2000 up that config.xml does not list (pw would pick 2000).
 	if ! pw groupshow vopicap >/dev/null 2>&1; then
-		pw groupadd vopicap || err 1 "cannot create group vopicap"
+		pw groupadd vopicap -g 1990 || err 1 "cannot create group vopicap"
 	fi
 }
 
@@ -77,17 +82,24 @@ vop_add_member()
 # vop_ensure_icapd_user <user> <squid group> <clamd socket group> <c-icap user>
 vop_ensure_icapd_user()
 {
-	_user="$1"
+	# Not "_user": the precmd runs inside rc.subr's run_rc_command, whose
+	# _user (${name}_user) would then make it start daemon(8) through
+	# su as this account (pidfile in /var/run: permission denied).
+	_vop_acct="$1"
 	vop_ensure_icapd_group
-	if ! id "${_user}" >/dev/null 2>&1; then
-		pw useradd "${_user}" -g vopicap -d /nonexistent -s /usr/sbin/nologin \
-		    -c "vOPNsense ICAP service" || err 1 "cannot create user ${_user}"
+	if ! id "${_vop_acct}" >/dev/null 2>&1; then
+		pw useradd "${_vop_acct}" -u 1990 -g vopicap -d /nonexistent -s /usr/sbin/nologin \
+		    -c "vOPNsense ICAP service" || err 1 "cannot create user ${_vop_acct}"
 	fi
-	vop_add_member vopicap "${_user}" || err 1 "cannot add ${_user} to group vopicap"
-	vop_add_member "$2" "${_user}" || err 1 "group $2 does not exist (install os-squid first)"
+	# A primary group lost to that sync (recreated above): repoint it.
+	if [ "$(id -g "${_vop_acct}")" != "$(pw groupshow vopicap | cut -d: -f3)" ]; then
+		pw usermod "${_vop_acct}" -g vopicap || err 1 "cannot set the primary group of ${_vop_acct}"
+	fi
+	vop_add_member vopicap "${_vop_acct}" || err 1 "cannot add ${_vop_acct} to group vopicap"
+	vop_add_member "$2" "${_vop_acct}" || err 1 "group $2 does not exist (install os-squid first)"
 	# clamd's LocalSocketGroup: icapd scans through clamd.sock, c-icap's
 	# virus_scan module too. Missing before os-clamav / os-c-icap.
-	vop_add_member "$3" "${_user}" || warn "group $3 does not exist: clamd socket not reachable"
+	vop_add_member "$3" "${_vop_acct}" || warn "group $3 does not exist: clamd socket not reachable"
 	vop_add_member "$3" "$4" || warn "user $4 or group $3 does not exist (os-c-icap / os-clamav)"
 }
 

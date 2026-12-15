@@ -222,6 +222,9 @@ pub enum Payload {
     Json(&'static str),
     /// Query string described by the named schema (form style, exploded).
     Query(&'static str),
+    /// JSON body of the first schema plus optional query parameters
+    /// described by the second (form style, exploded).
+    JsonWithQuery(&'static str, &'static str),
     /// Binary download of the given media type.
     Binary(&'static str),
     /// Server-sent events (`text/event-stream`) carrying `DomainEvent`s.
@@ -906,7 +909,7 @@ pub const ENDPOINTS: &[Endpoint] = &[
         paths::UPDATES,
         false,
         Payload::None,
-        Payload::Json("UpdatesReport"),
+        Payload::Json("UpdatesView"),
     ),
     ep(
         Post,
@@ -919,7 +922,7 @@ pub const ENDPOINTS: &[Endpoint] = &[
         Post,
         paths::UPDATES_APPLY,
         true,
-        Payload::Json("ApplyUpdates"),
+        Payload::JsonWithQuery("ApplyUpdates", "ApplyUpdatesQuery"),
         Payload::None,
     ),
     ep(
@@ -954,7 +957,7 @@ pub const ENDPOINTS: &[Endpoint] = &[
         Post,
         paths::BACKUP_RESTORE,
         true,
-        Payload::Json("RestoreBackup"),
+        Payload::JsonWithQuery("RestoreBackup", "RestoreBackupQuery"),
         Payload::None,
     ),
     ep(
@@ -2227,10 +2230,13 @@ pub struct IdsRuleReview {
     pub decisions: Vec<IdsRuleDecision>,
 }
 
-/// `PUT /ids/mode` body. A mode switch whose plan is disruptive needs
-/// the typed confirmation [`crate::confirm::APPLY`]; without it the
-/// controller keeps the draft and answers `409` so the operator goes
-/// through the normal approve/apply path.
+/// `PUT /ids/mode` body. A mode switch whose plan is disruptive is
+/// refused with `409` carrying
+/// [`crate::errors::ConfirmationRequired`] (the plan's steps, impact and
+/// hash); nothing is changed and no draft is left behind. Resending with
+/// the typed confirmation [`crate::confirm::APPLY`] and that `plan_hash`
+/// approves exactly that plan; if the plan changed meanwhile, the request
+/// is refused again with the new plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct SetIdsMode {
@@ -2241,6 +2247,12 @@ pub struct SetIdsMode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub confirmation: Option<String>,
+    /// Hash of the disruptive plan being confirmed, as returned in
+    /// [`crate::errors::ConfirmationRequired::plan_hash`] (required with
+    /// `confirmation` for a disruptive switch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub plan_hash: Option<String>,
 }
 
 /// `GET /exceptions` response.
@@ -2669,6 +2681,47 @@ pub struct UpdatesReport {
     pub items: Vec<UpdateItem>,
 }
 
+/// `GET /updates` response: the persisted [`UpdatesReport`] plus the
+/// items that update the virtualization stack (design 22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct UpdatesView {
+    /// Last check.
+    #[schema(value_type = Option<i64>)]
+    pub checked_at: Option<UtcTimestamp>,
+    /// Items.
+    pub items: Vec<UpdateItem>,
+    /// Item IDs (a subset of `items`) that update the virtualization
+    /// stack (QEMU, libvirt, OVMF); they take effect after the next VM
+    /// restart.
+    #[serde(default)]
+    pub virtualization: Vec<String>,
+}
+
+impl UpdatesView {
+    /// The view of `report` with the given virtualization item IDs.
+    pub fn new(report: UpdatesReport, virtualization: Vec<String>) -> Self {
+        Self {
+            checked_at: report.checked_at,
+            items: report.items,
+            virtualization,
+        }
+    }
+}
+
+/// `POST /updates/apply` query.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema,
+)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct ApplyUpdatesQuery {
+    /// Proceed with a guest firmware update when the guest `config.xml`
+    /// cannot be exported, relying on the system-disk snapshot alone
+    /// (default `false`: such an update stops before changing anything).
+    #[serde(default)]
+    pub snapshot_only: bool,
+}
+
 /// `POST /updates/apply` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
@@ -2720,8 +2773,28 @@ pub struct BackupInfo {
     pub revision: Option<RevisionId>,
     /// Contains secrets (encrypted).
     pub encrypted: bool,
-    /// Reason (manual, pre-update, scheduled).
+    /// Reason (manual, pre-update, pre-restore, scheduled).
     pub reason: String,
+    /// Operator note recorded in the backup.
+    pub note: Option<String>,
+    /// The backup file on the controller host.
+    pub path: String,
+    /// SHA-256 fingerprint (lower-case hex) of the inspection CA
+    /// certificate the backup holds, if any.
+    pub ca_fingerprint: Option<String>,
+    /// The backup holds the inspection CA key (only passphrase-protected
+    /// backups do).
+    pub includes_ca_key: bool,
+    /// The backup holds a CA with its key that differs from the active
+    /// inspection CA: restoring it without `keep_ca` changes the CA
+    /// identity and needs [`crate::confirm::RESTORE_CA_CHANGE`] (CERT-005).
+    pub ca_change: bool,
+    /// Why restoring this backup together with its CA (`ca_change`) is
+    /// refused on this installation (the CA is marked compromised, or
+    /// installing a CA identity is not supported); `None` when it is
+    /// allowed or there is no CA change. A restore keeping the active CA
+    /// remains possible.
+    pub ca_restore_blocked: Option<String>,
 }
 
 /// `GET /backups` response.
@@ -2743,6 +2816,19 @@ pub struct CreateBackup {
     pub passphrase: Option<SecretInput<String>>,
     /// Note.
     pub note: Option<String>,
+}
+
+/// `POST /backups/{id}/restore` query.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema,
+)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct RestoreBackupQuery {
+    /// Restore while keeping the active inspection CA, even if the backup
+    /// holds another CA with its key (no CA identity change; the typed
+    /// confirmation is [`crate::confirm::RESTORE`]).
+    #[serde(default)]
+    pub keep_ca: bool,
 }
 
 /// `POST /backups/{id}/restore` body.
@@ -3317,6 +3403,47 @@ mod tests {
         json_round_trip(&ProxyTransactionQuery::default());
         json_round_trip(&q);
         json_round_trip(&c);
+    }
+
+    #[test]
+    fn maintenance_query_extensions_default_to_off() {
+        let r: RestoreBackupQuery = serde_json::from_str("{}").expect("d");
+        assert!(!r.keep_ca);
+        let r: RestoreBackupQuery = serde_json::from_str(r#"{"keep_ca":true}"#).expect("d");
+        assert!(r.keep_ca);
+        let a: ApplyUpdatesQuery = serde_json::from_str("{}").expect("d");
+        assert_eq!(a, ApplyUpdatesQuery::default());
+        json_round_trip(&ApplyUpdatesQuery {
+            snapshot_only: true,
+        });
+        json_round_trip(&r);
+        let e = find_endpoint(HttpMethod::Post, "/backups/b1/restore").expect("ep");
+        assert_eq!(
+            e.request,
+            Payload::JsonWithQuery("RestoreBackup", "RestoreBackupQuery")
+        );
+        let e = find_endpoint(HttpMethod::Post, paths::UPDATES_APPLY).expect("ep");
+        assert_eq!(
+            e.request,
+            Payload::JsonWithQuery("ApplyUpdates", "ApplyUpdatesQuery")
+        );
+    }
+
+    #[test]
+    fn updates_view_carries_the_report_and_virtualization_items() {
+        let report = UpdatesReport {
+            checked_at: Some(UtcTimestamp(5)),
+            items: Vec::new(),
+        };
+        let v = UpdatesView::new(report.clone(), vec!["ubuntu:qemu-system-x86".into()]);
+        assert_eq!(v.checked_at, report.checked_at);
+        json_round_trip(&v);
+        // An older report without the field still parses.
+        let old: UpdatesView =
+            serde_json::from_str(r#"{"checked_at":null,"items":[]}"#).expect("d");
+        assert!(old.virtualization.is_empty());
+        let e = find_endpoint(HttpMethod::Get, paths::UPDATES).expect("ep");
+        assert_eq!(e.response, Payload::Json("UpdatesView"));
     }
 
     #[test]

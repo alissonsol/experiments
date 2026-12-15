@@ -60,12 +60,20 @@ printf '%s\n' '{{ root_hash }}' | pw usermod root -H 0
 # user c_icap of os-clamav / os-c-icap) only exist after the plugins are
 # installed (design 11.2 step 5); the vop_icapd rc.d precmd repeats the
 # membership steps on every start, so both orders converge.
+#
+# Fixed IDs below 2000: OPNsense owns the IDs from 2000 up (its "admins"
+# group is 1999, so pw would pick 2000) and its account sync deletes
+# groups there that config.xml does not list (live 26.7 finding: vopicap
+# vanished after the plugin installation).
 step accounts
 if ! pw groupshow vopicap > /dev/null 2>&1; then
-    pw groupadd vopicap
+    pw groupadd vopicap -g 1990
 fi
 if ! id vopicap > /dev/null 2>&1; then
-    pw useradd vopicap -g vopicap -d /nonexistent -s /usr/sbin/nologin -c 'vOPNsense ICAP service'
+    pw useradd vopicap -u 1990 -g vopicap -d /nonexistent -s /usr/sbin/nologin -c 'vOPNsense ICAP service'
+fi
+if [ "$(id -g vopicap)" != "$(pw groupshow vopicap | cut -d: -f3)" ]; then
+    pw usermod vopicap -g vopicap
 fi
 # add_member <group> <user>: idempotent; skipped while either is missing.
 add_member() {
@@ -156,6 +164,11 @@ step enable
 install -d -m 0755 /etc/rc.conf.d
 printf '%s\n' 'vop_guestd_enable="YES"' > /etc/rc.conf.d/vop_guestd
 chmod 0644 /etc/rc.conf.d/vop_guestd
+# vop-icapd is enabled now but starts only once vop-guestd has written
+# its icapd.toml (rc.d required_files); guest-files restarts it only when
+# it is enabled, and Squid's RESPMOD chain (bypass=off) needs it.
+printf '%s\n' 'vop_icapd_enable="YES"' > /etc/rc.conf.d/vop_icapd
+chmod 0644 /etc/rc.conf.d/vop_icapd
 
 # Web GUI certificate fingerprint, returned over the console for pinning.
 step webgui

@@ -546,6 +546,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RestoreBackupQuery"
+            },
+            "style": "form",
+            "explode": true
           }
         ],
         "requestBody": {
@@ -3327,7 +3337,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UpdatesReport"
+                  "$ref": "#/components/schemas/UpdatesView"
                 }
               }
             }
@@ -3351,6 +3361,18 @@
           "updates"
         ],
         "operationId": "post_updates_apply",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ApplyUpdatesQuery"
+            },
+            "style": "form",
+            "explode": true
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -3852,6 +3874,16 @@
           }
         }
       },
+      "ApplyUpdatesQuery": {
+        "type": "object",
+        "description": "`POST /updates/apply` query.",
+        "properties": {
+          "snapshot_only": {
+            "type": "boolean",
+            "description": "Proceed with a guest firmware update when the guest `config.xml`\ncannot be exported, relying on the system-disk snapshot alone\n(default `false`: such an update stops before changing anything)."
+          }
+        }
+      },
       "ApprovalDecisionRequest": {
         "type": "object",
         "description": "`POST /approvals/{id}/{approve|deny}` body.",
@@ -4115,9 +4147,30 @@
           "created_at",
           "size",
           "encrypted",
-          "reason"
+          "reason",
+          "path",
+          "includes_ca_key",
+          "ca_change"
         ],
         "properties": {
+          "ca_change": {
+            "type": "boolean",
+            "description": "The backup holds a CA with its key that differs from the active\ninspection CA: restoring it without `keep_ca` changes the CA\nidentity and needs [`crate::confirm::RESTORE_CA_CHANGE`] (CERT-005)."
+          },
+          "ca_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA-256 fingerprint (lower-case hex) of the inspection CA\ncertificate the backup holds, if any."
+          },
+          "ca_restore_blocked": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why restoring this backup together with its CA (`ca_change`) is\nrefused on this installation (the CA is marked compromised, or\ninstalling a CA identity is not supported); `None` when it is\nallowed or there is no CA change. A restore keeping the active CA\nremains possible."
+          },
           "created_at": {
             "type": "integer",
             "format": "int64",
@@ -4131,9 +4184,24 @@
             "type": "string",
             "description": "ID."
           },
+          "includes_ca_key": {
+            "type": "boolean",
+            "description": "The backup holds the inspection CA key (only passphrase-protected\nbackups do)."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operator note recorded in the backup."
+          },
+          "path": {
+            "type": "string",
+            "description": "The backup file on the controller host."
+          },
           "reason": {
             "type": "string",
-            "description": "Reason (manual, pre-update, scheduled)."
+            "description": "Reason (manual, pre-update, pre-restore, scheduled)."
           },
           "revision": {
             "type": [
@@ -4464,6 +4532,32 @@
             "format": "int64",
             "description": "Applied revision, if any.",
             "minimum": 0
+          }
+        }
+      },
+      "ConfirmationRequired": {
+        "type": "object",
+        "description": "Structured detail of a `409 Conflict` refusing a change whose plan\ninterrupts forwarding until the operator confirms it (CFG-001: the\nexpected operational impact is shown before applying). The client lists\n[`Self::steps`] and resends the request with the typed [`Self::phrase`]\nand [`Self::plan_hash`]; the server approves only a plan with that hash\nand otherwise refuses again with the new plan.",
+        "required": [
+          "phrase",
+          "plan_hash",
+          "steps"
+        ],
+        "properties": {
+          "phrase": {
+            "type": "string",
+            "description": "Typed confirmation phrase (e.g. [`crate::confirm::APPLY`])."
+          },
+          "plan_hash": {
+            "type": "string",
+            "description": "Hash of the refused plan (base revision, diff and steps; it does not\ndepend on a draft id) to send back with the confirmation."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanStep"
+            },
+            "description": "Every step of the refused plan with its impact and expected\ninterruption."
           }
         }
       },
@@ -4901,6 +4995,17 @@
           "code": {
             "$ref": "#/components/schemas/ApiErrorCode",
             "description": "Code."
+          },
+          "confirmation_required": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConfirmationRequired",
+                "description": "The refused change needs a typed confirmation of the plan shown\n(`conflict`); absent on every other error."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "conflict": {
             "oneOf": [
@@ -6326,6 +6431,16 @@
           }
         }
       },
+      "RestoreBackupQuery": {
+        "type": "object",
+        "description": "`POST /backups/{id}/restore` query.",
+        "properties": {
+          "keep_ca": {
+            "type": "boolean",
+            "description": "Restore while keeping the active inspection CA, even if the backup\nholds another CA with its key (no CA identity change; the typed\nconfirmation is [`crate::confirm::RESTORE`])."
+          }
+        }
+      },
       "RevisionList": {
         "type": "object",
         "description": "`GET /config/revisions` response.",
@@ -6683,7 +6798,7 @@
       },
       "SetIdsMode": {
         "type": "object",
-        "description": "`PUT /ids/mode` body. A mode switch whose plan is disruptive needs\nthe typed confirmation [`crate::confirm::APPLY`]; without it the\ncontroller keeps the draft and answers `409` so the operator goes\nthrough the normal approve/apply path.",
+        "description": "`PUT /ids/mode` body. A mode switch whose plan is disruptive is\nrefused with `409` carrying\n[`crate::errors::ConfirmationRequired`] (the plan's steps, impact and\nhash); nothing is changed and no draft is left behind. Resending with\nthe typed confirmation [`crate::confirm::APPLY`] and that `plan_hash`\napproves exactly that plan; if the plan changed meanwhile, the request\nis refused again with the new plan.",
         "required": [
           "mode"
         ],
@@ -6698,6 +6813,13 @@
           "mode": {
             "type": "string",
             "description": "Mode."
+          },
+          "plan_hash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Hash of the disruptive plan being confirmed, as returned in\n[`crate::errors::ConfirmationRequired::plan_hash`] (required with\n`confirmation` for a disruptive switch)."
           }
         }
       },
@@ -6949,6 +7071,37 @@
               "$ref": "#/components/schemas/UpdateItem"
             },
             "description": "Items."
+          }
+        }
+      },
+      "UpdatesView": {
+        "type": "object",
+        "description": "`GET /updates` response: the persisted [`UpdatesReport`] plus the\nitems that update the virtualization stack (design 22).",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last check."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpdateItem"
+            },
+            "description": "Items."
+          },
+          "virtualization": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Item IDs (a subset of `items`) that update the virtualization\nstack (QEMU, libvirt, OVMF); they take effect after the next VM\nrestart."
           }
         }
       },

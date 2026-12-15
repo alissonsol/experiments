@@ -32,8 +32,8 @@ async fn create_refuses_a_second_backup_in_the_same_second() {
     assert!(err.contains("already taken"), "{err}");
     let listed = list_backups(ctx);
     assert_eq!(listed.backups.len(), 1);
-    assert_eq!(listed.backups[0].info.reason, "manual");
-    assert!(listed.backups[0].info.revision.is_none());
+    assert_eq!(listed.backups[0].reason, "manual");
+    assert!(listed.backups[0].revision.is_none());
     let v = component_versions(ctx);
     assert_eq!(
         v.get("vopnsense").map(String::as_str),
@@ -58,7 +58,7 @@ async fn listing_skips_foreign_and_damaged_files() {
     std::fs::write(dir.join(&damaged), b"not a zip").expect("write");
     let listed = list_backups(ctx);
     assert_eq!(listed.backups.len(), 1);
-    assert_eq!(listed.backups[0].info.reason, "scheduled");
+    assert_eq!(listed.backups[0].reason, "scheduled");
     // The damaged file is still a backup file for retention and lookup.
     assert_eq!(backup_files(ctx).len(), 2);
     let id = damaged.trim_end_matches(".vopbak");
@@ -149,7 +149,7 @@ async fn restore_fails_when_the_ca_change_was_not_approved() {
     create_now(ctx, BackupKind::Manual, None, pass(), Vec::new())
         .await
         .expect("backup");
-    let id = list_backups(ctx).backups[0].info.id.clone();
+    let id = list_backups(ctx).backups[0].id.clone();
     b.script.lock().ca = Some(crate::areas::maintenance::backend::InspectionCa {
         cert_pem: crate::areas::maintenance::testing::ca_pem(b"another CA"),
         key_pem: None,
@@ -249,4 +249,20 @@ async fn secret_store_copies_and_undo() {
     // An unreadable store cannot be saved.
     let e = save_secret_store(ctx, Some(dir.path().to_path_buf()), "b").expect_err("dir");
     assert!(e.0.contains("could not be saved"), "{}", e.0);
+}
+
+#[test]
+fn ca_change_needs_a_different_ca_with_its_key() {
+    let active: Result<Option<String>, String> = Ok(Some("aa".repeat(32)));
+    assert!(!backup_changes_ca(Some(&"AA".repeat(32)), true, &active));
+    assert!(backup_changes_ca(Some(&"bb".repeat(32)), true, &active));
+    assert!(!backup_changes_ca(Some(&"bb".repeat(32)), false, &active));
+    assert!(!backup_changes_ca(None, true, &active));
+    assert!(backup_changes_ca(Some(&"bb".repeat(32)), true, &Ok(None)));
+    let unreadable: Result<Option<String>, String> = Err("store".into());
+    assert!(!backup_changes_ca(
+        Some(&"bb".repeat(32)),
+        true,
+        &unreadable
+    ));
 }

@@ -28,6 +28,38 @@ revision: RevisionId | null,
  */
 encrypted: boolean, 
 /**
- * Reason (manual, pre-update, scheduled).
+ * Reason (manual, pre-update, pre-restore, scheduled).
  */
-reason: string, };
+reason: string, 
+/**
+ * Operator note recorded in the backup.
+ */
+note: string | null, 
+/**
+ * The backup file on the controller host.
+ */
+path: string, 
+/**
+ * SHA-256 fingerprint (lower-case hex) of the inspection CA
+ * certificate the backup holds, if any.
+ */
+ca_fingerprint: string | null, 
+/**
+ * The backup holds the inspection CA key (only passphrase-protected
+ * backups do).
+ */
+includes_ca_key: boolean, 
+/**
+ * The backup holds a CA with its key that differs from the active
+ * inspection CA: restoring it without `keep_ca` changes the CA
+ * identity and needs [`crate::confirm::RESTORE_CA_CHANGE`] (CERT-005).
+ */
+ca_change: boolean, 
+/**
+ * Why restoring this backup together with its CA (`ca_change`) is
+ * refused on this installation (the CA is marked compromised, or
+ * installing a CA identity is not supported); `None` when it is
+ * allowed or there is no CA change. A restore keeping the active CA
+ * remains possible.
+ */
+ca_restore_blocked: string | null, };

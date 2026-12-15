@@ -33,7 +33,7 @@ use axum::response::Response;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
-use vop_contracts::api::{ApplyUpdates, UpdatesReport};
+use vop_contracts::api::{ApplyUpdates, ApplyUpdatesQuery, UpdatesReport, UpdatesView};
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_domain::UtcTimestamp;
 use vop_domain::alarm::AlarmSeverity;
@@ -467,18 +467,6 @@ pub async fn schedule_loop(ctx: AppState) {
     }
 }
 
-/// `GET /updates` body: the contract report plus the item ids that are
-/// virtualization components (flagged on the Updates page, design 22).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct UpdatesView {
-    /// Contract fields.
-    #[serde(flatten)]
-    pub report: UpdatesReport,
-    /// Ubuntu items that update the virtualization stack (QEMU, libvirt,
-    /// OVMF); they take effect after a VM restart.
-    pub virtualization: Vec<String>,
-}
-
 /// Item ids of `report` that are virtualization packages.
 pub fn virtualization_items(report: &UpdatesReport) -> Vec<String> {
     report
@@ -504,10 +492,8 @@ pub async fn get_updates(State(ctx): State<AppState>) -> ApiResult<axum::Json<Up
             checked_at: None,
             items: Vec::new(),
         });
-    Ok(axum::Json(UpdatesView {
-        virtualization: virtualization_items(&report),
-        report,
-    }))
+    let virtualization = virtualization_items(&report);
+    Ok(axum::Json(UpdatesView::new(report, virtualization)))
 }
 
 /// `POST /updates/check`.
@@ -532,21 +518,12 @@ fn apply_error(e: &ApplyError) -> ApiFailure {
     }
 }
 
-/// `POST /updates/apply` query (non-contract extension).
-#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
-pub struct ApplyQuery {
-    /// Proceed with a guest firmware update when the guest `config.xml`
-    /// cannot be exported, relying on the system-disk snapshot only.
-    #[serde(default)]
-    pub snapshot_only: bool,
-}
-
 /// `POST /updates/apply`: validates the selection, records the operator
 /// approval and starts the apply operation.
 pub async fn post_apply(
     State(ctx): State<AppState>,
     op: Operator,
-    Query(q): Query<ApplyQuery>,
+    Query(q): Query<ApplyUpdatesQuery>,
     Json(req): Json<ApplyUpdates>,
 ) -> ApiResult<Response> {
     let data = ctx.areas.maintenance.persisted(&ctx);

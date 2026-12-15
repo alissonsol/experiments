@@ -260,7 +260,7 @@ pub fn render_ids_section(i: &IdsPolicyInputs<'_>) -> Result<XmlSection, IdsPoli
         for f in files {
             let _ = writeln!(
                 x,
-                "    <file uuid=\"{}\"><filename>{}</filename><enabled>1</enabled><filter/></file>",
+                "    <file uuid=\"{}\"><filename>{}</filename><enabled>1</enabled></file>",
                 stable_uuid("file", f),
                 xml_escape(f)
             );
@@ -271,7 +271,17 @@ pub fn render_ids_section(i: &IdsPolicyInputs<'_>) -> Result<XmlSection, IdsPoli
     let home: Vec<String> = i.home_net.iter().map(ToString::to_string).collect();
     let general: [(&str, String); 14] = [
         ("enabled", "1".into()),
-        ("ips", u8::from(i.mode == IdsMode::Ips).to_string()),
+        // 26.7 IDS model: `mode` (pcap = IDS, netmap = inline IPS,
+        // design 15.x) replaced the `ips` flag, and files carry no
+        // `filter` (live VM: the model dropped both).
+        (
+            "mode",
+            match i.mode {
+                IdsMode::Ips => "netmap",
+                IdsMode::Ids => "pcap",
+            }
+            .into(),
+        ),
         ("promisc", "1".into()),
         ("interfaces", i.interfaces.join(",")),
         ("homenet", home.join(",")),

@@ -270,28 +270,56 @@ pub fn apply_edits(src: &str, mut edits: Vec<Edit>) -> Result<String, XmlError> 
 }
 
 /// Re-indents a (possibly multi-line) XML snippet so its continuation
-/// lines sit at `indent` plus their relative indentation.
+/// lines sit at `indent` plus their relative indentation. Only line breaks
+/// between two tags are markup whitespace: a line that continues a text
+/// node (an alias `content` list is newline-separated) is kept verbatim,
+/// or the indentation would become part of the value (live 26.7 VM: the
+/// alias model refused `"          80"` as a port).
 pub fn reindent(snippet: &str, indent: &str) -> String {
     let snippet = snippet.trim();
-    let mut lines = snippet.lines();
+    let mut lines = snippet.split('\n');
     let Some(first) = lines.next() else {
         return String::new();
     };
-    let rest: Vec<&str> = lines.collect();
+    // (line, is markup) for every continuation line.
+    let mut rest: Vec<(&str, bool)> = Vec::new();
+    let mut last = first.trim_end().chars().last();
+    for l in lines {
+        let t = l.trim();
+        let markup = last == Some('>') && (t.is_empty() || t.starts_with('<'));
+        rest.push((l, markup));
+        if let Some(c) = t.chars().last() {
+            last = Some(c);
+        }
+    }
     let base = rest
         .iter()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
+        .filter(|(l, m)| *m && !l.trim().is_empty())
+        .map(|(l, _)| l.len() - l.trim_start().len())
         .min()
         .unwrap_or(0);
-    let mut out = first.trim_end().to_owned();
-    for l in rest {
+    let mut out = if rest.first().is_some_and(|(_, m)| !m) {
+        first.to_owned()
+    } else {
+        first.trim_end().to_owned()
+    };
+    for (i, (l, markup)) in rest.iter().enumerate() {
         out.push('\n');
+        if !markup {
+            out.push_str(l);
+            continue;
+        }
         if l.trim().is_empty() {
             continue;
         }
         out.push_str(indent);
-        out.push_str(l.get(base..).unwrap_or(l.trim_start()).trim_end());
+        let line = l.get(base..).unwrap_or(l.trim_start());
+        // Trailing blanks before a text continuation belong to the text.
+        if rest.get(i + 1).is_some_and(|(_, m)| !m) {
+            out.push_str(line);
+        } else {
+            out.push_str(line.trim_end());
+        }
     }
     out
 }
@@ -434,5 +462,18 @@ mod tests {
         assert_eq!(reindent("<a/>", "  "), "<a/>");
         assert_eq!(reindent("", "  "), "");
         assert_eq!(reindent("<a>\n\n<b/>\n</a>", "  "), "<a>\n\n  <b/>\n  </a>");
+        // Text continuation lines are part of the value: never re-indented.
+        assert_eq!(
+            reindent(
+                "<alias>\n    <content>22\n80\n  443</content>\n    <d>x</d>\n  </alias>",
+                "      "
+            ),
+            "<alias>\n        <content>22\n80\n  443</content>\n        <d>x</d>\n      </alias>"
+        );
+        assert_eq!(
+            reindent("<c>a \n\n b</c>", "  "),
+            "<c>a \n\n b</c>",
+            "blank and trailing blanks inside text are kept"
+        );
     }
 }

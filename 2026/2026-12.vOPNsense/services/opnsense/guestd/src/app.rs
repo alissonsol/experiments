@@ -92,19 +92,44 @@ impl Guestd {
             tracing::error!(error = %e, "cannot read configd actions; every configctl action is refused");
             Allowlist::default()
         });
-        let configctl = Arc::new(Configctl::new(
+        let squid_check = Arc::new(crate::squid_check::SquidEffectiveCheck::new(
             deps.runner.clone(),
-            &cfg.bins.configctl,
-            &cfg.paths.actions_dir,
-            allowlist,
+            &cfg.bins.squid,
+            &cfg.paths
+                .files_root
+                .join(vop_cache::admin::SQUID_CONF.trim_start_matches('/')),
+            &cfg.paths
+                .guest_file(vop_contracts::guest::GuestFileTarget::SquidVopInclude),
+            &cfg.paths
+                .guest_file(vop_contracts::guest::GuestFileTarget::SquidCacheInclude),
         ));
+        let configctl = Arc::new(
+            Configctl::new(
+                deps.runner.clone(),
+                &cfg.bins.configctl,
+                &cfg.paths.actions_dir,
+                allowlist,
+            )
+            .with_squid_swap_init(
+                &cfg.bins.squid,
+                &cfg.paths
+                    .guest_file(vop_contracts::guest::GuestFileTarget::SquidCacheInclude),
+            )
+            .with_clamd_rc_probe(&cfg.bins.service)
+            .with_squid_check(squid_check.clone()),
+        );
         let applier = ConfigApplier::new(
             &cfg.paths.config_xml,
             &cfg.paths.backup_dir,
             cfg.paths.backup_keep,
             configctl.clone(),
             deps.clock.clone(),
-        );
+        )
+        .with_model_defaults(crate::apply::ModelDefaults::new(
+            deps.runner.clone(),
+            &cfg.bins.php,
+            &cfg.paths.model_defaults,
+        ));
         let tables = Arc::new(PfTables::new(
             deps.runner.clone(),
             &cfg.bins.pfctl,
@@ -125,7 +150,8 @@ impl Guestd {
             deps.runner.clone(),
             deps.host.clone(),
             deps.clock.clone(),
-        );
+        )
+        .with_squid_check(squid_check);
         let cache = CacheInventory::new(
             cfg.clone(),
             deps.runner.clone(),
@@ -218,6 +244,16 @@ impl Guestd {
                 if let Err(e) = g.enroll.tick().await {
                     tracing::warn!(error = %e, "enrollment page tick failed");
                 }
+            }
+        }));
+
+        // A ClamAV start deferred for a missing signature database runs
+        // once freshclam installed it (fresh online guest).
+        let g = self.clone();
+        tasks.push(periodic(every(60), shutdown.clone(), move || {
+            let g = g.clone();
+            async move {
+                let _ = g.configctl.reconcile_clamav().await;
             }
         }));
 

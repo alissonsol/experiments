@@ -38,7 +38,7 @@ use vop_contracts::guest::{
 use vop_contracts::pfrules::RuleSet;
 use vop_contracts::privileged::HostTopologySpec;
 use vop_domain::config::DesiredConfig;
-use vop_domain::config::{IdsMode, V6Addressing};
+use vop_domain::config::{AvLimits, IdsMode, V6Addressing};
 use vop_domain::ids::{ClientId, RevisionId};
 use vop_domain::policy::ControlKind;
 use vop_domain::policy::Exception;
@@ -55,7 +55,10 @@ use vop_filtering::payload_suricata::{
 use vop_filtering::rules::{ParsedRule, RuleOrigin};
 use vop_network::HostNics;
 use vop_opnsense::InterfaceMap;
-use vop_opnsense::compat::ReleaseCapabilities;
+use vop_opnsense::compat::{
+    CICAP_TEMPLATE, CLAMAV_TEMPLATE, IDS_TEMPLATE, PROXY_TEMPLATE, ReleaseCapabilities,
+    model_apply, proxy_apply,
+};
 use vop_opnsense::config_xml::{
     ExtraFingerprint, RenderContext, RenderedSections, render_sections,
 };
@@ -129,6 +132,10 @@ pub struct RenderFacts {
 pub const IDS_XPATH: &str = "OPNsense/IDS";
 /// The proxy model section (references the signing CA `refid`).
 pub const PROXY_XPATH: &str = "OPNsense/proxy";
+/// The os-clamav model section.
+pub const CLAMAV_XPATH: &str = vop_malware::clamd_conf::CLAMAV_XPATH;
+/// The os-c-icap model section.
+pub const CICAP_XPATH: &str = vop_malware::cicap_conf::CICAP_XPATH;
 
 /// Guest files of the IDS producers (network thresholds, payload
 /// instance, icapd drop policy).
@@ -139,6 +146,78 @@ pub const IDS_FILE_TARGETS: [GuestFileTarget; 5] = [
     GuestFileTarget::PayloadSuricataRules,
     GuestFileTarget::IcapdDropPolicy,
 ];
+
+/// `icapd.toml` (`GuestFileTarget::IcapdConfig`): the keys the controller
+/// owns (payload IDS/IPS mode, the approved clamd limits, the effective
+/// AV limit and the cache object ceiling, the Squid ports and the payload
+/// Suricata `HOME_NET`); every other key keeps vop-icapd's default.
+/// Without it the `vop_icapd` rc script never starts (`required_files`)
+/// and Squid's mandatory RESPMOD chain fails (live OPNsense 26.7 finding).
+///
+/// `[squid]`: `explicit_port` (explicit vs intercepted treatment by
+/// Squid's listening port) follows `DesiredConfig.proxy`, `purge_addr` is
+/// the include's loopback manager listener
+/// ([`vop_proxy::squid_conf::MANAGER_PORT`]). `[replay] home_net` lets
+/// icapd check that its synthetic placeholder ranges stay outside the
+/// payload Suricata's `HOME_NET`.
+pub fn icapd_toml(
+    mode: IdsMode,
+    limits: &AvLimits,
+    cache_max_object: u64,
+    proxy: &vop_domain::config::ProxyCfg,
+    home_net: &[String],
+) -> String {
+    let mode = match mode {
+        IdsMode::Ids => "ids",
+        IdsMode::Ips => "ips",
+    };
+    // CIDR text only (digits, hex, '.', ':', '/'): nothing to escape.
+    let home: Vec<String> = home_net
+        .iter()
+        .filter(|n| {
+            !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b':' | b'/'))
+        })
+        .map(|n| format!("\"{n}\""))
+        .collect();
+    format!(
+        "# vop-icapd configuration, rendered by vOPNsense (unlisted keys keep their defaults).\n\
+         mode = \"{mode}\"\n\
+         \n\
+         [limits]\n\
+         effective_av_limit = {effective}\n\
+         max_request_body = {effective}\n\
+         cache_max_object = {cache_max_object}\n\
+         \n\
+         [clamav]\n\
+         stream_max_length = {sml}\n\
+         max_scan_size = {mss}\n\
+         max_file_size = {mfs}\n\
+         max_recursion = {mr}\n\
+         max_files = {mf}\n\
+         max_embedded_pe = {mpe}\n\
+         max_scan_time_ms = {mst}\n\
+         \n\
+         [squid]\n\
+         purge_addr = \"127.0.0.1:{manager}\"\n\
+         explicit_port = {explicit}\n\
+         \n\
+         [replay]\n\
+         home_net = [{home}]\n",
+        effective = limits.effective().get(),
+        sml = limits.stream_max_length.get(),
+        mss = limits.max_scan_size.get(),
+        mfs = limits.max_file_size.get(),
+        mr = limits.max_recursion,
+        mf = limits.max_files,
+        mpe = limits.max_embedded_pe.get(),
+        mst = limits.max_scan_time_ms,
+        manager = vop_proxy::squid_conf::MANAGER_PORT,
+        explicit = proxy.explicit_port,
+        home = home.join(", "),
+    )
+}
 
 fn sha256_hex(parts: &[&[u8]]) -> String {
     let mut h = Sha256::new();
@@ -207,8 +286,20 @@ pub fn reload_needed(a: &ConfigctlAction, map: &InterfaceMap, changed: &BTreeSet
             any_iface || has("dhcpd") || has("dhcpdv6") || has("dnsmasq") || has("OPNsense/Kea")
         }
         ("webgui", _) => changed.iter().any(|x| x.starts_with("system/")),
+        // Model templates render with their service (see `model_apply`).
+        ("template", "reload") => match a.args.first().map(String::as_str) {
+            Some(PROXY_TEMPLATE) => has(PROXY_XPATH),
+            Some(IDS_TEMPLATE) => has(IDS_XPATH),
+            Some(CLAMAV_TEMPLATE) => has(CLAMAV_XPATH),
+            Some(CICAP_TEMPLATE) => has(CICAP_XPATH) || has(CLAMAV_XPATH),
+            _ => !changed.is_empty(),
+        },
         ("ids", _) => has(IDS_XPATH),
         ("proxy", _) => has(PROXY_XPATH),
+        ("clamav", _) => has(CLAMAV_XPATH),
+        // c-icap's virus_scan service talks to clamd: a clamd restart
+        // drops its connections, so c-icap follows.
+        ("cicap", _) => has(CICAP_XPATH) || has(CLAMAV_XPATH),
         _ => !changed.is_empty(),
     }
 }
@@ -432,6 +523,35 @@ pub fn drop_policy_json(p: &PolicyDecisions, inv: &Inventory) -> Result<String, 
     .map_err(|e| fail("icapd drop policy", e))
 }
 
+/// The `OPNsense/clamav` and `OPNsense/cicap` model sections for the
+/// approved limits (the effective limit capped by the stock component
+/// maxima) and their reloads: clamd first, then c-icap.
+pub fn av_sections(
+    cfg: &DesiredConfig,
+    limits: &vop_domain::config::AvLimits,
+) -> Result<(Vec<XmlSection>, Vec<ConfigctlAction>), RenderFailure> {
+    use vop_malware::{cicap_conf, clamd_conf, limits as av};
+    let maxima = av::ComponentMaxima::stock();
+    av::check_limits(limits, &maxima).map_err(|e| fail("antivirus", e))?;
+    let clamav = clamd_conf::clamav_section(&cfg.av, &clamd_conf::ClamdSettings::default())
+        .map_err(|e| fail("antivirus", e))?;
+    let cicap = cicap_conf::cicap_section(
+        av::effective_limit(limits, &maxima),
+        &cicap_conf::CicapSettings::default(),
+    )
+    .map_err(|e| fail("antivirus", e))?;
+    Ok((
+        vec![clamav, cicap],
+        [
+            (CLAMAV_TEMPLATE, clamd_conf::clamav_reload()),
+            (CICAP_TEMPLATE, cicap_conf::cicap_reload()),
+        ]
+        .into_iter()
+        .flat_map(|(t, a)| model_apply(t, &a.service, &a.action))
+        .collect(),
+    ))
+}
+
 fn push_reload(reloads: &mut Vec<ConfigctlAction>, a: ConfigctlAction) {
     if !reloads.contains(&a) {
         reloads.push(a);
@@ -459,6 +579,22 @@ pub fn render(
     let mut files = Vec::new();
     let mut extra_sections: Vec<XmlSection> = Vec::new();
     let mut extra_reloads: Vec<ConfigctlAction> = Vec::new();
+    // Antivirus (design 17): the os-clamav and os-c-icap models, restarted
+    // before the proxy so Squid's mandatory ICAP chain finds c-icap and
+    // clamd running with the approved limits.
+    match &cfg.av.approved_limits {
+        Some(limits) => {
+            let (sections, reloads) = av_sections(cfg, limits)?;
+            extra_sections.extend(sections);
+            for a in reloads {
+                push_reload(&mut extra_reloads, a);
+            }
+        }
+        None => notes.push(
+            "antivirus models not rendered: the antivirus limits are not approved (AV-002)"
+                .to_owned(),
+        ),
+    }
     let proxy = if cfg.exclusions.is_approved() {
         let artifacts = vop_proxy::exclusions::ExclusionArtifacts::from_policy(&cfg.exclusions)
             .map_err(|e| fail("exclusions", e))?;
@@ -506,10 +642,9 @@ pub fn render(
                     vop_proxy::squid_conf::proxy_model_section(&p, &map.wan.key, &map.mgmt.key)
                         .map_err(|e| fail("proxy model", e))?,
                 );
-                push_reload(
-                    &mut extra_reloads,
-                    ConfigctlAction::new("proxy", "reconfigure", &[]),
-                );
+                for a in proxy_apply() {
+                    push_reload(&mut extra_reloads, a);
+                }
             }
             None => notes.push(
                 "proxy model not rendered: no inspection CA is registered in the guest yet"
@@ -544,6 +679,7 @@ pub fn render(
     // IDS.
     let mut exception_outcomes = BTreeMap::new();
     let home = vop_filtering::net::home_net_from_config(cfg, facts.delegated_v6);
+    let icapd_home: Vec<String> = home.iter().map(ToString::to_string).collect();
     let hyperscan = facts.hyperscan.unwrap_or(false);
     if facts.hyperscan.is_none() {
         notes.push("IDS uses the portable pattern matcher: Hyperscan support of the guest CPU is not reported".to_owned());
@@ -557,6 +693,8 @@ pub fn render(
         notes.push("IDS HOME_NET lacks the IPv6 subnets of tracked networks: the delegated prefix is not known yet".to_owned());
     }
     let interfaces = vec![map.wan.key.clone(), map.lan.key.clone()];
+    // vop-icapd blocks payload IDS drops only with a rendered drop policy.
+    let mut icapd_mode = IdsMode::Ids;
     match ids_policy(cfg, &facts.ids, facts.now) {
         Some(p) => {
             let section = render_ids_section(&IdsPolicyInputs {
@@ -571,10 +709,9 @@ pub fn render(
             })
             .map_err(|e| fail("ids", e))?;
             extra_sections.push(section);
-            push_reload(
-                &mut extra_reloads,
-                ConfigctlAction::new("ids", "restart", &[]),
-            );
+            for a in model_apply(IDS_TEMPLATE, "ids", "restart") {
+                push_reload(&mut extra_reloads, a);
+            }
             for a in &p.exceptions.applied {
                 exception_outcomes.insert(a.id.to_string(), a.outcome.clone());
             }
@@ -601,6 +738,7 @@ pub fn render(
                         GuestFileTarget::IcapdDropPolicy,
                         drop_policy_json(&p.payload, p.inv)?,
                     ));
+                    icapd_mode = cfg.ids.mode;
                 }
                 Ok(_) => {
                     files.push(GuestFileWrite::new(
@@ -636,16 +774,29 @@ pub fn render(
             })
             .map_err(|e| fail("ids", e))?;
             extra_sections.push(section);
-            push_reload(
-                &mut extra_reloads,
-                ConfigctlAction::new("ids", "restart", &[]),
-            );
+            for a in model_apply(IDS_TEMPLATE, "ids", "restart") {
+                push_reload(&mut extra_reloads, a);
+            }
             notes.push(
                 "IDS runs alert-only: no rule inventory has been received yet, so no rule can be reviewed for blocking; \
                  payload inspection rules and IDS exceptions wait for the inventory"
                     .to_owned(),
             );
         }
+    }
+    // vop-icapd (Squid's RESPMOD chain, bypass=off): its configuration
+    // carries the approved clamd limits it verifies, so it follows them.
+    if let Some(limits) = &cfg.av.approved_limits {
+        files.push(GuestFileWrite::new(
+            GuestFileTarget::IcapdConfig,
+            icapd_toml(
+                icapd_mode,
+                limits,
+                cfg.cache.max_object.get(),
+                &cfg.proxy,
+                &icapd_home,
+            ),
+        ));
     }
     for e in &facts.ids.exceptions {
         if e.control != ControlKind::IdsRule {

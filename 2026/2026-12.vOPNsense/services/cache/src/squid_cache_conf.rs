@@ -22,8 +22,9 @@
 //! (`vop_proxy::squid_conf::CACHE_INCLUDE_PATH`), so it is loaded once and
 //! after the `vop_enrolled` helper and the localhost-only PURGE / cache
 //! manager rules it relies on (the `vop_purge` ACL is defined there, not
-//! here). The OPNsense proxy model renders no `cache_dir` and no
-//! `cache_store_log` of its own; this file owns both.
+//! here). The OPNsense proxy model renders no `cache_dir`; its
+//! `cache_store_log` line (rendered after the includes) carries the same
+//! [`STORE_LOG`] value as this file.
 //! [`check_effective_config`] verifies that on the running guest.
 
 use crate::capacity::{SQUID_MB, SwapWatermarks};
@@ -47,7 +48,12 @@ pub const SQUID_GLOB_DIRS: [&str; 2] = [
     "/usr/local/etc/squid/post-auth/",
 ];
 /// `cache_store_log` destination (guestd tails `/var/log/squid/store.log`).
-pub const STORE_LOG: &str = "daemon:/var/log/squid/store.log";
+/// It is exactly the line os-squid renders with `storeLog = 1`: os-squid
+/// writes `cache_store_log` after the pre-auth includes whenever its model
+/// has the field (always, on 26.7), so the last line wins. With `storeLog
+/// = 0` it renders `cache_store_log none` and the store log was lost (live
+/// 26.7 VM: guestd's effective-config check refused the proxy restart).
+pub const STORE_LOG: &str = "stdio:/var/log/squid/store.log";
 /// Mount point of the dedicated cache disk (`vdb`, UFS) in the guest
 /// (design 18.1). Never a `cache_dir` itself and never deleted: every
 /// `cache_dir` generation is a subdirectory of it, so the store always
@@ -311,6 +317,33 @@ pub enum EffectiveConfIssue {
     },
 }
 
+impl EffectiveConfIssue {
+    /// One-line operator text (cache configuration fault).
+    pub fn describe(&self) -> String {
+        match self {
+            EffectiveConfIssue::CacheDirMissing { path } => {
+                format!("cache_dir {path} is not in the effective configuration")
+            }
+            EffectiveConfIssue::DuplicateCacheDirPath { path, count } => {
+                format!("cache_dir {path} is configured {count} times")
+            }
+            EffectiveConfIssue::ForeignCacheDir { path } => {
+                format!("foreign cache_dir {path}")
+            }
+            EffectiveConfIssue::MaximumObjectSizeOverridden {
+                effective,
+                expected,
+            } => format!("maximum_object_size is {effective}, expected {expected}"),
+            EffectiveConfIssue::StoreLogOverridden { effective } => {
+                format!("cache_store_log is {effective}, expected {STORE_LOG}")
+            }
+            EffectiveConfIssue::ForeignRuleFirst { directive, rule } => {
+                format!("a foreign `{directive} {rule}` precedes the vOPNsense rules")
+            }
+        }
+    }
+}
+
 /// Extracts the directive text of one effective-configuration line. Accepts
 /// plain configuration lines and `squid -k parse` diagnostics of the form
 /// `2026/12/14 10:00:00| Processing: cache_dir aufs ...`.
@@ -325,10 +358,59 @@ fn effective_directive(line: &str) -> Option<&str> {
 
 /// Checks the effective Squid configuration — `squid -k parse` output, or
 /// `squid.conf` with every include expanded in order — against the
-/// rendered input. guestd runs this after `configctl proxy reconfigure`
+/// rendered input. guestd runs this after `configctl proxy reload`
 /// and reports any issue as a cache configuration fault (the proxy keeps
 /// running). An empty result means no conflict was found.
 pub fn check_effective_config(effective: &str, input: &CacheConfInput) -> Vec<EffectiveConfIssue> {
+    // The first rendered rule of each owned list (when rendering fails no
+    // ordering check is possible; the other checks still run).
+    let rendered = render(input)
+        .map(|r| directives(&r.content))
+        .unwrap_or_default();
+    check_effective(
+        effective,
+        &input.cache_dir_path,
+        &format!("{} bytes", input.max_object.get()),
+        &rendered,
+    )
+}
+
+/// [`check_effective_config`] against the `vop_cache.conf` text found on
+/// the guest instead of the render input: the expected `cache_dir` path,
+/// `maximum_object_size` and first rules come from the include itself
+/// (guestd does not know the controller's [`CacheConfInput`]). An include
+/// without a `cache_dir` expects none (`CacheDirMissing` is not reported
+/// then; foreign stores still are).
+pub fn check_effective_include(effective: &str, include: &str) -> Vec<EffectiveConfIssue> {
+    let rendered = directives(include);
+    let arg = |name: &str, idx: usize| {
+        rendered
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, a)| a.get(idx).cloned())
+    };
+    let path = arg("cache_dir", 1).unwrap_or_default();
+    let max = rendered
+        .iter()
+        .rfind(|(n, _)| n == "maximum_object_size")
+        .map(|(_, a)| a.join(" "))
+        .unwrap_or_else(|| "(Squid default)".to_owned());
+    let mut issues = check_effective(effective, path.trim_end_matches('/'), &max, &rendered);
+    if path.is_empty() {
+        issues.retain(|i| !matches!(i, EffectiveConfIssue::CacheDirMissing { .. }));
+    }
+    issues
+}
+
+/// The checks of [`check_effective_config`] with explicit expectations:
+/// `cache_dir_path` (our store), `expected_max` (`maximum_object_size`
+/// arguments) and the rendered directives (first rule of each owned list).
+fn check_effective(
+    effective: &str,
+    cache_dir_path: &str,
+    expected_max: &str,
+    rendered: &[(String, Vec<String>)],
+) -> Vec<EffectiveConfIssue> {
     const OWNED_LISTS: [&str; 3] = ["cache", "store_miss", "send_hit"];
     let mut issues = Vec::new();
     let mut ours = 0usize;
@@ -336,12 +418,6 @@ pub fn check_effective_config(effective: &str, input: &CacheConfInput) -> Vec<Ef
     let mut last_max: Option<String> = None;
     let mut store_log: Option<String> = None;
     let mut first_rule: Vec<(String, String)> = Vec::new();
-    let expected_max = format!("{} bytes", input.max_object.get());
-    // The first rendered rule of each owned list (when rendering fails no
-    // ordering check is possible; the other checks still run).
-    let rendered = render(input)
-        .map(|r| directives(&r.content))
-        .unwrap_or_default();
     let expected_first = |name: &str| {
         rendered
             .iter()
@@ -362,7 +438,7 @@ pub fn check_effective_config(effective: &str, input: &CacheConfInput) -> Vec<Ef
             Some("cache_dir") => {
                 let _type = it.next();
                 let Some(path) = it.next() else { continue };
-                if path.trim_end_matches('/') == input.cache_dir_path {
+                if path.trim_end_matches('/') == cache_dir_path {
                     ours += 1;
                 } else {
                     foreign.push(path.to_owned());
@@ -374,11 +450,11 @@ pub fn check_effective_config(effective: &str, input: &CacheConfInput) -> Vec<Ef
     }
     match ours {
         0 => issues.push(EffectiveConfIssue::CacheDirMissing {
-            path: input.cache_dir_path.clone(),
+            path: cache_dir_path.to_owned(),
         }),
         1 => {}
         n => issues.push(EffectiveConfIssue::DuplicateCacheDirPath {
-            path: input.cache_dir_path.clone(),
+            path: cache_dir_path.to_owned(),
             count: n,
         }),
     }
@@ -393,7 +469,7 @@ pub fn check_effective_config(effective: &str, input: &CacheConfInput) -> Vec<Ef
     if effective_max != expected_max {
         issues.push(EffectiveConfIssue::MaximumObjectSizeOverridden {
             effective: effective_max,
-            expected: expected_max,
+            expected: expected_max.to_owned(),
         });
     }
     let store_log = store_log.unwrap_or_else(|| "none".to_owned());
@@ -465,6 +541,7 @@ mod tests {
             lines_of(&d, "cache"),
             vec![
                 "deny vop_cred",
+                "deny vop_proxycred",
                 "deny vop_cookie",
                 "deny vop_signed",
                 "allow all"
@@ -483,6 +560,7 @@ mod tests {
             vec![
                 "deny vop_setcookie",
                 "deny vop_cred",
+                "deny vop_proxycred",
                 "deny vop_cookie",
                 "deny vop_signed",
                 "deny !vop_admission"
@@ -506,9 +584,20 @@ mod tests {
             );
         }
         let acls = lines_of(&d, "acl");
+        // Live 26.7 (Squid 7.7): a header ACL keeps the header name of its
+        // first declaration ("Attempt to change the value of the
+        // header-name argument in a subsequent acl declaration").
+        let mut header_of: std::collections::BTreeMap<&str, &str> = Default::default();
+        for a in &acls {
+            let w: Vec<&str> = a.split_whitespace().collect();
+            if w.len() >= 3 && w[1].ends_with("_header") {
+                let first = *header_of.entry(w[0]).or_insert(w[2]);
+                assert_eq!(first, w[2], "header ACL {} names two headers", w[0]);
+            }
+        }
         for needed in [
             "vop_cred req_header Authorization .",
-            "vop_cred req_header Proxy-Authorization .",
+            "vop_proxycred req_header Proxy-Authorization .",
             "vop_cookie req_header Cookie .",
             "vop_setcookie rep_header Set-Cookie .",
             "vop_signed url_regex -i \"/usr/local/etc/squid/vop_signed_url.txt\"",
@@ -745,6 +834,67 @@ mod tests {
         assert_eq!(
             directives("# c\n\n  a b  c\n"),
             vec![("a".to_owned(), vec!["b".to_owned(), "c".to_owned()])]
+        );
+    }
+
+    /// guestd checks against the include text on the guest.
+    #[test]
+    fn effective_config_against_the_include_text() {
+        let (eff, input) = effective_with("maximum_object_size 4 MB", "");
+        let conf = render(&input).expect("render").content;
+        assert_eq!(check_effective_include(&eff, &conf), vec![]);
+        let (eff, _) = effective_with(
+            "cache deny all",
+            "cache_dir ufs /var/squid/cache 100 16 256\nmaximum_object_size 4 MB\ncache_store_log none",
+        );
+        let issues = check_effective_include(&eff, &conf);
+        assert_eq!(
+            issues,
+            vec![
+                EffectiveConfIssue::ForeignCacheDir {
+                    path: "/var/squid/cache".into()
+                },
+                EffectiveConfIssue::MaximumObjectSizeOverridden {
+                    effective: "4 MB".into(),
+                    expected: "34359738368 bytes".into()
+                },
+                EffectiveConfIssue::StoreLogOverridden {
+                    effective: "none".into()
+                },
+                EffectiveConfIssue::ForeignRuleFirst {
+                    directive: "cache".into(),
+                    rule: "deny all".into()
+                },
+            ]
+        );
+        let texts: Vec<String> = issues.iter().map(EffectiveConfIssue::describe).collect();
+        assert!(texts[0].contains("foreign cache_dir"));
+        assert!(texts[1].contains("4 MB"));
+        assert!(texts[2].contains("cache_store_log is none"));
+        assert!(texts[3].contains("cache deny all"));
+        assert!(
+            EffectiveConfIssue::CacheDirMissing { path: "/x".into() }
+                .describe()
+                .contains("/x")
+        );
+        assert!(
+            EffectiveConfIssue::DuplicateCacheDirPath {
+                path: "/x".into(),
+                count: 2
+            }
+            .describe()
+            .contains("2 times")
+        );
+        // Include on disk but not loaded.
+        assert!(check_effective_include("http_port 3128\n", &conf).contains(
+            &EffectiveConfIssue::CacheDirMissing {
+                path: DEFAULT_CACHE_DIR.into()
+            }
+        ));
+        // An include without a store expects none.
+        assert_eq!(
+            check_effective_include(&format!("cache_store_log {STORE_LOG}\n"), "# empty\n"),
+            vec![]
         );
     }
 

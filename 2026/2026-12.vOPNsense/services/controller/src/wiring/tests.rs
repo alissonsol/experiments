@@ -119,6 +119,15 @@ async fn guest(echo: TrustEcho) -> MockServer {
         .respond_with(ResponseTemplate::new(200).set_body_json(files_ok()))
         .mount(&server)
         .await;
+    // Squid runs: the trust update restarts it.
+    Mock::given(method("GET"))
+        .and(path(gp::HEALTH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(crate::areas::lifecycle::fakes::healthy_guest()),
+        )
+        .mount(&server)
+        .await;
     server
 }
 
@@ -219,8 +228,15 @@ async fn wiring_installs_the_ca_and_distributes_it() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].signing.as_ref().map(|k| k.generation), Some(1));
     assert_eq!(
-        sent[0].reloads[0].command_line(),
-        "configctl proxy reconfigure"
+        sent[0]
+            .reloads
+            .iter()
+            .map(|a| a.command_line())
+            .collect::<Vec<_>>(),
+        [
+            "configctl template reload OPNsense/Proxy",
+            "configctl proxy restart"
+        ]
     );
     assert_eq!(
         ctx.areas
@@ -569,7 +585,7 @@ fn trust_contract_conversion_and_answers() {
         signing: None,
     };
     assert!(
-        trust::to_contract(&bad)
+        trust::to_contract(&bad, true)
             .expect_err("bad")
             .contains("generation 1")
     );
@@ -580,12 +596,34 @@ fn trust_contract_conversion_and_answers() {
             key_pem: Secret::new("x".into()),
         }),
     };
-    assert!(trust::to_contract(&unsigned).is_err());
-    let empty = trust::to_contract(&TrustStoreUpdate {
-        trusted: Vec::new(),
-        signing: None,
-    })
+    assert!(trust::to_contract(&unsigned, true).is_err());
+    let empty = trust::to_contract(
+        &TrustStoreUpdate {
+            trusted: Vec::new(),
+            signing: None,
+        },
+        true,
+    )
     .expect("empty");
+    // Live 26.7: os-squid has no `proxy reconfigure`; a running proxy gets
+    // its templates rendered and is restarted, a stopped one is left alone.
+    let lines: Vec<String> = empty.reloads.iter().map(|a| a.command_line()).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "configctl template reload OPNsense/Proxy",
+            "configctl proxy restart"
+        ]
+    );
+    let stopped = trust::to_contract(
+        &TrustStoreUpdate {
+            trusted: Vec::new(),
+            signing: None,
+        },
+        false,
+    )
+    .expect("stopped");
+    assert!(stopped.reloads.is_empty());
     let mut r = InspectionTrustResult {
         status: InspectionTrustStatus::default(),
         apply: applied(),

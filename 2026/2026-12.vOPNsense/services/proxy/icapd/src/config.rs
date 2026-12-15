@@ -222,7 +222,11 @@ impl Default for TelemetryCfg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SquidCfg {
-    /// Squid address accepting `PURGE` from localhost.
+    /// Squid address accepting `PURGE` from localhost: the include's
+    /// manager listener `127.0.0.1:3127`
+    /// ([`vop_domain::config::SQUID_MANAGER_PORT`]), never the explicit
+    /// port, which os-squid 26.7 also binds on 127.0.0.1 as an intercept
+    /// listener.
     pub purge_addr: SocketAddr,
     /// Explicit proxy port (treatment attribution).
     pub explicit_port: u16,
@@ -231,7 +235,7 @@ pub struct SquidCfg {
 impl Default for SquidCfg {
     fn default() -> Self {
         SquidCfg {
-            purge_addr: SocketAddr::from(([127, 0, 0, 1], 3128)),
+            purge_addr: SocketAddr::from(([127, 0, 0, 1], vop_domain::config::SQUID_MANAGER_PORT)),
             explicit_port: 3128,
         }
     }
@@ -473,6 +477,22 @@ mod tests {
             GuestFileTarget::from_path(DEFAULT_CONFIG_PATH),
             Some(GuestFileTarget::IcapdConfig)
         );
+    }
+
+    /// The controller-rendered `icapd.toml` (golden written by vopnsensed's
+    /// `icapd_toml_matches_the_icapd_contract_golden`) parses with every
+    /// key known and validates.
+    #[test]
+    fn controller_rendered_config_parses() {
+        let c = IcapdConfig::parse(include_str!("testdata/controller.icapd.toml"))
+            .expect("controller-rendered icapd.toml");
+        assert_eq!(c.mode, IdsMode::Ips);
+        assert_eq!(c.limits.effective_av_limit, 64 * 1024 * 1024);
+        assert_eq!(c.squid.explicit_port, 8080);
+        assert_eq!(c.squid.purge_addr.to_string(), "127.0.0.1:3127");
+        assert_eq!(c.squid.purge_addr, SquidCfg::default().purge_addr);
+        assert_eq!(c.replay.home_net, vec!["192.168.1.0/24", "fd00:20::/64"]);
+        assert_eq!(c.replay.device, ReplayCfg::default().device);
     }
 
     #[test]

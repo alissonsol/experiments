@@ -34,6 +34,7 @@ pub mod first_boot;
 pub mod guest_client;
 pub mod images;
 pub mod pkgcache;
+pub mod pkgsum;
 pub mod plugins;
 pub mod repo_server;
 pub mod rsa_pkcs1;

@@ -1,0 +1,86 @@
+# Requirements: QUAL-001, FG-03, FG-04, FG-06, FG-08, AV-001, SEC-001, PRX-002
+# Checks of the controller-activated QA guest (vop-live-vm verify), run as
+# root on the serial console after `vop-live-vm activate`.
+# Format: name :: expect :: command
+#   expect: substring the output must contain (and exit status 0);
+#           '-' marks an informational check that never fails the run.
+#   {origin}: the QA HTTP origin on the host management address
+#   {proxy}:  the explicit proxy on the guest's LAN address
+# Commands are single sh lines; they must never `exit` (the session is shared).
+
+# --- plugins installed from the offline repository (FG-03, design 11.2 step 5)
+plugins :: os-clamav :: pkg query '%n %v' os-squid os-c-icap os-clamav squid c-icap clamav suricata
+pkg-repo :: - :: grep -h -E 'url|signature_type|fingerprints|enabled' /usr/local/etc/pkg/repos/*.conf
+firmware-mirror :: - :: grep -o '<mirror>[^<]*</mirror>' /conf/config.xml || echo 'no mirror override (official default)'
+pkg-trusted-fingerprints :: fingerprint :: cat /usr/local/etc/pkg/fingerprints/OPNsense/trusted/*
+pkg-revoked-fingerprints :: - :: ls /usr/local/etc/pkg/fingerprints/OPNsense/revoked
+disk-space :: - :: df -h / /var/squid/cache | tr -s ' '
+models :: - :: ls /usr/local/opnsense/mvc/app/models/OPNsense | tr '\n' ' '
+configd-actions :: - :: ls /usr/local/opnsense/service/conf/actions.d | tr '\n' ' '
+
+# --- delivered configuration (FG-04, FG-08)
+model-sections :: VOP_OK :: for x in proxy cicap clamav IDS; do grep -Eq "<$x[ >]" /conf/config.xml || echo "missing <$x>"; done; echo VOP_OK
+squid-include :: vop_resp_chain :: cat /usr/local/etc/squid/pre-auth/50-vopnsense.conf
+squid-files :: - :: ls -l /usr/local/etc/squid /usr/local/etc/squid/pre-auth /usr/local/etc/squid/post-auth
+squid-parse :: VOP_OK :: squid -k parse -f /usr/local/etc/squid/squid.conf >/tmp/vop-parse.log 2>&1 && echo VOP_OK; tail -n 40 /tmp/vop-parse.log
+# "Processing:" lines echo directives (sslproxy_cert_error, error_directory);
+# "HTTP requires the use of Via" comes from OPNsense's own `via off`, the
+# empty bump_nobumpsites ACL from os-squid's empty "SSL no bump sites" list.
+squid-parse-clean :: VOP_CLEAN :: if grep -v 'Processing: ' /tmp/vop-parse.log | grep -v 'WARNING: HTTP requires the use of Via' | grep -v 'WARNING: empty ACL: acl bump_nobumpsites' | grep -Ei 'error|fatal|unrecognized|bungled|warning'; then echo VOP_NOT_CLEAN; else echo VOP_CLEAN; fi
+# effective-config check of guestd (vop_proxy/vop_cache check_effective_include) on the live parse
+squid-parse-processing :: - :: grep -E 'Processing: (http_port|https_port|icap_enable|icap_service|cache_dir|maximum_object_size|cache_store_log)' /tmp/vop-parse.log
+# 26.7 port model: the include's manager (3127) and transparent HTTP (3129) listeners;
+# os-squid's own intercept listener sits on 127.0.0.1:<explicit port>
+squid-ports :: VOP_OK :: s=$(sockstat -46l); echo "$s" | grep -q 'squid.*127\.0\.0\.1:3127' && echo "$s" | grep -q 'squid.*127\.0\.0\.1:3129' && echo VOP_OK; echo "$s" | grep squid
+cache-manager :: HTTP/1.1 200 :: curl -sS -i --noproxy '*' --max-time 15 http://127.0.0.1:3127/squid-internal-mgr/info | head -n 1
+model-defaults-lint :: No syntax errors :: php -l /usr/local/vopnsense/templates/libexec/vop-model-defaults.php
+squid-icap-lines :: - :: grep -nE '^(icap_|adaptation_|ecap_|cache_dir|logformat|access_log|http_port|https_port|include)' /usr/local/etc/squid/squid.conf
+cicap-conf :: - :: grep -vE '^[[:space:]]*(#|$)' /usr/local/etc/c-icap/c-icap.conf
+cicap-virus-scan :: - :: grep -vhE '^[[:space:]]*(#|$)' /usr/local/etc/c-icap/virus_scan.conf /usr/local/etc/c-icap/clamd_mod.conf
+clamd-conf :: - :: grep -vE '^[[:space:]]*(#|$)' /usr/local/etc/clamd.conf
+clamav-db :: - :: ls -l /var/db/clamav
+ids-model :: - :: sed -n '/<IDS /,/<\/IDS>/p' /conf/config.xml | grep -vE 'rule|<files>' | head -n 60
+suricata-yaml :: - :: grep -nE '^ *(- interface|HOME_NET|default-rule-path|rule-files|mpm-algo|threshold-file)' /usr/local/etc/suricata/suricata.yaml /usr/local/etc/suricata/custom.yaml
+suricata-rules :: - :: ls -l /usr/local/etc/suricata/opnsense.rules /usr/local/etc/suricata/rules 2>&1 | head -n 40
+suricata-threshold :: - :: cat /usr/local/etc/suricata/threshold.config
+
+# --- services (guestd health is checked separately)
+squid-running :: VOP_UP :: pgrep -x squid >/dev/null && echo VOP_UP
+cicap-running :: VOP_UP :: pgrep -x c-icap >/dev/null && echo VOP_UP
+clamd-running :: VOP_UP :: pgrep -x clamd >/dev/null && echo VOP_UP
+icapd-running :: VOP_UP :: pgrep -x vop-icapd >/dev/null && echo VOP_UP
+suricata-running :: VOP_UP :: pgrep -F /var/run/suricata.pid >/dev/null && echo VOP_UP
+listeners :: - :: sockstat -46l | grep -E 'squid|c-icap|clamd|vop-|suricata'
+suricata-log :: - :: tail -n 25 /var/log/suricata/suricata.log
+
+# --- pf tables and aliases (vop_network / vop_proxy)
+pf-tables :: VOP_OK :: ok=1; for t in vop_enrolled4 vop_enrolled6 vop_probe_clients vop_noinspect_dst4; do pfctl -t $t -T show >/dev/null 2>&1 || { echo "missing table $t"; ok=0; }; done; [ $ok = 1 ] && echo VOP_OK
+pf-table-list :: - :: pfctl -s Tables | tr '\n' ' '
+pf-rdr :: - :: pfctl -s nat | grep -E 'rdr|vop' | head -n 20
+pf-rules-vop :: - :: pfctl -s rules | grep -E 'vop_|8443|3128' | head -n 30
+
+# --- antivirus end to end (EICAR test file from the host origin)
+origin-direct :: VOP_OK :: fetch -q -o /tmp/vop-eicar.com {origin}/eicar.com && echo VOP_OK
+clamdscan :: FOUND :: clamdscan --no-summary --stream /tmp/vop-eicar.com; true
+# libclamav with the QA test signature alone (no clamd): offline the stock
+# clamav_clamd rc script refuses to start without main.cvd/main.cld.
+clamscan-qa-db :: FOUND :: clamscan --no-summary -d /var/db/clamav/vop-qa-eicar.hdb /tmp/vop-eicar.com; true
+# AV detection needs positive evidence: a 403 that names the QA signature in the block page or in a
+# new clamd / icapd log line. A scan-error 403 (clamd down, fail closed) or any outage is not detection.
+eicar-prepare :: - :: rm -f /tmp/vop-px-eicar /tmp/vop-px-eicar.h; c=$(wc -l < /var/log/clamav/clamd.log 2>/dev/null || echo 0); i=$(wc -l < /var/log/vopnsense/icapd.events 2>/dev/null || echo 0); echo "c=$c i=$i"
+eicar-fetch :: - :: code=$(curl -sS --max-time 60 -x {proxy} -D /tmp/vop-px-eicar.h -o /tmp/vop-px-eicar -w '%{http_code}' {origin}/eicar.com); sleep 2; echo "code=$code"
+eicar-answer-evidence :: - :: ev=0; grep -q 'Vop.QA.Eicar' /tmp/vop-px-eicar /tmp/vop-px-eicar.h 2>/dev/null && ev=1; echo "ev=$ev"
+eicar-clamd-evidence :: - :: tail -n +$((c + 1)) /var/log/clamav/clamd.log 2>/dev/null | grep 'Vop.QA.Eicar.*FOUND' && ev=1; echo "ev=$ev"
+eicar-icapd-evidence :: - :: tail -n +$((i + 1)) /var/log/vopnsense/icapd.events 2>/dev/null | grep 'Vop.QA.Eicar' && ev=1; echo "ev=$ev"
+eicar-via-proxy-blocked :: VOP_DETECTED :: if grep -q EICAR-STANDARD /tmp/vop-px-eicar 2>/dev/null; then echo VOP_PASSED_THROUGH; elif [ "$code" = 403 ] && [ "$ev" = 1 ]; then echo VOP_DETECTED; elif grep -qi scan-error /tmp/vop-px-eicar.h /tmp/vop-px-eicar 2>/dev/null; then echo "VOP_FAIL_CLOSED_SCAN_ERROR code=$code"; else echo "VOP_NO_DETECTION_EVIDENCE code=$code"; fi
+# informational: the block answer (status, X-Vop-* headers, first body lines)
+eicar-block-answer :: - :: cat /tmp/vop-px-eicar.h 2>/dev/null | tr -d '\r' | grep -iE '^(HTTP/|x-vop|x-squid-error|x-infection|x-virus)'; head -c 600 /tmp/vop-px-eicar 2>/dev/null | tr -s ' \n' ' '
+clean-via-proxy-passes :: VOP_CLEAN_OK :: rm -f /tmp/vop-px-clean; code=$(curl -sS --max-time 60 -x {proxy} -o /tmp/vop-px-clean -w '%{http_code}' {origin}/clean.txt); [ "$code" = 200 ] && grep -q 'vOPNsense QA clean' /tmp/vop-px-clean && echo VOP_CLEAN_OK || echo "VOP_CLEAN_BLOCKED code=$code"
+squid-access-log :: - :: tail -n 6 /var/log/squid/vop_access.log
+squid-cache-log :: - :: tail -n 25 /var/log/squid/cache.log
+cicap-log :: - :: tail -n 15 /var/log/c-icap/server.log
+icapd-events :: - :: tail -n 6 /var/log/vopnsense/icapd.events
+clamd-log :: - :: tail -n 10 /var/log/clamav/clamd.log
+rm-test-files :: - :: rm -f /tmp/vop-eicar.com /tmp/vop-px-eicar /tmp/vop-px-eicar.h /tmp/vop-px-clean /tmp/vop-parse.log
+# informational: Unbound binds the loopback addresses itself (lo0 is no active_interface option on 26.7)
+unbound-listeners :: - :: sockstat -4 -6 -l -p 53 | grep -E 'unbound|USER' | head -n 12

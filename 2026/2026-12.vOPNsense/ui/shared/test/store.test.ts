@@ -177,8 +177,8 @@ describe('transport helpers', () => {
       api.ca(), api.downloadPage(), api.setDownloadPage({ enabled: true, networks: [], auto_disable_hours: null }), api.caRotate(), api.caRotation('commit'),
       api.caCompromised({ generation: 1, confirmation: 'COMPROMISED' }), api.cacheInventory({ q: 'x' }), api.removeCacheObject('k'),
       api.purgeCache({ confirmation: 'PURGE' }), api.cacheCapacity(), api.quarantine(), api.reinspect('q'), api.avLimits(), api.verifyAvLimits(),
-      api.updates(), api.checkUpdates(), api.applyUpdates({ items: [], confirmation: null }), api.versions(), api.advisories(), api.backups(),
-      api.createBackup({ passphrase: null, note: null }), api.restoreBackup('b', { passphrase: null, confirmation: 'RESTORE' }),
+      api.updates(), api.checkUpdates(), api.applyUpdates({ items: [], confirmation: null }), api.applyUpdates({ items: [], confirmation: null }, { snapshot_only: true }), api.versions(), api.advisories(), api.backups(),
+      api.createBackup({ passphrase: null, note: null }), api.restoreBackup('b', { passphrase: null, confirmation: 'RESTORE' }), api.restoreBackup('b', { passphrase: null, confirmation: 'RESTORE' }, { keep_ca: true }),
       api.diagnostics({ console_tail: true, privileged_journal: false, config: false, events_since: null, note: null }),
       api.telemetryExport({ dataset: 'audit', format: 'csv', from: null, to: null }), api.telemetryExportStatus('o').catch(() => 0), api.setStartup({ autostart: true }),
     ]);
@@ -188,6 +188,10 @@ describe('transport helpers', () => {
     expect(keys).toContain('POST /approvals/p/deny');
     expect(keys).toContain('GET /filtering/events?q=x&sort=desc');
     expect(keys).toContain('PUT /attention/preferences');
+    expect(keys).toContain('POST /updates/apply');
+    expect(keys).toContain('POST /updates/apply?snapshot_only=true');
+    expect(keys).toContain('POST /backups/b/restore');
+    expect(keys).toContain('POST /backups/b/restore?keep_ca=true');
     expect(api.exportConfigPath({ format: 'json' })).toBe('/config/export?format=json');
     expect(api.caPackagePath()).toBe('/ca/package');
   });

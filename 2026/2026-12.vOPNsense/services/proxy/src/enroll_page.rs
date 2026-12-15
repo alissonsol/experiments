@@ -28,7 +28,7 @@ use vop_domain::config::EnrollPageCfg;
 /// Maximum auto-disable delay (hours), as in the API (1–168).
 pub const MAX_AUTO_DISABLE_HOURS: u32 = 168;
 /// Ports the page must never use (DNS, DHCP, proxy, admin, guestd).
-pub const RESERVED_PORTS: [u16; 10] = [22, 53, 67, 80, 443, 547, 3128, 3129, 3130, 8443];
+pub const RESERVED_PORTS: [u16; 11] = [22, 53, 67, 80, 443, 547, 3127, 3128, 3129, 3130, 8443];
 
 /// Validates the page configuration against the topology.
 pub fn validate(topo: &FirewallTopology, cfg: &EnrollPageCfg) -> Result<(), ProxyError> {

@@ -215,3 +215,41 @@ fn render_failures_are_validation_errors() {
     });
     assert_eq!(e.code, ApiErrorCode::ValidationFailed);
 }
+
+#[test]
+fn verification_requires_clamd_and_c_icap_when_their_models_are_delivered() {
+    let mut cfg = crate::testkit::valid_config();
+    let facts = render::RenderFacts {
+        caps: vop_opnsense::compat::lookup(DEFAULT_SERIES).expect("caps"),
+        webgui_certref: render::DEFAULT_WEBGUI_CERTREF.to_owned(),
+        ca_refid: None,
+        pppoe_password: None,
+        host_nics: None,
+        cache_dir_mb: None,
+        ids: render::IdsSnapshot::default(),
+        hyperscan: Some(false),
+        delegated_v6: None,
+        now: UtcTimestamp::from_millis(1_800_000_000_000),
+    };
+    let plain = render::render(RevisionId(1), &cfg, &facts, None, None).expect("render");
+    let req = required_services(&plain, Scope::All);
+    assert!(!req.contains(&GuestServiceName::Clamd) && !req.contains(&GuestServiceName::CIcap));
+
+    cfg.av.approved_limits = Some(vop_domain::config::AvLimits::proposal(
+        vop_domain::units::Bytes(64 << 20),
+    ));
+    let av = render::render(RevisionId(2), &cfg, &facts, None, None).expect("render");
+    let req = required_services(&av, Scope::All);
+    assert!(
+        req.contains(&GuestServiceName::Clamd) && req.contains(&GuestServiceName::CIcap),
+        "{req:?}"
+    );
+    // IDS-only and proxy-only refreshes do not touch the antivirus.
+    for scope in [Scope::Ids, Scope::Proxy] {
+        let req = required_services(&av, scope);
+        assert!(
+            !req.contains(&GuestServiceName::Clamd),
+            "{scope:?}: {req:?}"
+        );
+    }
+}

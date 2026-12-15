@@ -141,8 +141,11 @@ operator approves.
 ### Typed confirmations
 
 Disruptive actions are confirmed with the fixed phrases in `src/confirm.rs`,
-which match `ui/shared/src/confirmations.ts`: `APPLY` for a disruptive
-configuration plan, `APPROVE` for a disruptive approval request, and so on.
+which equal `vop_contracts::confirm` (generated for the GUIs into
+`ui/shared/src/generated/constants.ts`): `APPLY` for a disruptive
+configuration plan (also sent as `confirmation` on `PUT /ids/mode` when the
+mode switch's plan is disruptive; a refused switch leaves no draft),
+`APPROVE` for a disruptive approval request, and so on.
 For approval requests, `vop_domain::approval::Approval::decide` expects the
 impact text itself. The controller accepts either the impact text (checked
 exactly as the domain checks it) or the phrase `APPROVE`. The phrase stands

@@ -2,10 +2,13 @@
 import type { IdsMode } from "./IdsMode";
 
 /**
- * `PUT /ids/mode` body. A mode switch whose plan is disruptive needs
- * the typed confirmation [`crate::confirm::APPLY`]; without it the
- * controller keeps the draft and answers `409` so the operator goes
- * through the normal approve/apply path.
+ * `PUT /ids/mode` body. A mode switch whose plan is disruptive is
+ * refused with `409` carrying
+ * [`crate::errors::ConfirmationRequired`] (the plan's steps, impact and
+ * hash); nothing is changed and no draft is left behind. Resending with
+ * the typed confirmation [`crate::confirm::APPLY`] and that `plan_hash`
+ * approves exactly that plan; if the plan changed meanwhile, the request
+ * is refused again with the new plan.
  */
 export type SetIdsMode = { 
 /**
@@ -15,4 +18,10 @@ mode: IdsMode,
 /**
  * Typed confirmation for a disruptive switch (optional).
  */
-confirmation?: string, };
+confirmation?: string, 
+/**
+ * Hash of the disruptive plan being confirmed, as returned in
+ * [`crate::errors::ConfirmationRequired::plan_hash`] (required with
+ * `confirmation` for a disruptive switch).
+ */
+plan_hash?: string, };

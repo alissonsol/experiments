@@ -492,7 +492,7 @@ impl GuestFiles {
         }
         match self.run(squid, &["-k", "reconfigure"], SQUID_TIMEOUT).await {
             Ok(o) if o.success() => (true, "parsed and reconfigured".into()),
-            Ok(o) if format!("{}\n{}", o.stdout, o.stderr).contains("No running copy") => (
+            Ok(o) if squid_not_running(&format!("{}\n{}", o.stdout, o.stderr)) => (
                 true,
                 "parsed; squid is not running and reads the files at its next start".into(),
             ),
@@ -569,6 +569,17 @@ pub struct IcapdReloadReport {
     /// Problems found.
     #[serde(default)]
     pub errors: Vec<String>,
+}
+
+/// True if `squid -k reconfigure` failed only because no Squid runs:
+/// "No running copy" (older Squid) or, live 26.7 with Squid 7.7, "FATAL:
+/// failed to open /var/run/squid/squid.pid: (2) No such file or
+/// directory".
+pub fn squid_not_running(output: &str) -> bool {
+    output.contains("No running copy")
+        || output.lines().any(|l| {
+            l.contains("failed to open") && l.contains("squid.pid") && l.contains("No such file")
+        })
 }
 
 #[cfg(test)]

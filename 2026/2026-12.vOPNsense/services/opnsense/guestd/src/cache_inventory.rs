@@ -3,7 +3,8 @@
 //! Verified cache inventory (design 18.4) and cache administration (18.6).
 //!
 //! * Residency is confirmed only through the Squid cache manager:
-//!   `squidclient -h <host> -p <port> mgr:objects` is parsed by
+//!   `GET http://<host>:<port>/squid-internal-mgr/objects` (with `curl`:
+//!   Squid 7 no longer ships `squidclient`, live OPNsense 26.7) is parsed by
 //!   [`parse_mgr_objects`]; an object is `Reusable` with
 //!   `residency_verified_at = now` only when Squid lists it as `STORE_OK`
 //!   with a swap file or in memory. Squid prints the method/URL line only
@@ -26,7 +27,7 @@
 //!   display only (CACHE-003).
 //! * Paging: a full reconciliation is taken when no cursor is given;
 //!   following pages come from that snapshot (`<generation>.<offset>`).
-//! * `remove`: `squidclient -m PURGE <url>` per key (PURGE is allowed only
+//! * `remove`: `PURGE <url>` per key, sent with `curl --request-target` (PURGE is allowed only
 //!   from localhost). `purge_all`: stop Squid, move `cache_dir` aside,
 //!   create a fresh one, `squid -z -N`, start Squid, delete the old
 //!   directory in the background.
@@ -54,10 +55,12 @@ use vop_domain::units::{Bytes, UtcTimestamp};
 
 /// Objects per inventory page.
 pub const PAGE_SIZE: usize = 500;
-/// Timeout of one `squidclient -m PURGE`.
+/// Squid cache manager path of the object list (`mgr:objects`).
+pub const MGR_OBJECTS: &str = "/squid-internal-mgr/objects";
+/// Timeout of one `PURGE`.
 pub const PURGE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Classifies `squidclient -m PURGE` output by the HTTP status line Squid
+/// Classifies the `PURGE` output (`curl -i`) by the HTTP status line Squid
 /// answered: `200` purged, `404` not (or no longer) cached, anything else
 /// (403 without the localhost PURGE ACL, no status line because Squid is
 /// unreachable, a non-zero exit) failed. Same rule as
@@ -75,10 +78,10 @@ pub fn purge_outcome(out: &crate::sys::CmdOutput) -> PurgeOutcome {
             detail: status_line.unwrap_or_default().to_owned(),
         },
         None if !out.success() => PurgeOutcome::Failed {
-            detail: format!("squidclient failed: {}", out.detail()),
+            detail: format!("cache manager request failed: {}", out.detail()),
         },
         None => PurgeOutcome::Failed {
-            detail: "no HTTP status line in squidclient output".into(),
+            detail: "no HTTP status line in the cache manager answer".into(),
         },
     }
 }
@@ -167,7 +170,7 @@ const METHODS: [&str; 8] = [
     "GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "PURGE",
 ];
 
-/// Parses `squidclient mgr:objects` output (an HTTP header block, if
+/// Parses the `mgr:objects` answer (an HTTP header block, if
 /// present, is skipped).
 pub fn parse_mgr_objects(text: &str) -> Vec<MgrObject> {
     let body = if text.starts_with("HTTP/") {
@@ -618,28 +621,40 @@ impl CacheInventory {
         }
     }
 
-    async fn squidclient(
+    /// Sends one request to Squid on the manager address with `curl`
+    /// (fixed argv, no proxy from the environment, `-i` so the status
+    /// line and headers precede the body like the old `squidclient`
+    /// output). `target` is the request target: the manager path, or an
+    /// absolute URL for `PURGE` (`--request-target`).
+    async fn cache_manager(
         &self,
-        args: &[&str],
+        method: &str,
+        target: &str,
         timeout: Duration,
     ) -> Result<crate::sys::CmdOutput, GuestdError> {
-        let port = self.cfg.squid.port.to_string();
-        let mut argv = vec!["-h", self.cfg.squid.host.as_str(), "-p", port.as_str()];
-        argv.extend_from_slice(args);
+        let origin = format!("http://{}:{}/", self.cfg.squid.host, self.cfg.squid.port);
+        let secs = timeout.as_secs().max(1).to_string();
+        let mut argv = vec!["-sS", "-i", "--noproxy", "*", "--max-time", secs.as_str()];
+        let url;
+        if method == "GET" {
+            url = format!("{origin}{}", target.trim_start_matches('/'));
+            argv.push(url.as_str());
+        } else {
+            argv.extend_from_slice(&["-X", method, "--request-target", target, origin.as_str()]);
+        }
         match self
             .runner
-            .run(&Cmd::new(&self.cfg.bins.squidclient, &argv)?.with_timeout(timeout))
+            .run(&Cmd::new(&self.cfg.bins.curl, &argv)?.with_timeout(timeout))
             .await
         {
             Ok(out) => Ok(out),
-            // Without the Squid plugin there is no squidclient: the cache
-            // is unavailable (503), like the other plugin-dependent
-            // endpoints, not an internal error (live VM finding).
+            // Without curl the cache manager is unreachable: the cache is
+            // unavailable (503), not an internal error.
             Err(SysError::Spawn { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
                 Err(GuestdError::Unavailable(
-                    "squid is not installed (squidclient missing)".into(),
+                    "cache manager client missing (curl)".into(),
                 ))
             }
             Err(e) => Err(e.into()),
@@ -649,11 +664,11 @@ impl CacheInventory {
     /// Full reconciliation.
     pub async fn reconcile_now(&self) -> Result<Vec<CacheObject>, GuestdError> {
         let out = self
-            .squidclient(&["mgr:objects"], Duration::from_secs(120))
+            .cache_manager("GET", MGR_OBJECTS, Duration::from_secs(120))
             .await?;
         if !out.success() {
             return Err(GuestdError::Unavailable(format!(
-                "squidclient mgr:objects: {}",
+                "squid cache manager (is squid installed and running?): {}",
                 out.detail()
             )));
         }
@@ -736,7 +751,8 @@ impl CacheInventory {
     }
 
     /// Sends one `PURGE <url>` to Squid on the manager address
-    /// (`squidclient -h <host> -p <port> -m PURGE <url>`, fixed argv) and
+    /// (`curl -X PURGE --request-target <url> http://<host>:<port>/`,
+    /// fixed argv) and
     /// classifies the answer with [`purge_outcome`].
     pub async fn purge_target(&self, url: &str) -> PurgeOutcome {
         if !(url.starts_with("http://") || url.starts_with("https://"))
@@ -746,7 +762,7 @@ impl CacheInventory {
                 detail: "invalid URL for PURGE".into(),
             };
         }
-        match self.squidclient(&["-m", "PURGE", url], PURGE_TIMEOUT).await {
+        match self.cache_manager("PURGE", url, PURGE_TIMEOUT).await {
             Ok(out) => purge_outcome(&out),
             Err(e) => PurgeOutcome::Failed {
                 detail: e.to_string(),
@@ -760,7 +776,7 @@ impl CacheInventory {
             PurgeOutcome::Purged => Ok(true),
             PurgeOutcome::NotFound => Ok(false),
             PurgeOutcome::Failed { detail } => Err(GuestdError::Command {
-                program: "squidclient -m PURGE".into(),
+                program: "PURGE".into(),
                 detail,
             }),
         }
@@ -1145,7 +1161,33 @@ garbage\n";
         assert_eq!(read_tail(&dir.path().join("none"), 10), "");
     }
 
-    const SC: &str = "/usr/local/bin/squidclient";
+    const SC: &str = "/usr/local/bin/curl";
+    const OBJECTS: [&str; 8] = [
+        SC,
+        "-sS",
+        "-i",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "120",
+        "http://127.0.0.1:3127/squid-internal-mgr/objects",
+    ];
+    fn purge(url: &str) -> Vec<&str> {
+        vec![
+            SC,
+            "-sS",
+            "-i",
+            "--noproxy",
+            "*",
+            "--max-time",
+            "30",
+            "-X",
+            "PURGE",
+            "--request-target",
+            url,
+            "http://127.0.0.1:3127/",
+        ]
+    }
     const CC: &str = "/usr/local/sbin/configctl";
 
     fn service(
@@ -1177,10 +1219,7 @@ garbage\n";
     async fn pages_and_purges_by_key() {
         let dir = tempfile::tempdir().expect("tmp");
         let runner = Arc::new(FakeRunner::new());
-        runner.on(
-            &[SC, "-h", "127.0.0.1", "-p", "3128", "mgr:objects"],
-            CmdOutput::ok(MGR),
-        );
+        runner.on(&OBJECTS, CmdOutput::ok(MGR));
         let (inv, _) = service(dir.path(), runner.clone(), Allowlist::default());
         let p = inv.page(None).await.expect("page");
         assert!(p.complete && p.next_cursor.is_none());
@@ -1205,42 +1244,15 @@ garbage\n";
         let cdn = cache_key_hash("GET", "https://cdn.example.net/");
         let old = cache_key_hash("GET", "http://user:pw@old.example.org:8080/a/b.tar.gz#frag");
         runner.on(
-            &[
-                SC,
-                "-h",
-                "127.0.0.1",
-                "-p",
-                "3128",
-                "-m",
-                "PURGE",
-                "http://downloads.example.com/iso/os.iso?token=secret",
-            ],
+            &purge("http://downloads.example.com/iso/os.iso?token=secret"),
             CmdOutput::ok("HTTP/1.1 200 OK\r\n\r\n"),
         );
         runner.on(
-            &[
-                SC,
-                "-h",
-                "127.0.0.1",
-                "-p",
-                "3128",
-                "-m",
-                "PURGE",
-                "https://cdn.example.net/",
-            ],
+            &purge("https://cdn.example.net/"),
             CmdOutput::ok("HTTP/1.1 404 Not Found\r\n"),
         );
         runner.on(
-            &[
-                SC,
-                "-h",
-                "127.0.0.1",
-                "-p",
-                "3128",
-                "-m",
-                "PURGE",
-                "http://user:pw@old.example.org:8080/a/b.tar.gz#frag",
-            ],
+            &purge("http://user:pw@old.example.org:8080/a/b.tar.gz#frag"),
             CmdOutput::failed(1, "connection refused"),
         );
         let r = inv
@@ -1255,10 +1267,7 @@ garbage\n";
         assert!(inv.remove(&CacheRemove { keys: vec![] }).await.is_err());
         assert!(inv.purge_url("ftp://x").await.is_err());
         assert!(inv.purge_url("http://a b").await.is_err());
-        runner.on(
-            &[SC, "-h", "127.0.0.1", "-p", "3128", "mgr:objects"],
-            CmdOutput::failed(1, "Connection refused"),
-        );
+        runner.on(&OBJECTS, CmdOutput::failed(1, "Connection refused"));
         assert!(matches!(
             inv.page(None).await,
             Err(GuestdError::Unavailable(_))
@@ -1267,7 +1276,7 @@ garbage\n";
     }
 
     #[tokio::test]
-    async fn missing_squidclient_is_unavailable() {
+    async fn missing_cache_manager_client_is_unavailable() {
         let dir = tempfile::tempdir().expect("tmp");
         let runner = Arc::new(FakeRunner::new());
         runner.on_seq(&[SC], vec![FakeReply::NotFound]);
@@ -1293,12 +1302,19 @@ garbage\n";
     async fn remove_reconciles_when_no_snapshot() {
         let dir = tempfile::tempdir().expect("tmp");
         let runner = Arc::new(FakeRunner::new());
+        runner.on(&OBJECTS, CmdOutput::ok(MGR));
         runner.on(
-            &[SC, "-h", "127.0.0.1", "-p", "3128", "mgr:objects"],
-            CmdOutput::ok(MGR),
-        );
-        runner.on(
-            &[SC, "-h", "127.0.0.1", "-p", "3128", "-m", "PURGE"],
+            &[
+                SC,
+                "-sS",
+                "-i",
+                "--noproxy",
+                "*",
+                "--max-time",
+                "30",
+                "-X",
+                "PURGE",
+            ],
             CmdOutput::ok("HTTP/1.1 200 OK\n"),
         );
         let (inv, _) = service(dir.path(), runner.clone(), Allowlist::default());
@@ -1396,12 +1412,8 @@ garbage\n";
     async fn purge_request_targets_and_all() {
         let dir = tempfile::tempdir().expect("tmp");
         let runner = Arc::new(FakeRunner::new());
-        runner.on(
-            &[SC, "-h", "127.0.0.1", "-p", "3128", "mgr:objects"],
-            CmdOutput::ok(MGR),
-        );
-        let purge =
-            |u: &str| [SC, "-h", "127.0.0.1", "-p", "3128", "-m", "PURGE", u].map(str::to_owned);
+        runner.on(&OBJECTS, CmdOutput::ok(MGR));
+        let purge = |u: &str| purge(u).into_iter().map(str::to_owned).collect::<Vec<_>>();
         let a = "http://a.example/x.iso";
         let b = "https://b.example/y.bin";
         let c = "https://c.example/z";

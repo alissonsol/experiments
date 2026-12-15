@@ -28,9 +28,9 @@ freebsd_sysroot = use_repo_rule("//bazel/toolchains:freebsd_sysroot.bzl", "freeb
 
 freebsd_sysroot(
     name = "freebsd_sysroot",
-    release = "15.2-RELEASE",
-    sha256 = "832a89c513861f73a8e5c13ef36be481dc06e4d3375c82c306ec76c239437a17",
-    urls = ["https://download.freebsd.org/releases/amd64/15.2-RELEASE/base.txz"],
+    release = "15.1-RELEASE",
+    sha256 = "3768988b151c20f965679062b065c63a977d6bbb9f47fd83695ec2c40790c18f",
+    urls = ["https://download.freebsd.org/releases/amd64/15.1-RELEASE/base.txz"],
 )
 
 host_clang = use_repo_rule("//bazel/toolchains:host_clang.bzl", "host_clang")

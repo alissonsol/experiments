@@ -156,6 +156,22 @@ pub fn pinned_client_config(pin: [u8; 32]) -> Result<ClientConfig, TlsError> {
         .with_no_client_auth())
 }
 
+/// ALPN protocols the OPNsense API client offers: HTTP/2 first. The guest's
+/// lighttpd 1.4.85 (OPNsense 26.7, `server.stream-response-body = 2`)
+/// corrupts HTTP/1.x answers larger than 64 KiB, e.g.
+/// `/api/core/firmware/info` once a repository is reachable (about 330 KB;
+/// live finding). HTTP/1.1 stays as the fallback for servers without h2.
+pub const API_ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
+/// [`pinned_client_config`] for the OPNsense API client: the same pinned
+/// trust, offering [`API_ALPN`] (reqwest speaks HTTP/2 on an `h2`
+/// ALPN agreement).
+pub fn pinned_api_client_config(pin: [u8; 32]) -> Result<ClientConfig, TlsError> {
+    let mut cfg = pinned_client_config(pin)?;
+    cfg.alpn_protocols = API_ALPN.iter().map(|p| p.to_vec()).collect();
+    Ok(cfg)
+}
+
 /// mTLS client configuration: server verified against `ca_pem`, client
 /// authenticated with `client_cert_pem` / `client_key_pem`.
 pub fn mtls_client_config(
@@ -201,7 +217,14 @@ mod tests {
         let id = crate::x509::SelfSigned::generate_for_test("127.0.0.1".parse().expect("ip"));
         assert_eq!(certs_from_pem(&id.cert_pem()).expect("cert").len(), 1);
         key_from_pem(&id.key_pem().expose().clone()).expect("key");
-        pinned_client_config(id.cert_sha256()).expect("cfg");
+        let plain = pinned_client_config(id.cert_sha256()).expect("cfg");
+        assert!(plain.alpn_protocols.is_empty());
+        let api = pinned_api_client_config(id.cert_sha256()).expect("cfg");
+        assert_eq!(
+            api.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "the API client offers HTTP/2 first"
+        );
     }
 
     #[test]

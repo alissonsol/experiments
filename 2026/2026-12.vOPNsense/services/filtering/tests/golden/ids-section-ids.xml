@@ -6,58 +6,58 @@
   <policies/>
   <userDefinedRules/>
   <files>
-    <file uuid="ffc10d15-a12c-476b-974b-023ac96516b5"><filename>emerging-activex.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="c150e44d-6c20-488f-97ef-1f2f763215ef"><filename>emerging-attack_response.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="af3b62c2-5622-4967-8998-e5e621f5ed5e"><filename>emerging-botcc.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="38d179f4-19a8-4cf5-8225-94cdf4148826"><filename>emerging-botcc.portgrouped.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="d1fc6380-79bd-4d6f-a6fe-7bfbe53eab0f"><filename>emerging-chat.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="eeaa5179-0a4e-4246-b5ec-b37526a4359a"><filename>emerging-ciarmy.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="a3384204-a9ee-4e86-841e-6bec5bf61fef"><filename>emerging-coinminer.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="74e62b21-de87-4c64-aac8-afc21ecf4e19"><filename>emerging-compromised.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="ecd858db-85a6-4272-88f2-7d1ef11841e4"><filename>emerging-current_events.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="3e40d16f-6952-4bc6-b056-f9e628f99de2"><filename>emerging-dns.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="65f26275-41a8-43dc-aea7-541fdd09871f"><filename>emerging-dos.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="4dcf9f8d-1f07-47b3-814f-ce146c17cd34"><filename>emerging-drop.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="ec5904c9-51b6-420b-9d84-492f0ae445a5"><filename>emerging-dshield.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="6b384f7d-c18e-442a-9c6b-a262a221b251"><filename>emerging-exploit.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="20f82116-ab61-4239-8124-397a72cce20f"><filename>emerging-exploit_kit.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="f2fd7c0f-75bd-4c3b-84be-db9f29a9fe44"><filename>emerging-ftp.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="5dca37ee-8f9e-4f5a-a367-c9b422665fc3"><filename>emerging-hunting.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="d9ef6b2c-76b6-4312-b36e-78b200c2ea31"><filename>emerging-icmp.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="ccd33c83-8803-4b0a-a81f-a9ee45db088c"><filename>emerging-icmp_info.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="d853aa78-0679-42e0-85b3-abd081a5e895"><filename>emerging-imap.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="287a480f-3f64-4336-bcfc-4193e2b7db4d"><filename>emerging-info.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="65f68c59-3fc3-4833-862e-7290a79d51c9"><filename>emerging-ja3.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="e7162f3c-db89-4639-a7c0-aad9037b170b"><filename>emerging-malware.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="8e0063b0-b525-431f-8125-b77ac950e7ed"><filename>emerging-misc.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="b82dd9c6-dabc-4cb7-9061-8a583ea1a57f"><filename>emerging-mobile_malware.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="ebb96fa1-f579-4a97-bc83-9ef05144dfa3"><filename>emerging-netbios.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="df250443-20fe-49a2-ba2e-33fd7efa2308"><filename>emerging-p2p.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="5dd14a36-13e3-4ba9-b791-ea077792183f"><filename>emerging-phishing.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="d930c4f3-2ff7-420a-8fe3-c98dff1ce986"><filename>emerging-policy.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="55d3ee15-a704-4e38-aa14-1d5e6499122a"><filename>emerging-pop3.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="33483362-f43b-49d8-9843-d6f7142c8810"><filename>emerging-rpc.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="ac08cfd5-a1e2-4054-976b-f1fbe40f9a28"><filename>emerging-scada.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="e2c2dde8-6ad2-4ad9-a57d-2f46ab6ab9ca"><filename>emerging-scan.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="aa689e4b-cd24-4153-9df1-659be9acd881"><filename>emerging-shellcode.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="cda9f09f-3e1c-49af-8680-b4ce34617a6d"><filename>emerging-smb.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="b7847199-5e40-4095-b4b8-09a609d6cedc"><filename>emerging-smtp.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="8e9e5626-e4c5-41f4-95e1-57fc8666e3cc"><filename>emerging-snmp.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="145e6450-7afd-44eb-8a72-f972eec32bb6"><filename>emerging-sql.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="60ca2384-6f0c-4604-abee-4549733ca533"><filename>emerging-telnet.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="0ca5a014-48c8-4f6e-9bd3-0b19098c36a5"><filename>emerging-tftp.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="19967c2c-bbfb-4d87-9c7c-7450162108e8"><filename>emerging-tor.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="a3b82735-692d-49ec-9b8e-b50defc9fe47"><filename>emerging-user_agents.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="5c121ab3-0516-449a-8862-a65ec7b171f4"><filename>emerging-voip.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="a3b811be-17df-422a-8129-34eec7946b7e"><filename>emerging-web_client.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="ece284bb-585e-486e-b363-dcc2c070d488"><filename>emerging-web_server.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="163ac2c4-056c-4442-8abc-edca23e2095f"><filename>emerging-web_specific_apps.rules</filename><enabled>1</enabled><filter/></file>
-    <file uuid="55404eb1-9d96-4a57-9c54-e3d671335d9d"><filename>emerging-worm.rules</filename><enabled>1</enabled><filter/></file>
+    <file uuid="ffc10d15-a12c-476b-974b-023ac96516b5"><filename>emerging-activex.rules</filename><enabled>1</enabled></file>
+    <file uuid="c150e44d-6c20-488f-97ef-1f2f763215ef"><filename>emerging-attack_response.rules</filename><enabled>1</enabled></file>
+    <file uuid="af3b62c2-5622-4967-8998-e5e621f5ed5e"><filename>emerging-botcc.rules</filename><enabled>1</enabled></file>
+    <file uuid="38d179f4-19a8-4cf5-8225-94cdf4148826"><filename>emerging-botcc.portgrouped.rules</filename><enabled>1</enabled></file>
+    <file uuid="d1fc6380-79bd-4d6f-a6fe-7bfbe53eab0f"><filename>emerging-chat.rules</filename><enabled>1</enabled></file>
+    <file uuid="eeaa5179-0a4e-4246-b5ec-b37526a4359a"><filename>emerging-ciarmy.rules</filename><enabled>1</enabled></file>
+    <file uuid="a3384204-a9ee-4e86-841e-6bec5bf61fef"><filename>emerging-coinminer.rules</filename><enabled>1</enabled></file>
+    <file uuid="74e62b21-de87-4c64-aac8-afc21ecf4e19"><filename>emerging-compromised.rules</filename><enabled>1</enabled></file>
+    <file uuid="ecd858db-85a6-4272-88f2-7d1ef11841e4"><filename>emerging-current_events.rules</filename><enabled>1</enabled></file>
+    <file uuid="3e40d16f-6952-4bc6-b056-f9e628f99de2"><filename>emerging-dns.rules</filename><enabled>1</enabled></file>
+    <file uuid="65f26275-41a8-43dc-aea7-541fdd09871f"><filename>emerging-dos.rules</filename><enabled>1</enabled></file>
+    <file uuid="4dcf9f8d-1f07-47b3-814f-ce146c17cd34"><filename>emerging-drop.rules</filename><enabled>1</enabled></file>
+    <file uuid="ec5904c9-51b6-420b-9d84-492f0ae445a5"><filename>emerging-dshield.rules</filename><enabled>1</enabled></file>
+    <file uuid="6b384f7d-c18e-442a-9c6b-a262a221b251"><filename>emerging-exploit.rules</filename><enabled>1</enabled></file>
+    <file uuid="20f82116-ab61-4239-8124-397a72cce20f"><filename>emerging-exploit_kit.rules</filename><enabled>1</enabled></file>
+    <file uuid="f2fd7c0f-75bd-4c3b-84be-db9f29a9fe44"><filename>emerging-ftp.rules</filename><enabled>1</enabled></file>
+    <file uuid="5dca37ee-8f9e-4f5a-a367-c9b422665fc3"><filename>emerging-hunting.rules</filename><enabled>1</enabled></file>
+    <file uuid="d9ef6b2c-76b6-4312-b36e-78b200c2ea31"><filename>emerging-icmp.rules</filename><enabled>1</enabled></file>
+    <file uuid="ccd33c83-8803-4b0a-a81f-a9ee45db088c"><filename>emerging-icmp_info.rules</filename><enabled>1</enabled></file>
+    <file uuid="d853aa78-0679-42e0-85b3-abd081a5e895"><filename>emerging-imap.rules</filename><enabled>1</enabled></file>
+    <file uuid="287a480f-3f64-4336-bcfc-4193e2b7db4d"><filename>emerging-info.rules</filename><enabled>1</enabled></file>
+    <file uuid="65f68c59-3fc3-4833-862e-7290a79d51c9"><filename>emerging-ja3.rules</filename><enabled>1</enabled></file>
+    <file uuid="e7162f3c-db89-4639-a7c0-aad9037b170b"><filename>emerging-malware.rules</filename><enabled>1</enabled></file>
+    <file uuid="8e0063b0-b525-431f-8125-b77ac950e7ed"><filename>emerging-misc.rules</filename><enabled>1</enabled></file>
+    <file uuid="b82dd9c6-dabc-4cb7-9061-8a583ea1a57f"><filename>emerging-mobile_malware.rules</filename><enabled>1</enabled></file>
+    <file uuid="ebb96fa1-f579-4a97-bc83-9ef05144dfa3"><filename>emerging-netbios.rules</filename><enabled>1</enabled></file>
+    <file uuid="df250443-20fe-49a2-ba2e-33fd7efa2308"><filename>emerging-p2p.rules</filename><enabled>1</enabled></file>
+    <file uuid="5dd14a36-13e3-4ba9-b791-ea077792183f"><filename>emerging-phishing.rules</filename><enabled>1</enabled></file>
+    <file uuid="d930c4f3-2ff7-420a-8fe3-c98dff1ce986"><filename>emerging-policy.rules</filename><enabled>1</enabled></file>
+    <file uuid="55d3ee15-a704-4e38-aa14-1d5e6499122a"><filename>emerging-pop3.rules</filename><enabled>1</enabled></file>
+    <file uuid="33483362-f43b-49d8-9843-d6f7142c8810"><filename>emerging-rpc.rules</filename><enabled>1</enabled></file>
+    <file uuid="ac08cfd5-a1e2-4054-976b-f1fbe40f9a28"><filename>emerging-scada.rules</filename><enabled>1</enabled></file>
+    <file uuid="e2c2dde8-6ad2-4ad9-a57d-2f46ab6ab9ca"><filename>emerging-scan.rules</filename><enabled>1</enabled></file>
+    <file uuid="aa689e4b-cd24-4153-9df1-659be9acd881"><filename>emerging-shellcode.rules</filename><enabled>1</enabled></file>
+    <file uuid="cda9f09f-3e1c-49af-8680-b4ce34617a6d"><filename>emerging-smb.rules</filename><enabled>1</enabled></file>
+    <file uuid="b7847199-5e40-4095-b4b8-09a609d6cedc"><filename>emerging-smtp.rules</filename><enabled>1</enabled></file>
+    <file uuid="8e9e5626-e4c5-41f4-95e1-57fc8666e3cc"><filename>emerging-snmp.rules</filename><enabled>1</enabled></file>
+    <file uuid="145e6450-7afd-44eb-8a72-f972eec32bb6"><filename>emerging-sql.rules</filename><enabled>1</enabled></file>
+    <file uuid="60ca2384-6f0c-4604-abee-4549733ca533"><filename>emerging-telnet.rules</filename><enabled>1</enabled></file>
+    <file uuid="0ca5a014-48c8-4f6e-9bd3-0b19098c36a5"><filename>emerging-tftp.rules</filename><enabled>1</enabled></file>
+    <file uuid="19967c2c-bbfb-4d87-9c7c-7450162108e8"><filename>emerging-tor.rules</filename><enabled>1</enabled></file>
+    <file uuid="a3b82735-692d-49ec-9b8e-b50defc9fe47"><filename>emerging-user_agents.rules</filename><enabled>1</enabled></file>
+    <file uuid="5c121ab3-0516-449a-8862-a65ec7b171f4"><filename>emerging-voip.rules</filename><enabled>1</enabled></file>
+    <file uuid="a3b811be-17df-422a-8129-34eec7946b7e"><filename>emerging-web_client.rules</filename><enabled>1</enabled></file>
+    <file uuid="ece284bb-585e-486e-b363-dcc2c070d488"><filename>emerging-web_server.rules</filename><enabled>1</enabled></file>
+    <file uuid="163ac2c4-056c-4442-8abc-edca23e2095f"><filename>emerging-web_specific_apps.rules</filename><enabled>1</enabled></file>
+    <file uuid="55404eb1-9d96-4a57-9c54-e3d671335d9d"><filename>emerging-worm.rules</filename><enabled>1</enabled></file>
   </files>
   <fileTags/>
   <general>
     <enabled>1</enabled>
-    <ips>0</ips>
+    <mode>pcap</mode>
     <promisc>1</promisc>
     <interfaces>wan,lan</interfaces>
     <homenet>192.168.1.0/24,192.168.20.0/24,2001:db8:20::/64</homenet>

@@ -98,7 +98,7 @@ quick-xml = { version = "0.42.0", features = ["serialize"] }
 rand = "0.10.5"
 rcgen = { version = "0.14.12", features = ["pem", "x509-parser"] }
 regex = "1.13.2"
-reqwest = { version = "*", default-features = false, features = ["rustls", "json", "stream"] }
+reqwest = { version = "*", default-features = false, features = ["rustls", "json", "stream", "http2"] }
 ring = "0.17.14"
 rsa = "0.10.0"
 rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }

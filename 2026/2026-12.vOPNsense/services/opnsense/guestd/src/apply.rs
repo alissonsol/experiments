@@ -12,8 +12,13 @@
 //!    OPNsense's own `Config::save` does: a rename would leave writers
 //!    blocked on the lock holding the orphaned old inode. The backup
 //!    written in step 3 is the crash-recovery copy;
-//! 5. release the lock and run the reloads in order, verifying each;
-//! 6. on any failure restore the backup and re-run the reloads, reporting
+//! 5. release the lock and, for merged sections, let OPNsense's own models
+//!    complete them with their defaults ([`ModelDefaults`]): configd's
+//!    templates read `config.xml` directly and fail on a model section
+//!    that lacks containers the model always writes (live OPNsense 26.7:
+//!    `squid.conf` "has no attribute 'acl'", Unbound "'acls'");
+//! 6. run the reloads in order, verifying each;
+//! 7. on any failure restore the backup and re-run the reloads, reporting
 //!    `rolled_back` (UPD-004).
 //!
 //! [`ConfigApplier::apply_merge`] runs the same workflow with a caller's
@@ -24,7 +29,7 @@
 use crate::config_merge;
 use crate::configctl::Configctl;
 use crate::error::GuestdError;
-use crate::sys::{Clock, lock};
+use crate::sys::{Clock, Cmd, CommandRunner, lock};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -149,6 +154,86 @@ pub fn prune_backups(dir: &Path, keep: usize) -> Result<usize, GuestdError> {
 /// A merge of the current `config.xml` text into the new one.
 pub type Merge<'a> = &'a (dyn Fn(&str) -> Result<config_merge::MergeOutcome, GuestdError> + Sync);
 
+/// Timeout of the model defaults script.
+pub const MODEL_DEFAULTS_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs the bundle's model defaults script (`php <script> <xpath>...`,
+/// fixed argv): every OPNsense model mounted at or below one of the merged
+/// xpaths is loaded and saved through OPNsense's MVC layer, which writes
+/// the complete model (defaults included) back to `config.xml`.
+#[derive(Clone)]
+pub struct ModelDefaults {
+    runner: Arc<dyn CommandRunner>,
+    php: String,
+    script: PathBuf,
+}
+
+impl std::fmt::Debug for ModelDefaults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelDefaults")
+            .field("script", &self.script)
+            .finish()
+    }
+}
+
+impl ModelDefaults {
+    /// Creates the step.
+    pub fn new(runner: Arc<dyn CommandRunner>, php: &str, script: &Path) -> ModelDefaults {
+        ModelDefaults {
+            runner,
+            php: php.to_owned(),
+            script: script.to_path_buf(),
+        }
+    }
+
+    /// Completes the models below `xpaths`; the error is the reload-style
+    /// detail.
+    pub async fn run(&self, xpaths: &[&str]) -> Result<String, String> {
+        let script = self.script.display().to_string();
+        let mut argv: Vec<&str> = vec![script.as_str()];
+        argv.extend_from_slice(xpaths);
+        let cmd = Cmd::new(&self.php, &argv)
+            .map_err(|e| e.to_string())?
+            .with_timeout(MODEL_DEFAULTS_TIMEOUT);
+        match self.runner.run(&cmd).await {
+            Ok(out) if out.success() => Ok(out.stdout.trim().to_owned()),
+            Ok(out) => Err(model_defaults_detail(&out)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Bound of the model-defaults failure detail.
+pub const MODEL_DEFAULTS_DETAIL_MAX: usize = 1024;
+
+/// The script's summary line and its detail lines (the model's validation
+/// messages, the dropped leaves) joined with `; ` and bounded: the first
+/// line alone did not say which field a model refused (live 26.7 VM).
+fn model_defaults_detail(out: &crate::sys::CmdOutput) -> String {
+    let text = if out.stderr.trim().is_empty() {
+        &out.stdout
+    } else {
+        &out.stderr
+    };
+    let mut d = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if d.len() > MODEL_DEFAULTS_DETAIL_MAX {
+        let mut cut = MODEL_DEFAULTS_DETAIL_MAX;
+        while !d.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        d.truncate(cut);
+    }
+    d
+}
+
+/// Label of the model defaults step in the apply result.
+pub const MODEL_DEFAULTS_ACTION: &str = "model defaults";
+
 /// Applies vOPNsense-owned configuration sections.
 pub struct ConfigApplier {
     config_xml: PathBuf,
@@ -156,6 +241,7 @@ pub struct ConfigApplier {
     backup_keep: usize,
     configctl: Arc<Configctl>,
     clock: Arc<dyn Clock>,
+    model_defaults: Option<ModelDefaults>,
     serial: tokio::sync::Mutex<()>,
 }
 
@@ -182,8 +268,15 @@ impl ConfigApplier {
             backup_keep,
             configctl,
             clock,
+            model_defaults: None,
             serial: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Completes merged model sections with OPNsense's model defaults.
+    pub fn with_model_defaults(mut self, step: ModelDefaults) -> ConfigApplier {
+        self.model_defaults = Some(step);
+        self
     }
 
     /// Writes `data` under the config lock.
@@ -237,10 +330,12 @@ impl ConfigApplier {
     pub async fn apply(&self, req: &ConfigApply) -> Result<ConfigApplyResult, GuestdError> {
         req.validate()?;
         let sections = &req.sections;
-        self.apply_merge(
+        let xpaths: Vec<&str> = sections.iter().map(|s| s.xpath.as_str()).collect();
+        self.apply_inner(
             &|doc| Ok(config_merge::merge_sections(doc, sections)?),
             &req.reloads,
             true,
+            &xpaths,
         )
         .await
     }
@@ -255,13 +350,44 @@ impl ConfigApplier {
         reloads: &[ConfigctlAction],
         rollback: bool,
     ) -> Result<ConfigApplyResult, GuestdError> {
+        self.apply_inner(merge, reloads, rollback, &[]).await
+    }
+
+    async fn apply_inner(
+        &self,
+        merge: Merge<'_>,
+        reloads: &[ConfigctlAction],
+        rollback: bool,
+        model_xpaths: &[&str],
+    ) -> Result<ConfigApplyResult, GuestdError> {
         for r in reloads {
             self.configctl.check(r)?;
         }
         let _serial = self.serial.lock().await;
         let (original, backup) = self.write_merged(merge).await?;
         let mut results: Vec<ReloadResult> = Vec::with_capacity(reloads.len());
-        for r in reloads {
+        let defaults = match (&self.model_defaults, model_xpaths.is_empty()) {
+            (Some(step), false) => match step.run(model_xpaths).await {
+                Ok(models) => {
+                    tracing::info!(models = %models, "OPNsense model defaults applied");
+                    Ok(())
+                }
+                Err(detail) => Err(ReloadResult {
+                    action: MODEL_DEFAULTS_ACTION.into(),
+                    ok: false,
+                    detail,
+                }),
+            },
+            _ => Ok(()),
+        };
+        let defaults_failed = defaults.is_err();
+        if let Err(r) = defaults {
+            results.push(r);
+        }
+        for r in reloads
+            .iter()
+            .take(if defaults_failed { 0 } else { reloads.len() })
+        {
             let res = self.configctl.run_and_verify(r).await;
             let failed = !res.ok;
             results.push(res);
@@ -269,7 +395,8 @@ impl ConfigApplier {
                 break;
             }
         }
-        let applied = results.len() == reloads.len() && results.iter().all(|r| r.ok);
+        let applied =
+            !defaults_failed && results.len() == reloads.len() && results.iter().all(|r| r.ok);
         let mut rolled_back = false;
         if !applied && !rollback {
             tracing::warn!("config apply failed; the new document is kept (no rollback requested)");
@@ -319,14 +446,22 @@ mod tests {
         std::fs::write(&cfg, DOC).expect("w");
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o640)).expect("chmod");
         let backups = dir.path().join("backup");
-        let mut al = Allowlist::default();
-        al.parse_file(
-            "unbound",
+        // The cached allowlist mirrors `actions.d`: a miss re-reads it.
+        let actions = dir.path().join("actions.d");
+        std::fs::create_dir(&actions).expect("mkdir");
+        std::fs::write(
+            actions.join("actions_unbound.conf"),
             "[restart]\ntype:script\n[status]\ntype:script_output\n",
-        );
-        al.parse_file("filter", "[reload]\ntype:script\n");
+        )
+        .expect("w");
+        std::fs::write(
+            actions.join("actions_filter.conf"),
+            "[reload]\ntype:script\n",
+        )
+        .expect("w");
+        let al = Allowlist::load_dir(&actions).expect("allowlist");
         let runner = Arc::new(FakeRunner::new());
-        let cc = Arc::new(Configctl::new(runner.clone(), BIN, dir.path(), al));
+        let cc = Arc::new(Configctl::new(runner.clone(), BIN, &actions, al));
         let applier = ConfigApplier::new(
             &cfg,
             &backups,
@@ -354,6 +489,40 @@ mod tests {
                 ConfigctlAction::new("filter", "reload", &[]),
             ],
         }
+    }
+
+    /// The bundled script stays fail closed: full validation with only
+    /// virtual nodes exempt, the dropped/changed leaf check, and a save
+    /// only after both passed.
+    #[test]
+    fn the_model_defaults_script_fails_closed() {
+        let php = include_str!("../../../../packaging/opnsense/libexec/vop-model-defaults.php");
+        let at = |needle: &str| php.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let validate = at("performValidation(true)");
+        let virt = at("vop_is_virtual($model, $field)");
+        let fail = at("vop_fail(\"model validation failed");
+        let lost = at("dropped or changed by the OPNsense models");
+        let save = at("Config::getInstance()->save()");
+        assert!(validate < virt && virt < fail && fail < lost && lost < save);
+        assert!(php.contains("exit(3)") && php.contains("exit(2)"));
+        assert!(!php.contains("serializeToConfig(false, false)"));
+    }
+
+    #[test]
+    fn model_defaults_detail_is_joined_and_bounded() {
+        let out = CmdOutput {
+            status: Some(3),
+            stdout: "summary\n\n  detail\n".into(),
+            stderr: " ".into(),
+        };
+        assert_eq!(model_defaults_detail(&out), "summary; detail");
+        let long = format!("{}\n", "\u{e9}".repeat(MODEL_DEFAULTS_DETAIL_MAX));
+        let d = model_defaults_detail(&CmdOutput::failed(3, &long));
+        assert!(
+            d.len() <= MODEL_DEFAULTS_DETAIL_MAX && d.len() > 1000,
+            "{}",
+            d.len()
+        );
     }
 
     #[tokio::test]
@@ -398,6 +567,84 @@ mod tests {
         // A second apply in the same millisecond gets a distinct backup.
         let r2 = e.applier.apply(&req()).await.expect("apply2");
         assert_ne!(r2.backup, r.backup);
+    }
+
+    #[tokio::test]
+    async fn merged_sections_get_their_model_defaults_before_the_reloads() {
+        let e = env();
+        let php = "/usr/local/bin/php";
+        let script = Path::new("/usr/local/vopnsense/templates/libexec/vop-model-defaults.php");
+        let applier = ConfigApplier::new(
+            &e.cfg,
+            &e.backups,
+            3,
+            e.applier.configctl.clone(),
+            Arc::new(FakeClock::at(1_765_600_000_500)),
+        )
+        .with_model_defaults(ModelDefaults::new(e.runner.clone(), php, script));
+        assert!(format!("{:?}", applier.model_defaults).contains("vop-model-defaults"));
+        e.runner
+            .on(&[php], CmdOutput::ok("OPNsense\\Unbound\\Unbound\n"));
+        e.runner.on(&[BIN], CmdOutput::ok("OK\n"));
+        let r = applier.apply(&req()).await.expect("apply");
+        assert!(r.applied, "{r:?}");
+        let calls = e.runner.call_lines();
+        assert_eq!(
+            calls[0],
+            format!("{php} {} unbound", script.display()),
+            "{calls:?}"
+        );
+        assert!(calls[1].starts_with(BIN), "{calls:?}");
+
+        // A failed defaults step runs no reload and restores the backup.
+        let e = env();
+        let applier = ConfigApplier::new(
+            &e.cfg,
+            &e.backups,
+            3,
+            e.applier.configctl.clone(),
+            Arc::new(FakeClock::at(1_765_600_000_900)),
+        )
+        .with_model_defaults(ModelDefaults::new(e.runner.clone(), php, script));
+        e.runner.on(
+            &[php],
+            CmdOutput::failed(
+                3,
+                "model validation failed for OPNsense\\CICAP\\Antivirus\n  cicap.antivirus.scanfiletypes: Option not in list\n",
+            ),
+        );
+        e.runner.on(&[BIN], CmdOutput::ok("OK\n"));
+        let r = applier.apply(&req()).await.expect("apply");
+        assert!(!r.applied && r.rolled_back, "{r:?}");
+        assert_eq!(r.reloads[0].action, MODEL_DEFAULTS_ACTION);
+        assert!(
+            r.reloads[0]
+                .detail
+                .ends_with("Antivirus; cicap.antivirus.scanfiletypes: Option not in list"),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&e.cfg).expect("cfg"), DOC);
+        // The trust-store merge (no model sections) skips the step.
+        let e = env();
+        let applier = ConfigApplier::new(
+            &e.cfg,
+            &e.backups,
+            3,
+            e.applier.configctl.clone(),
+            Arc::new(FakeClock::at(1_765_600_001_000)),
+        )
+        .with_model_defaults(ModelDefaults::new(e.runner.clone(), php, script));
+        e.runner.on(&[BIN], CmdOutput::ok("OK\n"));
+        let r = applier
+            .apply_merge(
+                &|doc| Ok(config_merge::merge_sections(doc, &[])?),
+                &[],
+                true,
+            )
+            .await
+            .expect("merge");
+        assert!(r.applied);
+        assert!(e.runner.calls().is_empty());
     }
 
     #[tokio::test]

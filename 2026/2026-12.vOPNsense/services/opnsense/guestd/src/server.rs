@@ -532,8 +532,11 @@ mod tests {
             .on(&["/usr/local/sbin/configctl"], CmdOutput::ok("OK"));
         e.runner
             .on(&["/usr/sbin/pkg"], CmdOutput::ok("{\"packages\":{}}"));
-        e.runner
-            .on(&["/usr/local/bin/squidclient"], CmdOutput::ok(""));
+        e.runner.on(&["/usr/local/bin/curl"], CmdOutput::ok(""));
+        e.runner.on(
+            &["/usr/local/bin/php"],
+            CmdOutput::ok("OPNsense\\Unbound\\Unbound\n"),
+        );
         let a = start(e.g.clone()).await;
 
         let (s, b) = call(a, "GET", "/v1/health", "").await;
@@ -578,12 +581,14 @@ mod tests {
         assert_eq!(s, 400);
         e.runner.on(
             &[
-                "/usr/local/bin/squidclient",
-                "-h",
-                "127.0.0.1",
-                "-p",
-                "3128",
-                "-m",
+                "/usr/local/bin/curl",
+                "-sS",
+                "-i",
+                "--noproxy",
+                "*",
+                "--max-time",
+                "30",
+                "-X",
                 "PURGE",
             ],
             CmdOutput::ok("HTTP/1.1 404 Not Found\r\n\r\n"),

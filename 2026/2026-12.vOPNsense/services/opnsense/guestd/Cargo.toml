@@ -12,6 +12,8 @@ path = "src/lib.rs"
 [dependencies]
 vop-domain = { path = "../../../shared/domain" }
 vop-contracts = { path = "../../../shared/contracts" }
+vop-proxy = { path = "../../proxy" }
+vop-cache = { path = "../../cache" }
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true

@@ -1168,6 +1168,16 @@ fn check_proxy(cfg: &DesiredConfig, v: &mut Issues) {
     if unique.len() != ports.len() {
         v.err("proxy", "PRX-002", "proxy ports must be distinct");
     }
+    if ports.contains(&crate::config::SQUID_MANAGER_PORT) {
+        v.err(
+            "proxy",
+            "PRX-002",
+            format!(
+                "port {} is reserved for the Squid cache manager",
+                crate::config::SQUID_MANAGER_PORT
+            ),
+        );
+    }
     if p.memory_cache < Bytes::from_mib(8) {
         v.err(
             "proxy.memory_cache",
@@ -1406,6 +1416,7 @@ fn check_enroll_page(cfg: &DesiredConfig, v: &mut Issues) {
         cfg.proxy.explicit_port,
         cfg.proxy.transparent_http_port,
         cfg.proxy.transparent_https_port,
+        crate::config::SQUID_MANAGER_PORT,
         cfg.mgmt.guestd_port,
         cfg.mgmt.opnsense_api_port,
     ];
@@ -2259,6 +2270,17 @@ mod tests {
         assert!(has_error(&c, "proxy.hold_window", "SEC-003"));
         c.proxy.explicit_port = 0;
         assert!(c.validate().iter().any(|i| i.message.contains("non-zero")));
+        let mut m = valid_config();
+        assert!(!has_error(&m, "proxy", "PRX-002"));
+        m.proxy.explicit_port = crate::config::SQUID_MANAGER_PORT;
+        assert!(
+            m.validate()
+                .iter()
+                .any(|i| i.message.contains("reserved for the Squid cache manager"))
+        );
+        m.proxy.explicit_port = 3128;
+        m.enroll_page.port = crate::config::SQUID_MANAGER_PORT;
+        assert!(has_error(&m, "enroll_page.port", "CERT-002"));
         let mut c = valid_config();
         c.enrollment.probe_host = "bad host".into();
         c.enrollment.managed_networks = vec!["Nope".into(), "IoT".into()];

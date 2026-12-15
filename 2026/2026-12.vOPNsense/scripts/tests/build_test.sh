@@ -16,6 +16,8 @@ mk_root() {
   cp -R "$PROJECT/packaging" "$P/"
   cp "$PROJECT/Cargo.toml" "$P/"
   cp "$PROJECT/bazel/dependencies/versions.bzl" "$P/bazel/dependencies/"
+  mkdir -p "$P/bazel/toolchains"
+  cp "$PROJECT/bazel/toolchains/freebsd-guest-lib.sh" "$P/bazel/toolchains/"
   printf '9.0.0\n' > "$P/.bazelversion"
 }
 
@@ -455,7 +457,26 @@ test_sysroot_rejects_mismatching_base_txz() {
   assert_eq "$SYSROOT_OK" "0" "sysroot not ok"
   assert_eq "$BUILD_FAILED" "1" "build failure"
   assert_contains "${STEP_RESULTS[-1]}" "base.txz not cached; --offline"
-  assert_no_path "$TEST_TMP/xdg/vopnsense/freebsd-15.2-RELEASE-amd64/sysroot"
+  assert_no_path "$TEST_TMP/xdg/vopnsense/freebsd-$(bzl_value FREEBSD_RELEASE)-amd64/sysroot"
+}
+
+# The FreeBSD sysroot pin (FG-08) is recorded twice: versions.bzl (read by
+# build.sh, versions.json) and toolchains.MODULE.bazel (Bazel's repository
+# rule). Both must name the same release, URL and SHA-256, and the release must
+# be the guest's (OPNsense 26.7 = FreeBSD 15.1-RELEASE, docs/qualification.md).
+test_freebsd_sysroot_pin_is_consistent() {
+  local v="$PROJECT/bazel/dependencies/versions.bzl"
+  local m="$PROJECT/bazel/dependencies/toolchains.MODULE.bazel"
+  local rel url sha
+  rel="$(sed -n 's/^FREEBSD_RELEASE = "\(.*\)"$/\1/p' "$v")"
+  url="$(sed -n 's/^FREEBSD_BASE_TXZ_URL = "\(.*\)"$/\1/p' "$v")"
+  sha="$(sed -n 's/^FREEBSD_BASE_TXZ_SHA256 = "\(.*\)"$/\1/p' "$v")"
+  assert_eq "$rel" "15.1-RELEASE" "pinned FreeBSD release"
+  assert_eq "$url" "https://download.freebsd.org/releases/amd64/${rel}/base.txz" "base.txz URL"
+  assert_eq "${#sha}" "64" "sha256 length"
+  assert_contains "$(cat "$m")" "release = \"${rel}\""
+  assert_contains "$(cat "$m")" "sha256 = \"${sha}\""
+  assert_contains "$(cat "$m")" "urls = [\"${url}\"]"
 }
 
 test_guest_build_fails_without_sysroot() {
@@ -465,6 +486,148 @@ test_guest_build_fails_without_sysroot() {
   step_guest_build 2>/dev/null
   assert_eq "$BUILD_FAILED" "1" "build failure"
   assert_contains "${STEP_RESULTS[-1]}" "no FreeBSD sysroot"
+}
+
+# fake_readelf BYTES: a readelf whose -n output carries the FreeBSD
+# NT_VERSION note BYTES (as GNU readelf prints it), e.g. "48 e7 16 00".
+fake_readelf() {
+  local bin="$TEST_TMP/bin"
+  mkdir -p "$bin"
+  cat > "$bin/readelf" <<FAKE
+#!/usr/bin/env bash
+cat <<'NOTES'
+
+Displaying notes found in: .note.tag
+  Owner                Data size 	Description
+  FreeBSD              0x00000004	NT_VERSION (version)
+   description data: $1 
+  FreeBSD              0x00000004	NT_ARCH (architecture)
+   description data: 00 00 00 00 
+NOTES
+FAKE
+  chmod 0755 "$bin/readelf"
+  PATH="$bin:$PATH"
+}
+
+# guest_build_env: a sysroot of the pinned release, a fake cargo and a
+# scratch Cargo target directory.
+guest_build_env() {
+  XDG_CACHE_HOME="$TEST_TMP/xdg"
+  load_build
+  fake_cmd "$TEST_TMP/bin/cargo" 0
+  PATH="$TEST_TMP/bin:$PATH"
+  VOP_FREEBSD_SYSROOT="$TEST_TMP/sr"
+  mkdir -p "$VOP_FREEBSD_SYSROOT/usr/lib" "$VOP_FREEBSD_SYSROOT/usr/include/sys"
+  : > "$VOP_FREEBSD_SYSROOT/usr/lib/crt1.o"
+  printf '#define __FreeBSD_version 1501000\n' > "$VOP_FREEBSD_SYSROOT/usr/include/sys/param.h"
+  export VOP_FREEBSD_SYSROOT
+  CARGO_TARGET_DIR="$TEST_TMP/target"
+  SYSROOT_OK=1
+  setup_cargo
+}
+
+# Cargo does not track VOP_FREEBSD_SYSROOT: FreeBSD outputs stamped with
+# another sysroot (here: the 15.2 pin before the re-pin) are removed before
+# the guest build, host outputs are kept, and the new identity is stamped.
+test_guest_build_removes_outputs_of_another_sysroot() {
+  guest_build_env
+  fake_readelf "48 e7 16 00"
+  local t="$CARGO_TARGET_DIR/x86_64-unknown-freebsd"
+  mkdir -p "$t/release" "$CARGO_TARGET_DIR/release"
+  printf 'release=15.2-RELEASE old\n' > "$t/.vop-sysroot"
+  printf 'old\n' > "$t/release/vop-guestd"
+  printf 'host\n' > "$CARGO_TARGET_DIR/release/vopnsensectl"
+  step_guest_build 2>/dev/null >/dev/null
+  assert_no_path "$t/release/vop-guestd"
+  assert_file "$CARGO_TARGET_DIR/release/vopnsensectl"
+  assert_contains "$(cat "$t/.vop-sysroot")" "release=$(bzl_value FREEBSD_RELEASE) "
+  assert_contains "$(cat "$t/.vop-sysroot")" "sysroot=$TEST_TMP/sr "
+  assert_contains "$(cat "$t/.vop-sysroot")" "freebsd_version=1501000"
+  assert_eq "$GUEST_BUILT" "1" "guest built"
+  assert_eq "${STEP_RESULTS[-1]}" "PASS ($(bzl_value FREEBSD_RELEASE), ABI note 1501000)" "result"
+  assert_line "$TEST_TMP/bin/cargo.log" \
+    "build --manifest-path $P/Cargo.toml --locked --release --target x86_64-unknown-freebsd -p vop-guestd -p vop-icapd"
+}
+
+# Outputs without a stamp (built before the stamp existed) are removed too.
+test_guest_build_removes_unstamped_outputs() {
+  guest_build_env
+  fake_readelf "48 e7 16 00"
+  local t="$CARGO_TARGET_DIR/x86_64-unknown-freebsd"
+  mkdir -p "$t/release"
+  printf 'old\n' > "$t/release/vop-icapd"
+  step_guest_build 2>/dev/null >/dev/null
+  assert_no_path "$t/release/vop-icapd"
+  assert_file "$t/.vop-sysroot"
+}
+
+test_guest_build_keeps_outputs_of_the_same_sysroot() {
+  guest_build_env
+  fake_readelf "48 e7 16 00"
+  local t="$CARGO_TARGET_DIR/x86_64-unknown-freebsd"
+  mkdir -p "$t/release"
+  vop_fbsd_sysroot_identity "$(bzl_value FREEBSD_RELEASE)" "$(bzl_value FREEBSD_BASE_TXZ_SHA256)" \
+    "$VOP_FREEBSD_SYSROOT" > "$t/.vop-sysroot"
+  printf 'fresh\n' > "$t/release/vop-guestd"
+  step_guest_build 2>/dev/null >/dev/null
+  assert_file "$t/release/vop-guestd"
+  assert_eq "$GUEST_BUILT" "1" "guest built"
+}
+
+# Binaries whose FreeBSD ABI note is not the pinned release's osreldate
+# (here 1502000 = 15.2) fail the build and are never bundled.
+test_guest_build_fails_on_foreign_abi_note() {
+  guest_build_env
+  fake_readelf "30 eb 16 00"
+  step_guest_build 2>/dev/null >/dev/null
+  assert_eq "$GUEST_BUILT" "0" "guest not built"
+  assert_eq "$BUILD_FAILED" "1" "build failure"
+  assert_contains "${STEP_RESULTS[-1]}" "FreeBSD ABI note is not 1501000"
+  assert_contains "$(cat "$LOG_DIR/cargo-build-freebsd.log")" "FreeBSD ABI note 1502000, expected 1501000"
+}
+
+test_guest_build_fails_without_abi_note() {
+  guest_build_env
+  fake_cmd "$TEST_TMP/bin/readelf" 0
+  step_guest_build 2>/dev/null >/dev/null
+  assert_eq "$GUEST_BUILT" "0" "guest not built"
+  assert_contains "$(cat "$LOG_DIR/cargo-build-freebsd.log")" "no FreeBSD NT_VERSION note"
+}
+
+test_guest_build_fails_when_cargo_fails() {
+  guest_build_env
+  fake_cmd "$TEST_TMP/bin/cargo" 101
+  step_guest_build 2>/dev/null >/dev/null
+  assert_eq "$GUEST_BUILT" "0" "guest not built"
+  assert_eq "${STEP_RESULTS[-1]}" "FAIL" "result"
+}
+
+test_fbsd_expected_osreldate() {
+  # shellcheck source=/dev/null
+  . "$PROJECT/bazel/toolchains/freebsd-guest-lib.sh"
+  assert_eq "$(vop_fbsd_expected_osreldate 15.1-RELEASE)" "1501000" "15.1"
+  assert_eq "$(vop_fbsd_expected_osreldate 15.2-RELEASE)" "1502000" "15.2"
+  assert_eq "$(vop_fbsd_expected_osreldate 14.10-RELEASE)" "1410000" "14.10"
+  assert_rc 1 vop_fbsd_expected_osreldate 15.1-STABLE
+  assert_rc 1 vop_fbsd_expected_osreldate ""
+}
+
+test_fbsd_sysroot_identity_without_metadata() {
+  # shellcheck source=/dev/null
+  . "$PROJECT/bazel/toolchains/freebsd-guest-lib.sh"
+  mkdir -p "$TEST_TMP/sr"
+  assert_eq "$(vop_fbsd_sysroot_identity 15.1-RELEASE abc "$TEST_TMP/sr")" \
+    "release=15.1-RELEASE pinned_sha256=abc sysroot=$TEST_TMP/sr extracted_sha256=- freebsd_version=-" "identity"
+  printf ' def \n' > "$TEST_TMP/sr/.sha256"
+  assert_contains "$(vop_fbsd_sysroot_identity 15.1-RELEASE abc "$TEST_TMP/sr")" "extracted_sha256=def "
+}
+
+test_fbsd_check_binaries_requires_readelf() {
+  # shellcheck source=/dev/null
+  . "$PROJECT/bazel/toolchains/freebsd-guest-lib.sh"
+  local empty="$TEST_TMP/empty"
+  mkdir -p "$empty"
+  PATH="$empty" assert_rc 1 vop_fbsd_check_binaries 1501000 /nonexistent
 }
 
 # The native frontend (ui/native/src-ui) has its own coverage report; it is

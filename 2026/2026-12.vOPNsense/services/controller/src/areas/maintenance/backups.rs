@@ -38,7 +38,10 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use vop_contracts::api::{BackupInfo, ConfigFormat, CreateBackup, ImportConfig, RestoreBackup};
+use vop_contracts::api::{
+    BackupInfo, BackupList, ConfigFormat, CreateBackup, ImportConfig, RestoreBackup,
+    RestoreBackupQuery,
+};
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_domain::approval::ApprovalKind;
 use vop_domain::ids::{Actor, OperationId, RevisionId};
@@ -49,7 +52,7 @@ use vop_domain::{Secret, UtcTimestamp};
 use vop_maintenance::MaintenanceError;
 use vop_maintenance::backup::{
     BackupInput, BackupKind, BackupRef, EXTENSION, Manifest, backup_file_name,
-    parse_backup_file_name, select_retention, write_backup,
+    normalize_fingerprint, parse_backup_file_name, select_retention, write_backup,
 };
 use vop_maintenance::restore::{
     RESTORE_CA_CHANGE_CONFIRMATION, RESTORE_CONFIRMATION, RestoreContext, RestorePlan,
@@ -60,25 +63,6 @@ use vop_maintenance::restore::{
 pub const REVISION_MEMBER: &str = "revision.toml";
 /// Configuration member holding the guest `config.xml`.
 pub const GUEST_CONFIG_MEMBER: &str = "opnsense/config.xml";
-
-/// A listed backup: the contract fields plus the file path.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct ListedBackup {
-    /// Contract fields.
-    #[serde(flatten)]
-    pub info: BackupInfo,
-    /// File on the controller host.
-    pub path: String,
-    /// Note recorded in the backup.
-    pub note: Option<String>,
-}
-
-/// `GET /backups` body (newest first).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct ListedBackups {
-    /// Backups.
-    pub backups: Vec<ListedBackup>,
-}
 
 fn file_of(ctx: &AppContext, id: &str) -> Option<PathBuf> {
     let name = format!("{id}.{EXTENSION}");
@@ -231,9 +215,63 @@ fn reason_of(kind: BackupKind, note: Option<&str>) -> &'static str {
     }
 }
 
+/// SHA-256 fingerprint (normalized lower-case hex) of the active
+/// inspection CA: `Ok(None)` without a CA, `Err` when it cannot be read.
+fn active_ca_fingerprint(ctx: &AppContext) -> Result<Option<String>, String> {
+    ctx.areas
+        .maintenance
+        .backend()
+        .inspection_ca(ctx)?
+        .map(|c| {
+            vop_maintenance::pem::certificate_fingerprint(&c.cert_pem)
+                .map(|fp| normalize_fingerprint(&fp))
+                .map_err(|e| e.to_string())
+        })
+        .transpose()
+}
+
+/// Whether a backup holding the CA `backup_fp` (with its key when
+/// `includes_key`) changes the CA identity when restored without
+/// `keep_ca`. Unknown when the active CA cannot be read: reported as no
+/// change (the restore itself checks again and refuses).
+pub fn backup_changes_ca(
+    backup_fp: Option<&str>,
+    includes_key: bool,
+    active: &Result<Option<String>, String>,
+) -> bool {
+    match (backup_fp, active) {
+        (Some(fp), Ok(active)) if includes_key => {
+            active.as_deref() != Some(normalize_fingerprint(fp).as_str())
+        }
+        _ => false,
+    }
+}
+
+/// Why a restore adopting the CA `fp` of a backup is refused here (the
+/// same checks [`restore`] makes), or `None` when it is allowed.
+pub fn ca_restore_blocked(ctx: &AppContext, fp: Option<&str>) -> Option<String> {
+    let fp = fp?;
+    if crate::areas::proxy_ca_cache::ca::is_compromised_fp(ctx, fp) {
+        return Some(
+            "the inspection CA of this backup is marked compromised and is never used again"
+                .to_owned(),
+        );
+    }
+    if !ctx.areas.maintenance.backend().ca_install_supported() {
+        return Some(
+            "restoring a CA identity is not supported on this installation yet".to_owned(),
+        );
+    }
+    None
+}
+
 /// The listed backups (newest first).
-pub fn list_backups(ctx: &AppContext) -> ListedBackups {
+pub fn list_backups(ctx: &AppContext) -> BackupList {
     let dir = backups_dir(ctx);
+    let active = active_ca_fingerprint(ctx);
+    if let Err(e) = &active {
+        tracing::warn!(error = %e, "active inspection CA unreadable; backups list no CA change");
+    }
     let backups = backup_files(ctx)
         .into_iter()
         .filter_map(|(name, created_at, kind)| {
@@ -246,21 +284,31 @@ pub fn list_backups(ctx: &AppContext) -> ListedBackups {
                     return None;
                 }
             };
-            Some(ListedBackup {
-                info: BackupInfo {
-                    id: name.trim_end_matches(&format!(".{EXTENSION}")).to_owned(),
-                    created_at,
-                    size: Bytes(bytes.len() as u64),
-                    revision: manifest.revision.map(RevisionId),
-                    encrypted: manifest.encrypted,
-                    reason: reason_of(kind, manifest.note.as_deref()).to_owned(),
-                },
+            let ca_fingerprint = manifest
+                .ca_fingerprint_sha256
+                .as_deref()
+                .map(normalize_fingerprint);
+            let ca_change =
+                backup_changes_ca(ca_fingerprint.as_deref(), manifest.includes_ca_key, &active);
+            Some(BackupInfo {
+                id: name.trim_end_matches(&format!(".{EXTENSION}")).to_owned(),
+                created_at,
+                size: Bytes(bytes.len() as u64),
+                revision: manifest.revision.map(RevisionId),
+                encrypted: manifest.encrypted,
+                reason: reason_of(kind, manifest.note.as_deref()).to_owned(),
+                ca_change,
+                ca_restore_blocked: ca_change
+                    .then(|| ca_restore_blocked(ctx, ca_fingerprint.as_deref()))
+                    .flatten(),
+                includes_ca_key: manifest.includes_ca_key,
+                ca_fingerprint,
                 path: path.display().to_string(),
                 note: manifest.note,
             })
         })
         .collect();
-    ListedBackups { backups }
+    BackupList { backups }
 }
 
 /// `GET /backups/{id}/download` (non-contract): the `.vopbak` file through
@@ -289,7 +337,7 @@ pub async fn download(State(ctx): State<AppState>, Path(id): Path<String>) -> Ap
 }
 
 /// `GET /backups`.
-pub async fn list(State(ctx): State<AppState>) -> ApiResult<axum::Json<ListedBackups>> {
+pub async fn list(State(ctx): State<AppState>) -> ApiResult<axum::Json<BackupList>> {
     Ok(axum::Json(list_backups(&ctx)))
 }
 
@@ -379,15 +427,7 @@ pub async fn validate(
     let path = file_of(ctx, id)
         .filter(|p| p.is_file())
         .ok_or_else(|| ApiError::new(ApiErrorCode::NotFound, format!("backup {id} not found")))?;
-    let active = ctx
-        .areas
-        .maintenance
-        .backend()
-        .inspection_ca(ctx)
-        .map_err(internal)?
-        .map(|c| vop_maintenance::pem::certificate_fingerprint(&c.cert_pem))
-        .transpose()
-        .map_err(internal)?;
+    let active = active_ca_fingerprint(ctx).map_err(internal)?;
     let rctx = RestoreContext {
         vopnsense_version: env!("CARGO_PKG_VERSION").to_owned(),
         supported_db_schema: ctx.db.with(|d| d.schema_version()).map_err(internal)?,
@@ -400,15 +440,6 @@ pub async fn validate(
     .await
     .map_err(internal)?
     .map_err(restore_error)
-}
-
-/// `POST /backups/{id}/restore` query (non-contract extension).
-#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
-pub struct RestoreQuery {
-    /// Restore while keeping the active inspection CA, even if the backup
-    /// holds another CA with its key (no CA identity change).
-    #[serde(default)]
-    pub keep_ca: bool,
 }
 
 /// Whether restoring `plan` changes the CA identity: the backup holds a
@@ -432,7 +463,7 @@ pub async fn restore(
     State(ctx): State<AppState>,
     op: Operator,
     Path(id): Path<String>,
-    Query(q): Query<RestoreQuery>,
+    Query(q): Query<RestoreBackupQuery>,
     Json(req): Json<RestoreBackup>,
 ) -> ApiResult<Response> {
     let pass = passphrase_of(req.passphrase.as_ref());

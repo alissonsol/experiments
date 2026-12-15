@@ -177,6 +177,25 @@ pub struct ConflictBody {
     pub diff: Vec<DiffEntry>,
 }
 
+/// Structured detail of a `409 Conflict` refusing a change whose plan
+/// interrupts forwarding until the operator confirms it (CFG-001: the
+/// expected operational impact is shown before applying). The client lists
+/// [`Self::steps`] and resends the request with the typed [`Self::phrase`]
+/// and [`Self::plan_hash`]; the server approves only a plan with that hash
+/// and otherwise refuses again with the new plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct ConfirmationRequired {
+    /// Typed confirmation phrase (e.g. [`crate::confirm::APPLY`]).
+    pub phrase: String,
+    /// Hash of the refused plan (base revision, diff and steps; it does not
+    /// depend on a draft id) to send back with the confirmation.
+    pub plan_hash: String,
+    /// Every step of the refused plan with its impact and expected
+    /// interruption.
+    pub steps: Vec<crate::api::PlanStep>,
+}
+
 /// JSON body of every error response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
@@ -195,6 +214,11 @@ pub struct ErrorBody {
     /// Operation holding the resource (`operation_in_progress`).
     #[schema(value_type = Option<String>)]
     pub operation_id: Option<OperationId>,
+    /// The refused change needs a typed confirmation of the plan shown
+    /// (`conflict`); absent on every other error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub confirmation_required: Option<ConfirmationRequired>,
 }
 
 /// An API error as a Rust error value.
@@ -211,6 +235,9 @@ pub struct ApiError {
     pub conflict: Option<ConflictBody>,
     /// Blocking operation.
     pub operation_id: Option<OperationId>,
+    /// Typed confirmation the refused change needs (boxed: rare and
+    /// large, it keeps `Result<_, ApiError>` small).
+    pub confirmation_required: Option<Box<ConfirmationRequired>>,
 }
 
 impl ApiError {
@@ -222,6 +249,7 @@ impl ApiError {
             issues: Vec::new(),
             conflict: None,
             operation_id: None,
+            confirmation_required: None,
         }
     }
 
@@ -246,6 +274,15 @@ impl ApiError {
         ApiError {
             conflict: Some(body),
             ..ApiError::new(ApiErrorCode::Conflict, msg)
+        }
+    }
+
+    /// A `conflict` refusing a change until its plan is confirmed with the
+    /// typed phrase (see [`ConfirmationRequired`]).
+    pub fn needs_confirmation(message: impl Into<String>, detail: ConfirmationRequired) -> Self {
+        ApiError {
+            confirmation_required: Some(Box::new(detail)),
+            ..ApiError::new(ApiErrorCode::Conflict, message)
         }
     }
 
@@ -274,6 +311,7 @@ impl ApiError {
             issues: self.issues.clone(),
             conflict: self.conflict.clone(),
             operation_id: self.operation_id,
+            confirmation_required: self.confirmation_required.as_deref().cloned(),
         }
     }
 }
@@ -286,6 +324,7 @@ impl From<ErrorBody> for ApiError {
             issues: b.issues,
             conflict: b.conflict,
             operation_id: b.operation_id,
+            confirmation_required: b.confirmation_required.map(Box::new),
         }
     }
 }
@@ -347,5 +386,26 @@ mod tests {
         let op = OperationId::new();
         let busy = ApiError::busy(op);
         assert_eq!(busy.body(None).operation_id, Some(op));
+        let plain = serde_json::to_value(busy.body(None)).expect("ser");
+        assert!(plain.get("confirmation_required").is_none(), "{plain}");
+
+        let n = ApiError::needs_confirmation(
+            "confirm",
+            ConfirmationRequired {
+                phrase: crate::confirm::APPLY.into(),
+                plan_hash: "h".into(),
+                steps: vec![crate::api::PlanStep {
+                    name: "wan".into(),
+                    description: "reconfigure WAN".into(),
+                    impact: crate::api::ImpactKind::ForwardingInterruption,
+                    expected_interruption_ms: Some(2_000),
+                    privileged: false,
+                }],
+            },
+        );
+        assert_eq!(n.http_status(), 409);
+        let b = n.body(None);
+        json_round_trip(&b);
+        assert_eq!(ApiError::from(b), n);
     }
 }

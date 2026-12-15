@@ -5,7 +5,9 @@
 //! store under the systemd master credential, the guestd mTLS link, the
 //! pinned OPNsense API client and `tar` for the package catalogue.
 
-use crate::areas::lifecycle::provision::{ConsoleIo, Firmware, ProvisionIo, select_guest_bundle};
+use crate::areas::lifecycle::provision::{
+    ConsoleIo, Firmware, PluginInstallError, ProvisionIo, UpdatePoll, select_guest_bundle,
+};
 use crate::guest::{GuestLink, OpnApiLink};
 use async_trait::async_trait;
 use std::net::SocketAddr;
@@ -13,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use vop_domain::Secret;
+use vop_opnsense::api::{ActionBaseline, ActionProgress, OpnApiError};
 use vop_opnsense::api::{ApiCredentials, OpnApiClient};
 use vop_opnsense::plugins::PackageInfo;
 
@@ -43,11 +46,22 @@ impl Firmware for ApiFirmware {
         self.0.firmware_info().await.map_err(|e| e.to_string())
     }
 
-    async fn install(&self, plugin: &str) -> Result<(), String> {
+    async fn install(&self, plugin: &str) -> Result<(), PluginInstallError> {
+        install_with(&self.0, plugin).await
+    }
+
+    async fn start_update(&self) -> Result<ActionBaseline, String> {
+        start_update_with(&self.0).await
+    }
+
+    async fn poll_update(&self, baseline: &ActionBaseline) -> UpdatePoll {
+        poll_update_with(&self.0, baseline).await
+    }
+
+    async fn set_mirror(&self, url: &str) -> Result<(), String> {
         self.0
-            .install_plugin_and_wait(plugin, PLUGIN_POLL, PLUGIN_TIMEOUT)
+            .firmware_set_mirror(url)
             .await
-            .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
@@ -57,6 +71,55 @@ impl Firmware for ApiFirmware {
             .await
             .map_err(|e| e.to_string())
     }
+}
+
+/// [`Firmware::install`] over an API client (also used by clients with
+/// another transport, e.g. the live QA driver).
+pub async fn install_with(c: &OpnApiClient, plugin: &str) -> Result<(), PluginInstallError> {
+    match c
+        .install_plugin_and_wait(plugin, PLUGIN_POLL, PLUGIN_TIMEOUT)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(OpnApiError::CoreOutOfDate(line)) => Err(PluginInstallError::CoreOutOfDate(line)),
+        Err(e) => Err(PluginInstallError::Failed(e.to_string())),
+    }
+}
+
+/// [`Firmware::start_update`] over an API client.
+pub async fn start_update_with(c: &OpnApiClient) -> Result<ActionBaseline, String> {
+    let baseline = c.action_baseline(Some("UPDATE")).await;
+    c.firmware_update().await.map_err(|e| e.to_string())?;
+    Ok(baseline)
+}
+
+/// [`Firmware::poll_update`] over an API client. A requested reboot (base
+/// or kernel sets) is a failure: provisioning serves packages only.
+pub async fn poll_update_with(c: &OpnApiClient, baseline: &ActionBaseline) -> UpdatePoll {
+    match c.upgrade_status().await {
+        Ok(st) => match st.progress {
+            ActionProgress::Running => UpdatePoll::Running,
+            _ if !baseline.is_fresh(&st.log) => UpdatePoll::Running,
+            ActionProgress::Done => UpdatePoll::Done,
+            ActionProgress::Reboot => {
+                UpdatePoll::Failed("the update asks for a reboot (base or kernel sets)".into())
+            }
+            ActionProgress::Error => UpdatePoll::Failed(log_tail(&st.log)),
+        },
+        // While the update replaces the GUI packages the API answers 404
+        // (stale lighttpd) or 5xx (php-fpm or configd restarting), or not at
+        // all: transient, the update keeps running (live OPNsense 26.7).
+        Err(OpnApiError::Transport(_)) => UpdatePoll::Unavailable,
+        Err(OpnApiError::Http { status, .. }) if status == 404 || status >= 500 => {
+            UpdatePoll::Unavailable
+        }
+        Err(e) => UpdatePoll::Failed(e.to_string()),
+    }
+}
+
+fn log_tail(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(5)..].join("\n")
 }
 
 fn https_base(addr: SocketAddr) -> Result<reqwest::Url, String> {
@@ -164,5 +227,110 @@ impl ProvisionIo for SysProvisionIo {
             return Err("the package catalogue is too large".into());
         }
         String::from_utf8(out.stdout).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn client(uri: &str) -> OpnApiClient {
+        OpnApiClient::with_client(
+            reqwest::Url::parse(uri).expect("url"),
+            ApiCredentials {
+                key: "k".into(),
+                secret: Secret::new("s".into()),
+            },
+            reqwest::Client::new(),
+        )
+    }
+
+    async fn status(body: serde_json::Value) -> UpdatePoll {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/core/firmware/upgradestatus"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let baseline = ActionBaseline {
+            log: Some("old".into()),
+            marker: Some("UPDATE".into()),
+        };
+        poll_update_with(&client(&server.uri()), &baseline).await
+    }
+
+    #[tokio::test]
+    async fn update_polls_map_the_upgrade_status() {
+        let fresh = "***GOT REQUEST TO UPDATE***";
+        assert_eq!(
+            status(json!({"status": "running", "log": "x"})).await,
+            UpdatePoll::Running
+        );
+        // The previous action's `done` is not this update's.
+        assert_eq!(
+            status(json!({"status": "done", "log": "old"})).await,
+            UpdatePoll::Running
+        );
+        assert_eq!(
+            status(json!({"status": "done", "log": fresh})).await,
+            UpdatePoll::Done
+        );
+        assert!(matches!(
+            status(json!({"status": "reboot", "log": fresh})).await,
+            UpdatePoll::Failed(m) if m.contains("reboot")
+        ));
+        assert!(matches!(
+            status(json!({"status": "error", "log": format!("{fresh}\na\nb\nc\nd\ne\npkg: failed")})).await,
+            UpdatePoll::Failed(m) if m.ends_with("pkg: failed") && !m.contains("GOT REQUEST")
+        ));
+        assert!(matches!(
+            status(json!({"status": "bogus"})).await,
+            UpdatePoll::Failed(_)
+        ));
+        // Live 26.7: php-fpm restarting answers 500.
+        let busy = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/core/firmware/upgradestatus"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&busy)
+            .await;
+        assert_eq!(
+            poll_update_with(&client(&busy.uri()), &ActionBaseline::default()).await,
+            UpdatePoll::Unavailable
+        );
+        let denied = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/core/firmware/upgradestatus"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&denied)
+            .await;
+        assert!(matches!(
+            poll_update_with(&client(&denied.uri()), &ActionBaseline::default()).await,
+            UpdatePoll::Failed(_)
+        ));
+        // Live 26.7: a stale lighttpd answers 404; a closed port refuses.
+        let server = MockServer::start().await;
+        assert_eq!(
+            poll_update_with(&client(&server.uri()), &ActionBaseline::default()).await,
+            UpdatePoll::Unavailable
+        );
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        assert_eq!(
+            poll_update_with(
+                &client(&format!("http://127.0.0.1:{port}/")),
+                &ActionBaseline::default()
+            )
+            .await,
+            UpdatePoll::Unavailable
+        );
+        // A refused start is an error.
+        assert!(start_update_with(&client(&server.uri())).await.is_err());
     }
 }

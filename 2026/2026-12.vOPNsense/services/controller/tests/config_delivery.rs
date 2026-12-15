@@ -8,14 +8,16 @@
 //! one-time download of protected exports.
 
 use serde_json::json;
+use std::sync::Arc;
 use vop_contracts::guest::GuestServiceName;
 use vop_domain::config::{IdsMode, WanMode};
-use vop_domain::operation::{OperationState, RollbackOutcome};
+use vop_domain::operation::{OperationState, ResourceDomain, RollbackOutcome};
 use vop_domain::secret::{SecretInput, SecretRef};
 use vopnsensed::areas::config_security::export::{export_dir, export_path, unseal};
 use vopnsensed::areas::config_security::ports::RuleFileText;
 use vopnsensed::areas::config_security::testing::{Harness, healthy};
 use vopnsensed::areas::config_security::{records, sync_ids_rules};
+use vopnsensed::ops::{FnStep, OpSpec};
 use vopnsensed::testkit::{operator, valid_config};
 
 const RULES: &str = "\
@@ -65,7 +67,7 @@ async fn the_rule_inventory_comes_from_the_guest_rule_files() {
             .find(|s| s.xpath == "OPNsense/IDS")
             .expect("IDS section");
         assert!(
-            ids.xml.contains("<ips>0</ips>"),
+            ids.xml.contains("<mode>pcap</mode>"),
             "no inventory: alert-only: {}",
             ids.xml
         );
@@ -103,7 +105,7 @@ async fn the_rule_inventory_comes_from_the_guest_rule_files() {
         );
         let ids = &rec.applies[0].sections[0].xml;
         assert!(
-            ids.contains("<ips>1</ips>") && !ids.contains("<action>drop</action>"),
+            ids.contains("<mode>netmap</mode>") && !ids.contains("<action>drop</action>"),
             "{ids}"
         );
         let reloads: Vec<String> = rec.applies[1]
@@ -111,7 +113,7 @@ async fn the_rule_inventory_comes_from_the_guest_rule_files() {
             .iter()
             .map(|r| r.command_line().trim_start_matches("configctl ").to_owned())
             .collect();
-        assert_eq!(reloads, ["ids restart"]);
+        assert_eq!(reloads, ["template reload OPNsense/IDS", "ids restart"]);
     }
     // The record keeps the other sections' digests.
     let stored = records::current(&ctx.db).expect("db").expect("record");
@@ -315,8 +317,26 @@ async fn a_rejected_review_leaves_no_approval_record() {
     assert_eq!(count(&h), before + 1, "the accepted review is audited");
 }
 
+/// No revision is left as an editable or approved draft.
+async fn assert_no_open_draft(h: &Harness) {
+    let revs = h.call("GET", "/config/revisions", None).await;
+    assert_eq!(revs.status, 200, "{}", revs.text);
+    let open: Vec<&serde_json::Value> = revs.body["revisions"]
+        .as_array()
+        .expect("revisions")
+        .iter()
+        .filter(|r| {
+            matches!(
+                r["status"].as_str(),
+                Some("draft" | "validated" | "planned" | "approved")
+            )
+        })
+        .collect();
+    assert!(open.is_empty(), "orphan drafts: {open:?}");
+}
+
 #[tokio::test]
-async fn a_disruptive_ids_mode_plan_is_left_for_the_approve_path() {
+async fn a_disruptive_ids_mode_switch_needs_apply_and_leaves_no_draft() {
     let dir = tempfile::tempdir().expect("tmp");
     let h = Harness::new(dir.path());
     // With an inventory the IDS section follows the mode.
@@ -335,13 +355,132 @@ async fn a_disruptive_ids_mode_plan_is_left_for_the_approve_path() {
         .call("PUT", "/ids/mode", Some(json!({"mode": "ips"})))
         .await;
     assert_eq!(a.status, 409, "{}", a.text);
+    assert_eq!(a.body["code"], "conflict", "{}", a.text);
     assert!(a.text.contains("typed confirmation"), "{}", a.text);
+    // The refusal carries the plan's impact and the hash to confirm.
+    let detail = &a.body["confirmation_required"];
+    assert_eq!(detail["phrase"], "APPLY", "{}", a.text);
+    let hash = detail["plan_hash"].as_str().expect("plan_hash").to_owned();
+    let steps = detail["steps"].as_array().expect("steps");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["impact"] == "forwarding_interruption"
+                && s["description"].as_str().is_some_and(|d| !d.is_empty())),
+        "{}",
+        a.text
+    );
     let cfg = h.call("GET", "/config", None).await;
     assert_eq!(
         cfg.body["config"]["ids"]["mode"], "ids",
         "nothing applied: {}",
         cfg.text
     );
+    assert_no_open_draft(&h).await;
+    // The same request yields the same plan hash (it does not depend on
+    // the draft created for each request).
+    let again = h
+        .call("PUT", "/ids/mode", Some(json!({"mode": "ips"})))
+        .await;
+    assert_eq!(
+        again.body["confirmation_required"]["plan_hash"], hash,
+        "{}",
+        again.text
+    );
+    // A wrong phrase is refused the same way.
+    let wrong = h
+        .call(
+            "PUT",
+            "/ids/mode",
+            Some(json!({"mode": "ips", "confirmation": "apply", "plan_hash": hash})),
+        )
+        .await;
+    assert_eq!(wrong.status, 409, "{}", wrong.text);
+    assert!(
+        wrong.body["confirmation_required"].is_object(),
+        "{}",
+        wrong.text
+    );
+    assert_no_open_draft(&h).await;
+    // A bare APPLY is not bound to a reviewed plan and approves nothing.
+    let bare = h
+        .call(
+            "PUT",
+            "/ids/mode",
+            Some(json!({"mode": "ips", "confirmation": "APPLY"})),
+        )
+        .await;
+    assert_eq!(bare.status, 409, "{}", bare.text);
+    assert_no_open_draft(&h).await;
+    // APPLY for another plan is refused with the current plan.
+    let stale = h
+        .call(
+            "PUT",
+            "/ids/mode",
+            Some(json!({"mode": "ips", "confirmation": "APPLY", "plan_hash": "0000"})),
+        )
+        .await;
+    assert_eq!(stale.status, 409, "{}", stale.text);
+    assert!(stale.text.contains("plan changed"), "{}", stale.text);
+    assert_eq!(
+        stale.body["confirmation_required"]["plan_hash"], hash,
+        "{}",
+        stale.text
+    );
+    assert_no_open_draft(&h).await;
+    // While another guest-config operation runs, the switch is refused as
+    // busy (no confirmation detail, no draft), even with the confirmation.
+    let release = Arc::new(tokio::sync::Notify::new());
+    let r = release.clone();
+    let blocker = h
+        .ctx()
+        .ops
+        .submit(
+            OpSpec::new("guest.other", ResourceDomain::GuestConfig).step(FnStep::new(
+                "wait",
+                Arc::new(move |_| {
+                    let r = r.clone();
+                    Box::pin(async move {
+                        r.notified().await;
+                        Ok(())
+                    })
+                }),
+            )),
+        )
+        .expect("submit");
+    for body in [
+        json!({"mode": "ips"}),
+        json!({"mode": "ips", "confirmation": "APPLY", "plan_hash": hash}),
+    ] {
+        let busy = h.call("PUT", "/ids/mode", Some(body)).await;
+        assert_eq!(busy.status, 409, "{}", busy.text);
+        assert!(busy.text.contains("guest configuration"), "{}", busy.text);
+        assert!(
+            busy.body.get("confirmation_required").is_none(),
+            "{}",
+            busy.text
+        );
+        assert_no_open_draft(&h).await;
+    }
+    release.notify_one();
+    h.ctx().ops.wait(blocker).await.expect("blocker");
+    // The typed confirmation APPLY with the shown plan hash approves the
+    // disruptive plan.
+    let ok = h
+        .call(
+            "PUT",
+            "/ids/mode",
+            Some(json!({"mode": "ips", "confirmation": "APPLY", "plan_hash": hash})),
+        )
+        .await;
+    assert_eq!(h.wait(&ok).await.state, OperationState::Succeeded);
+    let cfg = h.call("GET", "/config", None).await;
+    assert_eq!(cfg.body["config"]["ids"]["mode"], "ips", "{}", cfg.text);
+    assert_no_open_draft(&h).await;
+    let back = h
+        .call("PUT", "/ids/mode", Some(json!({"mode": "ids"})))
+        .await;
+    assert_eq!(h.wait(&back).await.state, OperationState::Succeeded);
 
     // With the record (written again by the next apply), the mode switch
     // restarts Suricata only and is applied directly.
@@ -366,7 +505,7 @@ async fn a_disruptive_ids_mode_plan_is_left_for_the_approve_path() {
                 .map(|r| format!("{} {}", r.service, r.action))
         })
         .collect();
-    assert_eq!(reloads, ["ids restart"]);
+    assert_eq!(reloads, ["template reload", "ids restart"]);
 }
 
 #[tokio::test]

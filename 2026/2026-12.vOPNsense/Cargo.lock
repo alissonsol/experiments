@@ -3667,6 +3667,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -5613,8 +5614,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vop-cache",
  "vop-contracts",
  "vop-domain",
+ "vop-proxy",
 ]
 
 [[package]]

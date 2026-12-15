@@ -948,8 +948,8 @@ mod tests {
     #[tokio::test]
     async fn trust_content_and_side_channel_endpoints() {
         use vop_contracts::guest::{
-            CacheAdmissionState, ConfigctlAction, GuestFileTarget, GuestFileWrite, IdsRuleFile,
-            InspectionCaCert, InspectionCaEntry, InspectionCaKey, PurgeTarget,
+            CacheAdmissionState, GuestFileTarget, GuestFileWrite, IdsRuleFile, InspectionCaCert,
+            InspectionCaEntry, InspectionCaKey, PurgeTarget,
         };
         let server = MockServer::start().await;
         let applied = ConfigApplyResult {
@@ -964,7 +964,7 @@ mod tests {
                 generation: 4,
                 key_pem: pem("PRIVATE KEY", "k4"),
             }),
-            reloads: vec![ConfigctlAction::new("proxy", "reconfigure", &[])],
+            reloads: crate::compat::proxy_apply().to_vec(),
         };
         let status = InspectionTrustStatus {
             entries: vec![InspectionCaEntry {

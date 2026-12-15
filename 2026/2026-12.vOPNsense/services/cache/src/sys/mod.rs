@@ -3,12 +3,13 @@
 //! Side-effecting adapters (run inside the OPNsense guest by `vop-guestd`):
 //!
 //! * [`FsSwapFiles`] — reads swap file heads under the `aufs` `cache_dir`;
-//! * [`SquidclientManager`] — runs `squidclient mgr:objects` with a fixed
-//!   argv and streams its stdout; a non-zero exit status surfaces as a
-//!   read error at the end of the stream, so a failed dump never drops
-//!   inventory entries. squidclient exits 0 on HTTP error replies; the
-//!   parser ([`crate::mgr_objects::parse_stream`]) rejects any dump whose
-//!   status line is not `200`.
+//! * [`CurlManager`] — fetches `mgr:objects` with `curl` (fixed argv,
+//!   [`crate::admin::manager_argv`]; Squid 7 ships no `squidclient`) and
+//!   streams its stdout; a non-zero exit status surfaces as a read error
+//!   at the end of the stream, so a failed dump never drops inventory
+//!   entries. curl exits 0 on HTTP error replies; the parser
+//!   ([`crate::mgr_objects::parse_stream`]) rejects any dump whose status
+//!   line is not `200`.
 
 use crate::error::CacheError;
 use crate::squid_cache_conf::{AUFS_L1, AUFS_L2};
@@ -48,19 +49,19 @@ impl SwapFiles for FsSwapFiles {
     }
 }
 
-/// `squidclient` cache manager client.
+/// `curl` cache manager client.
 #[derive(Debug, Clone)]
-pub struct SquidclientManager {
-    /// Program path.
+pub struct CurlManager {
+    /// Program path (`curl`).
     pub program: PathBuf,
-    /// Proxy port on 127.0.0.1.
+    /// Manager port on 127.0.0.1.
     pub port: u16,
 }
 
-impl Default for SquidclientManager {
+impl Default for CurlManager {
     fn default() -> Self {
-        SquidclientManager {
-            program: PathBuf::from(crate::admin::SQUIDCLIENT),
+        CurlManager {
+            program: PathBuf::from(crate::admin::CURL),
             port: crate::admin::DEFAULT_MANAGER_PORT,
         }
     }
@@ -83,7 +84,7 @@ impl Read for ChildReader {
             let status = self.child.wait()?;
             if !status.success() {
                 return Err(std::io::Error::other(format!(
-                    "squidclient exited with {status}"
+                    "cache manager client exited with {status}"
                 )));
             }
         }
@@ -100,27 +101,24 @@ impl Drop for ChildReader {
     }
 }
 
-impl CacheManager for SquidclientManager {
+impl CacheManager for CurlManager {
     fn objects(&self) -> Result<Box<dyn BufRead + Send>, CacheError> {
+        let argv =
+            crate::admin::manager_argv(self.port, "objects", crate::admin::MANAGER_TIMEOUT_SECS)?;
         let mut child = Command::new(&self.program)
-            .args([
-                "-h",
-                "127.0.0.1",
-                "-p",
-                &self.port.to_string(),
-                "-T",
-                &crate::admin::SQUIDCLIENT_TIMEOUT_SECS.to_string(),
-                "mgr:objects",
-            ])
+            .args(&argv[1..])
+            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| CacheError::Command(format!("cannot run squidclient: {e}")))?;
+            .map_err(|e| {
+                CacheError::Command(format!("cannot run the cache manager client: {e}"))
+            })?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| CacheError::Command("squidclient stdout unavailable".into()))?;
+            .ok_or_else(|| CacheError::Command("cache manager client stdout unavailable".into()))?;
         Ok(Box::new(BufReader::new(ChildReader {
             child,
             stdout,
@@ -151,20 +149,23 @@ mod tests {
     }
 
     #[test]
-    fn squidclient_exit_status_surfaces_as_read_error() {
-        let ok = SquidclientManager {
+    fn manager_exit_status_surfaces_as_read_error() {
+        let ok = CurlManager {
             program: PathBuf::from("/bin/echo"),
-            port: 3128,
+            port: 3127,
         };
         let mut out = String::new();
         ok.objects()
             .expect("spawn")
             .read_to_string(&mut out)
             .expect("read");
-        assert_eq!(out.trim(), "-h 127.0.0.1 -p 3128 -T 30 mgr:objects");
-        let bad = SquidclientManager {
+        assert_eq!(
+            out.trim(),
+            "-sS -i --noproxy * --max-time 30 http://127.0.0.1:3127/squid-internal-mgr/objects"
+        );
+        let bad = CurlManager {
             program: PathBuf::from("/bin/false"),
-            port: 3128,
+            port: 3127,
         };
         let mut out = String::new();
         assert!(
@@ -173,11 +174,19 @@ mod tests {
                 .read_to_string(&mut out)
                 .is_err()
         );
-        let missing = SquidclientManager {
-            program: PathBuf::from("/nonexistent/squidclient"),
+        let missing = CurlManager {
+            program: PathBuf::from("/nonexistent/curl"),
             port: 1,
         };
         assert!(missing.objects().is_err());
-        assert_eq!(SquidclientManager::default().port, 3128);
+        assert!(
+            CurlManager {
+                program: PathBuf::from("/bin/echo"),
+                port: 0,
+            }
+            .objects()
+            .is_err()
+        );
+        assert_eq!(CurlManager::default().port, 3127);
     }
 }

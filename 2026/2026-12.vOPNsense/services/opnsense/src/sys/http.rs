@@ -44,8 +44,17 @@ impl ReqwestFetcher {
     }
 }
 
+/// The error with its source chain ("error sending request" alone hides
+/// whether the connection was reset, timed out or refused).
 fn transport(e: reqwest::Error) -> FetchError {
-    FetchError::Transport(e.to_string())
+    let mut msg = e.to_string();
+    let mut src = std::error::Error::source(&e);
+    while let Some(s) = src {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        src = s.source();
+    }
+    FetchError::Transport(msg)
 }
 
 #[async_trait]

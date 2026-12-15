@@ -30,6 +30,7 @@
 //! server.
 
 use crate::compat::ReleaseCapabilities;
+use crate::pkgsum::{PkgSum, SumHasher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -88,9 +89,10 @@ pub struct PkgManifest {
     /// Version.
     pub version: String,
     /// Repository-relative path (`All/os-squid-1.0.pkg`).
-    #[serde(alias = "repopath")]
     pub path: String,
-    /// SHA-256 of the package file.
+    /// Checksum of the package file in the catalogue form
+    /// ([`crate::pkgsum::PkgSum`]: BLAKE2b-512 `2$<base32>` in pkg 2.x
+    /// repositories, SHA-256 hex in older ones).
     pub sum: String,
     /// Package file size.
     #[serde(default)]
@@ -98,6 +100,33 @@ pub struct PkgManifest {
     /// Dependencies by name.
     #[serde(default)]
     pub deps: BTreeMap<String, DepRef>,
+    /// Shared libraries the package links against.
+    #[serde(default)]
+    pub shlibs_required: Vec<String>,
+    /// Shared libraries the package provides.
+    #[serde(default)]
+    pub shlibs_provided: Vec<String>,
+}
+
+/// A catalogue line as `pkg` writes it: pkg 2.x repositories carry both
+/// `path` and `repopath` (live 26.7 finding), older ones one of them.
+#[derive(Deserialize)]
+struct RawManifest {
+    name: String,
+    version: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    repopath: Option<String>,
+    sum: String,
+    #[serde(default)]
+    pkgsize: u64,
+    #[serde(default)]
+    deps: BTreeMap<String, DepRef>,
+    #[serde(default)]
+    shlibs_required: Vec<String>,
+    #[serde(default)]
+    shlibs_provided: Vec<String>,
 }
 
 /// Parses `packagesite.yaml` (NDJSON). Blank lines are skipped.
@@ -107,19 +136,37 @@ pub fn parse_packagesite(text: &str) -> Result<BTreeMap<String, PkgManifest>, Pk
         if line.trim().is_empty() {
             continue;
         }
-        let m: PkgManifest = serde_json::from_str(line).map_err(|e| PkgCacheError::Parse {
+        let parse = |reason: String| PkgCacheError::Parse {
             line: i + 1,
-            reason: e.to_string(),
-        })?;
-        if m.path.starts_with('/') || m.path.split('/').any(|c| c == ".." || c.is_empty()) {
-            return Err(PkgCacheError::UnsafePath(m.path));
+            reason,
+        };
+        let raw: RawManifest = serde_json::from_str(line).map_err(|e| parse(e.to_string()))?;
+        let path = match (raw.path, raw.repopath) {
+            (Some(p), Some(r)) if p != r => {
+                return Err(parse(format!(
+                    "path {p:?} and repopath {r:?} of {} differ",
+                    raw.name
+                )));
+            }
+            (Some(p), _) | (None, Some(p)) => p,
+            (None, None) => return Err(parse(format!("no path for {}", raw.name))),
+        };
+        if path.starts_with('/') || path.split('/').any(|c| c == ".." || c.is_empty()) {
+            return Err(PkgCacheError::UnsafePath(path));
         }
-        if m.sum.len() != 64 || !m.sum.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(PkgCacheError::Parse {
-                line: i + 1,
-                reason: format!("bad sum for {}", m.name),
-            });
+        if PkgSum::parse(&raw.sum).is_none() {
+            return Err(parse(format!("bad sum for {}", raw.name)));
         }
+        let m = PkgManifest {
+            name: raw.name,
+            version: raw.version,
+            path,
+            sum: raw.sum,
+            pkgsize: raw.pkgsize,
+            deps: raw.deps,
+            shlibs_required: raw.shlibs_required,
+            shlibs_provided: raw.shlibs_provided,
+        };
         out.insert(m.name.clone(), m);
     }
     Ok(out)
@@ -127,6 +174,21 @@ pub fn parse_packagesite(text: &str) -> Result<BTreeMap<String, PkgManifest>, Pk
 
 /// URL path prefix under which [`crate::repo_server`] serves the cache.
 pub const SERVE_PREFIX: &str = "/pkgcache";
+
+/// The package manager itself. `pkg install` first upgrades `pkg` when the
+/// repository carries a newer one ("New version of pkg detected; it needs
+/// to be installed first", live 26.7 finding), so it is a closure root
+/// whenever the catalogue lists it.
+pub const PKG_SELF: &str = "pkg";
+
+/// The OPNsense core package. OPNsense installs plugins only on a core
+/// that matches the repository (`install.sh`: "Installation out of date",
+/// live 26.7 finding: the 26.7 image against the 26.7.11 `latest`
+/// catalogue), so provisioning updates the core first
+/// (`/api/core/firmware/update`, i.e. `pkg upgrade`). Its closure, with
+/// the shared-library providers, covers every package that update
+/// replaces.
+pub const CORE_PACKAGE: &str = "opnsense";
 
 /// Dependency closure of `roots`.
 ///
@@ -137,7 +199,16 @@ pub const SERVE_PREFIX: &str = "/pkgcache";
 /// (openssl, php, ...) than the image carries, and `pkg install` then
 /// upgrades them, so they must be in the offline cache. Dependencies of
 /// up-to-date packages are still traversed. A dependency missing from the
-/// catalogue is an error unless it is installed. Sorted by name.
+/// catalogue is an error unless it is installed.
+///
+/// Shared libraries count as dependencies too: `pkg` satisfies a required
+/// library with the installed provider and upgrades that provider when
+/// the repository has a newer one, even if the dependency by name is
+/// another package (live 26.7 finding: squid depends on `openssl` but the
+/// image's `openssl35` provides `libssl.so.17` and is upgraded). Every
+/// catalogue provider of a library required by the closure is therefore
+/// part of it; libraries without a catalogue provider belong to the base
+/// system. Sorted by name.
 pub fn resolve<'a>(
     index: &'a BTreeMap<String, PkgManifest>,
     roots: &[&str],
@@ -148,6 +219,12 @@ pub fn resolve<'a>(
         .iter()
         .map(|r| ((*r).to_owned(), "plan".to_owned()))
         .collect();
+    let mut providers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for m in index.values() {
+        for lib in &m.shlibs_provided {
+            providers.entry(lib).or_default().push(&m.name);
+        }
+    }
     let mut out = Vec::new();
     while let Some((name, by)) = stack.pop() {
         if !seen.insert(name.clone()) {
@@ -165,6 +242,11 @@ pub fn resolve<'a>(
         for dep in m.deps.keys() {
             stack.push((dep.clone(), name.clone()));
         }
+        for lib in &m.shlibs_required {
+            for p in providers.get(lib.as_str()).into_iter().flatten() {
+                stack.push(((*p).to_owned(), name.clone()));
+            }
+        }
         if preinstalled.get(&name) != Some(&m.version) {
             out.push(m);
         }
@@ -180,9 +262,9 @@ pub struct PkgFetch {
     pub url: String,
     /// Destination path.
     pub dest: PathBuf,
-    /// Expected SHA-256 (`None` for metadata, which `pkg` verifies by
-    /// signature).
-    pub sha256: Option<String>,
+    /// Expected catalogue checksum ([`PkgSum`] form; `None` for metadata,
+    /// which `pkg` verifies by signature).
+    pub sum: Option<String>,
     /// Size if known.
     pub size: Option<u64>,
     /// The file must exist on the mirror.
@@ -271,20 +353,26 @@ pub fn plan(
             fetches.push(PkgFetch {
                 url: join(m)?,
                 dest: dir.join(m),
-                sha256: None,
+                sum: None,
                 size: None,
                 required,
             });
         }
     }
-    let closure = resolve(index, &crate::compat::REQUIRED_PLUGINS, preinstalled)?;
+    let mut roots: Vec<&str> = crate::compat::REQUIRED_PLUGINS.to_vec();
+    for extra in [PKG_SELF, CORE_PACKAGE] {
+        if index.contains_key(extra) {
+            roots.push(extra);
+        }
+    }
+    let closure = resolve(index, &roots, preinstalled)?;
     let mut total = 0;
     for m in &closure {
         total += m.pkgsize;
         fetches.push(PkgFetch {
             url: join(&m.path)?,
             dest: dir.join(&m.path),
-            sha256: Some(m.sum.to_ascii_lowercase()),
+            sum: Some(m.sum.clone()),
             size: Some(m.pkgsize),
             required: true,
         });
@@ -306,12 +394,26 @@ pub fn plan(
     })
 }
 
-/// Checks a fetched file against the plan.
-pub fn verify_fetched(fetch: &PkgFetch, actual_sha256: &str) -> bool {
-    fetch
-        .sha256
-        .as_deref()
-        .is_none_or(|e| e.eq_ignore_ascii_case(actual_sha256))
+impl PkgFetch {
+    /// A streaming verifier of the fetched bytes (`None`: the file has no
+    /// catalogue checksum; metadata is verified by `pkg`'s signature
+    /// check). A malformed checksum yields a verifier that never matches.
+    pub fn hasher(&self) -> Option<SumHasher> {
+        let sum = self.sum.as_deref()?;
+        Some(
+            PkgSum::parse(sum)
+                .unwrap_or_else(|| PkgSum::Blake2bBase32(String::new()))
+                .hasher(),
+        )
+    }
+}
+
+/// Checks fetched bytes against the plan.
+pub fn verify_fetched(fetch: &PkgFetch, data: &[u8]) -> bool {
+    fetch.hasher().is_none_or(|mut h| {
+        h.update(data);
+        h.matches()
+    })
 }
 
 /// Human-readable summary of a plan for the preflight report.
@@ -349,9 +451,11 @@ mod tests {
             name: name.into(),
             version: version.into(),
             path: format!("All/{name}-{version}.pkg"),
-            sum: "ab".repeat(32),
+            sum: PkgSum::blake2b_of(name.as_bytes()),
             pkgsize: 100,
             deps: d,
+            shlibs_required: Vec::new(),
+            shlibs_provided: Vec::new(),
         })
         .expect("json")
     }
@@ -436,6 +540,39 @@ mod tests {
         assert!(!c.iter().any(|m| m.name == "php"));
     }
 
+    /// Live 26.7 finding: pkg 2.x catalogue lines carry `path` and
+    /// `repopath` and a BLAKE2b `2$` checksum.
+    #[test]
+    fn pkg2_catalogue_lines_parse() {
+        let sum = "2$xdged1i5p6dho84zgctgpca57ia7giypac4pprums67emrd3zyo9rbxoxfj89h7thb9kpt63zfqsgwtkscu5ig773xbeasf3g5imq4d";
+        let line = format!(
+            r#"{{"name":"zip","origin":"archivers/zip","version":"3.0_7","abi":"FreeBSD:15:amd64","sum":"{sum}","flatsize":472817,"path":"All/zip-3.0_7.pkg","repopath":"All/zip-3.0_7.pkg","pkgsize":157303,"annotations":{{"FreeBSD_version":"1501000"}}}}"#
+        );
+        let idx = parse_packagesite(&line).expect("parse");
+        assert_eq!(idx["zip"].path, "All/zip-3.0_7.pkg");
+        assert_eq!(idx["zip"].sum, sum);
+        let only_repopath = line.replace(r#""path":"All/zip-3.0_7.pkg","#, "");
+        assert_eq!(
+            parse_packagesite(&only_repopath).expect("parse")["zip"].path,
+            "All/zip-3.0_7.pkg"
+        );
+        let differ = line.replace(
+            r#""repopath":"All/zip-3.0_7.pkg""#,
+            r#""repopath":"All/x.pkg""#,
+        );
+        assert!(matches!(
+            parse_packagesite(&differ),
+            Err(PkgCacheError::Parse { .. })
+        ));
+        let none = only_repopath.replace(r#""repopath":"All/zip-3.0_7.pkg","#, "");
+        assert!(matches!(
+            parse_packagesite(&none),
+            Err(PkgCacheError::Parse { .. })
+        ));
+        let legacy = line.replace(sum, &"AB".repeat(32));
+        assert!(parse_packagesite(&legacy).is_ok());
+    }
+
     #[test]
     fn parse_errors() {
         assert!(matches!(
@@ -447,11 +584,107 @@ mod tests {
             parse_packagesite(&bad_path),
             Err(PkgCacheError::UnsafePath(_))
         ));
-        let bad_sum = line("x", &[]).replace(&"ab".repeat(32), "zz");
+        let bad_sum = line("x", &[]).replace(&PkgSum::blake2b_of(b"x"), "zz");
         assert!(matches!(
             parse_packagesite(&bad_sum),
             Err(PkgCacheError::Parse { .. })
         ));
+    }
+
+    /// Live 26.7 finding: squid depends on `openssl` by name, but `pkg`
+    /// keeps the image's `openssl35` (same `libssl.so.17`) and upgrades it.
+    #[test]
+    fn providers_of_required_shared_libraries_join_the_closure() {
+        let lib = |name: &str, req: &[&str], prov: &[&str]| {
+            let mut v: serde_json::Value = serde_json::from_str(&line(name, &[])).expect("json");
+            v["shlibs_required"] = serde_json::json!(req);
+            v["shlibs_provided"] = serde_json::json!(prov);
+            v.to_string()
+        };
+        let text = [
+            lib("os-squid", &[], &[]),
+            lib("os-c-icap", &[], &[]),
+            lib("os-clamav", &[], &[]),
+            lib("squid", &["libssl.so.17", "libc.so.7"], &[]),
+            lib("openssl", &[], &["libssl.so.17"]),
+            lib("openssl35", &[], &["libssl.so.17"]),
+            lib("unrelated", &[], &["libfoo.so.1"]),
+        ]
+        .join("\n");
+        let mut idx = parse_packagesite(&text).expect("parse");
+        idx.get_mut("os-squid").expect("os-squid").deps.insert(
+            "squid".into(),
+            DepRef {
+                origin: "www/squid".into(),
+                version: "1".into(),
+            },
+        );
+        let c = resolve(&idx, &crate::compat::REQUIRED_PLUGINS, &BTreeMap::new()).expect("resolve");
+        let names: Vec<_> = c.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "openssl",
+                "openssl35",
+                "os-c-icap",
+                "os-clamav",
+                "os-squid",
+                "squid"
+            ]
+        );
+        assert_eq!(
+            idx["squid"].shlibs_required,
+            vec!["libssl.so.17", "libc.so.7"]
+        );
+    }
+
+    #[test]
+    fn a_newer_pkg_in_the_catalogue_is_cached_for_its_self_upgrade() {
+        let mut text = site();
+        text.push_str(&line_v("pkg", "2.8.4_2,1", &[]));
+        text.push('\n');
+        let idx = parse_packagesite(&text).expect("parse");
+        let caps = crate::compat::lookup("26.7").expect("caps");
+        let m = Url::parse("https://pkg.opnsense.org").expect("u");
+        let at = |pre: &BTreeMap<String, String>| {
+            plan(
+                &m,
+                caps,
+                &idx,
+                pre,
+                Path::new("/c"),
+                "10.0.0.1".parse().expect("ip"),
+                1,
+            )
+            .expect("plan")
+            .packages
+        };
+        assert!(at(&installed(&[("pkg", "2.3.1_1")])).contains(&"pkg-2.8.4_2,1".to_owned()));
+        assert!(
+            !at(&installed(&[("pkg", "2.8.4_2,1")]))
+                .iter()
+                .any(|p| p.starts_with("pkg-"))
+        );
+
+        // The core and its dependencies are cached for the core update.
+        let mut text = site();
+        text.push_str(&line_v("opnsense", "26.7.11p1", &["lighttpd"]));
+        text.push('\n');
+        text.push_str(&line_v("lighttpd", "1.4.85_1", &[]));
+        text.push('\n');
+        let idx = parse_packagesite(&text).expect("parse");
+        let p = plan(
+            &m,
+            caps,
+            &idx,
+            &BTreeMap::new(),
+            Path::new("/c"),
+            "10.0.0.1".parse().expect("ip"),
+            1,
+        )
+        .expect("plan");
+        assert!(p.packages.contains(&"opnsense-26.7.11p1".to_owned()));
+        assert!(p.packages.contains(&"lighttpd-1.4.85_1".to_owned()));
     }
 
     #[test]
@@ -496,9 +729,12 @@ mod tests {
             squid.dest,
             Path::new("/srv/v/guest/pkgcache/FreeBSD:15:amd64/26.7/latest/All/squid-1.0.pkg")
         );
-        assert!(verify_fetched(squid, &"AB".repeat(32)));
-        assert!(!verify_fetched(squid, &"00".repeat(32)));
-        assert!(verify_fetched(&p.fetches[0], "anything"));
+        assert!(verify_fetched(squid, b"squid"));
+        assert!(!verify_fetched(squid, b"tampered"));
+        assert!(verify_fetched(&p.fetches[0], b"anything"));
+        let mut broken = squid.clone();
+        broken.sum = Some("not a sum".into());
+        assert!(!verify_fetched(&broken, b"squid"));
         assert!(summary(&p).contains("os-squid-1.0"));
         let m2 = Url::parse("https://mirror.example/opnsense").expect("u");
         assert_eq!(

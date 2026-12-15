@@ -431,6 +431,39 @@ pub(crate) mod tests {
         assert!(text.contains("listen = \"10.255.253.2:8443\""));
         assert!(text.contains("pw usermod root -H 0"));
         assert!(text.contains("vop_guestd_enable=\"YES\""));
+        // vop-icapd: enabled at first boot (live 26.7: nothing else enables it).
+        assert!(text.contains("vop_icapd_enable=\"YES\""));
+        let rc = include_str!("../../../packaging/opnsense/rc.d/vop_icapd");
+        assert!(rc.contains("required_files=\"${vop_icapd_config}\""));
+        // rc.subr runs the command as `${name}_user` when it is set: daemon(8)
+        // must start as root (pidfile in /var/run) and drop to vopicap with -u
+        // (live 26.7: "ppidfile /var/run/vop_icapd.pid: Permission denied").
+        assert!(!rc.contains("${vop_icapd_user"), "rc.subr _user collision");
+        assert!(rc.contains("-u ${vop_icapd_account}"));
+        // The replay tap is writable by vopicap (live 26.7: "replay sink:
+        // Permission denied").
+        assert!(rc.contains("chown root:vopicap \"/dev/${vop_icapd_replay_iface}\""));
+        assert!(rc.contains("vop_icapd_replay_device\n\tvop_icapd_configtest"));
+        // daemon(8) detaches from the caller's output (-f): vop-guestd reads
+        // service(8) output to EOF (live 26.7: guest-files hung 120 s).
+        for rc in [
+            rc,
+            include_str!("../../../packaging/opnsense/rc.d/vop_guestd"),
+            include_str!("../../../packaging/opnsense/rc.d/vop_payload_suricata"),
+        ] {
+            assert!(rc.contains("\ncommand_args=\"-f -r -R 5 -S "), "daemon -f");
+        }
+        // The precmd runs inside run_rc_command: a global `_user` set there
+        // replaces rc.subr's own (same su effect).
+        for rc in [
+            rc,
+            include_str!("../../../packaging/opnsense/rc.d/vop_guestd"),
+        ] {
+            assert!(
+                !rc.lines().any(|l| l.trim_start().starts_with("_user=")),
+                "rc.subr _user clobbered"
+            );
+        }
         assert!(text.contains("shutdown -r now"));
         assert!(format!("{s:?}").contains("sha256"));
         assert!(!format!("{:?}", i.guestd_tls).contains("PRIVATE"));
@@ -454,6 +487,26 @@ pub(crate) mod tests {
         let text = render(&v6).unwrap().text().expose().clone();
         sh_n(&text);
         assert!(text.contains("ifconfig vtnet2 inet6 'fd00:5::2/64' alias"));
+    }
+
+    /// Live 26.7 finding: OPNsense's account sync deletes groups from gid
+    /// 2000 up that config.xml does not list; `pw groupadd` without `-g`
+    /// picks 2000 (after "admins", 1999).
+    #[test]
+    fn the_icapd_account_has_fixed_ids_below_2000() {
+        let s = render(&input()).unwrap();
+        let text = s.text().expose();
+        assert!(text.contains("pw groupadd vopicap -g 1990"));
+        assert!(text.contains("pw useradd vopicap -u 1990 -g vopicap"));
+        assert!(text.contains("pw usermod vopicap -g vopicap"));
+        for rc in [
+            include_str!("../../../packaging/opnsense/rc.d/vop_guestd"),
+            include_str!("../../../packaging/opnsense/rc.d/vop_icapd"),
+        ] {
+            assert!(rc.contains("pw groupadd vopicap -g 1990"));
+            assert!(rc.contains("-u 1990 -g vopicap"));
+            assert!(!rc.contains("pw groupadd vopicap ||"));
+        }
     }
 
     #[test]

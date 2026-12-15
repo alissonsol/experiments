@@ -21,6 +21,21 @@ use vop_contracts::guest::{ConfigctlAction, ReloadResult};
 /// Timeout of a single `configctl` call (reconfigure actions can be slow).
 pub const CONFIGCTL_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// ClamAV signature directory of the os-clamav plugin.
+pub const CLAMAV_DB_DIR: &str = "/var/db/clamav";
+
+/// Signature databases without which the stock `clamav_clamd` rc script
+/// refuses to start clamd ("You must run freshclam first").
+const CLAMAV_MAIN_DBS: [&str; 2] = ["main.cvd", "main.cld"];
+/// rc service of clamd (FreeBSD `security/clamav`).
+pub const CLAMD_RC_SERVICE: &str = "clamav_clamd";
+/// The refusal of the `clamav_clamd` rc precheck without a signature
+/// database ("Missing /var/db/clamav/*.cvd or *.cld files.  You must run
+/// freshclam first"), matched case-insensitively.
+const CLAMD_RC_REFUSAL: &str = "must run freshclam";
+/// Timeout of the rc refusal probe.
+const CLAMD_RC_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// One action defined in `actions.d`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionDef {
@@ -141,6 +156,20 @@ impl Allowlist {
     }
 }
 
+/// How long a service may take to report running after its action.
+pub const STATUS_GRACE: Duration = Duration::from_secs(15);
+/// Interval of the status re-checks within [`STATUS_GRACE`].
+const STATUS_RETRY: Duration = Duration::from_secs(1);
+
+/// Timeout of `squid -z -N` (creates the missing `cache_dir` subdirectories).
+pub const SQUID_SWAP_INIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// A `status` answer that reports the service down.
+fn status_down(stdout: &str) -> bool {
+    let text = stdout.to_ascii_lowercase();
+    text.contains("not running") || text.contains("is stopped") || text.contains("stopped")
+}
+
 /// Markers of a failed configd action in `configctl` output.
 const FAILURE_MARKERS: [&str; 4] = [
     "Action not found",
@@ -149,11 +178,43 @@ const FAILURE_MARKERS: [&str; 4] = [
     "error in configd",
 ];
 
+/// Squid binary and the include that names the vOPNsense `cache_dir`s.
+#[derive(Debug, Clone)]
+struct SquidSwapInit {
+    squid: String,
+    cache_include: PathBuf,
+}
+
+/// `cache_dir` directories named by a Squid include that do not exist.
+fn missing_cache_dirs(include: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(include) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next() == Some("cache_dir"))
+                .then(|| w.nth(1))
+                .flatten()
+                .map(PathBuf::from)
+        })
+        .filter(|d| !d.is_dir())
+        .collect()
+}
+
 /// Executes allowlisted `configctl` actions.
 pub struct Configctl {
     runner: Arc<dyn CommandRunner>,
     bin: String,
     dir: PathBuf,
+    clamav_db: PathBuf,
+    /// `service(8)`, used to confirm the clamd rc refusal.
+    service_bin: Option<String>,
+    /// A ClamAV start was deferred until freshclam delivers the database.
+    clamav_pending: std::sync::Mutex<Option<ConfigctlAction>>,
+    squid: Option<SquidSwapInit>,
+    squid_check: Option<Arc<crate::squid_check::SquidEffectiveCheck>>,
+    status_grace: Duration,
     allowlist: RwLock<Allowlist>,
 }
 
@@ -178,8 +239,235 @@ impl Configctl {
             runner,
             bin: bin.to_owned(),
             dir: dir.to_path_buf(),
+            clamav_db: PathBuf::from(CLAMAV_DB_DIR),
+            service_bin: None,
+            clamav_pending: std::sync::Mutex::new(None),
+            squid: None,
+            squid_check: None,
+            // Unit tests check down statuses without waiting.
+            status_grace: if cfg!(test) {
+                Duration::ZERO
+            } else {
+                STATUS_GRACE
+            },
             allowlist: RwLock::new(allowlist),
         }
+    }
+
+    /// A `restart` of a service that is not running becomes its `start`:
+    /// Squid 7's rc script stops through `squid -k shutdown`, which fails
+    /// without a running Squid ("failed to open /var/run/squid/squid.pid"),
+    /// and then never starts it (live OPNsense 26.7, first activation).
+    async fn start_instead_of_restart(&self, a: &ConfigctlAction) -> Option<ConfigctlAction> {
+        if a.action != "restart"
+            || !a.args.is_empty()
+            || !self.has(&a.service, &["status"])
+            || !self.has(&a.service, &["start"])
+        {
+            return None;
+        }
+        let status = ConfigctlAction::new(&a.service, "status", &[]);
+        match self.run(&status).await {
+            Ok(out) if status_down(&out.stdout) => {
+                tracing::info!(service = %a.service, "not running: starting instead of restarting");
+                Some(ConfigctlAction::new(&a.service, "start", &[]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Initializes missing Squid swap directories with `<squid> -z -N`
+    /// after a `proxy start` and starts Squid once more (see
+    /// [`Configctl::init_squid_swap_dirs`]). `cache_include` is the
+    /// include naming the vOPNsense `cache_dir`s.
+    pub fn with_squid_swap_init(mut self, squid: &str, cache_include: &Path) -> Configctl {
+        self.squid = Some(SquidSwapInit {
+            squid: squid.to_owned(),
+            cache_include: cache_include.to_path_buf(),
+        });
+        self
+    }
+
+    /// After a `proxy start`, creates the `cache_dir`s of the vOPNsense
+    /// cache include that do not exist yet; true if `squid -z` ran and
+    /// succeeded (the start is then repeated once). The os-squid rc setup
+    /// (`squid_setup`, run before every start) calls `squid -z` *before*
+    /// it generates the bump CA `/var/squid/ssl/ca.pem`, so on the very
+    /// first start `squid -z` dies ("No valid signing certificate") and
+    /// Squid then dies on the missing generation directory
+    /// (`/var/squid/cache/g0`: "Failed to verify one of the swap
+    /// directories"), while its master process still answers the status
+    /// check for a moment (live OPNsense 26.7). After that start the CA
+    /// exists and `squid -z` works; it only creates what is missing.
+    /// While that master is still exiting `squid -z` refuses ("Squid is
+    /// already running"), so it is retried within the status grace period.
+    async fn init_squid_swap_dirs(&self, a: &ConfigctlAction) -> bool {
+        let Some(init) = self.squid.as_ref() else {
+            return false;
+        };
+        if a.service != "proxy" || a.action != "start" {
+            return false;
+        }
+        let missing = missing_cache_dirs(&init.cache_include);
+        if missing.is_empty() {
+            return false;
+        }
+        tracing::info!(dirs = ?missing, "squid cache_dir missing: running squid -z");
+        let cmd = match Cmd::new(&init.squid, &["-z", "-N"]) {
+            Ok(c) => c.with_timeout(SQUID_SWAP_INIT_TIMEOUT),
+            Err(e) => {
+                tracing::warn!(error = %e, "squid -z not run");
+                return false;
+            }
+        };
+        let mut waited = Duration::ZERO;
+        loop {
+            match self.runner.run(&cmd).await {
+                Ok(o) if o.success() => return true,
+                Ok(o) => {
+                    let fatal = o
+                        .stderr
+                        .lines()
+                        .chain(o.stdout.lines())
+                        .rfind(|l| l.contains("FATAL"))
+                        .unwrap_or("")
+                        .to_owned();
+                    if fatal.contains("already running") && waited < self.status_grace {
+                        tokio::time::sleep(STATUS_RETRY).await;
+                        waited += STATUS_RETRY;
+                        continue;
+                    }
+                    tracing::warn!(detail = %fatal, status = ?o.status, "squid -z failed");
+                    return false;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "squid -z failed");
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Uses another status grace period (tests).
+    pub fn with_status_grace(mut self, grace: Duration) -> Configctl {
+        self.status_grace = grace;
+        self
+    }
+
+    /// Uses another ClamAV signature directory (tests).
+    pub fn with_clamav_db(mut self, dir: &Path) -> Configctl {
+        self.clamav_db = dir.to_path_buf();
+        self
+    }
+
+    /// Confirms the clamd rc refusal with `service(8)` (see
+    /// [`Configctl::with_clamd_rc_probe`]).
+    pub fn with_clamd_rc_probe(mut self, service_bin: &str) -> Configctl {
+        self.service_bin = Some(service_bin.to_owned());
+        self
+    }
+
+    /// Verifies the effective Squid configuration after every successful
+    /// proxy start, restart or reload ([`crate::squid_check`]).
+    pub fn with_squid_check(
+        mut self,
+        check: Arc<crate::squid_check::SquidEffectiveCheck>,
+    ) -> Configctl {
+        self.squid_check = Some(check);
+        self
+    }
+
+    fn awaiting_signatures(
+        &self,
+        action: String,
+        a: &ConfigctlAction,
+        refusal: &str,
+    ) -> ReloadResult {
+        *self
+            .clamav_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(ConfigctlAction::new(&a.service, "start", &[]));
+        ReloadResult {
+            action,
+            ok: true,
+            detail: format!(
+                "clamd not started: no ClamAV signature database in {} yet \
+                 (rc: {refusal}); guestd starts clamd once freshclam installs it",
+                self.clamav_db.display()
+            ),
+        }
+    }
+
+    fn clamav_db_missing(&self) -> bool {
+        !CLAMAV_MAIN_DBS
+            .iter()
+            .any(|f| self.clamav_db.join(f).is_file())
+    }
+
+    /// A ClamAV (re)start that failed only because no signature database
+    /// was downloaded yet: on a fresh guest freshclam needs minutes to
+    /// fetch `main.cvd`, and offline it cannot fetch it at all. The
+    /// tolerance needs positive evidence of exactly that refusal: no
+    /// `main.cvd`/`main.cld` **and** the `clamav_clamd` rc script answering
+    /// "You must run freshclam first" (configd's `script` actions return
+    /// no script output, so guestd asks the rc script itself; without a
+    /// database its precheck refuses before anything starts). Any other
+    /// failure fails the action. The configuration itself is applied;
+    /// clamd stays down (c-icap fails closed, guestd health reports Clamd
+    /// not running) and [`Configctl::reconcile_clamav`] starts it once the
+    /// database appears (live OPNsense 26.7 finding). Returns the refusal
+    /// line.
+    async fn clamav_refusal(&self, a: &ConfigctlAction) -> Option<String> {
+        if a.service != "clamav"
+            || !matches!(a.action.as_str(), "start" | "restart")
+            || !self.clamav_db_missing()
+        {
+            return None;
+        }
+        let bin = self.service_bin.as_ref()?;
+        let cmd = Cmd::new(bin, &[CLAMD_RC_SERVICE, "start"])
+            .ok()?
+            .with_timeout(CLAMD_RC_TIMEOUT);
+        let out = self.runner.run(&cmd).await.ok()?;
+        format!("{}\n{}", out.stdout, out.stderr)
+            .lines()
+            .find(|l| l.to_ascii_lowercase().contains(CLAMD_RC_REFUSAL))
+            .map(|l| l.trim().to_owned())
+    }
+
+    /// Starts clamd once freshclam delivered the signature database after
+    /// a start was deferred ([`Configctl::clamav_refusal`]). Runs from a
+    /// guestd background task; `None` when nothing is pending or the
+    /// database is still missing.
+    pub async fn reconcile_clamav(&self) -> Option<ReloadResult> {
+        let pending = self
+            .clamav_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        if self.clamav_db_missing() {
+            return None;
+        }
+        let r = self.run_and_verify(&pending).await;
+        if r.ok {
+            tracing::info!(action = %r.action, "ClamAV signature database present: clamd started");
+            *self
+                .clamav_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        } else {
+            tracing::warn!(action = %r.action, detail = %r.detail, "starting clamd after freshclam failed");
+        }
+        Some(r)
+    }
+
+    /// True while a ClamAV start waits for the signature database.
+    pub fn clamav_start_pending(&self) -> bool {
+        self.clamav_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Re-reads `actions.d` (after firmware updates).
@@ -200,9 +488,19 @@ impl Configctl {
             .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
-    /// Checks that the action is allowed (without running it).
+    /// Checks that the action is allowed (without running it). An action
+    /// missing from the cached allowlist re-reads `actions.d` once before
+    /// it is refused: plugins installed after start-up (os-clamav,
+    /// os-c-icap by the controller's provisioning) add actions that the
+    /// periodic re-read would only see minutes later (live OPNsense 26.7:
+    /// `clamav restart` refused right after the plugin install).
     pub fn check(&self, a: &ConfigctlAction) -> Result<(), GuestdError> {
-        self.with_allowlist(|l| l.resolve(a).map(|_| ()))
+        match self.with_allowlist(|l| l.resolve(a).map(|_| ())) {
+            Err(GuestdError::ActionRefused(_)) if self.reload_allowlist().is_ok() => {
+                self.with_allowlist(|l| l.resolve(a).map(|_| ()))
+            }
+            other => other,
+        }
     }
 
     /// True if `service words...` is defined.
@@ -219,7 +517,10 @@ impl Configctl {
         let cmd = Cmd::new(&self.bin, &argv)?.with_timeout(CONFIGCTL_TIMEOUT);
         let out = self.runner.run(&cmd).await?;
         let text = format!("{}\n{}", out.stdout, out.stderr);
-        if !out.success() || FAILURE_MARKERS.iter().any(|m| text.contains(m)) {
+        // configd answers a bare `ERR` when a template fails to render
+        // (live OPNsense 26.7: `template reload OPNsense/Proxy`).
+        let err_line = out.stdout.lines().any(|l| l.trim() == "ERR");
+        if !out.success() || err_line || FAILURE_MARKERS.iter().any(|m| text.contains(m)) {
             return Err(GuestdError::Command {
                 program: a.command_line(),
                 detail: out.detail(),
@@ -232,7 +533,51 @@ impl Configctl {
     /// when configd defines one (design 11.4 step 6).
     pub async fn run_and_verify(&self, a: &ConfigctlAction) -> ReloadResult {
         let action = a.command_line();
+        let started = self.start_instead_of_restart(a).await;
+        let a = started.as_ref().unwrap_or(a);
+        let mut r = self.run_and_check(action.clone(), a).await;
+        if self.init_squid_swap_dirs(a).await {
+            r = self.run_and_check(action, a).await;
+        }
+        if r.ok && a.service == "clamav" && a.action != "stop" && !self.clamav_db_missing() {
+            *self
+                .clamav_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        self.check_squid(a, r).await
+    }
+
+    /// The effective Squid configuration check after a successful proxy
+    /// action: a fault fails the action.
+    async fn check_squid(&self, a: &ConfigctlAction, r: ReloadResult) -> ReloadResult {
+        let Some(check) = self.squid_check.as_ref() else {
+            return r;
+        };
+        if !r.ok || !crate::squid_check::applies_to(a) {
+            return r;
+        }
+        match check.run().await {
+            Ok(None) => r,
+            Ok(Some(summary)) => ReloadResult {
+                detail: format!("{}; {summary}", r.detail),
+                ..r
+            },
+            Err(detail) => ReloadResult {
+                ok: false,
+                detail,
+                ..r
+            },
+        }
+    }
+
+    /// One run of `a` plus its status verification; `action` is the
+    /// requested command line reported in the result.
+    async fn run_and_check(&self, action: String, a: &ConfigctlAction) -> ReloadResult {
         if let Err(e) = self.run(a).await {
+            if let Some(refusal) = self.clamav_refusal(a).await {
+                return self.awaiting_signatures(action, a, &refusal);
+            }
             return ReloadResult {
                 action,
                 ok: false,
@@ -248,12 +593,29 @@ impl Configctl {
             };
         }
         let status = ConfigctlAction::new(&a.service, "status", &[]);
-        match self.run(&status).await {
+        // A service that daemonizes writes its pidfile a moment after the
+        // action returned (live OPNsense 26.7: Squid with 32 certificate
+        // helpers reported "not running" right after `proxy restart`), so a
+        // down status is re-checked until the grace period ends.
+        let mut waited = Duration::ZERO;
+        let checked = loop {
+            let r = self.run(&status).await;
+            let down = matches!(&r, Ok(out) if status_down(&out.stdout));
+            if !down || waited >= self.status_grace {
+                break r;
+            }
+            tokio::time::sleep(STATUS_RETRY).await;
+            waited += STATUS_RETRY;
+        };
+        match checked {
             Ok(out) => {
-                let text = out.stdout.to_ascii_lowercase();
-                let down = text.contains("not running")
-                    || text.contains("is stopped")
-                    || text.contains("stopped");
+                let down = status_down(&out.stdout);
+                // The os-clamav restart action ends with `clamd restart`
+                // after `;`, so configd may report success and only the
+                // status shows clamd down.
+                if down && let Some(refusal) = self.clamav_refusal(a).await {
+                    return self.awaiting_signatures(action, a, &refusal);
+                }
                 ReloadResult {
                     action,
                     ok: !down,
@@ -347,9 +709,507 @@ mod tests {
             Allowlist::default(),
         );
         assert!(!c.has("filter", &["reload"]));
+        // A cache miss re-reads the directory before refusing.
+        c.check(&ConfigctlAction::new("filter", "reload", &[]))
+            .expect("re-read on miss");
+        assert!(c.has("filter", &["reload"]));
+        assert!(matches!(
+            c.check(&ConfigctlAction::new("clamav", "restart", &[])),
+            Err(GuestdError::ActionRefused(_))
+        ));
         assert_eq!(c.reload_allowlist().expect("reload"), 5);
         assert!(c.has("filter", &["reload"]));
         assert!(format!("{c:?}").contains("configctl"));
+    }
+
+    const SERVICE: &str = "/usr/sbin/service";
+    const RC_REFUSAL: &str =
+        "Missing /var/db/clamav/*.cvd or *.cld files.  You must run freshclam first\n";
+
+    #[tokio::test]
+    async fn a_clamav_start_without_signatures_does_not_fail_the_apply() {
+        let runner = Arc::new(FakeRunner::new());
+        let bin = "/usr/local/sbin/configctl";
+        runner.on(
+            &[bin, "clamav", "restart"],
+            CmdOutput::ok("Execute error\n"),
+        );
+        runner.on(&[bin, "clamav", "stop"], CmdOutput::ok("Execute error\n"));
+        runner.on(
+            &[SERVICE, "clamav_clamd", "start"],
+            CmdOutput {
+                status: Some(1),
+                stdout: RC_REFUSAL.into(),
+                stderr: String::new(),
+            },
+        );
+        let db = tempfile::tempdir().expect("tmp");
+        let mut al = Allowlist::default();
+        al.parse_file("clamav", "[restart]\ntype:script\n[stop]\ntype:script\n");
+        let c = Configctl::new(runner.clone(), bin, Path::new("/nonexistent"), al)
+            .with_clamav_db(db.path())
+            .with_clamd_rc_probe(SERVICE);
+        // Fresh guest: no main.cvd yet, the rc script refuses clamd.
+        let restart = ConfigctlAction::new("clamav", "restart", &[]);
+        assert!(!c.clamav_start_pending());
+        let r = c.run_and_verify(&restart).await;
+        assert!(
+            r.ok && r.detail.contains("no ClamAV signature database")
+                && r.detail.contains("You must run freshclam first"),
+            "{r:?}"
+        );
+        assert!(c.clamav_start_pending());
+        assert!(
+            runner
+                .call_lines()
+                .contains(&"/usr/sbin/service clamav_clamd start".to_owned())
+        );
+        // configd reports the action OK, only `status` shows clamd down.
+        let runner2 = Arc::new(FakeRunner::new());
+        runner2.on(&[bin, "clamav", "restart"], CmdOutput::ok("OK\n"));
+        runner2.on(
+            &[bin, "clamav", "status"],
+            CmdOutput::ok("clamav_clamd is not running.\n"),
+        );
+        runner2.on(
+            &[SERVICE, "clamav_clamd", "start"],
+            CmdOutput::ok(RC_REFUSAL),
+        );
+        let mut al2 = Allowlist::default();
+        al2.parse_file("clamav", "[restart]\n[status]\n");
+        let c2 = Configctl::new(runner2, bin, Path::new("/nonexistent"), al2)
+            .with_clamav_db(db.path())
+            .with_clamd_rc_probe(SERVICE);
+        let r = c2.run_and_verify(&restart).await;
+        assert!(
+            r.ok && r.detail.contains("no ClamAV signature database"),
+            "{r:?}"
+        );
+        std::fs::write(db.path().join("main.cld"), "x").expect("w");
+        let r = c2.run_and_verify(&restart).await;
+        assert!(!r.ok && r.detail.contains("not running"), "{r:?}");
+        std::fs::remove_file(db.path().join("main.cld")).expect("rm");
+        // Other actions keep failing.
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("clamav", "stop", &[]))
+            .await;
+        assert!(!r.ok, "{r:?}");
+        // With signatures a failed start is a real failure.
+        std::fs::write(db.path().join("main.cvd"), "x").expect("w");
+        let r = c.run_and_verify(&restart).await;
+        assert!(!r.ok && !r.detail.contains("signature"), "{r:?}");
+    }
+
+    /// Without the rc refusal (e.g. an invalid rendered clamd.conf, or no
+    /// rc probe configured) a failed start fails, database or not.
+    #[tokio::test]
+    async fn a_clamav_failure_without_the_rc_refusal_fails() {
+        let bin = "/usr/local/sbin/configctl";
+        let db = tempfile::tempdir().expect("tmp");
+        let restart = ConfigctlAction::new("clamav", "restart", &[]);
+        for (rc, probe) in [
+            (
+                CmdOutput::failed(1, "ERROR: Parse error at /usr/local/etc/clamd.conf:3"),
+                true,
+            ),
+            (CmdOutput::ok(RC_REFUSAL), false),
+        ] {
+            let runner = Arc::new(FakeRunner::new());
+            runner.on(
+                &[bin, "clamav", "restart"],
+                CmdOutput::ok("Execute error\n"),
+            );
+            runner.on(&[SERVICE, "clamav_clamd", "start"], rc);
+            let mut al = Allowlist::default();
+            al.parse_file("clamav", "[restart]\n");
+            let mut c = Configctl::new(runner.clone(), bin, Path::new("/nonexistent"), al)
+                .with_clamav_db(db.path());
+            if probe {
+                c = c.with_clamd_rc_probe(SERVICE);
+            }
+            let r = c.run_and_verify(&restart).await;
+            assert!(!r.ok, "{r:?}");
+            assert!(!c.clamav_start_pending());
+        }
+        // The rc probe itself missing (no rule: exit 127).
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(
+            &[bin, "clamav", "restart"],
+            CmdOutput::ok("Execute error\n"),
+        );
+        let mut al = Allowlist::default();
+        al.parse_file("clamav", "[restart]\n");
+        let c = Configctl::new(runner, bin, Path::new("/nonexistent"), al)
+            .with_clamav_db(db.path())
+            .with_clamd_rc_probe(SERVICE);
+        assert!(!c.run_and_verify(&restart).await.ok);
+    }
+
+    /// The deferred start runs once freshclam installed the database.
+    #[tokio::test]
+    async fn clamd_is_started_once_the_database_appears() {
+        use crate::sys::fake::FakeReply;
+        let bin = "/usr/local/sbin/configctl";
+        let db = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(
+            &[bin, "clamav", "restart"],
+            CmdOutput::ok("Execute error\n"),
+        );
+        runner.on_seq(
+            &[bin, "clamav", "start"],
+            vec![
+                FakeReply::Output(CmdOutput::ok("Execute error\n")),
+                FakeReply::Output(CmdOutput::ok("OK\n")),
+            ],
+        );
+        runner.on(
+            &[bin, "clamav", "status"],
+            CmdOutput::ok("clamd is running as pid 42.\n"),
+        );
+        runner.on(
+            &[SERVICE, "clamav_clamd", "start"],
+            CmdOutput::ok(RC_REFUSAL),
+        );
+        let mut al = Allowlist::default();
+        al.parse_file("clamav", "[restart]\n[start]\n[status]\n");
+        let c = Configctl::new(runner.clone(), bin, Path::new("/nonexistent"), al)
+            .with_clamav_db(db.path())
+            .with_clamd_rc_probe(SERVICE);
+        // Nothing pending: nothing runs.
+        assert_eq!(c.reconcile_clamav().await, None);
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("clamav", "restart", &[]))
+            .await;
+        assert!(r.ok && c.clamav_start_pending(), "{r:?}");
+        // Still no database: still pending, nothing started.
+        runner.clear_calls();
+        assert_eq!(c.reconcile_clamav().await, None);
+        assert!(runner.calls().is_empty());
+        // freshclam delivered main.cvd; the first start fails, the next
+        // tick succeeds and clears the pending start.
+        std::fs::write(db.path().join("main.cvd"), "x").expect("w");
+        let r = c.reconcile_clamav().await.expect("ran");
+        assert!(!r.ok, "{r:?}");
+        assert!(c.clamav_start_pending());
+        let r = c.reconcile_clamav().await.expect("ran");
+        assert!(r.ok && r.action == "configctl clamav start", "{r:?}");
+        assert!(!c.clamav_start_pending());
+        assert_eq!(c.reconcile_clamav().await, None);
+    }
+
+    /// After a successful proxy action the effective Squid configuration
+    /// is checked; a fault fails the action.
+    #[tokio::test]
+    async fn proxy_actions_check_the_effective_squid_configuration() {
+        let bin = "/usr/local/sbin/configctl";
+        let squid = "/usr/local/sbin/squid";
+        let dir = tempfile::tempdir().expect("tmp");
+        let include = dir.path().join("50-vopnsense.conf");
+        let text = vop_proxy::squid_conf::render_include(
+            &vop_proxy::squid_conf::SquidIncludeParams {
+                cache_include: None,
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .expect("render");
+        std::fs::write(&include, &text).expect("w");
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(&[bin, "proxy", "restart"], CmdOutput::ok("OK\n"));
+        runner.on(
+            &[bin, "proxy", "status"],
+            CmdOutput::ok("squid is running as pid 7.\n"),
+        );
+        runner.on(&[bin, "filter", "reload"], CmdOutput::ok("OK\n"));
+        // os-squid 26.7 bound the old manager port as its intercept listener.
+        let parse = format!("http_port 127.0.0.1:3127 intercept\n{text}");
+        runner.on(&[squid, "-k", "parse"], CmdOutput::ok(&parse));
+        let check = Arc::new(crate::squid_check::SquidEffectiveCheck::new(
+            runner.clone(),
+            squid,
+            Path::new("/usr/local/etc/squid/squid.conf"),
+            &include,
+            &dir.path().join("vop_cache.conf"),
+        ));
+        let c = Configctl::new(
+            runner.clone(),
+            bin,
+            Path::new("/nonexistent"),
+            allowlist_with_status(),
+        )
+        .with_squid_check(check.clone());
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("proxy", "restart", &[]))
+            .await;
+        assert!(!r.ok, "{r:?}");
+        assert!(r.detail.contains("cache manager port conflict"), "{r:?}");
+        assert_eq!(check.fault(), Some(r.detail.clone()));
+        // Non-proxy actions are not checked.
+        runner.clear_calls();
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("filter", "reload", &[]))
+            .await;
+        assert!(r.ok, "{r:?}");
+        assert!(!runner.call_lines().iter().any(|l| l.contains("parse")));
+        // A clean configuration reports the verification.
+        let runner2 = Arc::new(FakeRunner::new());
+        runner2.on(&[bin, "proxy", "restart"], CmdOutput::ok("OK\n"));
+        runner2.on(
+            &[bin, "proxy", "status"],
+            CmdOutput::ok("squid is running as pid 7.\n"),
+        );
+        runner2.on(&[squid, "-k", "parse"], CmdOutput::ok(&text));
+        let check2 = Arc::new(crate::squid_check::SquidEffectiveCheck::new(
+            runner2.clone(),
+            squid,
+            Path::new("/usr/local/etc/squid/squid.conf"),
+            &include,
+            &dir.path().join("vop_cache.conf"),
+        ));
+        let c2 = Configctl::new(
+            runner2,
+            bin,
+            Path::new("/nonexistent"),
+            allowlist_with_status(),
+        )
+        .with_squid_check(check2.clone());
+        let r = c2
+            .run_and_verify(&ConfigctlAction::new("proxy", "restart", &[]))
+            .await;
+        assert!(
+            r.ok && r.detail.contains("effective squid configuration verified"),
+            "{r:?}"
+        );
+        assert_eq!(check2.fault(), None);
+        // Without the include (before the first guest-files delivery) the
+        // check is skipped.
+        std::fs::remove_file(&include).expect("rm");
+        let r = c2
+            .run_and_verify(&ConfigctlAction::new("proxy", "restart", &[]))
+            .await;
+        assert!(r.ok && r.detail == "verified", "{r:?}");
+    }
+
+    fn allowlist_with_status() -> Allowlist {
+        let mut a = Allowlist::default();
+        a.parse_file("proxy", "[restart]\n[status]\n");
+        a.parse_file("filter", "[reload]\n");
+        a
+    }
+
+    #[tokio::test]
+    async fn a_restart_of_a_stopped_service_starts_it() {
+        use crate::sys::fake::FakeReply;
+        let runner = Arc::new(FakeRunner::new());
+        let bin = "/usr/local/sbin/configctl";
+        runner.on(
+            &[bin, "proxy", "start"],
+            CmdOutput::ok("Starting squid.\n__ok__\n"),
+        );
+        runner.on_seq(
+            &[bin, "proxy", "status"],
+            vec![
+                FakeReply::Output(CmdOutput::ok("squid is not running.\n")),
+                FakeReply::Output(CmdOutput::ok("squid is running as pid 7.\n")),
+            ],
+        );
+        let mut al = Allowlist::default();
+        al.parse_file("proxy", "[start]\n[restart]\n[status]\n");
+        al.parse_file("filter", "[restart]\n");
+        let c = Configctl::new(runner.clone(), bin, Path::new("/nonexistent"), al);
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("proxy", "restart", &[]))
+            .await;
+        assert!(r.ok && r.action == "configctl proxy restart", "{r:?}");
+        assert_eq!(
+            runner.call_lines(),
+            [
+                format!("{bin} proxy status"),
+                format!("{bin} proxy start"),
+                format!("{bin} proxy status")
+            ]
+        );
+        // Running: a real restart.
+        runner.clear_calls();
+        runner.on(&[bin, "proxy", "restart"], CmdOutput::ok("__ok__\n"));
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("proxy", "restart", &[]))
+            .await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(runner.call_lines()[1], format!("{bin} proxy restart"));
+        // Without status/start actions nothing is probed.
+        runner.clear_calls();
+        runner.on(&[bin, "filter", "restart"], CmdOutput::ok("OK\n"));
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("filter", "restart", &[]))
+            .await;
+        assert!(r.ok);
+        assert_eq!(runner.call_lines(), [format!("{bin} filter restart")]);
+    }
+
+    #[tokio::test]
+    async fn a_proxy_start_creates_missing_cache_dirs_and_starts_again() {
+        use crate::sys::fake::FakeReply;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let g0 = tmp.path().join("cache/g0");
+        let include = tmp.path().join("vop_cache.conf");
+        std::fs::write(
+            &include,
+            format!(
+                "# cache_dir aufs /commented 1 16 256\ncache_dir aufs {} 256 64 256\ncache_dir\n",
+                g0.display()
+            ),
+        )
+        .expect("w");
+        assert_eq!(missing_cache_dirs(&include), std::slice::from_ref(&g0));
+        assert!(missing_cache_dirs(&tmp.path().join("absent")).is_empty());
+        let runner = Arc::new(FakeRunner::new());
+        let bin = "/usr/local/sbin/configctl";
+        let squid = "/usr/local/sbin/squid";
+        let down = || FakeReply::Output(CmdOutput::ok("squid is not running.\n"));
+        let up = || FakeReply::Output(CmdOutput::ok("squid is running as pid 7.\n"));
+        runner.on(&[bin, "proxy", "start"], CmdOutput::ok("__ok__\n"));
+        runner.on(&[bin, "proxy", "restart"], CmdOutput::ok("__ok__\n"));
+        runner.on(&[bin, "proxy", "reload"], CmdOutput::ok("OK\n"));
+        // stopped; the master answers "running" right after the first start
+        runner.on_seq(&[bin, "proxy", "status"], vec![down(), up()]);
+        // the dying master still holds the pidfile for a moment
+        runner.on_seq(
+            &[squid, "-z", "-N"],
+            vec![
+                FakeReply::Output(CmdOutput::failed(
+                    1,
+                    "FATAL: Squid is already running: Found fresh instance PID file",
+                )),
+                FakeReply::Output(CmdOutput::ok("")),
+            ],
+        );
+        let mut al = Allowlist::default();
+        al.parse_file("proxy", "[start]\n[restart]\n[reload]\n[status]\n");
+        al.parse_file("ids", "[start]\n[status]\n");
+        let c = Configctl::new(runner.clone(), bin, Path::new("/nonexistent"), al.clone())
+            .with_squid_swap_init(squid, &include)
+            .with_status_grace(Duration::from_secs(1));
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("proxy", "restart", &[]))
+            .await;
+        assert!(r.ok && r.action == "configctl proxy restart", "{r:?}");
+        assert_eq!(
+            runner.call_lines(),
+            [
+                format!("{bin} proxy status"),
+                format!("{bin} proxy start"),
+                format!("{bin} proxy status"),
+                format!("{squid} -z -N"),
+                format!("{squid} -z -N"),
+                format!("{bin} proxy start"),
+                format!("{bin} proxy status")
+            ]
+        );
+        // a restart of a running Squid and a reload run no squid -z
+        runner.clear_calls();
+        assert!(
+            c.run_and_verify(&ConfigctlAction::new("proxy", "restart", &[]))
+                .await
+                .ok
+        );
+        assert!(
+            c.run_and_verify(&ConfigctlAction::new("proxy", "reload", &[]))
+                .await
+                .ok
+        );
+        assert!(!runner.call_lines().iter().any(|l| l.contains(" -z")));
+        // a failing squid -z (or a runner error) keeps the first result
+        for z in [
+            FakeReply::Output(CmdOutput::failed(
+                1,
+                "FATAL: No valid signing certificate configured",
+            )),
+            FakeReply::NotFound,
+        ] {
+            runner.clear_calls();
+            runner.on_seq(&[squid, "-z", "-N"], vec![z]);
+            let r = c
+                .run_and_verify(&ConfigctlAction::new("proxy", "start", &[]))
+                .await;
+            assert!(r.ok, "{r:?}");
+            assert_eq!(runner.call_lines().len(), 3, "{:?}", runner.call_lines());
+        }
+        // a Squid that stays up past the grace period: two tries, no restart
+        runner.clear_calls();
+        runner.on(
+            &[squid, "-z", "-N"],
+            CmdOutput::failed(1, "FATAL: Squid is already running"),
+        );
+        assert!(
+            c.run_and_verify(&ConfigctlAction::new("proxy", "start", &[]))
+                .await
+                .ok
+        );
+        assert_eq!(
+            runner.call_lines()[2..],
+            [format!("{squid} -z -N"), format!("{squid} -z -N")]
+        );
+        // existing cache_dirs, other services and a configctl without the
+        // option never run it
+        std::fs::create_dir_all(&g0).expect("mkdir");
+        runner.clear_calls();
+        assert!(
+            c.run_and_verify(&ConfigctlAction::new("proxy", "start", &[]))
+                .await
+                .ok
+        );
+        std::fs::remove_dir(&g0).expect("rmdir");
+        runner.on(&[bin, "ids", "start"], CmdOutput::ok("OK\n"));
+        runner.on(
+            &[bin, "ids", "status"],
+            CmdOutput::ok("suricata is running.\n"),
+        );
+        assert!(
+            c.run_and_verify(&ConfigctlAction::new("ids", "start", &[]))
+                .await
+                .ok
+        );
+        let plain = Configctl::new(runner.clone(), bin, Path::new("/nonexistent"), al);
+        assert!(
+            plain
+                .run_and_verify(&ConfigctlAction::new("proxy", "start", &[]))
+                .await
+                .ok
+        );
+        assert!(!runner.call_lines().iter().any(|l| l.contains(" -z")));
+    }
+
+    #[tokio::test]
+    async fn a_slow_start_is_rechecked_within_the_grace_period() {
+        use crate::sys::fake::FakeReply;
+        let runner = Arc::new(FakeRunner::new());
+        let bin = "/usr/local/sbin/configctl";
+        runner.on(&[bin, "proxy", "reconfigure"], CmdOutput::ok("OK\n"));
+        runner.on_seq(
+            &[bin, "proxy", "status"],
+            vec![
+                FakeReply::Output(CmdOutput::ok("squid is not running.\n")),
+                FakeReply::Output(CmdOutput::ok("squid is running as pid 7.\n")),
+            ],
+        );
+        let c = Configctl::new(runner.clone(), bin, Path::new("/nonexistent"), allowlist())
+            .with_status_grace(Duration::from_secs(2));
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("proxy", "reconfigure", &[]))
+            .await;
+        assert!(r.ok && r.detail == "verified", "{r:?}");
+        // Still down when the grace period ends: failed.
+        runner.on(
+            &[bin, "proxy", "status"],
+            CmdOutput::ok("squid is not running.\n"),
+        );
+        let c = c.with_status_grace(Duration::from_secs(1));
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("proxy", "reconfigure", &[]))
+            .await;
+        assert!(!r.ok && r.detail.contains("not running"), "{r:?}");
     }
 
     #[tokio::test]
@@ -389,6 +1249,12 @@ mod tests {
             .run_and_verify(&ConfigctlAction::new("ids", "restart", &[]))
             .await;
         assert!(!r.ok && r.detail.contains("compatibility"), "{r:?}");
+        // configd's bare ERR (a template that failed to render) fails.
+        runner.on(&[bin, "filter", "refresh_aliases"], CmdOutput::ok("ERR\n"));
+        let r = c
+            .run_and_verify(&ConfigctlAction::new("filter", "refresh_aliases", &[]))
+            .await;
+        assert!(!r.ok, "{r:?}");
         let r = c
             .run_and_verify(&ConfigctlAction::new("proxy", "status", &[]))
             .await;

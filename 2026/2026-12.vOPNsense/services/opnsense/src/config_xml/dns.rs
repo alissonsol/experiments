@@ -117,8 +117,11 @@ fn forward_entry(
 /// Renders the resolver section as `(xpath, element)`.
 pub fn render(ctx: &RenderContext<'_>) -> Result<(String, El), RenderError> {
     let dns = &ctx.cfg.dns;
-    let mut ifaces = ctx.map.protected_keys(ctx.cfg);
-    ifaces.push("lo0".into());
+    // Protected interfaces only: the 26.7 Unbound model refuses `lo0` in
+    // `active_interface` ("Option [lo0] not in list", live VM), and
+    // OPNsense binds the loopback addresses itself whenever the listen
+    // interfaces are restricted.
+    let ifaces = ctx.map.protected_keys(ctx.cfg);
     if !dns_name_ok(&dns.local_domain) {
         return Err(invalid("dns.local_domain", "must be a DNS name"));
     }
@@ -219,10 +222,7 @@ mod tests {
         assert_eq!(path, "OPNsense/unboundplus");
         golden("unboundplus.xml", &el.render());
         let p = parse(&el.render(), false).expect("parse");
-        assert_eq!(
-            p.text_at("general/active_interface"),
-            Some("lan,opt2,opt3,lo0")
-        );
+        assert_eq!(p.text_at("general/active_interface"), Some("lan,opt2,opt3"));
         assert!(
             !p.text_at("general/active_interface")
                 .unwrap_or_default()

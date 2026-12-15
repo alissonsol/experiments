@@ -256,26 +256,32 @@ pub struct GuestCommand {
     pub args: Vec<String>,
 }
 
-/// `squidclient` binary in the guest (the FreeBSD squid package installs
-/// it in `bin/`, the same path as `vop_cache::admin::SQUIDCLIENT`).
-pub const SQUIDCLIENT: &str = "/usr/local/bin/squidclient";
+/// `curl` binary in the guest: the cache manager client (Squid 7 on
+/// OPNsense 26.7 ships no `squidclient`; the same path as
+/// `vop_cache::admin::CURL`).
+pub const CURL: &str = "/usr/local/bin/curl";
 /// `pfctl` binary in the guest.
 pub const PFCTL: &str = "/sbin/pfctl";
 
-/// `squidclient -h 127.0.0.1 -p 3128 -T 30 mgr:active_requests`, against
-/// the loopback manager port of the include
-/// ([`crate::squid_conf::MANAGER_PORT`]).
+/// `curl -sS -i --noproxy * --max-time 30
+/// http://127.0.0.1:3127/squid-internal-mgr/active_requests`, against the
+/// loopback manager port of the include ([`crate::squid_conf::MANAGER_PORT`]).
+/// The output starts with the HTTP status line and headers; only its
+/// `remote:` lines are used ([`parse_active_requests`]).
 pub fn active_requests_command() -> GuestCommand {
     GuestCommand {
-        program: SQUIDCLIENT.into(),
+        program: CURL.into(),
         args: vec![
-            "-h".into(),
-            "127.0.0.1".into(),
-            "-p".into(),
-            crate::squid_conf::MANAGER_PORT.to_string(),
-            "-T".into(),
+            "-sS".into(),
+            "-i".into(),
+            "--noproxy".into(),
+            "*".into(),
+            "--max-time".into(),
             "30".into(),
-            "mgr:active_requests".into(),
+            format!(
+                "http://127.0.0.1:{}/squid-internal-mgr/active_requests",
+                crate::squid_conf::MANAGER_PORT
+            ),
         ],
     }
 }
@@ -651,9 +657,25 @@ mod tests {
             }
         );
         assert_eq!(p.note, TRUST_ANCHOR_NOTE);
+        let cmd = active_requests_command();
+        assert_eq!(cmd.program, "/usr/local/bin/curl");
         assert_eq!(
-            active_requests_command().args.last().map(String::as_str),
-            Some("mgr:active_requests")
+            cmd.args,
+            vec![
+                "-sS",
+                "-i",
+                "--noproxy",
+                "*",
+                "--max-time",
+                "30",
+                "http://127.0.0.1:3127/squid-internal-mgr/active_requests"
+            ]
+        );
+        // curl -i output: status line and headers before the report.
+        let with_headers = format!("HTTP/1.1 200 OK\r\nServer: squid\r\n\r\n{out}");
+        assert_eq!(
+            DeEnrollPlan::new(&addrs, &with_headers).squid_sessions,
+            p.squid_sessions
         );
         assert!(DeEnrollPlan::new(&addrs, "").squid_sessions.is_empty());
     }
@@ -731,5 +753,57 @@ mod tests {
             None,
             "non-enrolled clients are ignored"
         );
+    }
+
+    /// Every serialized type round-trips through JSON (controller ⇄ store).
+    #[test]
+    fn serde_round_trips() {
+        fn rt<T>(v: &T)
+        where
+            T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        {
+            let j = serde_json::to_string(v).expect("ser");
+            assert_eq!(&serde_json::from_str::<T>(&j).expect("de"), v, "{j}");
+        }
+        for e in [
+            EnrollmentEvent::Authorize,
+            EnrollmentEvent::ProbeVerified {
+                ca_generation: 2,
+                ca_fp: "ab".into(),
+            },
+            EnrollmentEvent::ProbeFailed {
+                result: ProbeResult::Expired,
+            },
+            EnrollmentEvent::TrustFailure,
+            EnrollmentEvent::DeEnroll {
+                reason: DirectReason::OptedOut,
+            },
+            EnrollmentEvent::Disable { reason: None },
+        ] {
+            rt(&e);
+        }
+        for a in [
+            EnrollmentAction::RefreshTables,
+            EnrollmentAction::DisarmProbe,
+            EnrollmentAction::KillSessions,
+            EnrollmentAction::Note { text: "n".into() },
+        ] {
+            rt(&a);
+        }
+        let c = client(ClientStatus::Active, Some(ProbeResult::Verified));
+        let t = transition(&c, &EnrollmentEvent::TrustFailure, UtcTimestamp(MIN)).expect("t");
+        rt(&t);
+        for a in &t.actions {
+            rt(a);
+        }
+        rt(&active_requests_command());
+        let addrs: Vec<IpAddr> = vec!["192.168.1.10".parse().expect("a")];
+        rt(&DeEnrollPlan::new(&addrs, "\tremote: 192.168.1.10:5\n"));
+        rt(&TrustFailureObservation {
+            client: addrs[0],
+            at: UtcTimestamp(1),
+        });
+        assert!(serde_json::from_str::<GuestCommand>("{}").is_err());
+        assert!(serde_json::from_str::<EnrollmentEvent>(r#"{"kind":"nope"}"#).is_err());
     }
 }

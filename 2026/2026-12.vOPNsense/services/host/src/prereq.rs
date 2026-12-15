@@ -544,7 +544,6 @@ mod tests {
                     "qemu-system-x86",
                     "libvirt-daemon-system",
                     "libvirt-clients",
-                    "ovmf",
                     "dnsmasq-base",
                     "ppp"
                 ]
@@ -566,6 +565,8 @@ mod tests {
             names.contains(&"bridge-utils".into())
                 && names.contains(&"zstd".into())
                 && names.contains(&"qemu-utils".into())
+                && names.contains(&"ovmf".into()),
+            "optional ovmf is installed on request"
         );
         assert!(
             names.contains(&"libwebkit2gtk-4.1-0".into()),
@@ -586,7 +587,11 @@ mod tests {
         assert!(!r.conditions[0].blocking);
         assert_eq!(r.service_plan().len(), 1);
         let reasons = r.blocking_reasons();
-        assert_eq!(reasons.len(), 6);
+        assert_eq!(
+            reasons.len(),
+            5,
+            "missing ovmf does not block with BIOS boot"
+        );
         assert!(
             reasons
                 .iter()

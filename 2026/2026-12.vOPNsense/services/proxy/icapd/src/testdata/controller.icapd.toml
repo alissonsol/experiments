@@ -1,0 +1,23 @@
+# vop-icapd configuration, rendered by vOPNsense (unlisted keys keep their defaults).
+mode = "ips"
+
+[limits]
+effective_av_limit = 67108864
+max_request_body = 67108864
+cache_max_object = 34359738368
+
+[clamav]
+stream_max_length = 67108864
+max_scan_size = 67108864
+max_file_size = 67108864
+max_recursion = 16
+max_files = 10000
+max_embedded_pe = 41943040
+max_scan_time_ms = 120000
+
+[squid]
+purge_addr = "127.0.0.1:3127"
+explicit_port = 8080
+
+[replay]
+home_net = ["192.168.1.0/24", "fd00:20::/64"]

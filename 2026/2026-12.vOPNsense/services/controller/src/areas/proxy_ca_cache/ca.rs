@@ -33,7 +33,7 @@
 use super::{applied_config, applied_or_default, conflict, invalid_state, step, unavailable};
 use crate::api::accepted;
 use crate::api::extract::{Json, Operator, Query};
-use crate::app::AppState;
+use crate::app::{AppContext, AppState};
 use crate::approvals::ApprovalSubject;
 use crate::clock::to_odt;
 use crate::error::{ApiFailure, ApiResult, internal};
@@ -265,7 +265,7 @@ fn step_err(e: &CertError) -> StepError {
     StepError::new(e.to_string())
 }
 
-fn records(ctx: &AppState) -> ApiResult<Vec<GenerationRecord>> {
+fn records(ctx: &AppContext) -> ApiResult<Vec<GenerationRecord>> {
     ctx.areas
         .proxy_ca_cache
         .ca
@@ -515,7 +515,7 @@ fn resume_interception(ctx: &AppState) {
 
 /// True when `fp` (SHA-256 fingerprint text) is a generation marked
 /// compromised: such a pair is never installed again (CERT-005).
-pub fn is_compromised_fp(ctx: &AppState, fp: &str) -> bool {
+pub fn is_compromised_fp(ctx: &AppContext, fp: &str) -> bool {
     let Some(fp) = Fingerprint::parse(fp) else {
         return false;
     };

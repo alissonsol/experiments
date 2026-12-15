@@ -7,11 +7,13 @@
 //! * [`plan_conf_update`] — enable/disable, maximum object size, capacity
 //!   and watermark changes: one `POST /v1/files`
 //!   ([`GuestFileWriteRequest`]) writing `vop_signed_url.txt` and
-//!   `vop_cache.conf`, then `configctl proxy reconfigure` (the proxy keeps
-//!   running);
+//!   `vop_cache.conf`, then `configctl proxy reload` (`squid -k
+//!   reconfigure`; the proxy keeps running; os-squid has no `proxy
+//!   reconfigure`, live 26.7 finding);
 //! * [`plan_remove`] — selected objects → the contract purge body
 //!   ([`CachePurgeRequest::Targets`]) and the equivalent
-//!   `squidclient -m PURGE <url>` commands;
+//!   `curl -X PURGE --request-target <url>` commands (Squid 7 on OPNsense
+//!   26.7 ships no `squidclient`);
 //! * [`plan_purge_all`] — typed confirmation, stop squid, new `cache_dir`
 //!   generation inside the cache mount, `squid -z`, start squid, delete the
 //!   old generation directory (never the mount point) in the background.
@@ -36,19 +38,53 @@ use vop_contracts::guest::{
 
 /// Phrase the operator must type to purge the whole cache.
 pub const PURGE_CONFIRMATION: &str = "PURGE CACHE";
-/// `squidclient` binary in the guest.
-pub const SQUIDCLIENT: &str = "/usr/local/bin/squidclient";
+/// `curl` binary in the guest (base system of OPNsense), the cache
+/// manager and PURGE client. Squid 7 no longer ships `squidclient`.
+pub const CURL: &str = "/usr/local/bin/curl";
 /// `squid` binary in the guest.
 pub const SQUID: &str = "/usr/local/sbin/squid";
 /// Main Squid configuration in the guest.
 pub const SQUID_CONF: &str = "/usr/local/etc/squid/squid.conf";
 /// Maximum URL length accepted for PURGE.
 pub const MAX_PURGE_URL: usize = 8192;
-/// Default Squid manager/PURGE port on 127.0.0.1 (a non-intercept
-/// `http_port` the proxy include must provide).
-pub const DEFAULT_MANAGER_PORT: u16 = 3128;
-/// `squidclient -T` I/O timeout in seconds for PURGE and manager requests.
-pub const SQUIDCLIENT_TIMEOUT_SECS: u32 = 30;
+/// Default Squid manager/PURGE port on 127.0.0.1 (the non-intercept
+/// `http_port` of the proxy include, `vop_proxy::squid_conf::MANAGER_PORT`;
+/// not the explicit port, which os-squid 26.7 also binds on 127.0.0.1 as
+/// its intercept listener).
+pub const DEFAULT_MANAGER_PORT: u16 = vop_domain::config::SQUID_MANAGER_PORT;
+/// `curl --max-time` in seconds for PURGE and manager requests.
+pub const MANAGER_TIMEOUT_SECS: u32 = 30;
+
+/// Fixed `curl` argv for one cache manager request: `GET
+/// http://127.0.0.1:<port>/squid-internal-mgr/<page>` (`-i`: the status
+/// line and headers precede the body, as the parsers expect).
+pub fn manager_argv(port: u16, page: &str, timeout_secs: u32) -> Result<Vec<String>, CacheError> {
+    if port == 0 {
+        return Err(CacheError::InvalidArgument("manager port 0".into()));
+    }
+    if page.is_empty()
+        || !page
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(CacheError::InvalidArgument(format!(
+            "not a cache manager page: {page:?}"
+        )));
+    }
+    Ok([
+        CURL,
+        "-sS",
+        "-i",
+        "--noproxy",
+        "*",
+        "--max-time",
+        &timeout_secs.max(1).to_string(),
+        &format!("http://127.0.0.1:{port}/squid-internal-mgr/{page}"),
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect())
+}
 
 /// One guest step of a plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,8 +119,8 @@ pub enum PostStep {
     FullReconcile,
 }
 
-/// Classifies the output of one `squidclient -m PURGE` run by its first
-/// HTTP status line (squidclient exits 0 on HTTP error replies, so the
+/// Classifies the output of one `curl -i -X PURGE` run by its first
+/// HTTP status line (curl exits 0 on HTTP error replies, so the
 /// status must be checked) into the contract [`PurgeOutcome`]: `200`
 /// purged, `404` not (or no longer) cached, anything else (e.g. `403` when
 /// the localhost PURGE access rules are not in place) failed.
@@ -101,7 +137,7 @@ pub fn purge_outcome(output: &str) -> PurgeOutcome {
             detail: format!("HTTP status {s}"),
         },
         None => PurgeOutcome::Failed {
-            detail: "no HTTP status line in squidclient output".to_owned(),
+            detail: "no HTTP status line in the PURGE output".to_owned(),
         },
     }
 }
@@ -115,14 +151,14 @@ pub fn purge_succeeded(outcome: &PurgeOutcome) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfUpdatePlan {
     /// Body for `POST /v1/files`: the signed-URL list and `vop_cache.conf`,
-    /// then `configctl proxy reconfigure`.
+    /// then `configctl proxy reload`.
     pub request: GuestFileWriteRequest,
     /// Renderer warnings (e.g. maximum larger than the store).
     pub warnings: Vec<ConfWarning>,
 }
 
 fn reconfigure() -> ConfigctlAction {
-    ConfigctlAction::new("proxy", "reconfigure", &[])
+    ConfigctlAction::new("proxy", "reload", &[])
 }
 
 /// Writes `vop_cache.conf` and the signed-URL list, then reconfigures the
@@ -149,7 +185,7 @@ pub fn plan_conf_update(input: &CacheConfInput) -> Result<ConfUpdatePlan, CacheE
 pub struct PurgeCommand {
     /// Key hash.
     pub key_hash: String,
-    /// `squidclient` argv (the URL is the last element).
+    /// `curl` argv ([`purge_argv`]).
     pub argv: Vec<String>,
 }
 
@@ -169,8 +205,11 @@ pub struct RemovePlan {
     pub post: Vec<PostStep>,
 }
 
-/// `squidclient` argv for `PURGE <url>` against `127.0.0.1:<port>`
-/// (localhost only; PURGE is denied for every other source).
+/// `curl` argv for `PURGE <url>` against `127.0.0.1:<port>` (localhost
+/// only; PURGE is denied for every other source): `curl -sS -i --noproxy *
+/// --max-time 30 -X PURGE --request-target <url> http://127.0.0.1:<port>/`,
+/// the form guestd uses. The URL is one argv element, never interpreted
+/// by a shell.
 pub fn purge_argv(port: u16, method: &str, url: &str) -> Result<Vec<String>, CacheError> {
     if port == 0 {
         return Err(CacheError::InvalidArgument("manager port 0".into()));
@@ -187,19 +226,21 @@ pub fn purge_argv(port: u16, method: &str, url: &str) -> Result<Vec<String>, Cac
             "only GET entries are purged, got {method}"
         )));
     }
-    let port = port.to_string();
-    let timeout = SQUIDCLIENT_TIMEOUT_SECS.to_string();
+    let origin = format!("http://127.0.0.1:{port}/");
+    let timeout = MANAGER_TIMEOUT_SECS.to_string();
     Ok([
-        SQUIDCLIENT,
-        "-h",
-        "127.0.0.1",
-        "-p",
-        &port,
-        "-T",
+        CURL,
+        "-sS",
+        "-i",
+        "--noproxy",
+        "*",
+        "--max-time",
         &timeout,
-        "-m",
+        "-X",
         "PURGE",
+        "--request-target",
         url,
+        &origin,
     ]
     .iter()
     .map(|s| (*s).to_owned())
@@ -207,7 +248,7 @@ pub fn purge_argv(port: u16, method: &str, url: &str) -> Result<Vec<String>, Cac
 }
 
 /// Plans removal of the selected objects; `port` is the manager port on
-/// 127.0.0.1 (the same one [`crate::sys::SquidclientManager`] uses).
+/// 127.0.0.1 (the same one [`crate::sys::CurlManager`] uses).
 pub fn plan_remove(inv: &Inventory, keys: &[String], port: u16) -> Result<RemovePlan, CacheError> {
     if keys.is_empty() {
         return Err(CacheError::InvalidArgument("no objects selected".into()));
@@ -384,7 +425,7 @@ mod tests {
         assert_eq!(p.request.reloads.len(), 1);
         assert_eq!(
             p.request.reloads[0].command_line(),
-            "configctl proxy reconfigure"
+            "configctl proxy reload"
         );
         assert!(p.request.reloads.iter().all(|a| a.action != "stop"));
         assert!(plan_conf_update(&CacheConfInput::normal(0)).is_err());
@@ -397,7 +438,12 @@ mod tests {
         let url = "https://ex.com/a.iso";
         let (inv, k) = inv_with(url);
         let other = cache_key_hash("GET", "https://ex.com/none");
-        let p = plan_remove(&inv, &[k.clone(), k.clone(), other.clone()], 3128).expect("plan");
+        let p = plan_remove(
+            &inv,
+            &[k.clone(), k.clone(), other.clone()],
+            DEFAULT_MANAGER_PORT,
+        )
+        .expect("plan");
         assert_eq!(p.request.keys, vec![k.clone()]);
         let Some(CachePurgeRequest::Targets { targets }) = &p.purge else {
             panic!("purge body")
@@ -420,16 +466,18 @@ mod tests {
         assert_eq!(
             p.targets[0].argv,
             vec![
-                SQUIDCLIENT,
-                "-h",
-                "127.0.0.1",
-                "-p",
-                "3128",
-                "-T",
+                CURL,
+                "-sS",
+                "-i",
+                "--noproxy",
+                "*",
+                "--max-time",
                 "30",
-                "-m",
+                "-X",
                 "PURGE",
-                url
+                "--request-target",
+                url,
+                "http://127.0.0.1:3127/"
             ]
         );
         assert_eq!(
@@ -437,7 +485,11 @@ mod tests {
             vec![PostStep::RequireReverification, PostStep::FullReconcile]
         );
         let p = plan_remove(&inv, std::slice::from_ref(&k), 3999).expect("plan");
-        assert_eq!(p.targets[0].argv[4], "3999", "configurable manager port");
+        assert_eq!(
+            p.targets[0].argv.last().map(String::as_str),
+            Some("http://127.0.0.1:3999/"),
+            "configurable manager port"
+        );
         assert!(plan_remove(&inv, &[], 3128).is_err());
         assert!(plan_remove(&inv, &["../etc".to_owned()], 3128).is_err());
         assert!(plan_remove(&inv, &[k], 0).is_err());
@@ -462,6 +514,29 @@ mod tests {
         assert!(purge_argv(0, "GET", "https://x/").is_err());
         let (inv, k) = inv_with("ftp://ex.com/a");
         assert!(plan_remove(&inv, &[k], p).is_err());
+    }
+
+    #[test]
+    fn manager_argv_is_fixed_curl() {
+        assert_eq!(DEFAULT_MANAGER_PORT, 3127);
+        assert_eq!(
+            manager_argv(DEFAULT_MANAGER_PORT, "active_requests", 30).expect("argv"),
+            vec![
+                CURL,
+                "-sS",
+                "-i",
+                "--noproxy",
+                "*",
+                "--max-time",
+                "30",
+                "http://127.0.0.1:3127/squid-internal-mgr/active_requests"
+            ]
+        );
+        assert_eq!(manager_argv(1, "objects", 0).expect("argv")[6], "1");
+        assert!(manager_argv(0, "objects", 30).is_err());
+        assert!(manager_argv(1, "", 30).is_err());
+        assert!(manager_argv(1, "../x", 30).is_err());
+        assert!(manager_argv(1, "a b", 30).is_err());
     }
 
     #[test]

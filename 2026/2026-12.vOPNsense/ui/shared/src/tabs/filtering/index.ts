@@ -7,6 +7,7 @@
 import { actionButton } from '../../components/action';
 import { confirmDialog, formDialog } from '../../components/dialog';
 import { exportDataset } from '../../components/exporter';
+import { planStepsTable } from '../../components/plan';
 import { DataTable } from '../../components/table';
 import { timeFilter, type TimeWindow } from '../../components/timeFilter';
 import { badge, val } from '../../components/value';
@@ -25,6 +26,7 @@ import type {
   OperationAccepted,
   SecurityEvent,
   SecurityEventQuery,
+  SetIdsMode,
   Severity,
   TrafficCounters,
 } from '../../generated/index';
@@ -37,33 +39,38 @@ import { grid, kv, loaded, panel, reactive, toolbar, type TabModule, type ViewCo
 
 /**
  * `PUT /ids/mode`. The controller applies a non-disruptive switch directly.
- * A switch whose plan interrupts forwarding is refused with `409` (without a
- * three-way diff) and is not applied by resending: it needs the typed APPLY
- * confirmation of the normal configuration approve/apply path. The operator
- * is shown the controller's message and may continue in Configuration ->
- * Inspection, where the mode is put into the configuration draft and planned,
- * approved and applied with its confirmation. Revision conflicts (409 with a
- * three-way diff) and every other error are reported unchanged.
+ * A switch whose plan interrupts forwarding is refused with `409` carrying
+ * `confirmation_required` (the plan's steps with their impact and the plan
+ * hash) and leaves nothing behind. Only then is the operator shown that
+ * plan and asked for the typed phrase; the switch is resent with the phrase
+ * and the plan hash, so the confirmation approves exactly the plan shown
+ * (a changed plan is refused again with the new plan). Every other error,
+ * including a busy `409` or a revision conflict, is reported unchanged.
  */
 export async function switchIdsMode(ctx: ViewContext, mode: IdsMode): Promise<OperationAccepted | null> {
-  try {
-    return await ctx.api.setIdsMode({ mode });
-  } catch (e) {
-    if (!(e instanceof ApiError) || e.code !== 'conflict' || e.body?.conflict) throw e;
-    const proceed = await confirmDialog({
-      title: 'IDS/IPS mode change needs review',
-      message: h(
-        'div',
-        null,
-        h('p', null, e.message),
-        h('p', { class: 'warning' }, 'Nothing was changed. Continue in Configuration > Inspection & Exclusions: the mode is set in your configuration draft, which you plan, approve and apply there with the typed confirmation.'),
-      ),
-      okLabel: 'Continue in Configuration',
-    });
-    if (!proceed) return null;
-    await ctx.config.edit('ids.mode', mode);
-    ctx.navigate({ tab: 'configuration', view: 'inspection' });
-    return null;
+  let body: SetIdsMode = { mode };
+  for (;;) {
+    try {
+      return await ctx.api.setIdsMode(body);
+    } catch (e) {
+      const need = e instanceof ApiError && e.code === 'conflict' ? e.body?.confirmation_required : undefined;
+      if (!need) throw e;
+      const proceed = await confirmDialog({
+        title: 'IDS/IPS mode change interrupts forwarding',
+        message: h(
+          'div',
+          null,
+          h('p', null, (e as ApiError).message),
+          h('p', { class: 'warning' }, 'Nothing was changed. Applying this plan has the impact below.'),
+          planStepsTable(need.steps),
+        ),
+        phrase: need.phrase,
+        okLabel: 'Apply with interruption',
+        danger: true,
+      });
+      if (!proceed) return null;
+      body = { mode, confirmation: need.phrase, plan_hash: need.plan_hash };
+    }
   }
 }
 

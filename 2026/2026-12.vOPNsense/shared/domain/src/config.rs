@@ -35,6 +35,12 @@ pub const DEFAULT_RETENTION_DAYS: u32 = 30;
 pub const DEFAULT_CA_VALIDITY_DAYS: u32 = 1825;
 /// Default CA expiry warning in days (CERT-005).
 pub const DEFAULT_CA_EXPIRY_WARNING_DAYS: u32 = 30;
+/// Guest loopback port of Squid's cache manager and PURGE listener
+/// (`http_port 127.0.0.1:3127`, no interception; CACHE-008). It is a port of
+/// its own because os-squid on OPNsense 26.7 binds its transparent
+/// listener on `127.0.0.1:<explicit port>` (live finding, FG-04), so the
+/// manager can share no proxy port. Proxy ports must differ from it.
+pub const SQUID_MANAGER_PORT: u16 = 3127;
 /// Default LAN enrollment page port (D19).
 pub const DEFAULT_ENROLL_PAGE_PORT: u16 = 8089;
 /// Default enrollment page auto-disable delay in hours (D19).

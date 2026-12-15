@@ -954,11 +954,13 @@ impl GuestFiles {
         if r.applied {
             Ok(())
         } else {
+            // With the guest's detail (live 26.7: the action alone does not
+            // say why `squid -k reconfigure` failed).
             let failed: Vec<String> = r
                 .reloads
                 .iter()
                 .filter(|x| !x.ok)
-                .map(|x| x.action.clone())
+                .map(|x| format!("{}: {}", x.action, x.detail))
                 .collect();
             Err(StepError::new(format!(
                 "guest file write failed (reloads: {}){}",
@@ -1175,6 +1177,14 @@ fn required_services(t: &Rendered, scope: Scope) -> Vec<GuestServiceName> {
     }
     if scope == Scope::Proxy {
         return required;
+    }
+    if scope == Scope::All {
+        if t.sections.get(render::CLAMAV_XPATH).is_some() {
+            required.push(GuestServiceName::Clamd);
+        }
+        if t.sections.get(render::CICAP_XPATH).is_some() {
+            required.push(GuestServiceName::CIcap);
+        }
     }
     if t.sections.get(render::IDS_XPATH).is_some() {
         required.push(GuestServiceName::SuricataNetwork);

@@ -13,8 +13,9 @@
 //! confirmed by the clients before the request (VM-005: the GUI's
 //! confirmation dialog discloses the forwarding interruption;
 //! `vopnsensectl` has no VM commands); the shared phrase table
-//! (`confirm.rs`, `ui/shared/src/confirmations.ts`) defines no typed
-//! phrase for them, so the controller does not require one; after the VM-005 limit a
+//! (`vop_contracts::confirm`, generated into
+//! `ui/shared/src/generated/constants.ts`) defines no typed phrase for
+//! them, so the controller does not require one; after the VM-005 limit a
 //! restart clears the attempt history and hands the restart to recovery.
 
 use super::support::{self, invalid_state, step, step_fn};

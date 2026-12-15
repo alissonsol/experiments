@@ -581,7 +581,7 @@ async fn backup_restore_and_diagnostics_against_the_maintenance_area() {
     assert_eq!(code, 0, "{out} {err}");
     let listed = crate::areas::maintenance::backups::list_backups(&app.ctx);
     let newest = &listed.backups[0];
-    assert!(newest.info.encrypted);
+    assert!(newest.encrypted);
     assert_eq!(
         std::fs::read(&copy).expect("copy"),
         std::fs::read(&newest.path).expect("backup")
@@ -590,7 +590,7 @@ async fn backup_restore_and_diagnostics_against_the_maintenance_area() {
         std::fs::metadata(&copy).expect("meta").permissions().mode() & 0o777,
         0o600
     );
-    let file = format!("/elsewhere/{}.vopbak", newest.info.id);
+    let file = format!("/elsewhere/{}.vopbak", newest.id);
     // Restore: passphrase (asked because the backup is encrypted), then RESTORE.
     b.put_secret("pppoe", "current").expect("secret");
     app.clock.advance_ms(2_000);

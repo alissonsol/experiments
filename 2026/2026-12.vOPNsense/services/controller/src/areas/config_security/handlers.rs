@@ -7,8 +7,9 @@
 //! changes are recorded at once and pushed to the guest by an
 //! `ids.policy` operation (`202`) that re-delivers only the IDS section
 //! and files; the mode switch is a configuration change through the
-//! normal draft → plan → approve → apply path (a plan that needs the
-//! typed confirmation is left as a draft for the normal approve path).
+//! normal draft → plan → approve → apply path (a disruptive plan needs
+//! the typed confirmation `APPLY` bound to the plan hash shown in the
+//! refusal; a refused switch leaves no draft).
 
 use super::pipeline::refresh_steps;
 use super::{ConfigSecurity, exceptions};
@@ -16,6 +17,7 @@ use crate::api::accepted;
 use crate::api::extract::{Json, Operator, Path, Query};
 use crate::app::{AppContext, AppState};
 use crate::approvals::ApprovalSubject;
+use crate::confirm;
 use crate::error::ApiResult;
 use crate::ops::{OpSpec, OpStep, Origin, StepCx, StepError};
 use async_trait::async_trait;
@@ -23,14 +25,16 @@ use axum::extract::State;
 use axum::response::Response;
 use vop_contracts::api::{
     ApplyDraft, ApproveDraft, CoverageReport, CreateDraft, CreateExceptionRequest, ExceptionList,
-    FilteringStats, IdsInventory, IdsRuleReview, SecurityEventPage, SecurityEventQuery, SetIdsMode,
+    FilteringStats, IdsInventory, IdsRuleReview, Plan, SecurityEventPage, SecurityEventQuery,
+    SetIdsMode,
 };
-use vop_contracts::errors::{ApiError, ApiErrorCode};
+use vop_contracts::errors::{ApiError, ApiErrorCode, ConfirmationRequired};
 use vop_contracts::guest::GuestServiceName;
+use vop_contracts::privileged::canonical_hash;
 use vop_domain::UtcTimestamp;
 use vop_domain::approval::ApprovalKind;
-use vop_domain::config::{DesiredConfig, IdsMode};
-use vop_domain::ids::{Actor, ExceptionId, OperationId};
+use vop_domain::config::DesiredConfig;
+use vop_domain::ids::{Actor, ExceptionId, OperationId, RevisionId};
 use vop_domain::operation::ResourceDomain;
 use vop_filtering::coverage::{CoverageInputs, ServiceState, build_statement};
 use vop_telemetry::TelemetryError;
@@ -332,26 +336,34 @@ pub async fn ids_mode(
     op: Operator,
     Json(req): Json<SetIdsMode>,
 ) -> ApiResult<Response> {
-    let id = set_ids_mode(&ctx, &op.actor, op.origin, req.mode).await?;
+    let id = set_ids_mode(&ctx, &op.actor, op.origin, &req).await?;
     Ok(accepted(id))
 }
 
-/// Draft → plan → approve → apply of an IDS mode change. A plan that
-/// needs the typed confirmation (it carries other disruptive changes) is
-/// not approved here: the draft stays for the normal approve path and
-/// the request fails with `409`.
+/// Draft → plan → approve → apply of an IDS mode change.
+///
+/// A busy configuration (an apply or another guest-config operation
+/// running) is refused first with its own error, before any draft exists.
+/// A disruptive plan is approved only with the typed confirmation
+/// [`confirm::APPLY`] together with the hash of that very plan
+/// ([`confirmation_hash`]); otherwise the request fails with `409`
+/// carrying [`ConfirmationRequired`] (the plan's steps, impact and hash)
+/// so the operator sees the impact before confirming (CFG-001). Whenever
+/// the switch is not started, the draft created for it is discarded so no
+/// orphan draft is left behind.
 pub async fn set_ids_mode(
     ctx: &AppContext,
     actor: &Actor,
     origin: Origin,
-    mode: IdsMode,
+    req: &SetIdsMode,
 ) -> Result<OperationId, ApiError> {
+    ctx.config_txn.ensure_idle()?;
     let applied = ctx.config_txn.applied()?;
     let mut cfg = applied
         .as_ref()
         .map(|(_, c, _)| c.clone())
         .unwrap_or_default();
-    cfg.ids.mode = mode;
+    cfg.ids.mode = req.mode;
     let draft = ctx.config_txn.create_draft(
         actor,
         CreateDraft {
@@ -360,30 +372,70 @@ pub async fn set_ids_mode(
             secrets: Default::default(),
         },
     )?;
-    let plan = ctx.config_txn.plan(draft.id).await?;
+    let result = plan_approve_apply(ctx, actor, origin, draft.id, req).await;
+    if result.is_err() {
+        // Best effort: the original error is what the operator needs; a
+        // failing discard leaves only a draft the GUI can discard.
+        if let Err(e) = ctx.config_txn.abandon(draft.id) {
+            tracing::warn!(draft = %draft.id, error = %e, "discarding the IDS mode draft failed");
+        }
+    }
+    result
+}
+
+/// Hash binding a typed confirmation to a plan's content: its base
+/// revision, diff and steps (not the draft id, which is new on every
+/// request).
+pub fn confirmation_hash(plan: &Plan) -> Result<String, ApiError> {
+    canonical_hash(&(plan.base, &plan.diff, &plan.steps)).map_err(crate::error::internal)
+}
+
+async fn plan_approve_apply(
+    ctx: &AppContext,
+    actor: &Actor,
+    origin: Origin,
+    draft: RevisionId,
+    req: &SetIdsMode,
+) -> Result<OperationId, ApiError> {
+    let plan = ctx.config_txn.plan(draft).await?;
     if plan.is_disruptive() {
-        return Err(ApiError::new(
-            ApiErrorCode::Conflict,
-            format!(
-                "the IDS mode change of draft {} interrupts forwarding and needs the typed confirmation; \
-                 approve and apply the draft through the configuration path",
-                draft.id
-            ),
-        ));
+        let hash = confirmation_hash(&plan)?;
+        let confirmed = confirm::matches(req.confirmation.as_deref(), confirm::APPLY)
+            && req.plan_hash.as_deref() == Some(hash.as_str());
+        if !confirmed {
+            let changed = req.plan_hash.is_some();
+            return Err(ApiError::needs_confirmation(
+                format!(
+                    "{}this IDS mode change interrupts forwarding; review the plan and confirm it \
+                     with the typed confirmation {} and its plan_hash; nothing was changed",
+                    if changed {
+                        "the plan changed since it was shown: "
+                    } else {
+                        ""
+                    },
+                    confirm::APPLY
+                ),
+                ConfirmationRequired {
+                    phrase: confirm::APPLY.to_owned(),
+                    plan_hash: hash,
+                    steps: plan.steps.clone(),
+                },
+            ));
+        }
     }
     ctx.config_txn.approve(
         actor,
-        draft.id,
+        draft,
         &ApproveDraft {
             plan_hash: plan.plan_hash.clone(),
-            confirmation: None,
+            confirmation: req.confirmation.clone(),
         },
     )?;
     ctx.config_txn
         .apply(
             actor,
             origin,
-            draft.id,
+            draft,
             &ApplyDraft {
                 plan_hash: plan.plan_hash,
             },

@@ -19,7 +19,7 @@
     <scanfiletypes>{{ scan_file_types_csv }}</scanfiletypes>
     <sendpercentdata>{{ send_percent_data }}</sendpercentdata>
     <startsendpercentdataafter>{{ start_send_percent_data_after }}</startsendpercentdataafter>
-    <allow204responces>1</allow204responces>
+    <allow204responses>1</allow204responses>
     <passonerror>0</passonerror>
     <maxobjectsize>{{ max_object_size }}</maxobjectsize>
   </antivirus>

@@ -63,6 +63,15 @@ pub mod prompts {
 
 /// Console menu option that logs out (after [`Automaton::diagnose`]).
 const MENU_LOGOUT_OPTION: &str = "0";
+/// Longest diagnostic command, so that the sent line (command plus the end
+/// marker suffix) stays below the guest uart(4) 384-byte receive ring
+/// ([`Automaton::send_paced`]): a longer line lost its tail on the live
+/// 26.7 guest, the shell never saw a complete command and the session
+/// hung until the stage timeout.
+pub const MAX_DIAGNOSTIC_COMMAND: usize = 340;
+/// How long the console menu shown after `exit` may take to end by itself
+/// before the logout option is sent.
+const MENU_SETTLE: Duration = Duration::from_secs(3);
 
 /// One command of an [`Automaton::diagnose`] session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -854,6 +863,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
                 "diagnostic commands must be single non-empty lines".into(),
             ));
         }
+        if let Some(c) = commands.iter().find(|c| c.len() > MAX_DIAGNOSTIC_COMMAND) {
+            return Err(BootstrapError::Config(format!(
+                "diagnostic command of {} bytes exceeds {MAX_DIAGNOSTIC_COMMAND} (console receive ring): {}",
+                c.len(),
+                c.chars().take(60).collect::<String>()
+            )));
+        }
         self.login().await?;
         let mut out = Vec::with_capacity(commands.len());
         for cmd in commands {
@@ -865,9 +881,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
                 output: self.redact_received(output),
             });
         }
-        self.send_line(Stage::Probe, "exit").await?;
-        self.send_line(Stage::Probe, MENU_LOGOUT_OPTION).await?;
+        self.logout().await?;
         Ok(out)
+    }
+
+    /// Leaves the root shell and the console menu and waits for `login:`.
+    /// The logout option is sent only once the menu prompt is shown: sent
+    /// right after `exit`, the 26.7 console menu discarded it while it was
+    /// redrawn and the next session found the menu still logged in (live
+    /// VM, refused as an unprotected console).
+    async fn logout(&mut self) -> Result<(), BootstrapError> {
+        let stage = Stage::Probe;
+        let until = self.deadline();
+        self.send_line(stage, "exit").await?;
+        let re = Self::re(&format!(
+            "({})|({})",
+            regex::escape(prompts::MENU),
+            regex::escape(prompts::LOGIN)
+        ))?;
+        let (_, caps) = self.expect(stage, &re, until).await?;
+        if caps.get(2).is_some_and(|s| !s.is_empty()) {
+            return Ok(());
+        }
+        // On the live 26.7 console the menu sometimes ends by itself
+        // (`read: read error`) and getty prints `login:`; the option is then
+        // not sent, or it would be taken as a user name.
+        let login = Self::re(&regex::escape(prompts::LOGIN))?;
+        let settle = (Instant::now() + MENU_SETTLE).min(until);
+        if self.read_until(stage, &login, settle).await?.is_some() {
+            return Ok(());
+        }
+        self.send_line(stage, MENU_LOGOUT_OPTION).await?;
+        self.expect(stage, &login, until).await?;
+        Ok(())
     }
 
     /// Runs the whole sequence.
@@ -939,6 +985,8 @@ mod tests {
         close_after_login: bool,
         tamper_script: bool,
         start_at_menu: bool,
+        /// The menu shown after `exit` ends by itself with `login:`.
+        menu_ends: bool,
     }
 
     impl Default for Fake {
@@ -957,6 +1005,7 @@ mod tests {
                 close_after_login: false,
                 tamper_script: false,
                 start_at_menu: false,
+                menu_ends: false,
             }
         }
     }
@@ -1018,6 +1067,9 @@ mod tests {
                     if line == "8" {
                         out.push_str("\r\nroot@OPNsense:~ # ");
                         state = "shell";
+                    } else if line == "0" {
+                        out.push_str("\r\nlogin: ");
+                        state = "login";
                     }
                 }
                 _ => {
@@ -1039,6 +1091,19 @@ mod tests {
                     } else if line.starts_with("cat > /tmp/vopfb.c <<'VOP_EOF'") {
                         heredoc = Some(Vec::new());
                         out.push_str(prompts::PS2_MARKER);
+                    } else if line == "exit" {
+                        echo = true;
+                        if f.menu && f.menu_ends {
+                            out.push_str("\r\n  0) Logout  8) Shell\r\n\r\nEnter an option: ");
+                            out.push_str("read: read error: Input/output error\r\nlogin: ");
+                            state = "login";
+                        } else if f.menu {
+                            out.push_str("\r\n  0) Logout  8) Shell\r\n\r\nEnter an option: ");
+                            state = "menu";
+                        } else {
+                            out.push_str("\r\nlogin: ");
+                            state = "login";
+                        }
                     } else if line == "exec /bin/sh" {
                     } else if line.starts_with("set +o emacs +o vi; stty -echo") {
                         echo = false;
@@ -1128,6 +1193,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn diagnose_waits_for_login_so_the_next_session_logs_in() {
+        for (menu, menu_ends) in [(true, false), (true, true), (false, false)] {
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let fake = tokio::spawn(console(
+                b,
+                Fake {
+                    menu,
+                    menu_ends,
+                    ..Fake::default()
+                },
+            ));
+            let mut c = cfg();
+            c.nudge_interval = Duration::from_millis(40);
+            let mut auto = Automaton::new(a, c).unwrap();
+            for _ in 0..2 {
+                let out = auto
+                    .diagnose(&["uname -r".to_owned()])
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "menu={menu} ends={menu_ends}: {e:?} {:?}",
+                            auto.transcript()
+                                .entries()
+                                .map(|e| e.text.clone())
+                                .collect::<Vec<_>>()
+                        )
+                    });
+                assert_eq!(out[0].status, 0, "menu={menu}");
+            }
+            let sent: Vec<String> = auto
+                .transcript()
+                .entries()
+                .filter(|e| e.direction == Direction::Sent)
+                .map(|e| e.text.clone())
+                .collect();
+            let logouts = sent.iter().filter(|s| s.as_str() == "0\n").count();
+            assert_eq!(logouts, if menu && !menu_ends { 2 } else { 0 }, "{sent:?}");
+            drop(auto);
+            fake.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn diagnose_runs_commands_and_logs_out() {
         let (a, b) = tokio::io::duplex(1 << 16);
         let fake = tokio::spawn(console(b, Fake::default()));
@@ -1160,6 +1268,10 @@ mod tests {
         assert!(matches!(
             auto.diagnose(&[" ".to_owned()]).await,
             Err(BootstrapError::Config(_))
+        ));
+        assert!(matches!(
+            auto.diagnose(&["x".repeat(MAX_DIAGNOSTIC_COMMAND + 1)]).await,
+            Err(BootstrapError::Config(m)) if m.contains("receive ring")
         ));
         drop(auto);
         fake.abort();

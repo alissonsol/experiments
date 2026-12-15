@@ -40,6 +40,7 @@ pub mod payload_suricata;
 pub mod pkg_audit;
 pub mod probe_arm;
 pub mod server;
+pub mod squid_check;
 pub mod stream;
 pub mod sys;
 pub mod tailer;

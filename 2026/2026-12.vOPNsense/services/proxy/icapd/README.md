@@ -56,11 +56,11 @@ vop-icapd [--config /usr/local/vopnsense/etc/icapd.toml] [run|check-config]
 | `/var/run/vopnsense/payload-eve.sock` | icapd listens; the payload Suricata connects (`eve-log: filetype: unix_stream`) | eve JSON lines (`alert`, `flow`, `http`). Rules should carry `metadata: vop_source <source>`. An alert whose `vop_action` or `vop_source` metadata has more than one value is untrusted: it never drops (also in IPS mode), and an extra `PayloadIds` security event with outcome `ScanError` ("untrusted rule metadata") and action `Allowed` is recorded. Otherwise `sid_sources` in the drop policy maps sids to sources. See "Payload Suricata requirements" |
 | `/var/run/clamav/clamd.sock` | clamd | `zINSTREAM`, `zVERSION` |
 
-Squid (rendered by `vop-proxy`, `50-vopnsense.conf`) must send `X-Client-IP` (`icap_send_client_ip on`), `X-Vop-Txid` and `X-Vop-Server-IP` (`adaptation_meta ... "%<a"`), and accept `PURGE` from localhost on `[squid] purge_addr`. It also sends these Squid-generated values:
+Squid (rendered by `vop-proxy`, `50-vopnsense.conf`) must send `X-Client-IP` (`icap_send_client_ip on`), `X-Vop-Txid` and `X-Vop-Server-IP` (`adaptation_meta ... "%<a"`), and accept `PURGE` from localhost on `[squid] purge_addr` (default `127.0.0.1:3127`, the include's manager listener; on OPNsense 26.7 os-squid binds `127.0.0.1:<explicit port>` as an intercept listener, so the explicit port cannot serve PURGE). It also sends these Squid-generated values:
 
 - `adaptation_meta X-Vop-Orig-Dst "%>la" vop_transparent`, only on intercepting ports (on the explicit port `%>la` is Squid's own address). It supplies the REQMOD origin address and marks the flow as transparent. Rendered by `vop-proxy`.
-- `adaptation_meta X-Vop-Local-Port "%lp"`. If it equals `[squid] explicit_port` (and no `X-Vop-Orig-Dst` is present), the flow treatment is explicit interception. **Not yet rendered by `vop-proxy`** (open issue); until it is, the treatment follows `X-Vop-Orig-Dst` alone (see below).
-- `adaptation_meta X-Vop-Client-Port "%>p"`. This is the independent client port for the txid trust check. **Not yet rendered by `vop-proxy`** (open issue); until it is, no MasterXaction id is trusted and every exchange is correlated through the derived key, but the replay still uses the real `%>p` embedded in the address-checked id.
+- `adaptation_meta X-Vop-Local-Port "%lp"`. If it equals `[squid] explicit_port` (and no `X-Vop-Orig-Dst` is present), the flow treatment is explicit interception. Rendered by `vop-proxy`; the include owns the transparent listeners (`127.0.0.1:3129`/`[::1]:3129 intercept`), so `%lp` is 3129 for intercepted and 3128 for explicit requests. The controller renders `[squid] explicit_port` and `purge_addr` from `DesiredConfig.proxy`.
+- `adaptation_meta X-Vop-Client-Port "%>p"`. This is the independent client port for the txid trust check. Rendered by `vop-proxy`.
 
 See "Replay addresses".
 

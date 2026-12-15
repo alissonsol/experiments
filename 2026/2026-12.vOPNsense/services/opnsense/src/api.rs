@@ -52,6 +52,13 @@ pub enum OpnApiError {
     /// The firmware action failed.
     #[error("firmware action failed: {0}")]
     ActionFailed(String),
+    /// OPNsense refused a plugin installation because the installed core
+    /// is older than the repository's ([`core_out_of_date`]); the core
+    /// must be updated first ([`OpnApiClient::firmware_update_and_wait`]).
+    #[error(
+        "OPNsense refuses plugin installations until its core package matches the repository ({0})"
+    )]
+    CoreOutOfDate(String),
     /// Invalid argument or configuration.
     #[error("invalid: {0}")]
     Invalid(String),
@@ -131,6 +138,35 @@ fn as_bool(v: Option<&Value>) -> bool {
     }
 }
 
+/// The first characters of an undecodable answer (diagnostics; API
+/// answers carry no secrets).
+fn snippet(text: &str) -> String {
+    text.chars().take(120).collect()
+}
+
+/// The line of an install log in which OPNsense's `install.sh` refuses a
+/// plugin because the installed core is older than the repository's
+/// (`Installation out of date. The update to opnsense-<v> is required.`,
+/// live 26.7 finding: the 26.7 image against the `latest` catalogue).
+pub fn core_out_of_date(log: &str) -> Option<&str> {
+    log.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Installation out of date"))
+}
+
+/// An error with its source chain: reqwest's "error decoding response
+/// body" alone hides whether the connection closed or timed out.
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut src = e.source();
+    while let Some(s) = src {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        src = s.source();
+    }
+    msg
+}
+
 fn as_string(v: Option<&Value>) -> Option<String> {
     match v {
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
@@ -189,21 +225,40 @@ pub fn parse_upgrade_status(v: &Value) -> Result<UpgradeStatus, String> {
 
 /// Parses `/api/core/firmware/info` into plugin entries (the `plugin`
 /// list; falls back to `package`).
+///
+/// The answer lists the plugins of the remote catalogue (`plugin`) and the
+/// installed packages (`package`). Both are merged by name: without a
+/// reachable catalogue (official mirror restored, no Internet) the
+/// `plugin` list is empty while installed plugins still appear in
+/// `package` (live 26.7 finding). An entry counts as installed when either
+/// list says so; the plugin entry's version wins.
 pub fn parse_firmware_info(v: &Value) -> Vec<PackageInfo> {
-    let list = v.get("plugin").or_else(|| v.get("package"));
-    let Some(Value::Array(items)) = list else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|i| {
-            Some(PackageInfo {
-                name: as_string(i.get("name"))?,
+    let mut out: Vec<PackageInfo> = Vec::new();
+    for key in ["plugin", "package"] {
+        let Some(Value::Array(items)) = v.get(key) else {
+            continue;
+        };
+        for i in items {
+            let Some(name) = as_string(i.get("name")) else {
+                continue;
+            };
+            let p = PackageInfo {
+                name,
                 version: as_string(i.get("version")),
                 installed: as_bool(i.get("installed")),
-            })
-        })
-        .collect()
+            };
+            match out.iter_mut().find(|o| o.name == p.name) {
+                Some(o) => {
+                    o.installed |= p.installed;
+                    if o.version.is_none() {
+                        o.version = p.version;
+                    }
+                }
+                None => out.push(p),
+            }
+        }
+    }
+    out
 }
 
 /// Parses `/api/core/service/search`.
@@ -237,12 +292,15 @@ pub struct ActionBaseline {
 
 impl ActionBaseline {
     /// True if a terminal status with `log` belongs to the new action: the
-    /// log changed since the baseline and contains the marker. With no
+    /// log changed since the baseline and contains the marker (or is the
+    /// core version refusal, [`core_out_of_date`]). With no
     /// baseline log and no marker every status counts (legacy behaviour).
     pub fn is_fresh(&self, log: &str) -> bool {
         let changed = self.log.as_deref().is_none_or(|b| b != log);
         let marked = self.marker.as_deref().is_none_or(|m| log.contains(m));
-        changed && marked
+        // The core version refusal of `install.sh` does not name the
+        // package (live 26.7 finding).
+        changed && (marked || core_out_of_date(log).is_some())
     }
 }
 
@@ -284,7 +342,8 @@ impl OpnApiClient {
                 "the OPNsense API is only reached over HTTPS".into(),
             ));
         }
-        let tls = crate::tls::pinned_client_config(cert_sha256)
+        // HTTP/2 by ALPN: lighttpd on 26.7 corrupts large HTTP/1.x answers.
+        let tls = crate::tls::pinned_api_client_config(cert_sha256)
             .map_err(|e| OpnApiError::Invalid(e.to_string()))?;
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
@@ -327,7 +386,7 @@ impl OpnApiClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| OpnApiError::Transport(e.to_string()))?;
+            .map_err(|e| OpnApiError::Transport(chain(&e)))?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(OpnApiError::Http {
@@ -335,9 +394,17 @@ impl OpnApiClient {
                 path: path.to_owned(),
             });
         }
-        resp.json::<Value>().await.map_err(|e| OpnApiError::Decode {
+        let text = resp.text().await.map_err(|e| OpnApiError::Decode {
             path: path.to_owned(),
-            reason: e.to_string(),
+            reason: if e.is_timeout() {
+                format!("reading the answer timed out: {}", chain(&e))
+            } else {
+                chain(&e)
+            },
+        })?;
+        serde_json::from_str::<Value>(&text).map_err(|e| OpnApiError::Decode {
+            path: path.to_owned(),
+            reason: format!("{e} (answer starts with {:?})", snippet(&text)),
         })
     }
 
@@ -373,6 +440,20 @@ impl OpnApiClient {
     /// `POST /api/core/firmware/update` (minor update in the series).
     pub async fn firmware_update(&self) -> Result<(), OpnApiError> {
         self.action("/api/core/firmware/update").await.map(|_| ())
+    }
+
+    /// Runs the minor update (`opnsense-update -p` and, when the mirror
+    /// offers them, the base and kernel sets) and waits for *this* action
+    /// to finish ([`Self::wait_for_new_action`]). `Reboot` means OPNsense
+    /// is rebooting to finish it.
+    pub async fn firmware_update_and_wait(
+        &self,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Result<UpgradeStatus, OpnApiError> {
+        let baseline = self.action_baseline(Some("UPDATE")).await;
+        self.firmware_update().await?;
+        self.wait_for_new_action(&baseline, interval, timeout).await
     }
 
     /// `POST /api/core/firmware/upgrade` (series upgrade).
@@ -444,7 +525,20 @@ impl OpnApiClient {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut seen_running = false;
         loop {
-            let st = self.upgrade_status().await?;
+            // The web GUI restarts during updates and some installations
+            // (`rc.restart_webgui`): a failed connection is retried until
+            // the deadline.
+            let st = match self.upgrade_status().await {
+                Ok(st) => st,
+                Err(OpnApiError::Transport(_)) => {
+                    if tokio::time::Instant::now() + interval > deadline {
+                        return Err(OpnApiError::Timeout(timeout));
+                    }
+                    tokio::time::sleep(interval).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             match st.progress {
                 ActionProgress::Running => seen_running = true,
                 _ if !(seen_running || baseline.is_fresh(&st.log)) => {}
@@ -486,6 +580,10 @@ impl OpnApiClient {
             let st = self
                 .wait_for_new_action(&baseline, interval, timeout)
                 .await?;
+            if let Some(line) = core_out_of_date(&st.log) {
+                // A retry cannot help: the core must be updated first.
+                return Err(OpnApiError::CoreOutOfDate(line.to_owned()));
+            }
             let info = self.firmware_info().await?;
             if info.iter().any(|p| p.name == pkg && p.installed) {
                 return Ok(st);
@@ -510,12 +608,36 @@ impl OpnApiClient {
                 "mirror must be empty or an http(s) URL".into(),
             ));
         }
+        // OPNsense 26.7 reads the model under its `firmware` key; a flat
+        // `{"mirror": ...}` is acknowledged with `ok` and ignored (live
+        // finding), so the stored value is read back.
         self.action_with(
             "/api/core/firmware/set",
-            &serde_json::json!({ "mirror": mirror }),
+            &serde_json::json!({ "firmware": { "mirror": mirror } }),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        let stored = self.firmware_mirror().await?;
+        if stored != mirror {
+            return Err(OpnApiError::ActionFailed(format!(
+                "the firmware mirror is {stored:?} after setting {mirror:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The configured firmware mirror (`GET /api/core/firmware/get`,
+    /// `firmware.mirror`; empty: the official default).
+    pub async fn firmware_mirror(&self) -> Result<String, OpnApiError> {
+        let v = self
+            .call(reqwest::Method::GET, "/api/core/firmware/get")
+            .await?;
+        v.pointer("/firmware/mirror")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| OpnApiError::Decode {
+                path: "/api/core/firmware/get".into(),
+                reason: "no firmware.mirror".into(),
+            })
     }
 
     /// Restores the official package mirror after provisioning from the
@@ -553,8 +675,33 @@ impl OpnApiClient {
 mod tests {
     use super::*;
     use serde_json::json;
-    use wiremock::matchers::{basic_auth, method, path};
+    use std::sync::Arc;
+    use wiremock::matchers::{basic_auth, body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[derive(Debug)]
+    struct Outer(std::io::Error);
+    impl std::fmt::Display for Outer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("error decoding response body")
+        }
+    }
+    impl std::error::Error for Outer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn errors_carry_their_source_chain() {
+        let e = Outer(std::io::Error::other(
+            "connection closed before message completed",
+        ));
+        assert_eq!(
+            chain(&e),
+            "error decoding response body: connection closed before message completed"
+        );
+    }
 
     fn creds() -> ApiCredentials {
         ApiCredentials {
@@ -620,6 +767,32 @@ mod tests {
             }]
         );
         assert!(parse_firmware_info(&json!({})).is_empty());
+        // Live 26.7: without a reachable catalogue the plugin list is
+        // empty and installed plugins only appear as packages.
+        let merged = parse_firmware_info(&json!({
+            "plugin": [{"name": "os-clamav", "version": "1.9", "installed": "0"}, {"name": "os-squid", "installed": "0"}],
+            "package": [{"name": "os-squid", "version": "1.2", "installed": "1"}, {"name": "os-c-icap", "version": "1.7_1", "installed": "1"}, {"name": "os-clamav", "version": "1.8", "installed": "0"}]
+        }));
+        assert_eq!(
+            merged,
+            vec![
+                PackageInfo {
+                    name: "os-clamav".into(),
+                    version: Some("1.9".into()),
+                    installed: false
+                },
+                PackageInfo {
+                    name: "os-squid".into(),
+                    version: Some("1.2".into()),
+                    installed: true
+                },
+                PackageInfo {
+                    name: "os-c-icap".into(),
+                    version: Some("1.7_1".into()),
+                    installed: true
+                },
+            ]
+        );
         assert!(parse_services(&json!({})).is_empty());
         let sv = parse_services(
             &json!({"rows": [{"id": "unbound", "description": "Unbound", "running": 1}, {}]}),
@@ -687,13 +860,38 @@ mod tests {
             json!({"status": "done", "log": "***DONE***"}),
         )
         .await;
-        mock(
-            &server,
-            "POST",
-            "/api/core/firmware/set",
-            json!({"status": "ok"}),
-        )
-        .await;
+        // OPNsense 26.7 reads `{"firmware": {"mirror": ...}}`; the stored
+        // value is read back after each set.
+        Mock::given(method("POST"))
+            .and(path("/api/core/firmware/set"))
+            .and(body_json(json!({"firmware": {"mirror": ""}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "ok"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/core/firmware/set"))
+            .and(body_json(
+                json!({"firmware": {"mirror": "http://10.255.253.1:8444/pkgcache"}}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "ok"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/core/firmware/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"firmware": {"mirror": ""}})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/core/firmware/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"firmware": {"mirror": "http://10.255.253.1:8444/pkgcache"}}),
+            ))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
         mock(
             &server,
             "GET",
@@ -747,6 +945,9 @@ mod tests {
             c.firmware_set_mirror("ftp://x").await,
             Err(OpnApiError::Invalid(_))
         ));
+        // No further read-back answers: a set whose value cannot be
+        // confirmed fails.
+        assert!(c.firmware_reset_mirror().await.is_err());
         assert!(matches!(
             c.install_plugin("os-clamav").await,
             Err(OpnApiError::Refused { .. })
@@ -802,7 +1003,12 @@ mod tests {
         }
         assert!(matches!(
             c.firmware_status().await,
-            Err(OpnApiError::Decode { .. })
+            Err(OpnApiError::Decode { reason, .. }) if reason.contains("\"not json\"")
+        ));
+        // A firmware model answer without the mirror field.
+        assert!(matches!(
+            c.firmware_mirror().await,
+            Err(OpnApiError::Http { status: 404, .. })
         ));
         // Unmocked path -> 404; wrong credentials -> 401-like rejection.
         assert!(matches!(
@@ -985,6 +1191,103 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn an_out_of_date_core_fails_the_install_without_a_retry() {
+        let server = MockServer::start().await;
+        let refused = "***GOT REQUEST TO INSTALL***\nCurrently running OPNsense 26.7\n\
+                       Installation out of date. The update to opnsense-26.7.11p1 is required.\n\
+                       ***DONE***";
+        scripted(
+            &server,
+            vec![
+                json!({"status": "done", "log": "old"}),
+                // No `running` observed and no package name in the log.
+                json!({"status": "done", "log": refused}),
+            ],
+        )
+        .await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/install/os-squid",
+            json!({"status": "ok"}),
+        )
+        .await;
+        let c = client(&server).await;
+        match c
+            .install_plugin_and_wait("os-squid", Duration::from_millis(1), Duration::from_secs(5))
+            .await
+        {
+            Err(OpnApiError::CoreOutOfDate(m)) => {
+                assert!(m.contains("opnsense-26.7.11p1 is required"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let installs = server
+            .received_requests()
+            .await
+            .expect("reqs")
+            .iter()
+            .filter(|r| r.url.path().ends_with("install/os-squid"))
+            .count();
+        assert_eq!(installs, 1);
+        assert_eq!(core_out_of_date("all fine\n***DONE***"), None);
+    }
+
+    #[tokio::test]
+    async fn the_core_update_waits_for_its_own_action() {
+        let server = MockServer::start().await;
+        scripted(
+            &server,
+            vec![
+                json!({"status": "done", "log": "***GOT REQUEST TO INSTALL***\n***DONE***"}),
+                json!({"status": "running", "log": "***GOT REQUEST TO UPDATE***"}),
+                json!({"status": "done", "log": "***GOT REQUEST TO UPDATE***\n***DONE***"}),
+            ],
+        )
+        .await;
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/update",
+            json!({"status": "ok"}),
+        )
+        .await;
+        let c = client(&server).await;
+        let st = c
+            .firmware_update_and_wait(Duration::from_millis(1), Duration::from_secs(5))
+            .await
+            .expect("update");
+        assert_eq!(st.progress, ActionProgress::Done);
+        assert!(st.log.contains("UPDATE"));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_gui_while_waiting_is_retried_until_the_deadline() {
+        // The web GUI restarts during an update: connection failures are
+        // polled through and end in a timeout, not a transport error.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let c = OpnApiClient::with_client(
+            Url::parse(&format!("http://127.0.0.1:{port}/")).expect("u"),
+            creds(),
+            reqwest::Client::new(),
+        );
+        let baseline = ActionBaseline::default();
+        assert!(matches!(
+            c.wait_for_new_action(
+                &baseline,
+                Duration::from_millis(5),
+                Duration::from_millis(40)
+            )
+            .await,
+            Err(OpnApiError::Timeout(_))
+        ));
+    }
+
     #[test]
     fn baseline_freshness() {
         let b = ActionBaseline {
@@ -1047,5 +1350,47 @@ mod tests {
             Err(OpnApiError::Transport(_))
         ));
         srv.abort();
+    }
+
+    /// The production API client negotiates HTTP/2 with a server that
+    /// offers it (OPNsense 26.7's lighttpd) and gets a large answer
+    /// intact over it.
+    #[tokio::test]
+    async fn api_client_speaks_http2_by_alpn() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let id = crate::x509::SelfSigned::generate_for_test("127.0.0.1".parse().expect("ip"));
+        let mut server = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(id.cert_der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key_der().expose().clone())),
+            )
+            .expect("cert");
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut tls = acceptor.accept(tcp).await.expect("handshake");
+            let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+            // The client connection preface of HTTP/2 (RFC 9113 3.4).
+            let mut preface = [0u8; 24];
+            tls.read_exact(&mut preface).await.expect("preface");
+            let _ = tls.shutdown().await;
+            (alpn, preface)
+        });
+        let base = Url::parse(&format!("https://{addr}/")).expect("u");
+        let c = OpnApiClient::connect_pinned(base, creds(), id.cert_sha256()).expect("c");
+        // The test server closes after the preface; the request fails.
+        let _ = c.services().await;
+        let (alpn, preface) = srv.await.expect("join");
+        assert_eq!(alpn.as_deref(), Some(&b"h2"[..]));
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
     }
 }

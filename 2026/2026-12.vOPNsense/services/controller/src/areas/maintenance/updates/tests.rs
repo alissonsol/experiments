@@ -602,7 +602,7 @@ async fn firmware_update_snapshots_backs_up_and_commits() {
     assert!(target.guest_config_backup.exists());
     let backups = super::super::backups::list_backups(ctx);
     assert_eq!(backups.backups.len(), 1);
-    assert_eq!(backups.backups[0].info.reason, "pre-update");
+    assert_eq!(backups.backups[0].reason, "pre-update");
 }
 
 #[tokio::test]

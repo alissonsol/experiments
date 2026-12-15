@@ -74,8 +74,19 @@ pub const ENROLLED_HELPER: &str = "vop_enrolled";
 /// out), the same value as `vop_cache::squid_cache_conf::HELPER_CONCURRENCY`.
 pub const HELPER_CONCURRENCY: u32 = 50;
 /// Non-intercept loopback port for the cache manager and PURGE
-/// (`vop_cache::admin::DEFAULT_MANAGER_PORT`, icapd `[squid] purge_addr`).
-pub const MANAGER_PORT: u16 = 3128;
+/// (`vop_cache::admin::DEFAULT_MANAGER_PORT`, icapd `[squid] purge_addr`,
+/// guestd `[squid] port`): [`vop_domain::config::SQUID_MANAGER_PORT`].
+///
+/// Port model on OPNsense 26.7 (live finding, FG-04): os-squid binds the
+/// explicit listener on each protected interface address and its own
+/// transparent listener on `127.0.0.1:<explicit port>` / `[::1]:<explicit
+/// port>` (`intercept`). The manager therefore cannot share the explicit
+/// port, and the include renders the transparent HTTP listeners of the pf
+/// rdr target itself (`127.0.0.1:<transparent HTTP port> intercept`), so
+/// Squid's listening port (`%lp`) still tells explicit (3128) from
+/// intercepted (3129) requests. os-squid's own loopback intercept listener
+/// is never a pf target.
+pub const MANAGER_PORT: u16 = vop_domain::config::SQUID_MANAGER_PORT;
 /// Access log written in `logformat vop`.
 pub const ACCESS_LOG_PATH: &str = "/var/log/squid/vop_access.log";
 /// `vop-icapd` port on loopback.
@@ -148,7 +159,8 @@ pub struct SquidIncludeParams {
     pub noinspect_sni_file: String,
     /// Probe host name.
     pub probe_host: String,
-    /// Transparent HTTP port (3129).
+    /// Transparent HTTP port (3129): the include renders its loopback
+    /// `intercept` listeners (pf rdr target of port 80).
     pub http_port: u16,
     /// Transparent HTTPS port (probe connections arrive here).
     pub https_port: u16,
@@ -253,6 +265,12 @@ impl SquidIncludeParams {
             return Err(invalid(
                 "manager_port",
                 "collides with an intercepted or intercept listening port",
+            ));
+        }
+        if [80, 443, self.https_port].contains(&self.http_port) {
+            return Err(invalid(
+                "http_port",
+                "collides with an intercepted or the HTTPS intercept port",
             ));
         }
         if self.icapd_port == self.cicap_port {
@@ -380,7 +398,9 @@ pub struct ProxyModelParams {
     pub interfaces: Vec<String>,
     /// Explicit proxy port (3128).
     pub explicit_port: u16,
-    /// Transparent HTTP port (3129); OPNsense derives it as explicit + 1.
+    /// Transparent HTTP port (3129). Not part of the os-squid model: the
+    /// include renders its listeners ([`MANAGER_PORT`] explains the 26.7
+    /// port model); it is only checked here for collisions.
     pub transparent_http_port: u16,
     /// Transparent HTTPS (SSL bump) port (3130).
     pub transparent_https_port: u16,
@@ -422,8 +442,11 @@ impl ProxyModelParams {
 /// * `general/cache/local/enabled` is `0`: os-squid renders no `cache_dir`
 ///   of its own; the only store is the one in `vop_cache.conf`
 ///   (`vop-cache`). `cache_mem` still carries the memory cache size.
-/// * `general/logging/enable/storeLog` is `0`: `cache_store_log` is owned
-///   by `vop_cache.conf` (`daemon:/var/log/squid/store.log`).
+/// * `general/logging/enable/storeLog` is `1`: os-squid renders
+///   `cache_store_log stdio:/var/log/squid/store.log` after the includes
+///   (with `0` it renders `cache_store_log none`, which wins over the
+///   include); `vop_cache.conf` renders the same value
+///   (`vop_cache::squid_cache_conf::STORE_LOG`).
 /// * `forward/icap/enable` is `0`: os-squid renders none of its own
 ///   `icap_service`/`adaptation_access` lines; the include owns the
 ///   complete `vop_*` ICAP chain (`icap_enable on`, preview, client IP),
@@ -435,7 +458,7 @@ const PROXY_MODEL_TEMPLATE: &str = "<proxy>
     <logging>
       <enable>
         <accessLog>1</accessLog>
-        <storeLog>0</storeLog>
+        <storeLog>1</storeLog>
       </enable>
     </logging>
     <useViaHeader>1</useViaHeader>
@@ -467,7 +490,9 @@ const PROXY_MODEL_TEMPLATE: &str = "<proxy>
 ";
 
 /// Renders the `OPNsense/proxy` section: forward proxy on the protected
-/// interfaces, explicit 3128, transparent HTTP 3129 and HTTPS 3130, SSL
+/// interfaces, explicit 3128 (os-squid adds its own loopback intercept
+/// listener on the same port, see [`MANAGER_PORT`]), transparent HTTPS 3130
+/// (`sslbumpport`), SSL
 /// inspection with the inspection CA, memory cache size, access log on.
 /// os-squid's own ICAP services, on-disk cache and store log are disabled
 /// (see the model template above): the include and `vop_cache.conf` own
@@ -514,10 +539,16 @@ pub fn proxy_model_section(
         p.transparent_http_port,
         p.transparent_https_port,
     ];
-    if ports.contains(&0) || p.explicit_port.checked_add(1) != Some(p.transparent_http_port) {
+    if ports.contains(&0) || ports.contains(&MANAGER_PORT) {
         return Err(invalid(
             "ports",
-            "transparent HTTP must be explicit + 1 and ports non-zero",
+            "ports must be non-zero and differ from the cache manager port",
+        ));
+    }
+    if p.transparent_http_port == p.explicit_port {
+        return Err(invalid(
+            "ports",
+            "transparent HTTP collides with os-squid's loopback intercept listener on the explicit port",
         ));
     }
     if p.transparent_https_port == p.explicit_port
@@ -792,6 +823,44 @@ pub enum EffectiveSquidIssue {
     /// `logformat vop` is defined more than once (another include or the
     /// os-squid template redefines the format the parsers rely on).
     LogformatRedefined,
+    /// The include's loopback transparent HTTP listener
+    /// (`http_port 127.0.0.1:<http_port> intercept`, the pf rdr target) is
+    /// missing, bound more than once or without `intercept`: enrolled
+    /// clients' port 80 would not be intercepted.
+    TransparentListenerConflict {
+        /// Number of `http_port 127.0.0.1:<http_port> intercept` lines.
+        count: usize,
+        /// A conflicting `http_port` line, if any.
+        line: Option<String>,
+    },
+}
+
+impl EffectiveSquidIssue {
+    /// One-line operator text (proxy/cache configuration fault).
+    pub fn describe(&self) -> String {
+        match self {
+            EffectiveSquidIssue::IncludeMissing => {
+                "the vOPNsense Squid include is not loaded (no identity guard)".into()
+            }
+            EffectiveSquidIssue::IncludeLoadedTwice { count } => {
+                format!("the vOPNsense Squid include is loaded {count} times")
+            }
+            EffectiveSquidIssue::ForeignIcapService { name } => {
+                format!("foreign ICAP service {name:?} configured (double adaptation)")
+            }
+            EffectiveSquidIssue::IcapDisabled => {
+                "the last icap_enable is not on (inspection chain disabled)".into()
+            }
+            EffectiveSquidIssue::ManagerPortConflict { line } => {
+                format!("cache manager port conflict: http_port {line}")
+            }
+            EffectiveSquidIssue::LogformatRedefined => "logformat vop is redefined".into(),
+            EffectiveSquidIssue::TransparentListenerConflict { count, line } => match line {
+                Some(l) => format!("transparent HTTP listener conflict: http_port {l}"),
+                None => format!("transparent HTTP listener bound {count} times (expected 1)"),
+            },
+        }
+    }
 }
 
 /// Directive text of an effective-configuration line: plain lines or
@@ -807,8 +876,8 @@ fn effective_directive(line: &str) -> Option<&str> {
 
 /// Checks the effective Squid configuration — `squid -k parse` output, or
 /// `squid.conf` with every include expanded in order — for conflicts with
-/// the include rendered from `params`. guestd runs it after every
-/// `configctl proxy reconfigure` together with
+/// the include rendered from `params`. guestd runs it after every proxy
+/// reload or restart (`configctl proxy reload|restart`) together with
 /// `vop_cache::squid_cache_conf::check_effective_config`; any issue is an
 /// inspection configuration fault. An empty result means no conflict.
 pub fn check_effective_config(
@@ -824,6 +893,9 @@ pub fn check_effective_config(
     let manager = format!("127.0.0.1:{}", params.manager_port);
     let port = params.manager_port.to_string();
     let mut manager_binds = 0usize;
+    let transparent = format!("127.0.0.1:{}", params.http_port);
+    let mut transparent_binds = 0usize;
+    let mut transparent_bad: Option<String> = None;
     for line in effective.lines().filter_map(effective_directive) {
         let mut it = line.split_whitespace();
         let directive = it.next().unwrap_or_default();
@@ -839,9 +911,18 @@ pub fn check_effective_config(
                     format!("0.0.0.0:{port}"),
                     format!("[::]:{port}"),
                 ];
-                if first == manager {
+                let intercept = line
+                    .split_whitespace()
+                    .any(|t| matches!(t, "intercept" | "transparent" | "tproxy"));
+                if first == transparent {
+                    if intercept {
+                        transparent_binds += 1;
+                    } else {
+                        transparent_bad.get_or_insert_with(|| line.to_owned());
+                    }
+                } else if first == manager {
                     manager_binds += 1;
-                    if manager_binds > 1 {
+                    if manager_binds > 1 || intercept {
                         issues.push(EffectiveSquidIssue::ManagerPortConflict {
                             line: line.to_owned(),
                         });
@@ -873,7 +954,42 @@ pub fn check_effective_config(
     if logformats > 1 {
         issues.push(EffectiveSquidIssue::LogformatRedefined);
     }
+    if transparent_binds != 1 || transparent_bad.is_some() {
+        issues.push(EffectiveSquidIssue::TransparentListenerConflict {
+            count: transparent_binds,
+            line: transparent_bad,
+        });
+    }
     issues
+}
+
+/// [`check_effective_config`] against the include text found on the guest
+/// ([`INCLUDE_PATH`]): the manager port is its non-intercept
+/// `http_port 127.0.0.1:<port>` line and the transparent HTTP port its
+/// `http_port 127.0.0.1:<port> intercept` line (defaults when absent).
+/// guestd does not know the controller's [`SquidIncludeParams`]; only
+/// these two ports enter the check.
+pub fn check_effective_include(effective: &str, include: &str) -> Vec<EffectiveSquidIssue> {
+    let mut params = SquidIncludeParams::default();
+    for line in include.lines().filter_map(effective_directive) {
+        let mut it = line.split_whitespace();
+        if it.next() != Some("http_port") {
+            continue;
+        }
+        let Some(port) = it
+            .next()
+            .and_then(|a| a.strip_prefix("127.0.0.1:"))
+            .and_then(|p| p.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        if it.any(|t| t == "intercept") {
+            params.http_port = port;
+        } else {
+            params.manager_port = port;
+        }
+    }
+    check_effective_config(effective, &params)
 }
 
 #[cfg(test)]
@@ -910,7 +1026,9 @@ mod tests {
         };
         let s = render_include(&params(), &caps).expect("render");
         for d in [
-            "http_port 127.0.0.1:3128",
+            "http_port 127.0.0.1:3127",
+            "http_port 127.0.0.1:3129 intercept",
+            "http_port [::1]:3129 intercept",
             "external_acl_type vop_enrolled concurrency=50 ttl=5 negative_ttl=5 children-max=16 %SRC /usr/local/vopnsense/bin/vop-guestd aclhelper vop_enrolled",
             "acl vop_purge method PURGE",
             "acl vop_transparent localport 80 443 3129 3130",
@@ -1234,13 +1352,14 @@ mod tests {
         ] {
             assert!(s.xml.contains(frag), "{frag}");
         }
-        // os-squid's own ICAP, disk cache and store log are off (single owner).
+        // os-squid's own ICAP and disk cache are off (single owner); its store
+        // log line matches the cache include (it is rendered after it).
         assert!(
             s.xml
                 .contains("<icap>\n      <enable>0</enable>\n    </icap>")
         );
         assert!(s.xml.contains("<local>\n        <enabled>0</enabled>"));
-        assert!(s.xml.contains("<storeLog>0</storeLog>"));
+        assert!(s.xml.contains("<storeLog>1</storeLog>"));
         assert!(!s.xml.contains("RequestURL") && !s.xml.contains("ResponseURL"));
         let wan = ProxyModelParams {
             interfaces: vec!["wan".into()],
@@ -1283,8 +1402,21 @@ mod tests {
                 "wan",
                 "opt9"
             )
-            .is_err()
+            .is_ok(),
+            "the transparent HTTP port is no longer derived as explicit + 1"
         );
+        for bad in [
+            ProxyModelParams {
+                transparent_http_port: 3128,
+                ..p.clone()
+            },
+            ProxyModelParams {
+                explicit_port: MANAGER_PORT,
+                ..p.clone()
+            },
+        ] {
+            assert!(proxy_model_section(&bad, "wan", "opt9").is_err(), "{bad:?}");
+        }
         assert!(
             proxy_model_section(
                 &ProxyModelParams {
@@ -1454,9 +1586,157 @@ mod tests {
         assert!(vop_contracts::guest::validate_alias_name(ENROLLED_HELPER).is_ok());
     }
 
+    /// os-squid's listener directives on OPNsense 26.7 (live guest).
+    const OS_SQUID_26_7: &str = include_str!("testdata/os-squid-26.7-listeners.conf");
+
+    /// os-squid 26.7 template followed by the pre-auth include and `extra`.
     fn effective(extra: &str) -> String {
         let include = render_include(&params(), &SquidCapabilities::default()).expect("r");
-        format!("http_port 192.168.1.1:3128\nhttp_port 127.0.0.1:3129 intercept\n{include}{extra}")
+        format!("{OS_SQUID_26_7}{include}{extra}")
+    }
+
+    /// The 26.7 port model: os-squid's transparent listener is on
+    /// `127.0.0.1:<explicit port>`. The include must neither put the
+    /// manager there nor rely on os-squid for the rdr target (3129).
+    #[test]
+    fn os_squid_26_7_port_model() {
+        let p = params();
+        assert_eq!(p.manager_port, 3127);
+        assert_eq!(p.http_port, 3129);
+        let s = render_include(&p, &SquidCapabilities::default()).expect("r");
+        for want in [
+            "http_port 127.0.0.1:3127",
+            "http_port 127.0.0.1:3129 intercept",
+            "http_port [::1]:3129 intercept",
+        ] {
+            assert_eq!(s.lines().filter(|l| *l == want).count(), 1, "{want}\n{s}");
+        }
+        assert!(
+            !s.lines()
+                .any(|l| l.starts_with("http_port") && l.contains(":3128"))
+        );
+        assert_eq!(check_effective_config(&effective(""), &p), vec![]);
+        // The pre-26.7 layout (manager on the explicit port, no own
+        // intercept listener) collides with os-squid's intercept listener.
+        let old = SquidIncludeParams {
+            manager_port: 3128,
+            ..params()
+        };
+        let old_include = s
+            .replace("http_port 127.0.0.1:3127\n", "http_port 127.0.0.1:3128\n")
+            .replace("http_port 127.0.0.1:3129 intercept\n", "")
+            .replace("http_port [::1]:3129 intercept\n", "");
+        let issues = check_effective_config(&format!("{OS_SQUID_26_7}{old_include}"), &old);
+        assert_eq!(
+            issues,
+            vec![
+                EffectiveSquidIssue::ManagerPortConflict {
+                    line: OS_SQUID_26_7
+                        .lines()
+                        .find(|l| l.starts_with("http_port 127.0.0.1:3128 intercept"))
+                        .expect("os-squid intercept listener")
+                        .into()
+                },
+                EffectiveSquidIssue::ManagerPortConflict {
+                    line: "http_port 127.0.0.1:3128".into()
+                },
+                EffectiveSquidIssue::TransparentListenerConflict {
+                    count: 0,
+                    line: None
+                },
+            ]
+        );
+        assert!(issues[0].describe().contains("cache manager port conflict"));
+        assert!(issues[2].describe().contains("bound 0 times"));
+        // The transparent listener without `intercept`.
+        let issues = check_effective_config(&effective("http_port 127.0.0.1:3129\n"), &p);
+        assert_eq!(
+            issues,
+            vec![EffectiveSquidIssue::TransparentListenerConflict {
+                count: 1,
+                line: Some("http_port 127.0.0.1:3129".into())
+            }]
+        );
+        assert!(issues[0].describe().contains("listener conflict"));
+        // The manager port with an intercept flag.
+        assert_eq!(
+            check_effective_config(
+                &format!(
+                    "{OS_SQUID_26_7}{}",
+                    s.replace(
+                        "http_port 127.0.0.1:3127\n",
+                        "http_port 127.0.0.1:3127 intercept\n"
+                    )
+                ),
+                &p
+            ),
+            vec![EffectiveSquidIssue::ManagerPortConflict {
+                line: "http_port 127.0.0.1:3127 intercept".into()
+            }]
+        );
+        for (issue, text) in [
+            (EffectiveSquidIssue::IncludeMissing, "not loaded"),
+            (
+                EffectiveSquidIssue::IncludeLoadedTwice { count: 2 },
+                "2 times",
+            ),
+            (
+                EffectiveSquidIssue::ForeignIcapService { name: "x".into() },
+                "foreign ICAP",
+            ),
+            (EffectiveSquidIssue::IcapDisabled, "icap_enable"),
+            (EffectiveSquidIssue::LogformatRedefined, "redefined"),
+        ] {
+            assert!(issue.describe().contains(text), "{issue:?}");
+        }
+    }
+
+    #[test]
+    fn effective_config_against_the_include_text() {
+        let include = render_include(&params(), &SquidCapabilities::default()).expect("r");
+        assert_eq!(check_effective_include(&effective(""), &include), vec![]);
+        // Ports come from the include text, not the defaults.
+        let custom = SquidIncludeParams {
+            manager_port: 3999,
+            http_port: 3998,
+            ..params()
+        };
+        let text = render_include(&custom, &SquidCapabilities::default()).expect("r");
+        let eff = format!("{OS_SQUID_26_7}{text}");
+        assert_eq!(check_effective_include(&eff, &text), vec![]);
+        assert_eq!(
+            check_effective_config(&eff, &params()),
+            vec![EffectiveSquidIssue::TransparentListenerConflict {
+                count: 0,
+                line: None
+            }]
+        );
+        // Include on disk, but not loaded by squid.conf.
+        assert_eq!(
+            check_effective_include(OS_SQUID_26_7, &include)[0],
+            EffectiveSquidIssue::IncludeMissing
+        );
+    }
+
+    #[test]
+    fn port_validation_follows_the_26_7_model() {
+        let caps = SquidCapabilities::default();
+        for bad in [
+            SquidIncludeParams {
+                http_port: 443,
+                ..params()
+            },
+            SquidIncludeParams {
+                http_port: 3130,
+                ..params()
+            },
+            SquidIncludeParams {
+                manager_port: 3129,
+                ..params()
+            },
+        ] {
+            assert!(render_include(&bad, &caps).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1496,18 +1776,18 @@ mod tests {
         );
         // Wildcard or duplicate binding of the manager port.
         assert_eq!(
-            check_effective_config(&effective("http_port 3128\nhttp_port 127.0.0.1:3128\n"), &p),
+            check_effective_config(&effective("http_port 3127\nhttp_port 127.0.0.1:3127\n"), &p),
             vec![
                 EffectiveSquidIssue::ManagerPortConflict {
-                    line: "http_port 3128".into()
+                    line: "http_port 3127".into()
                 },
                 EffectiveSquidIssue::ManagerPortConflict {
-                    line: "http_port 127.0.0.1:3128".into()
+                    line: "http_port 127.0.0.1:3127".into()
                 },
             ]
         );
         assert_eq!(
-            check_effective_config(&effective("http_port [::]:3128 ssl-bump\n"), &p).len(),
+            check_effective_config(&effective("http_port [::]:3127 ssl-bump\n"), &p).len(),
             1
         );
         // Loaded twice (e.g. a copy in post-auth/) or not at all.
@@ -1523,10 +1803,63 @@ mod tests {
             check_effective_config("http_port 3129\n", &p),
             vec![
                 EffectiveSquidIssue::IncludeMissing,
-                EffectiveSquidIssue::IcapDisabled
+                EffectiveSquidIssue::IcapDisabled,
+                EffectiveSquidIssue::TransparentListenerConflict {
+                    count: 0,
+                    line: None
+                },
             ]
         );
         let j = serde_json::to_string(&EffectiveSquidIssue::IcapDisabled).expect("j");
         assert_eq!(j, r#"{"kind":"icap_disabled"}"#);
+    }
+
+    /// Every serialized type round-trips through JSON.
+    #[test]
+    fn serde_round_trips() {
+        fn rt<T>(v: &T)
+        where
+            T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        {
+            let j = serde_json::to_string(v).expect("ser");
+            assert_eq!(&serde_json::from_str::<T>(&j).expect("de"), v, "{j}");
+        }
+        rt(&params());
+        rt(&SquidIncludeParams::default());
+        rt(&SquidCapabilities {
+            txid: TxidVariant::RequestHeader,
+        });
+        rt(&TxidVariant::MasterXaction);
+        rt(&ProxyModelParams::from_config(
+            &ProxyCfg::default(),
+            vec!["lan".into()],
+            "vopica1",
+        ));
+        for t in [
+            Txid::parse(TxidVariant::RequestHeader, "1765612800.123-3130-51234"),
+            Txid::parse(TxidVariant::MasterXaction, "fd00::10-51234-4711"),
+        ] {
+            rt(&t.expect("txid"));
+        }
+        for i in [
+            EffectiveSquidIssue::IncludeMissing,
+            EffectiveSquidIssue::IncludeLoadedTwice { count: 2 },
+            EffectiveSquidIssue::ForeignIcapService { name: "x".into() },
+            EffectiveSquidIssue::IcapDisabled,
+            EffectiveSquidIssue::ManagerPortConflict { line: "l".into() },
+            EffectiveSquidIssue::LogformatRedefined,
+            EffectiveSquidIssue::TransparentListenerConflict {
+                count: 1,
+                line: Some("l".into()),
+            },
+        ] {
+            rt(&i);
+        }
+        let line = sample_access_line(
+            &render_include(&params(), &SquidCapabilities::default()).expect("r"),
+        );
+        rt(&VopAccessLine::parse(&line).expect("line"));
+        assert!(serde_json::from_str::<SquidIncludeParams>("{}").is_err());
+        assert!(serde_json::from_str::<EffectiveSquidIssue>(r#"{"kind":"x"}"#).is_err());
     }
 }

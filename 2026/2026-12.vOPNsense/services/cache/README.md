@@ -25,7 +25,7 @@ still has to be shown by AT-17 to AT-22.
 | `admin` | Plans for enable/disable (`POST /v1/files` body), removal and purge (contract purge bodies plus guest steps) | none |
 | `store_key` | `cache_key_hash` identity (re-exported from `vop_contracts::guest`), sanitized display URL, origin host, filename | none |
 | `verify` | Verification drivers built on the `SwapFiles` and `CacheManager` traits | through traits |
-| `sys` | `FsSwapFiles` (reads swap files), `SquidclientManager` (fixed argv `squidclient -h 127.0.0.1 -p <port> -T 30 mgr:objects`, default port 3128) | yes (guest) |
+| `sys` | `FsSwapFiles` (reads swap files), `CurlManager` (fixed argv `curl -sS -i --noproxy * --max-time 30 http://127.0.0.1:<port>/squid-internal-mgr/objects`, `admin::manager_argv`; default port 3127, `vop_domain::config::SQUID_MANAGER_PORT`). Squid 7 on OPNsense 26.7 ships no `squidclient`. | yes (guest) |
 
 ## Integration guide (controller / guestd)
 
@@ -81,12 +81,12 @@ still has to be shown by AT-17 to AT-22.
   so it is loaded once. It also comes after what it relies on from that
   include: the `vop_enrolled` external ACL type, `acl vop_purge method PURGE`
   (which enables PURGE) with the localhost-only `manager`/PURGE `http_access`
-  rules, and the non-intercept `http_port 127.0.0.1:3128` (`DEFAULT_MANAGER_PORT`).
+  rules, and the non-intercept `http_port 127.0.0.1:3127` (`DEFAULT_MANAGER_PORT`; os-squid 26.7 binds 127.0.0.1:3128 as its intercept listener).
   The test `proxy_include_provides_the_prerequisites` checks these against
   the proxy template.
 * **Directives this file owns** (the OPNsense proxy model disables its own):
   the single `cache_dir`, because `general/cache/local/enabled = 0` makes
-  os-squid render none; `cache_store_log daemon:/var/log/squid/store.log`
+  os-squid render none; `cache_store_log stdio:/var/log/squid/store.log`
   (`STORE_LOG`; Squid's default is `none`, and guestd's inventory needs the
   SWAPOUT/RELEASE events), with `storeLog = 0` in the model;
   `maximum_object_size`, now rendered before the `cache_dir`; and the
@@ -143,9 +143,9 @@ still has to be shown by AT-17 to AT-22.
    after every controller reconnect, and whenever
    `inv.reconciliation_due(now)` is true. After a guest or Squid restart, call
    `inv.require_reverification(now)` first. A truncated or failed dump
-   returns an error and drops nothing. The same applies to any squidclient
+   returns an error and drops nothing. The same applies to any cache manager client (curl)
    reply whose status line is not `HTTP/1.x 200`, such as a `403` or `404`
-   error page or output with no status line: squidclient exits 0 on those,
+   error page or output with no status line: cache manager client (curl) exits 0 on those,
    so the parser rejects them.
    `ReconcileReport::invalidated_still_resident` lists the key hashes of
    objects invalidated by a malware verdict that Squid still holds. They
@@ -199,13 +199,13 @@ against the proxy template and the 17-field layout (field 14 = `%<sh`).
   `purge: Some(CachePurgeRequest::Targets { targets })` (method and URL per
   known key, `PurgeTarget::key_hash()` equal to the inventory key) and one
   `PurgeCommand` with the
-  `squidclient -h 127.0.0.1 -p <port> -T 30 -m PURGE <url>` argv per known
-  key. Use the same port as `SquidclientManager`; the default is
+  `curl -sS -i --noproxy * --max-time 30 -X PURGE --request-target <url> http://127.0.0.1:<port>/`
+  argv per known key (`admin::purge_argv`). Use the same port as `CurlManager`; the default is
   `DEFAULT_MANAGER_PORT`. Keys that are not in the inventory are listed in
   `unknown`. guestd must classify each run's output with
   `admin::purge_outcome(stdout)`, which returns the contract `PurgeOutcome`:
   `Purged` (200), `NotFound` (404), or `Failed { detail }` (anything else,
-  e.g. 403); `admin::purge_succeeded` is true for the first two. squidclient
+  e.g. 403); `admin::purge_succeeded` is true for the first two. curl
   exits 0 on HTTP errors, so the exit code alone is not enough.
 * `admin::plan_purge_all(confirmation, &current_input, generation) -> PurgeAllPlan`.
   `confirmation` must be exactly `"PURGE CACHE"`. `request` is the contract

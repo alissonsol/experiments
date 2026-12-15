@@ -19,29 +19,6 @@ export function qs(params: Record<string, string | number | boolean | null | und
   return parts.length ? `?${parts.join('&')}` : '';
 }
 
-/**
- * `GET /updates` body: the contract report plus the item ids that update the
- * virtualization stack (QEMU, libvirt, OVMF; effective after a VM restart).
- * `virtualization` is a controller extension of `UpdatesReport`; it is
- * optional so an older controller is still understood.
- */
-export type UpdatesView = T.UpdatesReport & { readonly virtualization?: readonly string[] };
-
-/** Options of `POST /updates/apply` (controller query extension). */
-export interface ApplyUpdatesOptions {
-  /**
-   * Proceed with a guest firmware update when the guest `config.xml` cannot
-   * be exported, relying on the system-disk snapshot alone.
-   */
-  readonly snapshotOnly?: boolean;
-}
-
-/** Options of `POST /backups/{id}/restore` (controller query extension). */
-export interface RestoreOptions {
-  /** Keep the active inspection CA even if the backup holds another one. */
-  readonly keepCa?: boolean;
-}
-
 /** Typed API client. Long-running endpoints answer `OperationAccepted`. */
 export class ApiClient {
   constructor(readonly transport: Transport) {}
@@ -201,17 +178,17 @@ export class ApiClient {
   verifyAvLimits(): Promise<T.OperationAccepted> { return this.post('/av/limits/verify'); }
 
   // maintenance (CFG-002, UPD)
-  updates(): Promise<UpdatesView> { return this.get('/updates'); }
+  updates(): Promise<T.UpdatesView> { return this.get('/updates'); }
   checkUpdates(): Promise<T.OperationAccepted> { return this.post('/updates/check'); }
-  applyUpdates(body: T.ApplyUpdates, opts: ApplyUpdatesOptions = {}): Promise<T.OperationAccepted> {
-    return this.post(`/updates/apply${qs({ snapshot_only: opts.snapshotOnly ? true : null })}`, body);
+  applyUpdates(body: T.ApplyUpdates, query: Partial<T.ApplyUpdatesQuery> = {}): Promise<T.OperationAccepted> {
+    return this.post(`/updates/apply${qs({ snapshot_only: query.snapshot_only ? true : null })}`, body);
   }
   versions(): Promise<T.VersionsReport> { return this.get('/versions'); }
   advisories(): Promise<T.AdvisoryList> { return this.get('/advisories'); }
   backups(): Promise<T.BackupList> { return this.get('/backups'); }
   createBackup(body: T.CreateBackup): Promise<T.OperationAccepted> { return this.post('/backups', body); }
-  restoreBackup(id: string, body: T.RestoreBackup, opts: RestoreOptions = {}): Promise<T.OperationAccepted> {
-    return this.post(`/backups/${seg(id)}/restore${qs({ keep_ca: opts.keepCa ? true : null })}`, body);
+  restoreBackup(id: string, body: T.RestoreBackup, query: Partial<T.RestoreBackupQuery> = {}): Promise<T.OperationAccepted> {
+    return this.post(`/backups/${seg(id)}/restore${qs({ keep_ca: query.keep_ca ? true : null })}`, body);
   }
   diagnostics(body: T.DiagnosticsRequest): Promise<T.OperationAccepted> { return this.post('/diagnostics', body); }
 

@@ -239,8 +239,9 @@ pub struct InspectionTrustUpdate {
     /// The signing generation's key; `None` removes every vOPNsense CA key
     /// from the guest.
     pub signing: Option<InspectionCaKey>,
-    /// configd actions run after the merge (typically
-    /// `proxy reconfigure`), verified like `POST /v1/config/apply`.
+    /// configd actions run after the merge (typically `template reload
+    /// OPNsense/Proxy` and `proxy restart`), verified like
+    /// `POST /v1/config/apply`.
     #[serde(default)]
     pub reloads: Vec<ConfigctlAction>,
 }

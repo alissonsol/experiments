@@ -392,7 +392,9 @@ mod tests {
         let cfg = dir.path().join("config.xml");
         std::fs::write(&cfg, DOC).expect("w");
         let mut al = Allowlist::default();
-        al.parse_file("proxy", "[reconfigure]\ntype:script\n");
+        // os-squid on OPNsense 26.7: no `proxy reconfigure` (live finding).
+        al.parse_file("proxy", "[restart]\ntype:script\n");
+        al.parse_file("template", "[reload]\nparameters:%s\ntype:script\n");
         let runner = Arc::new(FakeRunner::new());
         let cc = Arc::new(Configctl::new(runner.clone(), BIN, dir.path(), al));
         let applier = ConfigApplier::new(
@@ -413,8 +415,14 @@ mod tests {
         }
     }
 
+    /// The reloads production sends (`vop_opnsense::compat::proxy_apply()`,
+    /// used by the controller's `wiring::trust`): render the Squid
+    /// templates, then restart the proxy.
     fn reconfigure() -> Vec<ConfigctlAction> {
-        vec![ConfigctlAction::new("proxy", "reconfigure", &[])]
+        vec![
+            ConfigctlAction::new("template", "reload", &["OPNsense/Proxy"]),
+            ConfigctlAction::new("proxy", "restart", &[]),
+        ]
     }
 
     #[test]
@@ -459,7 +467,10 @@ mod tests {
         assert_eq!((r.backups_scrubbed, r.key_files_removed.len()), (0, 0));
         assert_eq!(
             e.runner.call_lines(),
-            vec![format!("{BIN} proxy reconfigure")]
+            vec![
+                format!("{BIN} template reload OPNsense/Proxy"),
+                format!("{BIN} proxy restart"),
+            ]
         );
         let doc = std::fs::read_to_string(e.dir.path().join("config.xml")).expect("doc");
         assert!(

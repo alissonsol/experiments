@@ -254,6 +254,15 @@ fn configctl_token_ok(t: &str) -> bool {
         && !t.starts_with('-')
 }
 
+/// An argument may also name a template directory (`template reload
+/// OPNsense/Proxy`): `/` between non-empty components, none of them `.` or
+/// `..`.
+fn configctl_arg_ok(t: &str) -> bool {
+    t.len() <= 64
+        && t.split('/')
+            .all(|c| configctl_token_ok(c) && c != "." && c != "..")
+}
+
 impl ConfigctlAction {
     /// Creates an action.
     pub fn new(service: &str, action: &str, args: &[&str]) -> Self {
@@ -265,13 +274,16 @@ impl ConfigctlAction {
     }
 
     /// Every token is `[A-Za-z0-9_.-]`, not starting with `-` (no shell or
-    /// option injection).
+    /// option injection); arguments may be `/`-separated paths of such
+    /// tokens without `.`/`..` components (template names).
     pub fn validate(&self) -> Result<(), GuestContractError> {
-        for t in std::iter::once(&self.service)
-            .chain(std::iter::once(&self.action))
-            .chain(self.args.iter())
-        {
+        for t in [&self.service, &self.action] {
             if !configctl_token_ok(t) {
+                return Err(GuestContractError::InvalidConfigctl(t.clone()));
+            }
+        }
+        for t in &self.args {
+            if !configctl_arg_ok(t) {
                 return Err(GuestContractError::InvalidConfigctl(t.clone()));
             }
         }
@@ -1847,12 +1859,23 @@ mod tests {
             "configctl interface reconfigure vtnet1_vlan20"
         );
         a.validate().expect("ok");
+        // Template names (live 26.7: plugin models need `template reload`).
+        ConfigctlAction::new("template", "reload", &["OPNsense/Proxy"])
+            .validate()
+            .expect("template");
         for bad in [
             ConfigctlAction::new("filter", "reload;rm", &[]),
             ConfigctlAction::new("x", "y", &["-f"]),
             ConfigctlAction::new("", "y", &[]),
+            ConfigctlAction::new("a/b", "y", &[]),
+            ConfigctlAction::new("x", "y/z", &[]),
+            ConfigctlAction::new("template", "reload", &["/etc"]),
+            ConfigctlAction::new("template", "reload", &["OPNsense/../x"]),
+            ConfigctlAction::new("template", "reload", &["OPNsense//x"]),
+            ConfigctlAction::new("template", "reload", &["OPNsense/-x"]),
+            ConfigctlAction::new("template", "reload", &["OPNsense/."]),
         ] {
-            assert!(bad.validate().is_err());
+            assert!(bad.validate().is_err(), "{bad:?}");
         }
         let apply = ConfigApply {
             sections: vec![XmlSection {

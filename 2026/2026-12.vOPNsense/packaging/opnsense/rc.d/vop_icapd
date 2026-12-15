@@ -19,9 +19,14 @@
 # rc.conf variables:
 #   vop_icapd_enable  (bool)  YES to start (default NO)
 #   vop_icapd_config  (path)  default /usr/local/vopnsense/etc/icapd.toml
-#   vop_icapd_user    (str)   default vopicap
+#   vop_icapd_account (str)   default vopicap. Not "vop_icapd_user": rc.subr
+#                             runs the command (daemon(8) itself) as
+#                             ${name}_user, which then cannot write its
+#                             pidfile in /var/run; daemon -u drops privileges.
 #   vop_icapd_squid_group  (str)  default squid (os-squid)
 #   vop_icapd_clamd_group  (str)  clamd LocalSocketGroup, default clamav
+#   vop_icapd_replay_iface (str)  tap(4) device of the payload replay
+#                                 (icapd.toml replay.device), default tap0
 #   vop_icapd_cicap_user   (str)  c-icap service user, default c_icap;
 #                                 added to the clamd group (c-icap must be
 #                                 restarted to pick up a new membership)
@@ -42,10 +47,11 @@ load_rc_config "$name"
 
 : "${vop_icapd_enable:=NO}"
 : "${vop_icapd_config:=/usr/local/vopnsense/etc/icapd.toml}"
-: "${vop_icapd_user:=vopicap}"
+: "${vop_icapd_account:=vopicap}"
 : "${vop_icapd_squid_group:=squid}"
 : "${vop_icapd_clamd_group:=clamav}"
 : "${vop_icapd_cicap_user:=c_icap}"
+: "${vop_icapd_replay_iface:=tap0}"
 : "${vop_icapd_args:=}"
 
 vop_icapd_bin="/usr/local/vopnsense/bin/vop-icapd"
@@ -53,7 +59,10 @@ pidfile="/var/run/${name}.pid"
 vop_icapd_child_pidfile="/var/run/vopnsense/${name}.child.pid"
 procname="/usr/sbin/daemon"
 command="/usr/sbin/daemon"
-command_args="-r -R 5 -S -T vop-icapd -u ${vop_icapd_user} -P ${pidfile} -p ${vop_icapd_child_pidfile} ${vop_icapd_bin} --config ${vop_icapd_config} run ${vop_icapd_args}"
+# -f: daemon(8) must not keep the caller's stdout/stderr open. vop-guestd
+# starts these services and reads the output of service(8) to EOF; an
+# inherited pipe held that call until its timeout (live OPNsense 26.7).
+command_args="-f -r -R 5 -S -T vop-icapd -u ${vop_icapd_account} -P ${pidfile} -p ${vop_icapd_child_pidfile} ${vop_icapd_bin} --config ${vop_icapd_config} run ${vop_icapd_args}"
 required_files="${vop_icapd_config}"
 start_precmd="vop_icapd_precmd"
 extra_commands="configtest reload"
@@ -77,8 +86,10 @@ reload_cmd="vop_icapd_reload"
 # /var/run/vopnsense with exclusive temporary files and rename).
 vop_ensure_icapd_group()
 {
+	# Fixed ID below 2000: OPNsense's account sync deletes groups from
+	# 2000 up that config.xml does not list (pw would pick 2000).
 	if ! pw groupshow vopicap >/dev/null 2>&1; then
-		pw groupadd vopicap || err 1 "cannot create group vopicap"
+		pw groupadd vopicap -g 1990 || err 1 "cannot create group vopicap"
 	fi
 }
 
@@ -97,17 +108,24 @@ vop_add_member()
 # vop_ensure_icapd_user <user> <squid group> <clamd socket group> <c-icap user>
 vop_ensure_icapd_user()
 {
-	_user="$1"
+	# Not "_user": the precmd runs inside rc.subr's run_rc_command, whose
+	# _user (${name}_user) would then make it start daemon(8) through
+	# su as this account (pidfile in /var/run: permission denied).
+	_vop_acct="$1"
 	vop_ensure_icapd_group
-	if ! id "${_user}" >/dev/null 2>&1; then
-		pw useradd "${_user}" -g vopicap -d /nonexistent -s /usr/sbin/nologin \
-		    -c "vOPNsense ICAP service" || err 1 "cannot create user ${_user}"
+	if ! id "${_vop_acct}" >/dev/null 2>&1; then
+		pw useradd "${_vop_acct}" -u 1990 -g vopicap -d /nonexistent -s /usr/sbin/nologin \
+		    -c "vOPNsense ICAP service" || err 1 "cannot create user ${_vop_acct}"
 	fi
-	vop_add_member vopicap "${_user}" || err 1 "cannot add ${_user} to group vopicap"
-	vop_add_member "$2" "${_user}" || err 1 "group $2 does not exist (install os-squid first)"
+	# A primary group lost to that sync (recreated above): repoint it.
+	if [ "$(id -g "${_vop_acct}")" != "$(pw groupshow vopicap | cut -d: -f3)" ]; then
+		pw usermod "${_vop_acct}" -g vopicap || err 1 "cannot set the primary group of ${_vop_acct}"
+	fi
+	vop_add_member vopicap "${_vop_acct}" || err 1 "cannot add ${_vop_acct} to group vopicap"
+	vop_add_member "$2" "${_vop_acct}" || err 1 "group $2 does not exist (install os-squid first)"
 	# clamd's LocalSocketGroup: icapd scans through clamd.sock, c-icap's
 	# virus_scan module too. Missing before os-clamav / os-c-icap.
-	vop_add_member "$3" "${_user}" || warn "group $3 does not exist: clamd socket not reachable"
+	vop_add_member "$3" "${_vop_acct}" || warn "group $3 does not exist: clamd socket not reachable"
 	vop_add_member "$3" "$4" || warn "user $4 or group $3 does not exist (os-c-icap / os-clamav)"
 }
 
@@ -131,11 +149,33 @@ vop_icapd_precmd()
 	if [ ! -x "${vop_icapd_bin}" ]; then
 		err 1 "${vop_icapd_bin} is missing or not executable"
 	fi
-	vop_ensure_icapd_user "${vop_icapd_user}" "${vop_icapd_squid_group}" \
+	vop_ensure_icapd_user "${vop_icapd_account}" "${vop_icapd_squid_group}" \
 	    "${vop_icapd_clamd_group}" "${vop_icapd_cicap_user}"
 	vop_install_dirs
-	install -d -m 0750 -o "${vop_icapd_user}" -g "${vop_icapd_squid_group}" /var/db/vopnsense/quarantine
+	install -d -m 0750 -o "${vop_icapd_account}" -g "${vop_icapd_squid_group}" /var/db/vopnsense/quarantine
+	vop_icapd_replay_device
 	vop_icapd_configtest
+}
+
+# vop-icapd writes the replayed frames to /dev/<tap> (design 14.3) as
+# vopicap and refuses to start without it, also before the payload Suricata
+# instance (which creates the same device) is enabled. devfs creates the
+# node root:wheel 0600 (live OPNsense 26.7: "replay sink: Permission
+# denied"), so the group of the service account gets write access here.
+vop_icapd_replay_device()
+{
+	case "${vop_icapd_replay_iface}" in
+	tap[0-9]|tap[0-9][0-9]) ;;
+	*) err 1 "vop_icapd_replay_iface must be a tap(4) device" ;;
+	esac
+	kldstat -q -m if_tuntap || kldload -n if_tuntap || err 1 "cannot load if_tuntap"
+	if ! ifconfig "${vop_icapd_replay_iface}" >/dev/null 2>&1; then
+		ifconfig "${vop_icapd_replay_iface}" create || err 1 "cannot create ${vop_icapd_replay_iface}"
+	fi
+	sysctl -q net.link.tap.up_on_open=1 >/dev/null 2>&1
+	ifconfig "${vop_icapd_replay_iface}" -arp up || err 1 "cannot bring ${vop_icapd_replay_iface} up"
+	chown root:vopicap "/dev/${vop_icapd_replay_iface}" || err 1 "cannot hand /dev/${vop_icapd_replay_iface} to vopicap"
+	chmod 0660 "/dev/${vop_icapd_replay_iface}"
 }
 
 vop_icapd_configtest()
@@ -156,9 +196,9 @@ vop_icapd_reload()
 	''|*[!0-9]*) err 1 "${name} is not running" ;;
 	esac
 	_comm=$(ps -o comm= -p "${_pid}" 2>/dev/null)
-	_user=$(ps -o user= -p "${_pid}" 2>/dev/null)
-	if [ "${_comm}" != "vop-icapd" ] || [ "${_user}" != "${vop_icapd_user}" ]; then
-		err 1 "pid ${_pid} is not vop-icapd running as ${vop_icapd_user}"
+	_vop_acct=$(ps -o user= -p "${_pid}" 2>/dev/null)
+	if [ "${_comm}" != "vop-icapd" ] || [ "${_vop_acct}" != "${vop_icapd_account}" ]; then
+		err 1 "pid ${_pid} is not vop-icapd running as ${vop_icapd_account}"
 	fi
 	kill -HUP "${_pid}" || err 1 "cannot signal ${name}"
 }

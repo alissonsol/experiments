@@ -356,7 +356,7 @@ impl ConfigTxn {
     }
 
     /// Refuses while an apply or another guest-config operation runs.
-    fn ensure_idle(&self) -> Result<(), ApiError> {
+    pub fn ensure_idle(&self) -> Result<(), ApiError> {
         match self.busy_error(self.applying()) {
             Some(e) => Err(e),
             None => Ok(()),
@@ -886,6 +886,11 @@ impl ConfigTxn {
         })];
         steps.extend(self.pipeline().steps(&input).await?);
         let mut meta = l.meta;
+        // Recorded when the operation cannot be started: the approval was
+        // consumed, so the revision ends Failed (meta and storage) instead
+        // of staying Applying forever.
+        let mut not_started = meta.clone();
+        not_started.status = RevisionStatus::Failed;
         meta.status = RevisionStatus::Applying;
         self.store_meta(id, &meta)?;
         let finish = Finisher {
@@ -901,10 +906,35 @@ impl ConfigTxn {
             .by(Some(actor.clone()), origin)
             .steps(steps)
             .on_finish(move |op| finish.run(op));
-        let op = self.ops.submit(spec)?;
+        let op = match self.ops.submit(spec) {
+            Ok(op) => op,
+            Err(e) => {
+                self.revert_not_started(id, &not_started);
+                return Err(e);
+            }
+        };
         reservation.disarm();
         self.secrets.lock().remove(&id);
         Ok(op)
+    }
+
+    /// Marks an approved revision whose apply operation could not be
+    /// started as failed (meta and storage status): nothing was changed and
+    /// the operator re-plans from a new draft. Best effort: the submit
+    /// error is what the caller reports.
+    fn revert_not_started(&self, id: RevisionId, meta: &Meta) {
+        if let Err(e) = self.set_storage_status(
+            id,
+            rec::RevisionStatus::Approved,
+            rec::RevisionStatus::Failed,
+        ) {
+            tracing::warn!(revision = %id, error = %e, "resetting the revision status failed");
+        }
+        if let Err(e) = self.store_meta(id, meta) {
+            tracing::warn!(revision = %id, error = %e, "resetting the revision failed");
+        }
+        self.secrets.lock().remove(&id);
+        self.event(id, ConfigChange::Failed);
     }
 
     /// `POST /config/drafts/{id}/discard`.
@@ -914,6 +944,39 @@ impl ConfigTxn {
         meta.status = RevisionStatus::Discarded;
         self.store_meta(id, &meta)?;
         self.secrets.lock().remove(&id);
+        self.event(id, ConfigChange::DraftDiscarded);
+        Ok(())
+    }
+
+    /// Discards a draft the controller created for a one-shot change
+    /// (for example `PUT /ids/mode`) that was not started: like
+    /// [`Self::discard`], but an approved draft is discarded too and its
+    /// unused approval dropped. Applying or finished revisions are left
+    /// alone.
+    pub fn abandon(&self, id: RevisionId) -> Result<(), ApiError> {
+        let l = self.load(id)?;
+        if !is_live(l.meta.status) && l.meta.status != RevisionStatus::Approved {
+            return Err(invalid_state(format!(
+                "revision {id} cannot be abandoned ({:?})",
+                l.meta.status
+            )));
+        }
+        if l.meta.status == RevisionStatus::Approved {
+            // Keep the storage status from saying "approved" (readers that
+            // fall back to it, backups, exports). The storage state machine
+            // only leaves Approved for Applied or Failed; Failed is the
+            // terminal "never applied" state.
+            self.set_storage_status(
+                id,
+                rec::RevisionStatus::Approved,
+                rec::RevisionStatus::Failed,
+            )?;
+        }
+        let mut meta = l.meta;
+        meta.status = RevisionStatus::Discarded;
+        self.store_meta(id, &meta)?;
+        self.secrets.lock().remove(&id);
+        self.tokens.lock().remove(&id);
         self.event(id, ConfigChange::DraftDiscarded);
         Ok(())
     }

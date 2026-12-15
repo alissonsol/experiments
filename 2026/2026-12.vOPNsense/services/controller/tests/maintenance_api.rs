@@ -641,18 +641,40 @@ async fn unsupported_ca_restore_is_refused_before_any_approval() {
     )
     .await;
     assert_eq!(op.state, OperationState::Succeeded, "{:?}", op.message);
-    let id = newest_backup(&f).await["id"]
+    let b = newest_backup(&f).await;
+    let id = b["id"].as_str().expect("id").to_owned();
+    // Taken with the active CA: same identity, key included.
+    let fp = b["ca_fingerprint"]
         .as_str()
-        .expect("id")
+        .expect("fingerprint")
         .to_owned();
+    assert_eq!(fp.len(), 64, "{b}");
+    assert_eq!(b["includes_ca_key"], true, "{b}");
+    assert_eq!(b["ca_change"], false, "{b}");
+    assert!(b["ca_restore_blocked"].is_null(), "{b}");
     {
         let mut s = f.backend.script.lock();
         s.ca = Some(vopnsensed::areas::maintenance::backend::InspectionCa {
             cert_pem: ca_pem(b"inspection CA two"),
             key_pem: None,
         });
-        s.ca_install_unsupported = true;
     }
+    // The active CA changed: the backup now restores another CA identity,
+    // which this installation supports.
+    let b = newest_backup(&f).await;
+    assert_eq!(b["ca_change"], true, "{b}");
+    assert!(b["ca_restore_blocked"].is_null(), "{b}");
+    f.backend.script.lock().ca_install_unsupported = true;
+    // Unsupported: the list says why "Restore with its CA" is refused.
+    let b = newest_backup(&f).await;
+    assert_eq!(b["ca_fingerprint"], fp.as_str());
+    assert_eq!(b["ca_change"], true, "{b}");
+    assert!(
+        b["ca_restore_blocked"]
+            .as_str()
+            .is_some_and(|r| r.contains("not supported")),
+        "{b}"
+    );
     let (st, v) = call(
         &f,
         "POST",

@@ -89,11 +89,17 @@ ex.to_api();                                                   // GET /vm/foreig
 `qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients ovmf nftables dnsmasq-base ppp
 systemd iproute2 ethtool bridge-utils zstd ca-certificates libwebkit2gtk-4.1-0 polkitd`
 
-The list is the same as `vop_contracts::privileged::PREREQUISITE_PACKAGES`. Two packages do not
+The list is the same as `vop_contracts::privileged::PREREQUISITE_PACKAGES`. With the default BIOS
+boot (`required_packages()` = `required_packages_for(GuestFirmware::Bios)`), three packages do not
 block activation:
 
 - `bridge-utils` is optional.
 - `libwebkit2gtk-4.1-0` is only the native GUI runtime.
+- `ovmf` is the UEFI firmware. It is needed only when UEFI is configured
+  (`required_packages_for(GuestFirmware::Uefi)` makes it blocking). The OPNsense nano image is an
+  MBR disk with a BSD label and no EFI system partition, so it boots with SeaBIOS from
+  `qemu-system-x86`, and `vop_virt` defaults to `BootFirmware::Bios` (design 0.3, deviation from
+  10.1).
 
 Each package has one of these states:
 

@@ -100,6 +100,9 @@ async fn proxy_cache_and_ids_producers_write_their_files() {
         GuestServiceName::SuricataNetwork,
         GuestServiceName::SuricataPayload,
         GuestServiceName::Icapd,
+        // Approved antivirus limits deliver the ClamAV / c-icap models.
+        GuestServiceName::Clamd,
+        GuestServiceName::CIcap,
     ])));
     // A client-scoped IDS exception (compiled with the client addresses).
     let ex = h
@@ -134,15 +137,13 @@ async fn proxy_cache_and_ids_producers_write_their_files() {
             .collect();
         assert!(sections.contains(&"OPNsense/IDS"), "{sections:?}");
         assert!(sections.iter().any(|s| s.contains("proxy")), "{sections:?}");
+        assert!(sections.contains(&"OPNsense/clamav"), "{sections:?}");
         let reloads: Vec<String> = rec.applies[1]
             .reloads
             .iter()
             .map(|r| format!("{} {}", r.service, r.action))
             .collect();
-        assert!(
-            reloads.contains(&"proxy reconfigure".to_owned()),
-            "{reloads:?}"
-        );
+        assert!(reloads.contains(&"proxy restart".to_owned()), "{reloads:?}");
         assert!(reloads.contains(&"ids restart".to_owned()), "{reloads:?}");
         let v4 = rec
             .aliases
@@ -266,9 +267,9 @@ async fn rejected_file_writes_restore_the_previous_files() {
     let (_, op) = h.apply(cfg).await;
     assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
     assert!(
-        op.message
-            .as_deref()
-            .is_some_and(|m| m.contains("guest file write failed")),
+        op.message.as_deref().is_some_and(
+            |m| m.contains("guest file write failed") && m.contains("suricata reload: exit 1")
+        ),
         "{op:?}"
     );
     let calls = h.ports.calls();
@@ -409,7 +410,7 @@ async fn a_signing_ca_change_redelivers_only_the_proxy_model() {
                     .map(|r| format!("{} {}", r.service, r.action))
             })
             .collect();
-        assert_eq!(reloads, ["proxy reconfigure"]);
+        assert_eq!(reloads, ["template reload", "proxy restart"]);
         assert!(rec.files.is_empty(), "no files in the proxy scope");
     }
     let after = records::current(&h.ctx().db).expect("db").expect("record");

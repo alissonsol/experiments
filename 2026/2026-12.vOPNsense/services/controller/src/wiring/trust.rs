@@ -2,7 +2,9 @@
 //!
 //! The production [`TrustStorePort`]: `PUT /v1/trust/inspection-ca` on
 //! `vop-guestd` (design 16.1, 16.4). The update carries every distributed
-//! certificate, at most the signing key, and `proxy reconfigure`. The
+//! certificate, at most the signing key, and the Squid model apply
+//! (`template reload OPNsense/Proxy`, `proxy restart`) while the proxy
+//! runs; a stopped proxy reads the files when the pipeline starts it. The
 //! signing pair was validated (`vop_certs::ca::validate_pair`) by the CA
 //! area before the key left the store; here the contract form is
 //! validated, and the answer must show exactly the requested entries.
@@ -14,7 +16,7 @@ use std::sync::Weak;
 
 use async_trait::async_trait;
 use vop_contracts::guest::{
-    ConfigctlAction, InspectionCaCert, InspectionCaKey, InspectionTrustResult,
+    GuestServiceName, InspectionCaCert, InspectionCaKey, InspectionTrustResult,
     InspectionTrustUpdate,
 };
 use vop_opnsense::guest_client::GuestClientError;
@@ -23,7 +25,10 @@ use crate::app::AppContext;
 use crate::areas::proxy_ca_cache::ca::{TrustStorePort, TrustStoreUpdate};
 
 /// Converts the CA area's update into the guest contract body.
-pub fn to_contract(update: &TrustStoreUpdate) -> Result<InspectionTrustUpdate, String> {
+pub fn to_contract(
+    update: &TrustStoreUpdate,
+    proxy_running: bool,
+) -> Result<InspectionTrustUpdate, String> {
     let mut trusted = Vec::with_capacity(update.trusted.len());
     for c in &update.trusted {
         trusted.push(
@@ -37,7 +42,13 @@ pub fn to_contract(update: &TrustStoreUpdate) -> Result<InspectionTrustUpdate, S
             generation: s.generation,
             key_pem: s.key_pem.expose().clone(),
         }),
-        reloads: vec![ConfigctlAction::new("proxy", "reconfigure", &[])],
+        // A restart of a stopped proxy fails its status verification (live
+        // 26.7: the first distribution precedes the proxy model).
+        reloads: if proxy_running {
+            vop_opnsense::compat::proxy_apply().to_vec()
+        } else {
+            Vec::new()
+        },
     };
     body.validate().map_err(|e| e.to_string())?;
     Ok(body)
@@ -106,8 +117,13 @@ impl TrustStorePort for GuestTrustStore {
             .ctx
             .upgrade()
             .ok_or_else(|| "the controller is stopping".to_owned())?;
-        let body = to_contract(update)?;
         let client = ctx.ports.guest.client().map_err(|e| e.to_string())?;
+        let proxy_running = client.health().await.is_ok_and(|h| {
+            h.services
+                .iter()
+                .any(|s| s.name == GuestServiceName::Squid && s.running)
+        });
+        let body = to_contract(update, proxy_running)?;
         let r = client
             .set_inspection_trust(&body)
             .await

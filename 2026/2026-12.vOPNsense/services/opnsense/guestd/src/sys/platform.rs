@@ -24,8 +24,9 @@ pub struct Bins {
     pub pfctl: String,
     /// OPNsense `configctl`.
     pub configctl: String,
-    /// `squidclient`.
-    pub squidclient: String,
+    /// `curl` (Squid cache manager and `PURGE` requests; Squid 7 has no
+    /// `squidclient`).
+    pub curl: String,
     /// `squid`.
     pub squid: String,
     /// `service(8)`.
@@ -46,6 +47,8 @@ pub struct Bins {
     pub clamdscan: String,
     /// `freshclam` (version from the local databases when clamd is down).
     pub freshclam: String,
+    /// `php` (OPNsense's model defaults script after a section merge).
+    pub php: String,
 }
 
 impl Default for Bins {
@@ -53,7 +56,7 @@ impl Default for Bins {
         Bins {
             pfctl: "/sbin/pfctl".into(),
             configctl: "/usr/local/sbin/configctl".into(),
-            squidclient: "/usr/local/bin/squidclient".into(),
+            curl: "/usr/local/bin/curl".into(),
             squid: "/usr/local/sbin/squid".into(),
             service: "/usr/sbin/service".into(),
             pgrep: "/bin/pgrep".into(),
@@ -64,6 +67,7 @@ impl Default for Bins {
             opnsense_version: "/usr/local/sbin/opnsense-version".into(),
             clamdscan: "/usr/local/bin/clamdscan".into(),
             freshclam: "/usr/local/bin/freshclam".into(),
+            php: "/usr/local/bin/php".into(),
         }
     }
 }

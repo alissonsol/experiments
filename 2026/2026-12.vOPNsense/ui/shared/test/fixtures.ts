@@ -300,12 +300,19 @@ export function defaultResponses(): Record<string, unknown> {
     'GET /updates': {
       checked_at: NOW - 1000,
       items: [{ id: 'u1', entry: versionEntry('squid', '6.1'), disruptive: true, expected_interruption_secs: 5, requires_approval: true }],
-    } satisfies T.UpdatesReport,
+      virtualization: [],
+    } satisfies T.UpdatesView,
     'GET /advisories': {
       advisories: [{ id: 'FreeBSD-SA-26:01', source: 'freebsd', component: 'base', severity: 'high', cvss: null, applicable: 'unassessed', affected_versions: '< 15.1', remediation: 'unresolved', assessed_at: null }],
       fetched_at: null,
     } satisfies T.AdvisoryList,
-    'GET /backups': { backups: [{ id: 'b1', created_at: NOW - 1000, size: 1000, revision: null, encrypted: true, reason: 'manual' }] } satisfies T.BackupList,
+    'GET /backups': {
+      backups: [
+        { id: 'b1', created_at: NOW - 1000, size: 1000, revision: null, encrypted: true, reason: 'manual', note: 'before upgrade', path: '/var/lib/vopnsense/backups/b1.vopbak', ca_fingerprint: 'ab'.repeat(32), includes_ca_key: true, ca_change: true, ca_restore_blocked: null },
+        { id: 'b2', created_at: NOW - 2000, size: 900, revision: 3, encrypted: false, reason: 'scheduled', note: null, path: '/var/lib/vopnsense/backups/b2.vopbak', ca_fingerprint: 'cd'.repeat(32), includes_ca_key: false, ca_change: false, ca_restore_blocked: null },
+        { id: 'b3', created_at: NOW - 3000, size: 800, revision: null, encrypted: false, reason: 'manual', note: null, path: '/var/lib/vopnsense/backups/b3.vopbak', ca_fingerprint: null, includes_ca_key: false, ca_change: false, ca_restore_blocked: null },
+      ],
+    } satisfies T.BackupList,
     'GET /vm/foreign': { vms: [{ name: 'other', hypervisor: 'lxd', running: true, conflicts: true }] } satisfies T.ForeignVmReport,
     'GET /vm/console-tail': { lines: ['login:'], truncated: true } satisfies T.ConsoleTail,
     'GET /failure': {

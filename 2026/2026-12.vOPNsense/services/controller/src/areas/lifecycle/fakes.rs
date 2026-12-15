@@ -498,6 +498,7 @@ struct GuestState {
     imported: Vec<Leases>,
     admission: Vec<CacheAdmission>,
     leases: Leases,
+    applies: Vec<vop_contracts::guest::ConfigApply>,
 }
 
 /// A fake `vop-guestd` over plain HTTP on `127.0.0.1`.
@@ -544,6 +545,20 @@ async fn g_import(
     axum::Json(serde_json::json!({})).into_response()
 }
 
+async fn g_apply(
+    State((st, _)): State<GuestShared>,
+    axum::Json(a): axum::Json<vop_contracts::guest::ConfigApply>,
+) -> Response {
+    st.lock().applies.push(a);
+    axum::Json(vop_contracts::guest::ConfigApplyResult {
+        applied: true,
+        backup: "/conf/backup/config-1.xml".into(),
+        reloads: Vec::new(),
+        rolled_back: false,
+    })
+    .into_response()
+}
+
 async fn g_leases(State((st, _)): State<GuestShared>) -> Response {
     axum::Json(st.lock().leases.clone()).into_response()
 }
@@ -577,6 +592,7 @@ impl FakeGuest {
             .route(gp::LEASES_IMPORT, post(g_import))
             .route(gp::LEASES, get(g_leases))
             .route(gp::CACHE_ADMISSION, post(g_admission))
+            .route(gp::CONFIG_APPLY, post(g_apply))
             .with_state((st.clone(), n.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -631,6 +647,11 @@ impl FakeGuest {
     /// Cache admission changes received.
     pub fn admission(&self) -> Vec<CacheAdmission> {
         self.st.lock().admission.clone()
+    }
+
+    /// Configuration applies received.
+    pub fn applies(&self) -> Vec<vop_contracts::guest::ConfigApply> {
+        self.st.lock().applies.clone()
     }
 
     /// Health requests served.

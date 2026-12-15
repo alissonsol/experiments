@@ -26,6 +26,10 @@ pub const DEFAULT_ICAPD_EVENTS: &str = vop_contracts::names::ICAPD_EVENTS_PATH;
 pub const DEFAULT_EVE_PAYLOAD: &str = "/var/log/vopnsense/payload-suricata/eve.json";
 /// clamd log (`vop_malware::clamd_conf` default `log_file`).
 pub const DEFAULT_CLAMD_LOG: &str = "/var/log/clamav/clamd.log";
+/// Model defaults script of the guest bundle (`packaging/opnsense/**` is
+/// installed under `templates/`).
+pub const MODEL_DEFAULTS_SCRIPT: &str =
+    "/usr/local/vopnsense/templates/libexec/vop-model-defaults.php";
 
 /// Configuration errors.
 #[derive(Debug, thiserror::Error)]
@@ -128,6 +132,9 @@ pub struct Paths {
     /// (`vop_contracts::guest::GuestFileTarget::path`) are resolved; `/` in
     /// production (a test or staging root otherwise).
     pub files_root: PathBuf,
+    /// Bundle script completing merged OPNsense model sections with the
+    /// model defaults (`packaging/opnsense/libexec/vop-model-defaults.php`).
+    pub model_defaults: PathBuf,
 }
 
 impl Paths {
@@ -201,9 +208,9 @@ pub struct LogPaths {
 /// Squid cache manager access.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SquidConfig {
-    /// Host for `squidclient -h`.
+    /// Host of the Squid cache manager (`http://<host>:<port>/`).
     pub host: String,
-    /// Port for `squidclient -p`.
+    /// Port of the Squid cache manager.
     pub port: u16,
 }
 
@@ -364,6 +371,7 @@ impl Default for GuestdConfig {
                     .path()
                     .into(),
                 files_root: "/".into(),
+                model_defaults: MODEL_DEFAULTS_SCRIPT.into(),
             },
             logs: LogPaths {
                 eve_network: "/var/log/suricata/eve.json".into(),
@@ -377,7 +385,10 @@ impl Default for GuestdConfig {
             },
             squid: SquidConfig {
                 host: "127.0.0.1".into(),
-                port: 3128,
+                // The include's manager listener, not the explicit port
+                // (os-squid 26.7 binds 127.0.0.1:3128 as an intercept
+                // listener; manager requests there get no reply).
+                port: vop_domain::config::SQUID_MANAGER_PORT,
             },
             dhcp: DhcpConfig {
                 backend: DhcpBackend::Dnsmasq,
@@ -556,6 +567,7 @@ impl GuestdConfig {
         p.path("squid_cache_dir", &mut paths.squid_cache_dir)?;
         p.path("payload_suricata_conf", &mut paths.payload_suricata_conf)?;
         p.path("files_root", &mut paths.files_root)?;
+        p.path("model_defaults", &mut paths.model_defaults)?;
         p.finish()?;
 
         let mut l = sec("logs");

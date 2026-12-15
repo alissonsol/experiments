@@ -926,6 +926,18 @@ async fn a_compromised_pair_restored_from_a_backup_is_refused() {
         fx.ctx(),
         "not a fingerprint"
     ));
+    // The backup list says why "Restore with its CA" would be refused.
+    let blocked = vopnsensed::areas::maintenance::backups::ca_restore_blocked(fx.ctx(), Some(&fp));
+    assert!(
+        blocked
+            .as_deref()
+            .is_some_and(|r| r.contains("compromised")),
+        "{blocked:?}"
+    );
+    assert_eq!(
+        vopnsensed::areas::maintenance::backups::ca_restore_blocked(fx.ctx(), None),
+        None
+    );
     let before = fx.call("GET", "/ca", None).await.body["generations"].clone();
     // A backup from before the compromise holds generation 1's pair.
     let e = proxy_ca_cache::ca::install_restored(fx.ctx(), cert.as_bytes(), key.as_bytes())

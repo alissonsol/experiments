@@ -7,8 +7,10 @@
 //! `ui/shared/src/generated/constants.ts` (`CONFIRMATION_PHRASES`), so the
 //! GUI table cannot drift. Only phrases a server component enforces are
 //! listed (graceful VM stop/restart take no typed phrase); a test checks
-//! that every phrase hand-written in the controller, `vop-maintenance` and
-//! `ui/shared/src/confirmations.ts` is one of these.
+//! that every phrase hand-written in the controller and `vop-maintenance`
+//! is one of these and that the generated table carries every phrase. The
+//! GUI side (generated table equals [`ALL`], no hand-kept copy) is checked
+//! by `ui/shared/test/contract_drift.test.ts`.
 
 /// Applying a disruptive configuration plan (also a disruptive
 /// `PUT /ids/mode`).
@@ -38,7 +40,7 @@ pub const APPLY_DISRUPTIVE_UPDATES: &str = "APPLY DISRUPTIVE UPDATES";
 pub const FAIL_OPEN: &str = "FAIL OPEN";
 
 /// Every phrase with its key in the generated TypeScript table
-/// (`CONFIRMATION_PHRASES.<key>`; the keys of `ui/shared/src/confirmations.ts`).
+/// (`CONFIRMATION_PHRASES.<key>` in `ui/shared/src/generated/constants.ts`).
 pub const ALL: [(&str, &str); 12] = [
     ("apply", APPLY),
     ("approve", APPROVE),
@@ -92,13 +94,20 @@ mod tests {
             .collect()
     }
 
+    /// A source file of the repository. Under Cargo the tree is always
+    /// there, so a missing file fails the test; only a Bazel test sandbox
+    /// (`TEST_SRCDIR` set), which holds just the declared data, skips it,
+    /// and says so.
     fn repo_file(rel: &str) -> Option<String> {
         let path = format!("{}/../../{rel}", env!("CARGO_MANIFEST_DIR"));
-        let text = std::fs::read_to_string(&path).ok();
-        if text.is_none() {
-            eprintln!("skipping phrase drift check of {rel}: not available");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if std::env::var_os("TEST_SRCDIR").is_some() => {
+                eprintln!("skipping phrase drift check of {rel} in the Bazel sandbox: {e}");
+                None
+            }
+            Err(e) => panic!("phrase drift check cannot read {path}: {e}"),
         }
-        text
     }
 
     #[test]
@@ -119,7 +128,9 @@ mod tests {
             "services/maintenance/src/updates/mod.rs",
         ] {
             if let Some(src) = repo_file(rel) {
-                for p in rust_consts(&src, "_CONFIRMATION") {
+                let found = rust_consts(&src, "_CONFIRMATION");
+                assert!(!found.is_empty(), "no phrases found in {rel}");
+                for p in found {
                     assert!(
                         phrases.contains(p.as_str()),
                         "{rel} phrase {p:?} is not in vop_contracts::confirm::ALL"
@@ -127,21 +138,31 @@ mod tests {
                 }
             }
         }
-        if let Some(ts) = repo_file("ui/shared/src/confirmations.ts") {
-            let re = regex::Regex::new(r"(?m)^\s*([a-zA-Z]+): '([^']*)',").expect("re");
-            let keyed: BTreeSet<(&str, &str)> = ALL.iter().copied().collect();
-            let mut n = 0;
-            for c in re.captures_iter(&ts) {
-                n += 1;
-                assert!(
-                    keyed.contains(&(&c[1], &c[2])),
-                    "GUI phrase {}: {:?} differs from vop_contracts::confirm::ALL",
-                    &c[1],
-                    &c[2]
-                );
-            }
-            assert!(n > 0, "no phrases parsed from confirmations.ts");
-        }
+    }
+
+    /// The generated GUI table (`CONFIRMATION_PHRASES` in
+    /// `ui/shared/src/generated/constants.ts`) holds every key and phrase.
+    /// `ts_export::tests::export_typescript_bindings` writes that file from
+    /// the same function, and the GUI test `contract_drift.test.ts` checks
+    /// the committed file against [`ALL`] and that the GUI uses it.
+    #[test]
+    fn generated_gui_table_holds_every_phrase() {
+        let ts = crate::ts_export::constants_ts();
+        let start = ts
+            .find("export const CONFIRMATION_PHRASES")
+            .expect("CONFIRMATION_PHRASES table");
+        let table = &ts[start..];
+        let table = &table[..table.find("} as const);").expect("table end")];
+        let re = regex::Regex::new(r#"(?m)^\s*([a-zA-Z]+): "([^"]*)",$"#).expect("re");
+        let parsed: BTreeSet<(String, String)> = re
+            .captures_iter(table)
+            .map(|c| (c[1].to_owned(), c[2].to_owned()))
+            .collect();
+        let expected: BTreeSet<(String, String)> = ALL
+            .iter()
+            .map(|(k, p)| ((*k).to_owned(), (*p).to_owned()))
+            .collect();
+        assert_eq!(parsed, expected);
     }
 
     #[test]

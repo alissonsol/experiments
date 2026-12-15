@@ -101,7 +101,10 @@ The steps, in order:
    A directory that does not exist is created through the privileged helper.
 2. **Prerequisites.** Missing host packages are installed after an
    approval, through the helper's `apt` operation. Ubuntu release upgrades
-   are never offered.
+   are never offered. The OPNsense VM boots with BIOS (SeaBIOS, part of
+   `qemu-system-x86`), because the OPNsense nano image has no EFI system
+   partition. The UEFI firmware package `ovmf` is therefore optional: it is
+   offered but blocks activation only when UEFI boot is configured.
 3. **Interfaces & roles, WAN, LAN/VLANs, Management, Resources, DNS,
    Firewall/port-forwards.**
 4. **Failure policy.** Fail-closed is the default. Fail-open requires you to

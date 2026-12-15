@@ -9,6 +9,12 @@
   `//bazel/platforms:freebsd_x86_64` (toolchains_llvm has no FreeBSD target).
 * `x86_64-unknown-freebsd-cc.sh` — linker/C compiler wrapper used by Cargo
   (`.cargo/config.toml`), needs `VOP_FREEBSD_SYSROOT`.
+* `freebsd-guest-lib.sh` — shell helpers sourced by build.sh and
+  `scripts/dev/live-vm/run.sh` for Cargo guest builds: a sysroot stamp in
+  `<target>/x86_64-unknown-freebsd/.vop-sysroot` (the directory is removed when
+  the sysroot changes, because Cargo does not track `VOP_FREEBSD_SYSROOT`) and a
+  check that the binaries' FreeBSD `NT_VERSION` note equals the pinned
+  release's osreldate (15.1-RELEASE = 1501000).
 * `freebsd_smoke/` — permanent smoke test: tokio + rusqlite (bundled) + ring
   cross-compiled for FreeBSD and checked to be a FreeBSD ELF.
 

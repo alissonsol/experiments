@@ -2,7 +2,7 @@
   <general>
     <enabled>1</enabled>
     <port>53</port>
-    <active_interface>lan,opt2,opt3,lo0</active_interface>
+    <active_interface>lan,opt2,opt3</active_interface>
     <outgoing_interface>wan</outgoing_interface>
     <dnssec>1</dnssec>
     <local_zone_type>transparent</local_zone_type>

@@ -229,7 +229,24 @@ fn ids_section_ips_golden_and_semantics() {
             .cloned()
             .unwrap_or_default()
     };
-    assert_eq!(one("IDS/general/ips"), "1");
+    assert_eq!(one("IDS/general/mode"), "netmap");
+    // 26.7 IDS model fields only (the model drops others; guestd's
+    // model-defaults step then fails the apply closed).
+    for path in leaves.keys() {
+        if let Some(f) = path.strip_prefix("IDS/files/file/") {
+            assert!(
+                ["filename", "enabled"].contains(&f),
+                "{path} is no 26.7 IDS field"
+            );
+        }
+        if let Some(f) = path.strip_prefix("IDS/rules/rule/") {
+            assert!(
+                ["sid", "enabled", "action"].contains(&f),
+                "{path} is no 26.7 IDS field"
+            );
+        }
+        assert_ne!(path, "IDS/general/ips", "26.7 uses general/mode");
+    }
     assert_eq!(one("IDS/general/interfaces"), "wan,lan");
     assert_eq!(one("IDS/general/MPMAlgo"), "hs");
     assert_eq!(one("IDS/general/promisc"), "1");
@@ -282,7 +299,7 @@ fn ids_section_ids_mode_never_drops() {
     let section = render_ids_section(&i).expect("render");
     golden("ids-section-ids.xml", &section.xml);
     let leaves = xml_leaves(&section.xml).expect("well-formed");
-    assert_eq!(leaves["IDS/general/ips"], vec!["0".to_owned()]);
+    assert_eq!(leaves["IDS/general/mode"], vec!["pcap".to_owned()]);
     assert_eq!(leaves["IDS/general/MPMAlgo"], vec!["ac".to_owned()]);
     assert!(!leaves["IDS/rules/rule/action"].iter().any(|a| a == "drop"));
     assert!(

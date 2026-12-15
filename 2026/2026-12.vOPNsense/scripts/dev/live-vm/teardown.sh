@@ -65,8 +65,10 @@ teardown_pool() {
 
 teardown_state() {
   [[ -d "$QA_STATE_DIR" ]] || return 0
-  # Secrets (root password, mTLS keys) never outlive the run.
-  rm -rf -- "$QA_STATE_DIR/secrets" "$QA_STATE_DIR/work"
+  # Secrets (root password, mTLS keys, the master key and the runtime
+  # root's secret store) never outlive the run. The verified package cache
+  # (pkgcache/, public packages) is kept with --keep-state.
+  rm -rf -- "$QA_STATE_DIR/secrets" "$QA_STATE_DIR/work" "$QA_STATE_DIR/runtime" "$QA_STATE_DIR/controller"
   if [[ $keep_state -eq 0 ]]; then
     rm -rf -- "$QA_STATE_DIR"
   fi

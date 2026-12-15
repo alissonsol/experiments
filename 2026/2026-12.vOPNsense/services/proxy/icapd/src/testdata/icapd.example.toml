@@ -56,7 +56,7 @@ max_bytes = 16_777_216
 keep = 5
 
 [squid]
-purge_addr = "127.0.0.1:3128"
+purge_addr = "127.0.0.1:3127"
 explicit_port = 3128
 
 [probe]

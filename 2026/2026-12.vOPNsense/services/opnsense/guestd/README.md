@@ -131,8 +131,35 @@ changes. Then:
    replaced by rename, so a PHP or configd writer waiting on the lock
    keeps the live inode. The backup from step 2 is the crash-recovery
    copy.
-5. Releases the lock and runs the reloads in order. Each reload is verified
-   with `<service> status` when that action exists.
+5. Releases the lock and, for the merged sections, runs the bundle script
+   `libexec/vop-model-defaults.php` (fixed argv `php <script> <xpath>...`).
+   It loads every OPNsense model mounted at or below a merged xpath and
+   saves it through the MVC layer, which adds the containers and defaults
+   configd's templates expect (live 26.7: `squid.conf` "has no attribute
+   'acl'"). It fails closed (exit 3, nothing saved): the models are
+   serialized with full validation, and every leaf of the merged sections
+   must survive the re-serialization unchanged, so a field the model does
+   not know (a wrong name for this release) or a value it rewrites aborts
+   the apply with the paths on stderr.
+6. Runs the reloads in order. Each reload is verified with `<service>
+   status` when that action exists. After a successful `proxy
+   start|restart|reload` guestd runs `squid -k parse -f
+   /usr/local/etc/squid/squid.conf` and checks the effective configuration
+   against the vOPNsense includes on disk (`squid_check`,
+   `vop_proxy::squid_conf::check_effective_include` and
+   `vop_cache::squid_cache_conf::check_effective_include`): any issue
+   (e.g. the manager listener colliding with os-squid's intercept
+   listener, a foreign ICAP service, a later `icap_enable off`, a foreign
+   `cache_dir`) fails the action and is kept as a Squid configuration
+   fault, which `/v1/health` reports as Squid not running. The check is
+   skipped while the proxy include does not exist yet.
+7. A `clamav start|restart` that fails only because no signature database
+   exists yet is accepted when the evidence is specific: no
+   `main.cvd`/`main.cld` in `/var/db/clamav` **and** `service clamav_clamd
+   start` answering "You must run freshclam first" (configd's script
+   actions return no output). Any other ClamAV failure fails the apply. A
+   background task (every 60 s) then starts clamd with `configctl clamav
+   start` once freshclam installed the database.
 
 On any reload failure the backup is restored, the reloads run again, and
 the result has `rolled_back: true`.
@@ -231,17 +258,20 @@ continues with the next line:
   and icapd logs. Disk-only objects (no method/URL line in `mgr:objects`)
   are joined to `store.log` on Squid's MD5 store key and are `Reusable`
   when their last action there is `SWAPOUT`. This requires
-  `cache_store_log daemon:/var/log/squid/store.log` in the Squid
+  `cache_store_log stdio:/var/log/squid/store.log` in the Squid
   configuration (Squid's default is `none`). Pages hold 500 objects. The cursor is `"<generation>.<offset>"`,
   and a cursor from an older generation returns 409. An object with no
   recorded verdict is reported as `Uninspectable`.
 * **Remove**: each key is `vop_contracts::cache_key_hash`, the hex SHA-256
   of `"METHOD url"` with HEAD counted as GET. Entries are purged through
-  `squidclient -m PURGE`.
-* **Purge targets** (`CachePurgeRequest::Targets`): one `squidclient -m
-  PURGE` per URL, 30 s timeout. The first `HTTP/` status line decides the
+  `curl -X PURGE --request-target <url> http://127.0.0.1:3127/` (Squid 7
+  ships no `squidclient`; 3127 is the include's manager listener,
+  `[squid] port`, because os-squid 26.7 binds 127.0.0.1:3128 as an
+  intercept listener).
+* **Purge targets** (`CachePurgeRequest::Targets`): one `curl -X PURGE`
+  per URL, 30 s timeout. The first `HTTP/` status line decides the
   `PurgeOutcome`: 200 `purged`, 404 `not_found`, anything else (or no
-  status line, or a failed squidclient) `failed` with the detail.
+  status line, or a failed curl) `failed` with the detail.
 * **Purge all** (`CachePurgeRequest::All`): the full sequence is:
   1. `configctl proxy stop`
   2. rename the cache directory to `.purge-<ms>`
@@ -297,7 +327,8 @@ The components can be used on their own. Each takes the `sys` traits.
 |---|---|
 | `config` | `GuestdConfig::load/from_toml`, `DEFAULT_CONFIG_PATH`, `Paths::{acl_snapshot, probe_arm, tables_dir, enroll_state, admission_state, guest_file, ndp_log, lease_log, enroll_log}` |
 | `config_merge` / `xml_dom` | `merge_sections(original, &[XmlSection]) -> MergeOutcome{xml, changes}`, `parse_document`, `apply_edits` |
-| `configctl` | `Allowlist::{parse_file, load_dir, resolve}`, `Configctl::{check, run, run_and_verify}` |
+| `configctl` | `Allowlist::{parse_file, load_dir, resolve}`, `Configctl::{check, run, run_and_verify, reconcile_clamav, clamav_start_pending, with_squid_check, with_clamd_rc_probe}` |
+| `squid_check` | `SquidEffectiveCheck::{run, fault}`, `evaluate`, `applies_to` |
 | `apply` | `ConfigApplier::apply`, `atomic_write`, `atomic_write_exact`, `backup_name`, `prune_backups` |
 | `aliases` | `PfTables::{update, show, replace, kill_states, kill_states_checked, set_transient, restore_persisted}` |
 | `aclhelper` | `AclSnapshot`, `AclHelper::{new, answer_line, run}`, `helper_tables`, `decide`, `snapshot_path`, `ADMISSION_TABLE` |

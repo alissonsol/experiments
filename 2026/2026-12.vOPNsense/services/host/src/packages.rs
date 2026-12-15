@@ -282,10 +282,36 @@ pub struct RequiredPackage {
     pub purpose: String,
 }
 
-/// The required package list of design 9. `bridge-utils` is optional and
-/// `libwebkit2gtk-4.1-0` only serves the native GUI (the browser GUI stays
-/// available), so neither blocks activation.
+/// Boot firmware the OPNsense VM is configured with; it decides whether the
+/// UEFI firmware package (`ovmf`) is needed.
+///
+/// The OPNsense nano image is an MBR disk with a BSD label and no EFI system
+/// partition, so it boots only with the q35 BIOS (SeaBIOS, shipped in
+/// `qemu-system-x86`); `vop_virt::BootFirmware::Bios` is the default
+/// (design 0.3 implementation note on 10.1). OVMF is needed only when UEFI
+/// is configured for an image that has an EFI system partition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestFirmware {
+    /// Legacy BIOS (SeaBIOS); the default.
+    #[default]
+    Bios,
+    /// UEFI OVMF with persistent NVRAM.
+    Uefi,
+}
+
+/// The required package list of design 9 for the default BIOS boot. See
+/// [`required_packages_for`].
 pub fn required_packages() -> Vec<RequiredPackage> {
+    required_packages_for(GuestFirmware::default())
+}
+
+/// The required package list of design 9 for a VM booting with `firmware`.
+/// `bridge-utils` is optional and `libwebkit2gtk-4.1-0` only serves the
+/// native GUI (the browser GUI stays available), so neither blocks
+/// activation. `ovmf` is listed for every firmware (it stays offered as an
+/// optional install) but blocks activation only for [`GuestFirmware::Uefi`].
+pub fn required_packages_for(firmware: GuestFirmware) -> Vec<RequiredPackage> {
     let p = |name: &str, blocking: bool, purpose: &str| RequiredPackage {
         name: name.to_owned(),
         blocking,
@@ -313,7 +339,14 @@ pub fn required_packages() -> Vec<RequiredPackage> {
             true,
             "virsh client used by the controller",
         ),
-        p("ovmf", true, "UEFI firmware for the VM"),
+        match firmware {
+            GuestFirmware::Uefi => p("ovmf", true, "UEFI firmware for the VM (UEFI configured)"),
+            GuestFirmware::Bios => p(
+                "ovmf",
+                false,
+                "UEFI firmware, only for UEFI guest images (the nano image boots with BIOS)",
+            ),
+        },
         p(
             "nftables",
             true,
@@ -475,6 +508,35 @@ mod tests {
             .filter(|p| !p.blocking)
             .map(|p| p.name.as_str())
             .collect();
+        assert_eq!(
+            optional,
+            vec!["ovmf", "bridge-utils", "libwebkit2gtk-4.1-0"]
+        );
+        assert_eq!(r, required_packages_for(GuestFirmware::Bios));
+    }
+
+    #[test]
+    fn ovmf_blocks_only_with_uefi() {
+        let blocking = |fw| {
+            required_packages_for(fw)
+                .into_iter()
+                .find(|p| p.name == "ovmf")
+                .map(|p| p.blocking)
+        };
+        assert_eq!(GuestFirmware::default(), GuestFirmware::Bios);
+        assert_eq!(blocking(GuestFirmware::Bios), Some(false));
+        assert_eq!(blocking(GuestFirmware::Uefi), Some(true));
+        let uefi = required_packages_for(GuestFirmware::Uefi);
+        assert!(all_in_allowlist(&uefi));
+        let optional: Vec<_> = uefi
+            .iter()
+            .filter(|p| !p.blocking)
+            .map(|p| p.name.as_str())
+            .collect();
         assert_eq!(optional, vec!["bridge-utils", "libwebkit2gtk-4.1-0"]);
+        assert_eq!(
+            serde_json::to_string(&GuestFirmware::Uefi).unwrap(),
+            "\"uefi\""
+        );
     }
 }

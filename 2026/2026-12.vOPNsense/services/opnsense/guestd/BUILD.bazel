@@ -10,6 +10,8 @@ vop_rust_crate(
     deps = [
         "//shared/domain:lib",
         "//shared/contracts:lib",
+        "//services/proxy:lib",
+        "//services/cache:lib",
     ],
     # Guest binary: also built for x86_64-unknown-freebsd (OPNsense guest).
     freebsd = True,

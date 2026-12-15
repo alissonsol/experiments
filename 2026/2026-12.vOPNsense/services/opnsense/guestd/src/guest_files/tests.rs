@@ -171,6 +171,22 @@ async fn squid_states() {
         r.applied && r.reloads[0].detail.contains("not running"),
         "{r:?}"
     );
+    // Squid 7.7 (live 26.7) words it as a missing pid file.
+    e.runner.on(
+        &[SQUID, "-k", "reconfigure"],
+        CmdOutput::failed(
+            1,
+            "2026/12/15 00:45:05| FATAL: failed to open /var/run/squid/squid.pid: (2) No such file or directory\n    exception location: File.cc(191) open",
+        ),
+    );
+    let r = e.g.files.write(&f()).await.expect("w");
+    assert!(
+        r.applied && r.reloads[0].detail.contains("not running"),
+        "{r:?}"
+    );
+    assert!(!super::squid_not_running(
+        "FATAL: failed to open /etc/x.conf: (13) Permission denied"
+    ));
     // Reconfigure failing otherwise: rolled back.
     e.runner.on(
         &[SQUID, "-k", "reconfigure"],

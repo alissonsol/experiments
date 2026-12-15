@@ -11,6 +11,7 @@ use base64::Engine;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use regex::Regex;
+use sha2::Sha256;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 use vop_domain::secret::SecretRef;
@@ -188,9 +189,27 @@ async fn console(io: DuplexStream, behaviour: Behaviour, password: String) {
 struct FakeFetch {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     gets: Mutex<Vec<String>>,
+    /// Transport failures still to report per URL (stale kept-alive
+    /// connection of the mirror).
+    transient: Mutex<BTreeMap<String, u32>>,
 }
 
 impl FakeFetch {
+    fn fail_transport(&self, url: &str, times: u32) {
+        self.transient.lock().insert(url.to_owned(), times);
+    }
+
+    fn transport_failure(&self, url: &reqwest::Url) -> bool {
+        let mut t = self.transient.lock();
+        match t.get_mut(url.as_str()) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn add(&self, url: &str, body: &[u8]) {
         self.files.lock().insert(url.to_owned(), body.to_vec());
     }
@@ -216,6 +235,11 @@ impl HttpFetch for FakeFetch {
         url: &reqwest::Url,
         _offset: u64,
     ) -> Result<FetchResponse, FetchError> {
+        if self.transport_failure(url) {
+            return Err(FetchError::Transport(
+                "error sending request (connection closed)".into(),
+            ));
+        }
         let (status, body) = match self.get(url) {
             Some(b) => (200, b),
             None => (404, Vec::new()),
@@ -233,8 +257,19 @@ struct FakeFirmware {
     installed: Mutex<Vec<String>>,
     offered: Mutex<Vec<String>>,
     resets: Mutex<u32>,
+    /// Mirrors set before the plugin installation.
+    mirrors: Mutex<Vec<String>>,
     fail_install: Mutex<bool>,
     fail_reset: Mutex<bool>,
+    fail_set: Mutex<bool>,
+    /// Installs are refused until [`Firmware::update`] ran.
+    core_outdated: Mutex<bool>,
+    updates: Mutex<u32>,
+    fail_update: Mutex<bool>,
+    /// The update leaves the core outdated.
+    update_is_noop: Mutex<bool>,
+    /// Polls answered `Unavailable` before the update reports its end.
+    unavailable_polls: Mutex<u32>,
 }
 
 #[async_trait]
@@ -253,11 +288,46 @@ impl Firmware for FakeFirmware {
             .collect())
     }
 
-    async fn install(&self, plugin: &str) -> Result<(), String> {
+    async fn install(&self, plugin: &str) -> Result<(), PluginInstallError> {
         if *self.fail_install.lock() {
-            return Err("backend failed".into());
+            return Err(PluginInstallError::Failed("backend failed".into()));
+        }
+        if *self.core_outdated.lock() {
+            return Err(PluginInstallError::CoreOutOfDate(
+                "Installation out of date. The update to opnsense-26.7.11p1 is required.".into(),
+            ));
         }
         self.installed.lock().push(plugin.to_owned());
+        Ok(())
+    }
+
+    async fn start_update(&self) -> Result<vop_opnsense::api::ActionBaseline, String> {
+        *self.updates.lock() += 1;
+        Ok(vop_opnsense::api::ActionBaseline::default())
+    }
+
+    async fn poll_update(&self, _: &vop_opnsense::api::ActionBaseline) -> UpdatePoll {
+        {
+            let mut left = self.unavailable_polls.lock();
+            if *left > 0 {
+                *left -= 1;
+                return UpdatePoll::Unavailable;
+            }
+        }
+        if *self.fail_update.lock() {
+            return UpdatePoll::Failed("pkg: update failed".into());
+        }
+        if !*self.update_is_noop.lock() {
+            *self.core_outdated.lock() = false;
+        }
+        UpdatePoll::Done
+    }
+
+    async fn set_mirror(&self, url: &str) -> Result<(), String> {
+        if *self.fail_set.lock() {
+            return Err("mirror not stored".into());
+        }
+        self.mirrors.lock().push(url.to_owned());
         Ok(())
     }
 
@@ -459,7 +529,9 @@ fn pkg_line(name: &str, deps: &[&str], body: &[u8]) -> String {
         "name": name,
         "version": "1.0",
         "path": format!("All/{name}-1.0.pkg"),
-        "sum": hex::encode(Sha256::digest(body)),
+        // The pkg 2.x catalogue form (BLAKE2b-512, live 26.7 finding).
+        "sum": vop_opnsense::pkgsum::PkgSum::blake2b_of(body),
+        "repopath": format!("All/{name}-1.0.pkg"),
         "pkgsize": body.len(),
         "deps": d,
     })
@@ -850,10 +922,26 @@ async fn preflight_failures() {
         preflight_packages(&io, &fetch, &mirror_url, root, &cfg, VERSION, &r).await,
         Err(ProvisionError::Preflight(_))
     ));
-    // A package whose content does not match the catalogue.
+    // A transport failure on a kept-alive connection is retried; one that
+    // persists for every attempt fails the preflight.
     io.yaml = yaml;
     let caps = vop_opnsense::compat::lookup(VERSION).expect("caps");
     let repo = pkgcache::repo_url(&mirror_url, caps).expect("repo");
+    let squid = repo.join("All/squid-1.0.pkg").expect("u");
+    fetch.fail_transport(squid.as_str(), FETCH_ATTEMPTS - 1);
+    let s = preflight_packages(&io, &fetch, &mirror_url, root, &cfg, VERSION, &r)
+        .await
+        .expect("retried");
+    assert_eq!(s.packages.len(), 4);
+    let _ = std::fs::remove_file(
+        pkgcache::repo_dir(&root.join(PKGCACHE_DIR), caps).join("All/squid-1.0.pkg"),
+    );
+    fetch.fail_transport(squid.as_str(), FETCH_ATTEMPTS);
+    assert!(matches!(
+        preflight_packages(&io, &fetch, &mirror_url, root, &cfg, VERSION, &r).await,
+        Err(ProvisionError::Preflight(m)) if m.contains("error sending request")
+    ));
+    // A package whose content does not match the catalogue.
     fetch.add(
         repo.join("All/squid-1.0.pkg").expect("u").as_str(),
         b"tampered",
@@ -948,6 +1036,25 @@ async fn a_retry_after_a_plugin_failure_resumes_without_the_console() {
     assert_eq!(io.secret_value(secret_ids::API_SECRET), Some(api));
     assert_eq!(*io.firmware.resets.lock(), 2);
     assert!(log.lock().iter().any(|l| l.contains("resuming")));
+    // Both runs pointed the guest at the host repository before
+    // installing: the first attempt restored the official mirror (live
+    // 26.7 finding: a resumed guest otherwise sees no plugins).
+    let mirrors = io.firmware.mirrors.lock().clone();
+    assert_eq!(mirrors.len(), 2, "{mirrors:?}");
+    assert!(
+        mirrors
+            .iter()
+            .all(|m| m.ends_with(":47480/pkgcache") || m.contains("/pkgcache")),
+        "{mirrors:?}"
+    );
+
+    // A mirror that cannot be set fails the plugins step (the official
+    // mirror is still restored afterwards).
+    *io.firmware.fail_set.lock() = true;
+    let r = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await;
+    assert!(matches!(r, Err(ProvisionError::Plugins(e)) if e.contains("host package repository")));
+    assert_eq!(*io.firmware.resets.lock(), 3);
+    *io.firmware.fail_set.lock() = false;
 
     // A failed mirror reset on the success path is reported.
     *io.firmware.fail_reset.lock() = true;
@@ -958,6 +1065,75 @@ async fn a_retry_after_a_plugin_failure_resumes_without_the_console() {
     io.firmware.installed.lock().clear();
     let r = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await;
     assert!(matches!(r, Err(ProvisionError::Plugins(e)) if e.contains("os-")));
+}
+
+/// Live 26.7 finding: OPNsense refuses plugins on a core older than the
+/// repository's; provisioning updates the packages once, then installs.
+#[tokio::test]
+async fn an_outdated_core_is_updated_once_before_the_plugins() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let guest = FakeGuest::start().await.expect("guest");
+    let io = FakeIo::new(dir.path(), &guest);
+    let req = request(dir.path(), crate::testkit::valid_config());
+    let (report, log) = recorder();
+
+    *io.firmware.core_outdated.lock() = true;
+    io.attach(Behaviour::Normal);
+    let facts = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report)
+        .await
+        .expect("bootstrap");
+    assert_eq!(facts.plugins.len(), 3);
+    assert_eq!(*io.firmware.updates.lock(), 1);
+    // The web GUI was restarted through guestd after the update.
+    let applies = guest.applies();
+    assert_eq!(applies.len(), 1, "{applies:?}");
+    assert!(applies[0].sections.is_empty());
+    assert_eq!(
+        (
+            applies[0].reloads[0].service.as_str(),
+            applies[0].reloads[0].action.as_str()
+        ),
+        ("webgui", "restart")
+    );
+    assert!(
+        log.lock()
+            .iter()
+            .any(|l| l.contains("updating the OPNsense packages") && l.contains("26.7.11p1"))
+    );
+
+    // An update that leaves the core outdated: no second update, an error.
+    io.firmware.installed.lock().clear();
+    *io.firmware.core_outdated.lock() = true;
+    *io.firmware.update_is_noop.lock() = true;
+    let r = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await;
+    assert!(
+        matches!(&r, Err(ProvisionError::Plugins(e)) if e.contains("os-squid") && e.contains("older")),
+        "{r:?}"
+    );
+    assert_eq!(*io.firmware.updates.lock(), 2);
+
+    // A failed update fails the plugins step.
+    *io.firmware.fail_update.lock() = true;
+    let r = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await;
+    assert!(
+        matches!(&r, Err(ProvisionError::Plugins(e))
+            if e.contains("core update") && e.contains("pkg: update failed")),
+        "{r:?}"
+    );
+
+    // Live 26.7: the API stops answering during the update; after
+    // GUI_LOST_POLLS polls the web GUI is restarted through guestd.
+    *io.firmware.fail_update.lock() = false;
+    *io.firmware.update_is_noop.lock() = false;
+    *io.firmware.core_outdated.lock() = true;
+    io.firmware.installed.lock().clear();
+    *io.firmware.unavailable_polls.lock() = GUI_LOST_POLLS + 1;
+    let before = guest.applies().len();
+    bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report)
+        .await
+        .expect("bootstrap after a lost GUI");
+    // One restart while the GUI was lost, one after the update.
+    assert_eq!(guest.applies().len() - before, 2);
 }
 
 #[tokio::test]

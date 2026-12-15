@@ -6,46 +6,18 @@
 import { actionButton } from '../../components/action';
 import { confirmDialog } from '../../components/dialog';
 import { compareTable, diffTable, threeWayDiff } from '../../components/diff';
+import { planStepsTable } from '../../components/plan';
 import { fieldInput, formatFieldValue, getPath, mapIssues, type FieldDef } from '../../components/form';
 import { val } from '../../components/value';
 import { h, type Child } from '../../dom';
-import { fmtDuration, fmtTs, humanize } from '../../format';
+import { fmtTs, humanize } from '../../format';
 import type { Plan } from '../../generated/index';
 import { panel, reactive, toolbar, type ViewContext } from '../../view';
 import { APPLY_PHRASE } from './session';
 
 /** Plan steps with impact (CFG-001: impact before apply). */
 export function planView(plan: Plan): HTMLElement {
-  return h(
-    'div',
-    { class: 'plan' },
-    h(
-      'table',
-      { class: 'data' },
-      h(
-        'thead',
-        null,
-        h('tr', null, ['Step', 'Description', 'Impact', 'Expected interruption', 'Privileged'].map((c) => h('th', { scope: 'col' }, c))),
-      ),
-      h(
-        'tbody',
-        null,
-        plan.steps.map((s) =>
-          h(
-            'tr',
-            { class: `impact-${s.impact}` },
-            h('td', null, s.name),
-            h('td', null, s.description),
-            h('td', null, h('span', { class: `badge badge-impact-${s.impact}` }, humanize(s.impact))),
-            h('td', null, val(s.expected_interruption_ms === null ? null : fmtDuration(s.expected_interruption_ms), 'none stated')),
-            h('td', null, s.privileged ? 'yes' : 'no'),
-          ),
-        ),
-      ),
-    ),
-    h('h3', null, 'Changes'),
-    diffTable(plan.diff),
-  );
+  return h('div', { class: 'plan' }, planStepsTable(plan.steps), h('h3', null, 'Changes'), diffTable(plan.diff));
 }
 
 /** Confirmation of a plan: typed for disruptive plans. */

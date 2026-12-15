@@ -23,7 +23,9 @@
 //! Typed confirmation (design 7.3 step 3): a disruptive approval is
 //! confirmed either with its impact text, exactly as
 //! `vop_domain::approval::Approval::decide` checks, or with the fixed phrase
-//! [`confirm::APPROVE`] that both GUIs send (`ui/shared/src/confirmations.ts`).
+//! [`confirm::APPROVE`] that both GUIs send (`CONFIRMATION_PHRASES.approve`
+//! in `ui/shared/src/generated/constants.ts`, generated from
+//! `vop_contracts::confirm`).
 //! The phrase stands for the impact text that the GUI shows next to it.
 
 use crate::attention::AttentionService;

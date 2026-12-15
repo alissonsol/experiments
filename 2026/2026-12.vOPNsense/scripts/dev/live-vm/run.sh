@@ -14,6 +14,16 @@
 #      (fg-checks.txt) on the console;
 #   5. tears everything down (also on failure) and verifies no vop-qa-*
 #      domain, network or pool is left.
+# With VOP_QA_MODE=activate (the default) steps 3-4 are the controller-driven
+# activation instead (docs/qualification.md "Live controller activation"):
+#   3a. vop-live-vm activate: the vopnsensed library provisions the guest
+#       (offline plugin package cache from pkg.opnsense.org, served by the
+#       controller's package repository server on vop-qa-mgmt; console
+#       bootstrap; plugins; inspection CA) and applies the full desired
+#       configuration through the controller's ApplyPipeline;
+#   4a. vop-live-vm verify: squid -k parse, c-icap/clamd/vop-icapd/Suricata,
+#       EICAR blocked and a clean file passed through the proxy, pf tables,
+#       guestd health (activation-checks.txt), then the FG console checks.
 #
 # Safety (operator rules): libvirt qemu:///system as the current user (group
 # libvirt), never sudo; only isolated networks without <forward> and without a
@@ -24,11 +34,14 @@
 # Usage: run.sh [--keep]   --keep leaves the VM and networks in place, also on
 #                          failure, for manual inspection (run teardown.sh afterwards).
 # Environment: VOP_QA_IMAGE (default ~/.cache/vopnsense-dev/OPNsense-26.7-nano-amd64.img),
-#              VOP_FREEBSD_SYSROOT (default ~/.cache/vopnsense-dev/freebsd15-sysroot),
+#              VOP_FREEBSD_SYSROOT (default: build.sh's verified extraction of the pinned
+#              release, ~/.cache/vopnsense/freebsd-<FREEBSD_RELEASE>-amd64/sysroot),
 #              VOP_QA_CONSOLE_PORT (default 47555), VOP_QA_TIMEOUT (seconds, default 900),
 #              VOP_QA_RULES (initial firewall rules: product = the controller's
 #              provision::initial_document, the default; base or empty are
 #              diagnostic overrides only),
+#              VOP_QA_MODE (activate = controller-driven activation, the default;
+#              guest = the guest-only pre-validation),
 #              CARGO_TARGET_DIR (default ~/.cache/vopnsense-dev/targets/vmprep).
 set -euo pipefail
 
@@ -36,18 +49,20 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd -- "$here/../../.." && pwd)"
 # shellcheck source=SCRIPTDIR/common.sh
 . "$here/common.sh"
+# shellcheck source=SCRIPTDIR/../../../bazel/toolchains/freebsd-guest-lib.sh
+. "$root/bazel/toolchains/freebsd-guest-lib.sh"
 
 keep=0
 [[ "${1:-}" == "--keep" ]] && keep=1
 
 dev_cache="${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense-dev"
 image="${VOP_QA_IMAGE:-$dev_cache/OPNsense-26.7-nano-amd64.img}"
-export VOP_FREEBSD_SYSROOT="${VOP_FREEBSD_SYSROOT:-$dev_cache/freebsd15-sysroot}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$dev_cache/targets/vmprep}"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 console_port="${VOP_QA_CONSOLE_PORT:-47555}"
 timeout_s="${VOP_QA_TIMEOUT:-900}"
 rules="${VOP_QA_RULES:-product}"
+mode="${VOP_QA_MODE:-activate}"
 work="$QA_STATE_DIR/work"
 evidence="$QA_STATE_DIR/evidence"
 freebsd_target="x86_64-unknown-freebsd"
@@ -64,6 +79,8 @@ cleanup() {
 }
 
 bzl_value() { sed -n "s/^$1 = \"\(.*\)\"$/\1/p" "$root/bazel/dependencies/versions.bzl" | sed -n 1p; }
+# The sysroot must be the pinned guest release (FG-08), as build.sh extracts it.
+export VOP_FREEBSD_SYSROOT="${VOP_FREEBSD_SYSROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense/freebsd-$(bzl_value FREEBSD_RELEASE)-amd64/sysroot}"
 
 preflight() {
   if ! command -v virsh >/dev/null || ! command -v qemu-img >/dev/null; then qa_log "virsh and qemu-img are required"; exit 69; fi
@@ -76,17 +93,28 @@ preflight() {
     qa_log "console port $console_port is in use"; exit 69
   fi
   install -d -m 0700 "$QA_STATE_DIR" "$work"
+  # Evidence of an earlier run must not be mistaken for this one.
+  rm -rf -- "$evidence"
   install -d -m 0755 "$evidence"
 }
 
 build_guest() {
-  local version major release bindir pkg=()
+  local version major release expected bindir pkg=()
+  major="$(bzl_value FREEBSD_MAJOR)"
+  release="$(bzl_value FREEBSD_RELEASE)"
+  expected="$(vop_fbsd_expected_osreldate "$release")"
+  # Cargo does not track VOP_FREEBSD_SYSROOT: drop FreeBSD outputs that were
+  # linked against another sysroot (e.g. before a re-pin), as build.sh does.
+  vop_fbsd_target_sync "$CARGO_TARGET_DIR" \
+    "$(vop_fbsd_sysroot_identity "$release" "$(bzl_value FREEBSD_BASE_TXZ_SHA256)" "$VOP_FREEBSD_SYSROOT")"
   qa_log "cross-building vop-guestd and vop-icapd for $freebsd_target"
   (cd "$root" && cargo build --locked --release --target "$freebsd_target" -p vop-guestd -p vop-icapd) >"$evidence/guest-build.log" 2>&1
   version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' "$root/Cargo.toml" | sed -n 1p)"
-  major="$(bzl_value FREEBSD_MAJOR)"
-  release="$(bzl_value FREEBSD_RELEASE)"
   bindir="$CARGO_TARGET_DIR/$freebsd_target/release"
+  if ! vop_fbsd_check_binaries "$expected" "$bindir/vop-guestd" "$bindir/vop-icapd" 2>>"$evidence/guest-build.log"; then
+    qa_log "guest binaries are not linked against FreeBSD $release (ABI note != $expected); see $evidence/guest-build.log"
+    exit 70
+  fi
   bundle="$work/vop-guest-${version}-freebsd${major}-amd64.tar.zst"
   mapfile -d '' pkg < <(find "$root/packaging/opnsense" -type f ! -name README.md ! -name BUILD.bazel -print0 | LC_ALL=C sort -z)
   bash "$root/bazel/rules/guest_bundle.sh" "$bundle" "$version" "$release" "$major" -- \
@@ -109,6 +137,10 @@ create_pool_and_disk() {
   qa_log "creating pool $QA_POOL and volume $QA_VOLUME from $(basename -- "$image")"
   sha256sum -- "$image" | cut -d' ' -f1 > "$evidence/image.sha256"
   qemu-img convert -f raw -O qcow2 "$image" "$qcow"
+  # The nano image is a 3 GB disk; the plugins, the core update and the
+  # Squid cache filled it on the live run (squid -z failed silently). Grow
+  # the virtual size to the approved system disk (sparse qcow2).
+  qemu-img resize -q "$qcow" "${VOP_QA_SYSTEM_DISK:-40G}"
   size="$(stat -c %s -- "$qcow")"
   "${VIRSH[@]}" pool-define-as "$QA_POOL" dir --target "$QA_POOL_DIR" >/dev/null
   "${VIRSH[@]}" pool-build "$QA_POOL" >/dev/null
@@ -153,6 +185,28 @@ provision_and_check() {
   if [[ $check_rc -ne 0 ]]; then qa_log "guestd endpoint checks failed (see $evidence/check.log)"; exit "$check_rc"; fi
 }
 
+activate_and_verify() {
+  local act_rc=0 ver_rc=0
+  qa_log "controller-driven activation: package cache, console bootstrap, plugins, apply pipeline (this takes a while)"
+  "$driver" activate --state "$QA_STATE_DIR" --console "127.0.0.1:$console_port" \
+    --bundle "$bundle" --image "$image" --timeout "$timeout_s" 2>&1 | tee "$evidence/activate.log" || act_rc=$?
+  if [[ -f "$QA_STATE_DIR/secrets/root-password" ]]; then
+    qa_log "activation checks (EICAR origin on the management address)"
+    "$driver" verify --state "$QA_STATE_DIR" --console "127.0.0.1:$console_port" \
+      --commands "$here/activation-checks.txt" 2>&1 | tee "$evidence/verify.log" || ver_rc=$?
+    # Informational only: the FG console checks never fail the run.
+    qa_log "console FG checks"
+    "$driver" console --state "$QA_STATE_DIR" --console "127.0.0.1:$console_port" \
+      --commands "$here/fg-checks.txt" 2>&1 | tee "$evidence/console.log" || true
+  fi
+  if [[ $act_rc -ne 0 ]]; then qa_log "activation failed (see $evidence/activate.log)"; exit "$act_rc"; fi
+  if [[ $ver_rc -ne 0 ]]; then qa_log "activation checks failed (see $evidence/activation-checks.txt)"; exit "$ver_rc"; fi
+}
+
+case "$mode" in
+  activate | guest) ;;
+  *) qa_log "VOP_QA_MODE must be activate or guest, got '$mode'"; exit 64 ;;
+esac
 bundle=""
 driver=""
 preflight
@@ -161,5 +215,9 @@ build_guest
 build_driver
 create_pool_and_disk
 define_networks_and_domain
-provision_and_check
+if [[ "$mode" == activate ]]; then
+  activate_and_verify
+else
+  provision_and_check
+fi
 qa_log "done; evidence in $evidence"

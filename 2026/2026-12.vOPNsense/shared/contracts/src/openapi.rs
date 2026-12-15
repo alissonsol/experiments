@@ -156,12 +156,15 @@ fn contract_schemas() -> Schemas {
         AvLimitsReport,
         UpdateItem,
         UpdatesReport,
+        UpdatesView,
+        ApplyUpdatesQuery,
         ApplyUpdates,
         VersionsReport,
         AdvisoryList,
         BackupInfo,
         BackupList,
         CreateBackup,
+        RestoreBackupQuery,
         RestoreBackup,
         ExportFormat,
         ExportDataset,
@@ -174,6 +177,7 @@ fn contract_schemas() -> Schemas {
         errors::ApiErrorCode,
         errors::DiffEntry,
         errors::ConflictBody,
+        errors::ConfirmationRequired,
         errors::ErrorBody,
     );
     for name in DOMAIN_PAYLOADS {
@@ -218,6 +222,18 @@ fn json_content(schema: &str) -> utoipa::openapi::Content {
         .build()
 }
 
+/// The optional, exploded form-style query parameter described by schema
+/// `name`.
+fn query_parameter(name: &str) -> ParameterBuilder {
+    ParameterBuilder::new()
+        .name("query")
+        .parameter_in(ParameterIn::Query)
+        .required(Required::False)
+        .style(Some(ParameterStyle::Form))
+        .explode(Some(true))
+        .schema(Some(Ref::from_schema_name(name)))
+}
+
 fn operation(e: &Endpoint) -> utoipa::openapi::path::Operation {
     let tag = e
         .path
@@ -249,15 +265,17 @@ fn operation(e: &Endpoint) -> utoipa::openapi::path::Operation {
             ));
         }
         Payload::Query(name) => {
-            op = op.parameter(
-                ParameterBuilder::new()
-                    .name("query")
-                    .parameter_in(ParameterIn::Query)
-                    .required(Required::False)
-                    .style(Some(ParameterStyle::Form))
-                    .explode(Some(true))
-                    .schema(Some(Ref::from_schema_name(name))),
-            );
+            op = op.parameter(query_parameter(name));
+        }
+        Payload::JsonWithQuery(body, query) => {
+            op = op
+                .request_body(Some(
+                    RequestBodyBuilder::new()
+                        .required(Some(Required::True))
+                        .content("application/json", json_content(body))
+                        .build(),
+                ))
+                .parameter(query_parameter(query));
         }
         Payload::None | Payload::Binary(_) | Payload::EventStream => {}
     }
@@ -274,7 +292,7 @@ fn operation(e: &Endpoint) -> utoipa::openapi::path::Operation {
                 .description("Done")
                 .content("application/json", json_content("Ack")),
         ),
-        (Payload::Json(name), _) | (Payload::Query(name), _) => (
+        (Payload::Json(name) | Payload::Query(name) | Payload::JsonWithQuery(name, _), _) => (
             "200",
             ResponseBuilder::new()
                 .description("OK")
@@ -409,8 +427,15 @@ mod tests {
             assert!(op["responses"][ok].is_object(), "{m} {} lacks {ok}", e.path);
             assert!(op["responses"]["default"].is_object());
             for p in [e.request, e.response] {
-                if let Payload::Json(n) | Payload::Query(n) = p {
-                    assert!(schemas.contains_key(n), "{n} is not a component");
+                match p {
+                    Payload::Json(n) | Payload::Query(n) => {
+                        assert!(schemas.contains_key(n), "{n} is not a component");
+                    }
+                    Payload::JsonWithQuery(b, q) => {
+                        assert!(schemas.contains_key(b), "{b} is not a component");
+                        assert!(schemas.contains_key(q), "{q} is not a component");
+                    }
+                    Payload::None | Payload::Binary(_) | Payload::EventStream => {}
                 }
             }
             let path_params = e.path.matches('{').count();
@@ -441,6 +466,26 @@ mod tests {
         assert_eq!(
             q["schema"]["$ref"],
             "#/components/schemas/CacheInventoryQuery"
+        );
+        let restore = &doc["paths"]["/api/v1/backups/{id}/restore"]["post"];
+        assert_eq!(
+            restore["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/RestoreBackup"
+        );
+        let q = restore["parameters"]
+            .as_array()
+            .expect("parameters")
+            .iter()
+            .find(|p| p["in"] == "query")
+            .expect("query parameter");
+        assert_eq!(
+            q["schema"]["$ref"],
+            "#/components/schemas/RestoreBackupQuery"
+        );
+        assert_eq!(
+            doc["paths"]["/api/v1/updates"]["get"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/UpdatesView"
         );
         let accepted =
             &doc["paths"]["/api/v1/config/drafts/{id}/apply"]["post"]["responses"]["202"];

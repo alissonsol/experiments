@@ -40,7 +40,10 @@ pidfile="/var/run/${name}.daemon.pid"
 vop_payload_suricata_child_pidfile="/var/run/${name}.pid"
 procname="/usr/sbin/daemon"
 command="/usr/sbin/daemon"
-command_args="-r -R 5 -S -T vop-payload-suricata -P ${pidfile} -p ${vop_payload_suricata_child_pidfile} ${suricata_bin} -c ${vop_payload_suricata_config} -i ${vop_payload_suricata_iface} --set vars.address-groups.EXTERNAL_NET=any"
+# -f: daemon(8) must not keep the caller's stdout/stderr open. vop-guestd
+# starts these services and reads the output of service(8) to EOF; an
+# inherited pipe held that call until its timeout (live OPNsense 26.7).
+command_args="-f -r -R 5 -S -T vop-payload-suricata -P ${pidfile} -p ${vop_payload_suricata_child_pidfile} ${suricata_bin} -c ${vop_payload_suricata_config} -i ${vop_payload_suricata_iface} --set vars.address-groups.EXTERNAL_NET=any"
 required_files="${vop_payload_suricata_config}"
 start_precmd="vop_payload_suricata_precmd"
 stop_postcmd="vop_payload_suricata_postcmd"

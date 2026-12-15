@@ -156,7 +156,7 @@ async fn ids_inventory_review_never_auto_drops() {
         assert!(rule.contains("<action>alert</action>"), "{rule}");
         assert!(!ids.xml.contains("<action>drop</action>"), "{}", ids.xml);
         assert!(
-            ids.xml.contains("<ips>1</ips>"),
+            ids.xml.contains("<mode>netmap</mode>"),
             "IPS mode with an inventory: {}",
             ids.xml
         );

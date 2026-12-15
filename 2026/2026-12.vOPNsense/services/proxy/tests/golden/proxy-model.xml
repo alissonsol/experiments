@@ -5,7 +5,7 @@
     <logging>
       <enable>
         <accessLog>1</accessLog>
-        <storeLog>0</storeLog>
+        <storeLog>1</storeLog>
       </enable>
     </logging>
     <useViaHeader>1</useViaHeader>

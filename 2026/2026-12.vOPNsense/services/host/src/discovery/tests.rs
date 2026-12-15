@@ -157,7 +157,19 @@ async fn prerequisites_on_fresh_server() {
     let PrivOp::InstallPackages { names } = &plan else {
         panic!()
     };
+    // ovmf is missing too but optional with the default BIOS boot.
+    assert_eq!(names.len(), 5);
+    assert!(!names.contains(&"ovmf".to_owned()));
+    let uefi = d
+        .prerequisites(&crate::packages::required_packages_for(
+            crate::packages::GuestFirmware::Uefi,
+        ))
+        .await;
+    let Some(PrivOp::InstallPackages { names }) = uefi.install_plan(PlanOptions::default()) else {
+        panic!()
+    };
     assert_eq!(names.len(), 6);
+    assert!(names.contains(&"ovmf".to_owned()));
     // masked networkd from the fixture is blocking
     assert!(
         r.conditions

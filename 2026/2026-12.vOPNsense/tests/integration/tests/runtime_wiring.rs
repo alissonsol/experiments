@@ -106,9 +106,11 @@ async fn activation_distributes_the_ca_and_syncs_ids_rules() {
             .as_ref()
             .is_some_and(|k| k.key_pem.contains("PRIVATE KEY"))
     );
+    // os-squid on 26.7 renders its templates first, then acts on the
+    // service (live finding; vop_opnsense::compat::proxy_apply).
     assert_eq!(
         ups[0].reloads[0].command_line(),
-        "configctl proxy reconfigure"
+        "configctl template reload OPNsense/Proxy"
     );
     let reqs = h.guest.requests();
     let push = reqs

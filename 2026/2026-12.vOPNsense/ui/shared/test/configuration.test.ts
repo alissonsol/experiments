@@ -434,15 +434,29 @@ describe('configuration pages', () => {
 
   it('backups: restore keeping the CA, and restore with a CA identity change', async () => {
     m = await mountView('configuration', 'backups');
-    await click(m.el, 'Restore');
-    expect(openDialog()?.textContent).toContain('refused unless "Keep the active inspection CA" is checked');
-    await answerDialog({ keep_ca: true, confirmation: PHRASES.restore });
+    const rows = [...m.el.querySelectorAll('table[aria-label="Backups"] tbody tr')];
+    expect(rows).toHaveLength(3);
+    // Only the backup whose CA (with key) differs from the active one offers the CA change.
+    expect(rows.map((r) => r.textContent?.includes('Restore with its CA'))).toEqual([true, false, false]);
+    expect(rows[0]?.textContent).toContain('before upgrade');
+    expect(rows[0]?.textContent).toContain('with key');
+    expect(rows[0]?.querySelector('.badge-ca-change')?.textContent).toBe('differs from active');
+    expect(rows[0]?.querySelector('code')?.getAttribute('title')).toBe('ab'.repeat(32));
+    expect(rows[1]?.textContent).toContain('certificate only');
+    expect(rows[1]?.querySelector('.badge-ca-change')).toBeNull();
+    expect(rows[2]?.textContent).toContain('none');
+    await click(rows[0] as HTMLElement, 'Restore');
+    expect(openDialog()?.textContent).toContain('This restore keeps the active CA');
+    await answerDialog({ confirmation: PHRASES.restore });
     const keep = m.transport.callsTo('POST', '/backups/b1/restore')[0];
     expect(keep?.path).toBe('/backups/b1/restore?keep_ca=true');
     expect(keep?.body).toEqual({ passphrase: null, confirmation: 'RESTORE' });
+    await click(rows[1] as HTMLElement, 'Restore');
+    expect(openDialog()?.textContent).not.toContain('keeps the active CA');
+    await answerDialog({ confirmation: PHRASES.restore });
+    expect(m.transport.callsTo('POST', '/backups/b2/restore')[0]?.path).toBe('/backups/b2/restore');
     await click(m.el, 'Restore with its CA');
     expect(openDialog()?.textContent).toContain('must trust the restored CA again');
-    expect(openDialog()?.textContent).toContain('a backup with the same CA is refused here');
     // The plain RESTORE phrase does not unlock the CA identity change.
     await answerDialog({ passphrase: 'pw', confirmation: PHRASES.restore });
     expect(openDialog()).not.toBeNull();
@@ -453,6 +467,22 @@ describe('configuration pages', () => {
     await click(m.el, 'Restore with its CA');
     await answerDialog({}, false);
     expect(m.transport.callsTo('POST', '/backups/b1/restore')).toHaveLength(2);
+  });
+
+  it('backups: a CA restore the controller would refuse is not offered', async () => {
+    const reason = 'restoring a CA identity is not supported on this installation yet';
+    m = await mountView('configuration', 'backups', {
+      'GET /backups': {
+        backups: [{ id: 'b1', created_at: NOW - 1000, size: 1000, revision: null, encrypted: true, reason: 'manual', note: null, path: '/b1.vopbak', ca_fingerprint: 'ab'.repeat(32), includes_ca_key: true, ca_change: true, ca_restore_blocked: reason }],
+      },
+    });
+    expect(text(m.el)).not.toContain('Restore with its CA');
+    const blocked = m.el.querySelector('.ca-restore-blocked');
+    expect(blocked?.textContent).toBe('CA restore unavailable');
+    expect(blocked?.getAttribute('title')).toBe(reason);
+    await click(m.el, 'Restore');
+    expect(openDialog()?.textContent).toContain(`adopting the CA of the backup is unavailable: ${reason}`);
+    await answerDialog({}, false);
   });
 
   it('backups: the protected export is downloaded once by its operation id', async () => {

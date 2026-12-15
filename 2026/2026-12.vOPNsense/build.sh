@@ -40,6 +40,10 @@ readonly INSTALL_TOML
 readonly FREEBSD_TARGET="x86_64-unknown-freebsd"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense"
 readonly CACHE_DIR
+# FreeBSD guest build helpers (sysroot stamp of the Cargo target directory,
+# ABI note check).
+# shellcheck source=SCRIPTDIR/bazel/toolchains/freebsd-guest-lib.sh
+. "$ROOT/bazel/toolchains/freebsd-guest-lib.sh"
 
 # User-scope toolchains installed by the prerequisite script.
 export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
@@ -807,15 +811,29 @@ step_guest_build() {
     fail_build "$name" "no FreeBSD sysroot"
     return 0
   fi
-  local log="$LOG_DIR/cargo-build-freebsd.log"
-  if run_logged "$log" cargo build --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --release \
+  local log="$LOG_DIR/cargo-build-freebsd.log" release expected identity bindir
+  release="$(bzl_value FREEBSD_RELEASE)"
+  if ! expected="$(vop_fbsd_expected_osreldate "$release")"; then
+    fail_build "$name" "unsupported FREEBSD_RELEASE ${release}"
+    return 0
+  fi
+  # Cargo does not track VOP_FREEBSD_SYSROOT: FreeBSD outputs built against
+  # another sysroot (e.g. before a re-pin) are removed first.
+  identity="$(vop_fbsd_sysroot_identity "$release" "$(bzl_value FREEBSD_BASE_TXZ_SHA256)" "$VOP_FREEBSD_SYSROOT")"
+  vop_fbsd_target_sync "$(cargo_target_dir)" "$identity"
+  if ! run_logged "$log" cargo build --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --release \
       --target "$FREEBSD_TARGET" -p vop-guestd -p vop-icapd; then
-    GUEST_BUILT=1
-    record "$name" "PASS"
-  else
     note_lock "$log"
     fail_build "$name"
+    return 0
   fi
+  bindir="$(cargo_target_dir)/$FREEBSD_TARGET/release"
+  if ! vop_fbsd_check_binaries "$expected" "$bindir/vop-guestd" "$bindir/vop-icapd" 2>>"$log"; then
+    fail_build "$name" "FreeBSD ABI note is not ${expected} (${release}); see $log"
+    return 0
+  fi
+  GUEST_BUILT=1
+  record "$name" "PASS (${release}, ABI note ${expected})"
 }
 
 NATIVE_BUILT=0

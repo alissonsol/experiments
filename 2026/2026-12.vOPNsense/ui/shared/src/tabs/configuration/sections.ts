@@ -13,6 +13,7 @@ import { fmtBool, fmtBytes, fmtCount, fmtDuration, fmtMbps, fmtTs, humanize } fr
 import type {
   AvLimits,
   AvLimitsProvenance,
+  BackupInfo,
   LimitProvenance,
   ConfigFormat,
   FailOpenDisclosure,
@@ -393,7 +394,7 @@ function updatesExtras(ctx: ViewContext): HTMLElement {
             const items = report?.items.filter((i) => selected.has(i.id)) ?? [];
             if (items.length === 0) throw new Error('select at least one update');
             const disruptive = items.some((i) => i.disruptive);
-            const virt = new Set(report?.virtualization ?? []);
+            const virt = new Set(report?.virtualization);
             const firmware = items.some((i) => isGuestFirmware(i.id));
             const r = await formDialog({
               title: 'Apply updates',
@@ -413,7 +414,7 @@ function updatesExtras(ctx: ViewContext): HTMLElement {
             if (!r) return null;
             return ctx.api.applyUpdates(
               { items: items.map((i) => i.id), confirmation: disruptive ? PHRASES.update : null },
-              { snapshotOnly: r['snapshot_only'] === 'true' },
+              { snapshot_only: r['snapshot_only'] === 'true' },
             );
           },
         }),
@@ -436,7 +437,7 @@ function updatesExtras(ctx: ViewContext): HTMLElement {
             i.entry.qualified ? 'yes' : 'no',
             i.disruptive ? badge('disruptive', 'disruptive') : 'no',
             val(i.expected_interruption_secs === null ? null : fmtDuration(i.expected_interruption_secs * 1000)),
-            (r.virtualization ?? []).includes(i.id) ? badge('after VM restart', 'virtualization') : 'no',
+            r.virtualization.includes(i.id) ? badge('after VM restart', 'virtualization') : 'no',
             i.requires_approval ? 'required' : 'not required',
           ]),
           'Updates',
@@ -457,37 +458,60 @@ function updatesExtras(ctx: ViewContext): HTMLElement {
   );
 }
 
+/**
+ * The inspection CA a backup holds: its shortened SHA-256 fingerprint (full
+ * value as tooltip), whether its key is included, and a badge when restoring
+ * it would change the CA identity (`ca_change`).
+ */
+export function backupCa(b: BackupInfo): HTMLElement {
+  if (b.ca_fingerprint === null) return h('span', null, 'none');
+  return h(
+    'span',
+    null,
+    h('code', { title: b.ca_fingerprint }, `${b.ca_fingerprint.slice(0, 16)}…`),
+    b.includes_ca_key ? ' with key' : ' certificate only',
+    b.ca_change ? [' ', badge('differs from active', 'ca-change')] : null,
+  );
+}
+
 function backupsExtras(ctx: ViewContext): HTMLElement {
   const list = resource(ctx.scope, ctx.store, () => ctx.api.backups(), { topics: ['operations'] });
   const lastExport = signal<string | null>(null);
   const passField = { name: 'passphrase', label: 'Passphrase (encrypted backups)', type: 'password' } as const;
-  const restore = (id: string): HTMLButtonElement =>
+  /**
+   * Restore keeping the active inspection CA. A backup whose CA (with its
+   * key) differs from the active one (`ca_change`) is restored with
+   * `keep_ca`, so enrolled clients keep working; adopting its CA is the
+   * separate "Restore with its CA" action.
+   */
+  const restore = (b: BackupInfo): HTMLButtonElement =>
     actionButton({
       label: 'Restore',
       kind: 'danger',
       notify: ctx.notify,
       run: async () => {
         const r = await formDialog({
-          title: `Restore backup ${id}`,
+          title: `Restore backup ${b.id}`,
           message: h(
             'div',
             null,
             h('p', null, 'The current configuration and state are replaced by the backup.'),
-            h(
-              'p',
-              { class: 'hint' },
-              'If the backup holds a different inspection CA than the active one, this restore is refused unless "Keep the active inspection CA" is checked; to adopt the CA of the backup instead, use "Restore with its CA".',
-            ),
+            b.ca_change
+              ? h(
+                  'p',
+                  { class: 'hint' },
+                  b.ca_restore_blocked === null
+                    ? 'This backup holds a different inspection CA than the active one. This restore keeps the active CA, so enrolled clients keep working; to adopt the CA of the backup instead, use "Restore with its CA".'
+                    : `This backup holds a different inspection CA than the active one. This restore keeps the active CA, so enrolled clients keep working; adopting the CA of the backup is unavailable: ${b.ca_restore_blocked}.`,
+                )
+              : null,
           ),
-          fields: [
-            passField,
-            { name: 'keep_ca', label: 'Keep the active inspection CA (enrolled clients keep working even if the backup holds another CA)', type: 'checkbox' },
-          ],
+          fields: [passField],
           phrase: PHRASES.restore,
           danger: true,
         });
         if (!r) return null;
-        return ctx.api.restoreBackup(id, { passphrase: r['passphrase'] || null, confirmation: PHRASES.restore }, { keepCa: r['keep_ca'] === 'true' });
+        return ctx.api.restoreBackup(b.id, { passphrase: r['passphrase'] || null, confirmation: PHRASES.restore }, { keep_ca: b.ca_change });
       },
     });
   const restoreCa = (id: string): HTMLButtonElement =>
@@ -504,7 +528,6 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
             null,
             h('p', null, 'The current configuration and state are replaced by the backup, and the inspection CA of the backup replaces the active one.'),
             h('p', { class: 'warning' }, 'Every enrolled client must trust the restored CA again; until then their HTTPS inspection fails. The controller asks for a separate approval.'),
-            h('p', { class: 'hint' }, 'Only for a backup whose CA differs from the active one: a backup with the same CA is refused here; use "Restore" for it.'),
           ),
           fields: [passField],
           phrase: PHRASES.restoreCaChange,
@@ -514,6 +537,17 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
         return ctx.api.restoreBackup(id, { passphrase: r['passphrase'] || null, confirmation: PHRASES.restoreCaChange });
       },
     });
+  /**
+   * "Restore with its CA" only for a backup whose CA differs from the active
+   * one (`ca_change`) and only when the controller would accept it; when it
+   * would refuse (compromised CA, CA install unsupported) the reason is shown
+   * instead of an action that always fails.
+   */
+  const caRestoreAction = (b: BackupInfo): HTMLElement | null => {
+    if (!b.ca_change) return null;
+    if (b.ca_restore_blocked !== null) return h('span', { class: 'hint ca-restore-blocked', title: b.ca_restore_blocked }, 'CA restore unavailable');
+    return restoreCa(b.id);
+  };
   return h(
     'div',
     null,
@@ -536,8 +570,18 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
       }),
       loaded(ctx, list, (b) =>
         grid(
-          ['Backup', 'Created', 'Size', 'Revision', 'Encrypted', 'Reason', ''],
-          b.backups.map((x) => [x.id, val(fmtTs(x.created_at)), val(fmtBytes(x.size)), val(x.revision === null ? null : String(x.revision)), x.encrypted ? 'yes' : 'no', x.reason, h('span', { class: 'actions' }, restore(x.id), restoreCa(x.id))]),
+          ['Backup', 'Created', 'Size', 'Revision', 'Encrypted', 'Reason', 'Note', 'Inspection CA', ''],
+          b.backups.map((x) => [
+            x.id,
+            val(fmtTs(x.created_at)),
+            val(fmtBytes(x.size)),
+            val(x.revision === null ? null : String(x.revision)),
+            x.encrypted ? 'yes' : 'no',
+            x.reason,
+            x.note ?? '',
+            backupCa(x),
+            h('span', { class: 'actions' }, restore(x), caRestoreAction(x)),
+          ]),
           'Backups',
         ),
       ),

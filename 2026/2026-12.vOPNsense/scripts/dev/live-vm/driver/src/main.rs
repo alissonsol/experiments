@@ -19,6 +19,13 @@
 //!   provision --state DIR --console ADDR --bundle FILE [--timeout SECS] [--rules product|base|empty]
 //!   check     --state DIR [--timeout SECS]
 //!   console   --state DIR --console ADDR --commands FILE
+//!   activate  --state DIR --console ADDR --bundle FILE --image FILE [--timeout SECS]
+//!             (controller-driven activation, see `activate.rs`)
+//!   verify    --state DIR --console ADDR --commands FILE
+//!             (activation checks with the EICAR origin, see `verify.rs`)
+
+mod activate;
+mod verify;
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
@@ -36,43 +43,58 @@ use vop_domain::config::DesiredConfig;
 use vop_domain::units::Bytes;
 use vop_opnsense::bootstrap::{Automaton, BootstrapConfig};
 use vop_opnsense::bundle_server::{BundleOutcome, BundleServerConfig};
+use vop_opnsense::config_xml::document::render_document;
 use vop_opnsense::config_xml::{InterfaceMap, RenderContext, render_sections};
 use vop_opnsense::first_boot::FirstBootInput;
 use vop_opnsense::guest_client::{GuestClient, GuestClientError};
-use vop_virt::domain_xml::{DiskPaths, DomainIdentity, DomainSpec, MgmtNetworkSpec, render_domain_xml, render_mgmt_network_xml};
-use vop_opnsense::config_xml::document::render_document;
+use vop_virt::domain_xml::{
+    DiskPaths, DomainIdentity, DomainSpec, MgmtNetworkSpec, render_domain_xml,
+    render_mgmt_network_xml,
+};
 use vopnsensed::areas::config_security::render::{DEFAULT_WEBGUI_CERTREF, network_map};
 use vopnsensed::areas::lifecycle::provision::{GuestMaterial, initial_document};
 
 /// OPNsense release of the verified nano image.
-const RELEASE: &str = "26.7";
+pub(crate) const RELEASE: &str = "26.7";
+/// Host NIC names recorded as the WAN/LAN roles of the activation
+/// configuration (the QA host has no such NICs: the host topology goes to
+/// the controller's fake privileged helper, never to the host).
+/// Identity names of the (fake) host role NICs: not a `vop*` name, which
+/// `vop_network::HostNics` reserves for the bridges vOPNsense creates.
+pub(crate) const QA_WAN_NIC: &str = "qawan0";
+pub(crate) const QA_LAN_NIC: &str = "qalan0";
 /// QA object names (run.sh/teardown.sh use the same ones).
 const QA_DOMAIN: &str = "vop-qa-opnsense";
-const QA_MGMT_NET: &str = "vop-qa-mgmt";
+pub(crate) const QA_MGMT_NET: &str = "vop-qa-mgmt";
 const QA_MGMT_BRIDGE: &str = "vopqamgmt0";
-const QA_WAN_NET: &str = "vop-qa-wan";
-const QA_LAN_NET: &str = "vop-qa-lan";
+pub(crate) const QA_WAN_NET: &str = "vop-qa-wan";
+pub(crate) const QA_LAN_NET: &str = "vop-qa-lan";
 
-struct Args(BTreeMap<String, String>);
+pub(crate) struct Args(BTreeMap<String, String>);
 
 impl Args {
     fn parse(rest: &[String]) -> Result<Args> {
         let mut map = BTreeMap::new();
         let mut it = rest.iter();
         while let Some(k) = it.next() {
-            let key = k.strip_prefix("--").ok_or_else(|| anyhow!("unexpected argument {k}"))?;
+            let key = k
+                .strip_prefix("--")
+                .ok_or_else(|| anyhow!("unexpected argument {k}"))?;
             let v = it.next().ok_or_else(|| anyhow!("--{key} needs a value"))?;
             map.insert(key.to_owned(), v.clone());
         }
         Ok(Args(map))
     }
-    fn get(&self, k: &str) -> Result<&str> {
-        self.0.get(k).map(String::as_str).ok_or_else(|| anyhow!("missing --{k}"))
+    pub(crate) fn get(&self, k: &str) -> Result<&str> {
+        self.0
+            .get(k)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow!("missing --{k}"))
     }
-    fn path(&self, k: &str) -> Result<PathBuf> {
+    pub(crate) fn path(&self, k: &str) -> Result<PathBuf> {
         Ok(PathBuf::from(self.get(k)?))
     }
-    fn secs(&self, k: &str, default: u64) -> Result<Duration> {
+    pub(crate) fn secs(&self, k: &str, default: u64) -> Result<Duration> {
         Ok(Duration::from_secs(match self.0.get(k) {
             Some(v) => v.parse().with_context(|| format!("--{k}"))?,
             None => default,
@@ -82,7 +104,7 @@ impl Args {
 
 /// The configuration the QA guest is provisioned with: the controller's
 /// defaults (management 10.255.253.0/30, guestd on 8443) with small resources.
-fn qa_config() -> DesiredConfig {
+pub(crate) fn qa_config() -> DesiredConfig {
     let mut cfg = DesiredConfig::default();
     cfg.resources.vcpus = 2;
     cfg.resources.memory = Bytes::from_gib(4);
@@ -90,17 +112,21 @@ fn qa_config() -> DesiredConfig {
     cfg
 }
 
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let _ = std::fs::remove_file(path);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
     std::io::Write::write_all(&mut f, data)?;
     Ok(())
 }
 
-fn write_public(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_public(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -108,11 +134,11 @@ fn write_public(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read(path: &Path) -> Result<String> {
+pub(crate) fn read(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }
 
-fn evidence(state: &Path, name: &str, value: &serde_json::Value) -> Result<()> {
+pub(crate) fn evidence(state: &Path, name: &str, value: &serde_json::Value) -> Result<()> {
     let text = serde_json::to_string_pretty(value)?;
     write_public(&state.join("evidence").join(name), text.as_bytes())?;
     println!("[driver] evidence/{name} written");
@@ -126,12 +152,25 @@ fn render(a: &Args) -> Result<()> {
     let port: u16 = a.get("console-port")?.parse()?;
     let cfg = qa_config();
     let identity = DomainIdentity::generate(Uuid::new_v4());
-    let mut spec = DomainSpec::standard(identity, cfg.resources.clone(), Path::new("/srv/vopnsense"), None);
-    spec.disks = DiskPaths { system: a.path("volume")?, cache: PathBuf::from("/nonexistent/cache.raw"), nvram: a.path("nvram")? };
+    let mut spec = DomainSpec::standard(
+        identity,
+        cfg.resources.clone(),
+        Path::new("/srv/vopnsense"),
+        None,
+    );
+    spec.disks = DiskPaths {
+        system: a.path("volume")?,
+        cache: PathBuf::from("/nonexistent/cache.raw"),
+        nvram: a.path("nvram")?,
+    };
     let xml = render_domain_xml(&spec)?;
     let xml = adapt_domain(&xml, port)?;
     let work = state.join("work");
     write_public(&work.join("domain.xml"), xml.as_bytes())?;
+    write_public(
+        &work.join("domain.uuid"),
+        identity.uuid.to_string().as_bytes(),
+    )?;
 
     let mut mgmt = MgmtNetworkSpec::from_mgmt_cfg(&cfg.mgmt)?;
     mgmt.name = QA_MGMT_NET.to_owned();
@@ -141,13 +180,21 @@ fn render(a: &Args) -> Result<()> {
         bail!("the management network must be isolated");
     }
     write_public(&work.join("net-mgmt.xml"), net.as_bytes())?;
-    for (file, name, bridge) in [("net-wan.xml", QA_WAN_NET, "vopqawan0"), ("net-lan.xml", QA_LAN_NET, "vopqalan0")] {
+    for (file, name, bridge) in [
+        ("net-wan.xml", QA_WAN_NET, "vopqawan0"),
+        ("net-lan.xml", QA_LAN_NET, "vopqalan0"),
+    ] {
         // Pure layer-2 isolated networks: no <forward>, no <ip> (so no
         // libvirt dnsmasq and no host address).
-        let x = format!("<network>\n  <name>{name}</name>\n  <bridge name=\"{bridge}\" stp=\"off\" delay=\"0\"/>\n</network>\n");
+        let x = format!(
+            "<network>\n  <name>{name}</name>\n  <bridge name=\"{bridge}\" stp=\"off\" delay=\"0\"/>\n</network>\n"
+        );
         write_public(&work.join(file), x.as_bytes())?;
     }
-    println!("[driver] rendered domain {QA_DOMAIN} (uuid {}) and networks", identity.uuid);
+    println!(
+        "[driver] rendered domain {QA_DOMAIN} (uuid {}) and networks",
+        identity.uuid
+    );
     Ok(())
 }
 
@@ -159,8 +206,16 @@ fn adapt_domain(xml: &str, console_port: u16) -> Result<String> {
     );
     let mut out = xml.to_owned();
     let replacements: [(&str, String, usize); 9] = [
-        ("<name>vOPNsense</name>", format!("<name>{QA_DOMAIN}</name>"), 1),
-        ("<interface type=\"bridge\">", "<interface type=\"network\">".to_owned(), 2),
+        (
+            "<name>vOPNsense</name>",
+            format!("<name>{QA_DOMAIN}</name>"),
+            1,
+        ),
+        (
+            "<interface type=\"bridge\">",
+            "<interface type=\"network\">".to_owned(),
+            2,
+        ),
         (
             &format!("<source bridge=\"{}\"/>", vop_virt::domain_xml::WAN_BRIDGE),
             format!("<source network=\"{QA_WAN_NET}\"/>"),
@@ -172,20 +227,38 @@ fn adapt_domain(xml: &str, console_port: u16) -> Result<String> {
             1,
         ),
         (
-            &format!("<source network=\"{}\"/>", vop_virt::domain_xml::MGMT_NETWORK_NAME),
+            &format!(
+                "<source network=\"{}\"/>",
+                vop_virt::domain_xml::MGMT_NETWORK_NAME
+            ),
             format!("<source network=\"{QA_MGMT_NET}\"/>"),
             1,
         ),
-        ("<serial type=\"unix\">", "<serial type=\"tcp\">".to_owned(), 1),
-        ("<console type=\"unix\">", "<console type=\"tcp\">".to_owned(), 1),
         (
-            &format!("<source mode=\"bind\" path=\"{}\"/>", vop_virt::domain_xml::CONSOLE_SOCKET),
+            "<serial type=\"unix\">",
+            "<serial type=\"tcp\">".to_owned(),
+            1,
+        ),
+        (
+            "<console type=\"unix\">",
+            "<console type=\"tcp\">".to_owned(),
+            1,
+        ),
+        (
+            &format!(
+                "<source mode=\"bind\" path=\"{}\"/>",
+                vop_virt::domain_xml::CONSOLE_SOCKET
+            ),
             console,
             2,
         ),
         // Production starts with the forwarding links down; the QA links
         // are isolated, so they may be up for the factory boot.
-        ("<link state=\"down\"/>", "<link state=\"up\"/>".to_owned(), 2),
+        (
+            "<link state=\"down\"/>",
+            "<link state=\"up\"/>".to_owned(),
+            2,
+        ),
     ];
     for (from, to, n) in replacements {
         let found = out.matches(from).count();
@@ -194,8 +267,15 @@ fn adapt_domain(xml: &str, console_port: u16) -> Result<String> {
         }
         out = out.replace(from, &to);
     }
-    for (prod, qa) in [("vop-wan", "vopqa-wan"), ("vop-lan", "vopqa-lan"), ("vop-mgmt", "vopqa-mgmt")] {
-        out = out.replace(&format!("<target dev=\"{prod}\"/>"), &format!("<target dev=\"{qa}\"/>"));
+    for (prod, qa) in [
+        ("vop-wan", "vopqa-wan"),
+        ("vop-lan", "vopqa-lan"),
+        ("vop-mgmt", "vopqa-mgmt"),
+    ] {
+        out = out.replace(
+            &format!("<target dev=\"{prod}\"/>"),
+            &format!("<target dev=\"{qa}\"/>"),
+        );
     }
     if out.contains("bridge=\"br-") || out.contains("<forward") {
         bail!("domain XML still references a host bridge");
@@ -222,7 +302,10 @@ fn rules(cfg: &DesiredConfig, map: &InterfaceMap, which: &str) -> Result<RuleSet
 /// interface blocks 443/8443 and provisioning cannot pass `after_reboot`.
 /// Checked before the (long) console bootstrap so the run fails fast.
 fn require_mgmt_pass_rule(doc: &str, guestd_port: u16) -> Result<()> {
-    let filter = doc.split_once("<filter>").map(|(_, rest)| rest.split_once("</filter>").map_or(rest, |(f, _)| f)).unwrap_or("");
+    let filter = doc
+        .split_once("<filter>")
+        .map(|(_, rest)| rest.split_once("</filter>").map_or(rest, |(f, _)| f))
+        .unwrap_or("");
     if !filter.contains("<rule") || !filter.contains(&format!("<port>{guestd_port}</port>")) {
         bail!(
             "provision::initial_document renders no management pass rule for guestd port {guestd_port}: \
@@ -233,8 +316,9 @@ fn require_mgmt_pass_rule(doc: &str, guestd_port: u16) -> Result<()> {
     Ok(())
 }
 
-fn caps() -> Result<&'static vop_opnsense::compat::ReleaseCapabilities> {
-    vop_opnsense::compat::lookup(RELEASE).ok_or_else(|| anyhow!("no capability record for {RELEASE}"))
+pub(crate) fn caps() -> Result<&'static vop_opnsense::compat::ReleaseCapabilities> {
+    vop_opnsense::compat::lookup(RELEASE)
+        .ok_or_else(|| anyhow!("no capability record for {RELEASE}"))
 }
 
 /// `provision`: design 11.2 step 3 against the real console, then step 4
@@ -246,17 +330,36 @@ async fn provision(a: &Args) -> Result<()> {
     let timeout = a.secs("timeout", 900)?;
     let cfg = qa_config();
     let caps = caps()?;
-    let material = GuestMaterial::generate(Uuid::new_v4(), &cfg, OffsetDateTime::now_utc()).map_err(|e| anyhow!("{e}"))?;
+    let material = GuestMaterial::generate(Uuid::new_v4(), &cfg, OffsetDateTime::now_utc())
+        .map_err(|e| anyhow!("{e}"))?;
     let secrets = state.join("secrets");
     std::fs::create_dir_all(&secrets)?;
     std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700))?;
-    write_private(&secrets.join("root-password"), material.root_password.expose().as_bytes())?;
+    write_private(
+        &secrets.join("root-password"),
+        material.root_password.expose().as_bytes(),
+    )?;
     write_private(&secrets.join("api-key"), material.api_key.as_bytes())?;
-    write_private(&secrets.join("api-secret"), material.api_secret.expose().as_bytes())?;
-    write_private(&secrets.join("mgmt-ca.pem"), material.mgmt_ca.cert_pem().as_bytes())?;
-    write_private(&secrets.join("client.pem"), material.client.cert_pem().as_bytes())?;
-    write_private(&secrets.join("client.key"), material.client.key_pem().expose().as_bytes())?;
-    write_private(&secrets.join("webgui-sha256"), hex::encode(material.webgui.cert_sha256()).as_bytes())?;
+    write_private(
+        &secrets.join("api-secret"),
+        material.api_secret.expose().as_bytes(),
+    )?;
+    write_private(
+        &secrets.join("mgmt-ca.pem"),
+        material.mgmt_ca.cert_pem().as_bytes(),
+    )?;
+    write_private(
+        &secrets.join("client.pem"),
+        material.client.cert_pem().as_bytes(),
+    )?;
+    write_private(
+        &secrets.join("client.key"),
+        material.client.key_pem().expose().as_bytes(),
+    )?;
+    write_private(
+        &secrets.join("webgui-sha256"),
+        hex::encode(material.webgui.cert_sha256()).as_bytes(),
+    )?;
 
     let server = vop_opnsense::bundle_server::start(BundleServerConfig {
         bind: SocketAddr::new(cfg.mgmt.host4.into(), 0),
@@ -267,10 +370,14 @@ async fn provision(a: &Args) -> Result<()> {
     })
     .await
     .context("bundle server")?;
-    println!("[driver] bundle server on {} (sha256 {})", server.local_addr, server.file_sha256);
+    println!(
+        "[driver] bundle server on {} (sha256 {})",
+        server.local_addr, server.file_sha256
+    );
     let which = a.0.get("rules").map_or("product", String::as_str);
     let doc = if which == "product" {
-        let doc = initial_document(&cfg, caps, &material, None, None).map_err(|e| anyhow!("{e}"))?;
+        let doc =
+            initial_document(&cfg, caps, &material, None, None).map_err(|e| anyhow!("{e}"))?;
         require_mgmt_pass_rule(doc.expose(), cfg.mgmt.guestd_port)?;
         doc
     } else {
@@ -312,7 +419,10 @@ async fn provision(a: &Args) -> Result<()> {
     let mut automaton = Automaton::new(stream, bc)?;
     println!("[driver] console automaton: login, probe, upload, execute");
     let run = automaton.run(&script).await;
-    write_public(&state.join("evidence/bootstrap-transcript.log"), automaton.into_transcript().render().as_bytes())?;
+    write_public(
+        &state.join("evidence/bootstrap-transcript.log"),
+        automaton.into_transcript().render().as_bytes(),
+    )?;
     let report = match run {
         Ok(r) => r,
         Err(e) => {
@@ -339,13 +449,20 @@ async fn provision(a: &Args) -> Result<()> {
     if !matches!(outcome, BundleOutcome::Served { .. }) {
         bail!("the guest did not fetch the bundle: {outcome:?}");
     }
-    println!("[driver] first boot done on OPNsense {} / FreeBSD {}; waiting for vop-guestd", report.opnsense_version, report.freebsd_release);
+    println!(
+        "[driver] first boot done on OPNsense {} / FreeBSD {}; waiting for vop-guestd",
+        report.opnsense_version, report.freebsd_release
+    );
     let client = guest_client(&state, &cfg)?;
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         match client.health().await {
             Ok(h) => {
-                evidence(&state, "guestd-health-first.json", &serde_json::to_value(&h)?)?;
+                evidence(
+                    &state,
+                    "guestd-health-first.json",
+                    &serde_json::to_value(&h)?,
+                )?;
                 println!("[driver] vop-guestd answers GET /v1/health over mTLS");
                 return Ok(());
             }
@@ -358,7 +475,7 @@ async fn provision(a: &Args) -> Result<()> {
     }
 }
 
-fn guest_client(state: &Path, cfg: &DesiredConfig) -> Result<GuestClient> {
+pub(crate) fn guest_client(state: &Path, cfg: &DesiredConfig) -> Result<GuestClient> {
     let s = state.join("secrets");
     Ok(GuestClient::connect(
         IpAddr::V4(cfg.mgmt.guest4),
@@ -369,14 +486,18 @@ fn guest_client(state: &Path, cfg: &DesiredConfig) -> Result<GuestClient> {
     )?)
 }
 
-fn outcome<T: serde::Serialize, E: std::fmt::Display>(r: Result<T, E>) -> serde_json::Value {
+pub(crate) fn outcome<T: serde::Serialize, E: std::fmt::Display>(
+    r: Result<T, E>,
+) -> serde_json::Value {
     match r {
-        Ok(v) => serde_json::json!({ "ok": serde_json::to_value(v).unwrap_or(serde_json::Value::Null) }),
+        Ok(v) => {
+            serde_json::json!({ "ok": serde_json::to_value(v).unwrap_or(serde_json::Value::Null) })
+        }
         Err(e) => serde_json::json!({ "error": e.to_string() }),
     }
 }
 
-fn is_unavailable(e: &GuestClientError) -> bool {
+pub(crate) fn is_unavailable(e: &GuestClientError) -> bool {
     matches!(e, GuestClientError::Http { status: 503, .. })
 }
 
@@ -403,7 +524,8 @@ impl Checks {
         if let Err(e) = &r
             && !is_unavailable(e)
         {
-            self.failures.push(format!("{name}: expected success or 503, got {e}"));
+            self.failures
+                .push(format!("{name}: expected success or 503, got {e}"));
         }
         self.results.insert(name.to_owned(), outcome(r));
     }
@@ -421,18 +543,29 @@ async fn check(a: &Args) -> Result<()> {
     c.plugin("GET /v1/limits", client.limits().await);
     c.required("GET /v1/leases", client.leases().await);
     c.plugin("GET /v1/quarantine", client.quarantine().await);
-    c.plugin("GET /v1/cache/inventory", client.cache_inventory(None).await);
+    c.plugin(
+        "GET /v1/cache/inventory",
+        client.cache_inventory(None).await,
+    );
     c.required("GET /v1/content/versions", client.content_versions().await);
     c.plugin("GET /v1/ids/rules", client.ids_rules().await);
     c.required("GET /v1/inspection-trust", client.inspection_trust().await);
-    let export = client.export_config(ConfigExportQuery { include_ca_keys: false }).await;
+    let export = client
+        .export_config(ConfigExportQuery {
+            include_ca_keys: false,
+        })
+        .await;
     if let Err(e) = &export {
         c.failures.push(format!("GET /v1/config/export: {e}"));
     }
     let export_summary = match &export {
         Ok(e) => {
             let v = serde_json::to_value(e)?;
-            let xml = v.get("xml").and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+            let xml = v
+                .get("xml")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_owned();
             if !xml.is_empty() {
                 write_private(&state.join("secrets/exported-config.xml"), xml.as_bytes())?;
             }
@@ -440,7 +573,8 @@ async fn check(a: &Args) -> Result<()> {
         }
         Err(e) => serde_json::json!({ "error": e.to_string() }),
     };
-    c.results.insert("GET /v1/config/export".into(), export_summary);
+    c.results
+        .insert("GET /v1/config/export".into(), export_summary);
 
     let caps = caps()?;
     let map = InterfaceMap::assign(&cfg, None)?;
@@ -467,29 +601,36 @@ async fn check(a: &Args) -> Result<()> {
         serde_json::json!({ "sections": paths, "reloads": reloads, "result": outcome(applied) }),
     );
     c.required("GET /v1/health (after apply)", client.health().await);
-    c.results.insert("failures".into(), serde_json::json!(c.failures));
-    evidence(&state, "guestd-checks.json", &serde_json::Value::Object(c.results))?;
+    c.results
+        .insert("failures".into(), serde_json::json!(c.failures));
+    evidence(
+        &state,
+        "guestd-checks.json",
+        &serde_json::Value::Object(c.results),
+    )?;
     if !c.failures.is_empty() {
-        bail!("{} guestd check(s) failed:\n  {}", c.failures.len(), c.failures.join("\n  "));
+        bail!(
+            "{} guestd check(s) failed:\n  {}",
+            c.failures.len(),
+            c.failures.join("\n  ")
+        );
     }
     println!("[driver] all guestd checks passed");
     Ok(())
 }
 
-/// `console`: logs in with the provisioned root password and runs the
-/// read-only FG check commands (one per line in the file).
-async fn console(a: &Args) -> Result<()> {
-    let state = a.path("state")?;
-    let addr: SocketAddr = a.get("console")?.parse()?;
-    let commands: Vec<String> = read(&a.path("commands")?)?
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_owned)
-        .collect();
+/// Logs in with the provisioned root password and runs `commands` (one
+/// console session); the transcript goes to `evidence/<transcript>`.
+pub(crate) async fn console_run(
+    state: &Path,
+    addr: SocketAddr,
+    commands: &[String],
+    timeout: Duration,
+    transcript: &str,
+) -> Result<Vec<vop_opnsense::bootstrap::ConsoleCommandOutput>> {
     let caps = caps()?;
     let mut bc = BootstrapConfig::new(caps.freebsd_major);
-    bc.stage_timeout = a.secs("timeout", 300)?;
+    bc.stage_timeout = timeout;
     let pw = state.join("secrets/root-password");
     if pw.exists() {
         bc.password = Secret::new(read(&pw)?.trim().to_owned());
@@ -497,27 +638,75 @@ async fn console(a: &Args) -> Result<()> {
     }
     let stream = TcpStream::connect(addr).await.context("console")?;
     let mut automaton = Automaton::new(stream, bc)?;
-    let run = automaton.diagnose(&commands).await;
-    write_public(&state.join("evidence/console-transcript.log"), automaton.into_transcript().render().as_bytes())?;
-    let out = run?;
+    let run = automaton.diagnose(commands).await;
+    write_public(
+        &state.join("evidence").join(transcript),
+        automaton.into_transcript().render().as_bytes(),
+    )?;
+    Ok(run?)
+}
+
+/// Non-empty, non-comment lines of a command file.
+pub(crate) fn command_lines(path: &Path) -> Result<Vec<String>> {
+    Ok(read(path)?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// `console`: logs in with the provisioned root password and runs the
+/// read-only FG check commands (one per line in the file).
+async fn console(a: &Args) -> Result<()> {
+    let state = a.path("state")?;
+    let addr: SocketAddr = a.get("console")?.parse()?;
+    let commands = command_lines(&a.path("commands")?)?;
+    let out = console_run(
+        &state,
+        addr,
+        &commands,
+        a.secs("timeout", 300)?,
+        "console-transcript.log",
+    )
+    .await?;
     let list: Vec<serde_json::Value> = out
         .iter()
-        .map(|c| serde_json::json!({ "command": c.command, "status": c.status, "output": c.output }))
+        .map(
+            |c| serde_json::json!({ "command": c.command, "status": c.status, "output": c.output }),
+        )
         .collect();
-    evidence(&state, "console-checks.json", &serde_json::Value::Array(list))?;
+    evidence(
+        &state,
+        "console-checks.json",
+        &serde_json::Value::Array(list),
+    )?;
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let (cmd, rest) = argv.split_first().ok_or_else(|| anyhow!("usage: vop-live-vm <render|provision|check|console> --state DIR ..."))?;
+    let (cmd, rest) = argv.split_first().ok_or_else(|| {
+        anyhow!(
+            "usage: vop-live-vm <render|provision|check|console|activate|verify> --state DIR ..."
+        )
+    })?;
     let args = Args::parse(rest)?;
     match cmd.as_str() {
         "render" => render(&args),
         "provision" => provision(&args).await,
         "check" => check(&args).await,
         "console" => console(&args).await,
+        "activate" => activate::activate(&args).await,
+        "export-secrets" => activate::export_secrets(&args).await,
+        "verify" => verify::verify(&args).await,
         other => bail!("unknown subcommand {other}"),
     }
 }

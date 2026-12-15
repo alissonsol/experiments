@@ -5,7 +5,7 @@
 // treatment with unavailable fallback counters; coverage; rules review and
 // mode switch; exceptions.
 import { afterEach, describe, expect, it } from 'vitest';
-import type { SecurityEvent } from '../src/generated/index';
+import type { PlanStep, SecurityEvent } from '../src/generated/index';
 import { routeDef } from '../src/routes';
 import { filteringTab, parseScope } from '../src/tabs/filtering/index';
 import { ApiError } from '../src/transport/Transport';
@@ -143,32 +143,75 @@ describe('filtering tab', () => {
     expect(m.transport.callsTo('PUT', '/ids/mode')[0]?.body).toEqual({ mode: 'ips' });
   });
 
-  it('a disruptive mode switch is not resent: it continues in the configuration draft path', async () => {
-    // The controller refuses a disruptive switch with 409 (no diff) and never
-    // accepts a confirmation on PUT /ids/mode; the GUI must not resend.
-    const refused = new ApiError(409, { code: 'conflict', message: 'the IDS mode change of draft 7 interrupts forwarding', request_id: null, issues: [], conflict: null, operation_id: null });
-    m = await mountView('filtering', 'rules', { 'PUT /ids/mode': refused });
+  const step = (name: string, impact: PlanStep['impact'], ms: number | null): PlanStep => ({ name, description: `${name} step`, impact, expected_interruption_ms: ms, privileged: false });
+  const needsApply = (hash: string, steps: PlanStep[]): ApiError =>
+    new ApiError(409, {
+      code: 'conflict',
+      message: 'this IDS mode change interrupts forwarding; review the plan and confirm it',
+      request_id: null,
+      issues: [],
+      conflict: null,
+      operation_id: null,
+      confirmation_required: { phrase: 'APPLY', plan_hash: hash, steps },
+    });
+
+  it('a disruptive mode switch shows the plan and is resent with APPLY and its plan hash', async () => {
+    // The controller refuses a disruptive switch with 409 carrying the plan
+    // (steps, impact, hash), changes nothing and leaves no draft; APPLY with
+    // that hash approves exactly that plan.
+    m = await mountView('filtering', 'rules', { 'PUT /ids/mode': needsApply('h1', [step('wan', 'forwarding_interruption', 3000), step('ids', 'brief_interruption', null)]) });
     await click(m.el, 'Switch to IPS (blocking)');
     await answerDialog();
-    const dlg = openDialog()?.textContent ?? '';
-    expect(dlg).toContain('interrupts forwarding');
-    expect(dlg).toContain('Nothing was changed');
-    expect(dlg).not.toContain('APPLY');
+    const dlg = openDialog();
+    expect(dlg?.textContent).toContain('interrupts forwarding');
+    expect(dlg?.textContent).toContain('Nothing was changed');
+    expect(dlg?.textContent).toContain('wan step');
+    expect(dlg?.querySelector('tr.impact-forwarding_interruption')).not.toBeNull();
+    expect(dlg?.querySelector('[title="none stated"]')).not.toBeNull();
+    expect(dlg?.querySelector('[name="confirmation"]')).not.toBeNull();
     // Declining leaves everything as is.
     await answerDialog({}, false);
     expect(m.transport.callsTo('PUT', '/ids/mode')).toHaveLength(1);
     expect(m.transport.callsTo('POST', '/config/drafts')).toHaveLength(0);
-    expect(m.navigations).toEqual([]);
-    // Continuing puts the mode into the configuration draft and opens the
-    // Inspection section, where plan/approve/apply asks for the phrase.
+    // A wrong phrase keeps the dialog open; APPLY resends with the hash.
     await click(m.el, 'Switch to IPS (blocking)');
     await answerDialog();
+    await answerDialog({ confirmation: 'apply' });
+    expect(openDialog()).not.toBeNull();
+    m.transport.responses['PUT /ids/mode'] = { operation_id: 'op-ids' };
+    await answerDialog({ confirmation: 'APPLY' });
+    expect(openDialog()).toBeNull();
+    expect(m.transport.callsTo('PUT', '/ids/mode').map((c) => c.body)).toEqual([{ mode: 'ips' }, { mode: 'ips' }, { mode: 'ips', confirmation: 'APPLY', plan_hash: 'h1' }]);
+    expect(m.transport.callsTo('POST', '/config/drafts')).toHaveLength(0);
+    expect(m.navigations).toEqual([]);
+  });
+
+  it('a plan that changed before the confirmation is shown again', async () => {
+    m = await mountView('filtering', 'rules', { 'PUT /ids/mode': needsApply('h1', [step('wan', 'forwarding_interruption', 3000)]) });
+    await click(m.el, 'Switch to IPS (blocking)');
     await answerDialog();
-    expect(m.transport.callsTo('PUT', '/ids/mode').map((c) => c.body)).toEqual([{ mode: 'ips' }, { mode: 'ips' }]);
-    expect(m.transport.callsTo('POST', '/config/drafts')).toHaveLength(1);
-    expect(m.transport.callsTo('PATCH', '/config/drafts/10')[0]?.body).toEqual({ expected: 10, patch: { ids: { mode: 'ips' } } });
-    expect(m.navigations).toEqual([{ tab: 'configuration', view: 'inspection' }]);
-    expect(m.ctx.config.draft.peek()?.id).toBe(10);
+    m.transport.responses['PUT /ids/mode'] = needsApply('h2', [step('lan', 'forwarding_interruption', 5000)]);
+    await answerDialog({ confirmation: 'APPLY' });
+    const dlg = openDialog();
+    expect(dlg?.textContent).toContain('lan step');
+    m.transport.responses['PUT /ids/mode'] = { operation_id: 'op-ids' };
+    await answerDialog({ confirmation: 'APPLY' });
+    expect(openDialog()).toBeNull();
+    expect(m.transport.callsTo('PUT', '/ids/mode').map((c) => c.body)).toEqual([
+      { mode: 'ips' },
+      { mode: 'ips', confirmation: 'APPLY', plan_hash: 'h1' },
+      { mode: 'ips', confirmation: 'APPLY', plan_hash: 'h2' },
+    ]);
+  });
+
+  it('a busy 409 without a confirmation request is reported without the APPLY dialog', async () => {
+    const busy = new ApiError(409, { code: 'conflict', message: 'revision 7 is being applied; wait for it to finish and re-plan', request_id: null, issues: [], conflict: null, operation_id: null });
+    m = await mountView('filtering', 'rules', { 'PUT /ids/mode': busy });
+    await click(m.el, 'Switch to IPS (blocking)');
+    await answerDialog();
+    expect(openDialog()).toBeNull();
+    expect(text(m.ctx.notify.el)).toContain('is being applied');
+    expect(m.transport.callsTo('PUT', '/ids/mode').map((c) => c.body)).toEqual([{ mode: 'ips' }]);
   });
 
   it('a revision conflict or other error of the mode switch is reported unchanged', async () => {

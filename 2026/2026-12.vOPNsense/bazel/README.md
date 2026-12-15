@@ -23,8 +23,11 @@ vOPNsense (DEV-005). This folder holds everything Bazel needs besides the root
 * Rust **1.100.1**, edition 2024, targets `x86_64-unknown-linux-gnu` and
   `x86_64-unknown-freebsd` (the same version is pinned in `rust-toolchain.toml`
   for Cargo commands).
-* FreeBSD sysroot: official **15.2-RELEASE** `base.txz`
-  (sha256 `832a89c5…7437a17`); OPNsense 26.7 runs on FreeBSD 15.
+* FreeBSD sysroot: official **15.1-RELEASE** amd64 `base.txz`
+  (sha256 `3768988b…0790c18f`, from the release `MANIFEST` on
+  download.freebsd.org). OPNsense 26.7 runs on FreeBSD 15.1-RELEASE-p1; the
+  sysroot follows the guest's minor release, because FreeBSD binaries built
+  against a newer minor are not guaranteed to run on an older one (FG-08).
 
 ## Crates (crate_universe)
 
@@ -108,7 +111,7 @@ that it is an x86-64 ELF with FreeBSD OSABI and `/libexec/ld-elf.so.1`;
 at `toolchains/x86_64-unknown-freebsd-cc.sh`, which needs `VOP_FREEBSD_SYSROOT`:
 
 ```bash
-export VOP_FREEBSD_SYSROOT=${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense/freebsd-15.2-RELEASE-amd64/sysroot
+export VOP_FREEBSD_SYSROOT=${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense/freebsd-15.1-RELEASE-amd64/sysroot
 cargo build --locked --release --target x86_64-unknown-freebsd -p vop-guestd -p vop-icapd
 ```
 

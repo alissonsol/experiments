@@ -96,6 +96,7 @@ pub struct HealthCollector {
     host: Arc<dyn HostOps>,
     clock: Arc<dyn Clock>,
     versions: tokio::sync::OnceCell<(String, String)>,
+    squid_check: Option<Arc<crate::squid_check::SquidEffectiveCheck>>,
 }
 
 impl std::fmt::Debug for HealthCollector {
@@ -149,7 +150,20 @@ impl HealthCollector {
             host,
             clock,
             versions: tokio::sync::OnceCell::new(),
+            squid_check: None,
         }
+    }
+
+    /// Reports a Squid configuration fault of the last effective
+    /// configuration check ([`crate::squid_check`]) as Squid not running:
+    /// a Squid whose effective configuration conflicts with the vOPNsense
+    /// includes does not inspect as configured (fail closed).
+    pub fn with_squid_check(
+        mut self,
+        check: Arc<crate::squid_check::SquidEffectiveCheck>,
+    ) -> HealthCollector {
+        self.squid_check = Some(check);
+        self
     }
 
     async fn run(&self, program: &str, args: &[&str]) -> Result<CmdOutput, String> {
@@ -284,6 +298,14 @@ impl HealthCollector {
             Ok(o) => (false, 0, format!("pfctl failed: {}", o.detail())),
             Err(e) => (false, 0, format!("pfctl failed: {e}")),
         };
+        if let Some(fault) = self.squid_check.as_ref().and_then(|c| c.fault())
+            && let Some(squid) = services
+                .iter_mut()
+                .find(|s| s.name == GuestServiceName::Squid)
+        {
+            squid.detail = format!("{}; {fault}", squid.detail);
+            squid.running = false;
+        }
         services.push(ServiceHealth {
             name: GuestServiceName::Pf,
             running: pf_enabled,
@@ -320,6 +342,7 @@ impl HealthCollector {
 mod tests {
     use super::*;
     use crate::sys::fake::{FakeClock, FakeHost, FakeReply, FakeRunner};
+    use std::path::Path;
     use vop_domain::units::Bytes;
 
     const PF_INFO: &str = "Status: Enabled for 0 days 01:02:03           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                      123               \n  searches                         1234567          100.0/s\n";
@@ -468,5 +491,42 @@ mod tests {
                 .is_some_and(|s| s.detail.contains("timed out"))
         );
         assert!(format!("{h:?}").contains("HealthCollector"));
+    }
+
+    /// A Squid configuration fault reports Squid as not running.
+    #[tokio::test]
+    async fn a_squid_configuration_fault_reports_squid_down() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let include = dir.path().join("50-vopnsense.conf");
+        std::fs::write(&include, "http_port 127.0.0.1:3127\n").expect("w");
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(&["/bin/pgrep"], CmdOutput::ok("42\n"));
+        runner.on(&["/usr/local/sbin/squid", "-k", "parse"], CmdOutput::ok(""));
+        let check = Arc::new(crate::squid_check::SquidEffectiveCheck::new(
+            runner.clone(),
+            "/usr/local/sbin/squid",
+            Path::new("/usr/local/etc/squid/squid.conf"),
+            &include,
+            &dir.path().join("vop_cache.conf"),
+        ));
+        let h = HealthCollector::new(
+            Arc::new(GuestdConfig::default()),
+            runner.clone(),
+            Arc::new(FakeHost::default()),
+            Arc::new(FakeClock::at(9)),
+        )
+        .with_squid_check(check.clone());
+        assert!(h.collect().await.is_running(GuestServiceName::Squid));
+        assert!(check.run().await.is_err());
+        let r = h.collect().await;
+        assert!(!r.is_running(GuestServiceName::Squid));
+        let squid = &r.services[0];
+        assert!(
+            squid
+                .detail
+                .starts_with("pid 42; squid configuration fault: "),
+            "{}",
+            squid.detail
+        );
     }
 }

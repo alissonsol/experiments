@@ -554,6 +554,15 @@ async fn plan_and_approve(f: &Fx, id: RevisionId) -> Result<Plan, ApiError> {
     Ok(plan)
 }
 
+fn stored_status(f: &Fx, id: RevisionId) -> rec::RevisionStatus {
+    f.txn
+        .db
+        .with(|d| d.get_config_revision(db_id(id)))
+        .expect("get")
+        .expect("row")
+        .status
+}
+
 async fn start_apply(f: &Fx, id: RevisionId, plan: &Plan) -> Result<OperationId, ApiError> {
     f.txn
         .apply(
@@ -716,4 +725,78 @@ fn three_way_diff_merges_both_sides() {
         (Some("3"), Some("1"))
     );
     assert!(format!("{:?}", fx().txn).contains("ConfigTxn"));
+}
+
+#[tokio::test]
+async fn abandon_discards_drafts_and_approved_revisions_once() {
+    let f = fx();
+    let d = create_valid(&f);
+    f.txn.abandon(d.id).expect("abandon draft");
+    assert_eq!(
+        f.txn.draft(d.id).expect("view").status,
+        RevisionStatus::Discarded
+    );
+    let a = create_valid(&f);
+    let plan = plan_and_approve(&f, a.id).await.expect("approve");
+    assert_eq!(stored_status(&f, a.id), rec::RevisionStatus::Approved);
+    f.txn.abandon(a.id).expect("abandon approved");
+    let after = f.txn.draft(a.id).expect("view");
+    assert_eq!(after.status, RevisionStatus::Discarded);
+    // The storage status no longer says approved (it ends in the terminal
+    // "never applied" state), so no reader sees it as approved.
+    assert_eq!(stored_status(&f, a.id), rec::RevisionStatus::Failed);
+    let listed = f
+        .txn
+        .db
+        .with(|d| d.list_config_revisions(10))
+        .expect("list");
+    assert!(
+        listed
+            .iter()
+            .all(|r| r.status != rec::RevisionStatus::Approved),
+        "{listed:?}"
+    );
+    // The approval went with it.
+    let err = start_apply(&f, a.id, &plan).await.expect_err("discarded");
+    assert_eq!(err.code, ApiErrorCode::ApprovalRequired);
+    assert_eq!(
+        f.txn.abandon(a.id).expect_err("twice").code,
+        ApiErrorCode::InvalidState
+    );
+}
+
+#[tokio::test]
+async fn an_apply_that_cannot_be_started_marks_the_revision_failed() {
+    let f = fx();
+    let d = create_valid(&f);
+    let plan = plan_and_approve(&f, d.id).await.expect("approve");
+    // The operation record cannot be written: submit fails.
+    f.txn
+        .db
+        .with(|d| {
+            d.conn().execute_batch(
+                "CREATE TRIGGER no_ops BEFORE INSERT ON operation \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+        })
+        .expect("trigger");
+    start_apply(&f, d.id, &plan)
+        .await
+        .expect_err("submit fails");
+    let v = f.txn.draft(d.id).expect("view");
+    assert_eq!(v.status, RevisionStatus::Failed);
+    assert_eq!(stored_status(&f, d.id), rec::RevisionStatus::Failed);
+    assert_eq!(f.txn.applying(), None, "the apply slot was released");
+    // Not stuck in Applying: a new draft is planned and applied normally.
+    f.txn
+        .db
+        .with(|d| d.conn().execute_batch("DROP TRIGGER no_ops"))
+        .expect("drop trigger");
+    let again = create_valid(&f);
+    let plan = plan_and_approve(&f, again.id).await.expect("approve");
+    let op = start_apply(&f, again.id, &plan).await.expect("apply");
+    assert_eq!(
+        f.ops.wait(op).await.expect("op").state,
+        OperationState::Succeeded
+    );
 }

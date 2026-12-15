@@ -125,7 +125,8 @@ const ACTIONS: &[ExpectedAction] = &[
     act("ids", "restart", None),
     act("webgui", "restart", None),
     act("template", "reload", None),
-    act("proxy", "reconfigure", Some("os-squid")),
+    act("proxy", "restart", Some("os-squid")),
+    act("proxy", "reload", Some("os-squid")),
     act("cicap", "restart", Some("os-c-icap")),
     act("clamav", "restart", Some("os-clamav")),
 ];
@@ -138,10 +139,56 @@ const ACTIONS_ISC: &[ExpectedAction] = &[
     act("ids", "restart", None),
     act("webgui", "restart", None),
     act("template", "reload", None),
-    act("proxy", "reconfigure", Some("os-squid")),
+    act("proxy", "restart", Some("os-squid")),
+    act("proxy", "reload", Some("os-squid")),
     act("cicap", "restart", Some("os-c-icap")),
     act("clamav", "restart", Some("os-clamav")),
 ];
+
+/// Template directory of the Squid model (os-squid).
+pub const PROXY_TEMPLATE: &str = "OPNsense/Proxy";
+/// Template directory of the ClamAV model (os-clamav).
+pub const CLAMAV_TEMPLATE: &str = "OPNsense/ClamAV";
+/// Template directory of the c-icap model (os-c-icap).
+pub const CICAP_TEMPLATE: &str = "OPNsense/CICAP";
+/// Template directory of the IDS model (core).
+pub const IDS_TEMPLATE: &str = "OPNsense/IDS";
+
+/// `configctl template reload <template>`: renders a model's
+/// configuration files from `config.xml`.
+pub fn template_reload(template: &str) -> vop_contracts::guest::ConfigctlAction {
+    vop_contracts::guest::ConfigctlAction::new("template", "reload", &[template])
+}
+
+/// The `configctl` steps that apply a changed model to its service, as
+/// OPNsense's own `reconfigure` API does: render the templates, then
+/// `<service> <action>`. Live 26.7 finding (FG-08): the service actions of
+/// os-squid, os-clamav, os-c-icap and IDS do not render templates, and
+/// os-squid has no `proxy reconfigure` (its actions are start, stop,
+/// restart, reset, reload, status and the ACL/error-page actions).
+pub fn model_apply(
+    template: &str,
+    service: &str,
+    action: &str,
+) -> [vop_contracts::guest::ConfigctlAction; 2] {
+    [
+        template_reload(template),
+        vop_contracts::guest::ConfigctlAction::new(service, action, &[]),
+    ]
+}
+
+/// Applies the Squid model: templates, then `proxy restart` (starts a
+/// stopped proxy, unlike `proxy reload`).
+pub fn proxy_apply() -> [vop_contracts::guest::ConfigctlAction; 2] {
+    model_apply(PROXY_TEMPLATE, "proxy", "restart")
+}
+
+/// Re-reads the Squid configuration of a running proxy without stopping
+/// it (`squid -k reconfigure` through `proxy reload`), after the
+/// templates are rendered again.
+pub fn proxy_reload() -> [vop_contracts::guest::ConfigctlAction; 2] {
+    model_apply(PROXY_TEMPLATE, "proxy", "reload")
+}
 
 /// The plugins vOPNsense requires (PRE-005).
 pub const REQUIRED_PLUGINS: [&str; 3] = ["os-squid", "os-c-icap", "os-clamav"];
@@ -588,6 +635,41 @@ mod tests {
             ("dhcpd", "restart")
         );
         assert_eq!(c.dhcp_restart_action(DhcpBackend::Kea), ("kea", "restart"));
+    }
+
+    #[test]
+    fn model_changes_render_their_templates_first() {
+        let p = proxy_apply();
+        assert_eq!(
+            p[0].command_line(),
+            "configctl template reload OPNsense/Proxy"
+        );
+        assert_eq!(p[1].command_line(), "configctl proxy restart");
+        assert_eq!(proxy_reload()[1].command_line(), "configctl proxy reload");
+        for (t, svc) in [
+            (CLAMAV_TEMPLATE, "clamav"),
+            (CICAP_TEMPLATE, "cicap"),
+            (IDS_TEMPLATE, "ids"),
+        ] {
+            let a = model_apply(t, svc, "restart");
+            a.iter().for_each(|x| x.validate().expect("valid"));
+            assert_eq!(a[0].args, vec![t.to_owned()]);
+        }
+        // Every action used is expected on the qualified release.
+        let c = lookup("26.7").expect("26.7");
+        for a in proxy_apply().iter().chain(proxy_reload().iter()) {
+            assert!(
+                c.configctl
+                    .iter()
+                    .any(|e| e.service == a.service && e.action == a.action),
+                "{a:?}"
+            );
+        }
+        assert!(
+            !c.configctl
+                .iter()
+                .any(|e| e.action == "reconfigure" && e.service == "proxy")
+        );
     }
 
     #[test]

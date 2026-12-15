@@ -37,7 +37,7 @@ use crate::guest::{GuestLink, OpnApiLink};
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha512};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -57,6 +57,7 @@ use vop_opnsense::config_xml::document::{BootstrapIdentity, render_document};
 use vop_opnsense::config_xml::{InterfaceMap, RenderContext};
 use vop_opnsense::first_boot::{FirstBootInput, GuestdTls};
 use vop_opnsense::pkgcache;
+use vop_opnsense::pkgsum as pkgcache_sum;
 use vop_opnsense::plugins::{self, PackageInfo};
 use vop_opnsense::repo_server::{RepoServer, RepoServerConfig};
 use vop_opnsense::sys::HttpFetch;
@@ -458,13 +459,48 @@ fn write_file(root: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), Prov
 pub trait ConsoleIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ConsoleIo for T {}
 
+/// Why a plugin installation failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PluginInstallError {
+    /// OPNsense installs plugins only on a core that matches the
+    /// repository (live 26.7 finding); the core update comes first.
+    #[error("the OPNsense core is older than the repository's ({0})")]
+    CoreOutOfDate(String),
+    /// Any other failure.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// One look at a running core update (`/api/core/firmware/upgradestatus`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatePoll {
+    /// Still running (or the status still shows the previous action).
+    Running,
+    /// Finished.
+    Done,
+    /// Failed, with the end of its log.
+    Failed(String),
+    /// The web GUI does not answer (connection refused, or HTTP 404 from
+    /// a lighttpd left running with the replaced core, live 26.7 finding).
+    Unavailable,
+}
+
 /// OPNsense firmware calls used for the plugins (design 11.2 step 5).
 #[async_trait]
 pub trait Firmware: Send + Sync {
     /// The package catalogue (`/api/core/firmware/info`).
     async fn catalog(&self) -> Result<Vec<PackageInfo>, String>;
     /// Installs one plugin and waits for the backend.
-    async fn install(&self, plugin: &str) -> Result<(), String>;
+    async fn install(&self, plugin: &str) -> Result<(), PluginInstallError>;
+    /// Starts the update of the OPNsense packages (core included) from the
+    /// current mirror (`/api/core/firmware/update`); the returned baseline
+    /// tells this update's status from the previous action's.
+    async fn start_update(&self) -> Result<vop_opnsense::api::ActionBaseline, String>;
+    /// Polls the update started with `baseline`.
+    async fn poll_update(&self, baseline: &vop_opnsense::api::ActionBaseline) -> UpdatePoll;
+    /// Points the guest's firmware mirror at `url` (the host package
+    /// repository) before the plugins are installed.
+    async fn set_mirror(&self, url: &str) -> Result<(), String>;
     /// Restores the official firmware mirror.
     async fn reset_mirror(&self) -> Result<(), String>;
 }
@@ -533,42 +569,99 @@ fn caps_of(version: &str) -> Result<&'static ReleaseCapabilities, ProvisionError
         .ok_or_else(|| ProvisionError::UnknownRelease(version.to_owned()))
 }
 
+/// Failure of one repository download.
+#[derive(Debug)]
+enum FetchFailure {
+    /// The mirror answered with a non-success status (not retried).
+    Status(String),
+    /// Transport or local I/O failure (retried, see [`FETCH_ATTEMPTS`]).
+    Transport(String),
+}
+
+impl FetchFailure {
+    fn message(self) -> String {
+        match self {
+            FetchFailure::Status(m) | FetchFailure::Transport(m) => m,
+        }
+    }
+}
+
+/// Attempts per repository file: the official mirror closes kept-alive
+/// connections after some requests, and a request sent on such a
+/// connection fails with a transport error (live finding).
+pub const FETCH_ATTEMPTS: u32 = 3;
+/// Pause before the second attempt (doubled for each further one).
+pub const FETCH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Streams `url` to `dest`; `Ok(false)` when the content does not have the
+/// planned checksum (verified while streaming, BLAKE2b or SHA-256 as the
+/// catalogue publishes it).
 async fn fetch_to(
     fetch: &dyn HttpFetch,
     url: &reqwest::Url,
     dest: &Path,
-) -> Result<String, String> {
+    mut hasher: Option<pkgcache_sum::SumHasher>,
+) -> Result<bool, FetchFailure> {
+    let io = |e: std::io::Error| FetchFailure::Transport(format!("{}: {e}", dest.display()));
+    let net = |e: vop_opnsense::sys::FetchError| match e {
+        vop_opnsense::sys::FetchError::Status(s) => {
+            FetchFailure::Status(format!("{url}: HTTP {s}"))
+        }
+        other => FetchFailure::Transport(format!("{url}: {other}")),
+    };
     if let Some(dir) = dest.parent() {
-        tokio::fs::create_dir_all(dir)
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(dir).await.map_err(io)?;
     }
-    let resp = fetch.get_stream(url, 0).await.map_err(|e| e.to_string())?;
+    let resp = fetch.get_stream(url, 0).await.map_err(net)?;
     if resp.status != 200 {
-        return Err(format!("{url}: HTTP {}", resp.status));
+        return Err(FetchFailure::Status(format!("{url}: HTTP {}", resp.status)));
     }
     let partial = dest.with_extension("partial");
-    let mut file = tokio::fs::File::create(&partial)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut sha = Sha256::new();
+    let mut file = tokio::fs::File::create(&partial).await.map_err(io)?;
     let mut body = resp.body;
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|e| e.to_string())?;
-        sha.update(&chunk);
-        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        let chunk = chunk.map_err(net)?;
+        if let Some(h) = hasher.as_mut() {
+            h.update(&chunk);
+        }
+        file.write_all(&chunk).await.map_err(io)?;
     }
-    file.sync_all().await.map_err(|e| e.to_string())?;
+    file.sync_all().await.map_err(io)?;
     drop(file);
-    tokio::fs::rename(&partial, dest)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(hex::encode(sha.finalize()))
+    if !hasher.is_none_or(pkgcache_sum::SumHasher::matches) {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Ok(false);
+    }
+    tokio::fs::rename(&partial, dest).await.map_err(io)?;
+    Ok(true)
 }
 
-fn sha256_file(path: &Path) -> Option<String> {
-    let data = std::fs::read(path).ok()?;
-    Some(hex::encode(Sha256::digest(&data)))
+/// [`fetch_to`] with up to [`FETCH_ATTEMPTS`] attempts on transport
+/// failures.
+async fn fetch_with_retry(
+    fetch: &dyn HttpFetch,
+    url: &reqwest::Url,
+    f: &pkgcache::PkgFetch,
+) -> Result<bool, String> {
+    let mut delay = FETCH_RETRY_DELAY;
+    let mut attempt = 1;
+    loop {
+        match fetch_to(fetch, url, &f.dest, f.hasher()).await {
+            Ok(v) => return Ok(v),
+            Err(FetchFailure::Transport(m)) if attempt < FETCH_ATTEMPTS => {
+                tracing::debug!(url = %url, attempt, error = %m, "repository download retried");
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2);
+                attempt += 1;
+            }
+            Err(e) => return Err(e.message()),
+        }
+    }
+}
+
+/// True when the cached file exists with the planned checksum.
+fn cached(f: &pkgcache::PkgFetch) -> bool {
+    f.sum.is_some() && std::fs::read(&f.dest).is_ok_and(|data| pkgcache::verify_fetched(f, &data))
 }
 
 /// Fetches the plugin packages and their dependencies into
@@ -619,15 +712,13 @@ pub async fn preflight_packages(
     ));
     let mut fetched = 0;
     for f in &plan.fetches {
-        if f.sha256.is_some()
-            && sha256_file(&f.dest).is_some_and(|s| pkgcache::verify_fetched(f, &s))
-        {
+        if cached(f) {
             continue;
         }
         let url = reqwest::Url::parse(&f.url).map_err(|e| pre(&e))?;
-        match fetch_to(fetch, &url, &f.dest).await {
-            Ok(sum) if pkgcache::verify_fetched(f, &sum) => fetched += 1,
-            Ok(_) => {
+        match fetch_with_retry(fetch, &url, f).await {
+            Ok(true) => fetched += 1,
+            Ok(false) => {
                 let _ = std::fs::remove_file(&f.dest);
                 return Err(ProvisionError::Preflight(format!(
                     "checksum mismatch for {}",
@@ -1130,7 +1221,7 @@ pub async fn bootstrap(
         &mut facts,
         guest,
         opn,
-        mirror.is_some(),
+        mirror.as_deref(),
         report,
     )
     .await;
@@ -1166,10 +1257,22 @@ async fn resume(
     let root = req.runtime_root.as_path();
     let (host, guest_ip) = io.mgmt_addrs(&req.config);
     // The guest's firmware mirror may still point at the host repository.
-    let repo = start_repo(root, caps, host, guest_ip, io.repo_port()).await?;
-    let mirror_used = repo.is_some();
-    let result = after_reboot(io, req, creds, &mut facts, guest, opn, mirror_used, report).await;
-    stop_repo(repo.map(|(r, _)| r), report).await;
+    let (repo, mirror) = match start_repo(root, caps, host, guest_ip, io.repo_port()).await? {
+        Some((r, m)) => (Some(r), Some(m)),
+        None => (None, None),
+    };
+    let result = after_reboot(
+        io,
+        req,
+        creds,
+        &mut facts,
+        guest,
+        opn,
+        mirror.as_deref(),
+        report,
+    )
+    .await;
+    stop_repo(repo, report).await;
     result?;
     facts.provisioned_at = vop_domain::UtcTimestamp::now().to_rfc3339();
     facts.save(root)?;
@@ -1184,7 +1287,7 @@ async fn after_reboot(
     facts: &mut GuestFacts,
     guest: &GuestLink,
     opn: &OpnApiLink,
-    mirror_used: bool,
+    mirror: Option<&str>,
     report: &Reporter,
 ) -> Result<(), ProvisionError> {
     let root = req.runtime_root.as_path();
@@ -1225,10 +1328,21 @@ async fn after_reboot(
             creds.pin,
         )
         .map_err(ProvisionError::Plugins)?;
-    let result = install_plugins(fw.as_ref(), facts, report).await;
+    // The initial config.xml already names the host repository; a guest
+    // resumed after an earlier attempt may have the official mirror again
+    // (restored by that attempt), so it is set explicitly.
+    let result = match mirror {
+        Some(m) => match fw.set_mirror(m).await {
+            Ok(()) => install_plugins(fw.as_ref(), guest, req, facts, report).await,
+            Err(e) => Err(ProvisionError::Plugins(format!(
+                "pointing the firmware mirror at the host package repository: {e}"
+            ))),
+        },
+        None => install_plugins(fw.as_ref(), guest, req, facts, report).await,
+    };
     // The host repository stops after provisioning: the official mirror is
     // restored whether or not the plugins succeeded.
-    if mirror_used {
+    if mirror.is_some() {
         match fw.reset_mirror().await {
             Ok(()) => report("official firmware mirror restored".into()),
             Err(e) if result.is_ok() => return Err(ProvisionError::Plugins(e)),
@@ -1238,19 +1352,117 @@ async fn after_reboot(
     result
 }
 
+/// Polls in a row without an API answer before the web GUI is restarted
+/// through guestd during a core update.
+pub const GUI_LOST_POLLS: u32 = 12;
+
+/// Runs the core update to its end. Live 26.7 finding: once the core
+/// package is replaced, the running lighttpd answers every API path with
+/// 404 (update.sh's own web GUI restart leaves it running), so a GUI that
+/// stays unavailable for [`GUI_LOST_POLLS`] polls is restarted through
+/// guestd, and the web GUI is restarted once more after the update.
+async fn update_core(
+    fw: &dyn Firmware,
+    guest: &GuestLink,
+    req: &BootstrapRequest,
+) -> Result<(), String> {
+    let baseline = fw.start_update().await?;
+    let deadline = tokio::time::Instant::now() + UPDATE_TIMEOUT;
+    let mut unavailable = 0u32;
+    loop {
+        match fw.poll_update(&baseline).await {
+            UpdatePoll::Done => break,
+            UpdatePoll::Failed(log) => return Err(format!("the update failed: {log}")),
+            UpdatePoll::Running => unavailable = 0,
+            UpdatePoll::Unavailable => {
+                unavailable += 1;
+                if unavailable >= GUI_LOST_POLLS {
+                    restart_gui_only(guest).await?;
+                    unavailable = 0;
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the update did not finish within {UPDATE_TIMEOUT:?}"
+            ));
+        }
+        tokio::time::sleep(req.poll).await;
+    }
+    restart_web_gui(fw, guest, req).await
+}
+
+/// Limit of the core update.
+pub const UPDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// `configctl webgui restart` through guestd (a reload-only apply).
+async fn restart_gui_only(guest: &GuestLink) -> Result<(), String> {
+    let c = guest.client().map_err(|e| e.to_string())?;
+    let apply = vop_contracts::guest::ConfigApply {
+        sections: Vec::new(),
+        reloads: vec![vop_contracts::guest::ConfigctlAction::new(
+            "webgui",
+            "restart",
+            &[],
+        )],
+    };
+    let r = c.apply_config(&apply).await.map_err(|e| e.to_string())?;
+    if !r.applied {
+        return Err(format!("web GUI restart failed: {:?}", r.reloads));
+    }
+    Ok(())
+}
+
+/// Restarts the web GUI through guestd and waits until the OPNsense API
+/// answers again (the API itself may be the broken part).
+async fn restart_web_gui(
+    fw: &dyn Firmware,
+    guest: &GuestLink,
+    req: &BootstrapRequest,
+) -> Result<(), String> {
+    restart_gui_only(guest).await?;
+    let up = support::wait_until(req.stage_timeout, req.poll, || async {
+        fw.catalog().await.is_ok()
+    })
+    .await;
+    if up {
+        Ok(())
+    } else {
+        Err("the OPNsense API does not answer after the web GUI restart".into())
+    }
+}
+
 async fn install_plugins(
     fw: &dyn Firmware,
+    guest: &GuestLink,
+    req: &BootstrapRequest,
     facts: &mut GuestFacts,
     report: &Reporter,
 ) -> Result<(), ProvisionError> {
     let catalog = fw.catalog().await.map_err(ProvisionError::Plugins)?;
     let plan =
         plugins::install_plan(&catalog).map_err(|e| ProvisionError::Plugins(e.to_string()))?;
+    let mut core_updated = false;
     for p in &plan.install {
         report(format!("installing {p}"));
-        fw.install(p)
-            .await
-            .map_err(|e| ProvisionError::Plugins(format!("{p}: {e}")))?;
+        loop {
+            match fw.install(p).await {
+                Ok(()) => break,
+                // The package cache holds the core closure
+                // (`pkgcache::CORE_PACKAGE`): update once, then retry.
+                Err(PluginInstallError::CoreOutOfDate(why)) if !core_updated => {
+                    report(format!(
+                        "updating the OPNsense packages from the package cache first: {why}"
+                    ));
+                    update_core(fw, guest, req)
+                        .await
+                        .map_err(|e| ProvisionError::Plugins(format!("core update: {e}")))?;
+                    core_updated = true;
+                    report(format!("installing {p}"));
+                }
+                Err(e) => return Err(ProvisionError::Plugins(format!("{p}: {e}"))),
+            }
+        }
     }
     let catalog = fw.catalog().await.map_err(ProvisionError::Plugins)?;
     facts.plugins =

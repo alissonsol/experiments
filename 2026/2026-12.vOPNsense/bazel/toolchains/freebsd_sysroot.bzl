@@ -65,7 +65,7 @@ def _freebsd_sysroot_impl(rctx):
 freebsd_sysroot = repository_rule(
     implementation = _freebsd_sysroot_impl,
     attrs = {
-        "release": attr.string(mandatory = True, doc = "FreeBSD release, e.g. 15.2-RELEASE."),
+        "release": attr.string(mandatory = True, doc = "FreeBSD release, e.g. 15.1-RELEASE."),
         "sha256": attr.string(mandatory = True, doc = "SHA-256 of base.txz."),
         "urls": attr.string_list(mandatory = True, doc = "Download URLs of base.txz."),
     },
