@@ -227,6 +227,9 @@ pub struct CtlEnv {
     pub release_dir: Option<PathBuf>,
     /// `$HOME`.
     pub home: Option<PathBuf>,
+    /// `$XDG_RUNTIME_DIR` (private per-user directory; holds the 0600
+    /// browser launch page so the login token never appears in an argv).
+    pub runtime_dir: Option<PathBuf>,
     /// A graphical session is available.
     pub graphical: bool,
     /// Per-request timeout.
@@ -595,14 +598,150 @@ async fn open_gui(
         if let Some(fp) = r.json["admin_cert_fp_sha256"].as_str() {
             emit(io.out, &format!("Expected certificate fingerprint: {fp}"));
         }
-        if env.graphical && !matches!(sys.run("xdg-open", &[url]), Ok((0, _))) {
-            emit(
-                io.err,
-                "could not open a browser; open the URL above manually",
-            );
+        if env.graphical {
+            let snap = default_browser_is_snap(sys);
+            let opened = match launch_dir(env, snap).and_then(|dir| launch_page(&dir, &url)) {
+                Ok(page) => matches!(
+                    sys.run("xdg-open", &[page.display().to_string()]),
+                    Ok((0, _))
+                ),
+                Err(e) => {
+                    emit(
+                        io.err,
+                        &format!("vopnsensectl: cannot write the browser launch page: {e}"),
+                    );
+                    false
+                }
+            };
+            if !opened {
+                emit(
+                    io.err,
+                    "could not open a browser; open the URL above manually",
+                );
+            }
         }
     }
     code
+}
+
+/// File name of the browser launch page in `$XDG_RUNTIME_DIR`.
+pub const LAUNCH_PAGE: &str = "vopnsense-login.html";
+
+fn html_escape(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '&' => "&amp;".to_owned(),
+            '<' => "&lt;".to_owned(),
+            '>' => "&gt;".to_owned(),
+            '"' => "&quot;".to_owned(),
+            '\'' => "&#39;".to_owned(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// The launch page: redirects the browser to the login URL. The single-use
+/// token is only in this file, never in an argv that other local users
+/// could read from `/proc/<pid>/cmdline` (APP-003).
+pub fn launch_page_html(url: &str) -> String {
+    let u = html_escape(url);
+    format!(
+        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
+         <meta name=\"referrer\" content=\"no-referrer\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={u}\">\
+         <title>vOPNsense login</title></head>\
+         <body><p><a href=\"{u}\">Continue to the vOPNsense GUI</a></p></body></html>\n"
+    )
+}
+
+/// Private launch-page directory under `$HOME` for snap-confined browsers.
+/// Strictly confined snaps (Firefox and Chromium on stock Ubuntu) can read
+/// only non-hidden files in the home directory, not `$XDG_RUNTIME_DIR`.
+pub const SNAP_LAUNCH_DIR: &str = "vOPNsense-login";
+
+/// True when the desktop's default web browser is a snap. Snap desktop
+/// file ids have the form `<snap>_<app>.desktop` (e.g.
+/// `firefox_firefox.desktop`); deb-packaged browsers do not contain `_`.
+fn default_browser_is_snap(sys: &dyn CtlSys) -> bool {
+    match sys.run(
+        "xdg-settings",
+        &["get".to_owned(), "default-web-browser".to_owned()],
+    ) {
+        Ok((0, out)) => is_snap_desktop_id(out.trim()),
+        _ => false,
+    }
+}
+
+/// Matches `<snap>_<app>.desktop`.
+pub fn is_snap_desktop_id(id: &str) -> bool {
+    id.strip_suffix(".desktop")
+        .and_then(|stem| stem.split_once('_'))
+        .is_some_and(|(snap, app)| {
+            let ok = |s: &str| {
+                !s.is_empty()
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            };
+            ok(snap) && ok(app)
+        })
+}
+
+/// The private directory for the launch page: `$XDG_RUNTIME_DIR`, or, for a
+/// snap browser, a 0700 `~/vOPNsense-login` directory the browser can read.
+fn launch_dir(env: &CtlEnv, snap: bool) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if !snap {
+        return env.runtime_dir.clone().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set")
+        });
+    }
+    let home = env
+        .home
+        .as_ref()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "HOME is not set"))?;
+    let dir = home.join(SNAP_LAUNCH_DIR);
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    // Never follow a planted link or use a directory others can read.
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.is_dir()
+        || meta.permissions().mode() & 0o077 != 0
+        || meta.uid() != nix::unistd::getuid().as_raw()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a directory owned by you with mode 0700",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(dir)
+}
+
+/// Writes the launch page for `url` as a fresh 0600 file in the private
+/// directory `dir` and returns its path.
+fn launch_page(dir: &Path, url: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(LAUNCH_PAGE);
+    // A fresh file: never write through an existing file or link.
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&path)?;
+    f.write_all(launch_page_html(url).as_bytes())?;
+    f.sync_all()?;
+    Ok(path)
 }
 
 fn confirm(sys: &dyn CtlSys, io: &mut Io<'_>, phrase: &str, what: &str) -> Result<String, i32> {

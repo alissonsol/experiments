@@ -18,6 +18,8 @@ struct FakeSys {
     spawned: Mutex<Vec<(PathBuf, Vec<String>)>>,
     ran: Mutex<Vec<(String, Vec<String>)>>,
     run_status: Mutex<Option<std::io::Result<(i32, String)>>>,
+    /// Per-program results, checked before `run_status`.
+    run_outputs: Mutex<std::collections::HashMap<String, (i32, String)>>,
     lines: Mutex<VecDeque<String>>,
     spawn_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
@@ -34,6 +36,9 @@ impl CtlSys for FakeSys {
     }
     fn run(&self, program: &str, args: &[String]) -> std::io::Result<(i32, String)> {
         self.ran.lock().push((program.to_owned(), args.to_vec()));
+        if let Some(v) = self.run_outputs.lock().get(program) {
+            return Ok(v.clone());
+        }
         match self.run_status.lock().as_ref() {
             Some(Ok(v)) => Ok(v.clone()),
             Some(Err(e)) => Err(std::io::Error::new(e.kind(), e.to_string())),
@@ -62,6 +67,7 @@ fn env_for(sock: &Path, dir: &Path) -> CtlEnv {
         install_toml: dir.join("not-installed.toml"),
         release_dir: None,
         home: Some(dir.join("home")),
+        runtime_dir: Some(dir.to_path_buf()),
         graphical: false,
         timeout: Duration::from_secs(5),
         poll: Duration::from_millis(20),
@@ -503,7 +509,86 @@ async fn unreachable_controller_and_open_gui() {
             .iter()
             .any(|(p, _)| p.ends_with("vopnsense-native"))
     );
-    assert!(sys.ran.lock().iter().any(|(p, _)| p == "xdg-open"));
+    // The browser gets a 0600 launch page; the token never appears in an
+    // argv (readable by every local user through /proc).
+    let opened = sys
+        .ran
+        .lock()
+        .iter()
+        .find(|(p, _)| p == "xdg-open")
+        .cloned()
+        .expect("xdg-open ran");
+    let page = dir.path().join(super::LAUNCH_PAGE);
+    assert_eq!(opened.1, vec![page.display().to_string()]);
+    assert!(
+        sys.ran
+            .lock()
+            .iter()
+            .all(|(_, a)| a.iter().all(|x| !x.contains("ott=")))
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&page).expect("page");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let html = std::fs::read_to_string(&page).expect("read");
+        assert!(html.contains("http-equiv=\"refresh\""), "{html}");
+        assert!(html.contains("/login#ott="), "{html}");
+    }
+    // Without a private runtime directory nothing is opened.
+    env.runtime_dir = None;
+    let opens = |sys: &FakeSys| {
+        sys.ran
+            .lock()
+            .iter()
+            .filter(|(p, _)| p == "xdg-open")
+            .count()
+    };
+    let opened_before = opens(&sys);
+    let (code, out, err) = exec(parse(&["open-gui", "--browser"]), &env, &sys).await;
+    assert_eq!(code, 0);
+    assert!(out.contains("login#ott="));
+    assert!(err.contains("XDG_RUNTIME_DIR"), "{err}");
+    assert!(err.contains("open the URL above manually"));
+    assert_eq!(opens(&sys), opened_before);
+    // A snap-confined default browser cannot read $XDG_RUNTIME_DIR: the
+    // page goes to a private 0700 ~/vOPNsense-login directory instead.
+    std::fs::create_dir_all(dir.path().join("home")).expect("home");
+    sys.run_outputs.lock().insert(
+        "xdg-settings".to_owned(),
+        (0, "firefox_firefox.desktop\n".to_owned()),
+    );
+    let (code, _, err) = exec(parse(&["open-gui", "--browser"]), &env, &sys).await;
+    assert_eq!(code, 0, "{err}");
+    let snap_dir = dir.path().join("home").join(super::SNAP_LAUNCH_DIR);
+    let snap_page = snap_dir.join(super::LAUNCH_PAGE);
+    let last = sys
+        .ran
+        .lock()
+        .iter()
+        .rev()
+        .find(|(p, _)| p == "xdg-open")
+        .cloned()
+        .expect("xdg-open ran");
+    assert_eq!(last.1, vec![snap_page.display().to_string()]);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::fs::metadata(&snap_dir).expect("dir");
+        assert_eq!(d.permissions().mode() & 0o777, 0o700);
+        let f = std::fs::metadata(&snap_page).expect("page");
+        assert_eq!(f.permissions().mode() & 0o777, 0o600);
+    }
+    // A launch directory others can read is refused, never used.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&snap_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let opened_before = opens(&sys);
+    let (code, _, err) = exec(parse(&["open-gui", "--browser"]), &env, &sys).await;
+    assert_eq!(code, 0);
+    assert!(err.contains("mode 0700"), "{err}");
+    assert_eq!(opens(&sys), opened_before);
+    sys.run_outputs.lock().clear();
+    env.runtime_dir = Some(dir.path().to_path_buf());
     *sys.run_status.lock() = Some(Ok((3, String::new())));
     let (code, _, err) = exec(parse(&["open-gui", "--browser"]), &env, &sys).await;
     assert_eq!(code, 0);
@@ -721,4 +806,34 @@ fn uuid_and_issue_helpers() {
     };
     assert_eq!(issue_at(&r, "passphrase"), Some("wrong passphrase"));
     assert!(issue_at(&r, "confirmation").is_none());
+}
+
+#[test]
+fn launch_page_escapes_the_url() {
+    let html = super::launch_page_html("https://127.0.0.1:1/login#ott=a\"<b>&'");
+    assert!(html.contains("ott=a&quot;&lt;b&gt;&amp;&#39;"), "{html}");
+    assert!(!html.contains("<b>"));
+}
+
+#[test]
+fn snap_desktop_ids_are_recognised() {
+    for id in [
+        "firefox_firefox.desktop",
+        "chromium_chromium.desktop",
+        "brave_brave.desktop",
+    ] {
+        assert!(super::is_snap_desktop_id(id), "{id}");
+    }
+    for id in [
+        "firefox.desktop",
+        "google-chrome.desktop",
+        "org.mozilla.firefox.desktop",
+        "_firefox.desktop",
+        "firefox_.desktop",
+        "firefox_firefox",
+        "fire fox_firefox.desktop",
+        "",
+    ] {
+        assert!(!super::is_snap_desktop_id(id), "{id}");
+    }
 }

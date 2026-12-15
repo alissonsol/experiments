@@ -8,8 +8,12 @@ design (`vOPNsense.design.md`) remain normative. Failure handling is in
 
 > **Status.** The implementation is complete and passes its hermetic tests,
 > but it is **not qualified** and no feasibility gate has been run (see
-> [qualification.md](qualification.md)). Nothing in this guide has been
-> exercised on a real appliance host with a real OPNsense guest. Read
+> [qualification.md](qualification.md)). Developer live runs drove the
+> controller, `vop-guestd` and `vop-icapd` against a real OPNsense 26.7 /
+> FreeBSD 15.1 VM on isolated test networks (qualification.md "Live VM
+> pre-validation" and "Live controller activation"); they are not
+> qualification evidence. This guide has not been exercised end to end on a
+> real appliance host with real NICs and LAN clients. Read
 > [Known open items](#known-open-items) before you use vOPNsense on a
 > network you depend on.
 
@@ -21,7 +25,7 @@ design (`vOPNsense.design.md`) remain normative. Failure handling is in
 | Privileged helper | `vopnsense-privileged` (root, socket-activated, closed operation list, approval tokens re-checked) |
 | Operators | members of the Ubuntu group `vopnsense-admin`. The installer adds the installing user. Membership is checked live through peer credentials, and no password is ever asked for or stored. |
 | API | `/run/vopnsense/api.sock` (native GUI, `vopnsensectl`), and `https://127.0.0.1:47443` / `https://[::1]:47443` (browser GUI). Never on any other address. |
-| Runtime root | the absolute directory chosen during setup, outside the project tree (VM disks, cache disk, database, telemetry, CA, secrets, backups). `/etc/vopnsense/install.toml` points to it. |
+| Runtime root | the absolute directory chosen during setup, outside the project tree (VM disks, cache disk, database, telemetry, CA, secrets, backups). `/etc/vopnsense/install.toml` points to it. When the privileged helper creates it (setup wizard), every existing parent directory must be owned by root and not writable by group or others (so not below a home directory), and no part of the path may be a symlink. |
 | Releases | `build.sh` writes `dist/releases/<id>/`, and `dist/current` points to the last successful one. Installed copies live in `/opt/vopnsense/releases/<id>`, and `/opt/vopnsense/current` points to the active one. |
 
 Every change to the appliance follows **draft → validate → plan → approve →
@@ -43,6 +47,23 @@ apply**. Disruptive actions require a typed confirmation phrase:
 
 ## 2. Build
 
+### 2.1 Get the source
+
+The project is delivered as a source tree. Place it at `~/git/vOPNsense`
+(DEV-002), for example:
+
+```bash
+git clone <repository-url> ~/git/vOPNsense
+cd ~/git/vOPNsense
+./build.sh
+```
+
+`build.sh` and `run.sh` locate the project from their own path, so they work
+from any working directory (for example `~/git/vOPNsense/run.sh`). Keep the
+runtime root outside this tree (section 3.3).
+
+### 2.2 Build commands
+
 ```bash
 ./build.sh            # resolve mode: latest compatible stable dependencies, recorded in the lock files
 ./build.sh --locked   # reproducible: exactly the recorded versions (exit 75 if a lock would change)
@@ -50,7 +71,9 @@ apply**. Disruptive actions require a typed confirmation phrase:
 
 If anything is missing, `build.sh` first runs
 `scripts/bootstrap/install-build-prerequisites.sh --check` and then
-`--install`. Only that step uses `sudo`, and only for `apt-get install`. The
+`--install`. Only that step uses `sudo`, and only for `apt-get update` and
+`apt-get install` of the missing packages. If apt fails, the step prints
+the apt output and the exact command to run by hand. The
 final table lists every step as PASS, FAIL or SKIPPED (reason). A release is
 promoted to `dist/current` only when every step has passed. If you build with
 `--skip-tests`, the release is marked untested, and the installer refuses it
@@ -92,19 +115,58 @@ product feature), then open the printed URL locally:
 ssh -L 47443:127.0.0.1:47443 admin@appliance
 ```
 
+The browser login token is never put on a command line: in a graphical
+session `vopnsensectl` writes a private (0600) launch page to
+`$XDG_RUNTIME_DIR/vopnsense-login.html` and opens that file. When the
+default browser is a snap (stock Ubuntu Firefox or Chromium, which cannot
+read `$XDG_RUNTIME_DIR`), the page goes to a private 0700 directory
+`~/vOPNsense-login/` instead; `vopnsensectl` refuses that directory if it is
+a link, is not yours, or is readable by others. The token is
+single use, valid for 60 s, and only accepted from a connection of the user
+it was issued to (the controller checks the owner of the loopback client
+socket), so a token seen by another local user is useless.
+
+The setup-mode controller runs without privileges and without the
+privileged helper (which is installed with the service). It therefore
+installs nothing itself; elevation happens once, at **Activate**, through
+polkit (`pkexec`). That needs a polkit authentication agent: a graphical
+session has one. Over SSH there is none (`pkexec` reports "No authentication
+agent found", and the GUI says so). In that case run the installer in a
+terminal on the host, where polkit asks for the password on the terminal:
+
+```bash
+scripts/host/install-service.sh --runtime-root /srv/vopnsense --start
+```
+
+The setup-mode controller notices the installation (the new
+`/etc/vopnsense/install.toml`) and stops by itself, and the service takes
+over. Then run `./run.sh` again.
+
 ### 3.3 The setup wizard (Configuration ▸ Setup wizard)
 
-The steps, in order:
+In **setup mode** (the controller started by `./run.sh` in your session
+before the service exists) the wizard has only three steps: **Runtime
+root**, **Operating-system check** (Ubuntu 26.04, x86_64; missing packages
+are listed, not installed) and **Install the service & hand over**
+(**Activate**, see below). It collects no configuration, because nothing
+entered in setup mode is carried over. After the handover the installed
+controller's wizard has the steps, in order:
 
 1. **Runtime root.** It must be an absolute path outside the project tree
    and `$HOME/git`, on a local ext4/xfs/btrfs filesystem with enough space.
-   A directory that does not exist is created through the privileged helper.
-2. **Prerequisites.** Missing host packages are installed after an
-   approval, through the helper's `apt` operation. Ubuntu release upgrades
-   are never offered. The OPNsense VM boots with BIOS (SeaBIOS, part of
-   `qemu-system-x86`), because the OPNsense nano image has no EFI system
-   partition. The UEFI firmware package `ovmf` is therefore optional: it is
-   offered but blocks activation only when UEFI boot is configured.
+   In setup mode a directory you can create yourself is created at once; one
+   that needs administrator rights (for example `/srv/vopnsense`) must be
+   absent or empty and is created by the polkit installer at **Activate**.
+   In the installed controller it is created through the privileged helper.
+2. **Prerequisites.** The installed controller installs the missing
+   packages after an approval, through the helper's `apt` operation. (In
+   setup mode only the operating-system check runs; there the API answers a
+   package installation request with an explanation and the `apt-get`
+   command if you prefer to install them yourself.) Ubuntu release upgrades are never offered. The OPNsense VM
+   boots with BIOS (SeaBIOS, part of `qemu-system-x86`), because the
+   OPNsense nano image has no EFI system partition. The UEFI firmware
+   package `ovmf` is therefore optional: it is offered but blocks activation
+   only when UEFI boot is configured.
 3. **Interfaces & roles, WAN, LAN/VLANs, Management, Resources, DNS,
    Firewall/port-forwards.**
 4. **Failure policy.** Fail-closed is the default. Fail-open requires you to
@@ -118,9 +180,17 @@ The steps, in order:
 7. **Review plan & activate.** Validate, Plan, then **Activate** with
    `ACTIVATE`.
 
-From setup mode, activation installs the system service through polkit
-(administrator authentication). The plan then runs in the installed
-controller. The same installation can be done by hand:
+From setup mode, **Activate** only installs the system service through
+polkit (administrator authentication) and hands over: the installer queues
+the start of `vopnsensed.service` (`--handover`), the setup-mode controller
+stops a few seconds later and releases its instance socket and the HTTPS
+port, and the service, which waits up to 30 s for them, takes over. The
+operation's final message says so. Then reopen the GUI (`./run.sh`): the
+installed controller shows the wizard again, installs the missing
+prerequisites (step 2) and runs the activation plan. The setup-mode state
+(drafts, approvals) lives in `$XDG_RUNTIME_DIR/vopnsense-setup` and is **not
+carried over**: enter the configuration again in the installed controller
+before **Activate** there. The same installation can be done by hand:
 
 ```bash
 scripts/host/install-service.sh --runtime-root /srv/vopnsense --start
@@ -359,7 +429,14 @@ unassessed advisory, or missing or stale evidence, exists.
 - **New vOPNsense release:** build it with `./build.sh`, then install it with
   `scripts/host/install-service.sh`. The installed installer verifies the new
   release and hands off to the release's own installer. The VM keeps
-  forwarding while the controller restarts.
+  forwarding while the controller restarts. This always asks for
+  administrator authentication (polkit): the privileged helper never
+  installs a release the controller staged, because that code later runs as
+  root. The helper's `InstallRelease` only re-activates a release that the
+  installer already put in `/opt/vopnsense/releases/<id>` (for example to
+  go back to the previous release); a release offered in
+  Updates & Advisories that is not installed yet fails at that step with a
+  pointer to `install-service.sh`.
 
 ### 4.7 Backups
 
@@ -517,15 +594,16 @@ complete list.
   implemented, so such releases are flagged and refused. The console
   automaton's prompts and the `first-boot.sh` commands have been tested only
   against a scripted fake console.
-- **FG-03 / FG-08: OPNsense field names.** The model field names for
-  os-squid, os-clamav, os-c-icap, the IDS model and dnsmasq were written from
-  upstream conventions. They must be checked against a real OPNsense 26.7
-  `config.xml`. The same applies to:
-  - the account names `clamav` and `c_icap`;
+- **FG-03 / FG-08: OPNsense field names.** The developer live runs
+  (qualification.md "Live controller activation") applied the rendered
+  sections to OPNsense 26.7 with os-squid 1.5, os-c-icap 1.9 and os-clamav
+  1.8.1 installed; every merged model (CICAP, ClamAV, Firewall Alias, IDS,
+  Proxy, Unbound) passed the model validation, `squid -k parse` was clean,
+  and the IDS, c-icap and ClamAV field names were corrected against 26.7.
+  Still unconfirmed:
   - the OPNsense API privileges (currently `page-all`);
-  - the firmware-mirror set and reset calls;
-  - the compat entries for 26.1 and 24.7, which are unconfirmed (only 26.7 was
-    checked against the mirror).
+  - the compat entries for 26.1 and 24.7 (only 26.7 was checked);
+  - the base/kernel set update after a core update.
 - **FG-04: Squid, decrypted inspection and AV limits.** To confirm on the
   qualified Squid and OPNsense 26.7:
   - which port Squid's `localport`/`localip` report for intercepted
@@ -538,6 +616,30 @@ complete list.
   placeholder destination address (see design 0.3). The clamd/c-icap limits
   (inclusive or not, nested archives, `SendPercentData` holding the tail)
   and the Suricata flow-record latency also need measurement.
+- **clamd offline.** The os-clamav rc script does not start clamd without a
+  signature database, which only freshclam provides. On the isolated live
+  runs clamd therefore never ran, so AV detection (EICAR blocked by
+  detection, clean file delivered) is not yet shown end to end. The QA
+  content cache (`scripts/dev/live-vm/qa-content.sh`) is meant to close this
+  on the next live run.
+- **OPNsense 26.7 clamd limits (AV-002).** os-clamav 1.8.1 cannot set
+  `StreamMaxLength`, `MaxEmbeddedPE`, `MaxScanTime` or `AlertExceedsMax`.
+  vop-guestd therefore runs clamd with a composed configuration:
+  `/usr/local/vopnsense/etc/clamav/clamd.conf`, selected by
+  `/usr/local/etc/rc.conf.d/clamav_clamd`. Do not edit or remove these
+  files on the guest; guestd rewrites them within 60 s. A problem with them,
+  or a clamd that runs without them (also after a failed restart), shows
+  clamd as not running in the Health view (fail closed) until guestd has
+  seen clamd running with them. The
+  `clamconf` check and the rc.conf.d mechanism still have to be confirmed on
+  the live guest (design 0.3 "ClamAV limits on 26.7").
+- **Block page or terminated download.** When inspection fails or blocks a
+  response before any body byte was released, the client gets the `403`
+  block page (objects up to the 256 KiB tail-hold window). After bytes were
+  released (larger downloads streamed while scanning, AV-003), the download
+  is cut off instead (no final chunk). The browser then shows a network or
+  incomplete-download error, not a block page. The Security view records
+  both cases with the bytes released.
 - **FG-05: cache residency and verdict reuse.** Verify the REQMOD-before-hit
   ordering that verdict reuse relies on. Measure the cost of the PURGE that
   is sent for every GET/HEAD without a current verdict.
@@ -545,8 +647,15 @@ complete list.
   reacquisition over PPPoE/DHCP, are unmeasured.
 - **FG-07: throughput.** 1 Gbps goodput, netmap IPS on virtio and
   single-worker Squid throughput are unmeasured.
-- **Guest components never exercised.** `vop-guestd`, `vop-icapd` and the
-  FreeBSD `tap(4)` sink have not run on a real FreeBSD guest.
+- **Payload IDS (`suricata_payload`).** On the live runs the payload
+  Suricata instance never started (it was never enabled), so every inspected
+  response hit the payload deadline. The fix (enable at first boot, guestd
+  enables and starts a configured but stopped bundle service) is untested on
+  a live guest. The `tap(4)` replay sink has not been exercised with traffic.
+- **Setup-mode handover.** The handover from the setup-mode controller to
+  the installed service (installer adopting the runtime root created by the
+  wizard, then `vopnsensed.service` starting on it) has been tested only with
+  `vopnsense-install --dry-run`, not on a real host.
 
 **Functional gaps:**
 
@@ -578,6 +687,34 @@ complete list.
   and they are missing from Suricata's `HOME_NET`.
 - **Kea backend.** With the Kea DHCP backend, local names are not registered
   in Unbound. NET-006 is met only with dnsmasq.
+- **Rogue DHCP check (NET-004).** Before a network's DHCPv4 or DHCPv6
+  server goes from off to on (at activation: every network with DHCP), the
+  privileged helper sends one DHCPDISCOVER and/or DHCPv6 Solicit on that
+  segment of the physical LAN NIC (untagged or 802.1Q-tagged) and listens
+  5 s. Activation probes before it changes the host network; a
+  configuration apply probes before it writes anything. Any answer refuses
+  the operation with the critical alarm `rogue-dhcp-server` (server address
+  and MAC); an incomplete probe refuses it too. Disable or disconnect the
+  other server (typically the old router's DHCP) and run the operation
+  again: it probes again and clears the alarm. Not yet verified on
+  hardware: a NIC that filters VLAN tags in hardware even in promiscuous
+  mode could hide a foreign server on a VLAN (qualification item).
+- **Enrolled clients on new addresses (PRX-003, PRX-007).** Interception
+  matches enrolled clients by their learned IP addresses
+  (`vop_enrolled4/6`), not by MAC. When an enrolled client starts using a
+  new address (an IPv6 temporary or new SLAAC address), its first
+  connections are routed directly until the address is learned from the
+  NDP/lease stream and the tables are pushed (the next controller tick).
+  The pf states of newly enrolled addresses are then killed, so the client
+  reconnects through the proxy; the direct window is bounded by the table
+  refresh, not by the connection lifetime. Link-layer classification (pf
+  `ether` rules tagging enrolled MACs, with unlearned addresses failing
+  closed) is not implemented; it needs pf `ether` support in the rule
+  model and the guest.
+- **URL redaction in icapd records.** `vop-icapd` strips user info, query
+  and fragment only; token-like path segments are redacted when the
+  controller stores the records (`vop_telemetry::redact`). The cache
+  inventory (vop-cache, guestd) redacts them itself.
 - **Bazel pipeline.** The Bazel integration (`./build.sh --bazel`) is being
   finished centrally. `docs/api/openapi.json` is not yet shipped in the
   release's `share/doc/`.
