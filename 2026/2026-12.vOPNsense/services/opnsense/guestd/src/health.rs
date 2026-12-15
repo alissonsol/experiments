@@ -113,6 +113,7 @@ pub struct HealthCollector {
     squid_check: Option<Arc<crate::squid_check::SquidEffectiveCheck>>,
     clamd_limits: Option<Arc<crate::clamd_limits::ClamdLimitOverlay>>,
     cicap_overlay: Option<Arc<crate::cicap_overlay::CicapOverlay>>,
+    link_layer: Option<Arc<crate::link_layer::LinkLayer>>,
 }
 
 impl std::fmt::Debug for HealthCollector {
@@ -170,7 +171,16 @@ impl HealthCollector {
             squid_check: None,
             clamd_limits: None,
             cicap_overlay: None,
+            link_layer: None,
         }
+    }
+
+    /// Reports a link-layer classification fault ([`crate::link_layer`])
+    /// in the pf entry's detail. pf itself keeps running (the guest is not
+    /// failed); the controller alarms on its own check of the same state.
+    pub fn with_link_layer(mut self, ll: Arc<crate::link_layer::LinkLayer>) -> HealthCollector {
+        self.link_layer = Some(ll);
+        self
     }
 
     /// Reports an empty or stub network rule set ([`crate::ids_rules`])
@@ -406,13 +416,24 @@ impl HealthCollector {
             clamd.detail = format!("{}; {fault}", clamd.detail);
             clamd.running = false;
         }
-        if let Some(fault) = self.cicap_overlay.as_ref().and_then(|c| c.fault())
+        if let Some(overlay) = self.cicap_overlay.as_ref()
             && let Some(cicap) = services
                 .iter_mut()
                 .find(|s| s.name == GuestServiceName::CIcap)
         {
-            cicap.detail = format!("{}; {fault}", cicap.detail);
-            cicap.running = false;
+            // A recorded fault, or a running c-icap whose pid has not
+            // passed the self-check (restarted outside guestd): down.
+            let fault = overlay
+                .fault()
+                .or_else(|| cicap.running.then(|| overlay.unverified_now()).flatten());
+            if let Some(fault) = fault {
+                cicap.detail = format!("{}; {fault}", cicap.detail);
+                cicap.running = false;
+            } else if cicap.running
+                && let Some(verified) = overlay.verified_detail()
+            {
+                cicap.detail = format!("{}; {verified}", cicap.detail);
+            }
         }
         if let Some(fault) = self.squid_check.as_ref().and_then(|c| c.fault())
             && let Some(squid) = services
@@ -422,6 +443,10 @@ impl HealthCollector {
             squid.detail = format!("{}; {fault}", squid.detail);
             squid.running = false;
         }
+        let pf_detail = match self.link_layer.as_ref().and_then(|l| l.fault()) {
+            Some(fault) => format!("{pf_detail}; {fault}"),
+            None => pf_detail,
+        };
         services.push(ServiceHealth {
             name: GuestServiceName::Pf,
             running: pf_enabled,
@@ -678,6 +703,52 @@ mod tests {
             clamd.detail.ends_with("clamd limits not enforced: test"),
             "{}",
             clamd.detail
+        );
+    }
+
+    /// A link-layer classification fault is reported on the pf entry; pf
+    /// itself stays up (the guest has not failed).
+    #[tokio::test]
+    async fn a_link_layer_fault_is_reported_on_pf() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(
+            &["/sbin/pfctl", "-s", "info"],
+            CmdOutput::ok("Status: Enabled for 0 days\n  current entries 3\n"),
+        );
+        let ll = Arc::new(crate::link_layer::LinkLayer::new(
+            runner.clone(),
+            "/sbin/pfctl",
+            crate::link_layer::LinkLayerPaths::under(dir.path(), dir.path()),
+        ));
+        let h = HealthCollector::new(
+            Arc::new(GuestdConfig::default()),
+            runner.clone(),
+            Arc::new(FakeHost::default()),
+            Arc::new(FakeClock::at(9)),
+        )
+        .with_link_layer(ll.clone());
+        let pf = |r: &GuestHealth| {
+            r.services
+                .iter()
+                .find(|s| s.name == GuestServiceName::Pf)
+                .cloned()
+                .expect("pf")
+        };
+        let r = h.collect().await;
+        assert!(r.is_running(GuestServiceName::Pf));
+        assert_eq!(pf(&r).detail, "enabled");
+        ll.set_published(&vop_contracts::pfrules::ether::LinkLayerStatus {
+            ether_rules: 2,
+            tagged_rules: 4,
+            detail: Some("the main ruleset lacks the link-layer hooks".into()),
+            ..Default::default()
+        });
+        let r = h.collect().await;
+        assert!(r.is_running(GuestServiceName::Pf));
+        assert_eq!(
+            pf(&r).detail,
+            "enabled; link-layer classification of enrolled clients not effective: the main ruleset lacks the link-layer hooks"
         );
     }
 

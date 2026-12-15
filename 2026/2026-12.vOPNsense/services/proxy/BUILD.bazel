@@ -13,6 +13,13 @@ vop_rust_crate(
     ],
 )
 
+# Real os-squid 26.7 listener fixture, also read (include_str!) by vop-guestd's
+# squid_check tests.
+exports_files(
+    ["src/testdata/os-squid-26.7-listeners.conf"],
+    visibility = ["//services/opnsense/guestd:__pkg__"],
+)
+
 # Structural target kept for //:skeleton.
 filegroup(
     name = "skeleton",

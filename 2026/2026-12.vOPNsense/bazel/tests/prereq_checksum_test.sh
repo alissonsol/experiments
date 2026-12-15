@@ -45,13 +45,25 @@ printf '#!/bin/sh\necho v99.0.0\n' > "$work/nodesrc/node-v99.0.0-linux-x64/bin/n
 tar -cJf "$fixtures/node/v99.0.0/node-v99.0.0-linux-x64.tar.xz" -C "$work/nodesrc" node-v99.0.0-linux-x64
 printf '%s  node-v99.0.0-linux-x64.tar.xz\n' "$(printf 'f%.0s' {1..64})" > "$fixtures/node/v99.0.0/SHASUMS256.txt"
 
+# A PATH with every system tool except Node.js and its package managers, so the
+# Node.js case downloads even on hosts that have a system node in /usr/bin.
+sysbin="$work/sysbin"
+mkdir -p "$sysbin"
+for d in /usr/bin /bin; do
+  for f in "$d"/*; do
+    n="${f##*/}"
+    case "$n" in node|nodejs|npm|npx|pnpm|corepack) continue ;; esac
+    [[ -e "$sysbin/$n" ]] || ln -s "$f" "$sysbin/$n"
+  done
+done
+
 # run_installer NAME HOME RUSTUP_DIR: source the script in a clean subshell and
 # call the installer exactly as main() does (left side of `||`).
 run_installer() {
   local fn="$1" home="$2" rustup_dir="$3"
   mkdir -p "$home"
   # shellcheck disable=SC2016  # expanded by the inner bash
-  env -i HOME="$home" PATH=/usr/bin:/bin LC_ALL=C \
+  env -i HOME="$home" PATH="$sysbin" LC_ALL=C \
     VOP_PREREQ_BAZELISK_URL="file://$fixtures/bazelisk/bazelisk-linux-amd64" \
     VOP_PREREQ_RUSTUP_BASE_URL="file://$fixtures/$rustup_dir" \
     VOP_PREREQ_NODE_DIST_URL="file://$fixtures/node" \

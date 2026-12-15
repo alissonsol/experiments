@@ -13,6 +13,8 @@ vop_rust_crate(
         "//services/proxy:lib",
         "//services/cache:lib",
     ],
+    # squid_check.rs tests include_str! the vop-proxy os-squid 26.7 fixture.
+    compile_data = ["//services/proxy:src/testdata/os-squid-26.7-listeners.conf"],
     # Guest binary: also built for x86_64-unknown-freebsd (OPNsense guest).
     freebsd = True,
 )

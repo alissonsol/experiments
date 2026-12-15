@@ -119,6 +119,12 @@ pub struct LinkLayerStatus {
     pub effective: bool,
     /// Why it is not effective.
     pub detail: Option<String>,
+    /// [`LinkLayerPolicy::digest`] of the policy the guest holds (absent
+    /// from agents that predate it): the controller compares it with the
+    /// digest of its last push, so a guest holding another policy with the
+    /// same rule counts (restored snapshot, swapped MAC) is detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_sha256: Option<String>,
 }
 
 /// A pf tag name: `[a-z0-9_]`, 1-63 characters.
@@ -258,6 +264,17 @@ impl LinkLayerPolicy {
         self.ether.is_empty() && self.tagged.is_empty()
     }
 
+    /// Lower-case hex SHA-256 of the policy's JSON form (field and rule
+    /// order as held), identifying exactly which policy a guest applied.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        // Plain data with string keys: serialization cannot fail. Should it
+        // ever, both sides hash the same empty input and the rule counts
+        // still distinguish the policies.
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        hex::encode(Sha256::digest(&json))
+    }
+
     /// The `(device, MAC)` pairs tagged as enrolled.
     pub fn enrolled_macs(&self) -> BTreeSet<(String, MacAddr)> {
         self.ether
@@ -265,6 +282,41 @@ impl LinkLayerPolicy {
             .filter(|r| r.tag == ENROLLED_MAC_TAG)
             .filter_map(|r| r.mac.map(|m| (r.device.clone(), m)))
             .collect()
+    }
+
+    /// The policy without the enrolled-MAC rules whose `(device, MAC)` is
+    /// not in `keep`; a device left without any enrolled-MAC rule loses
+    /// its catch-all and its L3 rules too (nothing there is tagged). Used
+    /// to withdraw removed MACs before the address tables change while
+    /// additions wait until after them.
+    pub fn restricted_to(&self, keep: &BTreeSet<(String, MacAddr)>) -> LinkLayerPolicy {
+        let ether: Vec<EtherRule> = self
+            .ether
+            .iter()
+            .filter(|r| match r.mac {
+                Some(m) => r.tag != ENROLLED_MAC_TAG || keep.contains(&(r.device.clone(), m)),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        let tagged_devices: BTreeSet<&str> = ether
+            .iter()
+            .filter(|r| r.mac.is_some() && r.tag == ENROLLED_MAC_TAG)
+            .map(|r| r.device.as_str())
+            .collect();
+        LinkLayerPolicy {
+            ether: ether
+                .iter()
+                .filter(|r| tagged_devices.contains(r.device.as_str()))
+                .cloned()
+                .collect(),
+            tagged: self
+                .tagged
+                .iter()
+                .filter(|r| tagged_devices.contains(r.device.as_str()))
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Validates every rule and the structure:
@@ -420,6 +472,70 @@ mod tests {
         let back: LinkLayerPolicy =
             serde_json::from_str(&serde_json::to_string(&p).expect("json")).expect("parse");
         assert_eq!(back, p);
+    }
+
+    #[test]
+    fn digest_identifies_the_policy() {
+        let p = policy();
+        let d = p.digest();
+        assert_eq!(d.len(), 64);
+        assert!(
+            d.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_eq!(d, policy().digest());
+        // same rule counts, another MAC: another digest
+        let mut swapped = policy();
+        swapped.ether[0].mac = Some(mac("02:00:00:00:00:02"));
+        assert_eq!(swapped.ether.len(), p.ether.len());
+        assert_ne!(swapped.digest(), d);
+        assert_ne!(LinkLayerPolicy::default().digest(), d);
+        // the status field is optional on the wire (older agents)
+        let st: LinkLayerStatus = serde_json::from_str(
+            r#"{"ether_rules":0,"tagged_rules":0,"anchor_loaded":true,"hooks_loaded":false,"hooks_restored":false,"effective":true,"detail":null}"#,
+        )
+        .expect("old status");
+        assert_eq!(st.policy_sha256, None);
+        assert!(
+            !serde_json::to_string(&st)
+                .expect("json")
+                .contains("policy_sha256")
+        );
+        let st = LinkLayerStatus {
+            policy_sha256: Some(d.clone()),
+            ..st
+        };
+        let back: LinkLayerStatus =
+            serde_json::from_str(&serde_json::to_string(&st).expect("json")).expect("parse");
+        assert_eq!(back.policy_sha256, Some(d));
+    }
+
+    #[test]
+    fn restriction_withdraws_macs_and_empty_devices() {
+        let mut p = policy();
+        p.ether.insert(
+            1,
+            ether("vtnet1", Some("02:00:00:00:00:02"), ENROLLED_MAC_TAG),
+        );
+        p.ether.extend([
+            ether("vtnet2", Some("02:00:00:00:00:03"), ENROLLED_MAC_TAG),
+            ether("vtnet2", None, NEUTRAL_TAG),
+        ]);
+        p.tagged.push(tagged("vtnet2"));
+        assert!(p.validate().is_ok());
+        // everything kept: unchanged
+        assert_eq!(p.restricted_to(&p.enrolled_macs()), p);
+        // one MAC of vtnet1 withdrawn, vtnet2 emptied entirely
+        let keep: BTreeSet<(String, MacAddr)> =
+            [("vtnet1".to_owned(), mac("02:00:00:00:00:02"))].into();
+        let r = p.restricted_to(&keep);
+        assert!(r.validate().is_ok());
+        assert_eq!(r.enrolled_macs(), keep);
+        assert!(r.ether.iter().all(|e| e.device == "vtnet1"));
+        assert_eq!(r.ether.len(), 2);
+        assert_eq!(r.tagged.len(), 1);
+        // nothing kept: empty
+        assert!(p.restricted_to(&BTreeSet::new()).is_empty());
     }
 
     #[test]

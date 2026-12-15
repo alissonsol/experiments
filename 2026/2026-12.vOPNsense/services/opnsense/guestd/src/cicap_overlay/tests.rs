@@ -164,6 +164,11 @@ fn sizes_and_placeholders() {
     assert!(fill("{{ x", &[("x", "1")]).is_err());
     assert!(fill("{% if %}", &[]).is_err());
     assert!(fill("}}", &[]).is_err());
+    // Other syntax before or between placeholders is refused too.
+    assert!(fill("{% x %} {{ a }}", &[("a", "1")]).is_err());
+    assert!(fill("{# c #}{{ a }}", &[("a", "1")]).is_err());
+    assert!(fill("a }} {{ a }}", &[("a", "1")]).is_err());
+    assert!(fill("{{ a }} }} {{ a }}", &[("a", "1")]).is_err());
 }
 
 #[test]
@@ -205,8 +210,12 @@ fn virus_scan_follows_design_17_1() {
     )));
     let c = render_clamd_mod().unwrap();
     assert!(c.contains("Module common clamd_mod.so\n"));
-    assert!(c.contains(&format!("clamd_mod.ClamdSocket {CLAMD_SOCKET}\n")));
-    assert!(!c.contains("ClamdHost") && !c.contains("3310"));
+    // Loopback TCP: on the Unix socket clamd_mod passes descriptors
+    // (zFILDES), which clamd on FreeBSD 15 does not receive (live 26.7).
+    assert!(c.contains("clamd_mod.ClamdHost 127.0.0.1\n"));
+    assert!(c.contains("clamd_mod.ClamdPort 3310\n"));
+    assert!(!c.contains("ClamdSocket"));
+    assert_eq!(CLAMD_TCP, format!("{CLAMD_TCP_HOST}:{CLAMD_TCP_PORT}"));
 }
 
 #[test]
@@ -795,6 +804,16 @@ async fn configctl_starts_cicap_only_with_the_overlay() {
     let r = c.reconcile_cicap_overlay().await.unwrap();
     assert!(!r.ok, "still without the overlay: {r:?}");
     assert_eq!(r.action, "configctl cicap restart");
+    // The next tick is inside the restart backoff: no restart.
+    e.runner.clear_calls();
+    let r = c.reconcile_cicap_overlay().await.unwrap();
+    assert!(!r.ok && r.detail.contains("backoff"), "{r:?}");
+    assert!(
+        e.runner
+            .call_lines()
+            .iter()
+            .all(|l| !l.contains("cicap restart"))
+    );
     // Without `cicap restart` in configd the overlay cannot be applied.
     let c2 = Configctl::new(
         e.runner.clone(),
@@ -802,7 +821,12 @@ async fn configctl_starts_cicap_only_with_the_overlay() {
         Path::new("/nonexistent"),
         Allowlist::default(),
     )
-    .with_cicap_overlay(overlay.clone());
+    .with_cicap_overlay(Arc::new(CicapOverlay::new(
+        e.runner.clone(),
+        e.icap.clone(),
+        PGREP,
+        e.overlay.paths().clone(),
+    )));
     let r = c2.reconcile_cicap_overlay().await.unwrap();
     assert!(r.detail.contains("no `cicap restart`"), "{r:?}");
     // Other actions are not affected.
@@ -848,4 +872,321 @@ async fn a_cicap_fault_reports_cicap_down() {
         .find(|s| s.name == GuestServiceName::CIcap)
         .unwrap();
     assert!(s.detail.ends_with("not in effect: test"), "{}", s.detail);
+}
+
+/// c-icap's answer when `virus_scan` has no engine (clamd unreachable at
+/// c-icap's start; live 26.7).
+fn no_engine() -> Vec<u8> {
+    b"ICAP/1.0 204 No Content\r\nServer: C-ICAP/0.6.6\r\nEncapsulated: null-body=0\r\n\r\n".to_vec()
+}
+
+impl Env {
+    /// clamd runs as `pid` and its Unix socket exists.
+    fn clamd(&self, pid: u32) {
+        self.write(CLAMD_SOCKET, "");
+        self.runner
+            .on(&[PGREP, "-x", "clamd"], CmdOutput::ok(&format!("{pid}\n")));
+    }
+}
+
+#[test]
+fn restart_backoff_doubles_up_to_the_cap() {
+    let secs = |n| restart_backoff_delay(n).as_secs();
+    assert_eq!(secs(0), 120);
+    assert_eq!(secs(1), 120);
+    assert_eq!(secs(2), 240);
+    assert_eq!(secs(4), 960);
+    assert_eq!(secs(5), 1800);
+    assert_eq!(secs(40), 1800);
+}
+
+/// A c-icap with the current overlay that fails the self-check (no AV
+/// engine: it answers ICAP 204) is restarted once clamd runs, with backoff.
+#[tokio::test]
+async fn a_cicap_without_av_engine_is_restarted_with_backoff() {
+    let e = env();
+    e.configured();
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    e.overlay.ensure().await.unwrap();
+    e.running(&with_overlay(6));
+    // clamd not running yet: reported, no restart.
+    e.icap.push(Ok(no_engine()));
+    assert!(matches!(
+        e.overlay.reconcile_step_at(at(0)).await,
+        ReconcileStep::Failed(d) if d.contains("ICAP 204") && d.contains("clamd is not running")
+    ));
+    // The process alone is not enough: the socket must exist too.
+    e.runner.on(&[PGREP, "-x", "clamd"], CmdOutput::ok("300\n"));
+    e.icap.push(Ok(no_engine()));
+    assert!(matches!(
+        e.overlay.reconcile_step_at(at(30)).await,
+        ReconcileStep::Failed(d) if d.contains("clamd is not running")
+    ));
+    // clamd runs (deferred start after freshclam): restart at once.
+    e.clamd(300);
+    e.icap.push(Ok(no_engine()));
+    assert_eq!(
+        e.overlay.reconcile_step_at(at(60)).await,
+        ReconcileStep::Restart
+    );
+    assert!(e.overlay.fault().unwrap().contains("ICAP 204"));
+    // Still failing inside the backoff window: no second restart.
+    e.icap.push(Ok(no_engine()));
+    assert!(matches!(
+        e.overlay.reconcile_step_at(at(120)).await,
+        ReconcileStep::Failed(d) if d.contains("ICAP 204") && d.contains("next c-icap restart in 60 s")
+    ));
+    // After 2 minutes: restart again; the next window is 4 minutes.
+    e.icap.push(Ok(no_engine()));
+    assert_eq!(
+        e.overlay.reconcile_step_at(at(180)).await,
+        ReconcileStep::Restart
+    );
+    e.icap.push(Ok(no_engine()));
+    assert!(matches!(
+        e.overlay.reconcile_step_at(at(400)).await,
+        ReconcileStep::Failed(d) if d.contains("backoff")
+    ));
+    // A new clamd process allows a restart at once.
+    e.clamd(301);
+    e.icap.push(Ok(no_engine()));
+    assert_eq!(
+        e.overlay.reconcile_step_at(at(401)).await,
+        ReconcileStep::Restart
+    );
+    // A passed self-check resets the backoff.
+    e.running(&with_overlay(7));
+    e.icap.push(Ok(answer(403, &page())));
+    assert_eq!(
+        e.overlay.reconcile_step_at(at(402)).await,
+        ReconcileStep::Done
+    );
+    assert_eq!(e.overlay.fault(), None);
+    e.running(&with_overlay(8));
+    e.icap.push(Ok(no_engine()));
+    assert_eq!(
+        e.overlay.reconcile_step_at(at(403)).await,
+        ReconcileStep::Restart
+    );
+}
+
+/// A c-icap that keeps running without the overlay (rc script ignoring
+/// `c_icap_flags`) is not restarted every tick.
+#[tokio::test]
+async fn restarts_without_the_overlay_back_off() {
+    let e = env();
+    e.configured();
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    e.running("5 /usr/local/bin/c-icap -f /usr/local/etc/c-icap/c-icap.conf");
+    assert_eq!(
+        e.overlay.reconcile_step_at(at(0)).await,
+        ReconcileStep::Restart
+    );
+    assert!(matches!(
+        e.overlay.reconcile_step_at(at(60)).await,
+        ReconcileStep::Failed(d) if d.contains("runs without") && d.contains("backoff")
+    ));
+    assert_eq!(
+        e.overlay.reconcile_step_at(at(120)).await,
+        ReconcileStep::Restart
+    );
+    assert!(matches!(
+        e.overlay.reconcile_step_at(at(300)).await,
+        ReconcileStep::Failed(_)
+    ));
+    assert_eq!(
+        e.overlay.reconcile_step_at(at(360)).await,
+        ReconcileStep::Restart
+    );
+    // An outdated overlay (new configuration) restarts at once.
+    e.running(&with_overlay(9));
+    e.write(BASE_CONF, &BASE.replace("Timeout 300", "Timeout 301"));
+    assert_eq!(
+        e.overlay.reconcile_step_at(at(361)).await,
+        ReconcileStep::Restart
+    );
+}
+
+/// Health compares c-icap's pid file with the verified pid on every
+/// collection: a c-icap restarted outside guestd is down until its own
+/// self-check passed.
+#[tokio::test]
+async fn health_reports_an_unverified_cicap_pid_down() {
+    use crate::config::GuestdConfig;
+    use crate::health::HealthCollector;
+    use crate::sys::fake::{FakeClock, FakeHost};
+    use vop_contracts::guest::GuestServiceName;
+    let e = env();
+    e.runner.on(&[PGREP], CmdOutput::ok("42\n"));
+    let overlay = Arc::new(CicapOverlay::new(
+        e.runner.clone(),
+        e.icap.clone(),
+        PGREP,
+        e.overlay.paths().clone(),
+    ));
+    let h = HealthCollector::new(
+        Arc::new(GuestdConfig::default()),
+        e.runner.clone(),
+        Arc::new(FakeHost::default()),
+        Arc::new(FakeClock::at(9)),
+    )
+    .with_cicap_overlay(overlay.clone());
+    let cicap = |r: &vop_contracts::guest::GuestHealth| {
+        r.services
+            .iter()
+            .find(|s| s.name == GuestServiceName::CIcap)
+            .cloned()
+            .unwrap()
+    };
+    // No overlay installed: nothing to verify.
+    assert_eq!(overlay.unverified_now(), None);
+    assert!(h.collect().await.is_running(GuestServiceName::CIcap));
+    e.configured();
+    assert_eq!(overlay.ensure().await, Ok(OverlayState::Updated));
+    // Installed, but no pid file (or before the first self-check).
+    let s = cicap(&h.collect().await);
+    assert!(
+        !s.running && s.detail.contains("names no c-icap process"),
+        "{}",
+        s.detail
+    );
+    e.write(CICAP_PIDFILE, "42\n");
+    let s = cicap(&h.collect().await);
+    assert!(
+        !s.running && s.detail.contains("pid 42 has not passed"),
+        "{}",
+        s.detail
+    );
+    // The self-check of pid 42 passed: running, with its detail.
+    e.icap.push(Ok(answer(403, &page())));
+    overlay.self_check(&with_overlay(42)).await.unwrap();
+    let s = cicap(&h.collect().await);
+    assert!(s.running, "{}", s.detail);
+    assert!(
+        s.detail.contains("vOPNsense block page")
+            && s.detail.contains("transaction reference shown"),
+        "{}",
+        s.detail
+    );
+    // Restarted outside guestd (GUI apply, syshook): down at once.
+    e.write(CICAP_PIDFILE, "43\n");
+    let s = cicap(&h.collect().await);
+    assert!(!s.running && s.detail.contains("pid 43"), "{}", s.detail);
+    assert_eq!(overlay.verified_detail(), None);
+    // Nothing composed (no effective limit): no verification required.
+    e.write("icapd.toml", "mode = \"ips\"\n");
+    assert_eq!(overlay.ensure().await, Ok(OverlayState::NotConfigured));
+    assert_eq!(overlay.unverified_now(), None);
+    // A stopped c-icap is not checked against its pid file.
+    e.configured();
+    overlay.ensure().await.unwrap();
+    e.runner
+        .on(&[PGREP, "-x", "c-icap"], CmdOutput::failed(1, ""));
+    let s = cicap(&h.collect().await);
+    assert!(!s.running && !s.detail.contains("pid 43"), "{}", s.detail);
+}
+
+/// Live 26.7 (stage 6): the apply's `cicap restart` ran while clamd was
+/// still loading the real databases (no Unix socket yet), so c-icap had no
+/// AV engine, answered the self-check with a scan error and failed the
+/// whole configuration apply. guestd now waits for clamd, restarts c-icap
+/// once and checks again; without clamd the action succeeds with the
+/// fault recorded (health reports c-icap down).
+#[tokio::test]
+async fn a_cicap_started_before_clamd_is_restarted_once_clamd_runs() {
+    use crate::configctl::{Allowlist, Configctl};
+    use vop_contracts::guest::ConfigctlAction;
+    let e = env();
+    e.configured();
+    let bin = "/usr/local/sbin/configctl";
+    let configctl = |wait: Duration| {
+        let overlay = Arc::new(
+            CicapOverlay::new(
+                e.runner.clone(),
+                e.icap.clone(),
+                PGREP,
+                e.overlay.paths().clone(),
+            )
+            .with_settle_delay(Duration::ZERO)
+            .with_clamd_wait(wait),
+        );
+        let mut al = Allowlist::default();
+        al.parse_file("cicap", "[restart]\n[status]\n");
+        let c = Configctl::new(e.runner.clone(), bin, Path::new("/nonexistent"), al)
+            .with_cicap_overlay(overlay.clone());
+        (c, overlay)
+    };
+    e.runner.on(&[bin, "cicap"], CmdOutput::ok("OK\n"));
+    e.runner.on(
+        &[bin, "cicap", "status"],
+        CmdOutput::ok("c_icap is running as pid 812.\n"),
+    );
+    e.runner
+        .on(&[PGREP, "-x", "clamd"], CmdOutput::failed(1, ""));
+    e.running(&with_overlay(812));
+    let restart = ConfigctlAction::new("cicap", "restart", &[]);
+    let restarts = |e: &Env| {
+        e.runner
+            .call_lines()
+            .iter()
+            .filter(|l| l.ends_with("cicap restart"))
+            .count()
+    };
+    // clamd never comes up within the wait: the action succeeds, the fault
+    // stays recorded and nothing is restarted.
+    let (c, overlay) = configctl(Duration::from_millis(30));
+    e.runner.clear_calls();
+    let r = c.run_and_verify(&restart).await;
+    assert!(r.ok && r.detail.contains("self-check deferred"), "{r:?}");
+    assert!(overlay.fault().is_some_and(|f| f.contains("self-check")));
+    assert_eq!(restarts(&e), 1, "{:?}", e.runner.call_lines());
+    // clamd runs: c-icap is restarted once and passes its self-check.
+    e.clamd(300);
+    for _ in 0..SETTLE_ATTEMPTS {
+        e.icap.push(Ok(no_engine()));
+    }
+    e.icap.push(Ok(answer(403, &page())));
+    e.runner.clear_calls();
+    let r = c.run_and_verify(&restart).await;
+    assert!(
+        r.ok && r.detail.contains("restarted once clamd (300) was ready"),
+        "{r:?}"
+    );
+    assert_eq!(restarts(&e), 2, "{:?}", e.runner.call_lines());
+    assert_eq!(overlay.fault(), None);
+    // Still no AV engine after that restart: the action fails.
+    for _ in 0..2 * SETTLE_ATTEMPTS {
+        e.icap.push(Ok(no_engine()));
+    }
+    let r = c.run_and_verify(&restart).await;
+    assert!(!r.ok && r.detail.contains("ICAP 204"), "{r:?}");
+    // The restart itself failing fails the action with both details.
+    let (c, _) = configctl(Duration::ZERO);
+    for _ in 0..SETTLE_ATTEMPTS {
+        e.icap.push(Ok(no_engine()));
+    }
+    e.runner.on_seq(
+        &[bin, "cicap", "restart"],
+        vec![
+            crate::sys::fake::FakeReply::Output(CmdOutput::ok("OK\n")),
+            crate::sys::fake::FakeReply::Output(CmdOutput::failed(1, "boom")),
+        ],
+    );
+    let r = c.run_and_verify(&restart).await;
+    assert!(
+        !r.ok && r.detail.contains("ICAP 204") && r.detail.contains("restart after clamd"),
+        "{r:?}"
+    );
+    lock(&e.icap.replies).clear();
+    // A c-icap without the overlay still fails at once (no clamd wait).
+    e.running("813 /usr/local/bin/c-icap -f /usr/local/etc/c-icap/c-icap.conf");
+    let started = Instant::now();
+    let (c, _) = configctl(Duration::from_secs(60));
+    e.runner
+        .on(&[bin, "cicap", "restart"], CmdOutput::ok("OK\n"));
+    let r = c.run_and_verify(&restart).await;
+    assert!(!r.ok && r.detail.contains("runs without"), "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(30));
 }

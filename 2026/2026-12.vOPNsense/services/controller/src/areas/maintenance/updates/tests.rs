@@ -18,10 +18,11 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use vop_contracts::api::UpdateItem;
 use vop_domain::operation::OperationState;
 use vop_domain::versions::{
-    Advisory, AdvisorySeverity, AdvisorySource, Applicability, CheckStatus, QualificationStatus,
-    RemediationStatus,
+    Advisory, AdvisorySeverity, AdvisorySource, Applicability, CheckStatus, QualificationRecord,
+    QualificationStatus, RemediationStatus,
 };
 use vop_maintenance::updates::DISRUPTIVE_CONFIRMATION;
 use vop_maintenance::updates::schedule::{CheckReason, jittered_interval_ms};
@@ -901,4 +902,110 @@ fn ids_rule_updates_are_detected_by_version() {
     assert!(!ids_rules_changed(&[entry(Some("2"))], &[entry(Some("2"))]));
     assert!(!ids_rules_changed(&[entry(Some("2"))], &[entry(None)]));
     assert!(!ids_rules_changed(&[], &[]));
+}
+
+/// Sets the matrix, the running record and one firmware status, then runs
+/// a check and returns the `opnsense` firmware item and inventory entry.
+async fn check_series(
+    f: &Fx,
+    matrix: Vec<QualificationRecord>,
+    running: Option<QualificationRecord>,
+    status: vop_maintenance::updates::opnsense::FirmwareStatus,
+) -> (Option<UpdateItem>, Option<VersionInventoryEntry>) {
+    {
+        let mut s = f.backend.script.lock();
+        s.matrix = matrix;
+        s.running = running;
+        s.firmware.clear();
+        s.firmware.push_back(Ok(status));
+    }
+    f.backend.queue_apt(APT_LIST_EMPTY, APT_SIM);
+    run_check(&f.app.ctx).await;
+    let data = f.app.ctx.areas.maintenance.persisted(&f.app.ctx);
+    let item = data
+        .report
+        .and_then(|r| r.items.into_iter().find(|i| i.id == "opnsense:firmware"));
+    let entry = data
+        .inventory
+        .into_iter()
+        .find(|e| e.component == "opnsense");
+    (item, entry)
+}
+
+#[tokio::test]
+async fn series_records_qualify_the_patch_level_and_admit_in_series_updates() {
+    let f = fx();
+    let ctx = &f.app.ctx;
+    let series = record("26.7", QualificationStatus::Qualified);
+    // No update offered: a qualified `26.7` record qualifies `26.7.11_1`.
+    let (item, entry) = check_series(
+        &f,
+        vec![series.clone()],
+        Some(series.clone()),
+        firmware("26.7.11_1", None),
+    )
+    .await;
+    assert!(item.is_none());
+    let entry = entry.expect("opnsense entry");
+    assert_eq!(entry.installed.as_deref(), Some("26.7.11_1"));
+    assert_eq!(entry.compatible, Some(true));
+    assert!(entry.qualified, "{entry:?}");
+
+    // An in-series update is compatible and the plan accepts it.
+    let (item, _) = check_series(
+        &f,
+        vec![series.clone()],
+        Some(series.clone()),
+        firmware("26.7.11_1", Some("26.7.12")),
+    )
+    .await;
+    let item = item.expect("firmware item");
+    assert_eq!(item.entry.compatible, Some(true));
+    assert!(item.entry.qualified, "{item:?}");
+    let data = ctx.areas.maintenance.persisted(ctx);
+    let offered = data.report.map(|r| r.items).unwrap_or_default();
+    let plan = validate_apply(
+        &ApplyUpdates {
+            items: vec!["opnsense:firmware".into()],
+            confirmation: Some(DISRUPTIVE_CONFIRMATION.into()),
+        },
+        &offered,
+        &data.offer,
+    )
+    .expect("plan");
+    assert!(plan.opnsense_firmware);
+    assert!(recheck_compatibility(ctx, &plan).is_ok());
+    // The matrix itself is not rewritten.
+    assert_eq!(f.backend.script.lock().matrix, vec![series.clone()]);
+
+    // Another series covers neither the installed nor the offered version.
+    let other = record("26.1", QualificationStatus::Qualified);
+    let (item, _) = check_series(
+        &f,
+        vec![other.clone()],
+        Some(other),
+        firmware("26.7.11_1", Some("26.7.12")),
+    )
+    .await;
+    let item = item.expect("firmware item");
+    assert_eq!(item.entry.compatible, Some(false));
+    assert!(!item.entry.qualified);
+    let data = ctx.areas.maintenance.persisted(ctx);
+    let offered = data.report.map(|r| r.items).unwrap_or_default();
+    assert!(matches!(
+        validate_apply(
+            &ApplyUpdates {
+                items: vec!["opnsense:firmware".into()],
+                confirmation: Some(DISRUPTIVE_CONFIRMATION.into()),
+            },
+            &offered,
+            &data.offer,
+        ),
+        Err(ApplyError::Incompatible(_))
+    ));
+
+    // An incompatible series record never admits the update.
+    let bad = record("26.7", QualificationStatus::Incompatible);
+    let (item, _) = check_series(&f, vec![bad], None, firmware("26.7.11_1", Some("26.7.12"))).await;
+    assert_eq!(item.expect("firmware item").entry.compatible, Some(false));
 }

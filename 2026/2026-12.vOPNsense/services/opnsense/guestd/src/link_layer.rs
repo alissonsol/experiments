@@ -25,12 +25,26 @@
 //!   as without link-layer classification (their learned addresses stay
 //!   intercepted); the window is about one tick.
 //! * Every check reads `pfctl -s ether`, `pfctl -s rules` and the anchor's
-//!   `-s ether`/`-s rules`; the status says whether the classification is
-//!   effective. An apply whose result is not effective fails (503), so the
-//!   controller retries and alarms.
+//!   `-s ether`/`-s rules` while holding OPNsense's lock on
+//!   `/tmp/rules.debug` (a check during a reload waits for its commit, so
+//!   it never takes the previous ruleset's hooks for the new one; a check
+//!   that could not take the lock is repeated on the next tick); the
+//!   status says whether the classification is effective and carries the
+//!   digest of the applied policy (`policy_sha256`). An apply whose result is not effective fails (503), so the
+//!   controller retries and alarms; a fault is also reported on the pf
+//!   entry of `GET /v1/health` ([`LinkLayer::fault`]).
+//!
+//! Live-validated on OPNsense 26.7 (FreeBSD 15.1-RELEASE-p1, design 0.3):
+//! `filter_configure_sync` holds `flock` on `/tmp/rules.debug` from before
+//! it rewrites the file until after `pfctl -f` (a `configctl filter
+//! reload` waits for a lock held elsewhere); a reload drops both hooks but
+//! keeps the anchor's `ether` and filter rules; the merged ruleset loads
+//! and keeps table contents. The fixtures under `testdata/link_layer/` are
+//! the files and `pfctl` outputs of that run.
 
 use crate::apply::atomic_write_exact;
 use crate::error::GuestdError;
+use crate::sys::lock::FileLock;
 use crate::sys::{Cmd, CmdOutput, CommandRunner};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,10 +53,11 @@ pub use vop_contracts::pfrules::ether::{
     ETHER_HOOK, FILTER_HOOK, LINK_LAYER_ANCHOR, LINK_LAYER_PATH, LinkLayerPolicy, LinkLayerStatus,
 };
 
-/// Interval of [`LinkLayer::tick`].
-pub const TICK: Duration = Duration::from_secs(2);
+/// Interval of [`LinkLayer::tick`] (a `stat` of `/tmp/rules.debug`
+/// unless it changed).
+pub const TICK: Duration = Duration::from_secs(1);
 /// A full check runs at least every this many ticks.
-pub const FULL_CHECK_TICKS: u32 = 15;
+pub const FULL_CHECK_TICKS: u32 = 30;
 /// Timeout of each `pfctl` call (a full ruleset load included).
 pub const PFCTL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest wait for OPNsense's lock on the generated ruleset.
@@ -189,7 +204,10 @@ pub fn anchor_mismatch(
 }
 
 /// Identity of `/tmp/rules.debug` (inode, size, modification time).
-fn stamp(path: &Path) -> Option<(u64, u64, i64, i64)> {
+type Stamp = (u64, u64, i64, i64);
+
+/// The current [`Stamp`] of `path`, `None` when it does not exist.
+fn stamp(path: &Path) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path)
         .ok()
@@ -199,9 +217,8 @@ fn stamp(path: &Path) -> Option<(u64, u64, i64, i64)> {
 #[derive(Debug, Default)]
 struct Inner {
     policy: LinkLayerPolicy,
-    seen: Option<(u64, u64, i64, i64)>,
+    seen: Option<Stamp>,
     ticks: u32,
-    last: LinkLayerStatus,
 }
 
 /// Paths of the link-layer manager.
@@ -242,6 +259,8 @@ pub struct LinkLayer {
     paths: LinkLayerPaths,
     lock_timeout: Duration,
     inner: tokio::sync::Mutex<Inner>,
+    /// The last reported state, readable without waiting for a check.
+    published: std::sync::Mutex<LinkLayerStatus>,
 }
 
 impl std::fmt::Debug for LinkLayer {
@@ -267,6 +286,7 @@ impl LinkLayer {
             paths,
             lock_timeout: LOCK_TIMEOUT,
             inner: tokio::sync::Mutex::new(Inner::default()),
+            published: std::sync::Mutex::new(LinkLayerStatus::default()),
         }
     }
 
@@ -330,12 +350,10 @@ impl LinkLayer {
         })
     }
 
-    /// Re-inserts the hooks into OPNsense's current ruleset and loads it,
-    /// holding OPNsense's lock on `/tmp/rules.debug` throughout.
-    async fn restore_hooks(&self) -> Result<(), GuestdError> {
-        let mut lock =
-            crate::sys::lock::lock_exclusive_async(&self.paths.rules_debug, self.lock_timeout)
-                .await?;
+    /// Re-inserts the hooks into OPNsense's current ruleset and loads it.
+    /// The caller holds OPNsense's lock on `/tmp/rules.debug` (`lock`)
+    /// throughout, from the check that found the hooks missing.
+    async fn restore_hooks(&self, lock: &mut FileLock) -> Result<(), GuestdError> {
         let text = String::from_utf8(lock.read_all()?)
             .map_err(|e| GuestdError::parse("rules.debug", e))?;
         let merged = insert_hooks(&text)?;
@@ -343,18 +361,42 @@ impl LinkLayer {
         let file = self.paths.merged_file();
         atomic_write_exact(&file, merged.as_bytes(), 0o600)?;
         let path = file.display().to_string();
-        let r = self.pfctl_ok(&["-f", &path]).await;
-        drop(lock);
-        r.map(|_| ())
+        self.pfctl_ok(&["-f", &path]).await.map(|_| ())
     }
 
     /// Checks the loaded state against `policy`, repairs it (anchor reload,
-    /// hook restore) and reports.
-    async fn reconcile(&self, policy: &LinkLayerPolicy) -> LinkLayerStatus {
+    /// hook restore) and reports, with the [`Stamp`] of `/tmp/rules.debug`
+    /// the result stands for.
+    ///
+    /// With `ether` rules, everything runs under OPNsense's lock on
+    /// `/tmp/rules.debug`: `filter_configure_sync` holds it from before it
+    /// rewrites the file until its `pfctl -f` has committed, so a check
+    /// never sees the previous ruleset (hooks still loaded) after the file
+    /// already changed, and the stamp read under the lock is the ruleset
+    /// pf holds. When the lock cannot be taken in time the check runs
+    /// anyway, but the returned stamp is `None`: the next tick checks
+    /// again instead of trusting a result taken mid-reload.
+    async fn reconcile(&self, policy: &LinkLayerPolicy) -> (LinkLayerStatus, Option<Stamp>) {
         let mut st = LinkLayerStatus {
             ether_rules: policy.ether.len(),
             tagged_rules: policy.tagged.len(),
+            policy_sha256: Some(policy.digest()),
             ..LinkLayerStatus::default()
+        };
+        let mut lock = if policy.ether.is_empty() {
+            None
+        } else {
+            Some(
+                crate::sys::lock::lock_exclusive_async(&self.paths.rules_debug, self.lock_timeout)
+                    .await,
+            )
+        };
+        let seen = match &lock {
+            Some(Err(e)) => {
+                tracing::debug!(error = %e, "link-layer check without OPNsense's ruleset lock");
+                None
+            }
+            _ => stamp(&self.paths.rules_debug),
         };
         let mut problems: Vec<String> = Vec::new();
         let mut anchor_ok = true;
@@ -362,7 +404,7 @@ impl LinkLayer {
             Ok(c) => c,
             Err(e) => {
                 st.detail = Some(format!("pf state not readable: {e}"));
-                return st;
+                return (st, seen);
             }
         };
         if let Some(why) = check.anchor.take() {
@@ -382,7 +424,12 @@ impl LinkLayer {
             }
         }
         if !check.hooks && !policy.ether.is_empty() {
-            match self.restore_hooks().await {
+            let restored = match lock.as_mut() {
+                Some(Ok(l)) => self.restore_hooks(l).await.map_err(|e| e.to_string()),
+                Some(Err(e)) => Err(e.to_string()),
+                None => Err("OPNsense's ruleset lock not taken".to_owned()),
+            };
+            match restored {
                 Ok(()) => {
                     st.hooks_restored = true;
                     match self.check(policy).await {
@@ -406,9 +453,10 @@ impl LinkLayer {
         if !policy.ether.is_empty() && !check.hooks {
             problems.push("the main ruleset lacks the link-layer hooks".into());
         }
+        drop(lock);
         st.effective = problems.is_empty();
         st.detail = (!problems.is_empty()).then(|| problems.join("; "));
-        st
+        (st, seen)
     }
 
     /// `PUT`: loads `policy` into the anchor, persists it and makes sure
@@ -426,9 +474,9 @@ impl LinkLayer {
         }
         atomic_write_exact(&self.paths.state, &json, 0o600)?;
         inner.policy = policy.clone();
-        let st = self.reconcile(policy).await;
-        inner.seen = stamp(&self.paths.rules_debug);
-        inner.last = st.clone();
+        let (st, seen) = self.reconcile(policy).await;
+        inner.seen = seen;
+        self.publish(&st);
         tracing::info!(
             ether = st.ether_rules,
             tagged = st.tagged_rules,
@@ -449,15 +497,50 @@ impl LinkLayer {
     pub async fn status(&self) -> LinkLayerStatus {
         let mut inner = self.inner.lock().await;
         let policy = inner.policy.clone();
-        let st = self.reconcile(&policy).await;
-        inner.seen = stamp(&self.paths.rules_debug);
-        inner.last = st.clone();
+        let (st, seen) = self.reconcile(&policy).await;
+        inner.seen = seen;
+        self.publish(&st);
         st
+    }
+
+    fn publish(&self, st: &LinkLayerStatus) {
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = st.clone();
     }
 
     /// The last reported state without running pfctl.
     pub async fn last(&self) -> LinkLayerStatus {
-        self.inner.lock().await.last.clone()
+        self.published_status()
+    }
+
+    /// Sets the reported state (tests of the health wiring).
+    #[cfg(test)]
+    pub(crate) fn set_published(&self, st: &LinkLayerStatus) {
+        self.publish(st);
+    }
+
+    fn published_status(&self) -> LinkLayerStatus {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The health fault (`GET /v1/health`, reported on the pf entry): the
+    /// applied policy has rules but the last check found it not effective
+    /// (anchor not loaded, hooks missing). `None` when there is nothing
+    /// applied or it is effective.
+    pub fn fault(&self) -> Option<String> {
+        let st = self.published_status();
+        let has_rules = st.ether_rules > 0 || st.tagged_rules > 0;
+        (has_rules && !st.effective).then(|| {
+            format!(
+                "link-layer classification of enrolled clients not effective: {}",
+                st.detail.as_deref().unwrap_or("unknown reason")
+            )
+        })
     }
 
     /// Start-up: re-applies the persisted policy (an empty anchor after a
@@ -493,12 +576,12 @@ impl LinkLayer {
             return;
         }
         let policy = inner.policy.clone();
-        let st = self.reconcile(&policy).await;
+        let (st, seen) = self.reconcile(&policy).await;
         if !st.effective {
             tracing::warn!(detail = ?st.detail, "link-layer classification not effective");
         }
-        inner.seen = stamp(&self.paths.rules_debug);
-        inner.last = st;
+        inner.seen = seen;
+        self.publish(&st);
     }
 }
 
@@ -613,6 +696,40 @@ mod tests {
         assert_eq!(without, RULES_DEBUG_26_7.lines().collect::<Vec<_>>());
         // idempotent
         assert_eq!(insert_hooks(&merged).expect("again"), merged);
+    }
+
+    /// The files and `pfctl` outputs of the live OPNsense 26.7 run
+    /// (`testdata/link_layer/README.md`).
+    #[test]
+    fn live_26_7_fixtures() {
+        const RULES: &str = include_str!("testdata/link_layer/rules.debug-26.7");
+        const MERGED: &str = include_str!("testdata/link_layer/rules.merged-26.7");
+        const POLICY: &str = include_str!("testdata/link_layer/policy.json");
+        const ANCHOR: &str = include_str!("testdata/link_layer/vop_ether.conf");
+        const A_ETHER: &str = include_str!("testdata/link_layer/pfctl-anchor-ether.txt");
+        const A_RULES: &str = include_str!("testdata/link_layer/pfctl-anchor-rules.txt");
+        const M_ETHER: &str = include_str!("testdata/link_layer/pfctl-main-ether.txt");
+        const M_RULES: &str = include_str!("testdata/link_layer/pfctl-main-rules-head.txt");
+        // the merged ruleset pf accepted, byte for byte
+        let merged = insert_hooks(RULES).expect("merge");
+        assert_eq!(merged, MERGED);
+        let lines: Vec<&str> = merged.lines().collect();
+        let pos = |p: &str| lines.iter().position(|l| l.starts_with(p)).expect(p);
+        // after the options and tables, before normalization
+        assert_eq!(pos(ETHER_HOOK) + 1, pos("scrub in all"));
+        assert!(pos("set skip on pfsync0") < pos(ETHER_HOOK));
+        // after the translation rules, before the first filter rule
+        assert!(pos("nat on vtnet0 inet from 192.168.1.0/24") < pos(FILTER_HOOK));
+        assert_eq!(pos(FILTER_HOOK) + 1, pos("antispoof log for vtnet1"));
+        // the anchor file pf loaded
+        let policy: LinkLayerPolicy = serde_json::from_str(POLICY).expect("policy");
+        assert_eq!(policy.anchor_conf().expect("conf"), ANCHOR);
+        // pf's view of it and of the hooks
+        assert_eq!(anchor_mismatch(&policy, A_ETHER, A_RULES), None);
+        assert!(ether_hook_loaded(M_ETHER) && filter_hook_loaded(M_RULES));
+        // after `configctl filter reload` the main ether ruleset is empty
+        assert!(!ether_hook_loaded(""));
+        assert!(!filter_hook_loaded(RULES));
     }
 
     #[test]
@@ -751,6 +868,15 @@ mod tests {
         drop(held);
         let st = e.ll.last().await;
         assert!(!st.effective && st.anchor_loaded && !st.hooks_loaded);
+        // reported as a health fault until a check finds it effective
+        let fault = e.ll.fault().expect("fault");
+        assert!(
+            fault.contains("not effective: hooks not restored"),
+            "{fault}"
+        );
+        e.runner.on(&[PF, "-s", "ether"], CmdOutput::ok(MAIN_ETHER));
+        assert!(e.ll.status().await.effective);
+        assert_eq!(e.ll.fault(), None);
     }
 
     #[tokio::test]
@@ -831,6 +957,7 @@ mod tests {
                 .await
                 .expect("apply");
         assert!(st.effective && !st.hooks_loaded);
+        assert_eq!(e.ll.fault(), None);
         assert_eq!(count(&e.runner, &format!("{PF} -f ")), 0);
         // the tick does nothing without ether rules
         e.runner.clear_calls();
@@ -876,6 +1003,76 @@ mod tests {
         std::fs::write(e.dir.path().join(RULES_DEBUG), RULES_DEBUG_26_7).expect("rewrite");
         e.ll.tick().await;
         assert!(!e.ll.last().await.effective);
+    }
+
+    /// A tick during an OPNsense reload (lock held, `rules.debug` already
+    /// rewritten, pf still holding the previous ruleset with the hooks)
+    /// waits for the commit and checks the new ruleset.
+    #[tokio::test]
+    async fn tick_checks_under_the_opnsense_lock() {
+        let e = env();
+        loaded(&e.runner);
+        let st = e.ll.apply(&policy()).await.expect("apply");
+        assert_eq!(st.policy_sha256, Some(policy().digest()));
+        e.runner.clear_calls();
+        let rules = e.dir.path().join(RULES_DEBUG);
+        let held =
+            crate::sys::lock::lock_exclusive(&rules, Duration::from_millis(10)).expect("lock");
+        std::fs::write(&rules, format!("{RULES_DEBUG_26_7}pass out all\n")).expect("rewrite");
+        let runner = e.runner.clone();
+        let reload = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            // OPNsense's `pfctl -f` commits: the hooks are gone
+            runner.on_seq(
+                &[PF, "-s", "ether"],
+                vec![
+                    FakeReply::Output(CmdOutput::ok("")),
+                    FakeReply::Output(CmdOutput::ok(MAIN_ETHER)),
+                ],
+            );
+            drop(held);
+        });
+        e.runner.on(&[PF, "-f"], CmdOutput::ok(""));
+        e.ll.tick().await;
+        reload.join().expect("reload thread");
+        assert_eq!(count(&e.runner, &format!("{PF} -f ")), 1);
+        let st = e.ll.last().await;
+        assert!(st.effective && st.hooks_restored, "{st:?}");
+    }
+
+    /// A check that could not take the lock is not trusted: the next tick
+    /// checks again although `rules.debug` did not change since.
+    #[tokio::test]
+    async fn a_check_without_the_lock_is_repeated() {
+        let e = env();
+        loaded(&e.runner);
+        e.ll.apply(&policy()).await.expect("apply");
+        e.runner.clear_calls();
+        let rules = e.dir.path().join(RULES_DEBUG);
+        let held =
+            crate::sys::lock::lock_exclusive(&rules, Duration::from_millis(10)).expect("lock");
+        std::fs::write(&rules, format!("{RULES_DEBUG_26_7}pass out all\n")).expect("rewrite");
+        // the reload outlasts the lock wait; pf still shows the old hooks
+        e.ll.tick().await;
+        assert!(e.ll.last().await.effective);
+        assert_eq!(count(&e.runner, &format!("{PF} -f ")), 0);
+        // the reload commits (hooks gone) and releases the lock
+        e.runner.on_seq(
+            &[PF, "-s", "ether"],
+            vec![
+                FakeReply::Output(CmdOutput::ok("")),
+                FakeReply::Output(CmdOutput::ok(MAIN_ETHER)),
+            ],
+        );
+        e.runner.on(&[PF, "-f"], CmdOutput::ok(""));
+        drop(held);
+        e.ll.tick().await;
+        assert_eq!(count(&e.runner, &format!("{PF} -f ")), 1);
+        assert!(e.ll.last().await.hooks_restored);
+        // now trusted: an unchanged ruleset is not checked again
+        e.runner.clear_calls();
+        e.ll.tick().await;
+        assert!(e.runner.calls().is_empty());
     }
 
     #[tokio::test]

@@ -569,6 +569,7 @@ async fn g_link_layer(
         hooks_restored: false,
         effective,
         detail: (!effective).then(|| "hooks missing".to_owned()),
+        policy_sha256: Some(p.digest()),
     };
     s.link_layer.push(p);
     axum::Json(status).into_response()

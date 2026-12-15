@@ -132,6 +132,10 @@ pub async fn run_check(ctx: &AppContext) -> CheckSummary {
 
     match backend.firmware_status(ctx).await {
         Ok(st) => {
+            // Series records cover every patch level of their series
+            // (`compat::opnsense_version_matches`).
+            let (matrix, running) =
+                super::sources::resolve_for_firmware(&matrix, running.as_ref(), &st);
             let items = firmware_items(&st, &matrix, running.as_ref(), now);
             if items.is_empty() {
                 let obs = Observation {

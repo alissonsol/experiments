@@ -19,8 +19,12 @@
 //!    files `vop-malware` renders its reference configuration from):
 //!    service alias `avscan` without simple mode, every file type group,
 //!    `SendPercentData 95` after 1 MiB, `PassOnError off`,
-//!    `MaxObjectSize` = effective limit + 1 MiB, and `clamd_mod` on the
-//!    clamd **Unix socket** (design 17.1; clamd's TCP listener is off);
+//!    `MaxObjectSize` = effective limit + 1 MiB, and `clamd_mod` on clamd's
+//!    loopback TCP listener [`CLAMD_TCP`]. Not the Unix socket of design
+//!    17.1: there `clamd_mod` passes the spool file's descriptor
+//!    (`zFILDES`), which clamd on FreeBSD 15 does not receive ("No file
+//!    descriptor received", ICAP 500 for every scan, live 26.7); over TCP
+//!    it makes the spool file readable and sends its path (`zSCAN`);
 //! 3. the c-icap `VIRUS_FOUND` template is the vOPNsense block page
 //!    (`packaging/opnsense/templates/block-page/block-page.html`, the page
 //!    vop-icapd sends) with c-icap format codes for the signature (`%VVN`)
@@ -47,21 +51,37 @@
 //!   with an HTTP `403` that is the vOPNsense block page. This proves the
 //!   composed configuration, the template, clamd reachability over the Unix
 //!   socket and detection at once. It runs once per c-icap process (pid);
-//!   until it passed, c-icap is reported down.
+//!   until it passed, c-icap is reported down. Health also compares the
+//!   pid in c-icap's pid file with the verified pid on every collection
+//!   ([`CicapOverlay::unverified_now`]), so a c-icap restarted outside
+//!   guestd (GUI apply, syshook, crash) is down until its own self-check.
+//!   Each self-check logs one EICAR detection in c-icap and clamd
+//!   (expected; once per c-icap pid).
 //!
 //! The overlay is applied before every `configctl cicap start|restart`
 //! ([`crate::configctl::Configctl::with_cicap_overlay`]) and checked after
 //! it; a 60 s guestd task recomposes after template reloads, restarts a
 //! c-icap that runs without the current overlay and repeats a failed
-//! self-check. Any fault reports `c_icap` as not running in guestd health,
-//! so AV inspection fails closed (FAIL-002).
+//! self-check. A c-icap that runs with the current overlay but fails the
+//! self-check is **restarted** while clamd runs and its socket exists:
+//! c-icap's `clamd_mod` pings clamd once at start-up and registers no
+//! engine when that fails (clamd still loading its signatures, or started
+//! after c-icap), and such a c-icap answers ICAP 204 to everything until
+//! it is restarted. Restarts that do not cure the fault (this one, and a
+//! c-icap that keeps running without the overlay) back off exponentially
+//! ([`RESTART_BACKOFF_BASE`] doubling up to [`RESTART_BACKOFF_MAX`]); a new
+//! clamd process allows the next restart at once. guestd does not stop a
+//! faulty c-icap itself: any fault reports `c_icap` as not running in
+//! guestd health, and the controller applies the selected failure policy
+//! to it (fail closed by default, FAIL-002); stopping c-icap would
+//! override a fail-open policy.
 
 use crate::sys::icap_client::IcapExchange;
 use crate::sys::{Cmd, CommandRunner};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// os-c-icap's rendered `c-icap.conf`.
 pub const BASE_CONF: &str = "/usr/local/etc/c-icap/c-icap.conf";
@@ -72,8 +92,17 @@ pub const OVERLAY_DIR: &str = "/usr/local/vopnsense/etc/c-icap";
 pub const RC_CONF: &str = "/usr/local/etc/rc.conf.d/c_icap";
 /// c-icap pid file (`PidFile` of the os-c-icap template).
 pub const CICAP_PIDFILE: &str = "/var/run/c-icap/c-icap.pid";
-/// clamd's Unix socket (`LocalSocket` of the os-clamav template).
+/// clamd's Unix socket (`LocalSocket` of the os-clamav template). clamd
+/// creates it together with its TCP listener, once its databases are
+/// loaded: its presence tells that clamd is ready.
 pub const CLAMD_SOCKET: &str = "/var/run/clamav/clamd.sock";
+/// clamd's TCP listener host for `clamd_mod` (loopback only; vop-guestd's
+/// composed `clamd.conf` pins `TCPAddr 127.0.0.1`).
+pub const CLAMD_TCP_HOST: &str = "127.0.0.1";
+/// clamd's TCP listener port (`vop_malware::clamd_conf::CLAMD_TCP_PORT`).
+pub const CLAMD_TCP_PORT: &str = "3310";
+/// clamd's TCP listener, for messages.
+pub const CLAMD_TCP: &str = "127.0.0.1:3310";
 /// ICAP service of the AV scan (Squid `icap://127.0.0.1:1344/avscan`).
 pub const SERVICE_NAME: &str = "avscan";
 /// First line of every configuration file guestd writes here.
@@ -105,6 +134,16 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SETTLE_ATTEMPTS: u32 = 10;
 /// Pause between those attempts.
 pub const SETTLE_DELAY: Duration = Duration::from_secs(1);
+/// Longest wait, after a c-icap (re)start whose self-check failed, for
+/// clamd to run with its Unix socket (clamd loads its databases first:
+/// live 26.7 with the real CVDs, longer than the self-check retries).
+pub const CLAMD_READY_WAIT: Duration = Duration::from_secs(180);
+/// Pause between the clamd readiness checks of that wait.
+pub const CLAMD_POLL: Duration = Duration::from_secs(2);
+/// First delay between c-icap restarts that did not cure a fault.
+pub const RESTART_BACKOFF_BASE: Duration = Duration::from_secs(120);
+/// Longest delay between such restarts.
+pub const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
 /// Largest self-check answer read.
 const MAX_ANSWER: usize = 256 * 1024;
 /// Longest fault detail kept.
@@ -149,13 +188,19 @@ pub fn format_size(v: u64) -> String {
 }
 
 /// Replaces every `{{ name }}` of `template`. Any name without a value,
-/// and any other template syntax, is an error (the templates are shared
-/// with the Tera renderer of `vop-malware`; only plain placeholders are
-/// allowed in them).
+/// and any other template syntax anywhere in the template (`{%`, `{#`, a
+/// stray `}}`), is an error (the templates are shared with the Tera
+/// renderer of `vop-malware`; only plain placeholders are allowed in them).
 pub fn fill(template: &str, values: &[(&str, &str)]) -> Result<String, String> {
+    if template.contains("{%") || template.contains("{#") {
+        return Err("unsupported template syntax".into());
+    }
     let mut out = String::with_capacity(template.len() + 128);
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
+        if rest[..start].contains("}}") {
+            return Err("unsupported template syntax".into());
+        }
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         let end = after
@@ -169,7 +214,7 @@ pub fn fill(template: &str, values: &[(&str, &str)]) -> Result<String, String> {
         out.push_str(value);
         rest = &after[end + 2..];
     }
-    if rest.contains("{%") || rest.contains("}}") {
+    if rest.contains("}}") {
         return Err("unsupported template syntax".into());
     }
     out.push_str(rest);
@@ -187,6 +232,10 @@ pub struct OverlayPaths {
     pub rc_conf: PathBuf,
     /// `icapd.toml`.
     pub limits_source: PathBuf,
+    /// c-icap's pid file ([`CICAP_PIDFILE`]).
+    pub pidfile: PathBuf,
+    /// clamd's Unix socket ([`CLAMD_SOCKET`]).
+    pub clamd_socket: PathBuf,
     /// Prefix removed from the overlay paths written into the files and
     /// the rc.conf.d file (`files_root`; `/` in production).
     pub files_root: PathBuf,
@@ -201,6 +250,8 @@ impl OverlayPaths {
             overlay_dir: at(OVERLAY_DIR),
             rc_conf: at(RC_CONF),
             limits_source: limits_source.to_path_buf(),
+            pidfile: at(CICAP_PIDFILE),
+            clamd_socket: at(CLAMD_SOCKET),
             files_root: files_root.to_path_buf(),
         }
     }
@@ -279,9 +330,15 @@ pub fn render_virus_scan(effective: u64, clamd_mod_conf: &str) -> Result<String,
     Ok(format!("{MARKER}\n{body}"))
 }
 
-/// The vOPNsense `clamd_mod.conf` (clamd Unix socket).
+/// The vOPNsense `clamd_mod.conf` (clamd's loopback TCP listener).
 pub fn render_clamd_mod() -> Result<String, String> {
-    let body = fill(CLAMD_MOD_TEMPLATE, &[("clamd_socket", CLAMD_SOCKET)])?;
+    let body = fill(
+        CLAMD_MOD_TEMPLATE,
+        &[
+            ("clamd_host", CLAMD_TCP_HOST),
+            ("clamd_port", CLAMD_TCP_PORT),
+        ],
+    )?;
     Ok(format!("{MARKER}\n{body}"))
 }
 
@@ -341,7 +398,7 @@ pub fn compose(base: &str, paths: &OverlayPaths) -> String {
         }
     }
     out.push_str(&format!(
-        "\n# vOPNsense: block page, virus_scan with clamd_mod on the clamd Unix socket.\nTemplateDir {}/\nTemplateDefaultLanguage en\nInclude {}\n",
+        "\n# vOPNsense: block page, virus_scan with clamd_mod on clamd's loopback TCP listener.\nTemplateDir {}/\nTemplateDefaultLanguage en\nInclude {}\n",
         paths.guest(files::TEMPLATE_DIR),
         paths.guest(files::VIRUS_SCAN_CONF),
     ));
@@ -598,7 +655,7 @@ pub fn judge_selfcheck(answer: &IcapAnswer) -> Result<String, String> {
         (200, None) => return Err("c-icap answered without an HTTP response".into()),
         (s, _) => {
             return Err(format!(
-                "c-icap answered ICAP {s} to the EICAR test file (scan error; clamd unreachable on {CLAMD_SOCKET}?)"
+                "c-icap answered ICAP {s} to the EICAR test file (scan error; clamd unreachable on {CLAMD_TCP}?)"
             ));
         }
     }
@@ -632,6 +689,26 @@ fn pid_of(line: &str) -> Option<&str> {
     line.split_whitespace().next()
 }
 
+/// Delay before the next restart after `restarts` restarts (>= 1) that did
+/// not cure the fault.
+pub fn restart_backoff_delay(restarts: u32) -> Duration {
+    let factor = 1u32 << restarts.saturating_sub(1).min(16);
+    RESTART_BACKOFF_BASE
+        .saturating_mul(factor)
+        .min(RESTART_BACKOFF_MAX)
+}
+
+/// State of the restarts that did not (yet) cure a fault.
+#[derive(Debug, Default)]
+struct RestartBackoff {
+    /// Restarts since the last passed self-check.
+    restarts: u32,
+    /// No restart before this instant.
+    next: Option<Instant>,
+    /// clamd pid seen at the last restart for a failed self-check.
+    clamd_pid: Option<String>,
+}
+
 /// Applies and verifies the c-icap overlay; keeps the last faults.
 pub struct CicapOverlay {
     runner: Arc<dyn CommandRunner>,
@@ -644,9 +721,35 @@ pub struct CicapOverlay {
     runtime_fault: Mutex<Option<String>>,
     /// pid of the c-icap process whose self-check passed.
     verified_pid: Mutex<Option<String>>,
+    /// Detail of that self-check.
+    verified_detail: Mutex<Option<String>>,
+    /// Result of the last successful [`CicapOverlay::ensure`].
+    last_state: Mutex<Option<OverlayState>>,
+    /// Restart backoff of the reconcile task.
+    backoff: Mutex<RestartBackoff>,
     /// Serializes [`CicapOverlay::ensure`].
     apply: tokio::sync::Mutex<()>,
     settle_delay: Duration,
+    /// [`CLAMD_READY_WAIT`] (shorter in tests).
+    clamd_wait: Duration,
+}
+
+/// Why a just-started c-icap is not verified ([`CicapOverlay::check_started`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartFault {
+    /// It does not run with the current overlay (or cannot be observed).
+    Overlay(String),
+    /// It runs with the overlay but failed the AV self-check.
+    SelfCheck(String),
+}
+
+impl StartFault {
+    /// The fault detail.
+    pub fn detail(&self) -> &str {
+        match self {
+            StartFault::Overlay(d) | StartFault::SelfCheck(d) => d,
+        }
+    }
 }
 
 impl std::fmt::Debug for CicapOverlay {
@@ -688,9 +791,20 @@ impl CicapOverlay {
             composition_fault: Mutex::new(None),
             runtime_fault: Mutex::new(None),
             verified_pid: Mutex::new(None),
+            verified_detail: Mutex::new(None),
+            last_state: Mutex::new(None),
+            backoff: Mutex::new(RestartBackoff::default()),
             apply: tokio::sync::Mutex::new(()),
             settle_delay: SETTLE_DELAY,
+            clamd_wait: CLAMD_READY_WAIT,
         }
+    }
+
+    /// Longest wait for clamd after a failed self-check of a just-started
+    /// c-icap ([`CLAMD_READY_WAIT`]).
+    pub fn with_clamd_wait(mut self, wait: Duration) -> CicapOverlay {
+        self.clamd_wait = wait;
+        self
     }
 
     /// Pause between the observations of a just-started c-icap.
@@ -758,6 +872,14 @@ impl CicapOverlay {
     /// calls run one at a time.
     pub async fn ensure(&self) -> Result<OverlayState, String> {
         let _apply = self.apply.lock().await;
+        let r = self.ensure_locked();
+        if let Ok(state) = r {
+            *lock(&self.last_state) = Some(state);
+        }
+        r
+    }
+
+    fn ensure_locked(&self) -> Result<OverlayState, String> {
         let p = &self.paths;
         let effective = match std::fs::read_to_string(&p.limits_source) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -938,15 +1060,127 @@ impl CicapOverlay {
         match &result {
             Ok(detail) => {
                 *lock(&self.verified_pid) = pid_of(line).map(str::to_owned);
+                *lock(&self.verified_detail) = Some(detail.clone());
+                *lock(&self.backoff) = RestartBackoff::default();
                 self.set_runtime_fault(None);
                 tracing::info!(%detail, "c-icap AV self-check passed");
             }
             Err(detail) => {
                 *lock(&self.verified_pid) = None;
+                *lock(&self.verified_detail) = None;
                 self.set_runtime_fault(Some(detail.clone()));
             }
         }
         result
+    }
+
+    /// Detail of the self-check that verified the running c-icap (for the
+    /// health report), when its pid is the one in c-icap's pid file.
+    pub fn verified_detail(&self) -> Option<String> {
+        if self.unverified_now().is_some() {
+            return None;
+        }
+        lock(&self.verified_detail).clone()
+    }
+
+    /// Cheap check for every health collection (no subprocess): with an
+    /// installed overlay in effect, the c-icap of the pid file must be the
+    /// process whose self-check passed. `Some(fault)` otherwise, e.g. for a
+    /// c-icap restarted outside guestd since the last reconcile tick, or
+    /// before the first self-check after guestd started. `None` while no
+    /// overlay is installed or nothing is composed.
+    pub fn unverified_now(&self) -> Option<String> {
+        if !self.installed()
+            || matches!(
+                *lock(&self.last_state),
+                Some(OverlayState::NotConfigured | OverlayState::NoBase)
+            )
+        {
+            return None;
+        }
+        let pid = std::fs::read_to_string(&self.paths.pidfile)
+            .ok()
+            .and_then(|t| t.split_whitespace().next().map(str::to_owned));
+        let Some(pid) = pid else {
+            return Some(format!(
+                "c-icap configuration not verified: {CICAP_PIDFILE} names no c-icap process"
+            ));
+        };
+        if lock(&self.verified_pid).as_deref() == Some(pid.as_str()) {
+            return None;
+        }
+        Some(format!(
+            "c-icap configuration not verified yet: the AV self-check of c-icap pid {pid} has not passed"
+        ))
+    }
+
+    /// Waits up to the clamd wait for clamd to run with its Unix socket;
+    /// its pid, or `None` when it did not.
+    pub async fn wait_clamd_ready(&self) -> Option<String> {
+        let deadline = Instant::now() + self.clamd_wait;
+        loop {
+            if let Some(pid) = self.clamd_ready().await {
+                return Some(pid);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(CLAMD_POLL.min(self.clamd_wait)).await;
+        }
+    }
+
+    /// pid of the running clamd whose Unix socket exists, if any.
+    async fn clamd_ready(&self) -> Option<String> {
+        if !self.paths.clamd_socket.exists() {
+            return None;
+        }
+        match self.pgrep(&["-x", "clamd"]).await {
+            Some(Ok(out)) => out.split_whitespace().next().map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    /// Takes one restart from the backoff at `now`. A new clamd pid (one
+    /// restarted after c-icap) allows a restart at once. `Err(wait)` while
+    /// the backoff holds.
+    fn take_restart(&self, now: Instant, clamd_pid: Option<&str>) -> Result<(), Duration> {
+        let mut b = lock(&self.backoff);
+        if let Some(pid) = clamd_pid
+            && b.clamd_pid.as_deref() != Some(pid)
+        {
+            *b = RestartBackoff {
+                clamd_pid: Some(pid.to_owned()),
+                ..RestartBackoff::default()
+            };
+        }
+        if let Some(next) = b.next
+            && now < next
+        {
+            return Err(next - now);
+        }
+        b.restarts = b.restarts.saturating_add(1);
+        b.next = Some(now + restart_backoff_delay(b.restarts));
+        tracing::warn!(
+            restarts = b.restarts,
+            "restarting c-icap to put the vOPNsense configuration in effect"
+        );
+        Ok(())
+    }
+
+    /// A restart for a fault, or `Failed` while the backoff holds.
+    fn restart_or_wait(
+        &self,
+        now: Instant,
+        clamd_pid: Option<&str>,
+        detail: String,
+    ) -> ReconcileStep {
+        match self.take_restart(now, clamd_pid) {
+            Ok(()) => ReconcileStep::Restart,
+            Err(wait) => ReconcileStep::Failed(format!(
+                "{detail}; next c-icap restart in {} s (backoff)",
+                wait.as_secs().max(1)
+            )),
+        }
     }
 
     /// Checks a just-started c-icap: it must run with the overlay (observed
@@ -954,6 +1188,14 @@ impl CicapOverlay {
     /// long as c-icap may still be starting). `Ok(detail)` also when no
     /// c-icap runs (health reports it down).
     pub async fn verify_started(&self) -> Result<String, String> {
+        self.check_started()
+            .await
+            .map_err(|f| f.detail().to_owned())
+    }
+
+    /// [`CicapOverlay::verify_started`] telling a c-icap without the
+    /// overlay from one that failed the self-check.
+    pub async fn check_started(&self) -> Result<String, StartFault> {
         let mut seen = self.running_cicap().await;
         for _ in 1..SETTLE_ATTEMPTS {
             if seen != RunningCicap::Unverified {
@@ -966,7 +1208,7 @@ impl CicapOverlay {
         match seen {
             RunningCicap::NotRunning => Ok("c-icap not running".into()),
             RunningCicap::Unverified | RunningCicap::WithoutOverlay(_) => {
-                Err(self.fault().unwrap_or_default())
+                Err(StartFault::Overlay(self.fault().unwrap_or_default()))
             }
             RunningCicap::WithOverlay(line) => {
                 let mut last = Err(String::new());
@@ -979,13 +1221,18 @@ impl CicapOverlay {
                         break;
                     }
                 }
-                last
+                last.map_err(StartFault::SelfCheck)
             }
         }
     }
 
     /// One step of the reconcile task (see [`ReconcileStep`]).
     pub async fn reconcile_step(&self) -> ReconcileStep {
+        self.reconcile_step_at(Instant::now()).await
+    }
+
+    /// [`CicapOverlay::reconcile_step`] at `now` (restart backoff).
+    pub async fn reconcile_step_at(&self, now: Instant) -> ReconcileStep {
         let state = match self.ensure().await {
             Ok(s) => s,
             Err(detail) => return ReconcileStep::Failed(detail),
@@ -1003,9 +1250,18 @@ impl CicapOverlay {
                 if self.verified(&line) {
                     return ReconcileStep::Done;
                 }
-                match self.self_check(&line).await {
-                    Ok(_) => ReconcileStep::Done,
-                    Err(detail) => ReconcileStep::Failed(detail),
+                let detail = match self.self_check(&line).await {
+                    Ok(_) => return ReconcileStep::Done,
+                    Err(detail) => detail,
+                };
+                // A c-icap started before clamd was reachable has no AV
+                // engine for its lifetime: only a restart cures it, and
+                // only once clamd runs.
+                match self.clamd_ready().await {
+                    None => ReconcileStep::Failed(format!(
+                        "{detail}; clamd is not running (or {CLAMD_SOCKET} is missing): c-icap is restarted once it runs"
+                    )),
+                    Some(pid) => self.restart_or_wait(now, Some(&pid), detail),
                 }
             }
             RunningCicap::WithOverlay(_) => {
@@ -1016,7 +1272,10 @@ impl CicapOverlay {
                 )));
                 ReconcileStep::Restart
             }
-            RunningCicap::WithoutOverlay(_) => ReconcileStep::Restart,
+            RunningCicap::WithoutOverlay(_) => {
+                let detail = self.fault().unwrap_or_default();
+                self.restart_or_wait(now, None, detail)
+            }
         }
     }
 }

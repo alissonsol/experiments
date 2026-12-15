@@ -700,7 +700,7 @@ async fn main() -> Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let (cmd, rest) = argv.split_first().ok_or_else(|| {
         anyhow!(
-            "usage: vop-live-vm <render|provision|check|console|activate|verify> --state DIR ..."
+            "usage: vop-live-vm <render|provision|check|console|preflight|activate|verify> --state DIR ..."
         )
     })?;
     let args = Args::parse(rest)?;
@@ -710,6 +710,7 @@ async fn main() -> Result<()> {
         "check" => check(&args).await,
         "console" => console(&args).await,
         "activate" => activate::activate(&args).await,
+        "preflight" => activate::preflight_only(&args).await,
         "export-secrets" => activate::export_secrets(&args).await,
         "verify" => verify::verify(&args).await,
         other => bail!("unknown subcommand {other}"),

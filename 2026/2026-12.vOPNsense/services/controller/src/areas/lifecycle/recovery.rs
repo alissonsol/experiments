@@ -157,6 +157,9 @@ fn guest_err(e: impl std::fmt::Display) -> PortError {
 impl GuestPort for GuestAdapter {
     async fn update_alias(&self, update: &AliasUpdate) -> Result<(), PortError> {
         let ctx = up(&self.ctx)?;
+        // Link-layer tags of enrolled MACs follow recovery's tables
+        // (withdrawn before a fail-open outage empties them).
+        crate::areas::proxy_ca_cache::link_layer::before_recovery_tables(&ctx, &update.name).await;
         let c = ctx.ports.guest.client().map_err(guest_err)?;
         c.put_alias(update).await.map_err(failed)
     }

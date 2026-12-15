@@ -1,0 +1,202 @@
+{
+  "ether": [
+    {
+      "descr": "vop:l2:LAN:enrolled:58:9c:fc:10:ca:f2",
+      "device": "epair0a",
+      "mac": "58:9c:fc:10:ca:f2",
+      "tag": "vop_enrolled_mac"
+    },
+    {
+      "descr": "vop:l2:LAN:other",
+      "device": "epair0a",
+      "mac": null,
+      "tag": "vop_l2_other"
+    }
+  ],
+  "tagged": [
+    {
+      "descr": "vop:l2:LAN:unlearned:inet:tcp:80",
+      "device": "epair0a",
+      "action": "reject",
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_enrolled4"
+        }
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst4"
+        }
+      },
+      "port": 80,
+      "tagged": "vop_enrolled_mac"
+    },
+    {
+      "descr": "vop:l2:LAN:unlearned:inet:tcp:443",
+      "device": "epair0a",
+      "action": "reject",
+      "family": "inet",
+      "proto": "tcp",
+      "source": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_enrolled4"
+        }
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst4"
+        }
+      },
+      "port": 443,
+      "tagged": "vop_enrolled_mac"
+    },
+    {
+      "descr": "vop:l2:LAN:unlearned:inet:udp:80",
+      "device": "epair0a",
+      "action": "reject",
+      "family": "inet",
+      "proto": "udp",
+      "source": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_enrolled4"
+        }
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_quic_except"
+        }
+      },
+      "port": 80,
+      "tagged": "vop_enrolled_mac"
+    },
+    {
+      "descr": "vop:l2:LAN:unlearned:inet:udp:443",
+      "device": "epair0a",
+      "action": "reject",
+      "family": "inet",
+      "proto": "udp",
+      "source": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_enrolled4"
+        }
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_quic_except"
+        }
+      },
+      "port": 443,
+      "tagged": "vop_enrolled_mac"
+    },
+    {
+      "descr": "vop:l2:LAN:unlearned:inet6:tcp:80",
+      "device": "epair0a",
+      "action": "reject",
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_enrolled6"
+        }
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst6"
+        }
+      },
+      "port": 80,
+      "tagged": "vop_enrolled_mac"
+    },
+    {
+      "descr": "vop:l2:LAN:unlearned:inet6:tcp:443",
+      "device": "epair0a",
+      "action": "reject",
+      "family": "inet6",
+      "proto": "tcp",
+      "source": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_enrolled6"
+        }
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_noinspect_dst6"
+        }
+      },
+      "port": 443,
+      "tagged": "vop_enrolled_mac"
+    },
+    {
+      "descr": "vop:l2:LAN:unlearned:inet6:udp:80",
+      "device": "epair0a",
+      "action": "reject",
+      "family": "inet6",
+      "proto": "udp",
+      "source": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_enrolled6"
+        }
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_quic_except"
+        }
+      },
+      "port": 80,
+      "tagged": "vop_enrolled_mac"
+    },
+    {
+      "descr": "vop:l2:LAN:unlearned:inet6:udp:443",
+      "device": "epair0a",
+      "action": "reject",
+      "family": "inet6",
+      "proto": "udp",
+      "source": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_enrolled6"
+        }
+      },
+      "destination": {
+        "kind": "not",
+        "inner": {
+          "kind": "alias",
+          "name": "vop_quic_except"
+        }
+      },
+      "port": 443,
+      "tagged": "vop_enrolled_mac"
+    }
+  ]
+}

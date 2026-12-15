@@ -1,0 +1,2 @@
+ether pass in quick on epair0a from 58:9c:fc:10:ca:f2 l3 all tag vop_enrolled_mac
+ether pass in quick on epair0a l3 all tag vop_l2_other

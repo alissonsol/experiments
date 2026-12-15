@@ -161,35 +161,66 @@ Before uninstalling, always deactivate
 ## 5. Restoring from a backup
 
 ```bash
-scripts/ops/restore.sh /path/to/<id>.vopbak        # vopnsensectl backup restore
+scripts/ops/restore.sh /path/to/<id>.vopbak        # vopnsensectl backup restore <file>
 vopnsensectl backup restore --keep-ca <file>       # keep the active inspection CA
 ```
 
-You can also use Configuration ▸ Backups & Restore.
+You can also use Configuration ▸ Backups & Restore for the backups the
+controller already lists.
 
-- The controller restores only backups that are in
-  `<runtime-root>/backups/`. It finds them by id, which is the file stem.
-  Copy an external backup there under its original name first.
-- Restore validates the backup before it changes anything:
+- **Which backups.** The controller restores the backups in
+  `<runtime-root>/backups/`, found by id (the file stem, for example
+  `20261214T101500Z-manual`).
+- **External backups.** A `.vopbak` kept off the host can be restored
+  directly: `vopnsensectl backup restore <file>` (and `restore.sh`) derives
+  the id from the file name and uploads every readable local file first
+  (`PUT /backups/{id}`), whether or not the controller already lists that
+  id, so the file you name is the one restored. You do not need to copy
+  it into the runtime root, and the controller user does not need to be
+  able to read it.
+  - Keep the original file name: the id must be a backup file name
+    (`<UTC time>-<kind>.vopbak`), otherwise the upload is refused.
+  - The upload is at most 4 GiB, must be a vOPNsense backup (its
+    manifest must parse) and never replaces anything: the same id with
+    identical content is accepted again; a different file under an id
+    the controller already holds is refused (409), `vopnsensectl` stops
+    and nothing is restored. To restore the stored backup instead, give
+    its id rather than the file.
+  - If the file exists but you cannot read it, `vopnsensectl` restores
+    the controller's stored copy only when the controller lists that id
+    (and says so on stderr); otherwise it fails. An argument that is not
+    a local file is taken as a backup id, which the controller must
+    already list.
+  - An imported backup is listed like any other and is subject to the
+    normal backup retention. The GUI restores only listed backups; it has
+    no upload.
+- **Validation before any change.** Restore validates the backup first:
   - size limits and member hashes;
   - the passphrase-sealed manifest (a wrong passphrase is reported, and
-    nothing changes);
+    nothing changes; `vopnsensectl` asks for the passphrase of an
+    encrypted backup);
   - versions and the database schema;
   - the CA fingerprint, which is recomputed from the certificate.
-- You must type `RESTORE`. The restore is recorded as an approval and runs as
-  an operation.
-- If the backup holds a **different inspection CA**, this is a CA identity
-  change. It is never applied silently. The design requires a separate
-  approval and the phrase `RESTORE AND CHANGE CA IDENTITY`, and every
-  enrolled client must then trust the restored CA again. **Current
-  limitation:** an installed appliance refuses this case. Use `--keep-ca`,
-  or restore and then rotate the CA (Section 6).
-- Secrets stripped from a backup made without a passphrase (listed in the
-  manifest) must be re-entered after the restore.
-- If the runtime root itself was lost (AT-30), restore the directory from
-  your own storage backup, including its `.vopnsense-root` marker with the
-  same UUID. The 10 s runtime-root health check detects the restored root
-  and clears the failure. The controller never re-creates the root or its
+- **Approval.** You must type `RESTORE`. The restore is recorded as an
+  approval and runs as an operation.
+- **Different inspection CA.** If the backup holds a different inspection
+  CA together with its key, restoring that CA is a CA identity change
+  (CERT-005). It is never applied silently:
+  - `--keep-ca` (the GUI's "Restore") restores everything else and keeps
+    the active CA, confirmed with `RESTORE`;
+  - without it (the GUI's "Restore with its CA"), the restore needs the
+    phrase `RESTORE AND CHANGE CA IDENTITY` and then a separate approval
+    of the CA change (`vopnsensectl approvals approve <id> --confirm
+    APPROVE`; the CLI prints the approval id). After the restore every
+    enrolled client must trust the restored CA again;
+  - a CA that is marked compromised is never restored: only `--keep-ca`
+    is accepted for such a backup.
+- **Secrets.** Secrets stripped from a backup made without a passphrase
+  (listed in the manifest) must be re-entered after the restore.
+- **Lost runtime root (AT-30).** Restore the directory from your own
+  storage backup, including its `.vopnsense-root` marker with the same
+  UUID. The 10 s runtime-root health check detects the restored root and
+  clears the failure. The controller never re-creates the root or its
   marker automatically. The design's "Retry after restore" and
   "Re-initialize" GUI buttons are not implemented.
 

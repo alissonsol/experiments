@@ -1,0 +1,3 @@
+scrub in all fragment reassemble
+anchor "vop_ether" all
+block drop in log on ! vtnet2 inet from 10.255.253.0/30 to any

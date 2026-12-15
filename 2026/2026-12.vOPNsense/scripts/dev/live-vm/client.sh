@@ -7,14 +7,31 @@
 # image (client-image.sh: OpenPGP-verified SHA256SUMS, cached), with three
 # NICs, all on isolated vop-qa-* networks:
 #   * vop-qa-lan (52:54:00:51:00:50): the enrolled client; DHCPv4 from the
-#     appliance (reservation 192.168.1.50, see the driver's client phase);
+#     appliance (reservation 192.168.1.50, see the driver's client phase),
+#     SLAAC/DHCPv6 in the appliance's LAN prefix fd51:c0de:1::/64;
 #   * vop-qa-wan (52:54:00:51:00:60): moved into the network namespace
-#     "origin" inside the VM, 198.51.100.1/24: the QA HTTP/HTTPS origin and
-#     the appliance's static WAN gateway (the guest still has no Internet);
+#     "origin" inside the VM, 198.51.100.1/24 and the ULA fd51:c0de:100::1/64:
+#     the QA HTTP/HTTPS origin and the appliance's static WAN gateway (IPv4
+#     and IPv6; the LAN prefix fd51:c0de:1::/64 is routed back through the
+#     appliance's WAN address fd51:c0de:100::10; the guest still has no
+#     Internet);
 #   * vop-qa-ctl (52:54:00:51:00:70): 10.255.250.2/24, SSH from the host
-#     (10.255.250.1) to drive the client. No default route on it.
+#     (10.255.250.1) to drive the client. No default route on it;
+#   * with VOP_QA_CONTROLLER=vm only, vop-qa-mgmt (52:54:00:51:00:80):
+#     10.255.253.1/30, the controller's management address. The QA driver
+#     (the vopnsensed library) then runs here instead of on the host
+#     (run.sh: hosts whose firewall drops inbound connections on the
+#     management bridge, which the QA harness must never change). The
+#     guest's serial console reaches it through the host-initiated SSH
+#     session (`client.sh controller`, remote forward to the host's
+#     127.0.0.1 console port).
 # The origin serves /clean.txt and /eicar.com (the EICAR test string) on
-# port 80 and on 443 (TLS, a QA origin CA made on the host).
+# port 80 and on 443 (TLS, a QA origin CA made on the host; the leaf names
+# origin.vop-qa.test and noinspect.vop-qa.test, the SNI exclusion of the
+# QA configuration) over IPv4 and IPv6. Every answer carries
+# X-Vop-Origin-Peer, the peer address the origin saw (IPv6 is not
+# translated, so it tells a direct client from the appliance's proxy).
+# The origin CA certificate (public) is also at /opt/vop/origin-ca.pem.
 #
 # Safety: only vop-qa-* objects; vop-qa-ctl is isolated (no <forward>); the
 # SSH key and the QA origin CA key live in $QA_STATE_DIR/secrets (deleted by
@@ -24,6 +41,10 @@
 #        client.sh exec CMD           run CMD (one sh string) on the client as ubuntu
 #        client.sh put PATH           copy stdin to PATH on the client
 #        client.sh origin-ca          print the QA origin CA certificate (PEM)
+#        client.sh put-tree DIR REMOTE copy the host directory DIR to REMOTE on the client
+#        client.sh get-tree REMOTE DIR copy REMOTE on the client into the host directory DIR
+#        client.sh controller CMD...  run CMD on the client with the guest console
+#                                     forwarded (VOP_QA_CONTROLLER=vm)
 set -euo pipefail
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,7 +57,15 @@ readonly LAN_MAC="52:54:00:51:00:50"
 readonly WAN_MAC="52:54:00:51:00:60"
 readonly CTL_MAC="52:54:00:51:00:70"
 readonly ORIGIN_IP="198.51.100.1"
+readonly ORIGIN_IP6="fd51:c0de:100::1"
+readonly WAN_IP6="fd51:c0de:100::10"
+readonly LAN_PREFIX6="fd51:c0de:1::/64"
+readonly MGMT_MAC="52:54:00:51:00:80"
+readonly MGMT_HOST="10.255.253.1/30"
 readonly CLIENT_CONSOLE_PORT="${VOP_QA_CLIENT_CONSOLE_PORT:-47556}"
+readonly GUEST_CONSOLE_PORT="${VOP_QA_CONSOLE_PORT:-47555}"
+controller_vm=0
+[[ "${VOP_QA_CONTROLLER:-host}" == vm ]] && controller_vm=1
 secrets="$QA_STATE_DIR/secrets"
 key="$secrets/client_ed25519"
 work="$QA_STATE_DIR/work/client"
@@ -44,7 +73,8 @@ work="$QA_STATE_DIR/work/client"
 ssh_opts=(-i "$key" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
   -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=10)
 
-# origin_pki: a QA origin CA and a leaf for origin.vop-qa.test / 198.51.100.1.
+# origin_pki: a QA origin CA and a leaf for origin.vop-qa.test,
+# noinspect.vop-qa.test, 198.51.100.1 and fd51:c0de:100::1.
 origin_pki() {
   local d="$secrets/origin"
   [[ -s "$d/leaf.pem" ]] && return 0
@@ -54,7 +84,7 @@ origin_pki() {
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
   openssl req -newkey rsa:2048 -nodes -subj "/CN=origin.vop-qa.test" \
     -keyout "$d/leaf.key" -out "$d/leaf.csr" 2>/dev/null
-  printf 'subjectAltName=DNS:origin.vop-qa.test,IP:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$ORIGIN_IP" >"$d/ext.cnf"
+  printf 'subjectAltName=DNS:origin.vop-qa.test,DNS:noinspect.vop-qa.test,IP:%s,IP:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$ORIGIN_IP" "$ORIGIN_IP6" >"$d/ext.cnf"
   openssl x509 -req -in "$d/leaf.csr" -CA "$d/ca.pem" -CAkey "$d/ca.key" -CAcreateserial \
     -days 2 -extfile "$d/ext.cnf" -out "$d/leaf.pem" 2>/dev/null
 }
@@ -62,26 +92,45 @@ origin_pki() {
 b64() { base64 -w0 -- "$1"; }
 
 user_data() {
-  local eicar origin_py
+  local eicar origin_py local_sh
   # shellcheck disable=SC2016 # the EICAR test string, literally
   eicar="$(printf '%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' | base64 -w0)"
   origin_py="$(base64 -w0 <<'PY'
-import http.server, ssl, sys, threading
+import http.server, socket, ssl, sys, threading
 class H(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *a, **k):
         super().__init__(*a, directory="/opt/vop/www", **k)
+    def end_headers(self):
+        self.send_header("X-Vop-Origin-Peer", self.client_address[0])
+        super().end_headers()
     def log_message(self, fmt, *args):
         sys.stderr.write("[origin] %s %s\n" % (self.client_address[0], fmt % args))
-def serve(port, tls):
-    s = http.server.ThreadingHTTPServer(("198.51.100.1", port), H)
+class S6(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+def serve(addr, port, tls):
+    s = (S6 if ":" in addr else http.server.ThreadingHTTPServer)((addr, port), H)
     if tls:
         c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         c.load_cert_chain("/opt/vop/leaf.pem", "/opt/vop/leaf.key")
         s.socket = c.wrap_socket(s.socket, server_side=True)
     s.serve_forever()
-threading.Thread(target=serve, args=(443, True), daemon=True).start()
-serve(80, False)
+for a in ("198.51.100.1", "fd51:c0de:100::1"):
+    for p, t in ((443, True), (80, False)):
+        threading.Thread(target=serve, args=(a, p, t), daemon=True).start()
+threading.Event().wait()
 PY
+)"
+  local_sh="$(base64 -w0 <<'SH'
+#!/bin/sh
+# client.sh exec/put/origin-ca on the client itself (VOP_QA_CONTROLLER=vm)
+cd "$HOME" || exit 1
+case "$1" in
+  exec) exec bash -c "$2" ;;
+  put) exec sh -c 'cat > "$1"' sh "$2" ;;
+  origin-ca) exec cat /opt/vop/origin-ca.pem ;;
+  *) echo "usage: client-local.sh exec CMD | put PATH | origin-ca" >&2; exit 64 ;;
+esac
+SH
 )"
   cat <<EOF
 #cloud-config
@@ -105,6 +154,13 @@ write_files:
   - path: /opt/vop/origin.py
     encoding: b64
     content: $origin_py
+  - path: /opt/vop/client-local.sh
+    encoding: b64
+    permissions: "0755"
+    content: $local_sh
+  - path: /opt/vop/origin-ca.pem
+    encoding: b64
+    content: $(b64 "$secrets/origin/ca.pem")
   - path: /opt/vop/leaf.pem
     encoding: b64
     content: $(b64 "$secrets/origin/leaf.pem")
@@ -113,7 +169,7 @@ write_files:
     permissions: "0600"
     content: $(b64 "$secrets/origin/leaf.key")
 runcmd:
-  - [sh, -c, "ifc=\$(ip -o link | awk -F': ' '/$WAN_MAC/ {print \$2}'); ip netns add origin; ip link set \"\$ifc\" netns origin; ip -n origin link set lo up; ip -n origin addr add $ORIGIN_IP/24 dev \"\$ifc\"; ip -n origin link set \"\$ifc\" up"]
+  - [sh, -c, "ifc=\$(ip -o link | awk -F': ' '/$WAN_MAC/ {print \$2}'); ip netns add origin; ip link set \"\$ifc\" netns origin; ip -n origin link set lo up; ip -n origin addr add $ORIGIN_IP/24 dev \"\$ifc\"; ip -n origin addr add $ORIGIN_IP6/64 dev \"\$ifc\" nodad; ip -n origin link set \"\$ifc\" up; ip -n origin -6 route add $LAN_PREFIX6 via $WAN_IP6"]
   - [systemd-run, --unit, vop-origin, ip, netns, exec, origin, python3, /opt/vop/origin.py]
 EOF
 }
@@ -126,6 +182,8 @@ ethernets:
     match: {macaddress: "$LAN_MAC"}
     set-name: vqlan
     dhcp4: true
+    dhcp6: true
+    accept-ra: true
     optional: true
   ctl:
     match: {macaddress: "$CTL_MAC"}
@@ -133,14 +191,29 @@ ethernets:
     addresses: [$CTL_CLIENT/24]
     optional: true
 EOF
+  if [[ $controller_vm -eq 1 ]]; then
+    cat <<EOF
+  mgmt:
+    match: {macaddress: "$MGMT_MAC"}
+    set-name: vqmgmt
+    addresses: [$MGMT_HOST]
+    accept-ra: false
+    optional: true
+EOF
+  fi
 }
 
 domain_xml() {
+  local mem=1024 cpus=1 mgmt=""
+  if [[ $controller_vm -eq 1 ]]; then
+    mem=3072 cpus=2
+    mgmt="<interface type=\"network\"><mac address=\"$MGMT_MAC\"/><source network=\"vop-qa-mgmt\"/><model type=\"virtio\"/></interface>"
+  fi
   cat <<EOF
 <domain type="kvm">
   <name>$QA_CLIENT_DOMAIN</name>
-  <memory unit="MiB">1024</memory>
-  <vcpu>1</vcpu>
+  <memory unit="MiB">$mem</memory>
+  <vcpu>$cpus</vcpu>
   <os><type arch="x86_64" machine="q35">hvm</type><boot dev="hd"/></os>
   <features><acpi/><apic/></features>
   <cpu mode="host-passthrough"/>
@@ -160,6 +233,7 @@ domain_xml() {
     <interface type="network"><mac address="$LAN_MAC"/><source network="vop-qa-lan"/><model type="virtio"/></interface>
     <interface type="network"><mac address="$WAN_MAC"/><source network="vop-qa-wan"/><model type="virtio"/></interface>
     <interface type="network"><mac address="$CTL_MAC"/><source network="vop-qa-ctl"/><model type="virtio"/></interface>
+    $mgmt
     <serial type="tcp"><source mode="bind" host="127.0.0.1" service="$CLIENT_CONSOLE_PORT" tls="no"/><protocol type="raw"/><target port="0"/></serial>
     <console type="tcp"><source mode="bind" host="127.0.0.1" service="$CLIENT_CONSOLE_PORT" tls="no"/><protocol type="raw"/><target type="serial" port="0"/></console>
     <rng model="virtio"><backend model="random">/dev/urandom</backend></rng>
@@ -189,7 +263,9 @@ up() {
   printf 'instance-id: vop-qa-client-%s\nlocal-hostname: vop-qa-client\n' "$(date +%s)" >"$work/meta-data"
   cloud-localds --network-config="$work/network-config" "$work/seed.iso" "$work/user-data" "$work/meta-data"
   qemu-img convert -q -O qcow2 "$image" "$work/client.qcow2"
-  qemu-img resize -q "$work/client.qcow2" 8G
+  # Controller-VM mode: the controller sizes the Squid cache store from
+  # the free space of its runtime root, here on this disk (sparse).
+  qemu-img resize -q "$work/client.qcow2" "$([[ $controller_vm -eq 1 ]] && echo 16G || echo 8G)"
   upload_volume "$QA_CLIENT_VOLUME" "$work/client.qcow2" qcow2
   upload_volume "$QA_CLIENT_SEED" "$work/seed.iso" raw
   rm -f -- "$work/client.qcow2" "$work/user-data"
@@ -216,5 +292,21 @@ case "${1:-}" in
     exec ssh "${ssh_opts[@]}" "ubuntu@$CTL_CLIENT" -- "cat > '$2'"
     ;;
   origin-ca) cat -- "$secrets/origin/ca.pem" ;;
-  *) qa_log "usage: client.sh up | exec CMD | put PATH | origin-ca"; exit 64 ;;
+  put-tree)
+    [[ $# -eq 3 && -d "$2" && "$3" =~ ^[A-Za-z0-9/._-]+$ ]] || { qa_log "usage: client.sh put-tree DIR REMOTE"; exit 64; }
+    tar -C "$2" -cf - . | ssh "${ssh_opts[@]}" "ubuntu@$CTL_CLIENT" -- "mkdir -p '$3' && tar -C '$3' -xf -"
+    ;;
+  get-tree)
+    [[ $# -eq 3 && -d "$3" && "$2" =~ ^[A-Za-z0-9/._-]+$ ]] || { qa_log "usage: client.sh get-tree REMOTE DIR"; exit 64; }
+    ssh "${ssh_opts[@]}" "ubuntu@$CTL_CLIENT" -- "tar -C '$2' -cf - ." | tar -C "$3" -xf -
+    ;;
+  controller)
+    [[ $# -ge 2 && $controller_vm -eq 1 ]] || { qa_log "usage: VOP_QA_CONTROLLER=vm client.sh controller CMD..."; exit 64; }
+    shift
+    # Remote forward only: the client reaches the host's console port on its
+    # own loopback; the host opens no listener and accepts nothing inbound.
+    exec ssh "${ssh_opts[@]}" -o ExitOnForwardFailure=yes \
+      -R "127.0.0.1:$GUEST_CONSOLE_PORT:127.0.0.1:$GUEST_CONSOLE_PORT" "ubuntu@$CTL_CLIENT" -- "$(printf '%q ' "$@")"
+    ;;
+  *) qa_log "usage: client.sh up | exec CMD | put PATH | origin-ca | put-tree DIR REMOTE | get-tree REMOTE DIR | controller CMD..."; exit 64 ;;
 esac

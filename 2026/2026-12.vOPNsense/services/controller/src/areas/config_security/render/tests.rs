@@ -141,6 +141,40 @@ fn approved_exclusions_without_a_ca_render_the_rules_but_no_proxy_model() {
     assert!(r.file_targets().contains(&GuestFileTarget::SquidVopInclude));
 }
 
+/// Live 26.7 (stage 6): with no room for a cache store the cache include
+/// was not written, but the Squid include still named it, so `squid -k
+/// parse` failed and the whole guest-files step was rolled back.
+#[test]
+fn the_squid_include_names_the_cache_include_only_when_it_is_rendered() {
+    let mut cfg = valid_config();
+    cfg.exclusions.version = "2026.12".into();
+    cfg.exclusions.approved_at = Some(now());
+    cfg.exclusions.approved_by = Some("operator".into());
+    let include_text = |r: &Rendered| {
+        r.files
+            .iter()
+            .find(|f| f.target == GuestFileTarget::SquidVopInclude)
+            .map(|f| String::from_utf8_lossy(&f.content).into_owned())
+            .expect("squid include")
+    };
+    let line = format!("include {}", vop_proxy::squid_conf::CACHE_INCLUDE_PATH);
+    let without = render(RevisionId(2), &cfg, &facts(), None, None).expect("render");
+    assert!(
+        !without
+            .file_targets()
+            .contains(&GuestFileTarget::SquidCacheInclude)
+    );
+    assert!(!include_text(&without).contains(&line));
+    let mut f = facts();
+    f.cache_dir_mb = Some(1024);
+    let with = render(RevisionId(2), &cfg, &f, None, None).expect("render");
+    assert!(
+        with.file_targets()
+            .contains(&GuestFileTarget::SquidCacheInclude)
+    );
+    assert!(include_text(&with).contains(&line));
+}
+
 /// Live 26.7 activation finding: the pipeline delivered no os-clamav and
 /// os-c-icap model, so clamd and c-icap stayed disabled and Squid's
 /// mandatory ICAP chain had no scanner.

@@ -101,7 +101,7 @@ Area responsibilities:
 | `lifecycle` | setup runtime root and activation, the rogue DHCP gate (`rogue_dhcp::check`, NET-004: activation step "rogue DHCP check" before the host network changes, and the config pipeline's first step `rogue-dhcp-check` through `ApplyPorts::rogue_dhcp_check` whenever a network's DHCP goes from off to on; the helper's read-only `DhcpProbe` on the LAN NIC, a foreign offer raises the critical `rogue-dhcp-server` alarm and refuses, an incomplete probe refuses, a clean one clears the alarm), the startup sequence (moves the state out of `Starting`), host inventory and prerequisites, VM, network, failure handling and recovery wiring, `ctx.setup` progress, filling `ctx.ports.guest` / `ctx.ports.opn_api` after enrollment |
 | `config_security` | apply pipeline, filtering, IDS, exceptions, guest stream ingestion, security events, protected export (`POST /config/export`) |
 | `proxy_ca_cache` | clients, enrollment and probes, proxy, inspection CA (package, download page, rotation), cache, quarantine, AV limits |
-| `maintenance` | updates, versions, OPNsense image retention (`GET /images`, IMG-002: the stored verified images classified by the last retention run recorded in `images/retention.json` as latest verified, previous known-good or in use, the released files and every limitation), advisories, backups and restore (including the import of an external `.vopbak` with `PUT /backups/{id}`: streamed into a hidden partial file of at most 4 GiB, manifest checked, linked under its original name without replacing anything; identical content is accepted again, different content is 409; `vopnsensectl backup restore <file>` uploads a file the controller does not list), diagnostics, telemetry export |
+| `maintenance` | updates, versions, OPNsense image retention (`GET /images`, IMG-002: the stored verified images classified by the last retention run recorded in `images/retention.json` as latest verified, previous known-good or in use, the released files and every limitation), advisories, backups and restore (including the import of an external `.vopbak` with `PUT /backups/{id}`: streamed into a hidden partial file of at most 4 GiB, manifest read from that file (never the whole upload in memory), linked under its original name without replacing anything; identical content (compared in chunks) is accepted again, different content is 409; the answer is built from the manifest just read; `vopnsensectl backup restore <file>` streams every readable local file it is given with a size-scaled timeout (at least 60 s plus 1 s per 20 MiB), so the file named is the one restored: a different file under a stored backup's name stops with the 409 and restores nothing, and an unreadable file falls back to the controller's stored copy only when the controller lists that id), diagnostics, telemetry export |
 
 ### Adding an operation
 
@@ -155,8 +155,10 @@ impact summary.
 
 ## Non-contract endpoints
 
-`vopnsensectl` uses three endpoints that are not in
-`vop_contracts::api::ENDPOINTS`:
+`vopnsensectl` and the GUI use these endpoints, which are not in
+`vop_contracts::api::ENDPOINTS` (the one-time protected export download
+`GET /config/exports/{id}` and the backup import `PUT /backups/{id}` are
+contract endpoints):
 
 * `POST /api/v1/session/login-token` (Unix socket only): the one-time
   browser URL `https://127.0.0.1:47443/login#ott=…`. `vopnsensectl open-gui`
@@ -165,6 +167,9 @@ impact summary.
 * `GET /api/v1/session/admin-ca`: the admin CA certificate (PEM), used by
   `vopnsensectl trust-admin-cert`.
 * `GET /api/v1/config/drafts/{id}`: reads a single draft.
+* `GET /api/v1/diagnostics/{id}` and `GET /api/v1/diagnostics/{id}/download`:
+  a diagnostics result and its bundle.
+* `GET /api/v1/backups/{id}/download`: a backup file.
 
 ## Tests
 
@@ -180,6 +185,33 @@ All tests are hermetic: temporary directories, fake ports, and only servers
 the tests start themselves on `127.0.0.1` and Unix sockets.
 `tests/process_e2e.rs` runs the real binaries in setup mode inside a
 temporary directory.
+
+## Link-layer classification (design 15.3)
+
+`areas::proxy_ca_cache::link_layer` keeps the guest's `vop_ether` anchor in
+step with enrollment (`PUT /v1/pf/link-layer`, PRX-003/PRX-007). Every table
+refresh (`clients::refresh_tables`: enroll, de-enroll, disable, CA stop and
+resume, and the 15 s background tick) recomputes the policy: MACs leaving
+the enrolled set are withdrawn *before* the address tables change
+(`LinkLayerPolicy::restricted_to`), the full policy is pushed *after* them.
+A withdrawal that does not reach the guest (transport error, 500) is
+retried once; the table push then waits for it (`link_layer::hold_tables`,
+at most `WITHDRAWAL_HOLD_LIMIT` = 4 refreshes in a row), so a client being
+withdrawn keeps its addresses in the tables while its MAC may still be
+tagged. While recovery owns the tables (`link_layer::Desired`): under
+fail-open nothing is tagged (an inspection outage empties
+`vop_enrolled4/6`), under fail-closed only withdrawals are pushed.
+Recovery's guest port calls `link_layer::before_recovery_tables` before
+each write of `vop_enrolled4/6`, so the fail-open withdrawal is on the
+guest before the tables are emptied; the full policy returns with the
+first refresh after recovery releases the tables. A failed or ineffective
+push stays dirty and raises the `link-layer-classification` warning (its
+text says when clients being withdrawn may be refused). Every second tick
+`link_layer::verify` reads `GET` from the guest: a guest holding another
+policy (`policy_sha256` differs from the digest of the last push, or the
+rule counts differ: reinstalled, restored from a snapshot) or reporting it
+not effective is pushed again and alarmed; the alarm clears on the next
+effective push or verification.
 
 ## Lifecycle notes (stage-5 fixes)
 
@@ -201,6 +233,21 @@ temporary directory.
   entry is refused at render time (`pipeline::release_caps`, critical alarm
   `unsupported-guest-release`); the default series is assumed only while
   the guest version is unknown.
+* Qualification matching (UPD-001): the guest and the firmware status
+  report the full OPNsense core package version (`26.7.11_1`), while
+  qualification records may be keyed by a series (`26.7`). The running
+  record (`maintenance::sources::running_record`), the guest bundle
+  compatibility (`sources::bundle_compatibility`) and the major-upgrade
+  result check (`sources::major_upgrade_reached`) all compare with
+  `vop_opnsense::compat::opnsense_version_matches`, never with string
+  equality: a series record covers every version of that series, an exact
+  record only that version. vop-maintenance's `inventory_entry` and
+  `matrix_compatible` compare exactly, so the update check passes them a
+  matrix whose series records are resolved to the installed, offered
+  in-series and offered major versions, and a running record carrying the
+  installed version (`sources::resolve_for_firmware`): a qualified `26.7`
+  record reports `26.7.11_1` as qualified and admits the in-series update
+  `26.7.12`; the stored matrix is not changed.
 * The activation's host-topology step restores the pre-activation capture
   itself when it fails (the helper may already have written files).
 

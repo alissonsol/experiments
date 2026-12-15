@@ -3,7 +3,7 @@
 // released images and every limitation are visible; no image directory and
 // missing latest/previous images are called out.
 import { describe, expect, it } from 'vitest';
-import { imageRetentionView, ROLE_LABEL } from '../src/components/images';
+import { imageRetentionView, NOT_CLASSIFIED, ROLE_LABEL } from '../src/components/images';
 import type { ImageRetentionReport, RetainedImage } from '../src/generated/index';
 import { NOW } from './fixtures';
 import { text } from './harness';
@@ -36,22 +36,43 @@ describe('image retention view', () => {
     expect(el.querySelectorAll('tbody tr').length).toBeGreaterThanOrEqual(3);
   });
 
-  it('flags a missing previous known-good image and lists the limitations', () => {
+  it('flags a missing previous known-good image after a recorded run and lists the limitations', () => {
+    const r: ImageRetentionReport = {
+      available: true,
+      images: [img('26.7', 'latest_verified', false)],
+      released: [],
+      limitations: ['storage safety prevents keeping the previous known-good image /srv/x/images/OPNsense-26.1-nano-amd64.img'],
+      recorded_at: NOW,
+    };
+    const el = imageRetentionView(r);
+    const t = text(el);
+    const missing = el.querySelectorAll('.badge-missing');
+    expect(missing).toHaveLength(1);
+    expect(missing[0]?.textContent).toBe('not kept');
+    expect(t).not.toContain(NOT_CLASSIFIED);
+    expect(t).toContain('Retention limitations');
+    expect(t).toContain('storage safety prevents keeping');
+    expect(t).not.toContain('Released by the last run');
+    // Neither role kept after a run: both are flagged.
+    const none = imageRetentionView({ ...r, images: [img('26.7', 'in_use', false)] });
+    expect(none.querySelectorAll('.badge-missing')).toHaveLength(2);
+  });
+
+  it('does not report images missing before the first retention run', () => {
     const r: ImageRetentionReport = {
       available: true,
       images: [img('26.7', 'stored', false)],
       released: [],
-      limitations: ['storage safety prevents keeping the previous known-good image /srv/x/images/OPNsense-26.1-nano-amd64.img'],
+      limitations: ['image retention has not run yet'],
       recorded_at: null,
     };
     const el = imageRetentionView(r);
     const t = text(el);
-    expect(el.querySelectorAll('.badge-missing')).toHaveLength(2);
+    expect(el.querySelector('.badge-missing')).toBeNull();
+    expect(t.split(NOT_CLASSIFIED)).toHaveLength(3);
     expect(el.querySelector('span.unknown[title="never"]')).not.toBeNull();
     expect(t).toContain(ROLE_LABEL.stored);
-    expect(t).toContain('Retention limitations');
-    expect(t).toContain('storage safety prevents keeping');
-    expect(t).not.toContain('Released by the last run');
+    expect(t).toContain('OPNsense-26.7-nano-amd64.img');
   });
 
   it('explains when there is no image directory yet', () => {

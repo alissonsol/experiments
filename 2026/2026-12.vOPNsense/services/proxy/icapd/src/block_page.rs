@@ -35,11 +35,18 @@ pub struct BlockDetails<'a> {
 
 /// Replaces every `{{ name }}` of `template` with its value (taken as is).
 /// `None` if the template uses a name without a value, or any other
-/// template syntax (`{%`, an unterminated `{{`).
+/// template syntax anywhere in it (`{%`, `{#`, a stray `}}`, an
+/// unterminated `{{`).
 pub fn fill(template: &str, values: &[(&str, &str)]) -> Option<String> {
+    if template.contains("{%") || template.contains("{#") {
+        return None;
+    }
     let mut out = String::with_capacity(template.len() + 256);
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
+        if rest[..start].contains("}}") {
+            return None;
+        }
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         let end = after.find("}}")?;
@@ -48,7 +55,7 @@ pub fn fill(template: &str, values: &[(&str, &str)]) -> Option<String> {
         out.push_str(value);
         rest = &after[end + 2..];
     }
-    if rest.contains("{%") || rest.contains("}}") {
+    if rest.contains("}}") {
         return None;
     }
     out.push_str(rest);
@@ -149,6 +156,11 @@ mod tests {
         assert_eq!(fill("a {{ x", &[("x", "1")]), None);
         assert_eq!(fill("a {% if %}", &[]), None);
         assert_eq!(fill("a }}", &[]), None);
+        // Other syntax before or between placeholders is refused too.
+        assert_eq!(fill("{% x %} {{ a }}", &[("a", "1")]), None);
+        assert_eq!(fill("{# c #}{{ a }}", &[("a", "1")]), None);
+        assert_eq!(fill("a }} {{ a }}", &[("a", "1")]), None);
+        assert_eq!(fill("{{ a }} }} {{ a }}", &[("a", "1")]), None);
         assert_eq!(fill("plain", &[]).as_deref(), Some("plain"));
     }
 

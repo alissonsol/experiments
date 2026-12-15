@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use vop_domain::Secret;
-use vop_domain::versions::{AdvisorySource, QualificationRecord, QualificationStatus};
+use vop_domain::versions::{AdvisorySource, QualificationRecord};
 use vop_maintenance::advisories::{osv, ubuntu, vuxml};
 use vop_maintenance::diagnostics::BundleFile;
 use vop_maintenance::snapshot::SnapshotTarget;
@@ -116,12 +116,7 @@ fn running_record(ctx: &AppContext, matrix: &[QualificationRecord]) -> Option<Qu
     };
     let opn = installed("opnsense")?;
     let bundle = installed("guest_bundle");
-    matrix
-        .iter()
-        .filter(|r| r.status != QualificationStatus::Incompatible)
-        .filter(|r| r.opnsense == opn && bundle.as_deref().is_none_or(|b| b == r.guest_bundle))
-        .max_by_key(|r| r.status)
-        .cloned()
+    sources::running_record(matrix, &opn, bundle.as_deref())
 }
 
 async fn ubuntu_advisories(
@@ -225,7 +220,7 @@ impl MaintenanceBackend for SystemBackend {
         let after = api.firmware_status().await.map_err(|e| e.to_string())?;
         let version = after.product_version.unwrap_or_default();
         if let Some(target) = major
-            && version != target
+            && !sources::major_upgrade_reached(&target, &version)
         {
             return Err(format!("expected OPNsense {target}, found {version}"));
         }

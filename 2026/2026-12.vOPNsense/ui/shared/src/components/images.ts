@@ -18,18 +18,27 @@ export const ROLE_LABEL: Record<RetainedImageRole, string> = {
   stored: 'Stored (not yet classified by retention)',
 };
 
+/** Shown for the retained roles before the first retention run. */
+export const NOT_CLASSIFIED = 'not classified yet (retention has not run)';
+
 /** The retention report body (also used without a resource in tests). */
 export function imageRetentionView(r: ImageRetentionReport): HTMLElement {
   if (!r.available) {
     return h('div', null, h('p', { class: 'muted' }, 'No image directory yet.'), limitationsList(r.limitations));
   }
   const has = (role: RetainedImageRole): boolean => r.images.some((i) => i.role === role);
+  // Before the first retention run every image is "stored": nothing is
+  // classified yet, so nothing can be reported missing.
+  const kept = (role: RetainedImageRole, absent: string): string | HTMLElement => {
+    if (r.recorded_at === null) return h('span', { class: 'muted' }, NOT_CLASSIFIED);
+    return has(role) ? 'kept' : badge(absent, 'missing');
+  };
   return h(
     'div',
     null,
     kv([
-      ['Latest verified installer', has('latest_verified') ? 'kept' : badge('missing', 'missing')],
-      ['Previous known-good image', has('previous_known_good') ? 'kept' : badge('not kept', 'missing')],
+      ['Latest verified installer', kept('latest_verified', 'missing')],
+      ['Previous known-good image', kept('previous_known_good', 'not kept')],
       ['Last retention run', val(fmtTs(r.recorded_at), 'never')],
     ]),
     grid(

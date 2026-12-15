@@ -179,6 +179,11 @@ impl Guestd {
             deps.host.clone(),
             deps.clock.clone(),
         );
+        let link_layer = Arc::new(crate::link_layer::LinkLayer::new(
+            deps.runner.clone(),
+            &cfg.bins.pfctl,
+            crate::link_layer::LinkLayerPaths::under(&cfg.paths.state_dir, &cfg.paths.files_root),
+        ));
         let health = HealthCollector::new(
             cfg.clone(),
             deps.runner.clone(),
@@ -188,7 +193,8 @@ impl Guestd {
         .with_squid_check(squid_check)
         .with_clamd_limits(clamd_limits)
         .with_cicap_overlay(cicap_overlay)
-        .with_ids_rules(ids_rules);
+        .with_ids_rules(ids_rules)
+        .with_link_layer(link_layer.clone());
         let cache = CacheInventory::new(
             cfg.clone(),
             deps.runner.clone(),
@@ -232,11 +238,6 @@ impl Guestd {
             &cfg.paths.config_xml,
             cfg.server.listen.ip(),
             crate::probe_origin::PORT,
-        ));
-        let link_layer = Arc::new(crate::link_layer::LinkLayer::new(
-            deps.runner.clone(),
-            &cfg.bins.pfctl,
-            crate::link_layer::LinkLayerPaths::under(&cfg.paths.state_dir, &cfg.paths.files_root),
         ));
         Arc::new(Guestd {
             cfg,

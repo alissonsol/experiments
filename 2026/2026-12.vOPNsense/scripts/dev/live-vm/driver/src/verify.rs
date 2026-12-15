@@ -283,29 +283,41 @@ pub async fn verify(a: &Args) -> Result<()> {
 /// `/usr/local/etc/pkg/fingerprints/OPNsense/trusted/*`, from a
 /// signature-verified image), and `packagesite.yaml.sig` must be its
 /// RSA-SHA256 signature over the hex SHA-256 of `packagesite.yaml`.
+/// Catalogue files that run.sh extracted on the host (controller-VM mode),
+/// relative to the state directory.
+const STAGED_CATALOGUE: &str = "work/catalogue-extracted";
+
 fn verify_catalogue(state: &Path, trusted: &str) -> Result<serde_json::Value> {
     use sha2::{Digest, Sha256};
     let caps = crate::caps()?;
     let archive =
         vop_opnsense::pkgcache::repo_dir(&state.join("pkgcache"), caps).join("packagesite.pkg");
-    let dir = state.join("work/catalogue");
-    std::fs::create_dir_all(&dir)?;
-    let status = std::process::Command::new("/usr/bin/tar")
-        .arg("-xf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&dir)
-        .args([
-            "packagesite.yaml",
-            "packagesite.yaml.pub",
-            "packagesite.yaml.sig",
-        ])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .status()?;
-    if !status.success() {
-        bail!("{} could not be extracted", archive.display());
-    }
+    // Controller-VM mode: the QA client VM has no zstd, so run.sh extracts
+    // the catalogue of the same cached archive on the host and stages it.
+    let staged = state.join(STAGED_CATALOGUE);
+    let dir = if staged.join("packagesite.yaml").is_file() {
+        staged
+    } else {
+        let dir = state.join("work/catalogue");
+        std::fs::create_dir_all(&dir)?;
+        let status = std::process::Command::new("/usr/bin/tar")
+            .arg("-xf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&dir)
+            .args([
+                "packagesite.yaml",
+                "packagesite.yaml.pub",
+                "packagesite.yaml.sig",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .status()?;
+        if !status.success() {
+            bail!("{} could not be extracted", archive.display());
+        }
+        dir
+    };
     let yaml = std::fs::read(dir.join("packagesite.yaml"))?;
     let public = std::fs::read_to_string(dir.join("packagesite.yaml.pub"))?;
     let sig = std::fs::read(dir.join("packagesite.yaml.sig"))?;
@@ -318,7 +330,9 @@ fn verify_catalogue(state: &Path, trusted: &str) -> Result<serde_json::Value> {
     let key = vop_opnsense::verify::PinnedKey::from_pem(&public, None)?;
     let signed: [u8; 32] = Sha256::digest(hex::encode(Sha256::digest(&yaml)).as_bytes()).into();
     let signature_ok = key.verify_digest(&signed, &sig);
-    let _ = std::fs::remove_dir_all(&dir);
+    if !dir.ends_with(STAGED_CATALOGUE) {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     let fingerprint_trusted = trusted_list.contains(&fingerprint);
     let v = serde_json::json!({
         "archive": archive.display().to_string(),

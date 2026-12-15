@@ -876,24 +876,60 @@ async fn backup_encrypted(c: &Client, id: &str) -> Option<bool> {
         .map(|b| b["encrypted"].as_bool().unwrap_or(false))
 }
 
-/// Uploads the local backup `file` (`PUT /backups/{id}`) when the
-/// controller does not list backup `id` yet: a copy kept off the host, which
-/// the controller user usually cannot read. Nothing is sent when the
-/// controller already has the backup or `file` is not a local file (the
-/// restore then reports an unknown backup).
-async fn import_if_unknown(c: &Client, io: &mut Io<'_>, file: &Path, id: &str) -> Result<(), i32> {
-    let listed = match c.request("GET", paths::BACKUPS, None).await {
-        Ok(r) if r.ok() => r.json["backups"]
+/// Upload throughput assumed for the import timeout (a Unix socket is far
+/// faster; the margin covers the controller's checks on a busy host).
+const UPLOAD_BYTES_PER_SEC: u64 = 20 << 20;
+/// Fixed part of the import timeout.
+const UPLOAD_BASE: Duration = Duration::from_secs(60);
+
+/// Timeout of uploading `len` bytes: at least `base` (the per-request
+/// timeout), else one minute plus the time at [`UPLOAD_BYTES_PER_SEC`].
+pub fn upload_timeout(base: Duration, len: u64) -> Duration {
+    base.max(UPLOAD_BASE + Duration::from_secs(len.div_ceil(UPLOAD_BYTES_PER_SEC)))
+}
+
+/// Whether the controller lists backup `id`.
+async fn controller_lists(c: &Client, io: &mut Io<'_>, id: &str) -> Result<bool, i32> {
+    match c.request("GET", paths::BACKUPS, None).await {
+        Ok(r) if r.ok() => Ok(r.json["backups"]
             .as_array()
-            .is_some_and(|a| a.iter().any(|b| b["id"].as_str() == Some(id))),
-        Ok(_) => return Ok(()),
-        Err(e) => return Err(client_error(io, &e)),
-    };
-    if listed || !file.is_file() {
+            .is_some_and(|a| a.iter().any(|b| b["id"].as_str() == Some(id)))),
+        Ok(_) => Ok(false),
+        Err(e) => Err(client_error(io, &e)),
+    }
+}
+
+/// Uploads the local backup `file` as backup `id` (`PUT /backups/{id}`,
+/// streamed, with a size-scaled timeout) so that exactly this file is
+/// restored: a copy kept off the host, which the controller user usually
+/// cannot read. The controller accepts a file identical to the backup it
+/// already holds under this name and refuses a different one (409), so
+/// another file under a stored backup's name is never silently replaced by
+/// the stored copy. Nothing is sent when `file` is not a local file (the
+/// restore then names a backup the controller knows, or reports it
+/// unknown); a file the operator cannot read is restored from the
+/// controller's own copy when it holds one (said so on stderr).
+async fn import_local_file(c: &Client, io: &mut Io<'_>, file: &Path, id: &str) -> Result<(), i32> {
+    if !file.is_file() {
         return Ok(());
     }
-    let bytes = match std::fs::read(file) {
-        Ok(b) => b,
+    let listed = controller_lists(c, io, id).await?;
+    let opened = match tokio::fs::File::open(file).await {
+        Ok(f) => f.metadata().await.map(|m| (f, m.len())),
+        Err(e) => Err(e),
+    };
+    let (handle, len) = match opened {
+        Ok(v) => v,
+        Err(e) if listed => {
+            emit(
+                io.err,
+                &format!(
+                    "vopnsensectl: cannot read {} ({e}); restoring the controller's stored backup {id}",
+                    file.display()
+                ),
+            );
+            return Ok(());
+        }
         Err(e) => {
             emit(
                 io.err,
@@ -903,13 +939,25 @@ async fn import_if_unknown(c: &Client, io: &mut Io<'_>, file: &Path, id: &str) -
         }
     };
     let path = paths::BACKUP_ITEM.replace("{id}", id);
-    let r = match c
-        .request_bytes("PUT", &path, bytes.into(), "application/octet-stream")
+    let upload = c.with_timeout(upload_timeout(c.timeout(), len));
+    let r = match upload
+        .request_file("PUT", &path, handle, len, "application/octet-stream")
         .await
     {
         Ok(r) => r,
         Err(e) => return Err(client_error(io, &e)),
     };
+    if r.status == 409 {
+        emit(
+            io.err,
+            &format!(
+                "vopnsensectl: the controller already holds a different backup {id}; {} was not imported and nothing was restored ({})",
+                file.display(),
+                r.message()
+            ),
+        );
+        return Err(exit::FAILURE);
+    }
     if !r.ok() {
         emit(
             io.err,
@@ -921,10 +969,20 @@ async fn import_if_unknown(c: &Client, io: &mut Io<'_>, file: &Path, id: &str) -
         );
         return Err(code_for_status(r.status));
     }
-    emit(
-        io.err,
-        &format!("imported {} as backup {id}", file.display()),
-    );
+    if listed {
+        emit(
+            io.err,
+            &format!(
+                "{} is identical to the controller's backup {id}",
+                file.display()
+            ),
+        );
+    } else {
+        emit(
+            io.err,
+            &format!("imported {} as backup {id}", file.display()),
+        );
+    }
     Ok(())
 }
 
@@ -972,7 +1030,7 @@ async fn backup_restore(
         );
         return exit::USAGE;
     };
-    if let Err(code) = import_if_unknown(c, io, file, &id).await {
+    if let Err(code) = import_local_file(c, io, file, &id).await {
         return code;
     }
     let mut passphrase = None;

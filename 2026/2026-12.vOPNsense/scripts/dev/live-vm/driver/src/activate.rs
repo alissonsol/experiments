@@ -223,9 +223,16 @@ impl Layout {
 /// isolated QA networks, the shipped exclusion policy approved and the
 /// derived antivirus limits approved.
 /// With `client` (the optional LAN client VM, `client.sh`), the WAN is
-/// static on the QA origin's network (the origin is the gateway) and the
-/// client's MAC has its DHCP reservation on LAN.
+/// static on the QA origin's network (the origin is the gateway, IPv4 and
+/// IPv6), the LAN has the static ULA prefix [`crate::steady::LAN_PREFIX6`]
+/// with SLAAC plus DHCPv6 (assisted RA), the client's MAC has its DHCP
+/// reservation on LAN, and the SNI exclusion
+/// [`crate::steady::EXCLUDED_HOST`] is part of the approved policy.
 pub fn activation_config(runtime_root: &Path, client: bool) -> Result<DesiredConfig> {
+    use vop_domain::config::{
+        Dhcp6Range, ExclusionCategory, ExclusionEntry, ExclusionTarget, RaMode, V6Addressing,
+        V6NetCfg, Wan6,
+    };
     let mut cfg = qa_config();
     if client {
         cfg.wan.mode4 = vop_domain::config::WanMode::Static4 {
@@ -234,11 +241,31 @@ pub fn activation_config(runtime_root: &Path, client: bool) -> Result<DesiredCon
                 .map_err(|e| anyhow!("{}: {e}", crate::steady::WAN_ADDR))?,
             gw: crate::steady::ORIGIN_IP,
         };
+        cfg.wan.v6 = Wan6::Static6 {
+            addr: crate::steady::WAN_ADDR6
+                .parse()
+                .map_err(|e| anyhow!("{}: {e}", crate::steady::WAN_ADDR6))?,
+            gw: crate::steady::ORIGIN_IP6,
+            prefix: None,
+        };
         let lan = cfg
             .lan
             .untagged
             .as_mut()
             .ok_or_else(|| anyhow!("the default configuration has no untagged LAN"))?;
+        lan.v6 = Some(V6NetCfg {
+            addressing: V6Addressing::Static {
+                prefix: crate::steady::LAN_PREFIX6
+                    .parse()
+                    .map_err(|e| anyhow!("{}: {e}", crate::steady::LAN_PREFIX6))?,
+                gateway: crate::steady::LAN_GW6,
+            },
+            ra: RaMode::Assisted,
+            dhcp6_range: Some(Dhcp6Range {
+                start: crate::steady::DHCP6_START,
+                end: crate::steady::DHCP6_END,
+            }),
+        });
         lan.reservations.push(vop_domain::config::Reservation {
             mac: crate::steady::CLIENT_MAC
                 .parse()
@@ -254,7 +281,17 @@ pub fn activation_config(runtime_root: &Path, client: bool) -> Result<DesiredCon
     cfg.interfaces.lan = Some(nic("0000:00:04.0", "52:54:00:51:00:02", QA_LAN_NIC)?);
     let now = vop_domain::UtcTimestamp::now();
     let catalogue = vop_proxy::exclusions::ExclusionCatalogue::default_catalogue()?;
-    cfg.exclusions = vop_proxy::exclusions::approve(&catalogue.proposal(), QA_OPERATOR, now)?;
+    let mut proposal = catalogue.proposal();
+    if client {
+        proposal.entries.push(ExclusionEntry {
+            category: ExclusionCategory::Custom,
+            target: ExclusionTarget::Domain {
+                name: crate::steady::EXCLUDED_HOST.to_owned(),
+            },
+            reason: "QA: SNI exclusion check (spliced, never bumped)".to_owned(),
+        });
+    }
+    cfg.exclusions = vop_proxy::exclusions::approve(&proposal, QA_OPERATOR, now)?;
     let children = vop_malware::cicap_conf::CicapSettings::default().icap_children();
     let derivation = vop_malware::limits::derive_limits(
         &vop_malware::limits::ResourceInputs::from_config(&cfg, children),
@@ -437,20 +474,21 @@ pub async fn activate(a: &crate::Args) -> Result<()> {
     };
 
     // 1. Offline plugin package cache (host uplink, official mirror).
-    let fetch = vop_opnsense::sys::http::ReqwestFetcher::new()?;
-    let mirror = reqwest::Url::parse(vop_opnsense::images::DEFAULT_MIRROR)?;
-    let summary = provision::preflight_packages(
-        &io,
-        &fetch,
-        &mirror,
-        &l.runtime,
-        &cfg,
-        RELEASE,
-        &reporter("preflight"),
-    )
-    .await
-    .context("package preflight")?;
-    evidence(&state, "pkgcache.json", &serde_json::to_value(&summary)?)?;
+    // With `--skip-preflight 1` (controller-VM mode, run.sh
+    // VOP_QA_CONTROLLER=vm) the host already filled `<state>/pkgcache`
+    // with `vop-live-vm preflight`; this side has no uplink.
+    if a.get("skip-preflight").is_ok() {
+        if !l.pkgcache.join(".catalogue").is_dir() {
+            bail!(
+                "--skip-preflight: no prepared package cache in {}",
+                l.pkgcache.display()
+            );
+        }
+        println!("[preflight] package cache prepared by the host (vop-live-vm preflight)");
+    } else {
+        let summary = preflight(&io, &l, &cfg).await?;
+        evidence(&state, "pkgcache.json", &serde_json::to_value(&summary)?)?;
+    }
 
     // 2. Console bootstrap, guestd, OPNsense API, plugins.
     let uuid: Uuid = crate::read(&state.join("work/domain.uuid"))?
@@ -565,9 +603,12 @@ pub async fn activate(a: &crate::Args) -> Result<()> {
     // source tree (scripts/client), as packaging installs them.
     let mut deps = vopnsensed::sys::wiring::production_deps(&ctx);
     if deps.scripts.is_none() {
+        let dir = a
+            .get("client-scripts")
+            .map_or_else(|_| PathBuf::from(CLIENT_SCRIPTS), PathBuf::from);
         deps.scripts = Some(
-            vop_certs::export::ClientScripts::from_dir(Path::new(CLIENT_SCRIPTS))
-                .map_err(|e| anyhow!("client scripts {CLIENT_SCRIPTS}: {e}"))?,
+            vop_certs::export::ClientScripts::from_dir(&dir)
+                .map_err(|e| anyhow!("client scripts {}: {e}", dir.display()))?,
         );
     }
     vopnsensed::wiring::wire_runtime(&ctx, deps).map_err(|e| anyhow!("runtime wiring: {e}"))?;
@@ -646,6 +687,50 @@ pub async fn activate(a: &crate::Args) -> Result<()> {
         bail!("LAN client checks failed: {}", failed.join(", "));
     }
     println!("[driver] steady state reached");
+    Ok(())
+}
+
+/// Fills the runtime root's offline package cache from the official
+/// mirror (the catalogue is always fetched; cached files are kept).
+async fn preflight(
+    io: &QaIo,
+    l: &Layout,
+    cfg: &DesiredConfig,
+) -> Result<provision::PkgCacheSummary> {
+    let fetch = vop_opnsense::sys::http::ReqwestFetcher::new()?;
+    let mirror = reqwest::Url::parse(vop_opnsense::images::DEFAULT_MIRROR)?;
+    provision::preflight_packages(
+        io,
+        &fetch,
+        &mirror,
+        &l.runtime,
+        cfg,
+        RELEASE,
+        &reporter("preflight"),
+    )
+    .await
+    .context("package preflight")
+}
+
+/// `preflight`: only the offline package cache (`<state>/pkgcache`), on
+/// the host with its uplink, for an activation that runs elsewhere
+/// (`activate --skip-preflight` in the QA client VM; run.sh
+/// `VOP_QA_CONTROLLER=vm`).
+pub async fn preflight_only(a: &crate::Args) -> Result<()> {
+    let state = a.path("state")?;
+    let l = Layout::new(&state);
+    let (root, _key) = runtime_root(&l)?;
+    let cfg = activation_config(root.path(), true)?;
+    let io = QaIo {
+        inner: SysProvisionIo {
+            release: None,
+            console_socket: PathBuf::from("/nonexistent"),
+            secrets: Arc::new(vopnsensed::secrets::SecretService::default()),
+        },
+        console: SocketAddr::from(([127, 0, 0, 1], 0)),
+    };
+    let summary = preflight(&io, &l, &cfg).await?;
+    evidence(&state, "pkgcache.json", &serde_json::to_value(&summary)?)?;
     Ok(())
 }
 
@@ -779,6 +864,30 @@ mod tests {
             cfg.interfaces.wan.as_ref().map(|n| n.name.as_str()),
             Some(QA_WAN_NIC)
         );
+        // IPv6 on both sides and the SNI exclusion of the client checks.
+        assert!(matches!(
+            cfg.wan.v6,
+            vop_domain::config::Wan6::Static6 { .. }
+        ));
+        let lan6 = cfg
+            .lan
+            .untagged
+            .as_ref()
+            .and_then(|n| n.v6.as_ref())
+            .expect("lan v6");
+        assert!(matches!(
+            lan6.addressing,
+            vop_domain::config::V6Addressing::Static { .. }
+        ));
+        assert!(cfg.exclusions.entries.iter().any(|e| matches!(
+            &e.target,
+            vop_domain::config::ExclusionTarget::Domain { name } if name == crate::steady::EXCLUDED_HOST
+        )));
+        let plain = activation_config(Path::new("/var/tmp/vop-qa-runtime"), false).expect("valid");
+        assert!(!plain.exclusions.entries.iter().any(|e| matches!(
+            &e.target,
+            vop_domain::config::ExclusionTarget::Domain { name } if name == crate::steady::EXCLUDED_HOST
+        )));
     }
 
     /// The QA configuration renders and plans through the controller

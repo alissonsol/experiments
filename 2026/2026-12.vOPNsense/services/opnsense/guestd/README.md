@@ -70,6 +70,7 @@ vop-guestd enroll-serve --www <dir> --user <name>   (started by guestd only)
 | `POST /v1/cache/admission` | `CacheAdmission` | `CacheAdmissionStatus` | See "Cache admission" below. |
 | `POST /v1/files` | `GuestFileRequest` | `GuestFileResult` | See "Guest files" below. |
 | `POST /v1/pf/kill-states` | `PfKillStates` | `PfKillStatesResult` | `pfctl -k <entry>` for each entry (all are tried; any failure is a 500). |
+| `GET`/`PUT /v1/pf/link-layer` | – / `LinkLayerPolicy` | `LinkLayerStatus` | Link-layer classification of enrolled clients (`vop_contracts::pfrules::ether`, design 15.3). See "Link-layer classification" below. `PUT` answers 400 for an invalid policy and 503 when the result is not effective; `GET` re-checks (and repairs) the loaded state. |
 | `GET /v1/quarantine` | – | `QuarantineList` | Proxied to vop-icapd. |
 | `POST /v1/quarantine/{id}/reinspect` | – | `QuarantineItem` | Proxied to vop-icapd. |
 | `DELETE /v1/quarantine/{id}` | – | 204 | Proxied to vop-icapd. |
@@ -203,7 +204,12 @@ changes. Then:
    start|restart` guestd writes, in `/usr/local/vopnsense/etc/c-icap/`:
    `virus_scan.conf` and `clamd_mod.conf` (from the shared templates in
    `packaging/opnsense/templates/c-icap/`; `clamd_mod` uses
-   `/var/run/clamav/clamd.sock`, `MaxObjectSize` = `icapd.toml` `[limits]
+   clamd's loopback TCP listener `127.0.0.1:3310`, not the Unix socket: on
+   a Unix socket c-icap-modules 0.5.7's `clamd_mod` passes the spool
+   file's descriptor (`zFILDES`), which clamd on FreeBSD 15 does not
+   receive ("No file descriptor received", ICAP 500 for every scan, live
+   26.7 stage 6), while over TCP it makes the file readable and sends its
+   path (`zSCAN`); `MaxObjectSize` = `icapd.toml` `[limits]
    effective_av_limit` + 1 MiB), `templates/virus_scan/en/VIRUS_FOUND` (the
    vOPNsense block page with `%VVN` and `%{X-Vop-Txid}>ih`), and
    `c-icap.conf` = os-c-icap's rendered `/usr/local/etc/c-icap/c-icap.conf`
@@ -216,13 +222,41 @@ changes. Then:
    composed file as the **last** `-f`, and an EICAR RESPMOD self-check
    (`icap://127.0.0.1:1344/avscan`, `X-Vop-Txid: vop-guestd-selfcheck`)
    must get HTTP `403` with the `vop-block-page` marker. It runs once per
-   c-icap pid; each run logs one detection in c-icap and clamd. The 60 s
-   task recomposes after template reloads, restarts a c-icap that runs
-   without (or with an outdated) composition, and repeats a failed
-   self-check. Any fault reports c-icap as not running in `/v1/health`
-   (fail closed). Nothing is composed while os-c-icap renders an empty
-   (disabled) `c-icap.conf` or before `icapd.toml` names an effective AV
-   limit.
+   c-icap pid. **Expected detection noise:** each self-check logs one
+   EICAR detection (`Eicar-Test-Signature` / `Eicar-Signature`) in c-icap's
+   log and clamd's log, for the URL `http://vop-selfcheck.invalid/eicar.com`
+   and the transaction reference `vop-guestd-selfcheck`, i.e. one per
+   c-icap pid (every c-icap start or restart, every guestd start, and each
+   retry of a failing self-check). These are not client events; operators
+   and log filters can ignore them. The self-check bypasses Squid and the
+   controller does not turn clamd log lines into security events, so it
+   creates no vOPNsense security event. The 60 s task recomposes after
+   template reloads, restarts a c-icap that runs without (or with an
+   outdated) composition, and repeats a failed self-check. A c-icap with
+   the current composition that fails the self-check (typically ICAP 204:
+   `clamd_mod` found no clamd at c-icap's start, e.g. clamd still loading
+   signatures or started later after freshclam) is restarted once clamd
+   runs and `clamd.sock` exists. Restarts that do not cure a fault back off
+   (2 min doubling to 30 min; a new clamd pid allows the next one at once).
+   The `configctl cicap start|restart` action itself treats a failed
+   self-check (as opposed to a composition fault, which fails the action)
+   the same way: it waits up to 180 s for clamd to run with its socket
+   (`clamd_ready`, polled every 2 s), then restarts c-icap once and checks
+   again; if clamd does not come up in that time the action succeeds with
+   the note "c-icap AV self-check deferred" and c-icap stays reported down
+   until the 60 s task's self-check passes. Live 26.7 (stage 6): during
+   activation c-icap started while clamd was still loading the full
+   signature databases, and the failed self-check rolled the whole apply
+   back.
+   Any fault reports c-icap as not running in `/v1/health`, and so does a
+   running c-icap whose pid (from `/var/run/c-icap/c-icap.pid`, read on
+   every health collection) has not passed the self-check, e.g. one
+   restarted outside guestd. guestd never stops c-icap itself: the
+   controller applies the selected failure policy (fail closed by default).
+   On success the c-icap health detail carries the self-check result
+   (signature, and whether the transaction reference was substituted).
+   Nothing is composed while os-c-icap renders an empty (disabled)
+   `c-icap.conf` or before `icapd.toml` names an effective AV limit.
 
 On any reload failure the backup is restored, the reloads run again, and
 the result has `rolled_back: true`.
@@ -258,6 +292,48 @@ When `kill_removed_states` is set, removed entries lose their states with
 lose their states.
 
 `vop_admission` exists only in the ACL snapshot. It has no pf table.
+
+### Link-layer classification
+
+`link_layer::LinkLayer` (design 15.3; PRX-003, PRX-006, PRX-007). OPNsense
+26.7's filter has no `ether` rules, so guestd holds the whole model in one
+anchor, `vop_ether`:
+
+* `PUT` validates the policy, writes `<state_dir>/pf/vop_ether.conf` (0600,
+  directory 0700) and loads it with `pfctl -a vop_ether -f` (the anchor's
+  `ether` and filter rules are replaced in one transaction), persists it as
+  `<state_dir>/link-layer.json` (restored at start) and checks the result.
+* The two hooks `ether anchor "vop_ether"` (before normalization) and
+  `anchor "vop_ether"` (before the first filter rule) are not in OPNsense's
+  generated ruleset. While the policy has `ether` rules, guestd takes the
+  `flock` that OPNsense's `filter_configure_sync` holds on
+  `/tmp/rules.debug` while it rewrites and loads it, inserts the two lines
+  into that exact text (`insert_hooks`) and loads the result
+  (`<state_dir>/pf/rules.merged`) with `pfctl -f`.
+* Every `TICK` (1 s) guestd stats `/tmp/rules.debug`; after a change (an
+  OPNsense filter reload drops both hooks, the anchor's rules stay) and at
+  least every 30 s it reads `pfctl -s ether`, `pfctl -s rules` and the
+  anchor's `-s ether`/`-s rules`, restores missing hooks and reloads an
+  anchor that does not hold the applied rules. With `ether` rules every
+  check holds OPNsense's `flock` on `/tmp/rules.debug`, so a check during
+  a filter reload waits for its `pfctl -f` to commit instead of taking the
+  previous ruleset's hooks for the new one; a check that could not take
+  the lock in time is repeated on the next tick.
+* `LinkLayerStatus.policy_sha256` is `LinkLayerPolicy::digest` of the
+  applied policy; the controller compares it with its last push.
+* A policy with rules that is not effective (anchor not loaded, hooks
+  missing, pf state unreadable) is a fault: `PUT` fails with 503 and
+  `/v1/health` appends `link-layer classification of enrolled clients not
+  effective: <why>` to the `pf` entry's detail (pf stays reported running:
+  the guest has not failed; the controller alarms on its own check).
+
+Live-validated on OPNsense 26.7 (FreeBSD 15.1-RELEASE-p1; fixtures and
+provenance in `src/testdata/link_layer/`): the merged ruleset loads and
+keeps table contents, frames of an enrolled MAC are tagged, TCP to port
+80/443 from an address outside `vop_enrolled4/6` is reset at once (IPv4
+and IPv6), the same address in the table and an unenrolled MAC pass the
+anchor untouched, and the hooks are back within a tick after
+`configctl filter reload`.
 
 ### Cache admission
 
@@ -437,8 +513,9 @@ The components can be used on their own. Each takes the `sys` traits.
 | `ndp` / `leases` | `NdpWatcher::{new(cfg, runner, clock, log), with_refresh, tick}` (writes contract `NdpObservation`s: new or changed neighbors at once, present ones again every `NDP_REFRESH` = 300 s; entries keyed by address **and** interface; network = protected network of the interface device (`config.xml` `<if>`), else of the subnet; permanent, incomplete, link-local, multicast and unprotected entries skipped), `parse_ndp` (FreeBSD 15 netlink `ndp -an`), `interface_devices`, `device_networks`, `read_leases`, `LeaseWatcher::tick`, `import_leases`, `kea_companions`, the parsers |
 | `ids_rules` | `IdsRules::{new, ensure, after_action, seed, missing_installed, state, fault, applies_to}`, `installed_fault`, `enabled_rule_files`, `count_active_rules`, `parse_load_log`, `RuleSetState`, `SeedReport` |
 | `cache_inventory` | `CacheInventory::{reconcile_now, page, remove, purge, purge_target, purge_all}`, `purge_outcome`; `cache_key_hash` is re-exported from `vop_contracts` |
-| `cicap_overlay` | `CicapOverlay::{ensure, running_cicap, observe, self_check, verify_started, reconcile_step, fault, set_fault, set_runtime_fault, installed, paths, with_settle_delay}`, `RunningCicap`, `OverlayState`, `ReconcileStep`, `OverlayPaths::under`, `effective_limit_from_icapd_toml`, `render`, `render_virus_scan`, `render_clamd_mod`, `render_virus_found`, `compose`, `base_enabled`, `listener`, `rc_conf_text`, `config_file_arg`, `selfcheck_request`, `parse_answer`, `answer_complete`, `judge_selfcheck` |
-| `health` | `HealthCollector::{collect, with_ids_rules, with_squid_check, with_clamd_limits, with_cicap_overlay}`, `parse_ifconfig`, `parse_pf_info` |
+| `cicap_overlay` | `CicapOverlay::{ensure, running_cicap, observe, self_check, verify_started, reconcile_step, reconcile_step_at, unverified_now, verified_detail, fault, set_fault, set_runtime_fault, installed, paths, with_settle_delay}`, `RunningCicap`, `OverlayState`, `ReconcileStep`, `restart_backoff_delay`, `RESTART_BACKOFF_BASE`, `RESTART_BACKOFF_MAX`, `OverlayPaths::under`, `effective_limit_from_icapd_toml`, `render`, `render_virus_scan`, `render_clamd_mod`, `render_virus_found`, `compose`, `base_enabled`, `listener`, `rc_conf_text`, `config_file_arg`, `selfcheck_request`, `parse_answer`, `answer_complete`, `judge_selfcheck` |
+| `health` | `HealthCollector::{collect, with_ids_rules, with_squid_check, with_clamd_limits, with_cicap_overlay, with_link_layer}`, `parse_ifconfig`, `parse_pf_info` |
+| `link_layer` | `LinkLayer::{new, with_lock_timeout, apply, status, last, fault, restore, tick}`, `LinkLayerPaths::under`, `insert_hooks`, `ether_hook_loaded`, `filter_hook_loaded`, `anchor_mismatch`, `TICK`, `FULL_CHECK_TICKS`, `RULES_DEBUG` |
 | `limits` | `IcapdFacade::{new, with_limits_timeout, limits, quarantine, reinspect, delete}`, `DEFAULT_LIMITS_PROBE_TIMEOUT` |
 | `pkg_audit` | `run_audit`, `parse_pkg_audit` |
 | `payload_suricata` | `PayloadSuricata::{control, running, deploy}`, `validate_config` (library only; the contract has no endpoint) |

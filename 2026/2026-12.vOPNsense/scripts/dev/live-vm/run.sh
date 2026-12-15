@@ -50,6 +50,18 @@
 #              from the cached verified Ubuntu cloud image (`client-image.sh fetch`
 #              once beforehand); the activation then enrolls it through the
 #              controller and runs the transparent HTTP/HTTPS checks on it),
+#              VOP_QA_CONTROLLER (host = the QA driver, i.e. the vopnsensed
+#              library, runs on this host, the default; vm = it runs inside the
+#              QA client VM, which then owns the management address 10.255.253.1
+#              on a vop-qa-mgmt network without a host address. Needs
+#              VOP_QA_CLIENT=1. For hosts whose firewall drops inbound
+#              connections on the management bridge (for example ufw with its
+#              default input policy): the guest fetches its bundle, the plugin
+#              packages and the QA content from the controller, and the QA
+#              harness never changes the host firewall. The package cache is
+#              filled on the host first (`vop-live-vm preflight`), the console
+#              reaches the VM through the host-initiated SSH session, and the
+#              evidence is copied back),
 #              CARGO_TARGET_DIR (default ~/.cache/vopnsense-dev/targets/vmprep).
 set -euo pipefail
 
@@ -71,6 +83,10 @@ console_port="${VOP_QA_CONSOLE_PORT:-47555}"
 timeout_s="${VOP_QA_TIMEOUT:-900}"
 rules="${VOP_QA_RULES:-product}"
 mode="${VOP_QA_MODE:-activate}"
+controller="${VOP_QA_CONTROLLER:-host}"
+# Paths inside the QA client VM in controller-VM mode.
+readonly VM_HOME="/home/ubuntu"
+readonly VM_STATE="$VM_HOME/vop-qa"
 work="$QA_STATE_DIR/work"
 evidence="$QA_STATE_DIR/evidence"
 freebsd_target="x86_64-unknown-freebsd"
@@ -158,10 +174,31 @@ create_pool_and_disk() {
   rm -f -- "$qcow"
 }
 
+# The QA guest sends IPv6 router advertisements on LAN (ULA prefix); the
+# host must never configure itself from them. libvirt sets accept_ra=0 and
+# autoconf=0 on its bridges (and disable_ipv6=1 without an IPv6 <ip>):
+# refuse to continue otherwise (no host change is made here).
+host_ipv6_isolated() { # bridge network
+  local d="/proc/sys/net/ipv6/conf/$1"
+  [[ -n "$1" ]] || { qa_log "$2 has no bridge"; exit 1; }
+  [[ -d "$d" ]] || return 0 # IPv6 disabled on the host
+  if [[ "$(cat "$d/disable_ipv6")" != 1 && ( "$(cat "$d/accept_ra")" != 0 || "$(cat "$d/autoconf")" != 0 ) ]]; then
+    qa_log "bridge $1 of $2 would accept router advertisements on the host; refusing"
+    exit 1
+  fi
+  printf '%s %s disable_ipv6=%s accept_ra=%s autoconf=%s\n' "$2" "$1" "$(cat "$d/disable_ipv6")" \
+    "$(cat "$d/accept_ra")" "$(cat "$d/autoconf")" >>"$evidence/host-bridge-ipv6.txt"
+}
+
 define_networks_and_domain() {
   local net file xml
   "$driver" render --state "$QA_STATE_DIR" --console-port "$console_port" \
     --volume "$QA_POOL_DIR/$QA_VOLUME" --nvram "$QA_NVRAM"
+  if [[ "$controller" == vm ]]; then
+    # The QA client VM owns the controller's management address: no host
+    # address (and so no host firewall) on the management bridge.
+    sed -i '/<ip /d' "$work/net-mgmt.xml"
+  fi
   for net in mgmt wan lan; do
     file="$work/net-$net.xml"
     if grep -q '<forward' "$file"; then qa_log "refusing non-isolated network $file"; exit 1; fi
@@ -169,6 +206,7 @@ define_networks_and_domain() {
     "${VIRSH[@]}" net-start "vop-qa-$net" >/dev/null
     xml="$("${VIRSH[@]}" net-dumpxml "vop-qa-$net")"
     if grep -q '<forward' <<<"$xml"; then qa_log "libvirt added a forward mode to vop-qa-$net"; exit 1; fi
+    host_ipv6_isolated "$(sed -n "s/.*<bridge name='\([^']*\)'.*/\1/p" <<<"$xml" | sed -n 1p)" "vop-qa-$net"
   done
   cp -- "$work"/net-*.xml "$work/domain.xml" "$evidence/"
   qa_log "defining and starting $QA_DOMAIN"
@@ -193,8 +231,84 @@ provision_and_check() {
   if [[ $check_rc -ne 0 ]]; then qa_log "guestd endpoint checks failed (see $evidence/check.log)"; exit "$check_rc"; fi
 }
 
+# Controller-VM mode: stages the driver and its inputs in the QA client VM
+# (stripped binary, the rendered domain facts, the host-filled package
+# cache, the bundle, the client scripts, the QA content and the check lists).
+stage_controller_vm() {
+  local stage="$work/vm-stage"
+  rm -rf -- "$stage"
+  install -d -m 0700 "$stage/bin" "$stage/vop-qa/work" "$stage/vop-qa/evidence" "$stage/checks"
+  objcopy --strip-debug -- "$driver" "$stage/bin/vop-live-vm"
+  cp -- "$work/domain.xml" "$work/domain.uuid" "$stage/vop-qa/work/"
+  cp -- "$evidence/image.sha256" "$stage/vop-qa/evidence/"
+  cp -- "$bundle" "$stage/vop-qa/work/"
+  cp -- "$here/activation-checks.txt" "$here/fg-checks.txt" "$stage/checks/"
+  cp -a -- "$root/scripts/client" "$stage/client-scripts"
+  # the QA client VM has no zstd: extract the cached catalogue here for the driver's signature check
+  local site
+  site=$(find "$QA_STATE_DIR/pkgcache" -name packagesite.pkg -print -quit)
+  if [[ -n "$site" ]]; then
+    install -d -m 0700 "$stage/vop-qa/work/catalogue-extracted"
+    tar -xf "$site" -C "$stage/vop-qa/work/catalogue-extracted" \
+      packagesite.yaml packagesite.yaml.pub packagesite.yaml.sig
+  fi
+  qa_log "staging the controller in the QA client VM"
+  local waited=0
+  until "$here/client.sh" exec true 2>/dev/null; do
+    (( waited += 10 ))
+    if (( waited > 900 )); then qa_log "the QA client VM is not reachable over vop-qa-ctl"; exit 1; fi
+    sleep 10
+  done
+  "$here/client.sh" exec "cloud-init status --wait >/dev/null 2>&1; rm -rf $VM_STATE $VM_HOME/bin $VM_HOME/checks $VM_HOME/client-scripts $VM_HOME/qa-content" >/dev/null
+  "$here/client.sh" put-tree "$stage" "$VM_HOME"
+  "$here/client.sh" put-tree "$QA_STATE_DIR/pkgcache" "$VM_STATE/pkgcache"
+  if [[ "${VOP_QA_CONTENT:-0}" == 1 ]]; then
+    "$here/client.sh" put-tree "$("$here/qa-content.sh" path)" "$VM_HOME/qa-content"
+  fi
+  rm -rf -- "$stage"
+}
+
+# Runs one driver subcommand in the QA client VM (console forwarded).
+vm_driver() {
+  "$here/client.sh" controller "$VM_HOME/bin/vop-live-vm" "$@"
+}
+
+activate_and_verify_vm() {
+  local act_rc=0 ver_rc=0 content=()
+  qa_log "filling the offline package cache on the host (official mirror)"
+  "$driver" preflight --state "$QA_STATE_DIR" 2>&1 | tee "$evidence/preflight.log"
+  qa_log "starting the LAN-side QA client VM (also the controller's management host)"
+  "$here/client.sh" up 2>&1 | tee "$evidence/client-up.log"
+  if [[ "${VOP_QA_CONTENT:-0}" == 1 ]]; then
+    "$here/qa-content.sh" check > "$evidence/qa-content-manifest.txt"
+    content=(--qa-content "$VM_HOME/qa-content")
+  fi
+  stage_controller_vm
+  qa_log "controller-driven activation inside the QA client VM (this takes a while)"
+  vm_driver activate --state "$VM_STATE" --console "127.0.0.1:$console_port" \
+    --bundle "$VM_STATE/work/$(basename -- "$bundle")" --image "$image" --timeout "$timeout_s" \
+    --skip-preflight 1 --client-scripts "$VM_HOME/client-scripts" \
+    --client /opt/vop/client-local.sh "${content[@]}" 2>&1 | tee "$evidence/activate.log" || act_rc=$?
+  if "$here/client.sh" exec "test -f $VM_STATE/secrets/root-password"; then
+    qa_log "activation checks (EICAR origin on the management address)"
+    vm_driver verify --state "$VM_STATE" --console "127.0.0.1:$console_port" \
+      --commands "$VM_HOME/checks/activation-checks.txt" 2>&1 | tee "$evidence/verify.log" || ver_rc=$?
+    qa_log "console FG checks"
+    vm_driver console --state "$VM_STATE" --console "127.0.0.1:$console_port" \
+      --commands "$VM_HOME/checks/fg-checks.txt" 2>&1 | tee "$evidence/console.log" || true
+  fi
+  # Evidence only (no secrets): the VM's secrets die with it.
+  "$here/client.sh" get-tree "$VM_STATE/evidence" "$evidence" || qa_log "copying the evidence back failed"
+  if [[ $act_rc -ne 0 ]]; then qa_log "activation failed (see $evidence/activate.log)"; exit "$act_rc"; fi
+  if [[ $ver_rc -ne 0 ]]; then qa_log "activation checks failed (see $evidence/activation-checks.txt)"; exit "$ver_rc"; fi
+}
+
 activate_and_verify() {
   local act_rc=0 ver_rc=0 content=() client=()
+  if [[ "$controller" == vm ]]; then
+    activate_and_verify_vm
+    return
+  fi
   if [[ "${VOP_QA_CLIENT:-0}" == 1 ]]; then
     qa_log "starting the LAN-side QA client VM"
     "$here/client.sh" up 2>&1 | tee "$evidence/client-up.log"
@@ -235,6 +349,13 @@ case "$mode" in
   activate | guest) ;;
   *) qa_log "VOP_QA_MODE must be activate or guest, got '$mode'"; exit 64 ;;
 esac
+case "$controller" in
+  host) ;;
+  vm) [[ "${VOP_QA_CLIENT:-0}" == 1 ]] || { qa_log "VOP_QA_CONTROLLER=vm needs VOP_QA_CLIENT=1"; exit 64; }
+      command -v objcopy >/dev/null || { qa_log "objcopy is required"; exit 69; } ;;
+  *) qa_log "VOP_QA_CONTROLLER must be host or vm, got '$controller'"; exit 64 ;;
+esac
+export VOP_QA_CONTROLLER="$controller"
 bundle=""
 driver=""
 preflight

@@ -604,15 +604,20 @@ pub fn render(
         );
         let rules = vop_proxy::proxy_rules(&topo, &params, &artifacts, &cfg.enroll_page)
             .map_err(|e| fail("interception", e))?;
-        let include = vop_proxy::squid_conf::include_file(
-            &vop_proxy::squid_conf::SquidIncludeParams::from_config(
-                &cfg.proxy,
-                &cfg.enrollment.probe_host,
-                &topo,
-            ),
-            &Default::default(),
-        )
-        .map_err(|e| fail("squid include", e))?;
+        let mut include_params = vop_proxy::squid_conf::SquidIncludeParams::from_config(
+            &cfg.proxy,
+            &cfg.enrollment.probe_host,
+            &topo,
+        );
+        // The include names the cache include only when it is rendered
+        // below: Squid refuses a configuration whose `include` target is
+        // missing (live 26.7: a controller without room for a cache store
+        // made every proxy reload fail `squid -k parse`).
+        if facts.cache_dir_mb.is_none() {
+            include_params.cache_include = None;
+        }
+        let include = vop_proxy::squid_conf::include_file(&include_params, &Default::default())
+            .map_err(|e| fail("squid include", e))?;
         files.push(include);
         files.push(
             vop_proxy::squid_conf::noinspect_sni_file(

@@ -18,13 +18,14 @@ use nix::sys::socket::{
     AddressFamily, SockFlag, SockType, SockaddrIn, SockaddrIn6, bind, setsockopt, socket, sockopt,
 };
 use std::ffi::OsString;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vop_domain::network::MacAddr;
 
 /// Environment variable naming the test a namespaced child runs.
@@ -90,31 +91,98 @@ pub fn unavailable() -> Option<String> {
     }
 }
 
+/// How long a namespaced child may run before it is killed (the tests
+/// themselves take a few seconds; a hung child must not block the run).
+pub const CHILD_DEADLINE: Duration = Duration::from_secs(120);
+
 /// Runs the test `test` of the current test binary in a new namespace and
-/// returns its output.
+/// returns its output (killed and reported after [`CHILD_DEADLINE`]).
 pub fn run_in_namespace(test: &str) -> Result<Output, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current test binary: {e}"))?;
-    Command::new(tool_path("unshare"))
-        .arg("-Urnm")
+    let mut cmd = Command::new(tool_path("unshare"));
+    cmd.arg("-Urnm")
         .arg("--")
         .arg(exe)
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(CHILD_ENV, test)
-        .output()
-        .map_err(|e| format!("unshare: {e}"))
+        .env(CHILD_ENV, test);
+    run_with_deadline(cmd, CHILD_DEADLINE)
+}
+
+/// Collects a child's pipe on its own thread (so neither pipe can fill up
+/// and stall the child while the other is read).
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+/// Runs `cmd` with captured output; kills it (by its PID) when it is still
+/// running after `deadline` and fails with whatever it printed.
+pub fn run_with_deadline(mut cmd: Command, deadline: Duration) -> Result<Output, String> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if start.elapsed() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program}: {e}"));
+            }
+        }
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    match status {
+        Some(status) => Ok(Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        None => Err(format!(
+            "{program} (pid {}) did not finish within {deadline:?} and was killed:\n--- stdout\n{}\n--- stderr\n{}",
+            child.id(),
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        )),
+    }
+}
+
+/// Reports a skipped namespaced test on the process's real stderr: the
+/// test harness captures `eprintln!` of passing tests, which would hide the
+/// skip from the `cargo test` output and its log.
+fn report_skip(out: &mut dyn Write, test: &str, why: &str) {
+    let _ = writeln!(out, "SKIPPED (NET-004 namespace test) {test}: {why}");
 }
 
 /// Parent side of a namespaced test: runs `test` in a new namespace and
 /// panics with the child's output when it fails. Returns `false` (after
-/// printing why) when the host has no unprivileged user namespaces, unless
-/// [`REQUIRE_ENV`] is `1`.
+/// reporting why on stderr, outside the harness's output capture) when the
+/// host has no unprivileged user namespaces, unless [`REQUIRE_ENV`] is `1`.
 pub fn run_child_or_skip(test: &str) -> bool {
     if let Some(why) = unavailable() {
         assert!(
             std::env::var(REQUIRE_ENV).as_deref() != Ok("1"),
             "{REQUIRE_ENV}=1 but {why}"
         );
-        eprintln!("SKIPPED {test}: {why}");
+        report_skip(&mut std::io::stderr().lock(), test, &why);
         return false;
     }
     let out = match run_in_namespace(test) {
@@ -534,5 +602,31 @@ mod tests {
         assert!(which("/bin/sh").is_some());
         assert!(which("/nonexistent/program").is_none());
         assert!(which("vop-no-such-tool").is_none());
+    }
+
+    #[test]
+    fn deadline_kills_a_hung_child_and_keeps_its_output() {
+        let mut quick = Command::new(tool_path("sh"));
+        quick.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let o = run_with_deadline(quick, Duration::from_secs(30)).expect("quick");
+        assert_eq!(o.status.code(), Some(3));
+        assert_eq!(o.stdout, b"out\n");
+        assert_eq!(o.stderr, b"err\n");
+        let mut hung = Command::new(tool_path("sh"));
+        hung.args(["-c", "echo started; exec sleep 30"]);
+        let started = Instant::now();
+        let e = run_with_deadline(hung, Duration::from_millis(300)).expect_err("killed");
+        assert!(started.elapsed() < Duration::from_secs(20), "{e}");
+        assert!(
+            e.contains("did not finish within 300ms and was killed"),
+            "{e}"
+        );
+        assert!(e.contains("started"), "{e}");
+        let e = run_with_deadline(Command::new("/nonexistent/program"), Duration::from_secs(1))
+            .expect_err("missing");
+        assert!(e.contains("/nonexistent/program"), "{e}");
+        let mut line = Vec::new();
+        report_skip(&mut line, "a_test", "a reason");
+        assert_eq!(line, b"SKIPPED (NET-004 namespace test) a_test: a reason\n");
     }
 }

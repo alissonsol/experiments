@@ -7,6 +7,9 @@ LocalSocket {{ local_socket }}
 LocalSocketMode 660
 LocalSocketGroup {{ local_socket_group }}
 FixStaleSocket yes
+# c-icap's clamd_mod (design 17.1): loopback only
+TCPSocket {{ tcp_port }}
+TCPAddr {{ tcp_address }}
 User {{ user }}
 PidFile {{ pid_file }}
 DatabaseDirectory {{ database_dir }}

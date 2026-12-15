@@ -308,6 +308,10 @@ pub async fn tick(ctx: &AppState, n: u32) {
     if let Err(e) = ca::periodic(ctx).await {
         tracing::debug!(error = %e, "enrollment page sync incomplete");
     }
+    if n.is_multiple_of(link_layer::VERIFY_EVERY_TICKS) {
+        let m = link_layer::verify(ctx).await;
+        tracing::debug!(result = %m, "link-layer classification check");
+    }
     if n.is_multiple_of(CAPACITY_EVERY_TICKS)
         && let Err(e) = cache::check_capacity(ctx).await
     {

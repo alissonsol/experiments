@@ -7,7 +7,7 @@
 
 use crate::server::{SocketName, connect};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::path::Path;
@@ -111,6 +111,19 @@ impl Client {
             .map_err(|_| ClientError::Timeout(endpoint))?
     }
 
+    /// The per-request timeout.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// The same endpoint with another per-request timeout (uploads).
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
+        Client {
+            endpoint: self.endpoint.clone(),
+            timeout,
+        }
+    }
+
     /// Sends `method path` with a raw body of `content_type` (uploads).
     pub async fn request_bytes(
         &self,
@@ -123,6 +136,29 @@ impl Client {
         tokio::time::timeout(
             self.timeout,
             self.send_raw(method, path, Some((body, content_type))),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout(endpoint))?
+    }
+
+    /// Sends `method path` with the `len` bytes of `file` streamed as the
+    /// body (never loaded whole), within this client's timeout.
+    pub async fn request_file(
+        &self,
+        method: &str,
+        path: &str,
+        file: tokio::fs::File,
+        len: u64,
+        content_type: &str,
+    ) -> Result<Reply, ClientError> {
+        use futures::TryStreamExt;
+        let body = StreamBody::new(
+            tokio_util::io::ReaderStream::new(file).map_ok(hyper::body::Frame::data),
+        );
+        let endpoint = self.endpoint.to_string();
+        tokio::time::timeout(
+            self.timeout,
+            self.exchange(method, path, Some((content_type, len)), body),
         )
         .await
         .map_err(|_| ClientError::Timeout(endpoint))?
@@ -144,6 +180,32 @@ impl Client {
         path: &str,
         body: Option<(Bytes, &str)>,
     ) -> Result<Reply, ClientError> {
+        match body {
+            Some((bytes, content_type)) => {
+                let len = bytes.len() as u64;
+                self.exchange(method, path, Some((content_type, len)), Full::new(bytes))
+                    .await
+            }
+            None => {
+                self.exchange(method, path, None, Full::new(Bytes::new()))
+                    .await
+            }
+        }
+    }
+
+    /// One request on a new connection; `content` is the body's type and
+    /// length.
+    async fn exchange<B>(
+        &self,
+        method: &str,
+        path: &str,
+        content: Option<(&str, u64)>,
+        body: B,
+    ) -> Result<Reply, ClientError>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let stream = connect(&self.endpoint)
             .await
             .map_err(|e| ClientError::Unreachable {
@@ -151,7 +213,7 @@ impl Client {
                 reason: e.to_string(),
             })?;
         let (mut sender, conn) =
-            hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream))
+            hyper::client::conn::http1::handshake::<_, B>(TokioIo::new(stream))
                 .await
                 .map_err(|e| ClientError::Protocol(e.to_string()))?;
         tokio::spawn(async move {
@@ -162,15 +224,13 @@ impl Client {
             .uri(format!("{API_PREFIX}{path}"))
             .header("host", "localhost")
             .header(crate::api::extract::CLIENT_HEADER, "vopnsensectl");
-        let payload = match body {
-            Some((bytes, content_type)) => {
-                req = req.header("content-type", content_type);
-                bytes
-            }
-            None => Bytes::new(),
-        };
+        if let Some((content_type, len)) = content {
+            req = req
+                .header("content-type", content_type)
+                .header("content-length", len);
+        }
         let req = req
-            .body(Full::new(payload))
+            .body(body)
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
         let resp = sender
             .send_request(req)

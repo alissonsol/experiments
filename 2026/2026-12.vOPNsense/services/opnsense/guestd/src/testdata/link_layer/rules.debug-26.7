@@ -1,0 +1,194 @@
+set limit table-entries 6079500
+set optimization normal
+set timeout { adaptive.start 0, adaptive.end 0 }
+set limit states 405300
+set limit src-nodes 405300
+set hostid 0x5a5a5a5a
+
+# User Aliases
+vop_admin_ports = "{ 22 80 443 8443 }"
+table <__wan_network>  persist  
+__wan_network = "<__wan_network>"
+table <__lan_network>  persist  
+__lan_network = "<__lan_network>"
+table <__opt1_network>  persist  
+__opt1_network = "<__opt1_network>"
+table <bogons> persist file "/usr/local/etc/bogons"
+bogons = "<bogons>"
+table <bogonsv6> persist file "/usr/local/etc/bogonsv6"
+bogonsv6 = "<bogonsv6>"
+table <virusprot>  persist  
+virusprot = "<virusprot>"
+table <sshlockout>  persist  
+sshlockout = "<sshlockout>"
+
+# Plugins tables
+ 
+
+set skip on lo0
+set skip on pfsync0
+
+scrub in all 
+
+
+# NAT Redirects
+no nat proto carp all
+no rdr proto carp all
+# [prio: 100]
+nat on vtnet0 inet from 192.168.1.0/24 to any -> (vtnet0:0) port 1024:65535 # vop:nat:LAN
+
+antispoof log for vtnet1 
+antispoof log for vtnet2 
+antispoof log for vtnet0 
+# [prio: 1]
+#debug:Gateway not allowed for block rules
+# block in log quick inet6 from {any} to {any} label "92c36e7dd6e900eff9263c0c36eaa001" # Block all IPv6
+#debug:Gateway not allowed for block rules
+block in log inet from {any} to {any} label "02f4bab031b57d1e30553ce08e0ec131" # Default deny / state violation rule
+#debug:Gateway not allowed for block rules
+block in log inet6 from {any} to {any} label "02f4bab031b57d1e30553ce08e0ec131" # Default deny / state violation rule
+pass in log quick inet6 proto ipv6-icmp from {any} to {any} icmp6-type {1,2,3,4,135,136} keep state label "7355b5da99f40893221b6c4140de1006" # IPv6 RFC4890 requirements (ICMP)
+pass out log quick inet6 proto ipv6-icmp from {(self)} to {fe80::/10} icmp6-type {128,129,133,134,135,136} keep state label "80f90f0d4c5aba0c28d1c539e1e35766" # IPv6 RFC4890 requirements (ICMP)
+pass out log quick inet6 proto ipv6-icmp from {(self)} to {ff02::/16} icmp6-type {128,129,133,134,135,136} keep state label "80f90f0d4c5aba0c28d1c539e1e35766" # IPv6 RFC4890 requirements (ICMP)
+pass in log quick inet6 proto ipv6-icmp from {fe80::/10} to {fe80::/10} icmp6-type {128,133,134,135,136} keep state label "8fa5de02f1ff8cdd29bedb63b24cc7e0" # IPv6 RFC4890 requirements (ICMP)
+pass in log quick inet6 proto ipv6-icmp from {fe80::/10} to {ff02::/16} icmp6-type {128,133,134,135,136} keep state label "8fa5de02f1ff8cdd29bedb63b24cc7e0" # IPv6 RFC4890 requirements (ICMP)
+pass in log quick inet6 proto ipv6-icmp from {ff02::/16} to {fe80::/10} icmp6-type {128,133,134,135,136} keep state label "e29b1b607bd6cd916cf6b598c41805d3" # IPv6 RFC4890 requirements (ICMP)
+pass in log quick inet6 proto ipv6-icmp from {::} to {ff02::/16} icmp6-type {128,133,134,135,136} keep state label "b242f2d3f6b4756fa468cfd0daa78cd4" # IPv6 RFC4890 requirements (ICMP)
+#debug:Gateway not allowed for block rules
+block in log quick inet proto {tcp udp} from {any} port {0} to {any} label "b477ac1c8f5237a59ee416b9d819ce58" # block all targeting port 0
+#debug:Gateway not allowed for block rules
+block in log quick inet6 proto {tcp udp} from {any} port {0} to {any} label "b477ac1c8f5237a59ee416b9d819ce58" # block all targeting port 0
+#debug:Gateway not allowed for block rules
+block in log quick inet proto {tcp udp} from {any} to {any} port {0} label "b454844853f2346167ad77449b79ad8e" # block all targeting port 0
+#debug:Gateway not allowed for block rules
+block in log quick inet6 proto {tcp udp} from {any} to {any} port {0} label "b454844853f2346167ad77449b79ad8e" # block all targeting port 0
+#debug:Gateway not allowed for block rules
+block in log quick proto tcp from {<sshlockout>} to {(self)} port {22} label "8b59cf89872747f657c42f9e93dd52e0" # sshlockout
+#debug:Gateway not allowed for block rules
+block in log quick proto tcp from {<sshlockout>} to {(self)} port {443} label "27ad7dee30c19305dc0187bf0e87cd4e" # sshlockout
+#debug:Gateway not allowed for block rules
+block in log quick from {<virusprot>} to {any} label "add09fc915886757c300419fc2ecc1e6" # virusprot overload table
+pass in log quick on vtnet0 proto udp from {any} to {fe80::/10} port {546} label "c6e8fd0e915a27c129dc70c00a278a98" # allow dhcpv6 client in WAN
+pass out log quick on vtnet0 proto udp from {fe80::/10} port {546} to {fe80::/10} port {547} label "2f2c37025cd02b5cd29fd330f8e48954" # allow dhcpv6 client out WAN
+pass out log quick on vtnet0 proto udp from {fe80::/10} port {546} to {ff02::/16} port {547} label "2f2c37025cd02b5cd29fd330f8e48954" # allow dhcpv6 client out WAN
+pass in log quick on vtnet0 proto udp from {any} port {67} to {any} port {68} label "f994f615e00b8be0042263f86c79913f" # allow DHCP client on WAN
+pass out log quick on vtnet0 proto udp from {any} port {68} to {any} port {67} label "5cf7ab808da1fcbca1ddb9ba9b46b669" # allow DHCP client on WAN
+pass in log quick on vtnet1 proto udp from {any} port {68} to {255.255.255.255} port {67} label "56d97e04b8ce723a8524bdda932fe056" # allow access to DHCP server
+pass in log quick on vtnet1 proto udp from {any} port {68} to {(self)} port {67} label "ac5d6855f1bc6d537c949fd7ce458587" # allow access to DHCP server
+pass out log quick on vtnet1 proto udp from {(self)} port {67} to {any} port {68} label "4071f735e7cf9dcad8b9305970c17911" # allow access to DHCP server
+pass in log quick on vtnet1 inet6 proto udp from {fe80::/10} to {fe80::/10} port {546} label "600d48bc4d9a060084eea027fa54cfdc" # allow access to DHCP server
+pass in log quick on vtnet1 inet6 proto udp from {fe80::/10} to {ff02::/16} port {546} label "600d48bc4d9a060084eea027fa54cfdc" # allow access to DHCP server
+pass in log quick on vtnet1 inet6 proto udp from {fe80::/10} to {ff02::/16} port {547} label "0e8cdb22b7059277a934591353ae2214" # allow access to DHCP server
+pass in log quick on vtnet1 inet6 proto udp from {ff02::/16} to {fe80::/10} port {547} label "06e2b143a84862bc38acb6bac5090d14" # allow access to DHCP server
+pass in log quick on vtnet1 inet6 proto udp from {fe80::/10} to {(self)} port {546} label "04bd2bc40ab1391b8ce89ff0fafd1e67" # allow access to DHCP server
+pass out log quick on vtnet1 inet6 proto udp from {(self)} port {547} to {fe80::/10} label "0926e497e454bfe83d715b0d85fdfe3a" # allow access to DHCP server
+# [prio: 5]
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet from {<bogons>} to {any} label "bf8a7b329d048c5183805d4f016fede9" # Block bogon IPv4 networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet6 from {<bogonsv6>} to {any} label "14dde492ca55ec468310c537f693dc8f" # Block bogon IPv6 networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet from {10.0.0.0/8} to {any} label "84f4ad15321c762df644f19632cdabfa" # Block private networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet from {172.16.0.0/12} to {any} label "84f4ad15321c762df644f19632cdabfa" # Block private networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet from {192.168.0.0/16} to {any} label "84f4ad15321c762df644f19632cdabfa" # Block private networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet from {127.0.0.0/8} to {any} label "84f4ad15321c762df644f19632cdabfa" # Block private networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet from {100.64.0.0/10} to {any} label "84f4ad15321c762df644f19632cdabfa" # Block private networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet from {169.254.0.0/16} to {any} label "84f4ad15321c762df644f19632cdabfa" # Block private networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet6 from {fd00::/8} to {any} label "47ff8b24398d64869cc2e6fc2d787ad9" # Block private networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet6 from {fe80::/10} to {any} label "47ff8b24398d64869cc2e6fc2d787ad9" # Block private networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet1 inet6 from {::/128} to {any} label "47ff8b24398d64869cc2e6fc2d787ad9" # Block private networks from LAN
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet from {<bogons>} to {any} label "22e66ed39b78bf4f8eab5ebadf69d152" # Block bogon IPv4 networks from MGMT
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet6 from {<bogonsv6>} to {any} label "b956bb305e924fbb396e5531586b012b" # Block bogon IPv6 networks from MGMT
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet from {10.0.0.0/8} to {any} label "6d4625ce9518c87309022124bca04d6b" # Block private networks from MGMT
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet from {172.16.0.0/12} to {any} label "6d4625ce9518c87309022124bca04d6b" # Block private networks from MGMT
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet from {192.168.0.0/16} to {any} label "6d4625ce9518c87309022124bca04d6b" # Block private networks from MGMT
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet from {127.0.0.0/8} to {any} label "6d4625ce9518c87309022124bca04d6b" # Block private networks from MGMT
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet from {100.64.0.0/10} to {any} label "6d4625ce9518c87309022124bca04d6b" # Block private networks from MGMT
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet from {169.254.0.0/16} to {any} label "6d4625ce9518c87309022124bca04d6b" # Block private networks from MGMT
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet6 from {fd00::/8} to {any} label "5fe4e3ac7e572fc88d8391f7de9d7c94" # Block private networks from MGMT
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet6 from {fe80::/10} to {any} label "5fe4e3ac7e572fc88d8391f7de9d7c94" # Block private networks from MGMT
+#debug:Gateway not allowed for block rules
+# block in log quick on vtnet2 inet6 from {::/128} to {any} label "5fe4e3ac7e572fc88d8391f7de9d7c94" # Block private networks from MGMT
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet from {<bogons>} to {any} label "b7cd97a164650b538506fb551a0369e7" # Block bogon IPv4 networks from WAN
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet6 from {<bogonsv6>} to {any} label "f140a48ddade668b9d6f5259669a1d5c" # Block bogon IPv6 networks from WAN
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet from {10.0.0.0/8} to {any} label "3d399f8f89b68d684701badb48eab085" # Block private networks from WAN
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet from {172.16.0.0/12} to {any} label "3d399f8f89b68d684701badb48eab085" # Block private networks from WAN
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet from {192.168.0.0/16} to {any} label "3d399f8f89b68d684701badb48eab085" # Block private networks from WAN
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet from {127.0.0.0/8} to {any} label "3d399f8f89b68d684701badb48eab085" # Block private networks from WAN
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet from {100.64.0.0/10} to {any} label "3d399f8f89b68d684701badb48eab085" # Block private networks from WAN
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet from {169.254.0.0/16} to {any} label "3d399f8f89b68d684701badb48eab085" # Block private networks from WAN
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet6 from {fd00::/8} to {any} label "6b231f0e90865b14cd918a141750d96a" # Block private networks from WAN
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet6 from {fe80::/10} to {any} label "6b231f0e90865b14cd918a141750d96a" # Block private networks from WAN
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet6 from {::/128} to {any} label "6b231f0e90865b14cd918a141750d96a" # Block private networks from WAN
+pass out log from {any} to {any} keep state allow-opts label "fae559338f65e11c53669fc3642c93c2" # let out anything from firewall host itself
+# [prio: 200000]
+pass in quick on vtnet1 inet proto udp from {any} to {(self)} port {67} keep state label "692ab4d2363cea9618fe419042e65c92" # vop:infra:lan:dhcp4
+pass in quick on vtnet1 inet proto udp from {any} to {255.255.255.255} port {67} keep state label "26fd5cdf305f66a547d966fece316e7b" # vop:infra:lan:dhcp4-bcast
+pass in quick on vtnet1 inet6 proto udp from {any} to {(self)} port {547} keep state label "980e7a8c759d2456bfdaa8e0e51b4429" # vop:infra:lan:dhcp6
+pass in quick on vtnet1 inet6 proto udp from {any} to {ff02::/16} port {547} keep state label "6c1c6bfe5b7381840d03fba5f0c3335a" # vop:infra:lan:dhcp6-mc
+pass in quick on vtnet1 inet proto {tcp udp} from {any} to {(self)} port {53} keep state label "dc62410438bbe51ab740bb75530fb5ab" # vop:infra:lan:dns
+pass in quick on vtnet1 inet6 proto {tcp udp} from {any} to {(self)} port {53} keep state label "dc62410438bbe51ab740bb75530fb5ab" # vop:infra:lan:dns
+pass in quick on vtnet1 inet proto udp from {any} to {(self)} port {123} keep state label "b373b99b2355d9afa1986fec358e55a9" # vop:infra:lan:ntp
+pass in quick on vtnet1 inet6 proto udp from {any} to {(self)} port {123} keep state label "b373b99b2355d9afa1986fec358e55a9" # vop:infra:lan:ntp
+pass in quick on vtnet1 inet6 proto ipv6-icmp from {any} to {(self)} keep state label "02a1b1c64ff7a948d03ead0a66129316" # vop:infra:lan:icmp6-self
+pass in quick on vtnet1 inet6 proto ipv6-icmp from {any} to {fe80::/10} keep state label "5c61117bf9882310edc8c66e54728c00" # vop:infra:lan:icmp6-ll
+pass in quick on vtnet1 inet6 proto ipv6-icmp from {any} to {ff02::/16} keep state label "32f00bfdb135ac0b76e19a9d7cf34526" # vop:infra:lan:icmp6-mc
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet1 inet proto tcp from {any} to {(self)} port $vop_admin_ports label "8d4ae6e5b114988615ab89cc358cd463" # vop:admin:lan
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet1 inet6 proto tcp from {any} to {(self)} port $vop_admin_ports label "8d4ae6e5b114988615ab89cc358cd463" # vop:admin:lan
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet1 inet from {any} to {10.255.253.0/30} label "20022741215dfc48287d587f0186750d" # vop:mgmt-isolate:lan
+pass in quick on vtnet2 inet proto tcp from {10.255.253.1} to {(self)} port {443} keep state label "5c11e3b957e9502129671a3f228e5a4f" # vop:mgmt:api
+pass in quick on vtnet2 inet proto tcp from {10.255.253.1} to {(self)} port {8443} keep state label "10aef826d3a9b396c57fe5b45e34681d" # vop:mgmt:guestd
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet2 inet from {any} to {!(self)} label "dab59e686c9cc89af97a2bdad03794e0" # vop:mgmt:no-forward
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet2 inet6 from {any} to {!(self)} label "dab59e686c9cc89af97a2bdad03794e0" # vop:mgmt:no-forward
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet2 inet from {any} to {any} label "1060ce3812eddba846f517df270c4811" # vop:mgmt:deny
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet2 inet6 from {any} to {any} label "1060ce3812eddba846f517df270c4811" # vop:mgmt:deny
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet proto tcp from {any} to {(self)} port $vop_admin_ports label "df4691f53701a71b7b2cc9b3f2d865dc" # vop:admin:wan
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet6 proto tcp from {any} to {(self)} port $vop_admin_ports label "df4691f53701a71b7b2cc9b3f2d865dc" # vop:admin:wan
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet proto {tcp udp} from {any} to {(self)} port {53} label "57bc64143b184f95d7b8bb1a836f6256" # vop:wan:block-dns
+#debug:Gateway not allowed for block rules
+block in log quick on vtnet0 inet6 proto {tcp udp} from {any} to {(self)} port {53} label "57bc64143b184f95d7b8bb1a836f6256" # vop:wan:block-dns
+pass in quick on vtnet0 inet6 proto ipv6-icmp from {any} to {(self)} keep state label "5fa7d883522203883dc6bce84b4a3244" # vop:wan:icmp6-self
+pass in quick on vtnet0 inet6 proto ipv6-icmp from {any} to {fe80::/10} keep state label "ad5127ace7b3d82a57073371cfd02917" # vop:wan:icmp6-ll
+pass in quick on vtnet0 inet6 proto ipv6-icmp from {any} to {ff02::/16} keep state label "df8be9d74143389cd1e03cb23040f162" # vop:wan:icmp6-mc
+pass in quick on vtnet0 inet6 proto udp from {fe80::/10} port {547} to {any} port {546} keep state label "e216806d4d6231f0b82ed997ac931606" # vop:wan:dhcp6-client
+pass in quick on vtnet1 inet from {(vtnet1:network)} to {any} keep state label "3f72a11abc0cfce5dc8026da9254ec5f" # vop:pass:lan
+pass in quick on vtnet1 inet6 from {(vtnet1:network),fe80::/10} to {any} keep state label "3f72a11abc0cfce5dc8026da9254ec5f" # vop:pass:lan

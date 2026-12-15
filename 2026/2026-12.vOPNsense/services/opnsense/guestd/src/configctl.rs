@@ -437,23 +437,71 @@ impl Configctl {
 
     /// After a successful c-icap (re)start with an installed overlay: a
     /// c-icap without it, or one failing the self-check, fails the action.
+    ///
+    /// A failed self-check is usually a c-icap that started while clamd
+    /// was still loading its databases (no Unix socket yet), which leaves
+    /// c-icap without an AV engine for its lifetime (live 26.7 with the
+    /// real CVDs). guestd then waits for clamd (at most
+    /// [`crate::cicap_overlay::CLAMD_READY_WAIT`]), restarts c-icap once and
+    /// checks it again. When clamd does not come up in that time the action
+    /// itself succeeded: the fault stays recorded, health reports c-icap
+    /// down (fail closed), and the reconcile task restarts c-icap once clamd
+    /// runs.
     async fn check_cicap_overlay(&self, a: &ConfigctlAction, r: ReloadResult) -> ReloadResult {
+        use crate::cicap_overlay::StartFault;
         let Some(overlay) = self.cicap_overlay.as_ref() else {
             return r;
         };
         if !r.ok || !Self::starts_cicap(a) || !overlay.installed() {
             return r;
         }
-        match overlay.verify_started().await {
+        let fail = |detail: String, r: ReloadResult| ReloadResult {
+            ok: false,
+            detail,
+            ..r
+        };
+        let detail = match overlay.check_started().await {
+            Ok(note) => {
+                return ReloadResult {
+                    detail: format!("{}; {note}", r.detail),
+                    ..r
+                };
+            }
+            Err(StartFault::Overlay(detail)) => return fail(detail, r),
+            Err(StartFault::SelfCheck(detail)) => detail,
+        };
+        let Some(clamd) = overlay.wait_clamd_ready().await else {
+            tracing::warn!(%detail, "c-icap AV self-check deferred until clamd runs");
+            return ReloadResult {
+                detail: format!(
+                    "{}; c-icap AV self-check deferred: clamd is not running with its socket yet ({detail}); \
+                     c-icap is reported down until it passes",
+                    r.detail
+                ),
+                ..r
+            };
+        };
+        tracing::info!(%clamd, "clamd is ready: restarting c-icap for its AV engine");
+        let restart = ConfigctlAction::new("cicap", "restart", &[]);
+        let again = self.run_and_check(restart.command_line(), &restart).await;
+        if !again.ok {
+            return fail(
+                format!(
+                    "{detail}; restart after clamd became ready: {}",
+                    again.detail
+                ),
+                r,
+            );
+        }
+        match overlay.check_started().await {
             Ok(note) => ReloadResult {
-                detail: format!("{}; {note}", r.detail),
+                detail: format!(
+                    "{}; restarted once clamd ({clamd}) was ready; {note}",
+                    r.detail
+                ),
                 ..r
             },
-            Err(detail) => ReloadResult {
-                ok: false,
-                detail,
-                ..r
-            },
+            Err(f) => fail(f.detail().to_owned(), r),
         }
     }
 

@@ -233,10 +233,11 @@ pub fn compose(base: &str, limits: &ClamdLimits) -> String {
         out.push_str(&format!("{name} {value}\n"));
     }
     if tcp {
-        // os-c-icap 26.7 hard-codes clamd_mod at 127.0.0.1:3310, so the
-        // clamav model enables clamd's TCP listener; whatever the base
-        // says, it listens on loopback only (deviation from design 17.1's
-        // Unix socket, docs/qualification.md "Final live qualification").
+        // The vOPNsense clamav model sets `enabletcp` = 1: c-icap's
+        // clamd_mod reaches clamd on TCP 3310 (on the Unix socket it passes
+        // file descriptors, which clamd on FreeBSD 15 does not receive;
+        // live 26.7, `cicap_overlay`). Whatever address the base names, the
+        // listener is loopback only.
         out.push_str(&format!(
             "\n# clamd TCP listener: loopback only.\n{TCP_ADDR_LINE}\n"
         ));
@@ -770,7 +771,7 @@ mod tests {
         assert!(!c.contains("TCPAddr"));
     }
 
-    /// The clamav model enables clamd's TCP listener for os-c-icap's
+    /// The clamav model enables clamd's TCP listener for c-icap's
     /// clamd_mod (live 26.7); the composed file pins it to loopback,
     /// whatever address the base names.
     #[test]

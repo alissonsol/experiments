@@ -13,9 +13,14 @@
 //! checks its SHA-256 against the manifest, verifies every CVD's digital
 //! signature with its own `sigtool --info` ("Verification OK"), and only
 //! then installs the databases into `/var/db/clamav` (owner `clamav`) and
-//! the rule files plus `version.txt` into
-//! `/usr/local/etc/suricata/opnsense.rules` (where OPNsense's rule
-//! download puts them and guestd's `/v1/ids/rules` reads them).
+//! the rule files plus `version.txt` into [`IDS_OFFLINE_DIR`], guestd's
+//! `[ids] offline_dir` (default; `vop-guestd` `ids_rules`): guestd copies
+//! the rule files the IDS model enables into OPNsense's rule source
+//! directory and installs them with `configctl ids reload` (after the
+//! next `ids` action it runs, or within a minute from its background
+//! task), and reads `version.txt` there. Files placed straight into
+//! `/usr/local/etc/suricata/opnsense.rules` are deleted by OPNsense 26.7's
+//! `installRules.py` on the next reload.
 
 use anyhow::{Result, anyhow, bail};
 use std::net::{IpAddr, SocketAddr};
@@ -28,6 +33,9 @@ use tokio::net::TcpListener;
 pub const CONTENT_PORT: u16 = 47482;
 /// Guest staging directory.
 const STAGE: &str = "/tmp/vopqa-content";
+/// guestd's offline IDS rule directory (`[ids] offline_dir` default):
+/// flat `*.rules` files plus the ET Open `version.txt`.
+pub const IDS_OFFLINE_DIR: &str = "/var/db/vopnsense/ids-rules";
 
 /// Kind of a cached item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +164,7 @@ pub fn guest_commands(items: &[Item], base: &str) -> Vec<(String, String)> {
             "VOP_OK".to_owned(),
         ));
         c.push((
-            "[ \"$vqa\" = 1 ] && d=/usr/local/etc/suricata/opnsense.rules && install -d -m 0755 $d && install -m 0644 rules/*.rules $d/ && { [ ! -f rules/version.txt ] || install -m 0644 rules/version.txt $d/; } && echo VOP_OK".to_owned(),
+            format!("[ \"$vqa\" = 1 ] && d={IDS_OFFLINE_DIR} && install -d -m 0755 $d && install -m 0644 rules/*.rules $d/ && {{ [ ! -f rules/version.txt ] || install -m 0644 rules/version.txt $d/; }} && echo VOP_OK"),
             "VOP_OK".to_owned(),
         ));
     }
@@ -344,7 +352,14 @@ mod tests {
         );
         assert!(c[1].0.contains(SHA) && c[1].1 == "VOP_SHA_OK");
         assert!(c[pos("/var/db/clamav/")].0.starts_with("[ \"$vqa\" = 1 ]"));
-        assert!(pos("tar -xzf") < pos("opnsense.rules"));
+        // The ET rules and version.txt go to guestd's offline directory,
+        // never straight into OPNsense's installed set.
+        let ids = pos("d=/var/db/vopnsense/ids-rules ");
+        assert!(pos("tar -xzf") < ids);
+        assert!(c[ids].0.starts_with("[ \"$vqa\" = 1 ]"));
+        assert!(c[ids].0.contains("install -m 0644 rules/*.rules $d/"));
+        assert!(c[ids].0.contains("install -m 0644 rules/version.txt $d/"));
+        assert!(!c.iter().any(|(l, _)| l.contains("suricata")), "{c:?}");
         assert!(c.last().expect("l").0.contains("rm -rf /tmp/vopqa-content"));
         // ClamAV only: no IDS steps.
         let c = guest_commands(&items[..1], "http://h:1");

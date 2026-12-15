@@ -686,18 +686,45 @@ complete list.
   (`tests/integration/tests/rogue_dhcp_netns.rs`: veth pair and 802.1Q
   sub-interface in an unprivileged network namespace, kernel DHCPv4 and
   DHCPv6 servers, the controller gate through the real helper).
-- **Enrolled clients on new addresses (PRX-003, PRX-007).** Interception
-  matches enrolled clients by their learned IP addresses
-  (`vop_enrolled4/6`), not by MAC. When an enrolled client starts using a
-  new address (an IPv6 temporary or new SLAAC address), its first
-  connections are routed directly until the address is learned from the
-  NDP/lease stream and the tables are pushed (the next controller tick).
-  The pf states of newly enrolled addresses are then killed, so the client
-  reconnects through the proxy; the direct window is bounded by the table
-  refresh, not by the connection lifetime. Link-layer classification (pf
-  `ether` rules tagging enrolled MACs, with unlearned addresses failing
-  closed) is not implemented; it needs pf `ether` support in the rule
-  model and the guest.
+- **Enrolled clients on new addresses (PRX-003, PRX-007).** Implemented;
+  residual limits only. Interception matches enrolled clients by their
+  learned addresses (`vop_enrolled4/6`). A new address of an enrolled
+  client (an IPv6 temporary or new SLAAC address, a manually set IPv4) is
+  not routed directly: the guest's pf anchor `vop_ether` tags the frames of
+  every enrolled MAC on its bound network's interface, and TCP to ports 80
+  and 443 (and UDP 80/443 while QUIC is blocked) from a tagged source whose
+  address is not in the tables is reset at once. Approved no-interception
+  destinations (and QUIC exceptions) stay reachable. Once the address is
+  learned from the NDP/lease stream and the tables are pushed (the next
+  controller tick), the client's new connections are intercepted; dual-stack
+  browsers fall back to the learned address meanwhile. Clients that are not
+  enrolled are not affected (their frames match no rule), and nothing is
+  tagged while interception is stopped under fail-open, before the
+  exclusion policy is approved, or while recovery handles a failure under
+  the fail-open policy: the tags are withdrawn before recovery empties the
+  enrolled tables, so enrolled clients are routed directly as the policy
+  says, and they return after recovery has restored the tables. Under
+  fail-closed recovery only withdrawals (de-enrolled clients) are applied
+  until it ends. A de-enrolled client's tag is withdrawn before its
+  addresses leave the tables; if the guest does not accept the withdrawal,
+  its addresses stay in the tables (it stays intercepted) for up to four
+  controller ticks (about one minute) while the withdrawal is retried, and
+  the warning says that its web traffic may be refused until the guest
+  applies it. OPNsense 26.7 has no `ether` rules of its own, so guestd
+  inserts the two anchor hooks into OPNsense's ruleset under OPNsense's own
+  lock and re-inserts them within about a second after every filter reload
+  (its checks wait for a running reload to finish); until then new
+  addresses behave as before this feature. guestd reports a classification
+  that is not effective in `/v1/health` (pf detail) and the controller
+  raises the warning `link-layer-classification` and pushes again; it also
+  pushes again when the guest holds another policy than the last one pushed
+  (for example after a guest snapshot was restored). Limits: a MAC is not strong
+  identity (design 15.3): a device that changes its MAC (per-network
+  private MAC) is treated as a new, unenrolled client (direct routing), and
+  a device spoofing an enrolled MAC on the same segment has its unlearned
+  addresses reset. Validated on a live OPNsense 26.7 guest with a test
+  client in a vnet jail (design 0.3); the check with the QA client VM on
+  the LAN is part of the final live qualification.
 - **URL redaction in icapd records.** `vop-icapd` strips user info, query
   and fragment only; token-like path segments are redacted when the
   controller stores the records (`vop_telemetry::redact`). The cache

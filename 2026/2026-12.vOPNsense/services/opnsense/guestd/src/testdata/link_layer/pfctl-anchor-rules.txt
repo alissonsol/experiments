@@ -1,0 +1,8 @@
+block return in quick on epair0a inet proto tcp from ! <vop_enrolled4> to ! <vop_noinspect_dst4> port = http tagged vop_enrolled_mac
+block return in quick on epair0a inet proto tcp from ! <vop_enrolled4> to ! <vop_noinspect_dst4> port = https tagged vop_enrolled_mac
+block return in quick on epair0a inet proto udp from ! <vop_enrolled4> to ! <vop_quic_except> port = http tagged vop_enrolled_mac
+block return in quick on epair0a inet proto udp from ! <vop_enrolled4> to ! <vop_quic_except> port = https tagged vop_enrolled_mac
+block return in quick on epair0a inet6 proto tcp from ! <vop_enrolled6> to ! <vop_noinspect_dst6> port = http tagged vop_enrolled_mac
+block return in quick on epair0a inet6 proto tcp from ! <vop_enrolled6> to ! <vop_noinspect_dst6> port = https tagged vop_enrolled_mac
+block return in quick on epair0a inet6 proto udp from ! <vop_enrolled6> to ! <vop_quic_except> port = http tagged vop_enrolled_mac
+block return in quick on epair0a inet6 proto udp from ! <vop_enrolled6> to ! <vop_quic_except> port = https tagged vop_enrolled_mac

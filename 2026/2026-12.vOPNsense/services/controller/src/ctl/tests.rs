@@ -880,10 +880,142 @@ async fn backup_restore_imports_an_external_file_first() {
         std::fs::read(&path).expect("imported"),
         std::fs::read(&copy).expect("copy")
     );
-    // Known now: no second upload.
+    // Known now: the same file is sent again and found identical.
     app.clock.advance_ms(2_000);
     sys.lines.lock().push_back("RESTORE".into());
     let (code, out, err) = exec(parse(&["backup", "restore", &file]), &s.env, &sys).await;
     assert_eq!(code, 0, "{out} {err}");
     assert!(!err.contains("imported"), "{err}");
+    assert!(
+        err.contains("is identical to the controller's backup"),
+        "{err}"
+    );
+    // Another file under the name of a stored backup is refused, not
+    // silently replaced by the stored copy: no prompt, nothing restored.
+    let other_dir = tempfile::tempdir().expect("tmp");
+    let other = other_dir.path().join(&name);
+    let mut bytes = std::fs::read(&copy).expect("copy");
+    bytes.extend_from_slice(b"edited");
+    std::fs::write(&other, &bytes).expect("other");
+    let ops_before = app.ctx.ops.list(1000).expect("ops").len();
+    let (code, _, err) = exec(
+        parse(&["backup", "restore", other.to_str().expect("utf8")]),
+        &s.env,
+        &sys,
+    )
+    .await;
+    assert_eq!(code, exit::FAILURE, "{err}");
+    assert!(
+        err.contains("already holds a different backup") && err.contains("nothing was restored"),
+        "{err}"
+    );
+    assert_eq!(
+        app.ctx.ops.list(1000).expect("ops").len(),
+        ops_before,
+        "no restore was started"
+    );
+    // A file the operator cannot read: the controller's copy is restored
+    // when it holds one, else nothing is done.
+    if !nix::unistd::geteuid().is_root() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        app.clock.advance_ms(2_000);
+        sys.lines.lock().push_back("RESTORE".into());
+        let (code, out, err) = exec(
+            parse(&["backup", "restore", other.to_str().expect("utf8")]),
+            &s.env,
+            &sys,
+        )
+        .await;
+        assert_eq!(code, 0, "{out} {err}");
+        assert!(
+            err.contains("restoring the controller's stored backup"),
+            "{err}"
+        );
+        let unknown = other_dir.path().join("20200101T000000Z-manual.vopbak");
+        std::fs::write(&unknown, b"x").expect("unknown");
+        std::fs::set_permissions(&unknown, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let (code, _, err) = exec(
+            parse(&["backup", "restore", unknown.to_str().expect("utf8")]),
+            &s.env,
+            &sys,
+        )
+        .await;
+        assert_eq!(code, exit::FAILURE, "{err}");
+        assert!(err.contains("cannot read"), "{err}");
+    }
+}
+
+#[test]
+fn upload_timeout_scales_with_the_size() {
+    let base = Duration::from_secs(5);
+    assert_eq!(upload_timeout(base, 0), Duration::from_secs(60));
+    assert_eq!(upload_timeout(base, 1), Duration::from_secs(61));
+    assert_eq!(upload_timeout(base, 4 << 30), Duration::from_secs(60 + 205));
+    assert_eq!(
+        upload_timeout(Duration::from_secs(900), 1 << 20),
+        Duration::from_secs(900)
+    );
+}
+
+/// A controller that answers the listing at once but takes longer than the
+/// per-request timeout to accept an upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_import_is_not_cut_off_by_the_request_timeout() {
+    use axum::routing::put;
+    let dir = tempfile::tempdir().expect("tmp");
+    let op = "11111111-1111-4111-8111-111111111111";
+    let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = received.clone();
+    let router = Router::new()
+        .route(
+            "/api/v1/backups",
+            get(|| async { axum::Json(json!({"backups": []})) }),
+        )
+        .route(
+            "/api/v1/backups/{id}",
+            put(move |body: axum::body::Bytes| {
+                let sink = sink.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    sink.lock().extend_from_slice(&body);
+                    axum::Json(json!({"id": "x"}))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/backups/{id}/restore",
+            post(move || async move {
+                (
+                    axum::http::StatusCode::ACCEPTED,
+                    axum::Json(json!({"operation_id": op})),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/operations/{id}",
+            get(move || async move {
+                axum::Json(
+                    json!({"state": "succeeded", "progress_pct": 100, "message": "restored"}),
+                )
+            }),
+        );
+    let mut s = serve_router(router, None, dir);
+    s.env.timeout = Duration::from_millis(250);
+    let file_dir = tempfile::tempdir().expect("tmp");
+    let file = file_dir.path().join("20261214T101500Z-manual.vopbak");
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+    std::fs::write(&file, &data).expect("file");
+    let sys = FakeSys::default();
+    sys.lines.lock().push_back("RESTORE".into());
+    let (code, out, err) = exec(
+        parse(&["backup", "restore", file.to_str().expect("utf8")]),
+        &s.env,
+        &sys,
+    )
+    .await;
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(err.contains("imported"), "{err}");
+    assert!(!err.contains("did not answer in time"), "{err}");
+    assert_eq!(*received.lock(), data, "the file is streamed whole");
 }

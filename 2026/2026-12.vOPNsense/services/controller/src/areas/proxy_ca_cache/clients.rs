@@ -654,16 +654,30 @@ pub fn recovery_owns_tables(ctx: &AppState) -> bool {
 /// Recomputes the classification and pushes `vop_enrolled4/6` when they
 /// changed (or a previous push is outstanding), with the link-layer
 /// classification of the enrolled MACs (removals before, additions after
-/// the tables; [`super::link_layer`]). Returns a status line.
+/// the tables; [`super::link_layer`]). A required withdrawal that does not
+/// reach the guest is retried once; the table push then waits for it
+/// (next refresh), at most [`super::link_layer::WITHDRAWAL_HOLD_LIMIT`]
+/// times in a row, so a client being withdrawn keeps its addresses in the
+/// tables while its MAC may still be tagged. Returns a status line.
 pub async fn refresh_tables(ctx: &AppState) -> Result<String, ApiError> {
-    use super::link_layer::{Phase, sync};
-    let before = sync(ctx, Phase::BeforeTables).await?;
+    use super::link_layer::{Phase, hold_tables, sync};
+    let mut before = sync(ctx, Phase::BeforeTables).await?;
+    if before.withdrawal_pending() {
+        before = sync(ctx, Phase::BeforeTables).await?;
+    }
+    if hold_tables(ctx, before.withdrawal_pending()) {
+        ctx.areas.proxy_ca_cache.enroll.lock().tables_dirty = true;
+        return Ok(format!(
+            "interception tables held back until the guest applies the link-layer withdrawal; {}",
+            before.line
+        ));
+    }
     let tables = refresh_address_tables(ctx).await?;
     let after = sync(ctx, Phase::AfterTables).await?;
-    let ll = if after.ends_with("unchanged") {
-        before
+    let ll = if after.line.ends_with("unchanged") {
+        before.line
     } else {
-        after
+        after.line
     };
     Ok(format!("{tables}; {ll}"))
 }
