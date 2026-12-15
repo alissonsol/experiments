@@ -238,8 +238,8 @@ main() {
       local w
       for w in "${what[@]}"; do
         case "$w" in
-          clamav) fetch_clamav ;;
-          ids) fetch_ids ;;
+          clamav) fetch_clamav "$CACHE/clamav" ;;
+          ids) fetch_ids "$CACHE/ids" ;;
           *) die "fetch: unknown content '$w' (clamav, ids)" ;;
         esac
       done

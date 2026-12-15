@@ -8,7 +8,9 @@
 # and verified there: the SHA256SUMS file's OpenPGP signature against the
 # host's Ubuntu cloud image keyring (/usr/share/keyrings/
 # ubuntu-cloudimage-keyring.gpg) and the image's SHA-256 against the signed
-# SHA256SUMS. One attempt, no retry, no loop.
+# SHA256SUMS. One attempt, no retry, no loop. VOP_QA_CLOUDIMAGE_KEYRING
+# names another copy of that keyring (for example extracted from the
+# distribution's ubuntu-keyring package on a non-Ubuntu host).
 #
 # Usage: client-image.sh fetch    download and verify (no-op when cached and valid)
 #        client-image.sh check    verify the cached image offline, print its path
@@ -17,7 +19,7 @@ set -euo pipefail
 readonly CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense-dev/qa-client"
 readonly BASE="https://cloud-images.ubuntu.com/minimal/releases/resolute/release"
 readonly IMAGE="ubuntu-26.04-minimal-cloudimg-amd64.img"
-readonly KEYRING="/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"
+readonly KEYRING="${VOP_QA_CLOUDIMAGE_KEYRING:-/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg}"
 
 log() { printf '[client-image] %s\n' "$*" >&2; }
 die() { log "$*"; exit 1; }
