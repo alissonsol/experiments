@@ -126,9 +126,12 @@ impl ProxyCaCache {
         }
     }
 
-    /// Ingests NDP observations (stream source `ndp`) for classification.
+    /// Ingests NDP observations (stream source `ndp`) for classification
+    /// (grounds it, see [`clients::EnrollState::grounded`]).
     pub fn ingest_ndp(&self, entries: &[NdpObservation]) {
-        self.enroll.lock().classifier.ingest_ndp(entries);
+        let mut st = self.enroll.lock();
+        st.classifier.ingest_ndp(entries);
+        st.grounded = true;
     }
 
     /// Queues a TLS trust failure of a client (PRX-007); processed by the
@@ -242,9 +245,10 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Starts the background work: the CA start-up check, the event listener
-/// (access-log trust failures), then a loop every [`TICK`] (CA start-up
-/// check once a backend is installed, probe expiry, classification and
-/// table pushes, pending trust distribution, enrollment page deadline),
+/// (access-log trust failures), one classification at once, then a loop
+/// every [`TICK`] (CA start-up check once a backend is installed, probe
+/// expiry, classification and table pushes, pending trust distribution,
+/// enrollment page deadline),
 /// the cache capacity check every minute and the cache reconciliation
 /// every 15 minutes. Stops when `ctx.shutdown` fires.
 pub async fn start(ctx: AppState) {
@@ -254,6 +258,11 @@ pub async fn start(ctx: AppState) {
     spawn_event_listener(&ctx);
     let task_ctx = ctx.clone();
     tokio::spawn(async move {
+        // The classification runs once at once: the enrolled set reaches
+        // recovery (and the tables the guest) without waiting a tick.
+        if let Err(e) = clients::periodic(&task_ctx).await {
+            tracing::debug!(error = %e, "initial client classification incomplete");
+        }
         let mut n: u32 = 0;
         loop {
             tokio::select! {

@@ -648,7 +648,16 @@ step_cargo_test() {
   local log="$LOG_DIR/cargo-test.log"
   if run_logged "$log" cargo test --manifest-path "$ROOT/Cargo.toml" "${CARGO_ARGS[@]}" --workspace \
       "${CARGO_EXCLUDES[@]}"; then
-    record "$name" "PASS"
+    # NET-004: the rogue_dhcp_netns tests print this marker (and pass) where
+    # unprivileged user namespaces are unavailable; show how many skipped.
+    local skips
+    skips="$({ grep -oE 'SKIPPED \(NET-004 namespace test\) [A-Za-z0-9_]+' "$log" || true; } \
+      | LC_ALL=C sort -u | awk 'END { print NR }')"
+    if [[ $skips -gt 0 ]]; then
+      record "$name" "PASS (NET-004 netns tests skipped: $skips)"
+    else
+      record "$name" "PASS"
+    fi
   else
     note_lock "$log"
     fail_test "$name"

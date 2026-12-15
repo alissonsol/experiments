@@ -423,7 +423,11 @@ unassessed advisory, or missing or stale evidence, exists.
     substituted.
   - Before applying, an automatic backup is taken. For guest firmware, the
     guest `config.xml` is also backed up and a disk-only VM snapshot is
-    taken; the snapshot is rolled back if the update fails.
+    taken; the snapshot is rolled back if the update fails, and merged into
+    the VM disk (`blockcommit` on the running VM) if it succeeds. A VM that
+    the update left shut off is started for the merge. If the merge fails
+    after it started, nothing is rolled back and the critical alarm
+    `vm-snapshot-intervention` names the manual steps.
   - Host package failures are reported per package, because apt cannot
     roll back in general.
 - **New vOPNsense release:** build it with `./build.sh`, then install it with
@@ -599,6 +603,13 @@ and what they showed are recorded in `docs/qualification.md` (latest:
 "Final live qualification (stage 6)"). Each crate README carries its own
 complete list.
 
+The stage 6 closeout changed code after that final live run (run 11): the
+enrolled set handed to recovery across controller restarts, OPNsense
+version matching (`26.7.11p1` = `26.7.11_1`, the most specific record
+decides), guest snapshot commit and revert through the VM lifecycle, the
+build summary's NET-004 skip count and the live-VM evidence checks. These
+changes are covered by automated tests but have not run on a live guest.
+
 **Feasibility verification items (not yet run against real components):**
 
 - **FG-01: DVD-only releases.** An OPNsense release that publishes only a
@@ -663,16 +674,10 @@ complete list.
   `vopmgmt0` from the guest's management address before activation (for
   ufw: `sudo ufw allow in on vopmgmt0`). Found on the developer QA host,
   whose live runs therefore run the controller inside the QA client VM.
-- **Patch-level qualification records.** guestd reports the OPNsense
-  version as `opnsense-version -v` prints it (`26.7.11p1` on the live
-  guest), and records are compared as strings. A record keyed by the core
-  package form (`26.7.11_1`) never matches such a guest, so the running
-  combination is reported as unqualified. Key qualification records by the
-  series (`26.7`), which covers every patch level of the series, or by the
-  exact reported string.
 - **clamd command access on the guest.** clamd listens on loopback TCP
-  `127.0.0.1:3310` for c-icap (design 17.1) and on its Unix socket, which
-  os-clamav leaves world-writable (`srw-rw-rw-`). Every local process on
+  `127.0.0.1:3310` for c-icap (design 17.1, the final transport) and on its
+  Unix socket for vop-icapd and clamdscan, which os-clamav leaves
+  world-writable (`srw-rw-rw-`). Every local process on
   the guest (Squid and its helpers, the web GUI, the enrollment page) can
   therefore send clamd commands, including `SHUTDOWN` (the antivirus chain
   goes down; the failure policy then applies, fail closed by default),
@@ -695,8 +700,20 @@ complete list.
   differs from the active one is refused on an installed appliance. Restore
   it with `--keep-ca`, or rotate the CA instead.
 - **Guest firmware snapshots.** Snapshots run `virsh` as the controller user.
-  The VM directory must be writable by that user (group `libvirt-qemu`) for
-  overlay removal and offline commit. Packaging does not set this up yet.
+  The VM directory must be writable by that user (group `libvirt-qemu`,
+  setgid) for removing the overlay and the saved domain XML. libvirt itself
+  merges the overlay with `blockcommit` on the running domain; a VM shut off
+  after the update is started through the lifecycle first. Packaging does
+  not set the directory up yet. Further limits:
+  - a commit that stops after `blockcommit` was issued is never reverted
+    automatically: the operation fails with the manual steps, and the
+    critical alarm `vm-snapshot-intervention` stays until you acknowledge
+    it after finishing the commit by hand;
+  - the revert waits up to 120 s for the guest to shut down, while the
+    lifecycle expects a stop for 60 s. A slower shutdown is logged as an
+    unexpected stop and marks the guest lost until the VM is started again
+    (no failure event, no automatic restart: recovery is stopped during the
+    revert).
 - **Foreign VMs.** Foreign VMs that the helper cannot address must be shut
   down by hand: names that the helper's id pattern rejects, and LXD/Incus VMs
   seen only by the process scan. The modular libvirt socket `virtqemud.socket`
@@ -748,9 +765,22 @@ complete list.
   guestd reports a classification that is not effective in `/v1/health`
   (pf detail); the controller raises the warning
   `link-layer-classification` and pushes again.
+- **Enrolled set after a controller restart (FAIL-004, FAIL-005).** The
+  controller persists the enrolled set and hands it to recovery before
+  recovery's first health input, so an inspection outage that is already
+  under way when the controller starts blocks (fail closed) or routes (fail
+  open) the right clients at once. Limits:
+  - on the first start after an upgrade there is no persisted set yet. If
+    the guest is also unreachable then, recovery starts without a set (a
+    warning is logged) until the first classification that rests on a lease
+    read or NDP observation;
+  - after a restart, IPv6 addresses known only from the NDP stream (SLAAC,
+    temporary) are missing from the first classification, which reads only
+    leases, until the NDP stream reports them again (at most 300 s).
+    Meanwhile their web traffic is handled like that of a new, unlearned
+    address (reset by the `vop_ether` rules), and a fail-closed outage in
+    that window does not block those addresses.
 - **URL redaction in icapd records.** `vop-icapd` strips user info, query
   and fragment only; token-like path segments are redacted when the
   controller stores the records (`vop_telemetry::redact`). The cache
   inventory (vop-cache, guestd) redacts them itself.
-- **Bazel pipeline.** The Bazel integration (`./build.sh --bazel`) is being
-  finished centrally.

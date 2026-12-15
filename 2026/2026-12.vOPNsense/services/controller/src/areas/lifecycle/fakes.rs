@@ -663,6 +663,11 @@ impl FakeGuest {
         }
     }
 
+    /// Sets the leases `GET /v1/leases` answers with.
+    pub fn set_leases(&self, leases: Leases) {
+        self.st.lock().leases = leases;
+    }
+
     /// Alias updates received.
     pub fn aliases(&self) -> Vec<AliasUpdate> {
         self.st.lock().aliases.clone()
@@ -1005,6 +1010,99 @@ impl Harness {
             .ok_or_else(|| "activation did not finish".to_owned())
     }
 
+    /// Enrolls an active client on `LAN` (MAC `02:00:00:00:00:01`) whose
+    /// addresses the guest reports (DHCPv4 lease `192.168.1.10`, NDP
+    /// `fd00::abcd`) and runs the proxy area's classification once (lease
+    /// ingestion, table push, forwarding to recovery). Returns the
+    /// client's IPv4 and IPv6 host entries.
+    pub async fn enroll_client(&self) -> Result<(ipnet::IpNet, ipnet::IpNet), String> {
+        use vop_domain::enrollment::{
+            Client, ClientBinding, ClientKind, ClientStatus, ProbeResult,
+        };
+        let ctx = self.ctx();
+        let now = ctx.clock.now();
+        let c = Client {
+            id: vop_domain::ids::ClientId::new(),
+            display_name: "laptop".into(),
+            kind: ClientKind::Device,
+            status: ClientStatus::Active,
+            reason: None,
+            policy_id: None,
+            ca_generation: Some(1),
+            ca_fp_sha256: None,
+            last_probe_at: Some(now),
+            last_probe_result: Some(ProbeResult::Verified),
+            trust_failed: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let mac: vop_domain::network::MacAddr =
+            "02:00:00:00:00:01".parse().map_err(|_| "mac".to_owned())?;
+        let v4: std::net::Ipv4Addr = "192.168.1.10".parse().map_err(|_| "v4".to_owned())?;
+        let v6: std::net::Ipv6Addr = "fd00::abcd".parse().map_err(|_| "v6".to_owned())?;
+        let b = ClientBinding {
+            client_id: c.id,
+            mac,
+            dhcp4_reservation: Some(v4),
+            duid: None,
+            ipv6_static: None,
+            vlan_id: None,
+            network_id: "LAN".into(),
+            verified_at: Some(now),
+            conflict: false,
+        };
+        crate::areas::proxy_ca_cache::store::insert(&ctx.db, &c, &b).map_err(|e| e.message)?;
+        self.fakes.guest.set_leases(Leases {
+            collected_at: now,
+            dhcp4: vec![vop_contracts::guest::Lease4 {
+                network: "LAN".into(),
+                mac,
+                ip: v4,
+                hostname: None,
+                client_id: None,
+                expires_at: UtcTimestamp(now.0 + 3_600_000),
+            }],
+            ..Leases::default()
+        });
+        ctx.areas
+            .proxy_ca_cache
+            .ingest_ndp(&[vop_contracts::guest::NdpObservation {
+                network: "LAN".into(),
+                address: v6,
+                mac,
+                seen_at: now,
+            }]);
+        crate::areas::proxy_ca_cache::clients::periodic(ctx)
+            .await
+            .map_err(|e| e.message)?;
+        Ok((
+            ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4)),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::from(v6)),
+        ))
+    }
+
+    /// Simulates a controller restart of the in-memory state the
+    /// lifecycle and proxy areas keep: background work stopped, the
+    /// forwarded enrolled set and the classification (observations, pushed
+    /// tables) forgotten, persisted lifecycle facts read again from disk.
+    pub fn forget_process_state(&self) {
+        let ctx = self.ctx();
+        ctx.areas.lifecycle.stop();
+        *ctx.areas.lifecycle.enrolled.lock() = None;
+        ctx.areas.lifecycle.store(ctx).invalidate();
+        *ctx.areas.proxy_ca_cache.enroll.lock() = Default::default();
+    }
+
+    /// The last update of pf table `name` the guest received.
+    pub fn last_alias(&self, name: &str) -> Option<AliasUpdate> {
+        self.fakes
+            .guest
+            .aliases()
+            .into_iter()
+            .rev()
+            .find(|a| a.name == name)
+    }
+
     /// Decides every pending approval (`approve` or `deny`) through the
     /// API; returns how many were decided.
     pub async fn decide_pending(&self, approve: bool) -> usize {
@@ -1070,6 +1168,12 @@ mod tests {
         .expect("alias");
         c.import_leases(&Leases::default()).await.expect("import");
         assert_eq!(c.leases().await.expect("leases"), Leases::default());
+        let leases = Leases {
+            wan_client_id: Some("01aa".into()),
+            ..Leases::default()
+        };
+        g.set_leases(leases.clone());
+        assert_eq!(c.leases().await.expect("leases"), leases);
         assert_eq!(g.aliases().len(), 1);
         assert_eq!(g.imported().len(), 1);
         assert!(g.killed().is_empty() && g.admission().is_empty());

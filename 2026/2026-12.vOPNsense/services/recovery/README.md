@@ -104,7 +104,11 @@ notifications ─┘      ▲   (pure, no I/O)                         ├──
    enrolled set as `Event::EnrolledChanged` (recovery writes the outage view
    and restores the full set at exit). Both writers use the same update
    semantics (`persist: true`, `kill_removed_states: true`). When it turns
-   false, the proxy resumes and should push its current tables once.
+   false, the proxy resumes and should push its current tables once. The
+   runtime publishes each status *before* it dispatches the actions of the
+   same input, so an integrator whose guest port marks the tables owned
+   when recovery writes one (closing the window until its status watcher
+   runs) never sees an older status that does not own them afterwards.
 5. Drop every `Sender` to stop; `join` yields a `RuntimeSummary`.
 
 Without the runtime (tests, replay) call `RecoveryEngine::handle(event, stamp)`

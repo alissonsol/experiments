@@ -9,9 +9,11 @@
 //! * [`guestd_server_config`] requires a client certificate from the mgmt
 //!   CA; [`controller_client_config`] trusts only the mgmt CA and presents
 //!   the controller certificate;
-//! * the **probe-origin CA** issues the TLS origin certificate that
-//!   `vop-guestd` serves on `127.0.0.2:8444` when Squid insists on an
-//!   upstream connection for the probe (FG-04 fallback).
+//! * the **probe-origin CA** helpers ([`generate_probe_origin_ca`],
+//!   [`issue_probe_origin_server`]) are an unused legacy fallback: the
+//!   design-15.5 origin on `127.0.0.2:8444` was superseded by vop-guestd's
+//!   probe origin on each gateway address, port 443, whose CA and leaf the
+//!   guest generates itself (guestd `probe_origin.rs`, live 26.7).
 //!
 //! All three CAs are ECDSA P-256, distinct from each other and from the
 //! inspection CA (CERT-001).

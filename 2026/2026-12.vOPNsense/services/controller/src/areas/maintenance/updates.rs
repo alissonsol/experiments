@@ -18,8 +18,9 @@
 //!   packages (release guard re-run,
 //!   verified afterwards), guest firmware, guest bundle, release, snapshot
 //!   commit. A failure undoes the snapshot (revert) so the previous guest
-//!   state returns; host packages cannot be rolled back and are reported
-//!   (UPD-004).
+//!   state returns, unless the commit into the base image had already
+//!   started (intervention required, see [`guest_snapshot`]); host
+//!   packages cannot be rolled back and are reported (UPD-004).
 
 use super::backend::{AdvisoryCheck, ComponentReport};
 use super::{fn_step, step_err, step_fn};
@@ -30,7 +31,7 @@ use crate::error::{ApiFailure, ApiResult};
 use crate::ops::{OpSpec, Origin, StepError};
 use axum::extract::State;
 use axum::response::Response;
-use parking_lot::Mutex;
+use guest_snapshot::{SlotState, SnapshotSlot};
 use std::sync::Arc;
 use std::time::Duration;
 use vop_contracts::api::{ApplyUpdates, ApplyUpdatesQuery, UpdatesReport, UpdatesView};
@@ -45,7 +46,7 @@ use vop_domain::security::Component;
 use vop_domain::validation::{IssueSeverity, ValidationIssue};
 use vop_domain::versions::VersionInventoryEntry;
 use vop_maintenance::advisories::{ComponentEvidence, live_alerts};
-use vop_maintenance::snapshot::{self, SnapshotPlan};
+use vop_maintenance::snapshot;
 use vop_maintenance::updates::apt::{
     check_simulation_release, parse_apt_list_upgradable, parse_apt_simulation,
 };
@@ -133,9 +134,11 @@ pub async fn run_check(ctx: &AppContext) -> CheckSummary {
     match backend.firmware_status(ctx).await {
         Ok(st) => {
             // Series records cover every patch level of their series
-            // (`compat::opnsense_version_matches`).
+            // (`compat::opnsense_version_matches`); the running record
+            // follows the installed version the firmware reports.
+            let installed = super::sources::installed_pairs(&m.persisted(ctx).inventory);
             let (matrix, running) =
-                super::sources::resolve_for_firmware(&matrix, running.as_ref(), &st);
+                super::sources::resolve_for_firmware(&matrix, running.as_ref(), &installed, &st);
             let items = firmware_items(&st, &matrix, running.as_ref(), now);
             if items.is_empty() {
                 let obs = Observation {
@@ -579,8 +582,6 @@ pub async fn post_apply(
     Ok(crate::api::accepted(id))
 }
 
-type SnapshotSlot = Arc<Mutex<Option<SnapshotPlan>>>;
-
 /// The steps of an apply plan, in execution order.
 pub fn apply_steps(
     ctx: &AppState,
@@ -622,7 +623,7 @@ pub fn apply_steps(
             .with_undo(noop.clone()),
         ));
     }
-    let slot: SnapshotSlot = Arc::new(Mutex::new(None));
+    let slot = guest_snapshot::new_slot();
     if plan.guest_snapshot_first {
         steps.push(Box::new(snapshot_step(ctx, slot.clone(), snapshot_only)));
     }
@@ -676,14 +677,10 @@ pub fn apply_steps(
         steps.push(Box::new(fn_step("Commit the VM snapshot", move |cx| {
             let (c, s) = (c.clone(), s.clone());
             async move {
-                let Some(plan) = s.lock().clone() else {
-                    return Ok(());
-                };
                 let runner = c.areas.maintenance.backend().runner();
-                snapshot::execute(&*runner, &plan.commit)
-                    .await
-                    .map_err(|(_, e)| step_err(e))?;
-                cx.report(format!("snapshot {} committed", plan.name));
+                for note in guest_snapshot::commit(&c, &s, &*runner).await? {
+                    cx.report(note);
+                }
                 Ok(())
             }
         })));
@@ -754,26 +751,18 @@ fn snapshot_step(ctx: &AppState, slot: SnapshotSlot, snapshot_only: bool) -> cra
                 snapshot::plan_firmware_snapshot(&target, c.clock.now()).map_err(step_err)?;
             snapshot::execute(&*backend.runner(), &plan.create)
                 .await
-                .map_err(|(_, e)| step_err(e))?;
+                .map_err(|f| step_err(f.1))?;
             cx.report(format!("snapshot {} created", plan.name));
-            *s.lock() = Some(plan);
+            *s.lock() = SlotState::Taken(plan);
             Ok(())
         }
     })
     .with_undo(step_fn(move |cx| {
         let (c, s) = (cu.clone(), su.clone());
         async move {
-            let Some(plan) = s.lock().take() else {
-                return Ok(());
-            };
             let runner = c.areas.maintenance.backend().runner();
-            let report = snapshot::execute(&*runner, &plan.rollback)
-                .await
-                .map_err(|(_, e)| StepError::new(format!("snapshot revert failed: {e}")))?;
-            for p in &report.guest_config_restores {
-                // The reverted system disk holds the previous config.xml;
-                // the separate backup stays available to the operator.
-                cx.report(format!("guest config.xml backup kept at {}", p.display()));
+            for note in guest_snapshot::revert(&c, &s, &*runner).await? {
+                cx.report(note);
             }
             Ok(())
         }
@@ -854,6 +843,8 @@ async fn install_release(ctx: &AppContext, actor: &Actor) -> Result<(), StepErro
     .map(|_| ())
     .map_err(|e| StepError::new(e.message))
 }
+
+mod guest_snapshot;
 
 #[cfg(test)]
 mod tests;

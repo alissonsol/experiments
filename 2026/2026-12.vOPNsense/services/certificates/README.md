@@ -198,9 +198,13 @@ so a leaked admin CA key cannot impersonate other sites in the browser.
 - `mtls::controller_client_config(&mgmt_ca.cert_der, &client)`: connect
   with the mgmt IP as the server name.
 - `mtls::generate_probe_origin_ca` and `mtls::issue_probe_origin_server`
-  cover the `127.0.0.2:8444` probe origin
-  (`enroll-probe.vopnsense.internal`). The probe-origin CA is
-  name-constrained to that host and `127.0.0.2/32`.
+  are an unused legacy fallback (no caller outside `mtls.rs`): they issue
+  a CA name-constrained to `enroll-probe.vopnsense.internal` and
+  `127.0.0.2/32` for a loopback `127.0.0.2:8444` origin. That model is
+  superseded: as implemented (design 15.5), vop-guestd (`probe_origin.rs`)
+  serves the probe origin on every protected gateway address, port 443,
+  with a guest-generated probe-origin CA name-constrained to the probe
+  host. The `mtls.rs` module doc still describes the old origin.
 
 Generic builders are in `tls` (`server_config`, `server_config_mtls`,
 `client_config`) and `issue` (`self_signed_ca`, `self_signed_constrained_ca`

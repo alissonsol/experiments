@@ -73,11 +73,22 @@ disruptive items). Execute the plan in this order:
    operation as successfully applied only if `check.complete()` (DAT-004),
    otherwise report `check.not_applied`;
 4. guest part through the OPNsense API;
-5. on success `execute(&runner, &plan.commit)` (online `blockcommit` if the
-   domain runs, offline `qemu-img commit` + `virsh define` of the saved XML if
-   it is shut off; a transitional domain state is an error, retry later); on failure
-   `execute(&runner, &plan.rollback)` and perform the returned
-   `guest_config_restores`. Report partial results from `ExecReport`.
+5. on success `execute(&runner, &plan.commit)`: `blockcommit --active
+   --pivot` on the **running** domain. A domain that is not running is
+   refused before anything changes (`snapshot::domain_is_active` tells the
+   caller first): start it through the controller's lifecycle start path
+   and retry; this crate never starts, pauses or destroys the domain during
+   a commit, because recovery watches those libvirt events. A transitional
+   domain state is an error (retry later). `ExecReport::commit`
+   (`CommitState`) says how far the commit got: `NotStarted` (base image
+   untouched, reverting is safe), `Attempted` (`blockcommit` issued without
+   success: the base may be partly merged, never discard the overlay;
+   operator intervention) or `Committed` (pivot done; only the cleanup of
+   the overlay / saved XML failed). On failure before any commit
+   `execute(&runner, &plan.rollback)` (announce the stop to the lifecycle
+   first), then start the domain through the lifecycle for each
+   `domain_starts` entry and perform the returned `guest_config_restores`.
+   Report partial results from `ExecReport`.
 
 Classification helpers: `classify_ubuntu_package`, `classify_firmware`,
 `classify_kind` (disruptive flag, expected interruption, virtualization flag,
@@ -133,6 +144,25 @@ Operator assessments are applied with `advisories::apply_assessment`.
 UI state (qualified / update compatible / incompatible / ...).
 Comparison: `versions::compare(VersionScheme::{Pkg, Debian, Semver}, a, b)`
 (`26.7_2 < 26.7.1 < 26.7.1_1`).
+Matrix matching: `inventory_entry` and `matrix_compatible` compare a
+record's version with the observed one through
+`versions::matrix_version_matches(component, record, observed)` only. For
+`opnsense` that is `versions::opnsense_version_matches` (the rule of
+`vop_opnsense::compat::opnsense_version_matches`): a bare series record
+(`26.7`) covers every release version of the series (never a pre-release
+`26.7-rc1` or a development build `26.7.r1`, which need their own record),
+any other record matches the same patch level in either spelling (core
+package `26.7.11_1` or `opnsense-version -v` `26.7.11p1`). Other components
+compare as strings. The most specific record wins
+(`versions::most_specific_opnsense`): when a record keyed by the patch
+level matches, series records do not decide, so with `[26.7 qualified,
+26.7.12_1 incompatible]` `matrix_compatible` refuses `26.7.12_1`/`26.7.12p1`
+and still admits `26.7.11_1`. Pick the running record passed to
+`inventory_entry` with the same rule (the controller's
+`sources::running_record`).
+`versions::opnsense_package_version(v)` gives the package spelling
+(`26.7.11p1` → `26.7.11_1`); use it before comparing an OPNsense core
+version with `pkg`/VuXML ranges, which read `p1` as letters.
 
 ### 5. Backup, retention and restore (DAT-004, UPD-004, CERT-005)
 
@@ -183,8 +213,14 @@ kind only) and no bundle is offered.
   the spec's "at least every 24 hours" holds together with the design's
   ±30 min jitter.
 * Test samples live in `src/testdata/`, golden files in `src/golden/`.
-* Snapshot files: libvirt creates the overlay (usually owned by
-  `libvirt-qemu`). Removing it and the offline `qemu-img commit` require the
-  VM directory and images to be writable by the controller user (group
-  `libvirt-qemu`, setgid directory), which packaging must provision; a
-  failed removal is reported as a step error.
+* Snapshot files (host review finding host-7): libvirt creates the overlay
+  mode 0600; with the qemu driver's dynamic ownership it belongs to
+  `libvirt-qemu` while the domain runs and to root once it stops. The
+  controller user therefore never opens it: the commit always runs inside
+  QEMU through `virsh blockcommit` on the running domain (a shut-off domain
+  is started by the controller's lifecycle first, review finding
+  snapshot-1). This keeps the design's "no snapshot `PrivOp`" decision
+  (design 0.3). Removing the overlay and the saved XML only needs the VM
+  directory to be writable by the controller user (group `libvirt-qemu`,
+  setgid directory), which packaging must provision; a failed removal is
+  reported as a step error.

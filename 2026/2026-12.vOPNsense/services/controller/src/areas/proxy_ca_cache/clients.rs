@@ -65,6 +65,7 @@ use vop_proxy::enrollment::{
 };
 use vop_proxy::probe::{ArmedProbe, find_completed, probe_table};
 use vop_proxy::sys::random::SystemRandom;
+use vop_recovery::EnrolledSet;
 
 /// Completed probe records kept for verification.
 pub const COMPLETED_KEPT: usize = 1024;
@@ -101,6 +102,12 @@ pub struct EnrollState {
     pub trust_queue: Vec<TrustFailureObservation>,
     /// Link-layer classification push state (design 15.3).
     pub link_layer: super::link_layer::LinkLayerSync,
+    /// The classifier holds guest observations of this process (leases
+    /// read or NDP entries ingested): only then is the enrolled set
+    /// forwarded to recovery. A classification without observations is
+    /// empty and would replace the set recovery got from the previous
+    /// controller run (the guest's persisted tables) with nothing.
+    pub grounded: bool,
 }
 
 impl EnrollState {
@@ -644,11 +651,44 @@ pub async fn enable(
 }
 
 /// True while recovery owns `vop_enrolled4/6` (fail-open clears them,
-/// fail-closed relies on them): an active failure policy or a recovery
-/// in progress.
+/// fail-closed relies on them): recovery's own ownership flag (set
+/// synchronously by its guest port before it writes a table, see
+/// [`crate::areas::lifecycle::Lifecycle::claim_enrolled_tables`]), an
+/// active failure policy or a recovery in progress.
 pub fn recovery_owns_tables(ctx: &AppState) -> bool {
+    if ctx.areas.lifecycle.owns_enrolled_tables() {
+        return true;
+    }
     let i = ctx.state.inputs();
     i.failure.is_some() || i.recovering.is_some()
+}
+
+/// The recovery view of the enrolled tables `enrolled4` / `enrolled6`
+/// (what the proxy area would push: recovery restores exactly these
+/// when an inspection outage ends).
+pub fn enrolled_set(
+    enrolled4: &vop_contracts::guest::AliasUpdate,
+    enrolled6: &vop_contracts::guest::AliasUpdate,
+) -> EnrolledSet {
+    let v4 = enrolled4
+        .entries
+        .iter()
+        .chain(&enrolled6.entries)
+        .filter_map(|n| match n {
+            IpNet::V4(n) => Some(*n),
+            IpNet::V6(_) => None,
+        })
+        .collect();
+    let v6 = enrolled4
+        .entries
+        .iter()
+        .chain(&enrolled6.entries)
+        .filter_map(|n| match n {
+            IpNet::V6(n) => Some(*n),
+            IpNet::V4(_) => None,
+        })
+        .collect();
+    EnrolledSet { v4, v6 }
 }
 
 /// Recomputes the classification and pushes `vop_enrolled4/6` when they
@@ -659,8 +699,16 @@ pub fn recovery_owns_tables(ctx: &AppState) -> bool {
 /// (next refresh), at most [`super::link_layer::WITHDRAWAL_HOLD_LIMIT`]
 /// times in a row, so a client being withdrawn keeps its addresses in the
 /// tables while its MAC may still be tagged. Returns a status line.
+///
+/// The whole refresh (both link-layer pushes and the address tables) runs
+/// under [`crate::areas::lifecycle::Lifecycle::enrolled_tables_writer`],
+/// which recovery's guest port holds while it claims and writes a
+/// recovery table: a full link-layer policy computed before recovery
+/// claimed the tables never reaches the guest after recovery's fail-open
+/// withdrawal (FAIL-004).
 pub async fn refresh_tables(ctx: &AppState) -> Result<String, ApiError> {
     use super::link_layer::{Phase, hold_tables, sync};
+    let writer = ctx.areas.lifecycle.enrolled_tables_writer().await;
     let mut before = sync(ctx, Phase::BeforeTables).await?;
     if before.withdrawal_pending() {
         before = sync(ctx, Phase::BeforeTables).await?;
@@ -672,8 +720,9 @@ pub async fn refresh_tables(ctx: &AppState) -> Result<String, ApiError> {
             before.line
         ));
     }
-    let tables = refresh_address_tables(ctx).await?;
+    let tables = refresh_address_tables(ctx, &writer).await?;
     let after = sync(ctx, Phase::AfterTables).await?;
+    drop(writer);
     let ll = if after.line.ends_with("unchanged") {
         before.line
     } else {
@@ -682,8 +731,21 @@ pub async fn refresh_tables(ctx: &AppState) -> Result<String, ApiError> {
     Ok(format!("{tables}; {ll}"))
 }
 
-/// Recomputes and pushes `vop_enrolled4/6` (see [`refresh_tables`]).
-async fn refresh_address_tables(ctx: &AppState) -> Result<String, ApiError> {
+/// The current classification as table updates.
+struct Classified {
+    enrolled4: vop_contracts::guest::AliasUpdate,
+    enrolled6: vop_contracts::guest::AliasUpdate,
+    /// Interception is stopped under fail-open: the tables are empty.
+    direct_routed: bool,
+    /// The set is known: the classifier holds guest observations
+    /// ([`EnrollState::grounded`]), or no client is eligible for the
+    /// tables at all.
+    known: bool,
+}
+
+/// Classifies the bound clients against the observations (raising the
+/// classification alarms and updating the binding flags).
+fn classify_tables(ctx: &AppState) -> Result<Classified, ApiError> {
     let cfg = applied_or_default(ctx).map_err(|f| f.0)?;
     let records = store::list(&ctx.db)?;
     let pairs: Vec<(Client, ClientBinding)> = records
@@ -693,14 +755,15 @@ async fn refresh_address_tables(ctx: &AppState) -> Result<String, ApiError> {
     let managed = managed_networks(&cfg);
     let now = ctx.clock.now();
     let area = &ctx.areas.proxy_ca_cache;
-    let classification = {
+    let (classification, grounded) = {
         let mut st = area.enroll.lock();
         let c = st
             .classifier
             .classify(&pairs, &managed, &cfg.enrollment, now);
         st.membership = c.membership.clone();
-        c
+        (c, st.grounded)
     };
+    let known = grounded || !pairs.iter().any(|(c, _)| c.is_table_eligible());
     for a in &classification.alarms {
         let alarm = a.to_alarm(now);
         let msg = match &alarm.remediation {
@@ -711,19 +774,109 @@ async fn refresh_address_tables(ctx: &AppState) -> Result<String, ApiError> {
             .raise_alarm(&alarm.code, alarm.severity, alarm.component, &msg);
     }
     update_binding_flags(ctx, &pairs, &classification.membership, now)?;
-    let mut enrolled4 = classification.enrolled4.clone();
-    let mut enrolled6 = classification.enrolled6.clone();
+    let mut enrolled4 = classification.enrolled4;
+    let mut enrolled6 = classification.enrolled6;
     let direct_routed = area.ca.interception_stopped() == Some(FailurePolicy::FailOpen);
     if direct_routed {
         enrolled4.entries.clear();
         enrolled6.entries.clear();
     }
+    Ok(Classified {
+        enrolled4,
+        enrolled6,
+        direct_routed,
+        known,
+    })
+}
+
+/// Bound of the one-shot lease read of [`enrolled_now`].
+pub const LEASES_AT_START: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The enrolled set of the current classification, for a recovery runtime
+/// that starts before the proxy area forwarded a set (and none was
+/// persisted by a previous controller run): reads the guest's leases once
+/// (bounded by [`LEASES_AT_START`]) and classifies. `None` while the set
+/// is not known (clients eligible for the tables, but no guest
+/// observations: guest not reachable).
+pub async fn enrolled_now(ctx: &AppState) -> Option<EnrolledSet> {
+    if tokio::time::timeout(LEASES_AT_START, ingest_guest_leases(ctx))
+        .await
+        .is_err()
+    {
+        tracing::debug!("guest leases not read in time at recovery start");
+    }
+    match classify_tables(ctx) {
+        Ok(c) if c.known => Some(enrolled_set(&c.enrolled4, &c.enrolled6)),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "enrolled set not classified at recovery start");
+            None
+        }
+    }
+}
+
+/// Reads the guest's leases into the classifier (grounds it, see
+/// [`EnrollState::grounded`]); an unreachable guest is logged only.
+async fn ingest_guest_leases(ctx: &AppState) {
+    let Ok(guest) = ctx.ports.guest.client() else {
+        return;
+    };
+    match guest.leases().await {
+        Ok(leases) => {
+            let bindings: Vec<ClientBinding> = match store::list(&ctx.db) {
+                Ok(v) => v.into_iter().filter_map(|(_, b)| b).collect(),
+                Err(e) => {
+                    tracing::debug!(error = %e, "bindings not read for the leases");
+                    return;
+                }
+            };
+            let mut st = ctx.areas.proxy_ca_cache.enroll.lock();
+            st.classifier.ingest_leases(&leases, &bindings);
+            st.grounded = true;
+        }
+        Err(e) => tracing::debug!(error = %e, "guest leases unavailable"),
+    }
+}
+
+/// Recomputes and pushes `vop_enrolled4/6` (see [`refresh_tables`]; the
+/// caller holds the tables writer guard).
+async fn refresh_address_tables(
+    ctx: &AppState,
+    _writer: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<String, ApiError> {
+    let area = &ctx.areas.proxy_ca_cache;
+    let Classified {
+        enrolled4,
+        enrolled6,
+        direct_routed,
+        known,
+    } = classify_tables(ctx)?;
     let desired = (enrolled4.entries.clone(), enrolled6.entries.clone());
+    // Recovery always gets the current set (while it owns the tables
+    // included) once it is known: an inspection outage blocks
+    // (fail-closed) or routes (fail-open) exactly these clients and
+    // restores them on exit (FAIL-003/004/005).
+    if known {
+        let set = enrolled_set(&enrolled4, &enrolled6);
+        ctx.areas.lifecycle.enrolled_changed(ctx, set).await;
+    }
+    // Ownership check and push under the writer guard recovery's guest
+    // port also holds, so its table writes cannot be overwritten.
     if recovery_owns_tables(ctx) {
         let mut st = area.enroll.lock();
         st.tables_dirty = true;
         st.held_back = true;
         return Ok("held back: recovery owns the enrolled tables".into());
+    }
+    if !known {
+        // Same for the guest: its persisted tables hold the previous run's
+        // membership, which an empty classification would wipe (every
+        // enrolled client routed directly until the next lease read).
+        area.enroll.lock().tables_dirty = true;
+        return Ok(
+            "deferred: no guest lease or NDP observation in this run yet (the guest keeps its tables)"
+                .into(),
+        );
     }
     {
         let st = area.enroll.lock();
@@ -935,21 +1088,7 @@ pub async fn periodic(ctx: &AppState) -> Result<(), ApiError> {
             publish(ctx, ChangeKind::Updated, &t.client);
         }
     }
-    if let Ok(guest) = ctx.ports.guest.client() {
-        match guest.leases().await {
-            Ok(leases) => {
-                let bindings: Vec<ClientBinding> = store::list(&ctx.db)?
-                    .into_iter()
-                    .filter_map(|(_, b)| b)
-                    .collect();
-                area.enroll
-                    .lock()
-                    .classifier
-                    .ingest_leases(&leases, &bindings);
-            }
-            Err(e) => tracing::debug!(error = %e, "guest leases unavailable"),
-        }
-    }
+    ingest_guest_leases(ctx).await;
     refresh_tables(ctx).await?;
     let queued = std::mem::take(&mut area.enroll.lock().trust_queue);
     for obs in queued {
@@ -1093,5 +1232,153 @@ mod tests {
             vec!["fd00::7e3a:1:2:3/128".parse::<IpNet>().expect("net")]
         );
         assert!(guest.aliases().last().is_some_and(|a| a.entries.len() == 2));
+        // Every recomputation reaches recovery (not running here: kept
+        // for the next runtime).
+        let fwd = ctx.areas.lifecycle.last_enrolled().expect("forwarded");
+        assert!(fwd.v4.is_empty());
+        assert_eq!(fwd.v6.len(), 2);
+        // Recovery's guest port claimed the tables (its status not seen
+        // yet): the push is held back, the set still forwarded.
+        ctx.areas.lifecycle.claim_enrolled_tables();
+        assert!(recovery_owns_tables(ctx));
+        ctx.areas.proxy_ca_cache.ingest_ndp(&[ndp("fd00::99")]);
+        let pushes = guest.aliases().len();
+        let m = refresh_tables(ctx).await.expect("held back");
+        assert!(m.contains("held back"), "{m}");
+        assert_eq!(guest.aliases().len(), pushes);
+        let fwd = ctx.areas.lifecycle.last_enrolled().expect("forwarded");
+        assert_eq!(fwd.v6.len(), 3);
+        assert!(ctx.areas.proxy_ca_cache.enroll.lock().held_back);
+    }
+
+    #[tokio::test]
+    async fn the_enrolled_set_is_forwarded_once_known_and_refreshes_wait_for_recovery_writes() {
+        use vop_domain::enrollment::{ClientKind, ProbeResult};
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = crate::app::AppContext::fake(dir.path()).expect("fake");
+        let ctx = &app.ctx;
+        // No client eligible for the tables: the (empty) set is known
+        // without any observation.
+        assert_eq!(enrolled_now(ctx).await, Some(EnrolledSet::default()));
+        let now = ctx.clock.now();
+        let c = Client {
+            id: ClientId::new(),
+            display_name: "laptop".into(),
+            kind: ClientKind::Device,
+            status: ClientStatus::Active,
+            reason: None,
+            policy_id: None,
+            ca_generation: Some(1),
+            ca_fp_sha256: None,
+            last_probe_at: Some(now),
+            last_probe_result: Some(ProbeResult::Verified),
+            trust_failed: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let mac: vop_domain::network::MacAddr = "02:00:00:00:00:01".parse().expect("mac");
+        let ip: std::net::Ipv4Addr = "192.168.1.10".parse().expect("ip");
+        let b = ClientBinding {
+            client_id: c.id,
+            mac,
+            dhcp4_reservation: Some(ip),
+            duid: None,
+            ipv6_static: None,
+            vlan_id: None,
+            network_id: "LAN".into(),
+            verified_at: Some(now),
+            conflict: false,
+        };
+        store::insert(&ctx.db, &c, &b).expect("insert");
+        // An eligible client but no guest observation (guest not
+        // connected, as at a controller start into a booting VM): the
+        // empty classification is not forwarded (it would replace the
+        // persisted set recovery holds) and not offered at start either.
+        assert_eq!(enrolled_now(ctx).await, None);
+        let m = refresh_tables(ctx).await.expect("refresh");
+        assert!(m.contains("deferred"), "{m}");
+        assert!(
+            ctx.areas.lifecycle.last_enrolled().is_none(),
+            "not forwarded"
+        );
+
+        // The guest answers with the client's lease: grounded, known.
+        let guest = crate::areas::lifecycle::fakes::FakeGuest::start()
+            .await
+            .expect("guest");
+        ctx.ports.guest.set(
+            reqwest::Url::parse(&guest.url()).expect("url"),
+            reqwest::Client::builder().no_proxy().build().expect("http"),
+        );
+        guest.set_leases(vop_contracts::guest::Leases {
+            collected_at: now,
+            dhcp4: vec![vop_contracts::guest::Lease4 {
+                network: "LAN".into(),
+                mac,
+                ip,
+                hostname: None,
+                client_id: None,
+                expires_at: UtcTimestamp(now.0 + 3_600_000),
+            }],
+            ..vop_contracts::guest::Leases::default()
+        });
+        let v4: IpNet = "192.168.1.10/32".parse().expect("net");
+        let set = enrolled_now(ctx).await.expect("known");
+        assert_eq!(set.all(), vec![v4]);
+        assert!(ctx.areas.proxy_ca_cache.enroll.lock().grounded);
+
+        // A refresh waits for a recovery table write in progress (writer
+        // guard held, tables claimed meanwhile): it then sees the claim,
+        // forwards the set and neither pushes the tables nor a full
+        // link-layer policy.
+        let ll = guest.link_layer().len();
+        let aliases = guest.aliases().len();
+        let writer = ctx.areas.lifecycle.enrolled_tables_writer().await;
+        let task = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move { refresh_tables(&ctx).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "the refresh waits for the guard");
+        ctx.areas.lifecycle.claim_enrolled_tables();
+        drop(writer);
+        let m = task.await.expect("join").expect("refresh");
+        assert!(m.contains("held back"), "{m}");
+        assert_eq!(guest.aliases().len(), aliases);
+        assert_eq!(guest.link_layer().len(), ll, "{:?}", guest.link_layer());
+        assert_eq!(
+            ctx.areas.lifecycle.last_enrolled().map(|s| s.all()),
+            Some(vec![v4])
+        );
+        assert_eq!(
+            ctx.areas
+                .lifecycle
+                .store(ctx)
+                .load()
+                .expect("load")
+                .enrolled,
+            Some(set),
+            "persisted for the next controller start"
+        );
+    }
+
+    #[test]
+    fn enrolled_set_splits_the_families() {
+        let t = |name: &str, e: &[&str]| vop_contracts::guest::AliasUpdate {
+            name: name.into(),
+            entries: e.iter().map(|x| x.parse().expect("net")).collect(),
+            persist: false,
+            kill_removed_states: true,
+        };
+        let s = enrolled_set(
+            &t("vop_enrolled4", &["192.168.1.10/32", "fd00::2/128"]),
+            &t("vop_enrolled6", &["fd00::1/128", "192.168.1.11/32"]),
+        );
+        assert_eq!(s.v4.len(), 2);
+        assert_eq!(s.v6.len(), 2);
+        assert_eq!(s.v4[0].to_string(), "192.168.1.10/32");
+        assert_eq!(s.v6[1].to_string(), "fd00::1/128");
+        let empty = enrolled_set(&t("vop_enrolled4", &[]), &t("vop_enrolled6", &[]));
+        assert_eq!(empty, EnrolledSet::default());
     }
 }

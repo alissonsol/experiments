@@ -119,6 +119,36 @@ test_skip_flags_record_skipped_never_pass() {
   assert_eq "$(final_status)" "0" "skips are not failures"
 }
 
+test_cargo_test_reports_netns_skips() {
+  load_build
+  local bin="$TEST_TMP/bin"
+  mkdir -p "$bin"
+  # A passing cargo test whose NET-004 namespace tests skipped: one marker
+  # on its own line, one after the harness's "test ... " prefix, and a
+  # repeated marker for the same test (counted once).
+  cat > "$bin/cargo" <<'FAKE'
+#!/usr/bin/env bash
+printf 'running 2 tests\n'
+printf 'SKIPPED (NET-004 namespace test) prober_on_veth: user namespaces unavailable\n' >&2
+printf 'test controller_gate_on_veth ... SKIPPED (NET-004 namespace test) controller_gate_on_veth: EPERM\n'
+printf 'SKIPPED (NET-004 namespace test) prober_on_veth: user namespaces unavailable\n' >&2
+printf 'test result: ok. 2 passed; 0 failed\n'
+FAKE
+  chmod 0755 "$bin/cargo"
+  PATH="$bin:$PATH"
+  step_cargo_test >/dev/null 2>&1
+  assert_eq "${STEP_RESULTS[-1]}" "PASS (NET-004 netns tests skipped: 2)" "skips counted"
+  # No marker: a plain PASS.
+  printf '#!/usr/bin/env bash\nprintf "test result: ok. 2 passed\\n"\n' > "$bin/cargo"
+  step_cargo_test >/dev/null 2>&1
+  assert_eq "${STEP_RESULTS[-1]}" "PASS" "no skips"
+  # A failing run is a FAIL whatever it printed.
+  printf '#!/usr/bin/env bash\necho "SKIPPED (NET-004 namespace test) x: y"\nexit 101\n' > "$bin/cargo"
+  step_cargo_test >/dev/null 2>&1
+  assert_eq "${STEP_RESULTS[-1]}" "FAIL" "failed run"
+  assert_eq "$(final_status)" "71" "test failure"
+}
+
 test_ui_without_package_json_is_skipped() {
   load_build
   step_ui 2>/dev/null

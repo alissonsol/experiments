@@ -243,7 +243,8 @@ pub const RELEASES: &[ReleaseCapabilities] = &[
 ];
 
 /// The release series of a version (`26.7` of `26.7`, `26.7.11_1`,
-/// `26.7_2`): the first two dot components, a `_N`/`-x` suffix removed.
+/// `26.7.11p1`, `26.7_2`): the first two dot components, a `_N`/`-x`
+/// suffix removed.
 pub fn series(version: &str) -> Option<String> {
     let mut it = version.trim().split('.');
     let major = it.next().filter(|m| !m.is_empty())?;
@@ -255,22 +256,141 @@ pub fn series(version: &str) -> Option<String> {
     Some(format!("{major}.{minor}"))
 }
 
+/// A parsed OPNsense core version:
+/// `<major>.<minor>[.<patch>][_<N>|p<N>][-<pre>]`.
+///
+/// The core version exists in two spellings: the core *package* version
+/// (`26.7.11_1`, what `pkg` and the firmware API list) and the
+/// `opnsense-version -v` form the guest reports (`26.7.11p1`). Both parse
+/// to the same value (patch 11, revision 1), so they are the same patch
+/// level. A revision of 0 equals no revision (`26.7.11_0` is `26.7.11`).
+/// The pre-release tag (`-RC1`) is compared case-insensitively.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OpnsenseVersion {
+    /// Year (`26`).
+    pub major: u32,
+    /// Month (`7`).
+    pub minor: u32,
+    /// Patch release (`11`); `None` for the series release itself.
+    pub patch: Option<u32>,
+    /// Package revision / OPNsense hotfix level (`_1` or `p1`); 0 if none.
+    pub revision: u32,
+    /// Pre-release tag in lower case (`rc1` of `26.1-RC1`).
+    pub pre: Option<String>,
+}
+
+fn decimal(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+impl OpnsenseVersion {
+    /// Parses either spelling; `None` for text outside the grammar (such
+    /// as the development form `26.1.r1`).
+    pub fn parse(version: &str) -> Option<Self> {
+        let v = version.trim().to_ascii_lowercase();
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+                (c, Some(p.to_owned()))
+            }
+            Some(_) => return None,
+            None => (v.as_str(), None),
+        };
+        let (numbers, revision) = match core.split_once('_') {
+            Some((n, r)) => (n, decimal(r)?),
+            None => match core.split_once('p') {
+                Some((n, r)) => (n, decimal(r)?),
+                None => (core, 0),
+            },
+        };
+        let mut it = numbers.split('.');
+        let major = decimal(it.next()?)?;
+        let minor = decimal(it.next()?)?;
+        let patch = match it.next() {
+            Some(p) => Some(decimal(p)?),
+            None => None,
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            revision,
+            pre,
+        })
+    }
+
+    /// True for a bare series (`26.7`): no patch, revision or pre-release.
+    pub fn is_series(&self) -> bool {
+        self.patch.is_none() && self.revision == 0 && self.pre.is_none()
+    }
+
+    /// The package spelling (`26.7.11_1` for `26.7.11p1`), the form
+    /// `pkg` and VuXML version ranges compare.
+    pub fn package_version(&self) -> String {
+        let mut s = format!("{}.{}", self.major, self.minor);
+        if let Some(p) = self.patch {
+            s.push_str(&format!(".{p}"));
+        }
+        if self.revision > 0 {
+            s.push_str(&format!("_{}", self.revision));
+        }
+        if let Some(pre) = &self.pre {
+            s.push('-');
+            s.push_str(pre);
+        }
+        s
+    }
+}
+
+/// The package spelling of an OPNsense core version (`26.7.11p1` gives
+/// `26.7.11_1`; see [`OpnsenseVersion`]); text outside the grammar is
+/// returned trimmed and unchanged. `pkg audit` and VuXML ranges compare
+/// this form: `p1` is not a revision for `pkg`, so `26.7.11p1` would sort
+/// after `26.7.11_2`.
+pub fn package_version(version: &str) -> String {
+    OpnsenseVersion::parse(version)
+        .map_or_else(|| version.trim().to_owned(), |v| v.package_version())
+}
+
 /// True when a qualification record's OPNsense version (`record`) covers
 /// the version a guest reports (`reported`, the full core version as
 /// `opnsense-version -v` prints it, such as `26.7.11p1` on the live 26.7
-/// guest): the same string, or a record keyed by a bare series (`26.7`)
-/// and a reported version of that series.
+/// guest, or the core package version `26.7.11_1` the firmware API
+/// reports):
 ///
-/// Versions are compared as strings: a patch-level record must use the
-/// reported form, so `26.7.11_1` (the core *package* version) does not
-/// cover a guest reporting `26.7.11p1`. Series records cover both forms.
+/// * a record keyed by a bare series (`26.7`) covers every release version
+///   of that series (`26.7`, `26.7_1`, `26.7.11_1`, `26.7.11p1`), never a
+///   pre-release (`26.7-rc1`) or a development build (`26.7.r1`): those
+///   were not qualified with the series and need their own record;
+/// * any other record matches only the same patch level, whichever
+///   spelling either side uses ([`OpnsenseVersion`]: `26.7.11_1` and
+///   `26.7.11p1` match; `26.7.11`, `26.7.11_2` and `26.7.12` do not);
+/// * text outside the version grammar matches only the identical string;
+///   an empty side never matches.
+///
+/// vop-maintenance's `versions::opnsense_version_matches` (used by its
+/// `inventory_entry` and `matrix_compatible`) implements the same rule; a
+/// controller test keeps the two in agreement.
 pub fn opnsense_version_matches(record: &str, reported: &str) -> bool {
     let (record, reported) = (record.trim(), reported.trim());
-    if record == reported {
-        return true;
+    if record.is_empty() || reported.is_empty() {
+        return false;
     }
-    let bare_series = record.split('.').count() == 2 && !record.contains(['_', '-']);
-    bare_series && series(reported).is_some_and(|s| s == record)
+    match (
+        OpnsenseVersion::parse(record),
+        OpnsenseVersion::parse(reported),
+    ) {
+        (Some(r), Some(v)) if r.is_series() => {
+            (r.major, r.minor) == (v.major, v.minor) && v.pre.is_none()
+        }
+        (Some(r), Some(v)) => r == v,
+        _ => record == reported,
+    }
 }
 
 /// Looks up a series (`26.7`, or a full version such as `26.7.1`).
@@ -685,7 +805,10 @@ mod tests {
         assert_eq!(series("26.7.11p1").as_deref(), Some("26.7"));
         assert_eq!(lookup("26.7.11p1").map(|r| r.series), Some("26.7"));
         assert!(opnsense_version_matches("26.7", "26.7.11p1"));
-        assert!(!opnsense_version_matches("26.7.11_1", "26.7.11p1"));
+        // The package form and the `opnsense-version -v` form name the same
+        // patch level.
+        assert!(opnsense_version_matches("26.7.11_1", "26.7.11p1"));
+        assert!(opnsense_version_matches("26.7.11p1", "26.7.11_1"));
         assert!(opnsense_version_matches("26.7.11_1", "26.7.11_1"));
         // A patch-level record matches only that patch level.
         assert!(!opnsense_version_matches("26.7.11_1", "26.7.12"));
@@ -693,6 +816,150 @@ mod tests {
         assert!(!opnsense_version_matches("26.7", "26.1.3"));
         assert!(!opnsense_version_matches("26.7_1", "26.7.2"));
         assert!(!opnsense_version_matches("26.7", ""));
+        assert!(!opnsense_version_matches("", ""));
+    }
+
+    /// Every combination of record and reported spelling: series, bare
+    /// patch, package revision `_N` and `opnsense-version` revision `pN`.
+    #[test]
+    fn version_matching_every_combination() {
+        // (record, reported, expected)
+        let same_level = [
+            ("26.7.11_1", "26.7.11_1"),
+            ("26.7.11_1", "26.7.11p1"),
+            ("26.7.11p1", "26.7.11_1"),
+            ("26.7.11p1", "26.7.11p1"),
+            ("26.7.11P1", " 26.7.11_1 "),
+            ("26.7.11", "26.7.11"),
+            ("26.7.11", "26.7.11_0"),
+            ("26.7.11p0", "26.7.11"),
+            ("26.7_2", "26.7p2"),
+            ("26.7p2", "26.7_2"),
+            ("26.1-RC1", "26.1-rc1"),
+        ];
+        for (record, reported) in same_level {
+            assert!(
+                opnsense_version_matches(record, reported),
+                "{record} vs {reported}"
+            );
+        }
+        let different_level = [
+            // another revision of the same patch
+            ("26.7.11_1", "26.7.11p2"),
+            ("26.7.11p1", "26.7.11_2"),
+            ("26.7.11p2", "26.7.11p1"),
+            ("26.7.11_1", "26.7.11"),
+            ("26.7.11", "26.7.11p1"),
+            ("26.7.11", "26.7.11_1"),
+            // another patch
+            ("26.7.11_1", "26.7.12_1"),
+            ("26.7.11p1", "26.7.12p1"),
+            ("26.7.11p1", "26.7.1p1"),
+            // another series, same patch and revision
+            ("26.7.11_1", "26.1.11_1"),
+            ("26.7.11p1", "26.1.11p1"),
+            ("26.7.11p1", "27.7.11p1"),
+            // the series release against a patch level of it
+            ("26.7_1", "26.7.1"),
+            ("26.7p1", "26.7.1p1"),
+            ("26.7.0", "26.7"),
+            // a pre-release is not the release
+            ("26.1-rc1", "26.1"),
+            ("26.1.2", "26.1.2-rc1"),
+        ];
+        for (record, reported) in different_level {
+            assert!(
+                !opnsense_version_matches(record, reported),
+                "{record} vs {reported}"
+            );
+        }
+        // A bare series covers every spelling of its patch levels, and
+        // never another series.
+        for reported in [
+            "26.7",
+            "26.7_1",
+            "26.7p1",
+            "26.7.11",
+            "26.7.11_1",
+            "26.7.11p1",
+        ] {
+            assert!(opnsense_version_matches("26.7", reported), "{reported}");
+            assert!(opnsense_version_matches(" 26.7 ", reported), "{reported}");
+            assert!(!opnsense_version_matches("26.1", reported), "{reported}");
+            assert!(!opnsense_version_matches("27.7", reported), "{reported}");
+        }
+        // Never a pre-release or a development build of the series: those
+        // were not qualified with it and need their own record.
+        for reported in [
+            "26.10.1p1",
+            "2.7.11_1",
+            "26.1.r1",
+            "x",
+            "26.7-rc1",
+            "26.7-RC1",
+            "26.7.11-rc1",
+            "26.7.r1",
+        ] {
+            assert!(!opnsense_version_matches("26.7", reported), "{reported}");
+        }
+        assert!(opnsense_version_matches("26.7-rc1", "26.7-RC1"));
+        assert!(opnsense_version_matches("26.7.r1", "26.7.r1"));
+        // Text outside the grammar matches only itself.
+        assert!(opnsense_version_matches("26.1.r1", "26.1.r1"));
+        assert!(!opnsense_version_matches("26.1.r1", "26.1.r2"));
+        assert!(!opnsense_version_matches("26.7.11_x", "26.7.11_1"));
+        assert!(!opnsense_version_matches("26.7.11p1", "26.7.11_x"));
+    }
+
+    #[test]
+    fn version_parsing_and_package_form() {
+        let v = OpnsenseVersion::parse("26.7.11p1").expect("parse");
+        assert_eq!(
+            v,
+            OpnsenseVersion {
+                major: 26,
+                minor: 7,
+                patch: Some(11),
+                revision: 1,
+                pre: None
+            }
+        );
+        assert!(!v.is_series());
+        assert_eq!(OpnsenseVersion::parse("26.7.11_1"), Some(v));
+        assert!(OpnsenseVersion::parse("26.7").expect("series").is_series());
+        assert!(!OpnsenseVersion::parse("26.7_1").expect("rev").is_series());
+        assert!(!OpnsenseVersion::parse("26.7-rc1").expect("pre").is_series());
+        for bad in [
+            "",
+            "26",
+            "26.",
+            ".7",
+            "26.7.",
+            "26.7.1.2",
+            "26.x",
+            "26.7.r1",
+            "26.7_",
+            "26.7p",
+            "26.7_1p1",
+            "26.7-",
+            "26.7-r.1",
+            "a.7",
+            "26.7.11_1,1",
+        ] {
+            assert_eq!(OpnsenseVersion::parse(bad), None, "{bad}");
+        }
+        for (input, form) in [
+            ("26.7.11p1", "26.7.11_1"),
+            ("26.7.11_1", "26.7.11_1"),
+            (" 26.7.11 ", "26.7.11"),
+            ("26.7.11_0", "26.7.11"),
+            ("26.7p2", "26.7_2"),
+            ("26.7", "26.7"),
+            ("26.1-RC1", "26.1-rc1"),
+            (" 26.1.r1 ", "26.1.r1"),
+        ] {
+            assert_eq!(package_version(input), form, "{input}");
+        }
     }
 
     #[test]

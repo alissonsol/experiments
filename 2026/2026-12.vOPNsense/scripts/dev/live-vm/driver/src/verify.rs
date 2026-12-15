@@ -13,7 +13,9 @@
 //!   `name :: expect :: command`: `expect` must occur in the output and
 //!   the command must exit 0 (`-` marks an informational check). `{proxy}`
 //!   and `{origin}` are replaced by the explicit proxy and origin URLs;
-//! * guestd health: every service the configuration needs is running.
+//! * guestd health: every service the configuration needs is running;
+//!   the `c_icap` detail (guestd's AV self-check through the c-icap
+//!   overlay, design 17.1) is recorded as an informational check.
 //!
 //! Evidence: `evidence/activation-checks.json`; exits non-zero when a
 //! required check failed.
@@ -24,12 +26,44 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use vop_contracts::guest::{AliasUpdate, GuestServiceName};
+use vop_contracts::guest::{AliasUpdate, GuestHealth, GuestServiceName};
 
 /// Port of the QA origin on the host management address.
 pub const ORIGIN_PORT: u16 = 47481;
 /// Body of the clean test file.
 pub const CLEAN_BODY: &str = "vOPNsense QA clean test file\n";
+
+/// Part of guestd's `c_icap` health detail once its AV self-check passed
+/// (`cicap_overlay::judge_selfcheck`: "c-icap blocked the EICAR test file
+/// with the vOPNsense block page ..."). The leading "with" matters: the
+/// failure wording ("..., but not with the vOPNsense block page") must not
+/// match, so the match also requires `running`.
+pub const CICAP_SELFCHECK_DETAIL: &str =
+    "blocked the EICAR test file with the vOPNsense block page";
+
+/// Informational check of guestd's `c_icap` health detail: whether guestd
+/// reports c-icap as verified by its self-check with the vOPNsense block
+/// page (the composed overlay in effect).
+pub fn cicap_health_detail(h: &GuestHealth) -> serde_json::Value {
+    match h
+        .services
+        .iter()
+        .find(|s| s.name == GuestServiceName::CIcap)
+    {
+        Some(s) => serde_json::json!({
+            "reported": true,
+            "running": s.running,
+            "detail": s.detail,
+            "expect": CICAP_SELFCHECK_DETAIL,
+            "block_page_self_check": s.running && s.detail.contains(CICAP_SELFCHECK_DETAIL),
+        }),
+        None => serde_json::json!({
+            "reported": false,
+            "expect": CICAP_SELFCHECK_DETAIL,
+            "block_page_self_check": false,
+        }),
+    }
+}
 
 /// One console check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +253,9 @@ pub async fn verify(a: &Args) -> Result<()> {
 
     let health = client.health().await;
     if let Ok(h) = &health {
+        let cicap = cicap_health_detail(h);
+        println!("[driver] guestd health c_icap detail (informational): {cicap}");
+        results.insert("guestd health c_icap detail (informational)".into(), cicap);
         let needed = [
             GuestServiceName::Squid,
             GuestServiceName::CIcap,
@@ -403,5 +440,83 @@ mod tests {
         ];
         let c = parse_checks(&text, &vars).expect("parse");
         assert!(c.iter().any(|c| c.name == "eicar-via-proxy-blocked"));
+        for name in [
+            "cicap-overlay-rc",
+            "cicap-overlay-args",
+            "cicap-overlay-files",
+            "eicar-clamd-lines",
+            "eicar-selfcheck-guard",
+            "eicar-clamd-evidence",
+            "eicar-cicap-evidence",
+        ] {
+            assert!(c.iter().any(|c| c.name == name), "{name}");
+        }
+        let names: Vec<&str> = c.iter().map(|c| c.name.as_str()).collect();
+        let at = |n: &str| names.iter().position(|x| *x == n).expect("check");
+        // the evidence lines read the variables of the preparation and
+        // decide before the verdict
+        assert!(at("eicar-prepare-pids") < at("eicar-fetch"));
+        assert!(at("eicar-selfcheck-guard") < at("eicar-clamd-evidence"));
+        assert!(at("eicar-icapd-evidence") < at("eicar-via-proxy-blocked"));
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            c.iter().all(|c| seen.insert(c.name.clone())),
+            "unique names"
+        );
+    }
+
+    fn health(detail: Option<&str>) -> GuestHealth {
+        health_with(detail, true)
+    }
+
+    fn health_with(detail: Option<&str>, running: bool) -> GuestHealth {
+        GuestHealth {
+            collected_at: vop_domain::UtcTimestamp::from_millis(0),
+            services: detail
+                .map(|d| vop_contracts::guest::ServiceHealth {
+                    name: GuestServiceName::CIcap,
+                    running,
+                    detail: d.into(),
+                })
+                .into_iter()
+                .collect(),
+            pf_enabled: true,
+            pf_states: 0,
+            interfaces: Vec::new(),
+            disks: Vec::new(),
+            bundle_version: String::new(),
+            freebsd_version: String::new(),
+            opnsense_version: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_cicap_health_detail_is_recorded() {
+        let v = cicap_health_detail(&health(Some(
+            "pid 1; c-icap blocked the EICAR test file with the vOPNsense block page (signature \"Eicar-Test-Signature\")",
+        )));
+        assert_eq!(v["block_page_self_check"], true);
+        assert_eq!(v["running"], true);
+        let v = cicap_health_detail(&health(Some("pid 1")));
+        assert_eq!(v["block_page_self_check"], false);
+        let v = cicap_health_detail(&health(None));
+        assert_eq!(v["reported"], false);
+        assert_eq!(v["block_page_self_check"], false);
+    }
+
+    #[test]
+    fn the_cicap_overlay_not_in_effect_is_not_a_block_page_self_check() {
+        let failure = "c-icap configuration not in effect: c-icap AV self-check failed: c-icap blocked the EICAR test file, but not with the vOPNsense block page (the composed TemplateDir is not in effect)";
+        let v = cicap_health_detail(&health_with(Some(failure), false));
+        assert_eq!(v["reported"], true);
+        assert_eq!(v["running"], false);
+        assert_eq!(v["block_page_self_check"], false);
+        // The wording alone does not match either, even if running.
+        let v = cicap_health_detail(&health_with(Some(failure), true));
+        assert_eq!(v["block_page_self_check"], false);
+        // A success wording with running=false is not a pass.
+        let ok = "pid 1; c-icap blocked the EICAR test file with the vOPNsense block page (signature \"Eicar-Test-Signature\")";
+        let v = cicap_health_detail(&health_with(Some(ok), false));
+        assert_eq!(v["block_page_self_check"], false);
     }
 }

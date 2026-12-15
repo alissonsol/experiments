@@ -186,6 +186,52 @@ the tests start themselves on `127.0.0.1` and Unix sockets.
 `tests/process_e2e.rs` runs the real binaries in setup mode inside a
 temporary directory.
 
+## Enrolled set and recovery table ownership (design 13.2, 15.3)
+
+Every recomputation of the classification
+(`proxy_ca_cache::clients::refresh_tables`) forwards the enrolled set
+(`vop_recovery::EnrolledSet`, exactly the `vop_enrolled4/6` content the
+proxy area would push) to recovery with `Lifecycle::enrolled_changed`
+*before* it checks table ownership, so an inspection outage blocks
+(fail-closed: `vop_inspect_down4/6`, states killed) or routes (fail-open:
+`vop_failopen`) the current enrolled clients, addresses learned during the
+outage included, and restores exactly them on exit. The set is forwarded
+(and the proxy area pushes its own tables) only once it is *known*: the
+classifier holds guest observations of this process (a lease read or NDP
+entries; `EnrollState::grounded`), or no client is eligible for the
+tables. A classification without observations is empty and would replace
+the previous run's membership with nothing.
+
+The lifecycle area keeps the last set in memory and in `lifecycle.json`
+(`store::Persisted::enrolled`, written when it changes). Every new
+recovery runtime (`lifecycle::recovery::start`) gets the current set
+before its first health input: the one forwarded in this process, else the
+one the previous controller run persisted (what the guest's persisted
+`vop_enrolled4/6` hold), else a classification of the guest's leases read
+at once (`clients::enrolled_now`, bounded by 5 s). So a controller that
+starts into an already-failed guest (VM running, or booted by the startup
+sequence with every recovery table rewritten before the links are raised)
+blocks or routes the enrolled clients at once and never empties the
+guest's enrolled tables; only a first start without a persisted set and
+with an unreachable guest starts recovery without a set (logged). The
+proxy area also classifies once when it starts instead of after its first
+15 s tick. `start` holds `Lifecycle`'s forward lock from reading the set
+until the runtime handle is installed, and `enrolled_changed` stores and
+sends under the same lock, so a set forwarded meanwhile reaches the new
+runtime.
+
+Ownership: recovery's guest port takes `Lifecycle::enrolled_tables_writer`
+and marks the tables owned (`claim_enrolled_tables`) before each table
+write; the proxy area holds the same guard for its whole refresh (the
+link-layer withdrawal before the tables, the ownership check
+`clients::recovery_owns_tables`, the address push and the link-layer
+policy after them), so its pushes either land before recovery's write or
+see the claim and are held back, and a full link-layer policy never
+reaches the guest after recovery's fail-open withdrawal. The status
+watcher updates the flag from the latest published status under a lock
+shared with the claim (`vop-recovery` publishes a status before
+dispatching its writes).
+
 ## Link-layer classification (design 15.3)
 
 `areas::proxy_ca_cache::link_layer` keeps the guest's `vop_ether` anchor in
@@ -233,21 +279,47 @@ effective push or verification.
   entry is refused at render time (`pipeline::release_caps`, critical alarm
   `unsupported-guest-release`); the default series is assumed only while
   the guest version is unknown.
-* Qualification matching (UPD-001): the guest and the firmware status
-  report the full OPNsense core package version (`26.7.11_1`), while
-  qualification records may be keyed by a series (`26.7`). The running
+* Qualification matching (UPD-001, UPD-003; design 0.3 "Guest OPNsense
+  version"): the guest reports the full OPNsense core version as
+  `opnsense-version -v` prints it (`26.7.11p1`), the firmware status the
+  core package spelling (`26.7.11_1`); qualification records may be keyed
+  by a series (`26.7`) or a patch level in either spelling. The running
   record (`maintenance::sources::running_record`), the guest bundle
   compatibility (`sources::bundle_compatibility`) and the major-upgrade
-  result check (`sources::major_upgrade_reached`) all compare with
+  result check (`sources::major_upgrade_reached`) compare with
   `vop_opnsense::compat::opnsense_version_matches`, never with string
-  equality: a series record covers every version of that series, an exact
-  record only that version. vop-maintenance's `inventory_entry` and
-  `matrix_compatible` compare exactly, so the update check passes them a
-  matrix whose series records are resolved to the installed, offered
-  in-series and offered major versions, and a running record carrying the
-  installed version (`sources::resolve_for_firmware`): a qualified `26.7`
-  record reports `26.7.11_1` as qualified and admits the in-series update
-  `26.7.12`; the stored matrix is not changed.
+  equality: both spellings of a patch level match, a series record covers
+  the series' release versions (not pre-releases or development builds).
+  The most specific record decides (`most_specific_opnsense`): a
+  patch-level record for the installed guest bundle overrides the series
+  records, so `[26.7 qualified, 26.7.12_1 incompatible]` gives an installed
+  `26.7.12_1` no running record (never shown qualified); with the bundle
+  unknown every bundle's records count. vop-maintenance's
+  `inventory_entry`/`matrix_compatible` apply the same rule themselves.
+  `sources::resolve_for_firmware(matrix, running, installed, firmware_status)`
+  still resolves series records for the installed and offered versions
+  (a series record is never copied onto a patch level with its own
+  record), drops a running record the matrix refuses for the version the
+  firmware now reports, and derives the running record from the firmware's
+  installed version and the inventory's bundle when the backend has none
+  (the first check after an install). The advisory evidence pairs come
+  from `sources::running_evidence` on both sides (recorded by
+  `SystemBackend::advisories`, read by `versions::gate`), naming the
+  installed patch level in package spelling.
+* Guest firmware snapshots (UPD-004, design 22 and 0.3 "Updates (22)"):
+  `maintenance::updates::guest_snapshot` coordinates the snapshot with the
+  VM lifecycle. The commit is vop-maintenance's online `blockcommit
+  --active --pivot`; a domain the update left shut off is started first
+  through `vm::bring_up` (boot guard, links down, recovery in boot mode).
+  The `SnapshotSlot` holds a `SlotState` (`Empty`, `Taken` or
+  `Committing`): once `blockcommit` was issued without success the undo
+  refuses to revert ("not reverted"), the overlay and saved XML are kept
+  and the critical alarm `vm-snapshot-intervention` is raised with the
+  manual steps (no automatic clear). A cleanup failure after the pivot is a warning. The
+  revert stops recovery, calls `Lifecycle::expect_stop` when the domain
+  runs, executes the rollback and always restarts the VM through
+  `vm::bring_up`; on an appliance that is not activated the result is
+  "reverted, but the VM could not be started".
 * The activation's host-topology step restores the pre-activation capture
   itself when it fails (the helper may already have written files).
 

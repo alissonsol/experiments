@@ -116,13 +116,16 @@ pub fn parse_changelog(input: &str) -> MaintenanceResult<Vec<ChangelogEntry>> {
     Ok(out)
 }
 
-/// Converts entries into findings relative to the installed version.
+/// Converts entries into findings relative to the installed version
+/// (either spelling: the guest's `26.7.11p1` is compared as the package
+/// version `26.7.11_1`, so a fix released in `26.7.11_2` stays open).
 pub fn to_findings(entries: &[ChangelogEntry], installed: &str, now: UtcTimestamp) -> Vec<Finding> {
+    let installed = crate::versions::opnsense_package_version(installed);
     entries
         .iter()
         .enumerate()
         .map(|(n, e)| {
-            let newer = compare_pkg(&e.version, installed) == std::cmp::Ordering::Greater;
+            let newer = compare_pkg(&e.version, &installed) == std::cmp::Ordering::Greater;
             let id = e
                 .sas
                 .first()
@@ -198,6 +201,25 @@ mod tests {
         assert_eq!(f[3].advisory.id, "opnsense-26.7.1-4");
         assert_eq!(f[3].advisory.remediation, RemediationStatus::Resolved);
         assert_eq!(f[4].advisory.remediation, RemediationStatus::Resolved);
+    }
+
+    #[test]
+    fn installed_version_in_either_spelling() {
+        let entry = |v: &str| ChangelogEntry {
+            version: v.into(),
+            text: "security fix".into(),
+            cves: vec![format!("CVE-2026-{}", v.len() + 1000)],
+            sas: Vec::new(),
+            critical: false,
+        };
+        let entries = [entry("26.7.11_1"), entry("26.7.11_2"), entry("26.7.12")];
+        for installed in ["26.7.11p1", "26.7.11_1"] {
+            let open: Vec<bool> = to_findings(&entries, installed, UtcTimestamp(1))
+                .iter()
+                .map(|f| f.advisory.remediation == RemediationStatus::UpdateAvailable)
+                .collect();
+            assert_eq!(open, vec![false, true, true], "{installed}");
+        }
     }
 
     #[test]

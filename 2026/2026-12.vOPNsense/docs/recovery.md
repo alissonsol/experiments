@@ -63,6 +63,16 @@ recurring firewall or routing failure, doubles the wait (10 s up to 300 s).
 Every alias change is persisted, so a filter reload or a guest reboot during
 an episode keeps the policy in effect.
 
+**Controller restart during an outage.** The controller also persists the
+set of enrolled clients that recovery acts on, and hands it to recovery
+before its first health check. A controller that starts while an inspection
+outage is already under way therefore blocks (fail closed) or routes (fail
+open) the right clients at once, and never empties the guest's enrolled
+tables. On the first start after an upgrade there is no saved set yet;
+recovery then reads the guest's leases once, and if the guest cannot be
+reached it starts without a set (a warning is logged) until the first
+classification. See the operations guide, "Known open items".
+
 **At boot**, before the guest is verified, the boot guard
 (`vopnsense-boot-guard.service`, a fail-closed nftables bridge table loaded
 before `network-pre.target`) blocks bridged forwarding through the physical

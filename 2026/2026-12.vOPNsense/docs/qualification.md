@@ -1261,8 +1261,9 @@ All other FG/AT rows are unchanged from the stage-5 tables.
 **Still open:**
 
 - the host firewall on the management bridge (above);
-- a patch-level qualification record keyed `26.7.11_1` would not match the reported
-  `26.7.11p1` (series records match);
+- ~~a patch-level qualification record keyed `26.7.11_1` would not match the reported
+  `26.7.11p1`~~ resolved after run 11 by the stage 6 closeout (both spellings match;
+  design 0.3 "Guest OPNsense version"; tested, not yet run live);
 - FG-02: VLAN, PPPoE and delegated-prefix networking were not exercised;
 - IPS (drop) mode was not exercised (AT-11 alert mode only);
 - the include's IPv6 gateway listeners after a guest reboot or an IPv6 address change were not

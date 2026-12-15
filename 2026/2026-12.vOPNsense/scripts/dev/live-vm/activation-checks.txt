@@ -69,11 +69,13 @@ clamd-args :: - :: pgrep -l -f -F /var/run/clamav/clamd.pid clamd || echo 'clamd
 clamd-unix-socket :: VOP_OK :: s=/var/run/clamav/clamd.sock; ls -l $s; sockstat -lu | grep -E 'clamd|USER'; test -S $s && sockstat -lu | grep -q 'clamd.*/var/run/clamav/clamd' && echo VOP_OK; true
 clamd-tcp-loopback :: VOP_LOOPBACK_ONLY :: grep -E '^TCP(Socket|Addr) ' /usr/local/vopnsense/etc/clamav/clamd.conf; l=$(sockstat -46l | awk '$2=="clamd"{print $6}'); echo "listeners: $l"; [ "$l" = "127.0.0.1:3310" ] && echo VOP_LOOPBACK_ONLY; true
 # c-icap overlay (guestd cicap_overlay.rs, design 17.1): rc.conf.d flags (rc.d c_icap honors the last
-# -f), the running c-icap reads the composed c-icap.conf, the installed overlay files and the c_icap
-# user's access to clamd's loopback TCP listener (clamd answers PONG) and no clamd_mod scan errors
-cicap-overlay-rc :: c_icap_flags :: cat /usr/local/etc/rc.conf.d/c_icap
-cicap-overlay-args :: /usr/local/vopnsense/etc/c-icap/c-icap.conf :: pgrep -l -f -F /var/run/c-icap/c-icap.pid c-icap
-cicap-overlay-files :: VIRUS_FOUND :: ls -lR /usr/local/vopnsense/etc/c-icap
+# -f), the running c-icap (the pid of its pid file) reads the composed c-icap.conf, the VIRUS_FOUND
+# template is the vOPNsense block page, the c_icap user reaches clamd's loopback TCP listener
+# (clamd answers PONG) and no clamd_mod scan errors. guestd health's c_icap detail ("... with the
+# vOPNsense block page ...", the passed self-check) is recorded by the driver (verify.rs).
+cicap-overlay-rc :: c_icap_flags="-f /usr/local/vopnsense/etc/c-icap/c-icap.conf" :: cat /usr/local/etc/rc.conf.d/c_icap
+cicap-overlay-args :: /usr/local/vopnsense/etc/c-icap/c-icap.conf :: pgrep -l -f -F /var/run/c-icap/c-icap.pid c-icap; ps -ww -o pid,args -p "$(cat /var/run/c-icap/c-icap.pid)"
+cicap-overlay-files :: VOP_TEMPLATE_OK :: ls -lR /usr/local/vopnsense/etc/c-icap; grep -q vop-block-page /usr/local/vopnsense/etc/c-icap/templates/virus_scan/en/VIRUS_FOUND && echo VOP_TEMPLATE_OK
 cicap-overlay-conf :: - :: cd /usr/local/vopnsense/etc/c-icap && grep -vE '^[[:space:]]*(#|$)' virus_scan.conf clamd_mod.conf; grep -E '^(Include|ServicesDir|ModulesDir|TemplateDir|Port|User|Group|PidFile)' c-icap.conf; cd /
 cicap-user-clamd :: PONG :: id c_icap; printf 'zPING\0' | su -m c_icap -c 'nc -w 5 127.0.0.1 3310'; echo
 cicap-scan-errors :: VOP_NO_SCAN_ERRORS :: n=$(cat /var/log/cicap/cicap_*.log 2>/dev/null | grep -c 'clamd_scan: parse error'); echo "clamd_scan errors: $n"; [ "$n" = 0 ] && echo VOP_NO_SCAN_ERRORS; true
@@ -115,12 +117,30 @@ clamdscan :: FOUND :: clamdscan --no-summary --stream /tmp/vop-eicar.com; true
 # libclamav with the QA test signature alone (no clamd): offline the stock
 # clamav_clamd rc script refuses to start without main.cvd/main.cld.
 clamscan-qa-db :: FOUND :: clamscan --no-summary -d /var/db/clamav/vop-qa-eicar.hdb /tmp/vop-eicar.com; true
-# AV detection needs positive evidence: a 403 that names the QA signature in the block page or in a
-# new clamd / icapd log line. A scan-error 403 (clamd down, fail closed) or any outage is not detection.
-eicar-prepare :: - :: rm -f /tmp/vop-px-eicar /tmp/vop-px-eicar.h; c=$(wc -l < /var/log/clamav/clamd.log 2>/dev/null || echo 0); i=$(wc -l < /var/log/vopnsense/icapd.events 2>/dev/null || echo 0); echo "c=$c i=$i"
+# AV detection needs positive evidence of the client's own transaction: a 403 that names the QA
+# signature in the block page, or a new clamd / c-icap / icapd log line it produced. A scan-error 403
+# (clamd down, fail closed) or any outage is not detection.
+# Logs: clamd and c-icap log through syslog on 26.7 (LogSyslog, sys_logger): OPNsense writes
+# /var/log/<target>/<target>_<YYYYMMDD>.log; /var/log/clamav/clamd.log is a LogFile setup's log.
+# guestd's c-icap self-check (cicap_overlay.rs: RESPMOD of EICAR for http://vop-selfcheck.invalid/,
+# X-Vop-Txid vop-guestd-selfcheck) logs EICAR detections in c-icap and clamd once per c-icap pid
+# and guestd process: such lines must never count as the client's detection.
+eicar-prepare :: - :: rm -f /tmp/vop-px-eicar /tmp/vop-px-eicar.h; cf=/var/log/clamav/clamd.log; [ -f $cf ] || cf=$(ls -t /var/log/clamav/clamav_*.log 2>/dev/null | head -n 1); xf=$(ls -t /var/log/cicap/cicap_*.log 2>/dev/null | head -n 1); echo "cf=$cf xf=$xf"
+# never an empty path below (tail/cat without a file would read the console)
+eicar-prepare-counts :: - :: cf=${cf:-/var/log/clamav/clamd.log}; xf=${xf:-/var/log/cicap/none.log}; c=$(cat $cf 2>/dev/null | wc -l); x=$(cat $xf 2>/dev/null | wc -l); i=$(cat /var/log/vopnsense/icapd.events 2>/dev/null | wc -l); echo "c=$c x=$x i=$i"
+# a new c-icap or guestd process (its pid) during the fetch may run a new self-check
+eicar-prepare-pids :: - :: cp=$(cat /var/run/c-icap/c-icap.pid 2>/dev/null); gp=$(cat /var/run/vop_guestd.child.pid 2>/dev/null); echo "c-icap=$cp guestd=$gp"
 eicar-fetch :: - :: code=$(curl -sS --max-time 60 -x {proxy} -D /tmp/vop-px-eicar.h -o /tmp/vop-px-eicar -w '%{http_code}' {origin}/eicar.com); sleep 2; echo "code=$code"
 eicar-answer-evidence :: - :: ev=0; grep -qE 'Vop.QA.Eicar|Eicar-(Test-)?Signature|Win.Test.EICAR' /tmp/vop-px-eicar /tmp/vop-px-eicar.h 2>/dev/null && ev=1; echo "ev=$ev"
-eicar-clamd-evidence :: - :: tail -n +$((c + 1)) /var/log/clamav/clamd.log 2>/dev/null | grep -E '(Vop.QA.Eicar|Eicar-(Test-)?Signature|Win.Test.EICAR).*FOUND' && ev=1; echo "ev=$ev"
+# clamd FOUND lines since eicar-prepare: "instream(" lines are vop-icapd's INSTREAM (never the
+# self-check, which goes through c-icap); the others are c-icap's clamd_mod scans (zSCAN of a path)
+eicar-clamd-lines :: - :: cl=$(tail -n +$((c + 1)) $cf 2>/dev/null | grep -E '(Vop.QA.Eicar|Eicar-(Test-)?Signature|Win.Test.EICAR).*FOUND'); echo "$cl"; ni=$(echo "$cl" | grep -c 'instream('); nf=$(echo "$cl" | grep -c 'FOUND'); echo "instream=$ni cicap=$((nf - ni))"
+# self-check traces since eicar-prepare: c-icap log lines naming the self-check and pid changes
+eicar-selfcheck-guard :: - :: s=$(tail -n +$((x + 1)) $xf 2>/dev/null | grep -cE 'vop-selfcheck|vop-guestd-selfcheck'); same=0; [ -n "$cp" ] && [ "$(cat /var/run/c-icap/c-icap.pid 2>/dev/null)" = "$cp" ] && [ "$(cat /var/run/vop_guestd.child.pid 2>/dev/null)" = "$gp" ] && same=1; echo "selfcheck_lines=$s same_pids=$same"
+# c-icap lines count only with the same c-icap and guestd processes and beyond the self-check lines
+eicar-clamd-evidence :: - :: if [ "$ni" -gt 0 ]; then ev=1; echo VOP_CLIENT_INSTREAM; elif [ "$same" = 1 ] && [ $((nf - ni)) -gt "$s" ]; then ev=1; echo VOP_CLIENT_CICAP; else echo "VOP_NO_CLIENT_CLAMD_EVIDENCE (instream=$ni cicap=$((nf - ni)) selfcheck=$s same_pids=$same)"; fi; echo "ev=$ev"
+# c-icap's detection line naming the client's URL (virus_scan logs the HTTP URL; never the self-check's)
+eicar-cicap-evidence :: - :: o={origin}; tail -n +$((x + 1)) $xf 2>/dev/null | grep -F "${o#http://}/eicar.com" | grep -iE 'virus|found' && ev=1; echo "ev=$ev"
 eicar-icapd-evidence :: - :: tail -n +$((i + 1)) /var/log/vopnsense/icapd.events 2>/dev/null | grep -E 'Vop.QA.Eicar|Eicar-(Test-)?Signature|Win.Test.EICAR' && ev=1; echo "ev=$ev"
 eicar-via-proxy-blocked :: VOP_DETECTED :: if grep -q EICAR-STANDARD /tmp/vop-px-eicar 2>/dev/null; then echo VOP_PASSED_THROUGH; elif [ "$code" = 403 ] && [ "$ev" = 1 ]; then echo VOP_DETECTED; elif grep -qi scan-error /tmp/vop-px-eicar.h /tmp/vop-px-eicar 2>/dev/null; then echo "VOP_FAIL_CLOSED_SCAN_ERROR code=$code"; else echo "VOP_NO_DETECTION_EVIDENCE code=$code"; fi
 # informational: the block answer (status, X-Vop-* headers, first body lines)
@@ -128,9 +148,9 @@ eicar-block-answer :: - :: cat /tmp/vop-px-eicar.h 2>/dev/null | tr -d '\r' | gr
 clean-via-proxy-passes :: VOP_CLEAN_OK :: rm -f /tmp/vop-px-clean; code=$(curl -sS --max-time 60 -x {proxy} -o /tmp/vop-px-clean -w '%{http_code}' {origin}/clean.txt); [ "$code" = 200 ] && grep -q 'vOPNsense QA clean' /tmp/vop-px-clean && echo VOP_CLEAN_OK || echo "VOP_CLEAN_BLOCKED code=$code"
 squid-access-log :: - :: tail -n 6 /var/log/squid/vop_access.log
 squid-cache-log :: - :: tail -n 25 /var/log/squid/cache.log
-cicap-log :: - :: tail -n 15 /var/log/c-icap/server.log
+cicap-log :: - :: ls -l /var/log/cicap; tail -n 15 ${xf:-/var/log/cicap/none.log}
 icapd-events :: - :: tail -n 6 /var/log/vopnsense/icapd.events
-clamd-log :: - :: tail -n 10 /var/log/clamav/clamd.log
+clamd-log :: - :: ls -l /var/log/clamav; tail -n 10 ${cf:-/var/log/clamav/clamd.log}
 # LAN client (VOP_QA_CLIENT=1): its enrolled address and its intercepted requests
 pf-enrolled4 :: - :: pfctl -t vop_enrolled4 -T show 2>&1
 pf-enrolled6 :: - :: pfctl -t vop_enrolled6 -T show 2>&1

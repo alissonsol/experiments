@@ -345,10 +345,158 @@ pub fn matrix_field<'a>(r: &'a QualificationRecord, component: &str) -> Option<&
     })
 }
 
+/// An OPNsense core version: `(major, minor, patch, revision, pre)`,
+/// `<major>.<minor>[.<patch>][_<N>|p<N>][-<pre>]` (see
+/// [`opnsense_version_matches`]).
+type OpnsenseCore = (u32, u32, Option<u32>, u32, Option<String>);
+
+fn decimal(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_opnsense(version: &str) -> Option<OpnsenseCore> {
+    let v = version.trim().to_ascii_lowercase();
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            (c, Some(p.to_owned()))
+        }
+        Some(_) => return None,
+        None => (v.as_str(), None),
+    };
+    let (numbers, revision) = match core.split_once('_') {
+        Some((n, r)) => (n, decimal(r)?),
+        None => match core.split_once('p') {
+            Some((n, r)) => (n, decimal(r)?),
+            None => (core, 0),
+        },
+    };
+    let mut it = numbers.split('.');
+    let major = decimal(it.next()?)?;
+    let minor = decimal(it.next()?)?;
+    let patch = match it.next() {
+        Some(p) => Some(decimal(p)?),
+        None => None,
+    };
+    if it.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, revision, pre))
+}
+
+/// True when a qualification record's OPNsense version (`record`) covers
+/// an installed or offered OPNsense version (`reported`). The same rule as
+/// `vop_opnsense::compat::opnsense_version_matches` (this crate does not
+/// depend on vop-opnsense; a controller test keeps the two in agreement):
+///
+/// * a bare series record (`26.7`) covers every release version of the
+///   series, never a pre-release (`26.7-rc1`) or a development build
+///   (`26.7.r1`): those need their own record;
+/// * any other record matches only the same patch level, whichever
+///   spelling either side uses: the core package form `26.7.11_1` and the
+///   `opnsense-version -v` form `26.7.11p1` are the same patch level, a
+///   revision of 0 equals none, and the pre-release tag (`-RC1`) is
+///   compared case-insensitively;
+/// * text outside the version grammar matches only the identical string;
+///   an empty side never matches.
+pub fn opnsense_version_matches(record: &str, reported: &str) -> bool {
+    let (record, reported) = (record.trim(), reported.trim());
+    if record.is_empty() || reported.is_empty() {
+        return false;
+    }
+    match (parse_opnsense(record), parse_opnsense(reported)) {
+        (Some(r), Some(v)) if is_series(&r) => (r.0, r.1) == (v.0, v.1) && v.4.is_none(),
+        (Some(r), Some(v)) => r == v,
+        _ => record == reported,
+    }
+}
+
+fn is_series(r: &OpnsenseCore) -> bool {
+    r.2.is_none() && r.3 == 0 && r.4.is_none()
+}
+
+/// True when a record's OPNsense version is a bare series (`26.7`), the
+/// least specific key: a record keyed by a patch level (`26.7.12_1`, or
+/// text outside the grammar, which matches only itself) is more specific
+/// ([`most_specific_opnsense`]).
+pub fn opnsense_record_is_series(record: &str) -> bool {
+    parse_opnsense(record).is_some_and(|r| is_series(&r))
+}
+
+/// The records that decide for one OPNsense version, out of `matching`
+/// (records whose `opnsense` already covers that version): the records
+/// keyed by its patch level when there are any, otherwise all of them
+/// (series records). The most specific record wins: with `[26.7
+/// qualified, 26.7.12_1 incompatible]`, `26.7.12_1` (or `26.7.12p1`) is
+/// decided by the incompatible record alone, while `26.7.11_1` stays
+/// under the series record (UPD-003, design 22: an incompatible candidate
+/// gets status incompatible). Records of the same specificity are all
+/// kept; the caller narrows them by the combination fields it knows.
+pub fn most_specific_opnsense<'a>(
+    matching: impl IntoIterator<Item = &'a QualificationRecord>,
+) -> Vec<&'a QualificationRecord> {
+    let all: Vec<&QualificationRecord> = matching.into_iter().collect();
+    if all.iter().any(|r| !opnsense_record_is_series(&r.opnsense)) {
+        all.into_iter()
+            .filter(|r| !opnsense_record_is_series(&r.opnsense))
+            .collect()
+    } else {
+        all
+    }
+}
+
+/// The package spelling of an OPNsense core version (`26.7.11p1` gives
+/// `26.7.11_1`), the form `pkg audit` and VuXML ranges compare
+/// ([`compare_pkg`] reads `p1` as letters, so `26.7.11p1` would sort after
+/// `26.7.11_2`); text outside the core grammar is returned trimmed.
+pub fn opnsense_package_version(version: &str) -> String {
+    match parse_opnsense(version) {
+        Some((major, minor, patch, revision, pre)) => {
+            let mut s = format!("{major}.{minor}");
+            if let Some(p) = patch {
+                s.push_str(&format!(".{p}"));
+            }
+            if revision > 0 {
+                s.push_str(&format!("_{revision}"));
+            }
+            if let Some(pre) = pre {
+                s.push('-');
+                s.push_str(&pre);
+            }
+            s
+        }
+        None => version.trim().to_owned(),
+    }
+}
+
+/// True when the matrix version `record` of `component` covers the
+/// observed `version`: [`opnsense_version_matches`] for `opnsense`, string
+/// equality for every other component. [`matrix_compatible`] and
+/// [`inventory_entry`] compare through this function only.
+pub fn matrix_version_matches(component: &str, record: &str, version: &str) -> bool {
+    if component == "opnsense" {
+        opnsense_version_matches(record, version)
+    } else {
+        record == version
+    }
+}
+
 /// Compatibility of `version` of `component` against the matrix: `Some(true)`
-/// if some non-incompatible record lists exactly that version, `Some(false)`
-/// if only incompatible records do or the component is in the matrix but
-/// the version is unknown, `None` for components outside the matrix.
+/// if some non-incompatible record among the deciding ones covers that
+/// version, `Some(false)` if only incompatible records do or the component
+/// is in the matrix but the version is unknown, `None` for components
+/// outside the matrix. Versions compare with [`matrix_version_matches`]
+/// (an OPNsense series record covers every release patch level of its
+/// series, and both OPNsense spellings of a patch level match); for
+/// OPNsense the most specific matching records decide
+/// ([`most_specific_opnsense`]): a patch-level `incompatible` record
+/// overrides a series record that also covers the version, unless another
+/// record keyed by the same patch level is not incompatible. This answer
+/// is per component (the other combination fields are unknown here), so a
+/// patch-level `incompatible` record refuses that patch level whatever
+/// its other fields (fail-closed, UPD-003).
 pub fn matrix_compatible(
     matrix: &[QualificationRecord],
     component: &str,
@@ -357,11 +505,19 @@ pub fn matrix_compatible(
     if !MATRIX_COMPONENTS.contains(&component) {
         return None;
     }
-    let ok = matrix.iter().any(|r| {
-        r.status != QualificationStatus::Incompatible
-            && matrix_field(r, component).is_some_and(|v| v == version)
+    let matching = matrix.iter().filter(|r| {
+        matrix_field(r, component).is_some_and(|v| matrix_version_matches(component, v, version))
     });
-    Some(ok)
+    let deciding = if component == "opnsense" {
+        most_specific_opnsense(matching)
+    } else {
+        matching.collect()
+    };
+    Some(
+        deciding
+            .iter()
+            .any(|r| r.status != QualificationStatus::Incompatible),
+    )
 }
 
 /// One observation from a discovery source.
@@ -382,7 +538,14 @@ pub struct Observation {
 }
 
 /// Builds an inventory entry for a successful check. `qualified_installed`
-/// is the record of the running qualified combination, if any.
+/// is the record of the running qualified combination, if any. Versions
+/// are compared with [`matrix_version_matches`] (never as plain strings for
+/// OPNsense): a `26.7` record qualifies an installed `26.7.11p1` and admits
+/// the in-series update `26.7.12`, unless a more specific record refuses
+/// it ([`matrix_compatible`]). `qualified_installed` must be chosen with
+/// the same most-specific rule ([`most_specific_opnsense`]; the
+/// controller's `sources::running_record`), so a series record is never
+/// passed for a patch level a patch-level record marks incompatible.
 pub fn inventory_entry(
     obs: &Observation,
     matrix: &[QualificationRecord],
@@ -402,7 +565,8 @@ pub fn inventory_entry(
     let qualified = match (qualified_installed, obs.installed.as_deref()) {
         (Some(q), Some(installed)) => {
             q.status == QualificationStatus::Qualified
-                && matrix_field(q, field).is_some_and(|v| v == installed)
+                && matrix_field(q, field)
+                    .is_some_and(|v| matrix_version_matches(field, v, installed))
         }
         _ => false,
     };
@@ -637,6 +801,273 @@ mod tests {
         for c in MATRIX_COMPONENTS {
             assert!(matrix_field(&matrix[0], c).is_some());
         }
+    }
+
+    #[test]
+    fn opnsense_matching_every_spelling() {
+        let same_level = [
+            ("26.7.11_1", "26.7.11_1"),
+            ("26.7.11_1", "26.7.11p1"),
+            ("26.7.11p1", "26.7.11_1"),
+            ("26.7.11p1", "26.7.11p1"),
+            ("26.7.11P1", " 26.7.11_1 "),
+            ("26.7.11", "26.7.11_0"),
+            ("26.7.11p0", "26.7.11"),
+            ("26.7_2", "26.7p2"),
+            ("26.1-RC1", "26.1-rc1"),
+            ("26.1.r1", "26.1.r1"),
+        ];
+        for (record, reported) in same_level {
+            assert!(
+                opnsense_version_matches(record, reported),
+                "{record} vs {reported}"
+            );
+        }
+        let different = [
+            ("26.7.11_1", "26.7.11p2"),
+            ("26.7.11p1", "26.7.11_2"),
+            ("26.7.11_1", "26.7.11"),
+            ("26.7.11", "26.7.11p1"),
+            ("26.7.11p1", "26.7.12p1"),
+            ("26.7.11_1", "26.1.11_1"),
+            ("26.7.11p1", "27.7.11p1"),
+            ("26.7_1", "26.7.1"),
+            ("26.7.0", "26.7"),
+            ("26.1-rc1", "26.1"),
+            ("26.1.r1", "26.1.r2"),
+            ("26.7.11_x", "26.7.11_1"),
+            ("26.7", ""),
+            ("", ""),
+        ];
+        for (record, reported) in different {
+            assert!(
+                !opnsense_version_matches(record, reported),
+                "{record} vs {reported}"
+            );
+        }
+        for reported in [
+            "26.7",
+            "26.7_1",
+            "26.7p1",
+            "26.7.11",
+            "26.7.11_1",
+            "26.7.11p1",
+        ] {
+            assert!(opnsense_version_matches(" 26.7 ", reported), "{reported}");
+            assert!(!opnsense_version_matches("26.1", reported), "{reported}");
+        }
+        // A series record never covers a pre-release or a development
+        // build of its series: those need their own record.
+        for reported in [
+            "26.10.1p1",
+            "26.1.r1",
+            "x",
+            "26",
+            "26._1",
+            "26.7-rc1",
+            "26.7.11-rc1",
+            "26.7.r1",
+        ] {
+            assert!(!opnsense_version_matches("26.7", reported), "{reported}");
+        }
+        assert!(opnsense_version_matches("26.7-rc1", "26.7-RC1"));
+        assert!(opnsense_version_matches("26.7.r1", "26.7.r1"));
+        assert!(opnsense_record_is_series(" 26.7 "));
+        for specific in [
+            "26.7_1",
+            "26.7p1",
+            "26.7.0",
+            "26.7.12_1",
+            "26.7-rc1",
+            "26.7.r1",
+            "",
+        ] {
+            assert!(!opnsense_record_is_series(specific), "{specific}");
+        }
+        for bad in [
+            "26.7.1.2", "26.x", "26.7_", "26.7p", "26.7-", "26.7-r.1", "a.7",
+        ] {
+            assert!(parse_opnsense(bad).is_none(), "{bad}");
+        }
+        for (input, form) in [
+            ("26.7.11p1", "26.7.11_1"),
+            ("26.7.11_1", "26.7.11_1"),
+            ("26.7.11_0", "26.7.11"),
+            ("26.7p2", "26.7_2"),
+            ("26.7", "26.7"),
+            ("26.1-RC1", "26.1-rc1"),
+            (" 26.1.r1 ", "26.1.r1"),
+        ] {
+            assert_eq!(opnsense_package_version(input), form, "{input}");
+        }
+        // Other matrix components compare as strings.
+        assert!(matrix_version_matches("squid", "7.1", "7.1"));
+        assert!(!matrix_version_matches("squid", "7.1", "7.1_1"));
+        assert!(matrix_version_matches("opnsense", "26.7", "26.7.11p1"));
+    }
+
+    #[test]
+    fn vuxml_ranges_need_the_package_spelling() {
+        // `pkg` reads `p1` as letters, not as the revision: a VuXML range
+        // fixed in `26.7.11_2` would miss a guest reporting `26.7.11p1`.
+        use crate::advisories::vuxml::in_range;
+        assert!(!in_range("26.7.11p1", "< 26.7.11_2"));
+        let pkg = opnsense_package_version("26.7.11p1");
+        assert!(in_range(&pkg, "< 26.7.11_2"));
+        assert!(in_range(&pkg, "<= 26.7.11_1"));
+        assert!(!in_range(&pkg, "< 26.7.11_1"));
+    }
+
+    #[test]
+    fn opnsense_series_records_cover_installed_and_offered_patch_levels() {
+        let matrix = vec![
+            record("26.7", QualificationStatus::Qualified),
+            record("26.1", QualificationStatus::Incompatible),
+            record("27.1.2_1", QualificationStatus::Candidate),
+        ];
+        let now = UtcTimestamp(1000);
+        // The guest's `opnsense-version -v` spelling is qualified by the
+        // series record, and the in-series update is compatible.
+        let e = inventory_entry(
+            &obs(
+                "opnsense",
+                "26.7.11p1",
+                Some("26.7.12"),
+                CompatPolicy::Matrix,
+            ),
+            &matrix,
+            Some(&matrix[0]),
+            now,
+        );
+        assert!(e.qualified);
+        assert_eq!(e.compatible, Some(true));
+        assert_eq!(
+            matrix_compatible(&matrix, "opnsense", "26.7.11_1"),
+            Some(true)
+        );
+        // An incompatible series stays incompatible for its patch levels.
+        assert_eq!(
+            matrix_compatible(&matrix, "opnsense", "26.1.4"),
+            Some(false)
+        );
+        // A patch-level record matches both spellings of that level only.
+        assert_eq!(
+            matrix_compatible(&matrix, "opnsense", "27.1.2p1"),
+            Some(true)
+        );
+        assert_eq!(
+            matrix_compatible(&matrix, "opnsense", "27.1.2p2"),
+            Some(false)
+        );
+        assert_eq!(matrix_compatible(&matrix, "opnsense", "27.1"), Some(false));
+        let e = inventory_entry(
+            &obs("opnsense", "27.1.2p1", None, CompatPolicy::Matrix),
+            &matrix,
+            Some(&matrix[2]),
+            now,
+        );
+        // A candidate record never qualifies, whatever the spelling.
+        assert!(!e.qualified);
+        let q = record("27.1.2_1", QualificationStatus::Qualified);
+        let e = inventory_entry(
+            &obs("opnsense", "27.1.2p1", None, CompatPolicy::Matrix),
+            &matrix,
+            Some(&q),
+            now,
+        );
+        assert!(e.qualified);
+        let e = inventory_entry(
+            &obs("opnsense", "27.1.2p2", None, CompatPolicy::Matrix),
+            &matrix,
+            Some(&q),
+            now,
+        );
+        assert!(!e.qualified);
+        // A running record of another series does not qualify the version.
+        let e = inventory_entry(
+            &obs("opnsense", "26.1.4", None, CompatPolicy::Matrix),
+            &matrix,
+            Some(&matrix[0]),
+            now,
+        );
+        assert!(!e.qualified);
+    }
+
+    /// A patch-level record is more specific than a series record that
+    /// also covers the version: `[26.7 qualified, 26.7.12_1 incompatible]`
+    /// refuses `26.7.12_1` in both spellings and keeps `26.7.11_1`
+    /// compatible.
+    #[test]
+    fn the_most_specific_opnsense_record_decides() {
+        let matrix = vec![
+            record("26.7", QualificationStatus::Qualified),
+            record("26.7.12_1", QualificationStatus::Incompatible),
+        ];
+        for v in ["26.7.12_1", "26.7.12p1", " 26.7.12P1 "] {
+            assert_eq!(
+                matrix_compatible(&matrix, "opnsense", v),
+                Some(false),
+                "{v}"
+            );
+        }
+        for v in ["26.7.11_1", "26.7.11p1", "26.7.12", "26.7.12_2", "26.7"] {
+            assert_eq!(matrix_compatible(&matrix, "opnsense", v), Some(true), "{v}");
+        }
+        // The offered version decides the row's compatibility.
+        let now = UtcTimestamp(1);
+        let e = inventory_entry(
+            &obs(
+                "opnsense",
+                "26.7.11p1",
+                Some("26.7.12_1"),
+                CompatPolicy::Matrix,
+            ),
+            &matrix,
+            Some(&matrix[0]),
+            now,
+        );
+        assert_eq!(e.compatible, Some(false));
+        assert_eq!(version_state(&e), VersionState::UpdateIncompatible);
+        let e = inventory_entry(
+            &obs(
+                "opnsense",
+                "26.7.11p1",
+                Some("26.7.12_2"),
+                CompatPolicy::Matrix,
+            ),
+            &matrix,
+            Some(&matrix[0]),
+            now,
+        );
+        assert_eq!(e.compatible, Some(true));
+        assert!(e.qualified);
+        // Another record keyed by the same patch level that is not
+        // incompatible (a different combination) admits it again.
+        let mut both = matrix.clone();
+        let mut other = record("26.7.12p1", QualificationStatus::Candidate);
+        other.guest_bundle = "0.4.0".into();
+        both.push(other);
+        assert_eq!(
+            matrix_compatible(&both, "opnsense", "26.7.12_1"),
+            Some(true)
+        );
+        // Only series records match: they all decide, as before.
+        let series = vec![
+            record("26.7", QualificationStatus::Incompatible),
+            record("26.7", QualificationStatus::Qualified),
+        ];
+        assert_eq!(matrix_compatible(&series, "opnsense", "26.7.3"), Some(true));
+        assert_eq!(most_specific_opnsense(&series).len(), 2);
+        assert_eq!(most_specific_opnsense(&matrix).len(), 1);
+        assert!(most_specific_opnsense(&[]).is_empty());
+        // Other components keep plain equality, all records deciding.
+        let mut squid = record("26.7", QualificationStatus::Incompatible);
+        squid.squid = "7.1".into();
+        assert_eq!(
+            matrix_compatible(&[squid.clone(), matrix[0].clone()], "squid", "7.1"),
+            Some(true)
+        );
+        assert_eq!(matrix_compatible(&[squid], "squid", "7.1"), Some(false));
     }
 
     #[test]

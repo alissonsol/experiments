@@ -32,7 +32,6 @@ use vop_maintenance::updates::opnsense::{
     FirmwarePackage, FirmwareState, FirmwareStatus, PackageAction,
 };
 use vop_maintenance::updates::pkg_audit::{PkgAuditIssue, PkgAuditPackage};
-use vop_maintenance::versions::{MATRIX_COMPONENTS, matrix_field};
 use vop_storage::runtime_root::Subdir;
 use vop_storage::secrets::{SecretMap, SecretStore, labels};
 
@@ -50,12 +49,39 @@ pub const FIRMWARE_TIMEOUT: Duration = Duration::from_secs(3600);
 #[derive(Debug, Default)]
 pub struct SystemBackend {
     release: OnceLock<Result<UbuntuRelease, String>>,
+    /// The versions in the guest agent's most recent health answer (the
+    /// running record's source until the inventory names them).
+    guest: parking_lot::Mutex<Option<GuestVersions>>,
 }
 
 impl SystemBackend {
     /// Creates the backend.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Remembers the versions of a guest health answer.
+    fn remember_guest(&self, h: &vop_contracts::guest::GuestHealth) -> GuestVersions {
+        let v = GuestVersions {
+            opnsense: Some(h.opnsense_version.clone()),
+            freebsd: Some(h.freebsd_version.clone()),
+            bundle: Some(h.bundle_version.clone()),
+        };
+        *self.guest.lock() = Some(v.clone());
+        v
+    }
+
+    /// The running combination's record: OPNsense and guest bundle from the
+    /// persisted version inventory, or, while the inventory does not name
+    /// them yet (first check after a fresh install), from the guest's most
+    /// recent health answer (`sources::current_running_record`).
+    fn running_record(
+        &self,
+        matrix: &[QualificationRecord],
+        installed: &[(String, String)],
+    ) -> Option<QualificationRecord> {
+        let guest = self.guest.lock().clone();
+        sources::current_running_record(matrix, installed, guest.as_ref())
     }
 }
 
@@ -105,18 +131,6 @@ fn convert_firmware(s: vop_opnsense::api::FirmwareStatus) -> FirmwareStatus {
             })
             .collect(),
     }
-}
-
-fn running_record(ctx: &AppContext, matrix: &[QualificationRecord]) -> Option<QualificationRecord> {
-    let inv = ctx.areas.maintenance.persisted(ctx).inventory;
-    let installed = |c: &str| {
-        inv.iter()
-            .find(|e| e.component == c)
-            .and_then(|e| e.installed.clone())
-    };
-    let opn = installed("opnsense")?;
-    let bundle = installed("guest_bundle");
-    sources::running_record(matrix, &opn, bundle.as_deref())
 }
 
 async fn ubuntu_advisories(
@@ -182,7 +196,8 @@ impl MaintenanceBackend for SystemBackend {
         } else {
             Vec::new()
         };
-        let running = running_record(ctx, &matrix);
+        let installed = sources::installed_pairs(&ctx.areas.maintenance.persisted(ctx).inventory);
+        let running = self.running_record(&matrix, &installed);
         (matrix, running)
     }
 
@@ -234,11 +249,7 @@ impl MaintenanceBackend for SystemBackend {
     async fn guest_versions(&self, ctx: &AppContext) -> Result<GuestVersions, String> {
         let g = ctx.ports.guest.client().map_err(|e| e.to_string())?;
         let h = g.health().await.map_err(|e| e.to_string())?;
-        Ok(GuestVersions {
-            opnsense: Some(h.opnsense_version),
-            freebsd: Some(h.freebsd_version),
-            bundle: Some(h.bundle_version),
-        })
+        Ok(self.remember_guest(&h))
     }
 
     async fn components(&self, ctx: &AppContext) -> Vec<ComponentReport> {
@@ -247,6 +258,9 @@ impl MaintenanceBackend for SystemBackend {
             Ok(g) => g.health().await.map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         };
+        if let Ok(h) = &health {
+            self.remember_guest(h);
+        }
         let (matrix, _) = self.qualification(ctx);
         let opnsense = health.as_ref().ok().map(|h| h.opnsense_version.clone());
         let bundle = sources::guest_bundle_report(
@@ -299,15 +313,15 @@ impl MaintenanceBackend for SystemBackend {
                 .collect(),
             outcome: ubuntu_advisories(&*runner, ctx.clock.now()).await,
         });
-        let (_, running) = self.qualification(ctx);
-        let guest_components: Vec<(String, String)> = running
-            .map(|r| {
-                MATRIX_COMPONENTS
-                    .iter()
-                    .filter_map(|c| matrix_field(&r, c).map(|v| ((*c).to_owned(), v.to_owned())))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // `components` is this check's inventory (saved right after), so the
+        // record (`self.running_record`, the derivation `qualification`
+        // applies to the saved inventory) and the evidence versions
+        // (`sources::running_evidence`, which `versions::gate` also calls)
+        // are the ones the qualification gate later looks up; the OPNsense
+        // evidence names the installed patch level.
+        let (matrix, _) = self.qualification(ctx);
+        let running = self.running_record(&matrix, components);
+        let guest_components = sources::running_evidence(running.as_ref(), components);
         let audit = async {
             let g = ctx.ports.guest.client().map_err(|e| e.to_string())?;
             let report = g.pkg_audit().await.map_err(|e| e.to_string())?;

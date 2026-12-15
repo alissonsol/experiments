@@ -7,20 +7,35 @@
 //! freeze through the QEMU guest agent) and retried without it when the
 //! agent is unavailable (crash-consistent base).
 //!
-//! On success the overlay is merged back: if the domain is running, with
-//! `blockcommit --active --pivot`; if the update left it shut off, offline
-//! with `qemu-img commit` of the overlay followed by `virsh define` of the
-//! saved domain XML (which already points at the base image). On failure
-//! the VM is stopped, the saved domain XML is redefined, the overlay is
-//! discarded, the VM is started and the guest `config.xml` backup is
-//! restored by the controller.
+//! On success the overlay is merged back by libvirt (QEMU), never by the
+//! controller user: `blockcommit --active --pivot` on the **running**
+//! domain. libvirt only commits while the domain runs, so a domain the
+//! update left shut off is refused ([`CommitState::NotStarted`], nothing
+//! changed): the controller starts it through its lifecycle start path
+//! (which its recovery expects) and retries; vop-maintenance never starts,
+//! pauses or destroys the domain on its own during a commit (review
+//! finding snapshot-1). [`ExecReport::commit`] tells how far the commit
+//! got (review finding snapshot-2): once `blockcommit` was issued the
+//! base image may be partly merged and the overlay must never be
+//! discarded again (no revert); after a successful pivot the update is in
+//! the base for good and only the cleanup may still fail.
 //!
-//! File ownership: libvirt creates the overlay (typically owned by the
-//! `libvirt-qemu` user under dynamic ownership); [`Step::RemoveFile`] and
-//! the offline `qemu-img commit` therefore need the VM directory to be
-//! writable by the controller user (group `libvirt-qemu`, setgid
-//! directory) as provisioned by packaging. A removal failure is reported
-//! as an error of the step, never ignored.
+//! On failure (before any commit) the VM is stopped, the saved domain XML
+//! (which points at the base image) is redefined, the overlay is
+//! discarded, and the controller starts the VM again through its lifecycle
+//! ([`Step::StartDomain`]) and restores the guest `config.xml` backup
+//! ([`Step::RestoreGuestConfig`]).
+//!
+//! File ownership (host review finding host-7): libvirt creates the
+//! overlay mode 0600; under the qemu driver's dynamic ownership it belongs
+//! to `libvirt-qemu` while the domain runs and goes back to root when it
+//! stops. The controller user therefore never reads or writes the overlay
+//! contents (no offline `qemu-img commit`; design 0.3: there is no
+//! snapshot `PrivOp`). [`Step::RemoveFile`] only needs the VM directory to
+//! be writable by the controller user (group `libvirt-qemu`, setgid
+//! directory) as provisioned by packaging; unlinking does not depend on
+//! the file's owner or mode. A removal failure is reported as an error of
+//! the step, never ignored.
 //!
 //! The plan is pure data (fixed argv); [`execute`] runs a step list through
 //! a [`CommandRunner`].
@@ -43,10 +58,8 @@ pub const VIRSH: &str = "/usr/bin/virsh";
 pub const LIBVIRT_URI: &str = "qemu:///system";
 /// Timeout of a virsh call.
 pub const VIRSH_TIMEOUT: Duration = Duration::from_secs(120);
-/// Timeout of `blockcommit --wait` and `qemu-img commit`.
+/// Timeout of `blockcommit --wait`.
 pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(3600);
-/// qemu-img binary (offline commit).
-pub const QEMU_IMG: &str = "/usr/bin/qemu-img";
 
 static DOMAIN_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").ok());
@@ -75,9 +88,10 @@ pub enum Step {
     /// Run the first command; if it fails, run the second instead
     /// (snapshot with `--quiesce`, then without).
     RunWithFallback(CommandSpec, CommandSpec, String),
-    /// Merge the overlay into the base image: online `blockcommit` when
-    /// the domain is active, offline `qemu-img commit` + `virsh define`
-    /// of the saved XML when it is shut off.
+    /// Merge the overlay into the base image with `blockcommit --active
+    /// --pivot` on the running domain. A domain that is not active is
+    /// refused without any change ([`CommitState::NotStarted`]): the
+    /// controller starts it through its lifecycle first.
     CommitOverlay {
         /// Domain.
         domain: String,
@@ -85,8 +99,6 @@ pub enum Step {
         disk: String,
         /// Overlay file.
         overlay: PathBuf,
-        /// Saved inactive domain XML (points at the base image).
-        saved_xml: PathBuf,
     },
     /// Run a command and save its stdout to a file (mode 0600).
     SaveOutput(CommandSpec, String, PathBuf),
@@ -99,6 +111,10 @@ pub enum Step {
     },
     /// Delete a file if it exists.
     RemoveFile(PathBuf),
+    /// Start the domain again (performed by the controller through its
+    /// lifecycle start path: boot guard, links down, recovery in boot
+    /// mode), never by a bare `virsh start` behind recovery's back.
+    StartDomain(String),
     /// Restore the guest `config.xml` from this backup (performed by the
     /// controller through `vop-guestd`).
     RestoreGuestConfig(PathBuf),
@@ -121,18 +137,19 @@ impl Step {
                 domain,
                 disk,
                 overlay,
-                saved_xml,
             } => format!(
-                "commit {} into the base of {domain}/{disk}: running -> virsh blockcommit --active --pivot; \
-                 shut off -> {QEMU_IMG} commit, virsh define {}",
-                overlay.display(),
-                saved_xml.display()
+                "commit {} into the base of {domain}/{disk} with virsh blockcommit --active --pivot \
+                 (the domain must be running; the controller starts it through its lifecycle first)",
+                overlay.display()
             ),
             Step::SaveOutput(_, t, p) => format!("run {t} > {}", p.display()),
             Step::StopDomain { domain, grace_secs } => {
                 format!("stop domain {domain} (shutdown, force off after {grace_secs} s)")
             }
             Step::RemoveFile(p) => format!("remove {}", p.display()),
+            Step::StartDomain(d) => {
+                format!("start domain {d} (by the controller, through its lifecycle start path)")
+            }
             Step::RestoreGuestConfig(p) => format!("restore guest config.xml from {}", p.display()),
         }
     }
@@ -143,6 +160,10 @@ impl Step {
 pub struct SnapshotPlan {
     /// Snapshot name.
     pub name: String,
+    /// libvirt domain.
+    pub domain: String,
+    /// Target device of the snapshotted system disk.
+    pub disk: String,
     /// Overlay file receiving writes after the snapshot.
     pub overlay: PathBuf,
     /// Saved inactive domain XML.
@@ -274,7 +295,6 @@ pub fn plan_firmware_snapshot(
             domain: d.to_owned(),
             disk: target.system_disk.clone(),
             overlay: overlay.clone(),
-            saved_xml: saved_xml.clone(),
         },
         Step::RemoveFile(overlay.clone()),
         Step::RemoveFile(saved_xml.clone()),
@@ -286,11 +306,13 @@ pub fn plan_firmware_snapshot(
         },
         Step::run(virsh(&["define", &saved_s], VIRSH_TIMEOUT)),
         Step::RemoveFile(overlay.clone()),
-        Step::run(virsh(&["start", d], VIRSH_TIMEOUT)),
+        Step::StartDomain(d.to_owned()),
         Step::RestoreGuestConfig(target.guest_config_backup.clone()),
     ];
     Ok(SnapshotPlan {
         name,
+        domain: d.to_owned(),
+        disk: target.system_disk.clone(),
         overlay,
         saved_domain_xml: saved_xml,
         create,
@@ -311,35 +333,50 @@ fn domain_active(state: &str) -> MaintenanceResult<bool> {
     }
 }
 
-/// Commands of the online and offline commit paths.
-fn commit_commands(
-    domain: &str,
-    disk: &str,
-    overlay: &Path,
-    saved_xml: &Path,
-) -> MaintenanceResult<[CommandSpec; 3]> {
-    let overlay_s = check_path("overlay", overlay)?;
-    let saved_s = check_path("saved_domain_xml", saved_xml)?;
-    Ok([
-        virsh(
-            &[
-                "blockcommit",
-                domain,
-                disk,
-                "--active",
-                "--pivot",
-                "--wait",
-                "--verbose",
-            ],
-            COMMIT_TIMEOUT,
-        ),
-        CommandSpec::new(
-            QEMU_IMG,
-            &["commit", "-f", "qcow2", &overlay_s],
-            COMMIT_TIMEOUT,
-        ),
-        virsh(&["define", &saved_s], VIRSH_TIMEOUT),
-    ])
+/// `blockcommit --active --pivot --wait` of the overlay of `disk` (the
+/// overlay path is validated even though libvirt finds it in the chain).
+fn blockcommit_command(domain: &str, disk: &str, overlay: &Path) -> MaintenanceResult<CommandSpec> {
+    check_path("overlay", overlay)?;
+    Ok(virsh(
+        &[
+            "blockcommit",
+            domain,
+            disk,
+            "--active",
+            "--pivot",
+            "--wait",
+            "--verbose",
+        ],
+        COMMIT_TIMEOUT,
+    ))
+}
+
+/// Whether `domain` is active (`virsh domstate`: running, paused, ...).
+/// A transitional state is an error (retry later).
+pub async fn domain_is_active(runner: &dyn CommandRunner, domain: &str) -> MaintenanceResult<bool> {
+    if !DOMAIN_RE.as_ref().is_some_and(|r| r.is_match(domain)) {
+        return Err(MaintenanceError::invalid("domain", domain));
+    }
+    let state = run_checked(runner, &virsh(&["domstate", domain], VIRSH_TIMEOUT)).await?;
+    domain_active(&state)
+}
+
+/// How far the overlay commit got (review finding snapshot-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitState {
+    /// No `blockcommit` was issued: the base image is the pre-update
+    /// image and reverting to it (discarding the overlay) is safe.
+    #[default]
+    NotStarted,
+    /// `blockcommit` was issued but did not report success: the base may
+    /// be partly merged. The overlay chain is still consistent; the
+    /// overlay must never be discarded (no revert), an operator finishes
+    /// the commit.
+    Attempted,
+    /// The pivot succeeded: the update is in the base image. Only the
+    /// cleanup of the overlay and saved XML may still fail.
+    Committed,
 }
 
 /// Result of executing steps.
@@ -349,6 +386,10 @@ pub struct ExecReport {
     pub completed: Vec<String>,
     /// Guest config restores the controller must perform.
     pub guest_config_restores: Vec<PathBuf>,
+    /// Domains the controller must start through its lifecycle.
+    pub domain_starts: Vec<String>,
+    /// How far an overlay commit got.
+    pub commit: CommitState,
 }
 
 async fn run_checked(runner: &dyn CommandRunner, spec: &CommandSpec) -> MaintenanceResult<String> {
@@ -367,12 +408,15 @@ async fn run_checked(runner: &dyn CommandRunner, spec: &CommandSpec) -> Maintena
     }
 }
 
+/// A failed [`execute`]: what completed before the failure, and the error.
+pub type ExecFailure = Box<(ExecReport, MaintenanceError)>;
+
 /// Executes steps in order, stopping at the first failure (the error
 /// names the failed step; completed steps are not undone).
 pub async fn execute(
     runner: &dyn CommandRunner,
     steps: &[Step],
-) -> Result<ExecReport, (ExecReport, MaintenanceError)> {
+) -> Result<ExecReport, ExecFailure> {
     let mut rep = ExecReport::default();
     for st in steps {
         let r: MaintenanceResult<()> = async {
@@ -385,15 +429,21 @@ pub async fn execute(
                         run_checked(runner, fallback).await.map(|_| ())
                     }
                 },
-                Step::CommitOverlay { domain, disk, overlay, saved_xml } => {
-                    let [online, offline, define] = commit_commands(domain, disk, overlay, saved_xml)?;
-                    let state = run_checked(runner, &virsh(&["domstate", domain], VIRSH_TIMEOUT)).await?;
-                    if domain_active(&state)? {
-                        run_checked(runner, &online).await.map(|_| ())
-                    } else {
-                        run_checked(runner, &offline).await?;
-                        run_checked(runner, &define).await.map(|_| ())
+                Step::CommitOverlay { domain, disk, overlay } => {
+                    let commit = blockcommit_command(domain, disk, overlay)?;
+                    if !domain_is_active(runner, domain).await? {
+                        return Err(MaintenanceError::Command {
+                            program: VIRSH.to_owned(),
+                            detail: format!(
+                                "domain {domain} is not running: libvirt commits the overlay only while \
+                                 the domain runs; start it through the controller first (nothing was changed)"
+                            ),
+                        });
                     }
+                    rep.commit = CommitState::Attempted;
+                    run_checked(runner, &commit).await?;
+                    rep.commit = CommitState::Committed;
+                    Ok(())
                 }
                 Step::SaveOutput(spec, _, path) => {
                     let out = run_checked(runner, spec).await?;
@@ -423,6 +473,10 @@ pub async fn execute(
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     Err(e) => Err(MaintenanceError::io(p, e)),
                 },
+                Step::StartDomain(d) => {
+                    rep.domain_starts.push(d.clone());
+                    Ok(())
+                }
                 Step::RestoreGuestConfig(p) => {
                     rep.guest_config_restores.push(p.clone());
                     Ok(())
@@ -432,7 +486,7 @@ pub async fn execute(
         .await;
         match r {
             Ok(()) => rep.completed.push(st.describe()),
-            Err(e) => return Err((rep, e)),
+            Err(e) => return Err(Box::new((rep, e))),
         }
     }
     Ok(rep)
@@ -533,60 +587,147 @@ mod tests {
             "<domain>base</domain>\n"
         );
 
-        // Rollback: domain running, shuts down on first poll.
+        // Rollback: domain running, shuts down on first poll; the start is
+        // left to the controller's lifecycle (no `virsh start`).
         std::fs::write(&p.overlay, b"overlay").unwrap();
         answer(&f, &v(&["domstate", "vopnsense"]), "running\n");
         answer(&f, &v(&["shutdown", "vopnsense"]), "");
         answer(&f, &v(&["domstate", "vopnsense"]), "shut off\n");
         answer(&f, &argv_of(&p.rollback[1]), "defined\n");
-        answer(&f, &argv_of(&p.rollback[3]), "started\n");
+        let before = f.calls().len();
         let rep = execute(&f, &p.rollback).await.unwrap();
         assert!(!p.overlay.exists(), "overlay discarded");
         assert_eq!(
             rep.guest_config_restores,
             vec![dir.path().join("guest-config.xml")]
         );
+        assert_eq!(rep.domain_starts, vec!["vopnsense".to_owned()]);
+        assert_eq!(rep.commit, CommitState::NotStarted);
         assert_eq!(rep.completed.len(), 5);
+        assert!(
+            f.calls()[before..]
+                .iter()
+                .all(|c| c[3] != "start" && c[3] != "destroy"),
+            "{:?}",
+            f.calls()
+        );
 
         // Commit on success, domain running: online blockcommit.
         std::fs::write(&p.overlay, b"overlay").unwrap();
-        let [online, offline, _define] =
-            commit_commands("vopnsense", "vda", &p.overlay, &p.saved_domain_xml).unwrap();
+        let commit = blockcommit_command("vopnsense", "vda", &p.overlay).unwrap();
         answer(&f, &v(&["domstate", "vopnsense"]), "running\n");
-        answer(&f, &online.argv(), "Successfully pivoted\n");
+        answer(&f, &commit.argv(), "Successfully pivoted\n");
+        let before = f.calls().len();
         let rep = execute(&f, &p.commit).await.unwrap();
         assert_eq!(rep.completed.len(), 3);
+        assert_eq!(rep.commit, CommitState::Committed);
         assert!(!p.overlay.exists() && !p.saved_domain_xml.exists());
-        assert!(f.calls().iter().all(|c| c[0] == VIRSH));
-        assert!(f.calls().contains(&online.argv()));
-        assert!(!f.calls().contains(&offline.argv()));
+        assert_eq!(
+            f.calls()[before..],
+            [v(&["domstate", "vopnsense"]), commit.argv()]
+        );
+    }
+
+    fn failed(f: &FakeCommandRunner, argv: &[String], stderr: &str) {
+        f.push(
+            &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+            Ok(CommandOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: stderr.into(),
+            }),
+        );
     }
 
     #[tokio::test]
-    async fn commit_offline_when_shut_off() {
+    async fn commit_refuses_a_domain_that_is_not_running() {
+        // snapshot-1: a shut-off domain is never started, paused or
+        // destroyed here (recovery would see unexpected transitions): the
+        // commit is refused before anything changes and the controller
+        // starts the domain through its lifecycle.
         let dir = tempfile::tempdir().unwrap();
         let p = plan_firmware_snapshot(&target(dir.path()), t0()).unwrap();
-        let [online, offline, define] =
-            commit_commands("vopnsense", "vda", &p.overlay, &p.saved_domain_xml).unwrap();
-        assert_eq!(offline.argv()[..4], [QEMU_IMG, "commit", "-f", "qcow2"]);
         std::fs::write(&p.overlay, b"overlay").unwrap();
         std::fs::write(&p.saved_domain_xml, b"<domain/>").unwrap();
-        let f = FakeCommandRunner::new();
-        answer(&f, &v(&["domstate", "vopnsense"]), "shut off\n");
-        answer(&f, &offline.argv(), "Image committed.\n");
-        answer(&f, &define.argv(), "defined\n");
-        execute(&f, &p.commit).await.unwrap();
-        let calls = f.calls();
-        assert!(calls.contains(&offline.argv()) && calls.contains(&define.argv()));
-        assert!(!calls.contains(&online.argv()));
-        assert!(!p.overlay.exists());
+        for state in ["shut off\n", "crashed\n"] {
+            let f = FakeCommandRunner::new();
+            answer(&f, &v(&["domstate", "vopnsense"]), state);
+            let (rep, e) = *execute(&f, &p.commit).await.unwrap_err();
+            assert_eq!(rep.commit, CommitState::NotStarted);
+            assert!(rep.completed.is_empty());
+            assert!(e.to_string().contains("not running"), "{e}");
+            assert!(e.to_string().contains("nothing was changed"), "{e}");
+            assert_eq!(f.calls(), vec![v(&["domstate", "vopnsense"])]);
+        }
+        assert!(p.overlay.exists() && p.saved_domain_xml.exists());
         // Transitional state: refused, overlay kept.
-        std::fs::write(&p.overlay, b"overlay").unwrap();
         let f = FakeCommandRunner::new();
         answer(&f, &v(&["domstate", "vopnsense"]), "in shutdown\n");
-        let (rep, e) = execute(&f, &p.commit).await.unwrap_err();
+        let (rep, e) = *execute(&f, &p.commit).await.unwrap_err();
         assert!(rep.completed.is_empty() && e.to_string().contains("transitional"));
+        assert_eq!(rep.commit, CommitState::NotStarted);
+        // domstate itself fails: not started either.
+        let f = FakeCommandRunner::new();
+        failed(&f, &v(&["domstate", "vopnsense"]), "error: no connection");
+        let (rep, _) = *execute(&f, &p.commit).await.unwrap_err();
+        assert_eq!(rep.commit, CommitState::NotStarted);
         assert!(p.overlay.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_state_tells_how_far_the_commit_got() {
+        // snapshot-2: the caller must know whether the base was touched.
+        let dir = tempfile::tempdir().unwrap();
+        let p = plan_firmware_snapshot(&target(dir.path()), t0()).unwrap();
+        let commit = blockcommit_command("vopnsense", "vda", &p.overlay).unwrap();
+        std::fs::write(&p.overlay, b"overlay").unwrap();
+        std::fs::write(&p.saved_domain_xml, b"<domain/>").unwrap();
+
+        // blockcommit fails: attempted (the base may be partly merged),
+        // the overlay and the saved XML are kept.
+        let f = FakeCommandRunner::new();
+        answer(&f, &v(&["domstate", "vopnsense"]), "paused\n");
+        failed(
+            &f,
+            &commit.argv(),
+            "error: block commit failed: No space left",
+        );
+        let (rep, e) = *execute(&f, &p.commit).await.unwrap_err();
+        assert_eq!(rep.commit, CommitState::Attempted);
+        assert!(rep.completed.is_empty());
+        assert!(e.to_string().contains("No space left"), "{e}");
+        assert!(p.overlay.exists() && p.saved_domain_xml.exists());
+
+        // The pivot succeeds but the cleanup fails: committed.
+        std::fs::remove_file(&p.overlay).unwrap();
+        std::fs::create_dir(&p.overlay).unwrap();
+        std::fs::write(p.overlay.join("busy"), b"x").unwrap();
+        let f = FakeCommandRunner::new();
+        answer(&f, &v(&["domstate", "vopnsense"]), "running\n");
+        answer(&f, &commit.argv(), "Successfully pivoted\n");
+        let (rep, e) = *execute(&f, &p.commit).await.unwrap_err();
+        assert_eq!(rep.commit, CommitState::Committed);
+        assert_eq!(rep.completed.len(), 1);
+        assert!(matches!(e, MaintenanceError::Io { .. }), "{e}");
+
+        // The state is part of the report and serializes in snake_case.
+        assert_eq!(
+            serde_json::to_string(&CommitState::NotStarted).unwrap(),
+            "\"not_started\""
+        );
+        assert_eq!(ExecReport::default().commit, CommitState::NotStarted);
+    }
+
+    #[tokio::test]
+    async fn domain_activity_is_validated_and_queried() {
+        let f = FakeCommandRunner::new();
+        assert!(domain_is_active(&f, "bad name;").await.is_err());
+        assert!(f.calls().is_empty());
+        answer(&f, &v(&["domstate", "vm1"]), "idle\n");
+        assert!(domain_is_active(&f, "vm1").await.unwrap());
+        answer(&f, &v(&["domstate", "vm1"]), "shut off\n");
+        assert!(!domain_is_active(&f, "vm1").await.unwrap());
+        assert!(blockcommit_command("vm1", "vda", Path::new("relative")).is_err());
     }
 
     #[tokio::test]
@@ -661,11 +802,11 @@ mod tests {
         };
         failing(q);
         failing(nq);
-        let (rep, e) = execute(&f, &p.create).await.unwrap_err();
+        let (rep, e) = *execute(&f, &p.create).await.unwrap_err();
         assert_eq!(rep.completed.len(), 1);
         assert!(e.to_string().contains("error: unsupported"));
         // RemoveFile on a directory fails with an I/O error.
-        let (_, e) = execute(&f, &[Step::RemoveFile(dir.path().to_path_buf())])
+        let (_, e) = *execute(&f, &[Step::RemoveFile(dir.path().to_path_buf())])
             .await
             .unwrap_err();
         assert!(matches!(e, MaintenanceError::Io { .. }));

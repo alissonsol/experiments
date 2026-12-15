@@ -219,6 +219,21 @@ pub struct Lifecycle {
     recovery: RwLock<Option<RecoveryHandle>>,
     status: RwLock<Option<RecoveryStatus>>,
     owns_enrolled: AtomicBool,
+    /// Serializes the claim of the enrolled tables with the status
+    /// watcher's update of `owns_enrolled` ([`Lifecycle::claim_enrolled_tables`]).
+    owns_lock: Mutex<()>,
+    /// Serializes guest writes of the recovery-relevant tables between
+    /// recovery's guest port and the proxy area's push
+    /// ([`Lifecycle::enrolled_tables_writer`]).
+    tables_writer: tokio::sync::Mutex<()>,
+    /// The enrolled set last forwarded by the proxy area (re-sent to every
+    /// new recovery runtime; persisted, see [`Lifecycle::load_enrolled`]).
+    enrolled: Mutex<Option<EnrolledSet>>,
+    /// Serializes the forward of the enrolled set
+    /// ([`Lifecycle::enrolled_changed`]) with the installation of a new
+    /// recovery runtime ([`recovery::start`]), so the newest set is always
+    /// the last one a runtime receives.
+    forward_lock: tokio::sync::Mutex<()>,
     config_block: RwLock<Option<String>>,
     expected_stops: Mutex<Vec<std::time::Instant>>,
     fallback_profile: RwLock<Option<String>>,
@@ -318,11 +333,69 @@ impl Lifecycle {
         self.config_block.read().clone()
     }
 
-    /// Forwards the enrolled client set to recovery (always, so an outage
-    /// started later uses the current set). Returns false when recovery is
-    /// not running.
-    pub async fn enrolled_changed(&self, set: EnrolledSet) -> bool {
+    /// Forwards the enrolled client set to recovery when it differs from
+    /// the last one (a new runtime gets the current set at start, see
+    /// [`recovery::start`], so an outage started later uses it), remembers
+    /// it and persists it (`lifecycle.json`) for the recovery runtime of
+    /// the next controller start. Returns true when the set was delivered
+    /// to a running runtime.
+    pub async fn enrolled_changed(&self, ctx: &AppState, set: EnrolledSet) -> bool {
+        let _fwd = self.forward_lock.lock().await;
+        if self.load_enrolled(ctx).as_ref() == Some(&set) {
+            return false;
+        }
+        self.remember_enrolled(ctx, &set);
         self.send(Event::EnrolledChanged(set)).await
+    }
+
+    /// Keeps `set` as the current enrolled set, in memory and persisted.
+    fn remember_enrolled(&self, ctx: &AppState, set: &EnrolledSet) {
+        *self.enrolled.lock() = Some(set.clone());
+        if let Err(e) = self.store(ctx).update(|p| p.enrolled = Some(set.clone())) {
+            tracing::warn!(error = %e, "enrolled set not persisted");
+        }
+    }
+
+    /// The enrolled set last forwarded with [`Lifecycle::enrolled_changed`]
+    /// in this process.
+    pub fn last_enrolled(&self) -> Option<EnrolledSet> {
+        self.enrolled.lock().clone()
+    }
+
+    /// The enrolled set last forwarded, in this process or (after a
+    /// controller restart) persisted by the previous one: the content the
+    /// guest's persisted `vop_enrolled4/6` hold.
+    pub fn load_enrolled(&self, ctx: &AppState) -> Option<EnrolledSet> {
+        let mut m = self.enrolled.lock();
+        if m.is_none() {
+            match self.store(ctx).load() {
+                Ok(p) => m.clone_from(&p.enrolled),
+                Err(e) => tracing::warn!(error = %e, "persisted enrolled set not readable"),
+            }
+        }
+        m.clone()
+    }
+
+    /// Serializes guest writes of `vop_enrolled4/6` (and the other
+    /// recovery tables): recovery's guest port holds the guard while it
+    /// claims the tables ([`Lifecycle::claim_enrolled_tables`]) and writes
+    /// one; the proxy area holds it while it checks
+    /// [`Lifecycle::owns_enrolled_tables`] and pushes its own. Either the
+    /// proxy push lands before recovery's write (which then replaces it),
+    /// or the proxy sees the claim and holds its push back.
+    pub async fn enrolled_tables_writer(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.tables_writer.lock().await
+    }
+
+    /// Marks the enrolled tables as owned by recovery at once, before the
+    /// status watcher reports it (recovery's guest port calls this before
+    /// it writes a recovery table; the runtime publishes the status that
+    /// owns the tables before it dispatches the writes, so the watcher
+    /// never clears the claim with an older status, see
+    /// [`recovery::apply_status`]).
+    pub fn claim_enrolled_tables(&self) {
+        let _g = self.owns_lock.lock();
+        self.owns_enrolled.store(true, Ordering::SeqCst);
     }
 
     /// Sends one input to the recovery runtime.
@@ -468,7 +541,13 @@ mod tests {
         assert!(l.recovery_status().is_none());
         assert!(l.subscribe_recovery().is_none());
         assert!(l.config_changes_blocked().is_none());
-        assert!(!l.enrolled_changed(EnrolledSet::default()).await);
+        assert!(l.last_enrolled().is_none());
+        {
+            let _w = l.enrolled_tables_writer().await;
+            assert!(l.tables_writer.try_lock().is_err(), "serialized");
+            l.claim_enrolled_tables();
+        }
+        assert!(l.owns_enrolled_tables());
         assert!(!l.take_expected_stop());
         l.set_tuning(Tuning::fast());
         l.expect_stop();
@@ -477,7 +556,61 @@ mod tests {
         assert!(format!("{l:?}").contains("Lifecycle"));
         l.spawn_task(tokio::spawn(async {}));
         l.stop();
+        assert!(!l.owns_enrolled_tables(), "released on stop");
         assert_eq!(RecoveryTimings::default().retry_backoff_ms, 5_000);
+    }
+
+    #[tokio::test]
+    async fn enrolled_set_is_kept_persisted_and_deduplicated() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = crate::app::AppContext::fake(dir.path()).expect("fake");
+        let ctx = &app.ctx;
+        let l = &ctx.areas.lifecycle;
+        assert!(l.last_enrolled().is_none());
+        assert!(l.load_enrolled(ctx).is_none(), "nothing persisted yet");
+        let set = EnrolledSet {
+            v4: vec!["192.168.1.10/32".parse().expect("v4")],
+            v6: Vec::new(),
+        };
+        assert!(!l.enrolled_changed(ctx, set.clone()).await, "no runtime");
+        assert_eq!(
+            l.last_enrolled(),
+            Some(set.clone()),
+            "kept for the next runtime"
+        );
+        assert_eq!(
+            l.store(ctx).load().expect("load").enrolled,
+            Some(set.clone()),
+            "persisted for the next controller start"
+        );
+        // A controller restart: nothing in memory, the persisted set is
+        // loaded (the content of the guest's persisted tables).
+        *l.enrolled.lock() = None;
+        l.store(ctx).invalidate();
+        assert_eq!(l.load_enrolled(ctx), Some(set.clone()));
+        assert_eq!(l.last_enrolled(), Some(set.clone()));
+        // Unchanged: neither sent nor written again.
+        let written = std::fs::metadata(l.store(ctx).path())
+            .and_then(|m| m.modified())
+            .expect("mtime");
+        assert!(!l.enrolled_changed(ctx, set).await);
+        assert_eq!(
+            std::fs::metadata(l.store(ctx).path())
+                .and_then(|m| m.modified())
+                .expect("mtime"),
+            written
+        );
+        // An unreadable store is reported, not fatal.
+        *l.enrolled.lock() = None;
+        l.store(ctx).invalidate();
+        std::fs::write(l.store(ctx).path(), b"{not json").expect("corrupt");
+        assert!(l.load_enrolled(ctx).is_none());
+        assert!(!l.enrolled_changed(ctx, EnrolledSet::default()).await);
+        assert_eq!(
+            l.last_enrolled(),
+            Some(EnrolledSet::default()),
+            "kept in memory"
+        );
     }
 
     #[tokio::test]

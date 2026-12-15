@@ -5,7 +5,10 @@
 //! * `lifecycle.json` next to the state database (atomic writes): the
 //!   managed domain identity (UUID generated once, VM-001), the host
 //!   network captures (NET-010) and the capture taken before activation,
-//!   and whether activation completed;
+//!   whether activation completed, and the enrolled set last forwarded to
+//!   recovery (FAIL-005: a controller that starts into an inspection
+//!   outage blocks or routes the clients the guest's persisted
+//!   `vop_enrolled4/6` hold before the proxy area classified again);
 //! * the `failure_event` table (design 13.4): one row per failure episode,
 //!   upserted from `vop_recovery`'s records and read back for
 //!   `GET /failure/events`.
@@ -20,6 +23,7 @@ use vop_contracts::api::{FailureEvent, HostCapture};
 use vop_contracts::errors::ApiError;
 use vop_domain::UtcTimestamp;
 use vop_domain::policy::{FailureClass, FailurePolicy};
+use vop_recovery::EnrolledSet;
 use vop_recovery::timing::FailureEventRow;
 
 /// File name of the persisted lifecycle facts.
@@ -49,6 +53,9 @@ pub struct Persisted {
     pub activation_capture: Option<String>,
     /// Activation finished successfully.
     pub activated: bool,
+    /// The enrolled set last forwarded to recovery
+    /// ([`super::Lifecycle::enrolled_changed`]).
+    pub enrolled: Option<EnrolledSet>,
 }
 
 /// The lifecycle store.
@@ -85,6 +92,12 @@ impl Store {
         };
         *c = Some(p.clone());
         Ok(p)
+    }
+
+    /// Drops the cached facts: the next [`Store::load`] reads the file (a
+    /// controller restart, in tests).
+    pub fn invalidate(&self) {
+        *self.cached.lock() = None;
     }
 
     /// Applies `f` and writes the result atomically (mode 0600).

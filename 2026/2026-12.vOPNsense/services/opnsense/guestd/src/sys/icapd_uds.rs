@@ -137,19 +137,34 @@ mod tests {
             .await;
         assert!(matches!(r, Err(SysError::NotRunning(_))), "{r:?}");
         // A socket file nobody listens on: connection refused.
+        // A child forked by a concurrent test can briefly hold a copy of the
+        // listening descriptor until its exec closes it (CLOEXEC); in that
+        // window a connect still succeeds and is then reset. Retry until the
+        // descriptor is gone: the result must then be "not running".
         let stale = dir.path().join("stale.sock");
         drop(std::os::unix::net::UnixListener::bind(&stale).expect("bind"));
-        let r = UdsIcapdControl {
+        let stale_ctl = UdsIcapdControl {
             path: stale,
             timeout: Duration::from_secs(1),
+        };
+        let mut r = Ok(ControlResponse {
+            status: 0,
+            body: Vec::new(),
+        });
+        for _ in 0..50 {
+            r = stale_ctl
+                .call(ControlRequest {
+                    method: "GET".into(),
+                    path: "/".into(),
+                    body: None,
+                    timeout: None,
+                })
+                .await;
+            if matches!(r, Err(SysError::NotRunning(_))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        .call(ControlRequest {
-            method: "GET".into(),
-            path: "/".into(),
-            body: None,
-            timeout: None,
-        })
-        .await;
         assert!(matches!(r, Err(SysError::NotRunning(_))), "{r:?}");
         // The peer accepts and resets mid-answer: a peer error, not "not running".
         let reset = dir.path().join("reset.sock");

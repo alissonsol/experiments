@@ -38,6 +38,10 @@ struct Fx {
 fn fx() -> Fx {
     let dir = tempfile::tempdir().expect("tmp");
     let app = AppContext::fake(dir.path()).expect("fake");
+    fx_with(dir, app)
+}
+
+fn fx_with(dir: tempfile::TempDir, app: FakeApp) -> Fx {
     let backend = FakeBackend::healthy(dir.path());
     app.ctx.areas.maintenance.set_backend(backend.clone());
     app.ctx
@@ -534,6 +538,8 @@ fn snapshot_answers(f: &Fx, target: &vop_maintenance::snapshot::SnapshotTarget, 
         v
     };
     if commit {
+        // Checked by the controller, then by vop-maintenance.
+        ans(virsh(&["domstate", &target.domain]), "running\n");
         ans(virsh(&["domstate", &target.domain]), "running\n");
         ans(
             virsh(&[
@@ -548,15 +554,42 @@ fn snapshot_answers(f: &Fx, target: &vop_maintenance::snapshot::SnapshotTarget, 
             "",
         );
     } else {
+        // Checked by the controller, then by the stop step; the start
+        // goes through the lifecycle, never `virsh start`.
+        ans(virsh(&["domstate", &target.domain]), "shut off\n");
         ans(virsh(&["domstate", &target.domain]), "shut off\n");
         let saved = plan.saved_domain_xml.display().to_string();
         ans(virsh(&["define", &saved]), "");
-        ans(virsh(&["start", &target.domain]), "");
     }
 }
 
 fn firmware_fx() -> (Fx, vop_maintenance::snapshot::SnapshotTarget) {
-    let f = fx();
+    firmware_setup(fx())
+}
+
+/// Like [`firmware_fx`] on an activated appliance (lifecycle fakes, managed
+/// VM running, recovery up): the revert starts the VM through the
+/// lifecycle.
+async fn firmware_fx_activated() -> (
+    Fx,
+    vop_maintenance::snapshot::SnapshotTarget,
+    crate::areas::lifecycle::fakes::Harness,
+) {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = crate::areas::lifecycle::fakes::Harness::new(dir.path(), crate::app::Mode::Normal)
+        .await
+        .expect("harness");
+    let op = h
+        .activate(&dir.path().join("root"), crate::testkit::valid_config())
+        .await
+        .expect("activate");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let app = h.app.clone();
+    let (f, target) = firmware_setup(fx_with(dir, app));
+    (f, target, h)
+}
+
+fn firmware_setup(f: Fx) -> (Fx, vop_maintenance::snapshot::SnapshotTarget) {
     let target = vop_maintenance::snapshot::SnapshotTarget {
         domain: "vopnsense".into(),
         system_disk: "vda".into(),
@@ -608,7 +641,9 @@ async fn firmware_update_snapshots_backs_up_and_commits() {
 
 #[tokio::test]
 async fn failed_firmware_update_reverts_the_snapshot() {
-    let (f, target) = firmware_fx();
+    let (f, target, h) = firmware_fx_activated().await;
+    let uuid = h.vm().expect("vm");
+    let starts = h.app.hypervisor.domain(uuid).map_or(0, |d| d.starts);
     let ctx = &f.app.ctx;
     run_check(ctx).await;
     snapshot_answers(&f, &target, false);
@@ -633,6 +668,22 @@ async fn failed_firmware_update_reverts_the_snapshot() {
         op.rollback
     );
     assert!(op.message.unwrap_or_default().contains("pkg failed"));
+    // The revert started the VM again through the lifecycle (adopted: it
+    // runs in this fake), never with a bare `virsh start`.
+    assert!(
+        !f.backend
+            .runner
+            .calls()
+            .iter()
+            .any(|c| c.get(3).is_some_and(|a| a == "start")),
+        "{:?}",
+        f.backend.runner.calls()
+    );
+    assert!(h.vm_running());
+    assert_eq!(
+        h.app.hypervisor.domain(uuid).map_or(0, |d| d.starts),
+        starts
+    );
     // Without a snapshot target the firmware plan cannot start.
     f.backend.script.lock().snapshot = None;
     f.app.clock.advance_ms(2_000);
@@ -648,6 +699,82 @@ async fn failed_firmware_update_reverts_the_snapshot() {
     let op = wait_op(ctx, op_id(&v)).await;
     let m = op.message.unwrap_or_default();
     assert!(m.contains("no snapshot"), "{m} {:?}", op.state);
+    h.ctx().areas.lifecycle.stop();
+}
+
+#[tokio::test]
+async fn commit_failing_after_it_started_is_not_reverted() {
+    // snapshot-2 through the apply operation: the undo of the snapshot step
+    // refuses, the operation fails (not rolled back) and asks for
+    // intervention; the overlay is kept.
+    let (f, target) = firmware_fx();
+    let ctx = &f.app.ctx;
+    run_check(ctx).await;
+    let plan = snapshot::plan_firmware_snapshot(&target, ctx.clock.now()).expect("plan");
+    let r = &f.backend.runner;
+    for st in &plan.create {
+        if let snapshot::Step::SaveOutput(spec, _, _)
+        | snapshot::Step::RunWithFallback(spec, _, _) = st
+        {
+            let argv = spec.argv();
+            r.answer(
+                &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+                "<domain/>",
+            );
+        }
+    }
+    let domstate = [
+        snapshot::VIRSH,
+        "-c",
+        snapshot::LIBVIRT_URI,
+        "domstate",
+        &target.domain,
+    ];
+    r.answer(&domstate, "running\n");
+    r.answer(&domstate, "running\n");
+    r.push(
+        &[
+            snapshot::VIRSH,
+            "-c",
+            snapshot::LIBVIRT_URI,
+            "blockcommit",
+            &target.domain,
+            &target.system_disk,
+            "--active",
+            "--pivot",
+            "--wait",
+            "--verbose",
+        ],
+        Ok(vop_maintenance::sys::CommandOutput {
+            status: Some(1),
+            stdout: String::new(),
+            stderr: "error: QEMU monitor closed".into(),
+        }),
+    );
+    let (st, v) = call(
+        &f,
+        "POST",
+        "/updates/apply",
+        Some(json!({"items": ["opnsense:firmware"], "confirmation": DISRUPTIVE_CONFIRMATION})),
+    )
+    .await;
+    assert_eq!(st, 202, "{v}");
+    let op = wait_op(ctx, op_id(&v)).await;
+    assert_eq!(op.state, OperationState::Failed, "{:?}", op.message);
+    let m = op.message.clone().unwrap_or_default();
+    assert!(m.contains("Intervention required"), "{m}");
+    let rb = format!("{:?}", op.rollback);
+    assert!(rb.contains("not reverted"), "{rb}");
+    let overlay = target.vm_dir.join(format!("system.{}.qcow2", plan.name));
+    assert_eq!(overlay, plan.overlay);
+    // No stop / define of the revert ran.
+    assert!(
+        !r.calls().iter().any(|c| c
+            .get(3)
+            .is_some_and(|a| ["define", "shutdown", "destroy"].contains(&a.as_str()))),
+        "{:?}",
+        r.calls()
+    );
 }
 
 #[tokio::test]

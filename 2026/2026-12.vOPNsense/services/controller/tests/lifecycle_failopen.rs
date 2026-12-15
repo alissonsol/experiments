@@ -1,15 +1,20 @@
-//! Requirements: FAIL-004, FAIL-005, FAIL-006, VM-005
+//! Requirements: FAIL-004, FAIL-005, FAIL-006, VM-005, PRX-003
 //!
 //! Fail-open entry and exit (design 13.3): with fail-open selected (every
 //! disclosure acknowledged) a VM failure activates the pre-rendered
 //! fallback profile and verifies it; once the restarted guest is healthy
 //! the fallback is deactivated, its leases are imported into the guest and
-//! only then are the VM links raised again.
+//! only then are the VM links raised again. A fail-open inspection outage
+//! (design 13.2) moves the enrolled clients the proxy area forwarded to
+//! recovery from `vop_enrolled4/6` into `vop_failopen` (no MAC tagged
+//! meanwhile) and restores them once inspection verifies again.
 
+use vop_contracts::guest::GuestServiceName;
 use vop_domain::config::FailOpenDisclosure;
 use vop_domain::policy::FailurePolicy;
 use vopnsensed::app::Mode;
 use vopnsensed::areas::lifecycle::fakes::Harness;
+use vopnsensed::areas::proxy_ca_cache::clients;
 use vopnsensed::testkit::valid_config;
 
 fn pos(ops: &[String], name: &str) -> usize {
@@ -175,4 +180,79 @@ async fn fail_open_with_an_invalid_fallback_profile_is_degraded() {
         "alarm raised"
     );
     h.ctx().areas.lifecycle.stop();
+}
+
+fn entries(h: &Harness, table: &str) -> Option<Vec<ipnet::IpNet>> {
+    h.last_alias(table).map(|a| a.entries)
+}
+
+#[tokio::test]
+async fn fail_open_inspection_outage_routes_the_enrolled_clients_and_restores_them() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let mut cfg = valid_config();
+    cfg.failure.policy = FailurePolicy::FailOpen;
+    cfg.failure.disclosures_acknowledged = FailOpenDisclosure::ALL.to_vec();
+    let op = h
+        .activate(&dir.path().join("root"), cfg)
+        .await
+        .expect("activate");
+    assert_eq!(
+        op.state,
+        vop_domain::operation::OperationState::Succeeded,
+        "{op:?}"
+    );
+    let ctx = h.ctx().clone();
+    let (v4, v6) = h.enroll_client().await.expect("enroll");
+    assert_eq!(entries(&h, "vop_enrolled4"), Some(vec![v4]));
+    assert_eq!(entries(&h, "vop_enrolled6"), Some(vec![v6]));
+    assert_eq!(
+        ctx.areas.lifecycle.last_enrolled().map(|s| s.all()),
+        Some(vec![v4, v6])
+    );
+
+    h.fakes.guest.set_service(GuestServiceName::Squid, false);
+    assert!(
+        h.until(20, |h| entries(h, "vop_failopen") == Some(vec![v4, v6])
+            && entries(h, "vop_enrolled4") == Some(vec![])
+            && entries(h, "vop_enrolled6") == Some(vec![]))
+            .await,
+        "{:?}",
+        h.fakes.guest.aliases()
+    );
+    assert!(ctx.areas.lifecycle.owns_enrolled_tables());
+    // Nothing tagged while the tables are empty (FAIL-004).
+    assert!(
+        h.fakes
+            .guest
+            .link_layer()
+            .last()
+            .is_some_and(|p| p.ether.is_empty() && p.tagged.is_empty()),
+        "{:?}",
+        h.fakes.guest.link_layer().last()
+    );
+    // Fail-open never blocks.
+    assert!(entries(&h, "vop_inspect_down4").is_none_or(|e| e.is_empty()));
+    let m = clients::refresh_tables(&ctx).await.expect("refresh");
+    assert!(m.contains("held back"), "{m}");
+    assert_eq!(entries(&h, "vop_enrolled4"), Some(vec![]));
+
+    h.fakes.guest.set_service(GuestServiceName::Squid, true);
+    assert!(
+        h.until(20, |h| entries(h, "vop_enrolled4") == Some(vec![v4])
+            && entries(h, "vop_enrolled6") == Some(vec![v6])
+            && entries(h, "vop_failopen") == Some(vec![])
+            && !clients::recovery_owns_tables(h.ctx()))
+            .await,
+        "{:?}",
+        h.fakes.guest.aliases()
+    );
+    let m = clients::refresh_tables(&ctx).await.expect("refresh");
+    assert!(
+        m.contains("interception tables pushed (1 IPv4, 1 IPv6)"),
+        "{m}"
+    );
+    ctx.areas.lifecycle.stop();
 }

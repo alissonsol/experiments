@@ -493,7 +493,12 @@ impl RecoveryRuntime {
             // Stamped on receipt: the loop never blocks on a port.
             let now = self.clock.now();
             self.summary.inputs += 1;
-            for a in self.engine.handle(input, now) {
+            let actions = self.engine.handle(input, now);
+            // Published before the actions are dispatched: a port that
+            // acts on a write (the integrator's table ownership claim)
+            // never sees an older status than the one that caused it.
+            status.send_replace(self.engine.status());
+            for a in actions {
                 let lane = lane_of(&a) as usize;
                 if let Some(tx) = senders.get(lane)
                     && tx.send(a).is_err()
@@ -501,7 +506,6 @@ impl RecoveryRuntime {
                     tracing::error!(lane, "recovery lane stopped; action dropped");
                 }
             }
-            status.send_replace(self.engine.status());
         }
         drop(senders);
         for w in workers {

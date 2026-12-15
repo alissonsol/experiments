@@ -157,6 +157,12 @@ fn guest_err(e: impl std::fmt::Display) -> PortError {
 impl GuestPort for GuestAdapter {
     async fn update_alias(&self, update: &AliasUpdate) -> Result<(), PortError> {
         let ctx = up(&self.ctx)?;
+        // The proxy area's push of `vop_enrolled4/6` cannot interleave:
+        // the tables are claimed under the writer guard, so a push either
+        // landed before this write or sees the claim and holds back.
+        let l = &ctx.areas.lifecycle;
+        let _writer = l.enrolled_tables_writer().await;
+        l.claim_enrolled_tables();
         // Link-layer tags of enrolled MACs follow recovery's tables
         // (withdrawn before a fail-open outage empties them).
         crate::areas::proxy_ca_cache::link_layer::before_recovery_tables(&ctx, &update.name).await;
@@ -488,8 +494,22 @@ fn libvirt_state(s: DomainState) -> VmRunState {
 pub fn apply_status(ctx: &AppState, s: &RecoveryStatus) {
     let l = &ctx.areas.lifecycle;
     *l.status.write() = Some(s.clone());
-    l.owns_enrolled
-        .store(s.owns_enrolled_tables, std::sync::atomic::Ordering::SeqCst);
+    {
+        // The latest published status, not `s` (which may predate a claim
+        // made by the guest port since): the runtime publishes the status
+        // that owns the tables before it dispatches their writes, so any
+        // status read after a claim still owns them until the outage ends.
+        let _g = l.owns_lock.lock();
+        let owns = l
+            .recovery
+            .read()
+            .as_ref()
+            .map_or(s.owns_enrolled_tables, |h| {
+                h.status.borrow().owns_enrolled_tables
+            });
+        l.owns_enrolled
+            .store(owns, std::sync::atomic::Ordering::SeqCst);
+    }
     super::refresh_unrecoverable(ctx);
     ctx.state.set_failure(s.active_failure.clone());
     ctx.state.set_recovering(s.recovering.clone());
@@ -528,8 +548,38 @@ pub async fn start(ctx: &AppState, cfg: &DesiredConfig, boot: bool) -> Result<()
     let (handle, join) = RecoveryRuntime::new(engine, ports, clock, opts).spawn();
     let mut rx = handle.status.clone();
     let events = handle.events.clone();
+    // The new engine starts with an empty enrolled set: hand it the
+    // current one before any health input can reach it, so an outage
+    // detected at start (an already-failed guest) blocks or routes the
+    // enrolled clients (FAIL-003/005). The current set is the one the
+    // proxy area last forwarded in this process, else the one the previous
+    // controller run persisted (what the guest's persisted
+    // `vop_enrolled4/6` hold; at process start the proxy area has not
+    // classified yet), else a classification of the guest's leases read
+    // now. Under the forward lock until the runtime is installed: a set
+    // forwarded meanwhile waits and then reaches this runtime.
+    let l = &ctx.areas.lifecycle;
+    let forward = l.forward_lock.lock().await;
+    let set = match l.load_enrolled(ctx) {
+        Some(set) => Some(set),
+        None => {
+            let set = crate::areas::proxy_ca_cache::clients::enrolled_now(ctx).await;
+            if let Some(s) = &set {
+                l.remember_enrolled(ctx, s);
+            }
+            set
+        }
+    };
+    if let Some(set) = set {
+        let _ = events.send(Event::EnrolledChanged(set)).await;
+    } else {
+        tracing::warn!(
+            "recovery starts without an enrolled set (none forwarded or persisted yet, guest leases not readable); an inspection outage before the first classification does not block or route the enrolled clients"
+        );
+    }
     apply_status(ctx, &rx.borrow());
-    *ctx.areas.lifecycle.recovery.write() = Some(handle);
+    *l.recovery.write() = Some(handle);
+    drop(forward);
     let w = weak.clone();
     let watcher = tokio::spawn(async move {
         while rx.changed().await.is_ok() {
@@ -819,6 +869,68 @@ mod tests {
     use crate::app::AppContext;
     use crate::areas::lifecycle::fakes;
     use crate::areas::lifecycle::ports::Provisioner;
+
+    #[tokio::test]
+    async fn a_set_forwarded_while_a_runtime_starts_reaches_it() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let h = fakes::Harness::new(dir.path(), crate::app::Mode::Normal)
+            .await
+            .expect("harness");
+        let cfg = crate::testkit::valid_config();
+        let op = h
+            .activate(&dir.path().join("root"), cfg.clone())
+            .await
+            .expect("activate");
+        assert_eq!(
+            op.state,
+            vop_domain::operation::OperationState::Succeeded,
+            "{op:?}"
+        );
+        let ctx = h.ctx().clone();
+        let l = &ctx.areas.lifecycle;
+        let set = |ip: &str| vop_recovery::EnrolledSet {
+            v4: vec![ip.parse().expect("v4")],
+            v6: Vec::new(),
+        };
+        assert!(l.enrolled_changed(&ctx, set("192.168.1.10/32")).await);
+        // A forward waits while a runtime is being installed (`start`
+        // holds the lock from reading the set until the handle is in
+        // place), then reaches the installed runtime.
+        let guard = l.forward_lock.lock().await;
+        let pending = {
+            let ctx = ctx.clone();
+            let s = set("192.168.1.11/32");
+            tokio::spawn(async move { ctx.areas.lifecycle.enrolled_changed(&ctx, s).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!pending.is_finished());
+        assert_eq!(l.last_enrolled(), Some(set("192.168.1.10/32")));
+        drop(guard);
+        assert!(pending.await.expect("join"), "delivered");
+        // A runtime started concurrently with a forward ends up with the
+        // newest set, whichever goes first.
+        let newest = set("192.168.1.12/32");
+        let (started, _) = tokio::join!(start(&ctx, &cfg, false), async {
+            tokio::task::yield_now().await;
+            ctx.areas
+                .lifecycle
+                .enrolled_changed(&ctx, newest.clone())
+                .await
+        });
+        started.expect("started");
+        h.fakes
+            .guest
+            .set_service(vop_contracts::guest::GuestServiceName::Squid, false);
+        assert!(
+            h.until(20, |h| h
+                .last_alias("vop_inspect_down4")
+                .is_some_and(|a| a.entries == newest.all()))
+                .await,
+            "{:?}",
+            h.fakes.guest.aliases()
+        );
+        ctx.areas.lifecycle.stop();
+    }
 
     #[tokio::test]
     async fn adapters_without_runtime() {
