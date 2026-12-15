@@ -34,7 +34,9 @@ The installer also writes, per host:
   `systemd-creds encrypt --with-key=auto --name=vopnsense-master`). Both are
   created once and kept across reinstalls;
 - `/etc/tmpfiles.d/vopnsense-runtime-root.conf`: search-only ACLs for the
-  QEMU user on the runtime root (see "QEMU access" below);
+  QEMU user on the runtime root (see "QEMU access" below), and the drop-ins
+  `/etc/systemd/system/{libvirtd,virtqemud}.service.d/50-vopnsense-runtime-acl.conf`
+  (`ExecStartPre=-/usr/bin/systemd-tmpfiles --create` of that file);
 - `<runtime root>/.vopnsense-root` (marker with a UUID) and the drop-ins
   `/etc/systemd/system/{vopnsensed,vopnsense-privileged}.service.d/50-vopnsense-runtime-root.conf`
   (`ReadWritePaths=<runtime root>`).
@@ -56,7 +58,14 @@ the same id that verifies against an identical manifest is kept, so a
 reinstall never deletes the directory a running service executes from), then
 (if the copy's installer differs from the running one) `exec` the copy's
 installer. Then install the files above, run `systemd-sysusers` and
-`systemd-tmpfiles --create`, create the keys, prepare the runtime root, add
+`systemd-tmpfiles --create`, create the keys, prepare the runtime root (an
+empty root gets a new marker; a marked root is adopted, and when its marker
+is not owned by `vopnsense` (a root that the setup wizard initialized as the
+operator) the marker and the layout directories are handed over: each
+top-level layout directory is first frozen `root:root 0700`, then
+`chown -R -P --no-dereference` to `vopnsense:vopnsense` with `o-rwx`, and
+`host-capture/` to `root:root 0700` for the helper; symlinks are never
+followed and a symlinked layout entry is left untouched), add
 the invoking operator (`PKEXEC_UID`) to `vopnsense-admin`, grant QEMU access
 (below), and enable `vopnsense-boot-guard.service`,
 `vopnsense-mgmt-guard.service`, `vopnsense-privileged.socket` and
@@ -143,7 +152,13 @@ uninstall while the network is activated).
   writes `/etc/tmpfiles.d/vopnsense-runtime-root.conf` with
   `a+ <root> - - - - u:libvirt-qemu:--x,d:u::rwx,d:g::r-x,d:o::---,d:u:libvirt-qemu:--x`
   (and the same for `vm/`, `cache/` and `images/` when they already exist),
-  applies it, and `systemd-tmpfiles-setup` re-applies it at every boot. QEMU
+  applies it, and `systemd-tmpfiles-setup` re-applies it at every boot.
+  libvirt is often installed after the service (the prerequisites operation
+  in normal mode), and the QEMU user does not exist before that, so the ACL
+  cannot be applied at install time. Drop-ins for `libvirtd.service` and
+  `virtqemud.service` therefore run `systemd-tmpfiles --create` of the file
+  before the daemon starts (and so before any VM starts); a failure there is
+  ignored (`-`) so libvirt still starts. QEMU
   gets search permission only, on directories; on files the entry is masked
   by the group mode (`0640` → `r--`) and grants nothing. The default base
   entries equal the controller's `UMask=0027`, so file modes do not change.

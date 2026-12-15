@@ -11,7 +11,10 @@ use std::sync::Arc;
 use vop_domain::units::UtcTimestamp;
 use vopnsense_privileged::config::{HelperConfig, HelperPaths, load_approval_key};
 use vopnsense_privileged::server::{Helper, serve};
-use vopnsense_privileged::sys::accounts::{SystemAccounts, lookup_gid, lookup_uid};
+use vopnsense_privileged::sys::accounts::{
+    SystemAccounts, lookup_gid, lookup_group_gid, lookup_uid,
+};
+use vopnsense_privileged::sys::dhcp_probe::RawDhcpProber;
 use vopnsense_privileged::sys::neighbor::RawPacketAnnouncer;
 use vopnsense_privileged::sys::process::TokioExecutor;
 use vopnsense_privileged::sys::socket::SeqPacketListener;
@@ -29,7 +32,7 @@ struct Args {
     /// Base state directory. The helper keeps its admission state, journal
     /// and records in `<state-dir>/privileged` (root, 0700; the helper
     /// refuses to start when it or an ancestor is writable by another
-    /// user); the controller stages releases in `<state-dir>/staged-releases`.
+    /// user).
     #[arg(long, default_value = "/var/lib/vopnsense")]
     state_dir: PathBuf,
     /// Journal path (default: <state-dir>/privileged/privileged-journal.jsonl).
@@ -68,14 +71,18 @@ async fn run(args: Args) -> anyhow::Result<()> {
     };
     let key = load_approval_key(&args.approval_key)?;
     let paths = HelperPaths::production(args.state_dir, args.journal, args.runtime_root);
-    let cfg = HelperConfig::new(controller_uid, key, paths);
-    let helper = Arc::new(Helper::new(
-        cfg,
-        Arc::new(TokioExecutor),
-        Arc::new(RawPacketAnnouncer),
-        Arc::new(SystemAccounts),
-        Arc::new(UtcTimestamp::now),
-    )?);
+    let mut cfg = HelperConfig::new(controller_uid, key, paths);
+    cfg.controller_gid = lookup_group_gid(&cfg.controller_group);
+    let helper = Arc::new(
+        Helper::new(
+            cfg,
+            Arc::new(TokioExecutor),
+            Arc::new(RawPacketAnnouncer),
+            Arc::new(SystemAccounts),
+            Arc::new(UtcTimestamp::now),
+        )?
+        .with_dhcp_prober(Arc::new(RawDhcpProber)),
+    );
     match helper.apply_boot_guard().await {
         Ok(true) => tracing::info!("boot guard applied"),
         Ok(false) => {}

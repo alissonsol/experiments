@@ -228,8 +228,8 @@ function caExtras(ctx: ViewContext): HTMLElement {
       'CA identity and verification',
       loaded(ctx, ca, (s) => [
         grid(
-          ['Generation', 'State', 'Subject', 'SHA-256 fingerprint', 'Valid from', 'Valid until', 'Clients'],
-          s.generations.map((g) => [String(g.generation), badge(g.state, `ca-${g.state}`), g.subject, h('code', null, g.fp_sha256), val(fmtTs(g.not_before)), val(fmtTs(g.not_after)), String(g.clients)]),
+          ['Generation', 'State', 'Subject', 'Serial', 'SHA-256 fingerprint', 'Valid from', 'Valid until', 'Clients'],
+          s.generations.map((g) => [String(g.generation), badge(g.state, `ca-${g.state}`), g.subject, h('code', null, g.serial_hex), h('code', null, g.fp_sha256), val(fmtTs(g.not_before)), val(fmtTs(g.not_after)), String(g.clients)]),
           'CA generations',
         ),
         s.rotation ? h('p', null, `Rotation in progress (operation ${s.rotation}).`) : null,

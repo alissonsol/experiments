@@ -31,6 +31,7 @@ async fn first_apply_runs_the_pipeline_in_dependency_order() {
         names(&op),
         [
             "check-base",
+            "rogue-dhcp-check",
             "host-topology",
             "guest-config",
             "guest-files",
@@ -44,6 +45,7 @@ async fn first_apply_runs_the_pipeline_in_dependency_order() {
     assert_eq!(
         h.ports.calls(),
         [
+            "rogue-dhcp-check",
             "host-topology",
             "guest-config",
             "guest-reload",
@@ -236,6 +238,34 @@ async fn a_failed_guest_write_undoes_the_host_topology() {
 }
 
 #[tokio::test]
+async fn a_rogue_dhcp_server_refuses_the_apply_before_any_change() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    // The first apply switches DHCP on: the gate runs first and refuses.
+    h.ports.fail_once("rogue-dhcp-check");
+    let (_, op) = h.apply(valid_config()).await;
+    assert_ne!(op.state, OperationState::Succeeded, "{op:?}");
+    assert_eq!(h.ports.calls(), ["rogue-dhcp-check"], "nothing else ran");
+    assert!(h.ports.rec.lock().applies.is_empty());
+    assert!(records::current(&h.ctx().db).expect("db").is_none());
+    // Run again once the other server is gone: probed again, applied.
+    h.ports.reset();
+    let (_, op) = h.apply(valid_config()).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert_eq!(
+        h.ports.calls().first().map(String::as_str),
+        Some("rogue-dhcp-check")
+    );
+    // DHCP already on everywhere: a later change does not probe.
+    h.ports.reset();
+    let mut dns = valid_config();
+    dns.dns.local_domain = "d9-9-9-9.example".into();
+    let (_, op) = h.apply(dns).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(!h.ports.calls().contains(&"rogue-dhcp-check".to_owned()));
+}
+
+#[tokio::test]
 async fn a_stale_base_is_a_conflict() {
     let dir = tempfile::tempdir().expect("tmp");
     let h = Harness::new(dir.path());
@@ -287,8 +317,8 @@ async fn secrets_are_stored_never_exported_in_clear_and_protected_exports_need_a
     let (_, op) = h.apply_with(cfg, secrets).await;
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     assert_eq!(
-        h.ports.calls().first().map(String::as_str),
-        Some("store-secrets")
+        h.ports.calls().get(..2),
+        Some(&["rogue-dhcp-check".to_owned(), "store-secrets".to_owned()][..])
     );
     let pushed = h.ports.rec.lock().applies[0].clone();
     assert!(

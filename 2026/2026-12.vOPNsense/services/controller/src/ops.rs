@@ -661,7 +661,12 @@ impl OpsEngine {
         let Some(op) = self.modify(id, |op| {
             op.state = state;
             op.ended_at = Some(now);
-            op.message = message;
+            // A successful operation keeps its last progress report (e.g.
+            // the next step for the operator); otherwise the reason.
+            op.message = match message {
+                None if state == OperationState::Succeeded => op.message.take(),
+                m => m,
+            };
             op.rollback = rollback;
         }) else {
             return;

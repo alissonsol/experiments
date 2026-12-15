@@ -8,7 +8,8 @@
 //! * Two drafts on the same base: the first is planned, approved and
 //!   applied; planning the second then answers `409` with a three-way
 //!   diff (base, ours, theirs) naming the base and the applied revision.
-//! * A draft created on a stale base is refused the same way.
+//! * A draft created by the browser on a stale base (a real revision that
+//!   is no longer the applied one) is refused the same way.
 
 use vop_itest::harness::{Browser, Send};
 use vop_itest::{Builder, Itest};
@@ -161,26 +162,42 @@ async fn concurrent_edits_conflict_with_409() {
             .any(|d| d["path"].as_str().is_some_and(|p| p.contains("vlans"))),
         "{e}"
     );
-    // Apply without a valid approval is refused (no approval token for the
-    // stale plan exists: 428 precondition, or 409 when the base is checked
-    // first).
-    let (s, _) = browser_json(
+    // Applying the stale draft is refused: it was never approved (no
+    // approval can exist for its stale plan), checked before the base.
+    let (s, e) = browser_json(
         &b,
         "POST",
         &format!("/config/drafts/{second}/apply"),
         Some(serde_json::json!({"plan_hash": "0"})),
     )
     .await;
-    assert!(s == 409 || s == 428, "{s}");
-    // Creating a draft on a stale base is refused with the diff too.
-    let (s, e) = h
-        .json(
-            "POST",
-            "/config/drafts",
-            Some(serde_json::json!({"base": 999, "config": valid_config()})),
-        )
-        .await;
-    assert!(s == 409 || s == 404, "{s} {e}");
+    assert_eq!(s, 428, "{e}");
+    assert_eq!(e["code"], "approval_required", "{e}");
+    // The browser creates a draft on the revision it started from before
+    // the native apply (the superseded draft, not the applied revision):
+    // refused with the three-way diff naming the applied revision.
+    let (s, e) = browser_json(
+        &b,
+        "POST",
+        "/config/drafts",
+        Some(serde_json::json!({"base": draft, "config": valid_config()})),
+    )
+    .await;
+    assert_eq!(s, 409, "{e}");
+    assert_eq!(e["code"], "conflict", "{e}");
+    assert_eq!(
+        e["conflict"]["current_revision"],
+        serde_json::to_value(applied).expect("id"),
+        "{e}"
+    );
+    assert!(
+        e["conflict"]["diff"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|x| x["path"]
+                .as_str()
+                .is_some_and(|p| p.contains("local_domain")))),
+        "{e}"
+    );
     // The applied revision is unchanged by the refused attempts.
     assert_eq!(
         h.ctx

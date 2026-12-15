@@ -384,6 +384,120 @@ async fn deadline_without_flow_end_terminates_as_scan_error() {
     h.running.shutdown().await;
 }
 
+/// A response no larger than the tail-hold window releases nothing before
+/// the verdict, so its head is still unsent: a scan error under mandatory
+/// scope gets the complete `403` block page, not a truncated `200` (live
+/// OPNsense 26.7 finding: curl saw `200` and a missing 68-byte body).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scan_error_before_any_release_answers_with_the_block_page() {
+    let h = harness(IdsMode::Ids, |c| c.hold.flow_close_deadline_ms = 200).await;
+    h.suricata.flow_end.store(false, Ordering::SeqCst);
+    let mut c = h.client().await;
+    let x = Exchange::get(70, "http://plain.example/eicar.com");
+    let data = body(68, None);
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
+    c.send(&chunks(&data, 68)).await;
+    c.send(b"0\r\n\r\n").await;
+    let r = c.read_resp().await;
+    assert_eq!(r.status, 200);
+    assert!(r.http.starts_with("HTTP/1.1 403 Forbidden"), "{}", r.http);
+    assert!(r.http.contains("X-Vop-Reason: scan-error"), "{}", r.http);
+    assert!(!r.http.contains("Content-Length: 68"), "{}", r.http);
+    assert!(r.complete, "a complete replacement response");
+    assert_ne!(r.body, data);
+    let ev = h.wait_event(|e| matches!(e, IcapdEvent::Security(s) if matches!(s.outcome, InspectionOutcome::ScanError { .. }))).await;
+    let IcapdEvent::Security(s) = ev else {
+        unreachable!()
+    };
+    assert_eq!(s.action, Action::Blocked);
+    assert_eq!(s.bytes_before_action, Some(Bytes(0)));
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::Transaction(t) if t.txid == x.txid))
+        .await;
+    let IcapdEvent::Transaction(t) = ev else {
+        unreachable!()
+    };
+    assert_eq!(t.status, 403);
+    assert_eq!(t.result, ProxyResult::Rejected);
+    assert_eq!(t.bytes_to_client, Bytes(0));
+    h.running.shutdown().await;
+}
+
+/// An approved IPS drop inside a body that never left the tail hold is
+/// answered with the `ips-blocked` page (and the cached copy is purged).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ips_block_before_any_release_answers_with_the_block_page() {
+    let h = harness(IdsMode::Ips, |_| {}).await;
+    let mut c = h.client().await;
+    let x = Exchange::get(71, "http://plain.example/small-evil");
+    c.send(&x.reqmod("")).await;
+    assert_eq!(c.read_resp().await.status, 204);
+    let data = body(3000, Some(SIG_BODY));
+    c.send(&x.respmod(&res_head(Some(data.len()), ""), "", false))
+        .await;
+    c.send(&chunks(&data, 1000)).await;
+    c.send(b"0\r\n\r\n").await;
+    let r = c.read_resp().await;
+    assert!(r.http.starts_with("HTTP/1.1 403 Forbidden"), "{}", r.http);
+    assert!(r.http.contains("X-Vop-Reason: ips-blocked"), "{}", r.http);
+    assert!(r.complete);
+    let ev = h
+        .wait_event(|e| matches!(e, IcapdEvent::Security(s) if matches!(s.outcome, InspectionOutcome::IpsBlocked { .. })))
+        .await;
+    let IcapdEvent::Security(s) = ev else {
+        unreachable!()
+    };
+    assert_eq!(s.action, Action::Blocked);
+    assert_eq!(s.bytes_before_action, Some(Bytes(0)));
+    assert!(
+        h.purger
+            .urls()
+            .contains(&"http://plain.example/small-evil".to_owned())
+    );
+    h.running.shutdown().await;
+}
+
+/// Late oversize with a hold window at the limit: nothing was released,
+/// so the zero-body oversize page answers, and the body still goes to
+/// quarantine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_oversize_before_any_release_answers_with_the_oversize_page() {
+    let h = harness(IdsMode::Ids, |c| {
+        c.limits.effective_av_limit = 10_000;
+        c.hold.window = 10_000;
+    })
+    .await;
+    let mut c = h.client().await;
+    let x = Exchange::get(72, "http://cdn.example/held.bin");
+    let data = body(25_000, None);
+    c.send(&x.respmod(&res_head(None, ""), "", false)).await;
+    c.send(&chunks(&data, 1000)).await;
+    c.send(b"0\r\n\r\n").await;
+    let r = c.read_resp().await;
+    assert!(r.http.starts_with("HTTP/1.1 403 Forbidden"), "{}", r.http);
+    assert!(
+        r.http.contains("X-Vop-Reason: oversize-quarantine"),
+        "{}",
+        r.http
+    );
+    assert!(r.body.is_empty());
+    let ev = h.wait_event(|e| matches!(e, IcapdEvent::Security(s) if matches!(s.outcome, InspectionOutcome::LimitExceededLate { .. }))).await;
+    let IcapdEvent::Security(s) = ev else {
+        unreachable!()
+    };
+    assert_eq!(s.action, Action::Blocked);
+    assert_eq!(s.bytes_before_action, Some(Bytes(0)));
+    let q = h
+        .wait_event(|e| matches!(e, IcapdEvent::Quarantine(_)))
+        .await;
+    let IcapdEvent::Quarantine(item) = q else {
+        unreachable!()
+    };
+    assert_eq!(item.size, Bytes(25_000));
+    h.running.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn null_body_responses_get_204_or_echo() {
     let h = harness(IdsMode::Ids, |_| {}).await;
@@ -793,6 +907,63 @@ async fn uninspectable_and_request_bodies() {
     c.send(&chunks(&[b'x'; 2000], 500)).await;
     c.send(b"0\r\n\r\n").await;
     assert!(c.read_resp().await.http.contains("request-too-large"));
+    h.running.shutdown().await;
+}
+
+/// Design 14.3 item 6: every CONNECT reaches REQMOD. The three
+/// connection-setup CONNECTs Squid marks (explicit tunnel request,
+/// intercepted TLS before its bump, excluded splice) get `204` without any
+/// event; a CONNECT inside a bumped connection (no mark; a mark inside the
+/// encapsulated HTTP request is client-controlled and ignored) is refused
+/// as uninspectable (live 26.7 review: no silent tunnel).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_setup_passes_and_connect_inside_a_bump_is_refused() {
+    let h = harness(IdsMode::Ids, |_| {}).await;
+    let mut c = h.client().await;
+    let connect = |n: u32, extra_http: &str| {
+        let mut x = Exchange::get(n, "http://tunnel.example/");
+        x.request = format!(
+            "CONNECT tunnel.example:443 HTTP/1.1\r\nHost: tunnel.example:443\r\n{extra_http}\r\n"
+        );
+        x
+    };
+    for (n, mark) in [
+        (70, "X-Vop-Connect-Plain: 1\r\n"),
+        (71, "X-Vop-Connect-Step1: 1\r\n"),
+        (72, "X-Vop-Connect-Splice: 1\r\n"),
+    ] {
+        c.send(&connect(n, "").reqmod(mark)).await;
+        let r = c.read_resp().await;
+        assert_eq!(r.status, 204, "{mark}: {}", r.http);
+    }
+    assert!(h.security().is_empty(), "{:#?}", h.events());
+
+    // Inside a bumped connection: no mark.
+    c.send(&connect(73, "").reqmod("")).await;
+    let r = c.read_resp().await;
+    assert!(r.http.starts_with("HTTP/1.1 403"), "{}", r.http);
+    assert!(r.http.contains("X-Vop-Reason: uninspectable"), "{}", r.http);
+    // The client cannot mark its own CONNECT.
+    c.send(&connect(74, "X-Vop-Connect-Plain: 1\r\n").reqmod(""))
+        .await;
+    assert!(
+        c.read_resp()
+            .await
+            .http
+            .contains("X-Vop-Reason: uninspectable")
+    );
+    let ev = h
+        .wait_event(|e| {
+            matches!(e, IcapdEvent::Security(s) if matches!(
+                &s.outcome,
+                vop_domain::security::InspectionOutcome::Uninspectable { reason } if reason.contains("CONNECT")
+            ))
+        })
+        .await;
+    let IcapdEvent::Security(s) = ev else {
+        unreachable!()
+    };
+    assert_eq!(s.action, vop_domain::security::Action::Blocked);
     h.running.shutdown().await;
 }
 

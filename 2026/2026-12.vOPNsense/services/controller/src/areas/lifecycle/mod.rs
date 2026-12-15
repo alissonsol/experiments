@@ -43,6 +43,7 @@ pub mod network;
 pub mod ports;
 pub mod provision;
 pub mod recovery;
+pub mod rogue_dhcp;
 pub mod startup;
 pub mod store;
 pub mod support;
@@ -133,6 +134,9 @@ pub struct Tuning {
     /// Window in which libvirt transitions count as initiated by the
     /// controller.
     pub expected_window: Duration,
+    /// Setup mode: delay between a successful handover and this
+    /// controller's stop (lets the GUI read the operation result).
+    pub handover_grace: Duration,
     /// Recovery timings.
     pub recovery: RecoveryTimings,
     /// Recovery clock (default: tokio monotonic clock anchored at the
@@ -165,6 +169,7 @@ impl Default for Tuning {
             activation_health_timeout: Duration::from_secs(600),
             libvirt_resubscribe: Duration::from_secs(2),
             expected_window: Duration::from_secs(60),
+            handover_grace: Duration::from_secs(3),
             recovery: RecoveryTimings::default(),
             recovery_clock: None,
         }
@@ -188,6 +193,7 @@ impl Tuning {
             activation_health_timeout: Duration::from_secs(10),
             libvirt_resubscribe: Duration::from_millis(20),
             expected_window: Duration::from_millis(500),
+            handover_grace: Duration::from_millis(50),
             recovery: RecoveryTimings {
                 retry_backoff_ms: 10,
                 inspection_recovery_hold_ms: 50,

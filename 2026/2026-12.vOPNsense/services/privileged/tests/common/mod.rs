@@ -32,6 +32,27 @@ pub fn my_uid() -> u32 {
     nix::unistd::getuid().as_raw()
 }
 
+/// Removes group/other write permission from every directory below `p`
+/// (inclusive), so tests do not depend on the umask they run with.
+pub fn strip_group_other_write(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return;
+    };
+    if !m.is_dir() {
+        return;
+    }
+    let mode = m.permissions().mode() & 0o7777;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode & !0o022)).expect("chmod");
+    for e in std::fs::read_dir(p).expect("read_dir") {
+        strip_group_other_write(&e.expect("entry").path());
+    }
+}
+
+pub fn my_gid() -> u32 {
+    nix::unistd::getgid().as_raw()
+}
+
 pub struct Harness {
     pub dir: tempfile::TempDir,
     pub paths: HelperPaths,
@@ -49,7 +70,39 @@ impl Harness {
         Self::build(controller_uid, RecordingAnnouncer::new())
     }
 
+    /// A harness whose controller group is `gid` (`None`: unknown).
+    pub fn with_gid(gid: Option<u32>) -> Self {
+        Self::build_with(my_uid(), gid, RecordingAnnouncer::new())
+    }
+
     pub fn build(controller_uid: u32, announcer: RecordingAnnouncer) -> Self {
+        Self::build_with(controller_uid, Some(my_gid()), announcer)
+    }
+
+    pub fn build_with(
+        controller_uid: u32,
+        controller_gid: Option<u32>,
+        announcer: RecordingAnnouncer,
+    ) -> Self {
+        Self::build_full(controller_uid, controller_gid, announcer, None)
+    }
+
+    /// A harness whose helper probes DHCP with `prober`.
+    pub fn with_prober(prober: Arc<dyn vopnsense_privileged::dhcp_probe::DhcpProber>) -> Self {
+        Self::build_full(
+            my_uid(),
+            Some(my_gid()),
+            RecordingAnnouncer::new(),
+            Some(prober),
+        )
+    }
+
+    fn build_full(
+        controller_uid: u32,
+        controller_gid: Option<u32>,
+        announcer: RecordingAnnouncer,
+        prober: Option<Arc<dyn vopnsense_privileged::dhcp_probe::DhcpProber>>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         // the helper refuses state directories with group/other-writable
         // ancestors; make the test root independent of the umask
@@ -63,9 +116,11 @@ impl Harness {
         std::fs::write(&paths.install_toml, "runtime_root = \"/srv/vopnsense\"\n")
             .expect("install.toml");
         std::fs::create_dir_all(dir.path().join("srv/vopnsense")).expect("runtime root");
+        strip_group_other_write(&dir.path().join("srv"));
         let exec = Arc::new(FakeExecutor::new());
         let announcer = Arc::new(announcer);
         let mut cfg = HelperConfig::new(controller_uid, key(), paths.clone());
+        cfg.controller_gid = controller_gid;
         cfg.journal_max_bytes = 1 << 20;
         cfg.link_verify_attempts = 3;
         cfg.link_verify_interval = std::time::Duration::from_millis(1);
@@ -73,16 +128,18 @@ impl Harness {
             ("alice".to_owned(), 1001),
             ("root".to_owned(), 0),
         ]));
-        let helper = Arc::new(
-            Helper::new(
-                cfg,
-                exec.clone(),
-                announcer.clone(),
-                Arc::new(accounts),
-                Arc::new(now),
-            )
-            .expect("helper"),
-        );
+        let mut helper = Helper::new(
+            cfg,
+            exec.clone(),
+            announcer.clone(),
+            Arc::new(accounts),
+            Arc::new(now),
+        )
+        .expect("helper");
+        if let Some(p) = prober {
+            helper = helper.with_dhcp_prober(p);
+        }
+        let helper = Arc::new(helper);
         Harness {
             dir,
             paths,

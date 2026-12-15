@@ -527,7 +527,8 @@ mod tests {
                 "dnsmasq-base",
                 "ppp",
                 "bridge-utils",
-                "libwebkit2gtk-4.1-0"
+                "libwebkit2gtk-4.1-0",
+                "pkexec"
             ]
         );
         assert_eq!(r.outdated().len(), 2);
@@ -545,7 +546,8 @@ mod tests {
                     "libvirt-daemon-system",
                     "libvirt-clients",
                     "dnsmasq-base",
-                    "ppp"
+                    "ppp",
+                    "pkexec"
                 ]
                 .into_iter()
                 .map(String::from)
@@ -589,7 +591,7 @@ mod tests {
         let reasons = r.blocking_reasons();
         assert_eq!(
             reasons.len(),
-            5,
+            6,
             "missing ovmf does not block with BIOS boot"
         );
         assert!(
@@ -598,10 +600,10 @@ mod tests {
                 .any(|m| m.contains("ppp 2.5.2-1+1.2 is not fully installed"))
         );
         let api = r.to_api();
-        assert_eq!(api.items.len(), 16);
+        assert_eq!(api.items.len(), 17);
         assert!(api.conditions.is_empty());
         assert!(!api.satisfied());
-        assert_eq!(api.missing().len(), 8);
+        assert_eq!(api.missing().len(), 9);
     }
 
     #[test]

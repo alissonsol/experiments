@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: QUAL-001
 # Removes every libvirt object of the live OPNsense VM pre-validation: the
-# vop-qa-opnsense domain (with its NVRAM), the vop-qa-* isolated networks and
+# vop-qa-opnsense and vop-qa-client domains (with NVRAM), the vop-qa-* isolated networks and
 # the vop-qa-pool storage pool with its volumes, then verifies that
 # `virsh list --all`, `net-list --all` and `pool-list --all` show no vop-qa-*
 # object. Idempotent; safe to run when nothing exists. Only names starting with
@@ -21,16 +21,18 @@ keep_state=0
 exists() { "${VIRSH[@]}" "$@" >/dev/null 2>&1; }
 
 teardown_domain() {
-  qa_name_ok "$QA_DOMAIN" || return 1
-  if exists dominfo "$QA_DOMAIN"; then
-    if [[ "$("${VIRSH[@]}" domstate "$QA_DOMAIN" 2>/dev/null)" != "shut off" ]]; then
-      qa_log "destroying domain $QA_DOMAIN"
-      "${VIRSH[@]}" destroy "$QA_DOMAIN" >/dev/null 2>&1 || true
+  local dom
+  for dom in "${QA_DOMAINS[@]}"; do
+    qa_name_ok "$dom" || continue
+    exists dominfo "$dom" || continue
+    if [[ "$("${VIRSH[@]}" domstate "$dom" 2>/dev/null)" != "shut off" ]]; then
+      qa_log "destroying domain $dom"
+      "${VIRSH[@]}" destroy "$dom" >/dev/null 2>&1 || true
     fi
-    qa_log "undefining domain $QA_DOMAIN"
-    "${VIRSH[@]}" undefine "$QA_DOMAIN" --nvram >/dev/null 2>&1 \
-      || "${VIRSH[@]}" undefine "$QA_DOMAIN" >/dev/null 2>&1 || true
-  fi
+    qa_log "undefining domain $dom"
+    "${VIRSH[@]}" undefine "$dom" --nvram >/dev/null 2>&1 \
+      || "${VIRSH[@]}" undefine "$dom" >/dev/null 2>&1 || true
+  done
 }
 
 teardown_networks() {

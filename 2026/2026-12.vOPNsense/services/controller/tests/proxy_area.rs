@@ -546,6 +546,19 @@ async fn de_enroll_kills_the_client_states() {
     proxy_ca_cache::tick(&fx.ctx().clone(), 1).await;
     let before = last_alias(&fx, "vop_enrolled4").await.expect("pushed");
     assert!(contains_ip(&before, CLIENT_IP), "{before:?}");
+    // PRX-007: the tick that first puts the address into the interception
+    // table kills its direct states, and only those of that address.
+    let tick_kills = fx.requests("POST", "/v1/pf/kill-states").await;
+    assert_eq!(tick_kills.len(), 1, "{tick_kills:?}");
+    let addrs = tick_kills[0]["addrs"].as_array().expect("addrs");
+    assert_eq!(addrs.len(), 1, "{}", tick_kills[0]);
+    assert!(
+        addrs[0]
+            .as_str()
+            .is_some_and(|a| contains_ip(&[a.to_owned()], CLIENT_IP)),
+        "{}",
+        tick_kills[0]
+    );
     let op = fx
         .run(
             "POST",
@@ -555,12 +568,9 @@ async fn de_enroll_kills_the_client_states() {
         .await;
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     let kills = fx.requests("POST", "/v1/pf/kill-states").await;
-    assert_eq!(kills.len(), 1);
-    assert!(
-        kills[0]["addrs"].to_string().contains(CLIENT_IP),
-        "{}",
-        kills[0]
-    );
+    assert_eq!(kills.len(), tick_kills.len() + 1, "{kills:?}");
+    let last = kills.last().expect("de-enroll kill");
+    assert!(last["addrs"].to_string().contains(CLIENT_IP), "{last}");
     assert_eq!(client_status(&fx, &id).await.as_deref(), Some("direct"));
     let after = last_alias(&fx, "vop_enrolled4").await.expect("pushed");
     assert!(!contains_ip(&after, CLIENT_IP), "{after:?}");

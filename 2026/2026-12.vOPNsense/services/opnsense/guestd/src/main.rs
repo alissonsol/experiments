@@ -6,7 +6,10 @@
 //!   the mTLS API on the management address only, starts background tasks
 //!   and runs until SIGTERM/SIGINT;
 //! * `aclhelper <name>`: Squid external ACL helper answering membership of
-//!   the client address in the named vop table from the ACL snapshot.
+//!   the client address in the named vop table from the ACL snapshot;
+//! * `enroll-serve --www <dir> --user <name>`: the confined, unprivileged
+//!   enrollment page server guestd starts itself (listener sockets on
+//!   stdin, design 16.2.1); never run by hand.
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -14,8 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use vop_guestd::config::{DEFAULT_CONFIG_PATH, GuestdConfig};
 use vop_guestd::sys::SystemClock;
+use vop_guestd::sys::enroll_isolation::ProcessIsolation;
 use vop_guestd::sys::icapd_uds::UdsIcapdControl;
-use vop_guestd::sys::platform::RealHost;
+use vop_guestd::sys::platform::{ENROLL_USER, RealHost};
 use vop_guestd::sys::process::TokioRunner;
 use vop_guestd::{Deps, Guestd, server};
 
@@ -41,6 +45,16 @@ enum Cmd {
         #[arg(long)]
         snapshot: Option<PathBuf>,
     },
+    /// Confined enrollment page server (started by guestd).
+    #[command(hide = true)]
+    EnrollServe {
+        /// Page directory (becomes the chroot).
+        #[arg(long)]
+        www: PathBuf,
+        /// Unprivileged account to run as.
+        #[arg(long)]
+        user: String,
+    },
 }
 
 fn main() -> std::process::ExitCode {
@@ -48,6 +62,10 @@ fn main() -> std::process::ExitCode {
     match cli.cmd.unwrap_or(Cmd::Serve) {
         Cmd::Serve => serve(cli.config),
         Cmd::Aclhelper { name, snapshot } => aclhelper(cli.config, name, snapshot),
+        Cmd::EnrollServe { www, user } => {
+            init_tracing();
+            vop_guestd::sys::enroll_isolation::child_main(&www, &user)
+        }
     }
 }
 
@@ -85,7 +103,7 @@ fn aclhelper(config: PathBuf, name: String, snapshot: Option<PathBuf>) -> std::p
     }
 }
 
-fn serve(config: PathBuf) -> std::process::ExitCode {
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -94,6 +112,10 @@ fn serve(config: PathBuf) -> std::process::ExitCode {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
+}
+
+fn serve(config: PathBuf) -> std::process::ExitCode {
+    init_tracing();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -133,6 +155,11 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
             path: cfg.paths.icapd_control.clone(),
             timeout: Duration::from_secs(cfg.icapd.control_timeout_secs),
         }),
+        enroll_isolation: Some(Arc::new(ProcessIsolation::new(
+            &std::env::current_exe()?,
+            &cfg.paths.enroll_www,
+            ENROLL_USER,
+        ))),
     };
     let g = Guestd::new(cfg, deps);
     g.startup().await;

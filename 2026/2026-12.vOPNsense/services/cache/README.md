@@ -23,7 +23,7 @@ still has to be shown by AT-17 to AT-22.
 | `inventory` | Verified-inventory reconciliation engine | none |
 | `metrics` | Request and byte hit ratios, revalidations, tunnel bucket | none |
 | `admin` | Plans for enable/disable (`POST /v1/files` body), removal and purge (contract purge bodies plus guest steps) | none |
-| `store_key` | `cache_key_hash` identity (re-exported from `vop_contracts::guest`), sanitized display URL, origin host, filename | none |
+| `store_key` | `cache_key_hash` identity (re-exported from `vop_contracts::guest`), sanitized display URL (user info, query and fragment removed; token-like path segments, e.g. signed-URL tokens, replaced by `{redacted}` with the design-19 rule of `vop_telemetry::redact`; guestd's inventory uses the same function), origin host, filename | none |
 | `verify` | Verification drivers built on the `SwapFiles` and `CacheManager` traits | through traits |
 | `sys` | `FsSwapFiles` (reads swap files), `CurlManager` (fixed argv `curl -sS -i --noproxy * --max-time 30 http://127.0.0.1:<port>/squid-internal-mgr/objects`, `admin::manager_argv`; default port 3127, `vop_domain::config::SQUID_MANAGER_PORT`). Squid 7 on OPNsense 26.7 ships no `squidclient`. | yes (guest) |
 

@@ -64,6 +64,10 @@ impl InventoryStore for FsInventoryStore {
         let path = self.dir.join(&name);
         let tmp = self.dir.join(format!(".{name}.tmp"));
         let text = inv.to_json()?;
+        // The store directory (`<runtime>/state/ids-inventory`) does not
+        // exist before the first rule inventory (live OPNsense 26.7 run:
+        // the first save failed with ENOENT, so no inventory was ever kept).
+        std::fs::create_dir_all(&self.dir).map_err(|e| Self::io(&self.dir, e))?;
         let mut f = std::fs::File::create(&tmp).map_err(|e| Self::io(&tmp, e))?;
         f.write_all(text.as_bytes())
             .map_err(|e| Self::io(&tmp, e))?;
@@ -148,5 +152,14 @@ mod tests {
                 .expect("none")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_first_save_creates_the_store_directory() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = FsInventoryStore::new(dir.path().join("state/ids-inventory"));
+        let inv = Inventory::build(vec![inv_rule(RuleOrigin::EtOpen, 1, 1, "a", None)], ts());
+        assert_eq!(store.save(&inv).expect("save"), inv.file_name());
+        assert_eq!(store.load_latest().expect("load"), Some(inv));
     }
 }

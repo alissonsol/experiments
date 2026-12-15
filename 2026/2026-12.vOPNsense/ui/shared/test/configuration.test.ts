@@ -8,14 +8,14 @@
 // deactivate) send the right requests with typed confirmations.
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiClient } from '../src/api/client';
-import type { ConflictBody, StateSnapshot } from '../src/generated/index';
+import type { ConflictBody, Operation, StateSnapshot } from '../src/generated/index';
 import { routeDef } from '../src/routes';
 import { AppStore } from '../src/store/store';
 import { configurationTab } from '../src/tabs/configuration/index';
 import { confirmPlan, planView } from '../src/tabs/configuration/page';
 import { PHRASES, SECTIONS, sectionView } from '../src/tabs/configuration/sections';
 import { APPLY_PHRASE, ConfigSession, isDisruptive } from '../src/tabs/configuration/session';
-import { ACTIVATE_PHRASE, WIZARD_STEPS } from '../src/tabs/configuration/setup';
+import { ACTIVATE_PHRASE, SETUP_MODE_STEPS, WIZARD_STEPS, wizardSteps } from '../src/tabs/configuration/setup';
 import { ApiError } from '../src/transport/Transport';
 import { DESIRED, draftView, FakeTransport, NOW, plan } from './fixtures';
 import { answerDialog, button, click, makeCtx, mountView, openDialog, settle, text, type Mounted } from './harness';
@@ -285,6 +285,8 @@ describe('configuration pages', () => {
   it('CA: package export, rotation and compromise with typed confirmation', async () => {
     m = await mountView('configuration', 'ca');
     expect(text(m.el)).toContain('CN=vOPNsense CA 1');
+    expect(text(m.el)).toContain('Serial');
+    expect(text(m.el)).toContain('5f3a9c01');
     expect(text(m.el)).toContain('Rotation in progress (operation op-rot)');
     expect(text(m.el)).toContain('-ExpectedSha256');
     await click(m.el, 'Export enrollment package');
@@ -607,7 +609,7 @@ describe('setup wizard', () => {
   };
 
   it('walks every step in the fixed order and activates with ACTIVATE', async () => {
-    m = await mountView('configuration', 'setup', { 'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: false, draft: 10, activation: null } }, unconfigured);
+    m = await mountView('configuration', 'setup', { 'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: false, draft: 10, activation: null, setup_mode: false, os_supported: true } }, unconfigured);
     expect(WIZARD_STEPS.map((s) => s.label)).toEqual([
       'Runtime root',
       'Prerequisites',
@@ -672,14 +674,80 @@ describe('setup wizard', () => {
     expect(text(m.el)).toContain('Step 4 of 17: WAN');
   });
 
+  it('in setup mode only chooses the runtime root, checks the OS and installs the service', async () => {
+    const st = { step: 'prerequisites', runtime_root: '/srv/vopnsense', prerequisites_ok: false, draft: 7, activation: null as string | null, setup_mode: true, os_supported: false };
+    const finalMessage = 'system service installed and starting; this setup-mode controller stops now. Reopen the GUI (./run.sh)';
+    m = await mountView(
+      'configuration',
+      'setup',
+      {
+        'GET /setup/status': () => ({ ...st }),
+        'GET /operations/:id': (c: { path: string }): Operation => ({
+          id: c.path.split('/').pop() ?? '',
+          kind: 'setup.handover',
+          domain: 'network',
+          state: 'succeeded',
+          steps: [],
+          progress_pct: 100,
+          cancellable: false,
+          requested_at: NOW - 2000,
+          started_at: NOW - 2000,
+          ended_at: NOW - 1000,
+          message: finalMessage,
+          rollback: null,
+          requested_by: null,
+        }),
+      },
+      unconfigured,
+    );
+    expect(wizardSteps(null)).toBe(WIZARD_STEPS);
+    expect(SETUP_MODE_STEPS.map((s) => s.kind)).toEqual(['runtime-root', 'os-check', 'install-service']);
+    // Setup-mode drafts are not carried over: nothing is resumed.
+    expect(m.transport.callsTo('PATCH', '/config/drafts/7')).toHaveLength(0);
+    expect(text(m.el)).toContain('Step 1 of 3: Runtime root');
+    expect(text(m.el)).toContain('setup mode');
+    const labels = Array.from(m.el.querySelectorAll('.wizard-steps li')).map((li) => li.textContent);
+    expect(labels).toEqual(['Runtime root', 'Operating-system check', 'Install the service & hand over']);
+    // No configuration step and no prerequisite installation in setup mode.
+    for (const absent of ['WAN', 'IDS inventory approval', 'Exclusions approval', 'Review plan & activate']) expect(labels).not.toContain(absent);
+    await click(m.el, 'Next');
+    expect(text(m.el)).toContain('Step 2 of 3: Operating-system check');
+    expect(text(m.el)).toContain('not supported');
+    expect(text(m.el)).toContain('qemu-kvm');
+    expect(text(m.el)).toContain('KVM missing');
+    expect(m.el.textContent).not.toContain('Install missing prerequisites');
+    st.os_supported = true;
+    const before = m.transport.callsTo('GET', '/setup/status').length;
+    await click(m.el, 'Check again');
+    expect(m.transport.callsTo('GET', '/setup/status').length).toBeGreaterThan(before);
+    expect(text(m.el)).toContain('supported');
+    expect(m.transport.callsTo('POST', '/host/prerequisites/install')).toHaveLength(0);
+    await click(m.el, 'Next');
+    expect(text(m.el)).toContain('Step 3 of 3: Install the service & hand over');
+    expect((button(m.el, 'Next')).disabled).toBe(true);
+    expect(text(m.el)).toContain('install-service.sh');
+    await click(m.el, 'Activate');
+    await answerDialog({}, false);
+    expect(m.transport.callsTo('POST', '/setup/activate')).toHaveLength(0);
+    st.activation = 'op-x';
+    st.step = 'activate';
+    await click(m.el, 'Activate');
+    await answerDialog({ confirmation: ACTIVATE_PHRASE });
+    expect(m.transport.callsTo('POST', '/setup/activate')[0]?.body).toEqual({ draft: 7, plan_hash: '', confirmation: 'ACTIVATE' });
+    await settle();
+    expect(m.transport.callsTo('GET', '/operations/op-x').length).toBeGreaterThan(0);
+    expect(text(m.el)).toContain(finalMessage);
+    expect(m.transport.callsTo('POST', '/config/drafts/:id/plan')).toHaveLength(0);
+  });
+
   it('shows completion once setup is complete', async () => {
-    m = await mountView('configuration', 'setup', { 'GET /setup/status': { step: 'complete', runtime_root: '/srv', prerequisites_ok: true, draft: null, activation: null } });
+    m = await mountView('configuration', 'setup', { 'GET /setup/status': { step: 'complete', runtime_root: '/srv', prerequisites_ok: true, draft: null, activation: null, setup_mode: false, os_supported: true } });
     expect(text(m.el)).toContain('Setup complete');
   });
 
   it('reports resume failures and unavailable status', async () => {
     m = await mountView('configuration', 'setup', {
-      'GET /setup/status': { step: 'configure', runtime_root: null, prerequisites_ok: false, draft: 5, activation: null },
+      'GET /setup/status': { step: 'configure', runtime_root: null, prerequisites_ok: false, draft: 5, activation: null, setup_mode: false, os_supported: true },
       'PATCH /config/drafts/:id': new Error('draft gone'),
     });
     expect(text(m.ctx.notify.el)).toContain('draft gone');

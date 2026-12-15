@@ -1,4 +1,4 @@
-// Requirements: GUI-001, GUI-002, APP-006, MON-001, LOG-003
+// Requirements: GUI-001, GUI-002, APP-006, MON-001, LOG-003, LOG-001
 // Application store (design 21.1): the state snapshot, live entities fed by
 // the SSE stream (operations, attention items, metrics, security events,
 // proxy transactions) and invalidation counters that views use to reload
@@ -20,6 +20,7 @@ import type { ApiClient } from '../api/client';
 import type { ConnectionStatus } from '../transport/Transport';
 import { tracked, unavailable, type Tracked } from './freshness';
 import { batch, signal, type Signal } from './signal';
+import { timeDisplay, type TimeDisplay } from '../time';
 
 /** Keys of invalidation counters (bumped by events and resyncs). */
 export type Topic = 'config' | 'clients' | 'cache' | 'operations' | 'filtering' | 'proxy' | 'state' | 'approvals';
@@ -82,6 +83,8 @@ export class AppStore {
   readonly topics: Record<Topic, Signal<number>>;
   /** Number of resyncs performed. */
   readonly resyncs: Signal<number>;
+  /** Display time-zone preference (LOG-001; host by default, UTC selectable). */
+  readonly time: Signal<TimeDisplay> = timeDisplay;
   /** Last SSE sequence number seen. */
   lastSeq: number | null = null;
 

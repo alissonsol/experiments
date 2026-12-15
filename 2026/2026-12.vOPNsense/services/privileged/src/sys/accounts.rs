@@ -29,3 +29,11 @@ pub fn lookup_gid(user: &str) -> Option<u32> {
         .flatten()
         .map(|u| u.gid.as_raw())
 }
+
+/// GID of the group `group`, if it exists.
+pub fn lookup_group_gid(group: &str) -> Option<u32> {
+    nix::unistd::Group::from_name(group)
+        .ok()
+        .flatten()
+        .map(|g| g.gid.as_raw())
+}

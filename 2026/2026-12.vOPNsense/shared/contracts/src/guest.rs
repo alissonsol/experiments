@@ -1178,6 +1178,124 @@ enum ContentKind {
     HexKey,
     /// A SHA-256 fingerprint (64 hex digits, colons allowed).
     Fingerprint,
+    /// A Suricata rule file: key markers are allowed only inside short
+    /// `content:`/`pcre:` pattern values of rule lines, where they are
+    /// detection patterns (ET Open matches on `PuTTY-User-Key-File` and
+    /// PEM key headers), never elsewhere.
+    SuricataRules,
+}
+
+/// Suricata rule actions (a rule line starts with one, optionally
+/// commented out with `#`).
+const RULE_ACTIONS: [&str; 7] = [
+    "alert",
+    "drop",
+    "pass",
+    "reject",
+    "rejectsrc",
+    "rejectdst",
+    "rejectboth",
+];
+
+/// True when `line` is a (possibly commented-out) Suricata rule: an
+/// action keyword, a space and a parenthesized option list.
+fn is_rule_line(line: &str) -> bool {
+    let l = line.trim_start().trim_start_matches('#').trim_start();
+    let Some((action, rest)) = l.split_once(' ') else {
+        return false;
+    };
+    RULE_ACTIONS.contains(&action) && rest.contains('(') && rest.trim_end().ends_with(')')
+}
+
+/// Longest run of base64 characters a pattern value of a rule line may
+/// hold. Detection patterns are short; a key body is not.
+const MAX_RULE_BASE64_RUN: usize = 200;
+
+/// Splits a rule line into the text outside pattern values and the
+/// pattern values (the quoted values of `content:` and `pcre:` options,
+/// `\"` escapes honoured). `None` when a quoted value is unterminated.
+fn split_rule_patterns(line: &str) -> Option<(String, Vec<String>)> {
+    let mut outside = String::with_capacity(line.len());
+    let mut values = Vec::new();
+    let mut rest = line;
+    loop {
+        let next = ["content:", "pcre:"]
+            .iter()
+            .filter_map(|k| rest.find(k).map(|i| (i, k.len())))
+            .min();
+        let Some((i, klen)) = next else {
+            outside.push_str(rest);
+            return Some((outside, values));
+        };
+        outside.push_str(&rest[..i + klen]);
+        let after = &rest[i + klen..];
+        let trimmed = after.trim_start();
+        let Some(body) = trimmed.strip_prefix('"') else {
+            rest = after;
+            continue;
+        };
+        let mut end = None;
+        let mut escaped = false;
+        for (j, c) in body.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => {
+                    end = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let j = end?;
+        values.push(body[..j].to_owned());
+        rest = &body[j + 1..];
+    }
+}
+
+fn longest_base64_run(t: &str) -> usize {
+    let mut best = 0;
+    let mut cur = 0;
+    for b in t.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=' {
+            cur += 1;
+            best = best.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
+/// True when a rule line carries key material: a marker outside the
+/// `content:`/`pcre:` pattern values, or a pattern value with a marker
+/// that also holds a base64 run longer than [`MAX_RULE_BASE64_RUN`] (a
+/// key body rather than a detection pattern).
+fn rule_line_has_key(line: &str, marked: impl Fn(&str) -> bool) -> bool {
+    let Some((outside, values)) = split_rule_patterns(line) else {
+        return marked(line);
+    };
+    marked(&outside)
+        || values
+            .iter()
+            .any(|v| marked(v) && longest_base64_run(v) > MAX_RULE_BASE64_RUN)
+}
+
+/// True when `text` carries a private key marker; for
+/// [`ContentKind::SuricataRules`] a marker is accepted only as (part of)
+/// a short `content:`/`pcre:` pattern value of a rule line.
+fn has_key_marker(text: &str, kind: ContentKind) -> bool {
+    let marked = |t: &str| PRIVATE_KEY_MARKERS.iter().any(|m| t.contains(m));
+    match kind {
+        ContentKind::SuricataRules => text.lines().any(|l| {
+            if is_rule_line(l) {
+                rule_line_has_key(l, marked)
+            } else {
+                marked(l)
+            }
+        }),
+        _ => marked(text),
+    }
 }
 
 /// Allowlisted guest file destinations (closed set). The guest path is
@@ -1324,6 +1442,7 @@ impl GuestFileTarget {
             }
             GuestFileTarget::ProbeKey => ContentKind::HexKey,
             GuestFileTarget::CaFingerprint => ContentKind::Fingerprint,
+            GuestFileTarget::PayloadSuricataRules => ContentKind::SuricataRules,
             _ => ContentKind::Text,
         }
     }
@@ -1408,11 +1527,11 @@ impl GuestFileWrite {
         if text.contains('\0') {
             return Err(err("content contains NUL"));
         }
-        if PRIVATE_KEY_MARKERS.iter().any(|m| text.contains(m)) {
+        if has_key_marker(text, self.target.content_kind()) {
             return Err(err("contains private key material"));
         }
         match self.target.content_kind() {
-            ContentKind::Text => Ok(()),
+            ContentKind::Text | ContentKind::SuricataRules => Ok(()),
             ContentKind::JsonObject => match serde_json::from_str::<serde_json::Value>(text) {
                 Ok(serde_json::Value::Object(_)) => Ok(()),
                 _ => Err(err("content is not a JSON object")),
@@ -2434,6 +2553,50 @@ mod extension_tests {
             GuestFileTarget::IcapdConfig,
             "-----BEGIN PRIVATE KEY-----\n",
         ));
+        // A key block in a rule file is still refused; a rule that matches
+        // on a key marker (ET Open, live OPNsense 26.7 run) is accepted.
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::PayloadSuricataRules,
+            "alert tcp any any -> any any (sid:1;)\n-----BEGIN PRIVATE KEY-----\nMIIE\n",
+        ));
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::PayloadSuricataRules,
+            "# PuTTY-User-Key-File-3: ssh-ed25519\n",
+        ));
+        GuestFileWrite::new(
+            GuestFileTarget::PayloadSuricataRules,
+            "alert http any any -> any any (msg:\"key\"; content:\"PuTTY-User-Key-File\"; sid:2;)\n\
+             # drop http any any -> any any (content:\"-----BEGIN RSA PRIVATE KEY-----\"; sid:3;)\n",
+        )
+        .validate()
+        .expect("key markers inside rules are patterns");
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::IcapdConfig,
+            "alert http any any -> any any (content:\"PuTTY-User-Key-File\"; sid:2;)\n",
+        ));
+        // A marker outside a pattern value, or a complete single-line key
+        // wrapped in a rule, is refused.
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::PayloadSuricataRules,
+            "alert http any any -> any any (msg:\"-----BEGIN PRIVATE KEY-----\"; sid:4;)\n",
+        ));
+        let key_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(10);
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::PayloadSuricataRules,
+            format!(
+                "alert x (content:\"-----BEGIN PRIVATE KEY-----{key_body}-----END PRIVATE KEY-----\"; sid:5;)\n"
+            ),
+        ));
+        reject(&GuestFileWrite::new(
+            GuestFileTarget::PayloadSuricataRules,
+            "alert http any any -> any any (content:\"PuTTY-User-Key-File; sid:6;)\n",
+        ));
+        GuestFileWrite::new(
+            GuestFileTarget::PayloadSuricataRules,
+            "alert http any any -> any any (content:\"a\\\"b\"; pcre:\"/BEGIN OPENSSH PRIVATE/i\"; content: \"x\"; sid:7;)\n",
+        )
+        .validate()
+        .expect("escaped quotes and pcre values");
         reject(&GuestFileWrite::new(
             GuestFileTarget::SquidCacheInclude,
             vec![b'a'; GUEST_FILE_MAX_LEN + 1],

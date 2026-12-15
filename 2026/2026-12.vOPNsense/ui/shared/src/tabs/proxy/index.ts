@@ -1,4 +1,4 @@
-// Requirements: PXY-001, PXY-002, PXY-003, PRX-003, PRX-007, PRX-008, CACHE-008, AV-005, LOG-002
+// Requirements: PXY-001, PXY-002, PXY-003, PRX-003, PRX-007, PRX-008, CACHE-008, AV-005, LOG-002, LOG-001
 // Proxy tab (design 21.2): clients (enrolled vs direct with reasons,
 // binding, CA generation, probe and actions), the verified cache inventory
 // with its uncertainty banner, quarantine, transactions, metrics with
@@ -362,7 +362,7 @@ function transactions(ctx: ViewContext): HTMLElement {
     'div',
     null,
     h('h1', null, 'Transactions'),
-    h('div', { class: 'filters' }, timeFilter('From (UTC)', (from) => setWindow({ from })), timeFilter('To (UTC)', (to) => setWindow({ to }))),
+    h('div', { class: 'filters' }, timeFilter('From', (from) => setWindow({ from })), timeFilter('To', (to) => setWindow({ to }))),
     reactive(ctx.scope, () => {
       const counts = resultCounts(rows.get());
       const eligible = [...counts.values()].reduce((a, b) => a + b, 0);

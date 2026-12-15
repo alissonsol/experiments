@@ -26,4 +26,16 @@ draft: RevisionId | null,
 /**
  * Activation operation in progress.
  */
-activation: OperationId | null, };
+activation: OperationId | null, 
+/**
+ * The controller runs in setup mode (in the operator's session, before
+ * the system service is installed, design 4.3): its wizard only
+ * chooses the runtime root, checks the host operating system and
+ * installs the service; configuration happens after the handover.
+ */
+setup_mode: boolean, 
+/**
+ * The host operating-system gate (Ubuntu 26.04, x86_64; DEV-001)
+ * passed at the last prerequisite evaluation.
+ */
+os_supported: boolean, };

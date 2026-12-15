@@ -1,4 +1,4 @@
-//! Requirements: APP-002, PRE-002, UPD-002, NET-010, FAIL-004, VM-002
+//! Requirements: APP-002, PRE-002, UPD-002, NET-010, FAIL-004, VM-002, NET-004
 //!
 //! Dispatch of admitted privileged operations (design 8): one handler per
 //! [`PrivOp`] variant. Handlers run external programs only through the
@@ -11,6 +11,7 @@
 //! they read from disk.
 
 mod apt;
+mod dhcp;
 mod fallback;
 mod foreign_vm;
 mod hostnet;
@@ -22,6 +23,7 @@ mod system;
 
 use crate::allowlist::check_argv;
 use crate::config::HelperConfig;
+use crate::dhcp_probe::DhcpProber;
 use crate::error::OpError;
 use crate::exec::{CommandOutput, CommandSpec, ExecError, Executor};
 use crate::fsutil::atomic_write;
@@ -65,6 +67,8 @@ pub struct OpContext {
     pub exec: Arc<dyn Executor>,
     /// Gratuitous ARP / NA sender.
     pub announcer: Arc<dyn NeighborAnnouncer>,
+    /// Rogue DHCP prober (NET-004).
+    pub prober: Arc<dyn DhcpProber>,
     /// Account lookup.
     pub accounts: Arc<dyn Accounts>,
     /// Journal (for `ReadJournal`).
@@ -233,6 +237,12 @@ impl OpContext {
             }
             PrivOp::HostForwardingStatus => status::forwarding_status(self).await,
             PrivOp::FallbackVerify => status::fallback_verify(self).await,
+            PrivOp::FallbackValidate { profile_id } => fallback::validate(self, profile_id).await,
+            PrivOp::DhcpProbe {
+                nic,
+                probes,
+                listen_ms,
+            } => Ok(dhcp::probe(self, nic, probes, *listen_ms).await),
             PrivOp::ReadJournal { since } => {
                 let entries = self
                     .journal

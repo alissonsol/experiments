@@ -169,6 +169,12 @@ chmod 0644 /etc/rc.conf.d/vop_guestd
 # it is enabled, and Squid's RESPMOD chain (bypass=off) needs it.
 printf '%s\n' 'vop_icapd_enable="YES"' > /etc/rc.conf.d/vop_icapd
 chmod 0644 /etc/rc.conf.d/vop_icapd
+# The payload Suricata (design 14.3) likewise starts once vop-guestd has
+# written suricata-payload.yaml; without the enable switch guest-files
+# never restarted it and Squid's tail hold ended every inspected response
+# as a scan error (live OPNsense 26.7: "no pidfile").
+printf '%s\n' 'vop_payload_suricata_enable="YES"' > /etc/rc.conf.d/vop_payload_suricata
+chmod 0644 /etc/rc.conf.d/vop_payload_suricata
 
 # Web GUI certificate fingerprint, returned over the console for pinning.
 step webgui

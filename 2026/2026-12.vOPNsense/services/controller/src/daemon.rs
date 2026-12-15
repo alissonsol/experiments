@@ -75,6 +75,97 @@ pub struct Args {
     /// Directory of the system-wide instance lock (normal mode).
     #[arg(long, hide = true, default_value = RUN_DIR)]
     pub lock_dir: PathBuf,
+    /// Normal mode: how long to wait for a setup-mode controller that is
+    /// handing over (it still holds the instance socket and the HTTPS port
+    /// while the installer it ran starts this service).
+    #[arg(long, hide = true, default_value_t = DEFAULT_HANDOVER_WAIT_SECS)]
+    pub handover_wait_secs: u64,
+    /// Setup mode: install pointer whose appearance (the system service
+    /// was installed, e.g. by scripts/host/install-service.sh in a
+    /// terminal) stops this controller so the service can take over
+    /// (default `/etc/vopnsense/install.toml`).
+    #[arg(long, hide = true)]
+    pub install_pointer: Option<PathBuf>,
+}
+
+/// Poll interval of the setup-mode install-pointer watch.
+const POINTER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Delay between noticing the installation and stopping.
+const POINTER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn pointer_stamp(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Setup mode (design 4.3): stops this controller once the install
+/// pointer appears or changes, i.e. the system service was installed,
+/// which then waits for the instance socket and the HTTPS port.
+async fn watch_install_pointer(
+    ctx: AppState,
+    pointer: PathBuf,
+    initial: Option<std::time::SystemTime>,
+) {
+    loop {
+        tokio::select! {
+            () = ctx.shutdown.cancelled() => return,
+            () = tokio::time::sleep(POINTER_POLL) => {}
+        }
+        let now = pointer_stamp(&pointer);
+        if now.is_some() && now != initial {
+            tracing::info!(
+                pointer = %pointer.display(),
+                "the system service was installed; the setup-mode controller hands over and stops"
+            );
+            tokio::select! {
+                () = ctx.shutdown.cancelled() => return,
+                () = tokio::time::sleep(POINTER_GRACE) => {}
+            }
+            ctx.shutdown.cancel();
+            return;
+        }
+    }
+}
+
+/// Default of [`Args::handover_wait_secs`].
+pub const DEFAULT_HANDOVER_WAIT_SECS: u64 = 30;
+/// Poll interval while waiting for a handover.
+const HANDOVER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Retries `attempt` while it reports "in use" (`busy`) until `wait` has
+/// passed (setup-to-service handover, design 4.3).
+fn retry_while_busy<T, E>(
+    wait: std::time::Duration,
+    mut attempt: impl FnMut() -> Result<T, E>,
+    busy: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut logged = false;
+    loop {
+        match attempt() {
+            Err(e) if busy(&e) && std::time::Instant::now() < deadline => {
+                if !logged {
+                    tracing::info!(
+                        wait_secs = wait.as_secs(),
+                        "another controller still holds the instance; waiting for its handover"
+                    );
+                    logged = true;
+                }
+                std::thread::sleep(HANDOVER_POLL);
+            }
+            r => return r,
+        }
+    }
+}
+
+impl Args {
+    /// The handover wait of this mode (setup mode never waits).
+    pub fn handover_wait(&self) -> std::time::Duration {
+        if self.setup_mode {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_secs(self.handover_wait_secs)
+        }
+    }
 }
 
 /// Startup failure with its exit code.
@@ -221,6 +312,10 @@ pub struct Prepared {
     pub https: Vec<SocketAddr>,
     /// The abstract instance socket (also serves the API).
     guard: InstanceGuard,
+    /// How long binding the HTTPS port may wait for a handover.
+    handover_wait: std::time::Duration,
+    /// Setup mode: the watched install pointer and its stamp at start.
+    install_pointer: Option<(PathBuf, Option<std::time::SystemTime>)>,
     _lock: InstanceLock,
     _run_lock: Option<InstanceLock>,
 }
@@ -254,7 +349,13 @@ pub fn prepare(args: &Args, accounts: Arc<dyn Accounts>) -> Result<Prepared, Dae
             args.instance_socket
         )));
     };
-    let guard = InstanceGuard::acquire(&guard_name)?;
+    // A setup-mode controller that just installed this service releases the
+    // instance socket when the installer returns (design 4.3 handover).
+    let guard = retry_while_busy(
+        args.handover_wait(),
+        || InstanceGuard::acquire(&guard_name),
+        |e| matches!(e, InstanceError::AlreadyRunning { .. }),
+    )?;
     match mode {
         Plan::Setup(dir) => {
             secure_private_dir(&dir, uid)?;
@@ -285,6 +386,15 @@ pub fn prepare(args: &Args, accounts: Arc<dyn Accounts>) -> Result<Prepared, Dae
                 socket,
                 https,
                 guard,
+                handover_wait: args.handover_wait(),
+                install_pointer: Some({
+                    let p = args
+                        .install_pointer
+                        .clone()
+                        .unwrap_or_else(|| InstallToml::default_path().to_path_buf());
+                    let stamp = pointer_stamp(&p);
+                    (p, stamp)
+                }),
                 _lock: lock,
                 _run_lock: None,
             })
@@ -338,6 +448,8 @@ pub fn prepare(args: &Args, accounts: Arc<dyn Accounts>) -> Result<Prepared, Dae
                 socket,
                 https,
                 guard,
+                handover_wait: args.handover_wait(),
+                install_pointer: None,
                 _lock: lock,
                 _run_lock: Some(run_lock),
             })
@@ -370,8 +482,20 @@ pub async fn serve(
         (unix, Some(guard))
     };
     let mut tcp = Vec::new();
+    let bind_deadline = tokio::time::Instant::now() + prepared.handover_wait;
     for addr in &prepared.https {
-        match bind_loopback(*addr).await {
+        let bound = loop {
+            match bind_loopback(*addr).await {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse
+                        && tokio::time::Instant::now() < bind_deadline =>
+                {
+                    tokio::time::sleep(HANDOVER_POLL).await;
+                }
+                r => break r,
+            }
+        };
+        match bound {
             Ok(l) => tcp.push(l),
             // `[::1]` is optional: hosts without IPv6 still serve 127.0.0.1.
             Err(e) if addr.is_ipv6() && !tcp.is_empty() => {
@@ -397,6 +521,9 @@ pub async fn serve(
         ctx.clone(),
         crate::sys::notify::watchdog_interval(),
     ));
+    if let Some((pointer, initial)) = prepared.install_pointer.clone() {
+        tasks.spawn(watch_install_pointer(ctx.clone(), pointer, initial));
+    }
     ctx.state.update_capability(CapabilityId::Gui, |c| {
         c.status = CapStatus::Verified;
         c.detail = format!("API on {}", prepared.socket);
@@ -408,7 +535,12 @@ pub async fn serve(
     }
     tracing::info!(socket = %prepared.socket, https = ?prepared.https, mode = ?ctx.mode, "vopnsensed ready");
     ready();
-    shutdown.cancelled().await;
+    // An external signal, or the controller itself (a setup-mode controller
+    // stops after handing over to the installed service).
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = ctx.shutdown.cancelled() => {}
+    }
     tracing::info!("vopnsensed stopping");
     ctx.shutdown.cancel();
     while tasks.join_next().await.is_some() {}
@@ -777,5 +909,134 @@ mod tests {
                 .exit_code(),
             78
         );
+    }
+
+    #[test]
+    fn busy_attempts_are_retried_until_the_deadline() {
+        let mut n = 0;
+        let r: Result<u32, &str> = retry_while_busy(
+            std::time::Duration::from_secs(5),
+            || {
+                n += 1;
+                if n < 3 { Err("busy") } else { Ok(n) }
+            },
+            |e| *e == "busy",
+        );
+        assert_eq!(r, Ok(3));
+        let r: Result<u32, &str> = retry_while_busy(
+            std::time::Duration::from_secs(5),
+            || Err("fatal"),
+            |e| *e == "busy",
+        );
+        assert_eq!(r, Err("fatal"), "other errors are not retried");
+        let r: Result<u32, &str> =
+            retry_while_busy(std::time::Duration::ZERO, || Err("busy"), |e| *e == "busy");
+        assert_eq!(r, Err("busy"), "no wait: the first answer");
+        assert_eq!(
+            args(&["--setup-mode"]).handover_wait(),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            args(&["--runtime-root-from", "/x"]).handover_wait(),
+            std::time::Duration::from_secs(DEFAULT_HANDOVER_WAIT_SECS)
+        );
+    }
+
+    /// Design 4.3 handover: the setup-mode controller still holds the
+    /// instance socket and the HTTPS port while the installer it ran
+    /// starts the service; the service waits for both instead of failing,
+    /// and the setup controller stops serving by itself once it cancels
+    /// its own shutdown token.
+    #[tokio::test]
+    async fn the_installed_service_waits_for_the_setup_controller_handover() {
+        // /var/tmp is disk-backed on Ubuntu (the runtime root refuses tmpfs).
+        let dir = tempfile::tempdir_in("/var/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .expect("tmp");
+        let root_path = dir.path().join("root");
+        let Ok(root) = RuntimeRoot::initialize_new(&root_path)
+            .inspect_err(|e| eprintln!("SKIP handover: {e}"))
+        else {
+            return;
+        };
+        let install = InstallToml::new(
+            root_path.clone(),
+            root.uuid(),
+            dir.path().join("release"),
+            time::OffsetDateTime::now_utc(),
+        );
+        let install_path = dir.path().join("install.toml");
+        install.write(&install_path).expect("write");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        let listen = format!("127.0.0.1:{port}");
+        let guard = guard_name();
+        let pointer = dir.path().join("pointer.toml");
+        let setup = args(&[
+            "--setup-mode",
+            "--state-dir",
+            dir.path().join("setup").to_str().expect("utf8"),
+            "--listen",
+            listen.as_str(),
+            "--instance-socket",
+            guard.as_str(),
+            "--install-pointer",
+            pointer.to_str().expect("utf8"),
+        ]);
+        let prepared = prepare(&setup, admin_accounts()).expect("setup");
+        let setup_ctx = prepared.ctx.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let setup_task = tokio::spawn(serve(prepared, CancellationToken::new(), move || {
+            let _ = tx.send(());
+        }));
+        rx.await.expect("setup ready");
+        let normal = args(&[
+            "--runtime-root-from",
+            install_path.to_str().expect("utf8"),
+            "--api-socket",
+            dir.path().join("api.sock").to_str().expect("utf8"),
+            "--listen",
+            listen.as_str(),
+            "--instance-socket",
+            guard.as_str(),
+            "--lock-dir",
+            dir.path().join("run").to_str().expect("utf8"),
+            "--approval-key",
+            "/nonexistent",
+            "--handover-wait-secs",
+            "20",
+        ]);
+        let waiting = std::thread::spawn(move || prepare(&normal, admin_accounts()));
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(!waiting.is_finished(), "the service waits for the handover");
+        // The installer wrote the install pointer: the setup controller
+        // hands over and stops serving on its own.
+        std::fs::write(&pointer, b"x").expect("pointer");
+        tokio::time::timeout(std::time::Duration::from_secs(15), setup_task)
+            .await
+            .expect("setup controller stopped by itself")
+            .expect("join")
+            .expect("setup stopped");
+        assert!(setup_ctx.shutdown.is_cancelled());
+        drop(setup_ctx);
+        let prepared = tokio::task::spawn_blocking(move || waiting.join())
+            .await
+            .expect("join")
+            .expect("thread")
+            .expect("service prepared after the handover");
+        assert!(!prepared.ctx.is_setup());
+        let shutdown = CancellationToken::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve(prepared, shutdown.clone(), move || {
+            let _ = tx.send(());
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(20), rx)
+            .await
+            .expect("service bound the released HTTPS port")
+            .expect("ready");
+        shutdown.cancel();
+        task.await.expect("join").expect("serve");
     }
 }

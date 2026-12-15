@@ -279,8 +279,23 @@ impl PrivilegedPort for FakePrivileged {
         let name = req.op.name().to_owned();
         match st.scripted.get_mut(&name).and_then(VecDeque::pop_front) {
             Some(r) => r,
-            None => Ok(PrivOutput::Done {
-                message: format!("{name} done"),
+            // A quiet network: every segment probed, no DHCP server.
+            None => Ok(match &req.op {
+                PrivOp::DhcpProbe { probes, .. } => PrivOutput::DhcpProbe {
+                    results: probes
+                        .iter()
+                        .map(|p| vop_contracts::privileged::DhcpProbeOutcome {
+                            vlan: p.vlan,
+                            families: p.families.clone(),
+                            completed: true,
+                            offers: Vec::new(),
+                            error: None,
+                        })
+                        .collect(),
+                },
+                _ => PrivOutput::Done {
+                    message: format!("{name} done"),
+                },
             }),
         }
     }

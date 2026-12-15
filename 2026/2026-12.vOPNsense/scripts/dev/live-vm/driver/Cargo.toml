@@ -30,6 +30,8 @@ vop-proxy = { path = "../../../../services/proxy" }
 vop-malware = { path = "../../../../services/malware" }
 vop-origin = { path = "../../../../tests/fixtures/http-origin" }
 async-trait = "0.1.92"
+# The controller handlers take axum extractors (the product lock's axum).
+axum = "0.8.9"
 sha2 = "0.11.3"
 # The product workspace's reqwest (root Cargo.toml: version "*", locked at
 # 0.13.x, features rustls/json/stream/http2), pinned to its minor here.

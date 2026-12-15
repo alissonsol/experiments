@@ -165,9 +165,12 @@ pub fn uninspectable_response(res: &HttpResponseHead) -> Option<String> {
         .map(|c| format!("unsupported content coding {c}"))
 }
 
-/// Reason a request cannot be inspected (SEC-005), if any.
+/// Reason a request cannot be inspected (SEC-005), if any. A CONNECT
+/// reaching this check was not marked by Squid as a connection setup
+/// ([`crate::txn::connect_setup`]): a tunnel inside an inspected (bumped)
+/// connection.
 pub fn uninspectable_request(req: &HttpRequestHead) -> Option<String> {
-    if req.method == "CONNECT" {
+    if req.method.eq_ignore_ascii_case("CONNECT") {
         return Some("CONNECT inside an inspected connection".into());
     }
     if req.headers.has_token("Connection", "upgrade") || req.headers.contains("Upgrade") {

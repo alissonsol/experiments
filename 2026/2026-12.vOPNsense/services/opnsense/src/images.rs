@@ -8,8 +8,12 @@
 //! * [`parse_release_dir`] finds which image kinds a release directory
 //!   offers (nano preferred, DVD as the FG-01 fallback);
 //! * [`discover_latest`] combines both through an [`HttpFetch`];
+//!   [`discover_qualified`] reports the newest stable release separately
+//!   from the newest *qualified* one (a series in [`crate::compat`]), which
+//!   is the only one that may be provisioned (IMG-001, PRE-005);
 //! * [`retention_plan`] keeps the latest verified image and the previous
-//!   known-good one, never deleting an image in use (IMG-002).
+//!   known-good one, never deleting an image in use (IMG-002);
+//!   [`crate::image_store`] applies it to `<root>/images/`.
 
 use crate::sys::{FetchError, HttpFetch};
 use serde::{Deserialize, Serialize};
@@ -40,6 +44,19 @@ pub enum ImageError {
     /// No stable release with a usable image was found.
     #[error("no stable release with a nano or DVD image found on {0}")]
     NoRelease(String),
+    /// Stable releases exist, but none of a qualified series has a usable
+    /// image (IMG-001: an unqualified release is never provisioned).
+    #[error(
+        "no qualified OPNsense release found on {mirror} (newest available: {newest}, qualified series: {qualified})"
+    )]
+    NoQualifiedRelease {
+        /// Mirror.
+        mirror: String,
+        /// Newest stable release on the mirror.
+        newest: String,
+        /// Qualified series.
+        qualified: String,
+    },
     /// A URL could not be built.
     #[error("invalid URL: {0}")]
     Url(#[from] url::ParseError),
@@ -332,7 +349,85 @@ pub async fn discover_latest(
     let list_url = releases_url(mirror)?;
     let html = get_text(fetch, &list_url).await?;
     let scan = parse_release_listing(&html);
-    for v in &scan.stable {
+    first_usable(fetch, mirror, &scan, &scan.stable)
+        .await?
+        .ok_or_else(|| ImageError::NoRelease(mirror.to_string()))
+}
+
+/// Result of [`discover_qualified`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseSelection {
+    /// The release to provision: the newest qualified stable release with a
+    /// usable image.
+    pub qualified: DiscoveredRelease,
+    /// Newest stable release on the mirror (may be unqualified).
+    pub latest_available: ReleaseVersion,
+    /// Stable releases newer than [`ReleaseSelection::qualified`] whose
+    /// series is not qualified ("available, not qualified"; REQ-005).
+    pub newer_unqualified: Vec<ReleaseVersion>,
+}
+
+/// Discovers the newest stable release (`latest_available`) and, separately,
+/// the newest one whose series passes `qualified` and has a usable image
+/// (IMG-001). Unqualified releases are never chosen and their directories
+/// are not even fetched.
+pub async fn discover_qualified(
+    fetch: &dyn HttpFetch,
+    mirror: &Url,
+    qualified: &(dyn Fn(&ReleaseVersion) -> bool + Send + Sync),
+) -> Result<ReleaseSelection, ImageError> {
+    let list_url = releases_url(mirror)?;
+    let html = get_text(fetch, &list_url).await?;
+    let scan = parse_release_listing(&html);
+    let Some(latest_available) = scan.stable.first().copied() else {
+        return Err(ImageError::NoRelease(mirror.to_string()));
+    };
+    let candidates: Vec<ReleaseVersion> = scan
+        .stable
+        .iter()
+        .copied()
+        .filter(|v| qualified(v))
+        .collect();
+    let Some(chosen) = first_usable(fetch, mirror, &scan, &candidates).await? else {
+        let series: Vec<String> = scan
+            .stable
+            .iter()
+            .filter(|v| qualified(v))
+            .map(ReleaseVersion::series)
+            .collect();
+        return Err(ImageError::NoQualifiedRelease {
+            mirror: mirror.to_string(),
+            newest: latest_available.to_string(),
+            qualified: if series.is_empty() {
+                "none on this mirror".to_owned()
+            } else {
+                series.join(", ")
+            },
+        });
+    };
+    let newer_unqualified = scan
+        .stable
+        .iter()
+        .copied()
+        .filter(|v| *v > chosen.files.version && !qualified(v))
+        .collect();
+    Ok(ReleaseSelection {
+        qualified: chosen,
+        latest_available,
+        newer_unqualified,
+    })
+}
+
+/// The first of `versions` (newest first) whose directory has a usable
+/// image and the checksum file.
+async fn first_usable(
+    fetch: &dyn HttpFetch,
+    mirror: &Url,
+    scan: &ListingScan,
+    versions: &[ReleaseVersion],
+) -> Result<Option<DiscoveredRelease>, ImageError> {
+    let list_url = releases_url(mirror)?;
+    for v in versions {
         let dir_url = list_url.join(&format!("{}/", v.series()))?;
         let dir_html = match get_text(fetch, &dir_url).await {
             Ok(h) => h,
@@ -344,15 +439,15 @@ pub async fn discover_latest(
         };
         let dir = parse_release_dir(&dir_html, v);
         if let (Some(kind), true) = (dir.preferred_kind(), dir.checksums) {
-            return Ok(DiscoveredRelease {
+            return Ok(Some(DiscoveredRelease {
                 files: ReleaseFiles::new(mirror, *v, kind)?,
                 dir,
                 rejected: scan.rejected.clone(),
                 requires_installer: !kind.unattended(),
-            });
+            }));
         }
     }
-    Err(ImageError::NoRelease(mirror.to_string()))
+    Ok(None)
 }
 
 async fn get_text(fetch: &dyn HttpFetch, url: &Url) -> Result<String, ImageError> {
@@ -386,7 +481,7 @@ pub struct StoredImage {
 }
 
 /// Retention decision (IMG-002).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RetentionPlan {
     /// Images to keep.
     pub keep: Vec<PathBuf>,
@@ -626,6 +721,56 @@ mod tests {
         assert!(matches!(
             discover_latest(&f, &m).await,
             Err(ImageError::Fetch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn qualified_discovery_skips_newer_unqualified_releases() {
+        let mut f = FakeFetch::default();
+        f.add(
+            "https://m.example/releases/",
+            br#"<a href="27.1/">27.1/</a> <a href="26.7/">26.7/</a> <a href="26.1/">26.1/</a>"#,
+        );
+        // 27.1 is never fetched (no listing registered: a fetch would fail).
+        f.add(
+            "https://m.example/releases/26.7/",
+            dir_listing("26.7", true, true).as_bytes(),
+        );
+        let m = Url::parse("https://m.example/").expect("url");
+        let only_26_7 = |r: &ReleaseVersion| r.series() == "26.7";
+        let sel = discover_qualified(&f, &m, &only_26_7)
+            .await
+            .expect("discover");
+        assert_eq!(sel.qualified.files.version, v("26.7"));
+        assert_eq!(sel.latest_available, v("27.1"));
+        assert_eq!(sel.newer_unqualified, vec![v("27.1")]);
+        // Everything qualified: the newest usable one wins.
+        f.add(
+            "https://m.example/releases/27.1/",
+            dir_listing("27.1", true, true).as_bytes(),
+        );
+        let sel = discover_qualified(&f, &m, &|_| true).await.expect("all");
+        assert_eq!(sel.qualified.files.version, v("27.1"));
+        assert!(sel.newer_unqualified.is_empty());
+        // Nothing qualified: an explicit error naming the newest release.
+        let e = discover_qualified(&f, &m, &|_| false)
+            .await
+            .expect_err("none");
+        assert!(matches!(e, ImageError::NoQualifiedRelease { .. }), "{e}");
+        assert!(e.to_string().contains("27.1"), "{e}");
+        assert!(e.to_string().contains("none on this mirror"), "{e}");
+        // A qualified series without a usable image is named.
+        let only_26_1 = |r: &ReleaseVersion| r.series() == "26.1";
+        let e = discover_qualified(&f, &m, &only_26_1)
+            .await
+            .expect_err("no image");
+        assert!(e.to_string().contains("qualified series: 26.1"), "{e}");
+        // Empty listing.
+        let mut empty = FakeFetch::default();
+        empty.add("https://m.example/releases/", b"<html></html>");
+        assert!(matches!(
+            discover_qualified(&empty, &m, &|_| true).await,
+            Err(ImageError::NoRelease(_))
         ));
     }
 

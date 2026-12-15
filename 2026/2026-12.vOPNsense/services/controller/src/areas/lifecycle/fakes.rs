@@ -197,6 +197,7 @@ impl FakeHost {
                     blocking: vec![],
                     install_plan: None,
                     service_plan: vec![],
+                    gate_passed: true,
                 },
                 nics: inventory_nics(),
                 exclusivity: VecDeque::new(),

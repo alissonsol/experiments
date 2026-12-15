@@ -1,5 +1,10 @@
 // Requirements: CFG-001, CFG-002, PRE-001, PRE-002, APP-006, FAIL-001, SEC-002, PRX-005, CERT-001
-// Setup wizard shown while the appliance is unconfigured (design 21.2):
+// Setup wizard shown while the appliance is unconfigured (design 4.3, 21.2).
+// In setup mode (the controller runs in the operator's session before the
+// system service exists) it has three steps: runtime root → operating-system
+// check → install the service (Activate, polkit). Nothing else is collected
+// there: packages are installed and the configuration is entered after the
+// handover, in the installed controller, whose wizard runs
 // runtime root → prerequisites → interfaces & roles → WAN → LAN/VLANs →
 // management → resources → DNS → firewall/port-forwards → failure policy
 // (+disclosures) → IDS inventory approval → exclusions approval → CA
@@ -10,8 +15,8 @@ import { confirmDialog } from '../../components/dialog';
 import type { FieldDef } from '../../components/form';
 import { val } from '../../components/value';
 import { h } from '../../dom';
-import type { IdsRuleDecision } from '../../generated/index';
-import { resource } from '../../store/resource';
+import type { IdsRuleDecision, OperationId, SetupStatus } from '../../generated/index';
+import { resource, type Resource } from '../../store/resource';
 import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
 import { configEditor, planView } from './page';
@@ -22,7 +27,7 @@ import { DISCLOSURE_TEXT, FIELDS } from './sections';
 export const ACTIVATE_PHRASE = CONFIRM.activate;
 
 /** Kind of wizard step. */
-export type StepKind = 'runtime-root' | 'prerequisites' | 'fields' | 'ids' | 'exclusions' | 'review';
+export type StepKind = 'runtime-root' | 'prerequisites' | 'os-check' | 'install-service' | 'fields' | 'ids' | 'exclusions' | 'review';
 
 /** One wizard step. */
 export interface WizardStep {
@@ -35,7 +40,7 @@ export interface WizardStep {
 
 const pick = (fields: readonly FieldDef[], prefix: string): FieldDef[] => fields.filter((x) => x.path.startsWith(prefix));
 
-/** Wizard steps in their fixed order. */
+/** Wizard steps of the installed controller in their fixed order. */
 export const WIZARD_STEPS: readonly WizardStep[] = Object.freeze([
   { id: 'runtime-root', label: 'Runtime root', kind: 'runtime-root' },
   { id: 'prerequisites', label: 'Prerequisites', kind: 'prerequisites' },
@@ -65,6 +70,18 @@ export const WIZARD_STEPS: readonly WizardStep[] = Object.freeze([
   { id: 'review', label: 'Review plan & activate', kind: 'review' },
 ] satisfies WizardStep[]);
 
+/** Wizard steps of a setup-mode controller (design 4.3). */
+export const SETUP_MODE_STEPS: readonly WizardStep[] = Object.freeze([
+  { id: 'runtime-root', label: 'Runtime root', kind: 'runtime-root' },
+  { id: 'os-check', label: 'Operating-system check', kind: 'os-check' },
+  { id: 'install-service', label: 'Install the service & hand over', kind: 'install-service' },
+] satisfies WizardStep[]);
+
+/** The steps the wizard shows for `status` (setup mode or installed controller). */
+export function wizardSteps(status: SetupStatus | null): readonly WizardStep[] {
+  return status?.setup_mode === true ? SETUP_MODE_STEPS : WIZARD_STEPS;
+}
+
 function runtimeRootStep(ctx: ViewContext, current: string | null): HTMLElement {
   const input = h('input', { id: 'runtime-root', type: 'text', placeholder: '/srv/vopnsense', value: current ?? '' });
   return panel(
@@ -84,6 +101,78 @@ function prerequisitesStep(ctx: ViewContext): HTMLElement {
       p.conditions.length ? h('ul', { class: 'warnings' }, p.conditions.map((c) => h('li', null, c))) : null,
     ]),
     actionButton({ label: 'Install missing prerequisites', notify: ctx.notify, run: () => ctx.api.installPrerequisites() }),
+  );
+}
+
+function osCheckStep(ctx: ViewContext, status: Resource<SetupStatus>): HTMLElement {
+  const pre = resource(ctx.scope, ctx.store, () => ctx.api.prerequisites(), { topics: ['operations'] });
+  const st = status.data.get();
+  return panel(
+    'Operating-system check',
+    h('p', null, 'vOPNsense runs only on Ubuntu 26.04 (x86_64). Nothing is installed in setup mode.'),
+    kv([['Host operating system', st === null ? 'unknown' : st.os_supported ? 'supported' : 'not supported']]),
+    loaded(ctx, pre, (p) => [
+      p.conditions.length ? h('ul', { class: 'warnings' }, p.conditions.map((c) => h('li', null, c))) : null,
+      h(
+        'p',
+        { class: 'note' },
+        'Missing packages are installed after the handover by the installed controller (Prerequisites step there), after your approval: ',
+        p.items.filter((i) => !i.satisfied).map((i) => i.package).join(', ') || 'none',
+      ),
+    ]),
+    actionButton({
+      label: 'Check again',
+      notify: ctx.notify,
+      run: async () => {
+        await pre.reload();
+        await status.reload();
+      },
+    }),
+  );
+}
+
+function operationOutcome(ctx: ViewContext, id: OperationId): HTMLElement {
+  const op = resource(ctx.scope, ctx.store, () => ctx.api.operation(id), { topics: ['operations'], refreshMs: 2_000 });
+  return loaded(ctx, op, (o) => [
+    kv([
+      ['Operation', o.id],
+      ['State', o.state],
+    ]),
+    o.message !== null ? h('p', { class: o.state === 'succeeded' ? 'note' : 'warnings', role: 'status' }, o.message) : null,
+  ]);
+}
+
+function installServiceStep(ctx: ViewContext, status: Resource<SetupStatus>): HTMLElement {
+  const st = status.data.get();
+  return panel(
+    'Install the service and hand over',
+    h(
+      'p',
+      null,
+      'Activate installs the system service through polkit (administrator authentication; it also creates a root-owned runtime root). ' +
+        'This setup-mode controller then stops and the service takes over. Reopen the GUI (./run.sh) afterwards: ' +
+        'the installed controller installs the missing prerequisites and collects the network, failure-policy, IDS, exclusion, CA, cache/AV and telemetry settings before activation.',
+    ),
+    h('p', { class: 'note' }, 'Without a polkit agent (SSH login) run scripts/host/install-service.sh --runtime-root <path> --start in a terminal instead.'),
+    actionButton({
+      label: 'Activate',
+      kind: 'primary',
+      notify: ctx.notify,
+      run: async () => {
+        const ok = await confirmDialog({
+          title: 'Install the vOPNsense service',
+          message: 'The system service is installed with administrator rights and this setup-mode controller hands over to it.',
+          phrase: ACTIVATE_PHRASE,
+          danger: true,
+          okLabel: 'Activate',
+        });
+        if (!ok) return null;
+        // Setup mode ignores the draft and plan (design 4.3).
+        return ctx.api.activate({ draft: st?.draft ?? 0, plan_hash: '', confirmation: ACTIVATE_PHRASE });
+      },
+      onDone: () => void status.reload(),
+    }),
+    st?.activation ? operationOutcome(ctx, st.activation) : null,
   );
 }
 
@@ -167,6 +256,8 @@ export function setupView(ctx: ViewContext): HTMLElement {
   void ctx.config.load();
   ctx.scope.effect(() => {
     const st = status.state.get().value;
+    // Setup-mode drafts are not carried over the handover: nothing to resume.
+    if (st?.setup_mode === true) return;
     if (st?.draft !== null && st?.draft !== undefined && ctx.config.draft.peek() === null) {
       void ctx.config.resume(st.draft).catch((e: unknown) => ctx.notify.error(e));
     }
@@ -177,8 +268,9 @@ export function setupView(ctx: ViewContext): HTMLElement {
     if (st.value?.step === 'complete') {
       return panel('Setup complete', h('p', null, 'The appliance is configured. Use the sections of this tab to change settings.'), h('a', { href: '#/configuration/network' }, 'Network settings'));
     }
-    const i = index.get();
-    const step = WIZARD_STEPS[i] as WizardStep;
+    const steps = wizardSteps(st.value);
+    const i = Math.min(index.get(), steps.length - 1);
+    const step = steps[i] as WizardStep;
     let content: Node;
     switch (step.kind) {
       case 'runtime-root':
@@ -186,6 +278,12 @@ export function setupView(ctx: ViewContext): HTMLElement {
         break;
       case 'prerequisites':
         content = prerequisitesStep(c);
+        break;
+      case 'os-check':
+        content = osCheckStep(c, status);
+        break;
+      case 'install-service':
+        content = installServiceStep(c, status);
         break;
       case 'ids':
         content = h('div', null, configEditor(c, step.fields ?? [], true), idsStep(c));
@@ -206,19 +304,23 @@ export function setupView(ctx: ViewContext): HTMLElement {
       h(
         'ol',
         { class: 'wizard-steps', 'aria-label': 'Setup steps' },
-        WIZARD_STEPS.map((s, n) =>
+        steps.map((s, n) =>
           h('li', { 'aria-current': n === i ? 'step' : undefined, class: n < i ? 'done' : undefined }, h('button', { type: 'button', class: 'link', onclick: () => index.set(n) }, s.label)),
         ),
       ),
       h(
         'div',
         { class: 'wizard-body' },
-        h('h2', null, `Step ${i + 1} of ${WIZARD_STEPS.length}: ${step.label}`),
-        st.value ? kv([['Setup step', st.value.step], ['Prerequisites satisfied', st.value.prerequisites_ok ? 'yes' : 'no']]) : val(null, st.error ?? 'loading'),
+        h('h2', null, `Step ${i + 1} of ${steps.length}: ${step.label}`),
+        st.value
+          ? st.value.setup_mode
+            ? kv([['Mode', 'setup mode (before the service is installed)'], ['Setup step', st.value.step]])
+            : kv([['Setup step', st.value.step], ['Prerequisites satisfied', st.value.prerequisites_ok ? 'yes' : 'no']])
+          : val(null, st.error ?? 'loading'),
         content,
         toolbar(
           h('button', { type: 'button', disabled: i === 0, onclick: () => index.set(Math.max(0, i - 1)) }, 'Back'),
-          h('button', { type: 'button', class: 'primary', disabled: i === WIZARD_STEPS.length - 1, onclick: () => index.set(Math.min(WIZARD_STEPS.length - 1, i + 1)) }, 'Next'),
+          h('button', { type: 'button', class: 'primary', disabled: i === steps.length - 1, onclick: () => index.set(Math.min(steps.length - 1, i + 1)) }, 'Next'),
         ),
       ),
     );

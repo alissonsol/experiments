@@ -42,7 +42,9 @@ pub fn owned(cfg: &DesiredConfig) -> Vec<(C, bool, bool)> {
         (C::Icap, true, true),
         (C::Antivirus, true, true),
         (C::Cache, cfg.cache.enabled, false),
-        (C::Fallback, fail_open, false),
+        // FAIL-001: a selected fail-open path is mandatory, so the state is
+        // Operational only once the fallback profile passed validation.
+        (C::Fallback, fail_open, fail_open),
     ]
 }
 

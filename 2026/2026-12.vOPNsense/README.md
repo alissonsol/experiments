@@ -31,7 +31,7 @@ Three different statements apply, and only the first one is made here:
 | Statement | Status |
 |---|---|
 | **The implementation is complete** (every design section has code, unit tests and integration tests against fakes) | Implemented, with the functional gaps listed in [`docs/operations.md`](docs/operations.md) "Known open items" and design 0.3. All crates, both GUIs, packaging, scripts and the qualification harness exist. Each component was gated by its own tests, clippy and a ≥ 90 % line-coverage gate. A full `./build.sh` run of the integrated tree, from prerequisites to promotion, has not yet completed on this tree; its final table is the authority. |
-| **Feasibility is demonstrated** (FG-01–FG-08) | **Not demonstrated.** No feasibility gate has been run. Nothing has run against a real OPNsense 26.7 guest, Squid, Suricata, ClamAV/c-icap, a real NIC or a real `tap(4)` device. |
+| **Feasibility is demonstrated** (FG-01–FG-08) | **Not demonstrated.** No feasibility gate has been run. Developer live runs (not qualification) drove the controller, `vop-guestd` and `vop-icapd` against a real OPNsense 26.7 / FreeBSD 15.1 VM on isolated networks: provisioning, core update, offline plugin install, Squid (`squid -k parse`), c-icap, the network Suricata and the full apply up to its verify step (see [`docs/qualification.md`](docs/qualification.md) "Live VM pre-validation" and "Live controller activation"). Still open: clamd offline (no AV detection shown end to end), the payload Suricata instance, the AV-002 limits on 26.7, the setup-mode handover on a real host, real NICs, LAN clients and a real `tap(4)` sink with traffic. |
 | **The appliance is qualified** (AT-01–AT-39, performance, 24 h soak) | **Not qualified.** No acceptance, performance or soak test has been run. See [`docs/qualification.md`](docs/qualification.md). |
 
 Do not treat a passing `./build.sh` or the hermetic tests as evidence for any
@@ -75,12 +75,18 @@ reported as SKIPPED.
 
 `--install` installs the user-scope tools (rustup, cargo-llvm-cov, Bazelisk,
 Node.js, pnpm) without elevation, verifying their checksums. Only missing apt
-packages are installed with `sudo apt-get install`, and only after you
-authorize it.
+packages are installed (`sudo apt-get update`, then `sudo apt-get install`),
+and only after you authorize it. If apt fails, the script prints the exact
+command to run by hand.
 
 ## Quick start
 
+Place the source tree at `~/git/vOPNsense` (DEV-002); `build.sh` and
+`run.sh` work from any working directory:
+
 ```bash
+git clone <repository-url> ~/git/vOPNsense
+cd ~/git/vOPNsense
 ./build.sh          # check/install build prerequisites, build, test, promote dist/current
 ./run.sh            # open the GUIs (starts a setup-mode controller if none runs)
 ```
@@ -96,13 +102,21 @@ authorize it.
 - **`./run.sh`** launches the last successful build through
   `dist/current/bin/vopnsensectl open-gui`. It never builds. On a fresh host
   it starts the controller in **setup mode** in your session, with no
-  elevation. The Configuration ▸ Setup wizard then:
-  1. chooses the runtime root;
-  2. checks and installs prerequisites;
-  3. collects the network, failure-policy, IDS, exclusion, CA, cache/AV and
-     telemetry settings;
-  4. installs the system service through polkit;
-  5. runs activation after you type `ACTIVATE`.
+  elevation. Setup mode installs nothing by itself; the order is:
+  1. in setup mode, the wizard chooses the runtime root and checks the host
+     operating system;
+  2. **Activate** installs the system service through polkit (the only
+     elevation; it also creates a root-owned runtime root such as
+     `/srv/vopnsense`), the setup-mode controller hands over and stops;
+  3. run `./run.sh` again: the installed controller's wizard installs the
+     missing prerequisites through the privileged helper, collects the
+     network, failure-policy, IDS, exclusion, CA, cache/AV and telemetry
+     settings (setup-mode entries are not carried over), and
+  4. runs activation after you type `ACTIVATE`.
+
+  Without a polkit agent (SSH login) run
+  `scripts/host/install-service.sh --runtime-root <path> --start` in a
+  terminal for step 2.
 
   If the service is already installed, `./run.sh` connects to it. It never
   starts a second controller (APP-004).

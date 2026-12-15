@@ -93,6 +93,7 @@ required=(
   'services/certificates/src/lib.rs'
   'services/controller/BUILD.bazel'
   'services/controller/README.md'
+  'services/controller/src/bin/vopnsensectl.rs'
   'services/controller/src/main.rs'
   'services/filtering/BUILD.bazel'
   'services/filtering/README.md'
@@ -202,6 +203,23 @@ done
 for f in scripts/client/Install-vOPNsenseCA.ps1 scripts/client/Remove-vOPNsenseCA.ps1; do
   [[ ! -f "$f" || -x "$f" ]] || problem "Executable flag missing: $f"
 done
+
+# Entry points of the binaries build.sh assembles must be tracked when this
+# is a git checkout: an ignore rule (the parent repository ignores [Bb]in/)
+# would otherwise drop them from every fresh clone.
+binary_sources=(
+  services/controller/src/main.rs
+  services/controller/src/bin/vopnsensectl.rs
+  services/privileged/src/main.rs
+  ui/native/src/main.rs
+)
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  for f in "${binary_sources[@]}"; do
+    [[ -f "$f" ]] || continue
+    git ls-files --error-unmatch -- "$f" >/dev/null 2>&1 \
+      || problem "Binary source not tracked by git (check .gitignore): $f"
+  done
+fi
 
 if [[ $problems -gt 0 ]]; then
   printf 'Structural check FAILED (%d problem(s)).\n' "$problems" >&2

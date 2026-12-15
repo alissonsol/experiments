@@ -12,7 +12,9 @@
 //! * [`SysConsole`]: the serial console socket, ANSI-stripped and
 //!   redacted;
 //! * [`SysInstaller`]: `pkexec <release>/libexec/vopnsense-install
-//!   --runtime-root <p> --start` with a fixed argv and a clean environment.
+//!   --runtime-root <p> --handover` with a fixed argv and a clean
+//!   environment (the start is queued; this setup-mode controller then
+//!   releases what the service waits for).
 
 use super::ports::{
     BootstrapRequest, ConsolePort, GateSummary, HostPort, InstallerPort, LifecyclePorts,
@@ -72,6 +74,8 @@ impl HostPort for SysHost {
             },
             install_plan: r.install_plan(PlanOptions::default()),
             service_plan: r.service_plan(),
+            // Set from the gate by `prerequisites_and_gate`.
+            gate_passed: true,
         }
     }
 
@@ -150,6 +154,37 @@ impl HostPort for SysHost {
     }
 }
 
+/// IMG-002 retention of `<root>/images/` after a download or a successful
+/// provisioning: keeps the latest verified image, the previous known-good
+/// one while the runtime filesystem keeps the CACHE-005 reserve free, and
+/// `in_use`; the plan (with its limitations) is recorded in
+/// `images/retention.json` and limitations are reported.
+fn apply_image_retention(root: &Path, in_use: &Path, cfg: &DesiredConfig, report: &Reporter) {
+    use vop_host::storage::FsStats;
+    use vop_opnsense::image_store;
+    let allows_previous = match vop_host::sys::StatvfsStats.stat(&root.to_string_lossy()) {
+        Ok(c) => {
+            image_store::storage_allows_previous(c.total, c.available, cfg.cache.reserve_override)
+        }
+        Err(e) => {
+            report(format!("image retention: cannot measure free space ({e})"));
+            false
+        }
+    };
+    match image_store::apply(
+        &root.join("images"),
+        &[in_use.to_path_buf()],
+        allows_previous,
+    ) {
+        Ok(plan) => {
+            for l in plan.limitations {
+                report(format!("image retention: {l}"));
+            }
+        }
+        Err(e) => report(format!("image retention failed: {e}")),
+    }
+}
+
 /// Image, disks and guest provisioning through `vop-opnsense` and
 /// `vop-virt`.
 #[derive(Debug)]
@@ -168,9 +203,26 @@ impl Provisioner for SysProvisioner {
         use vop_opnsense::{download, images, verify};
         let fetch = vop_opnsense::sys::http::ReqwestFetcher::new().map_err(|e| e.to_string())?;
         let mirror = reqwest::Url::parse(images::DEFAULT_MIRROR).map_err(|e| e.to_string())?;
-        let rel = images::discover_latest(&fetch, &mirror)
+        // IMG-001 / PRE-005: only a release of a qualified series (one
+        // with a compatibility entry) is provisioned; a newer unqualified
+        // release is reported, never downloaded.
+        let qualified = |v: &images::ReleaseVersion| super::provision::is_qualified(v);
+        let sel = images::discover_qualified(&fetch, &mirror, &qualified)
             .await
             .map_err(|e| e.to_string())?;
+        if !sel.newer_unqualified.is_empty() {
+            let newer: Vec<String> = sel
+                .newer_unqualified
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            report(format!(
+                "OPNsense {} available, not qualified; provisioning the qualified {}",
+                newer.join(", "),
+                sel.qualified.files.version
+            ));
+        }
+        let rel = sel.qualified;
         if rel.requires_installer {
             return Err(format!(
                 "OPNsense {} publishes only an installer image; unattended provisioning needs the nano image",
@@ -191,6 +243,7 @@ impl Provisioner for SysProvisioner {
         )
         .await
         .map_err(|e| e.to_string())?;
+        apply_image_retention(root, &stored.path, cfg, &report);
         let image = PreparedImage {
             version: stored.version.to_string(),
             path: stored.path,
@@ -255,8 +308,16 @@ impl Provisioner for SysProvisioner {
     ) -> Result<(), String> {
         super::provision::bootstrap(&self.io, req, guest, opn, &report)
             .await
-            .map(|_| ())
-            .map_err(String::from)
+            .map_err(String::from)?;
+        // IMG-002: the image just provisioned successfully is known good.
+        let images = req.runtime_root.join("images");
+        if let Err(e) = vop_opnsense::image_store::mark_provisioned_ok(&images, &req.image.path) {
+            report(format!(
+                "image retention: cannot record known-good image: {e}"
+            ));
+        }
+        apply_image_retention(&req.runtime_root, &req.image.path, &req.config, &report);
+        Ok(())
     }
 
     async fn reconnect(
@@ -311,22 +372,25 @@ impl InstallerPort for SysInstaller {
             .arg(script)
             .arg("--runtime-root")
             .arg(runtime_root)
-            .arg("--start")
+            .arg("--handover")
             .env_clear()
             .env("PATH", crate::sys::ctl::SAFE_PATH)
             .kill_on_drop(true)
             .output()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "pkexec is not installed: sudo apt-get install pkexec".to_owned()
+                } else {
+                    e.to_string()
+                }
+            })?;
         match out.status.code() {
             Some(0) => Ok(()),
-            Some(126 | 127 | 77) => Err("authorization denied (polkit)".into()),
-            code => Err(format!(
-                "installer failed ({code:?}): {}",
-                String::from_utf8_lossy(&out.stderr)
-                    .lines()
-                    .last()
-                    .unwrap_or_default()
+            code => Err(super::activation::installer_failure(
+                code,
+                &String::from_utf8_lossy(&out.stderr),
+                runtime_root,
             )),
         }
     }

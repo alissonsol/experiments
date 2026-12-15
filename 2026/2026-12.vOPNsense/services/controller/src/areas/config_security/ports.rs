@@ -157,6 +157,20 @@ pub trait ApplyPorts: Send + Sync {
     async fn put_alias(&self, update: &AliasUpdate) -> Result<(), PortError>;
     /// Stores the fail-open fallback profile under the runtime root.
     async fn save_fallback(&self, profile: &FallbackProfile) -> Result<(), PortError>;
+    /// The rogue DHCP gate (NET-004): probes the networks whose DHCP goes
+    /// from off (`applied`) to on (`next`) and fails, raising the
+    /// `rogue-dhcp-server` alarm for a foreign server, unless every one is
+    /// verified free of other DHCP servers. The default fails closed.
+    async fn rogue_dhcp_check(
+        &self,
+        _applied: Option<&DesiredConfig>,
+        _next: &DesiredConfig,
+    ) -> Result<String, PortError> {
+        Err(PortError::unavailable(
+            "the rogue DHCP probe",
+            "not installed; DHCP is not enabled",
+        ))
+    }
 }
 
 /// Ports used before the production ports are installed: every effect is

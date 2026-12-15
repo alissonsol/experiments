@@ -39,6 +39,20 @@ pub(super) async fn check_and_load(
     result.map(|_| ())
 }
 
+/// Checks a validated ruleset for `table` with `nft -c` only (dry run, no
+/// change; a scratch name of its own so it never meets an apply).
+pub(super) async fn check_only(ctx: &OpContext, table: &str, ruleset: &str) -> Result<(), OpError> {
+    let scratch = ctx
+        .cfg
+        .paths
+        .scratch_dir()
+        .join(format!("{table}.check.nft"));
+    ctx.write_file(&scratch, ruleset.as_bytes(), 0o600)?;
+    let result = ctx.run(commands::nft_check(&scratch), &["-f"]).await;
+    let _ = ctx.remove_file(&scratch);
+    result.map(|_| ())
+}
+
 /// Top-level statements of an nft script: the first words of each
 /// statement at brace depth 0 (comments stripped, `;` and newlines
 /// separate statements), with a flag telling whether it opened a block.

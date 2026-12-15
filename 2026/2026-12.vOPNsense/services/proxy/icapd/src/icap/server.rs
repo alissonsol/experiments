@@ -210,6 +210,12 @@ enum BodyState {
 pub enum RespState {
     /// Nothing sent yet.
     NotStarted,
+    /// A streamed response is prepared but its head is not sent yet
+    /// ([`Transaction::defer_response_stream`]): it is sent with the first
+    /// body byte or at [`Transaction::finish`]. Until then the
+    /// transaction can still be answered with a complete replacement
+    /// response (block page).
+    Deferred,
     /// Head sent, body being streamed.
     Streaming,
     /// Complete response sent.
@@ -238,6 +244,8 @@ pub struct Transaction<'c> {
     read_timeout: Duration,
     continued: bool,
     pending: std::collections::VecDeque<Bytes>,
+    /// ICAP head plus encapsulated HTTP head of a deferred stream.
+    deferred_head: Option<Vec<u8>>,
 }
 
 impl<'c> Transaction<'c> {
@@ -391,6 +399,14 @@ impl<'c> Transaction<'c> {
         }
     }
 
+    /// True once anything of the ICAP response went to the client (or it
+    /// was aborted): from then on only [`Self::send_body`],
+    /// [`Self::finish`] or [`Self::abort`] remain. A deferred stream whose
+    /// head was not sent yet is not committed.
+    pub fn response_committed(&self) -> bool {
+        !matches!(self.resp, RespState::NotStarted | RespState::Deferred)
+    }
+
     /// Sends `204 No Content` (unmodified).
     pub async fn respond_204(&mut self) -> Result<(), IcapError> {
         self.ensure_not_started()?;
@@ -410,6 +426,11 @@ impl<'c> Transaction<'c> {
         head: &HttpResponseHead,
         body: Option<&[u8]>,
     ) -> Result<(), IcapError> {
+        if self.resp == RespState::Deferred {
+            // Replaces the prepared stream; nothing of it was sent.
+            self.deferred_head = None;
+            self.resp = RespState::NotStarted;
+        }
         self.ensure_not_started()?;
         let hdr = head.to_bytes();
         let body_part = if body.is_some() {
@@ -464,36 +485,58 @@ impl<'c> Transaction<'c> {
         head: &HttpResponseHead,
     ) -> Result<(), IcapError> {
         self.ensure_not_started()?;
-        let hdr = head.to_bytes();
-        let r = IcapResponseHead::new(200)
-            .with_sections(&[(EncapPart::ResHdr, hdr.len()), (EncapPart::ResBody, 0)]);
-        let mut out = r.to_bytes(&self.istag);
-        out.extend_from_slice(&hdr);
+        let out = self.stream_head(head);
         self.conn.write_flush(&out).await?;
         self.resp = RespState::Streaming;
         Ok(())
     }
 
-    /// Sends one body chunk of a streamed response.
+    fn stream_head(&self, head: &HttpResponseHead) -> Vec<u8> {
+        let hdr = head.to_bytes();
+        let r = IcapResponseHead::new(200)
+            .with_sections(&[(EncapPart::ResHdr, hdr.len()), (EncapPart::ResBody, 0)]);
+        let mut out = r.to_bytes(&self.istag);
+        out.extend_from_slice(&hdr);
+        out
+    }
+
+    /// Prepares a streamed RESPMOD response with `head` without sending
+    /// anything: the head goes out together with the first non-empty
+    /// [`Self::send_body`] or with [`Self::finish`]. Until then the
+    /// transaction may still be answered with [`Self::respond_http`] (a
+    /// block page instead of a truncated `200`, design 14.3 step 4).
+    pub fn defer_response_stream(&mut self, head: &HttpResponseHead) -> Result<(), IcapError> {
+        self.ensure_not_started()?;
+        self.deferred_head = Some(self.stream_head(head));
+        self.resp = RespState::Deferred;
+        Ok(())
+    }
+
+    /// Sends one body chunk of a streamed response (and the deferred head
+    /// first, if any).
     pub async fn send_body(&mut self, data: &[u8]) -> Result<(), IcapError> {
-        if self.resp != RespState::Streaming {
+        if !matches!(self.resp, RespState::Streaming | RespState::Deferred) {
             return Err(IcapError::Protocol("not streaming"));
         }
         if data.is_empty() {
             return Ok(());
         }
-        let mut out = Vec::with_capacity(data.len() + 16);
+        let mut out = self.deferred_head.take().unwrap_or_default();
+        out.reserve(data.len() + 16);
         encode_chunk(data, &mut out);
         self.conn.write_flush(&out).await?;
+        self.resp = RespState::Streaming;
         Ok(())
     }
 
-    /// Sends the final chunk.
+    /// Sends the final chunk (after the deferred head, if any).
     pub async fn finish(&mut self) -> Result<(), IcapError> {
-        if self.resp != RespState::Streaming {
+        if !matches!(self.resp, RespState::Streaming | RespState::Deferred) {
             return Err(IcapError::Protocol("not streaming"));
         }
-        self.conn.write_flush(LAST_CHUNK).await?;
+        let mut out = self.deferred_head.take().unwrap_or_default();
+        out.extend_from_slice(LAST_CHUNK);
+        self.conn.write_flush(&out).await?;
         self.resp = RespState::Finished;
         Ok(())
     }
@@ -502,6 +545,7 @@ impl<'c> Transaction<'c> {
     /// chunk so the ICAP client (Squid) aborts the HTTP transfer. Reading
     /// the remaining body stays possible (e.g. into quarantine).
     pub async fn abort(&mut self) {
+        self.deferred_head = None;
         self.resp = RespState::Aborted;
         // Best effort: the peer may already be gone.
         let _ = self.conn.writer.shutdown().await;
@@ -666,18 +710,19 @@ async fn process(
         read_timeout: limits.read_timeout,
         continued: false,
         pending: std::collections::VecDeque::new(),
+        deferred_head: None,
     };
     let result = handler.handle(&mut tx).await;
     if let Err(e) = &result {
         tracing::debug!(error = %e, "icap transaction failed");
-        if tx.resp == RespState::NotStarted {
+        if !tx.response_committed() {
             write_error(tx.conn, e.status(), istag).await;
             return Err(());
         }
     }
     match tx.resp {
         RespState::Finished => Ok(result.is_ok() && tx.body_complete() && !wants_close),
-        RespState::NotStarted => {
+        RespState::NotStarted | RespState::Deferred => {
             write_error(tx.conn, 500, istag).await;
             Err(())
         }
@@ -759,7 +804,7 @@ mod tests {
     impl IcapHandler for Echo {
         fn options(&self, service: &str) -> Option<ServiceOptions> {
             let method = match service {
-                "resp" => Method::Respmod,
+                "resp" | "dfr" => Method::Respmod,
                 "req" | "blk" | "two" | "bad" | "none" => Method::Reqmod,
                 _ => return None,
             };
@@ -793,6 +838,33 @@ mod tests {
                         tx.send_body(&c).await?;
                     }
                     tx.send_body(b"").await?;
+                    tx.finish().await
+                }
+                "dfr" => {
+                    // Holds everything; `!` => block page, `?` => handler
+                    // error, `~` => abort, otherwise the body.
+                    let head = tx.res_hdr.clone().ok_or(IcapError::Protocol("no res"))?;
+                    tx.ensure_continued().await?;
+                    tx.defer_response_stream(&head)?;
+                    assert!(!tx.response_committed());
+                    assert!(tx.defer_response_stream(&head).is_err());
+                    let body = tx.read_body_to_vec(1 << 20).await?;
+                    if body.contains(&b'!') {
+                        let mut h = HttpResponseHead::new(403, "Forbidden");
+                        h.headers.push("Content-Length", "5");
+                        return tx.respond_http(&h, Some(b"block")).await;
+                    }
+                    if body.contains(&b'?') {
+                        return Err(IcapError::Protocol("scan failed"));
+                    }
+                    if body.contains(&b'~') {
+                        tx.abort().await;
+                        return Ok(());
+                    }
+                    tx.send_body(b"").await?;
+                    assert!(!tx.response_committed());
+                    tx.send_body(&body).await?;
+                    assert_eq!(tx.response_committed(), !body.is_empty());
                     tx.finish().await
                 }
                 "blk" => {
@@ -910,6 +982,53 @@ mod tests {
         assert!(out.ends_with(
             "ICAP/1.0 204 No Content\r\nISTag: \"T\"\r\nEncapsulated: null-body=0\r\n\r\n"
         ));
+    }
+
+    fn deferred(body: Option<&[u8]>) -> Vec<u8> {
+        let m = respmod(body, "Connection: close\r\n");
+        let s = String::from_utf8_lossy(&m).replacen("icap://x/resp", "icap://x/dfr", 1);
+        s.into_bytes()
+    }
+
+    #[tokio::test]
+    async fn deferred_stream_sends_head_with_the_first_body_byte() {
+        let mut c = start(ServerLimits::default());
+        c.write_all(&deferred(Some(b"hello"))).await.unwrap();
+        let out = read_all(&mut c).await;
+        assert!(out.starts_with("ICAP/1.0 200 OK"), "{out}");
+        assert_eq!(out.matches("ICAP/1.0").count(), 1, "{out}");
+        assert!(out.contains("HTTP/1.1 200 OK"), "{out}");
+        assert!(out.ends_with("5\r\nhello\r\n0\r\n\r\n"), "{out}");
+        // Empty body: the head goes out with the final chunk.
+        let mut c = start(ServerLimits::default());
+        c.write_all(&deferred(Some(b""))).await.unwrap();
+        let out = read_all(&mut c).await;
+        assert!(
+            out.contains("HTTP/1.1 200 OK") && out.ends_with("0\r\n\r\n"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_stream_can_still_be_replaced_by_a_block_page() {
+        let mut c = start(ServerLimits::default());
+        c.write_all(&deferred(Some(b"evil!"))).await.unwrap();
+        let out = read_all(&mut c).await;
+        assert!(out.starts_with("ICAP/1.0 200 OK"), "{out}");
+        assert!(out.contains("HTTP/1.1 403 Forbidden"), "{out}");
+        assert!(!out.contains("HTTP/1.1 200 OK"), "{out}");
+        assert!(out.ends_with("5\r\nblock\r\n0\r\n\r\n"), "{out}");
+        // A handler error before anything was sent: an ICAP error status,
+        // never a partial 200.
+        let mut c = start(ServerLimits::default());
+        c.write_all(&deferred(Some(b"what?"))).await.unwrap();
+        let out = read_all(&mut c).await;
+        assert!(out.starts_with("ICAP/1.0 500"), "{out}");
+        assert!(!out.contains("HTTP/1.1 200 OK"), "{out}");
+        // Abort of a deferred stream: nothing at all is sent.
+        let mut c = start(ServerLimits::default());
+        c.write_all(&deferred(Some(b"~"))).await.unwrap();
+        assert_eq!(read_all(&mut c).await, "");
     }
 
     #[tokio::test]

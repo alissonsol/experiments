@@ -558,5 +558,29 @@ mod tests {
             f.get_bytes(&plain, 10).await,
             Err(FetchError::Transport(_))
         ));
+        // Redirects: within loopback followed, off loopback refused before
+        // any connection is made.
+        Mock::given(method("GET"))
+            .and(path("/hop"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", format!("{}/f", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/escape"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", "http://192.0.2.1:9/image"),
+            )
+            .mount(&server)
+            .await;
+        let hop = url::Url::parse(&format!("{}/hop", server.uri())).expect("u");
+        assert_eq!(f.get_bytes(&hop, 1 << 20).await.expect("followed"), body);
+        let escape = url::Url::parse(&format!("{}/escape", server.uri())).expect("u");
+        match f.get_stream(&escape, 0).await {
+            Err(FetchError::Transport(m)) => assert!(m.contains("refusing redirect"), "{m}"),
+            Err(e) => panic!("unexpected {e:?}"),
+            Ok(r) => panic!("redirect followed: {}", r.status),
+        }
     }
 }

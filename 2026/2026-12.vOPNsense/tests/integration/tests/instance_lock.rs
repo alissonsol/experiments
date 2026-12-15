@@ -97,6 +97,10 @@ fn setup_args(state: PathBuf, sock: PathBuf, instance: &str, lock_dir: PathBuf) 
         admin_group: vop_contracts::api::ADMIN_GROUP.into(),
         state_dir: Some(state),
         instance_socket: format!("@{instance}"),
+        // A contended instance is refused at once (no handover wait), and
+        // the setup controller watches a private install pointer.
+        handover_wait_secs: 0,
+        install_pointer: Some(lock_dir.join("install.toml")),
         lock_dir,
     }
 }

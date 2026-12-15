@@ -9,7 +9,7 @@
 //!   [`ExclusionPolicy`] that the operator edits and [`approve`]s;
 //! * [`ExclusionArtifacts::from_policy`] turns an **approved** policy into
 //!   the pf aliases `vop_noinspect_dst4/6` (CIDRs plus the FQDN host alias
-//!   `vop_noinspect_fqdn`, refresh 300 s) and the Squid SNI regex list;
+//!   `vop_noinspect_fqdn`, refresh 300 s) and the Squid SNI exclusion list (dstdomain form);
 //! * [`match_flow`] reports a flow as excluded with the reason
 //!   "approved flow exclusion" (PRX-008).
 
@@ -188,11 +188,10 @@ pub fn approve(
     })
 }
 
-/// SNI regex matching a domain and its subdomains, for
-/// `ssl::server_name_regex -i`.
-pub fn sni_regex(domain: &str) -> String {
-    let apex = domain.trim_start_matches("*.").to_ascii_lowercase();
-    format!(r"(^|\.){}$", regex::escape(&apex))
+/// `dstdomain`-form SNI entry matching a domain and its subdomains, for
+/// the `ssl::server_name` ACLs (`.example.com`).
+pub fn sni_domain(domain: &str) -> String {
+    format!(".{}", domain.trim_start_matches("*.").to_ascii_lowercase())
 }
 
 /// Outputs derived from an approved policy.
@@ -206,8 +205,8 @@ pub struct ExclusionArtifacts {
     pub dst4_alias: AliasSpec,
     /// `vop_noinspect_dst6`: IPv6 CIDRs plus the FQDN alias.
     pub dst6_alias: AliasSpec,
-    /// SNI regexes for the Squid splice ACL.
-    pub sni_regexes: Vec<String>,
+    /// SNI entries (`dstdomain` form) for the Squid splice ACLs.
+    pub sni_domains: Vec<String>,
     /// Domains whose address-based exclusion is approximate (shared CDN
     /// addresses; wildcards resolved at the apex only). Disclosed in the GUI.
     pub approximate_domains: Vec<String>,
@@ -265,7 +264,7 @@ impl ExclusionArtifacts {
             fqdn_alias,
             dst4_alias: net_alias(NOINSPECT_DST4, v4),
             dst6_alias: net_alias(NOINSPECT_DST6, v6),
-            sni_regexes: fqdns.iter().map(|d| sni_regex(d)).collect(),
+            sni_domains: fqdns.iter().map(|d| sni_domain(d)).collect(),
             approximate_domains: fqdns.into_iter().collect(),
         };
         for a in [&out.fqdn_alias, &out.dst4_alias, &out.dst6_alias] {
@@ -286,7 +285,7 @@ impl ExclusionArtifacts {
 
     /// The SNI list file content.
     pub fn sni_file(&self) -> Result<String, ProxyError> {
-        crate::squid_conf::render_noinspect_sni(&self.sni_regexes, &self.policy_version)
+        crate::squid_conf::render_noinspect_sni(&self.sni_domains, &self.policy_version)
     }
 }
 
@@ -474,15 +473,10 @@ mod tests {
             a.dst4_alias.content.last().map(String::as_str),
             Some(NOINSPECT_FQDN)
         );
-        assert!(
-            a.sni_regexes
-                .contains(&r"(^|\.)push\.apple\.com$".to_owned())
-        );
-        let re = regex::Regex::new(&sni_regex("push.apple.com")).expect("re");
-        assert!(re.is_match("push.apple.com") && re.is_match("1-courier.push.apple.com"));
-        assert!(!re.is_match("push.apple.com.evil.example") && !re.is_match("xpush.apple.com"));
+        assert!(a.sni_domains.contains(&".push.apple.com".to_owned()));
+        assert_eq!(sni_domain("*.Push.Apple.com"), ".push.apple.com");
         assert_eq!(a.aliases().len(), 3);
-        assert!(a.sni_file().expect("f").contains(r"(^|\.)signal\.org$"));
+        assert!(a.sni_file().expect("f").lines().any(|l| l == ".signal.org"));
         assert!(a.approximate_domains.contains(&"dropbox.com".to_owned()));
     }
 

@@ -246,3 +246,36 @@ test_zstd_is_a_prerequisite() {
     grep -qF 'p("zstd", true,' "$host" || fail "zstd missing from the blocking host prerequisites"
   fi
 }
+
+# install_apt refreshes the package lists before installing (fresh images
+# ship stale or empty lists) and, on failure, prints the command to run by
+# hand. sudo is a fake that logs its argv; nothing is installed.
+test_prereq_apt_updates_before_install() {
+  local bin="$TEST_TMP/bin" prereq="$PROJECT/scripts/bootstrap/install-build-prerequisites.sh"
+  fake_cmd "$bin/sudo" 0
+  fake_cmd "$bin/apt-get" 0
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  assert_rc 0 env PATH="$bin:/usr/bin:/bin" bash -c 'set -euo pipefail; source "$1"; install_apt clang lld' _ "$prereq"
+  assert_eq "$(cat "$bin/sudo.log")" "apt-get update
+apt-get install -y --no-install-recommends clang lld"
+  # nothing missing: no elevation at all
+  rm -f "$bin/sudo.log"
+  # shellcheck disable=SC2016
+  assert_rc 0 env PATH="$bin:/usr/bin:/bin" bash -c 'set -euo pipefail; source "$1"; install_apt' _ "$prereq"
+  assert_no_path "$bin/sudo.log"
+  # a failure stops with 69 and names the manual command
+  fake_cmd "$bin/sudo" 100
+  # shellcheck disable=SC2016
+  assert_rc 69 env PATH="$bin:/usr/bin:/bin" bash -c 'set -euo pipefail; source "$1"; rc=0; install_apt clang || rc=$?; exit "$rc"' _ "$prereq"
+  assert_contains "$OUT" "apt-get update failed"
+  assert_contains "$OUT" "run by hand: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang"
+  assert_eq "$(cat "$bin/sudo.log")" "apt-get update"
+}
+
+# build.sh's first gate is `cargo fmt --check`: rustfmt is checked like clippy.
+test_prereq_checks_rustfmt_component() {
+  grep -qF 'MISSING  rust component rustfmt' "$PROJECT/scripts/bootstrap/install-build-prerequisites.sh" \
+    || fail "rustfmt component not checked"
+  grep -qF -- '--component clippy,rustfmt,llvm-tools-preview' "$PROJECT/scripts/bootstrap/install-build-prerequisites.sh" \
+    || fail "rustfmt component not installed"
+}

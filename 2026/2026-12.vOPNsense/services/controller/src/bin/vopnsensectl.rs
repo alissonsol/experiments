@@ -35,6 +35,7 @@ fn main() {
         install_toml: vop_storage::bootstrap::InstallToml::default_path().to_path_buf(),
         release_dir,
         home: std::env::var_os("HOME").map(std::path::PathBuf::from),
+        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
         graphical: std::env::var_os("DISPLAY").is_some()
             || std::env::var_os("WAYLAND_DISPLAY").is_some(),
         timeout: Duration::from_secs(5),

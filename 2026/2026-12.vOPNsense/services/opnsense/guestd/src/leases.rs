@@ -481,8 +481,114 @@ fn read_opt(p: &Path) -> Result<Option<String>, GuestdError> {
     }
 }
 
+/// The protected networks of `config.xml` (fallback while guestd.toml
+/// carries no `[[network]]` entries; deviation from design 15.3, where the
+/// controller provides them): every enabled (`<enable>1</enable>`)
+/// interface other than `wan` with a `descr` and at least one static
+/// IPv4/IPv6 subnet, with its `descr` as the network name (the controller
+/// renders a protected network's interface with `descr` = its network
+/// name, the name the controller binds clients to). The management
+/// interface, recognised by its subnet containing `mgmt` (guestd's own
+/// listen address, never by its description), the untagged trunk parent
+/// (not enabled, no address) and interfaces without a `descr` are skipped.
+pub fn networks_from_config_xml(
+    config_xml: &str,
+    mgmt: IpAddr,
+) -> Result<Vec<crate::config::NetworkDef>, GuestdError> {
+    Ok(protected_interfaces(config_xml, mgmt)?
+        .into_iter()
+        .map(|p| p.network)
+        .collect())
+}
+
+/// A protected interface of `config.xml` (see [`networks_from_config_xml`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedInterface {
+    /// The network (name, interface key, static subnets).
+    pub network: crate::config::NetworkDef,
+    /// The interface's own static addresses: the gateway addresses of the
+    /// network (the enrollment probe host resolves to them).
+    pub addrs: Vec<IpAddr>,
+}
+
+/// The protected interfaces of `config.xml` with their static addresses,
+/// selected as described for [`networks_from_config_xml`].
+pub fn protected_interfaces(
+    config_xml: &str,
+    mgmt: IpAddr,
+) -> Result<Vec<ProtectedInterface>, GuestdError> {
+    let root = xml_dom::parse_document(config_xml)?;
+    let Some(ifs) = root.child("interfaces") else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for iface in &ifs.children {
+        if iface.name == "wan" {
+            continue;
+        }
+        if iface.child_text("enable").as_deref().map(str::trim) != Some("1") {
+            continue;
+        }
+        let Some(name) = iface.child_text("descr").filter(|d| !d.is_empty()) else {
+            continue;
+        };
+        let mut subnets = Vec::new();
+        let mut addrs = Vec::new();
+        for (addr, len) in [("ipaddr", "subnet"), ("ipaddrv6", "subnetv6")] {
+            let a = iface
+                .child_text(addr)
+                .and_then(|a| a.parse::<IpAddr>().ok())
+                .filter(|a| !a.is_unspecified() && !a.is_multicast());
+            let l = iface.child_text(len).and_then(|l| l.parse::<u8>().ok());
+            if let (Some(a), Some(l)) = (a, l)
+                && let Ok(n) = ipnet::IpNet::new(a, l)
+            {
+                subnets.push(n.trunc());
+                addrs.push(a);
+            }
+        }
+        if subnets.is_empty() || subnets.iter().any(|n| n.contains(&mgmt)) {
+            continue;
+        }
+        out.push(ProtectedInterface {
+            network: crate::config::NetworkDef {
+                name,
+                interface: iface.name.clone(),
+                subnets,
+            },
+            addrs,
+        });
+    }
+    Ok(out)
+}
+
+/// `cfg` with its protected networks: the `[[network]]` entries of
+/// guestd.toml when it has any, else those of `config.xml`
+/// ([`networks_from_config_xml`]). Nothing writes `[[network]]` on a
+/// provisioned guest, so without this every lease was attributed to the
+/// network `"unknown"` and no enrolled client ever entered the
+/// interception tables (live OPNsense 26.7 run).
+pub fn with_networks<'a>(
+    cfg: &'a GuestdConfig,
+    config_xml: Option<&str>,
+) -> std::borrow::Cow<'a, GuestdConfig> {
+    if !cfg.networks.is_empty() {
+        return std::borrow::Cow::Borrowed(cfg);
+    }
+    match config_xml.map(|x| networks_from_config_xml(x, cfg.server.listen.ip())) {
+        Some(Ok(nets)) if !nets.is_empty() => {
+            let mut c = cfg.clone();
+            c.networks = nets;
+            std::borrow::Cow::Owned(c)
+        }
+        _ => std::borrow::Cow::Borrowed(cfg),
+    }
+}
+
 /// Reads every lease source of the configured backend.
 pub fn read_leases(cfg: &GuestdConfig, now: UtcTimestamp) -> Result<Leases, GuestdError> {
+    let config_xml = read_opt(&cfg.paths.config_xml)?;
+    let cfg = &*with_networks(cfg, config_xml.as_deref());
     let net = |ip: IpAddr| cfg.network_of(ip);
     let d = &cfg.dhcp;
     let (dhcp4, dhcp6) = match d.backend {
@@ -506,8 +612,8 @@ pub fn read_leases(cfg: &GuestdConfig, now: UtcTimestamp) -> Result<Leases, Gues
                 .unwrap_or_default(),
         ),
     };
-    let static_maps = match read_opt(&cfg.paths.config_xml)? {
-        Some(x) => parse_static_maps(&x, cfg)?,
+    let static_maps = match config_xml.as_deref() {
+        Some(x) => parse_static_maps(x, cfg)?,
         None => Vec::new(),
     };
     let dhclient = d
@@ -1114,6 +1220,86 @@ fd00:1:0:1::,00:01:00:01:aa,3600,1765612800,1,1800,2,8,56,0,0,,,0,,1,0,0\n";
         assert_eq!(parse_dhcp6c_duid(&[9, 0, 1]), None);
         assert_eq!(parse_dhcp6c_duid(&[0, 0]), None);
         assert_eq!(parse_dhcp6c_duid(&[]), None);
+    }
+
+    /// The controller-rendered interfaces name the protected networks
+    /// (live OPNsense 26.7: guestd.toml has no `[[network]]`, so every
+    /// lease was on network "unknown" and no client could be enrolled).
+    #[test]
+    fn leases_take_their_network_from_config_xml_without_network_entries() {
+        const XML: &str = "<opnsense><interfaces>\
+<wan><if>vtnet0</if><descr>WAN</descr><ipaddr>198.51.100.10</ipaddr><subnet>24</subnet></wan>\
+<lan><enable>1</enable><if>vtnet1</if><descr>LAN</descr><ipaddr>192.168.1.1</ipaddr><subnet>24</subnet>\
+<ipaddrv6>fd00:1::1</ipaddrv6><subnetv6>64</subnetv6></lan>\
+<opt1><enable>1</enable><if>vtnet2</if><descr>MGMT</descr><ipaddr>10.255.253.2</ipaddr><subnet>30</subnet></opt1>\
+<opt2><enable>1</enable><if>vlan0.20</if><descr>IoT</descr><ipaddr>10.20.0.1</ipaddr><subnet>24</subnet><ipaddrv6>track6</ipaddrv6></opt2>\
+<opt3><if>vtnet3</if><descr>LAN trunk</descr></opt3>\
+<opt4><if>vtnet4</if><descr>Off</descr><ipaddr>10.40.0.1</ipaddr><subnet>24</subnet></opt4>\
+<opt5><enable>1</enable><if>vtnet5</if><descr>Dynamic</descr><ipaddr>dhcp</ipaddr></opt5>\
+<opt6><enable>1</enable><if>vtnet6</if><descr>MGMT</descr><ipaddr>10.60.0.1</ipaddr><subnet>24</subnet></opt6>\
+</interfaces></opnsense>";
+        let mgmt: IpAddr = "10.255.253.2".parse().expect("ip");
+        let nets = networks_from_config_xml(XML, mgmt).expect("nets");
+        let names: Vec<(&str, &str)> = nets
+            .iter()
+            .map(|n| (n.name.as_str(), n.interface.as_str()))
+            .collect();
+        // The management interface is recognised by guestd's own address,
+        // not by its description: a user network called "MGMT" stays.
+        assert_eq!(
+            names,
+            [("LAN", "lan"), ("IoT", "opt2"), ("MGMT", "opt6")],
+            "management, trunk, disabled and address-less interfaces are skipped"
+        );
+        assert_eq!(
+            nets[0].subnets,
+            [
+                "192.168.1.0/24".parse::<ipnet::IpNet>().expect("n"),
+                "fd00:1::/64".parse().expect("n")
+            ]
+        );
+        assert_eq!(nets[1].subnets.len(), 1, "track6 has no static prefix");
+        let ifs = protected_interfaces(XML, mgmt).expect("ifs");
+        assert_eq!(
+            ifs[0].addrs,
+            [
+                "192.168.1.1".parse::<IpAddr>().expect("a"),
+                "fd00:1::1".parse().expect("a")
+            ]
+        );
+        assert_eq!(ifs[1].addrs, ["10.20.0.1".parse::<IpAddr>().expect("a")]);
+        assert!(
+            networks_from_config_xml("<opnsense/>", mgmt)
+                .expect("none")
+                .is_empty()
+        );
+        assert!(networks_from_config_xml("<opnsense", mgmt).is_err());
+
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut c = GuestdConfig::default();
+        assert!(c.networks.is_empty());
+        c.dhcp.backend = DhcpBackend::Dnsmasq;
+        c.dhcp.dnsmasq_leases = dir.path().join("dnsmasq.leases");
+        c.dhcp.dhclient_dir = dir.path().to_path_buf();
+        c.dhcp.dhcp6c_duid = dir.path().join("duid");
+        c.paths.config_xml = dir.path().join("config.xml");
+        std::fs::write(&c.dhcp.dnsmasq_leases, DNSMASQ).expect("w");
+        let l = read_leases(&c, UtcTimestamp(1)).expect("leases");
+        assert!(
+            l.dhcp4.iter().all(|l| l.network == "unknown"),
+            "no source: {l:?}"
+        );
+        std::fs::write(&c.paths.config_xml, XML).expect("w");
+        let l = read_leases(&c, UtcTimestamp(1)).expect("leases");
+        assert!(
+            !l.dhcp4.is_empty() && l.dhcp4.iter().all(|l| l.network == "LAN"),
+            "{l:?}"
+        );
+        // Configured [[network]] entries take precedence.
+        let mut named = cfg();
+        named.networks[0].name = "Office".into();
+        assert_eq!(with_networks(&named, Some(XML)).networks[0].name, "Office");
+        assert_eq!(with_networks(&c, Some("<opnsense")).networks.len(), 0);
     }
 
     #[test]

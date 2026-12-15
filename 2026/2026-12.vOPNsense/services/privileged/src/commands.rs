@@ -11,12 +11,6 @@ use std::time::Duration;
 use vop_contracts::privileged::{AptMode, ForeignVmKind, ServiceAction, sysctl_proc_path};
 use vop_domain::network::MacAddr;
 
-/// `mkdir`.
-pub const MKDIR: &str = "/usr/bin/mkdir";
-/// `chown`.
-pub const CHOWN: &str = "/usr/bin/chown";
-/// `chmod`.
-pub const CHMOD: &str = "/usr/bin/chmod";
 /// `systemd-run`.
 pub const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 /// `systemctl`.
@@ -65,38 +59,6 @@ pub const FALLBACK_PPPD_UNIT: &str = "vopnsense-fallback-pppd";
 
 fn p(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-/// `mkdir -p -m 0750 -- <path>`.
-pub fn mkdir_runtime_root(path: &Path) -> CommandSpec {
-    CommandSpec::new(
-        MKDIR,
-        [
-            "-p".into(),
-            "-m".into(),
-            "0750".into(),
-            "--".into(),
-            p(path),
-        ],
-    )
-}
-
-/// `chown --no-dereference <user>:<group> -- <path>`.
-pub fn chown(user: &str, group: &str, path: &Path) -> CommandSpec {
-    CommandSpec::new(
-        CHOWN,
-        [
-            "--no-dereference".into(),
-            format!("{user}:{group}"),
-            "--".into(),
-            p(path),
-        ],
-    )
-}
-
-/// `chmod 0750 -- <path>`.
-pub fn chmod_0750(path: &Path) -> CommandSpec {
-    CommandSpec::new(CHMOD, ["0750".into(), "--".into(), p(path)])
 }
 
 fn apt_unit_prefix(unit: &str) -> Vec<String> {
@@ -417,6 +379,19 @@ pub fn systemctl_daemon_reload() -> CommandSpec {
     CommandSpec::new(SYSTEMCTL, ["--no-ask-password", "daemon-reload"])
 }
 
+/// `dnsmasq --test --conf-file=<file>`: syntax check only, nothing starts.
+pub fn dnsmasq_test(conf: &Path) -> CommandSpec {
+    CommandSpec::new(
+        DNSMASQ,
+        ["--test".into(), format!("--conf-file={}", p(conf))],
+    )
+}
+
+/// `pppd --version`: the PPPoE client is installed and runs.
+pub fn pppd_version() -> CommandSpec {
+    CommandSpec::new(PPPD, ["--version"])
+}
+
 /// Fallback dnsmasq as transient unit `vopnsense-fallback-dnsmasq`.
 pub fn fallback_dnsmasq(conf: &Path, leases: &Path, pid: &Path) -> CommandSpec {
     CommandSpec::new(
@@ -726,10 +701,6 @@ mod tests {
         assert_eq!(
             networkctl_delete(&["br-wan"]).argv(),
             vec![NETWORKCTL, "delete", "br-wan"]
-        );
-        assert_eq!(
-            chmod_0750(Path::new("/x")).argv(),
-            vec![CHMOD, "0750", "--", "/x"]
         );
     }
 }

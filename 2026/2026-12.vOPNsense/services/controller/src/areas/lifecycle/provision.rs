@@ -564,6 +564,12 @@ pub struct PkgCacheSummary {
     pub fetched: usize,
 }
 
+/// True when `v` belongs to a qualified series (a compatibility entry
+/// exists, IMG-001): only such releases are provisioned.
+pub fn is_qualified(v: &vop_opnsense::images::ReleaseVersion) -> bool {
+    vop_opnsense::compat::lookup(&v.to_string()).is_some()
+}
+
 fn caps_of(version: &str) -> Result<&'static ReleaseCapabilities, ProvisionError> {
     vop_opnsense::compat::lookup(version)
         .ok_or_else(|| ProvisionError::UnknownRelease(version.to_owned()))

@@ -20,11 +20,16 @@
 //!   check     --state DIR [--timeout SECS]
 //!   console   --state DIR --console ADDR --commands FILE
 //!   activate  --state DIR --console ADDR --bundle FILE --image FILE [--timeout SECS]
-//!             (controller-driven activation, see `activate.rs`)
+//!             [--qa-content DIR] [--client CLIENT_SH]
+//!             (then the steady state and the optional LAN client, `steady.rs`)
+//!             (controller-driven activation, see `activate.rs`; `--qa-content`
+//!             installs the cached real ClamAV/ET Open content, `qa_content.rs`)
 //!   verify    --state DIR --console ADDR --commands FILE
 //!             (activation checks with the EICAR origin, see `verify.rs`)
 
 mod activate;
+mod qa_content;
+mod steady;
 mod verify;
 
 use anyhow::{Context, Result, anyhow, bail};

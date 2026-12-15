@@ -100,7 +100,11 @@ impl RealHelper {
             Arc::new(accounts),
             clock,
         )
-        .map_err(|e| HelperStartError::Helper(e.to_string()))?;
+        .map_err(|e| HelperStartError::Helper(e.to_string()))?
+        // A quiet LAN: every rogue DHCP probe completes without offers.
+        .with_dhcp_prober(Arc::new(
+            vopnsense_privileged::dhcp_probe::ScriptedProber::default(),
+        ));
         let helper = Arc::new(helper);
         let socket = sysroot.join("run/vopnsense/privileged.sock");
         // Directories the helper creates or checks later (its private

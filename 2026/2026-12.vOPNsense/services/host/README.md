@@ -87,7 +87,7 @@ ex.to_api();                                                   // GET /vm/foreig
 ## Required packages (design 9)
 
 `qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients ovmf nftables dnsmasq-base ppp
-systemd iproute2 ethtool bridge-utils zstd ca-certificates libwebkit2gtk-4.1-0 polkitd`
+systemd iproute2 ethtool bridge-utils zstd ca-certificates libwebkit2gtk-4.1-0 polkitd pkexec`
 
 The list is the same as `vop_contracts::privileged::PREREQUISITE_PACKAGES`. With the default BIOS
 boot (`required_packages()` = `required_packages_for(GuestFirmware::Bios)`), three packages do not

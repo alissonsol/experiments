@@ -3,17 +3,37 @@
 //! Live account database lookups for the peer-credential check (design
 //! 7.1): user names and supplementary groups via `getpwuid_r` /
 //! `getgrouplist`, so group membership changes take effect without a
-//! controller restart.
+//! controller restart; loopback TCP peers are identified through
+//! `/proc/net/tcp{,6}` (design 20.1: browser login bound to the uid).
 
 use crate::auth::Accounts;
 use nix::unistd::{Gid, Group, Uid, User, getgrouplist};
 use std::ffi::CString;
+use std::net::SocketAddr;
 
 /// The host account database.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemAccounts;
 
+/// Kernel socket tables of the controller's network namespace.
+const PROC_NET_TCP: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
+
+/// uid owning the loopback TCP client socket `peer` -> `local`, from the
+/// kernel socket tables (world-readable; no privilege needed).
+pub fn proc_tcp_peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+    let tables: Vec<String> = PROC_NET_TCP
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect();
+    let refs: Vec<&str> = tables.iter().map(String::as_str).collect();
+    crate::auth::tcp_owner_uid(&refs, local, peer)
+}
+
 impl Accounts for SystemAccounts {
+    fn tcp_peer_uid(&self, local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+        proc_tcp_peer_uid(local, peer)
+    }
+
     fn user_name(&self, uid: u32) -> Option<String> {
         User::from_uid(Uid::from_raw(uid))
             .ok()

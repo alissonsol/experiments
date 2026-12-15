@@ -56,6 +56,9 @@ pub struct PrereqSummary {
     pub install_plan: Option<PrivOp>,
     /// Service remedies to approve (enable/restart libvirt, ...).
     pub service_plan: Vec<PrivOp>,
+    /// The OS gate passed (DEV-001); set by
+    /// [`LifecyclePorts::prerequisites_and_gate`].
+    pub gate_passed: bool,
 }
 
 impl PrereqSummary {
@@ -215,6 +218,7 @@ mod tests {
             blocking: vec!["x".into()],
             install_plan: None,
             service_plan: vec![],
+            gate_passed: true,
         };
         assert!(s.blocks());
         assert!(GateSummary::default().reasons.is_empty());

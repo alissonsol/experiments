@@ -1756,6 +1756,16 @@ pub struct SetupStatus {
     /// Activation operation in progress.
     #[schema(value_type = Option<String>)]
     pub activation: Option<OperationId>,
+    /// The controller runs in setup mode (in the operator's session, before
+    /// the system service is installed, design 4.3): its wizard only
+    /// chooses the runtime root, checks the host operating system and
+    /// installs the service; configuration happens after the handover.
+    #[serde(default)]
+    pub setup_mode: bool,
+    /// The host operating-system gate (Ubuntu 26.04, x86_64; DEV-001)
+    /// passed at the last prerequisite evaluation.
+    #[serde(default)]
+    pub os_supported: bool,
 }
 
 /// `POST /setup/runtime-root` body.
@@ -1883,6 +1893,12 @@ pub struct InterfaceStatus {
     /// TX bytes.
     #[schema(value_type = Option<u64>)]
     pub tx_bytes: Option<Bytes>,
+    /// RX packets (MON-001).
+    #[ts(type = "number | null")]
+    pub rx_packets: Option<u64>,
+    /// TX packets (MON-001).
+    #[ts(type = "number | null")]
+    pub tx_packets: Option<u64>,
     /// RX rate.
     #[schema(value_type = Option<u64>)]
     pub rx_rate: Option<BitsPerSecond>,
@@ -2485,6 +2501,8 @@ pub struct CaGenerationView {
     pub state: CaGenerationState,
     /// Subject.
     pub subject: String,
+    /// Certificate serial number (lowercase hex, CERT-002).
+    pub serial_hex: String,
     /// SHA-256 fingerprint.
     pub fp_sha256: String,
     /// Not before.
@@ -3248,6 +3266,7 @@ mod tests {
             generation,
             state,
             subject: "CN=vOPNsense".into(),
+            serial_hex: "01".into(),
             fp_sha256: "ab".into(),
             not_before: UtcTimestamp(0),
             not_after: UtcTimestamp(1),
@@ -3270,7 +3289,33 @@ mod tests {
             },
         };
         assert_eq!(s.active().map(|g| g.generation), Some(2));
+        assert_eq!(s.active().map(|g| g.serial_hex.as_str()), Some("01"));
         json_round_trip(&s);
+    }
+
+    #[test]
+    fn interface_status_carries_packet_counters() {
+        let i = InterfaceStatus {
+            name: "enp1s0".into(),
+            role: "wan".into(),
+            link: Some(true),
+            speed_mbps: Some(1000),
+            rx_bytes: Some(Bytes(10)),
+            tx_bytes: Some(Bytes(20)),
+            rx_packets: Some(3),
+            tx_packets: Some(4),
+            rx_rate: None,
+            tx_rate: None,
+            errors: Some(0),
+            collected_at: UtcTimestamp(1),
+        };
+        let v = serde_json::to_value(&i).expect("v");
+        assert_eq!(v["rx_packets"], 3);
+        assert_eq!(v["tx_packets"], 4);
+        json_round_trip(&InterfaceList {
+            interfaces: vec![i],
+            roles: None,
+        });
     }
 
     #[test]
@@ -3464,7 +3509,15 @@ mod tests {
             prerequisites_ok: true,
             draft: Some(RevisionId(1)),
             activation: None,
+            setup_mode: true,
+            os_supported: true,
         });
+        // older controllers omit the setup-mode fields
+        let old: SetupStatus = serde_json::from_str(
+            r#"{"step":"configure","runtime_root":null,"prerequisites_ok":false,"draft":null,"activation":null}"#,
+        )
+        .expect("old status");
+        assert!(!old.setup_mode && !old.os_supported);
         json_round_trip(&VmStatus {
             state: VmState::Running,
             vcpus: 4,

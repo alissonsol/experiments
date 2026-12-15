@@ -325,6 +325,41 @@ fn render_error(e: &render::RenderFailure) -> ApiError {
     }])
 }
 
+/// Alarm raised while the guest runs an OPNsense series without a
+/// compatibility entry (REQ-005).
+pub const UNSUPPORTED_RELEASE_ALARM: &str = "unsupported-guest-release";
+
+/// Release capabilities for the guest's reported OPNsense `version`.
+/// [`DEFAULT_SERIES`] is assumed only when the version is unknown (guest
+/// unreachable). A reported version without a compatibility entry is a
+/// conflict (REQ-005, UPD-003): rendering with another release's field
+/// names would silently drop settings, so the apply is refused.
+pub fn release_caps(
+    version: Option<&str>,
+) -> Result<&'static vop_opnsense::compat::ReleaseCapabilities, ApiError> {
+    let unknown = || ApiError::new(ApiErrorCode::Internal, "no release capabilities");
+    match version {
+        None => vop_opnsense::compat::lookup(DEFAULT_SERIES).ok_or_else(unknown),
+        Some(v) => vop_opnsense::compat::lookup(v).ok_or_else(|| {
+            let supported: Vec<&str> = vop_opnsense::compat::RELEASES
+                .iter()
+                .map(|r| r.series)
+                .collect();
+            ApiError::validation(vec![ValidationIssue {
+                path: "guest.opnsense_version".to_owned(),
+                severity: IssueSeverity::Error,
+                message: format!(
+                    "the guest runs OPNsense {v}, which this vOPNsense release does not support \
+                     (supported series: {}); the configuration is not applied so no setting is \
+                     silently weakened",
+                    supported.join(", ")
+                ),
+                req: "REQ-005".to_owned(),
+            }])
+        }),
+    }
+}
+
 /// Gathers the facts of a render.
 pub async fn gather_facts(
     ctx: &AppContext,
@@ -333,13 +368,26 @@ pub async fn gather_facts(
     cfg: &DesiredConfig,
     secrets: &SecretInputs,
 ) -> Result<RenderFacts, ApiError> {
-    let version = ports
-        .guest_version()
-        .await
-        .unwrap_or_else(|| DEFAULT_SERIES.to_owned());
-    let caps = vop_opnsense::compat::lookup(&version)
-        .or_else(|| vop_opnsense::compat::lookup(DEFAULT_SERIES))
-        .ok_or_else(|| ApiError::new(ApiErrorCode::Internal, "no release capabilities"))?;
+    let version = ports.guest_version().await;
+    let caps = match release_caps(version.as_deref()) {
+        Ok(c) => {
+            if version.is_some() {
+                ctx.state.clear_alarm(UNSUPPORTED_RELEASE_ALARM);
+            }
+            c
+        }
+        Err(e) => {
+            ctx.state.raise_alarm(
+                UNSUPPORTED_RELEASE_ALARM,
+                vop_domain::alarm::AlarmSeverity::Critical,
+                vop_domain::security::Component::Controller,
+                e.issues
+                    .first()
+                    .map_or(e.message.as_str(), |i| i.message.as_str()),
+            );
+            return Err(e);
+        }
+    };
     let pppoe_password = match &cfg.wan.mode4 {
         WanMode::Pppoe { secret, .. } => match secrets.get(secret) {
             Some(s) => Some(vop_domain::secret::Secret::new(s.expose().clone())),
@@ -457,6 +505,17 @@ impl ApplyPipeline for VopPipeline {
             },
             Scope::All,
         ));
+        // NET-004: before anything changes, no network may switch its DHCP
+        // server on while another DHCP server answers there.
+        if s.guest
+            && !vop_network::rogue_dhcp::probe_targets(
+                input.previous.as_ref().map(|(_, c)| c),
+                &input.target,
+            )
+            .is_empty()
+        {
+            steps.push(Box::new(RogueDhcpGate { run: run.clone() }));
+        }
         if !input.secrets.is_empty() {
             steps.push(Box::new(StoreSecrets {
                 run: run.clone(),
@@ -779,6 +838,38 @@ impl OpStep for StoreSecrets {
     }
     // Storing a secret value has no traffic effect; keeping it after a
     // rollback is harmless.
+    fn undoable(&self) -> bool {
+        true
+    }
+    async fn undo(&self, _cx: &StepCx) -> Result<(), StepError> {
+        Ok(())
+    }
+}
+
+/// The rogue DHCP gate (NET-004, design 12.3): probes every network whose
+/// DHCPv4/v6 goes from off to on; a foreign server or an incomplete probe
+/// fails the apply before any change, so DHCP stays off.
+struct RogueDhcpGate {
+    run: Arc<Run>,
+}
+
+#[async_trait]
+impl OpStep for RogueDhcpGate {
+    fn name(&self) -> String {
+        "rogue-dhcp-check".into()
+    }
+    async fn run(&self, cx: &StepCx) -> Result<(), StepError> {
+        cx.report("probing for other DHCP servers on the networks that switch DHCP on");
+        let m = self
+            .run
+            .ports
+            .rogue_dhcp_check(self.run.previous_cfg.as_ref(), &self.run.target_cfg)
+            .await
+            .map_err(port_err)?;
+        cx.report(m);
+        Ok(())
+    }
+    // Read-only: nothing to restore.
     fn undoable(&self) -> bool {
         true
     }

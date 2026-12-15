@@ -574,15 +574,37 @@ pub fn stop(ctx: &AppState) {
         .store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Renders and stores the fail-open fallback profile and announces it to
-/// recovery (design 13.3: pre-rendered, refreshed periodically).
+/// Marks the fallback capability failed and raises the profile alarm.
+fn fallback_failed(ctx: &AppState, reason: &str) {
+    tracing::warn!(reason, "fail-open fallback path is not usable");
+    ctx.state.raise_alarm(
+        "fallback-profile",
+        vop_domain::alarm::AlarmSeverity::Warning,
+        vop_domain::security::Component::Fallback,
+        &format!("the fail-open fallback path is not usable: {reason}"),
+    );
+    capabilities::mark(
+        ctx,
+        vop_domain::capability::CapabilityId::Fallback,
+        false,
+        reason,
+    );
+}
+
+/// Renders, stores and validates the fail-open fallback profile and
+/// announces it to recovery (design 13.3: pre-rendered, refreshed
+/// periodically). FAIL-001: the profile counts as operational only after
+/// the privileged helper's dry run (`FallbackValidate`: profile checks,
+/// `nft -c`, `dnsmasq --test`, pppd for PPPoE) passed; every failure marks
+/// the capability failed (it is mandatory under fail-open) and only a
+/// validated profile is announced.
 pub async fn render_fallback(ctx: &AppState, cfg: &DesiredConfig) -> Option<String> {
     let root = ctx.runtime_root()?;
     let uuid = support::vm_uuid(ctx)?;
     let nics = match support::host_nics(ctx, cfg).await {
         Ok(n) => n,
         Err(e) => {
-            tracing::warn!(error = %e, "fallback profile not rendered");
+            fallback_failed(ctx, &format!("host NICs unknown: {e}"));
             return None;
         }
     };
@@ -601,30 +623,35 @@ pub async fn render_fallback(ctx: &AppState, cfg: &DesiredConfig) -> Option<Stri
     let profile = match vop_network::render_fallback_profile(cfg, &leases, &fctx) {
         Ok(p) => p,
         Err(e) => {
-            tracing::warn!(error = %e, "fallback profile rendering failed");
-            ctx.state.raise_alarm(
-                "fallback-profile",
-                vop_domain::alarm::AlarmSeverity::Warning,
-                vop_domain::security::Component::Fallback,
-                &format!("the fail-open fallback profile could not be rendered: {e}"),
-            );
+            fallback_failed(ctx, &format!("profile could not be rendered: {e}"));
             return None;
         }
     };
     use vop_network::sys::profile_store::ProfileStore;
     let store = vop_network::sys::profile_store::FsProfileStore::new(root.path());
     if let Err(e) = store.save(&profile) {
-        tracing::warn!(error = %e, "fallback profile not stored");
+        fallback_failed(ctx, &format!("profile could not be stored: {e}"));
+        return None;
+    }
+    let id = profile.profile_id.clone();
+    if let Err(e) = support::priv_call(
+        ctx,
+        vop_contracts::privileged::PrivOp::FallbackValidate {
+            profile_id: id.clone(),
+        },
+    )
+    .await
+    {
+        fallback_failed(ctx, &format!("profile {id} failed validation: {e}"));
         return None;
     }
     ctx.state.clear_alarm("fallback-profile");
-    let id = profile.profile_id.clone();
     *ctx.areas.lifecycle.fallback_profile.write() = Some(id.clone());
     capabilities::mark(
         ctx,
         vop_domain::capability::CapabilityId::Fallback,
         true,
-        "fallback profile rendered",
+        "fallback profile rendered and validated by the privileged helper",
     );
     ctx.areas
         .lifecycle

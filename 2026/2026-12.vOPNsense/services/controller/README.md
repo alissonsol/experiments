@@ -50,11 +50,11 @@ normal mode, the controller still starts but raises the critical alarm
 | `app.rs` | `AppContext` (shared as `AppState = Arc<AppContext>`): settings, clock, `db`, event `bus`, `state`, `attention`, `ops`, `approvals`, `config_txn`, `auth`, admin TLS, runtime root, `ports`, `areas`, `setup` progress, `shutdown` token. `AppContext::build` wires the core. `AppContext::fake(dir)` / `fake_with(dir, mode)` build a fully in-memory app for tests. |
 | `state.rs` | Inputs to `vop_domain::state::derive_state`, capabilities and alarms. Publishes `State`/`Capability`/`Alarm` events. Critical alarms become attention items. |
 | `events.rs` | Event bus with sequence numbers and history (`GET /events`) and SSE streams with `resync` on lag. |
-| `ops.rs` | Operation engine: per-domain serialization (VM, network, guest config, updates, CA), idempotent steps (`satisfied`), verify, reverse-order undo (complete or partial rollback), cancellation, persistence, restart recovery. Attention items for operator operations longer than 5 s. |
+| `ops.rs` | Operation engine: per-domain serialization (VM, network, guest config, updates, CA), idempotent steps (`satisfied`), verify, reverse-order undo (complete or partial rollback), cancellation, persistence, restart recovery. A succeeded operation keeps its last progress report as its message. Attention items for operator operations longer than 5 s. |
 | `approvals.rs` | Approval requests and decisions. Tokens are bound to the exact operation/plan hash, valid for 5 minutes and single-use. Operator actions are recorded as approvals (`authorize_action`). Pending requests left by a previous run are expired at start (their continuations are gone). Lapsed requests are marked expired by pruning; in the `approval` table, an undecided row past `expires_at` counts as expired. |
 | `attention.rs` | Attention items, acknowledgement and per-user preferences (`attention-prefs.json` next to the DB). |
 | `config_txn.rs` | Configuration transactions: drafts with optimistic concurrency (409 with a three-way diff), validation, plan with hash, approval (typed `APPLY` when disruptive), apply as an operation through the `ApplyPipeline`, import/export. One apply at a time: approve/apply answer 409 while a revision is being applied or another `guest-config` operation runs, and the first step of every apply (`check-base`) re-checks the base once the operation holds the domain lock. |
-| `auth.rs` | Peer-credential checks (live group lookup), one-time login tokens, sessions (12 h idle / 7 d absolute, membership re-checked every 60 s), CSRF double submit, Host/Origin checks. Each session has a revocation token. A browser event stream ends at once on logout, and within one re-check interval after expiry or loss of membership. |
+| `auth.rs` | Peer-credential checks (live group lookup), one-time login tokens (redeemed only from a loopback connection whose client socket belongs to the uid the token was issued to: `Accounts::tcp_peer_uid`, `/proc/net/tcp{,6}` in production; a token presented by another uid is refused and stays valid for its owner), sessions (12 h idle / 7 d absolute, membership re-checked every 60 s), CSRF double submit, Host/Origin checks. Each session has a revocation token. A browser event stream ends at once on logout, and within one re-check interval after expiry or loss of membership. |
 | `api/` | Axum router under `/api/v1`, plus middleware (security headers, loopback guard, authentication, setup gate, audit), core handlers, config handlers, web UI (SPA fallback). |
 | `server.rs` | Unix socket and loopback HTTPS transports. Non-loopback binds are refused. Each connection carries a `ConnInfo` (peer uid or addresses). |
 | `privileged_client.rs` | `PrivilegedPort` trait, framing over `SOCK_SEQPACKET` (≤ 32 KiB packets), `run_approved`, `FakePrivileged` (enforces helper admission). |
@@ -62,7 +62,7 @@ normal mode, the controller still starts but raises the critical alarm
 | `admin_tls.rs` | Local admin CA and server certificate: load or create, reissue near expiry (`renew_if_due`). |
 | `ticks.rs` | State tick, runtime-root health check every 10 s on the blocking pool with a 5 s limit (`RuntimeStorage` capability plus critical alarm; a hung device counts as failed and never stalls the watchdog), approval pruning, daily admin certificate renewal while running, watchdog. |
 | `instance.rs` | Single instance: the abstract instance socket (`InstanceGuard`) and the `flock` (`InstanceLock`). |
-| `daemon.rs` | Command line, mode selection, production ports, serving, shutdown. |
+| `daemon.rs` | Command line, mode selection, production ports, serving, shutdown. Setup-to-service handover (design 4.3): a normal-mode controller waits up to `--handover-wait-secs` (30 s) for the instance socket and the HTTPS port; a setup-mode controller stops by itself when the install pointer (`/etc/vopnsense/install.toml`) appears, or after its own polkit installer run succeeded. |
 | `ctl/` | `vopnsensectl` commands: HTTP over the Unix socket. `VOPNSENSE_API_SOCK` (a path or `@name`) overrides the default socket. |
 | `sys/` | OS adapters (excluded from unit coverage): account lookups, the SEQPACKET socket, sd_notify, `vopnsensectl` process/terminal effects. |
 | `areas/` | The four functional areas (see below). |
@@ -98,7 +98,7 @@ Area responsibilities:
 
 | Area | Owns |
 |------|------|
-| `lifecycle` | setup runtime root and activation, the startup sequence (moves the state out of `Starting`), host inventory and prerequisites, VM, network, failure handling and recovery wiring, `ctx.setup` progress, filling `ctx.ports.guest` / `ctx.ports.opn_api` after enrollment |
+| `lifecycle` | setup runtime root and activation, the rogue DHCP gate (`rogue_dhcp::check`, NET-004: activation step "rogue DHCP check" before the host network changes, and the config pipeline's first step `rogue-dhcp-check` through `ApplyPorts::rogue_dhcp_check` whenever a network's DHCP goes from off to on; the helper's read-only `DhcpProbe` on the LAN NIC, a foreign offer raises the critical `rogue-dhcp-server` alarm and refuses, an incomplete probe refuses, a clean one clears the alarm), the startup sequence (moves the state out of `Starting`), host inventory and prerequisites, VM, network, failure handling and recovery wiring, `ctx.setup` progress, filling `ctx.ports.guest` / `ctx.ports.opn_api` after enrollment |
 | `config_security` | apply pipeline, filtering, IDS, exceptions, guest stream ingestion, security events, protected export (`POST /config/export`) |
 | `proxy_ca_cache` | clients, enrollment and probes, proxy, inspection CA (package, download page, rotation), cache, quarantine, AV limits |
 | `maintenance` | updates, versions, advisories, backups and restore, diagnostics, telemetry export |
@@ -159,7 +159,9 @@ impact summary.
 `vop_contracts::api::ENDPOINTS`:
 
 * `POST /api/v1/session/login-token` (Unix socket only): the one-time
-  browser URL `https://127.0.0.1:47443/login#ott=…`.
+  browser URL `https://127.0.0.1:47443/login#ott=…`. `vopnsensectl open-gui`
+  never passes it on a command line: it writes a 0600 launch page
+  (`$XDG_RUNTIME_DIR/vopnsense-login.html`, meta refresh) and opens that.
 * `GET /api/v1/session/admin-ca`: the admin CA certificate (PEM), used by
   `vopnsensectl trust-admin-cert`.
 * `GET /api/v1/config/drafts/{id}`: reads a single draft.
@@ -178,3 +180,27 @@ All tests are hermetic: temporary directories, fake ports, and only servers
 the tests start themselves on `127.0.0.1` and Unix sockets.
 `tests/process_e2e.rs` runs the real binaries in setup mode inside a
 temporary directory.
+
+## Lifecycle notes (stage-5 fixes)
+
+* Setup mode has no privileged helper: `POST /setup/runtime-root` records a
+  root the operator cannot create as pending (the installer creates it),
+  `POST /host/prerequisites/install` answers with what to do instead, and
+  `POST /setup/activate` checks only the OS gate before running
+  `pkexec vopnsense-install --runtime-root <p> --handover`. A missing
+  polkit agent is reported as such (with the terminal command), not as a
+  denial. Setup-mode drafts are not carried over (the operation message
+  says so).
+* FAIL-001: with fail-open selected the `fallback` capability is mandatory;
+  it is verified only after the helper's `FallbackValidate` dry run of the
+  stored profile, and every render/store/validation failure marks it failed.
+* IMG-001: provisioning downloads only the newest release of a qualified
+  series (`vop_opnsense::images::discover_qualified` with
+  `provision::is_qualified`); newer unqualified releases are reported.
+* REQ-005: a guest reporting an OPNsense series without a compatibility
+  entry is refused at render time (`pipeline::release_caps`, critical alarm
+  `unsupported-guest-release`); the default series is assumed only while
+  the guest version is unknown.
+* The activation's host-topology step restores the pre-activation capture
+  itself when it fails (the helper may already have written files).
+

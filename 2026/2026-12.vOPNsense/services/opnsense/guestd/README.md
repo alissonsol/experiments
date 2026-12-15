@@ -17,6 +17,7 @@ the HTTP status of the error code.
 ```
 vop-guestd [--config /usr/local/vopnsense/etc/guestd.toml] [serve]
 vop-guestd [--config …] aclhelper <name> [--snapshot <path>]
+vop-guestd enroll-serve --www <dir> --user <name>   (started by guestd only)
 ```
 
 * **`serve`** (the default):
@@ -49,6 +50,8 @@ vop-guestd [--config …] aclhelper <name> [--snapshot <path>]
     by vop-proxy / vop-cache); `vop-guestd serve` logs a warning at start
     when `run_dir` differs from the default in a production tree
     (`files_root = "/"`).
+* **`enroll-serve`** (hidden) is the confined, unprivileged enrollment
+  page server; see "Enrollment page" below.
 
 ## Endpoints (`vop_contracts::guest::paths`)
 
@@ -160,6 +163,37 @@ changes. Then:
    actions return no output). Any other ClamAV failure fails the apply. A
    background task (every 60 s) then starts clamd with `configctl clamav
    start` once freshclam installed the database.
+8. **Approved clamd limits on OPNsense 26.7** (`clamd_limits`, design 0.3
+   "ClamAV limits on 26.7"). os-clamav 1.8.1 has no `StreamMaxLength`,
+   `MaxEmbeddedPE`, `MaxScanTime` or `AlertExceedsMax`. Before every
+   `clamav start|restart` guestd composes os-clamav's rendered
+   `/usr/local/etc/clamd.conf` (its limit lines removed) with the approved
+   limits from `icapd.toml` `[clamav]` plus `AlertExceedsMax yes`, checks the
+   result with `clamconf -c /usr/local/vopnsense/etc/clamav.check` (it must
+   parse and show every approved value), installs it as
+   `/usr/local/vopnsense/etc/clamav/clamd.conf` and writes
+   `/usr/local/etc/rc.conf.d/clamav_clamd` with
+   `clamav_clamd_flags="-c /usr/local/vopnsense/etc/clamav/clamd.conf"`
+   (rc.subr reads it after os-clamav's `/etc/rc.conf.d/clamav_clamd`). A
+   failure fails the action, so guestd never starts clamd on its defaults.
+   After the start, `pgrep -l -f -F /var/run/clamav/clamd.pid clamd` must
+   show the composed file as the **last** `-c`/`--config-file` argument
+   (clamd uses the last one); the line is recorded in the action result.
+   A clamd process whose pid file is missing is observed again for up to
+   10 s; if it stays unverifiable the action succeeds but clamd is
+   reported down until the background task verifies it. A background task
+   (every 60 s) recomposes after configd template reloads (GUI save,
+   firmware or plugin update) and restarts a running clamd that does not
+   use the current composition. `ensure` is serialized (one staging file).
+   Faults have two sources, both reported by `/v1/health` as clamd not
+   running (fail closed): the composition fault (foreign
+   `/usr/local/etc/rc.conf.d/clamav_clamd`, unreadable limits, clamconf
+   refusal), which a successful composition clears, and the runtime fault
+   (a clamd without, or with an outdated, composed file; an unverifiable
+   clamd), which only a clamd seen with the overlay, or no clamd at all,
+   clears. A failed restart therefore keeps clamd reported down. Nothing
+   is enforced before the controller delivered `icapd.toml` or while
+   os-clamav is not installed.
 
 On any reload failure the backup is restored, the reloads run again, and
 the result has `rolled_back: true`.
@@ -227,11 +261,27 @@ replaced.
 |---|---|---|
 | `squid_*` | – | `squid -k parse` (any `FATAL`/`ERROR:` line fails), then `squid -k reconfigure` (once per request; "No running copy" is fine) |
 | `suricata_threshold` | – | `configctl ids reload` if allowlisted, else `configctl ids restart` |
-| `payload_suricata_*` | – | `service vop_payload_suricata restart` (configtest, restart, status) if the service is enabled. The YAML is validated first (422 if invalid). |
-| `icapd_config` | – | `service vop_icapd restart` (same sequence) if enabled |
+| `payload_suricata_*` | – | `service vop_payload_suricata restart` (configtest, restart, status). The YAML is validated first (422 if invalid). |
+| `icapd_config` | – | `service vop_icapd restart` (same sequence) |
 | `icapd_drop_policy`, `icapd_verdict_versions`, `icapd_ca_fingerprint` | – | `POST /v1/reload` on the icapd control socket. Only a refused connect (socket missing, `ENOENT`, or nobody listening, `ECONNREFUSED`) counts as "icapd not running, it reads the files at start". Any failure after the connect (handshake, reset, malformed or oversized answer, timeout) and a rejected file are failures that roll back. |
 | `icapd_probe_key` | `vopicap` | same as above. The mode must include group read (`0640`, 422 otherwise) because icapd reads the key through group `vopicap`. The group is set on the `0600` temporary file before its mode and the rename (also when a rollback restores the previous key), so the key is never readable by the directory's inherited group. A missing `vopicap` group fails the write. |
 | `unbound_overrides` | – | `configctl unbound restart` |
+
+`vop_icapd` and `vop_payload_suricata` are bundle services owned by
+guestd: when `service <name> enabled` fails, guestd writes
+`/etc/rc.conf.d/<name>` (`<name>_enable="YES"`) and checks again before the
+restart; an enable that does not take effect fails the write. First boot
+enables both. A background task (every 60 s, first run at start-up,
+`GuestFiles::reconcile_bundle_services`) enables and starts a bundle service
+whose configuration file exists but which is not running. The task skips a
+tick while a `/v1/files` apply holds the apply lock (it never waits for it)
+and retries a failed enable or start with an exponential backoff (next tick,
+then 2, 4, ... ticks up to 30 min); the backoff resets on success and when a
+new configuration file for the service is delivered, and a deferred tick
+returns the last failure. Live OPNsense
+26.7 finding: the payload instance was never enabled, its restart was
+skipped as "not enabled", and health showed `suricata_payload` "not running
+(no pidfile)".
 
 The request's own `reloads` (configd actions) run after the built-in
 reloads. On the first failed reload, every changed file is restored (or
@@ -311,9 +361,25 @@ startup. The files are staged and then swapped in. A user-supplied
 `index.html` and private keys are refused. Downloads are logged.
 `disable_at` turns the page off automatically.
 
+Privilege separation (design 16.2.1): the LAN-facing HTTP server never
+runs as root. guestd starts `vop-guestd enroll-serve --www <enroll_www>
+--user www` (`sys::enroll_isolation::ProcessIsolation`, empty
+environment) and writes the `ChildSpec` (listeners and manifest) as one
+JSON line to its stdin. The child binds the listeners, then `chroot`s into
+the page directory and drops to `www` (supplementary groups, gid, uid; uid
+0 is refused and the drop must be irreversible) before it writes its
+`ChildReady` line and accepts a connection. If confinement fails it serves
+nothing and the failure is listed in `errors`. Download events come back
+as NDJSON lines on its stdout; guestd re-validates each one
+(`accept_child_event`: known network and file, size within the file,
+client is an IP address, guestd's own timestamp) before logging it. The
+child exits when guestd closes its stdin and is killed when the page is
+updated, disabled or guestd stops. `Deps::enroll_isolation = None` (tests,
+development) runs the same handler in-process.
+
 ## Library API
 
-`Guestd::new(cfg, Deps{runner, clock, host, icapd}) -> Arc<Guestd>` builds
+`Guestd::new(cfg, Deps{runner, clock, host, icapd, enroll_isolation}) -> Arc<Guestd>` builds
 every component. Then call:
 
 1. `g.startup().await`
@@ -327,13 +393,16 @@ The components can be used on their own. Each takes the `sys` traits.
 |---|---|
 | `config` | `GuestdConfig::load/from_toml`, `DEFAULT_CONFIG_PATH`, `Paths::{acl_snapshot, probe_arm, tables_dir, enroll_state, admission_state, guest_file, ndp_log, lease_log, enroll_log}` |
 | `config_merge` / `xml_dom` | `merge_sections(original, &[XmlSection]) -> MergeOutcome{xml, changes}`, `parse_document`, `apply_edits` |
-| `configctl` | `Allowlist::{parse_file, load_dir, resolve}`, `Configctl::{check, run, run_and_verify, reconcile_clamav, clamav_start_pending, with_squid_check, with_clamd_rc_probe}` |
+| `configctl` | `Allowlist::{parse_file, load_dir, resolve}`, `Configctl::{check, run, run_and_verify, reconcile_clamav, reconcile_clamd_limits, clamav_start_pending, with_squid_check, with_clamd_rc_probe, with_clamd_limits}` |
+| `clamd_limits` | `ClamdLimitOverlay::{ensure, running_clamd, running_clamd_settled, observe, fault, set_fault, set_runtime_fault, installed, with_settle_delay}`, `RunningClamd`, `OverlayPaths::under`, `limits_from_icapd_toml`, `compose`, `check_clamconf`, `rc_conf_text`, `config_file_arg`, `runs_with_overlay` |
+| `probe_origin` | `ProbeOrigin::{new, tick, ensure_material, tls_config, gateways, problems, serving}`, `serve`, `peer_allowed`, `probe_host_from_icapd_toml`, `openssl_config` (design 15.5 [FG-04] fallback: TLS origin on every protected gateway, port 443, with a guest-generated probe-origin CA at `/usr/local/vopnsense/etc/probe-origin/ca.pem` that the proxy include trusts; only the guest itself is served) |
+| `leases` | `protected_interfaces` (enabled, described, static-addressed interfaces of `config.xml`, management excluded by guestd's listen address), `networks_from_config_xml`, `with_networks` |
 | `squid_check` | `SquidEffectiveCheck::{run, fault}`, `evaluate`, `applies_to` |
 | `apply` | `ConfigApplier::apply`, `atomic_write`, `atomic_write_exact`, `backup_name`, `prune_backups` |
 | `aliases` | `PfTables::{update, show, replace, kill_states, kill_states_checked, set_transient, restore_persisted}` |
 | `aclhelper` | `AclSnapshot`, `AclHelper::{new, answer_line, run}`, `helper_tables`, `decide`, `snapshot_path`, `ADMISSION_TABLE` |
 | `cache_admission` | `CacheAdmissionControl::{new, set, last}`, `admission_entries` |
-| `guest_files` | `GuestFiles::write`, `reload_for`, `ReloadStep`, `group_for` |
+| `guest_files` | `GuestFiles::{write, reconcile_bundle_services}`, `reload_for`, `ReloadStep`, `group_for`, `BUNDLE_SERVICES` |
 | `probe_arm` | `ProbeArming::{arm, reset, expire_tick, state}`, `table_entries`, `PROBE_TABLE`; `ArmState`/`ArmEntry` are re-exported from `vop_contracts::probe` |
 | `tailer` / `stream` | `FileTailer::poll`, `StreamSession`, `ndjson_body`, `NdjsonLog` |
 | `ndp` / `leases` | `NdpWatcher::tick` (entries keyed by address **and** interface), `read_leases`, `LeaseWatcher::tick`, `import_leases`, `kea_companions`, the parsers |
@@ -342,7 +411,7 @@ The components can be used on their own. Each takes the `sys` traits.
 | `limits` | `IcapdFacade::{new, with_limits_timeout, limits, quarantine, reinspect, delete}`, `DEFAULT_LIMITS_PROBE_TIMEOUT` |
 | `pkg_audit` | `run_audit`, `parse_pkg_audit` |
 | `payload_suricata` | `PayloadSuricata::{control, running, deploy}`, `validate_config` (library only; the contract has no endpoint) |
-| `enroll_page` | `EnrollPage::{new(www, state, log, clock, mgmt_listen), with_iface_check, update, restore, tick, start_listeners}`, `check_network`, `IfaceCheck`, `parse_iface_addrs`, `render_index` |
+| `enroll_page` | `EnrollPage::{new(www, state, log, clock, mgmt_listen), with_iface_check, with_isolation, update, restore, tick, start_listeners}`, `PageIsolation`, `serve_confined`, `bind_all`, `accept_child_event`, `check_network`, `IfaceCheck`, `parse_iface_addrs`, `render_index` |
 | `sys` | `CommandRunner`, `Clock`, `HostOps`, `IcapdControl` and the real implementations: `TokioRunner`, `SystemClock`, `RealHost`, `UdsIcapdControl`. `sys::fake` has the fakes used in tests. |
 
 External commands always run with a fixed absolute argv, a cleared

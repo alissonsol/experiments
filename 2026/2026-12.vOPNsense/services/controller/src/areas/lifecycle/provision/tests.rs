@@ -1235,3 +1235,13 @@ fn console_failures_are_classified() {
         assert!(!guest_untouched(&e), "{e}");
     }
 }
+
+#[test]
+fn only_releases_of_a_qualified_series_are_provisioned() {
+    use vop_opnsense::images::ReleaseVersion;
+    let v = |s: &str| ReleaseVersion::parse_stable(s).expect("version");
+    assert!(is_qualified(&v("26.7")));
+    assert!(is_qualified(&v("26.7.3")));
+    assert!(!is_qualified(&v("27.1")));
+    assert!(!is_qualified(&v("25.7")));
+}

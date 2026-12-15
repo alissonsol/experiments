@@ -34,7 +34,7 @@
 use crate::{QA_LAN_NIC, QA_WAN_NIC, evidence, qa_config, write_private, write_public};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,6 +89,9 @@ cp main.cud gzip.cld 2>/dev/null; true",
 { v=$c; break; }; done; echo VOP_CLD=$v",
     "[ $v = none ] || install -o clamav -g clamav -m 0644 $v.cld /var/db/clamav/main.cld; cd / && rm -rf /tmp/vopqa-cld; true",
 ];
+/// The client utility scripts of the source tree (packaging installs them
+/// to `<release>/share/client`).
+const CLIENT_SCRIPTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../client");
 /// Operator recorded for the QA run's approvals.
 const QA_OPERATOR: &str = "vop-qa";
 
@@ -219,8 +222,33 @@ impl Layout {
 /// transparent proxy, cache) with small resources, NIC identities for the
 /// isolated QA networks, the shipped exclusion policy approved and the
 /// derived antivirus limits approved.
-pub fn activation_config(runtime_root: &Path) -> Result<DesiredConfig> {
+/// With `client` (the optional LAN client VM, `client.sh`), the WAN is
+/// static on the QA origin's network (the origin is the gateway) and the
+/// client's MAC has its DHCP reservation on LAN.
+pub fn activation_config(runtime_root: &Path, client: bool) -> Result<DesiredConfig> {
     let mut cfg = qa_config();
+    if client {
+        cfg.wan.mode4 = vop_domain::config::WanMode::Static4 {
+            addr: crate::steady::WAN_ADDR
+                .parse()
+                .map_err(|e| anyhow!("{}: {e}", crate::steady::WAN_ADDR))?,
+            gw: crate::steady::ORIGIN_IP,
+        };
+        let lan = cfg
+            .lan
+            .untagged
+            .as_mut()
+            .ok_or_else(|| anyhow!("the default configuration has no untagged LAN"))?;
+        lan.reservations.push(vop_domain::config::Reservation {
+            mac: crate::steady::CLIENT_MAC
+                .parse()
+                .map_err(|e| anyhow!("{}: {e:?}", crate::steady::CLIENT_MAC))?,
+            ip: crate::steady::CLIENT_IP,
+            hostname: Some("vop-qa-client".into()),
+            duid: None,
+            ipv6: None,
+        });
+    }
     cfg.storage.runtime_root = Some(runtime_root.to_owned());
     cfg.interfaces.wan = Some(nic("0000:00:03.0", "52:54:00:51:00:01", QA_WAN_NIC)?);
     cfg.interfaces.lan = Some(nic("0000:00:04.0", "52:54:00:51:00:02", QA_LAN_NIC)?);
@@ -327,7 +355,7 @@ fn nix_uid() -> u32 {
         .unwrap_or(1000)
 }
 
-fn actor() -> vop_domain::ids::Actor {
+pub(crate) fn actor() -> vop_domain::ids::Actor {
     vop_domain::ids::Actor {
         uid: nix_uid(),
         user: QA_OPERATOR.to_owned(),
@@ -392,7 +420,8 @@ pub async fn activate(a: &crate::Args) -> Result<()> {
     let timeout = a.secs("timeout", 900)?;
     let l = Layout::new(&state);
     let (root, key) = runtime_root(&l)?;
-    let cfg = activation_config(root.path())?;
+    let client_script = a.get("client").ok().map(PathBuf::from);
+    let cfg = activation_config(root.path(), client_script.is_some())?;
     write_public(
         &state.join("evidence/activation-config.json"),
         serde_json::to_string_pretty(&cfg)?.as_bytes(),
@@ -487,32 +516,61 @@ pub async fn activate(a: &crate::Args) -> Result<()> {
         bail!("installing the QA ClamAV test database failed: {sig:?}");
     }
     println!("[driver] QA ClamAV test database installed");
+    // Optional: real ClamAV databases and ET Open rules from the host's
+    // QA content cache (qa-content.sh), verified on the guest before they
+    // are installed (sigtool, SHA-256 of the cached files).
+    let real_clamav = match a.get("qa-content").ok() {
+        Some(dir) => {
+            let host = IpAddr::V4(cfg.mgmt.host4);
+            let got = crate::qa_content::install(&state, console, host, Path::new(dir)).await?;
+            println!(
+                "[driver] QA content installed: ClamAV databases {}, ET Open rules {}",
+                got.clamav, got.ids
+            );
+            got.clamav
+        }
+        None => false,
+    };
     // Informational: a failure of the experiment does not stop the
-    // activation (the rc refusal is then tolerated by guestd).
-    let variant = match crate::console_run(
-        &state,
-        console,
-        &QA_CLAMAV_CLD_COMMANDS.map(str::to_owned),
-        Duration::from_secs(240),
-        "clamav-test-cld-transcript.log",
-    )
-    .await
-    {
-        Ok(cld) => cld
-            .iter()
-            .flat_map(|c| c.output.lines())
-            .find_map(|l| l.trim().strip_prefix("VOP_CLD="))
-            .unwrap_or("unknown")
-            .to_owned(),
-        Err(e) => format!("not run ({e})"),
+    // activation (the rc refusal is then tolerated by guestd). Not needed
+    // once the real databases are installed.
+    let variant = if real_clamav {
+        "not needed (real ClamAV databases installed)".to_owned()
+    } else {
+        match crate::console_run(
+            &state,
+            console,
+            &QA_CLAMAV_CLD_COMMANDS.map(str::to_owned),
+            Duration::from_secs(240),
+            "clamav-test-cld-transcript.log",
+        )
+        .await
+        {
+            Ok(cld) => cld
+                .iter()
+                .flat_map(|c| c.output.lines())
+                .find_map(|l| l.trim().strip_prefix("VOP_CLD="))
+                .unwrap_or("unknown")
+                .to_owned(),
+            Err(e) => format!("not run ({e})"),
+        }
     };
     println!("[driver] QA ClamAV main.cld for the rc precheck: {variant}");
 
     // 3. Runtime wiring, inspection CA, probe key, cache capacity.
     // Production wiring deps: RSA keys of the inspection CA through
     // `openssl genpkey` (fixed argv), the host sampler over /proc.
-    vopnsensed::wiring::wire_runtime(&ctx, vopnsensed::sys::wiring::production_deps(&ctx))
-        .map_err(|e| anyhow!("runtime wiring: {e}"))?;
+    // The QA controller has no installed release (`<release>/share/client`):
+    // the enrollment package takes the client utility scripts from the
+    // source tree (scripts/client), as packaging installs them.
+    let mut deps = vopnsensed::sys::wiring::production_deps(&ctx);
+    if deps.scripts.is_none() {
+        deps.scripts = Some(
+            vop_certs::export::ClientScripts::from_dir(Path::new(CLIENT_SCRIPTS))
+                .map_err(|e| anyhow!("client scripts {CLIENT_SCRIPTS}: {e}"))?,
+        );
+    }
+    vopnsensed::wiring::wire_runtime(&ctx, deps).map_err(|e| anyhow!("runtime wiring: {e}"))?;
     match vopnsensed::areas::proxy_ca_cache::ca::distribute_now(&ctx, Some(&cfg)).await {
         Ok(m) => println!(
             "[wiring] inspection CA: {}",
@@ -554,6 +612,40 @@ pub async fn activate(a: &crate::Args) -> Result<()> {
         );
     }
     println!("[driver] activation complete: configuration applied through the controller pipeline");
+
+    // 5. Steady state: the areas' background work and the first IDS
+    // policy push (payload Suricata from the received rule inventory).
+    crate::steady::steady_state(&ctx, &state).await?;
+    let mut failed = Vec::new();
+    if let Some(script) = client_script {
+        // QA only: Squid must trust the isolated QA origin's CA for the
+        // HTTPS inspection checks (docs/qualification.md).
+        if let Err(e) = crate::steady::qa_trust_origin_ca(&state, console, &script).await {
+            failed.push(format!("QA origin CA trust: {e:#}"));
+        }
+        match crate::steady::client_phase(&ctx, &state, script).await {
+            Ok(checks) => {
+                failed.extend(checks.iter().filter(|c| !c.pass).map(|c| c.name.to_owned()))
+            }
+            Err(e) => failed.push(format!("client phase: {e:#}")),
+        }
+    }
+    let health = ctx.ports.guest.client()?.health().await;
+    evidence(&state, "guestd-health-steady.json", &crate::outcome(health))?;
+    evidence(
+        &state,
+        "controller-state-steady.json",
+        &serde_json::json!({
+            "snapshot": ctx.state.tick(),
+            "alarms": ctx.state.alarms(),
+            "capabilities": ctx.state.capabilities(),
+            "operations": ctx.ops.list(50).map_err(|e| anyhow!("{}", e.message))?,
+        }),
+    )?;
+    if !failed.is_empty() {
+        bail!("LAN client checks failed: {}", failed.join(", "));
+    }
+    println!("[driver] steady state reached");
     Ok(())
 }
 
@@ -680,7 +772,7 @@ mod tests {
 
     #[test]
     fn the_activation_configuration_is_valid_and_complete() {
-        let cfg = activation_config(Path::new("/var/tmp/vop-qa-runtime")).expect("valid");
+        let cfg = activation_config(Path::new("/var/tmp/vop-qa-runtime"), true).expect("valid");
         assert!(cfg.exclusions.is_approved());
         assert!(cfg.av.approved_limits.is_some());
         assert_eq!(
@@ -702,7 +794,7 @@ mod tests {
             .join(format!("vop-qa-plan-{}", Uuid::new_v4()));
         let l = Layout::new(&dir);
         let (root, key) = runtime_root(&l).expect("root");
-        let cfg = activation_config(root.path()).expect("cfg");
+        let cfg = activation_config(root.path(), true).expect("cfg");
         let ctx = controller(&l, root, key).expect("ctx");
         vopnsensed::wiring::wire_runtime(&ctx, vopnsensed::wiring::WiringDeps::in_process())
             .expect("wire");
@@ -735,6 +827,66 @@ mod tests {
             "{}",
             reloads.description
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod et_probe {
+    use super::*;
+    #[tokio::test]
+    #[ignore]
+    async fn plan_with_et_rules() {
+        let et = PathBuf::from(std::env::var("VOP_QA_ET_DIR").expect("VOP_QA_ET_DIR"));
+        let dir = PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".cache/vopnsense-dev")
+            .join(format!("vop-qa-et-{}", Uuid::new_v4()));
+        let l = Layout::new(&dir);
+        let (root, key) = runtime_root(&l).expect("root");
+        let cfg = activation_config(root.path(), true).expect("cfg");
+        let ctx = controller(&l, root, key).expect("ctx");
+        vopnsensed::wiring::wire_runtime(&ctx, vopnsensed::wiring::WiringDeps::in_process())
+            .expect("wire");
+        let mut texts = Vec::new();
+        for e in std::fs::read_dir(&et).expect("dir") {
+            let p = e.expect("e").path();
+            if p.extension().is_some_and(|x| x == "rules") {
+                texts.push(vopnsensed::areas::config_security::ports::RuleFileText {
+                    name: p.file_name().unwrap().to_string_lossy().into_owned(),
+                    text: std::fs::read_to_string(&p).unwrap_or_default(),
+                });
+            }
+        }
+        let r = ctx
+            .areas
+            .config_security
+            .ids
+            .update_rule_texts(&ctx.db, &texts, ctx.clock.now());
+        println!(
+            "update: {:?}",
+            r.as_ref()
+                .map(|o| o.as_ref().map(|r| (r.rules, r.review_queue.len())))
+                .map_err(|e| e.message.clone())
+        );
+        let d = ctx
+            .config_txn
+            .create_draft(
+                &actor(),
+                CreateDraft {
+                    base: None,
+                    config: Some(cfg),
+                    secrets: Default::default(),
+                },
+            )
+            .expect("draft");
+        match ctx.config_txn.plan(d.id).await {
+            Ok(p) => {
+                for s in &p.steps {
+                    println!("{}: {}", s.name, s.description)
+                }
+            }
+            Err(e) => println!("PLAN ERROR {} {:?}", e.message, e.issues),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

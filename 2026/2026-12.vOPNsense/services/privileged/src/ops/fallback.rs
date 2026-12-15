@@ -25,6 +25,11 @@
 //! an interrupted activation of an *older* profile is undone first so a
 //! newer profile can be applied.
 //!
+//! `FallbackValidate` is the read-only dry run of a stored profile
+//! (FAIL-001): the profile loads and validates, every nftables script
+//! passes `nft -c`, the dnsmasq configuration passes `dnsmasq --test`, and
+//! `pppd --version` runs for a PPPoE WAN. Nothing is applied.
+//!
 //! The runtime files live in the helper-private tmpfs directory
 //! (`/run/vopnsense-privileged/fallback`), whose ownership is verified
 //! before use: dnsmasq and pppd run as root and read their configuration
@@ -32,7 +37,7 @@
 //! descriptor-pinned profile directory ([`DirHandle`]) and returned parsed
 //! in `PrivOutput::FallbackDeactivated` ([`crate::leases`]).
 
-use super::nft::check_and_load;
+use super::nft::{check_and_load, check_only};
 use super::system::link_master;
 use super::{OpContext, Warnings, done};
 use crate::commands::{self, FALLBACK_DNSMASQ_UNIT, FALLBACK_PPPD_UNIT};
@@ -504,6 +509,31 @@ async fn undo(
     }
     ctx.remove_file(&ctx.cfg.paths.fallback_state_file())?;
     Ok(leases)
+}
+
+/// `FallbackValidate`: dry run of profile `profile_id` (see the module
+/// documentation).
+pub(super) async fn validate(ctx: &OpContext, profile_id: &str) -> Result<PrivOutput, OpError> {
+    let root = ctx.runtime_root()?;
+    let prof = load_profile(&root, profile_id)?;
+    check_only(ctx, FALLBACK_TABLE, &prof.nft).await?;
+    if let Some((on, restore)) = &prof.bridge {
+        check_only(ctx, BRIDGE_TABLE, on).await?;
+        check_only(ctx, BRIDGE_TABLE, restore).await?;
+    }
+    let conf = ctx
+        .cfg
+        .paths
+        .scratch_dir()
+        .join(format!("fallback-{profile_id}.dnsmasq.conf"));
+    ctx.write_file(&conf, prof.dnsmasq.as_bytes(), 0o600)?;
+    let tested = ctx.run(commands::dnsmasq_test(&conf), &[]).await;
+    let _ = ctx.remove_file(&conf);
+    tested?;
+    if matches!(prof.profile.wan, FallbackWan::Pppoe { .. }) {
+        ctx.run(commands::pppd_version(), &[]).await?;
+    }
+    Ok(done(format!("fallback profile {profile_id} validated")))
 }
 
 pub(super) async fn deactivate(ctx: &OpContext) -> Result<PrivOutput, OpError> {

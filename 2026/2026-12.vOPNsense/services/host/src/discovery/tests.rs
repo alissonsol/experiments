@@ -157,8 +157,10 @@ async fn prerequisites_on_fresh_server() {
     let PrivOp::InstallPackages { names } = &plan else {
         panic!()
     };
-    // ovmf is missing too but optional with the default BIOS boot.
-    assert_eq!(names.len(), 5);
+    // ovmf is missing too but optional with the default BIOS boot; pkexec
+    // is a separate package that a fresh server does not have.
+    assert_eq!(names.len(), 6);
+    assert!(names.contains(&"pkexec".to_owned()));
     assert!(!names.contains(&"ovmf".to_owned()));
     let uefi = d
         .prerequisites(&crate::packages::required_packages_for(
@@ -168,7 +170,7 @@ async fn prerequisites_on_fresh_server() {
     let Some(PrivOp::InstallPackages { names }) = uefi.install_plan(PlanOptions::default()) else {
         panic!()
     };
-    assert_eq!(names.len(), 6);
+    assert_eq!(names.len(), 7);
     assert!(names.contains(&"ovmf".to_owned()));
     // masked networkd from the fixture is blocking
     assert!(

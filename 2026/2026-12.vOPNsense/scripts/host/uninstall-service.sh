@@ -55,7 +55,7 @@ else
   vop_die "$VOP_EX_CONFIG" "no installed service and no build with libexec/vopnsense-install"
 fi
 command -v "${VOP_PKEXEC:-pkexec}" >/dev/null 2>&1 \
-  || vop_die "$VOP_EX_UNAVAILABLE" "pkexec (polkitd) is not installed; it is required for authorized removal"
+  || vop_die "$VOP_EX_UNAVAILABLE" "pkexec is not installed (sudo apt-get install pkexec); it is required for authorized removal"
 
 if [[ $deactivate -eq 1 ]]; then
   ctl="$(vop_find_ctl)" || vop_die "$VOP_EX_CONFIG" "vopnsensectl not found; cannot deactivate"

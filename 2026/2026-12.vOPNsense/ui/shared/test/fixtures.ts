@@ -203,7 +203,7 @@ export function defaultResponses(): Record<string, unknown> {
     'GET /config': { revision: 3, config: DESIRED, applied_at: NOW - 1000 } satisfies T.ConfigView,
     'GET /config/revisions': { revisions: [{ id: 3, status: 'applied', parent: 2, author: 'op', created_at: NOW - 5000, applied_at: NOW - 1000, summary: 'dns' }] } satisfies T.RevisionList,
     'GET /network/interfaces': {
-      interfaces: [{ name: 'vtnet0', role: 'wan', link: true, speed_mbps: 1000, rx_bytes: null, tx_bytes: 5, rx_rate: null, tx_rate: 1e6, errors: null, collected_at: NOW - 500 }],
+      interfaces: [{ name: 'vtnet0', role: 'wan', link: true, speed_mbps: 1000, rx_bytes: null, tx_bytes: 5, rx_packets: null, tx_packets: 1234567, rx_rate: null, tx_rate: 1e6, errors: null, collected_at: NOW - 500 }],
       roles: null,
     } satisfies T.InterfaceList,
     'GET /network/mgmt-proposal': { proposal: DESIRED.mgmt, rejected: ['10.0.0.0/30'] } satisfies T.MgmtProposal,
@@ -268,7 +268,7 @@ export function defaultResponses(): Record<string, unknown> {
     } satisfies T.ProxyMetrics,
     'GET /proxy/exclusions': { policy: { version: '1', entries: [{ category: 'banking_finance', target: { kind: 'domain', name: 'bank.example' }, reason: 'privacy' }, { category: 'custom', target: { kind: 'cidr', net: '10.0.0.0/8' }, reason: 'x' }], approved_at: null, approved_by: null } } satisfies T.ExclusionsView,
     'GET /ca': {
-      generations: [{ generation: 1, state: 'active', subject: 'CN=vOPNsense CA 1', fp_sha256: 'AA:BB', not_before: NOW - 1e6, not_after: NOW + 1e9, clients: 1 }],
+      generations: [{ generation: 1, state: 'active', subject: 'CN=vOPNsense CA 1', serial_hex: '5f3a9c01', fp_sha256: 'AA:BB', not_before: NOW - 1e6, not_after: NOW + 1e9, clients: 1 }],
       rotation: 'op-rot',
       enroll_page: { enabled: false, networks: [], port: 8080, urls: [], disable_at: null, downloads: 0 },
     } satisfies T.CaStatus,
@@ -322,7 +322,7 @@ export function defaultResponses(): Record<string, unknown> {
     } satisfies T.FailureStatus,
     'GET /failure/events': { events: [{ class: 'vm', policy: 'fail_closed', reason: 'VM down', started_at: NOW - 1000, ended_at: null, absent_protections: [] }] } satisfies T.FailureEventList,
     'GET /host/prerequisites': { items: [{ package: 'qemu-kvm', installed: null, candidate: '1:9', satisfied: false }], conditions: ['KVM missing'] } satisfies T.PrerequisiteReport,
-    'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: null, activation: null } satisfies T.SetupStatus,
+    'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: null, activation: null, setup_mode: false, os_supported: true } satisfies T.SetupStatus,
     'GET /events': { events: [], next_since: 0, more: false } satisfies T.EventsPage,
     'POST /config/drafts': draftView(10),
     'PATCH /config/drafts/:id': draftView(10),

@@ -1,8 +1,9 @@
-// Requirements: GUI-002, MON-001, PXY-002, PXY-003
+// Requirements: GUI-002, MON-001, PXY-002, PXY-003, LOG-001
 // Formatting of values for display. Every formatter returns `null` for a
 // missing value so that callers render "—" with an "unavailable" tooltip
 // (GUI-002: missing values are not zero). Units are always explicit.
 import type { MetricUnit } from './generated/index';
+import { activeZone, fmtOffset, wallTime, zoneOffsetMs } from './time';
 
 /** Placeholder shown for an unknown value. */
 export const UNKNOWN = '—';
@@ -61,13 +62,16 @@ function pad(n: number, w = 2): string {
   return String(n).padStart(w, '0');
 }
 
-/** UTC timestamp (ms) as `YYYY-MM-DD HH:MM:SS UTC`. */
-export function fmtTs(ms: number | null | undefined): string | null {
+/**
+ * Timestamp (UTC ms) in the selected display zone (LOG-001): host zone by
+ * default, UTC when selected. The zone is always shown, e.g.
+ * `2026-01-02 03:04:05 UTC` or `2026-01-02 04:04:05 UTC+01:00`. Reading
+ * the preference is tracked, so reactive views re-render on a toggle.
+ */
+export function fmtTs(ms: number | null | undefined, zone: string = activeZone()): string | null {
   if (!isNum(ms)) return null;
-  const d = new Date(ms);
-  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(
-    d.getUTCMinutes(),
-  )}:${pad(d.getUTCSeconds())} UTC`;
+  const w = wallTime(ms, zone);
+  return `${w.year}-${pad(w.month)}-${pad(w.day)} ${pad(w.hour)}:${pad(w.minute)}:${pad(w.second)} ${fmtOffset(zoneOffsetMs(ms, zone), zone)}`;
 }
 
 /** Duration in ms as `1d 2h`, `3h 4m`, `5m 6s` or `7s`. */

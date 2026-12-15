@@ -415,3 +415,83 @@ async fn bridge_tables_must_come_in_pairs() {
         .await;
     assert!(err_message(&r).contains("bridge-restore.nft"), "{r:?}");
 }
+
+#[tokio::test]
+async fn fallback_validate_is_a_dry_run_of_the_stored_profile() {
+    for case in ["dual_stack", "pppoe", "static"] {
+        let h = Harness::new();
+        let id = format!("r7-{}", case.replace('_', "-"));
+        install(&h, case, &id);
+        let r = h
+            .unapproved(PrivOp::FallbackValidate {
+                profile_id: id.clone(),
+            })
+            .await;
+        assert_eq!(
+            ok_message(&r),
+            format!("fallback profile {id} validated"),
+            "{case}"
+        );
+        let argvs = h.argvs();
+        let scratch = |f: &str| {
+            h.p(&format!(
+                "var/lib/vopnsense/privileged/privileged-scratch/{f}"
+            ))
+        };
+        assert!(argvs.contains(&v(&[
+            NFT,
+            "-c",
+            "-f",
+            &scratch("vopnsense_fallback.check.nft")
+        ])));
+        let conf = format!(
+            "--conf-file={}",
+            scratch(&format!("fallback-{id}.dnsmasq.conf"))
+        );
+        assert!(argvs.contains(&v(&[DNSMASQ, "--test", &conf])), "{argvs:?}");
+        assert_eq!(
+            argvs.contains(&v(&[PPPD, "--version"])),
+            case == "pppoe",
+            "{case}"
+        );
+        // Nothing applied, nothing started, no scratch file left behind.
+        assert!(
+            argvs
+                .iter()
+                .all(|a| !(a[0] == NFT && a[1] == "-f") && a[0] != SYSTEMD_RUN && a[0] != IP),
+            "{argvs:?}"
+        );
+        assert!(!Path::new(&scratch(&format!("fallback-{id}.dnsmasq.conf"))).exists());
+    }
+}
+
+#[tokio::test]
+async fn fallback_validate_reports_a_failing_check() {
+    let h = Harness::new();
+    install(&h, "pppoe", "r8");
+    h.exec.on(
+        &[DNSMASQ, "--test"],
+        CommandOutput::fail(1, "dnsmasq: bad option"),
+    );
+    let r = h
+        .unapproved(PrivOp::FallbackValidate {
+            profile_id: "r8".into(),
+        })
+        .await;
+    assert!(err_message(&r).contains("bad option"), "{r:?}");
+    let h = Harness::new();
+    install(&h, "pppoe", "r9");
+    h.exec.on(&[PPPD], CommandOutput::fail(127, "not found"));
+    let r = h
+        .unapproved(PrivOp::FallbackValidate {
+            profile_id: "r9".into(),
+        })
+        .await;
+    assert!(!matches!(r.outcome, PrivOutcome::Ok { .. }), "{r:?}");
+    let r = h
+        .unapproved(PrivOp::FallbackValidate {
+            profile_id: "absent".into(),
+        })
+        .await;
+    assert!(!matches!(r.outcome, PrivOutcome::Ok { .. }), "{r:?}");
+}

@@ -1,4 +1,4 @@
-//! Requirements: APP-002, PRE-002, NET-010, FAIL-004, UPD-002, VM-002
+//! Requirements: APP-002, PRE-002, NET-010, FAIL-004, UPD-002, VM-002, NET-004
 //!
 //! `vopnsense-privileged`: the root helper that executes the closed set of
 //! typed privileged operations (`vop_contracts::privileged::PrivOp`) for
@@ -14,9 +14,9 @@
 //! * [`journal`]: append-only, root-only, rotated JSONL audit with
 //!   secret redaction;
 //! * [`allowlist`]: unit, sysctl, path-root and argument allowlists;
-//! * [`render`], [`fallback_profile`], [`leases`], [`neighbor`]: pure
-//!   renderers, profile validation, the dnsmasq lease parser and frame
-//!   builders;
+//! * [`render`], [`fallback_profile`], [`leases`], [`neighbor`],
+//!   [`dhcp_probe`]: pure renderers, profile validation, the dnsmasq lease
+//!   parser and frame builders/parsers;
 //! * [`safedir`]: descriptor-pinned writes below controller-owned
 //!   directories and ownership checks of the helper's private directories;
 //! * [`sys`]: side-effecting adapters (process, socket, raw packets,
@@ -25,6 +25,7 @@
 pub mod allowlist;
 pub mod commands;
 pub mod config;
+pub mod dhcp_probe;
 pub mod error;
 pub mod exec;
 pub mod fallback_profile;

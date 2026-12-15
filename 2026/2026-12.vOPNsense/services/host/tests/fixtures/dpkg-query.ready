@@ -22,6 +22,7 @@ nftables	1.1.6-1	ii
 openssh-server	1:10.2p1-2ubuntu3.8	ii 
 ovmf	2025.11-3ubuntu7.4	ii 
 polkitd	127-2ubuntu1.1	ii 
+pkexec	127-2ubuntu1.1	ii 
 ppp	2.5.2-1+1.2	ii 
 qemu-system-x86	1:10.2.1+ds-1ubuntu3.4	ii 
 qemu-utils	1:10.2.1+ds-1ubuntu3.4	ii 

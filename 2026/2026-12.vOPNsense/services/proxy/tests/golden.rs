@@ -171,6 +171,60 @@ fn check_squid_semantics(conf: &str) {
         1
     );
     assert!(lines.contains(&"sslproxy_cert_error deny all"));
+    // Every request, CONNECT included, goes to REQMOD (design 14.3 item
+    // 6): a CONNECT inside a bumped connection must reach vop-icapd's
+    // uninspectable refusal. Only the three connection-setup CONNECTs are
+    // marked (vop-icapd answers 204 for those), and each mark is
+    // restricted to CONNECT.
+    let reqmod: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("adaptation_access vop_req "))
+        .collect();
+    assert_eq!(reqmod, vec!["adaptation_access vop_req allow all"]);
+    for (meta, acls) in [
+        ("X-Vop-Connect-Plain", "vop_connect !vop_tls_client"),
+        (
+            "X-Vop-Connect-Step1",
+            "vop_connect vop_tls_client vop_at_step1",
+        ),
+        (
+            "X-Vop-Connect-Splice",
+            "vop_connect vop_tls_client !vop_at_step1 vop_noinspect_sni",
+        ),
+    ] {
+        let want = format!("adaptation_meta {meta} \"1\" {acls}");
+        assert!(lines.contains(&want.as_str()), "missing {want}");
+    }
+    assert!(lines.contains(&"acl vop_tls_client connections_encrypted"));
+    assert!(lines.contains(&"acl vop_at_step1 at_step SslBump1"));
+    for l in lines.iter().filter(|l| l.starts_with("adaptation_meta ")) {
+        for tok in l.split_whitespace().skip(3) {
+            let name = tok.trim_start_matches('!');
+            assert!(defined.contains(&name), "undefined acl {name} in {l}");
+        }
+    }
+    // The approved exclusions extend os-squid's splice ACL (its ssl_bump
+    // rules precede the include, FG-04) with the same type and file.
+    let sni = lines
+        .iter()
+        .find(|l| l.starts_with("acl vop_noinspect_sni "))
+        .expect("vop_noinspect_sni");
+    let file = sni.split_whitespace().last().expect("file");
+    assert_eq!(
+        *sni,
+        format!("acl vop_noinspect_sni ssl::server_name {file}")
+    );
+    assert!(lines.contains(&format!("acl bump_nobumpsites ssl::server_name {file}").as_str()));
+    // Upstream trust: the public roots plus the probe-origin CA.
+    assert!(lines.contains(
+        &format!(
+            "tls_outgoing_options cafile=/usr/local/share/certs/ca-root-nss.crt cafile={} min-version=1.2",
+            vop_proxy::squid_conf::PROBE_ORIGIN_CA_PATH
+        )
+        .as_str()
+    ));
+    assert!(lines.contains(&"acl vop_connect method CONNECT"));
     assert!(
         !lines
             .iter()
@@ -482,7 +536,11 @@ fn noinspect_sni_list() {
     let a = artifacts();
     let file = a.sni_file().expect("sni");
     for l in directives(&file) {
-        regex::Regex::new(l).expect("each line is a regex");
+        let name = l.strip_prefix('.').expect("dstdomain form");
+        assert!(
+            vop_domain::validation::is_valid_hostname(name),
+            "each line is a domain: {l}"
+        );
     }
     golden("vop_noinspect_sni.txt", &file);
 }

@@ -223,17 +223,25 @@ async fn long_package_operation_does_not_delay_fail_open() {
     req.request_id = "up1".into();
     let helper = h.helper.clone();
     let upgrade = tokio::spawn(async move { helper.handle(my_uid(), req).await });
-    // wait until apt-get is running (holding the package lock)
-    for _ in 0..500 {
-        if h.argvs()
+    // wait until the gated apt-get upgrade is running (holding the package
+    // lock): the fake executor records a call before it waits on the gate
+    let at_gate = || {
+        h.argvs()
             .iter()
-            .any(|a| a.get(1).is_some_and(|x| x == upgrade_unit))
-        {
-            break;
+            .any(|a| a.get(1).is_some_and(|x| x == upgrade_unit) && a.contains(&APT_GET.to_owned()))
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !at_gate() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    assert!(h.argvs().iter().any(|a| a.contains(&APT_GET.to_owned())));
+    })
+    .await
+    .expect("apt upgrade never reached the gate");
+    assert!(at_gate(), "apt upgrade never reached the gate");
+    assert!(
+        !upgrade.is_finished(),
+        "the upgrade must still hold the lock"
+    );
     // fail-open and fail-closed operations proceed meanwhile
     let r = tokio::time::timeout(
         Duration::from_secs(5),

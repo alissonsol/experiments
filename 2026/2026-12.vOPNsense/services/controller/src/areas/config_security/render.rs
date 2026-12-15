@@ -616,7 +616,7 @@ pub fn render(
         files.push(include);
         files.push(
             vop_proxy::squid_conf::noinspect_sni_file(
-                &artifacts.sni_regexes,
+                &artifacts.sni_domains,
                 &artifacts.policy_version,
             )
             .map_err(|e| fail("squid SNI list", e))?,

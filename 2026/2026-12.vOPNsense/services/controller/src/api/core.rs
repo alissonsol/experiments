@@ -82,14 +82,14 @@ async fn login(
     conn: Option<axum::Extension<ConnInfo>>,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
-    if !matches!(conn.map(|c| c.0), Some(ConnInfo::Tcp { .. })) {
+    let Some(ConnInfo::Tcp { local, peer }) = conn.map(|c| c.0) else {
         return Err(ApiFailure::new(
             ApiErrorCode::BadRequest,
             "log in over the loopback HTTPS endpoint",
         ));
-    }
+    };
     let token = req.ott.into_secret();
-    let s = ctx.auth.login(token.expose())?;
+    let s = ctx.auth.login(token.expose(), (local, peer))?;
     let mut resp = axum::Json(s.info.clone()).into_response();
     for c in session_cookies(&s) {
         if let Ok(v) = HeaderValue::from_str(&c) {

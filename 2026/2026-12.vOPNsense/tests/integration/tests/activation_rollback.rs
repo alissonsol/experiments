@@ -12,9 +12,13 @@
 //! * a failed bootstrap undoes the completed steps in reverse order: the
 //!   VM is stopped, the boot guard is removed from the (modelled) kernel
 //!   and the host network is restored from the pre-activation capture by
-//!   the helper; the configuration stays unapplied.
+//!   the helper; the configuration stays unapplied;
+//! * a failing topology step (networkd reload, or NICs that never join
+//!   their bridges) cleans up after itself: the helper restores the
+//!   pre-activation capture, so no staged vOPNsense networkd file stays
+//!   behind for the next reload or reboot.
 
-use vop_domain::operation::OperationState;
+use vop_domain::operation::{OperationState, RollbackOutcome};
 use vop_itest::Itest;
 use vopnsensed::testkit::valid_config;
 
@@ -98,13 +102,9 @@ async fn failed_bootstrap_rolls_back_in_reverse_order() {
     let h = Itest::new().await.expect("harness");
     h.provisioner.fail(Some("bootstrap"));
     let op = h.activate(valid_config()).await.expect("activate");
-    assert!(
-        matches!(
-            op.state,
-            OperationState::RolledBack | OperationState::Failed
-        ),
-        "{op:?}"
-    );
+    // A complete rollback, not a partial one (Failed).
+    assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
+    assert_eq!(op.rollback, Some(RollbackOutcome::Complete), "{op:?}");
     let ops = h.priv_ops();
     let topo = pos(&ops, "apply_host_topology");
     let guard = pos(&ops, "nft_apply:vopnsense_boot_guard");
@@ -141,16 +141,9 @@ async fn failed_bootstrap_rolls_back_in_reverse_order() {
     assert!(!h.ctx.ports.guest.is_connected());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn helper_refusal_of_the_topology_aborts_before_the_vm_starts() {
-    let h = Itest::new().await.expect("harness");
-    // networkd refuses the reload: the helper reports ExecutionFailed.
-    h.helper.host.fail(
-        &[vopnsense_privileged::commands::NETWORKCTL, "reload"],
-        vopnsense_privileged::CommandOutput::fail(1, "networkd is not running"),
-        None,
-    );
-    let op = h.activate(valid_config()).await.expect("activate");
+/// The topology step's own failure leaves no staged topology: the
+/// pre-activation capture is restored by the helper.
+async fn assert_topology_cleaned_up(h: &Itest, op: &vop_domain::operation::Operation, why: &str) {
     assert_ne!(op.state, OperationState::Succeeded, "{op:?}");
     let ops = h.priv_ops();
     assert!(
@@ -162,8 +155,65 @@ async fn helper_refusal_of_the_topology_aborts_before_the_vm_starts() {
     assert!(
         failed
             .iter()
-            .any(|(op, e)| op == "apply_host_topology" && e.contains("networkd")),
+            .any(|(op, e)| op == "apply_host_topology" && e.contains(why)),
         "{failed:?}"
     );
+    let restore = pos(&ops, "restore_host_network");
+    assert!(pos(&ops, "apply_host_topology") < restore, "{ops:?}");
+    let journal = h.helper.journal_ops();
+    assert!(
+        journal.iter().any(|j| j == "restore_host_network:applied"),
+        "{journal:?}"
+    );
+    let nd = h.host_path("/etc/systemd/network");
+    assert!(!nd.join("90-vopnsense-br-wan.netdev").exists());
+    assert!(!nd.join("00-vopnsense-port-enp1s0.network").exists());
+    assert!(
+        op.message
+            .as_deref()
+            .is_some_and(|m| m.contains("restored from the capture")),
+        "{op:?}"
+    );
+    // Every completed step before it was undone as well.
+    assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
+    assert_eq!(op.rollback, Some(RollbackOutcome::Complete), "{op:?}");
     assert!(!h.ctx.setup.read().activated);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn helper_refusal_of_the_topology_aborts_before_the_vm_starts() {
+    let h = Itest::new().await.expect("harness");
+    // networkd refuses the reload (once; the restore reloads again): the
+    // helper has already written the topology files.
+    h.helper.host.fail(
+        &[vopnsense_privileged::commands::NETWORKCTL, "reload"],
+        vopnsense_privileged::CommandOutput::fail(1, "networkd is not running"),
+        Some(1),
+    );
+    let op = h.activate(valid_config()).await.expect("activate");
+    assert_topology_cleaned_up(&h, &op, "networkd").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nics_that_never_join_their_bridges_are_rolled_back() {
+    let h = Itest::new().await.expect("harness");
+    // The NIC keeps its identity but never becomes a port of br-wan
+    // (another configuration still manages it): verify_ports fails after
+    // reload and reconfigure ran.
+    h.helper.host.fail(
+        &[
+            vopnsense_privileged::commands::IP,
+            "-j",
+            "link",
+            "show",
+            "dev",
+            "enp1s0",
+        ],
+        vopnsense_privileged::CommandOutput::ok(
+            r#"[{"ifname":"enp1s0","address":"00:11:22:33:44:01","permaddr":"00:11:22:33:44:01"}]"#,
+        ),
+        None,
+    );
+    let op = h.activate(valid_config()).await.expect("activate");
+    assert_topology_cleaned_up(&h, &op, "not effective").await;
 }

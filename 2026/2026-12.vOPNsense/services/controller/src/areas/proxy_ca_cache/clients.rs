@@ -59,7 +59,7 @@ use vop_domain::operation::ResourceDomain;
 use vop_domain::policy::FailurePolicy;
 use vop_domain::security::Component;
 use vop_proxy::ProxyError;
-use vop_proxy::classification::{Classifier, managed_networks};
+use vop_proxy::classification::{Classifier, managed_networks, newly_enrolled};
 use vop_proxy::enrollment::{
     EnrollmentAction, EnrollmentEvent, TrustFailureDetector, TrustFailureObservation, transition,
 };
@@ -712,15 +712,36 @@ pub async fn refresh_tables(ctx: &AppState) -> Result<String, ApiError> {
             return Err(super::guest_failure(&e));
         }
     }
-    let mut st = area.enroll.lock();
-    st.pushed = Some(desired);
-    st.tables_dirty = false;
-    st.held_back = false;
+    let added = {
+        let mut st = area.enroll.lock();
+        let added = newly_enrolled(st.pushed.as_ref(), &enrolled4, &enrolled6);
+        st.pushed = Some(desired);
+        st.tables_dirty = false;
+        st.held_back = false;
+        added
+    };
     if direct_routed {
         return Ok("interception tables emptied: interception is stopped (fail-open, enrolled clients routed directly)".into());
     }
+    // Connections a client opened from a not yet learned address were
+    // routed directly; kill their states so the client reconnects through
+    // the proxy (PRX-003, PRX-007).
+    let killed = if added.is_empty() {
+        String::new()
+    } else {
+        match kill_states(ctx, &added).await {
+            Ok(m) => format!("; newly enrolled addresses: {m}"),
+            Err(e) => {
+                tracing::warn!(error = %e, "states of newly enrolled addresses not killed");
+                format!(
+                    "; states of {} newly enrolled address(es) not killed",
+                    added.len()
+                )
+            }
+        }
+    };
     Ok(format!(
-        "interception tables pushed ({} IPv4, {} IPv6)",
+        "interception tables pushed ({} IPv4, {} IPv6){killed}",
         enrolled4.entries.len(),
         enrolled6.entries.len()
     ))
@@ -970,5 +991,75 @@ mod tests {
         }
         assert_eq!(st.completed.len(), COMPLETED_KEPT);
         assert_eq!(st.completed[0].ts, UtcTimestamp(5));
+    }
+
+    #[tokio::test]
+    async fn refresh_kills_the_direct_states_of_newly_enrolled_addresses() {
+        use vop_contracts::guest::NdpObservation;
+        use vop_domain::enrollment::{ClientKind, ProbeResult};
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = crate::app::AppContext::fake(dir.path()).expect("fake");
+        let ctx = &app.ctx;
+        let guest = crate::areas::lifecycle::fakes::FakeGuest::start()
+            .await
+            .expect("guest");
+        ctx.ports.guest.set(
+            reqwest::Url::parse(&guest.url()).expect("url"),
+            reqwest::Client::builder().no_proxy().build().expect("http"),
+        );
+        let now = ctx.clock.now();
+        let c = Client {
+            id: ClientId::new(),
+            display_name: "laptop".into(),
+            kind: ClientKind::Device,
+            status: ClientStatus::Active,
+            reason: None,
+            policy_id: None,
+            ca_generation: Some(1),
+            ca_fp_sha256: None,
+            last_probe_at: Some(now),
+            last_probe_result: Some(ProbeResult::Verified),
+            trust_failed: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let mac: vop_domain::network::MacAddr = "02:00:00:00:00:01".parse().expect("mac");
+        let b = ClientBinding {
+            client_id: c.id,
+            mac,
+            dhcp4_reservation: Some("192.168.1.10".parse().expect("ip")),
+            duid: None,
+            ipv6_static: None,
+            vlan_id: None,
+            network_id: "LAN".into(),
+            verified_at: Some(now),
+            conflict: false,
+        };
+        store::insert(&ctx.db, &c, &b).expect("insert");
+        let ndp = |a: &str| NdpObservation {
+            network: "LAN".into(),
+            address: a.parse().expect("a"),
+            mac,
+            seen_at: ctx.clock.now(),
+        };
+        ctx.areas.proxy_ca_cache.ingest_ndp(&[ndp("fd00::abcd")]);
+        let m = refresh_tables(ctx).await.expect("first push");
+        assert!(m.contains("pushed (0 IPv4, 1 IPv6)"), "{m}");
+        // the first push of a run kills nothing
+        assert!(guest.killed().is_empty());
+        // a new temporary address appears: pushed, and its direct states
+        // (opened before it was learned) are killed
+        ctx.areas
+            .proxy_ca_cache
+            .ingest_ndp(&[ndp("fd00::7e3a:1:2:3")]);
+        let m = refresh_tables(ctx).await.expect("second push");
+        assert!(m.contains("newly enrolled addresses"), "{m}");
+        let killed = guest.killed();
+        assert_eq!(killed.len(), 1);
+        assert_eq!(
+            killed[0].addrs,
+            vec!["fd00::7e3a:1:2:3/128".parse::<IpNet>().expect("net")]
+        );
+        assert!(guest.aliases().last().is_some_and(|a| a.entries.len() == 2));
     }
 }

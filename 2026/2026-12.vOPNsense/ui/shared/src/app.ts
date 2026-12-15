@@ -1,4 +1,4 @@
-// Requirements: GUI-001, GUI-002, APP-006
+// Requirements: GUI-001, GUI-002, APP-006, LOG-001
 // Application shell shared by both entries: header status bar, attention
 // banner, the four tabs with their sub-views (hash routing), live event
 // subscription with resync, and the one-second freshness clock. The entry
@@ -10,12 +10,15 @@ import { AttentionController, attentionBanner, type BroadcastLike } from './comp
 import { saveBlob, type SaveFn } from './components/exporter';
 import { Notifier } from './components/notify';
 import { statusBar } from './components/statusBar';
+import { timeZoneToggle } from './components/timeZone';
 import { h, replace } from './dom';
 import { DEFAULT_ROUTE, parseRoute, routeHref, ROUTES, type Route, type RouteDef } from './routes';
 import { Scope } from './store/scope';
+import { untracked } from './store/signal';
 import { AppStore } from './store/store';
 import { TABS } from './tabs/index';
 import { ConfigSession } from './tabs/configuration/session';
+import { timeDisplay } from './time';
 import type { Transport } from './transport/Transport';
 import type { TabModule, ViewContext } from './view';
 
@@ -162,7 +165,7 @@ export function mountApp(opts: AppOptions): AppHandle {
     opts.root.appendChild(overlay);
   };
 
-  const header = h('header', { class: 'app-header' }, h('div', { class: 'brand' }, 'vOPNsense'), statusBar(baseCtx(scope), openApprovals));
+  const header = h('header', { class: 'app-header' }, h('div', { class: 'brand' }, 'vOPNsense'), statusBar(baseCtx(scope), openApprovals), timeZoneToggle(scope));
   const banner = attentionBanner(attention, store);
   scope.add(banner.dispose);
   replace(opts.root, header, banner.el, nav, subnav, main, notify.el);
@@ -184,6 +187,15 @@ export function mountApp(opts: AppOptions): AppHandle {
     renderNav();
   });
   render(location.hash ? current : DEFAULT_ROUTE);
+  // A display-zone change (LOG-001) re-renders the view so every timestamp,
+  // time filter and zone label follows the selection.
+  let zoneSeen = timeDisplay.peek();
+  scope.effect(() => {
+    const d = timeDisplay.get();
+    if (d === zoneSeen) return;
+    zoneSeen = d;
+    untracked(() => render(current));
+  });
 
   return {
     store,

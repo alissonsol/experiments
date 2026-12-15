@@ -2,15 +2,23 @@
 //!
 //! `InstallRelease` and `UninstallService` (design 8, 22).
 //!
-//! Install: the controller stages a verified release in
-//! `<release_staging_dir>/<release_id>/` with a `SHA256SUMS` manifest
-//! (`sha256sum` format). The helper copies every listed file into a
-//! temporary directory under `/opt/vopnsense/releases/`, hashing the bytes
-//! it actually copied, refuses unlisted files, symlinks and mismatches,
-//! then renames it to `releases/<release_id>`, re-points the `current`
-//! symlink atomically, installs the release's unit files
-//! (`packaging/systemd/vopnsense*.{service,socket,timer}`) and runs
-//! `systemctl daemon-reload`. Data (runtime root, state) is never touched.
+//! Install (activation only): the helper never copies code the controller
+//! wrote. The controller holds the approval key, so an approval token
+//! cannot prove that an administrator approved a release; code that later
+//! runs as root (`vopnsense-privileged`, the unit files) is therefore only
+//! ever written by `vopnsense-install` under fresh polkit administrator
+//! authentication (`com.vopnsense.install`, `auth_admin`; design 0.3
+//! "Release installation"). `InstallRelease` activates a release that is
+//! already in `/opt/vopnsense/releases/<release_id>`: the directory must
+//! be a real directory owned by root and not writable by group or others,
+//! with root-owned ancestors ([`check_private_tree`]); every file is
+//! re-hashed against its `SHA256SUMS` manifest (`sha256sum` format;
+//! unlisted files, symlinks and mismatches are refused). The helper then
+//! re-points the `current` symlink atomically, installs the release's unit
+//! files (`packaging/systemd/vopnsense*.{service,socket,timer}`) and runs
+//! `systemctl daemon-reload`. A release that is only staged by the
+//! controller is refused with a pointer to the installer. Data (runtime
+//! root, state) is never touched.
 //!
 //! Uninstall (always `keep_data`): `disable --now vopnsensed.service`,
 //! `disable vopnsense-privileged.socket`, removes the vOPNsense unit files
@@ -21,7 +29,8 @@ use super::{OpContext, Warnings, done};
 use crate::allowlist::is_release_unit_file;
 use crate::commands;
 use crate::error::OpError;
-use crate::fsutil::{EntryKind, atomic_write, list_dir, read_no_follow, read_text_no_follow};
+use crate::fsutil::{EntryKind, list_dir, read_no_follow, read_text_no_follow};
+use crate::safedir::check_private_tree;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -99,22 +108,11 @@ fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<(), OpError> {
     Ok(())
 }
 
-fn file_mode(rel: &Path) -> u32 {
-    match rel.components().next() {
-        Some(Component::Normal(first)) if first == "bin" || first == "libexec" => 0o755,
-        _ => 0o644,
-    }
-}
-
-/// Copies and verifies the staged release into `dest` (which must not
-/// exist).
-fn copy_verified(
-    src: &Path,
-    dest: &Path,
-    manifest: &BTreeMap<PathBuf, String>,
-) -> Result<(), OpError> {
+/// Verifies that `dir` holds exactly the files of `manifest` (plus the
+/// manifest itself) with matching SHA-256.
+fn verify_tree(dir: &Path, manifest: &BTreeMap<PathBuf, String>) -> Result<(), OpError> {
     let mut present = Vec::new();
-    walk(src, Path::new(""), &mut present)?;
+    walk(dir, Path::new(""), &mut present)?;
     for rel in &present {
         if rel != Path::new(MANIFEST) && !manifest.contains_key(rel) {
             return Err(OpError::Invalid(format!(
@@ -123,26 +121,17 @@ fn copy_verified(
             )));
         }
     }
-    std::fs::create_dir(dest).map_err(|e| OpError::io(dest, e))?;
     for (rel, expected) in manifest {
-        let from = src.join(rel);
-        let bytes = read_no_follow(&from, MAX_FILE).map_err(|e| OpError::io(&from, e))?;
-        let got = hex::encode(Sha256::digest(&bytes));
-        if &got != expected {
+        let path = dir.join(rel);
+        let bytes = read_no_follow(&path, MAX_FILE).map_err(|e| OpError::io(&path, e))?;
+        if &hex::encode(Sha256::digest(&bytes)) != expected {
             return Err(OpError::Invalid(format!(
                 "SHA-256 mismatch for {}",
                 rel.display()
             )));
         }
-        let to = dest.join(rel);
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| OpError::io(parent, e))?;
-        }
-        atomic_write(&to, &bytes, file_mode(rel)).map_err(|e| OpError::io(&to, e))?;
     }
-    let mf = src.join(MANIFEST);
-    let text = read_no_follow(&mf, MAX_FILE).map_err(|e| OpError::io(&mf, e))?;
-    atomic_write(&dest.join(MANIFEST), &text, 0o644).map_err(|e| OpError::io(dest, e))
+    Ok(())
 }
 
 /// Points `<opt>/current` at `releases/<id>` atomically.
@@ -161,48 +150,29 @@ fn repoint_current(ctx: &OpContext, release_id: &str) -> Result<(), OpError> {
 
 pub(super) async fn install(ctx: &OpContext, release_id: &str) -> Result<PrivOutput, OpError> {
     let paths = &ctx.cfg.paths;
-    let src = paths.release_staging_dir.join(release_id);
-    match std::fs::symlink_metadata(&src) {
+    let dest = paths.opt_dir.join("releases").join(release_id);
+    match std::fs::symlink_metadata(&dest) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => {
-            return Err(OpError::Invalid(format!(
-                "staged release {release_id} is not a directory"
+            return Err(OpError::Refused(format!(
+                "installed release {release_id} is not a directory"
             )));
         }
-        Err(e) => return Err(OpError::io(&src, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OpError::Refused(format!(
+                "release {release_id} is not installed; new releases are installed only with \
+                 administrator authentication: scripts/host/install-service.sh \
+                 (pkexec vopnsense-install)"
+            )));
+        }
+        Err(e) => return Err(OpError::io(&dest, e)),
     }
-    let mpath = src.join(MANIFEST);
+    check_private_tree(&dest).map_err(|e| OpError::Refused(e.to_string()))?;
+    let mpath = dest.join(MANIFEST);
     let manifest = parse_manifest(
         &read_text_no_follow(&mpath, 16 * 1024 * 1024).map_err(|e| OpError::io(&mpath, e))?,
     )?;
-    let releases = paths.opt_dir.join("releases");
-    ctx.cfg.paths.write_roots().check(&releases)?;
-    std::fs::create_dir_all(&releases).map_err(|e| OpError::io(&releases, e))?;
-    let dest = releases.join(release_id);
-    let already = if std::fs::symlink_metadata(&dest).is_ok() {
-        let installed = read_text_no_follow(&dest.join(MANIFEST), 16 * 1024 * 1024)
-            .ok()
-            .map(|t| parse_manifest(&t));
-        match installed {
-            Some(Ok(m)) if m == manifest => true,
-            _ => {
-                return Err(OpError::Refused(format!(
-                    "release {release_id} is already installed with different content"
-                )));
-            }
-        }
-    } else {
-        let tmp = releases.join(format!(
-            ".{release_id}.tmp-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        if let Err(e) = copy_verified(&src, &tmp, &manifest) {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return Err(e);
-        }
-        std::fs::rename(&tmp, &dest).map_err(|e| OpError::io(&dest, e))?;
-        false
-    };
+    verify_tree(&dest, &manifest)?;
     repoint_current(ctx, release_id)?;
     let unit_src = dest.join("packaging/systemd");
     let mut units = Vec::new();
@@ -215,8 +185,7 @@ pub(super) async fn install(ctx: &OpContext, release_id: &str) -> Result<PrivOut
     }
     ctx.run(commands::systemctl_daemon_reload(), &[]).await?;
     Ok(done(format!(
-        "release {release_id} {} ({} files, units: {})",
-        if already { "re-activated" } else { "installed" },
+        "release {release_id} activated ({} files verified, units: {})",
         manifest.len(),
         if units.is_empty() {
             "none".to_owned()
@@ -287,7 +256,5 @@ mod tests {
         assert!(parse_manifest("zz  a").is_err());
         assert!(parse_manifest(&format!("{h}a")).is_err());
         assert!(parse_manifest(&format!("{h} xa")).is_err());
-        assert_eq!(file_mode(Path::new("bin/x")), 0o755);
-        assert_eq!(file_mode(Path::new("share/x")), 0o644);
     }
 }

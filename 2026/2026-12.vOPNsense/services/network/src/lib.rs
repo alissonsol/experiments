@@ -22,7 +22,10 @@
 //!   (NET-007, design 12.4);
 //! * [`wan`], [`lan`], [`dnsmasq`], [`sysctl`], [`fallback_render`] — the
 //!   fail-open fallback profile (design 13.3, FAIL-004), laid out by
-//!   [`helper_profile`] exactly as `vopnsense-privileged` consumes it.
+//!   [`helper_profile`] exactly as `vopnsense-privileged` consumes it;
+//! * [`rogue_dhcp`] — the rogue DHCP gate: which networks need a probe
+//!   before their DHCP is enabled and the decision from the probe results
+//!   (NET-004, design 12.3).
 
 pub mod capture;
 pub mod dnsmasq;
@@ -38,6 +41,7 @@ pub mod model;
 pub mod networkd;
 pub mod nft;
 pub mod nm;
+pub mod rogue_dhcp;
 pub mod sys;
 pub mod sysctl;
 pub mod validate;

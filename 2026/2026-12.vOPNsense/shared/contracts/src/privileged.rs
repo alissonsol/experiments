@@ -57,7 +57,7 @@ pub const MAX_RULESET_LEN: usize = 1024 * 1024;
 /// guards, design 4.2 and 8).
 pub const NFT_APPROVAL_EXEMPT_TABLES: [&str; 2] = ["vopnsense_boot_guard", "vopnsense_failclosed"];
 /// Host packages that may be installed as prerequisites (design 3.1, 9).
-pub const PREREQUISITE_PACKAGES: [&str; 16] = [
+pub const PREREQUISITE_PACKAGES: [&str; 17] = [
     "qemu-system-x86",
     "qemu-utils",
     "libvirt-daemon-system",
@@ -74,6 +74,7 @@ pub const PREREQUISITE_PACKAGES: [&str; 16] = [
     "ca-certificates",
     "libwebkit2gtk-4.1-0",
     "polkitd",
+    "pkexec",
 ];
 
 static PACKAGE_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9+.-]+$").ok());
@@ -348,6 +349,129 @@ pub enum PrivOp {
     /// Read-only: run the fallback verification checks (design 13.3,
     /// [`FallbackVerifyReport`]).
     FallbackVerify,
+    /// Read-only dry run of a stored fail-open fallback profile (FAIL-001:
+    /// a configured fail-open path is validated before it counts as
+    /// operational): the profile is loaded and validated, its nftables
+    /// scripts pass `nft -c`, its dnsmasq configuration passes
+    /// `dnsmasq --test`, and pppd is present for a PPPoE WAN. Nothing is
+    /// applied.
+    FallbackValidate {
+        /// Pre-rendered profile identifier.
+        profile_id: String,
+    },
+    /// Read-only rogue DHCP probe (NET-004, design 12.3): on the physical
+    /// LAN NIC, untagged and per VLAN, send one DHCPDISCOVER and/or one
+    /// DHCPv6 Solicit and collect the offers for `listen_ms`. Sent with
+    /// `AF_PACKET` straight onto the wire, so it works before the host
+    /// topology exists and under the boot guard, and the appliance's own
+    /// guest never sees (or answers) it. Nothing is configured.
+    DhcpProbe {
+        /// Physical LAN NIC.
+        nic: String,
+        /// One probe per segment.
+        probes: Vec<DhcpProbeSpec>,
+        /// Listen window per probe, [`DHCP_PROBE_LISTEN_MIN_MS`] to
+        /// [`DHCP_PROBE_LISTEN_MAX_MS`].
+        listen_ms: u32,
+    },
+}
+
+/// DHCP family of a rogue DHCP probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DhcpFamily {
+    /// DHCPv4.
+    V4,
+    /// DHCPv6.
+    V6,
+}
+
+/// One segment of a [`PrivOp::DhcpProbe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DhcpProbeSpec {
+    /// VLAN ID (`None` = untagged).
+    pub vlan: Option<u16>,
+    /// Families to probe (not empty).
+    pub families: std::collections::BTreeSet<DhcpFamily>,
+}
+
+/// One DHCP offer (DHCPv4 OFFER, DHCPv6 ADVERTISE or REPLY) seen by a
+/// probe.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DhcpOffer {
+    /// Family.
+    pub family: DhcpFamily,
+    /// Server identifier (option 54, else the IPv4 source) or the DHCPv6
+    /// server's source address.
+    pub server: std::net::IpAddr,
+    /// Link-layer source of the offer, if known.
+    pub server_mac: Option<MacAddr>,
+}
+
+/// Result of one segment of a [`PrivOp::DhcpProbe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DhcpProbeOutcome {
+    /// VLAN ID (`None` = untagged).
+    pub vlan: Option<u16>,
+    /// Families probed.
+    pub families: std::collections::BTreeSet<DhcpFamily>,
+    /// Every probe frame was sent and the full listen window elapsed.
+    pub completed: bool,
+    /// Offers received (deduplicated).
+    pub offers: Vec<DhcpOffer>,
+    /// Why the probe is incomplete (secret-free), if it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Shortest listen window of a [`PrivOp::DhcpProbe`].
+pub const DHCP_PROBE_LISTEN_MIN_MS: u32 = 1_000;
+/// Longest listen window of a [`PrivOp::DhcpProbe`].
+pub const DHCP_PROBE_LISTEN_MAX_MS: u32 = 10_000;
+/// Most segments in one [`PrivOp::DhcpProbe`].
+pub const DHCP_PROBE_MAX_SEGMENTS: usize = 64;
+
+fn validate_dhcp_probe(
+    nic: &str,
+    probes: &[DhcpProbeSpec],
+    listen_ms: u32,
+) -> Result<(), PrivArgError> {
+    validate_ifname(nic)?;
+    if probes.is_empty() {
+        return Err(PrivArgError::Empty("probes"));
+    }
+    if probes.len() > DHCP_PROBE_MAX_SEGMENTS {
+        return Err(PrivArgError::TooLarge("probes"));
+    }
+    if !(DHCP_PROBE_LISTEN_MIN_MS..=DHCP_PROBE_LISTEN_MAX_MS).contains(&listen_ms) {
+        return Err(PrivArgError::InvalidIdentifier {
+            field: "listen_ms",
+            value: listen_ms.to_string(),
+        });
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for p in probes {
+        if p.families.is_empty() {
+            return Err(PrivArgError::Empty("families"));
+        }
+        if let Some(v) = p.vlan
+            && !(1..=4094).contains(&v)
+        {
+            return Err(PrivArgError::InvalidIdentifier {
+                field: "vlan",
+                value: v.to_string(),
+            });
+        }
+        if !seen.insert(p.vlan) {
+            return Err(PrivArgError::InvalidIdentifier {
+                field: "vlan",
+                value: p
+                    .vlan
+                    .map_or_else(|| "untagged".to_owned(), |v| v.to_string()),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Approval column of the design table.
@@ -886,6 +1010,8 @@ impl PrivOp {
             PrivOp::ReadJournal { .. } => "read_journal",
             PrivOp::HostForwardingStatus => "host_forwarding_status",
             PrivOp::FallbackVerify => "fallback_verify",
+            PrivOp::FallbackValidate { .. } => "fallback_validate",
+            PrivOp::DhcpProbe { .. } => "dhcp_probe",
         }
     }
 
@@ -897,7 +1023,9 @@ impl PrivOp {
             | PrivOp::SetLinkState { .. }
             | PrivOp::ReadJournal { .. }
             | PrivOp::HostForwardingStatus
-            | PrivOp::FallbackVerify => NotRequired,
+            | PrivOp::FallbackVerify
+            | PrivOp::FallbackValidate { .. }
+            | PrivOp::DhcpProbe { .. } => NotRequired,
             PrivOp::NftApply { table, .. }
                 if NFT_APPROVAL_EXEMPT_TABLES.contains(&table.as_str()) =>
             {
@@ -971,7 +1099,9 @@ impl PrivOp {
             }
             PrivOp::RestoreHostNetwork { capture_id } => validate_ident("capture_id", capture_id),
             PrivOp::NftApply { table, ruleset } => validate_ruleset(table, ruleset),
-            PrivOp::FallbackActivate { profile_id } => validate_ident("profile_id", profile_id),
+            PrivOp::FallbackActivate { profile_id } | PrivOp::FallbackValidate { profile_id } => {
+                validate_ident("profile_id", profile_id)
+            }
             PrivOp::SetLinkState { iface, .. } => validate_bridge_port(iface),
             PrivOp::ServiceControl { unit, .. } => validate_unit(unit),
             PrivOp::InstallRelease { release_id } => validate_ident("release_id", release_id),
@@ -983,6 +1113,11 @@ impl PrivOp {
                 }
             }
             PrivOp::SetSysctl { key, value } => validate_sysctl(key, value),
+            PrivOp::DhcpProbe {
+                nic,
+                probes,
+                listen_ms,
+            } => validate_dhcp_probe(nic, probes, *listen_ms),
             PrivOp::ShutdownForeignVm {
                 kind,
                 id,
@@ -1612,6 +1747,12 @@ pub enum PrivOutput {
         /// Exported leases (`None` if none could be read).
         leases: Option<Leases>,
     },
+    /// Answer to [`PrivOp::DhcpProbe`]: one outcome per requested segment,
+    /// in request order.
+    DhcpProbe {
+        /// Outcomes.
+        results: Vec<DhcpProbeOutcome>,
+    },
 }
 
 /// One sysctl value read by the helper.
@@ -1936,6 +2077,8 @@ mod tests {
             PrivOp::ReadJournal { since: Some(UtcTimestamp(5)) },
             PrivOp::HostForwardingStatus,
             PrivOp::FallbackVerify,
+            PrivOp::FallbackValidate { profile_id: "r12".into() },
+            PrivOp::DhcpProbe { nic: "enp2s0".into(), probes: vec![DhcpProbeSpec { vlan: None, families: [DhcpFamily::V4, DhcpFamily::V6].into() }, DhcpProbeSpec { vlan: Some(20), families: [DhcpFamily::V4].into() }], listen_ms: 5_000 },
         ]
     }
 
@@ -1961,7 +2104,7 @@ mod tests {
             assert_eq!(v["op"], op.name());
             assert!(names.insert(op.name()));
         }
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 20);
     }
 
     #[test]
@@ -1990,6 +2133,8 @@ mod tests {
             ("read_journal", NotRequired),
             ("host_forwarding_status", NotRequired),
             ("fallback_verify", NotRequired),
+            ("fallback_validate", NotRequired),
+            ("dhcp_probe", NotRequired),
         ];
         assert_eq!(req, expect.to_vec());
         for t in NFT_APPROVAL_EXEMPT_TABLES {
@@ -2001,6 +2146,78 @@ mod tests {
             op.validate().expect("valid");
         }
         assert!(all_ops()[0].approval_required());
+    }
+
+    #[test]
+    fn dhcp_probe_arguments() {
+        let spec = |vlan: Option<u16>, fams: &[DhcpFamily]| DhcpProbeSpec {
+            vlan,
+            families: fams.iter().copied().collect(),
+        };
+        let op = |nic: &str, probes: Vec<DhcpProbeSpec>, listen_ms: u32| PrivOp::DhcpProbe {
+            nic: nic.into(),
+            probes,
+            listen_ms,
+        };
+        let v4 = [DhcpFamily::V4];
+        op("enp2s0", vec![spec(None, &v4)], 5_000)
+            .validate()
+            .expect("ok");
+        assert!(op("lo", vec![spec(None, &v4)], 5_000).validate().is_err());
+        assert!(op("a b", vec![spec(None, &v4)], 5_000).validate().is_err());
+        assert_eq!(
+            op("enp2s0", vec![], 5_000).validate(),
+            Err(PrivArgError::Empty("probes"))
+        );
+        assert_eq!(
+            op("enp2s0", vec![spec(None, &[])], 5_000).validate(),
+            Err(PrivArgError::Empty("families"))
+        );
+        for bad in [0, 4095] {
+            assert!(
+                op("enp2s0", vec![spec(Some(bad), &v4)], 5_000)
+                    .validate()
+                    .is_err()
+            );
+        }
+        assert!(
+            op(
+                "enp2s0",
+                vec![spec(Some(5), &v4), spec(Some(5), &v4)],
+                5_000
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            op("enp2s0", vec![spec(None, &v4), spec(None, &v4)], 5_000)
+                .validate()
+                .is_err()
+        );
+        for bad in [999, 10_001] {
+            assert!(op("enp2s0", vec![spec(None, &v4)], bad).validate().is_err());
+        }
+        let many: Vec<DhcpProbeSpec> = (1..=65).map(|v| spec(Some(v), &v4)).collect();
+        assert_eq!(
+            op("enp2s0", many, 5_000).validate(),
+            Err(PrivArgError::TooLarge("probes"))
+        );
+        let out = PrivOutput::DhcpProbe {
+            results: vec![DhcpProbeOutcome {
+                vlan: Some(20),
+                families: v4.into_iter().collect(),
+                completed: false,
+                offers: vec![DhcpOffer {
+                    family: DhcpFamily::V4,
+                    server: "192.168.1.254".parse().expect("ip"),
+                    server_mac: Some("00:11:22:33:44:55".parse().expect("mac")),
+                }],
+                error: Some("sendto failed".into()),
+            }],
+        };
+        let back: PrivOutput =
+            serde_json::from_str(&serde_json::to_string(&out).expect("ser")).expect("de");
+        assert_eq!(back, out);
     }
 
     #[test]

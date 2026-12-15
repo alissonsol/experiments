@@ -130,7 +130,7 @@ async fn serve_origin(listener: TcpListener) {
 pub async fn verify(a: &Args) -> Result<()> {
     let state = a.path("state")?;
     let console: SocketAddr = a.get("console")?.parse()?;
-    let cfg = activate::activation_config(&state.join("runtime"))?;
+    let cfg = activate::activation_config(&state.join("runtime"), false)?;
     let lan_gw = cfg
         .lan
         .untagged

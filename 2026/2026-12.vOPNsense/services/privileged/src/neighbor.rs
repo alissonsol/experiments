@@ -77,7 +77,8 @@ pub fn gratuitous_arp(mac: MacAddr, ip: Ipv4Addr) -> Vec<u8> {
     f
 }
 
-fn checksum_add(sum: &mut u32, data: &[u8]) {
+/// Adds `data` to a ones' complement sum (RFC 1071).
+pub(crate) fn checksum_add(sum: &mut u32, data: &[u8]) {
     for chunk in data.chunks(2) {
         let word = if chunk.len() == 2 {
             u16::from_be_bytes([chunk[0], chunk[1]])
@@ -88,7 +89,8 @@ fn checksum_add(sum: &mut u32, data: &[u8]) {
     }
 }
 
-fn checksum_finish(mut sum: u32) -> u16 {
+/// Folds and complements a ones' complement sum.
+pub(crate) fn checksum_finish(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }

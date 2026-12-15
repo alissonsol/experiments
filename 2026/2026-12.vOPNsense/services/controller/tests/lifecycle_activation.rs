@@ -110,3 +110,57 @@ async fn activation_rollback_on_bootstrap_failure() {
     );
     h.ctx().areas.lifecycle.stop();
 }
+
+#[tokio::test]
+async fn activation_refuses_another_dhcp_server_before_changing_the_host() {
+    use vop_contracts::privileged::{DhcpFamily, DhcpOffer, DhcpProbeOutcome, PrivOutput};
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let cfg = valid_config();
+    let targets = vop_network::rogue_dhcp::probe_targets(None, &cfg);
+    let mut results: Vec<DhcpProbeOutcome> = targets
+        .iter()
+        .map(|t| DhcpProbeOutcome {
+            vlan: t.vlan,
+            families: t.families.clone(),
+            completed: true,
+            offers: Vec::new(),
+            error: None,
+        })
+        .collect();
+    results[0].offers.push(DhcpOffer {
+        family: DhcpFamily::V4,
+        server: "192.168.1.254".parse().expect("ip"),
+        server_mac: Some("00:11:22:33:44:55".parse().expect("mac")),
+    });
+    h.app
+        .privileged
+        .script("dhcp_probe", Ok(PrivOutput::DhcpProbe { results }));
+    let op = h
+        .activate(&dir.path().join("root"), cfg)
+        .await
+        .expect("activate");
+    assert_ne!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(
+        op.message
+            .as_deref()
+            .is_some_and(|m| m.contains("another DHCP server answers")),
+        "{op:?}"
+    );
+    let ops = h.priv_ops();
+    assert_eq!(pos(&ops, "dhcp_probe"), 0, "{ops:?}");
+    for untouched in ["capture_host_network", "apply_host_topology"] {
+        assert!(!ops.iter().any(|o| o == untouched), "{untouched}: {ops:?}");
+    }
+    assert!(!h.vm_running());
+    assert!(
+        h.ctx()
+            .state
+            .alarms()
+            .iter()
+            .any(|a| a.is_active() && a.code == vop_network::rogue_dhcp::ROGUE_DHCP_ALARM)
+    );
+    h.ctx().areas.lifecycle.stop();
+}

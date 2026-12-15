@@ -27,7 +27,12 @@ These files are compiled into the crate with `include_str!`, so Bazel needs them
 ### 1. Preflight, using the current uplink (PRE-003, IMG-001..003)
 
 1. `images::discover_latest(&fetch, &mirror)` returns a `DiscoveredRelease`.
-   - `fetch` is a `sys::http::ReqwestFetcher::new()?`.
+   `images::discover_qualified(&fetch, &mirror, &qualified)` (IMG-001)
+   returns a `ReleaseSelection`: the newest release whose series passes
+   `qualified` (the controller uses `compat::lookup`), separately from
+   `latest_available` and the `newer_unqualified` releases it skipped
+   (never fetched); `ImageError::NoQualifiedRelease` when none qualifies.
+   - `fetch` is a `sys::http::ReqwestFetcher::new()?`. It refuses plain HTTP except to loopback test servers, and checks every redirect hop (`sys::http::redirect_allowed`): a chain from a public mirror may only continue to HTTPS on a non-local host (no downgrade to HTTP, no loopback, private, link-local or CGNAT address literals), at most `MAX_REDIRECTS` hops.
    - `mirror` defaults to `images::DEFAULT_MIRROR`.
    - Only stable versions are accepted. Development, beta and RC versions are rejected and listed in `rejected`. The nano image is preferred over the DVD image.
    - **FG-01:** if the release only publishes a DVD image, `requires_installer` is `true`. The scripted serial installer is not implemented, so report this to the operator and do not provision: `bootstrap::Automaton::new` refuses `ImageKind::Dvd` with `BootstrapError::Config`.
@@ -41,7 +46,7 @@ These files are compiled into the crate with `include_str!`, so Bazel needs them
    - The decompressed `.img` is checked against the RSA/SHA-256 `.sig`, using the pinned key for the series.
    - Partial files are deleted when verification fails.
    - A JSON manifest is written next to the image.
-4. `images::retention_plan(&stored, &in_use, storage_allows_previous)` returns the paths to keep and to delete. The integrator deletes them.
+4. Retention (IMG-002): `image_store::apply(images_dir, &in_use, storage_allows_previous)` runs `images::retention_plan` over the manifests in `images_dir`, deletes the released images and their manifests (only files directly inside the directory; foreign or broken manifests are skipped and reported) and records the plan with its `limitations` in `images_dir/retention.json` (`image_store::load_report`). `storage_allows_previous` comes from `image_store::storage_allows_previous(fs_total, fs_free, reserve_override)` (keep the previous known-good image only while the CACHE-005 reserve is free). After a successful bootstrap call `image_store::mark_provisioned_ok(images_dir, &image)` so the image counts as known good. The controller runs both after each download and after each successful provisioning.
 5. Package cache (`pkgcache`, PRE-003):
    - `pkgcache::repo_url(mirror, caps)` gives the upstream repository URL (`…/FreeBSD:15:amd64/26.7/latest/`). Fetch `packagesite.pkg` from it and extract `packagesite.yaml`. Extraction is the caller's job, because no archive crate is available.
    - `parse_packagesite(text)`, then `plan(mirror, caps, &index, &preinstalled, cache_dir, mgmt_host, port)`, returns a `PkgCachePlan`, which holds the fetch list with SHA-256 values.

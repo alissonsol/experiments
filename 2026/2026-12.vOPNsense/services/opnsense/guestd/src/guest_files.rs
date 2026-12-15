@@ -30,10 +30,28 @@
 //! |---|---|
 //! | Squid includes and lists | `squid -k parse` (must report no `FATAL`/`ERROR`), then `squid -k reconfigure` (a stopped Squid reads them at its next start) |
 //! | network Suricata `threshold.config` | `configctl ids reload` (else `ids restart`) |
-//! | payload Suricata files | `service vop_payload_suricata configtest`, `restart`, `status` (only when enabled) |
+//! | payload Suricata files | `service vop_payload_suricata configtest`, `restart`, `status` |
 //! | drop policy, verdict versions, probe key, CA fingerprint | `POST /v1/reload` on the `vop-icapd` control socket (icapd re-reads and validates them; the same as its SIGHUP). Only a refused connect (socket missing or nobody listening) counts as "reads them at its next start"; any failure after the connect rolls back |
-//! | `icapd.toml` | `service vop_icapd configtest`, `restart`, `status` (only when enabled) |
+//! | `icapd.toml` | `service vop_icapd configtest`, `restart`, `status` |
 //! | Unbound overrides | `configctl unbound restart` |
+//!
+//! `vop_icapd` and `vop_payload_suricata` are bundle services that guestd
+//! owns: a disabled one is enabled (`/etc/rc.conf.d/<name>`,
+//! `<name>_enable="YES"`) before its restart. First boot enables both,
+//! but guests provisioned before the payload instance was enabled there
+//! never started it (live OPNsense 26.7: `suricata_payload` "not running
+//! (no pidfile)", because the restart was skipped as "not enabled").
+//! [`GuestFiles::reconcile_bundle_services`] (a guestd background task)
+//! also starts a configured but stopped instance, so an unchanged file
+//! set still converges. It never waits for the apply lock (a tick during
+//! a `/v1/files` apply is skipped), and a service whose enable or start
+//! failed is retried with an exponential backoff (one tick, then 2, 4, ...
+//! up to [`BACKOFF_MAX_TICKS`] ticks, i.e. 60 s doubling to 30 min); the
+//! backoff resets on success and when a new file set for the service is
+//! delivered. A deferred tick still returns the last failure. The start
+//! itself runs under the apply lock, so it never overlaps a delivery's
+//! `configtest`/`restart` of the same rc script; the backoff bounds how
+//! often a failing start can delay a delivery.
 //!
 //! The probe key must be group-readable (`0640`): `vop-icapd` runs as
 //! `vopicap` and reads it through the group; a mode without `0o040` is
@@ -45,9 +63,10 @@ use crate::configctl::Configctl;
 use crate::error::GuestdError;
 use crate::sys::{Cmd, CmdOutput, CommandRunner, ControlRequest, HostOps, IcapdControl, SysError};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vop_contracts::guest::{
     ConfigctlAction, GuestContractError, GuestFileTarget, GuestFileWriteRequest,
@@ -67,6 +86,17 @@ pub const SQUID_TIMEOUT: Duration = Duration::from_secs(120);
 /// Timeout of `service <name> <verb>` (payload Suricata loads the whole
 /// rule set on `configtest` and `restart`).
 pub const RC_TIMEOUT: Duration = Duration::from_secs(300);
+/// rc.conf.d directory (below `[paths] files_root`) of the bundle services.
+pub const RC_CONF_D: &str = "/etc/rc.conf.d";
+/// Bundle services guestd enables and keeps running once their
+/// configuration file exists.
+pub const BUNDLE_SERVICES: [(&str, GuestFileTarget); 2] = [
+    (RC_ICAPD, GuestFileTarget::IcapdConfig),
+    (RC_PAYLOAD_SURICATA, GuestFileTarget::PayloadSuricataYaml),
+];
+/// Longest retry interval of a failing bundle service, in reconcile ticks
+/// (60 s each: 30 min).
+pub const BACKOFF_MAX_TICKS: u32 = 30;
 /// Timeout of the icapd reload call.
 pub const ICAPD_RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -195,6 +225,26 @@ struct Written {
     previous: Option<Previous>,
 }
 
+/// Retry state of a bundle service whose enable or start failed.
+#[derive(Debug, Clone)]
+struct StartBackoff {
+    /// Consecutive failed attempts.
+    failures: u32,
+    /// Reconcile ticks still to skip.
+    skip: u32,
+    /// The last failure.
+    last: ReloadResult,
+}
+
+/// Ticks to skip after `failures` consecutive failures: the retry
+/// interval doubles from one tick up to [`BACKOFF_MAX_TICKS`].
+fn backoff_ticks(failures: u32) -> u32 {
+    1u32.checked_shl(failures.saturating_sub(1))
+        .unwrap_or(u32::MAX)
+        .min(BACKOFF_MAX_TICKS)
+        - 1
+}
+
 /// Allowlisted guest file writer.
 pub struct GuestFiles {
     cfg: Arc<GuestdConfig>,
@@ -203,6 +253,7 @@ pub struct GuestFiles {
     host: Arc<dyn HostOps>,
     icapd: Arc<dyn IcapdControl>,
     serial: tokio::sync::Mutex<()>,
+    backoff: Mutex<HashMap<&'static str, StartBackoff>>,
 }
 
 impl std::fmt::Debug for GuestFiles {
@@ -229,6 +280,7 @@ impl GuestFiles {
             host,
             icapd,
             serial: tokio::sync::Mutex::new(()),
+            backoff: Mutex::new(HashMap::new()),
         }
     }
 
@@ -312,6 +364,9 @@ impl GuestFiles {
         }
         for w in &written {
             tracing::info!(target = %w.target, "guest file written");
+            if let Some((name, _)) = BUNDLE_SERVICES.iter().find(|(_, t)| *t == w.target) {
+                self.backoff_reset(name);
+            }
         }
 
         let mut steps: Vec<ReloadStep> = Vec::new();
@@ -501,17 +556,161 @@ impl GuestFiles {
         }
     }
 
-    async fn rc_restart(&self, name: &str) -> (bool, String) {
+    /// Enables a bundle service that is not enabled (`<files_root>/etc/
+    /// rc.conf.d/<name>`). `Ok(true)` if it was enabled by this call.
+    async fn ensure_enabled(&self, name: &str) -> Result<bool, String> {
         let service = self.cfg.bins.service.as_str();
         match self.run(service, &[name, "enabled"], RC_TIMEOUT).await {
-            Ok(o) if o.success() => {}
-            Ok(_) => {
-                return (
-                    true,
-                    format!("{name} is not enabled; the files are read at its next start"),
-                );
+            Ok(o) if o.success() => return Ok(false),
+            Ok(_) => {}
+            Err(e) => return Err(format!("service {name} enabled: {e}")),
+        }
+        if !BUNDLE_SERVICES.iter().any(|(n, _)| *n == name) {
+            return Err(format!("{name} is not enabled"));
+        }
+        let dir = self
+            .cfg
+            .paths
+            .files_root
+            .join(RC_CONF_D.trim_start_matches('/'));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let line =
+            format!("# Enabled by vop-guestd (vOPNsense bundle service).\n{name}_enable=\"YES\"\n");
+        crate::apply::atomic_write_exact(&dir.join(name), line.as_bytes(), 0o644)
+            .map_err(|e| e.to_string())?;
+        match self.run(service, &[name, "enabled"], RC_TIMEOUT).await {
+            Ok(o) if o.success() => {
+                tracing::info!(service = name, "bundle service enabled");
+                Ok(true)
             }
-            Err(e) => return (false, format!("service {name} enabled: {e}")),
+            Ok(o) => Err(format!(
+                "{name} is still not enabled after writing rc.conf.d: {}",
+                o.detail()
+            )),
+            Err(e) => Err(format!("service {name} enabled: {e}")),
+        }
+    }
+
+    /// Enables (if needed) and starts every bundle service whose
+    /// configuration file exists but which is not running (guestd
+    /// background task; the first run is at start-up). Services without a
+    /// configuration are left alone: the controller has not delivered it
+    /// yet. Returns one result per service acted upon.
+    pub async fn reconcile_bundle_services(&self) -> Vec<ReloadResult> {
+        let Ok(_guard) = self.serial.try_lock() else {
+            tracing::debug!("guest file apply in progress; bundle services wait for the next tick");
+            return Vec::new();
+        };
+        let service = self.cfg.bins.service.clone();
+        let mut out = Vec::new();
+        for (name, target) in BUNDLE_SERVICES {
+            if !self.path_of(target).is_file() {
+                continue;
+            }
+            if let Some(deferred) = self.backoff_deferred(name) {
+                out.push(deferred);
+                continue;
+            }
+            let enabled = match self.ensure_enabled(name).await {
+                Ok(e) => e,
+                Err(detail) => {
+                    let r = ReloadResult {
+                        action: format!("service {name} enable"),
+                        ok: false,
+                        detail,
+                    };
+                    self.backoff_failed(name, &r);
+                    out.push(r);
+                    continue;
+                }
+            };
+            let running = matches!(
+                self.run(&service, &[name, "status"], RC_TIMEOUT).await,
+                Ok(o) if o.success()
+            );
+            if running {
+                self.backoff_reset(name);
+                if enabled {
+                    out.push(ReloadResult {
+                        action: format!("service {name} enable"),
+                        ok: true,
+                        detail: "enabled; already running".into(),
+                    });
+                }
+                continue;
+            }
+            let (ok, detail) = match self.run(&service, &[name, "start"], RC_TIMEOUT).await {
+                Ok(o) if o.success() => (true, "configured but stopped: started".to_owned()),
+                Ok(o) => (false, format!("service {name} start: {}", o.detail())),
+                Err(e) => (false, format!("service {name} start: {e}")),
+            };
+            let r = ReloadResult {
+                action: format!("service {name} start"),
+                ok,
+                detail,
+            };
+            if ok {
+                tracing::info!(service = name, "bundle service started");
+                self.backoff_reset(name);
+            } else {
+                self.backoff_failed(name, &r);
+            }
+            out.push(r);
+        }
+        out
+    }
+
+    fn backoff_map(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, StartBackoff>> {
+        self.backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The last failure of `name` when this tick is skipped by its backoff.
+    fn backoff_deferred(&self, name: &str) -> Option<ReloadResult> {
+        let mut map = self.backoff_map();
+        let b = map.get_mut(name).filter(|b| b.skip > 0)?;
+        b.skip -= 1;
+        Some(ReloadResult {
+            detail: format!(
+                "{}; next attempt in {} reconcile tick(s) (backoff after {} failure(s))",
+                b.last.detail,
+                b.skip + 1,
+                b.failures
+            ),
+            ..b.last.clone()
+        })
+    }
+
+    fn backoff_failed(&self, name: &'static str, r: &ReloadResult) {
+        let mut map = self.backoff_map();
+        let failures = map.get(name).map_or(0, |b| b.failures).saturating_add(1);
+        let skip = backoff_ticks(failures);
+        tracing::warn!(
+            service = name,
+            detail = %r.detail,
+            failures,
+            retry_in_ticks = skip + 1,
+            "bundle service not started; retrying with backoff"
+        );
+        map.insert(
+            name,
+            StartBackoff {
+                failures,
+                skip,
+                last: r.clone(),
+            },
+        );
+    }
+
+    fn backoff_reset(&self, name: &str) {
+        self.backoff_map().remove(name);
+    }
+
+    async fn rc_restart(&self, name: &str) -> (bool, String) {
+        let service = self.cfg.bins.service.as_str();
+        if let Err(detail) = self.ensure_enabled(name).await {
+            return (false, detail);
         }
         for verb in ["configtest", "restart", "status"] {
             match self.run(service, &[name, verb], RC_TIMEOUT).await {

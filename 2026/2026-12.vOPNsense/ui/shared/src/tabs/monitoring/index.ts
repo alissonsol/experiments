@@ -201,7 +201,7 @@ function interfaces(ctx: ViewContext): HTMLElement {
         ifs,
         (l) =>
           grid(
-            ['Interface', 'Role', 'Link', 'Speed', 'RX bytes', 'TX bytes', 'RX rate', 'TX rate', 'Errors', 'Collected'],
+            ['Interface', 'Role', 'Link', 'Speed', 'RX bytes', 'TX bytes', 'RX packets', 'TX packets', 'RX rate', 'TX rate', 'Errors', 'Collected'],
             l.interfaces.map((i) => [
               i.name,
               i.role,
@@ -209,6 +209,8 @@ function interfaces(ctx: ViewContext): HTMLElement {
               val(fmtMbps(i.speed_mbps)),
               val(fmtBytes(i.rx_bytes)),
               val(fmtBytes(i.tx_bytes)),
+              val(fmtCount(i.rx_packets)),
+              val(fmtCount(i.tx_packets)),
               val(fmtBps(i.rx_rate)),
               val(fmtBps(i.tx_rate)),
               val(fmtCount(i.errors)),

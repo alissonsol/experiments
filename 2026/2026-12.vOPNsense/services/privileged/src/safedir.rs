@@ -233,6 +233,45 @@ impl DirHandle {
         Ok(buf)
     }
 
+    /// Names of the directory's entries (except `.` and `..`), listed
+    /// through the pinned descriptor (`/proc/self/fd/<n>`), so a rename or
+    /// symlink swap of the path cannot redirect the listing.
+    pub fn entry_names(&self) -> io::Result<Vec<String>> {
+        use std::os::fd::AsRawFd;
+        let proc_path = PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()));
+        let mut out = Vec::new();
+        for e in fs::read_dir(proc_path)? {
+            out.push(e?.file_name().to_string_lossy().into_owned());
+        }
+        Ok(out)
+    }
+
+    /// Sets owner and mode of the directory itself through its descriptor
+    /// (`fchown`, then `fchmod`).
+    pub fn set_owner_mode(&self, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+        fchown(&self.fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(nix_io)?;
+        fchmod(&self.fd, mode_of(mode)).map_err(nix_io)
+    }
+
+    /// Fails unless the directory is owned by root or the effective user
+    /// and is not writable by group or others (unless sticky): no other
+    /// user can rename, replace or add entries to it.
+    pub fn check_trusted(&self) -> io::Result<()> {
+        let st = self.stat()?;
+        let euid = nix::unistd::geteuid().as_raw();
+        if st.st_uid != 0 && st.st_uid != euid {
+            return Err(insecure(
+                &self.path,
+                &format!("owned by uid {}, not root", st.st_uid),
+            ));
+        }
+        let mode = st.st_mode;
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(insecure(&self.path, "writable by group or others"));
+        }
+        Ok(())
+    }
+
     /// Reads a regular file at a relative path (every directory component
     /// resolved without following symlinks).
     pub fn read_path(&self, rel: &Path, max_len: u64) -> io::Result<Vec<u8>> {

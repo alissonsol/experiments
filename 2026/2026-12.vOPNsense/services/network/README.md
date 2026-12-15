@@ -161,6 +161,7 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
 | `wan`, `lan`, `dnsmasq`, `sysctl` | fallback pieces (WAN identity reuse: client ID, DUID; gateway identity: guest MACs, EUI-64 link-local, same gateway addresses) |
 | `fallback_render` | `FallbackProfile` bundle |
 | `mgmt`, `validate`, `capture` | planners and checks |
+| `rogue_dhcp` | rogue DHCP gate (NET-004, design 12.3): `probe_targets` (networks whose DHCPv4/v6 goes from off to on), `probe_specs` / `results_from` (to and from the privileged helper's `PrivOp::DhcpProbe`, matched by VLAN; the wire types `DhcpFamily`, `DhcpOffer`, `DhcpProbeSpec`, `DhcpProbeOutcome` are re-exported from `vop_contracts::privileged`), `evaluate` (a foreign offer blocks with the critical `rogue-dhcp-server` alarm, a missing or incomplete probe fails closed), `DhcpGateDecision::refusal` (operator message), `PROBE_LISTEN_MS` (5 s). Called by the controller (`areas::lifecycle::rogue_dhcp`) at activation and in every configuration apply that switches DHCP on |
 | `sys` | `ProfileStore` adapter |
 
 ## Tests
@@ -202,7 +203,7 @@ fragments, the tmpfiles/sysusers lines and the unit lines. The exact list:
 |---|---|---|
 | `d /var/lib/vopnsense 0755 root vopnsense -` | `vopnsense.tmpfiles` (fragment `packaging/host/vopnsense-privileged.tmpfiles`) | helper base directory: root-owned, not group/other-writable (helper refuses to start otherwise) |
 | `d /var/lib/vopnsense/privileged 0700 root root -` | same | helper state, journal, fallback and topology records |
-| `d /var/lib/vopnsense/staged-releases 0750 vopnsense vopnsense -` | same | `InstallRelease` sources |
+| `d /var/lib/vopnsense/staged-releases 0750 vopnsense vopnsense -` | same | controller download area (never read by the helper; `InstallRelease` only activates root-installed releases) |
 | `d /etc/nftables.d 0755 root root -` | same | persisted boot guard |
 | `u vopnsense - "vOPNsense controller" /var/lib/vopnsense /usr/sbin/nologin` | `vopnsense.sysusers` (fragment `packaging/host/vopnsense-privileged.sysusers`) | controller UID (peer check) and owner of the runtime root and the fallback profiles |
 | `RuntimeDirectory=vopnsense-privileged`, `RuntimeDirectoryMode=0700`, `RuntimeDirectoryPreserve=yes` | `vopnsense-privileged.service` | `/run/vopnsense-privileged/fallback` (dnsmasq.conf, leases, pid, pppoe.options). `RuntimeDirectoryPreserve=yes` is required: without it systemd deletes the directory whenever the helper stops (`Restart=on-failure`, `InstallRelease` restarts) while the transient `vopnsense-fallback-dnsmasq` / `-pppd` units still run from it, and the fail-open leases could no longer be exported at `FallbackDeactivate` |

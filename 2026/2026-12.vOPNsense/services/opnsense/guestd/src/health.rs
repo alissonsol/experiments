@@ -97,6 +97,7 @@ pub struct HealthCollector {
     clock: Arc<dyn Clock>,
     versions: tokio::sync::OnceCell<(String, String)>,
     squid_check: Option<Arc<crate::squid_check::SquidEffectiveCheck>>,
+    clamd_limits: Option<Arc<crate::clamd_limits::ClamdLimitOverlay>>,
 }
 
 impl std::fmt::Debug for HealthCollector {
@@ -151,7 +152,19 @@ impl HealthCollector {
             clock,
             versions: tokio::sync::OnceCell::new(),
             squid_check: None,
+            clamd_limits: None,
         }
+    }
+
+    /// Reports a clamd limit fault ([`crate::clamd_limits`]) as clamd not
+    /// running: a clamd on its default limits (no `AlertExceedsMax`) could
+    /// report a limit hit as clean (AV-001, AV-002; fail closed).
+    pub fn with_clamd_limits(
+        mut self,
+        overlay: Arc<crate::clamd_limits::ClamdLimitOverlay>,
+    ) -> HealthCollector {
+        self.clamd_limits = Some(overlay);
+        self
     }
 
     /// Reports a Squid configuration fault of the last effective
@@ -298,6 +311,14 @@ impl HealthCollector {
             Ok(o) => (false, 0, format!("pfctl failed: {}", o.detail())),
             Err(e) => (false, 0, format!("pfctl failed: {e}")),
         };
+        if let Some(fault) = self.clamd_limits.as_ref().and_then(|c| c.fault())
+            && let Some(clamd) = services
+                .iter_mut()
+                .find(|s| s.name == GuestServiceName::Clamd)
+        {
+            clamd.detail = format!("{}; {fault}", clamd.detail);
+            clamd.running = false;
+        }
         if let Some(fault) = self.squid_check.as_ref().and_then(|c| c.fault())
             && let Some(squid) = services
                 .iter_mut()
@@ -527,6 +548,41 @@ mod tests {
                 .starts_with("pid 42; squid configuration fault: "),
             "{}",
             squid.detail
+        );
+    }
+
+    /// A clamd limit fault reports clamd as not running (fail closed).
+    #[tokio::test]
+    async fn a_clamd_limit_fault_reports_clamd_down() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(&["/bin/pgrep"], CmdOutput::ok("42\n"));
+        let overlay = Arc::new(crate::clamd_limits::ClamdLimitOverlay::new(
+            runner.clone(),
+            "/usr/local/bin/clamconf",
+            "/bin/pgrep",
+            crate::clamd_limits::OverlayPaths::under(dir.path(), &dir.path().join("icapd.toml")),
+        ));
+        let h = HealthCollector::new(
+            Arc::new(GuestdConfig::default()),
+            runner.clone(),
+            Arc::new(FakeHost::default()),
+            Arc::new(FakeClock::at(9)),
+        )
+        .with_clamd_limits(overlay.clone());
+        assert!(h.collect().await.is_running(GuestServiceName::Clamd));
+        overlay.set_fault(Some("clamd limits not enforced: test".into()));
+        let r = h.collect().await;
+        assert!(!r.is_running(GuestServiceName::Clamd));
+        let clamd = r
+            .services
+            .iter()
+            .find(|s| s.name == GuestServiceName::Clamd)
+            .expect("clamd");
+        assert!(
+            clamd.detail.ends_with("clamd limits not enforced: test"),
+            "{}",
+            clamd.detail
         );
     }
 }

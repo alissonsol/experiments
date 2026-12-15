@@ -15,6 +15,7 @@ export default defineConfig({
   },
   test: {
     environment: 'happy-dom',
+    setupFiles: ['ui/shared/test/setup.ts'],
     include: ['ui/native/src-ui/test/**/*.test.ts', 'ui/shared/test/parity.test.ts'],
     coverage: {
       provider: 'v8',

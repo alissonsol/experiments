@@ -57,7 +57,7 @@ else
   vop_say "first installation: running the installer of the build (polkit: administrator authentication)"
 fi
 command -v "${VOP_PKEXEC:-pkexec}" >/dev/null 2>&1 \
-  || vop_die "$VOP_EX_UNAVAILABLE" "pkexec (polkitd) is not installed; it is required for authorized installation"
+  || vop_die "$VOP_EX_UNAVAILABLE" "pkexec is not installed (sudo apt-get install pkexec); it is required for authorized installation"
 set +e
 "${VOP_PKEXEC:-pkexec}" "$installer" --release "$rel" "${args[@]}"
 rc=$?

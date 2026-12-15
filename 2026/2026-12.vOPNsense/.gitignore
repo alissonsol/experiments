@@ -47,3 +47,5 @@ node_modules/
 !/bazel/tests/testdata/modes/bin/
 # The parent repository ignores [Bb]in/ directories; these are source.
 !/services/controller/src/bin/
+# LLVM coverage raw profiles (cargo llvm-cov; forked test children)
+*.profraw

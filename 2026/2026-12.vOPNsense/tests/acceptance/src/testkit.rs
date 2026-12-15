@@ -290,6 +290,7 @@ pub fn ca(fp: &str) -> CaStatus {
             generation: 1,
             state: CaGenerationState::Active,
             subject: "CN=vOPNsense inspection CA".into(),
+            serial_hex: "01".into(),
             fp_sha256: fp.into(),
             not_before: now,
             not_after: now,

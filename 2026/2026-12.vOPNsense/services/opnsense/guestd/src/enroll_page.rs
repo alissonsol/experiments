@@ -23,19 +23,30 @@
 //!   `.cer` and `.zip`;
 //! * every download is logged (`Enrollment` telemetry via the stream);
 //! * the optional `disable_at` switches the page off automatically
-//!   ([`EnrollPage::tick`]).
+//!   ([`EnrollPage::tick`]);
+//! * privilege separation (design 16.2.1): in production guestd checks
+//!   the networks and starts a separate `vop-guestd enroll-serve` process
+//!   ([`PageIsolation`], real adapter in `sys::enroll_isolation`) that
+//!   binds the listeners, chroots into the page directory and drops to an
+//!   unprivileged user before it accepts a single connection
+//!   ([`serve_confined`]). The child reports downloads as NDJSON lines;
+//!   guestd re-validates each one ([`accept_child_event`]) before it
+//!   writes the enrollment log. Without an isolation adapter (tests,
+//!   development) the same handler runs in-process.
 
 use crate::apply::atomic_write;
 use crate::error::GuestdError;
 use crate::stream::NdjsonLog;
 use crate::sys::{Clock, Cmd, CommandRunner};
+use async_trait::async_trait;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use vop_contracts::guest::{EnrollPageNetwork, EnrollPageUpdate};
@@ -45,6 +56,10 @@ use vop_domain::units::UtcTimestamp;
 pub const PREFIX: &str = "/enroll/";
 /// Largest file served.
 pub const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// Longest download-event line accepted from the isolated server.
+pub const MAX_EVENT_LINE: usize = 4096;
+/// Most listeners handed to one isolated server.
+pub const MAX_LISTENERS: usize = 64;
 
 /// A served file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,11 +337,208 @@ impl IfaceCheck {
     }
 }
 
+/// Receives the downloads served by a listener.
+pub trait DownloadSink: Send + Sync {
+    /// Records one completed `GET` of a manifest file.
+    fn record(&self, ev: &DownloadEvent);
+}
+
+/// [`DownloadSink`] appending to the enrollment NDJSON log.
+#[derive(Debug, Clone)]
+pub struct LogSink(pub NdjsonLog);
+
+impl DownloadSink for LogSink {
+    fn record(&self, ev: &DownloadEvent) {
+        if let Err(e) = self.0.append(ev) {
+            tracing::warn!(error = %e, "cannot log enrollment download");
+        }
+    }
+}
+
+/// [`DownloadSink`] writing one JSON line per download to a writer (the
+/// isolated server's stdout, read back by guestd).
+pub struct LineSink<W: Write + Send>(pub Mutex<W>);
+
+impl<W: Write + Send> DownloadSink for LineSink<W> {
+    fn record(&self, ev: &DownloadEvent) {
+        let Ok(mut line) = serde_json::to_vec(ev) else {
+            return;
+        };
+        line.push(b'\n');
+        if let Ok(mut w) = self.0.lock()
+            && let Err(e) = w.write_all(&line).and_then(|()| w.flush())
+        {
+            tracing::warn!(error = %e, "cannot report enrollment download");
+        }
+    }
+}
+
+/// One listener of the page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenSpec {
+    /// Gateway address and port.
+    pub addr: SocketAddr,
+    /// Network name.
+    pub network: String,
+}
+
+/// What the isolated server is told (one JSON line on its stdin).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildSpec {
+    /// Listeners to bind (before the privilege drop).
+    pub listeners: Vec<ListenSpec>,
+    /// Manifest served.
+    pub files: Vec<FileMeta>,
+}
+
+/// First line the isolated server writes: what it bound.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChildReady {
+    /// Bound listeners (actual addresses).
+    pub bound: Vec<ListenSpec>,
+    /// Bind failures.
+    pub errors: Vec<String>,
+}
+
+/// A running isolated server.
+pub struct IsolatedChild {
+    /// What it bound.
+    pub ready: ChildReady,
+    /// Download-event lines from the server (untrusted).
+    pub events: tokio::sync::mpsc::Receiver<String>,
+    /// Set to `true` to stop (kill) the server.
+    pub stop: watch::Sender<bool>,
+    /// Supervising task; ends once the server has exited.
+    pub task: JoinHandle<()>,
+}
+
+/// Starts the page server in a separate unprivileged, confined process.
+#[async_trait]
+pub trait PageIsolation: Send + Sync + std::fmt::Debug {
+    /// Binds `spec.listeners` and serves `spec.files` there; returns once
+    /// the server reported what it bound.
+    async fn spawn(&self, spec: &ChildSpec) -> Result<IsolatedChild, String>;
+}
+
+/// Binds every listener (blocking `bind`/`listen`); failures are reported
+/// per address.
+pub fn bind_all(specs: &[ListenSpec]) -> (Vec<(std::net::TcpListener, ListenSpec)>, Vec<String>) {
+    let mut ok = Vec::new();
+    let mut errors = Vec::new();
+    for l in specs.iter().take(MAX_LISTENERS) {
+        match std::net::TcpListener::bind(l.addr) {
+            Ok(sock) => {
+                let addr = sock.local_addr().unwrap_or(l.addr);
+                ok.push((
+                    sock,
+                    ListenSpec {
+                        addr,
+                        network: l.network.clone(),
+                    },
+                ));
+            }
+            Err(e) => errors.push(format!("{}: {e}", l.addr)),
+        }
+    }
+    if specs.len() > MAX_LISTENERS {
+        errors.push(format!(
+            "more than {MAX_LISTENERS} networks; the rest are not served"
+        ));
+    }
+    (ok, errors)
+}
+
+/// Re-validates a download event reported by the isolated server: the
+/// network, file and size must match what it was given and the client
+/// must be an IP address. The time is guestd's own.
+pub fn accept_child_event(
+    line: &str,
+    spec: &ChildSpec,
+    now: UtcTimestamp,
+) -> Option<DownloadEvent> {
+    if line.len() > MAX_EVENT_LINE {
+        return None;
+    }
+    let ev: DownloadEvent = serde_json::from_str(line.trim_end()).ok()?;
+    let client: IpAddr = ev.client.parse().ok()?;
+    let file = spec.files.iter().find(|f| f.name == ev.file)?;
+    if !spec.listeners.iter().any(|l| l.network == ev.network) || ev.size > file.size {
+        return None;
+    }
+    Some(DownloadEvent {
+        ts: now,
+        client: client.to_string(),
+        ..ev
+    })
+}
+
+fn to_tokio(l: std::net::TcpListener) -> std::io::Result<tokio::net::TcpListener> {
+    l.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(l)
+}
+
+/// Serves a fixed, enabled manifest on already bound `listeners` until
+/// `shutdown` turns true. This is the isolated server's body (`www` is
+/// `/` after its chroot); tests run it in-process.
+pub async fn serve_confined(
+    listeners: Vec<(std::net::TcpListener, ListenSpec)>,
+    files: Vec<FileMeta>,
+    www: &Path,
+    sink: Arc<dyn DownloadSink>,
+    clock: Arc<dyn Clock>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), GuestdError> {
+    let state = Arc::new(tokio::sync::RwLock::new(EnrollPageState {
+        enabled: true,
+        files,
+        ..EnrollPageState::default()
+    }));
+    let mut tasks = Vec::with_capacity(listeners.len());
+    for (l, spec) in listeners {
+        let listener = to_tokio(l).map_err(|e| GuestdError::io(Path::new("listener"), e))?;
+        let ctx = Arc::new(ListenerCtx {
+            www: www.to_path_buf(),
+            network: spec.network.clone(),
+            state: state.clone(),
+            sink: sink.clone(),
+            clock: clock.clone(),
+        });
+        tracing::info!(addr = %spec.addr, network = %spec.network, "enrollment page serving (confined)");
+        tasks.push(tokio::spawn(serve_listener(
+            listener,
+            ctx,
+            shutdown.clone(),
+        )));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    Ok(())
+}
+
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    ctx: Arc<ListenerCtx>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let app = axum::Router::new().fallback(handle).with_state(ctx);
+    let serve = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = stop.wait_for(|s| *s).await;
+    });
+    if let Err(e) = serve.await {
+        tracing::warn!(error = %e, "enrollment page listener failed");
+    }
+}
+
 struct ListenerCtx {
     www: PathBuf,
     network: String,
     state: Arc<tokio::sync::RwLock<EnrollPageState>>,
-    log: NdjsonLog,
+    sink: Arc<dyn DownloadSink>,
     clock: Arc<dyn Clock>,
 }
 
@@ -400,10 +612,8 @@ async fn handle(
                             file: name.clone(),
                             size: if method == Method::HEAD { 0 } else { size },
                         };
-                        if method == Method::GET
-                            && let Err(e) = ctx.log.append(&ev)
-                        {
-                            tracing::warn!(error = %e, "cannot log enrollment download");
+                        if method == Method::GET {
+                            ctx.sink.record(&ev);
                         }
                         let mut r = (StatusCode::OK, bytes).into_response();
                         let h = r.headers_mut();
@@ -427,10 +637,11 @@ async fn handle(
     resp
 }
 
-struct Listener {
-    addr: SocketAddr,
-    stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
+/// What currently serves the page.
+#[derive(Default)]
+struct Serving {
+    addrs: Vec<SocketAddr>,
+    stops: Vec<(watch::Sender<bool>, JoinHandle<()>)>,
 }
 
 /// Enrollment page service.
@@ -440,15 +651,17 @@ pub struct EnrollPage {
     log: NdjsonLog,
     clock: Arc<dyn Clock>,
     state: Arc<tokio::sync::RwLock<EnrollPageState>>,
-    listeners: tokio::sync::Mutex<Vec<Listener>>,
+    serving: tokio::sync::Mutex<Serving>,
     mgmt: SocketAddr,
     iface_check: Option<IfaceCheck>,
+    isolation: Option<Arc<dyn PageIsolation>>,
 }
 
 impl std::fmt::Debug for EnrollPage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EnrollPage")
             .field("www", &self.www)
+            .field("isolation", &self.isolation)
             .finish()
     }
 }
@@ -470,10 +683,18 @@ impl EnrollPage {
             log,
             clock,
             state: Arc::new(tokio::sync::RwLock::new(EnrollPageState::default())),
-            listeners: tokio::sync::Mutex::new(Vec::new()),
+            serving: tokio::sync::Mutex::new(Serving::default()),
             mgmt,
             iface_check: None,
+            isolation: None,
         }
+    }
+
+    /// Serves the page from a separate unprivileged, confined process
+    /// (production). Without it the listeners run in-process.
+    pub fn with_isolation(mut self, isolation: Option<Arc<dyn PageIsolation>>) -> EnrollPage {
+        self.isolation = isolation;
+        self
     }
 
     /// Requires every gateway to be assigned to its interface before it
@@ -537,66 +758,112 @@ impl EnrollPage {
     }
 
     async fn stop_listeners(&self) {
-        let mut ls = self.listeners.lock().await;
-        for l in ls.drain(..) {
-            let _ = l.stop.send(true);
-            let _ = l.task.await;
+        let mut sv = self.serving.lock().await;
+        for (stop, task) in sv.stops.drain(..) {
+            let _ = stop.send(true);
+            let _ = task.await;
         }
+        sv.addrs.clear();
     }
 
-    /// Binds one listener per address (network name per address).
+    /// Binds one listener per address (network name per address) and
+    /// serves them, in a confined child process when an isolation adapter
+    /// is set.
     pub async fn start_listeners(
         &self,
         addrs: &[(SocketAddr, String)],
     ) -> (Vec<String>, Vec<String>) {
         self.stop_listeners().await;
-        let mut ok = Vec::new();
-        let mut errors = Vec::new();
-        let mut ls = self.listeners.lock().await;
-        for (addr, network) in addrs {
-            let listener = match tokio::net::TcpListener::bind(addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    errors.push(format!("{addr}: {e}"));
-                    continue;
-                }
-            };
-            let bound = listener.local_addr().unwrap_or(*addr);
-            let ctx = Arc::new(ListenerCtx {
-                www: self.www.clone(),
+        let specs: Vec<ListenSpec> = addrs
+            .iter()
+            .map(|(addr, network)| ListenSpec {
+                addr: *addr,
                 network: network.clone(),
-                state: self.state.clone(),
-                log: self.log.clone(),
-                clock: self.clock.clone(),
-            });
-            let app = axum::Router::new().fallback(handle).with_state(ctx);
-            let (tx, mut rx) = watch::channel(false);
-            let task = tokio::spawn(async move {
-                let serve = axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(async move {
-                    let _ = rx.wait_for(|s| *s).await;
-                });
-                if let Err(e) = serve.await {
-                    tracing::warn!(error = %e, "enrollment page listener failed");
-                }
-            });
-            tracing::info!(addr = %bound, network = %network, "enrollment page listening");
-            ok.push(bound.to_string());
-            ls.push(Listener {
-                addr: bound,
-                stop: tx,
-                task,
-            });
+            })
+            .collect();
+        if specs.is_empty() {
+            return (Vec::new(), Vec::new());
         }
-        (ok, errors)
+        let mut sv = self.serving.lock().await;
+        let mut errors = Vec::new();
+        match &self.isolation {
+            Some(iso) => match self.spawn_isolated(iso.as_ref(), specs).await {
+                Ok((ready, stop, task)) => {
+                    sv.addrs = ready.bound.iter().map(|l| l.addr).collect();
+                    errors.extend(ready.errors);
+                    sv.stops.push((stop, task));
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "enrollment page server not started");
+                    errors.push(format!("isolated server: {e}"));
+                }
+            },
+            None => {
+                let (bound, errs) = bind_all(&specs);
+                errors.extend(errs);
+                let sink: Arc<dyn DownloadSink> = Arc::new(LogSink(self.log.clone()));
+                for (sock, l) in bound {
+                    let listener = match to_tokio(sock) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            errors.push(format!("{}: {e}", l.addr));
+                            continue;
+                        }
+                    };
+                    let ctx = Arc::new(ListenerCtx {
+                        www: self.www.clone(),
+                        network: l.network.clone(),
+                        state: self.state.clone(),
+                        sink: sink.clone(),
+                        clock: self.clock.clone(),
+                    });
+                    let (tx, rx) = watch::channel(false);
+                    let task = tokio::spawn(serve_listener(listener, ctx, rx));
+                    tracing::info!(addr = %l.addr, network = %l.network, "enrollment page listening");
+                    sv.addrs.push(l.addr);
+                    sv.stops.push((tx, task));
+                }
+            }
+        }
+        (sv.addrs.iter().map(ToString::to_string).collect(), errors)
+    }
+
+    /// Starts the isolated server and logs the downloads it reports.
+    async fn spawn_isolated(
+        &self,
+        iso: &dyn PageIsolation,
+        listeners: Vec<ListenSpec>,
+    ) -> Result<(ChildReady, watch::Sender<bool>, JoinHandle<()>), String> {
+        let spec = ChildSpec {
+            listeners,
+            files: self.state.read().await.files.clone(),
+        };
+        let IsolatedChild {
+            ready,
+            mut events,
+            stop,
+            task: child_task,
+        } = iso.spawn(&spec).await?;
+        for l in &ready.bound {
+            tracing::info!(addr = %l.addr, network = %l.network, "enrollment page listening (isolated)");
+        }
+        let log = self.log.clone();
+        let clock = self.clock.clone();
+        let task = tokio::spawn(async move {
+            while let Some(line) = events.recv().await {
+                match accept_child_event(&line, &spec, clock.now()) {
+                    Some(ev) => LogSink(log.clone()).record(&ev),
+                    None => tracing::warn!("ignoring malformed enrollment download report"),
+                }
+            }
+            let _ = child_task.await;
+        });
+        Ok((ready, stop, task))
     }
 
     /// Addresses currently bound.
     pub async fn listening(&self) -> Vec<SocketAddr> {
-        self.listeners.lock().await.iter().map(|l| l.addr).collect()
+        self.serving.lock().await.addrs.clone()
     }
 
     /// Listener addresses for the state; networks failing
@@ -967,6 +1234,200 @@ mod tests {
             ],
             disable_at,
         }
+    }
+
+    /// Writer forwarding complete lines to a channel (the child's stdout).
+    struct ChanWriter(tokio::sync::mpsc::Sender<String>, Vec<u8>);
+
+    impl Write for ChanWriter {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.1.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let text = String::from_utf8_lossy(&self.1).into_owned();
+            self.1.clear();
+            for l in text.lines() {
+                let _ = self.0.try_send(l.to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    /// Runs the confined server body in-process.
+    #[derive(Debug)]
+    struct InProcess {
+        www: PathBuf,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl PageIsolation for InProcess {
+        async fn spawn(&self, spec: &ChildSpec) -> Result<IsolatedChild, String> {
+            if self.fail {
+                return Err("cannot start".into());
+            }
+            let (listeners, errors) = bind_all(&spec.listeners);
+            let ready = ChildReady {
+                bound: listeners.iter().map(|(_, l)| l.clone()).collect(),
+                errors,
+            };
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            // A forged report is dropped by guestd.
+            let _ = tx
+                .send(
+                    r#"{"ts":1,"client":"x","network":"LAN","file":"INSTALL.md","size":1}"#.into(),
+                )
+                .await;
+            let sink = Arc::new(LineSink(Mutex::new(ChanWriter(tx, Vec::new()))));
+            let (stop, srx) = watch::channel(false);
+            let (files, www) = (spec.files.clone(), self.www.clone());
+            let task = tokio::spawn(async move {
+                let _ = serve_confined(
+                    listeners,
+                    files,
+                    &www,
+                    sink,
+                    Arc::new(FakeClock::at(5)),
+                    srx,
+                )
+                .await;
+            });
+            Ok(IsolatedChild {
+                ready,
+                events: rx,
+                stop,
+                task,
+            })
+        }
+    }
+
+    #[test]
+    fn child_events_are_revalidated() {
+        let spec = ChildSpec {
+            listeners: vec![ListenSpec {
+                addr: "192.0.2.1:8089".parse().expect("a"),
+                network: "LAN".into(),
+            }],
+            files: vec![FileMeta {
+                name: "a.crt".into(),
+                size: 10,
+                sha256: String::new(),
+            }],
+        };
+        let ev = |client: &str, network: &str, file: &str, size: u64| {
+            serde_json::to_string(&DownloadEvent {
+                ts: UtcTimestamp(1),
+                client: client.into(),
+                network: network.into(),
+                file: file.into(),
+                size,
+            })
+            .expect("json")
+        };
+        let ok = accept_child_event(
+            &ev("::ffff:10.0.0.1", "LAN", "a.crt", 10),
+            &spec,
+            UtcTimestamp(77),
+        )
+        .expect("valid");
+        assert_eq!(ok.ts, UtcTimestamp(77), "guestd's clock, not the child's");
+        for bad in [
+            ev("evil", "LAN", "a.crt", 1),
+            ev("10.0.0.1", "WAN", "a.crt", 1),
+            ev("10.0.0.1", "LAN", "../etc/passwd", 1),
+            ev("10.0.0.1", "LAN", "a.crt", 11),
+            "{".into(),
+            "x".repeat(MAX_EVENT_LINE + 1),
+        ] {
+            assert!(
+                accept_child_event(&bad, &spec, UtcTimestamp(0)).is_none(),
+                "{bad}"
+            );
+        }
+        // Too many networks are reported, the first MAX_LISTENERS bound.
+        let many: Vec<ListenSpec> = (0..=MAX_LISTENERS)
+            .map(|_| ListenSpec {
+                addr: "127.0.0.1:0".parse().expect("a"),
+                network: "LAN".into(),
+            })
+            .collect();
+        let (bound, errors) = bind_all(&many);
+        assert_eq!(bound.len(), MAX_LISTENERS);
+        assert!(errors[0].contains("more than"));
+        // The log sink tolerates an unwritable log.
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::write(dir.path().join("f"), "").expect("w");
+        LogSink(NdjsonLog::new(&dir.path().join("f/x.ndjson"))).record(&ok);
+    }
+
+    #[tokio::test]
+    async fn isolated_server_serves_and_guestd_logs() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let www = dir.path().join("www/enroll");
+        let log_path = dir.path().join("log/enroll.ndjson");
+        let page = EnrollPage::new(
+            &www,
+            &dir.path().join("state/enroll.json"),
+            NdjsonLog::new(&log_path),
+            Arc::new(FakeClock::at(9_000)),
+            MGMT.parse().expect("a"),
+        )
+        .with_isolation(Some(Arc::new(InProcess {
+            www: www.clone(),
+            fail: false,
+        })));
+        assert!(format!("{page:?}").contains("InProcess"));
+        page.update(&update(false, None)).await.expect("content");
+        let (bound, errors) = page
+            .start_listeners(&[
+                ("127.0.0.1:0".parse().expect("a"), "LAN".into()),
+                ("192.0.2.1:8089".parse().expect("a"), "X".into()),
+            ])
+            .await;
+        assert_eq!((bound.len(), errors.len()), (1, 1), "{errors:?}");
+        let addr: SocketAddr = bound[0].parse().expect("addr");
+        assert_eq!(page.listening().await, vec![addr]);
+        let r = http(
+            addr,
+            "GET /enroll/INSTALL.md HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r.starts_with("HTTP/1.1 200") && r.contains("# Install"),
+            "{r}"
+        );
+        let mut logged = String::new();
+        for _ in 0..100 {
+            logged = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if !logged.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ev: DownloadEvent =
+            serde_json::from_str(logged.lines().next().expect("line")).expect("j");
+        assert_eq!(
+            (ev.ts, ev.file.as_str()),
+            (UtcTimestamp(9_000), "INSTALL.md")
+        );
+        assert_eq!(logged.lines().count(), 1, "the forged report is dropped");
+        page.stop_listeners().await;
+        assert!(page.listening().await.is_empty());
+        assert_eq!(page.start_listeners(&[]).await, (vec![], vec![]));
+
+        let failing = EnrollPage::new(
+            &www,
+            &dir.path().join("state/enroll.json"),
+            NdjsonLog::new(&log_path),
+            Arc::new(FakeClock::at(0)),
+            MGMT.parse().expect("a"),
+        )
+        .with_isolation(Some(Arc::new(InProcess { www, fail: true })));
+        let (bound, errors) = failing
+            .start_listeners(&[("127.0.0.1:0".parse().expect("a"), "LAN".into())])
+            .await;
+        assert!(bound.is_empty() && errors[0].contains("isolated server"));
     }
 
     #[tokio::test]

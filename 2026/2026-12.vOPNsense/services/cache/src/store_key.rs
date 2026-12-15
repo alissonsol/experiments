@@ -1,4 +1,4 @@
-//! Requirements: CACHE-003, PXY-002, AV-006
+//! Requirements: CACHE-003, PXY-002, AV-006, LOG-002
 //!
 //! Cache identity and display helpers.
 //!
@@ -10,7 +10,10 @@
 //!   because Squid answers `HEAD` from the `GET` entry, so verdict
 //!   enrichment and the purge-on-stale-verdict join match.
 //! * [`sanitize_url`] produces the display-only URL (no user info, query or
-//!   fragment). It is never used as an identity (CACHE-003).
+//!   fragment; token-like path segments such as signed-URL tokens replaced
+//!   by [`REDACTED`], matrix parameters dropped: the LOG-002 rule of
+//!   `vop_telemetry::redact::sanitize_url`, design 19). It is never used as
+//!   an identity (CACHE-003).
 //! * [`display_name`] derives the filename shown in the inventory.
 
 use percent_encoding::percent_decode_str;
@@ -31,8 +34,76 @@ pub fn is_md5_key(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Replacement text for removed token-like content (the same text as
+/// `vop_telemetry::redact::REDACTED`).
+pub const REDACTED: &str = "{redacted}";
+/// Minimum length of a base64url token (design 19).
+const MIN_B64_TOKEN: usize = 24;
+/// Minimum length of a hex token (design 19).
+const MIN_HEX_TOKEN: usize = 32;
+
+fn is_b64url(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_jwt_shape(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() != 3 || !is_b64url(parts[0]) || !is_b64url(parts[1]) {
+        return false;
+    }
+    if !parts[2].is_empty() && !is_b64url(parts[2]) {
+        return false;
+    }
+    (parts[0].starts_with("eyJ") && parts[0].len() >= 10 && parts[1].len() >= 4)
+        || (parts[0].len() >= 16 && parts[1].len() >= 16)
+}
+
+/// True if `s` (percent-decoded) looks like a token: ≥ 24 base64url
+/// characters (optional `=` padding), hex ≥ 32 or JWT shape (design 19,
+/// identical to `vop_telemetry::redact::is_token_like`).
+pub fn is_token_like(s: &str) -> bool {
+    let core = s.trim_end_matches('=');
+    if is_b64url(core) && core.len() >= MIN_B64_TOKEN {
+        return true;
+    }
+    if core.len() >= MIN_HEX_TOKEN && core.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    is_jwt_shape(s)
+}
+
+/// Redacts one encoded path segment: matrix parameters are dropped, a
+/// token-like segment (or the value of a `key=value` segment) is replaced.
+fn redact_segment(seg: &str) -> String {
+    let head = seg.split(';').next().unwrap_or("");
+    let decoded = percent_decode_str(head).decode_utf8_lossy();
+    if is_token_like(&decoded) {
+        return REDACTED.to_owned();
+    }
+    if let Some((_, v)) = decoded.split_once('=')
+        && !v.is_empty()
+        && is_token_like(v)
+    {
+        let key = head.split('=').next().unwrap_or("");
+        return format!("{key}={REDACTED}");
+    }
+    head.to_owned()
+}
+
+/// Redacts every `/`-separated segment of a path.
+pub fn redact_path(path: &str) -> String {
+    path.split('/')
+        .map(redact_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Display-only URL: scheme, host, port and path. User info, query and
-/// fragment are removed. Unparseable input is cut at the first `?` or `#`.
+/// fragment are removed and token-like path segments are replaced by
+/// [`REDACTED`] (LOG-002). Unparseable input is cut at the first `?` or
+/// `#`.
 pub fn sanitize_url(raw: &str) -> String {
     match Url::parse(raw.trim()) {
         Ok(mut u) if u.has_host() => {
@@ -41,26 +112,30 @@ pub fn sanitize_url(raw: &str) -> String {
             let _ = u.set_password(None);
             u.set_query(None);
             u.set_fragment(None);
-            u.to_string()
+            format!(
+                "{}{}",
+                &u[..url::Position::BeforePath],
+                redact_path(u.path())
+            )
         }
         _ => {
             let t = raw.trim();
             let end = t.find(['?', '#']).unwrap_or(t.len());
             let cut = &t[..end];
+            let Some(s) = cut.find("://") else {
+                return redact_path(cut);
+            };
+            let path_start = cut[s + 3..]
+                .find('/')
+                .map(|p| p + s + 3)
+                .unwrap_or(cut.len());
+            let (authority, path) = cut.split_at(path_start);
             // Drop user info of authority-form-like strings.
-            match (cut.find("://"), cut.find('@')) {
-                (Some(s), Some(at)) if at > s => {
-                    let path_start = cut[s + 3..]
-                        .find('/')
-                        .map(|p| p + s + 3)
-                        .unwrap_or(cut.len());
-                    if at < path_start {
-                        return format!("{}{}", &cut[..s + 3], &cut[at + 1..]);
-                    }
-                    cut.to_owned()
-                }
-                _ => cut.to_owned(),
-            }
+            let authority = match authority.rfind('@') {
+                Some(at) if at > s => format!("{}{}", &authority[..s + 3], &authority[at + 1..]),
+                _ => authority.to_owned(),
+            };
+            format!("{authority}{}", redact_path(path))
         }
     }
 }
@@ -181,6 +256,53 @@ mod tests {
         assert_eq!(sanitize_url("not a url?secret=1"), "not a url");
         assert_eq!(sanitize_url("weird://u@h/p?q"), "weird://h/p");
         assert_eq!(sanitize_url("x://h/p@q?z"), "x://h/p@q");
+    }
+
+    #[test]
+    fn token_like_path_segments_are_redacted() {
+        let tok = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        assert_eq!(
+            sanitize_url(&format!("https://cdn.ex.com/dl/{tok}/file.iso?sig=1")),
+            "https://cdn.ex.com/dl/{redacted}/file.iso"
+        );
+        let hex = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            sanitize_url(&format!("http://ex.com/a/{hex}")),
+            "http://ex.com/a/{redacted}"
+        );
+        assert_eq!(
+            sanitize_url("http://ex.com/x/eyJhbGciOi.eyJzdWIi.sig/y"),
+            "http://ex.com/x/{redacted}/y"
+        );
+        assert_eq!(
+            sanitize_url(&format!("http://ex.com/s/token={tok}/f;jsessionid=abc")),
+            "http://ex.com/s/token={redacted}/f"
+        );
+        // ordinary names stay
+        assert_eq!(
+            sanitize_url("https://ex.com/ubuntu-26.04-desktop-amd64.iso"),
+            "https://ex.com/ubuntu-26.04-desktop-amd64.iso"
+        );
+        assert_eq!(sanitize_url("http://ex.com/k=v"), "http://ex.com/k=v");
+        // unparseable input is redacted textually as well
+        assert_eq!(
+            sanitize_url(&format!("weird://u@h/{tok}/x?q")),
+            "weird://h/{redacted}/x"
+        );
+        assert_eq!(
+            sanitize_url(&format!("/origin/{tok}?a")),
+            "/origin/{redacted}"
+        );
+        // the display name never shows a token either
+        assert_eq!(
+            display_name(&format!("https://ex.com/dl/{tok}"), None),
+            REDACTED
+        );
+        assert!(is_token_like("aGVsbG8gd29ybGQgaGVsbG8gd29ybGQ="));
+        assert!(!is_token_like("short"));
+        assert!(!is_jwt_shape("a.b"));
+        assert!(!is_jwt_shape("abc.def.g h"));
+        assert!(is_jwt_shape("abcdefghijklmnop.abcdefghijklmnop."));
     }
 
     #[test]

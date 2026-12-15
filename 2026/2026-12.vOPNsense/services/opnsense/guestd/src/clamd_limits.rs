@@ -1,0 +1,1103 @@
+//! Requirements: AV-001, AV-002, AV-004, SEC-005, REQ-005
+//!
+//! Enforcement of the approved clamd limits on OPNsense 26.7 (design 17.1,
+//! 17.2). The os-clamav 1.8.1 model and its `clamd.conf` template have no
+//! `StreamMaxLength`, `MaxEmbeddedPE`, `MaxScanTime` or `AlertExceedsMax`,
+//! so configd alone leaves clamd at its defaults for them (live OPNsense
+//! 26.7 finding; without `AlertExceedsMax` a limit hit is a silent clean).
+//! clamd.conf has no include directive, and every configd template reload
+//! (GUI save, firmware or plugin update) rewrites `/usr/local/etc/clamd.conf`,
+//! so editing that file would be undone without notice.
+//!
+//! guestd therefore owns a **composed configuration** next to it:
+//!
+//! 1. the approved limits come from the `[clamav]` table of the
+//!    controller-rendered `icapd.toml` (the same values vop-icapd uses;
+//!    `AlertExceedsMax` is always `yes`);
+//! 2. [`compose`] takes os-clamav's rendered `clamd.conf`, drops its lines
+//!    for the eight limit directives and appends them with the approved
+//!    values;
+//! 3. the result is written to a staging directory and checked with
+//!    `clamconf -c <staging dir>` (fixed argv): clamconf must parse it and
+//!    show every limit with the approved value ([`check_clamconf`]); only
+//!    then is it renamed to `/usr/local/vopnsense/etc/clamav/clamd.conf`;
+//! 4. `/usr/local/etc/rc.conf.d/clamav_clamd` sets
+//!    `clamav_clamd_flags="-c <composed file>"`. rc.subr reads
+//!    `/usr/local/etc/rc.conf.d/<name>` after `/etc/rc.conf.d/<name>`
+//!    (where os-clamav writes its enable switch), and no package owns that
+//!    file, so every start of clamd through its rc script (configd,
+//!    boot, firmware updates) uses the composed file. A clamd started
+//!    after a template reload but before guestd recomposed runs with the
+//!    previous composed file, never with clamd's defaults.
+//!
+//! The overlay is applied before every `configctl clamav start|restart`
+//! ([`crate::configctl::Configctl::with_clamd_limits`]); after the start
+//! the running clamd's argument list (`pgrep -l -f -F <pidfile> clamd`)
+//! must name the composed file as its **last** configuration-file
+//! argument (clamd uses the last `-c`/`--config-file`). A guestd
+//! background task ([`crate::configctl::Configctl::reconcile_clamd_limits`])
+//! recomposes after template reloads and restarts a clamd that runs
+//! without it. [`ClamdLimitOverlay::ensure`] is serialized (the reconcile
+//! task and a controller-triggered clamd start share one staging file).
+//!
+//! Faults are kept for `/v1/health`, which then reports clamd as not
+//! running, so AV inspection fails closed (FAIL-002). There are two
+//! independent sources:
+//!
+//! * the **composition fault** (limits unreadable, clamconf refusal,
+//!   foreign rc.conf.d file), owned by [`ClamdLimitOverlay::ensure`];
+//! * the **runtime fault** (a clamd that runs without the current overlay,
+//!   or one whose arguments cannot be read), set from an observation of the
+//!   running clamd ([`ClamdLimitOverlay::observe`]). Only an observed clamd
+//!   with the overlay, or no clamd at all, clears it; a successful
+//!   composition never does, so a failed restart of a clamd on its
+//!   default limits keeps clamd reported down.
+
+use crate::sys::{Cmd, CommandRunner};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// os-clamav's rendered clamd configuration.
+pub const BASE_CONF: &str = "/usr/local/etc/clamd.conf";
+/// Directory of the composed configuration (clamconf reads `clamd.conf`
+/// from a directory).
+pub const OVERLAY_DIR: &str = "/usr/local/vopnsense/etc/clamav";
+/// Staging directory checked by clamconf before the rename.
+pub const STAGING_DIR: &str = "/usr/local/vopnsense/etc/clamav.check";
+/// rc.conf.d file read by the `clamav_clamd` rc script after
+/// `/etc/rc.conf.d/clamav_clamd`.
+pub const RC_CONF: &str = "/usr/local/etc/rc.conf.d/clamav_clamd";
+/// clamd pid file (FreeBSD `security/clamav`, os-clamav template).
+pub const CLAMD_PIDFILE: &str = "/var/run/clamav/clamd.pid";
+/// First line of every file guestd writes here.
+pub const MARKER: &str = "# Written by vop-guestd (vOPNsense AV-002 clamd limits); do not edit.";
+/// Timeout of `clamconf` and `pgrep`.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Observations of a just-started clamd before its arguments count as
+/// unverifiable (the rc script may return before the pid file exists).
+pub const SETTLE_ATTEMPTS: u32 = 10;
+/// Pause between those observations.
+pub const SETTLE_DELAY: Duration = Duration::from_secs(1);
+/// Longest fault detail kept.
+const MAX_DETAIL: usize = 1024;
+
+/// The approved clamd limits (`icapd.toml` `[clamav]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClamdLimits {
+    /// `StreamMaxLength` in bytes.
+    pub stream_max_length: u64,
+    /// `MaxScanSize` in bytes.
+    pub max_scan_size: u64,
+    /// `MaxFileSize` in bytes.
+    pub max_file_size: u64,
+    /// `MaxRecursion`.
+    pub max_recursion: u64,
+    /// `MaxFiles`.
+    pub max_files: u64,
+    /// `MaxEmbeddedPE` in bytes.
+    pub max_embedded_pe: u64,
+    /// `MaxScanTime` in milliseconds.
+    pub max_scan_time_ms: u64,
+}
+
+/// `icapd.toml` `[clamav]` keys, in [`ClamdLimits`] field order.
+const KEYS: [&str; 7] = [
+    "stream_max_length",
+    "max_scan_size",
+    "max_file_size",
+    "max_recursion",
+    "max_files",
+    "max_embedded_pe",
+    "max_scan_time_ms",
+];
+
+impl ClamdLimits {
+    /// The clamd directives and values guestd enforces (including
+    /// `AlertExceedsMax yes`).
+    pub fn directives(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("StreamMaxLength", self.stream_max_length.to_string()),
+            ("MaxScanSize", self.max_scan_size.to_string()),
+            ("MaxFileSize", self.max_file_size.to_string()),
+            ("MaxRecursion", self.max_recursion.to_string()),
+            ("MaxFiles", self.max_files.to_string()),
+            ("MaxEmbeddedPE", self.max_embedded_pe.to_string()),
+            ("MaxScanTime", self.max_scan_time_ms.to_string()),
+            ("AlertExceedsMax", "yes".to_owned()),
+        ]
+    }
+}
+
+/// Reads the `[clamav]` table of `icapd.toml`. `Ok(None)` when the file
+/// has no such table (nothing approved yet); an incomplete or malformed
+/// table is an error. Only that table is read: the rest of the file is
+/// vop-icapd's.
+pub fn limits_from_icapd_toml(text: &str) -> Result<Option<ClamdLimits>, String> {
+    let mut in_table = false;
+    let mut seen = false;
+    let mut values: [Option<u64>; 7] = [None; 7];
+    for (no, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_table = line == "[clamav]";
+            seen |= in_table;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("icapd.toml line {}: expected key = value", no + 1))?;
+        let key = key.trim();
+        let idx = KEYS
+            .iter()
+            .position(|k| *k == key)
+            .ok_or_else(|| format!("icapd.toml [clamav]: unknown key {key}"))?;
+        let v: u64 = value
+            .trim()
+            .parse()
+            .map_err(|_| format!("icapd.toml [clamav] {key}: not a non-negative integer"))?;
+        values[idx] = Some(v);
+    }
+    if !seen {
+        return Ok(None);
+    }
+    let get =
+        |i: usize| values[i].ok_or_else(|| format!("icapd.toml [clamav]: {} missing", KEYS[i]));
+    let limits = ClamdLimits {
+        stream_max_length: get(0)?,
+        max_scan_size: get(1)?,
+        max_file_size: get(2)?,
+        max_recursion: get(3)?,
+        max_files: get(4)?,
+        max_embedded_pe: get(5)?,
+        max_scan_time_ms: get(6)?,
+    };
+    for (name, v) in [
+        ("stream_max_length", limits.stream_max_length),
+        ("max_scan_size", limits.max_scan_size),
+        ("max_file_size", limits.max_file_size),
+        ("max_recursion", limits.max_recursion),
+        ("max_files", limits.max_files),
+    ] {
+        if v == 0 {
+            // 0 disables the limit in clamd: never an approved value.
+            return Err(format!(
+                "icapd.toml [clamav] {name}: 0 would disable the limit"
+            ));
+        }
+    }
+    // clamd keeps SIZE options in 32 bits.
+    if limits.stream_max_length >= 1 << 32
+        || limits.max_scan_size >= 1 << 32
+        || limits.max_file_size >= 1 << 32
+        || limits.max_embedded_pe >= 1 << 32
+    {
+        return Err("icapd.toml [clamav]: a size limit is 4 GiB or more".into());
+    }
+    Ok(Some(limits))
+}
+
+/// The composed `clamd.conf`: os-clamav's file without its lines for the
+/// enforced directives, followed by them with the approved values.
+pub fn compose(base: &str, limits: &ClamdLimits) -> String {
+    let directives = limits.directives();
+    let first_word = |line: &str| line.split_whitespace().next().map(str::to_owned);
+    let tcp = base
+        .lines()
+        .any(|l| first_word(l.trim_start()).is_some_and(|w| w.eq_ignore_ascii_case("TCPSocket")));
+    let overridden = |line: &str| {
+        first_word(line).is_some_and(|word| {
+            word.eq_ignore_ascii_case("TCPAddr")
+                || directives
+                    .iter()
+                    .any(|(name, _)| word.eq_ignore_ascii_case(name))
+        })
+    };
+    let mut out = format!(
+        "{MARKER}\n# os-clamav's {BASE_CONF} plus the approved limits (design 17.1-17.2).\n"
+    );
+    for line in base.lines() {
+        if !overridden(line.trim_start()) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("\n# vOPNsense AV-002 limits (icapd.toml [clamav], approved by the operator).\n");
+    for (name, value) in directives {
+        out.push_str(&format!("{name} {value}\n"));
+    }
+    if tcp {
+        // os-c-icap 26.7 hard-codes clamd_mod at 127.0.0.1:3310, so the
+        // clamav model enables clamd's TCP listener; whatever the base
+        // says, it listens on loopback only (deviation from design 17.1's
+        // Unix socket, docs/qualification.md "Final live qualification").
+        out.push_str(&format!(
+            "\n# clamd TCP listener: loopback only.\n{TCP_ADDR_LINE}\n"
+        ));
+    }
+    out
+}
+
+/// The `TCPAddr` line [`compose`] appends whenever the base enables clamd's
+/// TCP listener.
+pub const TCP_ADDR_LINE: &str = "TCPAddr 127.0.0.1";
+
+/// Problems of a `clamconf -c <dir>` run against the limits; empty means
+/// the composed file parses and carries every approved value. Only the
+/// `clamd.conf` section of the output is read (clamconf prints options
+/// as `Name = "value"`).
+pub fn check_clamconf(output: &str, success: bool, limits: &ClamdLimits) -> Vec<String> {
+    let mut issues = Vec::new();
+    // The exit status alone is not decisive (the staging directory holds
+    // no freshclam.conf); a clamd.conf clamconf cannot parse shows no
+    // values, which the checks below report. It is named as context.
+    let failed = (!success).then(|| {
+        let last = output
+            .lines()
+            .rfind(|l| l.contains("ERROR"))
+            .unwrap_or("no ERROR line")
+            .trim()
+            .to_owned();
+        format!("clamconf failed: {last}")
+    });
+    for l in output.lines() {
+        let lower = l.to_ascii_lowercase();
+        if lower.contains("parse error") || lower.contains("unknown option") {
+            issues.push(format!("clamconf: {}", l.trim()));
+        }
+    }
+    let lines: Vec<&str> = output.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.contains("Config file: clamd.conf"))
+        .map_or(0, |i| i + 1);
+    let end = lines[start..]
+        .iter()
+        .position(|l| l.contains("Config file:"))
+        .map_or(lines.len(), |i| start + i);
+    let section = &lines[start..end];
+    for (name, expected) in limits.directives() {
+        let shown = section.iter().find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == name).then(|| v.trim().trim_matches('"').to_owned())
+        });
+        match shown {
+            None => issues.push(format!("clamconf does not show {name}")),
+            Some(v) if value_matches(&v, &expected) => {}
+            Some(v) => issues.push(format!("{name} is {v}, approved {expected}")),
+        }
+    }
+    if let Some(f) = failed
+        && !issues.is_empty()
+    {
+        issues.insert(0, f);
+    }
+    issues
+}
+
+fn value_matches(shown: &str, expected: &str) -> bool {
+    if expected == "yes" {
+        return matches!(shown.to_ascii_lowercase().as_str(), "yes" | "true" | "1");
+    }
+    match (shown.parse::<u64>(), expected.parse::<u64>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => shown == expected,
+    }
+}
+
+/// The `clamav_clamd` rc.conf.d file that points clamd at `overlay`.
+pub fn rc_conf_text(overlay: &Path) -> String {
+    format!(
+        "{MARKER}\n# clamd reads os-clamav's clamd.conf plus the approved limits.\nclamav_clamd_flags=\"-c {}\"\n",
+        overlay.display()
+    )
+}
+
+/// The configuration file a clamd argument list selects: the last
+/// `-c X`, `-cX`, `--config-file X` or `--config-file=X` (clamd's option
+/// parser keeps the last one). `None` when there is none (clamd then reads
+/// its compiled-in default).
+pub fn config_file_arg(pgrep_line: &str) -> Option<&str> {
+    let mut words = pgrep_line.split_whitespace();
+    let mut last = None;
+    while let Some(w) = words.next() {
+        if w == "-c" || w == "--config-file" {
+            last = words.next().or(last);
+        } else if let Some(v) = w.strip_prefix("--config-file=") {
+            last = Some(v);
+        } else if let Some(v) = w.strip_prefix("-c")
+            && !v.is_empty()
+            && !w.starts_with("--")
+        {
+            last = Some(v);
+        }
+    }
+    last
+}
+
+/// True if every `pgrep -l -f` line of the running clamd selects
+/// `overlay` as its (last) configuration file, and there is at least one.
+pub fn runs_with_overlay(pgrep_output: &str, overlay: &Path) -> bool {
+    let want = overlay.display().to_string();
+    let mut lines = pgrep_output.lines().filter(|l| !l.trim().is_empty());
+    let mut seen = false;
+    let all = lines.all(|l| {
+        seen = true;
+        config_file_arg(l) == Some(want.as_str())
+    });
+    seen && all
+}
+
+/// What is known about the running clamd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningClamd {
+    /// No clamd process runs.
+    NotRunning,
+    /// clamd runs with the composed configuration (its `pgrep` line).
+    WithOverlay(String),
+    /// clamd runs without it (its `pgrep` line).
+    WithoutOverlay(String),
+    /// A clamd process runs, but its pid file names none (or `pgrep`
+    /// failed): its arguments cannot be checked.
+    Unverified,
+}
+
+fn path_is_safe(p: &Path) -> bool {
+    let s = p.display().to_string();
+    s.starts_with('/')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+}
+
+/// Result of [`ClamdLimitOverlay::ensure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayState {
+    /// No `[clamav]` limits delivered yet: nothing is enforced here.
+    NotConfigured,
+    /// os-clamav is not installed (no rendered `clamd.conf`).
+    NoBase,
+    /// The composed file and the rc.conf.d file are current.
+    Current,
+    /// They were (re)written and verified now.
+    Updated,
+}
+
+/// Paths of the overlay (absolute; below `[paths] files_root`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayPaths {
+    /// os-clamav's `clamd.conf`.
+    pub base: PathBuf,
+    /// Composed configuration directory.
+    pub overlay_dir: PathBuf,
+    /// Staging directory.
+    pub staging_dir: PathBuf,
+    /// `clamav_clamd` rc.conf.d file.
+    pub rc_conf: PathBuf,
+    /// `icapd.toml`.
+    pub limits_source: PathBuf,
+}
+
+impl OverlayPaths {
+    /// The production paths below `files_root` (`/` in production).
+    pub fn under(files_root: &Path, limits_source: &Path) -> OverlayPaths {
+        let at = |p: &str| files_root.join(p.trim_start_matches('/'));
+        OverlayPaths {
+            base: at(BASE_CONF),
+            overlay_dir: at(OVERLAY_DIR),
+            staging_dir: at(STAGING_DIR),
+            rc_conf: at(RC_CONF),
+            limits_source: limits_source.to_path_buf(),
+        }
+    }
+
+    /// The composed `clamd.conf`.
+    pub fn overlay_conf(&self) -> PathBuf {
+        self.overlay_dir.join("clamd.conf")
+    }
+}
+
+/// Applies and verifies the clamd limit overlay; keeps the last faults.
+pub struct ClamdLimitOverlay {
+    runner: Arc<dyn CommandRunner>,
+    clamconf: String,
+    pgrep: String,
+    paths: OverlayPaths,
+    /// Owned by [`ClamdLimitOverlay::ensure`].
+    composition_fault: Mutex<Option<String>>,
+    /// Set from observations of the running clamd.
+    runtime_fault: Mutex<Option<String>>,
+    /// Serializes [`ClamdLimitOverlay::ensure`] (one staging file).
+    apply: tokio::sync::Mutex<()>,
+    settle_delay: Duration,
+}
+
+impl std::fmt::Debug for ClamdLimitOverlay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClamdLimitOverlay")
+            .field("paths", &self.paths)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClamdLimitOverlay {
+    /// `clamconf` and `pgrep` binaries and the paths.
+    pub fn new(
+        runner: Arc<dyn CommandRunner>,
+        clamconf: &str,
+        pgrep: &str,
+        paths: OverlayPaths,
+    ) -> ClamdLimitOverlay {
+        ClamdLimitOverlay {
+            runner,
+            clamconf: clamconf.to_owned(),
+            pgrep: pgrep.to_owned(),
+            paths,
+            composition_fault: Mutex::new(None),
+            runtime_fault: Mutex::new(None),
+            apply: tokio::sync::Mutex::new(()),
+            settle_delay: SETTLE_DELAY,
+        }
+    }
+
+    /// Pause between the observations of a just-started clamd
+    /// ([`SETTLE_DELAY`] by default).
+    pub fn with_settle_delay(mut self, delay: Duration) -> ClamdLimitOverlay {
+        self.settle_delay = delay;
+        self
+    }
+
+    /// The paths.
+    pub fn paths(&self) -> &OverlayPaths {
+        &self.paths
+    }
+
+    /// The recorded faults, joined (`None` = enforced, or nothing to
+    /// enforce).
+    pub fn fault(&self) -> Option<String> {
+        let get = |m: &Mutex<Option<String>>| {
+            m.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        match (get(&self.composition_fault), get(&self.runtime_fault)) {
+            (None, None) => None,
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        }
+    }
+
+    /// Records (or clears) the composition fault.
+    pub fn set_fault(&self, fault: Option<String>) {
+        Self::store(&self.composition_fault, fault);
+    }
+
+    /// Records (or clears) the runtime fault (see [`Self::observe`]).
+    pub fn set_runtime_fault(&self, fault: Option<String>) {
+        Self::store(&self.runtime_fault, fault);
+    }
+
+    /// Updates the runtime fault from an observation of the running
+    /// clamd: only a clamd with the overlay, or none, clears it.
+    pub fn observe(&self, running: &RunningClamd) {
+        let overlay = self.paths.overlay_conf();
+        match running {
+            RunningClamd::NotRunning | RunningClamd::WithOverlay(_) => {
+                self.set_runtime_fault(None);
+            }
+            RunningClamd::WithoutOverlay(line) => self.set_runtime_fault(Some(format!(
+                "clamd limits not enforced: clamd runs without {} ({})",
+                overlay.display(),
+                line.trim()
+            ))),
+            RunningClamd::Unverified => self.set_runtime_fault(Some(format!(
+                "clamd limits not verified: a clamd runs but {CLAMD_PIDFILE} names no clamd process"
+            ))),
+        }
+    }
+
+    fn store(slot: &Mutex<Option<String>>, fault: Option<String>) {
+        let fault = fault.map(|mut d| {
+            if d.len() > MAX_DETAIL {
+                let mut cut = MAX_DETAIL;
+                while !d.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                d.truncate(cut);
+                d.push('…');
+            }
+            tracing::error!(detail = %d, "clamd limits not enforced");
+            d
+        });
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fault;
+    }
+
+    fn fail(&self, detail: String) -> Result<OverlayState, String> {
+        let detail = format!("clamd limits not enforced: {detail}");
+        self.set_fault(Some(detail.clone()));
+        Err(detail)
+    }
+
+    /// Composes, verifies and installs the overlay when it is missing or
+    /// out of date. Errors are also kept as the composition fault; the
+    /// runtime fault is left alone. Concurrent calls run one at a time.
+    pub async fn ensure(&self) -> Result<OverlayState, String> {
+        let _apply = self.apply.lock().await;
+        let p = &self.paths;
+        let limits = match std::fs::read_to_string(&p.limits_source) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.set_fault(None);
+                return Ok(OverlayState::NotConfigured);
+            }
+            Err(e) => return self.fail(format!("{}: {e}", p.limits_source.display())),
+            Ok(text) => match limits_from_icapd_toml(&text) {
+                Ok(Some(l)) => l,
+                Ok(None) => {
+                    self.set_fault(None);
+                    return Ok(OverlayState::NotConfigured);
+                }
+                Err(e) => return self.fail(e),
+            },
+        };
+        let base = match std::fs::read_to_string(&p.base) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.set_fault(None);
+                return Ok(OverlayState::NoBase);
+            }
+            Err(e) => return self.fail(format!("{}: {e}", p.base.display())),
+            Ok(b) => b,
+        };
+        let overlay = p.overlay_conf();
+        if !path_is_safe(&overlay) || !path_is_safe(&p.staging_dir) {
+            return self.fail(format!("unsafe overlay path {}", overlay.display()));
+        }
+        let composed = compose(&base, &limits);
+        let rc = rc_conf_text(&overlay);
+        let current_rc = std::fs::read_to_string(&p.rc_conf).ok();
+        if let Some(text) = current_rc.as_deref()
+            && !text.starts_with(MARKER)
+        {
+            return self.fail(format!(
+                "{} exists and was not written by vop-guestd",
+                p.rc_conf.display()
+            ));
+        }
+        let current = std::fs::read_to_string(&overlay).ok();
+        if current.as_deref() == Some(composed.as_str()) && current_rc.as_deref() == Some(&rc) {
+            self.set_fault(None);
+            return Ok(OverlayState::Current);
+        }
+        if let Err(detail) = self.verify_staged(&composed, &limits).await {
+            return self.fail(detail);
+        }
+        let write = |path: &Path, text: &str| -> Result<(), String> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            crate::apply::atomic_write_exact(path, text.as_bytes(), 0o644)
+                .map_err(|e| e.to_string())
+        };
+        if let Err(e) = write(&overlay, &composed).and_then(|()| write(&p.rc_conf, &rc)) {
+            return self.fail(e);
+        }
+        tracing::info!(overlay = %overlay.display(), "clamd limit overlay installed");
+        self.set_fault(None);
+        Ok(OverlayState::Updated)
+    }
+
+    /// Writes `composed` to the staging directory and checks it with
+    /// clamconf; the staging file is removed afterwards.
+    async fn verify_staged(&self, composed: &str, limits: &ClamdLimits) -> Result<(), String> {
+        let dir = &self.paths.staging_dir;
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let staged = dir.join("clamd.conf");
+        crate::apply::atomic_write_exact(&staged, composed.as_bytes(), 0o644)
+            .map_err(|e| e.to_string())?;
+        let dir_arg = dir.display().to_string();
+        let out = match Cmd::new(&self.clamconf, &["-c", dir_arg.as_str()]) {
+            Ok(cmd) => self.runner.run(&cmd.with_timeout(CHECK_TIMEOUT)).await,
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(&staged);
+        let out = out.map_err(|e| format!("clamconf not run: {e}"))?;
+        let text = format!("{}\n{}", out.stdout, out.stderr);
+        let issues = check_clamconf(&text, out.success(), limits);
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(issues.join("; "))
+        }
+    }
+
+    async fn pgrep(&self, args: &[&str]) -> Option<Result<String, ()>> {
+        let cmd = Cmd::new(&self.pgrep, args).ok()?;
+        Some(
+            match self.runner.run(&cmd.with_timeout(CHECK_TIMEOUT)).await {
+                Ok(o) if o.success() && !o.stdout.trim().is_empty() => Ok(o.stdout),
+                Ok(_) => Err(()),
+                Err(_) => return None,
+            },
+        )
+    }
+
+    /// Observes the running clamd: its pid file's process
+    /// (`pgrep -l -f -F <pidfile> clamd`) and, when that names none, any
+    /// clamd process (`pgrep -x clamd`). A failed `pgrep` run counts as
+    /// [`RunningClamd::Unverified`] (fail closed).
+    pub async fn running_clamd(&self) -> RunningClamd {
+        match self
+            .pgrep(&["-l", "-f", "-F", CLAMD_PIDFILE, "clamd"])
+            .await
+        {
+            Some(Ok(line)) if runs_with_overlay(&line, &self.paths.overlay_conf()) => {
+                return RunningClamd::WithOverlay(line.trim().to_owned());
+            }
+            Some(Ok(line)) => return RunningClamd::WithoutOverlay(line.trim().to_owned()),
+            Some(Err(())) | None => {}
+        }
+        match self.pgrep(&["-x", "clamd"]).await {
+            Some(Err(())) => RunningClamd::NotRunning,
+            Some(Ok(_)) | None => RunningClamd::Unverified,
+        }
+    }
+
+    /// [`Self::running_clamd`] for a just-started clamd: an unverifiable
+    /// one is observed again (up to [`SETTLE_ATTEMPTS`] times).
+    pub async fn running_clamd_settled(&self) -> RunningClamd {
+        let mut seen = self.running_clamd().await;
+        for _ in 1..SETTLE_ATTEMPTS {
+            if seen != RunningClamd::Unverified {
+                break;
+            }
+            tokio::time::sleep(self.settle_delay).await;
+            seen = self.running_clamd().await;
+        }
+        seen
+    }
+
+    /// True once an overlay is installed (the rc.conf.d file exists).
+    pub fn installed(&self) -> bool {
+        self.paths.rc_conf.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::CmdOutput;
+    use crate::sys::fake::{FakeReply, FakeRunner};
+
+    const CLAMCONF: &str = "/usr/local/bin/clamconf";
+    const PGREP: &str = "/bin/pgrep";
+    const TOML: &str = "mode = \"ips\"\n\n[limits]\neffective_av_limit = 67108864\n\n[clamav]\nstream_max_length = 67108864\nmax_scan_size = 67108864 # bytes\nmax_file_size = 67108864\nmax_recursion = 16\nmax_files = 10000\nmax_embedded_pe = 41943040\nmax_scan_time_ms = 120000\n\n[squid]\nexplicit_port = 3128\n";
+    /// os-clamav 1.8.1 style rendered clamd.conf (abridged).
+    const BASE: &str = "#\n# Automatic generated configuration for ClamAV.\n#\nLocalSocket /var/run/clamav/clamd.sock\nFixStaleSocket yes\nUser clamav\nMaxScanSize 100M\nMaxFileSize 25M\nmaxrecursion 17\nMaxFiles 10000\nScanPE yes\n";
+
+    fn limits() -> ClamdLimits {
+        limits_from_icapd_toml(TOML).expect("ok").expect("some")
+    }
+
+    fn clamconf_output(l: &ClamdLimits) -> String {
+        let mut s = String::from(
+            "Checking configuration files in /x\n\nConfig file: clamd.conf\n------------------------\nLocalSocket = \"/var/run/clamav/clamd.sock\"\n",
+        );
+        for (n, v) in l.directives() {
+            s.push_str(&format!("{n} = \"{v}\"\n"));
+        }
+        s.push_str("\nConfig file: freshclam.conf\n---\nMaxFiles = \"1\"\n");
+        s
+    }
+
+    #[test]
+    fn reads_only_the_clamav_table() {
+        let l = limits();
+        assert_eq!(l.stream_max_length, 67_108_864);
+        assert_eq!(l.max_embedded_pe, 41_943_040);
+        assert_eq!(l.max_scan_time_ms, 120_000);
+        assert_eq!(limits_from_icapd_toml("mode = \"ids\"\n"), Ok(None));
+        for (bad, what) in [
+            ("[clamav]\nstream_max_length = 1\n", "missing"),
+            ("[clamav]\nbogus = 1\n", "unknown key"),
+            ("[clamav]\nmax_files = -1\n", "non-negative"),
+            ("[clamav]\nmax_files\n", "key = value"),
+        ] {
+            let e = limits_from_icapd_toml(bad).expect_err(bad);
+            assert!(e.contains(what), "{e}");
+        }
+        let zero = TOML.replace("max_files = 10000", "max_files = 0");
+        assert!(
+            limits_from_icapd_toml(&zero)
+                .expect_err("0")
+                .contains("disable")
+        );
+        let big = TOML.replace("max_scan_size = 67108864", "max_scan_size = 4294967296");
+        assert!(
+            limits_from_icapd_toml(&big)
+                .expect_err("4G")
+                .contains("4 GiB")
+        );
+    }
+
+    #[test]
+    fn compose_replaces_every_limit_directive() {
+        let c = compose(BASE, &limits());
+        assert!(c.starts_with(MARKER));
+        assert!(c.contains("LocalSocket /var/run/clamav/clamd.sock\n"));
+        assert!(c.contains("ScanPE yes\n"));
+        assert!(!c.contains("100M") && !c.contains("25M") && !c.contains("maxrecursion 17"));
+        for (n, v) in limits().directives() {
+            assert_eq!(
+                c.lines()
+                    .filter(|l| l.split_whitespace().next() == Some(n))
+                    .count(),
+                1,
+                "{n}"
+            );
+            assert!(c.contains(&format!("\n{n} {v}\n")), "{n}");
+        }
+        assert!(c.contains("\nAlertExceedsMax yes\n"));
+        // Idempotent over its own output.
+        assert_eq!(compose(&c, &limits()).matches("StreamMaxLength").count(), 1);
+        // No TCP listener in the base: no TCPAddr either.
+        assert!(!c.contains("TCPAddr"));
+    }
+
+    /// The clamav model enables clamd's TCP listener for os-c-icap's
+    /// clamd_mod (live 26.7); the composed file pins it to loopback,
+    /// whatever address the base names.
+    #[test]
+    fn compose_pins_the_tcp_listener_to_loopback() {
+        let base = format!("{BASE}TCPSocket 3310\ntcpaddr 0.0.0.0\n");
+        let c = compose(&base, &limits());
+        assert!(c.contains("TCPSocket 3310\n"));
+        let addrs: Vec<&str> = c
+            .lines()
+            .filter(|l| {
+                l.split_whitespace()
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("TCPAddr"))
+            })
+            .collect();
+        assert_eq!(addrs, [TCP_ADDR_LINE]);
+        assert_eq!(compose(&c, &limits()).matches(TCP_ADDR_LINE).count(), 1);
+    }
+
+    #[test]
+    fn clamconf_check() {
+        let l = limits();
+        assert!(check_clamconf(&clamconf_output(&l), true, &l).is_empty());
+        let wrong = clamconf_output(&l).replace("MaxScanTime = \"120000\"", "MaxScanTime = \"5\"");
+        let i = check_clamconf(&wrong, true, &l);
+        assert_eq!(i, ["MaxScanTime is 5, approved 120000"]);
+        let missing = clamconf_output(&l).replace("AlertExceedsMax = \"yes\"\n", "");
+        assert_eq!(
+            check_clamconf(&missing, true, &l),
+            ["clamconf does not show AlertExceedsMax"]
+        );
+        // The freshclam.conf section does not count.
+        let moved = clamconf_output(&l).replace("MaxFiles = \"10000\"\n", "");
+        assert_eq!(check_clamconf(&moved, true, &l).len(), 1);
+        // A non-zero exit with every value shown (e.g. no freshclam.conf
+        // next to it) is accepted.
+        assert!(check_clamconf(&clamconf_output(&l), false, &l).is_empty());
+        let failed = check_clamconf(
+            "ERROR: Parse error at line 3: Unknown option Foo\n",
+            false,
+            &l,
+        );
+        assert!(
+            failed[0].starts_with("clamconf failed: ERROR"),
+            "{failed:?}"
+        );
+        assert!(failed.iter().any(|f| f.contains("Parse error")));
+        // Without a section header the whole output is read; "true" is yes.
+        let bare = clamconf_output(&l)
+            .replace("Config file: clamd.conf", "")
+            .replace("\"yes\"", "\"true\"");
+        let cut = bare.split("Config file:").next().expect("part").to_owned();
+        assert!(check_clamconf(&cut, true, &l).is_empty());
+        assert!(!value_matches("x", "1"));
+        assert!(value_matches("abc", "abc"));
+    }
+
+    #[test]
+    fn running_clamd_arguments() {
+        let o = Path::new("/usr/local/vopnsense/etc/clamav/clamd.conf");
+        assert!(runs_with_overlay(
+            "812 /usr/local/sbin/clamd -c /usr/local/vopnsense/etc/clamav/clamd.conf\n",
+            o
+        ));
+        assert!(runs_with_overlay(
+            "812 /usr/local/sbin/clamd --config-file=/usr/local/vopnsense/etc/clamav/clamd.conf\n",
+            o
+        ));
+        assert!(!runs_with_overlay("812 /usr/local/sbin/clamd\n", o));
+        assert!(!runs_with_overlay("", o));
+        // clamd uses the last configuration file argument: a stock file
+        // after the overlay wins (rc_flags followed by command_args).
+        for stock_last in [
+            "812 /usr/local/sbin/clamd -c /usr/local/vopnsense/etc/clamav/clamd.conf -c /usr/local/etc/clamd.conf\n",
+            "812 /usr/local/sbin/clamd -c /usr/local/vopnsense/etc/clamav/clamd.conf --config-file=/usr/local/etc/clamd.conf\n",
+            "812 /usr/local/sbin/clamd -c /usr/local/vopnsense/etc/clamav/clamd.conf --config-file /usr/local/etc/clamd.conf\n",
+            "812 /usr/local/sbin/clamd -c /usr/local/vopnsense/etc/clamav/clamd.conf -c/usr/local/etc/clamd.conf\n",
+        ] {
+            assert!(!runs_with_overlay(stock_last, o), "{stock_last}");
+        }
+        assert!(runs_with_overlay(
+            "812 /usr/local/sbin/clamd -c /usr/local/etc/clamd.conf -c/usr/local/vopnsense/etc/clamav/clamd.conf\n",
+            o
+        ));
+        // Every listed process must use it.
+        assert!(!runs_with_overlay(
+            "812 /usr/local/sbin/clamd -c /usr/local/vopnsense/etc/clamav/clamd.conf\n813 /usr/local/sbin/clamd\n",
+            o
+        ));
+        assert_eq!(config_file_arg("1 clamd -c"), None);
+        assert_eq!(config_file_arg("1 clamd -c /a -c"), Some("/a"));
+        assert_eq!(config_file_arg("1 clamd --foreground"), None);
+        assert!(
+            rc_conf_text(o)
+                .contains("clamav_clamd_flags=\"-c /usr/local/vopnsense/etc/clamav/clamd.conf\"")
+        );
+        assert!(path_is_safe(o));
+        assert!(!path_is_safe(Path::new("/a/../b")));
+        assert!(!path_is_safe(Path::new("/a b")));
+    }
+
+    struct Env {
+        dir: tempfile::TempDir,
+        runner: Arc<FakeRunner>,
+        o: ClamdLimitOverlay,
+    }
+
+    fn env() -> Env {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::new());
+        let paths = OverlayPaths::under(dir.path(), &dir.path().join("icapd.toml"));
+        let o = ClamdLimitOverlay::new(runner.clone(), CLAMCONF, PGREP, paths);
+        Env { dir, runner, o }
+    }
+
+    #[tokio::test]
+    async fn ensure_installs_verifies_and_keeps_faults() {
+        let e = env();
+        let p = e.o.paths().clone();
+        // Nothing delivered, then no os-clamav.
+        assert_eq!(e.o.ensure().await, Ok(OverlayState::NotConfigured));
+        std::fs::write(&p.limits_source, "mode = \"ids\"\n").expect("w");
+        assert_eq!(e.o.ensure().await, Ok(OverlayState::NotConfigured));
+        std::fs::write(&p.limits_source, TOML).expect("w");
+        assert_eq!(e.o.ensure().await, Ok(OverlayState::NoBase));
+        assert!(!e.o.installed());
+        std::fs::create_dir_all(p.base.parent().expect("d")).expect("mk");
+        std::fs::write(&p.base, BASE).expect("w");
+
+        // clamconf refuses: nothing installed, fault kept.
+        e.runner.on(
+            &[CLAMCONF],
+            CmdOutput::failed(1, "ERROR: Parse error at line 9"),
+        );
+        let err = e.o.ensure().await.expect_err("refused");
+        assert!(err.contains("Parse error"), "{err}");
+        assert!(e.o.fault().is_some());
+        assert!(!p.overlay_conf().exists() && !e.o.installed());
+        assert!(!p.staging_dir.join("clamd.conf").exists());
+
+        // clamconf confirms: installed, then current.
+        e.runner
+            .on(&[CLAMCONF], CmdOutput::ok(&clamconf_output(&limits())));
+        assert_eq!(e.o.ensure().await, Ok(OverlayState::Updated));
+        assert!(e.o.fault().is_none() && e.o.installed());
+        let staged_dir = p.staging_dir.display().to_string();
+        assert!(
+            e.runner
+                .call_lines()
+                .iter()
+                .any(|l| *l == format!("{CLAMCONF} -c {staged_dir}"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.overlay_conf()).expect("r"),
+            compose(BASE, &limits())
+        );
+        e.runner.clear_calls();
+        assert_eq!(e.o.ensure().await, Ok(OverlayState::Current));
+        assert!(e.runner.calls().is_empty());
+
+        // A template reload changed the base: recomposed.
+        std::fs::write(&p.base, format!("{BASE}ScanELF yes\n")).expect("w");
+        assert_eq!(e.o.ensure().await, Ok(OverlayState::Updated));
+        // New limits: clamconf must show them.
+        std::fs::write(&p.limits_source, TOML.replace("16", "12")).expect("w");
+        let err = e.o.ensure().await.expect_err("stale clamconf view");
+        assert!(err.contains("MaxRecursion is 16, approved 12"), "{err}");
+        // Broken limits and a foreign rc.conf.d file are faults.
+        std::fs::write(&p.limits_source, "[clamav]\nmax_files = x\n").expect("w");
+        assert!(e.o.ensure().await.is_err());
+        std::fs::write(&p.limits_source, TOML).expect("w");
+        std::fs::write(&p.rc_conf, "clamav_clamd_flags=\"-x\"\n").expect("w");
+        let err = e.o.ensure().await.expect_err("foreign");
+        assert!(err.contains("not written by vop-guestd"), "{err}");
+        std::fs::remove_file(&p.rc_conf).expect("rm");
+        e.runner.on_seq(&[CLAMCONF], vec![FakeReply::Timeout]);
+        assert!(e.o.ensure().await.expect_err("timeout").contains("not run"));
+        e.o.set_fault(Some("x".repeat(2000)));
+        assert!(e.o.fault().expect("f").len() < 1100);
+        assert!(format!("{:?}", e.o).contains("overlay_dir"));
+        let _ = &e.dir;
+    }
+
+    #[tokio::test]
+    async fn unreadable_inputs_are_faults() {
+        let e = env();
+        let p = e.o.paths().clone();
+        std::fs::create_dir_all(&p.limits_source).expect("dir instead of file");
+        assert!(e.o.ensure().await.is_err());
+        std::fs::remove_dir(&p.limits_source).expect("rm");
+        std::fs::write(&p.limits_source, TOML).expect("w");
+        std::fs::create_dir_all(&p.base).expect("dir instead of file");
+        assert!(e.o.ensure().await.is_err());
+        let bad = ClamdLimitOverlay::new(
+            e.runner.clone(),
+            CLAMCONF,
+            PGREP,
+            OverlayPaths {
+                base: e.dir.path().join("base.conf"),
+                overlay_dir: e.dir.path().join("a b"),
+                ..p.clone()
+            },
+        );
+        std::fs::write(e.dir.path().join("base.conf"), BASE).expect("w");
+        assert!(bad.ensure().await.expect_err("unsafe").contains("unsafe"));
+    }
+
+    #[tokio::test]
+    async fn running_clamd_check() {
+        let e = env();
+        let overlay = e.o.paths().overlay_conf().display().to_string();
+        let by_pidfile = [PGREP, "-l", "-f", "-F", CLAMD_PIDFILE, "clamd"];
+        // pgrep missing entirely (exit 127 from the fake): no clamd.
+        assert_eq!(e.o.running_clamd().await, RunningClamd::NotRunning);
+        e.runner
+            .on(&by_pidfile, CmdOutput::ok("812 /usr/local/sbin/clamd\n"));
+        assert_eq!(
+            e.o.running_clamd().await,
+            RunningClamd::WithoutOverlay("812 /usr/local/sbin/clamd".into())
+        );
+        let with = format!("812 /usr/local/sbin/clamd -c {overlay}");
+        e.runner
+            .on(&by_pidfile, CmdOutput::ok(&format!("{with}\n")));
+        assert_eq!(e.o.running_clamd().await, RunningClamd::WithOverlay(with));
+        // No pid file: a clamd process without one cannot be verified.
+        e.runner.on(
+            &by_pidfile,
+            CmdOutput::failed(3, "pgrep: Cannot open pidfile"),
+        );
+        e.runner.on(&[PGREP, "-x", "clamd"], CmdOutput::ok("812\n"));
+        assert_eq!(e.o.running_clamd().await, RunningClamd::Unverified);
+        e.runner
+            .on_seq(&[PGREP, "-x", "clamd"], vec![FakeReply::Timeout]);
+        assert_eq!(e.o.running_clamd().await, RunningClamd::Unverified);
+        e.runner
+            .on(&[PGREP, "-x", "clamd"], CmdOutput::failed(1, ""));
+        assert_eq!(e.o.running_clamd().await, RunningClamd::NotRunning);
+        // A just-started clamd whose pid file appears on the third look.
+        e.runner.on_seq(
+            &[PGREP, "-x", "clamd"],
+            vec![FakeReply::Output(CmdOutput::ok("812\n"))],
+        );
+        e.runner.on_seq(
+            &by_pidfile,
+            vec![
+                FakeReply::Output(CmdOutput::failed(3, "")),
+                FakeReply::Output(CmdOutput::failed(3, "")),
+                FakeReply::Output(CmdOutput::ok("812 /usr/local/sbin/clamd\n")),
+            ],
+        );
+        let o = ClamdLimitOverlay::new(e.runner.clone(), CLAMCONF, PGREP, e.o.paths().clone())
+            .with_settle_delay(Duration::ZERO);
+        assert!(matches!(
+            o.running_clamd_settled().await,
+            RunningClamd::WithoutOverlay(_)
+        ));
+        // Never verifiable: given up after SETTLE_ATTEMPTS looks.
+        e.runner.on(&by_pidfile, CmdOutput::failed(3, ""));
+        e.runner.clear_calls();
+        assert_eq!(o.running_clamd_settled().await, RunningClamd::Unverified);
+        assert_eq!(
+            e.runner
+                .call_lines()
+                .iter()
+                .filter(|l| l.contains("-F"))
+                .count(),
+            SETTLE_ATTEMPTS as usize
+        );
+    }
+
+    /// The runtime fault is independent of the composition: only a clamd
+    /// seen with the overlay, or none, clears it.
+    #[tokio::test]
+    async fn runtime_fault_survives_composition() {
+        let e = env();
+        let p = e.o.paths().clone();
+        std::fs::write(&p.limits_source, TOML).expect("w");
+        std::fs::create_dir_all(p.base.parent().expect("d")).expect("mk");
+        std::fs::write(&p.base, BASE).expect("w");
+        e.runner
+            .on(&[CLAMCONF], CmdOutput::ok(&clamconf_output(&limits())));
+        e.o.observe(&RunningClamd::WithoutOverlay("812 clamd".into()));
+        let f = e.o.fault().expect("runtime fault");
+        assert!(
+            f.contains("runs without") && f.contains("(812 clamd)"),
+            "{f}"
+        );
+        assert_eq!(e.o.ensure().await, Ok(OverlayState::Updated));
+        assert_eq!(e.o.ensure().await, Ok(OverlayState::Current));
+        assert!(e.o.fault().is_some(), "composition does not clear it");
+        // Both sources at once are both reported.
+        e.o.set_fault(Some("composition".into()));
+        let both = e.o.fault().expect("both");
+        assert!(both.starts_with("composition; ") && both.contains("runs without"));
+        e.o.set_fault(None);
+        e.o.observe(&RunningClamd::Unverified);
+        assert!(e.o.fault().expect("f").contains("not verified"));
+        e.o.observe(&RunningClamd::WithOverlay("812 clamd -c x".into()));
+        assert_eq!(e.o.fault(), None);
+        e.o.observe(&RunningClamd::WithoutOverlay("812 clamd".into()));
+        e.o.observe(&RunningClamd::NotRunning);
+        assert_eq!(e.o.fault(), None);
+    }
+
+    /// Concurrent ensure() calls (reconcile task and a controller-started
+    /// clamd) are serialized and both succeed.
+    #[tokio::test]
+    async fn concurrent_ensure_is_serialized() {
+        let e = env();
+        let p = e.o.paths().clone();
+        std::fs::write(&p.limits_source, TOML).expect("w");
+        std::fs::create_dir_all(p.base.parent().expect("d")).expect("mk");
+        std::fs::write(&p.base, BASE).expect("w");
+        e.runner
+            .on(&[CLAMCONF], CmdOutput::ok(&clamconf_output(&limits())));
+        let held = e.o.apply.lock().await;
+        let pending = e.o.ensure();
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut pending)
+                .await
+                .is_err(),
+            "ensure waits for the running apply"
+        );
+        drop(held);
+        let (a, b) = tokio::join!(pending, e.o.ensure());
+        assert_eq!(a, Ok(OverlayState::Updated));
+        assert_eq!(b, Ok(OverlayState::Current));
+    }
+}

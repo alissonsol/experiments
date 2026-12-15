@@ -20,11 +20,13 @@
 #     rules, and the desktop entry; creates the accounts and directories;
 #   * creates the approval key and the encrypted master credential
 #     (systemd-creds encrypt --with-key=auto), prepares the runtime root
-#     (marker) and adds the invoking operator (PKEXEC_UID) to vopnsense-admin;
+#     (marker; a marked root initialized in setup mode by the operator is
+#     handed over to vopnsense) and adds the invoking operator (PKEXEC_UID) to vopnsense-admin;
 #   * installs the management-link guard ruleset (/etc/vopnsense/mgmt-guard.nft:
 #     the guest package repository port 47480 only on vopmgmt0);
 #   * grants the QEMU user of libvirt search access to the runtime root
-#     (tmpfiles.d ACL, /etc/tmpfiles.d/vopnsense-runtime-root.conf) so the VM
+#     (tmpfiles.d ACL, /etc/tmpfiles.d/vopnsense-runtime-root.conf, also
+#     re-applied by libvirtd/virtqemud drop-ins when libvirt starts) so the VM
 #     disks below it can be opened (refused up front when an existing parent
 #     of the runtime root is not searchable by that user), and makes sure the
 #     controller user is in the QEMU group (VM serial console socket);
@@ -89,6 +91,17 @@ readonly QEMU_CONF="/etc/libvirt/qemu.conf"
 # NVRAM, cache disk, OPNsense images).
 readonly VM_SUBDIRS=(vm cache images)
 readonly RUNTIME_DROPIN="50-vopnsense-runtime-root.conf"
+# Top-level runtime-root layout directories (vop-storage Subdir::ALL, design
+# 5.1) handed to the controller when adopting a root initialized in setup
+# mode. host-capture/ belongs to the privileged helper (root, 0700).
+readonly LAYOUT_DIRS=(images vm cache state telemetry ca secrets backups fallback guest evidence)
+readonly HELPER_LAYOUT_DIRS=(host-capture)
+# libvirt daemons that start QEMU (monolithic and modular). A drop-in on each
+# re-applies RUNTIME_ACL_CONF before the daemon starts, so the ACL for the
+# QEMU user takes effect even when libvirt (and that user) is installed after
+# the service, e.g. by the prerequisites operation.
+readonly LIBVIRT_UNITS=(libvirtd.service virtqemud.service)
+readonly LIBVIRT_DROPIN="50-vopnsense-runtime-acl.conf"
 readonly MARKER_FILE=".vopnsense-root"
 readonly UNITS=(vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsense-privileged.service vopnsensed.service)
 readonly ENABLE_UNITS=(vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsensed.service)
@@ -104,7 +117,7 @@ readonly REQUIRED_RELEASE_FILES=(
 
 usage() {
   cat <<'EOF'
-Usage: pkexec vopnsense-install [--release DIR] [--runtime-root PATH] [--start] [--allow-untested]
+Usage: pkexec vopnsense-install [--release DIR] [--runtime-root PATH] [--start|--handover] [--allow-untested]
        pkexec vopnsense-install --uninstall [--keep-network-guard]
        vopnsense-install --dry-run --root DIR [OPTIONS...]
 
@@ -115,8 +128,13 @@ as root through pkexec (polkit action com.vopnsense.install).
                        script). Its SHA256SUMS manifest is verified first.
   --runtime-root PATH  Runtime root selected in Initial Configuration. Required
                        on first install; later installs reuse install.toml.
-  --start              Also start vopnsensed.service now (the setup-mode
-                       controller passes this after releasing its lock).
+  --start              Also start vopnsensed.service now and wait until it
+                       is ready.
+  --handover           Like --start, but queue the start without waiting
+                       (systemctl start --no-block). Used by the setup-mode
+                       controller, which still holds the instance socket and
+                       the HTTPS port until this installer returns; the
+                       service waits up to 30 s for them to be released.
   --allow-untested     Install a release built with --skip-tests (refused
                        otherwise, exit 78).
   --uninstall          Disable and remove units, polkit files, the desktop entry
@@ -158,6 +176,7 @@ die() {
 RELEASE=""
 RUNTIME_ROOT=""
 START=0
+HANDOVER=0
 UNINSTALL=0
 DRY_RUN=0
 DEST=""
@@ -175,6 +194,7 @@ parse_args() {
       --release) need_value "$@"; RELEASE="$2"; shift ;;
       --runtime-root) need_value "$@"; RUNTIME_ROOT="$2"; shift ;;
       --start) START=1 ;;
+      --handover) START=1; HANDOVER=1 ;;
       --uninstall) UNINSTALL=1 ;;
       --allow-untested) ALLOW_UNTESTED=1 ;;
       --keep-network-guard) KEEP_GUARD=1 ;;
@@ -424,7 +444,11 @@ handoff_if_newer() {
   local args=(--release "$(p "$OPT_DIR/releases/$RELEASE_ID")")
   [[ $DRY_RUN -eq 1 ]] && args+=(--dry-run --root "$DEST")
   [[ -n "$RUNTIME_ROOT" ]] && args+=(--runtime-root "$RUNTIME_ROOT")
-  [[ $START -eq 1 ]] && args+=(--start)
+  if [[ $HANDOVER -eq 1 ]]; then
+    args+=(--handover)
+  elif [[ $START -eq 1 ]]; then
+    args+=(--start)
+  fi
   [[ $ALLOW_UNTESTED -eq 1 ]] && args+=(--allow-untested)
   log "handing off to the installer of release $RELEASE_ID ($OPT_DIR/releases/$RELEASE_ID/libexec/vopnsense-install)"
   export VOP_INSTALL_HANDOFF=1
@@ -564,6 +588,48 @@ resolve_runtime_root() {
   RUNTIME_ROOT="$rr"
 }
 
+# adopt_marked_root RR: hand a marked root created by another user to the
+# service accounts. In setup mode the controller runs as the operator and
+# RuntimeRoot::initialize_new writes the marker (0640) and the layout (0750)
+# owned by the operator, which vopnsensed (User=vopnsense) could then neither
+# read nor write. Runs inside prepare_runtime_root's subshell: the working
+# directory is the root, already root:root 0700, so no other user can rename
+# or swap its entries any more. Each layout directory is first frozen
+# (root:root 0700: nobody else can reach below it), then handed over
+# recursively without following symlinks (chown -R -P --no-dereference;
+# chmod -R ignores symlinks). Skipped when the marker already belongs to
+# vopnsense (a reinstall), so helper-owned content is never touched.
+adopt_marked_root() {
+  local rr="$1" owner e
+  owner="$(stat -c '%U' -- "$MARKER_FILE")"
+  if [[ "$owner" == "vopnsense" ]]; then
+    return 0
+  fi
+  log "runtime root $rr: marker owned by $owner, handing the root over to vopnsense"
+  priv chown -h -- vopnsense:vopnsense "./$MARKER_FILE"
+  chmod 0640 -- "./$MARKER_FILE"
+  for e in "${LAYOUT_DIRS[@]}" "${HELPER_LAYOUT_DIRS[@]}"; do
+    [[ -e "$e" || -L "$e" ]] || continue
+    if [[ -L "$e" || ! -d "$e" ]]; then
+      log "WARNING: runtime root $rr: $e is not a directory (symlink?); left untouched"
+      continue
+    fi
+    priv chown -h -- root:root "./$e"
+    chmod 0700 -- "./$e"
+  done
+  for e in "${LAYOUT_DIRS[@]}"; do
+    [[ -d "$e" && ! -L "$e" ]] || continue
+    priv chown -R -P --no-dereference -- vopnsense:vopnsense "./$e"
+    chmod -R g-w,o-rwx -- "./$e"
+    chmod 0750 -- "./$e"
+  done
+  for e in "${HELPER_LAYOUT_DIRS[@]}"; do
+    [[ -d "$e" && ! -L "$e" ]] || continue
+    priv chown -R -P --no-dereference -- root:root "./$e"
+    chmod -R go-rwx -- "./$e"
+  done
+}
+
 RUNTIME_UUID=""
 # prepare_runtime_root: create or adopt the runtime root and write its marker.
 #
@@ -599,6 +665,7 @@ prepare_runtime_root() {
       id="$(sed -n 's/.*"uuid"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F-]\{36\}\)".*/\1/p' "$MARKER_FILE" | sed -n 1p)"
       [[ -n "$id" ]] || die "$EX_SOFTWARE" "runtime root marker $rr/$MARKER_FILE is unreadable"
       log "runtime root $rr has marker $id"
+      adopt_marked_root "$rr"
     else
       if [[ -n "$(find . -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
         die "$EX_SOFTWARE" "runtime root $rr is not empty and has no $MARKER_FILE marker; refusing to adopt it"
@@ -716,6 +783,7 @@ grant_qemu_access() {
   if qemu_is_root; then
     log "libvirt runs QEMU as root ($QEMU_CONF): no ACL needed on the runtime root"
     rm -f -- "$(p "$RUNTIME_ACL_CONF")"
+    remove_libvirt_dropins
     return 0
   fi
   case "$QEMU_GROUP" in
@@ -742,17 +810,41 @@ grant_qemu_access() {
     printf '# by default ACL, to the directories created below it (VM disks).\n'
     printf '%s' "$lines"
   } | write_file "$RUNTIME_ACL_CONF" 0644 root:root
+  install_libvirt_dropins
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '%s\n' "systemd-tmpfiles --create $(p "$RUNTIME_ACL_CONF")" >> "$PLAN_FILE"
     return 0
   fi
   if ! getent passwd "$QEMU_USER" >/dev/null 2>&1; then
-    log "WARNING: QEMU user $QEMU_USER does not exist yet (libvirt not installed?): $RUNTIME_ACL_CONF applies at the next boot or reinstall"
+    log "QEMU user $QEMU_USER does not exist yet (libvirt not installed): $RUNTIME_ACL_CONF is applied when libvirt starts (${LIBVIRT_UNITS[*]} drop-ins) and at every boot"
     return 0
   fi
   systemd-tmpfiles --create "$RUNTIME_ACL_CONF" \
     || die "$EX_SOFTWARE" "could not set the runtime-root ACLs ($RUNTIME_ACL_CONF); does the file system support POSIX ACLs?"
   log "QEMU user $QEMU_USER may traverse the runtime root ($RUNTIME_ACL_CONF)"
+}
+
+# install_libvirt_dropins: libvirt may be installed after the service (the
+# prerequisites operation runs later, in normal mode), and only then does the
+# QEMU user exist, so the ACL cannot be applied at install time. Each libvirt
+# daemon re-applies RUNTIME_ACL_CONF before it starts (and so before any VM
+# starts); "-" keeps a failure from blocking libvirt, and the VM start then
+# reports the unreachable disk. Drop-ins for an absent unit are inert.
+install_libvirt_dropins() {
+  local unit
+  for unit in "${LIBVIRT_UNITS[@]}"; do
+    printf '# Generated by vopnsense-install. Requirements: VM-001, DAT-001\n# Search-only ACL for the QEMU user on the vOPNsense runtime root.\n[Service]\nExecStartPre=-/usr/bin/systemd-tmpfiles --create %s\n' "$RUNTIME_ACL_CONF" \
+      | write_file "$UNIT_DIR/$unit.d/$LIBVIRT_DROPIN" 0644 root:root
+  done
+}
+
+remove_libvirt_dropins() {
+  local unit d
+  for unit in "${LIBVIRT_UNITS[@]}"; do
+    d="$(p "$UNIT_DIR/$unit.d")"
+    rm -f -- "$d/$LIBVIRT_DROPIN"
+    rmdir -- "$d" 2>/dev/null || true
+  done
 }
 
 write_install_toml() {
@@ -790,7 +882,10 @@ start_units() {
   # restart, which would also restart the controller (BindsTo=).
   priv systemctl start vopnsense-mgmt-guard.service
   priv systemctl reload vopnsense-mgmt-guard.service
-  if [[ $START -eq 1 ]]; then
+  if [[ $HANDOVER -eq 1 ]]; then
+    priv systemctl start --no-block vopnsensed.service
+    log "vopnsensed.service start queued; it takes over once the setup-mode controller exits"
+  elif [[ $START -eq 1 ]]; then
     priv systemctl start vopnsensed.service
   else
     log "vopnsensed.service is enabled and starts at boot (or: systemctl start vopnsensed.service)"
@@ -854,6 +949,7 @@ do_uninstall() {
   # the table when it was disabled above). The runtime-root ACL file goes
   # too; the ACLs on the kept runtime root stay (search-only for QEMU).
   rm -f -- "$(p "$MGMT_GUARD_NFT")" "$(p "$RUNTIME_ACL_CONF")"
+  remove_libvirt_dropins
   rm -f -- "$(p "$OPT_DIR/current")"
   rm -rf -- "$(p "$OPT_DIR/releases")"
   toml="$(p "$INSTALL_TOML")"

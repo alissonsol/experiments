@@ -163,13 +163,22 @@ impl<'a> PayloadSuricataInputs<'a> {
     }
 }
 
+/// Largest `decompression-time-limit` Suricata 8 accepts (1 s, in
+/// microseconds; `app-layer-htp` refuses to start beyond it: live
+/// OPNsense 26.7 run, "failed to parse 'decompression-time-limit' from
+/// conf file - 120000000"). The limit bounds one libhtp decompression
+/// call, not the whole scan.
+pub const MAX_DECOMPRESSION_TIME_US: u64 = 1_000_000;
+
 /// libhtp decompression settings derived from the AV limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecompressionLimits {
     /// `compression-bomb-limit` in bytes: the AV effective limit, so
-    /// content the scanner may inspect is fully decompressed.
+    /// content the scanner may inspect is fully decompressed (at most
+    /// `u32::MAX`: Suricata parses it as a 32-bit size).
     pub compression_bomb_limit: u64,
-    /// `decompression-time-limit` in microseconds (AV `MaxScanTime`).
+    /// `decompression-time-limit` in microseconds: AV `MaxScanTime`,
+    /// clamped to Suricata's accepted range 1..=[`MAX_DECOMPRESSION_TIME_US`].
     pub decompression_time_limit_us: u64,
     /// `response-body-decompress-layer-limit` (AV `MaxRecursion`,
     /// clamped to 1..=16).
@@ -180,10 +189,10 @@ impl DecompressionLimits {
     /// Derives the settings.
     pub fn from_av(l: &AvLimits) -> DecompressionLimits {
         DecompressionLimits {
-            compression_bomb_limit: l.effective().get(),
+            compression_bomb_limit: l.effective().get().min(u64::from(u32::MAX)),
             decompression_time_limit_us: u64::from(l.max_scan_time_ms)
                 .saturating_mul(1000)
-                .min(u64::from(u32::MAX)),
+                .clamp(1, MAX_DECOMPRESSION_TIME_US),
             layer_limit: l.max_recursion.clamp(1, 16),
         }
     }
@@ -492,13 +501,53 @@ mod tests {
         let mut l = limits();
         let d = DecompressionLimits::from_av(&l);
         assert_eq!(d.compression_bomb_limit, 512 * Bytes::MIB);
-        assert_eq!(d.decompression_time_limit_us, 120_000_000);
+        // 120 s of MaxScanTime is clamped to Suricata's 1 s maximum.
+        assert_eq!(d.decompression_time_limit_us, MAX_DECOMPRESSION_TIME_US);
         assert_eq!(d.layer_limit, 16);
         l.max_recursion = 0;
         l.max_scan_time_ms = u32::MAX;
         let d = DecompressionLimits::from_av(&l);
         assert_eq!(d.layer_limit, 1);
-        assert_eq!(d.decompression_time_limit_us, u64::from(u32::MAX));
+        assert_eq!(d.decompression_time_limit_us, MAX_DECOMPRESSION_TIME_US);
+        l.max_scan_time_ms = 0;
+        assert_eq!(
+            DecompressionLimits::from_av(&l).decompression_time_limit_us,
+            1
+        );
+        l.max_scan_time_ms = 250;
+        assert_eq!(
+            DecompressionLimits::from_av(&l).decompression_time_limit_us,
+            250_000
+        );
+    }
+
+    /// Suricata 8 refuses to start with two `anomaly` eve loggers or an
+    /// eve type `fileinfo` (the output is `files`), and its
+    /// `decompression-time-limit` must stay within 1..=1 s (live OPNsense
+    /// 26.7 run, `suricata -T`).
+    #[test]
+    fn the_rendered_yaml_stays_within_what_suricata_accepts() {
+        let l = limits();
+        let yaml = render_payload_yaml(&PayloadSuricataInputs::new(
+            vec!["10.0.0.0/8".parse().expect("n")],
+            Some(&l),
+            "v1",
+        ))
+        .expect("yaml");
+        let active = |needle: &str| {
+            yaml.lines()
+                .filter(|l| !l.trim_start().starts_with('#') && l.trim() == needle)
+                .count()
+        };
+        assert_eq!(active("- anomaly:"), 1, "{yaml}");
+        assert_eq!(active("- files:"), 1, "{yaml}");
+        assert_eq!(active("- fileinfo:"), 0, "no such output module: {yaml}");
+        assert!(
+            yaml.contains(&format!(
+                "decompression-time-limit: {MAX_DECOMPRESSION_TIME_US}\n"
+            )),
+            "{yaml}"
+        );
     }
 
     #[test]

@@ -122,6 +122,15 @@ test_dry_run_reinstall_keeps_keys_and_runtime_root() {
   assert_line "$DEST/.vopnsense-install-plan" "systemctl start vopnsensed.service"
 }
 
+test_dry_run_handover_queues_the_start() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR" --handover
+  assert_line "$DEST/.vopnsense-install-plan" "systemctl start --no-block vopnsensed.service"
+  assert_not_contains "$(cat "$DEST/.vopnsense-install-plan")" "systemctl start vopnsensed.service" "handover never waits"
+  assert_contains "$OUT" "start queued"
+  assert_rc 64 "$INSTALLER" --dry-run --root "$TEST_TMP" --uninstall --handover
+}
+
 test_first_install_needs_runtime_root() {
   setup_release
   assert_rc 78 dry_install
@@ -627,4 +636,94 @@ test_runtime_root_acl_applies_with_systemd_tmpfiles() {
   # idempotent (a+ appends; reapplying at boot changes nothing)
   assert_rc 0 systemd-tmpfiles --create --root="$DEST" "$conf"
   assert_mode "$DEST$RR" 750
+}
+
+# The top-level layout directories of vop-storage (Subdir::rel_path) that the
+# installer hands over when adopting a setup-mode root.
+storage_top_level_dirs() {
+  sed -n -E 's/^[[:space:]]*Subdir::[A-Za-z]+ => "([a-z-]+)(\/[^"]*)?",$/\1/p' \
+    "$PROJECT/shared/storage/src/runtime_root.rs" | sort -u
+}
+
+test_layout_lists_match_vop_storage() {
+  local want got
+  want="$(storage_top_level_dirs)"
+  [[ -n "$want" ]] || fail "no Subdir paths parsed from runtime_root.rs"
+  got="$(sed -n -E 's/^readonly (HELPER_)?LAYOUT_DIRS=\((.*)\)$/\2/p' "$INSTALLER" | tr ' ' '\n' | sort -u)"
+  assert_eq "$got" "$want"
+}
+
+# A runtime root initialized in setup mode (RuntimeRoot::initialize_new as
+# the operator: marker 0640 and the whole layout 0750, owned by the operator)
+# is handed over: marker and controller directories recursively to
+# vopnsense, host-capture/ to root 0700; each directory frozen root:root
+# 0700 before the recursive chown, which never follows symlinks.
+test_adopts_root_initialized_in_setup_mode() {
+  setup_release
+  local root="$DEST$RR" rel top plan="$DEST/.vopnsense-install-plan" n_freeze n_give
+  mkdir -p "$root"
+  chmod 0750 "$root"
+  while read -r rel; do
+    mkdir -p "$root/$rel"
+    chmod 0750 "$root/$rel"
+  done < <(sed -n -E 's/^[[:space:]]*Subdir::[A-Za-z]+ => "([^"]+)",$/\1/p' "$PROJECT/shared/storage/src/runtime_root.rs")
+  printf '{"uuid":"5d0e8a6c-1f6b-4c3e-9a51-6f1c2b3d4e5f","created":"2026-12-01T00:00:00Z","schema":1}\n' > "$root/.vopnsense-root"
+  chmod 0640 "$root/.vopnsense-root"
+  printf 'db\n' > "$root/state/vopnsense.db"
+  chmod 0666 "$root/state/vopnsense.db"
+  chmod 0777 "$root/telemetry"
+  ln -s /etc "$root/state/link"
+  assert_rc 0 dry_install --runtime-root "$RR"
+  assert_contains "$OUT" "handing the root over to vopnsense"
+  assert_line "$DEST/etc/vopnsense/install.toml" 'runtime_root_uuid = "5d0e8a6c-1f6b-4c3e-9a51-6f1c2b3d4e5f"'
+  assert_line "$plan" "[in $RR] chown -h -- vopnsense:vopnsense ./.vopnsense-root"
+  assert_mode "$root/.vopnsense-root" 640
+  while read -r top; do
+    if [[ "$top" == "host-capture" ]]; then
+      assert_line "$plan" "[in $RR] chown -R -P --no-dereference -- root:root ./$top"
+      assert_mode "$root/$top" 700
+      continue
+    fi
+    n_freeze="$(grep -n -xF "[in $RR] chown -h -- root:root ./$top" "$plan" | cut -d: -f1)"
+    n_give="$(grep -n -xF "[in $RR] chown -R -P --no-dereference -- vopnsense:vopnsense ./$top" "$plan" | cut -d: -f1)"
+    [[ -n "$n_freeze" && -n "$n_give" && $n_freeze -lt $n_give ]] || fail "$top: freeze ($n_freeze) before hand-over ($n_give)"
+    assert_mode "$root/$top" 750
+  done < <(storage_top_level_dirs)
+  assert_mode "$root/state/vopnsense.db" 640
+  assert_mode "$root/telemetry" 750
+  assert_mode "$root/telemetry/exports" 750
+  [[ -L "$root/state/link" ]] || fail "symlink must be left as is"
+  assert_mode /etc 755
+  # every recursive or plain chown in the root is no-follow
+  if grep -F "[in $RR] chown" "$plan" | grep -v -- ' -h ' | grep -v -- '--no-dereference'; then
+    fail "a chown may follow symlinks"
+  fi
+  # the handover happens while the root itself is still root-owned 0700
+  n_freeze="$(grep -n -xF "[in $RR] chown -R -P --no-dereference -- vopnsense:vopnsense ./state" "$plan" | cut -d: -f1)"
+  n_give="$(grep -n -xF "[in $RR] chown -h -- vopnsense:vopnsense ." "$plan" | cut -d: -f1)"
+  [[ $n_freeze -lt $n_give ]] || fail "root handed over before its content"
+}
+
+# libvirt installed after the service: its daemons re-apply the ACL file
+# before they start; the drop-ins go with the ACL file.
+test_libvirt_dropins_reapply_runtime_root_acl() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR"
+  local unit f
+  for unit in libvirtd.service virtqemud.service; do
+    f="$DEST/etc/systemd/system/$unit.d/50-vopnsense-runtime-acl.conf"
+    assert_mode "$f" 644
+    assert_line "$f" "ExecStartPre=-/usr/bin/systemd-tmpfiles --create /etc/tmpfiles.d/vopnsense-runtime-root.conf"
+  done
+  # QEMU as root: no ACL, no drop-ins
+  mkdir -p "$DEST/etc/libvirt"
+  printf 'user = "root"\ngroup = "root"\n' > "$DEST/etc/libvirt/qemu.conf"
+  assert_rc 0 dry_install
+  assert_no_path "$DEST/etc/systemd/system/libvirtd.service.d"
+  rm -f "$DEST/etc/libvirt/qemu.conf"
+  assert_rc 0 dry_install
+  assert_file "$DEST/etc/systemd/system/virtqemud.service.d/50-vopnsense-runtime-acl.conf"
+  assert_rc 0 "$INSTALLER" --dry-run --root "$DEST" --uninstall
+  assert_no_path "$DEST/etc/systemd/system/libvirtd.service.d"
+  assert_no_path "$DEST/etc/systemd/system/virtqemud.service.d"
 }

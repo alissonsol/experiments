@@ -238,6 +238,18 @@ impl ApplyPorts for LivePorts {
             .map_err(|e| PortError::Failed(e.to_string()))
     }
 
+    async fn rogue_dhcp_check(
+        &self,
+        applied: Option<&DesiredConfig>,
+        next: &DesiredConfig,
+    ) -> Result<String, PortError> {
+        let ctx = self.ctx()?;
+        let nics = self.host_nics(next)?;
+        crate::areas::lifecycle::rogue_dhcp::check(&ctx, applied, next, &nics.lan)
+            .await
+            .map_err(PortError::Failed)
+    }
+
     async fn save_fallback(&self, profile: &FallbackProfile) -> Result<(), PortError> {
         let ctx = self.ctx()?;
         let root = ctx
@@ -363,6 +375,21 @@ pub fn ids_dir(ctx: &AppContext) -> std::path::PathBuf {
 /// Period of the guest rule file check (rule inventory).
 pub const RULE_SYNC_PERIOD: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// The logged text of a failed rule sync: the message plus the
+/// validation issues (a refused render names its producer and reason;
+/// the message alone only counts them).
+pub fn sync_error_text(e: &vop_contracts::errors::ApiError) -> String {
+    if e.issues.is_empty() {
+        return e.message.clone();
+    }
+    let issues: Vec<String> = e
+        .issues
+        .iter()
+        .map(|i| format!("{}: {}", i.path, i.message))
+        .collect();
+    format!("{} ({})", e.message, issues.join("; "))
+}
+
 /// Checks the guest rule files at start and every [`RULE_SYNC_PERIOD`]
 /// (the maintenance area also triggers [`super::sync_ids_rules`] after a
 /// rule update). An unavailable source is logged once per state change.
@@ -376,10 +403,11 @@ async fn rule_sync(ctx: AppState) {
             }
             Ok(None) => last_error = None,
             Err(e) => {
-                if last_error.as_deref() != Some(e.message.as_str()) {
-                    tracing::warn!(error = %e.message, "IDS rule inventory not refreshed; the network IDS stays alert-only until one is received");
+                let message = sync_error_text(&e);
+                if last_error.as_deref() != Some(message.as_str()) {
+                    tracing::warn!(error = %message, "IDS rule inventory not refreshed; the network IDS stays alert-only until one is received");
                 }
-                last_error = Some(e.message);
+                last_error = Some(message);
             }
         }
         tokio::select! {

@@ -4,7 +4,10 @@
 //!
 //! `POST /setup/runtime-root` validates and initializes (or reopens) the
 //! runtime root, as the controller user first and through the privileged
-//! `CreateRuntimeRoot` when the directory needs root to be created.
+//! `CreateRuntimeRoot` when the directory needs root to be created. In
+//! setup mode there is no privileged helper yet: a root the operator
+//! cannot create is recorded as pending and the polkit installer creates
+//! it at the handover.
 //!
 //! `POST /setup/activate` (typed `ACTIVATE`) approves the planned draft and
 //! runs the activation plan as one operation with rollback:
@@ -23,9 +26,15 @@
 //! | configuration apply          | – (revision stays applied)             |
 //! | links up once healthy        | recovery stopped                       |
 //!
-//! In setup mode the controller runs unprivileged: activation checks the
-//! prerequisites and runs the polkit installer, which installs and starts
-//! the system service; the plan above runs there.
+//! In setup mode the controller runs unprivileged: activation checks only
+//! the OS gate (DEV-001) and runs the polkit installer (`--handover`),
+//! which installs the system service and queues its start. The setup-mode
+//! controller then stops (it holds the instance socket and the HTTPS port
+//! the service waits for, design 4.3). The installed controller continues
+//! Initial Configuration: it installs the missing prerequisites through
+//! the privileged helper and runs the plan above. Drafts and approvals of
+//! the setup-mode controller live in its ephemeral state directory and are
+//! not carried over; the operator is told so.
 
 use super::ports::{BootstrapRequest, PreparedImage, Reporter};
 use super::support::{self, invalid_state, read_only, step, step_fn};
@@ -107,6 +116,16 @@ pub async fn runtime_root(
             async move {
                 let root = match open_or_init(&c, &path) {
                     Ok(r) => r,
+                    Err(e) if permission_denied(&e) && c.is_setup() => {
+                        pending_root(&path).map_err(StepError::new)?;
+                        cx.report(format!(
+                            "{} needs administrator rights to create; the polkit installer \
+                             creates it when the system service is installed (Activate)",
+                            path.display()
+                        ));
+                        c.setup.write().pending_runtime_root = Some(path.clone());
+                        return Ok(());
+                    }
                     Err(e) if permission_denied(&e) => {
                         let actor = support::actor_of(&cx)?;
                         cx.report("creating the directory with the privileged helper");
@@ -128,6 +147,7 @@ pub async fn runtime_root(
                     root.path().display(),
                     root.uuid()
                 ));
+                c.setup.write().pending_runtime_root = None;
                 c.set_runtime_root(root);
                 Ok(())
             }
@@ -150,9 +170,28 @@ pub async fn activate(
             ),
         ));
     }
-    let root = ctx
-        .runtime_root()
-        .ok_or_else(|| invalid_state("choose the runtime root first"))?;
+    if ctx.is_setup() {
+        let root = ctx
+            .runtime_root()
+            .map(|r| r.path().to_path_buf())
+            .or_else(|| ctx.setup.read().pending_runtime_root.clone())
+            .ok_or_else(|| invalid_state("choose the runtime root first"))?;
+        // DEV-001: nothing is installed on an unsupported host. Packages are
+        // installed later by the installed service (design 4.3).
+        let pre = host::evaluate_prerequisites(&ctx).await;
+        if !pre.gate_passed {
+            return Err(invalid_state(format!(
+                "the host operating system is not supported: {}",
+                pre.blocking.join("; ")
+            )));
+        }
+        let id = submit_handover(&ctx, &op, root)?;
+        ctx.setup.write().activation = Some(id);
+        return Ok(api::accepted(id));
+    }
+    if ctx.runtime_root().is_none() {
+        return Err(invalid_state("choose the runtime root first"));
+    }
     if let Some(id) = ctx.ops.busy(ResourceDomain::Network) {
         return Err(ApiFailure::new(
             ApiErrorCode::OperationInProgress,
@@ -165,11 +204,6 @@ pub async fn activate(
             "prerequisites missing: {}",
             pre.blocking.join("; ")
         )));
-    }
-    if ctx.is_setup() {
-        let id = submit_handover(&ctx, &op, root.path().to_path_buf())?;
-        ctx.setup.write().activation = Some(id);
-        return Ok(api::accepted(id));
     }
     let draft = ctx.config_txn.draft(req.draft)?;
     ctx.config_txn.approve(
@@ -185,6 +219,60 @@ pub async fn activate(
         .submit(plan(&ctx, &op, draft.config, req.draft, req.plan_hash))?;
     ctx.setup.write().activation = Some(id);
     Ok(api::accepted(id))
+}
+
+/// Operator message at the end of the setup-mode handover.
+pub const HANDOVER_DONE: &str = "system service installed and starting; this setup-mode controller \
+     stops now. Reopen the GUI (./run.sh or vopnsensectl open-gui) to continue Initial \
+     Configuration in the installed controller: it installs the missing prerequisites and runs \
+     the activation. Settings entered in setup mode are not carried over; enter them there again.";
+
+/// Checks that `path` can become a runtime root created by the installer:
+/// absent, or an empty directory (the installer refuses anything else).
+fn pending_root(path: &Path) -> Result<(), String> {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                Err(format!(
+                    "{} is not empty and has no runtime-root marker",
+                    path.display()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // Unreadable to the operator: the installer checks it as root.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Operator-facing reason for a failed polkit installer run (`pkexec`
+/// exit status and the installer's error output).
+pub fn installer_failure(code: Option<i32>, stderr: &str, root: &Path) -> String {
+    let last = stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_default();
+    if stderr.contains("No authentication agent found") {
+        return format!(
+            "no polkit authentication agent runs in this session (for example an SSH login), so \
+             no password prompt could be shown. Run in a terminal on this host: \
+             scripts/host/install-service.sh --runtime-root {} --start (it asks for the \
+             administrator password there); this setup-mode controller stops by itself once \
+             the service is installed",
+            root.display()
+        );
+    }
+    match code {
+        Some(126) => "authorization dismissed (polkit): nothing was installed".to_owned(),
+        Some(127 | 77) => format!("authorization denied (polkit): nothing was installed. {last}")
+            .trim_end()
+            .to_owned(),
+        code => format!("installer failed ({code:?}): {last}"),
+    }
 }
 
 fn submit_handover(
@@ -206,7 +294,16 @@ fn submit_handover(
                     .install_service(&root)
                     .await
                     .map_err(StepError::new)?;
-                cx.report("system service installed; activation continues in vopnsensed");
+                cx.report(HANDOVER_DONE);
+                // Release the instance socket and the HTTPS port the queued
+                // service waits for (design 4.3), once this operation's
+                // result has been published.
+                let grace = c.areas.lifecycle.tuning().handover_grace;
+                let stop = c.shutdown.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(grace).await;
+                    stop.cancel();
+                });
                 Ok(())
             }
         }));
@@ -245,6 +342,28 @@ fn identity(c: &AppState, root: &RuntimeRoot) -> Result<DomainIdentity, StepErro
         .map_err(|e| StepError::new(e.message))
 }
 
+/// Restores the pre-activation host network capture (undo of the
+/// topology step, and its own clean-up when it fails).
+async fn restore_capture(
+    c: &AppState,
+    s: &Shared,
+    actor: &vop_domain::ids::Actor,
+) -> Result<(), StepError> {
+    let Some(capture_id) = s.capture.lock().clone() else {
+        return Err(StepError::new("no capture to restore"));
+    };
+    support::priv_approved(
+        c,
+        actor,
+        ApprovalKind::Restore,
+        PrivOp::RestoreHostNetwork { capture_id },
+        "activation rollback: restore host network",
+    )
+    .await
+    .map(|_| ())
+    .map_err(StepError::new)
+}
+
 /// The activation plan (D09).
 fn plan(
     ctx: &AppState,
@@ -281,6 +400,22 @@ fn plan(
             if !lim.is_empty() {
                 cx.report(format!("limitations: {}", lim.join("; ")));
             }
+            Ok(())
+        }
+    }));
+
+    // NET-004: probe for another DHCP server (typically the old router)
+    // while the host network is still untouched; nothing has changed yet
+    // when this refuses.
+    let (c, cf) = (ctx.clone(), cfg.clone());
+    spec = spec.step(read_only("rogue DHCP check", move |cx| {
+        let (c, cf) = (c.clone(), cf.clone());
+        async move {
+            let nics = support::host_nics(&c, &cf).await.map_err(StepError::new)?;
+            let m = super::rogue_dhcp::check(&c, None, &cf, &nics.lan)
+                .await
+                .map_err(StepError::new)?;
+            cx.report(m);
             Ok(())
         }
     }));
@@ -362,15 +497,16 @@ fn plan(
         sh.clone(),
         undo_actor.clone(),
     );
+    let s_run = sh.clone();
     spec = spec.step(
         step("apply host bridge topology", move |cx| {
-            let (c, cf) = (c.clone(), cf.clone());
+            let (c, cf, s) = (c.clone(), cf.clone(), s_run.clone());
             async move {
                 let actor = support::actor_of(&cx)?;
                 let nics = support::host_nics(&c, &cf).await.map_err(StepError::new)?;
                 let topo = vop_network::HostTopology::from_config(&cf, &nics)
                     .map_err(|e| StepError::new(e.to_string()))?;
-                support::priv_approved(
+                let applied = support::priv_approved(
                     &c,
                     &actor,
                     ApprovalKind::Activation,
@@ -379,28 +515,27 @@ fn plan(
                     },
                     "activation: host bridge topology",
                 )
-                .await
-                .map(|_| ())
-                .map_err(StepError::new)
+                .await;
+                let Err(e) = applied else { return Ok(()) };
+                // The helper writes the networkd/NetworkManager files before
+                // it reloads and verifies, and the engine never undoes a
+                // failed step: restore the capture here so a failure leaves
+                // no staged topology behind (design 4.3, D09).
+                cx.report("host bridge topology failed; restoring the captured host network");
+                match restore_capture(&c, &s, &actor).await {
+                    Ok(()) => Err(StepError::new(format!(
+                        "{e}; the host network was restored from the capture"
+                    ))),
+                    Err(r) => Err(StepError::new(format!(
+                        "{e}; restoring the captured host network also failed: {}",
+                        r.0
+                    ))),
+                }
             }
         })
         .with_undo(step_fn(move |_| {
             let (c, s, actor) = (c2.clone(), s.clone(), ua.clone());
-            async move {
-                let Some(capture_id) = s.capture.lock().clone() else {
-                    return Err(StepError::new("no capture to restore"));
-                };
-                support::priv_approved(
-                    &c,
-                    &actor,
-                    ApprovalKind::Restore,
-                    PrivOp::RestoreHostNetwork { capture_id },
-                    "activation rollback: restore host network",
-                )
-                .await
-                .map(|_| ())
-                .map_err(StepError::new)
-            }
+            async move { restore_capture(&c, &s, &actor).await }
         })),
     );
 
@@ -711,14 +846,17 @@ mod tests {
                 .await
                 .is_err()
         );
+        // DEV-001: an unsupported OS is refused before anything is installed.
+        f.host.fail_gate("Ubuntu 26.04 required");
+        let e = activate(State(ctx.clone()), op(), JsonBody(bad.clone()))
+            .await
+            .expect_err("gate");
+        assert!(e.0.message.contains("not supported"), "{e:?}");
+        assert!(f.installer.installs.lock().is_empty());
+        f.host.pass_gate();
+        // Missing packages do not hold setup mode: the installed service
+        // installs them through the helper (design 4.3).
         f.host.missing_package("ovmf");
-        assert!(
-            activate(State(ctx.clone()), op(), JsonBody(bad.clone()))
-                .await
-                .is_err(),
-            "prerequisites"
-        );
-        f.host.satisfy_packages();
         let resp = activate(State(ctx.clone()), op(), JsonBody(bad))
             .await
             .expect("handover");
@@ -727,8 +865,130 @@ mod tests {
         let done = ctx.ops.wait(id).await.expect("done");
         assert_eq!(done.state, OperationState::Succeeded);
         assert_eq!(f.installer.installs.lock().as_slice(), &[root]);
+        assert_eq!(done.message.as_deref(), Some(HANDOVER_DONE), "{done:?}");
+        // The setup-mode controller stops after the handover so the service
+        // can take its instance socket and HTTPS port.
+        assert!(
+            support::wait_until(
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(10),
+                || {
+                    let c = ctx.clone();
+                    async move { c.shutdown.is_cancelled() }
+                }
+            )
+            .await
+        );
         assert!(!permission_denied(&StorageError::NotEmpty {
             path: "/x".into()
         }));
+    }
+
+    #[tokio::test]
+    async fn setup_mode_defers_a_root_owned_runtime_root_to_the_installer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake_with(&dir.path().join("state"), Mode::Setup).expect("fake");
+        let ctx = app.ctx.clone();
+        let f = fakes::install(&ctx).await.expect("fakes");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("mkdir");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        let path = locked.join("vopnsense");
+        if std::fs::create_dir(&path).is_ok() {
+            eprintln!("SKIP: running with privileges that ignore directory permissions");
+            return;
+        }
+        let resp = runtime_root(
+            State(ctx.clone()),
+            op(),
+            JsonBody(RuntimeRootRequest {
+                path: path.display().to_string(),
+            }),
+        )
+        .await
+        .expect("accepted");
+        assert_eq!(resp.status(), 202);
+        let id = ctx.ops.list(1).expect("ops")[0].id;
+        let done = ctx.ops.wait(id).await.expect("done");
+        assert_eq!(done.state, OperationState::Succeeded, "{done:?}");
+        assert!(ctx.runtime_root().is_none());
+        assert_eq!(
+            ctx.setup.read().pending_runtime_root.as_deref(),
+            Some(path.as_path())
+        );
+        assert!(
+            app.privileged.requests().is_empty(),
+            "no helper call in setup mode"
+        );
+        let status = ctx.setup_status().expect("status");
+        assert_eq!(
+            status.runtime_root.as_deref(),
+            Some(path.to_str().expect("utf8"))
+        );
+        // The installer receives the pending path.
+        let req = ActivateRequest {
+            draft: RevisionId(1),
+            plan_hash: "h".into(),
+            confirmation: "ACTIVATE".into(),
+        };
+        activate(State(ctx.clone()), op(), JsonBody(req))
+            .await
+            .expect("handover");
+        let id = ctx.setup.read().activation.expect("op");
+        assert_eq!(
+            ctx.ops.wait(id).await.expect("done").state,
+            OperationState::Succeeded
+        );
+        assert_eq!(f.installer.installs.lock().as_slice(), &[path]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[test]
+    fn pending_roots_must_be_absent_or_empty() {
+        let dir = tempfile::tempdir().expect("tmp");
+        assert!(pending_root(&dir.path().join("absent")).is_ok());
+        assert!(pending_root(dir.path()).is_ok(), "empty");
+        std::fs::write(dir.path().join("x"), b"x").expect("write");
+        assert!(
+            pending_root(dir.path())
+                .expect_err("not empty")
+                .contains("not empty")
+        );
+        assert!(pending_root(&dir.path().join("x")).is_err(), "a file");
+    }
+
+    #[test]
+    fn installer_failures_are_explained() {
+        let root = Path::new("/srv/vopnsense");
+        let no_agent = installer_failure(
+            Some(127),
+            "Error executing command as another user: No authentication agent found.\n",
+            root,
+        );
+        assert!(
+            no_agent.contains("no polkit authentication agent"),
+            "{no_agent}"
+        );
+        assert!(
+            no_agent.contains("install-service.sh --runtime-root /srv/vopnsense --start"),
+            "{no_agent}"
+        );
+        assert!(!no_agent.contains("denied"));
+        assert!(installer_failure(Some(126), "", root).contains("dismissed"));
+        assert!(
+            installer_failure(Some(127), "Not authorized\n", root)
+                .starts_with("authorization denied")
+        );
+        assert!(
+            installer_failure(Some(77), "", root).starts_with("authorization denied"),
+            "not root through pkexec"
+        );
+        let failed = installer_failure(Some(70), "[vopnsense-install] ERROR: boom\n\n", root);
+        assert_eq!(
+            failed,
+            "installer failed (Some(70)): [vopnsense-install] ERROR: boom"
+        );
+        assert!(installer_failure(None, "", root).contains("None"));
     }
 }

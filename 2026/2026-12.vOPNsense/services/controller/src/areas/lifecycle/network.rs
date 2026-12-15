@@ -1,4 +1,4 @@
-//! Requirements: NET-001, NET-002, NET-009, NET-010, DEV-006, FAIL-004
+//! Requirements: NET-001, NET-002, NET-009, NET-010, DEV-006, FAIL-004, MON-001
 //!
 //! Host network endpoints (design 12): `GET /network/interfaces`,
 //! `GET /network/mgmt-proposal`, `GET /network/host-captures` and
@@ -23,6 +23,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::response::Response;
 use std::collections::BTreeMap;
+use std::time::Duration;
 use vop_contracts::api::{
     DeactivateRestoreRequest, HostCapture, HostCaptureList, InterfaceList, InterfaceStatus,
     MgmtProposal,
@@ -33,25 +34,80 @@ use vop_domain::approval::ApprovalKind;
 use vop_domain::config::DesiredConfig;
 use vop_domain::ids::Actor;
 use vop_domain::operation::ResourceDomain;
+use vop_domain::{BitsPerSecond, Bytes};
 
-/// `GET /network/interfaces`: the host NICs with their roles.
+/// Maximum age of a host NIC counter sample shown by
+/// `GET /network/interfaces`; older samples are reported unavailable.
+const NIC_SAMPLE_MAX_AGE: Duration = Duration::from_secs(15);
+
+/// Host NIC metrics written by the host sampler (`vop-telemetry`) that
+/// the interface list reports (MON-001).
+const NIC_METRICS: [&str; 7] = [
+    "nic.rx.bytes",
+    "nic.tx.bytes",
+    "nic.rx.packets",
+    "nic.tx.packets",
+    "nic.rx.rate",
+    "nic.tx.rate",
+    "nic.errors",
+];
+
+/// Latest host NIC counters per interface name and metric, read from the
+/// telemetry store the host sampler publishes into. An unavailable store
+/// or metric leaves the counters unavailable, never fails the request.
+fn nic_counters(ctx: &AppState) -> BTreeMap<String, BTreeMap<&'static str, f64>> {
+    let mut out: BTreeMap<String, BTreeMap<&'static str, f64>> = BTreeMap::new();
+    let Ok(store) = ctx.areas.maintenance.telemetry_store(ctx) else {
+        return out;
+    };
+    let now = ctx.clock.now();
+    for name in NIC_METRICS {
+        let Ok(samples) = vop_telemetry::metrics::latest(&store, name, now, NIC_SAMPLE_MAX_AGE)
+        else {
+            continue;
+        };
+        for s in samples {
+            if let (Some(iface), Some(v)) = (s.labels.get("iface"), s.value) {
+                out.entry(iface.clone()).or_default().insert(name, v);
+            }
+        }
+    }
+    out
+}
+
+/// A non-negative finite metric value as an integer counter.
+fn counter(values: Option<&BTreeMap<&'static str, f64>>, name: &str) -> Option<u64> {
+    let v = *values?.get(name)?;
+    // Counters and rates are non-negative; the saturating float-to-int
+    // conversion is intended.
+    (v.is_finite() && v >= 0.0).then(|| v.round() as u64)
+}
+
+/// `GET /network/interfaces`: the host NICs with their roles and the
+/// latest byte/packet counters, rates and errors (MON-001).
 pub async fn interfaces(State(ctx): State<AppState>) -> ApiResult<Json<InterfaceList>> {
     let inv = super::host::collect_inventory(&ctx).await;
     let cfg = support::current_config(&ctx);
+    let counters = nic_counters(&ctx);
     let interfaces = inv
         .nics
         .iter()
-        .map(|n| InterfaceStatus {
-            name: n.identity.name.clone(),
-            role: n.role.clone().unwrap_or_else(|| "unassigned".to_owned()),
-            link: n.carrier,
-            speed_mbps: n.speed_mbps,
-            rx_bytes: None,
-            tx_bytes: None,
-            rx_rate: None,
-            tx_rate: None,
-            errors: None,
-            collected_at: inv.collected_at,
+        .map(|n| {
+            let c = counters.get(&n.identity.name);
+            InterfaceStatus {
+                name: n.identity.name.clone(),
+                role: n.role.clone().unwrap_or_else(|| "unassigned".to_owned()),
+                link: n.carrier,
+                speed_mbps: n.speed_mbps,
+                rx_bytes: counter(c, "nic.rx.bytes").map(Bytes),
+                tx_bytes: counter(c, "nic.tx.bytes").map(Bytes),
+                rx_packets: counter(c, "nic.rx.packets"),
+                tx_packets: counter(c, "nic.tx.packets"),
+                rx_rate: counter(c, "nic.rx.rate").map(BitsPerSecond),
+                tx_rate: counter(c, "nic.tx.rate").map(BitsPerSecond),
+                errors: counter(c, "nic.errors"),
+                collected_at: inv.collected_at,
+            }
         })
         .collect();
     Ok(Json(InterfaceList {
@@ -257,6 +313,7 @@ mod tests {
         let Json(l) = interfaces(State(ctx.clone())).await.expect("ifaces");
         assert_eq!(l.interfaces.len(), 2);
         assert!(l.roles.is_none());
+        assert!(l.interfaces.iter().all(|i| i.rx_packets.is_none()));
         let Json(p) = mgmt_proposal(State(ctx.clone())).await.expect("mgmt");
         assert!(p.proposal.is_some(), "{p:?}");
         let Json(c) = host_captures(State(ctx.clone())).await.expect("captures");
@@ -292,5 +349,59 @@ mod tests {
                 .is_err(),
             "not activated"
         );
+    }
+
+    #[tokio::test]
+    async fn interfaces_report_latest_host_counters() {
+        use vop_domain::events::{MetricSample, MetricUnit};
+        use vop_telemetry::{IngestRecord, TelemetryRecord};
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let ctx = app.ctx.clone();
+        let _f = fakes::install(&ctx).await.expect("fakes");
+        let now = ctx.clock.now();
+        let name = fakes::inventory_nics()[0].identity.name.clone();
+        let rec = |metric: &str, value: Option<f64>| {
+            let mut labels = BTreeMap::from([("host".to_owned(), "host".to_owned())]);
+            labels.insert("iface".into(), name.clone());
+            IngestRecord {
+                record: TelemetryRecord::Metric(MetricSample {
+                    name: metric.into(),
+                    ts: now,
+                    value,
+                    unit: MetricUnit::Count,
+                    interval_ms: 1000,
+                    labels,
+                }),
+                ingest_ts: now,
+            }
+        };
+        let store = ctx.areas.maintenance.telemetry_store(&ctx).expect("store");
+        store
+            .write_batch(&[
+                rec("nic.rx.bytes", Some(1000.0)),
+                rec("nic.tx.bytes", Some(2000.0)),
+                rec("nic.rx.packets", Some(10.0)),
+                rec("nic.tx.packets", Some(20.0)),
+                rec("nic.rx.rate", Some(8000.4)),
+                rec("nic.tx.rate", Some(-1.0)),
+                rec("nic.errors", None),
+            ])
+            .expect("write");
+        let Json(l) = interfaces(State(ctx.clone())).await.expect("ifaces");
+        let i = l.interfaces.iter().find(|i| i.name == name).expect("nic");
+        assert_eq!(i.rx_bytes, Some(Bytes(1000)));
+        assert_eq!(i.tx_bytes, Some(Bytes(2000)));
+        assert_eq!(i.rx_packets, Some(10));
+        assert_eq!(i.tx_packets, Some(20));
+        assert_eq!(i.rx_rate, Some(BitsPerSecond(8000)));
+        assert_eq!(i.tx_rate, None, "negative values are unavailable");
+        assert_eq!(i.errors, None, "unavailable sample");
+        let other = l
+            .interfaces
+            .iter()
+            .find(|i| i.name != name)
+            .expect("second nic");
+        assert_eq!(other.rx_packets, None);
     }
 }

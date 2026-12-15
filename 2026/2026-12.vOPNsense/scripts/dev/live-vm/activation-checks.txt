@@ -50,6 +50,24 @@ cicap-running :: VOP_UP :: pgrep -x c-icap >/dev/null && echo VOP_UP
 clamd-running :: VOP_UP :: pgrep -x clamd >/dev/null && echo VOP_UP
 icapd-running :: VOP_UP :: pgrep -x vop-icapd >/dev/null && echo VOP_UP
 suricata-running :: VOP_UP :: pgrep -F /var/run/suricata.pid >/dev/null && echo VOP_UP
+# payload Suricata (design 14.3): enabled by first boot / guestd, started once its yaml exists
+payload-suricata-enabled :: VOP_OK :: service vop_payload_suricata enabled && echo VOP_OK
+payload-suricata-running :: VOP_UP :: pgrep -F /var/run/vop_payload_suricata.pid suricata >/dev/null && echo VOP_UP
+payload-suricata-log :: - :: tail -n 15 /var/log/vopnsense/payload-suricata/suricata.log
+# AV-002 on 26.7: guestd's composed clamd.conf (os-clamav's file plus the approved limits)
+clamd-limits-overlay :: AlertExceedsMax yes :: cat /usr/local/etc/rc.conf.d/clamav_clamd; grep -E '^(StreamMaxLength|MaxScanSize|MaxFileSize|MaxEmbeddedPE|MaxScanTime|AlertExceedsMax) ' /usr/local/vopnsense/etc/clamav/clamd.conf
+clamd-limits-clamconf :: - :: clamconf -c /usr/local/vopnsense/etc/clamav 2>&1 | grep -E 'StreamMaxLength|MaxEmbeddedPE|MaxScanTime|AlertExceedsMax|ERROR'
+clamd-args :: - :: pgrep -l -f -F /var/run/clamav/clamd.pid clamd || echo 'clamd not running'
+# os-c-icap 26.7 reaches clamd over TCP (enabletcp=1): guestd's composed clamd.conf pins it to loopback
+clamd-tcp-loopback :: TCPAddr 127.0.0.1 :: grep -E '^TCP(Socket|Addr) ' /usr/local/vopnsense/etc/clamav/clamd.conf; sockstat -46l -p 3310 | grep -E 'clamd|USER'
+# probe origin (design 15.5 [FG-04] fallback): vop-guestd's TLS origin on the LAN gateway, port 443
+probe-origin-listener :: 192.168.1.1:443 :: sockstat -46l -p 443 | grep -E 'vop-gue|USER'
+probe-origin-ca :: - :: openssl x509 -noout -subject -enddate -ext nameConstraints -in /usr/local/vopnsense/etc/probe-origin/ca.pem
+# CONNECT classification and exclusions (design 14.3 item 6, 15.6): include lines and os-squid's ssl_bump order
+squid-connect-marks :: X-Vop-Connect-Step1 :: grep -nE 'X-Vop-Connect|bump_nobumpsites|cafile' /usr/local/etc/squid/pre-auth/50-vopnsense.conf; grep -nE '^ssl_bump|^acl bump_' /usr/local/etc/squid/squid.conf
+# real signatures (VOP_QA_CONTENT=1, qa-content.sh): informational
+clamav-db-info :: - :: for f in main daily bytecode; do [ -f /var/db/clamav/$f.cvd ] && sigtool --info /var/db/clamav/$f.cvd 2>&1 | grep -E '^(Version|Verification)'; done; true
+ids-rules-installed :: - :: ls /usr/local/etc/suricata/opnsense.rules 2>/dev/null | wc -l; cat /usr/local/etc/suricata/opnsense.rules/version.txt 2>/dev/null; true
 listeners :: - :: sockstat -46l | grep -E 'squid|c-icap|clamd|vop-|suricata'
 suricata-log :: - :: tail -n 25 /var/log/suricata/suricata.log
 
@@ -69,9 +87,9 @@ clamscan-qa-db :: FOUND :: clamscan --no-summary -d /var/db/clamav/vop-qa-eicar.
 # new clamd / icapd log line. A scan-error 403 (clamd down, fail closed) or any outage is not detection.
 eicar-prepare :: - :: rm -f /tmp/vop-px-eicar /tmp/vop-px-eicar.h; c=$(wc -l < /var/log/clamav/clamd.log 2>/dev/null || echo 0); i=$(wc -l < /var/log/vopnsense/icapd.events 2>/dev/null || echo 0); echo "c=$c i=$i"
 eicar-fetch :: - :: code=$(curl -sS --max-time 60 -x {proxy} -D /tmp/vop-px-eicar.h -o /tmp/vop-px-eicar -w '%{http_code}' {origin}/eicar.com); sleep 2; echo "code=$code"
-eicar-answer-evidence :: - :: ev=0; grep -q 'Vop.QA.Eicar' /tmp/vop-px-eicar /tmp/vop-px-eicar.h 2>/dev/null && ev=1; echo "ev=$ev"
-eicar-clamd-evidence :: - :: tail -n +$((c + 1)) /var/log/clamav/clamd.log 2>/dev/null | grep 'Vop.QA.Eicar.*FOUND' && ev=1; echo "ev=$ev"
-eicar-icapd-evidence :: - :: tail -n +$((i + 1)) /var/log/vopnsense/icapd.events 2>/dev/null | grep 'Vop.QA.Eicar' && ev=1; echo "ev=$ev"
+eicar-answer-evidence :: - :: ev=0; grep -qE 'Vop.QA.Eicar|Eicar-(Test-)?Signature|Win.Test.EICAR' /tmp/vop-px-eicar /tmp/vop-px-eicar.h 2>/dev/null && ev=1; echo "ev=$ev"
+eicar-clamd-evidence :: - :: tail -n +$((c + 1)) /var/log/clamav/clamd.log 2>/dev/null | grep -E '(Vop.QA.Eicar|Eicar-(Test-)?Signature|Win.Test.EICAR).*FOUND' && ev=1; echo "ev=$ev"
+eicar-icapd-evidence :: - :: tail -n +$((i + 1)) /var/log/vopnsense/icapd.events 2>/dev/null | grep -E 'Vop.QA.Eicar|Eicar-(Test-)?Signature|Win.Test.EICAR' && ev=1; echo "ev=$ev"
 eicar-via-proxy-blocked :: VOP_DETECTED :: if grep -q EICAR-STANDARD /tmp/vop-px-eicar 2>/dev/null; then echo VOP_PASSED_THROUGH; elif [ "$code" = 403 ] && [ "$ev" = 1 ]; then echo VOP_DETECTED; elif grep -qi scan-error /tmp/vop-px-eicar.h /tmp/vop-px-eicar 2>/dev/null; then echo "VOP_FAIL_CLOSED_SCAN_ERROR code=$code"; else echo "VOP_NO_DETECTION_EVIDENCE code=$code"; fi
 # informational: the block answer (status, X-Vop-* headers, first body lines)
 eicar-block-answer :: - :: cat /tmp/vop-px-eicar.h 2>/dev/null | tr -d '\r' | grep -iE '^(HTTP/|x-vop|x-squid-error|x-infection|x-virus)'; head -c 600 /tmp/vop-px-eicar 2>/dev/null | tr -s ' \n' ' '
@@ -81,6 +99,11 @@ squid-cache-log :: - :: tail -n 25 /var/log/squid/cache.log
 cicap-log :: - :: tail -n 15 /var/log/c-icap/server.log
 icapd-events :: - :: tail -n 6 /var/log/vopnsense/icapd.events
 clamd-log :: - :: tail -n 10 /var/log/clamav/clamd.log
+# LAN client (VOP_QA_CLIENT=1): its enrolled address and its intercepted requests
+pf-enrolled4 :: - :: pfctl -t vop_enrolled4 -T show 2>&1
+client-access-log :: - :: grep -c ' 192.168.1.50 ' /var/log/squid/vop_access.log; grep ' 192.168.1.50 ' /var/log/squid/vop_access.log | tail -n 8
+client-icapd-events :: - :: grep '"client_addr":"192.168.1.50"' /var/log/vopnsense/icapd.events | tail -n 6 | cut -c 1-400
+payload-suricata-eve :: - :: tail -n 3 /var/log/vopnsense/payload-suricata/eve.json 2>&1 | cut -c 1-300
 rm-test-files :: - :: rm -f /tmp/vop-eicar.com /tmp/vop-px-eicar /tmp/vop-px-eicar.h /tmp/vop-px-clean /tmp/vop-parse.log
 # informational: Unbound binds the loopback addresses itself (lo0 is no active_interface option on 26.7)
 unbound-listeners :: - :: sockstat -4 -6 -l -p 53 | grep -E 'unbound|USER' | head -n 12

@@ -104,3 +104,75 @@ async fn fail_open_entry_and_exit() {
     );
     ctx.areas.lifecycle.stop();
 }
+
+/// FAIL-001: a selected fail-open path is mandatory and counts only after
+/// the helper validated the stored profile; a profile that fails the dry
+/// run leaves the capability failed and the state degraded.
+#[tokio::test]
+async fn fail_open_with_an_invalid_fallback_profile_is_degraded() {
+    use vop_contracts::privileged::{PrivErrorCode, PrivOp};
+    use vop_domain::capability::{CapStatus, CapabilityId};
+    use vopnsensed::privileged_client::PrivError;
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let validate = PrivOp::FallbackValidate {
+        profile_id: "x".into(),
+    }
+    .name();
+    for _ in 0..200 {
+        h.app.privileged.script(
+            validate,
+            Err(PrivError::Refused {
+                code: PrivErrorCode::ExecutionFailed,
+                message: "dnsmasq: syntax check failed".into(),
+            }),
+        );
+    }
+    let mut cfg = valid_config();
+    cfg.failure.policy = FailurePolicy::FailOpen;
+    cfg.failure.disclosures_acknowledged = FailOpenDisclosure::ALL.to_vec();
+    let op = h
+        .activate(&dir.path().join("root"), cfg)
+        .await
+        .expect("activate");
+    assert_eq!(
+        op.state,
+        vop_domain::operation::OperationState::Succeeded,
+        "{op:?}"
+    );
+    assert!(
+        h.until(10, |h| h
+            .ctx()
+            .state
+            .capability(CapabilityId::Fallback)
+            .is_some_and(|c| c.status == CapStatus::Failed))
+            .await,
+        "{:?}",
+        h.ctx().state.capability(CapabilityId::Fallback)
+    );
+    let cap = h
+        .ctx()
+        .state
+        .capability(CapabilityId::Fallback)
+        .expect("fallback");
+    assert!(cap.mandatory && cap.enabled, "{cap:?}");
+    assert!(cap.detail.contains("syntax check failed"), "{cap:?}");
+    assert!(h.priv_ops().iter().any(|o| o == "fallback_validate"));
+    let snap = h.ctx().state.tick();
+    assert_ne!(
+        snap.state,
+        vop_domain::state::AppState::Operational,
+        "{snap:?}"
+    );
+    assert!(
+        h.ctx()
+            .state
+            .alarms()
+            .iter()
+            .any(|a| a.code == "fallback-profile"),
+        "alarm raised"
+    );
+    h.ctx().areas.lifecycle.stop();
+}

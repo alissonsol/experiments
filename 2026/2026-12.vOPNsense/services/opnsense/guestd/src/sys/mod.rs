@@ -13,8 +13,11 @@
 //! * [`HostOps`] covers `statvfs` and `chown`;
 //! * [`lock`] holds the `flock` used for `config.xml`;
 //! * [`icapd_uds`] is the HTTP-over-Unix-socket client of `vop-icapd`;
-//! * [`platform`] holds the FreeBSD/OPNsense binary paths.
+//! * [`platform`] holds the FreeBSD/OPNsense binary paths;
+//! * [`enroll_isolation`] runs the enrollment page in a confined,
+//!   unprivileged child process.
 
+pub mod enroll_isolation;
 pub mod fake;
 pub mod icapd_uds;
 pub mod lock;

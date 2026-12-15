@@ -8,16 +8,17 @@
 //! source of truth; this test checks that the installed
 //! `packaging/systemd/vopnsense.tmpfiles` / `vopnsense.sysusers` carry
 //! them and that `vopnsense-privileged.service` has the sandbox
-//! exceptions. It skips when the packaging files are not available (e.g.
-//! in a build sandbox that only ships this crate).
+//! exceptions. A missing packaging file fails the test (Bazel provides
+//! them as test data through `//:packaging_files`).
 
 use std::path::Path;
 
-fn packaging(rel: &str) -> Option<String> {
+fn packaging(rel: &str) -> String {
     let p = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packaging")
         .join(rel);
-    std::fs::read_to_string(p).ok()
+    std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("packaging/{rel} must be present ({}): {e}", p.display()))
 }
 
 fn normalized_lines(text: &str) -> Vec<String> {
@@ -29,13 +30,8 @@ fn normalized_lines(text: &str) -> Vec<String> {
 
 #[test]
 fn packaging_contract_is_met() {
-    let (Some(tmpfiles), Some(unit)) = (
-        packaging("systemd/vopnsense.tmpfiles"),
-        packaging("systemd/vopnsense-privileged.service"),
-    ) else {
-        eprintln!("skipped: packaging/systemd is not available");
-        return;
-    };
+    let tmpfiles = packaging("systemd/vopnsense.tmpfiles");
+    let unit = packaging("systemd/vopnsense-privileged.service");
     let lines = normalized_lines(&tmpfiles);
     let required = [
         "d /var/lib/vopnsense 0755 root vopnsense -",
@@ -50,33 +46,28 @@ fn packaging_contract_is_met() {
         );
     }
     // the helper's fragment lists exactly these and is carried verbatim
-    if let Some(fragment) = packaging("host/vopnsense-privileged.tmpfiles") {
-        let frag = normalized_lines(&fragment);
-        assert_eq!(
-            frag,
-            required.map(str::to_owned).to_vec(),
-            "packaging/host fragment drifted"
+    let frag = normalized_lines(&packaging("host/vopnsense-privileged.tmpfiles"));
+    assert_eq!(
+        frag,
+        required.map(str::to_owned).to_vec(),
+        "packaging/host fragment drifted"
+    );
+    for l in &frag {
+        assert!(
+            lines.contains(l),
+            "vopnsense.tmpfiles lacks fragment line {l:?}"
         );
-        for l in &frag {
-            assert!(
-                lines.contains(l),
-                "vopnsense.tmpfiles lacks fragment line {l:?}"
-            );
-        }
     }
-    if let (Some(fragment), Some(sysusers)) = (
-        packaging("host/vopnsense-privileged.sysusers"),
-        packaging("systemd/vopnsense.sysusers"),
-    ) {
-        let installed = normalized_lines(&sysusers);
-        for l in normalized_lines(&fragment) {
-            let user = l.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-            assert_eq!(user, "u vopnsense");
-            assert!(
-                installed.iter().any(|i| i.starts_with("u vopnsense ")),
-                "vopnsense.sysusers lacks {l:?}"
-            );
-        }
+    let installed = normalized_lines(&packaging("systemd/vopnsense.sysusers"));
+    let fragment = normalized_lines(&packaging("host/vopnsense-privileged.sysusers"));
+    assert!(!fragment.is_empty(), "the sysusers fragment is empty");
+    for l in fragment {
+        let user = l.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+        assert_eq!(user, "u vopnsense");
+        assert!(
+            installed.iter().any(|i| i.starts_with("u vopnsense ")),
+            "vopnsense.sysusers lacks {l:?}"
+        );
     }
     let unit_lines = normalized_lines(&unit);
     let has = |key: &str, word: &str| {
@@ -114,23 +105,15 @@ fn packaging_contract_is_met() {
 }
 
 /// `RuntimeDirectory=` is deleted whenever the unit stops (also on
-/// `Restart=on-failure` and on the restart of `InstallRelease`), but the
+/// `Restart=on-failure` and on the restart after a release activation), but the
 /// transient `vopnsense-fallback-dnsmasq` / `vopnsense-fallback-pppd` units
 /// keep running during fail-open and need `dnsmasq.conf`, the lease file
 /// and `pppoe.options` in `/run/vopnsense-privileged/fallback`; the leases
 /// are exported at `FallbackDeactivate` (FAIL-004 handback). So the unit
 /// must keep the directory across restarts.
-///
-/// Ignored until `packaging/systemd/vopnsense-privileged.service` (owned by
-/// the packaging work item) carries `RuntimeDirectoryPreserve=yes`; run
-/// with `--ignored` to check it.
 #[test]
-#[ignore = "pending packaging/systemd/vopnsense-privileged.service update (RuntimeDirectoryPreserve=yes)"]
 fn runtime_directory_survives_helper_restarts() {
-    let Some(unit) = packaging("systemd/vopnsense-privileged.service") else {
-        eprintln!("skipped: packaging/systemd is not available");
-        return;
-    };
+    let unit = packaging("systemd/vopnsense-privileged.service");
     let preserved = normalized_lines(&unit)
         .iter()
         .filter_map(|l| l.strip_prefix("RuntimeDirectoryPreserve="))

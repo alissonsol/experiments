@@ -214,6 +214,7 @@ pub struct Configctl {
     clamav_pending: std::sync::Mutex<Option<ConfigctlAction>>,
     squid: Option<SquidSwapInit>,
     squid_check: Option<Arc<crate::squid_check::SquidEffectiveCheck>>,
+    clamd_limits: Option<Arc<crate::clamd_limits::ClamdLimitOverlay>>,
     status_grace: Duration,
     allowlist: RwLock<Allowlist>,
 }
@@ -244,6 +245,7 @@ impl Configctl {
             clamav_pending: std::sync::Mutex::new(None),
             squid: None,
             squid_check: None,
+            clamd_limits: None,
             // Unit tests check down statuses without waiting.
             status_grace: if cfg!(test) {
                 Duration::ZERO
@@ -375,6 +377,122 @@ impl Configctl {
     ) -> Configctl {
         self.squid_check = Some(check);
         self
+    }
+
+    /// Enforces the approved clamd limits ([`crate::clamd_limits`]): the
+    /// overlay is composed and verified before every `clamav start|restart`
+    /// (a failure fails the action, so clamd is never started on the
+    /// stock limits by guestd), and the started clamd must run with it.
+    pub fn with_clamd_limits(
+        mut self,
+        overlay: Arc<crate::clamd_limits::ClamdLimitOverlay>,
+    ) -> Configctl {
+        self.clamd_limits = Some(overlay);
+        self
+    }
+
+    fn starts_clamd(a: &ConfigctlAction) -> bool {
+        a.service == "clamav"
+            && a.args.is_empty()
+            && matches!(a.action.as_str(), "start" | "restart")
+    }
+
+    /// After a successful clamd (re)start: a clamd that runs without the
+    /// composed configuration fails the action (and is a health fault). A
+    /// clamd whose arguments stay unreadable keeps the runtime fault
+    /// (health reports clamd down) until the reconcile task verifies it; a
+    /// failed start leaves the runtime fault as it was.
+    async fn check_clamd_limits(&self, a: &ConfigctlAction, r: ReloadResult) -> ReloadResult {
+        use crate::clamd_limits::RunningClamd;
+        let Some(overlay) = self.clamd_limits.as_ref() else {
+            return r;
+        };
+        if !r.ok || !Self::starts_clamd(a) || !overlay.installed() {
+            return r;
+        }
+        let running = overlay.running_clamd_settled().await;
+        overlay.observe(&running);
+        match running {
+            RunningClamd::WithoutOverlay(_) => ReloadResult {
+                ok: false,
+                detail: overlay.fault().unwrap_or_default(),
+                ..r
+            },
+            RunningClamd::WithOverlay(line) => ReloadResult {
+                detail: format!("{}; approved clamd limits in force ({line})", r.detail),
+                ..r
+            },
+            RunningClamd::Unverified => ReloadResult {
+                detail: format!(
+                    "{}; clamd limits not yet verified (no pid file): clamd is reported down until they are",
+                    r.detail
+                ),
+                ..r
+            },
+            RunningClamd::NotRunning => r,
+        }
+    }
+
+    /// Re-applies the clamd limit overlay (guestd background task): after
+    /// a configd template reload (GUI save, firmware or plugin update) the
+    /// composed file is rebuilt from the new `clamd.conf`, and a running
+    /// clamd that does not use the current overlay is restarted through
+    /// `configctl clamav restart`. The runtime fault is set before that
+    /// restart and cleared only once the restarted clamd is seen with the
+    /// overlay. `None` when nothing had to be done.
+    pub async fn reconcile_clamd_limits(&self) -> Option<ReloadResult> {
+        use crate::clamd_limits::{OverlayState, RunningClamd};
+        let overlay = self.clamd_limits.as_ref()?;
+        let state = match overlay.ensure().await {
+            Ok(s) => s,
+            Err(detail) => {
+                return Some(ReloadResult {
+                    action: "clamd limit overlay".into(),
+                    ok: false,
+                    detail,
+                });
+            }
+        };
+        if matches!(state, OverlayState::NotConfigured | OverlayState::NoBase) {
+            overlay.set_runtime_fault(None);
+            return None;
+        }
+        let running = overlay.running_clamd().await;
+        overlay.observe(&running);
+        match &running {
+            RunningClamd::NotRunning => return None,
+            RunningClamd::WithOverlay(_) if state == OverlayState::Current => return None,
+            RunningClamd::Unverified => {
+                return Some(ReloadResult {
+                    action: "clamd limit check".into(),
+                    ok: false,
+                    detail: overlay.fault().unwrap_or_default(),
+                });
+            }
+            RunningClamd::WithOverlay(_) => overlay.set_runtime_fault(Some(format!(
+                "clamd limits not enforced: clamd runs with an outdated {}",
+                overlay.paths().overlay_conf().display()
+            ))),
+            RunningClamd::WithoutOverlay(_) => {}
+        }
+        let restart = ConfigctlAction::new("clamav", "restart", &[]);
+        if !self.has("clamav", &["restart"]) {
+            let detail = "clamd limits not enforced: configd has no `clamav restart` to apply them"
+                .to_owned();
+            overlay.set_runtime_fault(Some(detail.clone()));
+            return Some(ReloadResult {
+                action: restart.command_line(),
+                ok: false,
+                detail,
+            });
+        }
+        let r = self.run_and_verify(&restart).await;
+        if r.ok {
+            tracing::info!("clamd restarted with the approved limits");
+        } else {
+            tracing::warn!(detail = %r.detail, "restarting clamd with the approved limits failed");
+        }
+        Some(r)
     }
 
     fn awaiting_signatures(
@@ -533,6 +651,16 @@ impl Configctl {
     /// when configd defines one (design 11.4 step 6).
     pub async fn run_and_verify(&self, a: &ConfigctlAction) -> ReloadResult {
         let action = a.command_line();
+        if Self::starts_clamd(a)
+            && let Some(overlay) = self.clamd_limits.as_ref()
+            && let Err(detail) = overlay.ensure().await
+        {
+            return ReloadResult {
+                action,
+                ok: false,
+                detail,
+            };
+        }
         let started = self.start_instead_of_restart(a).await;
         let a = started.as_ref().unwrap_or(a);
         let mut r = self.run_and_check(action.clone(), a).await;
@@ -545,6 +673,7 @@ impl Configctl {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
+        let r = self.check_clamd_limits(a, r).await;
         self.check_squid(a, r).await
     }
 
@@ -1280,5 +1409,143 @@ mod tests {
             .run_and_verify(&ConfigctlAction::new("proxy", "reconfigure", &[]))
             .await;
         assert!(!r.ok && r.detail.contains("status check failed"), "{r:?}");
+    }
+
+    /// The approved clamd limits are composed and verified before every
+    /// clamd (re)start, and the started clamd must run with them.
+    #[tokio::test]
+    async fn clamd_starts_only_with_the_limit_overlay() {
+        use crate::clamd_limits::{ClamdLimitOverlay, OverlayPaths};
+        const CLAMCONF: &str = "/usr/local/bin/clamconf";
+        const PGREP: &str = "/bin/pgrep";
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::new());
+        let bin = "/usr/local/sbin/configctl";
+        let paths = OverlayPaths::under(dir.path(), &dir.path().join("icapd.toml"));
+        let overlay = Arc::new(
+            ClamdLimitOverlay::new(runner.clone(), CLAMCONF, PGREP, paths.clone())
+                .with_settle_delay(std::time::Duration::ZERO),
+        );
+        let db = tempfile::tempdir().expect("db");
+        std::fs::write(db.path().join("main.cvd"), "x").expect("w");
+        let mut al = Allowlist::default();
+        al.parse_file("clamav", "[restart]\n[start]\n[status]\n");
+        let c = Configctl::new(runner.clone(), bin, Path::new("/nonexistent"), al)
+            .with_clamav_db(db.path())
+            .with_clamd_limits(overlay.clone());
+        runner.on(&[bin, "clamav"], CmdOutput::ok("OK\n"));
+        runner.on(
+            &[bin, "clamav", "status"],
+            CmdOutput::ok("clamav_clamd is running as pid 812.\n"),
+        );
+        let restart = ConfigctlAction::new("clamav", "restart", &[]);
+
+        // Nothing delivered yet: clamd restarts as before.
+        let r = c.run_and_verify(&restart).await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(c.reconcile_clamd_limits().await, None);
+
+        // Limits and os-clamav's clamd.conf present; clamconf refuses.
+        std::fs::write(
+            &paths.limits_source,
+            "[clamav]\nstream_max_length = 100\nmax_scan_size = 100\nmax_file_size = 100\nmax_recursion = 4\nmax_files = 9\nmax_embedded_pe = 50\nmax_scan_time_ms = 1000\n",
+        )
+        .expect("w");
+        std::fs::create_dir_all(paths.base.parent().expect("d")).expect("mk");
+        std::fs::write(&paths.base, "User clamav\n").expect("w");
+        runner.on(&[CLAMCONF], CmdOutput::failed(1, "ERROR: Parse error"));
+        runner.clear_calls();
+        let r = c.run_and_verify(&restart).await;
+        assert!(
+            !r.ok && r.detail.contains("clamd limits not enforced"),
+            "{r:?}"
+        );
+        assert!(
+            !runner.call_lines().iter().any(|l| l.starts_with(bin)),
+            "clamd is not restarted without the overlay"
+        );
+        let r = c.reconcile_clamd_limits().await.expect("fault");
+        assert!(!r.ok, "{r:?}");
+
+        // clamconf confirms; the running clamd still lacks the overlay.
+        let shown = "Config file: clamd.conf\nStreamMaxLength = \"100\"\nMaxScanSize = \"100\"\nMaxFileSize = \"100\"\nMaxRecursion = \"4\"\nMaxFiles = \"9\"\nMaxEmbeddedPE = \"50\"\nMaxScanTime = \"1000\"\nAlertExceedsMax = \"yes\"\n";
+        runner.on(&[CLAMCONF], CmdOutput::ok(shown));
+        runner.on(&[PGREP], CmdOutput::ok("812 /usr/local/sbin/clamd\n"));
+        let r = c.run_and_verify(&restart).await;
+        assert!(!r.ok && r.detail.contains("runs without"), "{r:?}");
+        assert!(overlay.fault().is_some());
+        // With the overlay in its arguments: verified.
+        let with = format!(
+            "812 /usr/local/sbin/clamd -c {}\n",
+            paths.overlay_conf().display()
+        );
+        runner.on(&[PGREP], CmdOutput::ok(&with));
+        let r = c.run_and_verify(&restart).await;
+        assert!(
+            r.ok && r.detail.contains("approved clamd limits in force"),
+            "{r:?}"
+        );
+        assert!(overlay.fault().is_none());
+        assert_eq!(c.reconcile_clamd_limits().await, None);
+
+        // A template reload rewrote clamd.conf: recomposed and restarted.
+        std::fs::write(&paths.base, "User clamav\nScanPE yes\n").expect("w");
+        runner.clear_calls();
+        let r = c.reconcile_clamd_limits().await.expect("restarted");
+        assert!(r.ok && r.action == "configctl clamav restart", "{r:?}");
+        assert!(
+            std::fs::read_to_string(paths.overlay_conf())
+                .expect("r")
+                .contains("ScanPE yes")
+        );
+        // clamd stopped: nothing to restart.
+        runner.on(&[PGREP], CmdOutput::failed(1, ""));
+        std::fs::write(&paths.base, "User clamav\n").expect("w");
+        assert_eq!(c.reconcile_clamd_limits().await, None);
+
+        // A clamd on its default limits whose restart fails: the runtime
+        // fault stays (health reports clamd down), also on the next tick
+        // when the composed files are already current.
+        runner.on(&[PGREP], CmdOutput::ok("812 /usr/local/sbin/clamd\n"));
+        runner.on(
+            &[bin, "clamav", "restart"],
+            CmdOutput::failed(1, "clamd failed to start"),
+        );
+        for _ in 0..2 {
+            let r = c.reconcile_clamd_limits().await.expect("attempted");
+            assert!(!r.ok, "{r:?}");
+            let f = overlay.fault().expect("fault kept");
+            assert!(f.contains("runs without"), "{f}");
+        }
+        // Its pid file is missing: unverifiable, reported down, and the
+        // action that started it succeeds with that note.
+        runner.on(&[bin, "clamav", "restart"], CmdOutput::ok("OK\n"));
+        runner.on(
+            &[PGREP, "-l"],
+            CmdOutput::failed(3, "pgrep: Cannot open pidfile"),
+        );
+        runner.on(&[PGREP, "-x"], CmdOutput::ok("812\n"));
+        let r = c.reconcile_clamd_limits().await.expect("unverified");
+        assert!(!r.ok && r.detail.contains("not verified"), "{r:?}");
+        let r = c.run_and_verify(&restart).await;
+        assert!(r.ok && r.detail.contains("not yet verified"), "{r:?}");
+        assert!(overlay.fault().expect("f").contains("not verified"));
+        // Seen with the overlay: cleared.
+        runner.on(&[PGREP, "-l"], CmdOutput::ok(&with));
+        assert_eq!(c.reconcile_clamd_limits().await, None);
+        assert!(overlay.fault().is_none());
+
+        // A clamd running without it, but configd has no restart action.
+        runner.on(&[PGREP], CmdOutput::ok("812 /usr/local/sbin/clamd\n"));
+        let mut al = Allowlist::default();
+        al.parse_file("clamav", "[status]\n");
+        let c2 = Configctl::new(runner.clone(), bin, Path::new("/nonexistent"), al)
+            .with_clamd_limits(overlay.clone());
+        let r = c2.reconcile_clamd_limits().await.expect("fault");
+        assert!(!r.ok && r.detail.contains("no `clamav restart`"), "{r:?}");
+        assert!(overlay.fault().is_some());
+        // Without an overlay nothing is reconciled.
+        let c3 = Configctl::new(runner, bin, Path::new("/nonexistent"), Allowlist::default());
+        assert_eq!(c3.reconcile_clamd_limits().await, None);
     }
 }

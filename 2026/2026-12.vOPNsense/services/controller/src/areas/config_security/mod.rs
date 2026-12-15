@@ -384,22 +384,33 @@ pub async fn sync_ids_rules(ctx: &AppContext) -> Result<Option<ids::RuleUpdateRe
             e.to_string(),
         )
     })?;
-    let Some(report) = area
+    let report = area
         .ids
-        .update_rule_texts(&ctx.db, &texts, ctx.clock.now())?
-    else {
-        return Ok(None);
+        .update_rule_texts(&ctx.db, &texts, ctx.clock.now())?;
+    let what = match &report {
+        Some(r) => {
+            area.attribution_changed();
+            format!(
+                "IDS rule inventory {}: {} rule(s), {} to review, {} approved drop(s) reverted to alert",
+                r.version,
+                r.rules,
+                r.review_queue.len(),
+                r.reverted_drops
+            )
+        }
+        // The inventory was committed by an earlier sync whose push never
+        // succeeded (live OPNsense 26.7: a refused render; also a failed
+        // operation or a restart in between): unchanged files must not
+        // leave the payload layer unrendered until the next rule change.
+        // The pushed version is persisted (`ids::PushMarker`).
+        None if area.ids.push_pending() => {
+            "IDS policy push retried: the push of the current rule inventory has not succeeded"
+                .to_owned()
+        }
+        None => return Ok(None),
     };
-    area.attribution_changed();
-    let what = format!(
-        "IDS rule inventory {}: {} rule(s), {} to review, {} approved drop(s) reverted to alert",
-        report.version,
-        report.rules,
-        report.review_queue.len(),
-        report.reverted_drops
-    );
     handlers::submit_policy_push(ctx, None, crate::ops::Origin::System, &what).await?;
-    Ok(Some(report))
+    Ok(report)
 }
 
 /// Configuration & security endpoints.

@@ -7,8 +7,9 @@
 //!   (identity ACL helper, SSL bump peek/splice/bump, origin validation,
 //!   ICAP chain, transaction id, `logformat vop`). Cache directives are
 //!   rendered by `vop-cache` into their own include.
-//! * [`render_noinspect_sni`] renders the SNI regex list read by the
-//!   `vop_noinspect_sni` ACL.
+//! * [`render_noinspect_sni`] renders the SNI exclusion list (dstdomain
+//!   form) read by the `vop_noinspect_sni` ACL and appended to os-squid's
+//!   `bump_nobumpsites` ACL.
 //! * [`proxy_model_section`] renders the OPNsense proxy MVC model
 //!   (`OPNsense/proxy`) as an [`XmlSection`].
 //! * [`Txid`] and [`VopAccessLine`] parse the two transaction-id variants
@@ -98,9 +99,16 @@ pub const CICAP_PORT: u16 = 1344;
 pub const CICAP_SERVICE: &str = "avscan";
 /// Request header carrying the transaction id (removed towards origins).
 pub const TXID_HEADER: &str = "X-Vop-Txid";
-/// Never-matching regex written when no SNI exclusion is approved, so the
-/// ACL file is never empty.
-pub const NOINSPECT_PLACEHOLDER: &str = r"^vop-noinspect-none\.invalid$";
+/// Probe-origin CA certificate written by vop-guestd (design 15.5
+/// [FG-04] fallback): os-squid's `ssl_bump` rules stare at step 2 and bump
+/// at step 3, so Squid connects to the probe's original destination (the
+/// network's gateway address, port 443) before it bumps; vop-guestd's
+/// probe origin answers there with a leaf of this CA.
+pub const PROBE_ORIGIN_CA_PATH: &str = "/usr/local/vopnsense/etc/probe-origin/ca.pem";
+
+/// Never-matching name (`.invalid` is reserved, RFC 6761) written when no
+/// SNI exclusion is approved, so the ACL file is never empty.
+pub const NOINSPECT_PLACEHOLDER: &str = "vop-noinspect-none.invalid";
 
 /// How Squid passes the transaction id to `vop-icapd` (design 15.1,
 /// **[FG-04]**). The variant supported by the qualified Squid is recorded
@@ -155,7 +163,7 @@ pub struct SquidCapabilities {
 pub struct SquidIncludeParams {
     /// External ACL helper binary.
     pub helper_path: String,
-    /// SNI regex list.
+    /// SNI exclusion list (dstdomain form).
     pub noinspect_sni_file: String,
     /// Probe host name.
     pub probe_host: String,
@@ -174,6 +182,12 @@ pub struct SquidIncludeParams {
     pub gateway_addrs: Vec<IpAddr>,
     /// Origin trust bundle.
     pub tls_cafile: String,
+    /// Probe-origin CA certificate (design 15.5 [FG-04] fallback), trusted
+    /// for upstream connections in addition to [`Self::tls_cafile`]
+    /// (`tls_outgoing_options` loads every `cafile=`). vop-guestd
+    /// generates it ([`PROBE_ORIGIN_CA_PATH`]); `None` renders no second
+    /// file.
+    pub probe_origin_cafile: Option<String>,
     /// `vop-icapd` port.
     pub icapd_port: u16,
     /// c-icap port.
@@ -199,6 +213,7 @@ impl Default for SquidIncludeParams {
             manager_port: MANAGER_PORT,
             gateway_addrs: Vec::new(),
             tls_cafile: "/usr/local/share/certs/ca-root-nss.crt".into(),
+            probe_origin_cafile: Some(PROBE_ORIGIN_CA_PATH.into()),
             icapd_port: ICAPD_PORT,
             cicap_port: CICAP_PORT,
             cicap_service: CICAP_SERVICE.into(),
@@ -234,6 +249,9 @@ impl SquidIncludeParams {
             ("access_log", &self.access_log),
         ] {
             check_path(field, p)?;
+        }
+        if let Some(c) = &self.probe_origin_cafile {
+            check_path("probe_origin_cafile", c)?;
         }
         if let Some(c) = &self.cache_include {
             check_path("cache_include", c)?;
@@ -348,22 +366,27 @@ pub fn include_file(
     )
 }
 
-/// The SNI regex list as a ready, validated guest file write for
+/// The SNI exclusion list as a ready, validated guest file write for
 /// [`GuestFileTarget::SquidNoInspectSni`] ([`NOINSPECT_SNI_PATH`]).
 pub fn noinspect_sni_file(
-    regexes: &[String],
+    domains: &[String],
     policy_version: &str,
 ) -> Result<GuestFileWrite, ProxyError> {
     crate::guest_file(
         GuestFileTarget::SquidNoInspectSni,
-        render_noinspect_sni(regexes, policy_version)?,
+        render_noinspect_sni(domains, policy_version)?,
     )
 }
 
-/// Renders the SNI regex list file (one regex per line). An empty list
+/// Renders the SNI exclusion list file: one entry per line in Squid's
+/// `dstdomain` form (`.example.com` = the name and every subdomain), as
+/// read by the `ssl::server_name` ACLs `vop_noinspect_sni` and
+/// `bump_nobumpsites` (os-squid's splice list, which the include extends;
+/// design 15.6, FG-04). Entries covered by a listed parent domain are
+/// dropped (Squid warns about and ignores such overlaps). An empty list
 /// renders [`NOINSPECT_PLACEHOLDER`] so the ACL is never empty.
 pub fn render_noinspect_sni(
-    regexes: &[String],
+    domains: &[String],
     policy_version: &str,
 ) -> Result<String, ProxyError> {
     let mut out = String::from(
@@ -373,19 +396,27 @@ pub fn render_noinspect_sni(
         return Err(invalid("policy_version", "control characters"));
     }
     out.push_str(&format!("# policy version: {policy_version}\n"));
-    if regexes.is_empty() {
+    let mut names = std::collections::BTreeSet::new();
+    for d in domains {
+        let name = d.strip_prefix('.').unwrap_or(d).to_ascii_lowercase();
+        if !is_valid_hostname(&name) || !name.contains('.') {
+            return Err(invalid("sni_domain", "not a domain name"));
+        }
+        names.insert(name);
+    }
+    let covered = |n: &str| {
+        names
+            .iter()
+            .any(|p| p.as_str() != n && n.ends_with(&format!(".{p}")))
+    };
+    let kept: Vec<&String> = names.iter().filter(|n| !covered(n)).collect();
+    if kept.is_empty() {
         out.push_str(NOINSPECT_PLACEHOLDER);
         out.push('\n');
     }
-    for r in regexes {
-        if r.is_empty()
-            || r.chars().any(|c| c.is_whitespace() || c.is_control())
-            || r.starts_with('#')
-        {
-            return Err(invalid("sni_regex", "empty, whitespace or comment"));
-        }
-        regex::Regex::new(r).map_err(|e| invalid("sni_regex", &e.to_string()))?;
-        out.push_str(r);
+    for n in kept {
+        out.push('.');
+        out.push_str(n);
         out.push('\n');
     }
     Ok(out)
@@ -1043,7 +1074,7 @@ mod tests {
             "ssl_bump splice vop_noinspect_sni",
             "ssl_bump bump all",
             "sslproxy_cert_error deny all",
-            "tls_outgoing_options cafile=/usr/local/share/certs/ca-root-nss.crt min-version=1.2",
+            "tls_outgoing_options cafile=/usr/local/share/certs/ca-root-nss.crt cafile=/usr/local/vopnsense/etc/probe-origin/ca.pem min-version=1.2",
             "icap_service vop_req reqmod_precache bypass=off on-overload=block icap://127.0.0.1:1345/req",
             "icap_service cicap_av respmod_precache bypass=off on-overload=block icap://127.0.0.1:1344/avscan",
             "adaptation_service_chain vop_resp_chain vop_resp cicap_av",
@@ -1155,6 +1186,18 @@ mod tests {
         assert!(!s.contains("%>bs"), "Squid has no %>bs logformat code");
         assert!(s.contains(&format!(" %>a-%>p-%master_xaction {LOGFORMAT_TAIL}\n")));
         assert!(s.contains("request_header_access X-Vop-Txid deny all"));
+        // Without a probe-origin CA only the public roots are trusted.
+        let s = render_include(
+            &SquidIncludeParams {
+                probe_origin_cafile: None,
+                ..p
+            },
+            &caps,
+        )
+        .expect("render");
+        assert!(s.contains(
+            "tls_outgoing_options cafile=/usr/local/share/certs/ca-root-nss.crt min-version=1.2\n"
+        ));
     }
 
     /// Fills the codes of a rendered `logformat vop` line with sample
@@ -1248,6 +1291,10 @@ mod tests {
                 ..Default::default()
             },
             SquidIncludeParams {
+                probe_origin_cafile: Some("/a b".into()),
+                ..Default::default()
+            },
+            SquidIncludeParams {
                 cache_include: Some("/a b".into()),
                 ..Default::default()
             },
@@ -1320,12 +1367,22 @@ mod tests {
     fn sni_file() {
         let s = render_noinspect_sni(&[], "1").expect("r");
         assert!(s.lines().any(|l| l == NOINSPECT_PLACEHOLDER));
-        let s = render_noinspect_sni(&[r"(^|\.)bank\.example$".into()], "2026.12.1").expect("r");
-        assert!(s.ends_with("(^|\\.)bank\\.example$\n"));
+        let s = render_noinspect_sni(
+            &[
+                "Bank.example".into(),
+                ".push.apple.com".into(),
+                "courier.push.apple.com".into(),
+                "bank.example".into(),
+            ],
+            "2026.12.1",
+        )
+        .expect("r");
+        assert!(s.ends_with("\n.bank.example\n.push.apple.com\n"), "{s}");
+        assert!(!s.contains("courier"), "covered by its parent: {s}");
         assert!(!s.contains(NOINSPECT_PLACEHOLDER));
-        assert!(render_noinspect_sni(&["a b".into()], "1").is_err());
-        assert!(render_noinspect_sni(&["#x".into()], "1").is_err());
-        assert!(render_noinspect_sni(&["(".into()], "1").is_err());
+        for bad in ["a b", "#x", "(", "localhost", "", "."] {
+            assert!(render_noinspect_sni(&[bad.into()], "1").is_err(), "{bad}");
+        }
         assert!(render_noinspect_sni(&[], "1\n2").is_err());
     }
 
@@ -1567,6 +1624,7 @@ mod tests {
             GuestFileTarget::SquidCacheInclude.path()
         );
         assert!(noinspect_sni_file(&["(".into()], "1").is_err());
+        assert!(noinspect_sni_file(&["bank.example".into()], "1").is_ok());
         assert!(
             include_file(
                 &SquidIncludeParams {

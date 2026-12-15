@@ -7,7 +7,10 @@
 //!   connection. In setup mode the controller's own uid is also allowed.
 //! * Loopback HTTPS: a one-time login token (256-bit, hex, 60 s, single
 //!   use, only hashes kept) minted over the Unix socket is exchanged for a
-//!   session cookie (`vop_session`, HttpOnly, Secure, SameSite=Strict,
+//!   session cookie. Redemption is bound to the uid the token was issued
+//!   to: the uid owning the loopback TCP peer socket (kernel socket table)
+//!   must match, so a token observed by another local user is useless. The
+//!   result is a session cookie (`vop_session`, HttpOnly, Secure, SameSite=Strict,
 //!   12 h idle / 7 d absolute, bound to the uid; group membership
 //!   re-checked every 60 s). Mutations need the double-submit CSRF token
 //!   (`X-Vop-CSRF` equal to the session's token). `Host` must be the exact
@@ -37,8 +40,13 @@ pub const CSRF_COOKIE: &str = "vop_csrf";
 /// Default loopback HTTPS port.
 pub const DEFAULT_HTTPS_PORT: u16 = 47443;
 
-/// Account database (live lookups; [`crate::sys::accounts`] in production).
+/// Account database and loopback peer identification (live lookups;
+/// [`crate::sys::accounts`] in production).
 pub trait Accounts: Send + Sync + std::fmt::Debug {
+    /// uid owning the loopback TCP client socket of the connection
+    /// `peer` -> `local` (`local` is the controller's listening side), or
+    /// `None` when it cannot be determined.
+    fn tcp_peer_uid(&self, local: SocketAddr, peer: SocketAddr) -> Option<u32>;
     /// User name of `uid`.
     fn user_name(&self, uid: u32) -> Option<String>;
     /// True when `uid` is currently a member of `group`.
@@ -48,9 +56,13 @@ pub trait Accounts: Send + Sync + std::fmt::Debug {
 }
 
 /// In-memory account database for tests.
+///
+/// Loopback peers are identified like production (the kernel socket table,
+/// read only) unless [`FakeAccounts::pin_tcp_peer_uid`] fixes the answer.
 #[derive(Debug, Default)]
 pub struct FakeAccounts {
     users: Mutex<HashMap<u32, (String, Vec<String>)>>,
+    tcp_peer: Mutex<Option<Option<u32>>>,
 }
 
 impl FakeAccounts {
@@ -70,6 +82,12 @@ impl FakeAccounts {
         );
     }
 
+    /// Fixes the answer of [`Accounts::tcp_peer_uid`] for every connection
+    /// (for requests built in memory, whose addresses are not real sockets).
+    pub fn pin_tcp_peer_uid(&self, uid: Option<u32>) {
+        *self.tcp_peer.lock() = Some(uid);
+    }
+
     /// Replaces the groups of `uid`.
     pub fn set_groups(&self, uid: u32, groups: &[&str]) {
         if let Some(u) = self.users.lock().get_mut(&uid) {
@@ -79,6 +97,12 @@ impl FakeAccounts {
 }
 
 impl Accounts for FakeAccounts {
+    fn tcp_peer_uid(&self, local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+        match *self.tcp_peer.lock() {
+            Some(pinned) => pinned,
+            None => crate::sys::accounts::proc_tcp_peer_uid(local, peer),
+        }
+    }
     fn user_name(&self, uid: u32) -> Option<String> {
         self.users.lock().get(&uid).map(|u| u.0.clone())
     }
@@ -96,6 +120,49 @@ impl Accounts for FakeAccounts {
             .any(|u| u.1.iter().any(|g| g == group));
         found.then_some(4242)
     }
+}
+
+/// Parses one `/proc/net/tcp{,6}` address (`0100007F:B953`): the address
+/// words are in host byte order, the port is plain hex.
+fn parse_proc_addr(field: &str) -> Option<SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let (addr, port) = field.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let word = |hex: &str| u32::from_str_radix(hex, 16).ok().map(u32::to_ne_bytes);
+    let ip = match addr.len() {
+        8 => IpAddr::V4(Ipv4Addr::from(word(addr)?)),
+        32 => {
+            let mut b = [0u8; 16];
+            for (i, chunk) in b.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *chunk = word(addr.get(i * 8..i * 8 + 8)?)?;
+            }
+            IpAddr::V6(Ipv6Addr::from(b))
+        }
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, port))
+}
+
+fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
+}
+
+/// Finds the uid owning the established client socket `peer` -> `local`
+/// in the text of `/proc/net/tcp` / `/proc/net/tcp6` tables.
+pub fn tcp_owner_uid(tables: &[&str], local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+    const ESTABLISHED: &str = "01";
+    tables
+        .iter()
+        .flat_map(|t| t.lines().skip(1))
+        .find_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (l, r, st, uid) = (f.get(1)?, f.get(2)?, f.get(3)?, f.get(7)?);
+            (*st == ESTABLISHED
+                && same_endpoint(parse_proc_addr(l)?, peer)
+                && same_endpoint(parse_proc_addr(r)?, local))
+            .then(|| uid.parse().ok())
+            .flatten()
+        })
 }
 
 /// How a connection reached the controller (inserted per connection by
@@ -357,14 +424,31 @@ impl AuthService {
     }
 
     /// Exchanges a login token for a session (single use, 60 s, the
-    /// account must still be an administrator).
-    pub fn login(&self, token: &str) -> Result<NewSession, ApiError> {
+    /// account must still be an administrator). `conn` is the loopback
+    /// connection (`local`, `peer`): the uid owning the peer socket must be
+    /// the uid the token was issued to (design 20.1). A token presented by
+    /// another uid is refused and stays redeemable by its owner.
+    pub fn login(
+        &self,
+        token: &str,
+        (local, peer): (SocketAddr, SocketAddr),
+    ) -> Result<NewSession, ApiError> {
         let now = self.clock.now();
-        let t = self
-            .tokens
-            .lock()
-            .remove(&digest(token))
-            .ok_or_else(unauthenticated)?;
+        let peer_uid = self.accounts.tcp_peer_uid(local, peer);
+        let key = digest(token);
+        let t = {
+            let mut tokens = self.tokens.lock();
+            let owner = tokens.get(&key).ok_or_else(unauthenticated)?.uid;
+            if peer_uid != Some(owner) {
+                tracing::warn!(
+                    %peer,
+                    peer_uid = ?peer_uid,
+                    "login token presented by a connection of another user; refused"
+                );
+                return Err(unauthenticated());
+            }
+            tokens.remove(&key).ok_or_else(unauthenticated)?
+        };
         if t.expires_at <= now || !self.is_admin(t.uid) {
             return Err(unauthenticated());
         }
@@ -519,8 +603,14 @@ mod tests {
     use super::*;
     use crate::clock::ManualClock;
 
+    const CONN: (SocketAddr, SocketAddr) = (
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 47443),
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 50000),
+    );
+
     fn svc(setup: bool) -> (AuthService, Arc<FakeAccounts>, Arc<ManualClock>) {
         let accounts = Arc::new(FakeAccounts::new());
+        accounts.pin_tcp_peer_uid(Some(1000));
         accounts.add_user(1000, "alice", &["vopnsense-admin"]);
         accounts.add_user(1001, "bob", &["users"]);
         let clock = Arc::new(ManualClock::new(UtcTimestamp::from_millis(
@@ -575,17 +665,17 @@ mod tests {
         let alice = s.authorize_peer(1000).expect("alice");
         let t = s.issue_login_token(&alice);
         assert_eq!(t.token.len(), 64);
-        let session = s.login(&t.token).expect("login");
+        let session = s.login(&t.token, CONN).expect("login");
         assert_eq!(session.info.user, "alice");
         assert_eq!(session.info.admin_cert_fp_sha256, "AA:BB");
         assert_eq!(
-            s.login(&t.token).expect_err("reuse").code,
+            s.login(&t.token, CONN).expect_err("reuse").code,
             ApiErrorCode::Unauthenticated
         );
         let t2 = s.issue_login_token(&alice);
         clock.advance_ms(LOGIN_TOKEN_TTL_MS);
-        assert!(s.login(&t2.token).is_err(), "expired");
-        assert!(s.login("deadbeef").is_err());
+        assert!(s.login(&t2.token, CONN).is_err(), "expired");
+        assert!(s.login("deadbeef", CONN).is_err());
     }
 
     #[test]
@@ -594,14 +684,17 @@ mod tests {
         let alice = s.authorize_peer(1000).expect("alice");
         let t = s.issue_login_token(&alice);
         accounts.set_groups(1000, &[]);
-        assert!(s.login(&t.token).is_err());
+        assert!(s.login(&t.token, CONN).is_err());
     }
 
     #[test]
     fn sessions_expire_idle_absolute_and_on_group_removal() {
         let (s, accounts, clock) = svc(false);
         let alice = s.authorize_peer(1000).expect("alice");
-        let login = |s: &AuthService| s.login(&s.issue_login_token(&alice).token).expect("login");
+        let login = |s: &AuthService| {
+            s.login(&s.issue_login_token(&alice).token, CONN)
+                .expect("login")
+        };
         // Idle timeout.
         let a = login(&s);
         clock.advance_ms(SESSION_IDLE_MS - 1);
@@ -641,7 +734,10 @@ mod tests {
     fn revocation_tokens_follow_the_session_lifetime() {
         let (s, accounts, clock) = svc(false);
         let alice = s.authorize_peer(1000).expect("alice");
-        let login = |s: &AuthService| s.login(&s.issue_login_token(&alice).token).expect("login");
+        let login = |s: &AuthService| {
+            s.login(&s.issue_login_token(&alice).token, CONN)
+                .expect("login")
+        };
         assert!(s.session_revoked("unknown").is_none());
         assert!(!s.revalidate("unknown"));
         // Logout cancels.
@@ -699,7 +795,9 @@ mod tests {
             ApiErrorCode::Forbidden
         );
         let alice = s.authorize_peer(1000).expect("alice");
-        let n = s.login(&s.issue_login_token(&alice).token).expect("login");
+        let n = s
+            .login(&s.issue_login_token(&alice).token, CONN)
+            .expect("login");
         assert!(s.check_csrf(&n.info, Some(&n.info.csrf_token)).is_ok());
         assert_eq!(
             s.check_csrf(&n.info, Some("x")).expect_err("csrf").code,
@@ -733,5 +831,65 @@ mod tests {
         assert!(cc.starts_with("vop_csrf=c") && !cc.contains("HttpOnly"));
         assert!(clear_cookies()[0].contains("Max-Age=0"));
         assert!(ct_eq("abc", "abc") && !ct_eq("abc", "abd") && !ct_eq("a", "ab"));
+    }
+
+    #[test]
+    fn a_token_presented_by_another_uid_is_refused_and_stays_valid() {
+        let (s, accounts, _) = svc(false);
+        let alice = s.authorize_peer(1000).expect("alice");
+        let t = s.issue_login_token(&alice);
+        // bob (or an unidentifiable peer) read the token from somewhere.
+        accounts.pin_tcp_peer_uid(Some(1001));
+        assert_eq!(
+            s.login(&t.token, CONN).expect_err("other uid").code,
+            ApiErrorCode::Unauthenticated
+        );
+        accounts.pin_tcp_peer_uid(None);
+        assert!(s.login(&t.token, CONN).is_err(), "unknown peer");
+        assert_eq!(s.session_count(), 0);
+        // The owner can still redeem it.
+        accounts.pin_tcp_peer_uid(Some(1000));
+        assert_eq!(s.login(&t.token, CONN).expect("owner").info.uid, 1000);
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn proc_net_tcp_tables_identify_the_peer_owner() {
+        let v4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+           0: 0100007F:B953 00000000:0000 0A 00000000:00000000 00:00000000 00000000   999        0 1 1 0 0\n\
+           1: 0100007F:B953 0100007F:C350 01 00000000:00000000 00:00000000 00000000   999        0 2 1 0 0\n\
+           2: 0100007F:C350 0100007F:B953 06 00000000:00000000 00:00000000 00000000     0        0 3 1 0 0\n\
+           3: 0100007F:C350 0100007F:B953 01 00000000:00000000 00:00000000 00000000  1000        0 4 1 0 0\n";
+        let (local, peer) = CONN;
+        assert_eq!(tcp_owner_uid(&[v4], local, peer), Some(1000));
+        // The server side of the connection is never taken for the client.
+        assert_eq!(tcp_owner_uid(&[v4], peer, local), Some(999));
+        let other: SocketAddr = "127.0.0.1:50001".parse().expect("addr");
+        assert_eq!(tcp_owner_uid(&[v4], local, other), None);
+        let v6 = "header\n\
+           0: 00000000000000000000000001000000:C350 00000000000000000000000001000000:B953 01 0:0 0:0 0 1234 0 5\n\
+           1: 0000000000000000FFFF00000100007F:C351 0000000000000000FFFF00000100007F:B953 01 0:0 0:0 0 4321 0 6\n\
+           2: garbage\n\
+           3: 0000:XYZ 00:00 01 0:0 0:0 0 1 0 7\n";
+        let l6: SocketAddr = "[::1]:47443".parse().expect("addr");
+        let p6: SocketAddr = "[::1]:50000".parse().expect("addr");
+        assert_eq!(tcp_owner_uid(&[v4, v6], l6, p6), Some(1234));
+        // IPv4-mapped entries match plain IPv4 addresses.
+        let mapped: SocketAddr = "127.0.0.1:50001".parse().expect("addr");
+        assert_eq!(tcp_owner_uid(&[v6], local, mapped), Some(4321));
+    }
+
+    #[test]
+    fn unpinned_fake_accounts_identify_real_loopback_peers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client =
+            std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (_server, peer) = listener.accept().expect("accept");
+        assert_eq!(peer, client.local_addr().expect("addr"));
+        let a = FakeAccounts::new();
+        assert_eq!(
+            a.tcp_peer_uid(listener.local_addr().expect("addr"), peer),
+            Some(nix::unistd::getuid().as_raw())
+        );
     }
 }

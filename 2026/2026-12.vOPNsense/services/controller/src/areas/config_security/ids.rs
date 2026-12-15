@@ -133,6 +133,68 @@ pub struct IdsState {
     inventory: RwLock<Option<Inventory>>,
     rules: RwLock<Vec<(RuleOrigin, ParsedRule)>>,
     texts_dir: RwLock<Option<PathBuf>>,
+    pushed: PushMarker,
+}
+
+/// File (next to the stored rule texts) holding the inventory version of
+/// the last `ids.policy` operation that succeeded.
+pub const PUSHED_VERSION_FILE: &str = "ids_policy_pushed";
+
+/// The inventory version whose IDS policy push last succeeded, persisted
+/// in the rule-texts directory so a push that never succeeded is retried
+/// after a controller restart too. Cloned into the `on_finish` hook of
+/// the `ids.policy` operation.
+#[derive(Debug, Clone, Default)]
+pub struct PushMarker {
+    inner: Arc<RwLock<PushMarkerState>>,
+}
+
+#[derive(Debug, Default)]
+struct PushMarkerState {
+    version: Option<String>,
+    dir: Option<PathBuf>,
+}
+
+impl PushMarker {
+    /// The recorded version.
+    pub fn version(&self) -> Option<String> {
+        self.inner.read().version.clone()
+    }
+
+    /// Records that the push of `version` succeeded (persisted when a
+    /// directory is set; a write failure only means one extra push after a
+    /// restart, so it is logged).
+    pub fn mark(&self, version: &str) {
+        let mut st = self.inner.write();
+        st.version = Some(version.to_owned());
+        if let Some(dir) = &st.dir {
+            let write = std::fs::create_dir_all(dir).and_then(|()| {
+                vop_storage::atomic::atomic_write_mode(
+                    &dir.join(PUSHED_VERSION_FILE),
+                    version.as_bytes(),
+                    0o600,
+                )
+                .map_err(std::io::Error::other)
+            });
+            if let Err(e) = write {
+                tracing::warn!(error = %e, "pushed IDS policy version not stored; the push is repeated after a restart");
+            }
+        }
+    }
+
+    fn load(&self, dir: &Path) {
+        let version = match std::fs::read_to_string(dir.join(PUSHED_VERSION_FILE)) {
+            Ok(v) => Some(v.trim().to_owned()).filter(|v| !v.is_empty()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "pushed IDS policy version unreadable; the policy is pushed again");
+                None
+            }
+        };
+        let mut st = self.inner.write();
+        st.version = version;
+        st.dir = Some(dir.to_path_buf());
+    }
 }
 
 impl std::fmt::Debug for IdsState {
@@ -153,6 +215,7 @@ impl Default for IdsState {
             inventory: RwLock::new(None),
             rules: RwLock::new(Vec::new()),
             texts_dir: RwLock::new(None),
+            pushed: PushMarker::default(),
         }
     }
 }
@@ -273,6 +336,7 @@ impl IdsState {
             Some(inv) => load_rule_texts(&dir, &inv.version).map_err(internal)?,
             None => None,
         };
+        self.pushed.load(&dir);
         *self.texts_dir.write() = Some(dir);
         let Some(t) = loaded else {
             return Ok(0);
@@ -322,6 +386,20 @@ impl IdsState {
         if let Err(e) = save_rule_texts(&dir, &stored) {
             tracing::warn!(error = %e, "IDS rule texts not stored; the payload rules wait for the next update after a restart");
         }
+    }
+
+    /// The marker recording the last successfully pushed inventory
+    /// version.
+    pub fn push_marker(&self) -> PushMarker {
+        self.pushed.clone()
+    }
+
+    /// True while the current inventory's IDS policy push has not
+    /// succeeded (never submitted, refused, failed, or interrupted by a
+    /// restart): the next rule sync pushes it again.
+    pub fn push_pending(&self) -> bool {
+        self.inventory()
+            .is_some_and(|i| self.pushed.version().as_deref() != Some(i.version.as_str()))
     }
 
     /// The current inventory.

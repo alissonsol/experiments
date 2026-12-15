@@ -173,7 +173,9 @@ vop_icapd_replay_device()
 		ifconfig "${vop_icapd_replay_iface}" create || err 1 "cannot create ${vop_icapd_replay_iface}"
 	fi
 	sysctl -q net.link.tap.up_on_open=1 >/dev/null 2>&1
-	ifconfig "${vop_icapd_replay_iface}" -arp up || err 1 "cannot bring ${vop_icapd_replay_iface} up"
+	# promisc: otherwise tap(4) drops the replay frames (synthetic
+	# destination MACs, see vop_payload_suricata).
+	ifconfig "${vop_icapd_replay_iface}" -arp promisc up || err 1 "cannot bring ${vop_icapd_replay_iface} up"
 	chown root:vopicap "/dev/${vop_icapd_replay_iface}" || err 1 "cannot hand /dev/${vop_icapd_replay_iface} to vopicap"
 	chmod 0660 "/dev/${vop_icapd_replay_iface}"
 }

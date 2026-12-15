@@ -124,8 +124,10 @@ describe('monitoring tab', () => {
     expect(t).toContain('vtnet0');
     expect(t).toContain('1 Gbit/s');
     const row = [...m.el.querySelectorAll('table[aria-label="Interfaces"] tbody tr')][0] as HTMLElement;
-    // rx_bytes, rx_rate and errors are unknown.
-    expect(row.querySelectorAll('span.unknown').length).toBe(3);
+    // rx_bytes, rx_packets, rx_rate and errors are unknown.
+    expect(row.querySelectorAll('span.unknown').length).toBe(4);
+    expect(t).toContain('RX packets');
+    expect(t).toContain('1,234,567');
     expect(m.el.querySelector(`tr[data-metric="${METRIC.nicRxRate}"]`)).not.toBeNull();
   });
 

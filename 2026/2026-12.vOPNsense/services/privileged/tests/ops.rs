@@ -31,35 +31,53 @@ fn topo() -> HostTopologySpec {
 
 #[tokio::test]
 async fn create_runtime_root_new_existing_and_refused() {
+    use std::os::unix::fs::MetadataExt;
     let h = Harness::new();
     let r = h
         .approved(PrivOp::CreateRuntimeRoot {
             path: "/srv/newroot".into(),
         })
         .await;
-    assert!(ok_message(&r).contains("created"));
-    let p = h.p("srv/newroot");
+    assert!(ok_message(&r).contains("created"), "{r:?}");
+    // no external program runs: everything goes through descriptors
+    assert!(h.argvs().is_empty());
+    let m = fs::metadata(h.root().join("srv/newroot")).expect("m");
+    assert!(m.is_dir());
+    assert_eq!(m.mode() & 0o7777, 0o750);
+    assert_eq!(m.uid(), my_uid());
+    assert_eq!(m.gid(), my_gid());
+    // missing ancestors are created 0755
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/data/vop/root".into(),
+        })
+        .await;
+    assert!(ok_message(&r).contains("created"), "{r:?}");
     assert_eq!(
-        h.argvs(),
-        vec![
-            v(&[MKDIR, "-p", "-m", "0750", "--", &p]),
-            v(&[CHOWN, "--no-dereference", "vopnsense:vopnsense", "--", &p]),
-            v(&[CHMOD, "0750", "--", &p]),
-        ]
+        fs::metadata(h.root().join("data/vop")).expect("m").mode() & 0o7777,
+        0o755
     );
-    // existing empty directory: adopted without mkdir
-    h.exec.clear_calls();
+    // existing empty directory: adopted, mode corrected
     fs::create_dir_all(h.root().join("srv/empty")).expect("mkdir");
+    fs::set_permissions(
+        h.root().join("srv/empty"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("chmod");
     let r = h
         .approved(PrivOp::CreateRuntimeRoot {
             path: "/srv/empty".into(),
         })
         .await;
     assert!(ok_message(&r).contains("adopted"));
-    assert_eq!(h.argvs().len(), 2);
-    // non-empty without marker: refused, nothing run
-    h.exec.clear_calls();
+    assert_eq!(
+        fs::metadata(h.root().join("srv/empty")).expect("m").mode() & 0o7777,
+        0o750
+    );
+    // non-empty without marker: refused, mode untouched
     fs::create_dir_all(h.root().join("srv/full")).expect("mkdir");
+    fs::set_permissions(h.root().join("srv/full"), fs::Permissions::from_mode(0o700))
+        .expect("chmod");
     fs::write(h.root().join("srv/full/data"), "x").expect("w");
     let r = h
         .approved(PrivOp::CreateRuntimeRoot {
@@ -67,7 +85,10 @@ async fn create_runtime_root_new_existing_and_refused() {
         })
         .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
-    assert!(h.argvs().is_empty());
+    assert_eq!(
+        fs::metadata(h.root().join("srv/full")).expect("m").mode() & 0o7777,
+        0o700
+    );
     // with the marker it is accepted
     fs::write(h.root().join("srv/full/.vopnsense-root"), "{}").expect("w");
     let r = h
@@ -91,15 +112,88 @@ async fn create_runtime_root_new_existing_and_refused() {
         })
         .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
-    // mkdir failure is reported
-    h.exec.on(&[MKDIR], CommandOutput::fail(1, "read-only"));
+    // a file as an ancestor is refused as well
     let r = h
         .approved(PrivOp::CreateRuntimeRoot {
-            path: "/srv/other".into(),
+            path: "/srv/file/sub".into(),
         })
         .await;
-    assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
-    assert!(err_message(&r).contains("read-only"));
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
+}
+
+#[tokio::test]
+async fn create_runtime_root_never_follows_symlinked_ancestors() {
+    let h = Harness::new();
+    // the controller plants `<runtime root>/l -> <victim>` (e.g.
+    // /etc/systemd/system) and asks for `<runtime root>/l/x.service.d`
+    let victim = h.root().join("etc/systemd/system");
+    fs::create_dir_all(&victim).expect("victim");
+    std::os::unix::fs::symlink(&victim, h.runtime_root().join("l")).expect("ln");
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/srv/vopnsense/l/vopnsense-privileged.service.d".into(),
+        })
+        .await;
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied, "{r:?}");
+    assert!(err_message(&r).contains("symlink"), "{r:?}");
+    assert!(!victim.join("vopnsense-privileged.service.d").exists());
+    // a symlink higher up (the first component) is refused too
+    std::os::unix::fs::symlink(&victim, h.root().join("opt2")).expect("ln");
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/opt2/x".into(),
+        })
+        .await;
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
+    assert!(!victim.join("x").exists());
+}
+
+#[tokio::test]
+async fn create_runtime_root_refuses_untrusted_ancestors() {
+    let h = Harness::new();
+    // a group/other-writable ancestor without the sticky bit
+    let open = h.root().join("shared");
+    fs::create_dir_all(&open).expect("mkdir");
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).expect("chmod");
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/shared/root".into(),
+        })
+        .await;
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied, "{r:?}");
+    assert!(err_message(&r).contains("writable by group or others"));
+    assert!(!open.join("root").exists());
+    // sticky is accepted
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).expect("chmod");
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/shared/root".into(),
+        })
+        .await;
+    assert!(ok_message(&r).contains("created"), "{r:?}");
+    // the controller-owned runtime root is an untrusted ancestor when the
+    // controller is not the helper user (this test runs as one user, so
+    // use a group-writable runtime root to model it)
+    fs::set_permissions(h.runtime_root(), fs::Permissions::from_mode(0o770)).expect("chmod");
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/srv/vopnsense/sub".into(),
+        })
+        .await;
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
+    assert!(!h.runtime_root().join("sub").exists());
+}
+
+#[tokio::test]
+async fn create_runtime_root_needs_the_controller_group() {
+    let h = Harness::with_gid(None);
+    let r = h
+        .approved(PrivOp::CreateRuntimeRoot {
+            path: "/srv/newroot".into(),
+        })
+        .await;
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
+    assert!(!h.root().join("srv/newroot").exists());
 }
 
 #[tokio::test]
@@ -1109,9 +1203,12 @@ async fn foreign_vm_graceful_only() {
     assert_eq!(err_code(&r), PrivErrorCode::ApprovalInvalid);
 }
 
-fn stage_release(h: &Harness, id: &str, tamper: bool, extra: bool) {
+/// Writes a release with its `SHA256SUMS` below `base/<id>` (what
+/// `vopnsense-install` leaves in `/opt/vopnsense/releases`, or what the
+/// controller stages).
+fn write_release(h: &Harness, base: &std::path::Path, id: &str, tamper: bool, extra: bool) {
     use sha2::{Digest, Sha256};
-    let dir = h.root().join("var/lib/vopnsense/staged-releases").join(id);
+    let dir = base.join(id);
     fs::create_dir_all(dir.join("bin")).expect("mkdir");
     fs::create_dir_all(dir.join("packaging/systemd")).expect("mkdir");
     let files = [
@@ -1134,12 +1231,17 @@ fn stage_release(h: &Harness, id: &str, tamper: bool, extra: bool) {
     if extra {
         fs::write(dir.join("bin/extra"), "x").expect("w");
     }
+    strip_group_other_write(h.root());
+}
+
+fn installed(h: &Harness) -> std::path::PathBuf {
+    h.root().join("opt/vopnsense/releases")
 }
 
 #[tokio::test]
-async fn install_release_verified_and_uninstall_keeps_data() {
+async fn install_release_activates_root_installed_and_uninstall_keeps_data() {
     let h = Harness::new();
-    stage_release(&h, "2026.12.1", false, false);
+    write_release(&h, &installed(&h), "2026.12.1", false, false);
     let r = h
         .approved(PrivOp::InstallRelease {
             release_id: "2026.12.1".into(),
@@ -1147,22 +1249,10 @@ async fn install_release_verified_and_uninstall_keeps_data() {
         .await;
     let msg = ok_message(&r);
     assert!(
-        msg.contains("installed (3 files, units: vopnsensed.service)"),
+        msg.contains("activated (3 files verified, units: vopnsensed.service)"),
         "{msg}"
     );
-    let rel = h.root().join("opt/vopnsense/releases/2026.12.1");
-    assert_eq!(
-        fs::read_to_string(rel.join("bin/vopnsensed")).expect("bin"),
-        "ELF"
-    );
-    assert_eq!(
-        fs::metadata(rel.join("bin/vopnsensed"))
-            .expect("m")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o755
-    );
+    let rel = installed(&h).join("2026.12.1");
     assert_eq!(
         fs::read_link(h.root().join("opt/vopnsense/current")).expect("current"),
         std::path::PathBuf::from("releases/2026.12.1")
@@ -1177,15 +1267,15 @@ async fn install_release_verified_and_uninstall_keeps_data() {
         h.argvs(),
         vec![v(&[SYSTEMCTL, "--no-ask-password", "daemon-reload"])]
     );
-    // installing the same release again only re-activates it
+    // activating again is idempotent
     let r = h
         .approved(PrivOp::InstallRelease {
             release_id: "2026.12.1".into(),
         })
         .await;
-    assert!(ok_message(&r).contains("re-activated"));
-    // tampered or unlisted content is refused and leaves nothing behind
-    stage_release(&h, "bad1", true, false);
+    assert!(ok_message(&r).contains("activated"));
+    // a corrupted or extended installed copy is refused; current stays
+    write_release(&h, &installed(&h), "bad1", true, false);
     let r = h
         .approved(PrivOp::InstallRelease {
             release_id: "bad1".into(),
@@ -1193,17 +1283,17 @@ async fn install_release_verified_and_uninstall_keeps_data() {
         .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
     assert!(err_message(&r).contains("SHA-256 mismatch"));
-    stage_release(&h, "bad2", false, true);
+    write_release(&h, &installed(&h), "bad2", false, true);
     let r = h
         .approved(PrivOp::InstallRelease {
             release_id: "bad2".into(),
         })
         .await;
     assert!(err_message(&r).contains("not listed"));
-    let left: Vec<_> = fs::read_dir(h.root().join("opt/vopnsense/releases"))
-        .expect("ls")
-        .collect();
-    assert_eq!(left.len(), 1);
+    assert_eq!(
+        fs::read_link(h.root().join("opt/vopnsense/current")).expect("current"),
+        std::path::PathBuf::from("releases/2026.12.1")
+    );
     for bad in ["../x", "/abs", "a b"] {
         let r = h
             .approved(PrivOp::InstallRelease {
@@ -1212,9 +1302,11 @@ async fn install_release_verified_and_uninstall_keeps_data() {
             .await;
         assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
     }
+    // daemon-reload failure is reported
+    h.exec.once(&[SYSTEMCTL], CommandOutput::fail(1, "dbus"));
     let r = h
         .approved(PrivOp::InstallRelease {
-            release_id: "absent".into(),
+            release_id: "2026.12.1".into(),
         })
         .await;
     assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
@@ -1265,33 +1357,73 @@ async fn install_release_verified_and_uninstall_keeps_data() {
 }
 
 #[tokio::test]
-async fn release_with_conflicting_content_is_refused() {
+async fn install_release_never_installs_controller_staged_code() {
     let h = Harness::new();
-    stage_release(&h, "r1", false, false);
+    // the controller can write a release and a matching manifest into its
+    // staging directory: the helper must not turn that into root code
+    let staged = h.root().join("var/lib/vopnsense/staged-releases");
+    write_release(&h, &staged, "evil", false, false);
     let r = h
         .approved(PrivOp::InstallRelease {
-            release_id: "r1".into(),
+            release_id: "evil".into(),
         })
         .await;
-    assert!(ok_message(&r).contains("installed"));
-    fs::write(h.root().join("opt/vopnsense/releases/r1/SHA256SUMS"), "").expect("w");
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied, "{r:?}");
+    assert!(err_message(&r).contains("pkexec vopnsense-install"));
+    assert!(!installed(&h).join("evil").exists());
+    assert!(!h.root().join("opt/vopnsense/current").exists());
+    assert!(
+        !h.root()
+            .join("etc/systemd/system/vopnsensed.service")
+            .exists()
+    );
+    assert!(h.argvs().is_empty());
+}
+
+#[tokio::test]
+async fn install_release_refuses_untrusted_installed_copies() {
+    let h = Harness::new();
+    // a symlink in place of the release directory
+    write_release(&h, &h.root().join("elsewhere"), "r0", false, false);
+    fs::create_dir_all(installed(&h)).expect("mkdir");
+    std::os::unix::fs::symlink(h.root().join("elsewhere/r0"), installed(&h).join("lnk"))
+        .expect("ln");
+    let r = h
+        .approved(PrivOp::InstallRelease {
+            release_id: "lnk".into(),
+        })
+        .await;
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
+    // a file in place of the release directory
+    fs::write(installed(&h).join("file"), "x").expect("w");
+    let r = h
+        .approved(PrivOp::InstallRelease {
+            release_id: "file".into(),
+        })
+        .await;
+    assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
+    // a release directory writable by group or others
+    write_release(&h, &installed(&h), "r1", false, false);
+    fs::set_permissions(installed(&h).join("r1"), fs::Permissions::from_mode(0o775))
+        .expect("chmod");
     let r = h
         .approved(PrivOp::InstallRelease {
             release_id: "r1".into(),
         })
         .await;
     assert_eq!(err_code(&r), PrivErrorCode::AuthorizationDenied);
-    std::os::unix::fs::symlink(
-        "/etc",
-        h.root().join("var/lib/vopnsense/staged-releases/lnk"),
-    )
-    .expect("ln");
+    assert!(err_message(&r).contains("writable by group or others"));
+    // an empty manifest is invalid
+    fs::set_permissions(installed(&h).join("r1"), fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    fs::write(installed(&h).join("r1/SHA256SUMS"), "").expect("w");
     let r = h
         .approved(PrivOp::InstallRelease {
-            release_id: "lnk".into(),
+            release_id: "r1".into(),
         })
         .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
+    assert!(!h.root().join("opt/vopnsense/current").exists());
 }
 
 #[tokio::test]
@@ -1464,4 +1596,83 @@ async fn status_queries_without_fallback() {
     let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
     assert_eq!(ok_message(&r), "fallback not active");
     assert_eq!(deactivated_leases(&r), None);
+}
+
+#[tokio::test]
+async fn dhcp_probe_is_read_only_and_needs_no_approval() {
+    use std::sync::Arc;
+    use vop_contracts::privileged::{DhcpFamily, DhcpOffer, DhcpProbeSpec};
+    use vopnsense_privileged::dhcp_probe::ScriptedProber;
+    let op = PrivOp::DhcpProbe {
+        nic: "enp2s0".into(),
+        probes: vec![
+            DhcpProbeSpec {
+                vlan: None,
+                families: [DhcpFamily::V4, DhcpFamily::V6].into(),
+            },
+            DhcpProbeSpec {
+                vlan: Some(20),
+                families: [DhcpFamily::V4].into(),
+            },
+        ],
+        listen_ms: 5_000,
+    };
+    // the default helper has no prober: every segment is incomplete
+    let h = Harness::new();
+    let r = h.unapproved(op.clone()).await;
+    let PrivOutcome::Ok {
+        output: PrivOutput::DhcpProbe { results },
+    } = &r.outcome
+    else {
+        panic!("{r:?}");
+    };
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|o| !o.completed && o.error.is_some()));
+    assert!(h.argvs().is_empty(), "no external program");
+    assert!(h.journal_text().contains("dhcp_probe"));
+    // with a prober: offers per VLAN, in request order
+    let offer = DhcpOffer {
+        family: DhcpFamily::V4,
+        server: "192.168.20.1".parse().expect("ip"),
+        server_mac: Some("00:11:22:33:44:55".parse().expect("mac")),
+    };
+    let prober = Arc::new(ScriptedProber::new(vec![(Some(20), offer.clone())]));
+    let h = Harness::with_prober(prober.clone());
+    let r = h.unapproved(op).await;
+    let PrivOutcome::Ok {
+        output: PrivOutput::DhcpProbe { results },
+    } = &r.outcome
+    else {
+        panic!("{r:?}");
+    };
+    assert!(results.iter().all(|o| o.completed));
+    assert!(results[0].offers.is_empty());
+    assert_eq!(results[1].offers, vec![offer]);
+    let calls = prober.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "enp2s0");
+    assert_eq!(calls[0].2, std::time::Duration::from_secs(5));
+    assert!(
+        h.journal_text().contains("1 offer(s)"),
+        "{}",
+        h.journal_text()
+    );
+    // invalid arguments are refused at admission
+    let r = h
+        .unapproved(PrivOp::DhcpProbe {
+            nic: "enp2s0".into(),
+            probes: vec![],
+            listen_ms: 5_000,
+        })
+        .await;
+    assert!(
+        matches!(
+            r.outcome,
+            PrivOutcome::Err {
+                code: PrivErrorCode::InvalidArgument,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
 }

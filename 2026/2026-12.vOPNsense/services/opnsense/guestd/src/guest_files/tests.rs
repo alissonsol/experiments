@@ -398,10 +398,16 @@ async fn payload_suricata_files() {
         GuestFileTarget::PayloadSuricataRules,
         "alert http any any -> any any (sid:1;)\n",
     );
-    // Not enabled: written, no restart.
-    e.runner.on(
+    // Not enabled (a guest provisioned before first boot enabled it):
+    // guestd enables it, then configtest, restart and status.
+    e.runner
+        .on(&[SERVICE, "vop_payload_suricata"], CmdOutput::ok(""));
+    e.runner.on_seq(
         &[SERVICE, "vop_payload_suricata", "enabled"],
-        CmdOutput::failed(1, ""),
+        vec![
+            FakeReply::Output(CmdOutput::failed(1, "")),
+            FakeReply::Output(CmdOutput::ok("")),
+        ],
     );
     let r =
         e.g.files
@@ -409,7 +415,40 @@ async fn payload_suricata_files() {
             .await
             .expect("disabled");
     assert!(
-        r.applied && r.reloads.len() == 1 && r.reloads[0].detail.contains("not enabled"),
+        r.applied && r.reloads.len() == 1 && r.reloads[0].ok,
+        "{r:?}"
+    );
+    let rc =
+        e.g.cfg
+            .paths
+            .files_root
+            .join("etc/rc.conf.d/vop_payload_suricata");
+    assert!(
+        std::fs::read_to_string(&rc)
+            .expect("rc.conf.d")
+            .contains("vop_payload_suricata_enable=\"YES\"")
+    );
+    let verbs: Vec<String> = e.runner.calls().iter().map(|c| c.args[1].clone()).collect();
+    assert_eq!(
+        verbs,
+        ["enabled", "enabled", "configtest", "restart", "status"]
+    );
+    // Enabling that does not take effect fails the write (rolled back).
+    std::fs::remove_file(&rc).expect("rm");
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "enabled"],
+        CmdOutput::failed(1, ""),
+    );
+    let r =
+        e.g.files
+            .write(&req(vec![GuestFileWrite::new(
+                GuestFileTarget::PayloadSuricataRules,
+                "alert http any any -> any any (sid:9;)\n",
+            )]))
+            .await
+            .expect("still disabled");
+    assert!(
+        r.rolled_back && r.reloads[0].detail.contains("still not enabled"),
         "{r:?}"
     );
     assert_eq!(
@@ -641,4 +680,141 @@ async fn contract_validation_and_symlinks() {
     assert!(format!("{:?}", e.g.files).contains("files_root"));
     assert_eq!(group_for(GuestFileTarget::SquidVopInclude), None);
     assert_eq!(ReloadStep::IcapdReload.label(), "vop-icapd /v1/reload");
+}
+
+/// A guest whose payload Suricata configuration was delivered while the
+/// service was disabled (live OPNsense 26.7: "no pidfile") converges:
+/// enabled, then started; a running or unconfigured service is left alone.
+#[tokio::test]
+async fn bundle_services_are_enabled_and_started_once_configured() {
+    let e = env();
+    // Nothing configured yet: nothing runs.
+    assert!(e.g.files.reconcile_bundle_services().await.is_empty());
+    assert!(e.runner.calls().is_empty());
+
+    let yaml = file(&e, GuestFileTarget::PayloadSuricataYaml);
+    std::fs::create_dir_all(yaml.parent().expect("dir")).expect("mk");
+    std::fs::write(&yaml, PAYLOAD_YAML).expect("w");
+    e.runner.on_seq(
+        &[SERVICE, "vop_payload_suricata", "enabled"],
+        vec![
+            FakeReply::Output(CmdOutput::failed(1, "")),
+            FakeReply::Output(CmdOutput::ok("")),
+        ],
+    );
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "status"],
+        CmdOutput::failed(1, "vop_payload_suricata is not running."),
+    );
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "start"],
+        CmdOutput::ok(""),
+    );
+    let r = e.g.files.reconcile_bundle_services().await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert!(
+        r[0].ok && r[0].action == "service vop_payload_suricata start",
+        "{r:?}"
+    );
+    assert!(
+        e.g.cfg
+            .paths
+            .files_root
+            .join("etc/rc.conf.d/vop_payload_suricata")
+            .is_file()
+    );
+
+    // Running: nothing to do; enabled by this run but running: reported.
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "status"],
+        CmdOutput::ok("vop_payload_suricata is running as pid 7."),
+    );
+    assert!(e.g.files.reconcile_bundle_services().await.is_empty());
+    e.runner.on_seq(
+        &[SERVICE, "vop_payload_suricata", "enabled"],
+        vec![
+            FakeReply::Output(CmdOutput::failed(1, "")),
+            FakeReply::Output(CmdOutput::ok("")),
+        ],
+    );
+    let r = e.g.files.reconcile_bundle_services().await;
+    assert!(r[0].ok && r[0].detail.contains("already running"), "{r:?}");
+
+    // A failing start and an enable that does not take effect are reported.
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "status"],
+        CmdOutput::failed(1, ""),
+    );
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "start"],
+        CmdOutput::failed(1, "configtest failed"),
+    );
+    let r = e.g.files.reconcile_bundle_services().await;
+    assert!(
+        !r[0].ok && r[0].detail.contains("configtest failed"),
+        "{r:?}"
+    );
+    // First failure: retried on the next tick; the second one backs off.
+    e.runner.on_seq(
+        &[SERVICE, "vop_payload_suricata", "start"],
+        vec![FakeReply::Timeout],
+    );
+    assert!(!e.g.files.reconcile_bundle_services().await[0].ok);
+    // Deferred tick: nothing runs, the last failure stays visible.
+    e.runner.clear_calls();
+    let r = e.g.files.reconcile_bundle_services().await;
+    assert!(
+        !r[0].ok
+            && r[0].action == "service vop_payload_suricata start"
+            && r[0].detail.contains("next attempt in 1 reconcile tick"),
+        "{r:?}"
+    );
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.call_lines());
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "enabled"],
+        CmdOutput::failed(1, ""),
+    );
+    let r = e.g.files.reconcile_bundle_services().await;
+    assert!(!r[0].ok && r[0].action.ends_with("enable"), "{r:?}");
+    // Third failure: three ticks skipped.
+    for left in [3, 2, 1] {
+        let r = e.g.files.reconcile_bundle_services().await;
+        assert!(
+            r[0].detail
+                .contains(&format!("next attempt in {left} reconcile tick")),
+            "{r:?}"
+        );
+    }
+    e.runner.on_seq(
+        &[SERVICE, "vop_payload_suricata", "enabled"],
+        vec![FakeReply::Timeout],
+    );
+    assert!(!e.g.files.reconcile_bundle_services().await[0].ok);
+    // A new delivery resets the backoff.
+    e.g.files.backoff_reset("vop_payload_suricata");
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "enabled"],
+        CmdOutput::ok(""),
+    );
+    e.runner.on(
+        &[SERVICE, "vop_payload_suricata", "start"],
+        CmdOutput::ok(""),
+    );
+    let r = e.g.files.reconcile_bundle_services().await;
+    assert!(r[0].ok, "{r:?}");
+    assert!(e.g.files.backoff_deferred("vop_payload_suricata").is_none());
+
+    // A tick during a guest file apply is skipped without waiting.
+    let apply = e.g.files.serial.lock().await;
+    e.runner.clear_calls();
+    assert!(e.g.files.reconcile_bundle_services().await.is_empty());
+    assert!(e.runner.calls().is_empty());
+    drop(apply);
+}
+
+#[test]
+fn backoff_doubles_up_to_thirty_minutes() {
+    let ticks: Vec<u32> = (0..=8).map(backoff_ticks).collect();
+    assert_eq!(ticks, [0, 0, 1, 3, 7, 15, 29, 29, 29]);
+    assert_eq!(backoff_ticks(u32::MAX), BACKOFF_MAX_TICKS - 1);
 }

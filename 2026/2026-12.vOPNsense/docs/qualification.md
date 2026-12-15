@@ -633,3 +633,422 @@ without the explicit + 1 rule:
   but the error is less clear to the user.
 - `suricata_payload` not running ("no pidfile"); not investigated.
 - The design document still describes the explicit + 1 port model.
+
+### Live activation follow-ups: AV, ICAP and payload IDS (2026-12-15, stage 5)
+
+This is a code change without a VM run. No acceptance test or feasibility gate changes status
+because of it. Every item below still needs the next live run (`scripts/dev/live-vm/run.sh`)
+for confirmation.
+
+**AV-002 limits on 26.7 (open item "AV-002 limits partly unenforced").**
+
+- The os-clamav 1.8.1 model and template have no `StreamMaxLength`, `MaxEmbeddedPE`,
+  `MaxScanTime` or `AlertExceedsMax`. vop-guestd now enforces all eight approved clamd settings
+  with a composed configuration (design 0.3 "ClamAV limits on 26.7", `clamd_limits.rs`).
+- The composed file is os-clamav's rendered `clamd.conf` without its limit lines, plus the
+  values of `icapd.toml` `[clamav]` and `AlertExceedsMax yes`.
+- It is checked with `clamconf -c` before it is installed, and clamd is pointed at it through
+  `/usr/local/etc/rc.conf.d/clamav_clamd`.
+- The overlay is applied before every `configctl clamav start|restart` and re-applied every
+  60 s after template reloads. After a start, the running clamd's arguments are checked.
+- A fault reports clamd as down in guestd health (fail closed).
+- To confirm live: the `clamconf` output format, that rc.subr reads
+  `/usr/local/etc/rc.conf.d/clamav_clamd` for `clamav_clamd`, and that os-clamav's configd
+  actions start clamd through its rc script. The new activation checks `clamd-limits-overlay`,
+  `clamd-limits-clamconf` and `clamd-args` record this.
+
+**Fail-closed answer form (open item "truncated 200 instead of a 403").**
+
+- The spec allows both forms: AV-004 says "block or terminate delivery", and AV-003 requires
+  delivery during scanning. A truncated `200` without the final chunk therefore met the spec,
+  but it gave the user no reason.
+- vop-icapd now defers the ICAP/HTTP response head until the first body byte leaves the tail
+  hold. A scan error, IPS drop or late oversize before that gets the complete `403` block
+  page (`scan-error`, `ips-blocked`, `oversize-quarantine`).
+- An object no larger than the hold window (default 256 KiB) is held completely anyway, so it
+  now always gets the block page. This covers the live EICAR case: 68 bytes, `bytes_to_client`
+  0.
+- Larger objects are still terminated after their released prefix. Holding them up to the AV
+  limit would contradict AV-003.
+- Tests: `icap::server` deferred-stream unit tests and the e2e tests
+  `scan_error_before_any_release_answers_with_the_block_page`,
+  `ips_block_before_any_release_answers_with_the_block_page` and
+  `late_oversize_before_any_release_answers_with_the_oversize_page`.
+
+**`suricata_payload` "not running (no pidfile)": root cause found and fixed.**
+
+- Nothing ever enabled `vop_payload_suricata`. First boot enabled only `vop_guestd` and
+  `vop_icapd`.
+- guest-files skipped the restart of a disabled bundle service and still reported success ("not
+  enabled; the files are read at its next start").
+- So the instance never started, and no pidfile existed.
+- As a consequence, the payload tail hold of every inspected response hit
+  `flow_close_deadline_ms` ("payload inspection did not complete before the deadline"). That is
+  the scan error of the EICAR fetch in the review follow-up above, not clamd.
+- Fixes:
+  - first boot enables it;
+  - guestd enables a disabled bundle service before restarting it;
+  - a 60 s guestd task (first run at start-up) enables and starts a bundle service whose
+    configuration exists but which is stopped. This also covers guests provisioned before the
+    fix.
+- New activation checks: `payload-suricata-enabled`, `payload-suricata-running` (required) and
+  `payload-suricata-log`.
+
+**QA content (QA harness only).**
+
+- `scripts/dev/live-vm/qa-content.sh fetch` downloads the ClamAV `main`/`daily`/`bytecode`
+  `.cvd` once from `database.clamav.net` and ET Open for Suricata 8 from
+  `rules.emergingthreats.net`.
+  - The ClamAV request carries a freshclam-style User-Agent with a random per-cache UUID.
+  - Each file is downloaded once: no retry, no loop, and HTTP 429 stops the script. `refresh`
+    is limited to once per 24 h.
+  - Every download attempt is time-stamped per kind (`.attempt-<kind>`). Within 24 h of an
+    attempt that failed (429, network, verification) both `fetch` and `refresh` refuse to
+    download again unless `VOP_QA_CONTENT_FORCE=1`.
+  - `refresh` downloads into `<kind>.new` and swaps it in only after verification, so a failed
+    refresh keeps the cached set.
+- The content is cached in `~/.cache/vopnsense-dev/qa-content/` and verified on the host:
+  - the CVD header and the MD5 of the signed archive (`sigtool --info` when installed);
+  - the published ET MD5.
+- With `VOP_QA_CONTENT=1`, `run.sh` only checks the cache offline. During activation,
+  `vop-live-vm activate --qa-content` serves the files on the isolated management network.
+- The guest then installs them in this order:
+  - it fetches each file and checks its SHA-256;
+  - it verifies every CVD signature with its own `sigtool --info` ("Verification OK");
+  - only then it installs the CVDs into `/var/db/clamav` and the rule files into
+    `/usr/local/etc/suricata/opnsense.rules`.
+- With real signatures, clamd can start offline, so FG-03/FG-04 AV detection and
+  `/v1/ids/rules` can be exercised on the next run. No content was downloaded in this item.
+
+## Final live qualification (2026-12-15, stage 5)
+
+This is a developer live run with `scripts/dev/live-vm`, not an authorized `vop-qual` run.
+The formal gate table above does not change. In this section, "validated" means positive live
+evidence on the isolated QA VM for the parts named. It does not mean that the gate or test
+passed. Each item is marked as validated (partly), blocked, or not exercised.
+
+**Setup.**
+
+- Runs 1–8 of `VOP_QA_CONTENT=1 VOP_QA_CLIENT=1 scripts/dev/live-vm/run.sh --keep` used the
+  complete current tree and the real `vopnsensed` library with production ports.
+- OPNsense 26.7 nano was updated offline to 26.7.11p1 on FreeBSD 15.1-RELEASE-p1, with
+  2 vCPU and 4 GiB.
+- Content came from the verified host cache:
+  - ClamAV CVDs main 63, daily 28212 and bytecode 339 (guest `sigtool`: "Verification OK" for
+    each);
+  - ET Open for Suricata 8.
+- New LAN client: a second VM, `vop-qa-client`, from the official Ubuntu 26.04 minimal cloud
+  image, verified on the host (`SHA256SUMS.gpg` checked with `gpgv` against the Ubuntu
+  cloud-image keyring, then the SHA-256). It was downloaded once into
+  `~/.cache/vopnsense-dev/qa-client/` (`scripts/dev/live-vm/client-image.sh`). It has three
+  virtio NICs:
+  - LAN `52:54:00:51:00:50` with DHCP reservation `192.168.1.50`;
+  - the appliance WAN segment, inside a network namespace `origin` at `198.51.100.1/24`. A QA
+    HTTP/HTTPS origin runs there (clean file, EICAR, a TLS leaf from a QA origin CA made on the
+    host). The appliance WAN is static `198.51.100.10/24` with gateway `198.51.100.1`.
+  - a control NIC on the new isolated network `vop-qa-ctl` (`10.255.250.0/24`, no
+    `<forward>`), used for SSH from the host.
+- No `vop-qa-*` network has a forward or bridge to a physical NIC, and the guests have no
+  Internet access.
+- After the last run, `teardown.sh` removed both domains, all four networks, the pool and its
+  volumes. `virsh list --all`, `net-list --all`, `pool-list --all` and `vol-list default` show
+  no `vop-qa-*` object.
+- The driver now also starts the daemon's background work (IDS rule sync, stream ingestion,
+  client classification) after the first apply (`driver/src/steady.rs`). It records
+  `ids-policy-operation.json`, `guestd-health-steady.json`, `controller-state-steady.json` and,
+  with a client, `client-checks.json`.
+
+**Run 8 results.** All activation checks passed (`failures: []`):
+
+- **ApplyPipeline.** Every step completed, including `verify` and `record`.
+- **IDS policy.** The rule sync pushed the payload IDS policy as an `ids.policy` operation,
+  which succeeded (guest-files and verify done).
+- **clamd.** clamd runs with the real CVDs and the composed configuration
+  (`clamd -c /usr/local/vopnsense/etc/clamav/clamd.conf`). `clamconf` shows the enforced AV-002
+  limits: StreamMaxLength 67108864, MaxEmbeddedPE 41943040, MaxScanTime 120000,
+  AlertExceedsMax yes. `clamdscan` reports `Eicar-Test-Signature FOUND`.
+- **EICAR through the proxy.** Blocked with `403`; c-icap's virus page names the signature, and
+  there is clamd and icapd evidence (`eicar-via-proxy-blocked: VOP_DETECTED`).
+- **Clean file through the proxy.** Passes with `200` and the expected body
+  (`clean-via-proxy-passes`).
+- **Payload Suricata.** Runs on `tap0` with the real ET Open set: "28405 rules successfully
+  loaded, 0 rules failed". The icapd replay reaches it: tap0 input packets counted, eve `http`
+  records from `in_iface tap0`, and an ET alert (sid 2034567) is attributed to the transaction
+  in `icapd.events`.
+- **Network Suricata.** It runs, but see the open items about its rule directory.
+- **guestd `/v1/health` at steady state.** Every service is running: squid, c_icap, clamd,
+  freshclam, suricata_network, suricata_payload, icapd, unbound, dhcp and pf.
+- **Controller state.** No alarms. The `ca_identity` capability is verified ("inspection CA
+  generation 1 valid"), and the failure policy is `fail_closed`. The lifecycle-derived fields
+  (`forwarding`, `protection`) stay `unknown` with reason "controller starting", because the
+  QA driver does not run the lifecycle area (by design of the harness, not a product state).
+- **LAN client.**
+  - It got its reservation `192.168.1.50` from the appliance DHCP. guestd reports the lease on
+    network `LAN`, equal to the reservation.
+  - The controller authorized it (`AuthorizedUnverified`) and built the enrollment package,
+    whose CA was copied to the client.
+  - The probe was armed (`vop_probe_clients` = `192.168.1.50`).
+  - Before enrollment the client's HTTP went direct (PRX-006, observed in run 3).
+  - With the address added to `vop_enrolled4` by hand, the client's port 80 was intercepted
+    transparently (pf rdr to Squid; `Via: 1.1 vopnsense.home.arpa (squid)`). The
+    `vop_enrolled` identity helper then denied it (`TCP_DENIED/403`), because the client was
+    never probe-verified. This is correct defence in depth: pf membership alone does not
+    enroll.
+
+**Bugs found live and fixed** (each fix has a test; crate gates are listed under the gates
+below):
+
+| Live symptom | Root cause | Fix | Test |
+|---|---|---|---|
+| Payload Suricata never configured (no `suricata-payload.yaml`); EICAR and the clean file both answered scan-error | The QA driver never started the daemon's rule sync | `driver/src/steady.rs` starts `config_security` / `proxy_ca_cache` background work and waits for `ids.policy` | driver unit tests |
+| `inventory store I/O ... .ids_inventory_*.json.tmp: No such file or directory` | `FsInventoryStore::save` assumed the directory exists | creates it first (`services/filtering/src/sys/mod.rs`) | `the_first_save_creates_the_store_directory` |
+| `guest file payload_suricata_rules rejected: contains private key material` | ET `emerging-exploit.rules` matches `content:"PuTTY-User-Key-File"` | new `ContentKind::SuricataRules`: key markers allowed only inside rule lines (`shared/contracts/src/guest.rs`) | 4 tests in `guest.rs` |
+| A rejected IDS push was never retried while the inventory was unchanged; the log said only "1 validation issue(s)" | No pending-push state; issues were not logged | `policy_push_pending` retry; `sync_error_text` logs the issues | `an_unsubmitted_policy_push_is_retried_by_the_next_sync`, `a_failed_rule_sync_logs_its_validation_issues` |
+| Suricata 8: `failed to parse 'decompression-time-limit' ... 120000000` | The AV scan time was copied unbounded | clamped to 1..=1 000 000 µs, bomb limit capped at u32 (`payload_suricata.rs`) | `the_rendered_yaml_stays_within_what_suricata_accepts` |
+| Suricata 8: "only one 'anomaly' logger can be enabled"; "No output module named eve-log.fileinfo" | Payload yaml template | anomaly logger removed from the unix_stream eve; `fileinfo` renamed to `files` (template and golden); `suricata -T` passed on the guest | golden and render tests |
+| Payload configtest: "The logging directory ... doesn't exist" | The logdir was created only in `precmd` | `vop_payload_suricata_dirs` is called by `configtest` too | `first_boot.rs` rc assertions |
+| Client lease network `unknown`; classification impossible | Nothing writes guestd `[[network]]` entries | guestd derives networks from `config.xml` interface descriptions (`leases.rs`) | `leases_take_their_network_from_config_xml_without_network_entries` |
+| "enrollment package: the client utility scripts are not installed" | The QA driver wiring lacked `ClientScripts` | driver sets them from `client/` | driver build |
+| Every payload inspection: "did not complete before the deadline" (scan-error 403); tap0 Ipkts 0 although icapd had written 6366 bytes | tap(4) drops written unicast frames for a foreign destination MAC unless the interface is promiscuous; the replay uses synthetic MACs | both rc scripts bring the tap up with `-arp promisc up` | `first_boot.rs` asserts promisc and no plain `-arp up` |
+| EICAR through the proxy delivered (`200`); `c-icap-client` got 204 for EICAR | The os-c-icap 26.7 template hard-codes `clamd_mod.ClamdHost 127.0.0.1:3310`; os-clamav opens TCP only with `enabletcp`, which vOPNsense set to 0 | the clamav model section sets `<enabletcp>1</enabletcp>` (loopback `TCPAddr 127.0.0.1` from the stock template) | `golden_clamav_section` asserts it |
+| Every TLS connection through Squid (explicit CONNECT and the step-1 fake CONNECT of intercepted 443) answered by a plain-text `403 X-Vop-Reason: uninspectable`; the client saw "wrong version number" | `adaptation_access vop_req allow all` sent CONNECT to REQMOD, and vop-icapd refuses CONNECT as uninspectable | `adaptation_access vop_req deny vop_connect` before the catch-all (squid include template and goldens) | `check_squid_semantics` asserts the order |
+
+The last three fixes were confirmed on the kept run-7/run-8 guests by changing only the item in
+question:
+
+- after `ifconfig tap0 promisc`, tap0 counted frames, eve.json filled and the clean file passed;
+- after `enabletcp=1`, clamd listened on 127.0.0.1:3310 and, once c-icap restarted, EICAR got
+  `403 MALWARE FOUND`;
+- after the CONNECT exclusion, the client completed a TLS handshake with a leaf issued by
+  "vOPNsense Inspection CA 1".
+
+Run 8 included the tap and clamd fixes from the start; the CONNECT fix was applied by hand to
+run 8.
+
+**Still blocked (found live, not fixed in this item).**
+
+- **ssl_bump rule order (FG-04, AT-13/14/36).** os-squid writes its own `ssl_bump` rules
+  (`peek step1` / `peek+splice bump_nobumpsites` / `stare step2` / `bump step3`, squid.conf
+  lines 30–34) before `include .../pre-auth/*.conf` (line 83). Squid uses the first matching
+  rule, so the include's rules never apply: `peek step1`, `splice vop_noinspect_sni` and
+  `bump all`.
+  - Consequences: the inspection exclusions by SNI are not effective, and every bump is
+    server-first (stare).
+  - The enrollment probe therefore makes Squid connect upstream to `192.168.1.1:443`, where
+    nothing listens: `ERR_CONNECT_FAIL 61`, `503`.
+  - The design's fallback for exactly this case (guestd TLS origin on `127.0.0.2:8444` with
+    the probe-origin CA, design 15.5 [FG-04]) exists only as certificate code
+    (`certificates::mtls`); guestd does not serve it.
+  - Fixing this needs a design decision: either vOPNsense owns the TLS listener and its
+    `ssl_bump` rules with os-squid's SSL bump disabled, or exclusions go into os-squid's
+    `nobumpsites` field and the probe origin is implemented.
+  - Until then the probe cannot complete, so these remained untested: enrollment
+    (`verify_code`), transparent HTTPS inspection and the EICAR-over-HTTPS check from the
+    client.
+- **HTTPS to the QA origin.** Squid's `tls_outgoing_options cafile` is the NSS bundle, so the
+  QA origin CA is (correctly) untrusted. An HTTPS inspection test against the QA origin needs
+  that CA in a QA-only Squid trust file.
+- **Network Suricata rule directory.** In run 1, 54 ET rule files were installed in
+  `/usr/local/etc/suricata/opnsense.rules`. In run 8 that directory held only `OPNsense.rules`
+  at verification time, and `/v1/content/versions` reported `ids_rules.files: 1`. Something
+  between the install and verification (presumably the OPNsense IDS rule update/install
+  action) replaces the directory offline. The payload instance is unaffected (28405 rules).
+- **`/v1/limits` max_recursion.** Configured 16, observed "limit exceeded at 16 nested
+  archives" (observed 15), reported as a mismatch. The probe and clamd's MaxRecursion
+  semantics differ by one; this needs a decision.
+- **Version and observation gaps.** guestd health reports `opnsense_version` "26.7" while the
+  core is 26.7.11p1. guestd produces no NDP observations (IPv6 classification untested).
+- **AV-002 MaxObjectSize.** The c-icap `virus_scan.conf` in use is the os-c-icap rendering
+  (`mode=simple`, `MaxObjectSize 65M`). It is not the vOPNsense `virus_scan.conf` renderer
+  output, which is never delivered.
+
+**FG/AT status from this run.**
+
+| Item | Status | Evidence / reason |
+|---|---|---|
+| FG-01 | Not exercised | QA VM on libvirt, no target hardware or physical links |
+| FG-02 | Validated (partly) | static WAN IPv4 to an isolated origin, LAN DHCPv4 reservation, Unbound overrides, pf tables; no dual stack, VLAN or PPPoE |
+| FG-03 | Validated (partly) | 26.7.11p1 with os-squid 1.5_1 (squid 7.7_1), os-c-icap 1.9, os-clamav 1.8.1 (clamav 1.5.5), Suricata 8.0.8 run together with real content; vulnerability review not done |
+| FG-04 | Blocked | ssl_bump rule order and missing probe origin (above); explicit and transparent HTTP inspection validated |
+| FG-05 | Not exercised | no cache disk; cache residency not tested |
+| FG-06 | Not exercised | no fail-open/closed injection |
+| FG-07 | Not exercised | no hardware, no load |
+| FG-08 | Validated (partly) | unattended provisioning, offline core and plugin update, full ApplyPipeline, guestd health, telemetry ingestion started; GUIs and recovery not exercised |
+| AT-01–AT-05 | Not exercised | host build, GUIs and VM-conflict handling are outside the live-VM harness |
+| AT-06 | Validated (partly) | verified image, unattended plugins and services |
+| AT-07 | Validated (partly) | isolated management, interface assignment applied; rejection cases not run |
+| AT-08 | Validated (partly) | static IPv4 WAN only |
+| AT-09 | Validated (partly) | new LAN with DHCPv4 and a reservation honoured |
+| AT-10 | Not exercised | no VLANs |
+| AT-11 | Validated (partly) | network and payload IDS in alert mode; ET alert recorded without blocking; IPS drop not tested |
+| AT-12 | Blocked | needs HTTPS decryption (FG-04 blocker) |
+| AT-13 | Blocked | explicit HTTP and transparent IPv4 HTTP interception observed; HTTPS and IPv6 blocked |
+| AT-14 | Blocked | depends on HTTPS bump |
+| AT-15 | Validated (partly) | EICAR blocked and clean file delivered over HTTP; EICAR over intercepted HTTPS not exercised (FG-04 blocker) |
+| AT-16 | Validated (partly) | effective limits recorded (`/v1/limits`, `clamconf`); one max_recursion mismatch |
+| AT-17–AT-22 | Not exercised | cache tests need a cache disk and fixtures |
+| AT-23 | Not exercised | event latency not measured (icapd and eve events were produced) |
+| AT-24–AT-33 | Not exercised | retention, failure injection, reboot, update failure, storage, repeat runs, performance and soak are outside this run |
+| AT-34 | Validated (partly) | inspection CA generation 1 provisioned and used to sign the bumped leaf |
+| AT-35 | Not exercised | PowerShell utility not run (Linux client used curl and the shipped CA file) |
+| AT-36 | Blocked | pre-enrollment direct HTTP observed; enrollment blocked by the probe (FG-04 blocker) |
+| AT-37 | Validated (partly) | unenrolled client stays direct; a pf-only address is still denied by the identity helper |
+| AT-38–AT-39 | Not exercised | |
+
+**Gates for this item.** Crate-scoped `cargo test --locked`, `cargo clippy --all-targets -- -D
+warnings` and `cargo fmt --check` ran for vop-contracts, vop-filtering, vopnsensed,
+vop-opnsense, vop-guestd, vop-malware (1118 tests passed, 0 failed) and vop-proxy (70 passed).
+The standalone driver crate `vop-live-vm` also passed (fmt, clippy, 10 tests and 1 ignored
+offline probe). Line coverage of each crate's own sources (`cargo llvm-cov`):
+
+| Crate | Line coverage |
+|---|---|
+| vop-contracts | 99.1 % |
+| vop-filtering | 98.8 % |
+| vopnsensed | 92.0 % |
+| vop-opnsense | 97.7 % |
+| vop-guestd | 96.7 % |
+| vop-malware | 99.4 % |
+| vop-proxy | 99.4 % |
+
+`shellcheck` is clean for `scripts/dev/live-vm/*.sh` and the changed rc scripts (`-s sh`).
+
+## Final live qualification: review follow-up (2026-12-15, stage 5, run 9)
+
+This is a developer live run with `scripts/dev/live-vm`, not an authorized `vop-qual` run, and
+the formal gate table does not change. Run 9 repeats the setup of runs 1–8:
+
+- `VOP_QA_CONTENT=1 VOP_QA_CLIENT=1 scripts/dev/live-vm/run.sh --keep`;
+- OPNsense 26.7.11p1 on FreeBSD 15.1-RELEASE-p1;
+- the verified ClamAV CVDs and ET Open content;
+- the Ubuntu LAN client with its isolated origin namespace.
+
+It used the complete tree with the review fixes below. Afterwards `teardown.sh` removed both
+domains, all networks, the pool and its volumes. `virsh list --all`, `net-list --all`,
+`pool-list --all` and `vol-list default` show no `vop-qa-*` object.
+
+**Design decision for the FG-04 blocker.** This run keeps os-squid's `ssl_bump` rules, which
+peek at step 1, splice `bump_nobumpsites`, stare at step 2 and bump at step 3. vOPNsense does
+not take over the TLS listener (option A). It adapts to the os-squid rules instead:
+
+- **Exclusions.** Inspection exclusions by SNI are appended to os-squid's own
+  `bump_nobumpsites` ACL. Redeclaring an ACL of the same type appends to it. The include
+  declares `acl bump_nobumpsites ssl::server_name <vop_noinspect_sni.txt>`. The file now holds
+  dstdomain-form entries (`.example.com`) instead of regexes. The include's own `ssl_bump` lines
+  remain for hosts where os-squid renders none.
+- **Probe origin.** os-squid stares, so Squid connects to the original destination before it
+  bumps. guestd therefore serves the probe origin itself (`services/opnsense/guestd/src/probe_origin.rs`):
+  - It listens on TLS on port 443 of each protected gateway address. It does not use
+    `127.0.0.2:8444` with a `cache_peer`, as design 15.5 describes.
+  - Its key material comes from a CA that base-system `openssl` generates on the guest. The CA
+    is name-constrained to the probe host.
+  - Squid trusts that CA through a second `tls_outgoing_options cafile=`.
+  - It answers only peers that are the guest itself (loopback or a gateway address), with an
+    empty 404.
+- **CONNECT handling.** The earlier `adaptation_access vop_req deny vop_connect` exempted every
+  CONNECT from REQMOD, including a CONNECT sent inside a bumped TLS connection. It is replaced
+  by three `adaptation_meta` marks:
+  - `X-Vop-Connect-Plain` marks a CONNECT on a plain proxy connection.
+  - `X-Vop-Connect-Step1` marks the fake CONNECT for intercepted TLS at SslBump1.
+  - `X-Vop-Connect-Splice` marks an excluded SNI after step 1.
+
+  vop-icapd answers 204 only for a CONNECT that carries one of these marks. It still refuses any
+  other CONNECT as `uninspectable`, which fails closed.
+
+**Run 9 results.** All activation checks passed (`failures: []`), and every client check passed.
+
+- **Enrollment.** The probe answered through Squid's bump to the guestd probe origin. The client
+  read the verification code, and `verify_code` moved the client to `Active` with address
+  `192.168.1.50`. The interception tables were pushed (1 IPv4), and the controller killed 23
+  states for the newly enrolled address.
+- **Transparent HTTP.** The clean file was delivered (`200`). EICAR was blocked with `403`, the
+  c-icap "MALWARE FOUND" page, and the body was not delivered.
+- **Transparent HTTPS (first time).**
+  - `https-clean-inspected` passed: `200` with the expected body, behind a leaf for
+    `origin.vop-qa.test` issued by "vOPNsense Inspection CA 1".
+  - `https-issuer-is-inspection-ca` passed.
+  - `https-eicar-inspected` passed: `403` "MALWARE FOUND", body not delivered.
+  - The QA origin CA was trusted for these checks on the QA guest only (`qa-origin-trust-transcript.log`).
+- **Explicit proxy.** `explicit-proxy-https-inspected` returned `200` through `192.168.1.1:3128`
+  with the inspection CA. `explicit-proxy-from-client` passed.
+- **CONNECT inside a bump.** `connect-inside-bump-refused` passed. A CONNECT sent through the
+  bumped `198.51.100.1:443` tunnel got `403` with `X-Vop-Reason: uninspectable`.
+- **Live include checks.** `squid-connect-marks` found the marks and the `bump_nobumpsites` line
+  in the live include. `probe-origin-listener` found guestd listening on `192.168.1.1:443`.
+  `probe-origin-ca` shows `CN=vOPNsense Probe Origin CA` with critical name constraints
+  `DNS:enroll-probe.vopnsense.internal`.
+- **clamd.** It runs with main 63, daily 28212 and bytecode 339 ("Verification OK").
+  - `clamd-tcp-loopback` passed: the composed clamd.conf has `TCPSocket 3310` and
+    `TCPAddr 127.0.0.1`, and sockstat shows only `127.0.0.1:3310`.
+  - `clamconf` shows StreamMaxLength 67108864, MaxScanTime 120000, MaxEmbeddedPE 41943040 and
+    AlertExceedsMax yes.
+  - `clamdscan` reports `Eicar-Test-Signature FOUND`.
+- **Suricata.** Both instances run. The payload instance loaded the ET Open set, the icapd replay
+  reached it on `tap0`, and the ET alert sid 2034567 was attributed in `icapd.events`. The IDS
+  policy push succeeded.
+- **guestd `/v1/health`.** All services run at steady state: squid, c_icap, clamd, freshclam,
+  suricata_network, suricata_payload, icapd, unbound, dhcp and pf.
+- **Controller.** There are no alarms. `ca_identity` is verified (generation 1), and every
+  operation succeeded.
+
+**Review findings addressed** (each code change has a test):
+
+| Finding | Fix | Test |
+|---|---|---|
+| CONNECT exemption also skipped a CONNECT inside bumped TLS | `adaptation_meta` marks (above), `txn::connect_setup`, REQMOD step 0 in `engine.rs` | `connect_setup_marks_follow_the_include`, e2e `connect_setup_passes_and_connect_inside_a_bump_is_refused`, golden `check_squid_semantics`, live `connect-inside-bump-refused` |
+| ssl_bump order: SNI exclusions ineffective, no probe origin | `bump_nobumpsites` append; guestd probe origin; second Squid cafile | proxy golden and `squid_conf` tests, `probe_origin` unit tests, live enrollment |
+| `policy_push_pending` lived only in memory and was cleared on submit | `PushMarker` persisted as `ids_policy_pushed`, marked only when the operation succeeded | `an_unsucceeded_policy_push_is_retried_by_the_next_sync` (real first-attempt failure through `fail_once`) |
+| guestd lease fallback included MGMT and trunk | `leases::protected_interfaces`: enabled, described, static, not WAN, not the management subnet | `leases_take_their_network_from_config_xml_without_network_entries` (MGMT, trunk, disabled and DHCP interfaces) |
+| clamav `enabletcp=1` | kept; the composed clamd.conf pins `TCPAddr 127.0.0.1` | `compose_pins_the_tcp_listener_to_loopback`, live `clamd-tcp-loopback` |
+| SuricataRules key-marker exemption too broad | marker allowed only inside a quoted `content:`/`pcre:` value; base64 runs over 200 are rejected | 4 new `guest.rs` tests |
+| Misplaced rustdoc in `config_security/sys/mod.rs` | moved | build |
+| Stray `.profraw` files | deleted | none (`.gitignore` is outside this item's editable paths) |
+| AT-15 wording | row reworded in the run-8 table | none |
+
+**Deviations and remaining items.**
+
+- **Probe origin location.** The probe origin listens on gateway port 443, not on
+  `127.0.0.2:8444` with a `cache_peer` as design 15.5 describes. The design document needs an
+  update.
+- **c-icap configuration.** The vOPNsense c-icap configuration (`virus_scan.conf` renderer) is
+  still not delivered.
+  - The block answer is the os-c-icap "MALWARE FOUND" page, and the scanner is os-c-icap's
+    `virus_scan` with `mode=simple` against clamd on `127.0.0.1:3310`.
+  - Its `MaxObjectSize 65M` equals the designed value.
+  - Delivering the vOPNsense configuration needs a c-icap overlay similar to the clamd one.
+  - Keeping `enabletcp=1` is a deviation from design 17.1, which requires the Unix socket. The
+    listener is loopback-only.
+- **SNI exclusions.** They were rendered and loaded (`squid -k parse` clean). Splicing an
+  excluded domain was not exercised from the client.
+- **Not changed by this run.** The network Suricata rule directory (`ids_rules.files: 1`), the
+  `max_recursion` off-by-one, the `opnsense_version` granularity and the lack of NDP
+  observations remain as described in the run-8 section.
+
+**FG/AT changes against the run-8 table.**
+
+| Item | Status | Evidence / reason |
+|---|---|---|
+| FG-04 | Validated (partly) | transparent and explicit HTTPS inspection, enrollment and HTTPS AV blocking over IPv4; SNI exclusion splice and IPv6 not exercised |
+| AT-12 | Not exercised | HTTPS decryption works now; the AT-12 scenario itself was not run |
+| AT-13 | Validated (partly) | explicit HTTP/HTTPS and transparent IPv4 HTTP/HTTPS interception; IPv6 not exercised |
+| AT-14 | Validated (partly) | bumped leaf issued by the inspection CA; exclusions not exercised from the client |
+| AT-15 | Validated (partly) | EICAR blocked and clean file delivered over HTTP and over intercepted HTTPS (IPv4) |
+| AT-36 | Validated (partly) | pre-enrollment direct, probe, `verify_code`, Active, tables pushed, then interception |
+| AT-37 | Validated (partly) | as in run 8, plus a CONNECT inside a bump is refused |
+
+All other FG/AT rows are unchanged from the run-8 table: FG-01–03, FG-05–08, AT-01–11, AT-16–35
+and AT-38–39.
+
+**Gates for this item.** Crate-scoped `cargo test --locked`, `cargo clippy --all-targets -- -D
+warnings` and `cargo fmt --check` all pass:
+
+| Crate | Tests | Line coverage of its own sources (`cargo llvm-cov`) |
+|---|---|---|
+| vop-contracts | 274 | 99.1 % |
+| vop-proxy | 70 | 99.5 % |
+| vop-icapd | 131 | 95.3 % |
+| vop-guestd | 172 | 97.8 % |
+| vopnsensed | 383 | 94.1 % |
+| vop-live-vm (driver) | 11 (+1 ignored offline probe) | not measured (dev harness) |
+
+`shellcheck -x scripts/dev/live-vm/*.sh` is clean.

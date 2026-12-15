@@ -215,6 +215,16 @@ impl ApplyPorts for RecordingPorts {
         self.call("leases")?;
         Ok(Leases::default())
     }
+    async fn rogue_dhcp_check(
+        &self,
+        _applied: Option<&DesiredConfig>,
+        next: &DesiredConfig,
+    ) -> Result<String, PortError> {
+        // Like the live port: the probe needs the LAN NIC.
+        self.host_nics(next)?;
+        self.call("rogue-dhcp-check")?;
+        Ok("no other DHCP server answers (scripted)".to_owned())
+    }
     fn host_nics(&self, _cfg: &DesiredConfig) -> Result<HostNics, PortError> {
         self.nics
             .lock()

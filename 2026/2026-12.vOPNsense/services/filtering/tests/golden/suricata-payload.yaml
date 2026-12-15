@@ -57,8 +57,9 @@ outputs:
             http-body-printable: no
             metadata: yes
             tagged-packets: no
-        - anomaly:
-            enabled: yes
+        # No anomaly logger here: Suricata 8 allows only one, and the
+        # telemetry file below carries it (live OPNsense 26.7 run: "only one
+        # 'anomaly' logger can be enabled"); vop-icapd reads alerts and flows.
         - flow
   # Telemetry file read by vop-guestd (LOG-002: bodies are never logged).
   - eve-log:
@@ -79,7 +80,9 @@ outputs:
             enabled: yes
         - http:
             extended: yes
-        - fileinfo:
+        # Suricata 8 output name of the "fileinfo" events (live OPNsense
+        # 26.7 run: "No output module named eve-log.fileinfo").
+        - files:
             force-magic: no
             force-hash: [sha256]
         - flow
@@ -135,7 +138,7 @@ app-layer:
           response-body-inspect-window: 16kb
           response-body-decompress-layer-limit: 16
           compression-bomb-limit: 805306368
-          decompression-time-limit: 120000000
+          decompression-time-limit: 1000000
           http-body-inline: auto
           swf-decompression:
             enabled: no

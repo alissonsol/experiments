@@ -8,9 +8,10 @@
 # User-scope tools (no elevation, checksums verified):
 #   Rust via rustup (toolchain from rust-toolchain.toml, FreeBSD target,
 #   clippy/rustfmt/llvm-tools), cargo-llvm-cov, Bazelisk (as bazel) in
-#   ~/.local/bin, Node.js LTS in ~/.local/node, pnpm in ~/.local.
-# System packages: only the missing apt packages, through `sudo apt-get install`
-# (the only elevated step, APP-002); stops if authorization is denied.
+#   ~/.local/bin, Node.js LTS in ~/.local/node, pnpm in ~/.local (exactly the
+#   version recorded in package.json "packageManager").
+# System packages: only the missing apt packages, through `sudo apt-get update`
+# and `sudo apt-get install` (the only elevated steps, APP-002); stops if authorization is denied.
 #
 # Never activates the appliance, starts a VM, or changes network settings.
 set -euo pipefail
@@ -34,9 +35,12 @@ NODE_DIST_URL="${VOP_PREREQ_NODE_DIST_URL:-https://nodejs.org/dist}"
 
 # apt packages required to build, including the native GUI (Tauri/WebKitGTK)
 # stack: design 3.1 lists them as required and DEV-006 needs vopnsense-native.
+# pkexec is a separate package on Ubuntu 24.04+ (not part of polkitd); the
+# first install (scripts/host/install-service.sh, the setup handover) runs
+# through it before the privileged helper exists.
 readonly APT_REQUIRED=(
   build-essential clang lld pkg-config git curl ca-certificates
-  tar xz-utils zstd bzip2 file shellcheck
+  tar xz-utils zstd bzip2 file shellcheck pkexec
   libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
 )
 
@@ -47,7 +51,8 @@ Usage: install-build-prerequisites.sh --check | --install [--help]
   --check      Report missing build prerequisites. Exit 0 if all required ones
                are present, 69 otherwise. Optional ones are reported only.
   --install    Install missing prerequisites: user-scope tools without
-               elevation; missing apt packages with `sudo apt-get install`.
+               elevation; missing apt packages with `sudo apt-get update`
+               and `sudo apt-get install`.
   --with-gui   Accepted for compatibility; the native GUI (Tauri/WebKitGTK)
                packages are always required.
 EOF
@@ -134,6 +139,11 @@ run_checks() {
       else
         log "MISSING  rust component clippy"; MISSING+=("rust-clippy")
       fi
+      if rustup component list --toolchain "$tc" --installed 2>/dev/null | grep -q '^rustfmt'; then
+        log "ok       rust component rustfmt"
+      else
+        log "MISSING  rust component rustfmt"; MISSING+=("rust-rustfmt")
+      fi
     else
       log "MISSING  rust toolchain $tc"; MISSING+=("rust-toolchain")
     fi
@@ -147,6 +157,11 @@ run_checks() {
   check_cmd "bazel (bazelisk)" bazel
   check_cmd node node
   check_cmd pnpm pnpm
+  local want_pnpm have_pnpm
+  if want_pnpm="$(pinned_pnpm)" && have_pnpm="$(pnpm --version 2>/dev/null)" \
+      && [[ "$have_pnpm" != "$want_pnpm" ]]; then
+    log "MISSING  pnpm ${want_pnpm} (found ${have_pnpm}; package.json packageManager)"; MISSING+=("pnpm-version")
+  fi
   if command -v pwsh >/dev/null 2>&1; then
     log "ok       pwsh (optional; PowerShell tests run)"
   else
@@ -165,9 +180,19 @@ install_apt() {
     log "apt-get not available; install manually: ${pkgs[*]}"
     return "$EX_UNAVAILABLE"
   fi
+  local manual="sudo apt-get update && sudo apt-get install -y --no-install-recommends ${pkgs[*]}"
   log "installing system packages with sudo apt-get (authorization required): ${pkgs[*]}"
+  # Fresh installs often have stale or no package lists (cloud and minimal
+  # images ship without them): refresh them first, under the same
+  # authorization, or apt cannot locate the packages.
+  if ! sudo apt-get update; then
+    log "apt-get update failed or authorization was denied (see the apt output above); nothing else was changed"
+    log "fix the cause (network, apt sources) and run by hand: $manual"
+    return "$EX_UNAVAILABLE"
+  fi
   if ! sudo apt-get install -y --no-install-recommends "${pkgs[@]}"; then
-    log "apt-get install failed or authorization was denied; nothing else was changed"
+    log "apt-get install failed (see the apt output above); nothing else was changed"
+    log "fix the cause and run by hand: $manual"
     return "$EX_UNAVAILABLE"
   fi
 }
@@ -242,10 +267,20 @@ install_node() {
     rm -rf -- "$tmp"
     log "installed Node.js $ver in $NODE_HOME"
   fi
-  if ! command -v pnpm >/dev/null 2>&1; then
+  local want_pnpm
+  want_pnpm="$(pinned_pnpm)" || { log "package.json has no \"packageManager\": \"pnpm@<version>\""; return "$EX_UNAVAILABLE"; }
+  if [[ "$(pnpm --version 2>/dev/null || true)" != "$want_pnpm" ]]; then
     # npm verifies the registry integrity (sha512) of the package tarball.
-    npm install --global --prefix "${HOME}/.local" pnpm@latest || return "$EX_UNAVAILABLE"
+    npm install --global --prefix "${HOME}/.local" "pnpm@${want_pnpm}" || return "$EX_UNAVAILABLE"
   fi
+}
+
+# The pnpm version recorded in package.json ("packageManager": "pnpm@X.Y.Z").
+pinned_pnpm() {
+  local v
+  v="$(sed -n 's/^[[:space:]]*"packageManager":[[:space:]]*"pnpm@\([0-9][0-9.]*\)".*/\1/p' "$ROOT/package.json" 2>/dev/null | sed -n 1p)"
+  [[ -n "$v" ]] || return 1
+  printf '%s\n' "$v"
 }
 
 install_pester() {

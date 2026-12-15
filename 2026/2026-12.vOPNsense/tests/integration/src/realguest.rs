@@ -106,6 +106,7 @@ impl RealGuestd {
             clock: Arc::new(FakeClock::at(1_797_000_000_000)),
             host,
             icapd: Arc::new(FakeIcapd::default()),
+            enroll_isolation: None,
         };
         let guestd = Guestd::new(cfg, deps);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

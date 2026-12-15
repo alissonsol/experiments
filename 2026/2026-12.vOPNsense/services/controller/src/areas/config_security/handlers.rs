@@ -263,11 +263,20 @@ pub async fn submit_policy_push(
         }));
     }
     steps.extend(push);
-    ctx.ops.submit(
-        OpSpec::new("ids.policy", ResourceDomain::GuestConfig)
-            .by(actor.cloned(), origin)
-            .steps(steps),
-    )
+    let mut spec = OpSpec::new("ids.policy", ResourceDomain::GuestConfig)
+        .by(actor.cloned(), origin)
+        .steps(steps);
+    // Only a succeeded push clears the pending state of this inventory
+    // version (`sync_ids_rules` retries otherwise).
+    if let Some(version) = ctx.areas.config_security.ids.inventory().map(|i| i.version) {
+        let marker = ctx.areas.config_security.ids.push_marker();
+        spec = spec.on_finish(move |op| {
+            if op.state == vop_domain::operation::OperationState::Succeeded {
+                marker.mark(&version);
+            }
+        });
+    }
+    ctx.ops.submit(spec)
 }
 
 /// Submits the `proxy.ca` operation: re-delivers the proxy model of the

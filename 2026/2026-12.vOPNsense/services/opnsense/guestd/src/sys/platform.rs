@@ -17,6 +17,11 @@ pub const IS_GUEST_PLATFORM: bool = true;
 #[cfg(not(target_os = "freebsd"))]
 pub const IS_GUEST_PLATFORM: bool = false;
 
+/// Unprivileged account the confined enrollment page server runs as
+/// (FreeBSD's `www`, uid 80; it only needs to read the world-readable
+/// page directory).
+pub const ENROLL_USER: &str = "www";
+
 /// Absolute paths of external programs (fixed argv[0]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bins {
@@ -49,6 +54,10 @@ pub struct Bins {
     pub freshclam: String,
     /// `php` (OPNsense's model defaults script after a section merge).
     pub php: String,
+    /// `clamconf` (checks the composed clamd configuration).
+    pub clamconf: String,
+    /// `openssl` of the base system (probe-origin material).
+    pub openssl: String,
 }
 
 impl Default for Bins {
@@ -68,6 +77,8 @@ impl Default for Bins {
             clamdscan: "/usr/local/bin/clamdscan".into(),
             freshclam: "/usr/local/bin/freshclam".into(),
             php: "/usr/local/bin/php".into(),
+            clamconf: "/usr/local/bin/clamconf".into(),
+            openssl: "/usr/bin/openssl".into(),
         }
     }
 }

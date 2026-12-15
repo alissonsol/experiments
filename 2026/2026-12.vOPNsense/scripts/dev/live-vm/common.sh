@@ -1,6 +1,6 @@
 # Requirements: QUAL-001, FG-03, FG-04, FG-06, FG-08
 # Shared names and helpers for the live OPNsense VM pre-validation scripts
-# (sourced by run.sh and teardown.sh; not executable on its own).
+# (sourced by run.sh, client.sh and teardown.sh; not executable on its own).
 #
 # Safety rules (operator, mandatory): libvirt qemu:///system as the current
 # user only (no sudo); only isolated networks (no <forward>, no physical
@@ -12,10 +12,14 @@
 readonly VIRSH=(virsh -c qemu:///system)
 readonly QA_PREFIX="vop-qa-"
 readonly QA_DOMAIN="vop-qa-opnsense"
-readonly QA_NETWORKS=(vop-qa-mgmt vop-qa-wan vop-qa-lan)
+readonly QA_CLIENT_DOMAIN="vop-qa-client"
+readonly QA_DOMAINS=("$QA_DOMAIN" "$QA_CLIENT_DOMAIN")
+readonly QA_NETWORKS=(vop-qa-mgmt vop-qa-wan vop-qa-lan vop-qa-ctl)
 readonly QA_POOL="vop-qa-pool"
 readonly QA_POOL_DIR="/var/lib/libvirt/images/vop-qa-pool"
 readonly QA_VOLUME="vop-qa-system.qcow2"
+readonly QA_CLIENT_VOLUME="vop-qa-client.qcow2"
+readonly QA_CLIENT_SEED="vop-qa-client-seed.iso"
 readonly QA_NVRAM="/var/lib/libvirt/qemu/nvram/vop-qa-opnsense_VARS.fd"
 readonly QA_STATE_DIR="${VOP_QA_STATE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vopnsense-dev/vop-qa}"
 

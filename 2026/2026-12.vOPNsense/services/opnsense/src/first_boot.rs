@@ -433,6 +433,22 @@ pub(crate) mod tests {
         assert!(text.contains("vop_guestd_enable=\"YES\""));
         // vop-icapd: enabled at first boot (live 26.7: nothing else enables it).
         assert!(text.contains("vop_icapd_enable=\"YES\""));
+        // The payload Suricata too (live 26.7: never started, "no pidfile").
+        assert!(text.contains("vop_payload_suricata_enable=\"YES\""));
+        let prc = include_str!("../../../packaging/opnsense/rc.d/vop_payload_suricata");
+        assert!(prc.contains("required_files=\"${vop_payload_suricata_config}\""));
+        // configtest (run by vop-guestd before every restart, also the
+        // first) prepares default-log-dir itself (live 26.7: "The logging
+        // directory ... doesn't exist"), with the same path checks.
+        assert!(prc.contains(
+            "vop_payload_suricata_configtest()\n{\n\tvop_payload_suricata_dirs\n\t\"${suricata_bin}\" -T"
+        ));
+        let dirs = prc
+            .split("vop_payload_suricata_dirs()\n{")
+            .nth(1)
+            .and_then(|r| r.split("\n}\n").next())
+            .expect("dirs function");
+        assert!(dirs.contains("must be below /var/log") && dirs.contains("install -d -m 0750"));
         let rc = include_str!("../../../packaging/opnsense/rc.d/vop_icapd");
         assert!(rc.contains("required_files=\"${vop_icapd_config}\""));
         // rc.subr runs the command as `${name}_user` when it is set: daemon(8)
@@ -444,6 +460,19 @@ pub(crate) mod tests {
         // Permission denied").
         assert!(rc.contains("chown root:vopicap \"/dev/${vop_icapd_replay_iface}\""));
         assert!(rc.contains("vop_icapd_replay_device\n\tvop_icapd_configtest"));
+        // tap(4) drops written unicast frames for a foreign destination MAC
+        // unless the interface is promiscuous; the replay frames carry
+        // synthetic MACs (live 26.7: tap0 counted no input packets, every
+        // payload inspection ended in a deadline scan-error). Both rc
+        // scripts that bring the tap up set promisc.
+        assert!(rc.contains("ifconfig \"${vop_icapd_replay_iface}\" -arp promisc up"));
+        assert!(prc.contains("ifconfig \"${vop_payload_suricata_iface}\" -arp promisc up"));
+        for script in [rc, prc] {
+            assert!(
+                !script.contains("-arp up"),
+                "a tap brought up without promisc"
+            );
+        }
         // daemon(8) detaches from the caller's output (-f): vop-guestd reads
         // service(8) output to EOF (live 26.7: guest-files hung 120 s).
         for rc in [

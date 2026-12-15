@@ -56,13 +56,6 @@ vop_payload_suricata_precmd()
 	tap[0-9]|tap[0-9][0-9]) ;;
 	*) err 1 "vop_payload_suricata_iface must be a tap(4) device" ;;
 	esac
-	case "${vop_payload_suricata_logdir}" in
-	/var/log/*) ;;
-	*) err 1 "vop_payload_suricata_logdir must be below /var/log" ;;
-	esac
-	case "${vop_payload_suricata_logdir}" in
-	*..*|*[!A-Za-z0-9._/-]*) err 1 "vop_payload_suricata_logdir contains invalid characters" ;;
-	esac
 	if [ ! -x "${suricata_bin}" ]; then
 		err 1 "${suricata_bin} is missing (install the Suricata package)"
 	fi
@@ -72,12 +65,34 @@ vop_payload_suricata_precmd()
 	fi
 	# Keep the device up without an owning process and without addresses.
 	sysctl -q net.link.tap.up_on_open=1 >/dev/null 2>&1
-	ifconfig "${vop_payload_suricata_iface}" -arp up || err 1 "cannot bring ${vop_payload_suricata_iface} up"
-	# default-log-dir of the rendered config (vop-filtering
-	# payload_suricata: /var/log/vopnsense/payload-suricata); Suricata
-	# refuses to start when it is missing. The parents are owned by
-	# vop_guestd/vop_icapd (mode 1775 root:vopicap); only create them here
-	# when absent so the modes are not fought over.
+	# promisc: tap(4) drops a written unicast frame whose destination is
+	# not the tap's own MAC unless the interface is promiscuous, and the
+	# vop-icapd replay frames carry fixed synthetic MACs (live 26.7 finding:
+	# tap0 counted no input packets and every inspection hit its deadline).
+	ifconfig "${vop_payload_suricata_iface}" -arp promisc up || err 1 "cannot bring ${vop_payload_suricata_iface} up"
+	vop_payload_suricata_dirs
+	rm -f "${vop_payload_suricata_child_pidfile}"
+	vop_payload_suricata_configtest
+}
+
+# default-log-dir of the rendered config (vop-filtering payload_suricata:
+# /var/log/vopnsense/payload-suricata); Suricata refuses to start, and
+# `suricata -T` refuses the configuration, when it is missing. Run by the
+# start precmd and by configtest: vop-guestd runs configtest before every
+# restart, also before the first start (live OPNsense 26.7 run: "The
+# logging directory ... doesn't exist").
+vop_payload_suricata_dirs()
+{
+	case "${vop_payload_suricata_logdir}" in
+	/var/log/*) ;;
+	*) err 1 "vop_payload_suricata_logdir must be below /var/log" ;;
+	esac
+	case "${vop_payload_suricata_logdir}" in
+	*..*|*[!A-Za-z0-9._/-]*) err 1 "vop_payload_suricata_logdir contains invalid characters" ;;
+	esac
+	# The parents are owned by vop_guestd/vop_icapd (mode 1775
+	# root:vopicap); only create them here when absent so the modes are
+	# not fought over.
 	[ -d /var/log/vopnsense ] || install -d -m 0755 -o root -g wheel /var/log/vopnsense
 	[ -d /var/run/vopnsense ] || install -d -m 0755 -o root -g wheel /var/run/vopnsense
 	# The parent is writable by group vopicap: never follow a planted link.
@@ -85,8 +100,6 @@ vop_payload_suricata_precmd()
 		rm -f "${vop_payload_suricata_logdir}"
 	fi
 	install -d -m 0750 -o root -g wheel "${vop_payload_suricata_logdir}"
-	rm -f "${vop_payload_suricata_child_pidfile}"
-	vop_payload_suricata_configtest
 }
 
 vop_payload_suricata_postcmd()
@@ -96,6 +109,7 @@ vop_payload_suricata_postcmd()
 
 vop_payload_suricata_configtest()
 {
+	vop_payload_suricata_dirs
 	"${suricata_bin}" -T -c "${vop_payload_suricata_config}" -i "${vop_payload_suricata_iface}" >/dev/null
 }
 

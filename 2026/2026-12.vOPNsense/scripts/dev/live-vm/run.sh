@@ -42,6 +42,14 @@
 #              diagnostic overrides only),
 #              VOP_QA_MODE (activate = controller-driven activation, the default;
 #              guest = the guest-only pre-validation),
+#              VOP_QA_CONTENT (1 = install the real ClamAV databases and ET Open
+#              rules cached by qa-content.sh on the guest during activation; the
+#              cache is only checked here, never downloaded: run
+#              `qa-content.sh fetch` once beforehand),
+#              VOP_QA_CLIENT (1 = also start the LAN-side QA client VM, client.sh,
+#              from the cached verified Ubuntu cloud image (`client-image.sh fetch`
+#              once beforehand); the activation then enrolls it through the
+#              controller and runs the transparent HTTP/HTTPS checks on it),
 #              CARGO_TARGET_DIR (default ~/.cache/vopnsense-dev/targets/vmprep).
 set -euo pipefail
 
@@ -186,10 +194,20 @@ provision_and_check() {
 }
 
 activate_and_verify() {
-  local act_rc=0 ver_rc=0
+  local act_rc=0 ver_rc=0 content=() client=()
+  if [[ "${VOP_QA_CLIENT:-0}" == 1 ]]; then
+    qa_log "starting the LAN-side QA client VM"
+    "$here/client.sh" up 2>&1 | tee "$evidence/client-up.log"
+    client=(--client "$here/client.sh")
+  fi
+  if [[ "${VOP_QA_CONTENT:-0}" == 1 ]]; then
+    # Offline check of the cached content (no download here).
+    "$here/qa-content.sh" check > "$evidence/qa-content-manifest.txt"
+    content=(--qa-content "$("$here/qa-content.sh" path)")
+  fi
   qa_log "controller-driven activation: package cache, console bootstrap, plugins, apply pipeline (this takes a while)"
   "$driver" activate --state "$QA_STATE_DIR" --console "127.0.0.1:$console_port" \
-    --bundle "$bundle" --image "$image" --timeout "$timeout_s" 2>&1 | tee "$evidence/activate.log" || act_rc=$?
+    --bundle "$bundle" --image "$image" --timeout "$timeout_s" "${content[@]}" "${client[@]}" 2>&1 | tee "$evidence/activate.log" || act_rc=$?
   if [[ -f "$QA_STATE_DIR/secrets/root-password" ]]; then
     qa_log "activation checks (EICAR origin on the management address)"
     "$driver" verify --state "$QA_STATE_DIR" --console "127.0.0.1:$console_port" \
@@ -203,6 +221,16 @@ activate_and_verify() {
   if [[ $ver_rc -ne 0 ]]; then qa_log "activation checks failed (see $evidence/activation-checks.txt)"; exit "$ver_rc"; fi
 }
 
+case "${VOP_QA_CLIENT:-0}" in
+  0) ;;
+  1) [[ "$mode" == activate ]] || { qa_log "VOP_QA_CLIENT=1 needs VOP_QA_MODE=activate"; exit 64; }
+     "$here/client-image.sh" check >/dev/null ;;
+  *) qa_log "VOP_QA_CLIENT must be 0 or 1, got '${VOP_QA_CLIENT}'"; exit 64 ;;
+esac
+case "${VOP_QA_CONTENT:-0}" in
+  0 | 1) ;;
+  *) qa_log "VOP_QA_CONTENT must be 0 or 1, got '${VOP_QA_CONTENT}'"; exit 64 ;;
+esac
 case "$mode" in
   activate | guest) ;;
   *) qa_log "VOP_QA_MODE must be activate or guest, got '$mode'"; exit 64 ;;

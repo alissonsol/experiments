@@ -3,6 +3,7 @@
   "private": true,
   "description": "vOPNsense GUI workspace (ui/shared, ui/web, ui/native/src-ui). Requirements: DEV-005, GUI-001, GUI-002.",
   "type": "module",
+  "packageManager": "pnpm@12.29.0",
   "engines": {
     "node": ">=22"
   },

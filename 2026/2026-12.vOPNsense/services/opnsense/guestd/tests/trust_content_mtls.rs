@@ -115,6 +115,7 @@ async fn start(
         clock: Arc::new(FakeClock::at(1_765_600_000_000)),
         host: Arc::new(FakeHost::default()),
         icapd: Arc::new(FakeIcapd::default()),
+        enroll_isolation: None,
     };
     let g = Guestd::new(config(root), deps);
     let tls = server::tls_config(

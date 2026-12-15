@@ -1,4 +1,4 @@
-// Requirements: FLT-001, FLT-002, SEC-002, SEC-005, LOG-002, LOG-003, GUI-002, CFG-002
+// Requirements: FLT-001, FLT-002, SEC-002, SEC-005, LOG-002, LOG-003, GUI-002, CFG-002, LOG-001
 // Filtering tab (design 21.2): searchable, sortable, exportable security
 // events with distinct badges per category and honest action labels
 // (alert vs blocked vs terminated with delivered bytes); statistics with
@@ -13,6 +13,7 @@ import { timeFilter, type TimeWindow } from '../../components/timeFilter';
 import { badge, val } from '../../components/value';
 import { h } from '../../dom';
 import { fmtBytes, fmtCount, fmtTs, humanize } from '../../format';
+import { currentZone, parseWallTime, zoneName } from '../../time';
 import type {
   Action,
   Component,
@@ -161,8 +162,8 @@ function events(ctx: ViewContext): HTMLElement {
       select('Component', COMPONENTS, (v) => set({ component: v })),
       select('Severity', SEVERITIES, (v) => set({ severity: v })),
       select('Action', ACTIONS, (v) => set({ action: v })),
-      timeFilter('From (UTC)', (from) => set({ from })),
-      timeFilter('To (UTC)', (to) => set({ to })),
+      timeFilter('From', (from) => set({ from })),
+      timeFilter('To', (to) => set({ to })),
     ),
     reactive(ctx.scope, () => {
       const t = page.current();
@@ -342,17 +343,20 @@ function exceptions(ctx: ViewContext): HTMLElement {
       kind: 'primary',
       notify: ctx.notify,
       run: async () => {
+        const zone = currentZone();
         const r = await formDialog({
           title: 'Add policy exception',
           fields: [
             { name: 'scope', label: 'Scope (domain:NAME, ip:ADDR, network:CIDR or client:ID)', required: true },
             { name: 'control', label: `Control (${CONTROLS.join(', ')})`, required: true },
             { name: 'value', label: 'Value (e.g. SID)', required: true },
-            { name: 'expires', label: 'Expires (UTC, YYYY-MM-DDTHH:MM; empty = never)' },
+            { name: 'expires', label: `Expires (${zoneName(zone)}, YYYY-MM-DDTHH:MM; empty = never)` },
             { name: 'reason', label: 'Reason', required: true },
           ],
         });
         if (!r) return null;
+        const expires = r['expires'] ? parseWallTime(r['expires'], zone) : null;
+        if (r['expires'] && expires === null) throw new Error('invalid expiry; use YYYY-MM-DDTHH:MM');
         const scope = parseScope(r['scope'] ?? '');
         if (!scope) throw new Error('invalid scope; use domain:, ip:, network: or client:');
         const control = r['control'] as ControlKind;
@@ -361,7 +365,7 @@ function exceptions(ctx: ViewContext): HTMLElement {
           scope,
           control,
           value: r['value'] ?? '',
-          expires_at: r['expires'] ? Date.parse(`${r['expires']}Z`) : null,
+          expires_at: expires,
           reason: r['reason'] ?? '',
         };
         return ctx.api.createException(body);

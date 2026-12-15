@@ -80,6 +80,8 @@ impl LockClass {
             | PrivOp::NftApply { .. }
             | PrivOp::FallbackActivate { .. }
             | PrivOp::FallbackDeactivate
+            | PrivOp::FallbackValidate { .. }
+            | PrivOp::DhcpProbe { .. }
             | PrivOp::SetLinkState { .. }
             | PrivOp::SetSysctl { .. } => LockClass::Network,
             PrivOp::CreateRuntimeRoot { .. }
@@ -192,6 +194,12 @@ fn output_detail(out: &PrivOutput) -> String {
         PrivOutput::ForwardingStatus { .. } => "forwarding status".into(),
         PrivOutput::FallbackChecks { report } => format!("{} checks", report.checks.len()),
         PrivOutput::FallbackDeactivated { message, .. } => message.clone(),
+        PrivOutput::DhcpProbe { results } => format!(
+            "{} segment(s) probed, {} offer(s), {} incomplete",
+            results.len(),
+            results.iter().map(|r| r.offers.len()).sum::<usize>(),
+            results.iter().filter(|r| !r.completed).count()
+        ),
     }
 }
 
@@ -222,6 +230,7 @@ impl Helper {
                 cfg: Arc::new(cfg),
                 exec,
                 announcer,
+                prober: Arc::new(crate::dhcp_probe::UnavailableProber),
                 accounts,
                 journal,
                 clock,
@@ -232,6 +241,13 @@ impl Helper {
             system_lock: Mutex::new(()),
             boot_guard: std::sync::Mutex::new(BootGuardStatus::NotChecked),
         })
+    }
+
+    /// Replaces the rogue DHCP prober (production: the raw packet prober;
+    /// the default reports every probe as incomplete).
+    pub fn with_dhcp_prober(mut self, prober: Arc<dyn crate::dhcp_probe::DhcpProber>) -> Self {
+        self.ctx.prober = prober;
+        self
     }
 
     async fn lock(&self, class: LockClass) -> Option<tokio::sync::MutexGuard<'_, ()>> {

@@ -14,7 +14,11 @@
 //! late-oversize discovery (abort, `bytes_before_action`, quarantine) → FIN
 //! and wait for the payload Suricata flow end (eve `flow` record, or the
 //! eve `http` record plus `http_end_grace_ms`; the deadline ⇒ `ScanError`)
-//! → release the tail and the final chunk, or abort. Only complete
+//! → release the tail and the final chunk, or stop. The ICAP/HTTP response
+//! head is deferred until the first body byte leaves the tail hold, so a
+//! block, scan error or late oversize before that is answered with a
+//! complete `403` block page; after it the response is aborted without
+//! the final chunk (AV-003/AV-004: terminate, never complete). Only complete
 //! inspections (`Release`) of cache-eligible objects get an
 //! [`ObjectVerdict`](vop_contracts::probe::ObjectVerdict); a `ScanError`
 //! outside mandatory scope is delivered but reported as `ScanError`,
@@ -703,6 +707,21 @@ impl Engine {
         tx.respond_http(&head, body.as_deref()).await
     }
 
+    /// Stops a RESPMOD answer after a block, scan error or late oversize:
+    /// a complete block page when nothing of the response went to Squid
+    /// yet (the deferred head is replaced), otherwise an abort without the
+    /// final chunk. True if the block page was sent.
+    async fn stop_response(&self, tx: &mut Transaction<'_>, reason: BlockReason) -> bool {
+        if !tx.response_committed() {
+            match self.send_block_page(tx, reason).await {
+                Ok(()) => return true,
+                Err(e) => tracing::debug!(error = %e, "block page not sent; aborting"),
+            }
+        }
+        tx.abort().await;
+        false
+    }
+
     async fn pass_request(
         &self,
         tx: &mut Transaction<'_>,
@@ -723,6 +742,14 @@ impl Engine {
             .req_hdr
             .clone()
             .ok_or(IcapError::Protocol("REQMOD without req-hdr"))?;
+        // 0. A CONNECT Squid marked as a connection setup (explicit tunnel
+        //    request, intercepted TLS before its bump, excluded splice)
+        //    carries no content: unmodified. Every other CONNECT, e.g. one
+        //    inside a bumped connection, is refused in step 4 (SEC-005).
+        if let Some(kind) = crate::txn::connect_setup(&tx.head.headers, &req) {
+            tracing::debug!(?kind, "connection-setup CONNECT passed unmodified");
+            return self.pass_request(tx, &req, None).await;
+        }
         let ctx = TxnContext::from_icap(&tx.head.headers, &req, self.cfg.squid.explicit_port);
         let now = self.clock.now();
 
@@ -1160,7 +1187,11 @@ impl Engine {
         } else {
             None
         };
-        tx.begin_response_stream(&res).await?;
+        // The ICAP/HTTP head is sent with the first released body byte
+        // (after the tail-hold window) or at the end: until then a block,
+        // scan error or late oversize is answered with a block page
+        // instead of a truncated `200` (design 14.3 step 4, AV-004).
+        tx.defer_response_stream(&res)?;
         let window = usize::try_from(self.cfg.hold.window).unwrap_or(usize::MAX);
         let mut hold = TailHold::new(window);
         let mut from_origin: u64 = 0;
@@ -1278,7 +1309,7 @@ impl Engine {
             }
             FinalVerdict::ScanError(detail) if self.cfg.mandatory_scope => {
                 self.flows.release(&flow.lease);
-                tx.abort().await;
+                let paged = self.stop_response(tx, BlockReason::ScanError).await;
                 self.emit_alerts(&ctx, &policy, &obs, None);
                 let outcome = InspectionOutcome::ScanError {
                     detail: detail.clone(),
@@ -1290,15 +1321,23 @@ impl Engine {
                     Severity::High,
                     None,
                     detail,
-                    Action::Terminated,
+                    if paged {
+                        Action::Blocked
+                    } else {
+                        Action::Terminated
+                    },
                     outcome.clone(),
                     Some(released_before),
                 );
                 self.emit_txn(
                     &ctx,
                     TxnSummary {
-                        status: res.status,
-                        result: ProxyResult::Incomplete,
+                        status: if paged { 403 } else { res.status },
+                        result: if paged {
+                            ProxyResult::Rejected
+                        } else {
+                            ProxyResult::Incomplete
+                        },
                         to_client: released_before,
                         from_origin,
                         reason: Some(BlockReason::ScanError.as_str().into()),
@@ -1598,7 +1637,6 @@ impl Engine {
         released: u64,
         from_origin: u64,
     ) -> Result<(), IcapError> {
-        tx.abort().await;
         let obs = flow.lease.observation();
         self.close_flow(flow);
         self.terminate_after_close(tx, ctx, req, policy, &obs, rule, released, from_origin)
@@ -1617,7 +1655,7 @@ impl Engine {
         released: u64,
         from_origin: u64,
     ) -> Result<(), IcapError> {
-        tx.abort().await;
+        let paged = self.stop_response(tx, BlockReason::IpsBlocked).await;
         self.emit_alerts(ctx, policy, obs, Some(rule.sid));
         let outcome = InspectionOutcome::IpsBlocked {
             sid: rule.sid,
@@ -1629,8 +1667,16 @@ impl Engine {
             EventCategory::PayloadIds,
             Severity::High,
             Some(rule.clone()),
-            format!("transfer terminated by approved drop rule {rule}"),
-            Action::Terminated,
+            if paged {
+                format!("response blocked by approved drop rule {rule}")
+            } else {
+                format!("transfer terminated by approved drop rule {rule}")
+            },
+            if paged {
+                Action::Blocked
+            } else {
+                Action::Terminated
+            },
             outcome.clone(),
             Some(released),
         );
@@ -1654,8 +1700,12 @@ impl Engine {
         self.emit_txn(
             ctx,
             TxnSummary {
-                status: 0,
-                result: ProxyResult::Incomplete,
+                status: if paged { 403 } else { 0 },
+                result: if paged {
+                    ProxyResult::Rejected
+                } else {
+                    ProxyResult::Incomplete
+                },
                 to_client: released,
                 from_origin,
                 reason: Some(BlockReason::IpsBlocked.as_str().into()),
@@ -1811,7 +1861,11 @@ impl Engine {
         released: u64,
         mut from_origin: u64,
     ) -> Result<(), IcapError> {
-        tx.abort().await;
+        // Nothing released yet (a hold window at or above the limit):
+        // the zero-body oversize page instead of an aborted `200`.
+        let paged = self
+            .stop_response(tx, BlockReason::OversizeQuarantine)
+            .await;
         let obs = flow.lease.observation();
         self.close_flow(flow);
         self.emit_alerts(ctx, policy, &obs, None);
@@ -1825,7 +1879,11 @@ impl Engine {
             Severity::Medium,
             None,
             "object exceeded the verified scan limit while streaming".into(),
-            Action::Terminated,
+            if paged {
+                Action::Blocked
+            } else {
+                Action::Terminated
+            },
             outcome.clone(),
             Some(released),
         );
@@ -1836,7 +1894,7 @@ impl Engine {
         self.emit_txn(
             ctx,
             TxnSummary {
-                status: res.status,
+                status: if paged { 403 } else { res.status },
                 result: if quarantined.is_some() {
                     ProxyResult::Quarantined
                 } else {

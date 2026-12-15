@@ -32,6 +32,14 @@ rx_bytes: Bytes | null,
  */
 tx_bytes: Bytes | null, 
 /**
+ * RX packets (MON-001).
+ */
+rx_packets: number | null, 
+/**
+ * TX packets (MON-001).
+ */
+tx_packets: number | null, 
+/**
  * RX rate.
  */
 rx_rate: BitsPerSecond | null, 

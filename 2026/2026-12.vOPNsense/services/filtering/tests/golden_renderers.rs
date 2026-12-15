@@ -449,7 +449,7 @@ fn payload_yaml_golden_and_semantics() {
         one(&format!("{htp}.compression-bomb-limit")),
         (768 * Bytes::MIB).to_string()
     );
-    assert_eq!(one(&format!("{htp}.decompression-time-limit")), "120000000");
+    assert_eq!(one(&format!("{htp}.decompression-time-limit")), "1000000");
     assert_eq!(
         one(&format!("{htp}.response-body-decompress-layer-limit")),
         "16"

@@ -309,6 +309,39 @@ impl Classifier {
     }
 }
 
+/// Addresses that are in the new `vop_enrolled4/6` content but were not in
+/// the previously pushed content (`previous` = the pushed IPv4 and IPv6
+/// entries; `None` before the first push of this controller run, when the
+/// guest tables already hold the earlier membership and nothing is
+/// reported).
+///
+/// An enrolled client that starts using a new address (an RFC 8981
+/// temporary IPv6 address, a new SLAAC address after a prefix change)
+/// opens its first connections before the address is learned; they match
+/// no interception rule and are routed directly. Killing the pf states of
+/// these sources once the address joins the table forces the client to
+/// reconnect, and the new connections are intercepted, so the downgrade is
+/// limited to the convergence window instead of lasting as long as the
+/// state (PRX-003, PRX-007).
+pub fn newly_enrolled(
+    previous: Option<&(Vec<IpNet>, Vec<IpNet>)>,
+    enrolled4: &AliasUpdate,
+    enrolled6: &AliasUpdate,
+) -> Vec<IpAddr> {
+    let Some((prev4, prev6)) = previous else {
+        return Vec::new();
+    };
+    let before: BTreeSet<&IpNet> = prev4.iter().chain(prev6.iter()).collect();
+    let added: BTreeSet<IpAddr> = enrolled4
+        .entries
+        .iter()
+        .chain(enrolled6.entries.iter())
+        .filter(|n| !before.contains(n))
+        .map(IpNet::addr)
+        .collect();
+    added.into_iter().collect()
+}
+
 fn normalize_duid(d: &str) -> String {
     d.chars()
         .filter(|c| c.is_ascii_hexdigit())
@@ -629,5 +662,77 @@ pub(crate) mod tests {
         }
         assert!(strength_disclosure(false).contains("MAC can be spoofed"));
         assert!(strength_disclosure(true).contains("managed network"));
+    }
+
+    fn ndp(addr: &str, mac: &str, at: i64) -> NdpObservation {
+        NdpObservation {
+            network: "LAN".into(),
+            address: addr.parse().expect("a"),
+            mac: mac.parse().expect("m"),
+            seen_at: UtcTimestamp(at),
+        }
+    }
+
+    fn pushed(c: &Classification) -> (Vec<IpNet>, Vec<IpNet>) {
+        (c.enrolled4.entries.clone(), c.enrolled6.entries.clone())
+    }
+
+    #[test]
+    fn new_temporary_address_is_enrolled_and_its_direct_states_killed() {
+        let now = 30 * MIN;
+        let active = client(ClientStatus::Active, Some(ProbeResult::Verified));
+        let b = binding(&active, M1, "192.168.1.10", "LAN");
+        let clients = vec![(active, b)];
+        let cfg = EnrollmentCfg::default();
+        let mut cl = Classifier::new();
+        cl.ingest_ndp(&[ndp("fd00::abcd", M1, now)]);
+        let first = cl.classify(&clients, &[], &cfg, UtcTimestamp(now));
+        // the first push of a controller run reports nothing
+        assert!(newly_enrolled(None, &first.enrolled4, &first.enrolled6).is_empty());
+        let prev = pushed(&first);
+        // unchanged membership: nothing to kill
+        let same = cl.classify(&clients, &[], &cfg, UtcTimestamp(now + MIN));
+        assert!(newly_enrolled(Some(&prev), &same.enrolled4, &same.enrolled6).is_empty());
+        // the client starts using an RFC 8981 temporary address; another
+        // (unenrolled) MAC appears too
+        cl.ingest_ndp(&[
+            ndp("fd00::7e3a:1:2:3", M1, now + 2 * MIN),
+            ndp("fd00::99", M2, now + 2 * MIN),
+        ]);
+        let next = cl.classify(&clients, &[], &cfg, UtcTimestamp(now + 2 * MIN));
+        let temp: IpAddr = "fd00::7e3a:1:2:3".parse().expect("a");
+        assert!(next.enrolled6.entries.contains(&IpNet::from(temp)));
+        assert_eq!(
+            newly_enrolled(Some(&prev), &next.enrolled4, &next.enrolled6),
+            vec![temp]
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn newly_enrolled_is_exactly_the_added_members(
+            before in proptest::collection::btree_set(0u16..64, 0..16),
+            after in proptest::collection::btree_set(0u16..64, 0..16),
+            v4 in proptest::collection::btree_set(0u8..32, 0..8),
+        ) {
+            let six = |i: &u16| IpNet::from(IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0x7e3a, 0, 0, *i + 1)));
+            let four = |i: &u8| IpNet::from(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, *i + 1)));
+            let prev = (v4.iter().map(four).collect::<Vec<_>>(), before.iter().map(six).collect::<Vec<_>>());
+            let upd = |name: &str, entries: Vec<IpNet>| AliasUpdate {
+                name: name.into(),
+                entries,
+                persist: true,
+                kill_removed_states: true,
+            };
+            let e4 = upd(ENROLLED4, prev.0.clone());
+            let e6 = upd(ENROLLED6, after.iter().map(six).collect());
+            let got = newly_enrolled(Some(&prev), &e4, &e6);
+            let want: Vec<IpAddr> = after.difference(&before).map(|i| six(i).addr()).collect();
+            proptest::prop_assert_eq!(&got, &want);
+            // every reported address is a member of the new tables
+            for a in &got {
+                proptest::prop_assert!(e6.entries.contains(&IpNet::from(*a)));
+            }
+        }
     }
 }

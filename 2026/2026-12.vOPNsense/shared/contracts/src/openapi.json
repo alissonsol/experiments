@@ -4253,6 +4253,7 @@
           "generation",
           "state",
           "subject",
+          "serial_hex",
           "fp_sha256",
           "not_before",
           "not_after",
@@ -4284,6 +4285,10 @@
             "type": "integer",
             "format": "int64",
             "description": "Not before."
+          },
+          "serial_hex": {
+            "type": "string",
+            "description": "Certificate serial number (lowercase hex, CERT-002)."
           },
           "state": {
             "$ref": "#/components/schemas/CaGenerationState",
@@ -5759,6 +5764,15 @@
             "description": "RX bytes.",
             "minimum": 0
           },
+          "rx_packets": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "RX packets (MON-001).",
+            "minimum": 0
+          },
           "rx_rate": {
             "type": [
               "integer",
@@ -5784,6 +5798,15 @@
             ],
             "format": "int64",
             "description": "TX bytes.",
+            "minimum": 0
+          },
+          "tx_packets": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "TX packets (MON-001).",
             "minimum": 0
           },
           "tx_rate": {
@@ -6847,6 +6870,10 @@
             "description": "Draft in progress.",
             "minimum": 0
           },
+          "os_supported": {
+            "type": "boolean",
+            "description": "The host operating-system gate (Ubuntu 26.04, x86_64; DEV-001)\npassed at the last prerequisite evaluation."
+          },
           "prerequisites_ok": {
             "type": "boolean",
             "description": "Prerequisites satisfied."
@@ -6857,6 +6884,10 @@
               "null"
             ],
             "description": "Runtime root, once created."
+          },
+          "setup_mode": {
+            "type": "boolean",
+            "description": "The controller runs in setup mode (in the operator's session, before\nthe system service is installed, design 4.3): its wizard only\nchooses the runtime root, checks the host operating system and\ninstalls the service; configuration happens after the handover."
           },
           "step": {
             "$ref": "#/components/schemas/SetupStep",

@@ -370,6 +370,11 @@ pub fn required_packages_for(firmware: GuestFirmware) -> Vec<RequiredPackage> {
             "native GUI runtime (the browser GUI does not need it)",
         ),
         p("polkitd", true, "operator authorization of the installer"),
+        p(
+            "pkexec",
+            true,
+            "runs the installer with administrator authentication (separate package on Ubuntu 24.04+)",
+        ),
     ]
 }
 
@@ -482,7 +487,8 @@ mod tests {
         );
         assert_eq!(p["zstd"].installed.as_deref(), Some("1.5.7+dfsg-3"));
         assert_eq!(p["libwebkit2gtk-4.1-0"], AptPolicy::default());
-        assert_eq!(p.len(), 16);
+        assert_eq!(p.len(), 17);
+        assert_eq!(p["pkexec"].installed, None);
         assert!(parse_apt_policy("N: Unable to locate package nosuch\n").is_empty());
         assert_eq!(
             parse_apt_policy("foo:amd64:\n  Candidate: 1\n")["foo"]

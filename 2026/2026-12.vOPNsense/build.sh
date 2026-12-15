@@ -304,7 +304,7 @@ step_prereq() {
   fi
   say "installing missing prerequisites"
   if ! "$PREREQ" --install; then
-    record "prerequisites" "FAIL (installation incomplete or not authorized)"
+    record "prerequisites" "FAIL (installation incomplete or not authorized; see the [prereq] and apt output above for the command to run by hand)"
     summary
     exit "$EX_UNAVAILABLE"
   fi
@@ -494,6 +494,10 @@ step_resolve() {
   cargo update --manifest-path "$ROOT/Cargo.toml" || die "$EX_BUILD" "cargo update failed"
   if [[ -f "$ROOT/package.json" ]]; then
     pnpm -C "$ROOT" update --latest || die "$EX_BUILD" "pnpm update failed"
+    # Record the pnpm that wrote pnpm-lock.yaml; --locked builds and the
+    # prerequisite installer use exactly this version.
+    pnpm -C "$ROOT" pkg set "packageManager=pnpm@$(pnpm --version)" \
+      || die "$EX_BUILD" "could not record the pnpm version in package.json"
   fi
   local repin="Bazel lock re-pinned"
   if command -v bazel >/dev/null 2>&1; then

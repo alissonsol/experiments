@@ -350,7 +350,7 @@ async fn a_rejected_section_write_is_reported_and_nothing_follows() {
     );
     assert_eq!(
         h.ports.calls(),
-        ["host-topology", "guest-config"],
+        ["rogue-dhcp-check", "host-topology", "guest-config"],
         "no previous revision to restore"
     );
     let _ = Arc::clone(&h.ports);

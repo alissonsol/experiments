@@ -77,6 +77,53 @@ pub const H_CLIENT_PORT: &str = "X-Vop-Client-Port";
 pub const H_LOCAL_PORT: &str = "X-Vop-Local-Port";
 /// ICAP header with Squid's own transaction note (fallback variant).
 pub const H_SQUID_TXN: &str = "X-Squid-Txn";
+/// ICAP header (`"1"`) Squid sets on a CONNECT received on a plain,
+/// non-TLS client connection: the explicit-proxy tunnel request.
+pub const H_CONNECT_PLAIN: &str = "X-Vop-Connect-Plain";
+/// ICAP header (`"1"`) Squid sets on a CONNECT received over TLS before
+/// SslBump step 2: the CONNECT Squid fakes for an intercepted TLS
+/// connection.
+pub const H_CONNECT_STEP1: &str = "X-Vop-Connect-Step1";
+/// ICAP header (`"1"`) Squid sets on a CONNECT received over TLS after
+/// step 1 whose server name is an approved exclusion: the CONNECT Squid
+/// fakes when it splices an excluded intercepted connection.
+pub const H_CONNECT_SPLICE: &str = "X-Vop-Connect-Splice";
+
+/// A CONNECT that only sets up a connection, as marked by Squid through
+/// the proxy include's `adaptation_meta` (design 14.3 item 6). It carries
+/// no content: the content that follows is either bumped (its requests
+/// come to REQMOD/RESPMOD) or an approved exclusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectSetup {
+    /// Explicit-proxy tunnel request ([`H_CONNECT_PLAIN`]).
+    TunnelRequest,
+    /// Squid's CONNECT for an intercepted TLS connection
+    /// ([`H_CONNECT_STEP1`]).
+    InterceptedTls,
+    /// Squid's CONNECT for a spliced, excluded connection
+    /// ([`H_CONNECT_SPLICE`]).
+    ExcludedSplice,
+}
+
+/// The connection-setup kind of a CONNECT request, from the marks Squid
+/// adds as ICAP headers (never from the encapsulated HTTP headers, which
+/// the client controls). `None` for any other request and for an
+/// unmarked CONNECT, above all one sent inside a bumped TLS connection:
+/// that one is refused as uninspectable (SEC-005, fail closed).
+pub fn connect_setup(icap: &Headers, req: &HttpRequestHead) -> Option<ConnectSetup> {
+    if !req.method.eq_ignore_ascii_case("CONNECT") {
+        return None;
+    }
+    let marked = |name: &str| icap.get(name).is_some_and(|v| v.trim() == "1");
+    [
+        (H_CONNECT_PLAIN, ConnectSetup::TunnelRequest),
+        (H_CONNECT_STEP1, ConnectSetup::InterceptedTls),
+        (H_CONNECT_SPLICE, ConnectSetup::ExcludedSplice),
+    ]
+    .into_iter()
+    .find(|(h, _)| marked(h))
+    .map(|(_, k)| k)
+}
 
 /// Where the txid came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,6 +695,10 @@ mod tests {
             if acl.trim() == "vop_transparent" && !transparent {
                 continue;
             }
+            // CONNECT-only marks: the sample request is a GET.
+            if acl.split_whitespace().next() == Some("vop_connect") {
+                continue;
+            }
             assert!(
                 acl.trim().is_empty() || acl.trim() == "vop_transparent",
                 "unexpected ACL in {line:?}"
@@ -663,6 +714,59 @@ mod tests {
             out.push(format!("{name}: {value}"));
         }
         out
+    }
+
+    /// The CONNECT marks of the shipped include are the headers icapd
+    /// reads, each restricted to CONNECT; a mark is honoured only as an
+    /// ICAP header with the value `1`, and only on a CONNECT.
+    #[test]
+    fn connect_setup_marks_follow_the_include() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../packaging/opnsense/templates/squid/50-vopnsense.conf.tera");
+        if let Ok(template) = std::fs::read_to_string(&path) {
+            for h in [H_CONNECT_PLAIN, H_CONNECT_STEP1, H_CONNECT_SPLICE] {
+                let prefix = format!("adaptation_meta {h} \"1\" vop_connect ");
+                assert!(
+                    template.lines().any(|l| l.starts_with(&prefix)),
+                    "the include must send {h} for CONNECT only"
+                );
+            }
+        } else {
+            eprintln!("skipping the template part: {}", path.display());
+        }
+        let connect = |extra: &str| {
+            HttpRequestHead::parse(
+                format!("CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n{extra}\r\n")
+                    .as_bytes(),
+            )
+            .unwrap()
+        };
+        let c = connect("");
+        assert_eq!(
+            connect_setup(&icap(&["X-Vop-Connect-Plain: 1"]), &c),
+            Some(ConnectSetup::TunnelRequest)
+        );
+        assert_eq!(
+            connect_setup(&icap(&["X-Vop-Connect-Step1: 1"]), &c),
+            Some(ConnectSetup::InterceptedTls)
+        );
+        assert_eq!(
+            connect_setup(&icap(&["X-Vop-Connect-Splice:  1 "]), &c),
+            Some(ConnectSetup::ExcludedSplice)
+        );
+        // Unmarked (inside a bumped connection), a wrong value, or a mark
+        // the client put into the HTTP request: refused.
+        assert_eq!(connect_setup(&icap(&[]), &c), None);
+        assert_eq!(connect_setup(&icap(&["X-Vop-Connect-Plain: 0"]), &c), None);
+        assert_eq!(
+            connect_setup(&icap(&[]), &connect("X-Vop-Connect-Plain: 1\r\n")),
+            None
+        );
+        // Only a CONNECT is a connection setup.
+        assert_eq!(
+            connect_setup(&icap(&["X-Vop-Connect-Plain: 1"]), &req("")),
+            None
+        );
     }
 
     /// The header set of the shipped proxy include: if the include and

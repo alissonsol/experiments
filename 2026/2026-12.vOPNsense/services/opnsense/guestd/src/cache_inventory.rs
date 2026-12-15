@@ -101,15 +101,12 @@ fn split_url(url: &str) -> Option<(&str, &str, &str)> {
     ))
 }
 
-/// URL without user info, query and fragment (display only).
+/// URL without user info, query and fragment, token-like path segments
+/// redacted (display only; LOG-002). The one cache sanitizer,
+/// [`vop_cache::store_key::sanitize_url`], so the guest and the controller
+/// inventory show the same text.
 pub fn sanitize_url(url: &str) -> String {
-    match split_url(url) {
-        Some((scheme, host, path)) => {
-            let p = path.split(['?', '#']).next().unwrap_or("/");
-            format!("{scheme}://{host}{p}")
-        }
-        None => url.split(['?', '#']).next().unwrap_or("").to_owned(),
-    }
+    vop_cache::store_key::sanitize_url(url)
 }
 
 /// Host (without port) of a URL.
@@ -1035,6 +1032,15 @@ garbage\n";
         );
         assert_eq!(sanitize_url("https://h"), "https://h/");
         assert_eq!(sanitize_url("weird?x"), "weird");
+        // signed-URL tokens in the path never reach the inventory
+        assert_eq!(
+            sanitize_url("https://cdn.example/dl/AbCdEfGhIjKlMnOpQrStUvWxYz012345/f.iso?sig=1"),
+            "https://cdn.example/dl/{redacted}/f.iso"
+        );
+        assert_eq!(
+            name_from_url("https://cdn.example/dl/AbCdEfGhIjKlMnOpQrStUvWxYz012345"),
+            "{redacted}"
+        );
         assert_eq!(origin_host("http://u:p@h.example:8080/a"), "h.example");
         assert_eq!(origin_host("http://[fd00::1]:3128/x"), "fd00::1");
         assert_eq!(origin_host("nope"), "");

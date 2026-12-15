@@ -407,6 +407,7 @@ impl GenerationRecord {
             generation: self.generation,
             state: self.state,
             subject: self.subject.clone(),
+            serial_hex: self.serial_hex.clone(),
             fp_sha256: self.fp_sha256.clone(),
             not_before: self.not_before,
             not_after: self.not_after,
@@ -1079,7 +1080,10 @@ pub(crate) mod tests {
             startup_check(&store, t, 30, 0).expect("c"),
             StartupOutcome::Ready { generation: 2, .. }
         ));
-        assert_eq!(recs[1].to_view(4).clients, 4);
+        let view = recs[1].to_view(4);
+        assert_eq!(view.clients, 4);
+        assert_eq!(view.serial_hex, recs[1].serial_hex, "CERT-002 serial shown");
+        assert!(!view.serial_hex.is_empty());
     }
 
     #[test]

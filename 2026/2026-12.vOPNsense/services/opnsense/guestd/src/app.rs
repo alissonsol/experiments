@@ -13,7 +13,7 @@ use crate::cache_admission::CacheAdmissionControl;
 use crate::cache_inventory::CacheInventory;
 use crate::config::GuestdConfig;
 use crate::configctl::{Allowlist, Configctl};
-use crate::enroll_page::{EnrollPage, IfaceCheck};
+use crate::enroll_page::{EnrollPage, IfaceCheck, PageIsolation};
 use crate::guest_files::GuestFiles;
 use crate::health::HealthCollector;
 use crate::leases::LeaseWatcher;
@@ -40,6 +40,9 @@ pub struct Deps {
     pub host: Arc<dyn HostOps>,
     /// `vop-icapd` control socket.
     pub icapd: Arc<dyn IcapdControl>,
+    /// Confined server of the enrollment page (production); `None`
+    /// serves it in-process (tests, development).
+    pub enroll_isolation: Option<Arc<dyn PageIsolation>>,
 }
 
 /// The guest agent.
@@ -72,6 +75,8 @@ pub struct Guestd {
     pub admission: CacheAdmissionControl,
     /// Inspection CA trust store.
     pub trust: TrustStore,
+    /// TLS origin of the enrollment probe (design 15.5 fallback).
+    pub probe_origin: Arc<crate::probe_origin::ProbeOrigin>,
 }
 
 impl std::fmt::Debug for Guestd {
@@ -103,6 +108,16 @@ impl Guestd {
             &cfg.paths
                 .guest_file(vop_contracts::guest::GuestFileTarget::SquidCacheInclude),
         ));
+        let clamd_limits = Arc::new(crate::clamd_limits::ClamdLimitOverlay::new(
+            deps.runner.clone(),
+            &cfg.bins.clamconf,
+            &cfg.bins.pgrep,
+            crate::clamd_limits::OverlayPaths::under(
+                &cfg.paths.files_root,
+                &cfg.paths
+                    .guest_file(vop_contracts::guest::GuestFileTarget::IcapdConfig),
+            ),
+        ));
         let configctl = Arc::new(
             Configctl::new(
                 deps.runner.clone(),
@@ -116,7 +131,8 @@ impl Guestd {
                     .guest_file(vop_contracts::guest::GuestFileTarget::SquidCacheInclude),
             )
             .with_clamd_rc_probe(&cfg.bins.service)
-            .with_squid_check(squid_check.clone()),
+            .with_squid_check(squid_check.clone())
+            .with_clamd_limits(clamd_limits.clone()),
         );
         let applier = ConfigApplier::new(
             &cfg.paths.config_xml,
@@ -151,7 +167,8 @@ impl Guestd {
             deps.host.clone(),
             deps.clock.clone(),
         )
-        .with_squid_check(squid_check);
+        .with_squid_check(squid_check)
+        .with_clamd_limits(clamd_limits);
         let cache = CacheInventory::new(
             cfg.clone(),
             deps.runner.clone(),
@@ -168,7 +185,8 @@ impl Guestd {
             deps.clock.clone(),
             cfg.server.listen,
         )
-        .with_iface_check(IfaceCheck::new(deps.runner.clone(), &cfg.bins.ifconfig));
+        .with_iface_check(IfaceCheck::new(deps.runner.clone(), &cfg.bins.ifconfig))
+        .with_isolation(deps.enroll_isolation.clone());
         let payload = PayloadSuricata::new(
             deps.runner.clone(),
             &cfg.bins.service,
@@ -183,6 +201,18 @@ impl Guestd {
         );
         let admission = CacheAdmissionControl::new(tables.clone(), &cfg.paths.admission_state());
         let trust = TrustStore::new(cfg.trust.clone());
+        let probe_origin = Arc::new(crate::probe_origin::ProbeOrigin::new(
+            deps.runner.clone(),
+            &cfg.bins.openssl,
+            &cfg.paths
+                .files_root
+                .join(crate::probe_origin::DIR.trim_start_matches('/')),
+            &cfg.paths
+                .guest_file(vop_contracts::guest::GuestFileTarget::IcapdConfig),
+            &cfg.paths.config_xml,
+            cfg.server.listen.ip(),
+            crate::probe_origin::PORT,
+        ));
         Arc::new(Guestd {
             cfg,
             deps,
@@ -198,6 +228,7 @@ impl Guestd {
             files,
             admission,
             trust,
+            probe_origin,
         })
     }
 
@@ -248,13 +279,26 @@ impl Guestd {
         }));
 
         // A ClamAV start deferred for a missing signature database runs
-        // once freshclam installed it (fresh online guest).
+        // once freshclam installed it (fresh online guest); the approved
+        // clamd limits are re-applied after template reloads; configured
+        // bundle services (vop-icapd, payload Suricata) are enabled and
+        // started. The first tick runs at start-up.
         let g = self.clone();
         tasks.push(periodic(every(60), shutdown.clone(), move || {
             let g = g.clone();
             async move {
                 let _ = g.configctl.reconcile_clamav().await;
+                let _ = g.configctl.reconcile_clamd_limits().await;
+                let _ = g.files.reconcile_bundle_services().await;
             }
+        }));
+
+        // The probe origin follows the probe host, the material's validity
+        // and the protected gateways (first tick at start-up).
+        let g = self.clone();
+        tasks.push(periodic(every(60), shutdown.clone(), move || {
+            let g = g.clone();
+            async move { g.probe_origin.tick().await }
         }));
 
         let g = self.clone();
@@ -447,6 +491,7 @@ pub(crate) mod tests {
             clock: clock.clone(),
             host: host.clone(),
             icapd: icapd.clone(),
+            enroll_isolation: None,
         };
         let g = Guestd::new(test_config(root), deps);
         TestEnv {
@@ -499,6 +544,7 @@ pub(crate) mod tests {
             clock: Arc::new(FakeClock::at(0)),
             host: Arc::new(FakeHost::default()),
             icapd: Arc::new(FakeIcapd::default()),
+            enroll_isolation: None,
         };
         let g = Guestd::new(test_config(dir.path()), deps);
         assert!(

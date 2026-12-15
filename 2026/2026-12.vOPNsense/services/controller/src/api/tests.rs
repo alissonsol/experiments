@@ -15,8 +15,9 @@ use std::time::Duration;
 use tower::ServiceExt;
 use vop_contracts::api::{ENDPOINTS, HttpMethod};
 
+const ADMIN_UID: u32 = 1000;
 const ADMIN: ConnInfo = ConnInfo::Uds {
-    uid: 1000,
+    uid: ADMIN_UID,
     gid: 1000,
     pid: Some(1),
 };
@@ -36,6 +37,9 @@ struct Fx {
 fn fx_mode(mode: Mode) -> Fx {
     let dir = tempfile::tempdir().expect("tmp");
     let app = AppContext::fake_with(dir.path(), mode).expect("fake");
+    // In-memory requests carry made-up loopback addresses: the peer socket
+    // belongs to the admin (uid 1000) unless a test says otherwise.
+    app.accounts.pin_tcp_peer_uid(Some(ADMIN_UID));
     let router = router(app.ctx.clone());
     Fx {
         _dir: dir,
@@ -221,6 +225,31 @@ async fn browser_login(f: &Fx) -> (String, String) {
     .await;
     assert_eq!(again.status, 401);
     (session, csrf)
+}
+
+#[tokio::test]
+async fn a_login_token_is_refused_from_another_users_connection() {
+    let f = fx();
+    let t = call(&f, "POST", SESSION_LOGIN_TOKEN, None).await;
+    let ott = t.body["url"]
+        .as_str()
+        .expect("url")
+        .rsplit('=')
+        .next()
+        .expect("ott")
+        .to_owned();
+    let login = || {
+        req(
+            "POST",
+            "/api/v1/session/login",
+            Some(tcp()),
+            Some(json!({"ott": ott})),
+        )
+    };
+    f.app.accounts.pin_tcp_peer_uid(Some(1001));
+    assert_eq!(send(&f.router, login()).await.status, 401);
+    f.app.accounts.pin_tcp_peer_uid(Some(ADMIN_UID));
+    assert_eq!(send(&f.router, login()).await.status, 200);
 }
 
 fn with_cookie(mut r: HttpRequest<Body>, cookie: &str, csrf: Option<&str>) -> HttpRequest<Body> {

@@ -104,6 +104,12 @@ libwebkit2gtk-4.1-0:
   Installed: (none)
   Candidate: (none)
   Version table:
+pkexec:
+  Installed: (none)
+  Candidate: 127-2ubuntu1.1
+  Version table:
+     127-2ubuntu1.1 500
+        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages
 polkitd:
   Installed: 127-2ubuntu1.1
   Candidate: 127-2ubuntu1.1

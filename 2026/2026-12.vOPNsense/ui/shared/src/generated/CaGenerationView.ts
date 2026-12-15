@@ -19,6 +19,10 @@ state: CaGenerationState,
  */
 subject: string, 
 /**
+ * Certificate serial number (lowercase hex, CERT-002).
+ */
+serial_hex: string, 
+/**
  * SHA-256 fingerprint.
  */
 fp_sha256: string, 

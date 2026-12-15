@@ -149,6 +149,13 @@ impl std::fmt::Debug for Ports {
 pub struct SetupProgress {
     /// Prerequisites satisfied.
     pub prerequisites_ok: bool,
+    /// The host passed the OS gate (DEV-001). Setup mode only needs this:
+    /// packages are installed by the installed service through the
+    /// privileged helper (design 4.3).
+    pub gate_ok: bool,
+    /// Setup mode: a runtime root the operator cannot create; the polkit
+    /// installer creates it at the handover.
+    pub pending_runtime_root: Option<std::path::PathBuf>,
     /// Running or finished activation.
     pub activation: Option<OperationId>,
     /// Activation finished successfully.
@@ -417,9 +424,20 @@ impl AppContext {
             .map(|r| r.id)
             .max();
         let applied = self.config_txn.applied()?.is_some();
-        let step = if root.is_none() {
+        let root_path = root
+            .as_ref()
+            .map(|r| r.path().to_path_buf())
+            .or_else(|| progress.pending_runtime_root.clone());
+        // Setup mode installs the service before the packages (design 4.3):
+        // only the OS gate holds it at the prerequisites step.
+        let prerequisites_ok = if self.is_setup() {
+            progress.gate_ok
+        } else {
+            progress.prerequisites_ok
+        };
+        let step = if root_path.is_none() {
             SetupStep::RuntimeRoot
-        } else if !progress.prerequisites_ok && !applied {
+        } else if !prerequisites_ok && !applied {
             SetupStep::Prerequisites
         } else if progress.activated {
             // Only the activated flag completes setup: an applied revision
@@ -432,10 +450,12 @@ impl AppContext {
         };
         Ok(SetupStatus {
             step,
-            runtime_root: root.map(|r| r.path().display().to_string()),
+            runtime_root: root_path.map(|r| r.display().to_string()),
             prerequisites_ok: progress.prerequisites_ok,
             draft,
             activation: progress.activation,
+            setup_mode: self.is_setup(),
+            os_supported: progress.gate_ok,
         })
     }
 }
@@ -456,6 +476,7 @@ mod tests {
         assert!(ctx.state.capability(CapabilityId::RuntimeStorage).is_some());
         let s = ctx.setup_status().expect("status");
         assert_eq!(s.step, SetupStep::RuntimeRoot);
+        assert!(!s.setup_mode);
         let fp = ctx.admin_tls().server_fingerprint().grouped();
         assert_eq!(ctx.auth.admin_cert_fp(), fp);
         let t2 = admin_tls::ephemeral(time::OffsetDateTime::now_utc()).expect("tls");
@@ -489,7 +510,17 @@ mod tests {
             SetupStep::Prerequisites
         );
         ctx.setup.write().prerequisites_ok = true;
-        assert_eq!(ctx.setup_status().expect("s").step, SetupStep::Configure);
+        assert_eq!(
+            ctx.setup_status().expect("s").step,
+            SetupStep::Prerequisites,
+            "setup mode follows the OS gate (packages come after the handover)"
+        );
+        let s = ctx.setup_status().expect("s");
+        assert!(s.setup_mode && !s.os_supported);
+        ctx.setup.write().gate_ok = true;
+        let s = ctx.setup_status().expect("s");
+        assert_eq!(s.step, SetupStep::Configure);
+        assert!(s.os_supported);
         let d = ctx
             .config_txn
             .create_draft(

@@ -53,7 +53,11 @@ pub async fn evaluate_prerequisites(ctx: &AppState) -> PrereqSummary {
     if s.blocking.is_empty() && !s.report.conditions.is_empty() {
         s.blocking.clone_from(&s.report.conditions);
     }
-    ctx.setup.write().prerequisites_ok = !s.blocks();
+    {
+        let mut setup = ctx.setup.write();
+        setup.prerequisites_ok = !s.blocks();
+        setup.gate_ok = s.gate_passed;
+    }
     ctx.areas.lifecycle.host.lock().prerequisites = Some(s.clone());
     s
 }
@@ -64,6 +68,7 @@ impl super::ports::LifecyclePorts {
     pub async fn prerequisites_and_gate(&self) -> PrereqSummary {
         let gate = self.host.gate().await;
         let mut s = self.host.prerequisites().await;
+        s.gate_passed = gate.passed;
         if !gate.passed {
             // DEV-001: an unsupported OS is rejected before any operational
             // modification, so nothing is offered for installation.
@@ -78,6 +83,25 @@ impl super::ports::LifecyclePorts {
         }
         s
     }
+}
+
+/// What the operator does about missing prerequisites in setup mode.
+pub fn setup_mode_prerequisites_hint(s: &PrereqSummary) -> String {
+    let packages = match &s.install_plan {
+        Some(vop_contracts::privileged::PrivOp::InstallPackages { names }) if !names.is_empty() => {
+            format!(
+                " To install them now instead, run in a terminal: sudo apt-get install {}",
+                names.join(" ")
+            )
+        }
+        _ => String::new(),
+    };
+    format!(
+        "the setup-mode controller runs without privileges, so it installs nothing. \
+         Continue with Activate: the polkit installer installs the system service, \
+         and the installed controller then installs the missing prerequisites \
+         through the privileged helper (after your approval).{packages}"
+    )
 }
 
 /// `GET /host/inventory`.
@@ -130,6 +154,11 @@ pub async fn install_prerequisites(
         )));
     }
     let s = evaluate_prerequisites(&ctx).await;
+    if ctx.is_setup() {
+        // Setup mode has no privileged helper yet (it is installed with the
+        // service): say what to do instead of failing on its socket.
+        return Err(invalid_state(setup_mode_prerequisites_hint(&s)));
+    }
     let mut ops: Vec<_> = s.install_plan.into_iter().collect();
     ops.extend(s.service_plan);
     if ops.is_empty() {
@@ -266,5 +295,43 @@ mod tests {
             .await
             .expect("rediscover");
         assert_eq!(resp.status(), 202);
+    }
+
+    #[tokio::test]
+    async fn setup_mode_explains_how_prerequisites_get_installed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake_with(dir.path(), crate::app::Mode::Setup).expect("fake");
+        let ctx = app.ctx.clone();
+        let f = fakes::install(&ctx).await.expect("fakes");
+        f.host.missing_package("ovmf");
+        let op = Operator {
+            actor: crate::testkit::operator(),
+            via: crate::auth::Via::Socket,
+            origin: crate::ops::Origin::Gui,
+        };
+        let e = install_prerequisites(State(ctx.clone()), op)
+            .await
+            .expect_err("setup mode");
+        assert!(e.0.message.contains("Activate"), "{e:?}");
+        assert!(app.privileged.requests().is_empty(), "no helper call");
+        // Only the OS gate holds the setup wizard at the prerequisites step.
+        assert!(ctx.setup.read().gate_ok);
+        assert!(!ctx.setup.read().prerequisites_ok);
+        let hint = setup_mode_prerequisites_hint(&PrereqSummary {
+            report: PrerequisiteReport {
+                items: vec![],
+                conditions: vec![],
+            },
+            blocking: vec![],
+            install_plan: Some(vop_contracts::privileged::PrivOp::InstallPackages {
+                names: vec!["ovmf".into(), "qemu-utils".into()],
+            }),
+            service_plan: vec![],
+            gate_passed: true,
+        });
+        assert!(
+            hint.contains("sudo apt-get install ovmf qemu-utils"),
+            "{hint}"
+        );
     }
 }

@@ -76,8 +76,6 @@ pub struct HelperPaths {
     pub run_dir: PathBuf,
     /// `/opt/vopnsense` (`releases/<id>`, `current` symlink).
     pub opt_dir: PathBuf,
-    /// Where the controller stages verified releases for `InstallRelease`.
-    pub release_staging_dir: PathBuf,
     /// `/etc/systemd/system`.
     pub unit_dir: PathBuf,
 }
@@ -85,8 +83,7 @@ pub struct HelperPaths {
 impl HelperPaths {
     /// Installed layout below the base state directory `base_state_dir`
     /// (`/var/lib/vopnsense`): the helper-private directory is
-    /// `<base>/privileged`, the controller's release staging directory
-    /// `<base>/staged-releases`. `journal` defaults to
+    /// `<base>/privileged`. `journal` defaults to
     /// `<base>/privileged/privileged-journal.jsonl`.
     pub fn production(
         base_state_dir: PathBuf,
@@ -98,7 +95,6 @@ impl HelperPaths {
         HelperPaths {
             sysroot: PathBuf::from("/"),
             state_file: state_dir.join(STATE_FILE_NAME),
-            release_staging_dir: base_state_dir.join("staged-releases"),
             state_dir,
             journal,
             install_toml: PathBuf::from("/etc/vopnsense/install.toml"),
@@ -136,7 +132,6 @@ impl HelperPaths {
             nft_dir: m(&p.nft_dir),
             run_dir: m(&p.run_dir),
             opt_dir: m(&p.opt_dir),
-            release_staging_dir: m(&p.release_staging_dir),
             unit_dir: m(&p.unit_dir),
         }
     }
@@ -255,6 +250,10 @@ pub struct HelperConfig {
     pub controller_user: String,
     /// Owner group for files handed to the controller (`vopnsense`).
     pub controller_group: String,
+    /// Numeric GID of `controller_group` (resolved at start); operations
+    /// that hand a directory to the controller (`CreateRuntimeRoot`) are
+    /// refused while it is unknown.
+    pub controller_gid: Option<u32>,
     /// HMAC key shared with the controller.
     pub approval_key: ApprovalKey,
     /// Filesystem locations.
@@ -277,6 +276,7 @@ impl HelperConfig {
             controller_uid,
             controller_user: "vopnsense".into(),
             controller_group: "vopnsense".into(),
+            controller_gid: None,
             approval_key,
             paths,
             journal_max_bytes: 8 * 1024 * 1024,
@@ -332,10 +332,6 @@ mod tests {
         assert_eq!(
             p.journal,
             PathBuf::from("/var/lib/vopnsense/privileged/privileged-journal.jsonl")
-        );
-        assert_eq!(
-            p.release_staging_dir,
-            PathBuf::from("/var/lib/vopnsense/staged-releases")
         );
         assert_eq!(p.run_dir, PathBuf::from("/run/vopnsense-privileged"));
         assert_eq!(p.host_path(Path::new("/srv/x")), PathBuf::from("/srv/x"));
