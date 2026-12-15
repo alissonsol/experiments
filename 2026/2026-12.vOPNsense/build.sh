@@ -1263,8 +1263,12 @@ run_bazel_pipeline() {
     step_bazel_tests
   fi
   setup_cargo
-  step_rust_coverage
+  # As in the Cargo pipeline, the UI comes before the Cargo coverage step:
+  # it compiles vopnsense-native (tauri::generate_context! needs
+  # ui/native/src-ui/dist), and the Bazel genrule's dist lives in
+  # bazel-out (a cached genrule never writes the source tree).
   step_ui
+  step_rust_coverage
   step_pester
   step_shellcheck
   step_shell_tests

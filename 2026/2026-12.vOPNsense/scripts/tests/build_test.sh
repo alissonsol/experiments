@@ -727,3 +727,32 @@ test_repository_has_openapi_document() {
   cmp -s "$PROJECT/shared/contracts/src/openapi.json" "$PROJECT/docs/api/openapi.json" \
     || fail "docs/api/openapi.json differs from shared/contracts/src/openapi.json"
 }
+
+# Both pipelines build the UI (ui/native/src-ui/dist) before any Cargo step
+# that compiles vopnsense-native (clippy, test, coverage); in the Bazel
+# pipeline a cached genrule never writes that directory.
+test_ui_step_precedes_native_cargo_steps() {
+  load_build
+  local order=()
+  # shellcheck disable=SC2317  # called by the pipelines
+  setup_cargo() { :; }
+  for f in step_fmt step_ui step_cargo_clippy step_cargo_test step_rust_coverage \
+      step_host_build step_sysroot step_guest_build step_native step_pester \
+      step_shellcheck step_shell_tests step_assemble step_bazel_build \
+      step_bazel_clippy step_bazel_tests step_bazel_finalize; do
+    eval "$f() { order+=($f); }"
+  done
+  SYSROOT_OK=1 BUILD_FAILED=0
+  local p pos_ui pos_cov i
+  for p in run_cargo_pipeline run_bazel_pipeline; do
+    order=()
+    "$p"
+    pos_ui=-1 pos_cov=-1
+    for i in "${!order[@]}"; do
+      [[ "${order[$i]}" == step_ui ]] && pos_ui=$i
+      [[ "${order[$i]}" == step_rust_coverage ]] && pos_cov=$i
+    done
+    [[ $pos_ui -ge 0 && $pos_cov -ge 0 && $pos_ui -lt $pos_cov ]] \
+      || fail "$p: step_ui must run before step_rust_coverage (order: ${order[*]})"
+  done
+}
