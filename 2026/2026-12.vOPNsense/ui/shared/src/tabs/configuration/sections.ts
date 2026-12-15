@@ -1,4 +1,6 @@
 // Requirements: CFG-001, CFG-002, NET-001, PRX-007, CERT-001, CERT-002, CERT-005, CACHE-008, AV-002, UPD-001, UPD-002, DAT-003, DAT-004, UPD-004, VM-004, FAIL-001, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42883cc1-28ae-4e9d-a4d4-a756af8f532f
 // Configuration sections after setup (design 21.2): the editable fields of
 // `DesiredConfig` per section and the operational panels (discovery, CA,
 // updates, backups, VM lifecycle, failure policy, diagnostics,

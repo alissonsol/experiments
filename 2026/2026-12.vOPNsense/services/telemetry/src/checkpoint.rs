@@ -1,4 +1,6 @@
 //! Requirements: LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424aa946-1d1a-477e-885d-37597defa115
 //!
 //! Persistence of the guest telemetry stream checkpoint (design 19: "the
 //! guestd stream (NDJSON, resumable by `(source,inode,offset)` checkpoint

@@ -1,4 +1,6 @@
 //! Requirements: DAT-004, UPD-004, CERT-005, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427979a7-fecd-4dce-a3ee-b7be8de7598f
 //! `.vopbak` backup creation (design 5.4) and retention.
 //!
 //! A `.vopbak` is a zip containing:

@@ -1,4 +1,6 @@
 //! Requirements: UPD-004, IMG-003, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42643831-9036-42a0-874b-ec892852153c
 //! Snapshot and rollback plan for guest firmware updates (design 22):
 //! before the update, the inactive domain XML is saved and an external
 //! disk-only snapshot of the **system disk only** is taken

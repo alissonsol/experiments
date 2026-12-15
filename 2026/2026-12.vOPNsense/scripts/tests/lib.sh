@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42d491ca-edec-452e-9aae-dec01c837bfe
 # Assertion helpers for scripts/tests/*_test.sh (sourced by
 # run-shell-tests.sh). A failing assertion prints a message and exits 1;
 # skip exits 200.

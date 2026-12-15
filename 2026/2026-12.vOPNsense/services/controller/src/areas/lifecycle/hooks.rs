@@ -1,4 +1,6 @@
 //! Requirements: NET-002, VM-004, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42dd76af-94da-45d2-8a37-acffd2fd0446
 //!
 //! The lifecycle facts and actions the configuration pipeline needs
 //! (`config_security::ports::LifecycleHooks`):

@@ -1,4 +1,6 @@
 //! Requirements: FAIL-003, FAIL-004, NET-007, APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429e4778-cf40-4c27-ae0a-9c4b8e549f97
 //!
 //! `NftApply` (design 8): only tables named `vopnsense_*` whose script
 //! passes the contract's allowlist grammar (`validate_ruleset`, checked at

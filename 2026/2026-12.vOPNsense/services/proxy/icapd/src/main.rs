@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005, AV-003, AV-004, AV-005, AV-006, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425bf93a-5e42-4e55-a57b-7d0a424ce779
 //!
 //! `vop-icapd` binary (rc.d `vop_icapd` in the OPNsense guest): loads
 //! `/usr/local/vopnsense/etc/icapd.toml`, opens the tap device (or a pcap

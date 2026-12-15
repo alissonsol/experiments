@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 421d1b13-fb18-47ac-b728-bdae2abc0d49 -->
 # Soak
 
 Requirements: REL-001–REL-003 (spec section 20). AT-33 runs this soak.

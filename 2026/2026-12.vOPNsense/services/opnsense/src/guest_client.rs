@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, LOG-003, NET-004, NET-005, PXY-001, PXY-002, AV-002, PRX-003, CERT-002, CERT-004, PRE-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426737ce-70ea-4067-a69c-3ec0c48a82a0
 //!
 //! mTLS client of `vop-guestd` (design 11.5, contract
 //! `vop_contracts::guest`). Every request body is validated with the

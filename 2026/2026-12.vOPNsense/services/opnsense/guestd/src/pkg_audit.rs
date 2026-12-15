@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, PRE-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4212f5d6-960f-42b8-a660-644dc41abd71
 //!
 //! `POST /v1/pkg/audit` (design 11.3): runs `pkg audit -F --raw=json`
 //! (VuXML) and converts its JSON into [`PkgAuditReport`]. `pkg audit` exits

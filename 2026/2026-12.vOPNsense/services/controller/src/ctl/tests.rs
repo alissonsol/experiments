@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, APP-004, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4255789b-ee48-46d0-8719-f2a321d1315b
 //! `vopnsensectl` tests: argument parsing and round trips over a Unix
 //! socket against the in-process controller (fake ports) and against a
 //! scripted stub for the area endpoints.

@@ -1,4 +1,6 @@
 //! Requirements: MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c08ca5-f635-4821-acfe-190e208849b1
 //!
 //! Linux [`HostSource`]: reads `/proc/stat`, `/proc/meminfo`,
 //! `/proc/uptime`, `/sys/class/net/<iface>/...` and filesystem capacity

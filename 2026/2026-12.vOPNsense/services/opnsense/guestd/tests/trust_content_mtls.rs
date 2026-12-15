@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-005, SEC-002, UPD-001, DAT-004, PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a67ca9-42ea-4425-b66c-5dac7c2c38d6
 //!
 //! mTLS integration test of the trust store and content endpoints on the
 //! real guestd router (`server::router` over `server::serve_tls` with the

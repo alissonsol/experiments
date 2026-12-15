@@ -1,4 +1,6 @@
 // Requirements: CFG-001, CFG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425dd2e2-1a60-49ae-a032-7e1a5b44d071
 // A configuration page: current vs proposed values, editable fields with
 // validation issues mapped from `ValidationIssue.path`, Validate / Plan
 // (impact) / Apply / Discard, the 409 three-way conflict, and the

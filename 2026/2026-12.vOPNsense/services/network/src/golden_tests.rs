@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-003, NET-005, NET-007, NET-008, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42436d74-7642-499b-993f-33da5df8b2dc
 //!
 //! Golden tests: every renderer's output for the dual-stack, PPPoE and
 //! static-WAN fixtures is compared byte-for-byte with the checked-in files

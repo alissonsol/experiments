@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42f49a44-1fd8-4c12-a622-1418d5dca08d -->
 # vop-guestd
 
 The vOPNsense agent inside the OPNsense guest (FreeBSD). It runs as root

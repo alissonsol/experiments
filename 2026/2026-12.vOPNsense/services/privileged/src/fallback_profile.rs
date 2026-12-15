@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, FAIL-005, NET-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42839c72-e571-4600-972b-e1ec512a485e
 //!
 //! The pre-rendered fail-open profile consumed by `FallbackActivate`
 //! (design 13.3, D09). The controller renders it into

@@ -1,4 +1,6 @@
 //! Requirements: FAIL-001, FAIL-003, FAIL-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42515d96-e0b3-4070-9ea7-7e85362642f0
 //!
 //! Fail-closed behavior (design 13.2, 13.3):
 //!

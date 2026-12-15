@@ -1,4 +1,6 @@
 //! Requirements: VM-001, VM-002, VM-005, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423b5b4e-3266-4443-89c0-631087816742
 //! Pure `virsh` command construction and output parsing (design D06).
 //!
 //! Every command runs `/usr/bin/virsh -c qemu:///system <subcommand> ...`

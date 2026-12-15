@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42fcfe5a-3ad3-4185-b3fd-bc619f6de6f8 -->
 # vOPNsense — failure behavior and recovery
 
 This page describes how the appliance behaves when something fails, and how

@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423420e4-a8b2-4df3-9d39-9b337377e662
 //!
 //! Test support: a unique temporary directory and a small hyper HTTP/1.1
 //! server on a Unix socket (path or abstract) that imitates the controller

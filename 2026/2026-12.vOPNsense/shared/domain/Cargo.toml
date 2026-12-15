@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42ef90c5-1ab2-4bb4-a4a2-ede3c27a6b58
 [package]
 name = "vop-domain"
 version.workspace = true

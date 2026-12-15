@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-002, LOG-003, MON-001, FLT-001, FLT-002, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4264a766-0804-4635-a69d-e9d46c889fb3
 //!
 //! `vop-telemetry`: local telemetry persistence, query and export for the
 //! vOPNsense controller (design 19).

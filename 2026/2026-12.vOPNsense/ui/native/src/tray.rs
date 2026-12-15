@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, MON-001, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fc78da-15b6-4562-baff-99a9e6fefb4e
 //!
 //! Tray model of the native shell (design 21.4): the icon colour follows the
 //! appliance state (green operational; amber degraded, fail-open,

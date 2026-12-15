@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 424361d5-bfab-476e-91d5-5ff21ae58ea7
 # Tests of the build tooling itself (part of //:all_tests).
 
 load("@rules_shell//shell:sh_test.bzl", "sh_test")

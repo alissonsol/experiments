@@ -1,4 +1,6 @@
 //! Requirements: PRX-001, PRX-005, SEC-002, SEC-003, SEC-004, CACHE-002, CACHE-008, CERT-004, AV-006, UPD-004, REQ-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4262394a-961b-49e4-b26a-fa7a382d7dcd
 //!
 //! Allowlisted guest file writes (`POST /v1/files`,
 //! `vop_contracts::guest::GuestFileWriteRequest`). The controller never

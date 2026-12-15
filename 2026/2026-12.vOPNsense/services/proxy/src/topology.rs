@@ -1,4 +1,6 @@
 //! Requirements: PRX-002, PRX-006, NET-007, NET-008, NET-009, CERT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42682bc4-8007-4167-8814-501be08f2b21
 //!
 //! Firewall topology seen by the proxy rule producers: which OPNsense
 //! interface keys are WAN, management and protected networks, and the

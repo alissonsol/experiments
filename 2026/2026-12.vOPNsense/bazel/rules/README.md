@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42aadd4f-67fc-454d-a088-7bd2fba740f7 -->
 # Build rules
 
 * `vop_rust.bzl` — `vop_rust_library`, `vop_rust_binary`, `vop_rust_test` and

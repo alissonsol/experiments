@@ -1,4 +1,6 @@
 //! Requirements: SEC-001, SEC-002, FAIL-002, NET-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a69f48-43bd-4ddf-b16e-39970d5bf203
 //!
 //! IDS platform facts and the protected IPv6 prefixes (design 14.1, 13):
 //!

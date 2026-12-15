@@ -1,4 +1,6 @@
 //! Requirements: QUAL-002, QUAL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c28dc2-10c0-4ac8-9e25-dd55ec6aae1b
 //!
 //! Lab actions: fixed argv executed on an endpoint declared in the
 //! environment file. Appliance actions run locally when the appliance has

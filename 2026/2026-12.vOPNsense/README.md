@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 425a43cf-dea8-48a1-b170-c476ee6f53db -->
 # vOPNsense
 
 vOPNsense turns a dedicated Ubuntu 26.04 x86_64 host into a network appliance.
@@ -153,6 +154,14 @@ public API, integration notes and open points.
   images, CA private keys, telemetry, evidence, credentials or `dist/`.
 - Every Rust source file starts with `//! Requirements: <spec IDs>`. Bazel's
   `req_header_test` enforces this.
+- Source, build and documentation files carry
+  `COPYRIGHT (c) 2026 by Alisson Sol et al.` and a unique `GUID 42…` in their
+  comment syntax. The two lines go after the `Requirements:` line (or after the
+  shebang), PowerShell scripts use a `<#PSScriptInfo#>` block, and Markdown uses
+  a hidden HTML comment on the first line. Test fixtures, golden files,
+  generated code, rendered templates, JSON, SQL migrations (checksummed) and
+  lock files have no header. New files get a freshly generated GUID that
+  starts with `42`.
 - Cargo (`./build.sh`) is the default pipeline. Bazel (`./build.sh --bazel`)
   builds the same workspace through `crate_universe` (see
   [`bazel/README.md`](bazel/README.md)).

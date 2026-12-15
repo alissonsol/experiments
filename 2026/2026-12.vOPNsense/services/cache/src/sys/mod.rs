@@ -1,4 +1,6 @@
 //! Requirements: PXY-001, CACHE-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427aab57-b2ba-419c-bc99-724327373595
 //!
 //! Side-effecting adapters (run inside the OPNsense guest by `vop-guestd`):
 //!

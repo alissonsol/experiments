@@ -1,4 +1,6 @@
 //! Requirements: CERT-004, PRX-007, PRX-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d2a37e-29cc-40f7-b51d-11d8d065f0a6
 //!
 //! Enrollment probe arming (design 15.5). `POST /v1/probe/arm` records an
 //! arm (nonce, client addresses, expiry) in the arm state file consumed by

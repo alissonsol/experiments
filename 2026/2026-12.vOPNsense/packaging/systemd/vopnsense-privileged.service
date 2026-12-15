@@ -1,4 +1,6 @@
 # Requirements: APP-002, APP-005, FAIL-003, FAIL-004, NET-010
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42163c8e-455c-4f4b-8bdd-7b487e2c1d12
 # vOPNsense privileged helper (design 4.2, 8). Root, sandboxed; it executes
 # only the closed, typed operation list of vop_contracts::privileged::PrivOp
 # with fixed argv. Socket-activated from vopnsense-privileged.socket.

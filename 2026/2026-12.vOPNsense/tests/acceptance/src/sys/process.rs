@@ -1,4 +1,6 @@
 //! Requirements: QUAL-002, QUAL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ce7dd8-200a-43df-92b1-a3986931fbea
 //!
 //! Real [`CommandRunner`]: spawns a fixed argv (never through a shell),
 //! captures stdout/stderr and kills the child when the timeout expires.

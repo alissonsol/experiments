@@ -1,4 +1,6 @@
 //! Requirements: PRE-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42400265-7847-47c2-b6b4-c693884db51d
 //!
 //! Error type of the host discovery crate.
 

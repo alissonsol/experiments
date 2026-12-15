@@ -1,4 +1,6 @@
 //! Requirements: FAIL-001, FAIL-002, MON-001, PRE-004, SEC-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b19fec-3192-4460-aa51-dc42a48bf20f
 //!
 //! `GET /v1/health` (design 11.5, 13.1): service state of Squid, c-icap,
 //! clamd, freshclam, both Suricata instances, `vop-icapd`, Unbound, the

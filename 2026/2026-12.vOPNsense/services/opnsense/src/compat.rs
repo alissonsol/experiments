@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, PRE-005, UPD-003, IMG-003, REQ-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f631c8-ace1-4330-a0ad-0f8784c08788
 //!
 //! Component compatibility (design 11.3, 22).
 //!

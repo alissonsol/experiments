@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: PRE-001, PRE-002, DEV-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42ae9e86-95c7-4ebc-9049-da5c349e295f
 # Read-only host, virtualization and package compatibility inventory (design 9, 23).
 # Delegates to `vopnsensectl host check --json`, which works without a
 # running controller and never changes the host.

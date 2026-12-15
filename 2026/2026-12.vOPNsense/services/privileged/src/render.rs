@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-002, NET-010, FAIL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f3c035-3071-4614-a74d-6ff79fa93328
 //!
 //! Pure renderers for `ApplyHostTopology` (design 12.1): the
 //! systemd-networkd `.netdev`/`.network` files of the bridges prefixed

@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-004, CFG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4243615e-3f3c-41d9-8981-7b0f19e37930
 //! Side-effecting adapters behind traits: external command execution with a
 //! fixed argv (never a shell string). [`TokioCommandRunner`] is the real
 //! implementation; [`FakeCommandRunner`] is an in-memory fake used by tests

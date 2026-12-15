@@ -1,4 +1,6 @@
 //! Requirements: APP-006, GUI-002, FAIL-001, FAIL-003, FAIL-004, PRX-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4260c6a7-2c9f-4054-a743-38a1482016a8
 //!
 //! Application state ([`AppState`]), the state snapshot shown by both GUIs
 //! ([`StateSnapshot`]) and the pure derivation [`derive_state`] that

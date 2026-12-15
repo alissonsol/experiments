@@ -1,4 +1,6 @@
 //! Requirements: CERT-005, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42da86af-ec74-4c2d-9751-6cda4bee683e
 //! Minimal PEM certificate decoding to compute the SHA-256 fingerprint of
 //! the inspection CA from the certificate bytes themselves (never from a
 //! caller- or manifest-supplied value). Only the first

@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42606fc5-a4b5-45ab-9e27-07a66703ea82
 //!
 //! The built web UI (design 7.2) served from the release's UI directory:
 //! static assets, and `index.html` for every other non-API path (the

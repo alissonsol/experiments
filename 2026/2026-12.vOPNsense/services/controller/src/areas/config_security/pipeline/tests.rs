@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, NET-010
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424be7a7-2bbc-4c59-bde1-5ca635fe6bcf
 //!
 //! Unit tests of the diff classification and the planned steps.
 

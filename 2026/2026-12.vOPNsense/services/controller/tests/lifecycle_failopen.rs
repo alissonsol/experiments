@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, FAIL-005, FAIL-006, VM-005, PRX-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424576d1-9862-4feb-8c16-a70820770b6b
 //!
 //! Fail-open entry and exit (design 13.3): with fail-open selected (every
 //! disclosure acknowledged) a VM failure activates the pre-rendered

@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, FG-03, FG-04, FG-06, FG-08, AV-001, SEC-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d50559-7335-4a0d-9e33-b739f9dc9f72
 //!
 //! `vop-live-vm verify`: checks of the activated QA guest after the
 //! controller-driven activation (`activate.rs`):

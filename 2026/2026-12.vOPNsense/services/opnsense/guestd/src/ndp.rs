@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, LOG-001, NET-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424d3416-048b-4755-a292-dd9789c5497e
 //!
 //! NDP neighbor table (`ndp -an`) observations (design 15.3: SLAAC and
 //! temporary IPv6 addresses learned from guest NDP entries whose link-layer

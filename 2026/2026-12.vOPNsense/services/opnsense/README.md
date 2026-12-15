@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42413709-4e48-4d4f-827b-6eeae8611904 -->
 # services/opnsense (`vop-opnsense`)
 
 This crate is the OPNsense guest integration boundary (design 11.1–11.5, D07). It covers:

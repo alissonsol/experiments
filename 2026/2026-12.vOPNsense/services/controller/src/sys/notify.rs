@@ -1,4 +1,6 @@
 //! Requirements: APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b3adf2-2e42-4bab-ae73-40f2dce5949c
 //!
 //! systemd notifications (`Type=notify`, `WatchdogSec=`): readiness,
 //! watchdog keep-alive and stopping. Outside systemd every call is a no-op.

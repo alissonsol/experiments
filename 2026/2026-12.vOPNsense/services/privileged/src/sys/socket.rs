@@ -1,4 +1,6 @@
 //! Requirements: APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42dae5af-f96f-4651-b642-79035c13dcf4
 //!
 //! `SOCK_SEQPACKET` Unix socket transport (design 4.1, 8): bind a path or
 //! take the socket from systemd socket activation (`LISTEN_FDS`), accept

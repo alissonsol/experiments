@@ -1,4 +1,6 @@
 //! Requirements: UPD-004, IMG-003, VM-005, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424c8f86-ee77-417c-9da4-28ec88e74736
 //!
 //! Guest firmware snapshot commit and revert, coordinated with the VM
 //! lifecycle (design 22; review findings snapshot-1 and snapshot-2).

@@ -1,4 +1,6 @@
 // Requirements: GUI-002, APP-003, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d06b02-e00e-4e5d-9685-b68934a1d8c3
 // HTTP transport: same-origin credentials, JSON requests, the double-submit
 // CSRF header X-Vop-CSRF on every mutation (session token, meta tag or
 // cookie), error mapping and 401 handling, downloads, and the SSE stream

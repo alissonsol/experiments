@@ -1,4 +1,6 @@
 //! Requirements: CERT-002, CERT-003, CERT-004, APP-003, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4299a8fd-fd59-435a-bd6f-795b8fe6dc5f
 //!
 //! Client enrollment package (design 16.2): `vOPNsense-enrollment-<gen>-<fp8>.zip`
 //! with the CA certificate as PEM `.crt` and DER `.cer`, the PowerShell

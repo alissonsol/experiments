@@ -1,4 +1,6 @@
 //! Requirements: APP-002, PRE-002, UPD-002, NET-010, FAIL-004, VM-002, NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4272e2d4-2e65-408c-9f23-ee3dac9ed85d
 //!
 //! Dispatch of admitted privileged operations (design 8): one handler per
 //! [`PrivOp`] variant. Handlers run external programs only through the

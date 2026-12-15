@@ -1,4 +1,6 @@
 //! Requirements: FAIL-001, FAIL-002, FAIL-003, FAIL-004, FAIL-005, FAIL-006, VM-005, APP-006, NET-010
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421900c8-8fbf-4fa6-beec-ef063f4610d3
 //!
 //! The `vop-recovery` runtime wired into the controller (design 13):
 //!

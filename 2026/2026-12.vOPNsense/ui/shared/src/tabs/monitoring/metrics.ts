@@ -1,4 +1,6 @@
 // Requirements: MON-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42baa16c-c5ab-4827-8ffa-0d47c2dd0e5c
 // Metric names the GUI displays (MetricSample.name, design 19) and a
 // reusable live metrics grid: value in its unit, measurement interval, last
 // collection time, freshness and a sparkline. A metric that has not been

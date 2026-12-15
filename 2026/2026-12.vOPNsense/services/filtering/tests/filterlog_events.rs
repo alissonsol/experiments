@@ -1,4 +1,6 @@
 //! Requirements: FLT-001, NET-007, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4201ac86-18e0-42e3-b67a-bb11d585e868
 //!
 //! OPNsense filterlog lines (IPv4/IPv6, TCP/UDP/ICMP) normalised into
 //! firewall events.

@@ -1,4 +1,6 @@
 //! Requirements: PXY-001, CACHE-006, CACHE-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42376b35-c332-4ccf-8fb0-407a570693cb
 //!
 //! Parser for Squid `store.log` lines (Squid 6/7 `storeLog()` format):
 //!

@@ -1,4 +1,6 @@
 //! Requirements: APP-002, DAT-001, NET-010
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420b96ee-ec20-4911-a639-7c26950fa974
 //!
 //! Helper configuration: the controller identity, the approval key and every
 //! filesystem location the helper reads or writes. All locations are

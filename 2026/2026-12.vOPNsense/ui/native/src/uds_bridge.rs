@@ -1,4 +1,6 @@
 //! Requirements: APP-003, APP-004, GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428fcadb-4853-4243-a60a-de599fa0583c
 //!
 //! HTTP/1.1 client of the controller's Unix socket (design 20.1, 21.1): the
 //! native GUI reaches the controller only through `/run/vopnsense/api.sock`

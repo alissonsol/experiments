@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c69208-a2e7-4aa2-9ee1-565c540db614
 // Audible attention alerts (design 21.3, D11). While any unacknowledged
 // attention item exists, every open GUI session plays a sound immediately
 // and repeats it every 10 s (configurable 5–60 s) and shows a persistent

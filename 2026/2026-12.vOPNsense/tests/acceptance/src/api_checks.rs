@@ -1,4 +1,6 @@
 //! Requirements: APP-006, PRE-001, PRE-004, REQ-005, UPD-001, CERT-001, AV-002, NET-002, FAIL-001, QUAL-001, QUAL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bdbb75-34ab-4801-b005-8c56ccfbbef6
 //!
 //! API-only observations through the controller contracts in
 //! `vop-contracts`: state, capabilities, alarms, prerequisites, inventory,

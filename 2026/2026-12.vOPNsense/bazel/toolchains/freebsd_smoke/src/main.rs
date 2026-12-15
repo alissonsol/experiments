@@ -1,4 +1,6 @@
 //! Requirements: DEV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a1066c-91eb-4ffb-ad16-0c6b6ad3820a
 //! FreeBSD cross-compilation smoke binary: links tokio, rusqlite (bundled SQLite,
 //! C code compiled by cc-rs for FreeBSD) and ring (C/asm) so that a successful
 //! build proves the whole guest toolchain path (rustc + clang + lld + sysroot).

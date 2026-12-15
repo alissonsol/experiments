@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-002, UPD-003, UPD-004, PRE-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d05b16-a9f7-43a9-b1f3-b98f6e33a18e
 //!
 //! Discovery schedule (deterministic with an injected RNG and the manual
 //! clock), source failures, advisory alarms and badge, and the apply flow:

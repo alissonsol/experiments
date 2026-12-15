@@ -1,4 +1,6 @@
 //! Requirements: APP-002, NET-010, FAIL-004, UPD-002, VM-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420caab1-fd95-46d6-8eb2-86b56e76dcc9
 //!
 //! Typed client of `vopnsense-privileged` (design 4.3, 8). Requests are
 //! `PrivRequest { request_id, op, approval, policy_grant }` encoded with

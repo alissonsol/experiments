@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4200b15a-d0d4-40bf-af6a-d5b6421c542f
 [package]
 name = "vop-recovery"
 version.workspace = true

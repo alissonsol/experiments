@@ -1,4 +1,6 @@
 //! Requirements: TEST-P02, TEST-P03, TEST-P04, TEST-P05, QUAL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423a3ea5-66df-4ef2-b434-d7b58c8c08d0
 //!
 //! Source/cache evidence from the `vop-origin` request log.
 //!

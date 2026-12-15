@@ -1,4 +1,6 @@
 //! Requirements: SEC-001, SEC-002, SEC-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f01c14-cf03-4b9c-ae18-517ecb8818ef
 //!
 //! Effective action computation (design 14.2):
 //!

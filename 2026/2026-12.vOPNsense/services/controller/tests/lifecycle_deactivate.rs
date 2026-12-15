@@ -1,4 +1,6 @@
 //! Requirements: NET-010, DEV-006, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a80ea6-6f7a-4f0f-8108-8768958cb344
 //!
 //! Deactivate-and-restore (design 12): requires `DEACTIVATE`; stops the
 //! VM, removes the vOPNsense nft tables, restores the pre-activation

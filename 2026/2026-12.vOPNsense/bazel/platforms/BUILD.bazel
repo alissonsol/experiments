@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42e8a063-9a2d-4873-bc5e-eb1a11b9cf1b
 # Target platforms: Ubuntu host products and FreeBSD (OPNsense guest) products.
 
 package(default_visibility = ["//visibility:public"])

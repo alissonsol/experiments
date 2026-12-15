@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42065ec4-6e2a-4057-b306-6d2a4b5ec829
 //!
 //! Test support shared by the controller's unit tests, the functional
 //! areas and the integration crate (`tests/integration`): a complete,

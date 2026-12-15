@@ -1,4 +1,6 @@
 //! Requirements: FAIL-002, FAIL-003, FAIL-004, FAIL-005, VM-005, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42216480-caf2-4f13-b4fa-560a8031f423
 //!
 //! Health probe trackers and their combination into a [`HealthAssessment`]
 //! (design 13.1):

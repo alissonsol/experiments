@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, PRE-002, DEV-001, VM-002, QUAL-001, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4258e3a7-77a7-4099-a950-90328e9b1d85
 //!
 //! End-to-end discovery over a fake Ubuntu 26.04 appliance (fixture files
 //! and canned command outputs), including the golden inventory JSON.

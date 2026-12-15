@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, CFG-002, NET-010, UPD-004, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422f8b25-c2ed-4fdd-a06a-d3395a7ce00a
 //!
 //! Apply pipeline of the configuration & security area through the
 //! configuration transactions and the API: step order, rollback to the

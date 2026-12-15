@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, FAIL-005, FAIL-003, NET-003, NET-005, NET-006, NET-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4252ad9b-46b4-4e19-8da9-162541bc42dd
 //!
 //! Fail-open fallback profile (design 13.3): every file the host needs to
 //! take over routing when the VM fails, pre-rendered from the desired

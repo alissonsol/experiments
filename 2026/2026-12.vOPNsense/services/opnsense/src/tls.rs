@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, NET-009, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42366bb9-8ad1-4fbb-9909-41249b8f24da
 //!
 //! rustls client configurations used toward the guest (design 11.2 step 4,
 //! 11.5):

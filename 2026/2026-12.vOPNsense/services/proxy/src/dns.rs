@@ -1,4 +1,6 @@
 //! Requirements: CERT-004, CERT-002, PRX-003, NET-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422987fa-f3c4-4004-bef1-20a308f396ae
 //!
 //! Appliance-local DNS overrides (design 15.5, 16.2.1):
 //!

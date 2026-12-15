@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-006, APP-002, APP-005, NET-010, QUAL-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4249d71c-e9fa-4888-8539-bfceac078618
 # scripts/{ops,host,qualification}/*.sh: argv forwarded to vopnsensectl /
 # vop-qual / pkexec, exit-code mapping (vop_map_status, vop_pkexec_status),
 # the vopnsensectl lookup order and the qualification refusals (77, 78).

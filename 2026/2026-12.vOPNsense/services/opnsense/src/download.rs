@@ -1,4 +1,6 @@
 //! Requirements: IMG-002, PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bca2b7-a614-4216-a765-98891b730daf
 //!
 //! Resumable image download and verification (design 11.1, AT-06).
 //!

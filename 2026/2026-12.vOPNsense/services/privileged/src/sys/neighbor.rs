@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, FAIL-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4222d6e2-4351-4b9f-9efb-5786e5612989
 //!
 //! Raw `AF_PACKET` sender for the gateway announcements built by
 //! [`crate::neighbor`] (gratuitous ARP, unsolicited NA), sent three times

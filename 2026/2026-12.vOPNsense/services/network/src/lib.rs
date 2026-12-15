@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-002, NET-003, NET-004, NET-005, NET-006, NET-007, NET-008, NET-009, NET-010, FAIL-003, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e29558-f19c-4b01-8011-be6fc9909a52
 //!
 //! `vop-network`: pure renderers and planners for the routed network
 //! (design 12, 13.3). Nothing here touches the host: renderers return

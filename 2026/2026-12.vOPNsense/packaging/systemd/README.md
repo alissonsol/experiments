@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4232219e-7da8-4e32-a3e0-9d5ed680088b -->
 # systemd
 
 systemd units, `sysusers.d` and `tmpfiles.d` files of the vOPNsense host

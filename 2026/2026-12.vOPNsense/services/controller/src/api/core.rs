@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, APP-003, APP-005, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42eabc73-188c-4732-b676-586e16b2f4bf
 //!
 //! Core endpoints (design 20.2): session, state, capabilities, alarms,
 //! events (query and SSE stream), operations, attention, approvals, setup

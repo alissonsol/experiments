@@ -1,4 +1,6 @@
 //! Requirements: FLT-001, FLT-002, SEC-001, SEC-003, SEC-005, AV-003, AV-005, AV-006, PRX-008, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ac6d2d-6b88-4809-a42d-e7de0158d734
 //!
 //! Normalized security events (FLT-001) and inspection outcomes. Every
 //! event keeps the source timestamp separately from the ingest timestamp,

@@ -1,4 +1,6 @@
 //! Requirements: FAIL-005, FAIL-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42362647-0b79-4534-9fbc-90f073ddf548
 //!
 //! Time source abstraction for the recovery engine. Every engine input is
 //! stamped with a [`Stamp`] carrying both a monotonic millisecond counter

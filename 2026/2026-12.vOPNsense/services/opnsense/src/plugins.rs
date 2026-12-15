@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, PRE-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429fa876-5fed-4fea-87d6-7fe98274db38
 //!
 //! Required plugin set and its installation plan (design 11.2 step 5):
 //! `os-squid`, `os-c-icap`, `os-clamav`. Suricata is in core. No other

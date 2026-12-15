@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, FAIL-005, NET-003, NET-005, NET-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425a2e28-f86c-4ac5-8915-1bbe0492c07a
 //!
 //! The fail-open profile directory exactly as `vopnsense-privileged`
 //! consumes it (`FallbackActivate{profile_id}`; the helper's

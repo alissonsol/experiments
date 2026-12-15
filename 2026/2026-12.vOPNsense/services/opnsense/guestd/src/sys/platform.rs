@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, PRE-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427e23a9-bc88-4879-8f95-26e18e946755
 //!
 //! Platform adapters: absolute paths of the OPNsense 26.7 / FreeBSD 15
 //! programs guestd executes, and the real [`HostOps`] (`statvfs`, `chown`).

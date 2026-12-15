@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 424186d3-e425-4188-a3a3-8dda4a395330
 [package]
 name = "vop-maintenance"
 version.workspace = true

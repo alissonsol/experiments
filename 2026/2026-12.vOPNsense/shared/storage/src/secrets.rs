@@ -1,4 +1,6 @@
 //! Requirements: DAT-003, CERT-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42836d6d-7de3-471c-b237-d1c7f83def1f
 //! Encrypted secret storage (design 5.3).
 //!
 //! * The 256-bit master key arrives through the systemd credential

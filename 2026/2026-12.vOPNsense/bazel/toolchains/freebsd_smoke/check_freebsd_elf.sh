@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4287b446-5fcb-4066-b64c-08b2ac947355
 # Test: the given binary is a 64-bit x86-64 ELF for FreeBSD (EI_OSABI = 9) that
 # uses the FreeBSD dynamic linker, i.e. cross-compilation really targeted the guest.
 set -euo pipefail

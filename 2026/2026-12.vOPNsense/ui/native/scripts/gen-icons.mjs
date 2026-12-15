@@ -1,4 +1,6 @@
 // Requirements: GUI-001, DEV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42adbbff-42f0-4c50-8984-58ff253c0e23
 // Generates the application icons listed in tauri.conf.json (icons/*.png and
 // icons/icon.ico) procedurally: a blue rounded square with a white shield
 // outline and a green status dot. Run `node ui/native/scripts/gen-icons.mjs`

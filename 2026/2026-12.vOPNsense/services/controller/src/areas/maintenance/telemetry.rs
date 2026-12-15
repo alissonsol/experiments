@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-002, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428b2aae-ff45-4411-a5dd-3cd862ca336b
 //!
 //! Telemetry export jobs and the telemetry maintenance task (design 19).
 //!

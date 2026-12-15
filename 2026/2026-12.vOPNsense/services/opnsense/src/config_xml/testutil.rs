@@ -1,4 +1,6 @@
 //! Requirements: NET-003, NET-008
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42622bfc-93c2-473a-80d4-5951c3da89e7
 //!
 //! Realistic rendering fixtures and golden-file helpers (tests only).
 

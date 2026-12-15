@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, DAT-001, APP-005, VM-004, NET-002, NET-003, NET-004, NET-005, NET-006, NET-007, NET-008, NET-009, SEC-001, SEC-002, PRX-002, PRX-005, PRX-007, CERT-001, CERT-002, CERT-005, AV-002, CACHE-002, CACHE-005, CACHE-008, LOG-001, UPD-002, FAIL-001, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425ed6ac-0e60-40aa-89c1-d251ea95a101
 //!
 //! The desired configuration ([`DesiredConfig`]) and every sub-structure.
 //!

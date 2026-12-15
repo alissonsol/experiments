@@ -1,4 +1,6 @@
 //! Requirements: VM-005, FAIL-003, FAIL-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420180ac-ad36-49d4-bdc4-796c94fe373d
 //!
 //! VM-005: a VM that crashes four times within ten minutes is restarted
 //! (links down, policy applied) three times; the fourth crash reaches the

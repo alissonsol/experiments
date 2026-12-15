@@ -1,4 +1,6 @@
 // Requirements: CFG-001, CFG-002, GUI-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f2ee74-4b6e-4179-9cdd-ab4cce1bab19
 // Modal dialogs: confirmation with typed confirmation for destructive or
 // disruptive actions (CFG-002), and small input forms. Dialogs resolve a
 // promise and never block navigation.

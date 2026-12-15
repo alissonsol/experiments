@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, DEV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4248ac01-7298-4923-b509-a28534ef2b16
 // Vitest configuration for the whole GUI workspace (run from the repo root
 // with `pnpm test` / `pnpm coverage`). Coverage gate: >= 90 % lines over
 // ui/shared/src, ui/web/src and the native frontend entry ui/native/src-ui,

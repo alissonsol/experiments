@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42bae5fc-6287-4be6-8f26-6f94c3ba6db8
 # Cargo package vopnsense-privileged (services/privileged). Third-party crates come from Cargo.toml through
 # all_crate_deps(); only workspace path dependencies are listed here.
 

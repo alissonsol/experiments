@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42337981-dab2-4fe9-90e9-a3677840a5da
 [package]
 name = "vop-contracts"
 version.workspace = true

@@ -1,4 +1,6 @@
 //! Requirements: LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422b9a33-93ab-4632-b79d-57ce881b38fb
 //!
 //! System clock implementation of [`Clock`](crate::engine::Clock).
 

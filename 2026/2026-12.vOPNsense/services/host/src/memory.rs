@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, QUAL-001, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423bf3c0-ca39-4e4a-b06c-2ab79e4dd68c
 //!
 //! `/proc/meminfo` parsing: total, available, swap and huge pages.
 

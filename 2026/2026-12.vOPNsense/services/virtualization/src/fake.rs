@@ -1,4 +1,6 @@
 //! Requirements: VM-001, VM-002, VM-003, VM-005, FAIL-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42523ad2-33e9-4d2c-bfaa-b82a6a1af3e7
 //! In-memory fakes for tests of this crate and of the controller
 //! (`tests/integration`): [`FakeHypervisor`] implements [`Hypervisor`] with
 //! libvirt-like semantics (UUID/name uniqueness, state checks, events), and

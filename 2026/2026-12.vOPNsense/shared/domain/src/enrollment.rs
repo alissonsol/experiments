@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-006, PRX-007, PRX-008, CERT-004, NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4260a40b-dc6d-4fe1-a400-43c0e49db765
 //!
 //! Client enrollment and identity binding (design 15.3–15.5).
 //!

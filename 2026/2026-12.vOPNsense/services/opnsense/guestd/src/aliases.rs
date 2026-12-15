@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-007, FAIL-002, FAIL-003, CERT-004, CACHE-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42179d0f-c3da-4f64-9dd0-ad93ad343c1e
 //!
 //! Live pf table management (design 11.4 "aliases that change often",
 //! 13.2, 15.3–15.5):

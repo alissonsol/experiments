@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-007, PRX-008, CERT-004, CERT-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42366f75-31d0-482f-aa4f-1de6158df339
 //!
 //! Enrollment workflow (design 15.4):
 //!

@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-006, PRX-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4258c200-388e-4b8f-a49f-56db6931df8d
 //!
 //! Link-layer classification of enrolled clients (design 15.3, section 0
 //! "Enrolled-client classification").

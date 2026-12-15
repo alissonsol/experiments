@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: QUAL-001, PRE-003, VM-001, NET-009, FG-01, FG-03, FG-04, FG-06, FG-08
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42c89dd9-cd68-4d4e-b529-365068a347e9
 # Live OPNsense VM pre-validation of the guest side (design 11.2 steps 1-4,
 # docs/qualification.md "Live VM pre-validation"):
 #   1. cross-builds vop-guestd and vop-icapd for x86_64-unknown-freebsd and

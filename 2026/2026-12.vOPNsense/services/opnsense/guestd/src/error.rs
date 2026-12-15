@@ -1,4 +1,6 @@
 //! Requirements: REQ-005, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420f1a5c-21ba-481d-aa4a-ae0d64591162
 //!
 //! Crate error type and its mapping onto the API error model of
 //! `vop_contracts::errors` (code + HTTP status + JSON body).

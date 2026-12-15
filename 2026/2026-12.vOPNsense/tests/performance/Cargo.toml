@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 429e3139-54f9-4d8f-88ea-e2f792c4c99e
 [package]
 name = "vop-loadgen"
 version.workspace = true

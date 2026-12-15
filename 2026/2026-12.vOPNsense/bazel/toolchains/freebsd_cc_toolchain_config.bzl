@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42b3a168-4b7e-435b-8619-397fce2b4a66
 """cc_toolchain_config for cross-compiling to x86_64-unknown-freebsd<major>.
 
 Uses the host clang/lld (see host_clang.bzl) with --target and the sysroot

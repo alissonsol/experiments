@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, PRE-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4254dab8-3aad-476e-b530-8761e3ea0e46
 //!
 //! systemd unit state from `systemctl show --property=... <unit>...` and
 //! the evaluation of the services vOPNsense depends on (libvirt, either the

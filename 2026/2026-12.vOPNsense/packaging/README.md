@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42ff3691-ec03-4494-a77f-707bab454c66 -->
 # packaging
 
 Host integration files of vOPNsense (design 4.1–4.3). `build.sh` copies them

@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-003, MON-001, FLT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ffbb25-c99c-4b9d-91c0-1685692fe5e7
 //!
 //! `GET /v1/stream` (design 11.5, 19): one long-lived NDJSON response with
 //! the records of every source, resumable from a

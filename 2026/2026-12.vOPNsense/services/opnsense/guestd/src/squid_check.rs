@@ -1,4 +1,6 @@
 //! Requirements: PRX-002, PRX-008, CACHE-002, CACHE-008, REQ-005, FAIL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429995a9-7afb-4ef5-a20c-927556e293a5
 //!
 //! Effective Squid configuration check (design 11.4 step 6, 15.1, 18.2):
 //! after every successful proxy (re)start or reload guestd runs `squid -k

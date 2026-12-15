@@ -1,4 +1,6 @@
 //! Requirements: DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4201bb41-4495-43ac-8257-399378b01f88
 //! Filesystem probing abstraction: filesystem type (statfs magic), read-only
 //! flag and capacity (statvfs). The real Linux adapter lives in
 //! [`crate::sys::statfs`]; [`FakeFsProbe`] is an in-memory double for tests.

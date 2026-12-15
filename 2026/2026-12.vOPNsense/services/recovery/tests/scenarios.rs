@@ -1,4 +1,6 @@
 //! Requirements: FAIL-001, FAIL-002, FAIL-003, FAIL-004, FAIL-005, FAIL-006, VM-005, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425eaaa3-7bb3-4a78-a27f-2fb839de0daa
 //!
 //! Engine scenario tests: every failure class under both policies,
 //! flapping/hysteresis, recovery during fallback, deadline accounting,

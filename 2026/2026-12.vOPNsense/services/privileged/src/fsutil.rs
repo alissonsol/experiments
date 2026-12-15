@@ -1,4 +1,6 @@
 //! Requirements: APP-002, NET-010, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424f0327-8ef5-49e3-baa6-1722ef373d10
 //!
 //! Filesystem primitives used by the privileged operations. All of them are
 //! defensive against a less privileged user preparing the filesystem:

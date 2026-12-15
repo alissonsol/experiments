@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4279653c-3ed2-405b-b7e5-e7c0ebde225e -->
 # Integration (`vop-itest`)
 
 Cross-component tests (design 24.1). They put the controller (`vopnsensed`

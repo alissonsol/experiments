@@ -1,4 +1,6 @@
 //! Requirements: PRE-002, DEV-001, PRE-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4256c6e7-8f3d-4072-bc8a-c30d485eb297
 //!
 //! Prerequisite evaluation (PRE-002): every required package is classified
 //! as ok, update available, missing, broken, below its minimum version or

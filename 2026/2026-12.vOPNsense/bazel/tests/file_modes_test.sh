@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4203fde3-f0fc-400b-8943-3196749058b0
 # Checks the release file-mode split (bazel/rules/file_modes.bzl) on the
 # fixture tree bazel/tests/testdata/modes:
 #   file_modes_test.sh <executable files...> -- <non-executable files...>

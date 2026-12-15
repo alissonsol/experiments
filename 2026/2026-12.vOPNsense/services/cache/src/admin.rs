@@ -1,4 +1,6 @@
 //! Requirements: CACHE-002, CACHE-005, CACHE-008, PXY-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42038141-b37b-44a1-a607-386a0cd5df38
 //!
 //! Administrative plans (design 18.6), expressed as guest operations for
 //! `vop-guestd`. Nothing here executes anything; the controller sends the

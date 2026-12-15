@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, IMG-002, APP-003, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42949ccc-8c05-4ba9-bc0e-ab13f0189770
 //!
 //! Provisioning against a scripted serial console (which also fetches
 //! the bundle from the one-shot server like `first-boot.sh` does), a fake

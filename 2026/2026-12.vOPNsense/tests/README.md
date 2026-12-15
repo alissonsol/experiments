@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42a44c8a-2ff3-46d9-906e-0c494b02e0db -->
 # tests
 
 Cross-component tests and the qualification tooling. Unit tests live in each

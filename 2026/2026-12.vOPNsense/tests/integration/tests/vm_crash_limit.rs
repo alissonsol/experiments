@@ -1,4 +1,6 @@
 //! Requirements: VM-005, FAIL-003, FAIL-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e713a0-485e-45d0-b0bb-8c3f5bcf4b2a
 //!
 //! VM crash ×4 within 10 minutes ⇒ `Error` (VM-005): the fake libvirt
 //! reports three crashes, each followed by an automatic restart with the

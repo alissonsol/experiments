@@ -1,4 +1,6 @@
 # Requirements: DEV-005, GUI-002
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42bab0ae-5dbf-4804-a6ae-83b4d3c07a5d
 # Browser GUI bundle. //ui/web:dist produces dist.tar (index.html, bundle.js,
 # bundle.css, assets/) by running the pnpm workspace build (esbuild) on the
 # host Node toolchain installed by scripts/bootstrap/install-build-prerequisites.sh.

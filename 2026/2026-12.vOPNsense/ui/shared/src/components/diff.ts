@@ -1,4 +1,6 @@
 // Requirements: CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428bc09f-b0a5-409f-8ca1-947a71ef5f35
 // Diff viewers: current vs proposed values, the plan diff, and the
 // three-way diff shown on a 409 conflict so that nothing is silently
 // overwritten.

@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-003, IMG-003, PRE-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42acfc19-75fa-4d61-9860-767cf5c228e5
 //! Version comparison (FreeBSD/OPNsense `pkg`, Debian/Ubuntu and semver
 //! schemes) and the version inventory records shown on the Components page:
 //! installed, available, compatible, incompatible and qualified versions,

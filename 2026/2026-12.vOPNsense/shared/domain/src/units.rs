@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, CACHE-002, CACHE-005, MON-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c3f5b1-9593-4a22-bd82-a1716cf22d47
 //!
 //! Explicit unit newtypes: [`Bytes`], [`BitsPerSecond`] and [`UtcTimestamp`]
 //! (UTC milliseconds since the Unix epoch). Values are serialized as plain

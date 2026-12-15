@@ -1,4 +1,6 @@
 //! Requirements: PXY-001, CACHE-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4225127d-1f46-414a-bbd5-9f8a39c12dba
 //!
 //! Squid swap file evidence (design 18.4 step 2): the path of a swap file
 //! in an `aufs`/`ufs` `cache_dir`, and a parser for the swap metadata

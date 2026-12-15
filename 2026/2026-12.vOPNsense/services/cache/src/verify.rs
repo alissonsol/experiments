@@ -1,4 +1,6 @@
 //! Requirements: PXY-001, CACHE-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e0b04e-6ffe-40fa-9b7c-f2901e52f912
 //!
 //! Residency verification drivers (design 18.4 step 2) on top of the pure
 //! [`Inventory`] engine. Side effects go through two traits implemented in

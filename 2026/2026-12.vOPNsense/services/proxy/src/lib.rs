@@ -1,4 +1,6 @@
 //! Requirements: PRX-001, PRX-002, PRX-003, PRX-004, PRX-005, PRX-006, PRX-007, PRX-008, CERT-002, CERT-004, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426220f3-6a80-4238-8319-fc02c9252ab1
 //!
 //! `vop-proxy`: Squid integration, transparent and explicit interception
 //! policy, client classification and enrollment, trust probe, exclusions

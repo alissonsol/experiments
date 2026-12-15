@@ -1,4 +1,6 @@
 // Requirements: MON-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d7f853-0878-4835-abc4-c33c4b29343e
 // Inline SVG sparklines (no chart library). Missing samples are gaps, not
 // zero.
 import { svg } from '../dom';

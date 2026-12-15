@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-006, APP-004
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42b335db-92e0-473d-a743-5f2213d203ff
 # run.sh: options, exit 78 without a successful build, delegation to
 # dist/current/bin/vopnsensectl open-gui (argv and environment), the
 # untested-build warning and --skeleton. Uses a scratch copy of run.sh with a

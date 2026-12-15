@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, PRX-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4299a22a-07bb-4f40-abca-283f5e558df8
 //!
 //! Leaf (origin-mimicking) certificate policy for inspection (design 16.1,
 //! FG-04): a leaf minted for an origin must carry a SAN and `serverAuth`,

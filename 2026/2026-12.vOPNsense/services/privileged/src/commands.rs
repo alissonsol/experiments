@@ -1,4 +1,6 @@
 //! Requirements: APP-002, PRE-002, UPD-002, NET-010, FAIL-004, VM-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424ca411-83d9-4411-bf95-b5966bd555a0
 //!
 //! Fixed argv builders for every external program the helper runs. Each
 //! function returns a [`CommandSpec`] with an absolute program path; the

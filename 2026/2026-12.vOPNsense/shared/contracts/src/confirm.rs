@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, CFG-002, GUI-001, GUI-002, CERT-005, UPD-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a22036-87a6-4181-8ef2-44aae259de82
 //!
 //! Typed-confirmation phrases (design 7.3, 10.3, 21.1): the exact strings
 //! an operator types and the GUIs send as `confirmation` in API requests.

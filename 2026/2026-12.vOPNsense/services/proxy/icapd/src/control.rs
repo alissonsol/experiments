@@ -1,4 +1,6 @@
 //! Requirements: AV-002, AV-005, AV-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42579107-2fab-46ff-994b-c9555645169f
 //!
 //! Local control endpoint for `vop-guestd`: HTTP/1.1 over a Unix socket
 //! (`/var/run/vopnsense/icapd-control.sock`, mode 0660), JSON bodies. The

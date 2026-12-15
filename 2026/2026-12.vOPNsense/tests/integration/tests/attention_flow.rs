@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426ac9d3-9856-45fc-b684-c666826ac8b0
 //!
 //! Attention flow (decision D11, design 21.3): an operator-started
 //! operation that takes longer than 5 s completes ⇒ an attention item is

@@ -1,4 +1,6 @@
 // Requirements: LOG-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e36731-485d-4669-a28e-a98c7c8fe092
 // Display time zone of the GUI (LOG-001: timestamps are stored as UTC, the
 // GUI shows them in the host time zone by default, with UTC selectable).
 // Both GUIs run on the appliance host (the native GUI directly, the browser

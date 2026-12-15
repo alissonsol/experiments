@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4203a833-39dc-4bac-b344-837acacd0234 -->
 # authorization
 
 polkit policy of the vOPNsense installer (design 4.3, APP-002). No

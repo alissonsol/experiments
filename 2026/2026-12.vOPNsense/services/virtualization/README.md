@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4209dea4-fa27-4760-b2c6-9d3069793e1d -->
 # services/virtualization (`vop-virt`)
 
 Managed vOPNsense VM on Ubuntu KVM through libvirt, driven by the

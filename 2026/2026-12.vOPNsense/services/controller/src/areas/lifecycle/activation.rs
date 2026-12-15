@@ -1,4 +1,6 @@
 //! Requirements: APP-001, APP-005, PRE-003, IMG-001, IMG-002, VM-001, VM-002, NET-001, NET-010, DAT-001, D09
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ac8b65-e3bb-4c3d-80a0-6db5c1a273eb
 //!
 //! Runtime root and activation (design 4.3, 5.1, 11, D09).
 //!

@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, FAIL-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424ca6d0-c18a-4dc5-9182-31fcdc3f0f8c
 //!
 //! Gateway identity announcements for the fail-open fallback (design 13.3):
 //! after the host takes over the guest's gateway addresses and MACs it sends

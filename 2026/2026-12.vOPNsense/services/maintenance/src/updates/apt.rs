@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-002, PRE-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cf5b8d-5082-4fe6-ad1e-82204ca548b1
 //! Parsers for `apt list --upgradable` and `apt-get -s upgrade` output, and
 //! the release guard: any candidate that comes from another Ubuntu release
 //! (codename or version) is rejected, so no plan can turn into a

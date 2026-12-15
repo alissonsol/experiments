@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, NET-010
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429c9ccd-3d4a-49b9-a37d-4e27c9b377ee
 //!
 //! Test doubles of the area ports (used by unit and integration tests):
 //! [`RecordingPorts`] records every call in order, keeps what the guest

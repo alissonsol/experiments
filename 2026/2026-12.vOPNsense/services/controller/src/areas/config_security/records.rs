@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, NET-002, NET-010, DAT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42421634-0111-4d92-995b-615a5ed22b3a
 //!
 //! Per-revision render records (design 7.3, vop-opnsense integration
 //! note): the [`InterfaceMap`], the fingerprint of the sections the guest

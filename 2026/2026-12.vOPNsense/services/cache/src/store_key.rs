@@ -1,4 +1,6 @@
 //! Requirements: CACHE-003, PXY-002, AV-006, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421b938a-1ba1-4296-9e18-9a9831573242
 //!
 //! Cache identity and display helpers.
 //!

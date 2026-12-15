@@ -1,4 +1,6 @@
 # Requirements: REL-001, REL-002, REL-003, QUAL-001, QUAL-003
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42540a4d-6d47-4379-b8c2-4cb42b36f7fc
 #
 # 24-hour controlled mixed-traffic soak (spec section 20, design 24.2),
 # consumed by `vop-qual soak` through `tools.soak_mix` in the qualification

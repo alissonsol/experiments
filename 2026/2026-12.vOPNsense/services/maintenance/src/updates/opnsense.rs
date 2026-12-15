@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-003, IMG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426bc9a8-3f8c-4c2c-8c76-045cd2016c0f
 //! Parsers for the OPNsense firmware API: `/api/core/firmware/status`
 //! (update discovery) and `/api/core/firmware/upgradestatus` (progress of a
 //! running update). OPNsense returns many numeric fields as strings

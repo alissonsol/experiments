@@ -1,4 +1,6 @@
 //! Requirements: MON-001, GUI-002, SEC-005, AV-001, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a4364b-cd65-4c3b-aded-0d339fe64eb6
 //!
 //! Monitoring metric producers (design 19 "Monitoring metrics"). Every
 //! sample is published on the event bus as `DomainEvent::Metric`: the

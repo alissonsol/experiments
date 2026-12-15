@@ -1,4 +1,6 @@
 //! Requirements: LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427e7bc9-0cba-4c40-8902-a88ac103f813
 //!
 //! Freshness tracking: a fixed-bucket histogram of the delay between a
 //! record's source timestamp and the moment the controller ingested it.

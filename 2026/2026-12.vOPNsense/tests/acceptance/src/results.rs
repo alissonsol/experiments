@@ -1,4 +1,6 @@
 //! Requirements: QUAL-003, REL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4211c51f-2449-44cb-a345-1d63d0fefed2
 //!
 //! Verdicts and result records. A test passes only if every step of its
 //! procedure was executed and passed; `Blocked` and `Skipped` never count as

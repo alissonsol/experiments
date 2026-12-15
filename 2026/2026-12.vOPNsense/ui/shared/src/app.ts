@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-006, LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a8f868-e6e9-49f9-9b3e-0b0c2cc1c295
 // Application shell shared by both entries: header status bar, attention
 // banner, the four tabs with their sub-views (hash routing), live event
 // subscription with resync, and the one-second freshness clock. The entry

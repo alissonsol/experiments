@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, DAT-004, CFG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4221cff6-e362-4f08-9273-9d80e3b4ad82
 //!
 //! Test support for the maintenance area (used by the unit tests and the
 //! `tests/maintenance_*.rs` integration tests): sample apt output, firmware

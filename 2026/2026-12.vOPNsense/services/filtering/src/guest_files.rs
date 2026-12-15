@@ -1,4 +1,6 @@
 //! Requirements: SEC-002, SEC-003, SEC-004, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d821ac-cd39-4116-a2dc-8d6551cf3364
 //!
 //! Files the controller delivers to the guest for the IDS layers that the
 //! OPNsense IDS model cannot carry (design 14.2, 14.3), as contract

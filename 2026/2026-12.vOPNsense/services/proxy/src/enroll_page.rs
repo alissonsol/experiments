@@ -1,4 +1,6 @@
 //! Requirements: CERT-002, APP-003, PRX-002, NET-007, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42efacf0-d13b-4a57-9dd3-e979669d4a77
 //!
 //! LAN enrollment download page exposure (design 16.2.1, D19):
 //!

@@ -1,4 +1,6 @@
 //! Requirements: IMG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ba78a5-d45e-4884-9572-8902e494b9f9
 //!
 //! Test helpers: cached RSA test keys and signing (tests only).
 

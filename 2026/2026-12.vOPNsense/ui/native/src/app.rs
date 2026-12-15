@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, APP-003, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428ca661-2eb8-4dc4-969c-90e7d1f2f92c
 //!
 //! Tauri runtime glue of the native shell (design 21.4). Excluded from unit
 //! coverage because it needs a display; every decision it executes is made

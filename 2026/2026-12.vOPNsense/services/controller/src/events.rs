@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, LOG-003, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4249abc1-2119-453f-953c-eda8e1f4f2bd
 //!
 //! Event bus (design 7.4): a `tokio::sync::broadcast` channel of
 //! sequenced [`DomainEvent`]s (capacity 65,536) feeding the SSE fan-out of

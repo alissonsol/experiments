@@ -1,4 +1,6 @@
 //! Requirements: CERT-004, PRX-007, CERT-001, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426d7f74-9ecf-42fa-9398-7f1b069950ba
 //!
 //! Probe origin (design 15.5 **[FG-04]** fallback). On OPNsense 26.7
 //! os-squid renders its own `ssl_bump` rules before the vOPNsense include

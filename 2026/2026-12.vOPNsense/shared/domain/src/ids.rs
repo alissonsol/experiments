@@ -1,4 +1,6 @@
 //! Requirements: LOG-003, CFG-001, GUI-002, PRX-003, SEC-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e48e15-df76-43e7-ae0e-622d3e3eb7ff
 //!
 //! Strongly typed identifiers. Random identifiers are UUID v4 newtypes
 //! serialized as strings; [`EventId`] is the source-derived dedupe key of a

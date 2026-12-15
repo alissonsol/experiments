@@ -1,4 +1,6 @@
 //! Requirements: APP-005, APP-006, PRE-003, VM-001, VM-003, VM-005, FAIL-006, NET-010
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e3a99c-f816-4661-ad92-c4780a089755
 //!
 //! Startup sequence of the system service (design 4.4):
 //!

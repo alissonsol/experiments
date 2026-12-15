@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42be66d9-2f7f-4c7c-bafd-fcf412854bb7
 //!
 //! System wall clock (UTC milliseconds).
 

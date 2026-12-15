@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-002, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42689137-bb8f-4969-a1c6-4675c3401a8b
 //!
 //! Error type of the telemetry crate. Every fallible public function returns
 //! [`TelemetryResult`]; messages never contain record contents (which could

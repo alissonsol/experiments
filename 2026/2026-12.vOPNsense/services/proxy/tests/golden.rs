@@ -1,4 +1,6 @@
 //! Requirements: PRX-001, PRX-002, PRX-005, PRX-006, CERT-002, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42117934-b9e1-47b6-9815-97d307127010
 //!
 //! Golden tests for the rendered Squid include, SNI list, OPNsense proxy
 //! model, interception and enrollment-page rule sets and the Unbound

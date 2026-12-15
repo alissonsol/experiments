@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, REQ-006, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e703b1-9a1f-4c68-9cb6-6e7653fee4ba
 //!
 //! Observes the sockets of the current process (Linux `/proc`): each file
 //! descriptor that is a socket is matched by inode against

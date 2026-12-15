@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4273b5cd-2ab1-4fa9-9df4-d5b39c2517aa
 //!
 //! The qualification environment file (`qual-env.toml`, design 24.2): the
 //! appliance host and its controller API socket, WAN-side `vop-origin`

@@ -1,4 +1,6 @@
 //! Requirements: APP-002, LOG-002, CFG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d82b1b-cc47-4249-8347-27ac3fa76791
 //!
 //! Privileged journal (design 8): append-only JSON Lines, one
 //! [`JournalEntry`] per request, file mode `0600` (root only), rotated by

@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-005, DAT-002, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426519b1-0543-45f1-ae35-bd3f543dca7f
 //!
 //! Persistent [`CaStore`] of the inspection CA (design 5.2, 5.3, 16.1):
 //! one `ca_generation` row per generation plus

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005, IMG-003
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42bb5d5b-273d-43d3-bf4a-c7701467e153
 # Action script for guest_bundle (bazel/rules/guest_bundle.bzl): assembles the
 # OPNsense guest bundle (FreeBSD binaries, rc.d scripts, templates, FreeBSD ABI
 # record and a SHA-256 manifest) into a deterministic .tar.zst.

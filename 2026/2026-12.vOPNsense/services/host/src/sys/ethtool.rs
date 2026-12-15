@@ -1,4 +1,6 @@
 //! Requirements: NET-002, PRE-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cf60ff-375e-46f7-a14e-d9108c16a3e2
 //!
 //! [`NicProbe`] backed by the `SIOCETHTOOL` ioctl with `ETHTOOL_GPERMADDR`
 //! (no privilege required). The interface name is validated before use.

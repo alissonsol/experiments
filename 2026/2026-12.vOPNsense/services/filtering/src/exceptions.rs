@@ -1,4 +1,6 @@
 //! Requirements: SEC-004, SEC-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4255f895-40dc-431d-9e6a-99ff31e86b57
 //!
 //! IDS rule exceptions (SEC-004, design 14.2): per-scope suppressions and
 //! rate thresholds rendered into Suricata's `threshold.config`, and rule

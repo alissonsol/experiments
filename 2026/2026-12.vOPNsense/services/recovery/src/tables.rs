@@ -1,4 +1,6 @@
 //! Requirements: FAIL-003, FAIL-004, PRX-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42eeda39-bc0d-42dd-a83d-6113d42fef06
 //!
 //! The guest pf tables recovery manipulates during an in-guest inspection
 //! outage (design 13.2) and the diff between two table states. The tables

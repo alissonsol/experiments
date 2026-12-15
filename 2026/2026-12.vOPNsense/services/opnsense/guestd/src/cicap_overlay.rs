@@ -1,4 +1,6 @@
 //! Requirements: AV-001, AV-002, AV-003, AV-004, SEC-005, FAIL-002, REQ-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d4c7f1-c6b6-4420-b92f-ec7efa791169
 //!
 //! Delivery of the vOPNsense c-icap configuration on OPNsense 26.7
 //! (design 17.1). os-c-icap 1.9 renders its own `c-icap.conf` and

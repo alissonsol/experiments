@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004, REL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423157db-375b-4d13-b567-9bdcb1b31c02
 //!
 //! Command line of `vop-qual`:
 //!

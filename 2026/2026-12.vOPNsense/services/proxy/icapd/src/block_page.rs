@@ -1,4 +1,6 @@
 //! Requirements: AV-003, AV-004, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4247ae71-0b8b-4145-a0cf-e197a588c865
 //!
 //! The vOPNsense block page (HTML) that icapd sends with its `403`
 //! answers. The page is the shared template

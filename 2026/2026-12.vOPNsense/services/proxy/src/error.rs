@@ -1,4 +1,6 @@
 //! Requirements: PRX-002, PRX-003, PRX-005, PRX-007, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42987477-9145-41d5-9e66-b71fa04f0107
 //!
 //! Error type of the proxy crate. Every fallible public function returns
 //! [`ProxyError`]; messages never contain secret material (probe keys or

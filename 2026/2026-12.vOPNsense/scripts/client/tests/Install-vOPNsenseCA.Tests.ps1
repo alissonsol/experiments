@@ -1,3 +1,19 @@
+<#PSScriptInfo
+.VERSION 2026.12.15
+.GUID 4231ff25-de29-41f8-87fc-db23a4c30e57
+.AUTHOR Alisson Sol et al.
+.COPYRIGHT (c) 2026 by Alisson Sol et al.
+.TAGS vOPNsense
+.LICENSEURI
+.PROJECTURI
+.ICONURI
+.EXTERNALMODULEDEPENDENCIES
+.REQUIREDSCRIPTS
+.EXTERNALSCRIPTDEPENDENCIES
+.RELEASENOTES
+.PRIVATEDATA
+#>
+
 # Pester tests for Install-vOPNsenseCA.ps1 (CERT-003, CERT-004, CERT-005; AT-35 unit level).
 # All trust-store, elevation and external commands are mocked. The real trust
 # store is never modified; certificates are generated in memory at test time.

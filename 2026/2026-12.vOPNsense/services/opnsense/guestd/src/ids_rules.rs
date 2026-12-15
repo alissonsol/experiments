@@ -1,4 +1,6 @@
 //! Requirements: SEC-001, SEC-002, FAIL-001, FAIL-002, UPD-001, UPD-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42795fe5-7147-4ce8-8982-e971a791fba1
 //!
 //! Network Suricata rule set: offline rule files installed through
 //! OPNsense's own rule mechanism, and the fail-closed rule set check.

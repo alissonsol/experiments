@@ -1,4 +1,6 @@
 //! Requirements: VM-002, VM-003, PRE-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ccea56-36af-4191-8991-aa032edc32c3
 //!
 //! Foreign hypervisor detection (design 9, VM-002). Each detector reports
 //! [`DetectionStatus::Detected`], [`DetectionStatus::NotPresent`] or

@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 421dcff4-5108-46e9-9cfc-da304c87d3f3 -->
 # services/proxy/icapd (`vop-icapd`)
 
 The ICAP service in the OPNsense guest (design 14.3, 15.5, 17.3, 17.4; D04, D12, D17). Squid calls it at `reqmod_precache` (`icap://127.0.0.1:1345/req`) and `respmod_precache` (`icap://127.0.0.1:1345/resp`, chained before c-icap `avscan`). It:

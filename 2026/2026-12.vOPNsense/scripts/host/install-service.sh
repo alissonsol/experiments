@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: APP-002, APP-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42f7aaef-9540-49a7-8a10-30cf0e60d63b
 # Install the vOPNsense system service from the current build (design 4.3, 23).
 # Runs `pkexec <installer> --release <dist release>`. When a release is
 # already installed, <installer> is /opt/vopnsense/current/libexec/

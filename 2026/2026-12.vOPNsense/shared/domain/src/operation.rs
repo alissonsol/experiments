@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, MON-001, UPD-004, NET-010, CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424c023e-e6e7-4085-a965-32c367d0be6f
 //!
 //! Long-running operations (design 7.2): every long or external action is
 //! an [`Operation`] with ordered [`Step`]s, progress, cancellation and a

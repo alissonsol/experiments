@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005, DEV-006, APP-002, APP-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42882872-feae-4196-a47f-d3b068b5cb63
 # Plain bash test runner (no bats) for build.sh, run.sh, the scripts/
 # wrappers, check-tree.sh, the systemd/polkit/desktop packaging and
 # libexec/vopnsense-install --dry-run (design 24.1).

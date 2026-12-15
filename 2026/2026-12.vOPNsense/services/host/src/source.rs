@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, DEV-001, VM-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e43fa3-9df7-4248-b1e9-109275659baa
 //!
 //! Side-effect boundaries of host discovery:
 //!

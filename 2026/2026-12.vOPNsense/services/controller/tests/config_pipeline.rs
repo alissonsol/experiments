@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, NET-010, FAIL-004, VM-004, PRX-005, SEC-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42715b52-831a-43fb-a238-e4a1b24adaaa
 //!
 //! Apply pipeline paths beyond the basic flow: proxy, cache and IDS
 //! producers with their guest files, enrollment tables from the client

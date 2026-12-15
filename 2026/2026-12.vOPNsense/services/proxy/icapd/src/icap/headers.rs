@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, AV-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b57eb9-1fc2-498f-9bec-b40d43f5e4a7
 //!
 //! Header blocks shared by ICAP (RFC 3507) and the encapsulated HTTP/1.1
 //! messages: an ordered, case-insensitive multimap that preserves the

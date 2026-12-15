@@ -1,4 +1,6 @@
 //! Requirements: PRX-001, PRX-005, PRX-007, CERT-001, CERT-002, CERT-005, CACHE-003, CACHE-005, CACHE-008, AV-002, AV-005, PXY-002, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f27bc0-84b5-428f-a930-2b018ec8b1b1
 //!
 //! Proxy, CA & cache area through the HTTP router: enrollment (pending to
 //! active through the probe code), de-enrollment killing states, the

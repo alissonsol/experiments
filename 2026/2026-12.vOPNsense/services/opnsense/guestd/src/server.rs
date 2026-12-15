@@ -1,4 +1,6 @@
 //! Requirements: APP-003, PRE-003, LOG-003, PXY-001, AV-002, CERT-002, CERT-004, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4270ac1e-8c70-4229-8876-99cd7db7ccce
 //!
 //! The guest agent API (design 11.5): axum routes for every path of
 //! `vop_contracts::guest::paths`, served over rustls with **mandatory**

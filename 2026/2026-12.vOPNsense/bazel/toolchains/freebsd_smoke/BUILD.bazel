@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 425b89b2-8d7d-4fa0-b4dc-c9a205e5dd28
 # Permanent smoke test of the FreeBSD guest toolchain: the same Rust crates and
 # bundled C code the guest binaries use (tokio, rusqlite/bundled SQLite, ring),
 # built for x86_64-unknown-freebsd through the platform transition, and checked

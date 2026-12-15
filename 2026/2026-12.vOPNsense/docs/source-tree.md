@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42b4fd33-6ba1-41a0-b772-520df1489cd9 -->
 # vOPNsense — source tree
 
 This page describes the tree as it is implemented. Design section 2 is the plan

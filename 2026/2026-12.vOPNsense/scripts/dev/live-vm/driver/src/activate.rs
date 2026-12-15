@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, PRE-003, IMG-002, CFG-001, DAT-003, FG-03, FG-04, FG-08
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422f6059-b556-4112-a4f9-9cb53aa8b579
 //!
 //! `vop-live-vm activate`: the controller-driven activation of the QA guest
 //! (design 11.2 steps 3–5 and 7.3), run through the `vopnsensed` library

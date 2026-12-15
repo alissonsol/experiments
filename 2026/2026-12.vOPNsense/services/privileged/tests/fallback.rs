@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, FAIL-005, APP-002, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b9d3a6-0796-46fa-b502-da29022b65ad
 //!
 //! Fail-open fallback activation/deactivation through the fake executor:
 //! exact argv order, policy grant handling, resumption, profile validation,

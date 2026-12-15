@@ -1,4 +1,6 @@
 //! Requirements: NET-003, NET-008
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c378b9-15c9-489c-a82d-93ce91b81977
 //!
 //! Tiny deterministic XML element builder (two-space indentation, escaped
 //! text, `<x/>` for empty elements) and a quick-xml based parser used to

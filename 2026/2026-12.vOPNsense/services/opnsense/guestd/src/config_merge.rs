@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, NET-004, NET-005, NET-007, CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42881ff8-04d8-45d7-a2e8-71148f253131
 //!
 //! Pure merge of vOPNsense-owned [`XmlSection`]s into OPNsense's
 //! `config.xml` (design 11.4, D07).

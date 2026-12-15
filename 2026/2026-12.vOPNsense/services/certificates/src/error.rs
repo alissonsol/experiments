@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-002, CERT-005, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a661cf-3bd5-41d2-a0fc-7246d2aaf7eb
 //!
 //! Error type of the certificate library. Messages never contain key
 //! material: variants carry only public facts (generation numbers,

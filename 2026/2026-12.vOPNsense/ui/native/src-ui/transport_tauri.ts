@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421c2e93-67a8-464a-86f1-866b50c225b9
 // Native transport (design 21.1): every API call is a Tauri `invoke('api')`
 // that the Rust shell (`uds_bridge.rs`) forwards to the controller's Unix
 // socket; live events arrive as the Tauri event `vop-event`, relayed by the

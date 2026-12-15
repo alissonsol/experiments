@@ -1,4 +1,6 @@
 //! Requirements: CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e77152-ae2c-40dc-b410-a448fa8ca5c7
 //!
 //! OS random source for probe arm nonces (`getrandom` through
 //! `rand::rngs::SysRng`).

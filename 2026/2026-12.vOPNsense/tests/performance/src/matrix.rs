@@ -1,4 +1,6 @@
 //! Requirements: TEST-P01, TEST-P02, TEST-P03, TEST-P04, TEST-P05, PERF-002, QUAL-003, QUAL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424c1327-065d-44e9-b345-be3e5596514c
 //!
 //! Trial matrix for TEST-P01..P04: profile x direction x IP family x
 //! IDS/IPS mode x proxy access type, three trials per cell. A cell passes

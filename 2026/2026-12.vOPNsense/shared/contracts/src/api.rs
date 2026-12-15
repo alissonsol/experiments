@@ -1,4 +1,6 @@
 //! Requirements: APP-003, APP-006, GUI-001, GUI-002, MON-001, CFG-001, CFG-002, FLT-001, FLT-002, PXY-001, PXY-002, PXY-003, UPD-001, UPD-002, LOG-002, LOG-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426a8204-4f7b-42eb-a67c-c74361ffd685
 //!
 //! Administrative HTTP API under `/api/v1` (design 20): path constants
 //! (axum `{param}` syntax), the endpoint table used by the router, the

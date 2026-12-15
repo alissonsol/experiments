@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-007, NET-008, FAIL-003, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4201041e-2243-4983-b205-20d06d711f4c
 //!
 //! nftables rulesets owned by vOPNsense. Every ruleset is a complete,
 //! atomic replacement of one `vopnsense_*` table (`table X {}` + `delete

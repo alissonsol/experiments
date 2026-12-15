@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, PRE-005, IMG-001, IMG-003, UPD-001, UPD-003, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4292dd10-6ef4-44e2-a0bd-4595b7fe87b7
 //!
 //! Version inventory, qualification matrix and security advisory types
 //! (design 11.3, 22).

@@ -1,4 +1,6 @@
 //! Requirements: NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42eb6d94-3483-4a0e-9534-f7367dd8d93f
 //!
 //! Rogue DHCP probe of `PrivOp::DhcpProbe` (design 12.3): frame building
 //! and parsing (pure, tested byte-for-byte) plus the [`DhcpProber`] trait.

@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 423406cf-c6ac-4bcf-8801-c2601cd1898f
 # Cargo package vop-filtering (services/filtering). Third-party crates come from Cargo.toml through
 # all_crate_deps(); only workspace path dependencies are listed here.
 

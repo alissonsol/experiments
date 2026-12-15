@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42d3a529-5001-45c0-84f8-ed6bd6a88794
 [package]
 name = "vop-storage"
 version.workspace = true

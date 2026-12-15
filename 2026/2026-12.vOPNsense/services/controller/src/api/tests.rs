@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, APP-003, CFG-001, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a4add3-195d-4a26-82bd-c56104774c04
 //! Router tests through `tower::ServiceExt::oneshot`: every contract
 //! endpoint is routed, access control on both transports, CSRF, Host /
 //! Origin, setup mode, audit, the configuration flow and the UI.

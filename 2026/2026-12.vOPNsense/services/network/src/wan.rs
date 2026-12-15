@@ -1,4 +1,6 @@
 //! Requirements: NET-003, NET-005, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e87384-ec42-4b6b-b514-cd38959d173f
 //!
 //! Fallback WAN rendering (design 13.3): `br-wan` takes the guest's WAN
 //! MAC and the WAN addressing of the configured mode:

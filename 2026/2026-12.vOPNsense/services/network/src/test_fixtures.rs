@@ -1,4 +1,6 @@
 //! Requirements: NET-003, NET-004, NET-005, NET-007, NET-008, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42db6881-43ac-429c-9ace-c71ddb1ce2ef
 //!
 //! Realistic configurations shared by the unit and golden tests:
 //! dual-stack (WAN DHCPv4 + DHCPv6-PD, untagged LAN, two VLANs, port

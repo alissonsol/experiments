@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42b747e4-2d89-40fc-a11e-6f6f6b4ed81d -->
 # shared/storage (`vop-storage`)
 
 Persistent storage for vOPNsense (design Sections 4.1 and 5).

@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, QUAL-002, QUAL-003, PRE-004, PRE-005, REQ-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425905fd-89f2-4c39-af33-b2a0a498eac0
 //!
 //! FG-01..FG-08 (spec section 21, design section 25) as data. A gate passes
 //! only when every step passes. FG-03 combines the controller's version,

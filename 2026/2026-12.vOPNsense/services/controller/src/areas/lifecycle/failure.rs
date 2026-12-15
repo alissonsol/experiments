@@ -1,4 +1,6 @@
 //! Requirements: FAIL-001, FAIL-002, FAIL-003, FAIL-004, FAIL-005, FAIL-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d63c67-e624-464c-a2cf-0f32b505ed8b
 //!
 //! Failure policy endpoints (design 13): `GET /failure`, `PUT
 //! /failure/policy` and `GET /failure/events`.

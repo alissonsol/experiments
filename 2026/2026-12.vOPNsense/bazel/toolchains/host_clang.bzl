@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42103b1f-b884-46d8-a73f-eadc74cac45f
 """Repository rule: locate the host clang/lld used to cross-compile for FreeBSD.
 
 toolchains_llvm has no FreeBSD target support, so the FreeBSD C toolchain uses

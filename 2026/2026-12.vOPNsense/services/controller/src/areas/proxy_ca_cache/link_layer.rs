@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-006, PRX-007, FAIL-004, FAIL-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4205158b-0bcf-42de-b431-746beec1a12b
 //!
 //! Pushes the link-layer classification of enrolled clients to the guest
 //! (design 15.3; `vop_proxy::classification::ether`, guest endpoint

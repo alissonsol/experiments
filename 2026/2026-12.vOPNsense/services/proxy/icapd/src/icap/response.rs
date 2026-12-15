@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, AV-003, AV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42af0d77-4cb4-416d-bdf9-ecd8e59e6caf
 //!
 //! ICAP response heads (RFC 3507 4.3.3): status line, `ISTag`, computed
 //! `Encapsulated` header, and the `OPTIONS` response (4.10.2) with

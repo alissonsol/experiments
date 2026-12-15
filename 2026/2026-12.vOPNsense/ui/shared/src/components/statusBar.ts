@@ -1,4 +1,6 @@
 // Requirements: GUI-002, APP-006, FAIL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42615afc-124d-4628-a50b-70f7c8fd9412
 // Header status bar shown in both GUIs (design 21.1): overall state and
 // reason, the failure policy with visually distinct badges (red for
 // fail-closed, amber for fail-open; emphasised while active), activity

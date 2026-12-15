@@ -1,4 +1,6 @@
 //! Requirements: TEST-P05, PERF-001, PERF-002, PERF-003, QUAL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e17bc2-7267-473b-9969-43990cd4e748
 //!
 //! AT-32/FG-07 reuse the TEST-P05 computation of `vop-loadgen` by running
 //! its binary (`vop-loadgen matrix --evidence-root R --run-id I`) rather

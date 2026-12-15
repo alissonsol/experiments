@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426ae398-d8a7-4995-81cd-fc9baccf62c2
 //!
 //! One-shot HTTPS server that hands the guest bundle to `first-boot.sh`
 //! over the management network (design 11.2 step 3b).

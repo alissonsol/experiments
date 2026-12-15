@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-006, PRX-007, PRX-008, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f0f801-18be-46e8-809e-4a53cd274d1b
 //!
 //! Clients, enrollment and the controlled trust probe (design 15.3-15.5):
 //!

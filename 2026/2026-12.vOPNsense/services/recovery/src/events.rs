@@ -1,4 +1,6 @@
 //! Requirements: FAIL-001, FAIL-002, FAIL-004, FAIL-005, FAIL-006, VM-005, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42138cae-c193-4ebc-a997-ff2de0f930ac
 //!
 //! Engine inputs ([`Event`], [`ActionResult`]) and outputs ([`Action`],
 //! [`RecoveryEvent`]). The engine consumes events and emits actions; the

@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-002, UPD-003, UPD-004, PRE-004, DAT-002, DAT-004, CFG-002, CERT-005, LOG-001, LOG-002, LOG-003, MON-001, IMG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a00d0f-a3ef-4084-95fb-ec9290b08eea
 //!
 //! Maintenance area (design 4.2, 5.4, 11.3, 19, 22): update discovery on a
 //! jittered schedule and on demand, the approval-required apply flow with

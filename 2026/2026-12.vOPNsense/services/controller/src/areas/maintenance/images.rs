@@ -1,4 +1,6 @@
 //! Requirements: IMG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421cd841-d70f-4d68-acf8-5b478e923ccd
 //!
 //! `GET /images`: the OPNsense image retention for the operator (design
 //! 11.1 "Retention"). The verified images are read from their manifests in

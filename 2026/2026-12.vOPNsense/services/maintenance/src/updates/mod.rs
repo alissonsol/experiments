@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-002, UPD-003, UPD-004, PRE-002, CFG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42080b1a-5018-4e30-ae62-9f8cd068372d
 //! Update discovery model, classification (disruptive or not, expected
 //! interruption), approval requirements and validation of an operator's
 //! apply request into an [`ApplyPlan`].

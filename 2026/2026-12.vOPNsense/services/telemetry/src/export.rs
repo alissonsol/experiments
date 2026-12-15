@@ -1,4 +1,6 @@
 //! Requirements: LOG-002, FLT-001, PXY-003, MON-001, AT-24
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4224efc8-1dfd-42d1-a251-2b61f3de16ec
 //!
 //! Authorized CSV, JSON and JSON-lines exports (design 19 "Export").
 //!

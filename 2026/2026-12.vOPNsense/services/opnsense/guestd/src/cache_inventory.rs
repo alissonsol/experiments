@@ -1,4 +1,6 @@
 //! Requirements: PXY-001, PXY-002, CACHE-003, CACHE-007, CACHE-008, AV-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e4c655-5266-492a-8cea-eb2b7c706fd8
 //!
 //! Verified cache inventory (design 18.4) and cache administration (18.6).
 //!

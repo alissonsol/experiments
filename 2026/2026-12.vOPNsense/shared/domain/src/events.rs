@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, LOG-003, MON-001, PXY-001, PXY-003, FLT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f57401-5aac-45a5-bfff-42826f728242
 //!
 //! The [`DomainEvent`] enum published on the controller's event bus and
 //! delivered to both GUIs over SSE (design 7.4, 20.2). Each variant maps to

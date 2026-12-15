@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42dc176f-3192-4b3b-a38a-12a1c6e37efe -->
 # Dependencies
 
 Exact version records, written by `build.sh` in resolve mode and used

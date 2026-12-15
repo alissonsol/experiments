@@ -1,4 +1,6 @@
 //! Requirements: REQ-006, LOG-002, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423adca2-548f-427c-b1b8-24a95c0a8401
 //!
 //! No outbound telemetry (REQ-006, design 24.1): while the controller
 //! activates the appliance (real helper, mTLS fake guest agent), serves

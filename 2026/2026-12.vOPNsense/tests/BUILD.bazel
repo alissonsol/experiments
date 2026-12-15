@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42a71890-1fa2-430c-852a-d140647fb15b
 # Test tree root. Rust test crates (integration, acceptance, performance,
 # fixtures/http-origin) are Bazel packages of their own; //:all_tests
 # aggregates their :tests suites.

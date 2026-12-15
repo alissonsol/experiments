@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42a77970-440e-4c4d-8db6-855e9dcb2438 -->
 # services/cache (`vop-cache`)
 
 Squid content cache of vOPNsense (design section 18): capacity planning, the

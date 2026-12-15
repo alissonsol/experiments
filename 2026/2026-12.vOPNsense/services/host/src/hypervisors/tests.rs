@@ -1,4 +1,6 @@
 //! Requirements: VM-002, VM-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42275f48-6450-4372-bfe5-860353e9cd61
 //!
 //! Detector aggregation tests over fixture `/proc` trees and canned CLI
 //! outputs.

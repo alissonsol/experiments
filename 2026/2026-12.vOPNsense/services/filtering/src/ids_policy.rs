@@ -1,4 +1,6 @@
 //! Requirements: SEC-001, SEC-002, SEC-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a5c185-3ad2-4856-ac3d-7dbd731a5a21
 //!
 //! Network Suricata policy rendered into the OPNsense IDS model
 //! (`config.xml` path `OPNsense/IDS`, design 14.1/14.2) as a

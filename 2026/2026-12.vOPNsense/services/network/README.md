@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4257c8f3-9ade-48c5-a1de-8cfbdbcfd616 -->
 # services/network — `vop-network`
 
 Routed network services of the vOPNsense host (design 12.1–12.5, 13.3):

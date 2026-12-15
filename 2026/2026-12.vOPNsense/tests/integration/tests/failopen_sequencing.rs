@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, FAIL-005, FAIL-006, VM-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420530f2-1242-4012-a932-b492a13abdbe
 //!
 //! Fail-open entry and exit sequencing (design 13.3) with the real helper:
 //! with fail-open selected (every disclosure acknowledged), the controller

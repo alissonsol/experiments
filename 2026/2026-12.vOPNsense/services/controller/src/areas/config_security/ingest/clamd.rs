@@ -1,4 +1,6 @@
 //! Requirements: AV-001, AV-003, AV-004, LOG-003, FLT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42db9864-21a0-4ca5-8699-1765bd5b068e
 //!
 //! clamd log ingestion (`clamd` records of `GET /v1/stream`, design 11.5
 //! "clamd verdicts", 17.1, 19). guestd's composed `clamd.conf` writes

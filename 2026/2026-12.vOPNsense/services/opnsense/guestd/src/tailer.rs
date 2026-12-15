@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-003, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42218936-54e5-4d80-9542-8bef727f76dd
 //!
 //! Line tailer with `(inode, offset)` checkpoints (design 11.5, 19).
 //!

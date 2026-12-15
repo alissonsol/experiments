@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e383dd-a2e4-45d4-a104-f73bffaf67fe
 //!
 //! A small span-preserving XML DOM over `quick-xml` events. Every element
 //! records the byte offsets of its start tag, content and end tag in the

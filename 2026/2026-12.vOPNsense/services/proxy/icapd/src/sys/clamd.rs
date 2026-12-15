@@ -1,4 +1,6 @@
 //! Requirements: AV-002, AV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428e2c0c-08ff-4d74-8e84-b9bd154cadb4
 //!
 //! clamd connector: opens the clamd Unix socket and runs the `INSTREAM`
 //! protocol of [`crate::clamd`].

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: NET-010, FAIL-006
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 421f2ed9-a2fa-4847-a720-a98e7112b546
 # Explicitly deactivate protection and restore the captured Ubuntu network configuration (design 23).
 # Delegates to `vopnsensectl network deactivate-restore`, which asks for a
 # typed confirmation.

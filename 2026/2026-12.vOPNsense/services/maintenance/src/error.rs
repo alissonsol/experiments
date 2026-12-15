@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-003, DAT-004, CFG-002, PRE-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c83643-9de5-45cc-b9d9-a34b8e8b1ee2
 //! Error type shared by every maintenance module. Messages never contain
 //! secret values (passphrases, keys, secret store contents).
 

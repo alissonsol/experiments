@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005, APP-002
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 421bfc79-fd94-4db6-80c1-f0dcc49a9d5e
 # Check or install the build prerequisites of vOPNsense.
 #
 #   install-build-prerequisites.sh --check     report what is missing (exit 69 if anything required is)

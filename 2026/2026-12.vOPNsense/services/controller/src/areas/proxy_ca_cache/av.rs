@@ -1,4 +1,6 @@
 //! Requirements: AV-002, AV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425ebfd5-989a-4761-8983-d630a5b5b889
 //!
 //! AV limits (design 17.2): the configured limits (operator-approved, or
 //! the derivation proposal before approval), the resource budget, and

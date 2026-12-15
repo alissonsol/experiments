@@ -1,4 +1,6 @@
 // Requirements: FLT-001, PXY-002, PXY-003, MON-001, GUI-002, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cd37e1-d279-4ffc-a697-e1f5506ffea9
 // Virtualised, sortable, filterable table. Only the visible window of rows
 // is in the DOM. Unknown cells render as "—". Export runs through the API
 // (`POST /telemetry/export`), never from the client-side copy.

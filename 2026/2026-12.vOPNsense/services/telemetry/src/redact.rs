@@ -1,4 +1,6 @@
 //! Requirements: LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426afec8-ac17-43fb-957a-39dd6537a6bc
 //!
 //! Privacy redaction applied before anything is stored and again on export
 //! (design 19, `redact.rs`):

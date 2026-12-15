@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 423c3ff5-6352-48d5-b46a-ace069b28b09
 [workspace]
 resolver = "3"
 members = [

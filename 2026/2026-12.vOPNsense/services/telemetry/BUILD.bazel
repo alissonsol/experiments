@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 421cbd1c-4101-4c9b-974f-28255473d574
 # Cargo package vop-telemetry (services/telemetry). Third-party crates come from Cargo.toml through
 # all_crate_deps(); only workspace path dependencies are listed here.
 

@@ -1,4 +1,6 @@
 //! Requirements: NET-003, NET-004, NET-005, NET-006, NET-007, NET-008, NET-009, PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425ab9c1-2297-474f-88f4-f0f652d3ba46
 //!
 //! Renderers for the vOPNsense-owned `config.xml` sections (design 11.4,
 //! D07) and the full initial document used by the first-boot script.

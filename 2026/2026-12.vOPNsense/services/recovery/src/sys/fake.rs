@@ -1,4 +1,6 @@
 //! Requirements: FAIL-003, FAIL-004, VM-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426e3d40-79ed-4878-8539-4605772c3c87
 //!
 //! In-memory port implementations. Every call is recorded in a shared
 //! journal (in call order across ports) so tests can assert sequences; each

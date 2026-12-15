@@ -1,4 +1,6 @@
 //! Requirements: IMG-002, CACHE-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427345c0-8bf6-438a-ad63-d6a86234e293
 //!
 //! Applies image retention to `<root>/images/` (design 11.1 "Retention").
 //!

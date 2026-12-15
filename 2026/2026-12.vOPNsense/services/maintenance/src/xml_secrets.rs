@@ -1,4 +1,6 @@
 //! Requirements: CERT-005, DAT-003, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429c702f-e5fa-4775-b274-4353efbe29ba
 //! Removal of secret values from configuration XML (the guest OPNsense
 //! `config.xml`) before it is stored in a backup (design 5.2 "exports are
 //! secret-free by default", design 15: guest config backups strip

@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, IMG-002, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428c1943-4848-42bb-a449-90be96170a56
 //!
 //! Production side effects of provisioning (excluded from coverage): the
 //! guest bundle of the release, the serial console socket, the secret

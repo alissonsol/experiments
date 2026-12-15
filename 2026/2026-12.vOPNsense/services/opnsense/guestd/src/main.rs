@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, APP-003, PXY-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4238d11f-237e-4eab-a166-b55df328de8a
 //!
 //! `vop-guestd` binary. Subcommands:
 //!

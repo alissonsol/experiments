@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-002, NET-003, NET-004, NET-008, NET-009, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429dbc2e-561b-4753-a4ca-74b2ff615848
 //!
 //! Host-side naming model shared by every renderer: fixed interface names
 //! (`br-wan`, `br-lan`, VM taps, management bridge, PPPoE link), install

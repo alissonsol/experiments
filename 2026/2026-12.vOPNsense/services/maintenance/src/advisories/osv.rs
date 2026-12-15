@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, UPD-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420e6885-d1bf-4c5f-a683-fc7c6d8c1245
 //! OSV.dev client (`POST /v1/querybatch`, `GET /v1/vulns/{id}`) for Rust
 //! crates and npm packages. Privacy rule: requests carry only ecosystem,
 //! package name and version; no host-identifying data and no extra headers.

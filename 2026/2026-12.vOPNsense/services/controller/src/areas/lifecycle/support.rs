@@ -1,4 +1,6 @@
 //! Requirements: APP-005, NET-002, PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d537b4-9f99-4b45-bd9c-212a83637bc1
 //!
 //! Small helpers shared by the lifecycle modules: operation steps from
 //! closures, the configuration the area acts on, NIC role resolution

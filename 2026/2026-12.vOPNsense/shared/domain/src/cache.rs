@@ -1,4 +1,6 @@
 //! Requirements: CACHE-002, CACHE-005, CACHE-006, CACHE-007, PXY-001, PXY-002, PXY-003, AV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a2392b-bfb8-49de-8805-509ffa9c3dd7
 //!
 //! Cache domain types and pure math:
 //!

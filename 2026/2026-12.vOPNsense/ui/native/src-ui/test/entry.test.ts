@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42574111-617a-474c-b3de-a451218ac457
 // Native entry: registers exactly the browser entry's route table and tab
 // modules (parity, GUI-001), mounts the shared application after the
 // peer-credential session check, and shows a clear page (with retry) when

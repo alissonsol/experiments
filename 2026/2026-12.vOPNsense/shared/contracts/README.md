@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42e87191-bee9-4bc2-b54e-e258618f9ce9 -->
 # shared/contracts
 
 Versioned local administration contracts: authenticated operations, state snapshots/events, validation and authorization outcomes, cancellation and concurrency. Transport and serialization remain design choices.

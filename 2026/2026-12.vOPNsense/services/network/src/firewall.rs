@@ -1,4 +1,6 @@
 //! Requirements: NET-005, NET-006, NET-007, NET-008, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421f701f-c077-4e00-918c-60d9038c974d
 //!
 //! Base firewall policy (design 12.4) as a neutral
 //! [`vop_contracts::pfrules::RuleSet`], rendered into OPNsense

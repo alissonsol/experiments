@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42b65af6-11ea-4a66-9485-932b841361bd
 [package]
 name = "vop-telemetry"
 version.workspace = true

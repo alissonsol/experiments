@@ -1,4 +1,6 @@
 //! Requirements: VM-001, VM-004, VM-005, NET-009, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d14a65-7475-48d2-a0d3-4052b4859140
 //! libvirt domain and management-network XML (design 10.1, 12.1).
 //!
 //! [`render_domain_xml`] produces the complete definition of the managed

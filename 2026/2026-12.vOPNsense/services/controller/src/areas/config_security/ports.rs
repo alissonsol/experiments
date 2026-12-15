@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, NET-002, NET-010, FAIL-004, DAT-003, PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424cbc4d-d4d1-499b-9bfa-8bb8e8ccfafa
 //!
 //! Side-effect ports of the configuration & security area (design 7.3
 //! step 4): everything the apply pipeline reads from or changes outside

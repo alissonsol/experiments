@@ -1,4 +1,6 @@
 //! Requirements: FLT-002, PXY-003, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b69e8e-17cc-47c6-b305-b24c75038d4c
 //!
 //! Aggregations over the telemetry store.
 //!

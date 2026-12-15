@@ -1,4 +1,6 @@
 # Requirements: APP-002, FAIL-004, NET-010, UPD-002
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42f040d5-4ea8-4139-bc2e-48998faaacc5
 # tmpfiles.d(5) fragment: the directories vopnsense-privileged requires
 # (services/privileged/README.md "Packaging requirements",
 # services/network/README.md "Packaging contract").

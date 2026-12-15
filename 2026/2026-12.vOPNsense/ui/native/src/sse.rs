@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4231fc1b-1aeb-4954-b593-3180edba54c9
 //!
 //! Incremental parser for the controller's Server-Sent Events stream
 //! (`/api/v1/events/stream`), following the WHATWG event-stream

@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4246ab72-088d-40e7-83d4-c6fd8992cfe3
 //!
 //! OpenAPI drift (design 24.1): the document the running controller serves
 //! at `/api/v1/openapi.json` is byte-identical to the committed

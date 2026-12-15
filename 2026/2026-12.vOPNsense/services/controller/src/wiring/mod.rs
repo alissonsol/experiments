@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-005, PRX-004, PRX-006, SEC-001, CACHE-005, MON-001, FAIL-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4215feff-4c3d-4771-a3ac-6111a218c9fe
 //!
 //! Cross-area runtime wiring of `vopnsensed` (normal mode), once the
 //! runtime root and the master key are available:

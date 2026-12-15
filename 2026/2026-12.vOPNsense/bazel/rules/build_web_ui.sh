@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005, DEV-006, GUI-001, GUI-002
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 420857f0-dfde-4dce-8790-b943a7e3cdee
 # Genrule action for the GUI frontend bundles:
 #   //ui/web:dist                (browser GUI, ui/web)
 #   //ui/native:frontend_dist    (native shell entry, ui/native)

@@ -1,4 +1,6 @@
 //! Requirements: FAIL-003, FAIL-005, PRX-003, PRX-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428a73e6-2c29-4c31-b491-659f27905239
 //!
 //! Fail-closed inspection outage (design 13.2) with an enrolled client: the
 //! proxy area forwards the enrolled set to recovery (also to a recovery

@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f58d49-96cd-4689-9966-16638ee76718
 //!
 //! Public facts extracted from an X.509 certificate (subject, serial,
 //! validity, fingerprint, constraints, key usage), as displayed by both GUIs

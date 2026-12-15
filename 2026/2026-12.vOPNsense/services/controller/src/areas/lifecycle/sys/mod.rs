@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, PRE-002, PRE-003, IMG-001, IMG-002, NET-009, DEV-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42173906-997d-4897-a27d-d6d02a574fe4
 //!
 //! Production adapters of the lifecycle ports (excluded from coverage):
 //!

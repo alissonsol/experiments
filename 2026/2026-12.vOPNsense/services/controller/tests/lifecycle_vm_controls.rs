@@ -1,4 +1,6 @@
 //! Requirements: VM-001, VM-004, APP-004, FAIL-001, FAIL-005, PRE-001, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42db1b51-e24f-49e3-adc1-eba990067526
 //!
 //! The remaining lifecycle endpoints through the router: VM stop, start,
 //! restart and forced stop (typed `FORCE STOP`), the failure policy change

@@ -1,4 +1,6 @@
 //! Requirements: PXY-001, PXY-003, PRX-007, PRX-008, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fbde3f-da6b-4ec8-95fc-60ca0b86ebed
 //!
 //! Proxy views (design 15, 18.5): the recent transaction window fed by
 //! `vop-icapd` transaction records (already LOG-002-redacted), the cache

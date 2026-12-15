@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005, APP-002
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42694484-c10c-44ed-8911-8166552f1e87
 # Proves that scripts/bootstrap/install-build-prerequisites.sh installs nothing
 # when a download fails checksum verification, even when the installer runs in
 # the `install_x || return 69` context main() uses (where bash disables

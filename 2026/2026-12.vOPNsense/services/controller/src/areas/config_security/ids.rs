@@ -1,4 +1,6 @@
 //! Requirements: SEC-001, SEC-002, SEC-004, AT-11
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427691a2-f580-4868-bdbe-2631eb2c3f3b
 //!
 //! IDS rule inventory, approval policy and review (design 14.2):
 //!

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DAT-003, DAT-004, CERT-005, UPD-004
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42d1bed5-6eb2-4ca0-a810-751c22d28ec8
 # Create a protected configuration backup through the controller (design 5.4, 23).
 # Delegates to `vopnsensectl backup create`; with --include-ca-key the
 # controller asks for a passphrase and an approval.

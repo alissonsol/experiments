@@ -1,4 +1,6 @@
 //! Requirements: QUAL-002, QUAL-003, CACHE-001, AV-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e64c25-472c-4f59-802a-57ffbab2370f
 //!
 //! Checks against the WAN-side `vop-origin` fixture server: health, object
 //! integrity (body SHA-256 against `/hash`) and request-log evidence

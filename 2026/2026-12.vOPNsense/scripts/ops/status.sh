@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: APP-006, MON-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4281183f-efc6-4b2a-9aae-c8892a901ba1
 # Query the controller state and capability health (design 23).
 # Delegates to `vopnsensectl status [--json]`.
 set -euo pipefail

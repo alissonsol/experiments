@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, NET-005, NET-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425e5a71-feed-4a8e-9570-2542c06f1317
 //!
 //! Parser for the fallback dnsmasq lease file, turning it into the guest
 //! contract's [`Leases`] that `FallbackDeactivate` returns to the

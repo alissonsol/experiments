@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-002, NET-010, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42350669-1f37-44cc-8d64-ac198fd46a72
 //!
 //! Minimal systemd unit-file model used for systemd-networkd `.netdev` and
 //! `.network` files: an ordered list of sections with `Key=Value` entries,

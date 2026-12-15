@@ -1,4 +1,6 @@
 //! Requirements: APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b1642d-0620-4c04-8a34-89820ac9a7f8
 //!
 //! Shared test harness: a helper rooted in a tempdir with the fake
 //! executor, a recording announcer, a fixed clock and the current UID as

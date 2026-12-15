@@ -1,4 +1,6 @@
 //! Requirements: DAT-001, DAT-003, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4291859f-c405-4c11-8025-95ef3215123c
 //! Error type shared by every storage module.
 
 use std::path::PathBuf;

@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f1b2ad-5a18-4388-985d-6d992b920939
 // A minimal reactive store (signals) for the shared GUI core (design 21.1):
 // signals, effects with automatic dependency tracking and owned child
 // effects, computed values and batching. Synchronous by design so that a

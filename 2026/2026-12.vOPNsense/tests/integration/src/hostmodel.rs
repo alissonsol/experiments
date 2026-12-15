@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, APP-002, NET-010, FAIL-004, FAIL-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ce33d4-2b0a-4275-bb81-32cd21bc32ab
 //!
 //! A stateful stand-in for the host commands the real
 //! `vopnsense-privileged` helper runs (`nft`, `ip`, `sysctl`, `udevadm`,

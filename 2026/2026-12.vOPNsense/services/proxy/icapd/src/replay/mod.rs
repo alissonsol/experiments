@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b9db36-2578-416e-aac1-3f8375456449
 //!
 //! Synthetic replay of decrypted HTTP exchanges to the payload Suricata
 //! (design 14.3 step 2–3): the TCP synthesizer, frame sinks, and the flow

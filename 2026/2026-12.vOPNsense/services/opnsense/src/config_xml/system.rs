@@ -1,4 +1,6 @@
 //! Requirements: NET-009, APP-003, PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424cb8e9-a7c9-4c36-a770-dfec074c977d
 //!
 //! `system/webgui` (HTTPS bound to the management interface only, no
 //! anti-lockout rule on LAN, no HTTP redirect) and `system/ssh` (disabled:

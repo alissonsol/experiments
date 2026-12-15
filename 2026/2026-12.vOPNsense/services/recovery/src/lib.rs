@@ -1,4 +1,6 @@
 //! Requirements: FAIL-001, FAIL-002, FAIL-003, FAIL-004, FAIL-005, FAIL-006, VM-005, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424cc460-c42f-45c6-8a76-0dbe5c3b234a
 //!
 //! `vop-recovery`: failure detection, classification and the selected
 //! failure policy (design 13, boot sequencing of design 4.4).

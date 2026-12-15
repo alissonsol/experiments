@@ -1,4 +1,6 @@
 //! Requirements: CERT-002, PRX-003, APP-003, LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4283a248-fec2-4cda-95c4-cbba036fa681
 //!
 //! LAN enrollment download page (design 16.2.1, D19). `PUT /v1/enroll-page`
 //! replaces the content and enablement:

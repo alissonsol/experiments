@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42494051-4bef-4bd8-a593-2f0fb50ee7b5
 // Browser entry: registers the shared route table and tab modules (the
 // same ones the native entry registers), signs in, and mounts the shared
 // application with the HTTP transport and Web Audio.

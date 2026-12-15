@@ -1,4 +1,6 @@
 //! Requirements: PXY-001, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d7bfdb-728e-4273-bb8b-02b9ea2b6eb0
 //!
 //! Small text helpers shared by the Squid log parsers.
 

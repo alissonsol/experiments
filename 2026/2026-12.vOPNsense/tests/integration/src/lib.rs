@@ -1,4 +1,6 @@
 //! Requirements: NET-004, QUAL-001, APP-001, APP-002, APP-003, APP-004, APP-005, GUI-001, GUI-002, DAT-001, VM-005, FAIL-004, FAIL-005, FAIL-006, SEC-003, AV-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fc55af-053f-4d82-add3-9e63d8878755
 //!
 //! `vop-itest`: integration tests of the controller with controlled
 //! dependencies (design 24.1). The library holds the harness builders the

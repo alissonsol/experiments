@@ -1,4 +1,6 @@
 //! Requirements: SEC-001, SEC-002, SEC-003, SEC-004, SEC-005, FLT-001, FLT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4231695e-49d1-4009-9713-81b2337f293b
 //!
 //! `vop-filtering`: Suricata rule inventory and approval, the network IDS
 //! policy rendered into the OPNsense IDS model, SEC-004 IDS exceptions,

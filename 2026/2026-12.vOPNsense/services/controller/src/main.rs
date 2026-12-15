@@ -1,4 +1,6 @@
 //! Requirements: APP-001, APP-004, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42009a5a-94ee-4784-b163-4eb69e41b9c1
 //!
 //! `vopnsensed` entry point: parses the command line, installs logging
 //! (journal-friendly, no timestamps under systemd) and SIGTERM/SIGINT

@@ -1,6 +1,8 @@
 <?php
 /*
  * Requirements: CFG-001, REQ-005, SEC-001
+ * COPYRIGHT (c) 2026 by Alisson Sol et al.
+ * GUID 42f00499-64ea-4cb1-8823-88bbb4c6b456
  *
  * vOPNsense: completes the OPNsense model sections that vop-guestd merged
  * into /conf/config.xml with the model defaults (design 11.4).

@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, PRE-001, PRE-003, VM-002, FAIL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42074ca2-dd52-494d-99a3-0460e6c513f5
 //!
 //! In-memory fakes of the lifecycle ports and a fake `vop-guestd` (an HTTP
 //! server on `127.0.0.1` that the [`crate::guest::GuestLink`] points at),

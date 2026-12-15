@@ -1,4 +1,6 @@
 //! Requirements: APP-002, PRE-002, UPD-002, NET-010, VM-002, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42001431-878e-49a9-a530-1b8833b37608
 //!
 //! Every non-fallback operation through the fake executor, asserting the
 //! exact argv and the filesystem effects inside the tempdir.

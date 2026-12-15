@@ -1,4 +1,6 @@
 //! Requirements: DAT-001, APP-005, DEV-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425d6b2c-9f1d-4613-9ae0-a39766861e38
 //! Bootstrap pointer files (design 4.1):
 //!
 //! * `/etc/vopnsense/install.toml` (root:vopnsense 0640) records the runtime

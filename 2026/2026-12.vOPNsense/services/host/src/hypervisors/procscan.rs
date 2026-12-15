@@ -1,4 +1,6 @@
 //! Requirements: VM-002, VM-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429c862b-6207-414e-b6d3-3299757dc92a
 //!
 //! Process scan of `/proc/*/{status,cmdline,fd}`: finds every running or
 //! paused virtual machine monitor process (QEMU, VirtualBox, VMware,

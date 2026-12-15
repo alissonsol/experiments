@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, NET-010, FAIL-004, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42212801-f73c-4732-be91-ac19c68255e4
 //!
 //! Production adapter of [`super::ports::ApplyPorts`] (excluded from unit
 //! coverage like every `sys/` module): the privileged helper, the

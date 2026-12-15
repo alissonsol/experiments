@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 426d5c67-b0cd-4d0c-a73a-8204376936c6
 # Cargo package vop-itest (tests/integration). Third-party crates come from Cargo.toml through
 # all_crate_deps(); only workspace path dependencies are listed here.
 

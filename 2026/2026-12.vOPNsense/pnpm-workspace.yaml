@@ -1,4 +1,6 @@
 # Requirements: DEV-005, GUI-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 425e3d12-efeb-4ede-8339-77b47a290838
 # pnpm workspace for the TypeScript GUI (design 3.1, D02/D03): the shared
 # core, the browser entry and the native shell's frontend entry.
 packages:

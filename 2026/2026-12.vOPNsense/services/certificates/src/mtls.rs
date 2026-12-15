@@ -1,4 +1,6 @@
 //! Requirements: APP-003, CERT-001, CERT-004, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420200fe-e714-4d8d-8c14-28df0f5b13c3
 //!
 //! Management-network mutual TLS (design 11.5) and the probe-origin CA
 //! (design 15.5 fallback):

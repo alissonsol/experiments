@@ -1,4 +1,6 @@
 //! Requirements: APP-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4201808d-a1cf-4f32-8b2e-633eb03836eb
 //!
 //! Single controller instance (design 4.1, APP-004). Every controller,
 //! setup mode included, first binds the abstract socket

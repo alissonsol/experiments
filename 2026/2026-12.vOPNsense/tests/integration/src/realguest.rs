@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, APP-003, PRE-003, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42042882-aab4-4463-a5cc-d4681587e4fe
 //!
 //! The real `vop-guestd` agent (library: `Guestd`, `server::router`,
 //! `server::tls_config`, `server::serve_tls`) on `127.0.0.1` with its own

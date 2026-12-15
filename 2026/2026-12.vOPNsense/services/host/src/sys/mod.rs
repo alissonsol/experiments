@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, DEV-001, VM-002, NET-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429ff80a-729c-414d-b97e-fa385e8f9fa1
 //!
 //! Real side-effect adapters (excluded from unit-test coverage; exercised
 //! by smoke tests on the build host and by the integration harness):

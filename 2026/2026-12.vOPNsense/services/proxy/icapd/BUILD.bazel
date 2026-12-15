@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42e23192-e8df-416a-a21c-6dc29b17d1da
 # Cargo package vop-icapd (services/proxy/icapd). Third-party crates come from Cargo.toml through
 # all_crate_deps(); only workspace path dependencies are listed here.
 

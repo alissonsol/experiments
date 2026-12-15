@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-005, PRX-004, UPD-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428592b0-c16c-412a-8a88-c7dce78eb618
 //!
 //! Inspection CA trust store (design 16.1, 16.4):
 //! `GET|PUT /v1/trust/inspection-ca`.

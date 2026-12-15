@@ -1,4 +1,6 @@
 //! Requirements: CFG-002, LOG-002, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cd7659-55b1-4e65-85b2-b54ff8f75920
 //! Diagnostics bundle (design 22): a zip with redacted logs, state
 //! snapshot, versions, inventory, guest health, privileged journal tail and
 //! console tail. Every text is redacted first; then a secret scanner runs

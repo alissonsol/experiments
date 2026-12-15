@@ -1,4 +1,6 @@
 //! Requirements: DAT-002, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420da420-8a1f-4e2f-8cc8-ef9dd4e52514
 //!
 //! Shared handle on the state database (`vop-storage`). `rusqlite`
 //! connections are not `Sync`, so the controller serializes access through

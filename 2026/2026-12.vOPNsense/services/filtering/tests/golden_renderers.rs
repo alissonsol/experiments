@@ -1,4 +1,6 @@
 //! Requirements: SEC-001, SEC-002, SEC-003, SEC-004, SEC-005, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42577452-df67-4de2-8bb6-d8475369f464
 //!
 //! Golden tests for every rendered artifact (OPNsense IDS section,
 //! threshold.config, suricata-payload.yaml, vop-payload.rules) plus

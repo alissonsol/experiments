@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: PRE-002, APP-002
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 425a86d0-54a8-4524-945b-2e5baa9a5731
 # Authorized host package and KVM installation/update (design 9, 23).
 # Delegates to `vopnsensectl host install-prereqs`: through the running
 # controller (approval in the GUI) or, without one, through pkexec. Denied

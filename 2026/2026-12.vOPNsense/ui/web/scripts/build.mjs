@@ -1,4 +1,6 @@
 // Requirements: DEV-005, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f31359-55cb-410b-a7c9-6ed873f4c883
 // Builds ui/web/dist: index.html, assets/app.js (esbuild bundle of the
 // browser entry and the shared core), assets/app.css and assets/sounds/*.wav
 // (attention tones synthesised from the shared tone definitions; no

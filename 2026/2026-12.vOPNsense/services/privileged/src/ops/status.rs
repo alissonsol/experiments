@@ -1,4 +1,6 @@
 //! Requirements: FAIL-003, FAIL-004, FAIL-005, NET-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42917bea-874f-4ce9-a46f-420a3a8b3f70
 //!
 //! Read-only host forwarding queries (design 13.2–13.4):
 //!

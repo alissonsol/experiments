@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, APP-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42343e66-e1d0-434c-a163-5d614149df7f
 //!
 //! `vopnsensectl` entry point: parses the command line (usage errors exit
 //! 64), reads the environment and runs [`vopnsensed::ctl::run`].

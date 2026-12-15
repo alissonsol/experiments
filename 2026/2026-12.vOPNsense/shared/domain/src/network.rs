@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-002, NET-004, NET-007, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bf045a-7245-4ecc-a661-4053171539f5
 //!
 //! Network primitives shared by configuration, validation and enrollment:
 //! [`MacAddr`], stable NIC identity ([`NicIdentity`]: PCI path + permanent

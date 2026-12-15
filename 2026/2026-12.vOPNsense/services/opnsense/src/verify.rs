@@ -1,4 +1,6 @@
 //! Requirements: IMG-002, PRE-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42abd82a-922c-48cb-85a0-076624666405
 //!
 //! Integrity and authenticity checks of official OPNsense images (design
 //! 11.1):

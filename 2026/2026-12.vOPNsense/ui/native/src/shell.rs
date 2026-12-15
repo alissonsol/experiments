@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, MON-001, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42603374-55c3-47c8-8d4a-f767c2335646
 //!
 //! State of the native shell outside the webview: it consumes the relayed
 //! stream ([`RelayPayload`]) to keep the tray model and the attention

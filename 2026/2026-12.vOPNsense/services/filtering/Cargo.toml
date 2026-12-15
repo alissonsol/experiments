@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42b45755-0bb8-4fe6-8559-d4594a4b2668
 [package]
 name = "vop-filtering"
 version.workspace = true

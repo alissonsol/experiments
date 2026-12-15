@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, MON-001, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42653c8c-d981-4fb1-a85e-f4b76d16397a
 //!
 //! Relay of the controller's live event stream into the webview (design
 //! 21.1): the shell keeps one `GET /api/v1/events/stream` open over the Unix

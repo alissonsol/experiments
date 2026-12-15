@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42636598-8ac5-48c9-b628-a6d49ed87ad1
 //!
 //! Audible attention items (operator decision D11, design 21.3). An item is
 //! created when a GUI- or CLI-started operation reaches a terminal state

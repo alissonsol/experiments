@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42212797-ae38-445b-8394-5863683bc06b -->
 # Client trust enrollment utility
 
 `Install-vOPNsenseCA.ps1` installs, checks, reports and removes the vOPNsense

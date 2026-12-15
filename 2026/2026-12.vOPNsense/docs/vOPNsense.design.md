@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4283f88f-0aea-4e17-adfa-b5a15c4098bd -->
 # vOPNsense — Detailed Design
 
 **Version:** Design 1 (for specification Draft 5, Q01–Q89 and A01)

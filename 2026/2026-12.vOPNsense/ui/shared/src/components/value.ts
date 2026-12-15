@@ -1,4 +1,6 @@
 // Requirements: GUI-002, MON-001, PXY-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420d9360-3250-4464-848c-5c19a37eafc4
 // Value cells: unknown values render as "—" with the tooltip
 // "unavailable" (never 0); stale values are marked with their collection
 // time.

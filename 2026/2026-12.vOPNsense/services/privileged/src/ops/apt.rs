@@ -1,4 +1,6 @@
 //! Requirements: PRE-002, UPD-002, APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42972285-bac5-4602-b4c7-1e04a9f3fb73
 //!
 //! `InstallPackages` and `AptUpgrade` (design 8, 9, 22). apt runs inside a
 //! transient `systemd-run --unit=vopnsense-apt-<id> --wait --pipe` unit

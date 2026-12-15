@@ -1,4 +1,6 @@
 //! Requirements: APP-002, CFG-001, UPD-002, VM-002, CERT-005, SEC-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d9994e-e79b-47fd-bc71-c900c3905c8d
 //!
 //! Operator approvals (design 4.3, 7.3). An approval request is bound to
 //! the hash of its exact subject — a privileged operation

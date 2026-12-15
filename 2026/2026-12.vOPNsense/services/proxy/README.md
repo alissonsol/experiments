@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42ebeea4-1814-43c5-8dab-78ca4df8f941 -->
 # services/proxy (`vop-proxy`)
 
 Squid integration, transparent and explicit interception policy, client classification and enrollment, the controlled trust probe, no-interception exclusions and the LAN enrollment page exposure. Direct routing is a normal mode, never a failure state.

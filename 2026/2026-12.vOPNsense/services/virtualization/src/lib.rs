@@ -1,4 +1,6 @@
 //! Requirements: VM-001, VM-002, VM-003, VM-004, VM-005, FAIL-006, APP-004, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f23434-3069-4a11-ae21-eb7f87fc63d8
 //! `vop-virt`: the managed vOPNsense VM on Ubuntu KVM through libvirt
 //! (`virsh -c qemu:///system`, design D06 and section 10).
 //!

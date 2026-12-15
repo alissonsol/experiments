@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42936de5-cb82-44ed-950f-6710a41e9e25
 // Test fixtures: contract-typed payloads for every endpoint the GUI reads,
 // and a fake Transport that answers them and can push stream events.
 import type * as T from '../src/generated/index';

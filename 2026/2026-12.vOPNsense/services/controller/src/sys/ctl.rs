@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, APP-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fe9115-78a0-4328-98cd-b79419c3c5fa
 //!
 //! Real side effects of `vopnsensectl`: detached process start (setup
 //! controller, native GUI) in a new session with null stdio, fixed-argv

@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4234a4c9-98a1-4219-a7c7-49dc830a163f
 //!
 //! In-memory fakes of the side-effect traits, used by unit and integration
 //! tests (and usable by other crates' tests): a scripted [`FakeRunner`]

@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, NET-010, NET-002, FAIL-004, UPD-004, SEC-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42465f78-77bb-4fc0-a425-461587f21322
 //!
 //! The apply pipeline (design 7.3 steps 2 and 4): it turns a configuration
 //! diff into planned impact steps, and an approved plan into operation

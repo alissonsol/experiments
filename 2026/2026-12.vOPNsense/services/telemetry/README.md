@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42a29ff9-62c1-45aa-85a5-440653b66e01 -->
 # services/telemetry (`vop-telemetry`)
 
 Local telemetry persistence, query, statistics and export for the vOPNsense

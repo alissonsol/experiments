@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, IMG-001, IMG-003, UPD-001, SEC-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422a0ed6-a399-4369-9f67-c98c7f600e47
 //!
 //! OPNsense REST API client (design 11.2 steps 4–5, 22): firmware status,
 //! check, update/upgrade, upgrade progress polling, plugin installation and

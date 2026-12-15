@@ -1,4 +1,6 @@
 //! Requirements: NET-007, NET-008, NET-009, PRX-002, PRX-005, PRX-006, FAIL-003, CERT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4270f9ac-f788-445e-829c-2a64417895f8
 //!
 //! Neutral firewall model shared by the crates that *produce* rules
 //! (`vop-network` base policy, `vop-proxy` interception/QUIC/enrollment

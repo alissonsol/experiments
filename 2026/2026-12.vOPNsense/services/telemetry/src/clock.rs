@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e5b823-a600-42f0-9efb-9d0f8136e58c
 //!
 //! Time source abstraction. Retention, rollup and freshness tracking read
 //! the clock through [`Clock`] so tests can drive them with controlled

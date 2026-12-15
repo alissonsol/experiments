@@ -1,4 +1,6 @@
 //! Requirements: APP-003, QUAL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e17d95-2b07-4ec9-89e3-976d66642792
 //!
 //! A small HTTP/1.1 client for the controller API over its Unix socket
 //! (`/run/vopnsense/api.sock`, or an abstract `@name` socket in setup

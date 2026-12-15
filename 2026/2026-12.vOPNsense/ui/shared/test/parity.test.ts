@@ -1,4 +1,6 @@
 // Requirements: GUI-001, MON-001, CFG-001, CFG-002, FLT-001, FLT-002, PXY-001, PXY-002, PXY-003, PRX-008
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e616aa-6f5e-4d52-8c7b-0d6b2ff746e6
 // Tab parity (design 21.1): the route table has the four primary tabs in
 // the fixed order Monitoring, Configuration, Filtering, Proxy with the
 // sub-views of design 21.2; every tab module implements exactly its route

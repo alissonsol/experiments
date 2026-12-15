@@ -1,4 +1,6 @@
 //! Requirements: VM-001, VM-002, VM-003, VM-004, VM-005, FAIL-006, APP-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bf248a-53fb-4205-a2c3-f788303b795b
 //!
 //! VM controls (design 10): `GET /vm`, `POST /vm/{start,stop,restart,
 //! force-stop}`, `GET /vm/console-tail`, `GET /vm/foreign`, the shared

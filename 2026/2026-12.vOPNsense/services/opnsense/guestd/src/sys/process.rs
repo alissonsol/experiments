@@ -1,4 +1,6 @@
 //! Requirements: APP-002, PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42688f48-c32a-4a14-b437-20943218b254
 //!
 //! Real [`CommandRunner`]: `tokio::process` with a fixed argv, an empty
 //! environment except `PATH`, stdin fed from memory, and a hard timeout

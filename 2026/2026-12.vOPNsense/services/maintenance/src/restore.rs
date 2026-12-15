@@ -1,4 +1,6 @@
 //! Requirements: DAT-004, UPD-004, CERT-005, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429970e0-a4ef-484e-bea2-45b3f63e57a3
 //! `.vopbak` restore validation (design 5.4). Nothing is written until the
 //! whole archive validates:
 //! * the manifest format is known, every member is listed with a matching

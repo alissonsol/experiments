@@ -1,4 +1,6 @@
 //! Requirements: APP-003, CERT-004, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426c3a30-2dcc-4fb2-90fa-4034a63098e4
 //!
 //! Controller ↔ guest agent contract over real mTLS: the controller's
 //! production `GuestLink` (client certificate from the provisioned

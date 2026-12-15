@@ -1,4 +1,6 @@
 //! Requirements: SEC-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fe51c2-7a92-482d-a89f-9b711087e0bb
 //!
 //! Frame sinks for the synthetic flows: the [`FrameSink`] trait (the
 //! FreeBSD `tap(4)` writer lives in `sys::tap`), a portable in-memory sink

@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, CFG-002, NET-010, UPD-004, SEC-001, SEC-002, SEC-004, DAT-003, FLT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42af5160-7f77-48b1-9507-2cef635d769f
 //!
 //! Delivery details of the configuration & security area: the IDS rule
 //! inventory from the guest rule files (deduplicated, pushed as an

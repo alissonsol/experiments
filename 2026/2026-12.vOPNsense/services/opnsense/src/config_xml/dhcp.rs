@@ -1,4 +1,6 @@
 //! Requirements: NET-004, NET-005, NET-008
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4208b376-a9d0-4240-a16e-f4cca2c764ed
 //!
 //! DHCP backend sections (design 11.4, 12.3), selected by the release
 //! capability table:

@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, DAT-003, FLT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c3c2c1-86d5-4df1-bbf4-c048d0d92987
 //!
 //! Unit tests of the area state: port selection, external facts,
 //! lifecycle hooks, client tables, render records, the unavailable ports

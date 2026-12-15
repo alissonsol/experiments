@@ -1,4 +1,6 @@
 //! Requirements: PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fbf133-b58b-4189-ae4d-683f087687ff
 //!
 //! Minimal TOML reader for `guestd.toml` (the crate has no TOML dependency).
 //! Supported subset: comments, `[table]`, `[[array-of-tables]]`,

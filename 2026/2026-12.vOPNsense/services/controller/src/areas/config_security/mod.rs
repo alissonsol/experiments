@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, CFG-002, FLT-001, FLT-002, FLT-003, LOG-001, DAT-003, SEC-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427aac0c-86da-4f1d-b136-7c356b89ae8a
 //!
 //! Configuration & security area (design 4.2, 7.3, 9, 10, 12, 14, 19):
 //!

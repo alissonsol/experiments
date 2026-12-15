@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, APP-003, APP-005, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f83bf0-7ee1-49d4-be04-4d25fcb8a6d9
 //!
 //! `vopnsense-native`: the Tauri 2 shell of the native GUI (design 21.1,
 //! 21.4, D02). The webview runs the same TypeScript frontend as the browser

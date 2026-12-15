@@ -4,6 +4,8 @@
 # shellcheck disable=SC1091,SC2034
 #
 # Requirements: PRE-003, APP-003
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4290b57d-d095-4684-be9e-0266fa356fbd
 #
 # vop-guestd: vOPNsense guest agent (mTLS API on the management address).
 # Runs as root under daemon(8) supervision (restart after 5 s on exit).

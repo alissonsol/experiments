@@ -1,4 +1,6 @@
 //! Requirements: NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ea0cbe-c6f5-4393-9043-f7a8198e0cc5
 //!
 //! `DhcpProbe`: the read-only rogue DHCP probe (design 12.3). The
 //! arguments were validated at admission; the prober reports failures as

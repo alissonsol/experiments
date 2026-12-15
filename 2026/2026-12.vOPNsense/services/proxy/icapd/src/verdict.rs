@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005, AV-003, SEC-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ff65db-38bc-482c-b339-4dcd0e5056be
 //!
 //! Payload IDS/IPS policy (design 14.2–14.3):
 //!

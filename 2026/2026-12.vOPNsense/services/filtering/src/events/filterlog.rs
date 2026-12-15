@@ -1,4 +1,6 @@
 //! Requirements: FLT-001, NET-007, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b4ca4c-502b-4500-aa02-f4933a37074c
 //!
 //! pf filterlog parsing (OPNsense format) and normalisation into firewall
 //! [`SecurityEvent`]s.

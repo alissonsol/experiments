@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42f279b6-4486-4c91-a132-44b3cfbb4a44
 # FreeBSD cross C toolchain (host clang/lld + official base.txz sysroot) used by
 # rules_rust when building for //bazel/platforms:freebsd_x86_64.
 

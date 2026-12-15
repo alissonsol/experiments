@@ -1,4 +1,6 @@
 // Requirements: GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bb5649-5e83-4c4c-add8-8a1952df53ee
 // Lifetime scope of a mounted view: owns its effects, timers and event
 // listeners so that navigating away releases everything at once and never
 // waits for pending operations.

@@ -1,4 +1,6 @@
 //! Requirements: APP-001, APP-004, APP-005, DAT-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4212637f-4b3a-47d3-b166-474f697e6a74
 //!
 //! The `vopnsensed` process (design 4.4, 5.1): command line, mode
 //! selection (normal from `install.toml`, or setup without runtime root),

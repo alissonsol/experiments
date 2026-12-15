@@ -1,4 +1,6 @@
 //! Requirements: CACHE-001, CACHE-002, CACHE-003, CACHE-004, CACHE-005, CACHE-006, CACHE-007, CACHE-008, PXY-001, PXY-002, PXY-003, AV-005, AV-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423fd09b-0e66-4258-9e1a-812611c799c9
 //!
 //! `vop-cache`: the Squid content cache of vOPNsense (design 18).
 //!

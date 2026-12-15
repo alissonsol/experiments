@@ -1,4 +1,6 @@
 //! Requirements: PXY-003, CACHE-001, CACHE-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4291282c-7cab-4b35-af9f-e7ccd99a2b3d
 //!
 //! Cache metrics from the `logformat vop` access log (design 18.5):
 //!

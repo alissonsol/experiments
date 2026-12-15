@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, FG-03, FG-04, AV-001, SEC-001, SEC-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4216a1c7-2761-4a6c-bad2-221c618c0844
 //!
 //! Optional real inspection content for the QA guest (QA harness only):
 //! the ClamAV databases and the ET Open rule set that `qa-content.sh`

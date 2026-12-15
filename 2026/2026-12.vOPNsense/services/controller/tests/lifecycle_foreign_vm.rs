@@ -1,4 +1,6 @@
 //! Requirements: VM-002, VM-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a01746-3d20-4a67-afab-bff9e6645742
 //!
 //! Foreign VM approval flow (VM-002): activation requests one approval per
 //! foreign VM before shutting any down; approved VMs are shut down through

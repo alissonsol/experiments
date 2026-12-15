@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: APP-005, DAT-004, NET-010
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 422f6c00-ad11-4549-9b8e-641a3d97bc52
 # Remove the vOPNsense system service; keep the runtime root and data (design 23).
 # With --deactivate, first runs deactivate-and-restore (vopnsensectl network
 # deactivate-restore) so Ubuntu networking is restored before removal.

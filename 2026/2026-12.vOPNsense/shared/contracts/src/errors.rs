@@ -1,4 +1,6 @@
 //! Requirements: APP-002, APP-003, CFG-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42698026-7b55-4f67-8bd8-28c2788d9763
 //!
 //! API error model: a closed set of machine-readable [`ApiErrorCode`]s, each
 //! mapped to exactly one HTTP status, and the JSON [`ErrorBody`] returned

@@ -1,4 +1,6 @@
 //! Requirements: UPD-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cafa88-4c03-4f12-9af2-de64b8d90e58
 //! Update-check schedule: a check at startup, then periodically with a
 //! jittered interval from an injected RNG (deterministic in tests), plus
 //! on-demand checks. A failed check is retried sooner but is never treated

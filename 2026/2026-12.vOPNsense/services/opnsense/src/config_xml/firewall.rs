@@ -1,4 +1,6 @@
 //! Requirements: NET-007, NET-008, NET-009, PRX-002, PRX-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42906608-6be5-4616-b941-a64d05eaf87a
 //!
 //! Firewall sections from the neutral rule model
 //! (`vop_contracts::pfrules::RuleSet`, design 12.4, 15.2):

@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004, REL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4201a83d-84d6-40e6-9276-f11b09700d11
 //!
 //! The registry: every acceptance test AT-01..AT-39 (spec section 19) and
 //! every feasibility gate FG-01..FG-08 (spec section 21) as data. Each entry

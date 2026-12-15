@@ -1,4 +1,6 @@
 //! Requirements: AV-006, AV-003, CACHE-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424ffd8e-a20f-481c-8d02-d37ea61d41db
 //!
 //! Squid `PURGE` client (design 17.4): `PURGE <url> HTTP/1.1` to Squid on
 //! localhost (allowed by `acl PURGE method PURGE` + `http_access allow

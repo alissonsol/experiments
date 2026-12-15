@@ -1,4 +1,6 @@
 //! Requirements: SEC-005, PRX-005, PRX-006, PRX-008, FAIL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426795c4-f128-419c-adc2-b8b94f249f8a
 //!
 //! Inspection scope of a flow (design 14.4, 15.2, 15.7). Distinguishes the
 //! mandatory inspection scope (enrolled clients' HTTP/HTTPS), approved

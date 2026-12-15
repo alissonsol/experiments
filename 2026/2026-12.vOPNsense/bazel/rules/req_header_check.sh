@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42113145-4bfd-44b1-9242-bfe916c2b4d0
 # Bazel test (//bazel/rules:req_header_check, instantiated per crate by
 # vop_rust_crate): every Rust source file must start with a module doc comment
 # line `//! Requirements: <spec IDs>` naming the requirements it implements.

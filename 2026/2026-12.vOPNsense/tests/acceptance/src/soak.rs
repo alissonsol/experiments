@@ -1,4 +1,6 @@
 //! Requirements: REL-001, REL-002, REL-003, QUAL-001, QUAL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42330a0a-01cc-42b4-9a62-9fdde23653e6
 //!
 //! The 24-hour soak (spec section 20, design 24.2). `tests/soak/mix.toml`
 //! declares the schedule: long-running load actions (per-service traffic

@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, APP-003, LOG-003, PXY-001, AV-002, CERT-002, CERT-004, FAIL-004, OPS-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e93b27-29c1-420d-b84d-2201b9903378
 //!
 //! `vop-guestd`: the vOPNsense agent inside the OPNsense guest (design 11.4,
 //! 11.5). It owns the controller-facing mTLS API (`server`), merges

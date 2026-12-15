@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-006, APP-002, APP-004
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42e911b7-ac75-451f-b34e-e17164d1f1d1
 # Shared helpers of the scripts/ wrappers (design 23). Sourced, not executed.
 #
 # The wrappers contain no policy logic: they locate `vopnsensectl` and

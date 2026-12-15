@@ -1,4 +1,6 @@
 //! Requirements: NET-008, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a1f5ab-49e8-4d0e-abca-a7f74051f9c8
 //!
 //! VLAN helpers: the sorted VLAN ID list carried on the `br-lan` trunk,
 //! `[BridgeVLAN]` sections (every VLAN tagged, PVID 1 untagged only when

@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-006, PRX-007, PRX-008, NET-004, NET-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f51264-ce3e-4cd1-875b-94ae517298ff
 //!
 //! Client classification and identity binding (design 15.3). The
 //! [`Classifier`] keeps a rolling window of address observations (DHCPv4

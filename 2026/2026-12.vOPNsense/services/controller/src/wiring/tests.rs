@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-005, PRX-004, CACHE-005, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42aa0041-11bd-438b-8e45-995e86532520
 //!
 //! Unit tests of the runtime wiring: CA backend, trust-store port over a
 //! 127.0.0.1 guest (wiremock), probe key delivery per connection, the

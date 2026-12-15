@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4200dc09-6098-47e2-8a71-8db96e9f1258
 //!
 //! Data model of the qualification registry: test definitions, the suites
 //! they belong to and the typed procedure steps the runner executes. The

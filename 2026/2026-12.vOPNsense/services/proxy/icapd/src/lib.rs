@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005, AV-003, AV-004, AV-005, AV-006, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bb50de-4fae-47d6-91b8-13c98184c82d
 //!
 //! `vop-icapd`: the vOPNsense ICAP service inside the OPNsense guest
 //! (design D04, D12, D17, 14.3, 15.5, 17.3, 17.4). It answers Squid's

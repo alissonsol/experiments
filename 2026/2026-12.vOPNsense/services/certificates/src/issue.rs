@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, APP-003, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42de52c6-458e-42c3-bce7-8e5853c790f5
 //!
 //! Shared certificate construction: self-signed CA certificates with the
 //! inspection-CA profile (critical `CA:TRUE, pathlen:0`, critical

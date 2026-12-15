@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, CFG-002, NET-010, DAT-003, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4281003e-db64-4b07-a1a7-e829638c1d25
 //!
 //! Configuration transactions (design 7.3):
 //!

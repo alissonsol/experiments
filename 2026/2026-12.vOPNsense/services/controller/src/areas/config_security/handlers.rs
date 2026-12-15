@@ -1,4 +1,6 @@
 //! Requirements: FLT-001, FLT-002, FLT-003, SEC-004, CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e79a7f-19f5-4120-8e4c-7b25c222afd0
 //!
 //! Filtering, IDS and exception endpoints (design 20.2 "Filtering"):
 //! security event search and statistics over the telemetry store, the

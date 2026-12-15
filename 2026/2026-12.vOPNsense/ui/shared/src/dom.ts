@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425a0b30-7f25-4a05-b1ff-db20d0839285
 // Minimal DOM helpers for the framework-free GUI (design D03): element
 // construction with attributes, ARIA and event handlers, SVG elements and
 // child replacement. No innerHTML is used anywhere, so controller-provided

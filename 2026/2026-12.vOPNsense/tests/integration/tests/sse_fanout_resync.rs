@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, APP-006, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c3b387-9ae0-46af-8eb6-b15bb4ec12c0
 //!
 //! Server-sent events over the controller's real Unix socket transport
 //! (design 7.4): every subscriber receives every event in sequence order

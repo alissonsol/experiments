@@ -1,4 +1,6 @@
 //! Requirements: APP-004, APP-005, GUI-002, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c69b2a-c68e-4298-ad92-3b2c070369e1
 //!
 //! End-to-end tests of the real binaries: a setup-mode `vopnsensed` in a
 //! temporary directory (own Unix socket, loopback HTTPS on an ephemeral

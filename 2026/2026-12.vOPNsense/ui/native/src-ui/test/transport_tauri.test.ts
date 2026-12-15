@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a4cadd-e139-4b0c-b616-7cea1fc59d13
 // Native transport: requests travel through `invoke('api')` with the full
 // `/api/v1` path, answers and bridge failures map to ApiError, downloads
 // return the raw bytes, and the relayed `vop-event` stream delivers parsed

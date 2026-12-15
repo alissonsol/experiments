@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, QUAL-001, MON-001, DEV-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425c7844-b4b1-49ec-822d-cf3e8627730c
 //!
 //! [`HostInventory`]: the serializable aggregate of host discovery used by
 //! monitoring (MON-001), the setup workflow and qualification evidence

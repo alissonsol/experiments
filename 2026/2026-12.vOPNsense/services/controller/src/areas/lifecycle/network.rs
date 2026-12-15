@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-002, NET-009, NET-010, DEV-006, FAIL-004, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ac1564-2562-471f-a4fe-e812e46766e3
 //!
 //! Host network endpoints (design 12): `GET /network/interfaces`,
 //! `GET /network/mgmt-proposal`, `GET /network/host-captures` and

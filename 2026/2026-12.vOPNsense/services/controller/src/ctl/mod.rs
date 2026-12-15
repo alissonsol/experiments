@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, APP-004, APP-005, DAT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42eb3016-d3c0-4ffb-9d2a-b6a2282221f5
 //!
 //! `vopnsensectl`: the command-line client of the controller (design 7.1,
 //! 20.1) used by the operator, `run.sh` and the `scripts/ops/` wrappers.

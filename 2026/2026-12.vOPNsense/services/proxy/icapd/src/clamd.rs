@@ -1,4 +1,6 @@
 //! Requirements: AV-002, AV-004, AV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ce496c-dcfb-4b9a-a9d8-fa1d7f50dbd8
 //!
 //! clamd `INSTREAM` client (design 17.2 limits probe and 17.3
 //! reinspection): `zINSTREAM\0`, then chunks framed as a 4-byte big-endian

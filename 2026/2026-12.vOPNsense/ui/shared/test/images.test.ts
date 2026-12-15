@@ -1,4 +1,6 @@
 // Requirements: IMG-002, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e9ea2e-56ad-492f-b4d5-444aed7733bd
 // OPNsense image retention view (IMG-002): roles, provisioning state,
 // released images and every limitation are visible; no image directory and
 // missing latest/previous images are called out.

@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42c258a0-31b9-4c90-822f-fee583d714e0
 """Repository rule: FreeBSD sysroot extracted from the official base.txz.
 
 The archive is fetched from download.freebsd.org (or from a local copy already

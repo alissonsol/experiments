@@ -1,4 +1,6 @@
 //! Requirements: DEV-001, PRE-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42252c39-4592-4e7c-9133-7f8558480c84
 //!
 //! Operating-system gate (design 9): `/etc/os-release` parsing and the pure
 //! evaluation of the host gate (Ubuntu 26.04, x86_64, `vmx`/`svm`,

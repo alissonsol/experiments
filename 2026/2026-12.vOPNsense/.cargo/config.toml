@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42d6d375-25a9-4358-93e9-1ea9d88ab44c
 # Cargo settings shared by developers and build.sh. Bazel is authoritative
 # (DEV-005); this file only makes the equivalent Cargo commands work, including
 # FreeBSD cross-compilation of the guest binaries:

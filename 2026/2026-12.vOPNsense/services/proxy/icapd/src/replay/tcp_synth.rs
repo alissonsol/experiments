@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427e5b02-bf64-4fec-ab1c-8b3f1fd02b83
 //!
 //! Synthetic TCP connection builder (design 14.3 step 2): Ethernet II with
 //! fixed locally administered MACs, IPv4 or IPv6 with the real client and

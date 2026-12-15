@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, PRE-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fc02cd-baa0-442e-bbb0-ba54a93122a9
 //! Host-side update discovery: runs `apt list --upgradable` and the
 //! `apt-get -s upgrade` simulation through a [`CommandRunner`] (fixed argv,
 //! unprivileged; `apt-get update` itself is the privileged `AptUpdate`

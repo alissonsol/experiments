@@ -1,4 +1,6 @@
 //! Requirements: CERT-004, PRX-003, PRX-007, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f8d264-b8c2-4b9c-8096-63949b5f1555
 //!
 //! Enrollment trust probe protocol shared by the controller, `vop-guestd`,
 //! `vop-icapd` and the client utility (design 15.5, 16.3, operator decision

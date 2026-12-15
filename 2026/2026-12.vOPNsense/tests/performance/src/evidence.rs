@@ -1,4 +1,6 @@
 //! Requirements: QUAL-003, TEST-P05, PERF-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4206dfdb-7f41-4cc2-a9a6-cce68c9806e5
 //!
 //! Evidence files for performance trials. Layout under the run directory
 //! `<root>/<run-id>/`:

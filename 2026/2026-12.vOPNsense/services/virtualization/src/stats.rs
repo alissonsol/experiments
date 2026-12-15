@@ -1,4 +1,6 @@
 //! Requirements: MON-001, VM-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421c5ea6-9f11-4297-95d4-44766f07a11b
 //! Parsing of `virsh domstats --raw` and derived rates for the monitoring
 //! tab (MON-001: VM CPU, memory, NIC and disk counters).
 //!

@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005, AV-002, AV-005, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b36c9d-8e00-4b47-bd34-d652351701d0
 //!
 //! `/usr/local/vopnsense/etc/icapd.toml`: listen address (loopback only,
 //! default `127.0.0.1:1345`), payload IDS/IPS mode, tail-hold window and

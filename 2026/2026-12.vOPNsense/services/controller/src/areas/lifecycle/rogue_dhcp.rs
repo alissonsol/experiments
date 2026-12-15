@@ -1,4 +1,6 @@
 //! Requirements: NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424eb2ee-739d-455e-85af-34b73be63af3
 //!
 //! Rogue DHCP gate of the controller (design 12.3): before a network's
 //! DHCPv4 or DHCPv6 server goes from off to on, the privileged helper

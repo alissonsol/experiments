@@ -1,4 +1,6 @@
 # Requirements: DEV-005, DEV-006, GUI-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4295e588-474d-43bd-8df8-fcd2eaf1a5ec
 # Native GUI (Tauri 2, design 3.2 / 21.4): "Tauri binary with the
 # //ui/web:dist-equivalent native entry embedded".
 #

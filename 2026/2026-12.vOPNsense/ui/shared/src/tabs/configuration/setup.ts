@@ -1,4 +1,6 @@
 // Requirements: CFG-001, CFG-002, PRE-001, PRE-002, APP-006, FAIL-001, SEC-002, PRX-005, CERT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426cc70e-4c2a-489d-aacc-3fe1a94f9558
 // Setup wizard shown while the appliance is unconfigured (design 4.3, 21.2).
 // In setup mode (the controller runs in the operator's session before the
 // system service exists) it has three steps: runtime root → operating-system

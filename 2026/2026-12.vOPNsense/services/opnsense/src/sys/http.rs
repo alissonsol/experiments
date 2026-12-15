@@ -1,4 +1,6 @@
 //! Requirements: IMG-001, IMG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a36a11-6aee-4ad0-8626-6f16674e88d7
 //!
 //! `reqwest`-based [`HttpFetch`] implementation used for the official
 //! mirror (system trust roots through rustls; plain HTTP is allowed only

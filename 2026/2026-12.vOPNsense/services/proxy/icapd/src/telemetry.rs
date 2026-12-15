@@ -1,4 +1,6 @@
 //! Requirements: LOG-003, FLT-001, AV-003, SEC-003, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4295bb2c-6f4d-4a71-a54d-d6e95db2e6fa
 //!
 //! icapd event stream (`/var/log/vopnsense/icapd.events`): one
 //! [`IcapdEvent`] JSON line per record, appended and rotated by size

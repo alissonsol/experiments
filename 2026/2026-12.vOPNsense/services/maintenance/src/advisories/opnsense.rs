@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, UPD-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428a3cf9-afb6-48e8-a754-37a80111766e
 //! OPNsense advisory feed: security entries from the release changelog
 //! (HTML release notes or the plain-text changelog). An entry is a
 //! security entry if it mentions `security`, a CVE ID or a FreeBSD SA.

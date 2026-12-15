@@ -1,4 +1,6 @@
 //! Requirements: PRX-002, PRX-003, PRX-005, PRX-006, PRX-007, CERT-004, FAIL-003, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426cf0d3-8364-426b-86fb-d0d4104625b3
 //!
 //! Transparent interception rules (design 15.2, 13.2, 15.5) in the neutral
 //! `vop_contracts::pfrules` model. Per protected network N:

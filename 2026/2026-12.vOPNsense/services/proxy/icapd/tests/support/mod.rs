@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, AV-003, AV-005, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4283a3ae-5bac-4a9a-8043-43c94b1379b9
 //!
 //! Test harness for the end-to-end ICAP sessions: starts the whole service
 //! on 127.0.0.1 with tempdir paths and in-memory adapters, a scripted ICAP

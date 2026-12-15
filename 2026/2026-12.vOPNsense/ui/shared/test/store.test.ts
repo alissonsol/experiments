@@ -1,4 +1,6 @@
 // Requirements: GUI-002, APP-006, MON-001, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c0d8ae-845b-4588-af46-c12612f53499
 // Store: stream event application, resync, metric history and resources.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, qs, seg } from '../src/api/client';

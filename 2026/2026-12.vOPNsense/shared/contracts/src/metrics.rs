@@ -1,4 +1,6 @@
 //! Requirements: MON-001, GUI-002, PXY-003, SEC-005, AV-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b6f557-2bfb-4556-aeff-319f379cb5df
 //!
 //! Monitoring metric names (`MetricSample.name`, design 19 "Monitoring
 //! metrics"). Producers (`vop-telemetry`, the controller) and the GUIs use

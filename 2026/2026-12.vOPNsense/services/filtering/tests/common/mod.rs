@@ -1,4 +1,6 @@
 //! Requirements: SEC-002, SEC-003, SEC-004, FLT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ff1d15-5eeb-4e8b-a4e8-a7066d7791b9
 //!
 //! Integration-test helpers: fixture paths, golden-file comparison
 //! (`UPDATE_GOLDEN=1` rewrites), a small indentation-based YAML path

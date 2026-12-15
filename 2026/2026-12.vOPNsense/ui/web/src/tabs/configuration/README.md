@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42d34960-28f7-4604-93cf-d549fc2263ed -->
 # Configuration tab (browser GUI)
 
 The browser GUI has no tab code of its own. It registers the shared module

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DAT-004, CERT-005, UPD-004
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 420d4333-80d0-46d3-a188-7d517f7f7ef2
 # Validate and restore a backup through the controller (design 5.4, 23).
 # Delegates to `vopnsensectl backup restore <file>`, which validates the
 # manifest, asks for approval and shows a CA identity change explicitly.

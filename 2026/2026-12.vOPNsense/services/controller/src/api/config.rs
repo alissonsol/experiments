@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, CFG-002, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c27119-8d66-423f-b6a3-b61b86293c98
 //!
 //! Configuration transaction endpoints (design 20.2 `/config/*`): the
 //! applied configuration, revisions, drafts (create, patch, validate,

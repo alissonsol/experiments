@@ -1,4 +1,6 @@
 //! Requirements: PXY-001, PXY-002, CACHE-007, AV-005, AV-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a04776-cb0a-4ba5-be0f-da87bf06280c
 //!
 //! Reconciliation scenario tests for the inventory engine, including
 //! restart and truncated-dump handling.

@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, AV-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f458ee-63b4-451a-bc44-ea98f8400e3f
 //!
 //! Chunked transfer coding of ICAP encapsulated bodies (RFC 3507 4.4.2):
 //! an incremental, push-based decoder that understands chunk extensions

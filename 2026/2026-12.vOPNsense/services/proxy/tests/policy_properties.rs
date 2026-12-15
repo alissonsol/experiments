@@ -1,4 +1,6 @@
 //! Requirements: PRX-002, PRX-003, PRX-005, PRX-006, CERT-002, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427f5555-9334-43a6-8e51-a2c73704ba86
 //!
 //! Policy properties over generated topologies and table contents:
 //! * non-enrolled clients never match any interception (rdr/route-to) or

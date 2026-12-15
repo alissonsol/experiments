@@ -1,4 +1,6 @@
 // Requirements: APP-003, GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4266a738-6796-4c15-ac23-c9dc93d6189a
 // Browser sign-in and entry: the one-time token is read from the URL
 // fragment, removed from the address bar at once and posted on the
 // operator's click (which also unlocks audio); the CSRF token of the

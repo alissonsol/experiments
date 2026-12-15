@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, PRE-005, UPD-001, UPD-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42537e15-a279-49f7-a1a8-78bb5f77b260
 //! Security advisory assessment (design 11.3): source parsers/clients,
 //! severity classification and the qualification gate.
 //!

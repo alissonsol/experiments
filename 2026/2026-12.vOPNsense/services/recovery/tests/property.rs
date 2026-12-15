@@ -1,4 +1,6 @@
 //! Requirements: FAIL-003, FAIL-001, FAIL-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a802eb-238f-4ac7-b23b-e233d70493a5
 //!
 //! Property test: under the fail-closed policy the engine never emits an
 //! action that enables forwarding without enforcement, whatever the probe

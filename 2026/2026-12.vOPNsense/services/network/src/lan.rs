@@ -1,4 +1,6 @@
 //! Requirements: NET-004, NET-005, NET-008, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42814808-38aa-49c9-a717-7d7063a05126
 //!
 //! Fallback LAN/VLAN gateway addressing (design 13.3, "gateway
 //! identity"): `br-lan` takes the guest's vtnet1 MAC; the untagged LAN's

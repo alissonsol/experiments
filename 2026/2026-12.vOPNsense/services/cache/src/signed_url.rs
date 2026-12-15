@@ -1,4 +1,6 @@
 //! Requirements: CACHE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428bedb3-3bb1-4651-a4c6-c0322a9ee000
 //!
 //! Recognized signed-URL schemes (design 18.2). The pattern list is the
 //! content of `/usr/local/etc/squid/vop_signed_url.txt`, referenced by

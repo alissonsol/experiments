@@ -1,4 +1,6 @@
 //! Requirements: NET-002, NET-003, NET-007, NET-010, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4231a2b9-4844-4cce-9b3f-80a6e3256261
 //!
 //! Error type of the network renderers and planners.
 

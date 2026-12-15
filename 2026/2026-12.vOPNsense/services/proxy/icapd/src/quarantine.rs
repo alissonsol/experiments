@@ -1,4 +1,6 @@
 //! Requirements: AV-005, AV-004, AV-006, CACHE-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424bdf51-e063-4cab-9763-74c14e686588
 //!
 //! Restricted quarantine (design 17.3): oversize objects are stored as
 //! `<dir>/<id>.body` plus `<dir>/<id>.meta.json` (headers, URL key,

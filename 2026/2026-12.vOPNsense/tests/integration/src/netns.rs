@@ -1,4 +1,6 @@
 //! Requirements: NET-004, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425d7a90-0ced-486b-b0f5-4a8a11639f57
 //!
 //! Real kernel interfaces for tests that run without root: the test binary
 //! re-executes one of its own tests inside a fresh unprivileged user,

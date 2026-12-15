@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 420fae74-2fbc-4fc6-92fd-8f0f2f362006
 # Reusable build/test/package definitions for vOPNsense.
 
 package(default_visibility = ["//visibility:public"])

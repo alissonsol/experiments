@@ -1,4 +1,6 @@
 // Requirements: GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d1c2a1-c0cb-408c-913c-90a0f4eea836
 // A per-view query: loads through the API without blocking navigation,
 // keeps the last successful value with its collection time, refreshes
 // periodically and when one of its topics is invalidated.

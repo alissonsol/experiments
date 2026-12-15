@@ -1,4 +1,6 @@
 //! Requirements: VM-004, CACHE-005, IMG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cfdfe5-3d41-4b90-a961-b1fbe092323a
 //! Disk preparation plans (design 10.1, 18.1): the system disk is converted
 //! from the verified OPNsense image to qcow2 and grown to the approved size;
 //! the cache disk is a raw file preallocated with `fallocate`; cache growth

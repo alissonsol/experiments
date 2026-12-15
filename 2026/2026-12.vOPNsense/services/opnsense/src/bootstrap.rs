@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, APP-003, IMG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42de3570-f0b8-4df8-9cc6-e1db1cb2ca34
 //!
 //! Console automaton (design 11.2 step 3): drives the guest's serial
 //! console (any `AsyncRead + AsyncWrite`, normally the UNIX socket behind

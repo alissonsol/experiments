@@ -1,4 +1,6 @@
 /* Requirements: GUI-001, GUI-002, APP-006 */
+/* COPYRIGHT (c) 2026 by Alisson Sol et al. */
+/* GUID 4297903e-4a6d-45d1-b36b-0f3745978df5 */
 /* Shared stylesheet of both GUIs. Fail-closed (red) and fail-open (amber)
    badges are visually distinct from each other and from normal states. */
 :root {

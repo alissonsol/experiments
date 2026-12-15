@@ -1,4 +1,6 @@
 //! Requirements: NET-010
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429cc777-a106-4a6a-bb95-9d4663317b73
 //!
 //! Capture before change and deactivate-and-restore (design 12.1, NET-010).
 //!

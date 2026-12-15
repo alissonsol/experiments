@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42d2b95e-494c-4a32-b0e2-d2002d532d47 -->
 # opnsense
 
 Official guest provisioning and plugin configuration templates, with no real secrets and no unapproved upstream patches.

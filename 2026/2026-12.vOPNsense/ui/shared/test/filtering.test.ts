@@ -1,4 +1,6 @@
 // Requirements: FLT-001, FLT-002, SEC-002, SEC-005, LOG-002, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4248960f-49fd-42f3-a3c6-9484aa73a994
 // Filtering tab: events with every FLT-001 field and distinct labels
 // (terminated with delivered bytes, never "blocked" for an alert), server
 // side filters, live events, export through the API; statistics per

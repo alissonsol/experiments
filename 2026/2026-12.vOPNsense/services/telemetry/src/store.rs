@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-003, FLT-001, PXY-003, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42eda3a2-5f33-4e2f-9e6b-87b651b5d811
 //!
 //! Daily-partitioned SQLite telemetry store (design 19).
 //!

@@ -1,4 +1,6 @@
 //! Requirements: APP-003, CERT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421236d1-6c5a-4db7-b69c-b929e95ea406
 //!
 //! Integration test through the public API: guestd-style mTLS server and
 //! controller-style client over a real 127.0.0.1 TCP socket (accept and

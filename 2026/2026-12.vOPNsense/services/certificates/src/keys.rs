@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fefcc1-966e-4738-89bf-ffe2a13feb80
 //!
 //! Key generation and PEM/DER encoding helpers.
 //!

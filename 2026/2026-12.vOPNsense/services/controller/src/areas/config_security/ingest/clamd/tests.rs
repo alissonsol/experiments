@@ -1,4 +1,6 @@
 //! Requirements: AV-001, AV-003, AV-004, LOG-003, FLT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422b0635-9d25-4d3d-ba4b-fba2d8b42c69
 //!
 //! Unit tests of the clamd log parser with realistic clamd 1.5 lines
 //! (`LogTime yes`): verdict targets, limit signatures,

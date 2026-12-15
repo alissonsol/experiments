@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422d5370-08fe-4d4f-ab69-b4cb778165a3
 // Audible attention alerts (design 21.3): with a fake AudioContext and fake
 // timers, the sound repeats every interval until acknowledged; an
 // acknowledgement in one session stops the other through the shared event

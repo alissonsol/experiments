@@ -1,4 +1,6 @@
 // Requirements: MON-001, APP-006, GUI-002, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42be3467-4d74-4bc1-a500-9b2122c51245
 // Monitoring tab (design 21.2): Overview, Host, VM, OPNsense, Interfaces,
 // Security health, Proxy & cache health, and the operations and events
 // timeline. Units and measurement intervals are explicit; unavailable

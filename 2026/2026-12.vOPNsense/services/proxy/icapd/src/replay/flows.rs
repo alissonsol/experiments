@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421fcf77-70a7-4f0e-9892-0e50749341f3
 //!
 //! Flow table of the synthetic replay (design 14.3 step 3):
 //!

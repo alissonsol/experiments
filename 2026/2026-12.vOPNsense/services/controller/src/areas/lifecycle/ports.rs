@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, PRE-002, PRE-003, IMG-001, IMG-002, VM-002, NET-009, DEV-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424287fa-c2c7-4b10-837a-24edefabd96c
 //!
 //! Side-effect ports of the lifecycle area. The controller-wide ports
 //! (`ctx.ports`: hypervisor, privileged helper, guest links) are used

@@ -1,4 +1,6 @@
 //! Requirements: DAT-004, CFG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a1dc15-5f14-4f52-8fbc-dd97c17d5511
 //!
 //! `PUT /backups/{id}`: imports an external `.vopbak` (a copy kept off the
 //! host, design 5.4) into `<root>/backups/` under its original file name,

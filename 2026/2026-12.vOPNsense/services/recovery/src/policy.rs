@@ -1,4 +1,6 @@
 //! Requirements: FAIL-001, FAIL-002, FAIL-003, FAIL-004, FAIL-005, FAIL-006, VM-005, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42389458-74c5-4e6a-a179-395cdf7c1f7f
 //!
 //! The recovery engine: a pure, deterministic state machine. It consumes
 //! [`Event`]s stamped by the caller and returns [`Action`]s for the runtime

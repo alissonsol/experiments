@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-002, NET-010
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4237d3cb-7805-4e87-a8aa-af13a1583df5
 //!
 //! NetworkManager drop-in (`/etc/NetworkManager/conf.d/90-vopnsense-unmanaged.conf`)
 //! that makes NetworkManager leave the selected physical NICs, the

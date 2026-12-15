@@ -1,4 +1,6 @@
 //! Requirements: DAT-004, UPD-004, CERT-005, CFG-002, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4206cc09-da0f-45ec-9d1e-72bcc110ae45
 //!
 //! Backups (design 5.4): `.vopbak` creation (configuration revision TOML,
 //! guest `config.xml`, online database snapshot, inspection CA certificate,

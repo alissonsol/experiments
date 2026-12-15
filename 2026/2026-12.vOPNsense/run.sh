@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-006, APP-004, APP-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42d63f56-d43a-4c02-a3d6-fe8c450d7bad
 # Launch the most recent successful vOPNsense build (design 3.4).
 #
 # Never builds, never elevates, never changes network settings. Delegates to

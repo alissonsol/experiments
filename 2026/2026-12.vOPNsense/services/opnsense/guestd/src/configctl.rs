@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, REQ-005, UPD-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4210c0e0-5362-40ec-8e34-0947f2f9d930
 //!
 //! `configctl` allowlist and execution (design 11.4, FG-08). The allowed
 //! actions are read at runtime from configd's

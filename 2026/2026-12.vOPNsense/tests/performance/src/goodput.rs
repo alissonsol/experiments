@@ -1,4 +1,6 @@
 //! Requirements: TEST-P05, PERF-001, PERF-003, QUAL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c574eb-da16-43a5-b604-6caaf88879d1
 //!
 //! Exact TEST-P05 goodput arithmetic as pure functions.
 //!

@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, FAIL-001, LOG-003, CERT-004, CERT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4211de09-8b66-42de-87ff-53a6be3c1eeb
 //!
 //! Composition root of the guest agent: [`Guestd`] owns every service,
 //! built from a [`GuestdConfig`] and the side-effect adapters in [`Deps`]

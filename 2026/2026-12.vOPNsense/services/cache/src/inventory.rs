@@ -1,4 +1,6 @@
 //! Requirements: PXY-001, PXY-002, PXY-003, CACHE-006, CACHE-007, AV-005, AV-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420de82a-e382-461c-969c-153dc3468875
 //!
 //! Verified cache inventory (design 18.4). A pure reconciliation engine:
 //!

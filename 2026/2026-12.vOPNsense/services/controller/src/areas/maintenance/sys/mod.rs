@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-004, PRE-004, DAT-003, DAT-004, CFG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42876173-cabf-4124-9976-1e0f9eb82690
 //!
 //! Production [`MaintenanceBackend`] (OS and network adapters, excluded
 //! from unit coverage): `vop_maintenance`'s `TokioCommandRunner` (fixed

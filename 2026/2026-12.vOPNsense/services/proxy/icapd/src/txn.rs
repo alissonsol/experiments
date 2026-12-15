@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, PRX-008, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426ac0b1-0919-413e-8556-a300661eb4d8
 //!
 //! Transaction correlation (design 14.3 step 2, 15.1): REQMOD and RESPMOD
 //! of one HTTP exchange share `X-Vop-Txid` (Squid `adaptation_meta`).

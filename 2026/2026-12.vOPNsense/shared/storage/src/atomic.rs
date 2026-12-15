@@ -1,4 +1,6 @@
 //! Requirements: DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ef3ee2-922b-42f3-9c26-73ee91e571fc
 //! Crash-safe file replacement: write a temporary file in the destination
 //! directory, `fsync` it, `rename` it over the target and `fsync` the
 //! directory. A crash at any point leaves either the old or the new content,

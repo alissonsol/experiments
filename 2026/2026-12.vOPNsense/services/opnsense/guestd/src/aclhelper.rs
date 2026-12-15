@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-006, CACHE-002, CACHE-005, FAIL-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420956ad-a5d3-4d8d-9857-22d835e4169d
 //!
 //! Squid external ACL helper (`vop-guestd aclhelper <name>`), design 18.1
 //! and 18.2. Squid runs it as

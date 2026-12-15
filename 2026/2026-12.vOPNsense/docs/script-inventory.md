@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42d8cd74-9456-43db-a388-bc5715bb42b8 -->
 # Script inventory
 
 Every shell script uses `set -euo pipefail`, resolves the project root from

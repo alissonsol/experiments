@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fa6cef-7127-4876-a961-11a5076591be
 //!
 //! `vop-qual` entry point; all logic lives in `vop_qual::cli`.
 

@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42ed54a6-d0dd-4a2a-9fda-2b633500a359
 [package]
 name = "vop-guestd"
 version.workspace = true

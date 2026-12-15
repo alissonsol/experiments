@@ -1,4 +1,6 @@
 //! Requirements: IMG-001, IMG-002, PRE-003, PRE-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c77d1e-7181-4033-b223-5f909ec180b3
 //!
 //! Official image discovery and retention (design 11.1).
 //!

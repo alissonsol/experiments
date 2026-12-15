@@ -1,4 +1,6 @@
 //! Requirements: IMG-001, IMG-002, PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f2c573-c390-4708-9948-e00064d6ed63
 //!
 //! Side-effecting adapters behind traits. Only real network downloads live
 //! here ([`http::ReqwestFetcher`]); tests use in-memory fakes or `wiremock`

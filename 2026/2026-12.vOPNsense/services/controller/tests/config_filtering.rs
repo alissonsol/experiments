@@ -1,4 +1,6 @@
 //! Requirements: FLT-001, FLT-002, FLT-003, SEC-004, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4219dcc1-79e7-4e34-9260-3c66443c301e
 //!
 //! Filtering endpoints of the configuration & security area with fixture
 //! data: the IDS inventory and review (new rules never drop by

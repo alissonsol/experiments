@@ -1,4 +1,6 @@
 //! Requirements: DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bf4eba-6e31-44ea-95f5-bd34882cfa48
 //! Linux [`FsProbe`](crate::fsprobe::FsProbe) backed by `statfs(2)` and
 //! `statvfs(3)`.
 

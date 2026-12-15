@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: APP-002, APP-005, DAT-001, DAT-003
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42b681cc-3efc-46de-8bfe-7b5d0a541771
 # packaging/libexec/vopnsense-install: argument handling, refusal without
 # pkexec/root, manifest verification and a complete --dry-run --root install
 # and uninstall into a temporary directory.

@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-002, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4268bbe2-7ac2-47b6-b97d-bdbb52be0740
 //!
 //! The telemetry writer task (design 19 "Ingest").
 //!

@@ -1,4 +1,6 @@
 //! Requirements: VM-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420f7f51-bd5e-4991-a952-b12c7b14ca70
 //! VM resource recommendation and validation (design 10.2).
 //!
 //! * vCPU = `max(4, min(cores − 2, 12))`, keeping at least 2 host cores;

@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42962966-34b6-4536-89e0-f1d78705d763 -->
 # services/recovery (`vop-recovery`)
 
 Failure detection, FAIL-002 classification and the operator-selected failure

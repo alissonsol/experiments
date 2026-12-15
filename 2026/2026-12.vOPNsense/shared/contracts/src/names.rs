@@ -1,4 +1,6 @@
 //! Requirements: PRX-002, PRX-003, PRX-005, FAIL-002, FAIL-003, NET-001, NET-009, LOG-003, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e01a2a-f469-43b5-ba7d-e86882c00dcb
 //!
 //! Shared names: pf table / alias names, host interface names and guest
 //! file and socket paths that more than one crate must agree on (design

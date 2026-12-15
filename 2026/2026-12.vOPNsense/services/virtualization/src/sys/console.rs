@@ -1,4 +1,6 @@
 //! Requirements: VM-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42149742-3d19-4e5e-b6fb-5e8b7f54e661
 //! Reads the guest serial console from its Unix socket
 //! (`/run/vopnsense/console.sock`, design 10.1) into a [`ConsoleTail`].
 

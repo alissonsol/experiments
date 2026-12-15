@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, SEC-004, FLT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422046ac-60b1-4292-966e-6e32241ae619
 //!
 //! Unit tests of the revision renderer: producer gating and notes, IDS
 //! files with the payload drop policy, exception outcomes, digests and

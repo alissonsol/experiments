@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42ee7b2d-1101-426d-b073-12384abe7262 -->
 # packaging/host
 
 Host-side (Ubuntu) network files that vOPNsense owns. They are **rendered at

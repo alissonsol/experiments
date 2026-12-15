@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 422eaf0c-b3f0-42cc-9696-15b3c2586887 -->
 # scripts
 
 Thin entry-point wrappers. They locate `vopnsensectl` (or `vop-qual`,

@@ -1,4 +1,6 @@
 //! Requirements: NET-010, NET-001, NET-002, FAIL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ad40eb-64be-410f-b243-467ae72a6892
 //!
 //! Host network capture, topology and restoration (design 12.1, NET-010):
 //!

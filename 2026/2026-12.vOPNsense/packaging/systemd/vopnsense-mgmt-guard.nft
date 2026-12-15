@@ -1,4 +1,6 @@
 # Requirements: NET-002, PRE-003
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42aa531e-658f-423f-85c7-1579bc129790
 # vOPNsense management-link guard (loaded by vopnsense-mgmt-guard.service;
 # installed as /etc/vopnsense/mgmt-guard.nft). The guest package repository
 # (TCP 47480, design 11.2) is reachable only through the host-only libvirt

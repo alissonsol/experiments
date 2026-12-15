@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, APP-004, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429d3ed1-8f11-4507-8d62-24bfa7f7d3b3
 //!
 //! Transports (design 7.1, 7.2, 20.1): the Unix socket
 //! (`/run/vopnsense/api.sock`, or the abstract `@vopnsense-controller` in

@@ -1,4 +1,6 @@
 //! Requirements: APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42664111-30b7-4ece-af79-38e2a5307d2b
 //!
 //! Client side of the privileged helper socket: a blocking
 //! `SOCK_SEQPACKET` connection per request, run on the blocking pool with

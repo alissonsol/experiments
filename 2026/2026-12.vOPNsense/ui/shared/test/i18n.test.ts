@@ -1,4 +1,6 @@
 // Requirements: APP-006, FLT-001, PRX-008, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427ed418-38f2-41e2-9e92-b0100b73bf9f
 // Labels keep apart what the specification requires to be distinct: an
 // alert is never "blocked", terminated transfers show delivered bytes,
 // direct-routing reasons and treatments are named, and every application

@@ -1,4 +1,6 @@
 //! Requirements: PXY-003, CACHE-004, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bcae66-ebc7-43c0-b260-28362363abd2
 //!
 //! Parser for the Squid access log written with `logformat vop`
 //! (design 18.5), field order exactly:

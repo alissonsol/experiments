@@ -1,4 +1,6 @@
 //! Requirements: VM-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4256f75e-6433-4c7b-ae0c-db5af10b26da
 //!
 //! Account lookup through the system user database (NSS).
 

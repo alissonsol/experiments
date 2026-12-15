@@ -1,4 +1,6 @@
 //! Requirements: UPD-002, APP-005, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42583817-6f10-4cfa-9d03-a342f1fbafd2
 //!
 //! `InstallRelease` and `UninstallService` (design 8, 22).
 //!

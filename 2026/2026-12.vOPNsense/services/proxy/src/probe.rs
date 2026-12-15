@@ -1,4 +1,6 @@
 //! Requirements: CERT-004, PRX-003, PRX-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c6c8d8-082a-45a6-9cf0-d7868d8ba020
 //!
 //! Controlled trust probe, controller side (design 15.5, D14):
 //!

@@ -1,4 +1,6 @@
 //! Requirements: CACHE-002, CACHE-005, CACHE-006, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4293c1ef-c77a-4943-aeee-dd8ff1bc8c07
 //!
 //! Capacity planning on top of [`vop_domain::cache::compute_capacity`]
 //! (design 18.1):

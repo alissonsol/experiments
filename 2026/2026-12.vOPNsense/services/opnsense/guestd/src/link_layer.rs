@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-006, PRX-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d7a62a-c2ca-4b36-b838-515459127db6
 //!
 //! Link-layer classification of enrolled clients on the guest (design
 //! 15.3, model `vop_contracts::pfrules::ether`): `PUT`/`GET`

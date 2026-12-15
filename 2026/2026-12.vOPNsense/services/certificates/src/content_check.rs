@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-002, PRX-004, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424540cf-36e2-41ec-8aa6-4f63ea641c02
 //!
 //! Private key material detection for everything that leaves the appliance
 //! as public material: the enrollment package (design 16.2) and the LAN

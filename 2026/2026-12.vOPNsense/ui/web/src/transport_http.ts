@@ -1,4 +1,6 @@
 // Requirements: GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4200cec0-6f2a-44f0-b794-78e85aafb3b4
 // Browser transport (design 20.1/21.1): `fetch` and `EventSource` against
 // the loopback HTTPS listener with same-origin credentials (the HttpOnly
 // session cookie), and the double-submit CSRF header `X-Vop-CSRF` on every

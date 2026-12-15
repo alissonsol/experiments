@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, PRE-002, DEV-001, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fda7f7-3fae-4b0d-9d78-3fc639d337d0
 //!
 //! Ubuntu package inventory: `dpkg-query -W` output parsing,
 //! `apt-cache policy` candidate parsing (local apt lists only, no network),

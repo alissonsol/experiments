@@ -1,5 +1,7 @@
 # shellcheck shell=bash
 # Requirements: DEV-005, FG-08
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42a42154-6e6f-4fbb-943c-986809bf644f
 # Shell helpers for Cargo builds of the FreeBSD guest binaries (vop-guestd,
 # vop-icapd), sourced by build.sh and scripts/dev/live-vm/run.sh.
 #

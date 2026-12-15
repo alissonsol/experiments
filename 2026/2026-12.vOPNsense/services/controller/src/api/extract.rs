@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d2f043-60e8-4a2f-b849-a05248af781f
 //!
 //! Request extractors that answer malformed input with the contract
 //! error body instead of axum's plain-text rejections, plus the

@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-002, CERT-004, CERT-005, PRX-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f1de79-7222-4bd7-8a94-9611ca0cc7db
 //!
 //! The inspection CA (design 16): start-up validation and first
 //! provisioning (never an implicit regeneration), the client enrollment

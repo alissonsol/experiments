@@ -1,4 +1,6 @@
 // Requirements: CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42aa397c-172f-480f-b1b0-1145d7d5ed44
 // Configuration form fields bound to paths of `DesiredConfig`, RFC 7396
 // merge patches built from those paths, and mapping of
 // `ValidationIssue.path` (e.g. `vlans[1].net.dhcp4.pool_start`) to the field

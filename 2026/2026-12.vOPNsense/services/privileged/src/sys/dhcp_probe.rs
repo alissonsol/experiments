@@ -1,4 +1,6 @@
 //! Requirements: NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d0e664-a145-4e17-8d8c-fcd55da285d1
 //!
 //! Raw `AF_PACKET` rogue DHCP prober (needs `CAP_NET_RAW`): one packet
 //! socket bound to the LAN NIC in promiscuous mode for the probe (so the

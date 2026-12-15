@@ -1,4 +1,6 @@
 //! Requirements: CACHE-001, CACHE-002, CACHE-003, CACHE-004, CACHE-005, AV-006, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423c60ca-745f-4081-a260-83b4773718af
 //!
 //! Pure cache-eligibility predicate mirroring the `vop_cache.conf` ACLs and
 //! Squid's RFC 9111 behaviour, used to classify transactions for telemetry

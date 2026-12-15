@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425a68e6-112e-46b0-9ad1-c161ae803fe3
 //!
 //! Update sources that are derived rather than queried (design 22), kept
 //! free of side effects other than reading the release directory so they

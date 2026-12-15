@@ -1,4 +1,6 @@
 //! Requirements: APP-006, MON-001, NET-002, FAIL-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b8cc38-b028-4580-b9a5-e46a3213037e
 //!
 //! Capability verification owned by the lifecycle area (design 4.4 "verify
 //! capabilities", 7.1): the capability set follows the applied

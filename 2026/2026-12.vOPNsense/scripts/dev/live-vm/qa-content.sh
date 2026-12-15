@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: QUAL-001, FG-03, FG-04, AV-001, AV-002, SEC-001, SEC-002
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42a0d28e-6644-4d46-b30c-50b5fed69cc0
 # Optional real inspection content for the live QA guest (QA harness only,
 # never product code): the ClamAV signature databases (main, daily and
 # bytecode .cvd from the official ClamAV CDN) and the Emerging Threats Open

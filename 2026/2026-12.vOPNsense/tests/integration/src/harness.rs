@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, APP-001, APP-002, APP-003, APP-005, GUI-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bca34d-d07b-4efe-9971-5f1bc7f15b4a
 //!
 //! The integration harness: one in-process controller (`vopnsensed`
 //! library, wired with `AppContext::build`) whose side-effect ports are

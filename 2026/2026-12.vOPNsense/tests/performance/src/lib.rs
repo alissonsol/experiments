@@ -1,5 +1,7 @@
 //! Requirements: TEST-P01, TEST-P02, TEST-P03, TEST-P04, TEST-P05, PERF-001, PERF-002, PERF-003,
 //! QUAL-003, QUAL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4232a6d6-d21a-456e-a5c3-c96c0409a4a8
 //!
 //! `vop-loadgen`: performance tooling for spec Section 18. It implements the
 //! TEST-P05 goodput arithmetic, the TEST-P01 iperf3 result evaluation, the

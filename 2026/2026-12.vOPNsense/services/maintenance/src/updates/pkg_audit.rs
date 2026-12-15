@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, UPD-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421a8358-5c3e-4d67-992e-8b1b591a6253
 //! Parser for `pkg audit -F --raw=json` (VuXML matches of the installed
 //! guest packages), returned by `vop-guestd` as JSON.
 

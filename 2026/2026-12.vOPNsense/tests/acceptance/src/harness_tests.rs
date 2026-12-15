@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004, REL-001, REL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d2fccf-e046-4287-9a31-3e5fe0c90ba9
 //!
 //! Hermetic tests of the API checks, the runner, the soak driver and the
 //! CLI against a fake controller on a Unix socket in a temporary directory,

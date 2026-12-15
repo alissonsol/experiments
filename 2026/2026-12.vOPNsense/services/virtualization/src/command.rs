@@ -1,4 +1,6 @@
 //! Requirements: VM-001, VM-005, APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422227b1-6621-4291-ae02-af510451f5ef
 //! Fixed-argv external command abstraction.
 //!
 //! Every external program (`virsh`, `qemu-img`, `fallocate`) is described by

@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-002, CERT-005, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42de02e7-9596-4c2b-84e1-724f012da4a7
 //!
 //! The inspection CA (design 16.1): generation with the mandated profile,
 //! `validate_pair()` (key matches certificate, constraints, validity window,

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005, DEV-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4207cc4a-3b2b-46de-a4d9-c99fe5b49720
 # build.sh: argument parsing and exit codes, step bookkeeping and summary,
 # final_status precedence, prerequisite/tree steps, lock-error detection,
 # the vitest coverage gate, write_manifest/finalize_stage/copy_packaging (the

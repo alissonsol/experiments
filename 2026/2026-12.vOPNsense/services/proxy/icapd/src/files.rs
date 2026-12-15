@@ -1,4 +1,6 @@
 //! Requirements: SEC-002, AV-006, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42448f78-c241-42aa-be13-da2d23b76e29
 //!
 //! State files written by `vop-guestd` and read by icapd on demand: the
 //! approved drop policy, the current verdict versions and the probe arm

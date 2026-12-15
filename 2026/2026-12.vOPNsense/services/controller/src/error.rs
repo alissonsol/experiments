@@ -1,4 +1,6 @@
 //! Requirements: APP-002, APP-003, CFG-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42efd90e-9a09-49fe-8bb0-a83fd38540cf
 //!
 //! HTTP error mapping of the controller: every non-2xx API answer carries
 //! the contract [`ErrorBody`](vop_contracts::errors::ErrorBody) with the

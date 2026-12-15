@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, NET-010, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d906de-e859-409e-8067-b856f93dc0d3
 //! Tests of configuration transactions: drafts, conflicts, plans,
 //! approvals and apply outcomes.
 

@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 428cdacb-aa77-4f42-b7d3-1984a2c1858f
 [package]
 name = "vop-network"
 version.workspace = true

@@ -1,4 +1,6 @@
 // Requirements: LOG-002, FLT-001, PXY-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420fdbce-bc72-41be-9fe3-f8257203ffc0
 // Export through the API: `POST /telemetry/export` starts an operation; the
 // result file is downloaded through the authenticated transport once ready.
 import type { ApiClient } from '../api/client';

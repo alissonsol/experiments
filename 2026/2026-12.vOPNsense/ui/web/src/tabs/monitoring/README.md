@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42a8b86c-c486-4e74-af31-f805631b853b -->
 # Monitoring tab (browser GUI)
 
 The browser GUI has no tab code of its own. It registers the shared module

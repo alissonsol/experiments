@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42bacd68-63ae-4343-b942-1c14aaedd456
 * text=auto
 *.sh text eol=lf
 *.ps1 text eol=lf

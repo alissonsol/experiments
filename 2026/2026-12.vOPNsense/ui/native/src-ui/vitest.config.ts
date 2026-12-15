@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, DEV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423d4b90-ebb3-4d3a-b038-b979953e59a4
 // Vitest configuration of the native frontend entry (`pnpm -C
 // ui/native/src-ui test` / `coverage`). The root workspace run
 // (ui/web/vitest.config.ts) also picks up test/**/*.test.ts. Coverage gate:

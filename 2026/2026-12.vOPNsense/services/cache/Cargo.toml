@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42e25c55-0d63-4949-b2b9-35105bcda93a
 [package]
 name = "vop-cache"
 version.workspace = true

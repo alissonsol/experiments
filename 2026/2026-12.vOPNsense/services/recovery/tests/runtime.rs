@@ -1,4 +1,6 @@
 //! Requirements: FAIL-003, FAIL-004, FAIL-005, FAIL-006, VM-005, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fb8e8d-e75c-4843-906f-905f29a19185
 //!
 //! Runtime tests: actions executed through the ports in order, results fed
 //! back, timeouts, limiter failures, unpersisted records (runtime storage

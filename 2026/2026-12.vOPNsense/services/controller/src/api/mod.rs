@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, APP-003, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427f637e-a2b6-423e-9729-10db5a10d649
 //!
 //! The administrative HTTP API under `/api/v1` (design 20) and the web UI
 //! (design 7.2). One router serves both transports; [`crate::server`]

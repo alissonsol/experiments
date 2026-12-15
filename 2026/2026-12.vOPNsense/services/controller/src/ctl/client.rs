@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, APP-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c39989-2326-4f31-8f63-78e58443f66c
 //!
 //! HTTP/1.1 client of the controller API over its Unix socket (path or
 //! abstract name). Authentication is the socket peer credential, so no

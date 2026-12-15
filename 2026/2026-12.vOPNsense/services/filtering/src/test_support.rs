@@ -1,4 +1,6 @@
 //! Requirements: SEC-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420885e1-5e2f-4980-9576-21c884604ac7
 //!
 //! Shared unit-test helpers.
 

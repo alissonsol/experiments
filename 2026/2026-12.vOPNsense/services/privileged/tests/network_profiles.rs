@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, FAIL-005, NET-003, NET-010
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424390ec-5672-4b60-939a-8c31735f70b1
 //!
 //! End-to-end contract test between `vop-network` and this helper: the
 //! profile directories `vop-network`'s `FsProfileStore` writes for its

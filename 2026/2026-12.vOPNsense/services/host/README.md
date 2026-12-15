@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42c1e64b-dc55-49ef-94bb-1dee6826a289 -->
 # services/host (`vop-host`)
 
 Host discovery and prerequisites for the Ubuntu 26.04 appliance (design section 9).

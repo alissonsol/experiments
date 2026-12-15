@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 425a533e-4961-436d-99bd-cdb36286cab0
 # C compiler and linker driver for the FreeBSD guest target (vop-guestd, vop-icapd).
 #
 # Used by Cargo (.cargo/config.toml: linker and CC_x86_64_unknown_freebsd) so that

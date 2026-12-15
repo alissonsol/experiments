@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42540194-a2bf-4d09-b92b-0efbedc5901e
 //!
 //! Desktop notification decisions of the native shell (design 21.3, 21.4,
 //! D11). The shell watches the relayed event stream: every unacknowledged

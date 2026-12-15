@@ -1,4 +1,6 @@
 // Requirements: CFG-002, DAT-003, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421ef959-6a9f-4438-a199-200794ddb9f9
 // Drift guards between the GUI and the Rust producers it depends on: the
 // generated constants (typed-confirmation phrases, metric names,
 // MIN_PASSPHRASE_LEN) must equal vop_contracts (confirm.rs, metrics.rs,

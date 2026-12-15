@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-005, PRX-004, SEC-001, SEC-002, CFG-004, D09
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4234bf9f-9f65-4cd2-aaba-8cc090f71106
 //!
 //! Cross-area runtime wiring end to end (controller API, real privileged
 //! helper, fake guest over mTLS):

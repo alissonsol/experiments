@@ -1,4 +1,6 @@
 //! Requirements: NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4217ee4d-fcd2-4937-bada-3075483d0752
 //!
 //! Rogue DHCP gate (design 12.3, "Rogue DHCP check"): the system must not
 //! automatically enable a DHCP server on a network that already has an

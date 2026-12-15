@@ -1,4 +1,6 @@
 //! Requirements: NET-010, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42df738b-f2a9-4566-8cc0-2bf264af4cc0
 //!
 //! [`RenderedFile`]: one generated configuration file with its install
 //! path, mode and SHA-256. Renderers return these; the privileged helper

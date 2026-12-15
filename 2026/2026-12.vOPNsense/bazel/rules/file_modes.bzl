@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42d3b16f-025f-4659-b071-054609787960
 """executable_files / non_executable_files: split a file set by release file
 mode, so //:release can install shell scripts and rc.d scripts as 0755 and
 documentation/templates as 0644 (pkg_files applies one mode per target).

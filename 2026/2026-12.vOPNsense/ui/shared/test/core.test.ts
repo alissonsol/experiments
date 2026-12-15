@@ -1,4 +1,6 @@
 // Requirements: GUI-002, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427a8d30-264a-4701-9f44-684a39972f63
 // Signals, freshness rules (fresh/stale/unavailable, "—" never 0),
 // formatting, DOM helpers and sparklines.
 import { describe, expect, it, vi } from 'vitest';

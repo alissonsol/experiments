@@ -1,4 +1,6 @@
 //! Requirements: FAIL-002, FAIL-003, FAIL-004, FAIL-005, FAIL-006, VM-005, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4213fb6e-182f-46d3-bb55-68a79174de45
 //!
 //! Async driver: receives probe results and controller notifications over
 //! a channel, ticks the engine every second, executes the engine's actions

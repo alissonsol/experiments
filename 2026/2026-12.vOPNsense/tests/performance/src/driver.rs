@@ -1,4 +1,6 @@
 //! Requirements: TEST-P02, TEST-P03, TEST-P04, TEST-P05, PERF-001, PERF-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425265e6-47f2-43ad-a0aa-3cb53d8a5dc0
 //!
 //! HTTP(S) download driver for TEST-P02..P04: `flows` concurrent workers
 //! download `/obj/<size>/<seed>` objects (unique seeds for misses, a fixed

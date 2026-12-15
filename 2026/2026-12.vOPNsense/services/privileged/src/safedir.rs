@@ -1,4 +1,6 @@
 //! Requirements: APP-002, NET-010, FAIL-004, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f26836-c149-4207-928d-c17db06f5a3d
 //!
 //! Descriptor-relative filesystem access for directories a less privileged
 //! user can modify (the controller-owned runtime root), and ownership

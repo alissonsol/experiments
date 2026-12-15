@@ -1,4 +1,6 @@
 //! Requirements: FAIL-005, FAIL-001, FAIL-004, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f1a6f6-f09b-4604-b2ce-d386272d525c
 //!
 //! Timing instrumentation (design 13.4) and deadline evaluation used by the
 //! qualification harness for AT-25..AT-28.

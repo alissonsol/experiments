@@ -1,4 +1,6 @@
 # Requirements: DEV-001, DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 423c8a5f-a5b8-4357-a2a4-846d834a9b6f
 # Root targets:
 #   //:release     pkg_tar of the release tree (same layout as the Cargo pipeline)
 #   //:all_tests   every unit, integration and contract test (hardware-dependent

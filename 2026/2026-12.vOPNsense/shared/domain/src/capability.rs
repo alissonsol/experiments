@@ -1,4 +1,6 @@
 //! Requirements: APP-006, GUI-002, MON-001, FAIL-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427df719-13bf-404c-be67-beb8d9233905
 //!
 //! Capability registry types. A capability is an individually verified
 //! function of the appliance (routing, firewall, payload IDS, cache, ...).

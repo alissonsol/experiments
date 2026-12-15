@@ -1,4 +1,6 @@
 //! Requirements: CFG-002, DAT-003, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4234cac6-2e32-4218-947b-aa95bcfde0a6
 //!
 //! Diagnostics bundles (design 22): a zip with versions, the inventory, the
 //! state snapshot, guest versions, recent operations, diagnostic logs (the

@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-003, UPD-004, PRE-004, DAT-004, CFG-002, CERT-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cdaf28-c360-478b-8200-30268a083fbd
 //!
 //! The side-effect port of the maintenance area. Everything the area needs
 //! from outside the controller core goes through [`MaintenanceBackend`]:

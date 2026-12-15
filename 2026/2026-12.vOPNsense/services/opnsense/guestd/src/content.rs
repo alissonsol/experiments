@@ -1,4 +1,6 @@
 //! Requirements: SEC-002, SEC-004, AV-001, UPD-001, UPD-002, DAT-004, CERT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428bffc5-1399-4c2f-be8e-1d753db4241e
 //!
 //! Read-only content endpoints:
 //!

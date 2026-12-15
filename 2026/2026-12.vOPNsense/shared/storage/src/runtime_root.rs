@@ -1,4 +1,6 @@
 //! Requirements: DAT-001, DAT-002, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4292c9ed-879e-4e92-86ee-bf0b62a3aef4
 //! The operator-selected runtime root (design 5.1): path validation, local
 //! persistent filesystem check, the `.vopnsense-root` marker, the subdirectory
 //! layout and health classification.

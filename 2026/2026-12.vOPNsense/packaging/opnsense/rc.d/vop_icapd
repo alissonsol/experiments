@@ -4,6 +4,8 @@
 # shellcheck disable=SC1091,SC2034
 #
 # Requirements: SEC-003, AV-003, AV-004, AV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42505afe-0b45-4a7c-a712-0b32d029bfd7
 #
 # vop-icapd: vOPNsense ICAP service (oversize, quarantine, payload IDS/IPS,
 # probe responder). Runs as the dedicated user "vopicap" (primary group

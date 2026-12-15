@@ -1,4 +1,6 @@
 //! Requirements: IMG-001, IMG-002, IMG-003, PRE-003, PRE-004, PRE-005, NET-003, NET-004, NET-005, NET-006, NET-008, UPD-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420f03c0-aa1a-4459-84ec-67bae68b0164
 //!
 //! `vop-opnsense`: the OPNsense guest integration boundary (design 11.1–11.5,
 //! D07).

@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, DAT-004, LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42614d5f-be3f-4707-adc0-6853bb318483
 //!
 //! Area state: persistence, directories, injected RNG and KDF, the shared
 //! telemetry store, routes and background start/stop.

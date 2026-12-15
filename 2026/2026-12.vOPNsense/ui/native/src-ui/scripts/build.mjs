@@ -1,4 +1,6 @@
 // Requirements: DEV-005, GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d0c4a3-18de-4397-890a-c129d4dfe220
 // Builds ui/native/src-ui/dist, the frontendDist that tauri.conf.json embeds
 // into vopnsense-native: index.html, assets/app.js (esbuild bundle of the
 // native entry and the shared core), assets/app.css and assets/sounds/*.wav

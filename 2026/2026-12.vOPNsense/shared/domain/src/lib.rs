@@ -1,4 +1,6 @@
 //! Requirements: REQ-003, APP-006, DAT-003, NET-001, FAIL-002, SEC-001, PRX-003, CACHE-005, LOG-001, GUI-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42755844-9984-4b95-878c-0fe71e1d7768
 //!
 //! `vop-domain`: canonical, I/O-free domain types shared by every vOPNsense
 //! crate and (through generated TypeScript bindings) by both GUIs.

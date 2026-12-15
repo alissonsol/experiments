@@ -1,4 +1,6 @@
 // Requirements: IMG-002, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429f1c8e-68b9-4de4-8827-4af018f6a5a7
 // OPNsense image retention (IMG-002): the verified installer images the
 // controller keeps (the latest verified one and one previous image known to
 // provision successfully, plus images an active operation uses), what the

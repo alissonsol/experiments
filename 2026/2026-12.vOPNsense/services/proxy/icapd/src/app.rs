@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, AV-005, AV-006, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422b587d-830b-4e40-b610-b0185caf1b24
 //!
 //! Process wiring: opens the stores, binds the ICAP listener (loopback),
 //! the payload eve socket and the control socket, and spawns the server,

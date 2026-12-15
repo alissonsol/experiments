@@ -1,4 +1,6 @@
 # Requirements: DEV-005, CERT-003
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42c45bf9-a7fb-401e-a117-26b3ba3426c8
 # Scripts. :skeleton is every script and its documentation (release-tree
 # checks and test data for Rust and shell tests through //:scripts_files);
 # :client_release is share/client/ of //:release (the Windows CA enrollment

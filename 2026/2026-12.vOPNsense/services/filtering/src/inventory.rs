@@ -1,4 +1,6 @@
 //! Requirements: SEC-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42837b30-9ac7-4fc1-89d7-de72f2805350
 //!
 //! Versioned IDS rule inventory and its diff against the stored
 //! `ids_rule_policy` (design 14.2, AT-11).

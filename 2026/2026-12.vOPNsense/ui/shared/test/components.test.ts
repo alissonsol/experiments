@@ -1,4 +1,6 @@
 // Requirements: FLT-001, PXY-002, CFG-001, CFG-002, GUI-002, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420489e3-e8c0-4a26-ae47-f6212ca260d2
 // Components: virtualised sortable/filterable table with API export,
 // typed confirmation dialog, forms with ValidationIssue.path mapping, diff
 // viewers, action buttons with immediate pending state and notifications.

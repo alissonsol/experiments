@@ -1,4 +1,6 @@
 // Requirements: LOG-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428242ec-faa2-478d-861e-9b2d8758f7ae
 // Header control selecting the display time zone (LOG-001): host zone by
 // default, UTC selectable. The control shows the zone in use and is a
 // toggle button (aria-pressed = UTC selected).

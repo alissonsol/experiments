@@ -1,4 +1,6 @@
 //! Requirements: VM-001, NET-010, FAIL-001, FAIL-005, DAT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425e919a-8255-461f-adab-e3a47c99b5dc
 //!
 //! Persistent lifecycle facts:
 //!

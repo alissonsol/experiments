@@ -1,4 +1,6 @@
 //! Requirements: APP-003, CERT-001, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a4f116-0903-494f-95e9-57247d8c949b
 //!
 //! rustls configuration builders (ring provider) shared by the admin TLS
 //! listener and the mgmt mTLS channel: server configs with or without

@@ -1,4 +1,6 @@
 //! Requirements: QUAL-003, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e3e6cc-70ed-4792-bffa-451e36be4911
 //!
 //! Test support: a fake controller serving the API contracts over a Unix
 //! socket in a temporary directory, typed fixtures of a healthy appliance,

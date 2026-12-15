@@ -1,4 +1,6 @@
 //! Requirements: NET-003, NET-005, NET-008, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fd43d9-95ba-43ee-8a5f-6075a14b75a9
 //!
 //! `interfaces/{wan,lan,opt*}` and `vlans` (design 12.2, 12.3), plus the
 //! release sections the interfaces reference: `gateways` (static WAN and

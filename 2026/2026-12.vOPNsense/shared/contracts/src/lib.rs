@@ -1,4 +1,6 @@
 //! Requirements: APP-002, APP-003, APP-006, GUI-001, GUI-002, LOG-003, CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42091bd0-01f1-42b4-aa0e-f2f3f7e0ae69
 //!
 //! `vop-contracts`: versioned wire contracts between vOPNsense processes.
 //!

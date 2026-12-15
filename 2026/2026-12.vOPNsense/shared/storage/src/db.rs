@@ -1,4 +1,6 @@
 //! Requirements: DAT-002, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428647ea-9712-4621-8027-6f088ad24dec
 //! The SQLite state database `state/vopnsense.db` (design 5.2): connection
 //! setup (WAL, busy timeout, foreign keys, full sync), the embedded migration
 //! runner with a pre-migration online backup, and typed record helpers in

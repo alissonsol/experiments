@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, QUAL-001, MON-001, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a69eb6-bbb7-430e-bb7f-b35fe3d669ba
 //!
 //! Storage inventory: `/proc/self/mountinfo` parsing, filesystem capacity
 //! through the [`FsStats`] trait (real `statvfs(3)` in

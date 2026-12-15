@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: UPD-001, UPD-002, UPD-003, PRE-004
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42b5bce0-eed8-4c3c-a687-70a3024cc7a4
 # Check candidate versions, compatibility and advisories (design 22, 23).
 # Delegates to `vopnsensectl updates check --wait`. Nothing is installed.
 set -euo pipefail

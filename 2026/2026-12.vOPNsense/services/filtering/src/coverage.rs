@@ -1,4 +1,6 @@
 //! Requirements: SEC-005, FLT-002, SEC-001, SEC-003, PRX-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421df43b-d927-47f0-adbf-0f56c6d056f4
 //!
 //! Coverage reporting (design 14.4): the per-scope statement shown on the
 //! Filtering tab and the per-treatment counters (FLT-002).

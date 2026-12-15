@@ -1,4 +1,6 @@
 // Requirements: PXY-001, PXY-002, PXY-003, PRX-008, CACHE-008, AV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a2b6f2-1dd3-4f6f-8150-4ce69a0bdab5
 // Proxy tab: clients enrolled vs direct with reasons and actions; the
 // verified cache inventory lists only verified residents and shows the
 // uncertainty banner; quarantine; transactions with eligible-only counts;

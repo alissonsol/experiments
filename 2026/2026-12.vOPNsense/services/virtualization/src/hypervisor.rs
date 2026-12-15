@@ -1,4 +1,6 @@
 //! Requirements: VM-001, VM-003, VM-005, FAIL-006, MON-001, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4285035f-461b-4a42-8162-1404f64fd49a
 //! The `Hypervisor` trait (design D06): every libvirt interaction of the
 //! controller goes through it. The production implementation is
 //! [`crate::sys::virsh::VirshHypervisor`]; [`crate::fake::FakeHypervisor`]

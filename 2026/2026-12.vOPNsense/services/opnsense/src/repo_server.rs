@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4238be28-6cd9-4118-ba7a-b51370a59536
 //!
 //! Package-cache server for provisioning (design 11.2, "Before replacing
 //! the existing router"): serves the offline package repository planned by

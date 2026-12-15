@@ -1,4 +1,6 @@
 //! Requirements: CFG-002, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4262d5ed-a51b-4e51-b958-7b88d885e437
 //!
 //! Diagnostics internals: host log collection (journal through the
 //! runner, bootstrap transcript), log tails, known secrets (binary values,

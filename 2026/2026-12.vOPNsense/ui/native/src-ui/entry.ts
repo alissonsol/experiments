@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-003, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4296bc57-b046-41ce-b9bc-a672af205de5
 // Native entry: registers the shared route table and tab modules (the same
 // ones the browser entry registers, so tab parity is structural), checks the
 // peer-credential session over the Unix socket bridge and mounts the shared

@@ -1,4 +1,6 @@
 //! Requirements: SEC-004, FLT-001, DAT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4210a0ea-e45f-44f4-a7ec-43fe05517357
 //!
 //! Policy exceptions (SEC-004, design 14.2): every exception has an
 //! author, a creation time, an optional expiry and a mandatory reason, and

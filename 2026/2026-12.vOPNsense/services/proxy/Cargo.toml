@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42f1c813-d242-48a5-8b7d-2aa6ded09fce
 [package]
 name = "vop-proxy"
 version.workspace = true

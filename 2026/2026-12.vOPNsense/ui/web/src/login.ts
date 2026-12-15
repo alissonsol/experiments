@@ -1,4 +1,6 @@
 // Requirements: APP-003, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4235908b-00f9-4ec8-aeda-b55ba29de681
 // Browser sign-in (design 20.1): `vopnsensectl login-url` gives
 // `https://127.0.0.1:47443/login#ott=<one-time token>`. The token is taken
 // from the URL fragment (never sent in a URL to the server), removed from

@@ -1,4 +1,6 @@
 //! Requirements: APP-003, CERT-001, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429e1dc6-fe24-4652-87a0-58da01603b72
 //!
 //! Loopback admin HTTPS (design 20.1, D18): a separate local admin CA
 //! (`ca/admin/`, never the inspection key) and a server certificate for

@@ -1,4 +1,6 @@
 //! Requirements: DAT-002, DAT-004, CFG-001, GUI-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e8822a-4099-4c9f-afec-f05abbd31ebd
 //!
 //! Conversions between the storage records of `vop-storage` (which has no
 //! dependency on the domain crate and defines its own small enums) and the

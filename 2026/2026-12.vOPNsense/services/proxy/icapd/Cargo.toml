@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 428c0df1-c13d-4006-a66e-d673139f92ec
 [package]
 name = "vop-icapd"
 version.workspace = true

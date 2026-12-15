@@ -1,4 +1,6 @@
 //! Requirements: FAIL-002, FAIL-003, FAIL-004, FAIL-005, VM-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4220a710-cec1-40b8-a239-91040ba3a6cd
 //!
 //! Deterministic world simulator for engine scenario tests: a fake VM,
 //! guest and host that answer the engine's actions synchronously, the way

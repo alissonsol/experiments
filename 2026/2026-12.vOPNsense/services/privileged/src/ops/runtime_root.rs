@@ -1,4 +1,6 @@
 //! Requirements: DAT-001, APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42399255-1321-44ef-92f2-f3ccf101b363
 //!
 //! `CreateRuntimeRoot` (design 5.1, 8). The path is resolved one component
 //! at a time from the sysroot with `openat(O_DIRECTORY | O_NOFOLLOW)`

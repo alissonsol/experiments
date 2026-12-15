@@ -1,4 +1,6 @@
 //! Requirements: APP-006, GUI-002, MON-001, FAIL-006, VM-003, PRE-004, CERT-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fc2fb9-71ca-4f19-8f4e-888a1adf4b07
 //!
 //! Alarms: conditions that need operator awareness. An alarm is raised,
 //! optionally acknowledged (acknowledgement never clears it) and cleared

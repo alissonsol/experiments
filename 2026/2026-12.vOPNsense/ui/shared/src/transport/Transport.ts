@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4294815d-9040-4769-abae-ad88c8ccc7bf
 // Transport interface shared by both GUI entries (design 21.1). The browser
 // entry implements it with fetch + EventSource over loopback HTTPS; the
 // native entry implements it with Tauri commands relayed to the controller's

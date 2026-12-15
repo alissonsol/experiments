@@ -1,4 +1,6 @@
 //! Requirements: MON-001, LOG-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423f272c-7f49-4833-8b83-f11341a5e914
 //!
 //! Metric storage and host sampling (design 19 "Monitoring metrics").
 //!

@@ -1,4 +1,6 @@
 // Requirements: CFG-001, NET-010
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421bdd20-6a3a-4e24-a30e-d77217a1467c
 // Configuration transaction state shared by every configuration page and
 // the setup wizard (design 7.3): one draft keyed by its base revision,
 // validation issues, the plan with its impact, approval with typed

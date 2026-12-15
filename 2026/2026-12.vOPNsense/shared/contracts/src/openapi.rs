@@ -1,4 +1,6 @@
 //! Requirements: APP-003, GUI-001, CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42462dd8-ecb3-4e29-a783-00f163cea2d5
 //!
 //! OpenAPI 3.1 document of the administrative API (design 20.2), generated
 //! with `utoipa` from the endpoint table ([`crate::api::ENDPOINTS`]) and the

@@ -1,4 +1,6 @@
 //! Requirements: APP-001, APP-003, APP-005, DAT-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422029f5-a466-4f8f-bd15-b43ca255b75d
 //!
 //! The application context shared by every handler and background task
 //! (design 4.1-4.4): storage, event bus, state, operations, approvals,

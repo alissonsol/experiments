@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: APP-002, APP-003, APP-005, DAT-003, FAIL-003, GUI-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4275410c-7691-409d-ad79-007423102496
 # Contents of the systemd units, sysusers.d, tmpfiles.d, polkit action and
 # rules and the desktop entry (design 4.1-4.3), plus `systemd-analyze verify`,
 # `desktop-file-validate` and `xmllint` when those tools exist (else skipped).

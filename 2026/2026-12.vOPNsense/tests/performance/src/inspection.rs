@@ -1,4 +1,6 @@
 //! Requirements: TEST-P02, TEST-P03, TEST-P04, PERF-002, QUAL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423f4ee1-0e65-400f-be38-07ebdc9f3021
 //!
 //! Appliance inspection evidence for TEST-P02..P04. The appliance-side
 //! exporter writes a JSON document (schema [`SCHEMA`]) naming the run, the

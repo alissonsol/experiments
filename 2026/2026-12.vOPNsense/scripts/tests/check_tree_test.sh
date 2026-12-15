@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-002, DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 420b7fcc-cc9b-4ab0-a25b-d2e04457e4a6
 # scripts/dev/check-tree.sh (design 23.1) against a scratch tree that holds
 # every required file: passes; then fails for a missing file, a changed
 # specification (checksum), a non-executable script and a syntax error.

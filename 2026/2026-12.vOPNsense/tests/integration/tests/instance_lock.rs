@@ -1,4 +1,6 @@
 //! Requirements: APP-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bb48b5-385c-4d60-ba01-8d1bc807c794
 //!
 //! Single-instance lock contention (design 7.5, APP-004) across processes:
 //! a child process (this test binary re-executed in holder mode) takes the

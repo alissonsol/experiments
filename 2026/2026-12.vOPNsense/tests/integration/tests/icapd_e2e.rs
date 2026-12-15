@@ -1,4 +1,6 @@
 //! Requirements: PROXY-003, IDS-004, IDS-005, AV-001, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424d9e92-076b-4cbc-9bb9-892d44decb20
 //!
 //! `vop-icapd` end to end (design 10.2-10.4) with a scripted Squid-like
 //! ICAP client, the replay written to a pcap sink (the `tap0`

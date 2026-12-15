@@ -1,4 +1,6 @@
 //! Requirements: APP-001, APP-005, VM-001, NET-001, NET-010, D09
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cb994f-3a7d-46dc-817e-183c553436f9
 //!
 //! Activation through `POST /setup/activate` with the lifecycle fakes:
 //! the happy path (capture → topology → boot guard → VM with links down →

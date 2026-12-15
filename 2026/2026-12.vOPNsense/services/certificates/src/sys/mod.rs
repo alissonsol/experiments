@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423082f9-564f-4898-b263-db933c1b2fee
 //!
 //! Side-effecting adapters of the certificate library.
 //!

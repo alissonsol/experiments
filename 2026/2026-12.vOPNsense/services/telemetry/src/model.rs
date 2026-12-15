@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-003, MON-001, FLT-001, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42baa15e-3478-46ed-9e4a-8f5986156a94
 //!
 //! Records accepted by the telemetry store. The controller bus already
 //! normalizes guest and host sources into `vop-domain` types; this module

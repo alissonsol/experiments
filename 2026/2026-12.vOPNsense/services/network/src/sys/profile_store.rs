@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4285f1ce-532f-4531-9845-9a31bcae8dbf
 //!
 //! [`ProfileStore`]: persistence of [`FallbackProfile`]s.
 //! [`FsProfileStore`] writes `<root>/fallback/<profile_id>/` (every file

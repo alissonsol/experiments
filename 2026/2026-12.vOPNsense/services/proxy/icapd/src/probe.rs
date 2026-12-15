@@ -1,4 +1,6 @@
 //! Requirements: CERT-004, PRX-007, PRX-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42838b84-c2a8-425e-9f5a-d99e505bae16
 //!
 //! Enrollment trust probe responder (design 15.5, `vop-contracts::probe`):
 //! on REQMOD of `GET https://<probe host>/probe?nonce=<client nonce>` icapd

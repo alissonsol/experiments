@@ -4,6 +4,8 @@
 # shellcheck disable=SC1091,SC2034
 #
 # Requirements: SEC-003
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4206273b-193c-4026-a468-50b542a76b61
 #
 # vop_payload_suricata: the second (payload) Suricata instance in IDS
 # capture mode on tap0 (design 14.3). tap0 has no address, is up and is

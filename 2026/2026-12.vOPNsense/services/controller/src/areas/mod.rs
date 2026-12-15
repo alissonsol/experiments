@@ -1,4 +1,6 @@
 //! Requirements: APP-001, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425b7b43-d81a-4849-a1b1-4513b92da967
 //!
 //! The four functional areas of the controller (design 4.2). Each area is
 //! a module with:

@@ -1,4 +1,6 @@
 //! Requirements: APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c7f52e-a8e7-4ae4-92a9-097647052ae2
 //!
 //! Real `SOCK_SEQPACKET` socket in a tempdir: the current UID as the
 //! controller is served; a helper configured for another UID rejects the

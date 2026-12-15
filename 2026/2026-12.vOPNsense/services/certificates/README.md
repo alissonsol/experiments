@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42ab34ea-ccb7-46e2-870e-ed625bb94e42 -->
 # services/certificates — `vop-certs`
 
 Certificate authorities of the vOPNsense appliance: the persistent

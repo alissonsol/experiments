@@ -1,4 +1,6 @@
 // Requirements: APP-006, GUI-002, FLT-001, PRX-008, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420cd35e-ed89-4a44-8815-70f3101b4c00
 // English labels for contract enums. Labels distinguish what the
 // specification requires to be distinguishable: fail-open vs fail-closed,
 // alert vs blocked vs terminated, treatment kinds and direct reasons.

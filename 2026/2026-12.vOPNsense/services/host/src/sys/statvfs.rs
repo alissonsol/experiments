@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422c9050-f465-4967-9f85-cea66817db7b
 //!
 //! [`FsStats`] backed by `statvfs(3)`.
 

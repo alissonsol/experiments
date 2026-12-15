@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 428acb54-1c8e-4805-b215-a901e974e30c
 # Repository-wide Bazel settings. Bazel version: .bazelversion (Bazelisk).
 
 common --enable_bzlmod

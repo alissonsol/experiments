@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42460672-cb7e-4ec5-8921-fe280f617c59
 # Bazel output links, local build artifacts, and developer caches.
 /bazel-*
 /target/

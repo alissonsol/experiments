@@ -1,4 +1,6 @@
 //! Requirements: FAIL-003, FAIL-004, FAIL-005, FAIL-006, VM-005, APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4279ee3b-e24f-4135-8245-33cf979ef87d
 //!
 //! Ports: the side-effect boundary of the recovery engine. The controller
 //! implements them with its typed privileged client (`FallbackActivate`,

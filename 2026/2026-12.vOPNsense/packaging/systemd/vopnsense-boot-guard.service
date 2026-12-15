@@ -1,4 +1,6 @@
 # Requirements: FAIL-003, APP-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 425bfc07-2de2-444d-980d-6054783dcede
 # Fail-closed boot guard (design 4.2): before any host network configuration
 # is brought up, load the persisted nftables table "bridge
 # vopnsense_boot_guard", which drops bridged frames to and from the physical

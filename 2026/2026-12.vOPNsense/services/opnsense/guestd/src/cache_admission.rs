@@ -1,4 +1,6 @@
 //! Requirements: CACHE-005, CACHE-008
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42da8baa-f485-4fd2-a888-5867c0b1c107
 //!
 //! Cache admission push (`POST /v1/cache/admission`, design 18.1): the
 //! controller's capacity monitor (`vop_cache::capacity::AdmissionMonitor`)

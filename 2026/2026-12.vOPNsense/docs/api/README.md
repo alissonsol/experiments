@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42626cf8-b6cf-466b-a90e-7d4dbe883e7e -->
 # Administrative API
 
 `openapi.json` is the OpenAPI 3 description of the `vopnsensed`

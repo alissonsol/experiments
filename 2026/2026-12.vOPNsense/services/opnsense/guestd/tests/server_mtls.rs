@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4291e64a-c1e7-497b-bbc4-2de691fa61de
 //!
 //! mTLS integration test: the guest API accepts only clients presenting a
 //! certificate issued by the mgmt CA (fixtures in `tests/fixtures/certs`).

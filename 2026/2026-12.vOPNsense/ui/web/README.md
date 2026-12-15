@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4210b683-0df7-49e7-b3e7-efd3bd1d96c6 -->
 # ui/web — browser GUI entry
 
 **Requirements:** GUI-001, GUI-002, APP-003 (design 20.1, 21.1, D01, D03, D08, D18).

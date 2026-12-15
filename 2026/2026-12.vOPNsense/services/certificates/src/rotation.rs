@@ -1,4 +1,6 @@
 //! Requirements: CERT-005, CERT-001, CERT-004, AT-39
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cc7cfe-0097-4e7f-a365-7020378bcaae
 //!
 //! CA rotation and compromise handling (design 16.4) as a serializable state
 //! machine. The machine changes generation states through [`CaStore`] and

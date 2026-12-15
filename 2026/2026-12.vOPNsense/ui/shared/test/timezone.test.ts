@@ -1,4 +1,6 @@
 // Requirements: LOG-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42dfe482-89d5-4431-a128-5df513794a82
 // Display time zone (LOG-001): host zone by default with the zone shown,
 // UTC selectable per session; time filters and the exception expiry parse
 // wall time in the selected zone; the header toggle re-renders the view.

@@ -1,4 +1,6 @@
 //! Requirements: APP-002, PRE-002, NET-010, FAIL-004, UPD-002, VM-002, NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bb5e57-e305-4c6d-b430-cac14ea80147
 //!
 //! `vopnsense-privileged`: the root helper that executes the closed set of
 //! typed privileged operations (`vop_contracts::privileged::PrivOp`) for

@@ -1,4 +1,6 @@
 //! Requirements: CERT-002, APP-003, REQ-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422bd721-d746-4c3f-9689-53982dcbe055
 //!
 //! Privilege-separated enrollment page server (design 16.2.1).
 //!

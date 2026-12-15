@@ -1,5 +1,22 @@
 #!/usr/bin/env pwsh
+<#PSScriptInfo
+.VERSION 2026.12.15
+.GUID 42e09d4f-c278-4bb3-be22-57554bd16c89
+.AUTHOR Alisson Sol et al.
+.COPYRIGHT (c) 2026 by Alisson Sol et al.
+.TAGS vOPNsense
+.LICENSEURI
+.PROJECTURI
+.ICONURI
+.EXTERNALMODULEDEPENDENCIES
+.REQUIREDSCRIPTS
+.EXTERNALSCRIPTDEPENDENCIES
+.RELEASENOTES
+.PRIVATEDATA
+#>
+
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     vOPNsense client trust utility: install, verify, report and remove the

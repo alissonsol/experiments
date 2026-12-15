@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42a23f24-98d2-43ca-9980-62b84a0d8e43 -->
 # docs
 
 | Document | Kind | Contents |

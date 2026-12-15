@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4293f721-72f3-4f54-91ff-ab09e8d22b6a -->
 # Qualification index
 
 The normative test definitions are in sections 17–21 of the specification (`vOPNsense.spec.md`). This index does not replace them.

@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4256ff05-14cd-49ab-941e-bf91c39bdb5f
 """versions_json: writes versions.json, the exact toolchain/dependency record
 shipped in every release (DEV-005 "record exact resolved versions")."""
 

@@ -1,4 +1,6 @@
 //! Requirements: DAT-003, CFG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421c8b33-ccd2-4fbb-9acf-c94b181bbbfa
 //!
 //! Protected configuration export (`POST /config/export`, design 7.3):
 //! the applied configuration together with the secret values it

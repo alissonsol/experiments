@@ -1,4 +1,6 @@
 //! Requirements: VM-002, VM-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42094988-77a2-42a0-b248-46c96837ba7c
 //! Exclusivity at activation (design 10.4) and runtime foreign-VM alarms
 //! (design 10.3, VM-003).
 //!

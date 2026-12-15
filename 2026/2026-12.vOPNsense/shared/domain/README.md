@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 424aa276-86f2-4074-9515-76b1bac223c6 -->
 # shared/domain
 
 Canonical Rust domain types: desired/applied configuration, capability health, policy and client enrollment state, errors and identifiers. No I/O or host privileges.

@@ -1,4 +1,6 @@
 //! Requirements: AV-006, AV-003, SEC-003, CACHE-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c41cfa-7b08-4c53-b82a-79d4aa9d062c
 //!
 //! Object verdict store (design 14.3 step 5, 17.4, D12):
 //! `/var/db/vopnsense/verdicts.sqlite` keyed by the cache key hash, holding

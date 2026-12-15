@@ -1,4 +1,6 @@
 //! Requirements: NET-001, FAIL-003, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42514e00-bbae-4055-8502-b7fe34f34270
 //!
 //! sysctl settings applied by the privileged helper (`SetSysctl`, design
 //! 8): bridge netfilter off for the normal topology (host `inet` rules

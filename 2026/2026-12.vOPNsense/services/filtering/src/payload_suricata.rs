@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005, SEC-002, LOG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4286c59b-cf31-4036-9efe-d10244977b5f
 //!
 //! Configuration of the payload Suricata instance (design 14.3; the
 //! replay itself lives in `vop-icapd`):

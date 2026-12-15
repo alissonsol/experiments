@@ -1,4 +1,6 @@
 // Requirements: GUI-001, MON-001, CFG-001, CFG-002, FLT-001, FLT-002, PXY-001, PXY-002, PXY-003, PRX-008
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4268229d-2eb9-412e-9ca2-e301fe6c1cc0
 // The route table shared by both GUI entries (design 21.1/21.2). Tabs are
 // in the fixed order Monitoring, Configuration, Filtering, Proxy; both
 // entries register this exact table, so tab parity is structural.

@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4266c973-57f8-47fa-8e53-2b1ff261e712
 // View contract shared by all tabs: a view is a function of its context
 // that returns its root node immediately (loads run in the background, so
 // navigation never awaits an operation) and owns its effects through the

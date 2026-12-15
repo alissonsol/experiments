@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4221de7b-6573-4fc8-bd4a-36f003afc86f -->
 # ui/shared — shared TypeScript GUI core
 
 **Requirements:** GUI-001, GUI-002, APP-006, MON-001, CFG-001, CFG-002, FLT-001, FLT-002, PXY-001–003, PRX-008 (design sections 20–21, D02, D03, D11).

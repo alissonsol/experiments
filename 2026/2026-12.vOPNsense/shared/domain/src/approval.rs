@@ -1,4 +1,6 @@
 //! Requirements: APP-002, UPD-002, CFG-001, SEC-002, VM-002, CERT-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42829522-c350-42ea-9927-71c2c5537202
 //!
 //! Pending and decided operator approvals (design 4.3, 7.3). An approval is
 //! bound to the hash of the exact subject (operation or plan) and expires.

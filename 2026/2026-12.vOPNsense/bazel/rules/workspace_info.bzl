@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 424d586f-371a-4ec8-ba9c-578cfd7f9fc3
 """Repository rule recording the absolute path of the source workspace.
 
 Rust tests commonly locate fixtures with env!("CARGO_MANIFEST_DIR"), which

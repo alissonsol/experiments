@@ -1,4 +1,6 @@
 //! Requirements: VM-005, FAIL-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4284e175-556b-4de8-b4e2-2d5f96dd0e0d
 //! Automatic restart limits (design 10.3). Two independent conditions stop
 //! automatic restarts and require operator intervention:
 //!

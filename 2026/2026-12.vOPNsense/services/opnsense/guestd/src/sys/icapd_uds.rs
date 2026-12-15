@@ -1,4 +1,6 @@
 //! Requirements: AV-002, AV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4264af95-fa5d-484c-994a-ca5deea8b996
 //!
 //! HTTP/1.1 client of the `vop-icapd` local control socket
 //! (`/var/run/vopnsense/icapd-control.sock`), used for the effective-limits

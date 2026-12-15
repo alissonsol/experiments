@@ -1,4 +1,6 @@
 //! Requirements: NET-009, NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4265f3a3-c9a4-456c-836f-cde891cf1471
 //!
 //! Management network proposal (design 12.1, NET-009): the first IPv4 /30
 //! from the candidate list ([`vop_domain::config::MGMT_CANDIDATES`]) and

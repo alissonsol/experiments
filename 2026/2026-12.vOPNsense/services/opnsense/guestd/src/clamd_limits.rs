@@ -1,4 +1,6 @@
 //! Requirements: AV-001, AV-002, AV-004, SEC-005, REQ-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425bfbec-ac14-4728-9b65-bce59424b03d
 //!
 //! Enforcement of the approved clamd limits on OPNsense 26.7 (design 17.1,
 //! 17.2). The os-clamav 1.8.1 model and its `clamd.conf` template have no

@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cedfe3-e7ee-4f0e-991e-02ba9b5d6095
 //!
 //! Administrative access control (design 7.1, 7.2, D08):
 //!

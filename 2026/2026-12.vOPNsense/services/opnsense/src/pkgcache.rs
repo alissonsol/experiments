@@ -1,4 +1,6 @@
 //! Requirements: PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429c8704-1975-4823-930c-eb5dde0c4572
 //!
 //! Provisioning package-cache preflight (design 11.2, "Before replacing the
 //! existing router"): the required plugin packages and their dependency

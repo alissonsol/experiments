@@ -1,4 +1,6 @@
 # Requirements: DEV-005, GUI-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 428e213c-1eb4-4c74-b453-ed3ed2d6bd64
 """tar_tree: unpack a tar (e.g. //ui/native:frontend_dist) into a directory
 (tree artifact) so that compile-time consumers such as Tauri's
 generate_context! can read the files at a stable execroot path

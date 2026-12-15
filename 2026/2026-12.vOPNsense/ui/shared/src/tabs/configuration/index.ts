@@ -1,4 +1,6 @@
 // Requirements: CFG-001, CFG-002, GUI-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42af0e63-11e6-47be-83cc-f3a74a465a69
 // Configuration tab (design 21.2): the setup wizard while unconfigured,
 // then the configuration sections in the order of the route table.
 import { routeDef } from '../../routes';

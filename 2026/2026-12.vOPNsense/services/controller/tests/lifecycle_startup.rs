@@ -1,4 +1,6 @@
 //! Requirements: APP-005, APP-006, VM-001, NET-010, FAIL-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42047795-9c9d-4e6b-abbd-2e1d1bd21bb9
 //!
 //! Startup ordering (design 4.4): after a controller restart with the VM
 //! shut off, the boot guard is loaded before the VM starts, the VM starts

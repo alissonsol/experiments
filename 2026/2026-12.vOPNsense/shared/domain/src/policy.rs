@@ -1,4 +1,6 @@
 //! Requirements: FAIL-001, FAIL-002, FAIL-003, FAIL-004, SEC-001, SEC-004, SEC-005, PRX-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4244eae8-3903-48b3-9660-d4a00759a8c7
 //!
 //! Failure policy and failure classification (design 13.1), plus policy
 //! exceptions (SEC-004).

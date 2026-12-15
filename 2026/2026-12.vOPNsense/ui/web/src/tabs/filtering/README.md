@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42f94836-2af1-4038-a2cf-8050aadc3876 -->
 # Filtering tab (browser GUI)
 
 The browser GUI has no tab code of its own. It registers the shared module

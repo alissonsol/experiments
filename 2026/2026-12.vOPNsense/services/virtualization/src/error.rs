@@ -1,4 +1,6 @@
 //! Requirements: VM-001, VM-005, FAIL-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4297ec09-ad81-4077-a942-ce173f9ae013
 //! Error type of the virtualization crate.
 
 use std::path::PathBuf;

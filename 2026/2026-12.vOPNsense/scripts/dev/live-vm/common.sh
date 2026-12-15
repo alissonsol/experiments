@@ -1,4 +1,6 @@
 # Requirements: QUAL-001, FG-03, FG-04, FG-06, FG-08
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42106cd9-bb28-4e89-b7f5-e64971b3fada
 # Shared names and helpers for the live OPNsense VM pre-validation scripts
 # (sourced by run.sh, client.sh and teardown.sh; not executable on its own).
 #

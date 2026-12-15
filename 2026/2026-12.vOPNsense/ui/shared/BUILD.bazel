@@ -1,4 +1,6 @@
 # Requirements: DEV-005, GUI-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4227debb-0ce3-49bf-a92c-92fde60964e7
 # Shared TypeScript GUI code (tabs, store, components, transport interface),
 # imported by both frontend entries (ui/web, ui/native/src-ui). Built only as
 # part of their pnpm/esbuild bundles; :sources lets their Bazel genrules

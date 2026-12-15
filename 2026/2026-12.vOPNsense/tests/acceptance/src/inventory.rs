@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, PRE-005, REQ-005, REL-003, QUAL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ef94ef-b590-4636-837b-cd55bab2970a
 //!
 //! FG-03 independent package inventory. The controller's `GET /versions`
 //! is the controller's own report about itself; QUAL-003 requires an

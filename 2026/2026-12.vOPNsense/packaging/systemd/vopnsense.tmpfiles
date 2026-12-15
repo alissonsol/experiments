@@ -1,4 +1,6 @@
 # Requirements: APP-002, APP-004, DAT-001, UPD-002
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42fd2ad2-72f2-449c-bcec-b2c2d1bb7b0b
 # tmpfiles.d(5) for vOPNsense (design 4.1, services/privileged/README.md
 # "Packaging requirements"). Installed as /etc/tmpfiles.d/vopnsense.conf.
 #

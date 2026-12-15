@@ -1,4 +1,6 @@
 //! Requirements: DAT-004, CERT-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42591732-267b-418b-9391-f2e664c45eb9
 //!
 //! Backup internals: retention, listing of damaged files, error mapping,
 //! same-second refusal, identifiers and restore validation failures.

@@ -1,4 +1,6 @@
 //! Requirements: DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4279be5f-7d16-4dde-924f-981d59791c4a
 //!
 //! The shared secret store service (design 5.3). Every area that reads or
 //! changes `<root>/secrets/secrets.enc` goes through the one

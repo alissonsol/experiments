@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-002, NET-005, NET-006, NET-007, NET-009, NET-010, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42be14df-2a47-461d-9160-1d00e731f582
 //!
 //! Network validation beyond [`vop_domain::config::DesiredConfig::validate`],
 //! using the discovered host inventory ([`NicInfo`]):

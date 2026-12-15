@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-003, PRE-004, REQ-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426b4751-8df7-46e1-8900-a1f74fb8df76
 //!
 //! Version inventory, advisories and the qualification badge (design 11.3,
 //! 22). The badge is `vop_maintenance::versions::running_qualification`:

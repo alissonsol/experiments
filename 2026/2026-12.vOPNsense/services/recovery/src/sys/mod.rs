@@ -1,4 +1,6 @@
 //! Requirements: FAIL-005, FAIL-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a76000-b978-4a0b-8ba5-d00908bb000c
 //!
 //! Side-effect adapters of the recovery crate: the tokio-based [`Clock`]
 //! and in-memory port implementations ([`fake`]) for tests and for the

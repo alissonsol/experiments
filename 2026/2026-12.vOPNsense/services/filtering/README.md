@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 423ba1b3-8e13-4a38-b687-562197578ecf -->
 # services/filtering (`vop-filtering`)
 
 Suricata rule inventory and approval, the network IDS policy rendered into

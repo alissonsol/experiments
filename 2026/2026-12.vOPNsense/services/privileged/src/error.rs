@@ -1,4 +1,6 @@
 //! Requirements: APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429fd6e6-01c7-4e8b-b7ee-bfb269d646b4
 //!
 //! Error type of privileged operations and its mapping to the contract's
 //! [`PrivErrorCode`].

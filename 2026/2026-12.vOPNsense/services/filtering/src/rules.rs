@@ -1,4 +1,6 @@
 //! Requirements: SEC-001, SEC-002, SEC-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4247155a-071a-4990-bd82-f06f2af26ac0
 //!
 //! Suricata rule parser for inventory metadata (design 14.2): action,
 //! header, `msg`, `sid`, `gid`, `rev`, `classtype`, `priority`, `metadata`

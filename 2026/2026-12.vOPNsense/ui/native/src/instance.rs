@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42502fe6-5f73-48fb-af3f-801352e5784d
 //!
 //! Single-instance guard of the native shell (design 21.4). The window
 //! closes to the tray, so launching the GUI again (desktop entry,

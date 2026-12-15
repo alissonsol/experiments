@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-002, CERT-005, APP-003, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42845506-e88a-4e14-9255-2d3253568e4f
 //!
 //! `vop-certs`: certificate authority lifecycle of the vOPNsense appliance
 //! (design 16, 20.1, 11.5).

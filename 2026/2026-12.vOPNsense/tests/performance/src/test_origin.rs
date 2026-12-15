@@ -1,4 +1,6 @@
 //! Requirements: QUAL-003, TEST-P05
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ce12c1-aabb-457c-83c0-fd01a9d064b6
 //!
 //! Hermetic in-process origin for `vop-loadgen` tests. It serves the same
 //! deterministic objects as `vop-origin` (the generator source is shared via

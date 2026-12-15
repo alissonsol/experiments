@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 421935ca-345c-42e8-a232-5ea0c7ad0da9
 [package]
 name = "vopnsense-privileged"
 version.workspace = true

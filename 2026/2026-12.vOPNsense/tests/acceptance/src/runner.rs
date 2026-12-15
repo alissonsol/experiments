@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004, REL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f88697-fd50-49e9-acec-bf20357efbe0
 //!
 //! Executes registered tests. Order of decisions for every test:
 //!

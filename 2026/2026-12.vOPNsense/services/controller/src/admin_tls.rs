@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f82b22-b306-47be-abe1-b735bd5305e6
 //!
 //! The local admin CA and loopback server certificate (design 7.2, D08).
 //! In normal mode they live in `<runtime root>/ca/admin/` (keys 0600) and

@@ -1,4 +1,6 @@
 //! Requirements: APP-002, PRE-002, NET-010, FAIL-004, VM-002, UPD-002, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4242d9e9-c450-45ae-8824-2de07c981ef3
 //!
 //! Contract of `vopnsense-privileged` (design 4.3, 8).
 //!

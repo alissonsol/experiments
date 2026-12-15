@@ -1,4 +1,6 @@
 //! Requirements: IMG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cdab69-5388-47de-85fd-f9c89c26ff9d
 //!
 //! RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017 §8.2) over the `rsa` crate's
 //! key types and its re-exported big-integer arithmetic.

@@ -1,4 +1,6 @@
 //! Requirements: PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4230559d-ba2b-4f38-adae-da9ef97aee2d
 //!
 //! A strict parser for the TOML subset used by `icapd.toml` (the crate's
 //! dependency set has no TOML library): `[table]` headers (one level),

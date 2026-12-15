@@ -1,4 +1,6 @@
 // Requirements: GUI-002, CFG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429f3a3e-08e1-4548-bb64-7226c65fc3ff
 // Inline notifications: acknowledgements of accepted operations and
 // actionable error messages (including validation issues and partial
 // results reported by the API).

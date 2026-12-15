@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, PRE-002, DEV-001, VM-002, QUAL-001, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e55dec-b3be-4635-b7e4-8ff8b5a9c46c
 //!
 //! [`HostDiscovery`]: the controller's entry point. It gathers the inputs
 //! through the side-effect traits ([`FileSource`], [`CommandRunner`],

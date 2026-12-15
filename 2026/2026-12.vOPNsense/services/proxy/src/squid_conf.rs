@@ -1,4 +1,6 @@
 //! Requirements: PRX-001, PRX-002, PRX-004, PRX-005, PRX-006, PRX-008, SEC-003, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4264270d-1165-4136-a644-104a676bd470
 //!
 //! Squid configuration (design 15.1):
 //!

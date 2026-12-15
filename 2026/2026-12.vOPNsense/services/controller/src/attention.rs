@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a1feab-a6c7-4822-92a2-e273681535f9
 //!
 //! Audible attention items (decision D11, design 21.3). The controller
 //! creates an [`AttentionItem`] when an operation started from a GUI or

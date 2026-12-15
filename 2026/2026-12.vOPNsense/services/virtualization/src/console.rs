@@ -1,4 +1,6 @@
 //! Requirements: VM-005, LOG-003, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425ebf1d-3260-4f7e-8522-32c4b8c9534c
 //! Serial console tail for diagnostics (design 10.3: "console tail").
 //!
 //! [`ConsoleTail`] is a bounded line buffer fed with raw console bytes. It

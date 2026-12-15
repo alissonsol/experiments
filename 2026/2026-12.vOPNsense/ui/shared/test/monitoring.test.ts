@@ -1,4 +1,6 @@
 // Requirements: MON-001, APP-006, GUI-002, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423d8c5f-a476-4d02-aaa2-169240d7158c
 // Monitoring tab renders every sub-view from fixture StateSnapshot and API
 // data; unknown values show "—" with an "unavailable" tooltip (never 0);
 // live metrics come from SSE `metric` events with interval and collection

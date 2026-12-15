@@ -1,3 +1,19 @@
+<#PSScriptInfo
+.VERSION 2026.12.15
+.GUID 42809a5f-fc9c-4f3f-864c-271bbcc7708e
+.AUTHOR Alisson Sol et al.
+.COPYRIGHT (c) 2026 by Alisson Sol et al.
+.TAGS vOPNsense
+.LICENSEURI
+.PROJECTURI
+.ICONURI
+.EXTERNALMODULEDEPENDENCIES
+.REQUIREDSCRIPTS
+.EXTERNALSCRIPTDEPENDENCIES
+.RELEASENOTES
+.PRIVATEDATA
+#>
+
 # Pester tests for the companion Remove-vOPNsenseCA.ps1 (CERT-005).
 # The install script is replaced by a recording fixture, or run read-only with a
 # fingerprint that cannot be present, so no trust store is ever modified.

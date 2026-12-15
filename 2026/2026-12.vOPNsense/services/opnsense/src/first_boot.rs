@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, APP-003, NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4265d695-da9d-4d79-b873-34773eddc794
 //!
 //! Renders `first-boot.sh` (design 11.2 step 3a-d) from
 //! `packaging/opnsense/bootstrap/first-boot.sh.tera`, and parses the

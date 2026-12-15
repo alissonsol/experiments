@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, AT-24
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42632d5f-df92-4652-8eed-086f39d0a7b5
 //!
 //! Retention (design 19): run hourly,
 //!

@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-002, UPD-003, UPD-004, PRE-002, PRE-004, CFG-002, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424297e0-6fb8-4329-a944-99da7e4af089
 //!
 //! Update discovery and the approval-required apply flow (design 22).
 //!

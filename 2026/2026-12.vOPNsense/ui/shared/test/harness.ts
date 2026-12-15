@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d2e76d-933e-4adb-8d15-02ec700240be
 // View test harness: builds a ViewContext over the fake transport, mounts a
 // tab view into the document, and drives buttons and dialogs the way an
 // operator would (click, type, submit).

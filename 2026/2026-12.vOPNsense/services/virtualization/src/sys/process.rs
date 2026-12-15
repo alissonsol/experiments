@@ -1,4 +1,6 @@
 //! Requirements: APP-002, VM-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426ae88f-c66a-4e74-a9ef-0f46cf5c4278
 //! [`CommandRunner`] backed by `tokio::process`: fixed argv, cleared
 //! environment (only `PATH`, `LC_ALL=C` and `HOME`), no shell, a timeout and
 //! kill-on-drop.

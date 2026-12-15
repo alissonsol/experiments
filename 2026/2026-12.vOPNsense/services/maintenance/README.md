@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42681f16-7f0e-4850-9720-3b15f9bd1a9d -->
 # services/maintenance (`vop-maintenance`)
 
 Update discovery and approval planning, security advisory assessment and the

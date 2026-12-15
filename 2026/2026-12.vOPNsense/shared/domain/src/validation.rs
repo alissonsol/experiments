@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, DAT-001, VM-004, NET-001, NET-002, NET-003, NET-004, NET-005, NET-006, NET-007, NET-008, NET-009, PRX-005, AV-002, CACHE-002, CACHE-005, LOG-001, UPD-001, FAIL-004, CERT-001, CERT-002, CERT-005, GUI-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4245376a-1c5c-4805-93fd-75efc7df0d01
 //!
 //! Validation of a [`DesiredConfig`] (design 6, CFG-001: "present
 //! validation failures before applying changes").

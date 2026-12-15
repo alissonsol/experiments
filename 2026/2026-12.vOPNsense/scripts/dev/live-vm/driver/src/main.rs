@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, PRE-003, VM-001, NET-009, FG-03, FG-04, FG-06, FG-08
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f20cbc-a612-4d06-ac23-b814ababe604
 //!
 //! Live OPNsense VM pre-validation driver, run by `scripts/dev/live-vm/run.sh`.
 //! It uses the product code paths the controller uses for provisioning

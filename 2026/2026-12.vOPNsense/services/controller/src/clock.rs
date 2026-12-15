@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, DAT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4258a054-1716-49f3-969f-5e3df6bda507
 //!
 //! Time source of the controller. Every timestamp the core records comes
 //! from a [`Clock`] so tests can move time explicitly ([`ManualClock`]):

@@ -1,4 +1,6 @@
 //! Requirements: TEST-P01, TEST-P05, PERF-001, PERF-002, PERF-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e343f7-2532-44bf-8964-2fb98035ecee
 //!
 //! TEST-P01 routed goodput from `iperf3 -J` results.
 //!

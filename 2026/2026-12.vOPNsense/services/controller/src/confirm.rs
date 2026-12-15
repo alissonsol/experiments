@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, CFG-002, GUI-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ad5b9f-807b-4451-8727-d0694f7690c8
 //!
 //! Typed-confirmation phrases checked by the controller. The source of
 //! truth is `vop_contracts::confirm` (exported to the GUIs as

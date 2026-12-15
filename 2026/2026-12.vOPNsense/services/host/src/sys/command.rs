@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, VM-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42290fe4-8c67-4d6c-9369-ec546176d1b1
 //!
 //! [`CommandRunner`] backed by `tokio::process`: fixed argv (no shell),
 //! validated program and arguments, cleared environment (only `PATH`,

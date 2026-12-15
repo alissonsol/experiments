@@ -1,4 +1,6 @@
 //! Requirements: NET-005, FAIL-004, FAIL-005, PRX-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427d7fe6-b826-4655-a972-b6ec253b5eaa
 //!
 //! DHCP lease snapshots for `GET /v1/leases` (fallback profile and client
 //! binding, design 13.3 and 15.3) and lease import for the fallback exit

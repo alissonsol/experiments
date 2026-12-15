@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-006, FAIL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421c30b2-ae13-4d45-9df7-881d6075eeca
 // Application shell: header status bar (state, distinct failure-policy
 // badges, availability, degraded services, alarms, approvals, operation
 // progress, stream freshness), the four tabs in fixed order with ARIA

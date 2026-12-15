@@ -1,4 +1,6 @@
 // Requirements: GUI-002, MON-001, PXY-002, PXY-003, LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ac05b7-0603-43e6-bb1d-591913201ce7
 // Formatting of values for display. Every formatter returns `null` for a
 // missing value so that callers render "—" with an "unavailable" tooltip
 // (GUI-002: missing values are not zero). Units are always explicit.

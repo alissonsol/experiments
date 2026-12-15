@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 424a552e-5d3a-4576-93cf-f6bed9663035 -->
 # Toolchains
 
 * `freebsd_sysroot.bzl` — repository rule: official FreeBSD `base.txz`

@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 423d85ef-17df-4346-9e2c-05ebb4d67104 -->
 # client
 
 Client-side files of a release (design 2, 16.2, 16.3).

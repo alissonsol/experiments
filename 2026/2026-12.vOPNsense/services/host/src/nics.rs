@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, NET-001, NET-002, QUAL-001, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d5a62e-9062-4ab4-946b-1ba0d91a24dd
 //!
 //! Network interface inventory:
 //!

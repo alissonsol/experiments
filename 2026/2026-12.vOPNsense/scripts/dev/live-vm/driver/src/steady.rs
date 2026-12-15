@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, FG-04, SEC-002, SEC-003, PRX-001, PRX-002, PRX-003, PRX-005, AV-001, AV-003, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4260978c-3cb8-4fe7-88d7-3a9ec552a4f4
 //!
 //! After the first apply, `vop-live-vm activate` lets the controller reach
 //! its steady state and, optionally, exercises a real LAN client:

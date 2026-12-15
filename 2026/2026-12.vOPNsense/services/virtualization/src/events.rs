@@ -1,4 +1,6 @@
 //! Requirements: VM-003, VM-005, FAIL-001, FAIL-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42eeb252-2b63-45e2-90f9-ed0b08f53462
 //! Typed libvirt domain events parsed from `virsh event --all --loop
 //! --timestamp` (design D06, 13.1: "libvirt lifecycle events, immediate VM
 //! failure").

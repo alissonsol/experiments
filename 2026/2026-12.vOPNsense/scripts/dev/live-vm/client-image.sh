@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: QUAL-001, PRX-001, PRX-002, PRX-003, SEC-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 423073e3-16c3-4029-8c6b-a124bb3cf7fa
 # Official Ubuntu 26.04 minimal cloud image for the optional LAN-side QA
 # client VM (client.sh; QA harness only, never product code).
 #

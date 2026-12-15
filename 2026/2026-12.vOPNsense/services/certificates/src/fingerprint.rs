@@ -1,4 +1,6 @@
 //! Requirements: CERT-002, CERT-004, CERT-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4288c612-904f-4fa9-a662-7d7a80b80b16
 //!
 //! Certificate fingerprints: SHA-256 over the DER certificate bytes, shown
 //! as grouped hex (`AB:CD:...`) and as a 4-word checksum phrase for verbal

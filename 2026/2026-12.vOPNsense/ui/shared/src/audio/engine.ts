@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e2f1db-862a-4adb-9a42-ad9265bfa73f
 // Web Audio playback of the attention sounds, identical in both GUIs.
 // Browsers keep an AudioContext suspended until a user gesture; `unlock()`
 // is called from the login click (and any later click), and `play()` reports

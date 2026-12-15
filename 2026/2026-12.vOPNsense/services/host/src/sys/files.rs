@@ -1,4 +1,6 @@
 //! Requirements: PRE-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42020bc9-0137-4296-8afd-38a1d2479638
 //!
 //! [`FileSource`] over the real filesystem, rooted at a directory.
 

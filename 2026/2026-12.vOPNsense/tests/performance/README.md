@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4285b36c-5568-44b6-9f6f-6178e1254cad -->
 # Performance (`vop-loadgen`)
 
 Spec Section 18 (TEST-P01 to P05, PERF-001 to 003); design section 24.2. These trials need controlled physical WAN-side and LAN-side peers, dual-stack, and both proxy access paths. No appliance performance trial has been executed. Without the qualification network every trial reports `blocked`, never `pass`.

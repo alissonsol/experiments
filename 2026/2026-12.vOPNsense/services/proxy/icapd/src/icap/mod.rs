@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, AV-003, AV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426f2f89-15ea-4966-8f27-66d7fb4d2970
 //!
 //! RFC 3507 ICAP protocol: header blocks, encapsulated HTTP heads, request
 //! parsing (`Encapsulated`, `Preview`, `Allow`), chunked bodies with

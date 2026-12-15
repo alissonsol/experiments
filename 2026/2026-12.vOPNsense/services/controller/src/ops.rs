@@ -1,4 +1,6 @@
 //! Requirements: GUI-002, UPD-004, NET-010, DAT-004, CFG-001, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d63053-de30-43e0-8245-a1509bee8cd6
 //!
 //! Operation engine (design 7.2). Every long or external action is an
 //! [`OpSpec`] of ordered [`OpStep`]s that runs on its own tokio task:

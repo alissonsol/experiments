@@ -1,4 +1,6 @@
 //! Requirements: APP-006, GUI-002, MON-001, FAIL-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42aac07d-fbdc-4722-89c9-d1ac1884f155
 //!
 //! Application state (design 7.1). [`derive`] is the pure function
 //! `inputs → (AppState, reason)` with the precedence Error › FailOpen /

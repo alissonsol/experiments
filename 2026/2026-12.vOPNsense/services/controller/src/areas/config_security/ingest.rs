@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-003, FLT-001, PXY-003, AV-001, AV-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a8a919-8f7b-4314-a5bd-c094b7862453
 //!
 //! Guest stream ingestion (design 19): records of `GET /v1/stream` are
 //! read from the committed checkpoint, normalized and submitted to the

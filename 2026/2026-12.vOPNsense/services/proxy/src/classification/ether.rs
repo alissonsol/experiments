@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-005, PRX-006, PRX-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42510c67-40c8-49bf-8bf1-9389a07b3f5b
 //!
 //! Link-layer classification policy (design 15.3; the model is
 //! `vop_contracts::pfrules::ether`). For every enrolled client (active and

@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, UPD-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42e347cb-46cc-4fb4-9209-8a6a9c9a3afd
 //! VuXML findings from `pkg audit` (run by `vop-guestd`). VuXML entries
 //! carry no severity, so findings start Unassessed and are enriched by CVE
 //! from OSV/NVD data with [`super::enrich`]. Remediation is

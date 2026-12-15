@@ -1,4 +1,6 @@
 # Requirements: APP-002, APP-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4234e865-48e0-416b-9acd-61c728bca30f
 # Socket of the vOPNsense privileged helper (design 4.1, 4.2, 8).
 # SOCK_SEQPACKET; only root and the group "vopnsense" (the controller user)
 # may connect. The helper re-checks the peer UID with SO_PEERCRED.

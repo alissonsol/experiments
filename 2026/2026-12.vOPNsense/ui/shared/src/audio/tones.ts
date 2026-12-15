@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42eaf827-07e1-408e-b8b4-56e51322b978
 // Procedurally synthesised attention sounds (D11): one tone for success and
 // another for failure or critical items, in three sound choices. No
 // recorded or copyrighted audio is used; the same samples are rendered at

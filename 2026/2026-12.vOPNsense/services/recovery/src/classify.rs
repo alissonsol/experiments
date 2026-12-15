@@ -1,4 +1,6 @@
 //! Requirements: FAIL-002, SEC-005, AV-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420d0c31-be45-4d88-b174-de6b67f75e34
 //!
 //! FAIL-002 classification on top of the shared mapping table
 //! ([`vop_domain::policy::classify`], design 13.1).

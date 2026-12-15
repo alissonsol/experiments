@@ -1,4 +1,6 @@
 // Requirements: GUI-002, MON-001, PXY-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426a9c5b-1b38-47f1-bb86-00553503a351
 // Freshness of displayed values (design 21.1): every value carries its
 // collection time and a status fresh | stale | unavailable. Stale means
 // older than twice the refresh interval. Missing values are unavailable,

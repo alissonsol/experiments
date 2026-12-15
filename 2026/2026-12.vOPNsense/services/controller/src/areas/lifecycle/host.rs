@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, PRE-002, PRE-003, DEV-001, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4236f845-e657-481d-ac92-c353cd8d69bf
 //!
 //! Host discovery and prerequisites (design 9): `GET /host/inventory`,
 //! `POST /host/rediscover`, `GET /host/prerequisites` and

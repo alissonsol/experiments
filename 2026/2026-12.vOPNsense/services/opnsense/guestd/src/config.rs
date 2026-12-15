@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, APP-003, NET-004, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42af66d3-0f5f-4d74-babb-470f4e7187d4
 //!
 //! `guestd.toml` (`/usr/local/vopnsense/etc/guestd.toml`): listener and mTLS
 //! material, file locations on the OPNsense guest, log sources, DHCP backend

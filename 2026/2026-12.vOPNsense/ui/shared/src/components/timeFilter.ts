@@ -1,4 +1,6 @@
 // Requirements: FLT-001, PXY-002, LOG-002, LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427f8637-b047-432b-b100-90a254537f3d
 // Time-window filters of event and transaction views. The same window is
 // applied to the API query and to exports, so an export covers exactly the
 // range the operator filtered to. Input is wall time in the selected

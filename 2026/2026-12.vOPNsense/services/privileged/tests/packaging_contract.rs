@@ -1,4 +1,6 @@
 //! Requirements: APP-002, FAIL-004, NET-010
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ffaae7-992f-4443-a176-9f44e111a167
 //!
 //! The helper refuses to start, or to activate the fallback, unless
 //! packaging provides its directories and sandbox exceptions

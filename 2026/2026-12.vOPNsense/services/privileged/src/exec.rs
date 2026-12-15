@@ -1,4 +1,6 @@
 //! Requirements: APP-002, PRE-002, UPD-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42da4027-1d8a-498c-a2bd-42a2dc6a4e5d
 //!
 //! Command execution boundary. Every external program the helper runs goes
 //! through the [`Executor`] trait as a [`CommandSpec`]: an absolute program

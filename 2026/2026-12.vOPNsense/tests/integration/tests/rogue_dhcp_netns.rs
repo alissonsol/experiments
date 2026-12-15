@@ -1,4 +1,6 @@
 //! Requirements: NET-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b7d97a-f7ad-445d-bf71-0ba403cdddcc
 //!
 //! The rogue DHCP check on real kernel interfaces, without root: each
 //! scenario re-executes itself in an unprivileged user+network+mount

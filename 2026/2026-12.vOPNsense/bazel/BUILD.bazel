@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 425b5f6f-1443-4fa3-a516-c9c4617b612f
 # Bazel support packages: platforms, toolchains, rules, dependency records, config.
 
 exports_files(["README.md"])

@@ -1,4 +1,6 @@
 # Requirements: NET-002, PRE-003, APP-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 422e33ec-045d-49a1-b3d7-c03ba988e115
 # Management-link guard (design 11.2, 12.1): the controller serves the
 # guest's offline package repository on the host management address, fixed
 # TCP port 47480 (vop-controller lifecycle PKG_REPO_PORT). This unit loads

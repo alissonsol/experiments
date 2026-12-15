@@ -1,4 +1,6 @@
 //! Requirements: LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f30dc4-645d-4cbd-8c31-1ce085312baf
 //!
 //! Daily partition naming. Each UTC day of telemetry lives in its own
 //! SQLite file `telemetry/YYYY/MM/DD.db` (design 19), so retention removes

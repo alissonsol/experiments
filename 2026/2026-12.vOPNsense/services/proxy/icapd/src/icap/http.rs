@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, AV-005, CERT-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4262a2f4-55e0-4e0d-8efb-d8e64d03dd2f
 //!
 //! Encapsulated HTTP/1.1 message heads (request and response) carried in
 //! ICAP `req-hdr` / `res-hdr` sections: parsing, serialization and the

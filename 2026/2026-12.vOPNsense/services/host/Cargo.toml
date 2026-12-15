@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42c5cf4e-9e89-4540-abdc-e163c7b943e4
 [package]
 name = "vop-host"
 version.workspace = true

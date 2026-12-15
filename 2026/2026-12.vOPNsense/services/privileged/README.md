@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42769d66-56c7-4720-97c1-01a5139f50c1 -->
 # services/privileged — `vopnsense-privileged`
 
 Root helper that executes the closed set of typed privileged operations

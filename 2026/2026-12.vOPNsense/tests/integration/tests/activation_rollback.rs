@@ -1,4 +1,6 @@
 //! Requirements: APP-001, APP-002, NET-001, NET-010, VM-001, D09
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426743ff-9a3b-46e8-b5d3-1d8968e2e852
 //!
 //! Activation plan with rollback (design 4.3, D09), end to end through the
 //! controller API, the real privileged helper on its SEQPACKET socket and

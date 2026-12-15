@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 424e19b8-5920-4881-a29e-ef2046bb33c7 -->
 # vOPNsense — operations guide
 
 This guide is for the operator of a vOPNsense appliance host. It describes

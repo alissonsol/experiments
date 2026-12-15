@@ -1,4 +1,6 @@
 //! Requirements: NET-004, NET-005, NET-006, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4223ff4f-15d4-42d4-a9ac-9cfb89d0047d
 //!
 //! dnsmasq configuration for the fail-open fallback (design 13.3): DHCPv4
 //! pools and reservations per protected network, DHCPv6 and router

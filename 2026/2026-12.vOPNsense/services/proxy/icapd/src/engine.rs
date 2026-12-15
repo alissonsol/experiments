@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005, AV-003, AV-004, AV-005, AV-006, CERT-004, PRX-008
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4262eafd-8cae-4894-8f55-bd2ee86c9986
 //!
 //! The icapd ICAP service (design 14.3, 15.5, 17.3, 17.4):
 //!

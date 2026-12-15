@@ -1,4 +1,6 @@
 //! Requirements: DAT-003, APP-003, LOG-002, CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b2bda8-8b47-4ceb-885e-fdd34f4a32f7
 //!
 //! Secret handling primitives.
 //!

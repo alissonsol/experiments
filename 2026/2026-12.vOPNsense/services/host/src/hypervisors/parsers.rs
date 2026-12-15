@@ -1,4 +1,6 @@
 //! Requirements: VM-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4254fa58-a5e8-4860-9862-d153c4a6174d
 //!
 //! Parsers for the hypervisor CLIs used by the detectors: `virsh list
 //! --all`, `VBoxManage list runningvms`, `vmrun list`, `lxc`/`incus list

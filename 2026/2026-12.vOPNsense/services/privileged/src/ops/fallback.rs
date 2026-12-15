@@ -1,4 +1,6 @@
 //! Requirements: FAIL-004, FAIL-005, FAIL-003, NET-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425071c8-718e-476e-9fd0-47f5b1f53544
 //!
 //! `FallbackActivate` / `FallbackDeactivate` (design 13.3, D09). Admission
 //! required a valid fail-open [`PolicyGrant`](vop_contracts::privileged::PolicyGrant).

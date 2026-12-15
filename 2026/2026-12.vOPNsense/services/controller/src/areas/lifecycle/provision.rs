@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, IMG-001, IMG-002, APP-003, DAT-003, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f65a6e-a3db-4bcd-9c20-7d3afcb8e449
 //!
 //! Unattended provisioning of the OPNsense guest (design 11.1–11.2).
 //!

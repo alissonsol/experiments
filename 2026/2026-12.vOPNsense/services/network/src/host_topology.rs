@@ -1,4 +1,6 @@
 //! Requirements: NET-001, NET-002, NET-008, NET-010, FAIL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4221fe32-7202-48e9-8748-9a492e43d5ad
 //!
 //! Normal-operation host topology (design 12.1): systemd-networkd files
 //! prefixed `90-vopnsense-` for `br-wan` and `br-lan` (VLAN filtering,

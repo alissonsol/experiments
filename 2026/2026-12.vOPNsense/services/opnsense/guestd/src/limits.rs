@@ -1,4 +1,6 @@
 //! Requirements: AV-002, AV-005, AV-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c2353b-2756-4762-9394-8fda2a2e2620
 //!
 //! Facade over `vop-icapd`'s local control socket for the operations that
 //! `vop-icapd` owns (design 17.2, 17.3):

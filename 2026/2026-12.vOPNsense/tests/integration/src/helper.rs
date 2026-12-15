@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, APP-002, D09
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4298bc22-937d-4252-93de-1086b46e6a93
 //!
 //! The real `vopnsense-privileged` helper (library) serving a
 //! `SOCK_SEQPACKET` socket in a temporary directory, with the

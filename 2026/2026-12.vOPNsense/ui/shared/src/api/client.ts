@@ -1,4 +1,6 @@
 // Requirements: APP-003, GUI-001, GUI-002, MON-001, CFG-001, CFG-002, FLT-001, FLT-002, PXY-001, PXY-002, PXY-003, PRX-008, UPD-002, DAT-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42075a96-91f6-4d59-9b64-0dc78880f0cc
 // Typed client of the administrative API (design 20.2) on top of a
 // Transport. Payload types are the generated contract types only.
 import type * as T from '../generated/index';

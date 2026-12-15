@@ -1,4 +1,6 @@
 //! Requirements: APP-001, FAIL-001, PRX-005, CACHE-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42dd3092-5aaa-40d1-8754-6fc6c63e564d
 //!
 //! Connections to the guest (design 4.1, 8): the mTLS agent `vop-guestd`
 //! and the OPNsense REST API. Both exist only after enrollment, so the

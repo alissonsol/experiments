@@ -1,4 +1,6 @@
 //! Requirements: DAT-001, FAIL-002, FAIL-006, APP-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4270eabb-009c-45cc-a5e2-41c70963e7d0
 //!
 //! Runtime root removal (design 5.1, AT-30, 7.1): after activation with
 //! the fail-closed policy, the runtime root directory disappears. The next

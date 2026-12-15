@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, PRE-002, DEV-001, VM-002, QUAL-001, MON-001, NET-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b22051-9a93-4a6a-970d-420898c2f13b
 //!
 //! `vop-host`: host discovery and prerequisites (design 9).
 //!

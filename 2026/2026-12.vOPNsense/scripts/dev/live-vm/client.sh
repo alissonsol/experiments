@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: QUAL-001, PRX-001, PRX-002, PRX-003, PRX-005, SEC-001, AV-001, FG-04
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 426ecd8e-0267-4a4f-85b4-edc90ac6235e
 # Optional LAN-side QA client for the live OPNsense VM run (run.sh with
 # VOP_QA_CLIENT=1; QA harness only, never product code).
 #

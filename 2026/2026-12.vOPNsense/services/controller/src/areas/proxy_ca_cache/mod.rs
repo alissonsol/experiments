@@ -1,4 +1,6 @@
 //! Requirements: PRX-001, PRX-003, PRX-005, PRX-007, PRX-008, CERT-001, CERT-002, CERT-004, CERT-005, CACHE-005, CACHE-007, CACHE-008, AV-002, AV-005, PXY-001, PXY-002, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42800c5a-e4ba-46cd-bbb8-110c52029743
 //!
 //! Proxy, CA & cache area (design 4.2, 15-18): clients, enrollment and
 //! trust probes, the classification tables pushed to the guest, the proxy

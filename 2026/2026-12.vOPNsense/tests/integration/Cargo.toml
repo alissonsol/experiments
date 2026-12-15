@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42e07b44-5208-4284-bd96-e85de8843aad
 [package]
 name = "vop-itest"
 version.workspace = true

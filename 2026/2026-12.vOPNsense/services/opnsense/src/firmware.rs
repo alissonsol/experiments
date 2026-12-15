@@ -1,4 +1,6 @@
 //! Requirements: IMG-003, UPD-001, UPD-003, UPD-004, PRE-004, PRE-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b01c9c-e0fc-4b52-947d-334986b7bbbd
 //!
 //! Guest firmware updates through the supported OPNsense mechanism (design
 //! 22): a downloaded installer image never replaces a working VM (IMG-003).

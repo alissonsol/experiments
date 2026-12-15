@@ -1,4 +1,6 @@
 # Requirements: DEV-005, DEV-006
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4284694d-a07f-45ca-b0bc-961dc6740133
 # Documentation. :skeleton is every documentation source (also test data for
 # Rust tests through //:docs_files); :release_docs and :release_api_docs are
 # the share/doc/ and share/doc/api/ parts of //:release (build.sh copy_docs).

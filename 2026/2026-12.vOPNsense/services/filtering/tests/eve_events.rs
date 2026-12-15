@@ -1,4 +1,6 @@
 //! Requirements: FLT-001, FLT-002, SEC-001, SEC-003, LOG-002, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423a1310-74e0-4eb6-8af9-664758bebddb
 //!
 //! Realistic eve JSON samples from both Suricata instances, one per event
 //! type, normalised into security events and flow records.

@@ -1,4 +1,6 @@
 //! Requirements: CERT-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4297c792-8948-43b5-831f-471167dfd6ff
 //!
 //! The real `vop-guestd enroll-serve` child started through
 //! `ProcessIsolation`: it binds, then must confine itself before it

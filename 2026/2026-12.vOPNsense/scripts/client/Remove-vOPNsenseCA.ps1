@@ -1,5 +1,22 @@
 #!/usr/bin/env pwsh
+<#PSScriptInfo
+.VERSION 2026.12.15
+.GUID 4240408c-a442-4f00-b565-a68a3ad1f9cd
+.AUTHOR Alisson Sol et al.
+.COPYRIGHT (c) 2026 by Alisson Sol et al.
+.TAGS vOPNsense
+.LICENSEURI
+.PROJECTURI
+.ICONURI
+.EXTERNALMODULEDEPENDENCIES
+.REQUIREDSCRIPTS
+.EXTERNALSCRIPTDEPENDENCIES
+.RELEASENOTES
+.PRIVATEDATA
+#>
+
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Removes the vOPNsense inspection CA with the given fingerprint from the system

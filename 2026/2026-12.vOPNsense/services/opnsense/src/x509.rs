@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422bad30-9570-4f76-b5a7-7a99541ee83e
 //!
 //! Minimal self-signed X.509 v3 certificate generation for the one-shot
 //! bundle server (design 11.2 step 3b). The certificate is never trusted

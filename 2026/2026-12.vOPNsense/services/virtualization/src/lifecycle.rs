@@ -1,4 +1,6 @@
 //! Requirements: VM-005, FAIL-006, FAIL-003, FAIL-004, APP-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427c49ba-e054-4c17-bccd-26f31c58f3d2
 //! VM lifecycle state machine (design 4.4, 10.3, 13.3).
 //!
 //! [`Lifecycle`] is pure: it consumes [`LifecycleInput`]s (operator commands,

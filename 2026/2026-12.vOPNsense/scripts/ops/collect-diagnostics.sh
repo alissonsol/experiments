@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DAT-003, LOG-002, CFG-002
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42242fe6-bdd1-462d-a511-9f5e7e5d01fc
 # Export redacted diagnostics locally, without secrets or upload (design 23).
 # Delegates to `vopnsensectl diagnostics --output PATH`.
 set -euo pipefail

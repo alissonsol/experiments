@@ -1,4 +1,6 @@
 //! Requirements: FLT-001, FLT-002, SEC-001, SEC-003, SEC-005, LOG-002, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d90ce5-0f54-4a24-b7da-b4039cea5893
 //!
 //! Suricata eve JSON normalisation for both instances.
 //!

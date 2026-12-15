@@ -1,4 +1,6 @@
 //! Requirements: VM-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42477e47-2c07-4c51-b3d8-b5aebef99cf0
 //! Managed-domain identity and adoption (design 10.1, VM-001).
 //!
 //! The managed VM is identified by its libvirt UUID **and** the

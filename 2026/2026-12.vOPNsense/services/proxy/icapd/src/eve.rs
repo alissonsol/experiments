@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b6e259-0d89-465e-81e6-765f9d69e20a
 //!
 //! Reader of the payload Suricata eve stream (design 14.3 step 1 and 3):
 //! Suricata's `eve-log` with `filetype: unix_stream` connects to the

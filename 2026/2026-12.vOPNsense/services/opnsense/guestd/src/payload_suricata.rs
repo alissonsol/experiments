@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, SEC-005, FAIL-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428de647-90cd-4b0b-a947-6b31746bf5e3
 //!
 //! Control of the second ("payload") Suricata instance (design 14.3): it
 //! runs in IDS capture mode on `tap0`, fed by `vop-icapd`'s synthetic

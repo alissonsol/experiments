@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 426bf887-0cc9-4042-a9a0-5f7913c19572
 # Build settings for optional products.
 
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")

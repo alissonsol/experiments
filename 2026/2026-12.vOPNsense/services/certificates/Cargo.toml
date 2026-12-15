@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42488f8f-6a97-457f-a241-9ad286f7aa44
 [package]
 name = "vop-certs"
 version.workspace = true

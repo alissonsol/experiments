@@ -1,4 +1,6 @@
 //! Requirements: CACHE-003, CACHE-005, CACHE-007, CACHE-008, AV-005, PXY-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423f2204-5f2e-4048-94b0-111a451bbad5
 //!
 //! The shared cache (design 18): capacity and the admission stop/resume
 //! push (`POST /v1/cache/admission`), the verified inventory snapshot

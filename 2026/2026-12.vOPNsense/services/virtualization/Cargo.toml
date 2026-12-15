@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 420cc830-db55-4fe8-b90a-33ff75428ef2
 [package]
 name = "vop-virt"
 version.workspace = true

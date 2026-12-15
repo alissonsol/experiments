@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, CERT-002, CERT-005, PRX-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4215fd21-8dc7-40a8-b31e-85b48964aedc
 //!
 //! The production [`TrustStorePort`]: `PUT /v1/trust/inspection-ca` on
 //! `vop-guestd` (design 16.1, 16.4). The update carries every distributed

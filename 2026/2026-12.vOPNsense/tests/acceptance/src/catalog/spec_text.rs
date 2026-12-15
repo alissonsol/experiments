@@ -1,4 +1,6 @@
 //! Requirements: QUAL-003, QUAL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429aa054-0d50-4300-83db-8c89a9690512
 //!
 //! Expected-result text of every AT-01..AT-39 and FG-01..FG-08 row, copied
 //! verbatim from the specification (sections 19 and 21). A unit test

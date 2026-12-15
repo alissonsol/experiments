@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42872308-c451-4a74-ac38-185e37c33a16 -->
 # bazel
 
 Bazel (through Bazelisk) is the authoritative build and test system of

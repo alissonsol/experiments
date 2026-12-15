@@ -1,4 +1,6 @@
 // Requirements: CFG-001, CFG-002, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425dc8db-083d-48aa-bef6-d5a8df763dac
 // Pending approvals (header "Pending approvals" button): approve or deny;
 // disruptive approvals require a typed confirmation of their impact.
 import { CONFIRMATION_PHRASES as CONFIRM } from '../generated/constants';

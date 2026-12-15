@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004, CERT-006, REL-001, REL-002, REL-003, PERF-001, PERF-002, PERF-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425fb020-35f7-4e58-aeff-2aff38b6b8d6
 //!
 //! AT-01..AT-39 (spec section 19) as data. Expected results are verbatim
 //! spec text; requirement ids follow the design traceability matrix (26)

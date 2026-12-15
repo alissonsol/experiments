@@ -1,4 +1,6 @@
 # Requirements: QUAL-001, QUAL-002, QUAL-003
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42b8936c-49fc-4c7d-9586-ecc6f9d58744
 #
 # Example qualification environment for `vop-qual` (design 24.2). Copy it,
 # describe the real controlled lab, and only then set

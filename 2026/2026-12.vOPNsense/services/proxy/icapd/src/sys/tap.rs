@@ -1,4 +1,6 @@
 //! Requirements: SEC-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4258a67c-fdc0-4543-beba-667deb868b6a
 //!
 //! FreeBSD `tap(4)` frame writer (design 14.3 step 1): `tap0` has no
 //! address, is up, attached to no bridge and skipped by pf; every

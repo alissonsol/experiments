@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42243aa6-dea7-4be9-af3d-04c9b9935223
 # Generated dependency/version records (written by build.sh in resolve mode).
 
 package(default_visibility = ["//visibility:public"])

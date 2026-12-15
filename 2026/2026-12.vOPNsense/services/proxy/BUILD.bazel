@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42037e0b-7f5e-46b8-9b9c-dbf5c8ee7891
 # Cargo package vop-proxy (services/proxy). Third-party crates come from Cargo.toml through
 # all_crate_deps(); only workspace path dependencies are listed here.
 

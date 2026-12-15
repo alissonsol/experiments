@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42ce4e29-052b-4ef5-b4ac-f2d66fcd71fb -->
 # vopnsensed: the vOPNsense controller
 
 Requirements: APP-001..006, GUI-001, GUI-002, DAT-001..004, CFG-001

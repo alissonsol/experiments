@@ -1,4 +1,6 @@
 // Requirements: GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42374d07-1fda-4943-9521-7ca84db7b8d0
 // Browser fakes for the web entry tests: a scriptable EventSource and a
 // `fetch` that answers from the shared fake transport's fixtures.
 import type { HttpMethod } from '@vopnsense/shared/generated/index';

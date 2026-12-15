@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, UPD-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c94960-5462-4af7-9d26-cf73b0e53421
 //!
 //! Exclusive `flock(2)` on `/conf/config.xml`, the lock OPNsense's PHP
 //! `Config` class honours, acquired with a bounded wait.

@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, UPD-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427cf0a5-70ea-414f-a47e-a592908216da
 //! Parser for `pro security-status --format json` (Ubuntu security
 //! updates pending on the host). The tool reports which installed packages
 //! have security updates, not their severity, so findings are created with

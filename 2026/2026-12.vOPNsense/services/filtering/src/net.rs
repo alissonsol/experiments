@@ -1,4 +1,6 @@
 //! Requirements: SEC-001, SEC-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422c3ffe-0337-49e3-b044-a193f1c3a462
 //!
 //! Minimal CIDR type used for `HOME_NET`, suppression targets and VLAN
 //! interface names. The crate does not depend on `ipnet`; protected

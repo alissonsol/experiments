@@ -1,4 +1,6 @@
 //! Requirements: PRE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b9d342-29b4-418e-a233-e183388111df
 //!
 //! Package checksums of the `pkg` repository catalogue (`packagesite.yaml`,
 //! field `sum`), used to verify the offline package cache on the host

@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, NET-007, NET-010, PRX-002, PRX-005, SEC-001, SEC-002, SEC-003, SEC-004, CACHE-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bfa377-d5ff-489e-8d55-ac67e23fb9b5
 //!
 //! Pure rendering of one configuration revision into everything the apply
 //! pipeline delivers (design 7.3 step 4, 11.4, 12.4, 14.1-14.2, 15.1-15.2,

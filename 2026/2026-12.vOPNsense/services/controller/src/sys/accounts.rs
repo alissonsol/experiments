@@ -1,4 +1,6 @@
 //! Requirements: GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42153a24-a5d7-4f0a-85b0-4d182fcf3249
 //!
 //! Live account database lookups for the peer-credential check (design
 //! 7.1): user names and supplementary groups via `getpwuid_r` /

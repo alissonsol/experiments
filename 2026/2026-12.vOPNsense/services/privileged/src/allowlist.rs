@@ -1,4 +1,6 @@
 //! Requirements: APP-002, PRE-002, UPD-002, VM-002, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42612f4e-72fe-4bab-93b5-62319616e660
 //!
 //! Allowlists enforced by the helper on top of the contract's syntactic
 //! validation (`PrivOp::validate`):

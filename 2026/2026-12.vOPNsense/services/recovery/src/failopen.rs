@@ -1,4 +1,6 @@
 //! Requirements: FAIL-001, FAIL-004, FAIL-005, PRX-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d2a192-5e4b-47df-b875-19689e7a6396
 //!
 //! Fail-open behavior (design 13.2, 13.3):
 //!

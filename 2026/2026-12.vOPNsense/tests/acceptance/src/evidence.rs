@@ -1,4 +1,6 @@
 //! Requirements: QUAL-003, QUAL-001, REL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421b6344-feb0-4346-b031-9b5ce4510a32
 //!
 //! Write-once evidence layout:
 //!

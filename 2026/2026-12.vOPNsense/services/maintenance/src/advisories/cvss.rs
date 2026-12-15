@@ -1,4 +1,6 @@
 //! Requirements: PRE-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cfd857-bde5-4abe-82b0-3565e0bd15e6
 //! CVSS v3.0/v3.1 base score calculation from a vector string
 //! (`CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H` → 9.8), following the
 //! FIRST specification including the v3.1 `Roundup` definition. Used to

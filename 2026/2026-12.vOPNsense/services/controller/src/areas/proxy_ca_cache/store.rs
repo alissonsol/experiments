@@ -1,4 +1,6 @@
 //! Requirements: PRX-003, PRX-007, PRX-008, DAT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42293a8a-91ea-48c7-a1d3-b519737d6f5a
 //!
 //! Persistence of clients and their identity bindings in the `client` and
 //! `client_binding` tables (design 5.2, 15.3).

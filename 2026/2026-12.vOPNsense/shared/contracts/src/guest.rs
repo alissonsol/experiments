@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, NET-004, NET-005, FAIL-002, FAIL-004, LOG-003, PXY-001, PXY-002, AV-002, AV-005, PRX-003, CERT-002, CERT-004, PRE-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4216f2d2-c2d9-44da-9da9-82a3d1272efd
 //!
 //! Protocol of `vop-guestd` (design 11.4, 11.5, 16.2.1): mTLS on the
 //! management interface only. This module defines endpoint paths, request

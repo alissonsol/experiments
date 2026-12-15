@@ -1,4 +1,6 @@
 //! Requirements: APP-001, APP-002, APP-003, APP-004, APP-005, APP-006, GUI-001, GUI-002, DAT-001, DAT-002, DAT-003, DAT-004, CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 428f2252-5f23-4b45-84ef-e035e92f70d6
 //!
 //! `vopnsensed`: the single controlling process of the appliance (design 1.3,
 //! 4, 5, 7, 20). The library holds the core (state, operation engine,

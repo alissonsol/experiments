@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 4249e11b-3b3b-4be5-90c4-9d74a0256b0e -->
 # vOPNsense — client enrollment
 
 Enrollment puts a client device under HTTPS inspection (TLS decryption,

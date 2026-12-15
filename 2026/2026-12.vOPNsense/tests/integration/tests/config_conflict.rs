@@ -1,4 +1,6 @@
 //! Requirements: CFG-001, CFG-002, GUI-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b29914-1751-487e-8bd8-9e6fc826e9ec
 //!
 //! Concurrent configuration edits (design 7.3) from two GUIs at once: the
 //! native GUI on the Unix socket and the browser GUI over HTTPS.

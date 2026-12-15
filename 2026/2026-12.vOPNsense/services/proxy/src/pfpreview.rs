@@ -1,4 +1,6 @@
 //! Requirements: PRX-002, PRX-005, PRX-006, PRX-008, CERT-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425840f8-56d8-4e84-bafe-2279a10ac87b
 //!
 //! Human-readable pf-like preview of a [`RuleSet`] (design 15.2 notation).
 //! Used for golden tests, for the configuration plan/diff shown to the

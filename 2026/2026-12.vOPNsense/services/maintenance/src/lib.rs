@@ -1,4 +1,6 @@
 //! Requirements: UPD-001, UPD-002, UPD-003, UPD-004, PRE-002, PRE-004, DAT-004, CFG-002, CERT-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42131df1-25ad-47d8-982b-c5e0823265e1
 //!
 //! `vop-maintenance`: updates, advisories, version inventory, backup and
 //! restore, diagnostics and guest firmware snapshots (design 5.4, 11.3, 22).

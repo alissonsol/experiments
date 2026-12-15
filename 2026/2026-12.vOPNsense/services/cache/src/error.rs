@@ -1,4 +1,6 @@
 //! Requirements: CACHE-002, CACHE-005, CACHE-008, PXY-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b2851e-09a1-445d-9176-d7d656a303fd
 //!
 //! Error types of `vop-cache`. Parsers return [`ParseError`] (one bad line
 //! never aborts a stream: callers skip and count it); everything else

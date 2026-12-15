@@ -1,4 +1,6 @@
 //! Requirements: PRE-004, UPD-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a8c6bc-681a-4d0a-bc6f-468e038c9bbe
 //! FreeBSD security advisories: the advisory index page
 //! (`https://www.freebsd.org/security/advisories/`) and individual `.asc`
 //! advisories (Topic, Corrected, CVE Name). Applicability to the guest is

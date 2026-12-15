@@ -1,4 +1,6 @@
 //! Requirements: APP-002, FAIL-004, PRE-002, NET-010, VM-002, UPD-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 420968e0-a6c4-4944-b6c4-370c383dbaaf
 //!
 //! Request handling and the connection loop of `vopnsense-privileged`
 //! (design 4.3, 8).

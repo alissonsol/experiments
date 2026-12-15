@@ -1,4 +1,6 @@
 //! Requirements: QUAL-003, QUAL-004, REL-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 427233c9-f25a-475f-be73-cec1686dea12
 //!
 //! Run summary (`summary.json` and `summary.md`): one row per test with its
 //! verdict and reason, and explicit Pass/Fail/Blocked/Skipped counts. The

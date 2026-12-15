@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-006, CFG-002, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4266311f-ed07-40d7-9646-fd0772209c7c
 // DOM stability under the one-second clock and periodic reloads (design
 // 21.1, 21.3): the focused attention Acknowledge button survives clock
 // ticks and other items arriving (keyboard Enter stays usable); approval

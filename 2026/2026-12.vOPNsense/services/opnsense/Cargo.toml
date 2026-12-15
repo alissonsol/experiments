@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42e6b43f-1292-452a-b36d-dd99c4cda052
 [package]
 name = "vop-opnsense"
 version.workspace = true

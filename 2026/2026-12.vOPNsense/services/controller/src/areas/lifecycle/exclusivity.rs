@@ -1,4 +1,6 @@
 //! Requirements: VM-002, VM-003, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42411415-43d6-4c6c-bce2-571d9603d2a5
 //!
 //! Hypervisor exclusivity before activation (VM-002, design 10.2):
 //!

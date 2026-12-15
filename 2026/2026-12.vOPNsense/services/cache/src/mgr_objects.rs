@@ -1,4 +1,6 @@
 //! Requirements: PXY-001, CACHE-007
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42cd72e5-7d14-46b2-9226-5434210171c8
 //!
 //! Streaming parser for `squidclient mgr:objects` (Squid 6/7
 //! `statStoreEntry()` output). One entry is held in memory at a time, so

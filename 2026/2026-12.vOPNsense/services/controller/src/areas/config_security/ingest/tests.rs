@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-003, FLT-001, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4257782b-b030-406f-b115-e13f355507da
 //!
 //! Unit tests of the stream normalization: access log classes, URL hosts,
 //! attribution context, every source and kind, and the connection loop.

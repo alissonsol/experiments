@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, APP-003, FAIL-001, VM-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429395d8-11ac-46b1-8b7c-fcc5db4ccb5a
 //!
 //! A fake `vop-guestd`: an axum server emulating the `/v1/*` guest
 //! contract (`vop_contracts::guest`) over **mutual TLS** on `127.0.0.1`,

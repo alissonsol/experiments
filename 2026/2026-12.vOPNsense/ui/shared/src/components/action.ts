@@ -1,4 +1,6 @@
 // Requirements: GUI-002, CFG-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a2949c-9d04-41b1-9daf-c55111837988
 // Action buttons: pending state is set on click before any await, the
 // controller acknowledges long-running work with an operation id within one
 // second, and errors are reported where the operator acted.

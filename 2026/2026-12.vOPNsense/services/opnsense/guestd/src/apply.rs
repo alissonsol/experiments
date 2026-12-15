@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, CFG-001, UPD-004, REQ-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 424dfb2d-747c-4c21-a562-23f774651395
 //!
 //! `POST /v1/config/apply` workflow (design 11.4):
 //!

@@ -1,4 +1,6 @@
 //! Requirements: APP-001, APP-005, APP-006, PRE-001, PRE-002, PRE-003, VM-001, VM-002, VM-003, VM-004, VM-005, NET-001, NET-002, NET-009, NET-010, FAIL-001, FAIL-002, FAIL-003, FAIL-004, FAIL-005, FAIL-006, IMG-001, IMG-002, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 425a62fa-fb14-4702-ada1-8b8288c701b9
 //!
 //! Lifecycle area (design 4.4, 5.1, 9–13, D09): everything that brings the
 //! appliance up, keeps it up and takes it down again.

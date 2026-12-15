@@ -1,4 +1,6 @@
 //! Requirements: FLT-001, FLT-002, SEC-001, SEC-003, LOG-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a2d8d8-304a-42da-82bf-f92bf14c9061
 //!
 //! Event normalisation (FLT-001): Suricata eve JSON from both instances
 //! ([`eve`]) and pf filterlog lines ([`filterlog`]) become

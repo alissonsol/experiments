@@ -1,4 +1,6 @@
 //! Requirements: APP-003, GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42d08d06-82d0-4e59-87c4-64ba5f43bf06
 //!
 //! Access control on the controller's real transports (design 4.1, 20.1):
 //!

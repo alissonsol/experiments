@@ -1,4 +1,6 @@
 //! Requirements: AV-004, AV-005, SEC-005, CACHE-001, CACHE-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4292a8ea-4f76-4ea0-890c-8e5a96d404b7
 //!
 //! Oversize decisions of design 17.3 and the block pages icapd returns:
 //!

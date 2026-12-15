@@ -1,4 +1,6 @@
 //! Requirements: GUI-001, GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423339a5-d367-4796-ba3a-d928dad1164c
 //!
 //! TypeScript bindings for every API type (design 21.1): each type is
 //! rendered with `ts-rs` (large integers as `number`, since every 64-bit

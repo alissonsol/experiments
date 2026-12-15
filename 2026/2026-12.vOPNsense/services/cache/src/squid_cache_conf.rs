@@ -1,4 +1,6 @@
 //! Requirements: CACHE-001, CACHE-002, CACHE-003, CACHE-004, CACHE-005, CACHE-006, CACHE-008
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4213067f-1d62-4fbb-baa1-d08a857e9de7
 //!
 //! Renders `/usr/local/etc/squid/vop_cache.conf` (design 18.2) from the
 //! template `packaging/opnsense/templates/squid-cache/vop_cache.conf.tera`.

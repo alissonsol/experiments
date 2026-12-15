@@ -1,4 +1,6 @@
 //! Requirements: UPD-004, IMG-003, VM-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4220cf8f-9ec7-4fd1-8da5-7f396a740aa2
 //!
 //! Snapshot commit and revert against the lifecycle: a shut-off VM is
 //! started through the lifecycle for the commit and the revert announces

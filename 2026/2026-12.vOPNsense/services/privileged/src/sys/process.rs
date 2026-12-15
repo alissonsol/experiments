@@ -1,4 +1,6 @@
 //! Requirements: APP-002, PRE-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42625999-4161-420b-be30-d0487c0e6971
 //!
 //! Production [`Executor`]: `tokio::process` with a fixed argv, a cleared
 //! environment (`PATH` plus the command's explicit variables), stdin from

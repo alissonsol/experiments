@@ -1,4 +1,6 @@
 //! Requirements: AV-001, AV-002, AV-003, AV-004, FAIL-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421806e5-e21d-41a9-a28c-301cfdfd94e2
 //!
 //! Tests of the c-icap configuration overlay.
 

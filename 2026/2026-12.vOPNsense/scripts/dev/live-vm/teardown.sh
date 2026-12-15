@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: QUAL-001
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 429488c3-3082-47f4-bb12-35dcc9a84693
 # Removes every libvirt object of the live OPNsense VM pre-validation: the
 # vop-qa-opnsense and vop-qa-client domains (with NVRAM), the vop-qa-* isolated networks and
 # the vop-qa-pool storage pool with its volumes, then verifies that

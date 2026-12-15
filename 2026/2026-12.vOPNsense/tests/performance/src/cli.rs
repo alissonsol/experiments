@@ -1,5 +1,7 @@
 //! Requirements: TEST-P01, TEST-P02, TEST-P03, TEST-P04, TEST-P05, PERF-002, PERF-003, QUAL-003,
 //! QUAL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42f9c7b0-2e09-409e-bcc6-722859913e46
 //!
 //! Command-line interface of `vop-loadgen`:
 //!

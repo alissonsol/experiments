@@ -1,4 +1,6 @@
 // Requirements: PXY-001, PXY-002, PXY-003, PRX-003, PRX-007, PRX-008, CACHE-008, AV-005, LOG-002, LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423c6d08-906a-4f35-8247-94c06721ae92
 // Proxy tab (design 21.2): clients (enrolled vs direct with reasons,
 // binding, CA generation, probe and actions), the verified cache inventory
 // with its uncertainty banner, quarantine, transactions, metrics with

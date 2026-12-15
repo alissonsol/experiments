@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42a240c5-3abb-456c-8f48-903eb8e8214c
 """vOPNsense Rust macros: vop_rust_library / vop_rust_binary / vop_rust_test and
 the per-crate composite vop_rust_crate.
 

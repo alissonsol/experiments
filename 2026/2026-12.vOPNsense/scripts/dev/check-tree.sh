@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-002, DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 427288eb-19b2-4f19-8d3e-a62ee0e582fd
 # Repository structure validation only (design 23.1). No package installation
 # or network changes. Verifies the required files, the specification checksum
 # (unchanged), shell syntax and executable flags. Every problem is reported

@@ -1,4 +1,6 @@
 // Requirements: APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42634674-7587-433d-b4bc-2d80fb1c8192
 // polkit rules for vOPNsense (design 4.3). Installed as
 // /etc/polkit-1/rules.d/00-vopnsense.rules by libexec/vopnsense-install.
 //

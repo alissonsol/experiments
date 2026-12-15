@@ -1,4 +1,6 @@
 # Requirements: DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 427ebc9d-0f37-430b-b478-2fd792f0e32d
 # Exact Rust toolchain for Cargo-based developer commands (written by build.sh
 # in resolve mode; Bazel uses the same version via
 # bazel/dependencies/toolchains.MODULE.bazel).

@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42b26579-2c2a-45ac-baac-a36de75508ef -->
 # ui/native — `vopnsense-native` (Tauri 2)
 
 Native Ubuntu desktop GUI of vOPNsense (design 21.1, 21.4; decision D02). The

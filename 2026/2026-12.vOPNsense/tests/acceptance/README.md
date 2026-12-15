@@ -1,3 +1,4 @@
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42c6a72b-641c-4b69-8a91-55da3f4fa611 -->
 # vop-qual — qualification harness
 
 Requirements: QUAL-001–QUAL-004, REL-001–REL-003 (spec sections 17–21; design 24.2 and 25).

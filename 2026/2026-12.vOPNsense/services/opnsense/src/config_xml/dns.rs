@@ -1,4 +1,6 @@
 //! Requirements: NET-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 422b5fc2-20ab-400b-b682-35f7a6a94652
 //!
 //! Unbound resolver (design 12.3) through the MVC model
 //! `OPNsense/unboundplus`: listens on the protected networks and localhost

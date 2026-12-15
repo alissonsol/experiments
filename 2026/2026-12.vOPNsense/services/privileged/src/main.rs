@@ -1,4 +1,6 @@
 //! Requirements: APP-002, APP-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 429af915-1673-4ded-b254-1eff4ae01d64
 //!
 //! `vopnsense-privileged` binary: parses arguments, loads the approval key
 //! and admission state, re-applies the persisted boot guard, listens on the

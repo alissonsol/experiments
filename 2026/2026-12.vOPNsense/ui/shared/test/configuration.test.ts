@@ -1,4 +1,6 @@
 // Requirements: CFG-001, CFG-002, NET-010, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42b9de82-980f-42fc-8dc3-49de6a85d0fc
 // Configuration tab: every page shows current vs proposed values with
 // Validate / Plan / Apply / Discard and the revision history; validation
 // issues map to fields by path; disruptive plans need a typed

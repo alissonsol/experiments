@@ -1,4 +1,6 @@
 //! Requirements: PRE-001, DEV-001, QUAL-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4241cd48-f89b-4987-a302-b4833fef3f62
 //!
 //! `/proc/cpuinfo` parsing: vendor, model, sockets, physical cores, logical
 //! threads, flags and the hardware virtualization extension (`vmx`/`svm`).

@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, GUI-001, GUI-002, APP-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42aa8031-735b-41de-807f-cab9700c4b06
 //!
 //! Clients of the controller's real transports: HTTP/1.1 over its Unix
 //! API socket (peer credentials are taken by the server from the socket),

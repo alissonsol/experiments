@@ -1,4 +1,6 @@
 //! Requirements: PRX-001, SEC-003, SEC-004, CACHE-008, CERT-004, AV-006, UPD-004, REQ-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bb92ae-931b-47d1-ab7d-dfc5bb09c65b
 //!
 //! Tests of the allowlisted guest file writer.
 

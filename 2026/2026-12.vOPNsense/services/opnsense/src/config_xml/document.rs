@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, APP-003, NET-003, NET-005, NET-006, NET-008, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423c8ab9-2a60-427b-9d52-214360b94d7b
 //!
 //! The full initial `/conf/config.xml` written by `first-boot.sh` (design
 //! 11.2 step 3a): system identity, the `admins` group, `root` with the new

@@ -1,4 +1,6 @@
 //! Requirements: APP-002, UPD-002, FAIL-004, NET-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42eda077-478c-4e46-a8e5-faab757ebd4d
 //!
 //! Small host operations (design 8): `SetLinkState` (only vOPNsense bridges
 //! and ports enslaved to them, verified at run time with `ip -j link`),

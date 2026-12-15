@@ -1,4 +1,6 @@
 //! Requirements: LOG-001, LOG-003, FLT-001, PXY-003
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42259bd4-2715-4876-ad81-6991d31c12e0
 //!
 //! Guest stream ingestion of the configuration & security area through
 //! its background start: records reach telemetry and the bus, replays

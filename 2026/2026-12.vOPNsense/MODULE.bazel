@@ -1,4 +1,6 @@
 # Requirements: DEV-001, DEV-005
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42b4101b-cdee-4a77-900d-0dce2bf59cf6
 # vOPNsense Bazel module (Bzlmod). Bazel is the authoritative build and test
 # system (DEV-005). Rust crates come from the root Cargo workspace through
 # crate_universe; versions of the Rust toolchain and the FreeBSD sysroot are

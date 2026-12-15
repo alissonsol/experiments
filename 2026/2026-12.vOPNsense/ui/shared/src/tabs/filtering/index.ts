@@ -1,4 +1,6 @@
 // Requirements: FLT-001, FLT-002, SEC-002, SEC-005, LOG-002, LOG-003, GUI-002, CFG-002, LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42bb0d94-e295-4aae-acae-02a649c15dc3
 // Filtering tab (design 21.2): searchable, sortable, exportable security
 // events with distinct badges per category and honest action labels
 // (alert vs blocked vs terminated with delivered bytes); statistics with

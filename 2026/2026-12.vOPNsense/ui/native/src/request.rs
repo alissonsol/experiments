@@ -1,4 +1,6 @@
 //! Requirements: APP-003, GUI-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421db821-fe7c-43b3-9564-7e6d6e7111c6
 //!
 //! Validation of the requests the webview may send through the `api`
 //! command, and their translation into HTTP/1.1 requests for the

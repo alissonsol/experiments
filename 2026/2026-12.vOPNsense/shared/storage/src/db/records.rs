@@ -1,4 +1,6 @@
 //! Requirements: DAT-002, DAT-004, CFG-001, VM-005, FAIL-006, APP-002, GUI-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426828d1-13fc-4a87-a210-28da4e43af8e
 //! Typed helpers over the state database tables: configuration revisions with
 //! optimistic concurrency, applied state, approvals, operations, audit,
 //! restart-attempt sliding window and attention items (design 5.2, 10.3, 21.3).

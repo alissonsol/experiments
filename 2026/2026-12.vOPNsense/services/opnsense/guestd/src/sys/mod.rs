@@ -1,4 +1,6 @@
 //! Requirements: PRE-003, REQ-005, APP-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42a3c8a6-aed4-45ae-b71a-2838e65a495b
 //!
 //! Side-effect boundary of `vop-guestd`. Everything that touches the real
 //! guest (process execution, file locks on `/conf/config.xml`, ownership

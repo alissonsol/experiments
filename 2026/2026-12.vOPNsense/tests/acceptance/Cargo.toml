@@ -1,3 +1,5 @@
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42a8321b-aa3d-4dd9-87b2-82f32f39e660
 [package]
 name = "vop-qual"
 version.workspace = true

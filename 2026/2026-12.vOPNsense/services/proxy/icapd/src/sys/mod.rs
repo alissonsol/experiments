@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, AV-005, AV-006
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42edd80e-7f91-4f5d-b351-1b22fa7ddb6b
 //!
 //! Operating-system and daemon adapters (not exercised hermetically by the
 //! coverage gate): the FreeBSD `tap(4)` frame writer, the Squid `PURGE`

@@ -1,4 +1,6 @@
 //! Requirements: SEC-002, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42201c25-69ab-4641-9e15-c311d3196a70
 //!
 //! Side-effecting adapters. The only one is the versioned inventory store
 //! (`ids_inventory_<ts>.json` under the runtime state directory, design

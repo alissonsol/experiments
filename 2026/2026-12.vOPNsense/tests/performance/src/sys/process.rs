@@ -1,4 +1,6 @@
 //! Requirements: TEST-P01
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42fc4dbc-1f8f-44fb-8c21-db935495484c
 //!
 //! Real [`CommandRunner`]: runs a program with `std::process::Command` and
 //! captures its output.

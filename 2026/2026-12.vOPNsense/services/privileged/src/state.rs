@@ -1,4 +1,6 @@
 //! Requirements: APP-002, FAIL-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42ea1f0d-d08f-4607-90d9-c05495448990
 //!
 //! Persistent admission state (design 4.3, 8): the single-use nonces of
 //! accepted approval tokens (until they expire) and the fail-open policy

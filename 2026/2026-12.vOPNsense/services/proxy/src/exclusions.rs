@@ -1,4 +1,6 @@
 //! Requirements: PRX-005, PRX-002, PRX-008, SEC-004, SEC-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42021e89-7982-4fbb-8388-03f4b8fa75b8
 //!
 //! Sensitive-destination and pinned/mTLS no-interception policy (design
 //! 15.6, 15.2):

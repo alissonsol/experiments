@@ -1,4 +1,6 @@
 // Requirements: GUI-001, GUI-002, APP-006, MON-001, LOG-003, LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 421eb558-005c-4b77-a1f7-00df0c5a5c2b
 // Application store (design 21.1): the state snapshot, live entities fed by
 // the SSE stream (operations, attention items, metrics, security events,
 // proxy transactions) and invalidation counters that views use to reload

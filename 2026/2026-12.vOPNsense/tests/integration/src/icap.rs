@@ -1,4 +1,6 @@
 //! Requirements: QUAL-001, SEC-003, SEC-005, AV-003, AV-004
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c700d0-4b51-4890-8b9f-ed852f3bf677
 //!
 //! Support for the `vop-icapd` end-to-end tests: the whole service
 //! started from its library entry point (`vop_icapd::app::start`) with

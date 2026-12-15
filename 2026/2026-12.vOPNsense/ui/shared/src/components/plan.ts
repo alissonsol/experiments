@@ -1,4 +1,6 @@
 // Requirements: CFG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42080302-ad29-4c97-ab68-c43a9cecf7dd
 // Plan steps with their impact, expected interruption and privilege, shown
 // before a change is applied (CFG-001: the expected operational impact is
 // presented before applying).

@@ -1,4 +1,6 @@
 //! Requirements: VM-001, VM-003, VM-005, MON-001, NET-009
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 423900c6-35f8-4669-85fa-919b8340641d
 //! [`Hypervisor`] implemented with `virsh -c qemu:///system` (design D06).
 //! Command construction and parsing live in [`crate::virsh_cli`]; this module
 //! only sequences calls through a [`CommandRunner`].

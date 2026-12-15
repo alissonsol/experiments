@@ -1,4 +1,6 @@
 //! Requirements: AV-001, AV-004, FAIL-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4287bd93-30fb-4391-b0fe-2c019aa32cdc
 //!
 //! One-shot ICAP exchange over loopback TCP, used by the c-icap overlay's
 //! self-check ([`crate::cicap_overlay`]): send a request, read the answer

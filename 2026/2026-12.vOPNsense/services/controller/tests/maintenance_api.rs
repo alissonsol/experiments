@@ -1,4 +1,6 @@
 //! Requirements: DAT-004, CERT-005, CFG-002, LOG-001, LOG-002, LOG-003, UPD-001, UPD-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4249eac6-1276-43e6-9e11-6a81a9df32a1
 //!
 //! Maintenance endpoints through the real router with a fake application
 //! and the scripted maintenance backend: backup/restore round trip,

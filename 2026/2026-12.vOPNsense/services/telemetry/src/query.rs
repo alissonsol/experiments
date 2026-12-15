@@ -1,4 +1,6 @@
 //! Requirements: FLT-001, FLT-002, PXY-003, MON-001, LOG-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 426adffc-ee77-4b9c-bf31-d7b71c279b08
 //!
 //! Read side of the telemetry store: filtered, sorted, cursor-paginated
 //! queries over the daily partitions.

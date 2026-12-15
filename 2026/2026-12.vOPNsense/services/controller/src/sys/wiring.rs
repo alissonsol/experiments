@@ -1,4 +1,6 @@
 //! Requirements: CERT-001, MON-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42308dc0-a106-4d2a-b140-4d6fa200af7b
 //!
 //! Production dependencies of the runtime wiring: the RSA key source
 //! (`openssl genpkey`, fixed argv in `vop_certs::sys`), the client

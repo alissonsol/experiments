@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, AV-003, AV-004, AV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42827d63-324a-4798-b9aa-9c6747b93996
 //!
 //! RFC 3507 server: connection loop with keep-alive, bounded heads and
 //! encapsulated headers, read/idle timeouts, `Max-Connections` enforcement

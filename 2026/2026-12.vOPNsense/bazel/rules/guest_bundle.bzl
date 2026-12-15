@@ -1,4 +1,6 @@
 # Requirements: DEV-005, IMG-003
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4284ac0d-16e8-4ddb-a806-712225f0db12
 """guest_bundle: packages the FreeBSD guest binaries (vop-guestd, vop-icapd),
 the OPNsense rc.d scripts and templates into
 vop-guest-<version>-freebsd<major>-amd64.tar.zst with a SHA-256 manifest.

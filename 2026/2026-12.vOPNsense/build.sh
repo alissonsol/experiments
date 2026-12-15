@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-001, DEV-005, DEV-006, APP-002
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 42db3a44-e20a-46ea-91fa-a0408d324252
 # vOPNsense build entry point (design 3.3, 23, 24.1).
 #
 #   build.sh [--locked] [--skip-prereq] [--offline] [--skip-tests] [--no-native]

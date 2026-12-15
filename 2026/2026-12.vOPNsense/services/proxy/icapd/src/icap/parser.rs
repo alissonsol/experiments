@@ -1,4 +1,6 @@
 //! Requirements: SEC-003, AV-003, AV-005
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42dc9f44-6926-473e-b981-e971ee40edf4
 //!
 //! RFC 3507 request heads and the `Encapsulated` header: pure parsers with
 //! strict validation (method, URI, version, offsets ascending, exactly one

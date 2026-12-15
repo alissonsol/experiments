@@ -1,4 +1,6 @@
 //! Requirements: VM-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 4247129f-fa62-4cf6-8f8b-77f7695f8e8c
 //!
 //! `ShutdownForeignVm` (design 8, 10.4): graceful shutdown only, per
 //! hypervisor kind (`virsh shutdown`, `VBoxManage controlvm acpipowerbutton`,

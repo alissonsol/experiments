@@ -1,4 +1,6 @@
 //! Requirements: APP-005, DAT-001, MON-001, GUI-002
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42c77ead-347c-46cb-b0d6-28f0904bca14
 //!
 //! Periodic core work: the state tick (keeps the snapshot's freshness
 //! current for stream clients), the runtime-root health check every 10 s

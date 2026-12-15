@@ -1,4 +1,6 @@
 //! Requirements: APP-002, FAIL-004, DAT-001
+// COPYRIGHT (c) 2026 by Alisson Sol et al.
+// GUID 42457927-0578-4b2b-b2ec-9b3ac2836105
 //!
 //! Admission: wrong peer, missing/replayed/foreign tokens, path traversal,
 //! persistence of the replay guard across restarts, and journal outcomes.

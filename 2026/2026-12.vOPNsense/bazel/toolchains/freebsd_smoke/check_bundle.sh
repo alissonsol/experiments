@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: DEV-005, IMG-003
+# COPYRIGHT (c) 2026 by Alisson Sol et al.
+# GUID 4294f247-fe4d-4ee3-83f3-7322f4434134
 # Test: a guest bundle unpacks, carries BUNDLE_INFO with the FreeBSD ABI, and
 # its SHA256SUMS manifest verifies every file.
 set -euo pipefail
