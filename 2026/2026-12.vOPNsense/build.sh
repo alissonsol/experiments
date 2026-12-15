@@ -1221,10 +1221,13 @@ step_promote() {
 run_cargo_pipeline() {
   setup_cargo
   step_fmt
+  # The UI comes before every Cargo step that compiles vopnsense-native:
+  # tauri::generate_context! needs ui/native/src-ui/dist at compile time,
+  # and a fresh clone has no dist yet.
+  step_ui
   step_cargo_clippy
   step_cargo_test
   step_rust_coverage
-  step_ui
   step_host_build
   step_sysroot
   step_guest_build
