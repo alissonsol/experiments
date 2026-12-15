@@ -63,11 +63,14 @@
 //! clamd restart. Without a [`HostOps`] (not wired) the directives are
 //! composed only while the log directory exists.
 //!
-//! A clamd that rc, the GUI or configd started and that exited because it
-//! could not open its `LogFile` is **not** restarted by guestd
-//! ([`crate::configctl::Configctl::reconcile_clamd_limits`] leaves a
-//! stopped clamd alone): health reports clamd down (fail closed) until the
-//! next `configctl clamav start` (operations guide, "Known open items").
+//! A clamd that rc, the GUI or configd started and that exited (for
+//! example because it could not open its `LogFile`) is started again by
+//! the reconcile task through `configctl clamav start` while the operator
+//! keeps ClamAV enabled, with an exponential backoff between starts: every
+//! start guestd issues counts, and the backoff resets only after clamd has
+//! stayed up for `CLAMD_START_STABLE`
+//! ([`crate::configctl::Configctl::reconcile_clamd_limits`]); health
+//! reports clamd down (fail closed) until it runs with the overlay.
 //!
 //! The overlay is applied before every `configctl clamav start|restart`
 //! ([`crate::configctl::Configctl::with_clamd_limits`]); after the start

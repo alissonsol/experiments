@@ -1,4 +1,4 @@
-//! Requirements: LOG-001, LOG-003, FLT-001, PXY-003
+//! Requirements: LOG-001, LOG-003, FLT-001, PXY-003, AV-001, AV-004
 //!
 //! Guest stream ingestion (design 19): records of `GET /v1/stream` are
 //! read from the committed checkpoint, normalized and submitted to the
@@ -12,6 +12,11 @@
 //!   with their inspection outcome; both share the `txid` dedupe key);
 //! * `icapd`: security events and transactions to telemetry; every event
 //!   is forwarded to the proxy & CA area ([`Forward`]);
+//! * `clamd`: clamd's verdict lines ([`clamd`]) become antivirus security
+//!   events (c-icap scans and on-demand scans); vop-icapd's own `INSTREAM`
+//!   scans are skipped (reported through `icapd`); possible c-icap
+//!   self-checks (EICAR on a c-icap spool file) are published and stored
+//!   like every other verdict, with severity `info`;
 //! * `ndp` and `enroll-page` are forwarded; the remaining sources reach
 //!   other consumers through [`super::ConfigSecurity::subscribe_stream`].
 //!
@@ -45,6 +50,8 @@ use vop_filtering::events::{
 use vop_filtering::inventory::Inventory;
 use vop_filtering::net::Cidr;
 use vop_telemetry::{IngestHandle, StreamCursor, TelemetryError, TelemetryRecord};
+
+pub mod clamd;
 
 /// Delay before reconnecting a broken guest stream.
 pub const RECONNECT_DELAY: Duration = Duration::from_secs(2);
@@ -97,6 +104,13 @@ pub struct IngestCounters {
     pub forwarded: u64,
     /// Lines that could not be parsed.
     pub parse_errors: u64,
+    /// clamd verdicts of vop-icapd's own `INSTREAM` scans (reported
+    /// through the `icapd` source, not counted again).
+    pub clamd_icapd_skipped: u64,
+    /// clamd EICAR verdicts on c-icap spool files: guestd's c-icap
+    /// self-check or a client's EICAR test (also counted in
+    /// `security_events`; clamd's log cannot tell them apart).
+    pub clamd_possible_selfchecks: u64,
     /// Connections opened.
     pub connections: u64,
     /// Reconnects after a telemetry stream gap.
@@ -389,7 +403,30 @@ impl Ingestor {
                     f.enroll_download();
                 }
             }
-            StreamSource::SquidStore | StreamSource::Clamd | StreamSource::DhcpLeases => {}
+            StreamSource::Clamd => match clamd::classify(rec, self.clock.now()) {
+                // A possible self-check is published and stored like any
+                // verdict (severity `info`), so the live view, the live
+                // metrics and the telemetry statistics count the same
+                // records.
+                clamd::Disposition::Report(e) => {
+                    self.bump(|c| c.security_events += 1);
+                    self.bus.publish(DomainEvent::SecurityEvent((*e).clone()));
+                    out.push(TelemetryRecord::Security(*e));
+                }
+                clamd::Disposition::PossibleSelfCheck(e) => {
+                    self.bump(|c| {
+                        c.security_events += 1;
+                        c.clamd_possible_selfchecks += 1;
+                    });
+                    self.bus.publish(DomainEvent::SecurityEvent((*e).clone()));
+                    out.push(TelemetryRecord::Security(*e));
+                }
+                clamd::Disposition::ReportedByIcapd => {
+                    self.bump(|c| c.clamd_icapd_skipped += 1);
+                }
+                clamd::Disposition::Ignored => {}
+            },
+            StreamSource::SquidStore | StreamSource::DhcpLeases => {}
         }
         out
     }

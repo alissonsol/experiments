@@ -485,8 +485,14 @@ chain blocks with the vOPNsense block page. Each check therefore logs one
 `Eicar-Test-Signature` detection in c-icap's log on the guest
 (`/var/log/cicap/`) and one `FOUND` line in clamd's log, once per c-icap
 process (after a boot, a proxy apply, an update or a c-icap restart). These
-lines are expected and need no action. A detection of EICAR or anything
-else at other times, or several per c-icap start, comes from real traffic.
+lines are expected and need no action. The controller records every
+EICAR detection on a c-icap spool file, whenever it happens, as an `info`
+antivirus event described as a possible self-check, because clamd's log
+cannot tell the self-check from a client's EICAR test download through the
+proxy. Such an event therefore also appears for a client's EICAR test.
+Several per c-icap start, or one at other times, come from real traffic.
+Any other signature is reported as a high-severity detection
+(`Heuristics.Limits.Exceeded` limit hits as medium).
 
 ### 4.9 Startup and stopping
 
@@ -610,7 +616,8 @@ decides), guest snapshot commit and revert through the VM lifecycle, the
 build summary's NET-004 skip count, the live-VM evidence checks and
 clamd's file log (guestd's composed `clamd.conf` sets `LogFile`, which
 os-clamav's syslog-only template never did, so the streamed clamd log was
-empty on 26.7). These changes are covered by automated tests but have not
+empty on 26.7), guestd starting a stopped clamd again, and the
+controller's antivirus events from clamd's log. These changes are covered by automated tests but have not
 run on a live guest.
 
 **Feasibility verification items (not yet run against real components):**
@@ -689,17 +696,30 @@ run on a live guest.
   until c-icap-modules or clamd fix descriptor passing over the Unix
   socket, which would allow a group-restricted socket instead (design
   0.3, "c-icap configuration on 26.7").
-- **clamd's file log.** guestd's composed `clamd.conf` makes clamd write
-  `[logs] clamd` (default `/var/log/clamav/clamd.log`), and guestd streams
-  it to the controller. Two gaps remain. The controller does not yet turn
-  these records into security events, so clamd detections through c-icap
-  (`FOUND`) and limit hits (`Heuristics.Limits.Exceeded`) reach it but
-  are not shown or alarmed. And clamd exits when it cannot open that file
-  (for example a missing `/var/log/clamav` after a reboot with a RAM-disk
-  `/var/log`): a clamd started at boot, from the GUI or by configd that
-  exits for this reason is not restarted by guestd. Health reports clamd
-  down (fail closed) until clamd is started again (`configctl clamav
-  start`, an apply, or the ClamAV service page).
+- **Stopped clamd is started again by guestd.** guestd starts a stopped
+  clamd again within about 60 s while ClamAV is enabled (`service
+  clamav_clamd enabled`), through `configctl clamav start` and the
+  verified start path (for example after clamd exited because it could
+  not open its `LogFile`). Every start guestd makes counts towards a
+  backoff of 2 min doubling to 30 min, including starts that pass
+  verification; the backoff resets once clamd has run with the overlay
+  for 10 min after guestd's last start, or while ClamAV is disabled.
+  Health reports clamd down (fail closed) meanwhile. A `clamav stop`
+  through guestd keeps clamd down until the next start or restart
+  requested through guestd; guestd keeps that in memory only, so it is
+  lost when guestd restarts. Stopping clamd from the GUI while ClamAV
+  stays enabled is undone within a minute: disable ClamAV to keep it
+  down. guestd's start never overlaps another clamav action such as an
+  apply's `clamav restart`. Not yet run live.
+- **clamd detections from clamd's log.** The controller turns clamd's
+  `FOUND` lines into antivirus security events: c-icap scans are
+  `blocked`, on-demand scans `alerted`, vop-icapd's own scans are skipped
+  (vop-icapd reports them itself). The events carry no client, URL or
+  path, because clamd's log does not attribute c-icap scans. Not yet run
+  live. A limit hit (`Heuristics.Limits.Exceeded`) from clamd's log raises
+  the live metrics' AV detection count but is counted as an incomplete
+  scan, not a detection, in the telemetry statistics (as for vop-icapd's
+  own limit events).
 - **Policy exceptions.** Only IDS-rule exceptions have a producer. Exceptions
   for the firewall, AV, HTTPS inspection and allow/block are refused with
   422. They are never stored and never silently ignored.

@@ -223,15 +223,36 @@ changes. Then:
    symlink. The log directives are then always composed; a log that
    cannot be prepared is a composition fault (the previous composed file
    stays). Without a host adapter the log lines are composed only while
-   the directory exists. The paths come from `OverlayPaths::for_config`
-   (`LogFile` = the configured `[logs] clamd`, the file the stream
-   tails). Open points: `app.rs` must build the overlay with
-   `OverlayPaths::for_config(&cfg)` and `.with_host(deps.host.clone())`
-   (until then it uses the default path and the directory-exists rule);
-   and a clamd that rc, the GUI or configd started and that exited on an
-   unopenable `LogFile` is not restarted by guestd
-   (`reconcile_clamd_limits` leaves a stopped clamd alone), so clamd stays
-   reported down until the next `configctl clamav start`.
+   the directory exists (unit tests only: guestd builds the overlay with
+   `OverlayPaths::for_config(&cfg)` and `.with_host(deps.host)`, so
+   `LogFile` is the configured `[logs] clamd`, the file the stream tails,
+   and its directory and file are prepared before every composition).
+   **Stopped clamd.** A clamd that rc, the GUI or configd started and that
+   exited (for example on an unopenable `LogFile`) is started again by the
+   60 s task (`reconcile_clamd_limits`) through `configctl clamav start`
+   and the verified start path (overlay composed first, the started clamd
+   checked), only when the overlay is installed, configd defines `clamav
+   start`, the operator keeps ClamAV enabled (`service clamav_clamd
+   enabled` exits 0; without that probe, or when it cannot run, clamd
+   counts as disabled), no start waits for the signature database (item
+   7 owns that one) and no `clamav stop` was requested through guestd
+   since the last requested `clamav start` or `restart` (kept in memory
+   only, lost when guestd restarts). Every start
+   guestd makes counts, also one that passed its check (a clamd that dies
+   after it, e.g. OOM-killed once the database loaded, is not restarted
+   every tick): the next start comes 2 min after the first, doubling up
+   to 30 min; a deferred tick reports clamd down again without starting.
+   The backoff resets once clamd is seen running with the overlay 10 min
+   (`CLAMD_START_STABLE`) after guestd's last start, and while ClamAV is
+   disabled. Every `clamav` action through `run_and_verify` (guest-files
+   apply, controller requests, reconcile tasks) holds one lock; the start
+   of a stopped clamd only tries it and skips the tick while another
+   clamav action runs (an apply's `clamav restart` leaves no clamd for a
+   moment), then repeats its checks and observes clamd once more before
+   starting it. Meanwhile health reports clamd down (fail closed). Note: a
+   clamd the operator stopped from the GUI while ClamAV stays enabled is
+   started again within a minute; disabling ClamAV keeps it down. Not
+   yet run live (covered by unit tests with fakes).
 9. **vOPNsense c-icap configuration on OPNsense 26.7** (`cicap_overlay`,
    design 0.3 "c-icap configuration on 26.7"). os-c-icap 1.9 scans through
    clamd TCP and shows its stock block page. Before every `cicap
@@ -532,7 +553,7 @@ The components can be used on their own. Each takes the `sys` traits.
 |---|---|
 | `config` | `GuestdConfig::load/from_toml`, `DEFAULT_CONFIG_PATH`, `Paths::{acl_snapshot, probe_arm, tables_dir, enroll_state, admission_state, guest_file, ndp_log, lease_log, enroll_log}` |
 | `config_merge` / `xml_dom` | `merge_sections(original, &[XmlSection]) -> MergeOutcome{xml, changes}`, `parse_document`, `apply_edits` |
-| `configctl` | `Allowlist::{parse_file, load_dir, resolve}`, `Configctl::{check, run, run_and_verify, reconcile_clamav, reconcile_clamd_limits, reconcile_ids_rules, clamav_start_pending, with_squid_check, with_clamd_rc_probe, with_clamd_limits, with_ids_rules, with_cicap_overlay, reconcile_cicap_overlay}` |
+| `configctl` | `Allowlist::{parse_file, load_dir, resolve}`, `Configctl::{check, run, run_and_verify, reconcile_clamav, reconcile_clamd_limits, reconcile_ids_rules, clamav_start_pending, with_squid_check, with_clamd_rc_probe, with_clamd_limits, with_ids_rules, with_cicap_overlay, reconcile_cicap_overlay, reconcile_clamd_limits_at}`, `clamd_start_backoff_delay`, `CLAMD_START_BACKOFF_BASE`, `CLAMD_START_BACKOFF_MAX`, `CLAMD_START_STABLE` |
 | `clamd_limits` | `ClamdLimitOverlay::{ensure, running_clamd, running_clamd_settled, observe, fault, set_fault, set_runtime_fault, installed, with_settle_delay}`, `RunningClamd`, `OverlayPaths::{under, for_config, with_log_file, log_file_on_disk}`, `ClamdLog`, `ClamdLimitOverlay::{prune_rotated_logs, with_host}`, `prepare_log`, `limits_from_icapd_toml`, `compose`, `check_clamconf`, `rc_conf_text`, `config_file_arg`, `runs_with_overlay`, `is_rotated_log`, `rotated_logs_to_prune` |
 | `probe_origin` | `ProbeOrigin::{new, tick, ensure_material, tls_config, gateways, problems, serving}`, `serve`, `peer_allowed`, `probe_host_from_icapd_toml`, `openssl_config` (design 15.5 [FG-04] fallback: TLS origin on every protected gateway, port 443, with a guest-generated probe-origin CA at `/usr/local/vopnsense/etc/probe-origin/ca.pem` that the proxy include trusts; only the guest itself is served) |
 | `leases` | `protected_interfaces` (enabled, described, static-addressed interfaces of `config.xml`, management excluded by guestd's listen address), `networks_from_config_xml`, `with_networks` |

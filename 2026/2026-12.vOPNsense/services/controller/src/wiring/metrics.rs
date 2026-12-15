@@ -80,7 +80,17 @@ impl EventCounts {
                 EventCategory::Firewall if e.action.is_blocking() => self.fw_blocks += 1,
                 EventCategory::RoutedIds if e.action.is_blocking() => self.ids_blocks += 1,
                 EventCategory::RoutedIds if e.action == Action::Alerted => self.ids_alerts += 1,
-                EventCategory::Malware => self.av_detections += 1,
+                // A detection is an outcome, not a category (as telemetry's
+                // stats): Malware-category limit and scan-error outcomes are
+                // incomplete scans, not detections (FLT-001/FLT-002).
+                EventCategory::Malware
+                    if matches!(
+                        e.outcome,
+                        InspectionOutcome::MalwareDetected { .. } | InspectionOutcome::Quarantined
+                    ) =>
+                {
+                    self.av_detections += 1
+                }
                 _ => {}
             },
             DomainEvent::ProxyTx(t) => {
@@ -497,7 +507,20 @@ mod tests {
         sec.action = Action::Alerted;
         c.count(&DomainEvent::SecurityEvent(sec.clone()));
         sec.category = EventCategory::Malware;
+        sec.outcome = InspectionOutcome::MalwareDetected {
+            name: "Eicar-Signature".into(),
+        };
         c.count(&DomainEvent::SecurityEvent(sec.clone()));
+        // Malware-category limit and scan-error outcomes are no detections.
+        for o in [
+            InspectionOutcome::LimitExceededKnown,
+            InspectionOutcome::LimitExceededLate { released: None },
+            InspectionOutcome::ScanError { detail: "x".into() },
+            InspectionOutcome::NotApplicable,
+        ] {
+            sec.outcome = o;
+            c.count(&DomainEvent::SecurityEvent(sec.clone()));
+        }
         sec.category = EventCategory::Ca;
         c.count(&DomainEvent::SecurityEvent(sec));
         let mut tx = proxy_tx();

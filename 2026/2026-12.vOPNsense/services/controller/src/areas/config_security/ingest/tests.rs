@@ -7,9 +7,11 @@ use super::*;
 use crate::clock::ManualClock;
 use vop_domain::UtcTimestamp;
 use vop_domain::events::ProxyResult;
+use vop_domain::security::{Action, Severity};
 
 struct TelemetryFx {
     _dir: tempfile::TempDir,
+    store: Arc<vop_telemetry::Store>,
     handle: IngestHandle,
     bus: Arc<EventBus>,
     clock: Arc<dyn Clock>,
@@ -30,7 +32,7 @@ impl TelemetryFx {
         let store = Arc::new(vop_telemetry::Store::open(dir.path().join("t")).expect("store"));
         let now = UtcTimestamp::from_millis(1_797_300_000_000);
         let (handle, _join) = vop_telemetry::ingest::spawn(
-            store,
+            store.clone(),
             Arc::new(TClock(now.as_millis())),
             None,
             vop_telemetry::IngestConfig::default(),
@@ -39,6 +41,7 @@ impl TelemetryFx {
         let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(now));
         TelemetryFx {
             _dir: dir,
+            store,
             handle,
             bus: Arc::new(EventBus::new(clock.clone())),
             clock,
@@ -368,4 +371,89 @@ async fn client_watch_signals_on_lag_and_ends_with_the_bus() {
         .await
         .expect("cancelled")
         .expect("join");
+}
+
+#[tokio::test]
+async fn clamd_verdicts_become_antivirus_events() {
+    let fx = TelemetryFx::new();
+    let mut bus = fx.bus.subscribe();
+    let ing = Ingestor::new(fx.handle.clone(), fx.bus.clone(), fx.clock.clone());
+    let lines = [
+        // Startup noise.
+        "+++ Started at Tue Dec 15 10:00:00 2026",
+        "Tue Dec 15 10:00:21 2026 -> TCP: Bound to [127.0.0.1]:3310",
+        // guestd's c-icap self-check (or a client's EICAR test).
+        "Tue Dec 15 10:12:01 2026 -> /var/tmp/CI_TMP_q2Xk9L: Win.Test.EICAR_HDB-1 FOUND",
+        // A client download refused by c-icap.
+        "Tue Dec 15 10:13:44 2026 -> /var/tmp/CI_TMP_Ab12Cd: Unix.Trojan.Mirai-7100807-0 FOUND",
+        // vop-icapd's own scans (reported through icapd.events).
+        "Tue Dec 15 10:15:00 2026 -> instream(local): Heuristics.Limits.Exceeded.MaxRecursion FOUND",
+        // Rotation notices and a partial line.
+        "Log size = 16777300, max = 16777216",
+        "Tue Dec 15 10:1",
+    ];
+    for (i, l) in lines.iter().enumerate() {
+        let off = 100 + i as u64;
+        ing.process(&srec(StreamSource::Clamd, off, StreamKind::Data, l))
+            .await
+            .expect("process");
+    }
+    // The tailer's rotation record (new inode follows).
+    ing.process(&srec(StreamSource::Clamd, 200, StreamKind::Rotated, ""))
+        .await
+        .expect("rotated");
+    let c = ing.counters();
+    assert_eq!(c.security_events, 2, "{c:?}");
+    assert_eq!(c.clamd_possible_selfchecks, 1, "{c:?}");
+    assert_eq!(c.observations, 0, "{c:?}");
+    assert_eq!(c.clamd_icapd_skipped, 1, "{c:?}");
+    assert_eq!(c.parse_errors, 0, "{c:?}");
+    // Both verdicts reach the bus (live view and live metrics).
+    let mut live = crate::wiring::metrics::EventCounts::default();
+    let mut published = Vec::new();
+    for _ in 0..2 {
+        let ev = bus.recv().await.expect("published");
+        live.count(&ev.event);
+        let DomainEvent::SecurityEvent(e) = ev.event else {
+            panic!("{ev:?}");
+        };
+        published.push(e);
+    }
+    assert!(bus.try_recv().is_err(), "only the two c-icap verdicts");
+    let [selfcheck, detection] = published.as_slice() else {
+        panic!("{published:?}");
+    };
+    assert_eq!(selfcheck.id.as_str(), "clamd:3:102:malware_detected");
+    assert_eq!(selfcheck.severity, Severity::Info);
+    assert_eq!(selfcheck.action, Action::Blocked);
+    assert!(
+        selfcheck.description.contains("cannot tell them apart"),
+        "{}",
+        selfcheck.description
+    );
+    assert_eq!(detection.id.as_str(), "clamd:3:103:malware_detected");
+    assert_eq!(detection.severity, Severity::High);
+    assert_eq!(
+        detection.outcome,
+        InspectionOutcome::MalwareDetected {
+            name: "Unix.Trojan.Mirai-7100807-0".into()
+        }
+    );
+    // Telemetry statistics count the same records as the live metrics.
+    fx.handle.flush().await.expect("flush");
+    assert_eq!(
+        fx.handle.stats().inserted,
+        2,
+        "detection and self-check stored"
+    );
+    let stats = vop_telemetry::stats::filtering_stats(
+        &fx.store,
+        &vop_telemetry::query::EventFilter::default(),
+        10,
+        UtcTimestamp::from_millis(1_797_400_000_000),
+    )
+    .expect("stats");
+    assert_eq!(stats.malware_detections, live.av_detections, "{stats:?}");
+    assert_eq!(stats.malware_detections, 2, "{stats:?}");
+    assert_eq!(stats.stats.blocks, 2, "{stats:?}");
 }

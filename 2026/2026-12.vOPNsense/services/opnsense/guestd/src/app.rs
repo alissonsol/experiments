@@ -110,16 +110,17 @@ impl Guestd {
             &cfg.paths
                 .guest_file(vop_contracts::guest::GuestFileTarget::SquidCacheInclude),
         ));
-        let clamd_limits = Arc::new(crate::clamd_limits::ClamdLimitOverlay::new(
-            deps.runner.clone(),
-            &cfg.bins.clamconf,
-            &cfg.bins.pgrep,
-            crate::clamd_limits::OverlayPaths::under(
-                &cfg.paths.files_root,
-                &cfg.paths
-                    .guest_file(vop_contracts::guest::GuestFileTarget::IcapdConfig),
-            ),
-        ));
+        // clamd's LogFile is the streamed `[logs] clamd`; the host adapter
+        // prepares its directory and file for `User clamav`.
+        let clamd_limits = Arc::new(
+            crate::clamd_limits::ClamdLimitOverlay::new(
+                deps.runner.clone(),
+                &cfg.bins.clamconf,
+                &cfg.bins.pgrep,
+                crate::clamd_limits::OverlayPaths::for_config(&cfg),
+            )
+            .with_host(deps.host.clone()),
+        );
         let ids_rules = Arc::new(crate::ids_rules::IdsRules::new(
             &cfg.ids,
             &cfg.paths.config_xml,

@@ -259,6 +259,45 @@ rule counts differ: reinstalled, restored from a snapshot) or reporting it
 not effective is pushed again and alarmed; the alarm clears on the next
 effective push or verification.
 
+## clamd verdicts (design 11.5, 17.1, 19; AV-001, AV-004)
+
+`config_security::ingest::clamd` turns the `clamd` stream source (clamd's
+own log, `LogTime yes`, written through guestd's composed `clamd.conf`) into
+antivirus security events (`Component::Antivirus`, category `malware`).
+Only `<ctime> -> <target>: <signature> FOUND` lines are verdicts (with or
+without `ExtendedDetectionInfo`'s `(<hash>:<size>)`); every other line
+(start-up, `SelfCheck`, `OK`, `ERROR`/`WARNING`, clamd's rotation notices,
+partial or binary lines) is ignored without a parse error.
+`Heuristics.Limits.Exceeded.*` becomes `limit_exceeded_known` (as vop-icapd
+maps it), any other signature `malware_detected`. The `ctime` is read as
+UTC (the guest's time zone is `Etc/UTC`); a line without it uses the
+ingest time. The target decides the rest:
+
+| Target | Client | Handling |
+|--------|--------|----------|
+| `instream(local)` | vop-icapd (`INSTREAM` over the Unix socket: limits probe, reinspection) | skipped, counted in `clamd_icapd_skipped` (vop-icapd reports through `icapd`); a manual `clamdscan --stream` over the Unix socket is skipped too |
+| `/…/CI_TMP_*` | c-icap `clamd_mod` (`zSCAN` over loopback TCP) | action `blocked`, severity high (limits: medium), published and stored |
+| `/…/CI_TMP_*` with an EICAR signature | guestd's c-icap self-check (once per c-icap pid) **or** a client's EICAR test download | severity `info`, action `blocked`, description says it cannot be told apart; published and stored like the others, also counted in `clamd_possible_selfchecks` |
+| other paths, `fd[N]`, `instream(<ip>@<port>)` | on-demand scans by local clients | action `alerted`, published and stored |
+
+Events carry no client, address, URL, transaction or path (clamd's log
+does not attribute c-icap scans); the ID is `clamd:<inode>:<offset>:<outcome
+kind>`. Every consumer counts the same records: a possible self-check is
+on the bus (live event view, `av_detections` of the live metrics) and in
+telemetry (FLT-002 statistics: one malware detection and one block), so
+each c-icap start adds one `info` EICAR detection everywhere (expected
+noise, design 0.3 and operations 4.8), and a client's EICAR test through
+c-icap (AT-15) is visible live and recorded (AV-003). Filter on severity
+`info` or the description to tell them from real detections.
+
+Not yet run live: the parser follows clamd 1.5's log format and is tested
+with hand-written clamd 1.5 lines only. Known gap (shared with vop-icapd's own
+limit events): the live metrics count every `malware`-category event in
+`av_detections`, limit hits (`limit_exceeded_known`) included, while the
+FLT-002 statistics count those as `incomplete_scans`, so a clamd
+`Heuristics.Limits.Exceeded` verdict raises the one but not
+`malware_detections`.
+
 ## Lifecycle notes (stage-5 fixes)
 
 * Setup mode has no privileged helper: `POST /setup/runtime-root` records a

@@ -14,8 +14,9 @@ use crate::error::GuestdError;
 use crate::sys::{Cmd, CmdOutput, CommandRunner};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vop_contracts::guest::{ConfigctlAction, ReloadResult};
 
 /// Timeout of a single `configctl` call (reconfigure actions can be slow).
@@ -35,6 +36,37 @@ pub const CLAMD_RC_SERVICE: &str = "clamav_clamd";
 const CLAMD_RC_REFUSAL: &str = "must run freshclam";
 /// Timeout of the rc refusal probe.
 const CLAMD_RC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Delay after the first guestd-initiated clamd start
+/// ([`Configctl::reconcile_clamd_limits`]) before the next one; doubles
+/// after every further start up to [`CLAMD_START_BACKOFF_MAX`].
+pub const CLAMD_START_BACKOFF_BASE: Duration = Duration::from_secs(120);
+/// Longest delay between guestd-initiated clamd starts.
+pub const CLAMD_START_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// A clamd seen running with the overlay this long after guestd's last
+/// start counts as stable: the start backoff is reset.
+pub const CLAMD_START_STABLE: Duration = Duration::from_secs(10 * 60);
+
+/// Delay before the next guestd-initiated clamd start after `starts`
+/// (>= 1) ones since clamd last ran stably.
+pub fn clamd_start_backoff_delay(starts: u32) -> Duration {
+    let factor = 1u32 << starts.saturating_sub(1).min(16);
+    CLAMD_START_BACKOFF_BASE
+        .saturating_mul(factor)
+        .min(CLAMD_START_BACKOFF_MAX)
+}
+
+/// guestd-initiated clamd starts since clamd last ran stably (every
+/// start counts, also one that passed verification: a clamd that dies
+/// after its check, e.g. OOM-killed once the database loaded, backs off
+/// too).
+#[derive(Debug, Default)]
+struct StartBackoff {
+    starts: u32,
+    /// No start before this instant.
+    next: Option<Instant>,
+    /// When guestd last started clamd.
+    last_start: Option<Instant>,
+}
 
 /// One action defined in `actions.d`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +244,16 @@ pub struct Configctl {
     service_bin: Option<String>,
     /// A ClamAV start was deferred until freshclam delivers the database.
     clamav_pending: std::sync::Mutex<Option<ConfigctlAction>>,
+    /// The last clamav action requested through guestd was a `stop`: the
+    /// reconcile task does not start clamd again.
+    clamav_stopped: AtomicBool,
+    /// Backoff of the reconcile task's clamd starts.
+    clamd_start: std::sync::Mutex<StartBackoff>,
+    /// Serializes clamav actions: held by [`Configctl::run_and_verify`]
+    /// for every `clamav` action (guest-files apply, controller requests,
+    /// reconcile tasks); the reconcile task's start of a stopped clamd
+    /// only tries it and skips its tick while another action runs.
+    clamav_action: tokio::sync::Mutex<()>,
     squid: Option<SquidSwapInit>,
     squid_check: Option<Arc<crate::squid_check::SquidEffectiveCheck>>,
     clamd_limits: Option<Arc<crate::clamd_limits::ClamdLimitOverlay>>,
@@ -245,6 +287,9 @@ impl Configctl {
             clamav_db: PathBuf::from(CLAMAV_DB_DIR),
             service_bin: None,
             clamav_pending: std::sync::Mutex::new(None),
+            clamav_stopped: AtomicBool::new(false),
+            clamd_start: std::sync::Mutex::new(StartBackoff::default()),
+            clamav_action: tokio::sync::Mutex::new(()),
             squid: None,
             squid_check: None,
             clamd_limits: None,
@@ -589,8 +634,18 @@ impl Configctl {
     /// clamd that does not use the current overlay is restarted through
     /// `configctl clamav restart`. The runtime fault is set before that
     /// restart and cleared only once the restarted clamd is seen with the
-    /// overlay. `None` when nothing had to be done.
+    /// overlay. A stopped clamd is started again through `configctl clamav
+    /// start` while the operator keeps ClamAV enabled (`service
+    /// clamav_clamd enabled`), with a backoff between guestd's starts
+    /// ([`CLAMD_START_BACKOFF_BASE`] doubling up to
+    /// [`CLAMD_START_BACKOFF_MAX`], reset once clamd ran with the overlay
+    /// for [`CLAMD_START_STABLE`]). `None` when nothing had to be done.
     pub async fn reconcile_clamd_limits(&self) -> Option<ReloadResult> {
+        self.reconcile_clamd_limits_at(Instant::now()).await
+    }
+
+    /// [`Configctl::reconcile_clamd_limits`] at `now` (start backoff).
+    pub async fn reconcile_clamd_limits_at(&self, now: Instant) -> Option<ReloadResult> {
         use crate::clamd_limits::{OverlayState, RunningClamd};
         let overlay = self.clamd_limits.as_ref()?;
         let state = match overlay.ensure().await {
@@ -609,8 +664,11 @@ impl Configctl {
         }
         let running = overlay.running_clamd().await;
         overlay.observe(&running);
+        if matches!(running, RunningClamd::WithOverlay(_)) {
+            self.note_clamd_running(now);
+        }
         match &running {
-            RunningClamd::NotRunning => return None,
+            RunningClamd::NotRunning => return self.start_stopped_clamd(now).await,
             RunningClamd::WithOverlay(_) if state == OverlayState::Current => return None,
             RunningClamd::Unverified => {
                 return Some(ReloadResult {
@@ -641,6 +699,139 @@ impl Configctl {
             tracing::info!("clamd restarted with the approved limits");
         } else {
             tracing::warn!(detail = %r.detail, "restarting clamd with the approved limits failed");
+        }
+        Some(r)
+    }
+
+    fn clamd_start_state(&self) -> std::sync::MutexGuard<'_, StartBackoff> {
+        self.clamd_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn reset_clamd_start_backoff(&self) {
+        *self.clamd_start_state() = StartBackoff::default();
+    }
+
+    /// clamd was seen running with the overlay at `now`: the start backoff
+    /// is reset once [`CLAMD_START_STABLE`] passed since guestd's last
+    /// start (a clamd that dies soon after a verified start keeps backing
+    /// off).
+    fn note_clamd_running(&self, now: Instant) {
+        let mut b = self.clamd_start_state();
+        let stable = b.last_start.is_none_or(|t| {
+            now.checked_duration_since(t)
+                .is_some_and(|d| d >= CLAMD_START_STABLE)
+        });
+        if stable {
+            *b = StartBackoff::default();
+        }
+    }
+
+    /// True if the operator keeps clamd enabled: `service clamav_clamd
+    /// enabled` (rc.subr reads os-clamav's `/etc/rc.conf.d/clamav_clamd`
+    /// enable switch) exits 0. Without the rc probe, or when it cannot run,
+    /// clamd counts as disabled (guestd then never starts it).
+    async fn clamd_enabled(&self) -> bool {
+        let Some(bin) = self.service_bin.as_ref() else {
+            return false;
+        };
+        let Ok(cmd) = Cmd::new(bin, &[CLAMD_RC_SERVICE, "enabled"]) else {
+            return false;
+        };
+        matches!(
+            self.runner.run(&cmd.with_timeout(CLAMD_RC_TIMEOUT)).await,
+            Ok(out) if out.success()
+        )
+    }
+
+    /// True while the reconcile task must leave a stopped clamd alone: a
+    /// start waits for the signature database, or the last clamav action
+    /// requested through guestd was a `stop`.
+    fn clamd_start_blocked(&self) -> bool {
+        self.clamav_start_pending() || self.clamav_stopped.load(Ordering::SeqCst)
+    }
+
+    /// Starts a clamd that is not running (reconcile task): one that rc,
+    /// the GUI or configd started and that exited (for example on a
+    /// `LogFile` it could not open) would otherwise stay down until the
+    /// next `configctl clamav start`. Only with an installed overlay, a
+    /// configd `clamav start` action, ClamAV enabled by the operator
+    /// ([`Configctl::clamd_enabled`]), no start waiting for the signature
+    /// database ([`Configctl::reconcile_clamav`] owns that one) and no
+    /// `clamav stop` requested through guestd since the last requested
+    /// start (that memory does not survive a guestd restart). The tick is
+    /// skipped while another clamav action runs (an apply's `clamav
+    /// restart` stops clamd for a moment); holding that lock, the checks
+    /// are repeated and clamd observed once more before the start. The
+    /// start runs through the verified start path (overlay composed first,
+    /// the started clamd checked). Every start counts towards the backoff
+    /// ([`CLAMD_START_BACKOFF_BASE`] doubling up to
+    /// [`CLAMD_START_BACKOFF_MAX`]; a deferred tick reports clamd down
+    /// again): a clamd that passes the start check and dies later (OOM on
+    /// the database load or the first scan) is not restarted every tick.
+    /// The backoff is reset once clamd ran with the overlay for
+    /// [`CLAMD_START_STABLE`] after the last start, and while ClamAV is
+    /// disabled. Health keeps reporting clamd down meanwhile (fail closed).
+    async fn start_stopped_clamd(&self, now: Instant) -> Option<ReloadResult> {
+        use crate::clamd_limits::RunningClamd;
+        let overlay = self.clamd_limits.as_ref()?;
+        if !overlay.installed() || !self.has("clamav", &["start"]) || self.clamd_start_blocked() {
+            return None;
+        }
+        if !self.clamd_enabled().await {
+            self.reset_clamd_start_backoff();
+            return None;
+        }
+        let Ok(_serial) = self.clamav_action.try_lock() else {
+            tracing::debug!("another clamav action runs: clamd start skipped this tick");
+            return None;
+        };
+        if self.clamd_start_blocked() {
+            return None;
+        }
+        let start = ConfigctlAction::new("clamav", "start", &[]);
+        let wait = self
+            .clamd_start_state()
+            .next
+            .and_then(|next| next.checked_duration_since(now))
+            .filter(|w| !w.is_zero());
+        if let Some(wait) = wait {
+            return Some(ReloadResult {
+                action: start.command_line(),
+                ok: false,
+                detail: format!(
+                    "clamd not running; next start in {} s (backoff)",
+                    wait.as_secs().max(1)
+                ),
+            });
+        }
+        // A clamav action that ended between the first observation and the
+        // lock may have started clamd already.
+        let running = overlay.running_clamd().await;
+        if running != RunningClamd::NotRunning {
+            overlay.observe(&running);
+            return None;
+        }
+        let (starts, delay) = {
+            let mut b = self.clamd_start_state();
+            b.starts = b.starts.saturating_add(1);
+            let delay = clamd_start_backoff_delay(b.starts);
+            b.next = now.checked_add(delay);
+            b.last_start = Some(now);
+            (b.starts, delay)
+        };
+        tracing::warn!(starts, "clamd is enabled but not running: starting it");
+        let r = self.run_and_verify_serialized(&start).await;
+        if r.ok {
+            tracing::info!(detail = %r.detail, "clamd started again");
+        } else {
+            tracing::warn!(
+                detail = %r.detail,
+                starts,
+                next_in_s = delay.as_secs(),
+                "starting clamd failed"
+            );
         }
         Some(r)
     }
@@ -798,9 +989,30 @@ impl Configctl {
     }
 
     /// Runs the action, then verifies the service with its `status` action
-    /// when configd defines one (design 11.4 step 6).
+    /// when configd defines one (design 11.4 step 6). A requested
+    /// `clamav stop` keeps the reconcile task from starting clamd again
+    /// until the next requested `clamav start|restart`.
+    /// Every `clamav` action holds the clamav action lock while it runs.
     pub async fn run_and_verify(&self, a: &ConfigctlAction) -> ReloadResult {
+        let _serial = if a.service == "clamav" {
+            Some(self.clamav_action.lock().await)
+        } else {
+            None
+        };
+        self.run_and_verify_serialized(a).await
+    }
+
+    /// [`Configctl::run_and_verify`] once the caller holds the clamav
+    /// action lock (or for another service).
+    async fn run_and_verify_serialized(&self, a: &ConfigctlAction) -> ReloadResult {
         let action = a.command_line();
+        if a.service == "clamav" && a.args.is_empty() {
+            match a.action.as_str() {
+                "start" | "restart" => self.clamav_stopped.store(false, Ordering::SeqCst),
+                "stop" => self.clamav_stopped.store(true, Ordering::SeqCst),
+                _ => {}
+            }
+        }
         if Self::starts_clamd(a)
             && let Some(overlay) = self.clamd_limits.as_ref()
             && let Err(detail) = overlay.ensure().await
@@ -1712,5 +1924,411 @@ mod tests {
         // Without an overlay nothing is reconciled.
         let c3 = Configctl::new(runner, bin, Path::new("/nonexistent"), Allowlist::default());
         assert_eq!(c3.reconcile_clamd_limits().await, None);
+    }
+
+    /// A clamd with an installed overlay, ClamAV enabled (rc probe) and
+    /// stopped: `pgrep -l` and `pgrep -x` find nothing.
+    struct StoppedClamd {
+        _dir: tempfile::TempDir,
+        _db: tempfile::TempDir,
+        runner: Arc<FakeRunner>,
+        overlay: Arc<crate::clamd_limits::ClamdLimitOverlay>,
+        c: Configctl,
+        with: String,
+    }
+
+    const CTL: &str = "/usr/local/sbin/configctl";
+    const PGREP_BIN: &str = "/bin/pgrep";
+
+    async fn stopped_clamd() -> StoppedClamd {
+        use crate::clamd_limits::{ClamdLimitOverlay, OverlayPaths, OverlayState};
+        const CLAMCONF: &str = "/usr/local/bin/clamconf";
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::new());
+        let paths = OverlayPaths::under(dir.path(), &dir.path().join("icapd.toml"));
+        let overlay = Arc::new(
+            ClamdLimitOverlay::new(runner.clone(), CLAMCONF, PGREP_BIN, paths.clone())
+                .with_settle_delay(Duration::ZERO),
+        );
+        std::fs::write(
+            &paths.limits_source,
+            "[clamav]\nstream_max_length = 100\nmax_scan_size = 100\nmax_file_size = 100\nmax_recursion = 4\nmax_files = 9\nmax_embedded_pe = 50\nmax_scan_time_ms = 1000\n",
+        )
+        .expect("w");
+        std::fs::create_dir_all(paths.base.parent().expect("d")).expect("mk");
+        std::fs::write(&paths.base, "User clamav\n").expect("w");
+        runner.on(
+            &[CLAMCONF],
+            CmdOutput::ok("Config file: clamd.conf\nStreamMaxLength = \"100\"\nMaxScanSize = \"100\"\nMaxFileSize = \"100\"\nMaxRecursion = \"4\"\nMaxFiles = \"9\"\nMaxEmbeddedPE = \"50\"\nMaxScanTime = \"1000\"\nAlertExceedsMax = \"yes\"\n"),
+        );
+        assert_eq!(overlay.ensure().await, Ok(OverlayState::Updated));
+        let db = tempfile::tempdir().expect("db");
+        std::fs::write(db.path().join("main.cvd"), "x").expect("w");
+        let mut al = Allowlist::default();
+        al.parse_file("clamav", "[restart]\n[start]\n[stop]\n[status]\n");
+        let c = Configctl::new(runner.clone(), CTL, Path::new("/nonexistent"), al)
+            .with_clamav_db(db.path())
+            .with_clamd_rc_probe(SERVICE)
+            .with_clamd_limits(overlay.clone());
+        runner.on(&[SERVICE, CLAMD_RC_SERVICE, "enabled"], CmdOutput::ok(""));
+        runner.on(&[PGREP_BIN], CmdOutput::failed(1, ""));
+        runner.on(
+            &[CTL, "clamav", "status"],
+            CmdOutput::ok("clamav_clamd is not running.\n"),
+        );
+        let with = format!(
+            "812 /usr/local/sbin/clamd -c {}\n",
+            paths.overlay_conf().display()
+        );
+        StoppedClamd {
+            _dir: dir,
+            _db: db,
+            runner,
+            overlay,
+            c,
+            with,
+        }
+    }
+
+    impl StoppedClamd {
+        /// The next `clamav start` succeeds: clamd then runs with the overlay.
+        fn start_succeeds(&self) {
+            self.runner
+                .on(&[CTL, "clamav", "start"], CmdOutput::ok("OK\n"));
+            self.runner.on(
+                &[CTL, "clamav", "status"],
+                CmdOutput::ok("clamav_clamd is running as pid 812.\n"),
+            );
+            self.runner
+                .on(&[PGREP_BIN, "-l"], CmdOutput::ok(&self.with));
+        }
+
+        /// clamd is not running at the tick nor at the re-check under the
+        /// lock; its start succeeds and it then runs with the overlay.
+        fn not_running_then_started(&self) {
+            use crate::sys::fake::FakeReply;
+            self.start_succeeds();
+            self.runner.on_seq(
+                &[PGREP_BIN, "-l"],
+                vec![
+                    FakeReply::Output(CmdOutput::failed(1, "")),
+                    FakeReply::Output(CmdOutput::failed(1, "")),
+                    FakeReply::Output(CmdOutput::ok(&self.with)),
+                ],
+            );
+        }
+
+        /// clamd exited again.
+        fn stopped(&self) {
+            self.runner.on(&[PGREP_BIN], CmdOutput::failed(1, ""));
+            self.runner.on(
+                &[CTL, "clamav", "status"],
+                CmdOutput::ok("clamav_clamd is not running.\n"),
+            );
+        }
+
+        fn starts(&self) -> usize {
+            self.runner
+                .call_lines()
+                .iter()
+                .filter(|l| l.starts_with(&format!("{CTL} clamav start")))
+                .count()
+        }
+    }
+
+    /// A clamd that exited while ClamAV is enabled is started once through
+    /// the verified start path; a running clamd is left alone.
+    #[tokio::test]
+    async fn a_stopped_enabled_clamd_is_started_once() {
+        let e = stopped_clamd().await;
+        e.not_running_then_started();
+        let now = Instant::now();
+        let r = e.c.reconcile_clamd_limits_at(now).await.expect("started");
+        assert!(
+            r.ok && r.action == "configctl clamav start"
+                && r.detail.contains("approved clamd limits in force"),
+            "{r:?}"
+        );
+        assert_eq!(e.starts(), 1);
+        assert!(e.overlay.fault().is_none());
+        // Running with the overlay: nothing more to do.
+        assert_eq!(e.c.reconcile_clamd_limits_at(now).await, None);
+        assert_eq!(e.starts(), 1);
+    }
+
+    /// Never started while the operator disabled ClamAV, without the rc
+    /// probe, without the start action, after a `clamav stop` through
+    /// guestd, or while a start waits for the signature database.
+    #[tokio::test]
+    async fn a_stopped_clamd_is_not_started_when_disabled_or_stopped() {
+        use crate::sys::fake::FakeReply;
+        let e = stopped_clamd().await;
+        e.start_succeeds();
+        e.stopped();
+        let now = Instant::now();
+        // Disabled by the operator (rc says NO), or the probe cannot run.
+        e.runner.on(
+            &[SERVICE, CLAMD_RC_SERVICE, "enabled"],
+            CmdOutput::failed(1, ""),
+        );
+        assert_eq!(e.c.reconcile_clamd_limits_at(now).await, None);
+        e.runner.on_seq(
+            &[SERVICE, CLAMD_RC_SERVICE, "enabled"],
+            vec![FakeReply::NotFound],
+        );
+        assert_eq!(e.c.reconcile_clamd_limits_at(now).await, None);
+        assert_eq!(e.starts(), 0);
+        assert!(
+            e.runner
+                .call_lines()
+                .iter()
+                .any(|l| l == &format!("{SERVICE} {CLAMD_RC_SERVICE} enabled"))
+        );
+        // No rc probe wired: disabled as far as guestd knows.
+        let mut al = Allowlist::default();
+        al.parse_file("clamav", "[start]\n[status]\n");
+        let no_probe = Configctl::new(e.runner.clone(), CTL, Path::new("/nonexistent"), al)
+            .with_clamd_limits(e.overlay.clone());
+        assert_eq!(no_probe.reconcile_clamd_limits_at(now).await, None);
+        // Enabled, but configd has no `clamav start`.
+        e.runner
+            .on(&[SERVICE, CLAMD_RC_SERVICE, "enabled"], CmdOutput::ok(""));
+        let mut al = Allowlist::default();
+        al.parse_file("clamav", "[status]\n");
+        let no_start = Configctl::new(e.runner.clone(), CTL, Path::new("/nonexistent"), al)
+            .with_clamd_rc_probe(SERVICE)
+            .with_clamd_limits(e.overlay.clone());
+        assert_eq!(no_start.reconcile_clamd_limits_at(now).await, None);
+        assert_eq!(e.starts(), 0);
+
+        // Stopped through guestd: left down until the next start request.
+        e.runner.on(&[CTL, "clamav", "stop"], CmdOutput::ok("OK\n"));
+        let r =
+            e.c.run_and_verify(&ConfigctlAction::new("clamav", "stop", &[]))
+                .await;
+        // (configd's status shows clamd down, which a stop verifies as a
+        // failure; the request still counts.)
+        assert_eq!(r.action, "configctl clamav stop");
+        assert_eq!(e.c.reconcile_clamd_limits_at(now).await, None);
+        assert_eq!(e.starts(), 0);
+        // A requested start that fails clears that: the task retries.
+        e.runner.on(
+            &[CTL, "clamav", "start"],
+            CmdOutput::failed(1, "clamd failed"),
+        );
+        let r =
+            e.c.run_and_verify(&ConfigctlAction::new("clamav", "start", &[]))
+                .await;
+        assert!(!r.ok, "{r:?}");
+        let r = e.c.reconcile_clamd_limits_at(now).await.expect("retried");
+        assert!(!r.ok && r.action == "configctl clamav start", "{r:?}");
+        assert_eq!(e.starts(), 2);
+
+        // A start waiting for the signature database belongs to
+        // reconcile_clamav.
+        let db = tempfile::tempdir().expect("db");
+        let mut al = Allowlist::default();
+        al.parse_file("clamav", "[start]\n[status]\n");
+        let pending = Configctl::new(e.runner.clone(), CTL, Path::new("/nonexistent"), al)
+            .with_clamav_db(db.path())
+            .with_clamd_rc_probe(SERVICE)
+            .with_clamd_limits(e.overlay.clone());
+        e.runner.on(
+            &[SERVICE, CLAMD_RC_SERVICE, "start"],
+            CmdOutput::failed(1, RC_REFUSAL),
+        );
+        let r = pending
+            .reconcile_clamd_limits_at(now)
+            .await
+            .expect("deferred");
+        assert!(
+            r.ok && r.detail.contains("no ClamAV signature database"),
+            "{r:?}"
+        );
+        assert!(pending.clamav_start_pending());
+        e.runner.clear_calls();
+        assert_eq!(pending.reconcile_clamd_limits_at(now).await, None);
+        assert_eq!(e.starts(), 0);
+
+        // A composition that fails (overlay removed, clamconf refuses)
+        // reports the fault and never starts clamd on its defaults.
+        std::fs::remove_file(&e.overlay.paths().rc_conf).expect("rm");
+        std::fs::remove_file(e.overlay.paths().overlay_conf()).expect("rm");
+        let mut al = Allowlist::default();
+        al.parse_file("clamav", "[start]\n[status]\n");
+        let fresh = Configctl::new(e.runner.clone(), CTL, Path::new("/nonexistent"), al)
+            .with_clamd_rc_probe(SERVICE)
+            .with_clamd_limits(e.overlay.clone());
+        e.runner
+            .on(&["/usr/local/bin/clamconf"], CmdOutput::failed(1, "ERROR"));
+        let r = fresh.reconcile_clamd_limits_at(now).await.expect("fault");
+        assert!(!r.ok && r.action == "clamd limit overlay", "{r:?}");
+        assert_eq!(e.starts(), 0);
+    }
+
+    /// Failed starts back off from 2 min doubling up to 30 min; a deferred
+    /// tick reports the failure without starting.
+    #[tokio::test]
+    async fn failed_clamd_starts_back_off() {
+        assert_eq!(clamd_start_backoff_delay(1), Duration::from_secs(120));
+        assert_eq!(clamd_start_backoff_delay(2), Duration::from_secs(240));
+        assert_eq!(clamd_start_backoff_delay(4), Duration::from_secs(960));
+        assert_eq!(clamd_start_backoff_delay(5), CLAMD_START_BACKOFF_MAX);
+        assert_eq!(clamd_start_backoff_delay(u32::MAX), CLAMD_START_BACKOFF_MAX);
+        let e = stopped_clamd().await;
+        e.runner.on(
+            &[CTL, "clamav", "start"],
+            CmdOutput::failed(1, "clamd failed to start"),
+        );
+        let t0 = Instant::now();
+        let r = e.c.reconcile_clamd_limits_at(t0).await.expect("attempted");
+        assert!(!r.ok && r.action == "configctl clamav start", "{r:?}");
+        assert_eq!(e.starts(), 1);
+        // Within the 2 min: deferred, still a failure, no start.
+        let r =
+            e.c.reconcile_clamd_limits_at(t0 + Duration::from_secs(60))
+                .await
+                .expect("deferred");
+        assert!(
+            !r.ok && r.detail.contains("next start in 60 s (backoff)"),
+            "{r:?}"
+        );
+        assert_eq!(e.starts(), 1);
+        // After 2 min: attempted again, then 4 min.
+        let t1 = t0 + Duration::from_secs(120);
+        assert!(!e.c.reconcile_clamd_limits_at(t1).await.expect("again").ok);
+        assert_eq!(e.starts(), 2);
+        let r =
+            e.c.reconcile_clamd_limits_at(t1 + Duration::from_secs(239))
+                .await
+                .expect("deferred");
+        assert!(r.detail.contains("backoff"), "{r:?}");
+        assert_eq!(e.starts(), 2);
+        assert!(
+            !e.c.reconcile_clamd_limits_at(t1 + Duration::from_secs(240))
+                .await
+                .expect("third")
+                .ok
+        );
+        assert_eq!(e.starts(), 3);
+    }
+
+    /// Every start counts: a clamd that passes its start check and dies
+    /// before the next tick is not started again at once. The backoff is
+    /// reset only once clamd ran with the overlay for the stable window,
+    /// or while ClamAV is disabled.
+    #[tokio::test]
+    async fn clamd_start_backoff_resets_only_after_a_stable_run() {
+        let e = stopped_clamd().await;
+        e.not_running_then_started();
+        let t0 = Instant::now();
+        let r = e.c.reconcile_clamd_limits_at(t0).await.expect("1");
+        assert!(r.ok, "{r:?}");
+        assert_eq!(e.starts(), 1);
+        // clamd dies after its verified start (OOM on the database load):
+        // the next tick defers the start.
+        e.stopped();
+        let r =
+            e.c.reconcile_clamd_limits_at(t0 + Duration::from_secs(60))
+                .await
+                .expect("deferred");
+        assert!(
+            !r.ok && r.detail.contains("next start in 60 s (backoff)"),
+            "{r:?}"
+        );
+        assert_eq!(e.starts(), 1);
+        // After 2 min: started again (verified), then 4 min of backoff.
+        let t1 = t0 + Duration::from_secs(120);
+        e.not_running_then_started();
+        assert!(e.c.reconcile_clamd_limits_at(t1).await.expect("2").ok);
+        assert_eq!(e.starts(), 2);
+        // Seen with the overlay before the stable window: no reset.
+        e.runner.on(&[PGREP_BIN, "-l"], CmdOutput::ok(&e.with));
+        assert_eq!(
+            e.c.reconcile_clamd_limits_at(t1 + Duration::from_secs(60))
+                .await,
+            None
+        );
+        e.stopped();
+        let r =
+            e.c.reconcile_clamd_limits_at(t1 + Duration::from_secs(120))
+                .await
+                .expect("deferred");
+        assert!(r.detail.contains("next start in 120 s (backoff)"), "{r:?}");
+        assert_eq!(e.starts(), 2);
+        let t2 = t1 + Duration::from_secs(240);
+        e.not_running_then_started();
+        assert!(e.c.reconcile_clamd_limits_at(t2).await.expect("3").ok);
+        assert_eq!(e.starts(), 3);
+        // Running with the overlay for the stable window resets it: the
+        // next exit is answered at once.
+        let t3 = t2 + CLAMD_START_STABLE;
+        e.runner.on(&[PGREP_BIN, "-l"], CmdOutput::ok(&e.with));
+        assert_eq!(e.c.reconcile_clamd_limits_at(t3).await, None);
+        e.not_running_then_started();
+        assert!(e.c.reconcile_clamd_limits_at(t3).await.expect("4").ok);
+        assert_eq!(e.starts(), 4);
+        // A failed start backs off as well; disabling ClamAV resets it.
+        e.stopped();
+        assert!(
+            e.c.reconcile_clamd_limits_at(t3)
+                .await
+                .expect("deferred")
+                .detail
+                .contains("backoff")
+        );
+        e.runner.on(
+            &[SERVICE, CLAMD_RC_SERVICE, "enabled"],
+            CmdOutput::failed(1, ""),
+        );
+        assert_eq!(e.c.reconcile_clamd_limits_at(t3).await, None);
+        e.runner
+            .on(&[SERVICE, CLAMD_RC_SERVICE, "enabled"], CmdOutput::ok(""));
+        e.runner.on(
+            &[CTL, "clamav", "start"],
+            CmdOutput::failed(1, "clamd failed to start"),
+        );
+        assert!(!e.c.reconcile_clamd_limits_at(t3).await.expect("5").ok);
+        assert_eq!(e.starts(), 5);
+    }
+
+    /// The reconcile start never races another clamav action: while one
+    /// runs the tick is skipped, and a clamd that action started is seen
+    /// at the re-check under the lock and left alone.
+    #[tokio::test]
+    async fn clamd_start_waits_for_other_clamav_actions() {
+        use crate::sys::fake::FakeReply;
+        let e = stopped_clamd().await;
+        let now = Instant::now();
+        {
+            let _busy = e.c.clamav_action.try_lock().expect("free");
+            assert_eq!(e.c.reconcile_clamd_limits_at(now).await, None);
+        }
+        assert_eq!(e.starts(), 0);
+        // Not running at the tick; running once the lock is held.
+        e.runner.on_seq(
+            &[PGREP_BIN, "-l"],
+            vec![
+                FakeReply::Output(CmdOutput::failed(1, "")),
+                FakeReply::Output(CmdOutput::ok(&e.with)),
+            ],
+        );
+        assert_eq!(e.c.reconcile_clamd_limits_at(now).await, None);
+        assert_eq!(e.starts(), 0);
+        assert!(e.overlay.fault().is_none());
+        // A stop requested meanwhile (it held the lock): not started.
+        e.stopped();
+        e.runner.on(&[CTL, "clamav", "stop"], CmdOutput::ok("OK\n"));
+        let _ =
+            e.c.run_and_verify(&ConfigctlAction::new("clamav", "stop", &[]))
+                .await;
+        assert_eq!(e.c.reconcile_clamd_limits_at(now).await, None);
+        assert_eq!(e.starts(), 0);
+        // Other services never wait for the clamav lock.
+        let _busy = e.c.clamav_action.try_lock().expect("free");
+        let r =
+            e.c.run_and_verify(&ConfigctlAction::new("proxy", "status", &[]))
+                .await;
+        assert!(!r.ok, "{r:?}");
     }
 }
