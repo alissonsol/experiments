@@ -45,3 +45,5 @@ node_modules/
 !/services/cache/tests/samples/*.log
 !/services/filtering/tests/fixtures/**/*.log
 !/bazel/tests/testdata/modes/bin/
+# The parent repository ignores [Bb]in/ directories; these are source.
+!/services/controller/src/bin/
