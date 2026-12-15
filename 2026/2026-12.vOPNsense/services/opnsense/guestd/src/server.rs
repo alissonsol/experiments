@@ -194,6 +194,20 @@ async fn pf_kill_states(
     Ok(Json(g.tables.kill_states_checked(&req).await?))
 }
 
+async fn link_layer_get(
+    State(g): State<Arc<Guestd>>,
+) -> ApiResult<crate::link_layer::LinkLayerStatus> {
+    Ok(Json(g.link_layer.status().await))
+}
+
+async fn link_layer_put(
+    State(g): State<Arc<Guestd>>,
+    body: Bytes,
+) -> ApiResult<crate::link_layer::LinkLayerStatus> {
+    let req: crate::link_layer::LinkLayerPolicy = parse_json(&body)?;
+    Ok(Json(g.link_layer.apply(&req).await?))
+}
+
 async fn cache_remove(
     State(g): State<Arc<Guestd>>,
     body: Bytes,
@@ -301,6 +315,7 @@ async fn versions(
             g.deps.runner.as_ref(),
             &g.cfg.bins,
             &g.cfg.ids,
+            &g.cfg.paths.config_xml,
             &g.cfg.clamav,
             g.deps.clock.as_ref(),
         )
@@ -339,6 +354,10 @@ pub fn router(g: Arc<Guestd>) -> Router {
         .route(paths::CACHE_ADMISSION, post(cache_admission))
         .route(paths::FILES, post(files_write))
         .route(paths::PF_KILL_STATES, post(pf_kill_states))
+        .route(
+            crate::link_layer::LINK_LAYER_PATH,
+            get(link_layer_get).put(link_layer_put),
+        )
         .route(paths::QUARANTINE, get(quarantine_list))
         .route(paths::QUARANTINE_REINSPECT, post(quarantine_reinspect))
         .route(
@@ -853,6 +872,25 @@ mod tests {
         assert!(text.contains("application/x-ndjson"));
         assert!(text.contains("\"payload\":\"f2\""));
         assert!(!text.contains("\"payload\":\"f1\""), "resumed after f1");
+    }
+
+    #[tokio::test]
+    async fn link_layer_endpoint() {
+        let e = env();
+        e.runner.on(&["/sbin/pfctl"], CmdOutput::ok(""));
+        let a = start(e.g.clone()).await;
+        let path = crate::link_layer::LINK_LAYER_PATH;
+        let (s, b) = call(a, "GET", path, "").await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"effective\":true"), "{b}");
+        let (s, b) = call(a, "PUT", path, r#"{"ether":[],"tagged":[]}"#).await;
+        assert_eq!(s, 200, "{b}");
+        let (s, _) = call(a, "PUT", path, "{nope").await;
+        assert_eq!(s, 400);
+        // an L3 rule without the catch-all re-tag of its device is refused
+        let bad = r#"{"ether":[],"tagged":[{"descr":"vop:x","device":"vtnet1","action":"reject","family":"inet","proto":"tcp","source":{"kind":"any"},"destination":{"kind":"any"},"port":443,"tagged":"vop_enrolled_mac"}]}"#;
+        let (s, b) = call(a, "PUT", path, bad).await;
+        assert_eq!(s, 400, "{b}");
     }
 
     #[test]

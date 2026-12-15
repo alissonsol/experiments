@@ -160,6 +160,7 @@ fn contract_schemas() -> Schemas {
         ApplyUpdatesQuery,
         ApplyUpdates,
         VersionsReport,
+        ImageRetentionReport,
         AdvisoryList,
         BackupInfo,
         BackupList,
@@ -277,7 +278,15 @@ fn operation(e: &Endpoint) -> utoipa::openapi::path::Operation {
                 ))
                 .parameter(query_parameter(query));
         }
-        Payload::None | Payload::Binary(_) | Payload::EventStream => {}
+        Payload::Binary(mime) => {
+            op = op.request_body(Some(
+                RequestBodyBuilder::new()
+                    .required(Some(Required::True))
+                    .content(mime, ContentBuilder::new().build())
+                    .build(),
+            ));
+        }
+        Payload::None | Payload::EventStream => {}
     }
     let (status, response) = match (e.response, e.long_running) {
         (Payload::None, true) => (

@@ -185,6 +185,15 @@ export function defaultResponses(): Record<string, unknown> {
       ],
     } satisfies T.ApprovalList,
     'GET /versions': { inventory: [versionEntry('vopnsense', '0.1.0'), versionEntry('opnsense', null)], qualification: null } satisfies T.VersionsReport,
+    'GET /images': {
+      available: true,
+      images: [
+        { file: 'OPNsense-26.7-nano-amd64.img', version: '26.7', kind: 'nano', verified_at: NOW - 5000, provisioned_ok: true, role: 'latest_verified' },
+      ],
+      released: [],
+      limitations: ['no previous image known to provision successfully is available'],
+      recorded_at: NOW - 4000,
+    } satisfies T.ImageRetentionReport,
     'GET /host/inventory': {
       collected_at: NOW - 1000,
       os: 'Ubuntu 26.04',

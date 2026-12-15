@@ -241,6 +241,7 @@ describe('configuration pages', () => {
         'GET /failure/events': fail,
         'GET /network/host-captures': fail,
         'GET /versions': fail,
+        'GET /images': fail,
         'GET /host/prerequisites': fail,
         'GET /approvals': fail,
       });
@@ -585,6 +586,8 @@ describe('configuration pages', () => {
     expect(m.el.querySelector('.badge-missing')).not.toBeNull();
     expect(t).toContain('KVM missing');
     expect(t).toContain('Apply revision 4');
+    expect(t).toContain('OPNsense images (retention)');
+    expect(m.transport.callsTo('GET', '/images')).toHaveLength(1);
     await click(m.el, 'Install missing prerequisites');
     await answerDialog();
     expect(m.transport.callsTo('POST', '/host/prerequisites/install')).toHaveLength(1);

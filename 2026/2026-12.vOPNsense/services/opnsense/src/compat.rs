@@ -242,10 +242,35 @@ pub const RELEASES: &[ReleaseCapabilities] = &[
     },
 ];
 
+/// The release series of a version (`26.7` of `26.7`, `26.7.11_1`,
+/// `26.7_2`): the first two dot components, a `_N`/`-x` suffix removed.
+pub fn series(version: &str) -> Option<String> {
+    let mut it = version.trim().split('.');
+    let major = it.next().filter(|m| !m.is_empty())?;
+    let minor = it
+        .next()?
+        .split(['_', '-'])
+        .next()
+        .filter(|m| !m.is_empty())?;
+    Some(format!("{major}.{minor}"))
+}
+
+/// True when a qualification record's OPNsense version (`record`) covers
+/// the version a guest reports (`reported`, the full core package version
+/// such as `26.7.11_1`): the same string, or a record keyed by a bare
+/// series (`26.7`) and a reported version of that series.
+pub fn opnsense_version_matches(record: &str, reported: &str) -> bool {
+    let (record, reported) = (record.trim(), reported.trim());
+    if record == reported {
+        return true;
+    }
+    let bare_series = record.split('.').count() == 2 && !record.contains(['_', '-']);
+    bare_series && series(reported).is_some_and(|s| s == record)
+}
+
 /// Looks up a series (`26.7`, or a full version such as `26.7.1`).
 pub fn lookup(version: &str) -> Option<&'static ReleaseCapabilities> {
-    let mut it = version.split('.');
-    let series = format!("{}.{}", it.next()?, it.next()?.split(['_', '-']).next()?);
+    let series = series(version)?;
     RELEASES.iter().find(|r| r.series == series)
 }
 
@@ -635,6 +660,28 @@ mod tests {
             ("dhcpd", "restart")
         );
         assert_eq!(c.dhcp_restart_action(DhcpBackend::Kea), ("kea", "restart"));
+    }
+
+    #[test]
+    fn series_and_version_matching() {
+        assert_eq!(series("26.7").as_deref(), Some("26.7"));
+        assert_eq!(series("26.7.11_1").as_deref(), Some("26.7"));
+        assert_eq!(series("26.7_2").as_deref(), Some("26.7"));
+        assert_eq!(series(" 26.1-RC1 ").as_deref(), Some("26.1"));
+        assert_eq!(series("26"), None);
+        assert_eq!(series(".7"), None);
+        assert_eq!(series("26._1"), None);
+        assert_eq!(lookup("26.7.11_1").map(|r| r.series), Some("26.7"));
+        // A series-keyed record covers every patch level of the series.
+        assert!(opnsense_version_matches("26.7", "26.7.11_1"));
+        assert!(opnsense_version_matches("26.7", "26.7"));
+        assert!(opnsense_version_matches("26.7.11_1", "26.7.11_1"));
+        // A patch-level record matches only that patch level.
+        assert!(!opnsense_version_matches("26.7.11_1", "26.7.12"));
+        assert!(!opnsense_version_matches("26.7.11", "26.7"));
+        assert!(!opnsense_version_matches("26.7", "26.1.3"));
+        assert!(!opnsense_version_matches("26.7_1", "26.7.2"));
+        assert!(!opnsense_version_matches("26.7", ""));
     }
 
     #[test]

@@ -532,6 +532,52 @@
         }
       }
     },
+    "/api/v1/backups/{id}": {
+      "put": {
+        "tags": [
+          "backups"
+        ],
+        "operationId": "put_backups_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {}
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupInfo"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/backups/{id}/restore": {
       "post": {
         "tags": [
@@ -2539,6 +2585,36 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/images": {
+      "get": {
+        "tags": [
+          "images"
+        ],
+        "operationId": "get_images",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageRetentionReport"
                 }
               }
             }
@@ -5665,6 +5741,51 @@
           }
         }
       },
+      "ImageRetentionReport": {
+        "type": "object",
+        "description": "`GET /images` response: the image retention of IMG-002 (the latest\nverified installer and one previous known-good image) with the\nlimitations of the last retention run.",
+        "required": [
+          "available",
+          "images",
+          "released",
+          "limitations"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "Whether a runtime root (and so an image directory) exists."
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetainedImage"
+            },
+            "description": "Verified images currently stored, latest first."
+          },
+          "limitations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Retention limitations to report (for example no previous\nknown-good image, or storage safety releasing it)."
+          },
+          "recorded_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the last retention run was recorded (`None`: never)."
+          },
+          "released": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "File names released (deleted) by the last retention run."
+          }
+        }
+      },
       "ImpactKind": {
         "type": "string",
         "description": "Impact class of a plan step (design 9.3).",
@@ -6463,6 +6584,55 @@
             "description": "Restore while keeping the active inspection CA, even if the backup\nholds another CA with its key (no CA identity change; the typed\nconfirmation is [`crate::confirm::RESTORE`])."
           }
         }
+      },
+      "RetainedImage": {
+        "type": "object",
+        "description": "A verified OPNsense image in `<root>/images/` (IMG-002).",
+        "required": [
+          "file",
+          "version",
+          "kind",
+          "verified_at",
+          "provisioned_ok",
+          "role"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "File name in the image directory."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Image kind (`nano`, `dvd`)."
+          },
+          "provisioned_ok": {
+            "type": "boolean",
+            "description": "A provisioning from this image succeeded (known good)."
+          },
+          "role": {
+            "$ref": "#/components/schemas/RetainedImageRole",
+            "description": "Why the image is kept."
+          },
+          "verified_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the image was verified (checksum and signature)."
+          },
+          "version": {
+            "type": "string",
+            "description": "OPNsense release version."
+          }
+        }
+      },
+      "RetainedImageRole": {
+        "type": "string",
+        "description": "Why an OPNsense installer image is kept (IMG-002).",
+        "enum": [
+          "latest_verified",
+          "previous_known_good",
+          "in_use",
+          "stored"
+        ]
       },
       "RevisionList": {
         "type": "object",

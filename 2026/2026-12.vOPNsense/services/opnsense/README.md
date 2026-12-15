@@ -63,6 +63,8 @@ These files are compiled into the crate with `include_str!`, so Bazel needs them
   - the DHCP backend and resolver model,
   - the plugins and whether the entry is `confirmed`.
 
+  `compat::series(version)` derives the series it looks up: the first two dot components with any `_N`/`-x` suffix removed (`26.7.11_1` gives `26.7`). The guest reports the full core package version (`GuestHealth::opnsense_version`, e.g. `26.7.11_1`). To compare it with a qualification record's `opnsense`, use `compat::opnsense_version_matches(record, reported)`, not string equality: a record keyed by a bare series (`26.7`) covers every patch level of that series, and a patch-level record matches only that exact version.
+
   For 26.7, `confirmed` covers the mirror facts: the nano image, FreeBSD 15 and the `FreeBSD:15:amd64/26.7` repository. The `configctl` actions are still checked at runtime. The 26.1 and 24.7 entries are unconfirmed.
 - DHCP backends: on 26.x the choices are dnsmasq (default) and Kea. ISC DHCP is the separate `os-isc-dhcp` plugin on 26.x, which PRE-005 does not allow, so `caps.dhcp_backend(Some(Isc))` falls back to dnsmasq there. All releases in the table use the Unbound MVC model `OPNsense/unboundplus`.
 - `compat::assess_candidate(&CandidateObservation)` returns a `CompatibilityReport`. It lists conflicts such as a FreeBSD major mismatch with the guest bundle, missing plugins, missing configctl actions or an unknown release.

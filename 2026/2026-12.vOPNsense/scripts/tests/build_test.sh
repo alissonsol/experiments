@@ -671,6 +671,10 @@ test_copy_docs_ships_openapi() {
   cmp -s "$P/docs/api/openapi.json" "$d/share/doc/api/openapi.json" || fail "openapi.json differs"
   assert_file "$d/share/doc/api/README.md"
   assert_no_path "$d/share/doc/README.md"
+  # The release manifest covers it.
+  write_manifest "$d"
+  grep -qE '^[0-9a-f]{64}  share/doc/api/openapi\.json$' "$d/SHA256SUMS" \
+    || fail "SHA256SUMS does not list share/doc/api/openapi.json"
   rm "$P/docs/api/openapi.json"
   if copy_docs "$TEST_TMP/stage2"; then fail "missing openapi.json must be reported"; fi
 }
@@ -689,4 +693,7 @@ test_assemble_reports_missing_openapi() {
 test_repository_has_openapi_document() {
   [[ -f "$PROJECT/docs/api/openapi.json" ]] || fail "docs/api/openapi.json missing"
   grep -q '"openapi"' "$PROJECT/docs/api/openapi.json" || fail "not an OpenAPI document"
+  # It is the copy of the document generated from vop-contracts.
+  cmp -s "$PROJECT/shared/contracts/src/openapi.json" "$PROJECT/docs/api/openapi.json" \
+    || fail "docs/api/openapi.json differs from shared/contracts/src/openapi.json"
 }

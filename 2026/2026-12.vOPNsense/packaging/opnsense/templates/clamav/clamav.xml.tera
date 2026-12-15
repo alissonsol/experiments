@@ -2,7 +2,7 @@
   <general version="1.0.0">
     <enabled>1</enabled>
     <fc_enabled>1</fc_enabled>
-    <enabletcp>1</enabletcp>
+    <enabletcp>0</enabletcp>
     <maxthreads>{{ max_threads }}</maxthreads>
     <maxqueue>{{ max_queue }}</maxqueue>
     <idletimeout>{{ idle_timeout_secs }}</idletimeout>

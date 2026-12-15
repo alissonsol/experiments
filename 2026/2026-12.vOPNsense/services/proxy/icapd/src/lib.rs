@@ -9,6 +9,7 @@
 //! trust probe. See `README.md` for the integration order.
 
 pub mod app;
+pub mod block_page;
 pub mod clamd;
 pub mod config;
 pub mod control;

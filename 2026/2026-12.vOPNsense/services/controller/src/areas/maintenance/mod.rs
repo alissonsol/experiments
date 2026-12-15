@@ -1,4 +1,4 @@
-//! Requirements: UPD-001, UPD-002, UPD-003, UPD-004, PRE-004, DAT-002, DAT-004, CFG-002, CERT-005, LOG-001, LOG-002, LOG-003, MON-001
+//! Requirements: UPD-001, UPD-002, UPD-003, UPD-004, PRE-004, DAT-002, DAT-004, CFG-002, CERT-005, LOG-001, LOG-002, LOG-003, MON-001, IMG-002
 //!
 //! Maintenance area (design 4.2, 5.4, 11.3, 19, 22): update discovery on a
 //! jittered schedule and on demand, the approval-required apply flow with
@@ -22,8 +22,10 @@
 //! `POST /updates/apply?snapshot_only=true`.
 
 pub mod backend;
+pub mod backup_import;
 pub mod backups;
 pub mod diagnostics;
+pub mod images;
 pub mod sources;
 pub mod sys;
 pub mod telemetry;
@@ -34,7 +36,7 @@ pub mod versions;
 use crate::app::{AppContext, AppState};
 use crate::ops::StepError;
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use backend::{MaintenanceBackend, UnavailableBackend};
 use parking_lot::{Mutex, RwLock};
 use rand::SeedableRng;
@@ -323,8 +325,10 @@ pub fn routes() -> Router<AppState> {
         .route(paths::UPDATES_CHECK, post(updates::post_check))
         .route(paths::UPDATES_APPLY, post(updates::post_apply))
         .route(paths::VERSIONS, get(versions::get_versions))
+        .route(paths::IMAGES, get(images::get_images))
         .route(paths::ADVISORIES, get(versions::get_advisories))
         .route(paths::BACKUPS, get(backups::list).post(backups::create))
+        .route(paths::BACKUP_ITEM, put(backup_import::put_backup))
         .route(paths::BACKUP_RESTORE, post(backups::restore))
         .route(BACKUP_DOWNLOAD, get(backups::download))
         .route(paths::DIAGNOSTICS, post(diagnostics::create))

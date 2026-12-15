@@ -15,6 +15,12 @@
 //! rule of a group up to [`ROUTE_TO_AFTER`] (after the fail-closed blocks
 //! and the QUIC block, before inter-VLAN isolation), see
 //! [`RuleSet::ordered_filter`].
+//!
+//! The link-layer classification of enrolled clients (pf `ether` rules and
+//! the L3 rules matching their tag, design 15.3) is a separate document
+//! applied by the guest agent into its own anchor, see [`ether`].
+
+pub mod ether;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};

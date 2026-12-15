@@ -1,4 +1,4 @@
-//! Requirements: FAIL-001, FAIL-002, MON-001, PRE-004
+//! Requirements: FAIL-001, FAIL-002, MON-001, PRE-004, SEC-001
 //!
 //! `GET /v1/health` (design 11.5, 13.1): service state of Squid, c-icap,
 //! clamd, freshclam, both Suricata instances, `vop-icapd`, Unbound, the
@@ -24,6 +24,19 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_millis(700);
 pub const SURICATA_NETWORK_PID: &str = "/var/run/suricata.pid";
 /// pid file of the payload Suricata (`vop_payload_suricata`).
 pub const SURICATA_PAYLOAD_PID: &str = "/var/run/vop_payload_suricata.pid";
+/// OPNsense core version file read by `opnsense-version` (below
+/// `paths.files_root`).
+pub const OPNSENSE_CORE_VERSION_FILE: &str = "usr/local/opnsense/version/core";
+/// Version cache lifetime when the core version file cannot be read.
+pub const VERSION_TTL: Duration = Duration::from_secs(300);
+
+/// Cached `(freebsd, opnsense)` versions with the version file stamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VersionCache {
+    stamp: Option<(std::time::SystemTime, u64)>,
+    at: vop_domain::units::UtcTimestamp,
+    versions: (String, String),
+}
 
 /// True for a plausible FreeBSD interface name.
 pub fn valid_ifname(s: &str) -> bool {
@@ -95,9 +108,11 @@ pub struct HealthCollector {
     runner: Arc<dyn CommandRunner>,
     host: Arc<dyn HostOps>,
     clock: Arc<dyn Clock>,
-    versions: tokio::sync::OnceCell<(String, String)>,
+    versions: tokio::sync::Mutex<Option<VersionCache>>,
+    ids_rules: Option<Arc<crate::ids_rules::IdsRules>>,
     squid_check: Option<Arc<crate::squid_check::SquidEffectiveCheck>>,
     clamd_limits: Option<Arc<crate::clamd_limits::ClamdLimitOverlay>>,
+    cicap_overlay: Option<Arc<crate::cicap_overlay::CicapOverlay>>,
 }
 
 impl std::fmt::Debug for HealthCollector {
@@ -150,10 +165,19 @@ impl HealthCollector {
             runner,
             host,
             clock,
-            versions: tokio::sync::OnceCell::new(),
+            versions: tokio::sync::Mutex::new(None),
+            ids_rules: None,
             squid_check: None,
             clamd_limits: None,
+            cicap_overlay: None,
         }
+    }
+
+    /// Reports an empty or stub network rule set ([`crate::ids_rules`])
+    /// as the network Suricata not running (fail closed).
+    pub fn with_ids_rules(mut self, rules: Arc<crate::ids_rules::IdsRules>) -> HealthCollector {
+        self.ids_rules = Some(rules);
+        self
     }
 
     /// Reports a clamd limit fault ([`crate::clamd_limits`]) as clamd not
@@ -164,6 +188,18 @@ impl HealthCollector {
         overlay: Arc<crate::clamd_limits::ClamdLimitOverlay>,
     ) -> HealthCollector {
         self.clamd_limits = Some(overlay);
+        self
+    }
+
+    /// Reports a c-icap configuration fault ([`crate::cicap_overlay`]) as
+    /// c-icap not running: a c-icap without the vOPNsense configuration
+    /// scans only some file types, without streaming, and shows the stock
+    /// page (AV-001, AV-003; fail closed).
+    pub fn with_cicap_overlay(
+        mut self,
+        overlay: Arc<crate::cicap_overlay::CicapOverlay>,
+    ) -> HealthCollector {
+        self.cicap_overlay = Some(overlay);
         self
     }
 
@@ -242,8 +278,23 @@ impl HealthCollector {
     }
 
     async fn versions(&self) -> (String, String) {
-        if let Some(v) = self.versions.get() {
-            return v.clone();
+        let file = self.cfg.paths.files_root.join(OPNSENSE_CORE_VERSION_FILE);
+        let stamp = tokio::fs::metadata(&file)
+            .await
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        let now = self.clock.now();
+        let ttl = i64::try_from(VERSION_TTL.as_millis()).unwrap_or(i64::MAX);
+        let mut cache = self.versions.lock().await;
+        if let Some(c) = cache.as_ref() {
+            let fresh = match (&c.stamp, &stamp) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => now.millis_since(c.at) < ttl,
+                _ => false,
+            };
+            if fresh {
+                return c.versions.clone();
+            }
         }
         let fb = self
             .version_of(&self.cfg.bins.freebsd_version, &["-u"])
@@ -252,9 +303,44 @@ impl HealthCollector {
             .version_of(&self.cfg.bins.opnsense_version, &["-v"])
             .await;
         if !fb.is_empty() && !opn.is_empty() {
-            let _ = self.versions.set((fb.clone(), opn.clone()));
+            *cache = Some(VersionCache {
+                stamp,
+                at: now,
+                versions: (fb.clone(), opn.clone()),
+            });
         }
         (fb, opn)
+    }
+
+    /// Applies the network rule set check to the network Suricata entry.
+    async fn check_ids_rules(&self, services: &mut [ServiceHealth]) {
+        let Some(rules) = self.ids_rules.clone() else {
+            return;
+        };
+        let Some(net) = services
+            .iter_mut()
+            .find(|s| s.name == GuestServiceName::SuricataNetwork && s.running)
+        else {
+            return;
+        };
+        let state = tokio::task::spawn_blocking(move || rules.state()).await;
+        match state {
+            Ok(Ok(s)) => match s.fault() {
+                Some(fault) => {
+                    net.detail = format!("{}; {fault}", net.detail);
+                    net.running = false;
+                }
+                None => net.detail = format!("{}; {}", net.detail, s.summary()),
+            },
+            Ok(Err(e)) => {
+                net.detail = format!("{}; network IDS rule set unreadable: {e}", net.detail);
+                net.running = false;
+            }
+            Err(e) => {
+                net.detail = format!("{}; network IDS rule set check failed: {e}", net.detail);
+                net.running = false;
+            }
+        }
     }
 
     async fn interfaces(&self) -> Vec<IfaceCarrier> {
@@ -311,6 +397,7 @@ impl HealthCollector {
             Ok(o) => (false, 0, format!("pfctl failed: {}", o.detail())),
             Err(e) => (false, 0, format!("pfctl failed: {e}")),
         };
+        self.check_ids_rules(&mut services).await;
         if let Some(fault) = self.clamd_limits.as_ref().and_then(|c| c.fault())
             && let Some(clamd) = services
                 .iter_mut()
@@ -318,6 +405,14 @@ impl HealthCollector {
         {
             clamd.detail = format!("{}; {fault}", clamd.detail);
             clamd.running = false;
+        }
+        if let Some(fault) = self.cicap_overlay.as_ref().and_then(|c| c.fault())
+            && let Some(cicap) = services
+                .iter_mut()
+                .find(|s| s.name == GuestServiceName::CIcap)
+        {
+            cicap.detail = format!("{}; {fault}", cicap.detail);
+            cicap.running = false;
         }
         if let Some(fault) = self.squid_check.as_ref().and_then(|c| c.fault())
             && let Some(squid) = services
@@ -584,5 +679,129 @@ mod tests {
             "{}",
             clamd.detail
         );
+    }
+
+    /// The OPNsense version is re-read after an in-place core update (the
+    /// version file changes) and after the TTL without a version file.
+    #[tokio::test]
+    async fn versions_follow_core_updates() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut cfg = GuestdConfig::default();
+        cfg.paths.files_root = dir.path().to_path_buf();
+        let vfile = dir.path().join(OPNSENSE_CORE_VERSION_FILE);
+        std::fs::create_dir_all(vfile.parent().expect("p")).expect("mk");
+        std::fs::write(&vfile, "{\"product_version\": \"26.7\"}").expect("w");
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(
+            &["/bin/freebsd-version", "-u"],
+            CmdOutput::ok("15.1-RELEASE-p1\n"),
+        );
+        runner.on(
+            &["/usr/local/sbin/opnsense-version", "-v"],
+            CmdOutput::ok("26.7\n"),
+        );
+        let clock = Arc::new(FakeClock::at(9));
+        let h = HealthCollector::new(
+            Arc::new(cfg),
+            runner.clone(),
+            Arc::new(FakeHost::default()),
+            clock.clone(),
+        );
+        assert_eq!(h.versions().await.1, "26.7");
+        runner.on(
+            &["/usr/local/sbin/opnsense-version", "-v"],
+            CmdOutput::ok("26.7.11_1\n"),
+        );
+        // Unchanged version file: cached.
+        assert_eq!(h.versions().await.1, "26.7");
+        // The core update rewrites the version file.
+        std::fs::write(&vfile, "{\"product_version\": \"26.7.11_1\"}").expect("w");
+        let (fb, opn) = h.versions().await;
+        assert_eq!(
+            (fb.as_str(), opn.as_str()),
+            ("15.1-RELEASE-p1", "26.7.11_1")
+        );
+        // The series stays derivable (`vop_opnsense::compat::lookup`).
+        assert!(opn.starts_with("26.7."));
+        // Without a version file: re-read after the TTL.
+        std::fs::remove_file(&vfile).expect("rm");
+        assert_eq!(h.versions().await.1, "26.7.11_1");
+        runner.on(
+            &["/usr/local/sbin/opnsense-version", "-v"],
+            CmdOutput::ok("26.7.12\n"),
+        );
+        assert_eq!(h.versions().await.1, "26.7.11_1");
+        clock.advance_secs(301);
+        assert_eq!(h.versions().await.1, "26.7.12");
+        // A failed probe is not cached.
+        runner.on(
+            &["/usr/local/sbin/opnsense-version", "-v"],
+            CmdOutput::failed(1, "x"),
+        );
+        clock.advance_secs(301);
+        assert_eq!(h.versions().await.1, "");
+    }
+
+    /// A running network Suricata with an empty or stub rule set is
+    /// reported down; with rules its detail carries the count.
+    #[tokio::test]
+    async fn a_stub_network_rule_set_reports_suricata_down() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut cfg = GuestdConfig::default();
+        cfg.ids.rules_dir = dir.path().join("opnsense.rules");
+        cfg.ids.load_log = dir.path().join("suricata.log");
+        let rules = Arc::new(crate::ids_rules::IdsRules::new(
+            &cfg.ids,
+            &dir.path().join("config.xml"),
+        ));
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(&["/bin/pgrep"], CmdOutput::ok("42\n"));
+        let h = HealthCollector::new(
+            Arc::new(cfg.clone()),
+            runner.clone(),
+            Arc::new(FakeHost::default()),
+            Arc::new(FakeClock::at(9)),
+        )
+        .with_ids_rules(rules);
+        let net = |r: &GuestHealth| {
+            r.services
+                .iter()
+                .find(|s| s.name == GuestServiceName::SuricataNetwork)
+                .cloned()
+                .expect("net")
+        };
+        std::fs::create_dir_all(&cfg.ids.rules_dir).expect("mk");
+        std::fs::write(
+            cfg.ids
+                .rules_dir
+                .join(crate::ids_rules::OPNSENSE_USER_RULES),
+            "",
+        )
+        .expect("w");
+        let s = net(&h.collect().await);
+        assert!(
+            !s.running && s.detail.contains("rule set is empty"),
+            "{s:?}"
+        );
+        std::fs::write(
+            cfg.ids.rules_dir.join("emerging-scan.rules"),
+            "alert tcp any any -> any any (sid:1;)\n",
+        )
+        .expect("w");
+        let s = net(&h.collect().await);
+        assert!(s.running, "{s:?}");
+        assert_eq!(s.detail, "pid 42; 1 rules in 1 files");
+        // Unreadable installed set: down.
+        std::fs::remove_dir_all(&cfg.ids.rules_dir).expect("rm");
+        std::fs::write(&cfg.ids.rules_dir, "file").expect("w");
+        let s = net(&h.collect().await);
+        assert!(!s.running && s.detail.contains("unreadable"), "{s:?}");
+        // A stopped instance is left as it is.
+        runner.on(
+            &["/bin/pgrep", "-F", SURICATA_NETWORK_PID],
+            CmdOutput::failed(1, ""),
+        );
+        let s = net(&h.collect().await);
+        assert_eq!(s.detail, "not running");
     }
 }

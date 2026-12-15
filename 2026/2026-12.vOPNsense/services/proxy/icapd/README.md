@@ -36,6 +36,7 @@ vop-icapd [--config /usr/local/vopnsense/etc/icapd.toml] [run|check-config]
 | `replay::{TcpSynth, FlowTable, FrameSink, PcapSink, MemorySink, read_pcap}` | TCP synthesis (IPv4/IPv6, handshake, MSS 1460/1440 segmentation, seq/ack, FIN, checksums, ISN derived from the txid), 5-tuple guard, pcap writer |
 | `eve::{parse_eve_line, read_eve_stream, serve_eve}` | Suricata eve JSON (`alert`, `flow`, `http`), correlated by `flow_id` and then by 5-tuple |
 | `verdict::{DropPolicy, DropPolicyFile, TailHold, FinalVerdict}` | IDS = alert only. IPS blocks only if `(source, sid)` is in the approved drop set. Tail hold |
+| `block_page` | The vOPNsense HTML block page (`packaging/opnsense/templates/block-page/block-page.html`, shared with c-icap's `VIRUS_FOUND` template): reason, signature (IPS: `<rule> (<message>)`) and transaction reference (the request's `X-Vop-Txid`, a plain token of at most 128 characters), HTML-escaped; never the URL, client or secrets. Every body-carrying `403` is `text/html; charset=utf-8` |
 | `oversize`, `quarantine::QuarantineStore`, `verdicts::VerdictStore` | Oversize decisions and block pages; quarantine files with `meta.json`, quota and LRU; SQLite verdict store and reuse decision |
 | `probe::answer` | Probe responder (pure) |
 | `control::{route, serve_control_conn, probe_limits, scan_fixture}` | guestd control API |
@@ -96,7 +97,7 @@ HTTP/1.1 over `/var/run/vopnsense/icapd-control.sock` (mode 0660), JSON bodies. 
 
 | Request | Response |
 |---|---|
-| `POST /v1/limits/probe` | `vop_contracts::guest::EffectiveLimits`. A verified result lowers the limit in force to `min(configured, observed)` for oversize decisions and reinspection. Fixtures: random-incompressible at `effective−1`, `effective` and `effective+1`, plus gzip nesting at `MaxRecursion` and `MaxRecursion+1`. `observed` holds the bounds learned; any deviation is listed in `mismatches`. `max_files`, `max_embedded_pe` and `max_scan_time_ms` are not probed and are copied from `[clamav]` |
+| `POST /v1/limits/probe` | `vop_contracts::guest::EffectiveLimits`. A verified result lowers the limit in force to `min(configured, observed)` for oversize decisions and reinspection. Fixtures: random-incompressible at `effective−1`, `effective` and `effective+1`, plus gzip nesting at `MaxRecursion` and `MaxRecursion+1` recursion levels (clamd counts the scanned object as level 1: `MaxRecursion − 1` gzip layers must scan clean, `MaxRecursion` layers must report the limit). `observed` holds the bounds learned; any deviation is listed in `mismatches`. `max_files`, `max_embedded_pe` and `max_scan_time_ms` are not probed and are copied from `[clamav]` |
 | `GET /v1/quarantine` | `vop_contracts::guest::QuarantineList` |
 | `POST /v1/quarantine/{id}/reinspect` | `vop_domain::cache::QuarantineItem` after INSTREAM with the running effective limit plus a payload replay. Clean ⇒ `clean_verified` (the next request is a normal miss). Malware ⇒ `malware_deleted` and PURGE. Still too large ⇒ stays `quarantined` |
 | `DELETE /v1/quarantine/{id}` | `204`, or `404` |

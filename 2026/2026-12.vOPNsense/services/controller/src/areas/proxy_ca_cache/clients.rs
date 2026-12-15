@@ -99,6 +99,8 @@ pub struct EnrollState {
     /// Trust failures queued by stream ingestion, processed by the
     /// background loop.
     pub trust_queue: Vec<TrustFailureObservation>,
+    /// Link-layer classification push state (design 15.3).
+    pub link_layer: super::link_layer::LinkLayerSync,
 }
 
 impl EnrollState {
@@ -650,8 +652,24 @@ pub fn recovery_owns_tables(ctx: &AppState) -> bool {
 }
 
 /// Recomputes the classification and pushes `vop_enrolled4/6` when they
-/// changed (or a previous push is outstanding). Returns a status line.
+/// changed (or a previous push is outstanding), with the link-layer
+/// classification of the enrolled MACs (removals before, additions after
+/// the tables; [`super::link_layer`]). Returns a status line.
 pub async fn refresh_tables(ctx: &AppState) -> Result<String, ApiError> {
+    use super::link_layer::{Phase, sync};
+    let before = sync(ctx, Phase::BeforeTables).await?;
+    let tables = refresh_address_tables(ctx).await?;
+    let after = sync(ctx, Phase::AfterTables).await?;
+    let ll = if after.ends_with("unchanged") {
+        before
+    } else {
+        after
+    };
+    Ok(format!("{tables}; {ll}"))
+}
+
+/// Recomputes and pushes `vop_enrolled4/6` (see [`refresh_tables`]).
+async fn refresh_address_tables(ctx: &AppState) -> Result<String, ApiError> {
     let cfg = applied_or_default(ctx).map_err(|f| f.0)?;
     let records = store::list(&ctx.db)?;
     let pairs: Vec<(Client, ClientBinding)> = records

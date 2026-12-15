@@ -116,6 +116,11 @@ describe('monitoring tab', () => {
     const t = text(m.el);
     expect(t).toContain('Qualified set status');
     expect(t).toContain('Firewall');
+    // IMG-002: the retained images and the retention limitations
+    expect(t).toContain('OPNsense images (retention)');
+    expect(t).toContain('OPNsense-26.7-nano-amd64.img');
+    expect(t).toContain('Latest verified installer');
+    expect(t).toContain('no previous image known to provision successfully is available');
   });
 
   it('interfaces shows counters, rates and per-NIC live rates', async () => {

@@ -215,6 +215,8 @@ pub struct Configctl {
     squid: Option<SquidSwapInit>,
     squid_check: Option<Arc<crate::squid_check::SquidEffectiveCheck>>,
     clamd_limits: Option<Arc<crate::clamd_limits::ClamdLimitOverlay>>,
+    cicap_overlay: Option<Arc<crate::cicap_overlay::CicapOverlay>>,
+    ids_rules: Option<Arc<crate::ids_rules::IdsRules>>,
     status_grace: Duration,
     allowlist: RwLock<Allowlist>,
 }
@@ -246,6 +248,8 @@ impl Configctl {
             squid: None,
             squid_check: None,
             clamd_limits: None,
+            cicap_overlay: None,
+            ids_rules: None,
             // Unit tests check down statuses without waiting.
             status_grace: if cfg!(test) {
                 Duration::ZERO
@@ -389,6 +393,104 @@ impl Configctl {
     ) -> Configctl {
         self.clamd_limits = Some(overlay);
         self
+    }
+
+    /// Installs the offline network IDS rules ([`crate::ids_rules`]) after
+    /// every successful `ids start|restart|reload|update`.
+    pub fn with_ids_rules(mut self, rules: Arc<crate::ids_rules::IdsRules>) -> Configctl {
+        self.ids_rules = Some(rules);
+        self
+    }
+
+    /// Installs the offline network IDS rules, or downloads the enabled
+    /// ones into an empty set, when needed (guestd background task, with
+    /// a retry delay after failures); `None` without rule handling or
+    /// while the retry delay runs.
+    pub async fn reconcile_ids_rules(
+        &self,
+    ) -> Option<Result<crate::ids_rules::SeedReport, String>> {
+        let rules = self.ids_rules.clone()?;
+        let r = rules.reconcile(self, std::time::Instant::now()).await?;
+        if let Err(e) = &r {
+            tracing::warn!(error = %e, "offline IDS rules not installed");
+        }
+        Some(r)
+    }
+
+    /// Delivers the vOPNsense c-icap configuration
+    /// ([`crate::cicap_overlay`]): the overlay is composed before every
+    /// `cicap start|restart` (a failure fails the action), and the started
+    /// c-icap must run with it and pass the AV self-check.
+    pub fn with_cicap_overlay(
+        mut self,
+        overlay: Arc<crate::cicap_overlay::CicapOverlay>,
+    ) -> Configctl {
+        self.cicap_overlay = Some(overlay);
+        self
+    }
+
+    fn starts_cicap(a: &ConfigctlAction) -> bool {
+        a.service == "cicap"
+            && a.args.is_empty()
+            && matches!(a.action.as_str(), "start" | "restart")
+    }
+
+    /// After a successful c-icap (re)start with an installed overlay: a
+    /// c-icap without it, or one failing the self-check, fails the action.
+    async fn check_cicap_overlay(&self, a: &ConfigctlAction, r: ReloadResult) -> ReloadResult {
+        let Some(overlay) = self.cicap_overlay.as_ref() else {
+            return r;
+        };
+        if !r.ok || !Self::starts_cicap(a) || !overlay.installed() {
+            return r;
+        }
+        match overlay.verify_started().await {
+            Ok(note) => ReloadResult {
+                detail: format!("{}; {note}", r.detail),
+                ..r
+            },
+            Err(detail) => ReloadResult {
+                ok: false,
+                detail,
+                ..r
+            },
+        }
+    }
+
+    /// Re-applies the c-icap overlay (guestd background task): recomposes
+    /// after template reloads, restarts a c-icap that runs without the
+    /// current overlay through `configctl cicap restart`, and repeats a
+    /// failed self-check. `None` when nothing had to be done.
+    pub async fn reconcile_cicap_overlay(&self) -> Option<ReloadResult> {
+        use crate::cicap_overlay::ReconcileStep;
+        let overlay = self.cicap_overlay.as_ref()?;
+        match overlay.reconcile_step().await {
+            ReconcileStep::Done => None,
+            ReconcileStep::Failed(detail) => Some(ReloadResult {
+                action: "c-icap configuration overlay".into(),
+                ok: false,
+                detail,
+            }),
+            ReconcileStep::Restart => {
+                let restart = ConfigctlAction::new("cicap", "restart", &[]);
+                if !self.has("cicap", &["restart"]) {
+                    let detail = "c-icap configuration not in effect: configd has no `cicap restart` to apply it".to_owned();
+                    overlay.set_runtime_fault(Some(detail.clone()));
+                    return Some(ReloadResult {
+                        action: restart.command_line(),
+                        ok: false,
+                        detail,
+                    });
+                }
+                let r = self.run_and_verify(&restart).await;
+                if r.ok {
+                    tracing::info!("c-icap restarted with the vOPNsense configuration");
+                } else {
+                    tracing::warn!(detail = %r.detail, "restarting c-icap with the vOPNsense configuration failed");
+                }
+                Some(r)
+            }
+        }
     }
 
     fn starts_clamd(a: &ConfigctlAction) -> bool {
@@ -661,6 +763,16 @@ impl Configctl {
                 detail,
             };
         }
+        if Self::starts_cicap(a)
+            && let Some(overlay) = self.cicap_overlay.as_ref()
+            && let Err(detail) = overlay.ensure().await
+        {
+            return ReloadResult {
+                action,
+                ok: false,
+                detail,
+            };
+        }
         let started = self.start_instead_of_restart(a).await;
         let a = started.as_ref().unwrap_or(a);
         let mut r = self.run_and_check(action.clone(), a).await;
@@ -674,6 +786,11 @@ impl Configctl {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         let r = self.check_clamd_limits(a, r).await;
+        let r = self.check_cicap_overlay(a, r).await;
+        let r = match self.ids_rules.clone() {
+            Some(rules) => rules.after_action(self, a, r).await,
+            None => r,
+        };
         self.check_squid(a, r).await
     }
 

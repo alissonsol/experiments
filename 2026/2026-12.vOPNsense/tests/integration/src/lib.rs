@@ -1,4 +1,4 @@
-//! Requirements: QUAL-001, APP-001, APP-002, APP-003, APP-004, APP-005, GUI-001, GUI-002, DAT-001, VM-005, FAIL-004, FAIL-005, FAIL-006, SEC-003, AV-003
+//! Requirements: NET-004, QUAL-001, APP-001, APP-002, APP-003, APP-004, APP-005, GUI-001, GUI-002, DAT-001, VM-005, FAIL-004, FAIL-005, FAIL-006, SEC-003, AV-003
 //!
 //! `vop-itest`: integration tests of the controller with controlled
 //! dependencies (design 24.1). The library holds the harness builders the
@@ -15,6 +15,9 @@
 //!   lifecycle provisioner that connects to it;
 //! * [`http`]: clients of the controller's transports (Unix socket, SSE,
 //!   HTTPS);
+//! * [`netns`]: real kernel interfaces in an unprivileged user+network
+//!   namespace (veth pairs, 802.1Q sub-interfaces, DHCP responders) for
+//!   the raw-socket rogue DHCP probe;
 //! * [`netwatch`]: an observer of the process's own sockets that proves
 //!   no outbound connection leaves the machine;
 //! * [`realguest`]: the real `vop-guestd` library server with its own
@@ -28,6 +31,7 @@ pub mod helper;
 pub mod hostmodel;
 pub mod http;
 pub mod icap;
+pub mod netns;
 pub mod netwatch;
 pub mod realguest;
 

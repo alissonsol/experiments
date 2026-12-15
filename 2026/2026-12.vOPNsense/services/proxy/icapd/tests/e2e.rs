@@ -442,6 +442,12 @@ async fn ips_block_before_any_release_answers_with_the_block_page() {
     assert!(r.http.starts_with("HTTP/1.1 403 Forbidden"), "{}", r.http);
     assert!(r.http.contains("X-Vop-Reason: ips-blocked"), "{}", r.http);
     assert!(r.complete);
+    // The vOPNsense block page names the approved rule and the transaction.
+    let page = String::from_utf8_lossy(&r.body);
+    assert!(page.contains("vop-block-page"), "{page}");
+    assert!(page.contains("(ips-blocked)"), "{page}");
+    assert!(page.contains(&x.txid), "{page}");
+    assert!(!page.contains("small-evil"), "no URL on the page: {page}");
     let ev = h
         .wait_event(|e| matches!(e, IcapdEvent::Security(s) if matches!(s.outcome, InspectionOutcome::IpsBlocked { .. })))
         .await;
@@ -688,10 +694,18 @@ async fn quarantine_quota_evicts_lru_and_reinspection_via_control() {
         .control(
             "POST",
             "/v1/scan-fixture",
-            r#"{"kind":"nested_gzip","depth":17}"#,
+            r#"{"kind":"nested_gzip","depth":16}"#,
         )
         .await;
     assert_eq!(g["verdict"], "limit_exceeded");
+    let (_, g) = h
+        .control(
+            "POST",
+            "/v1/scan-fixture",
+            r#"{"kind":"nested_gzip","depth":15}"#,
+        )
+        .await;
+    assert_eq!(g["verdict"], "clean");
     let (st, _) = h
         .control("DELETE", &format!("/v1/quarantine/{id}"), "")
         .await;

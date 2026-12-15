@@ -77,6 +77,8 @@ pub struct Guestd {
     pub trust: TrustStore,
     /// TLS origin of the enrollment probe (design 15.5 fallback).
     pub probe_origin: Arc<crate::probe_origin::ProbeOrigin>,
+    /// Link-layer classification of enrolled clients (design 15.3).
+    pub link_layer: Arc<crate::link_layer::LinkLayer>,
 }
 
 impl std::fmt::Debug for Guestd {
@@ -118,6 +120,20 @@ impl Guestd {
                     .guest_file(vop_contracts::guest::GuestFileTarget::IcapdConfig),
             ),
         ));
+        let ids_rules = Arc::new(crate::ids_rules::IdsRules::new(
+            &cfg.ids,
+            &cfg.paths.config_xml,
+        ));
+        let cicap_overlay = Arc::new(crate::cicap_overlay::CicapOverlay::new(
+            deps.runner.clone(),
+            Arc::new(crate::sys::icap_client::TcpIcapExchange),
+            &cfg.bins.pgrep,
+            crate::cicap_overlay::OverlayPaths::under(
+                &cfg.paths.files_root,
+                &cfg.paths
+                    .guest_file(vop_contracts::guest::GuestFileTarget::IcapdConfig),
+            ),
+        ));
         let configctl = Arc::new(
             Configctl::new(
                 deps.runner.clone(),
@@ -132,7 +148,9 @@ impl Guestd {
             )
             .with_clamd_rc_probe(&cfg.bins.service)
             .with_squid_check(squid_check.clone())
-            .with_clamd_limits(clamd_limits.clone()),
+            .with_clamd_limits(clamd_limits.clone())
+            .with_cicap_overlay(cicap_overlay.clone())
+            .with_ids_rules(ids_rules.clone()),
         );
         let applier = ConfigApplier::new(
             &cfg.paths.config_xml,
@@ -168,7 +186,9 @@ impl Guestd {
             deps.clock.clone(),
         )
         .with_squid_check(squid_check)
-        .with_clamd_limits(clamd_limits);
+        .with_clamd_limits(clamd_limits)
+        .with_cicap_overlay(cicap_overlay)
+        .with_ids_rules(ids_rules);
         let cache = CacheInventory::new(
             cfg.clone(),
             deps.runner.clone(),
@@ -213,6 +233,11 @@ impl Guestd {
             cfg.server.listen.ip(),
             crate::probe_origin::PORT,
         ));
+        let link_layer = Arc::new(crate::link_layer::LinkLayer::new(
+            deps.runner.clone(),
+            &cfg.bins.pfctl,
+            crate::link_layer::LinkLayerPaths::under(&cfg.paths.state_dir, &cfg.paths.files_root),
+        ));
         Arc::new(Guestd {
             cfg,
             deps,
@@ -229,6 +254,7 @@ impl Guestd {
             admission,
             trust,
             probe_origin,
+            link_layer,
         })
     }
 
@@ -239,6 +265,7 @@ impl Guestd {
             Ok(t) => tracing::info!(tables = ?t, "persisted pf tables restored"),
             Err(e) => tracing::error!(error = %e, "restoring pf tables failed"),
         }
+        self.link_layer.restore().await;
         if let Err(e) = self.probe.reset().await {
             tracing::error!(error = %e, "resetting probe arms failed");
         }
@@ -257,6 +284,18 @@ impl Guestd {
     ) -> Vec<JoinHandle<()>> {
         let mut tasks = Vec::new();
         let every = |secs: u64| Duration::from_secs(secs.max(1));
+
+        // Link-layer classification hooks (re-inserted after OPNsense
+        // filter reloads) and anchor contents.
+        let g = self.clone();
+        tasks.push(periodic(
+            crate::link_layer::TICK,
+            shutdown.clone(),
+            move || {
+                let g = g.clone();
+                async move { g.link_layer.tick().await }
+            },
+        ));
 
         let g = self.clone();
         tasks.push(periodic(every(5), shutdown.clone(), move || {
@@ -289,7 +328,9 @@ impl Guestd {
             async move {
                 let _ = g.configctl.reconcile_clamav().await;
                 let _ = g.configctl.reconcile_clamd_limits().await;
+                let _ = g.configctl.reconcile_cicap_overlay().await;
                 let _ = g.files.reconcile_bundle_services().await;
+                let _ = g.configctl.reconcile_ids_rules().await;
             }
         }));
 
@@ -312,8 +353,8 @@ impl Guestd {
         }));
 
         let ndp = Arc::new(tokio::sync::Mutex::new(NdpWatcher::new(
+            self.cfg.clone(),
             self.deps.runner.clone(),
-            &self.cfg.bins.ndp,
             self.deps.clock.clone(),
             NdjsonLog::new(&self.cfg.paths.ndp_log()),
         )));

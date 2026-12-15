@@ -66,8 +66,8 @@ use crate::icap::{
     HttpRequestHead, HttpResponseHead, IcapError, IcapHandler, Method, ServiceOptions, Transaction,
 };
 use crate::oversize::{
-    BlockReason, block_page, cache_eligible, complete_length, exceeds_late, is_known_oversize,
-    is_known_oversize_range, uninspectable_request, uninspectable_response,
+    BlockDetails, BlockReason, block_page_with, cache_eligible, complete_length, exceeds_late,
+    is_known_oversize, is_known_oversize_range, uninspectable_request, uninspectable_response,
 };
 use crate::probe::{ArmState, ProbeAnswer, ProbeInputs};
 use crate::quarantine::{
@@ -703,7 +703,27 @@ impl Engine {
         tx: &mut Transaction<'_>,
         reason: BlockReason,
     ) -> Result<(), IcapError> {
-        let (head, body) = block_page(reason);
+        self.send_block_page_for(tx, reason, None).await
+    }
+
+    /// The block page naming `rule` (an approved IPS drop) and the
+    /// transaction reference Squid sent (`X-Vop-Txid`).
+    async fn send_block_page_for(
+        &self,
+        tx: &mut Transaction<'_>,
+        reason: BlockReason,
+        rule: Option<&RuleRef>,
+    ) -> Result<(), IcapError> {
+        let signature = rule.map(|r| match &r.msg {
+            Some(msg) => format!("{r} ({msg})"),
+            None => r.to_string(),
+        });
+        let txid = tx.head.headers.get(crate::txn::H_TXID).map(str::to_owned);
+        let details = BlockDetails {
+            signature: signature.as_deref(),
+            txn_ref: crate::block_page::txn_ref(txid.as_deref()),
+        };
+        let (head, body) = block_page_with(reason, &details);
         tx.respond_http(&head, body.as_deref()).await
     }
 
@@ -712,8 +732,18 @@ impl Engine {
     /// yet (the deferred head is replaced), otherwise an abort without the
     /// final chunk. True if the block page was sent.
     async fn stop_response(&self, tx: &mut Transaction<'_>, reason: BlockReason) -> bool {
+        self.stop_response_for(tx, reason, None).await
+    }
+
+    /// [`Self::stop_response`] whose block page names `rule`.
+    async fn stop_response_for(
+        &self,
+        tx: &mut Transaction<'_>,
+        reason: BlockReason,
+        rule: Option<&RuleRef>,
+    ) -> bool {
         if !tx.response_committed() {
-            match self.send_block_page(tx, reason).await {
+            match self.send_block_page_for(tx, reason, rule).await {
                 Ok(()) => return true,
                 Err(e) => tracing::debug!(error = %e, "block page not sent; aborting"),
             }
@@ -935,7 +965,9 @@ impl Engine {
                     },
                 },
             );
-            return self.send_block_page(tx, BlockReason::IpsBlocked).await;
+            return self
+                .send_block_page_for(tx, BlockReason::IpsBlocked, Some(&rule))
+                .await;
         }
 
         // 7. Pending until RESPMOD (or expiry for cache hits).
@@ -1531,7 +1563,8 @@ impl Engine {
                         outcome,
                     },
                 );
-                self.send_block_page(tx, BlockReason::IpsBlocked).await
+                self.send_block_page_for(tx, BlockReason::IpsBlocked, Some(&rule))
+                    .await
             }
             FinalVerdict::ScanError(detail) if self.cfg.mandatory_scope => {
                 self.emit_alerts(ctx, policy, &obs, None);
@@ -1655,7 +1688,9 @@ impl Engine {
         released: u64,
         from_origin: u64,
     ) -> Result<(), IcapError> {
-        let paged = self.stop_response(tx, BlockReason::IpsBlocked).await;
+        let paged = self
+            .stop_response_for(tx, BlockReason::IpsBlocked, Some(&rule))
+            .await;
         self.emit_alerts(ctx, policy, obs, Some(rule.sid));
         let outcome = InspectionOutcome::IpsBlocked {
             sid: rule.sid,

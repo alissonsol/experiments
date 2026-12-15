@@ -111,11 +111,38 @@ impl Client {
             .map_err(|_| ClientError::Timeout(endpoint))?
     }
 
+    /// Sends `method path` with a raw body of `content_type` (uploads).
+    pub async fn request_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Reply, ClientError> {
+        let endpoint = self.endpoint.to_string();
+        tokio::time::timeout(
+            self.timeout,
+            self.send_raw(method, path, Some((body, content_type))),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout(endpoint))?
+    }
+
     async fn send(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
+    ) -> Result<Reply, ClientError> {
+        let payload = body.map(|b| (Bytes::from(b.to_string()), "application/json"));
+        self.send_raw(method, path, payload).await
+    }
+
+    async fn send_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(Bytes, &str)>,
     ) -> Result<Reply, ClientError> {
         let stream = connect(&self.endpoint)
             .await
@@ -130,15 +157,18 @@ impl Client {
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        let payload = body.map_or_else(Bytes::new, |b| Bytes::from(b.to_string()));
         let mut req = hyper::Request::builder()
             .method(method)
             .uri(format!("{API_PREFIX}{path}"))
             .header("host", "localhost")
             .header(crate::api::extract::CLIENT_HEADER, "vopnsensectl");
-        if body.is_some() {
-            req = req.header("content-type", "application/json");
-        }
+        let payload = match body {
+            Some((bytes, content_type)) => {
+                req = req.header("content-type", content_type);
+                bytes
+            }
+            None => Bytes::new(),
+        };
         let req = req
             .body(Full::new(payload))
             .map_err(|e| ClientError::Protocol(e.to_string()))?;

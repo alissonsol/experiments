@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<!-- Requirements: AV-003, AV-004, SEC-005 -->
+<!-- vop-block-page: the vOPNsense block page. vop-icapd fills it for its own
+     verdicts; vop-guestd installs it as c-icap's virus_scan VIRUS_FOUND template.
+     Placeholders: reason, signature, txn_ref. It never shows the URL (it can
+     carry credentials or tokens) or other request data. No percent sign may
+     appear outside the placeholders (c-icap template format codes). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="generator" content="vOPNsense">
+<meta name="robots" content="noindex, nofollow">
+<title>Blocked by vOPNsense</title>
+<style>
+body { font-family: sans-serif; color: #1f2328; background: #ffffff; max-width: 42em; margin: 3em auto; padding: 0 1em; }
+h1 { font-size: 1.5em; margin-bottom: 0.3em; }
+dl { margin: 1.5em 0; }
+dt { font-weight: bold; margin-top: 0.8em; }
+dd { margin: 0.2em 0 0 0; font-family: monospace; overflow-wrap: anywhere; }
+p.note { color: #57606a; }
+</style>
+</head>
+<body>
+<h1>This content was blocked</h1>
+<p>The vOPNsense security gateway blocked this transfer.</p>
+<dl>
+<dt>Reason</dt>
+<dd id="vop-reason">{{ reason }}</dd>
+<dt>Signature</dt>
+<dd id="vop-signature">{{ signature }}</dd>
+<dt>Transaction reference</dt>
+<dd id="vop-txn">{{ txn_ref }}</dd>
+</dl>
+<p class="note">If you think this is a mistake, contact your administrator and quote the transaction reference.</p>
+</body>
+</html>

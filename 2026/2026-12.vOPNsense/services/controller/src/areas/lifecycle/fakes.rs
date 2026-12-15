@@ -500,6 +500,10 @@ struct GuestState {
     admission: Vec<CacheAdmission>,
     leases: Leases,
     applies: Vec<vop_contracts::guest::ConfigApply>,
+    link_layer: Vec<vop_contracts::pfrules::ether::LinkLayerPolicy>,
+    /// HTTP status of the link-layer endpoint (0 = 200).
+    link_layer_status: u16,
+    link_layer_ineffective: bool,
 }
 
 /// A fake `vop-guestd` over plain HTTP on `127.0.0.1`.
@@ -544,6 +548,30 @@ async fn g_import(
 ) -> Response {
     st.lock().imported.push(l);
     axum::Json(serde_json::json!({})).into_response()
+}
+
+async fn g_link_layer(
+    State((st, _)): State<GuestShared>,
+    axum::Json(p): axum::Json<vop_contracts::pfrules::ether::LinkLayerPolicy>,
+) -> Response {
+    let mut s = st.lock();
+    if s.link_layer_status > 299 {
+        return StatusCode::from_u16(s.link_layer_status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response();
+    }
+    let effective = !s.link_layer_ineffective;
+    let status = vop_contracts::pfrules::ether::LinkLayerStatus {
+        ether_rules: p.ether.len(),
+        tagged_rules: p.tagged.len(),
+        anchor_loaded: true,
+        hooks_loaded: effective,
+        hooks_restored: false,
+        effective,
+        detail: (!effective).then(|| "hooks missing".to_owned()),
+    };
+    s.link_layer.push(p);
+    axum::Json(status).into_response()
 }
 
 async fn g_apply(
@@ -594,6 +622,10 @@ impl FakeGuest {
             .route(gp::LEASES, get(g_leases))
             .route(gp::CACHE_ADMISSION, post(g_admission))
             .route(gp::CONFIG_APPLY, post(g_apply))
+            .route(
+                vop_contracts::pfrules::ether::LINK_LAYER_PATH,
+                put(g_link_layer),
+            )
             .with_state((st.clone(), n.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -653,6 +685,22 @@ impl FakeGuest {
     /// Configuration applies received.
     pub fn applies(&self) -> Vec<vop_contracts::guest::ConfigApply> {
         self.st.lock().applies.clone()
+    }
+
+    /// Link-layer policies received.
+    pub fn link_layer(&self) -> Vec<vop_contracts::pfrules::ether::LinkLayerPolicy> {
+        self.st.lock().link_layer.clone()
+    }
+
+    /// Answers the link-layer endpoint with `status` (200 = normal).
+    pub fn set_link_layer_status(&self, status: u16) {
+        self.st.lock().link_layer_status = status;
+    }
+
+    /// Reports the link-layer classification as not effective (200 with
+    /// `effective: false`).
+    pub fn set_link_layer_ineffective(&self, ineffective: bool) {
+        self.st.lock().link_layer_ineffective = ineffective;
     }
 
     /// Health requests served.

@@ -237,7 +237,9 @@ impl FakeSuricata {
 
 /// Fake clamd: `VERSION`; `INSTREAM` answers Found when the data contains
 /// `EICAR-TEST`, a size-limit error above `max` bytes, a recursion
-/// heuristic above 16 gzip layers, else OK.
+/// heuristic for 16 or more gzip layers (clamd `MaxRecursion 16`: the
+/// scanned object is level 1, so 15 layers are the deepest allowed), else
+/// OK.
 pub async fn fake_clamd(path: PathBuf, max: u64) {
     let l = UnixListener::bind(&path).unwrap();
     loop {
@@ -282,7 +284,7 @@ pub async fn fake_clamd(path: PathBuf, max: u64) {
                 b"stream: Eicar-Test-Signature FOUND\0"
             } else if data.len() as u64 > max {
                 b"INSTREAM size limit exceeded. ERROR\0"
-            } else if gzip_layers(data) > 16 {
+            } else if gzip_layers(data) + 1 > 16 {
                 b"stream: Heuristics.Limits.Exceeded.MaxRecursion FOUND\0"
             } else {
                 b"stream: OK\0"

@@ -267,15 +267,26 @@ pub struct IcapdClientConfig {
     pub limits_probe_timeout_secs: u64,
 }
 
-/// Network Suricata rule files (`GET /v1/ids/rules`, `GET /v1/versions`).
+/// Network Suricata rule files (`GET /v1/ids/rules`, `GET /v1/versions`,
+/// offline rule installation and the rule set check of `crate::ids_rules`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdsConfig {
-    /// Directory of the downloaded `*.rules` files (OPNsense IDS
-    /// `opnsense.rules`) **[FG-08]**.
+    /// Directory of the *installed* `*.rules` files Suricata loads
+    /// (OPNsense IDS `opnsense.rules`, rewritten by `installRules.py`)
+    /// **[FG-08]**.
     pub rules_dir: PathBuf,
     /// File holding the upstream ruleset version (ET Open `version.txt`),
-    /// optional **[FG-08]**.
+    /// optional **[FG-08]**. Not in `rules_dir`: `installRules.py` deletes
+    /// every `*.txt` there.
     pub version_file: PathBuf,
+    /// OPNsense's rule *source* directory (`rule-updater.py` downloads,
+    /// `installRules.py` input).
+    pub source_dir: PathBuf,
+    /// Offline rule files (a guest without Internet): the enabled ones are
+    /// installed through `source_dir` and `configctl ids reload`.
+    pub offline_dir: PathBuf,
+    /// Suricata log with the rule load lines (OPNsense syslog target).
+    pub load_log: PathBuf,
 }
 
 /// ClamAV signature databases (`GET /v1/versions`).
@@ -417,7 +428,10 @@ impl Default for GuestdConfig {
             },
             ids: IdsConfig {
                 rules_dir: "/usr/local/etc/suricata/opnsense.rules".into(),
-                version_file: "/usr/local/etc/suricata/opnsense.rules/version.txt".into(),
+                version_file: "/var/db/vopnsense/ids-rules/version.txt".into(),
+                source_dir: "/usr/local/etc/suricata/rules".into(),
+                offline_dir: "/var/db/vopnsense/ids-rules".into(),
+                load_log: "/var/log/suricata/latest.log".into(),
             },
             clamav: ClamavConfig {
                 db_dir: "/var/db/clamav".into(),
@@ -661,6 +675,9 @@ impl GuestdConfig {
         let mut ids = sec("ids");
         ids.path("rules_dir", &mut c.ids.rules_dir)?;
         ids.path("version_file", &mut c.ids.version_file)?;
+        ids.path("source_dir", &mut c.ids.source_dir)?;
+        ids.path("offline_dir", &mut c.ids.offline_dir)?;
+        ids.path("load_log", &mut c.ids.load_log)?;
         ids.finish()?;
 
         let mut av = sec("clamav");
@@ -912,6 +929,9 @@ limits_probe_timeout_secs = 3600
 [ids]
 rules_dir = "/r"
 version_file = "/r/v.txt"
+source_dir = "/src"
+offline_dir = "/off"
+load_log = "/log"
 [clamav]
 db_dir = "/av"
 [trust]
@@ -950,7 +970,10 @@ interface = "opt1"
             c.ids,
             IdsConfig {
                 rules_dir: "/r".into(),
-                version_file: "/r/v.txt".into()
+                version_file: "/r/v.txt".into(),
+                source_dir: "/src".into(),
+                offline_dir: "/off".into(),
+                load_log: "/log".into(),
             }
         );
         assert_eq!(c.clamav.db_dir, PathBuf::from("/av"));

@@ -177,7 +177,8 @@ pub enum BackupCmd {
     /// and the typed confirmation `RESTORE`, or `RESTORE AND CHANGE CA
     /// IDENTITY` when the backup holds another inspection CA).
     Restore {
-        /// Backup file; its stem is the backup id.
+        /// Backup file; its stem is the backup id. A file the controller
+        /// does not have yet (a copy kept off the host) is uploaded first.
         file: PathBuf,
         /// Keep the active inspection CA (no CA identity change).
         #[arg(long)]
@@ -875,6 +876,58 @@ async fn backup_encrypted(c: &Client, id: &str) -> Option<bool> {
         .map(|b| b["encrypted"].as_bool().unwrap_or(false))
 }
 
+/// Uploads the local backup `file` (`PUT /backups/{id}`) when the
+/// controller does not list backup `id` yet: a copy kept off the host, which
+/// the controller user usually cannot read. Nothing is sent when the
+/// controller already has the backup or `file` is not a local file (the
+/// restore then reports an unknown backup).
+async fn import_if_unknown(c: &Client, io: &mut Io<'_>, file: &Path, id: &str) -> Result<(), i32> {
+    let listed = match c.request("GET", paths::BACKUPS, None).await {
+        Ok(r) if r.ok() => r.json["backups"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|b| b["id"].as_str() == Some(id))),
+        Ok(_) => return Ok(()),
+        Err(e) => return Err(client_error(io, &e)),
+    };
+    if listed || !file.is_file() {
+        return Ok(());
+    }
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) => {
+            emit(
+                io.err,
+                &format!("vopnsensectl: cannot read {}: {e}", file.display()),
+            );
+            return Err(exit::FAILURE);
+        }
+    };
+    let path = paths::BACKUP_ITEM.replace("{id}", id);
+    let r = match c
+        .request_bytes("PUT", &path, bytes.into(), "application/octet-stream")
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(client_error(io, &e)),
+    };
+    if !r.ok() {
+        emit(
+            io.err,
+            &format!(
+                "vopnsensectl: importing {} failed: {}",
+                file.display(),
+                r.message()
+            ),
+        );
+        return Err(code_for_status(r.status));
+    }
+    emit(
+        io.err,
+        &format!("imported {} as backup {id}", file.display()),
+    );
+    Ok(())
+}
+
 fn ask_passphrase(sys: &dyn CtlSys, io: &mut Io<'_>, id: &str) -> Result<String, i32> {
     match sys.read_secret(&format!("Passphrase of backup {id}: ")) {
         Ok(p) if !p.trim().is_empty() => Ok(p.trim().to_owned()),
@@ -919,6 +972,9 @@ async fn backup_restore(
         );
         return exit::USAGE;
     };
+    if let Err(code) = import_if_unknown(c, io, file, &id).await {
+        return code;
+    }
     let mut passphrase = None;
     if backup_encrypted(c, &id).await == Some(true) {
         match ask_passphrase(sys, io, &id) {

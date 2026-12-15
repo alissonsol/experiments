@@ -6,6 +6,8 @@
 //!   OPNsense's IDS rule directory (regular files only, names checked by
 //!   the contract, size-bounded) with the ruleset version;
 //! * `GET /v1/versions` ([`content_versions`]): the IDS ruleset version
+//!   (an empty or stub installed rule set, [`crate::ids_rules`], is listed
+//!   in `errors`)
 //!   ([`ruleset_version`]: the files are stream-hashed with bounded memory
 //!   and without the transfer limits, giving the same digest as
 //!   `GET /v1/ids/rules`) and the ClamAV engine/signature version (`clamdscan --version`, or
@@ -43,6 +45,16 @@ pub const VERSION_MAX_LEN: usize = 64;
 fn mtime(meta: &std::fs::Metadata) -> Option<UtcTimestamp> {
     let d = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some(UtcTimestamp(i64::try_from(d.as_millis()).ok()?))
+}
+
+/// The upstream ruleset version of `cfg` (blocking): the version file,
+/// when it describes the installed set
+/// ([`crate::ids_rules::offline_version_applies`]: an offline
+/// `version.txt` no longer does once online downloads replaced files).
+pub fn installed_upstream_version(cfg: &IdsConfig) -> Option<String> {
+    crate::ids_rules::offline_version_applies(cfg)
+        .then(|| read_upstream_version(&cfg.version_file))
+        .flatten()
 }
 
 /// Upstream version from the first line of `path` (printable ASCII, at
@@ -156,7 +168,7 @@ pub fn ruleset_version(cfg: &IdsConfig) -> Result<IdsRulesetVersion, GuestdError
         hashed.push((name, sha));
     }
     Ok(IdsRulesetVersion {
-        version: read_upstream_version(&cfg.version_file),
+        version: installed_upstream_version(cfg),
         digest: ruleset_digest(hashed.iter().map(|(n, h)| (n.as_str(), h.as_str()))),
         updated_at: newest,
         files: u32::try_from(hashed.len()).unwrap_or(u32::MAX),
@@ -195,7 +207,7 @@ pub fn read_rule_files(cfg: &IdsConfig, now: UtcTimestamp) -> Result<IdsRuleFile
             String::from_utf8_lossy(&bytes).into_owned(),
         ));
     }
-    let out = IdsRuleFiles::new(now, read_upstream_version(&cfg.version_file), newest, files);
+    let out = IdsRuleFiles::new(now, installed_upstream_version(cfg), newest, files);
     out.validate()?;
     Ok(out)
 }
@@ -252,21 +264,63 @@ pub async fn av_version(
     )))
 }
 
+/// True while the network IDS is in use: the IDS model of `config_xml` is
+/// enabled or the network Suricata pid file names a live process.
+pub async fn network_ids_active(
+    runner: &dyn CommandRunner,
+    bins: &Bins,
+    config_xml: &Path,
+) -> bool {
+    let path = config_xml.to_path_buf();
+    let enabled = tokio::task::spawn_blocking(move || crate::ids_rules::read_ids_model(&path))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|m| m.enabled);
+    if enabled {
+        return true;
+    }
+    let Ok(cmd) = Cmd::new(
+        &bins.pgrep,
+        &["-F", crate::health::SURICATA_NETWORK_PID, "suricata"],
+    ) else {
+        return false;
+    };
+    runner
+        .run(&cmd.with_timeout(crate::health::PROBE_TIMEOUT))
+        .await
+        .is_ok_and(|o| o.success())
+}
+
 /// `GET /v1/versions`: every part that can be read, with the reasons for
-/// the others.
+/// the others. An empty or stub network rule set is an error only while
+/// the network IDS is in use ([`network_ids_active`]); otherwise its
+/// summary is left to the version.
 pub async fn content_versions(
     runner: &dyn CommandRunner,
     bins: &Bins,
     ids: &IdsConfig,
+    config_xml: &Path,
     clamav: &ClamavConfig,
     clock: &dyn Clock,
 ) -> GuestContentVersions {
     let now = clock.now();
     let mut errors = Vec::new();
     let ids_cfg = ids.clone();
-    let ids_rules = match tokio::task::spawn_blocking(move || ruleset_version(&ids_cfg)).await {
-        Ok(Ok(version)) => Some(version),
-        Ok(Err(e)) => {
+    let mut ids_fault = None;
+    let ids_rules = match tokio::task::spawn_blocking(move || {
+        (
+            ruleset_version(&ids_cfg),
+            crate::ids_rules::installed_fault(&ids_cfg),
+        )
+    })
+    .await
+    {
+        Ok((Ok(version), fault)) => {
+            ids_fault = fault;
+            Some(version)
+        }
+        Ok((Err(e), _)) => {
             errors.push(format!("ids rules: {e}"));
             None
         }
@@ -282,6 +336,13 @@ pub async fn content_versions(
             None
         }
     };
+    // A stub or empty network rule set is reported, not hidden behind its
+    // file count (fail closed, see `crate::ids_rules`).
+    if let Some(f) = ids_fault
+        && network_ids_active(runner, bins, config_xml).await
+    {
+        errors.push(format!("ids rules: {f}"));
+    }
     GuestContentVersions {
         collected_at: now,
         ids_rules,
@@ -329,6 +390,9 @@ mod tests {
         IdsConfig {
             rules_dir: dir.join("rules"),
             version_file: dir.join("rules/version.txt"),
+            source_dir: dir.join("source"),
+            offline_dir: dir.join("offline"),
+            load_log: dir.join("suricata.log"),
         }
     }
 
@@ -385,7 +449,7 @@ mod tests {
         // Not a directory.
         let not_dir = IdsConfig {
             rules_dir: cfg.version_file.clone(),
-            version_file: cfg.version_file.clone(),
+            ..cfg.clone()
         };
         assert!(matches!(
             read_rule_files(&not_dir, UtcTimestamp(9)),
@@ -490,7 +554,15 @@ mod tests {
             &[bins.clamdscan.as_str()],
             CmdOutput::ok("ClamAV 1.4.1/27500/Mon Dec  9 09:35:43 2024\n"),
         );
-        let v = content_versions(&runner, &bins, &ids, &av, &clock).await;
+        let v = content_versions(
+            &runner,
+            &bins,
+            &ids,
+            &dir.path().join("config.xml"),
+            &av,
+            &clock,
+        )
+        .await;
         assert_eq!(v.collected_at, UtcTimestamp(77));
         let sig = v.av_signatures.expect("av");
         assert_eq!(sig.signature_version.as_deref(), Some("27500"));
@@ -524,7 +596,15 @@ mod tests {
         runner.on(&[bins.clamdscan.as_str()], CmdOutput::ok("garbage"));
         runner.on_seq(&[bins.freshclam.as_str()], vec![FakeReply::Timeout]);
         std::fs::create_dir_all(&ids.rules_dir).expect("mk");
-        let v = content_versions(&runner, &bins, &ids, &av, &clock).await;
+        let v = content_versions(
+            &runner,
+            &bins,
+            &ids,
+            &dir.path().join("config.xml"),
+            &av,
+            &clock,
+        )
+        .await;
         assert!(v.av_signatures.is_none() && v.ids_rules.is_some());
         assert!(
             v.errors[0].contains("unrecognised version line") && v.errors[0].contains("timed out"),
@@ -536,6 +616,68 @@ mod tests {
                 db_dir: dir.path().join("none")
             }),
             None
+        );
+    }
+
+    /// A stub rule set is a `/v1/versions` error only while the network
+    /// IDS is in use.
+    #[tokio::test]
+    async fn stub_rule_set_is_an_error_only_while_ids_is_in_use() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ids = ids_cfg(dir.path());
+        let av = ClamavConfig {
+            db_dir: dir.path().join("clamav"),
+        };
+        std::fs::create_dir_all(&ids.rules_dir).expect("mk");
+        std::fs::write(
+            ids.rules_dir.join(crate::ids_rules::OPNSENSE_USER_RULES),
+            "",
+        )
+        .expect("w");
+        let xml = dir.path().join("config.xml");
+        let model = |on: u8| {
+            format!(
+                "<opnsense><OPNsense><IDS><general><enabled>{on}</enabled></general></IDS></OPNsense></opnsense>"
+            )
+        };
+        let bins = Bins::default();
+        let clock = FakeClock::at(1);
+        let runner = FakeRunner::new();
+        runner.on(
+            &[bins.clamdscan.as_str()],
+            CmdOutput::ok("ClamAV 1.4.1/27500/x\n"),
+        );
+        runner.on(&[bins.pgrep.as_str()], CmdOutput::failed(1, ""));
+        let ids_errors = |v: &GuestContentVersions| {
+            v.errors
+                .iter()
+                .filter(|e| e.starts_with("ids rules:"))
+                .count()
+        };
+        // IDS off (and no config.xml at all): no false alarm, the version
+        // is still reported.
+        let v = content_versions(&runner, &bins, &ids, &xml, &av, &clock).await;
+        assert_eq!(ids_errors(&v), 0, "{:?}", v.errors);
+        assert_eq!(v.ids_rules.expect("ids").files, 1);
+        std::fs::write(&xml, model(0)).expect("w");
+        let v = content_versions(&runner, &bins, &ids, &xml, &av, &clock).await;
+        assert_eq!(ids_errors(&v), 0, "{:?}", v.errors);
+        // The model enabled: the stub is a fault.
+        std::fs::write(&xml, model(1)).expect("w");
+        let v = content_versions(&runner, &bins, &ids, &xml, &av, &clock).await;
+        assert_eq!(ids_errors(&v), 1, "{:?}", v.errors);
+        assert!(v.errors.iter().any(|e| e.contains("rule set is empty")));
+        // The model off but the network instance still running: a fault.
+        std::fs::write(&xml, model(0)).expect("w");
+        runner.on(&[bins.pgrep.as_str()], CmdOutput::ok("42\n"));
+        assert!(network_ids_active(&runner, &bins, &xml).await);
+        let v = content_versions(&runner, &bins, &ids, &xml, &av, &clock).await;
+        assert_eq!(ids_errors(&v), 1, "{:?}", v.errors);
+        assert!(
+            runner
+                .call_lines()
+                .iter()
+                .any(|l| l == &format!("{} -F /var/run/suricata.pid suricata", bins.pgrep))
         );
     }
 

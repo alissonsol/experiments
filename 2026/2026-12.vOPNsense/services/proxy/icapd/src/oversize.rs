@@ -18,6 +18,7 @@
 //! Cache eligibility mirrors design 18.2 (`GET` 200, no credentials, no
 //! cookies (D16), no `no-store`/`private`, no `Vary: *`).
 
+pub use crate::block_page::BlockDetails;
 use crate::icap::{HttpRequestHead, HttpResponseHead};
 
 /// `X-Vop-Reason` header name.
@@ -53,6 +54,26 @@ impl BlockReason {
         }
     }
 
+    /// The reason as shown on the block page.
+    pub fn text(self) -> &'static str {
+        match self {
+            BlockReason::OversizeQuarantine => {
+                "The object exceeds the antivirus scan limit (oversize-quarantine)"
+            }
+            BlockReason::Quarantined => "The object is held in quarantine (quarantined)",
+            BlockReason::IpsBlocked => {
+                "Intrusion prevention: an approved blocking rule matched (ips-blocked)"
+            }
+            BlockReason::Uninspectable => {
+                "The content cannot be inspected and inspection is mandatory (uninspectable)"
+            }
+            BlockReason::ScanError => "The inspection could not be completed (scan-error)",
+            BlockReason::RequestTooLarge => {
+                "The request body exceeds the inspected maximum (request-too-large)"
+            }
+        }
+    }
+
     /// True if the page must carry no body (AV-005: quarantined and known
     /// oversized objects release no body bytes at all).
     pub fn zero_body(self) -> bool {
@@ -63,8 +84,19 @@ impl BlockReason {
     }
 }
 
-/// The 403 block page: head and optional short text body.
+/// The 403 block page without details: head and optional HTML body.
 pub fn block_page(reason: BlockReason) -> (HttpResponseHead, Option<Vec<u8>>) {
+    block_page_with(reason, &BlockDetails::default())
+}
+
+/// The 403 block page: head and, unless the reason forbids any body
+/// ([`BlockReason::zero_body`]), the vOPNsense HTML block page
+/// ([`crate::block_page`]) with the reason, signature and transaction
+/// reference.
+pub fn block_page_with(
+    reason: BlockReason,
+    details: &BlockDetails<'_>,
+) -> (HttpResponseHead, Option<Vec<u8>>) {
     let mut h = HttpResponseHead::new(403, "Forbidden");
     h.headers.push(REASON_HEADER, reason.as_str());
     h.headers.push("Cache-Control", "no-store");
@@ -73,12 +105,8 @@ pub fn block_page(reason: BlockReason) -> (HttpResponseHead, Option<Vec<u8>>) {
         h.headers.push("Content-Length", "0");
         (h, None)
     } else {
-        let body = format!(
-            "Blocked by vOPNsense inspection policy ({}).\n",
-            reason.as_str()
-        )
-        .into_bytes();
-        h.headers.push("Content-Type", "text/plain; charset=utf-8");
+        let body = crate::block_page::render(reason.text(), details).into_bytes();
+        h.headers.push("Content-Type", "text/html; charset=utf-8");
         h.headers.push("Content-Length", body.len().to_string());
         (h, Some(body))
     }
@@ -221,8 +249,35 @@ mod tests {
             BlockReason::RequestTooLarge,
         ] {
             assert!(!r.as_str().is_empty());
+            assert!(r.text().ends_with(&format!("({})", r.as_str())));
             assert_eq!(block_page(r).1.is_none(), r.zero_body());
         }
+        // The HTML page names the reason, the rule and the transaction.
+        let (h, b) = block_page_with(
+            BlockReason::IpsBlocked,
+            &BlockDetails {
+                signature: Some("et-open:2034567:1"),
+                txn_ref: Some("192.168.1.50-51234-77"),
+            },
+        );
+        assert_eq!(
+            h.headers.get("Content-Type"),
+            Some("text/html; charset=utf-8")
+        );
+        let page = String::from_utf8(b.unwrap()).unwrap();
+        assert!(page.contains("vop-block-page"));
+        assert!(page.contains(BlockReason::IpsBlocked.text()));
+        assert!(page.contains("et-open:2034567:1"));
+        assert!(page.contains("192.168.1.50-51234-77"));
+        // Zero-body reasons stay empty whatever the details.
+        let (_, none) = block_page_with(
+            BlockReason::Quarantined,
+            &BlockDetails {
+                signature: Some("x"),
+                txn_ref: Some("y"),
+            },
+        );
+        assert!(none.is_none());
     }
 
     #[test]

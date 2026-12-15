@@ -153,8 +153,10 @@ pub mod paths {
     pub const UPDATES_CHECK: &str = "/updates/check";
     pub const UPDATES_APPLY: &str = "/updates/apply";
     pub const VERSIONS: &str = "/versions";
+    pub const IMAGES: &str = "/images";
     pub const ADVISORIES: &str = "/advisories";
     pub const BACKUPS: &str = "/backups";
+    pub const BACKUP_ITEM: &str = "/backups/{id}";
     pub const BACKUP_RESTORE: &str = "/backups/{id}/restore";
     pub const DIAGNOSTICS: &str = "/diagnostics";
     pub const TELEMETRY_EXPORT: &str = "/telemetry/export";
@@ -934,6 +936,13 @@ pub const ENDPOINTS: &[Endpoint] = &[
     ),
     ep(
         Get,
+        paths::IMAGES,
+        false,
+        Payload::None,
+        Payload::Json("ImageRetentionReport"),
+    ),
+    ep(
+        Get,
         paths::ADVISORIES,
         false,
         Payload::None,
@@ -952,6 +961,13 @@ pub const ENDPOINTS: &[Endpoint] = &[
         false,
         Payload::None,
         Payload::Json("BackupList"),
+    ),
+    ep(
+        Put,
+        paths::BACKUP_ITEM,
+        false,
+        Payload::Binary("application/octet-stream"),
+        Payload::Json("BackupInfo"),
     ),
     ep(
         Post,
@@ -2760,6 +2776,60 @@ pub struct VersionsReport {
     /// Qualification of the running combination.
     #[schema(value_type = Option<Object>)]
     pub qualification: Option<QualificationRecord>,
+}
+
+/// Why an OPNsense installer image is kept (IMG-002).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub enum RetainedImageRole {
+    /// The latest successfully verified installer.
+    LatestVerified,
+    /// The previous verified image known to provision successfully.
+    PreviousKnownGood,
+    /// Kept because an active provisioning or recovery operation uses it.
+    InUse,
+    /// Stored and verified, not yet classified by a retention run.
+    Stored,
+}
+
+/// A verified OPNsense image in `<root>/images/` (IMG-002).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct RetainedImage {
+    /// File name in the image directory.
+    pub file: String,
+    /// OPNsense release version.
+    pub version: String,
+    /// Image kind (`nano`, `dvd`).
+    pub kind: String,
+    /// When the image was verified (checksum and signature).
+    #[schema(value_type = i64)]
+    pub verified_at: UtcTimestamp,
+    /// A provisioning from this image succeeded (known good).
+    pub provisioned_ok: bool,
+    /// Why the image is kept.
+    pub role: RetainedImageRole,
+}
+
+/// `GET /images` response: the image retention of IMG-002 (the latest
+/// verified installer and one previous known-good image) with the
+/// limitations of the last retention run.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct ImageRetentionReport {
+    /// Whether a runtime root (and so an image directory) exists.
+    pub available: bool,
+    /// Verified images currently stored, latest first.
+    pub images: Vec<RetainedImage>,
+    /// File names released (deleted) by the last retention run.
+    pub released: Vec<String>,
+    /// Retention limitations to report (for example no previous
+    /// known-good image, or storage safety releasing it).
+    pub limitations: Vec<String>,
+    /// When the last retention run was recorded (`None`: never).
+    #[schema(value_type = Option<i64>)]
+    pub recorded_at: Option<UtcTimestamp>,
 }
 
 /// `GET /advisories` response.

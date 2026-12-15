@@ -33,6 +33,7 @@ pub mod ca;
 pub mod ca_store;
 pub mod cache;
 pub mod clients;
+pub mod link_layer;
 pub mod proxy;
 pub mod store;
 

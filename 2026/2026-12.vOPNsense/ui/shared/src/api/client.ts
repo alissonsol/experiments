@@ -184,6 +184,8 @@ export class ApiClient {
     return this.post(`/updates/apply${qs({ snapshot_only: query.snapshot_only ? true : null })}`, body);
   }
   versions(): Promise<T.VersionsReport> { return this.get('/versions'); }
+  /** OPNsense image retention (IMG-002). */
+  images(): Promise<T.ImageRetentionReport> { return this.get('/images'); }
   advisories(): Promise<T.AdvisoryList> { return this.get('/advisories'); }
   backups(): Promise<T.BackupList> { return this.get('/backups'); }
   createBackup(body: T.CreateBackup): Promise<T.OperationAccepted> { return this.post('/backups', body); }

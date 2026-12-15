@@ -3,6 +3,7 @@
 // Security health, Proxy & cache health, and the operations and events
 // timeline. Units and measurement intervals are explicit; unavailable
 // values show "—".
+import { imageRetentionPanel } from '../../components/images';
 import { DataTable } from '../../components/table';
 import { agoText, badge, val } from '../../components/value';
 import { h } from '../../dom';
@@ -185,6 +186,7 @@ function opnsense(ctx: ViewContext): HTMLElement {
       ]),
     ),
     panel('Service health', snapshotOr(ctx, (s, scope) => capabilityGrid(ctx, s.capabilities.filter((c) => GUEST_CAPS.has(c.id)), scope))),
+    imageRetentionPanel(ctx),
   );
 }
 

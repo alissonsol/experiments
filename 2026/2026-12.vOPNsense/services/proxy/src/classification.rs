@@ -14,6 +14,11 @@
 //! The output is the desired pf table contents as [`AliasUpdate`]s, the
 //! membership with exclusion reasons, and alarms. Pure logic: the caller
 //! supplies `now` and the guest snapshots.
+//!
+//! [`ether`] builds the link-layer classification (pf `ether` tags of the
+//! enrolled MACs and the fail-closed rules for their unlearned addresses).
+
+pub mod ether;
 
 use crate::interception::{ENROLLED4, ENROLLED6};
 use ipnet::IpNet;

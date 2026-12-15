@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use vop_contracts::privileged::{ApprovalKey, JournalEntry, PrivOp, PrivOutput, PrivRequest};
 use vop_domain::UtcTimestamp;
+use vopnsense_privileged::dhcp_probe::{DhcpProber, ScriptedProber};
 use vopnsense_privileged::neighbor::RecordingAnnouncer;
 use vopnsense_privileged::ops::StaticAccounts;
 use vopnsense_privileged::sys::socket::SeqPacketListener;
@@ -80,6 +81,20 @@ impl RealHelper {
         runtime_root: &Path,
         controller_uid: u32,
     ) -> Result<Self, HelperStartError> {
+        Self::start_with(sysroot, key, clock, runtime_root, controller_uid, None)
+    }
+
+    /// Like [`RealHelper::start_for_uid`] with the rogue DHCP prober the
+    /// helper uses (`None`: a quiet LAN, every probe completes without
+    /// offers).
+    pub fn start_with(
+        sysroot: &Path,
+        key: ApprovalKey,
+        clock: Arc<dyn Fn() -> UtcTimestamp + Send + Sync>,
+        runtime_root: &Path,
+        controller_uid: u32,
+        prober: Option<Arc<dyn DhcpProber>>,
+    ) -> Result<Self, HelperStartError> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(sysroot)?;
         std::fs::set_permissions(sysroot, std::fs::Permissions::from_mode(0o700))?;
@@ -101,10 +116,9 @@ impl RealHelper {
             clock,
         )
         .map_err(|e| HelperStartError::Helper(e.to_string()))?
-        // A quiet LAN: every rogue DHCP probe completes without offers.
-        .with_dhcp_prober(Arc::new(
-            vopnsense_privileged::dhcp_probe::ScriptedProber::default(),
-        ));
+        // Default: a quiet LAN, every rogue DHCP probe completes without
+        // offers.
+        .with_dhcp_prober(prober.unwrap_or_else(|| Arc::new(ScriptedProber::default())));
         let helper = Arc::new(helper);
         let socket = sysroot.join("run/vopnsense/privileged.sock");
         // Directories the helper creates or checks later (its private

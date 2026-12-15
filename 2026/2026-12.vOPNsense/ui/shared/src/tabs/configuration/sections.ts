@@ -5,6 +5,7 @@
 // deactivate-and-restore, components and compatibility).
 import { actionButton } from '../../components/action';
 import { approvalsPanel } from '../../components/approvals';
+import { imageRetentionPanel } from '../../components/images';
 import { confirmDialog, formDialog } from '../../components/dialog';
 import type { FieldDef } from '../../components/form';
 import { badge, val } from '../../components/value';
@@ -851,6 +852,7 @@ function componentsExtras(ctx: ViewContext): HTMLElement {
         r.qualification ? kv([['Qualification', humanize(r.qualification.status)], ['OPNsense', r.qualification.opnsense], ['FreeBSD', r.qualification.freebsd]]) : val(null, 'no qualification record'),
       ]),
     ),
+    imageRetentionPanel(ctx),
     panel(
       'Host prerequisites',
       loaded(ctx, pre, (p) => [

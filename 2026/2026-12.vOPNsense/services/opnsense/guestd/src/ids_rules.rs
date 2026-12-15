@@ -1,0 +1,1336 @@
+//! Requirements: SEC-001, SEC-002, FAIL-001, FAIL-002, UPD-001, UPD-002
+//!
+//! Network Suricata rule set: offline rule files installed through
+//! OPNsense's own rule mechanism, and the fail-closed rule set check.
+//!
+//! OPNsense 26.7 keeps two rule directories:
+//!
+//! * `/usr/local/etc/suricata/rules/` (`source_dir`): the rule *source*,
+//!   where `rule-updater.py` (`configctl ids update`) downloads the
+//!   enabled rule files of the IDS model and where the user rule template
+//!   writes `OPNsense.rules`. The updater deletes metadata-listed files
+//!   that are *not* enabled; it never touches an enabled file whose
+//!   download fails (offline);
+//! * `/usr/local/etc/suricata/opnsense.rules/` (`rules_dir`): the
+//!   *installed* set Suricata loads. `installRules.py` (`configctl ids
+//!   reload`, also the second half of `ids update`) rewrites it from the
+//!   source directory with the rule policy applied and **deletes every
+//!   other `*.rules`/`*.txt` file** in it.
+//!
+//! Live OPNsense 26.7 (qualification runs 8/9): rule files copied straight
+//! into `opnsense.rules/` were deleted by the next `configctl ids reload`
+//! (the threshold delivery), leaving only `OPNsense.rules`, so the network
+//! instance ran without ET rules while `/v1/versions` reported one file.
+//!
+//! [`IdsRules::ensure`] therefore installs offline content the OPNsense
+//! way, and only while the IDS model is enabled
+//! (`OPNsense/IDS/general/enabled` = 1 in `config.xml`): every `*.rules`
+//! file of the offline directory (`offline_dir`, filled by the operator's
+//! offline content delivery) whose name is an **enabled** rule file of the
+//! IDS model (`OPNsense/IDS/files/file`) is copied into the source
+//! directory (atomic write, mode `0644`, the offline file's modification
+//! time). A source file that is an online download is left alone: it
+//! carries OPNsense's download marker (`#@opnsense_download_hash:`, written
+//! for sources with a version URL) or is newer than the offline copy. When
+//! a file was written or an enabled offline file is missing from the
+//! installed set, `configctl ids reload` installs them and signals
+//! Suricata, and the installed set is checked again.
+//!
+//! Nothing else in the product downloads rules (the IDS model is rendered
+//! without an update schedule and the controller applies it with `ids
+//! restart`), so when the model enables rule files and the installed set
+//! still has no active rule, `ensure` runs `configctl ids update` once:
+//! `rule-updater.py` downloads the enabled files (keeping an enabled file
+//! whose download fails, so offline content survives) and `installRules.py`
+//! installs them. A set that is still empty afterwards is an error (no
+//! offline content and no download).
+//!
+//! `ensure` runs after every successful `ids start|restart|reload|update`
+//! that guestd executes (immediately) and from a background task once a
+//! minute ([`IdsRules::reconcile`]), which backs off exponentially (2 min
+//! up to [`BACKOFF_MAX`]) after a failed attempt so a broken
+//! `installRules.py` or a failing download is not retried every minute.
+//!
+//! [`IdsRules::state`] counts the active rules of the installed set
+//! (cached until a file changes) and reads Suricata's last rule load
+//! (`N rules successfully loaded` / `no rules were loaded`) from its log.
+//! A running network instance whose installed set has no active rule
+//! besides `OPNsense.rules`, or that loaded no rule, is a fault: health
+//! reports it as not running and `/v1/versions` lists the reason while the
+//! network IDS is enabled or running (fail closed, FAIL-001).
+//!
+//! The offline `version.txt` describes the offline files only:
+//! [`offline_version_applies`] tells whether the installed set is exactly
+//! the offline content (each installed file's source copy equals its
+//! offline copy), otherwise the ruleset is identified by its digest.
+
+use crate::config::IdsConfig;
+use crate::configctl::Configctl;
+use crate::error::GuestdError;
+use crate::xml_dom;
+use std::collections::BTreeSet;
+use std::io::{BufRead, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use vop_contracts::guest::ConfigctlAction;
+use vop_contracts::guest::content::validate_rule_file_name;
+
+/// User rule file OPNsense renders into every rule set (not a ruleset).
+pub const OPNSENSE_USER_RULES: &str = "OPNsense.rules";
+/// First-line marker of a file `rule-updater.py` downloaded.
+pub const DOWNLOAD_HASH_MARKER: &[u8] = b"#@opnsense_download_hash:";
+/// Largest offline rule file accepted.
+pub const OFFLINE_FILE_MAX_LEN: u64 = 128 * 1024 * 1024;
+/// Most offline rule files considered.
+pub const OFFLINE_FILES_MAX: usize = 1024;
+/// Bytes read from the end of the Suricata log.
+pub const LOAD_LOG_TAIL: u64 = 256 * 1024;
+/// First background retry delay after a failed [`IdsRules::ensure`]
+/// (doubled per further failure).
+pub const BACKOFF_BASE: Duration = Duration::from_secs(120);
+/// Longest background retry delay.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// Suricata rule actions (`suricata.yaml` action-order plus `config`).
+const RULE_ACTIONS: [&str; 8] = [
+    "alert",
+    "drop",
+    "pass",
+    "reject",
+    "rejectsrc",
+    "rejectdst",
+    "rejectboth",
+    "config",
+];
+
+/// The IDS model of `config.xml` as the rule handling needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IdsModel {
+    /// `OPNsense/IDS/general/enabled` is 1 (network IDS on).
+    pub enabled: bool,
+    /// Enabled rule files (`OPNsense/IDS/files/file` with
+    /// `<enabled>1</enabled>` and a valid name).
+    pub files: BTreeSet<String>,
+}
+
+/// The IDS model of `config_xml`.
+pub fn ids_model(config_xml: &str) -> Result<IdsModel, GuestdError> {
+    let root = xml_dom::parse_document(config_xml)?;
+    let enabled = root
+        .find_path(&["OPNsense", "IDS", "general"])
+        .and_then(|g| g.child_text("enabled"))
+        .is_some_and(|v| v.trim() == "1");
+    let files = root
+        .find_path(&["OPNsense", "IDS", "files"])
+        .map(|files| {
+            files
+                .children_named("file")
+                .filter(|f| f.child_text("enabled").as_deref().map(str::trim) == Some("1"))
+                .filter_map(|f| f.child_text("filename").map(|n| n.trim().to_owned()))
+                .filter(|n| validate_rule_file_name(n).is_ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(IdsModel { enabled, files })
+}
+
+/// The rule files the IDS model of `config_xml` enables
+/// (`OPNsense/IDS/files/file` with `<enabled>1</enabled>`).
+pub fn enabled_rule_files(config_xml: &str) -> Result<BTreeSet<String>, GuestdError> {
+    Ok(ids_model(config_xml)?.files)
+}
+
+/// The IDS model of the `config.xml` at `path` (blocking); a missing file
+/// is a disabled model.
+pub fn read_ids_model(path: &Path) -> Result<IdsModel, GuestdError> {
+    match std::fs::read_to_string(path) {
+        Ok(x) => ids_model(&x),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(IdsModel::default()),
+        Err(e) => Err(GuestdError::io(path, e)),
+    }
+}
+
+/// True for an active (not commented out) Suricata rule line.
+pub fn is_active_rule(line: &str) -> bool {
+    line.split_whitespace()
+        .next()
+        .is_some_and(|w| RULE_ACTIONS.contains(&w))
+}
+
+/// Number of active rules `r` yields (lines; invalid UTF-8 is replaced).
+pub fn count_active_rules(r: impl Read) -> std::io::Result<u64> {
+    let mut reader = std::io::BufReader::new(r);
+    let mut buf = Vec::new();
+    let mut n = 0u64;
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            return Ok(n);
+        }
+        if is_active_rule(&String::from_utf8_lossy(&buf)) {
+            n += 1;
+        }
+    }
+}
+
+/// Rules Suricata reported loaded by its last rule load in `log`
+/// (`... N rules successfully loaded, ...`, or 0 for `... but no rules
+/// were loaded`); `None` when the log has no load line.
+pub fn parse_load_log(log: &str) -> Option<u64> {
+    log.lines().rev().find_map(|l| {
+        if l.contains("no rules were loaded") {
+            return Some(0);
+        }
+        let before = l.split(" rules successfully loaded").next()?;
+        if before.len() == l.len() {
+            return None;
+        }
+        before.split_whitespace().last()?.parse().ok()
+    })
+}
+
+/// The network rule set as Suricata sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RuleSetState {
+    /// Installed rule files besides `OPNsense.rules`.
+    pub files: u32,
+    /// Active rules in them.
+    pub active_rules: u64,
+    /// Rules of Suricata's last load, when its log has one.
+    pub loaded: Option<u64>,
+}
+
+impl RuleSetState {
+    /// The fail-closed fault of a network instance running this set.
+    pub fn fault(&self) -> Option<String> {
+        if self.active_rules == 0 {
+            return Some(format!(
+                "network IDS rule set is empty: no active rule besides {OPNSENSE_USER_RULES} \
+                 ({} other rule files installed)",
+                self.files
+            ));
+        }
+        if self.loaded == Some(0) {
+            return Some("network Suricata loaded no rules (last rule load)".into());
+        }
+        None
+    }
+
+    /// One-line summary.
+    pub fn summary(&self) -> String {
+        let loaded = self
+            .loaded
+            .map(|l| format!(", {l} loaded"))
+            .unwrap_or_default();
+        format!(
+            "{} rules in {} files{loaded}",
+            self.active_rules, self.files
+        )
+    }
+}
+
+/// What [`IdsRules::ensure`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SeedReport {
+    /// Enabled offline rule files.
+    pub offline: Vec<String>,
+    /// Files written into the source directory.
+    pub written: Vec<String>,
+    /// `configctl ids reload` ran.
+    pub reloaded: bool,
+    /// `configctl ids update` ran (the installed set had no active rule).
+    pub updated: bool,
+}
+
+impl SeedReport {
+    /// True when nothing had to be done.
+    pub fn is_noop(&self) -> bool {
+        self.written.is_empty() && !self.reloaded && !self.updated
+    }
+}
+
+/// What [`IdsRules::prepare`] found and did (blocking part of `ensure`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Prepared {
+    model: IdsModel,
+    offline: Vec<String>,
+    written: Vec<String>,
+}
+
+/// Background retry state of [`IdsRules::reconcile`].
+#[derive(Debug, Default)]
+struct Backoff {
+    failures: u32,
+    next: Option<Instant>,
+}
+
+/// Retry delay after `failures` consecutive failures (>= 1).
+pub fn backoff_delay(failures: u32) -> Duration {
+    let factor = 1u32 << failures.saturating_sub(1).min(16);
+    BACKOFF_BASE.saturating_mul(factor).min(BACKOFF_MAX)
+}
+
+/// Stat identity of a file.
+type Stamp = (String, u64, Option<SystemTime>);
+/// Stat identity of the Suricata log.
+type LogStamp = (u64, Option<SystemTime>);
+/// Installed files and their (file, active rule) counts.
+type RuleCounts = (Vec<Stamp>, u32, u64);
+
+#[derive(Debug, Default)]
+struct Cache {
+    rules: Option<RuleCounts>,
+    log: Option<(LogStamp, Option<u64>)>,
+}
+
+/// Offline rule installation and the rule set check.
+#[derive(Debug)]
+pub struct IdsRules {
+    cfg: IdsConfig,
+    config_xml: PathBuf,
+    cache: Mutex<Cache>,
+    backoff: Mutex<Backoff>,
+}
+
+fn regular_rule_files(dir: &Path) -> std::io::Result<Vec<(String, PathBuf, std::fs::Metadata)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if validate_rule_file_name(&name).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_file() {
+            out.push((name, path, meta));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn starts_with_marker(path: &Path) -> std::io::Result<bool> {
+    let mut f = std::fs::File::open(path)?;
+    let mut head = [0u8; DOWNLOAD_HASH_MARKER.len()];
+    let mut got = 0;
+    while got < head.len() {
+        let n = f.read(&mut head[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    Ok(got == head.len() && head == DOWNLOAD_HASH_MARKER)
+}
+
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    Ok(std::fs::read(a)? == std::fs::read(b)?)
+}
+
+/// True when the regular file `copy` equals `original` (`original_meta`):
+/// the stamp [`install_file`] leaves (same length and modification time)
+/// or, for the same length, the same bytes.
+fn matches_copy(original: &Path, original_meta: &std::fs::Metadata, copy: &Path) -> bool {
+    let Ok(c) = std::fs::symlink_metadata(copy) else {
+        return false;
+    };
+    if !c.is_file() || c.len() != original_meta.len() {
+        return false;
+    }
+    c.modified().ok() == original_meta.modified().ok()
+        || same_content(original, copy).unwrap_or(false)
+}
+
+/// True when the installed rule set of `cfg` is exactly the offline
+/// content, so the offline `version.txt` describes it (blocking): every
+/// installed file besides `OPNsense.rules` has an offline copy and its
+/// source file equals that copy (an online download replaced none of
+/// them). A version file outside `offline_dir` is not offline content and
+/// always applies.
+pub fn offline_version_applies(cfg: &IdsConfig) -> bool {
+    if !cfg.version_file.starts_with(&cfg.offline_dir) {
+        return true;
+    }
+    let Ok(installed) = regular_rule_files(&cfg.rules_dir) else {
+        return false;
+    };
+    let mut any = false;
+    for (name, _, _) in installed
+        .iter()
+        .filter(|(n, _, _)| n != OPNSENSE_USER_RULES)
+    {
+        let offline = cfg.offline_dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&offline) else {
+            return false;
+        };
+        if !meta.is_file() || !matches_copy(&offline, &meta, &cfg.source_dir.join(name)) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Atomic copy of `src` to `dest` (mode 0644, `src`'s modification time).
+fn install_file(src: &Path, dest: &Path, modified: Option<SystemTime>) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = dest.parent().unwrap_or(Path::new("/"));
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.vop-tmp"));
+    let result = (|| {
+        let bytes = std::fs::read(src)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        if let Some(m) = modified {
+            f.set_modified(m)?;
+        }
+        drop(f);
+        std::fs::rename(&tmp, dest)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+impl IdsRules {
+    /// Rule handling for `cfg`, with the IDS model read from `config_xml`.
+    pub fn new(cfg: &IdsConfig, config_xml: &Path) -> IdsRules {
+        IdsRules {
+            cfg: cfg.clone(),
+            config_xml: config_xml.to_path_buf(),
+            cache: Mutex::new(Cache::default()),
+            backoff: Mutex::new(Backoff::default()),
+        }
+    }
+
+    /// True for the `ids` actions after which the offline rules are
+    /// ensured (`start`, `restart`, `reload`, `update`).
+    pub fn applies_to(a: &ConfigctlAction) -> bool {
+        a.service == "ids"
+            && a.args.is_empty()
+            && matches!(a.action.as_str(), "start" | "restart" | "reload" | "update")
+    }
+
+    /// Enabled offline rule files of `model` (blocking):
+    /// `(name, path, metadata)`; none while the IDS is disabled.
+    fn enabled_offline(
+        &self,
+        model: &IdsModel,
+    ) -> Result<Vec<(String, PathBuf, std::fs::Metadata)>, GuestdError> {
+        if !model.enabled || model.files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let offline = match regular_rule_files(&self.cfg.offline_dir) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(GuestdError::io(&self.cfg.offline_dir, e)),
+        };
+        Ok(offline
+            .into_iter()
+            .filter(|(n, _, m)| model.files.contains(n) && m.len() <= OFFLINE_FILE_MAX_LEN)
+            .take(OFFLINE_FILES_MAX)
+            .collect())
+    }
+
+    /// Reads the IDS model and copies its enabled offline rule files into
+    /// the source directory (blocking).
+    fn prepare(&self) -> Result<Prepared, GuestdError> {
+        let model = read_ids_model(&self.config_xml)?;
+        let offline = self.enabled_offline(&model)?;
+        let names: Vec<String> = offline.iter().map(|(n, _, _)| n.clone()).collect();
+        let written = self.copy_offline(&offline)?;
+        Ok(Prepared {
+            model,
+            offline: names,
+            written,
+        })
+    }
+
+    /// Copies the enabled offline rule files into the source directory
+    /// (blocking). Returns the enabled offline names and those written.
+    pub fn seed(&self) -> Result<(Vec<String>, Vec<String>), GuestdError> {
+        let p = self.prepare()?;
+        Ok((p.offline, p.written))
+    }
+
+    fn copy_offline(
+        &self,
+        offline: &[(String, PathBuf, std::fs::Metadata)],
+    ) -> Result<Vec<String>, GuestdError> {
+        if offline.is_empty() {
+            return Ok(Vec::new());
+        }
+        let src_dir = &self.cfg.source_dir;
+        if !src_dir.is_dir() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(src_dir)
+                .map_err(|e| GuestdError::io(src_dir, e))?;
+        }
+        let mut written = Vec::new();
+        for (name, path, meta) in offline {
+            let dest = src_dir.join(name);
+            let modified = meta.modified().ok();
+            match std::fs::symlink_metadata(&dest) {
+                Ok(d) if d.is_file() => {
+                    // An online download: OPNsense's marker, or newer
+                    // than the offline copy (an installed copy keeps the
+                    // offline modification time).
+                    let newer =
+                        matches!((d.modified().ok(), modified), (Some(a), Some(b)) if a > b);
+                    if newer || starts_with_marker(&dest).map_err(|e| GuestdError::io(&dest, e))? {
+                        continue;
+                    }
+                    let quick_same = d.len() == meta.len() && d.modified().ok() == modified;
+                    if quick_same
+                        || same_content(path, &dest).map_err(|e| GuestdError::io(&dest, e))?
+                    {
+                        continue;
+                    }
+                }
+                Ok(_) => {
+                    return Err(GuestdError::Conflict(format!(
+                        "{} is not a regular file",
+                        dest.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(GuestdError::io(&dest, e)),
+            }
+            install_file(path, &dest, modified).map_err(|e| GuestdError::io(&dest, e))?;
+            written.push(name.clone());
+        }
+        Ok(written)
+    }
+
+    /// The names of `names` that are not installed (blocking).
+    pub fn missing_installed(&self, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .filter(|n| {
+                !std::fs::symlink_metadata(self.cfg.rules_dir.join(n)).is_ok_and(|m| m.is_file())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Installs the enabled offline rule files through OPNsense and
+    /// downloads the enabled rule files when the installed set has no
+    /// active rule (see the module documentation).
+    pub async fn ensure(self: &Arc<Self>, configctl: &Configctl) -> Result<SeedReport, String> {
+        let p = self
+            .blocking(|ids| ids.prepare())
+            .await?
+            .map_err(|e| format!("offline IDS rules: {e}"))?;
+        let mut report = SeedReport {
+            offline: p.offline,
+            written: p.written,
+            ..SeedReport::default()
+        };
+        if !p.model.enabled {
+            return Ok(report);
+        }
+        if !report.offline.is_empty() {
+            self.install_offline(configctl, &mut report).await?;
+        }
+        if !p.model.files.is_empty() && self.installed_rules().await? == 0 {
+            self.download(configctl, &mut report).await?;
+        }
+        Ok(report)
+    }
+
+    /// `configctl ids reload` when an offline file was written or is not
+    /// installed.
+    async fn install_offline(
+        self: &Arc<Self>,
+        configctl: &Configctl,
+        report: &mut SeedReport,
+    ) -> Result<(), String> {
+        let names = report.offline.clone();
+        let missing = self
+            .blocking(move |ids| ids.missing_installed(&names))
+            .await?;
+        if report.written.is_empty() && missing.is_empty() {
+            return Ok(());
+        }
+        let reload = ConfigctlAction::new("ids", "reload", &[]);
+        configctl
+            .run(&reload)
+            .await
+            .map_err(|e| format!("installing the offline IDS rules: {e}"))?;
+        report.reloaded = true;
+        let names = report.offline.clone();
+        let missing = self
+            .blocking(move |ids| ids.missing_installed(&names))
+            .await?;
+        if !missing.is_empty() {
+            return Err(format!(
+                "offline IDS rule files not installed after configctl ids reload: {}",
+                missing.join(", ")
+            ));
+        }
+        tracing::info!(
+            written = report.written.len(),
+            offline = report.offline.len(),
+            "offline IDS rules installed through configctl ids reload"
+        );
+        Ok(())
+    }
+
+    /// `configctl ids update` for an installed set without active rules;
+    /// fails when the set is still empty afterwards.
+    async fn download(
+        self: &Arc<Self>,
+        configctl: &Configctl,
+        report: &mut SeedReport,
+    ) -> Result<(), String> {
+        let update = ConfigctlAction::new("ids", "update", &[]);
+        configctl
+            .run(&update)
+            .await
+            .map_err(|e| format!("downloading the IDS rules (configctl ids update): {e}"))?;
+        report.updated = true;
+        let active = self.installed_rules().await?;
+        if active == 0 {
+            return Err(format!(
+                "network IDS rule set is still empty after configctl ids update: the enabled \
+                 rule files could not be downloaded and {} has no enabled offline rule file",
+                self.cfg.offline_dir.display()
+            ));
+        }
+        tracing::info!(active, "IDS rules installed through configctl ids update");
+        Ok(())
+    }
+
+    /// Active rules of the installed set.
+    async fn installed_rules(self: &Arc<Self>) -> Result<u64, String> {
+        self.blocking(|ids| ids.state())
+            .await?
+            .map(|s| s.active_rules)
+            .map_err(|e| format!("network IDS rule set: {e}"))
+    }
+
+    /// [`Self::ensure`] from the background task at `now`: skipped (`None`)
+    /// while a retry delay after failures runs ([`backoff_delay`]).
+    pub async fn reconcile(
+        self: &Arc<Self>,
+        configctl: &Configctl,
+        now: Instant,
+    ) -> Option<Result<SeedReport, String>> {
+        {
+            let b = self.backoff_state();
+            if b.next.is_some_and(|next| now < next) {
+                return None;
+            }
+        }
+        let r = self.ensure(configctl).await;
+        let mut b = self.backoff_state();
+        match &r {
+            Ok(_) => *b = Backoff::default(),
+            Err(_) => {
+                b.failures = b.failures.saturating_add(1);
+                b.next = Some(now + backoff_delay(b.failures));
+            }
+        }
+        Some(r)
+    }
+
+    fn backoff_state(&self) -> std::sync::MutexGuard<'_, Backoff> {
+        self.backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs `f` on `self` on the blocking pool.
+    async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&IdsRules) -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || f(&me))
+            .await
+            .map_err(|e| format!("offline IDS rules: {e}"))
+    }
+
+    /// Ensures the offline rules after a successful [`Self::applies_to`]
+    /// action of `r` (its result is extended, or failed when the rules
+    /// cannot be installed).
+    pub async fn after_action(
+        self: &Arc<Self>,
+        configctl: &Configctl,
+        a: &ConfigctlAction,
+        r: vop_contracts::guest::ReloadResult,
+    ) -> vop_contracts::guest::ReloadResult {
+        if !r.ok || !Self::applies_to(a) {
+            return r;
+        }
+        let result = self.ensure(configctl).await;
+        if result.is_ok() {
+            *self.backoff_state() = Backoff::default();
+        }
+        match result {
+            Ok(rep) if rep.is_noop() => r,
+            Ok(rep) => {
+                let mut detail = r.detail.clone();
+                if rep.reloaded || !rep.written.is_empty() {
+                    detail.push_str(&format!(
+                        "; offline IDS rules installed ({} written, {} enabled offline files)",
+                        rep.written.len(),
+                        rep.offline.len()
+                    ));
+                }
+                if rep.updated {
+                    detail.push_str("; IDS rules downloaded (configctl ids update)");
+                }
+                vop_contracts::guest::ReloadResult { detail, ..r }
+            }
+            Err(detail) => vop_contracts::guest::ReloadResult {
+                ok: false,
+                detail,
+                ..r
+            },
+        }
+    }
+
+    /// The installed rule set (blocking; counts are cached until a file
+    /// changes). A missing installed directory is an empty set.
+    pub fn state(&self) -> Result<RuleSetState, GuestdError> {
+        let files = match regular_rule_files(&self.cfg.rules_dir) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(GuestdError::io(&self.cfg.rules_dir, e)),
+        };
+        let files: Vec<_> = files
+            .into_iter()
+            .filter(|(n, _, _)| n != OPNSENSE_USER_RULES)
+            .collect();
+        let stamps: Vec<Stamp> = files
+            .iter()
+            .map(|(n, _, m)| (n.clone(), m.len(), m.modified().ok()))
+            .collect();
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (count, active) = match &cache.rules {
+            Some((s, c, a)) if *s == stamps => (*c, *a),
+            _ => {
+                let mut active = 0u64;
+                for (_, path, _) in &files {
+                    let f = std::fs::File::open(path).map_err(|e| GuestdError::io(path, e))?;
+                    active += count_active_rules(f).map_err(|e| GuestdError::io(path, e))?;
+                }
+                let count = u32::try_from(files.len()).unwrap_or(u32::MAX);
+                cache.rules = Some((stamps, count, active));
+                (count, active)
+            }
+        };
+        let loaded = self.load_log(&mut cache);
+        Ok(RuleSetState {
+            files: count,
+            active_rules: active,
+            loaded,
+        })
+    }
+
+    fn load_log(&self, cache: &mut Cache) -> Option<u64> {
+        let path = &self.cfg.load_log;
+        let meta = std::fs::metadata(path).ok()?;
+        let stamp = (meta.len(), meta.modified().ok());
+        if let Some((s, v)) = &cache.log
+            && *s == stamp
+        {
+            return *v;
+        }
+        let v = (|| {
+            let mut f = std::fs::File::open(path).ok()?;
+            let start = meta.len().saturating_sub(LOAD_LOG_TAIL);
+            f.seek(std::io::SeekFrom::Start(start)).ok()?;
+            let mut buf = Vec::new();
+            f.take(LOAD_LOG_TAIL).read_to_end(&mut buf).ok()?;
+            parse_load_log(&String::from_utf8_lossy(&buf))
+        })();
+        cache.log = Some((stamp, v));
+        v
+    }
+
+    /// The fail-closed fault of the installed set, if any (blocking).
+    pub fn fault(&self) -> Option<String> {
+        match self.state() {
+            Ok(s) => s.fault(),
+            Err(e) => Some(format!("network IDS rule set unreadable: {e}")),
+        }
+    }
+}
+
+/// The fail-closed fault of the installed rule set of `cfg` (blocking,
+/// uncached; [`IdsRules::fault`]).
+pub fn installed_fault(cfg: &IdsConfig) -> Option<String> {
+    IdsRules::new(cfg, Path::new("")).fault()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::configctl::Allowlist;
+    use crate::sys::CmdOutput;
+    use crate::sys::fake::FakeRunner;
+    use crate::sys::{Cmd, CommandRunner, SysError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const XML: &str = "<?xml version=\"1.0\"?>\n<opnsense>\n  <OPNsense>\n    <IDS version=\"1.1.0\">\n      <general><enabled>1</enabled></general>\n      <files>\n        <file uuid=\"a\"><filename>emerging-scan.rules</filename><enabled>1</enabled></file>\n        <file uuid=\"b\"><filename>emerging-dns.rules</filename><enabled>1</enabled></file>\n        <file uuid=\"c\"><filename>emerging-tor.rules</filename><enabled>0</enabled></file>\n        <file uuid=\"d\"><filename>../evil.rules</filename><enabled>1</enabled></file>\n      </files>\n    </IDS>\n  </OPNsense>\n</opnsense>\n";
+    const SCAN: &str = "# ET scan\nalert tcp any any -> any any (msg:\"a\"; sid:1;)\n#alert tcp any any -> any any (msg:\"b\"; sid:2;)\ndrop tcp any any -> any any (msg:\"c\"; sid:3;)\n";
+
+    struct Env {
+        _dir: tempfile::TempDir,
+        cfg: IdsConfig,
+        xml: PathBuf,
+    }
+
+    fn env() -> Env {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().to_path_buf();
+        let cfg = IdsConfig {
+            rules_dir: root.join("opnsense.rules"),
+            version_file: root.join("offline/version.txt"),
+            source_dir: root.join("rules"),
+            offline_dir: root.join("offline"),
+            load_log: root.join("suricata.log"),
+        };
+        let xml = root.join("config.xml");
+        std::fs::write(&xml, XML).expect("xml");
+        Env {
+            _dir: dir,
+            cfg,
+            xml,
+        }
+    }
+
+    fn actions(dir: &Path) -> Allowlist {
+        let mut a = Allowlist::default();
+        a.parse_file(
+            "ids",
+            "[reload]\ncommand:/x\nparameters:\ntype:script\n\n[restart]\ncommand:/y\nparameters:\ntype:script\n\n[update]\ncommand:/z\nparameters:\ntype:script\n",
+        );
+        let _ = dir;
+        a
+    }
+
+    /// A fake `configctl ids reload`: what `installRules.py` does.
+    fn install_rules(cfg: &IdsConfig) {
+        std::fs::create_dir_all(&cfg.rules_dir).expect("mk");
+        for e in std::fs::read_dir(&cfg.rules_dir).expect("rd") {
+            let p = e.expect("e").path();
+            if p.extension().is_some_and(|x| x == "rules" || x == "txt") {
+                std::fs::remove_file(p).expect("rm");
+            }
+        }
+        for e in std::fs::read_dir(&cfg.source_dir).expect("rd") {
+            let p = e.expect("e").path();
+            if p.extension().is_some_and(|x| x == "rules") {
+                std::fs::copy(&p, cfg.rules_dir.join(p.file_name().expect("n"))).expect("cp");
+            }
+        }
+    }
+
+    #[test]
+    fn parsers() {
+        let en = enabled_rule_files(XML).expect("xml");
+        assert_eq!(
+            en.into_iter().collect::<Vec<_>>(),
+            ["emerging-dns.rules", "emerging-scan.rules"]
+        );
+        assert!(enabled_rule_files("<opnsense/>").expect("none").is_empty());
+        assert!(enabled_rule_files("<opnsense").is_err());
+        assert_eq!(count_active_rules(SCAN.as_bytes()).expect("count"), 2);
+        assert_eq!(
+            count_active_rules(&b"  alert x\n\xff\nconfig y"[..]).expect("count"),
+            2
+        );
+        assert!(!is_active_rule("") && !is_active_rule("# alert"));
+        let log = "<165>1 2026-12-15T10:00:00 opn suricata 100 - - [100] <Notice> -- 1 rule files processed. 0 rules successfully loaded, 0 rules failed\n\
+                   x [100] <Warning> -- 1 rule files specified, but no rules were loaded!\n";
+        assert_eq!(parse_load_log(log), Some(0));
+        let log2 = format!(
+            "{log}y [101] <Notice> -- 54 rule files processed. 45123 rules successfully loaded, 0 rules failed, 0 rules skipped\nz other\n"
+        );
+        assert_eq!(parse_load_log(&log2), Some(45123));
+        assert_eq!(parse_load_log("nothing\n"), None);
+        assert_eq!(parse_load_log("bad rules successfully loaded\n"), None);
+        let s = RuleSetState {
+            files: 2,
+            active_rules: 5,
+            loaded: Some(5),
+        };
+        assert_eq!(s.fault(), None);
+        assert_eq!(s.summary(), "5 rules in 2 files, 5 loaded");
+        assert!(
+            RuleSetState::default()
+                .fault()
+                .expect("empty")
+                .contains("empty")
+        );
+        assert!(
+            RuleSetState {
+                loaded: Some(0),
+                ..s.clone()
+            }
+            .fault()
+            .expect("no load")
+            .contains("loaded no rules")
+        );
+        assert_eq!(
+            RuleSetState { loaded: None, ..s }.summary(),
+            "5 rules in 2 files"
+        );
+        assert!(IdsRules::applies_to(&ConfigctlAction::new(
+            "ids",
+            "update",
+            &[]
+        )));
+        assert!(!IdsRules::applies_to(&ConfigctlAction::new(
+            "ids",
+            "status",
+            &[]
+        )));
+        assert!(!IdsRules::applies_to(&ConfigctlAction::new(
+            "proxy",
+            "reload",
+            &[]
+        )));
+    }
+
+    /// A fake OPNsense: `ids reload` runs `installRules.py`, `ids update`
+    /// runs `rule-updater.py` (downloads the enabled files when online,
+    /// keeps them otherwise) and then `installRules.py`.
+    struct FakeOpnsense {
+        cfg: IdsConfig,
+        online: AtomicBool,
+        fail: AtomicBool,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeOpnsense {
+        fn new(cfg: &IdsConfig) -> Arc<FakeOpnsense> {
+            Arc::new(FakeOpnsense {
+                cfg: cfg.clone(),
+                online: AtomicBool::new(false),
+                fail: AtomicBool::new(false),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for FakeOpnsense {
+        async fn run(&self, cmd: &Cmd) -> Result<CmdOutput, SysError> {
+            let line = cmd.args.join(" ");
+            self.calls.lock().expect("calls").push(line.clone());
+            if self.fail.load(Ordering::SeqCst) {
+                return Ok(CmdOutput::failed(1, "Action not allowed"));
+            }
+            if line == "ids update" && self.online.load(Ordering::SeqCst) {
+                std::fs::create_dir_all(&self.cfg.source_dir).expect("mk");
+                // A download without a version URL carries no marker.
+                std::fs::write(
+                    self.cfg.source_dir.join("emerging-dns.rules"),
+                    "alert udp any any -> any 53 (sid:7;)\n",
+                )
+                .expect("w");
+            }
+            if line == "ids update" || line == "ids reload" {
+                std::fs::create_dir_all(&self.cfg.source_dir).expect("mk");
+                install_rules(&self.cfg);
+            }
+            Ok(CmdOutput::ok("OK\n"))
+        }
+    }
+
+    fn configctl(runner: Arc<dyn CommandRunner>, cfg: &IdsConfig) -> Configctl {
+        Configctl::new(
+            runner,
+            "/usr/local/sbin/configctl",
+            cfg.source_dir.as_path(),
+            actions(&cfg.source_dir),
+        )
+    }
+
+    fn set_mtime(path: &Path, t: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open")
+            .set_modified(t)
+            .expect("mtime");
+    }
+
+    #[test]
+    fn model_and_backoff() {
+        let m = ids_model(XML).expect("model");
+        assert!(m.enabled);
+        assert_eq!(m.files.len(), 2);
+        let off = XML.replace(
+            "<enabled>1</enabled></general>",
+            "<enabled>0</enabled></general>",
+        );
+        assert!(!ids_model(&off).expect("model").enabled);
+        assert_eq!(ids_model("<opnsense/>").expect("none"), IdsModel::default());
+        let dir = tempfile::tempdir().expect("tmp");
+        assert_eq!(
+            read_ids_model(&dir.path().join("none")).expect("missing"),
+            IdsModel::default()
+        );
+        assert!(read_ids_model(dir.path()).is_err());
+        assert_eq!(backoff_delay(1), BACKOFF_BASE);
+        assert_eq!(backoff_delay(2), BACKOFF_BASE * 2);
+        assert_eq!(backoff_delay(5), BACKOFF_MAX);
+        assert_eq!(backoff_delay(u32::MAX), BACKOFF_MAX);
+    }
+
+    #[test]
+    fn seeds_enabled_offline_files_into_the_source_dir() {
+        let e = env();
+        let ids = IdsRules::new(&e.cfg, &e.xml);
+        // No offline directory: nothing.
+        assert_eq!(ids.seed().expect("seed"), (vec![], vec![]));
+        std::fs::create_dir_all(&e.cfg.offline_dir).expect("mk");
+        for n in [
+            "emerging-scan.rules",
+            "emerging-dns.rules",
+            "emerging-tor.rules",
+        ] {
+            std::fs::write(e.cfg.offline_dir.join(n), SCAN).expect("w");
+        }
+        std::fs::write(e.cfg.offline_dir.join("version.txt"), "10915\n").expect("w");
+        let (names, written) = ids.seed().expect("seed");
+        assert_eq!(names, ["emerging-dns.rules", "emerging-scan.rules"]);
+        assert_eq!(written, names);
+        assert!(!e.cfg.source_dir.join("emerging-tor.rules").exists());
+        let meta = std::fs::metadata(e.cfg.source_dir.join("emerging-scan.rules")).expect("m");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        // Unchanged: nothing written.
+        assert!(ids.seed().expect("seed").1.is_empty());
+        // A source file newer than the offline copy is an online update
+        // (even without the download marker): kept.
+        let dns = e.cfg.source_dir.join("emerging-dns.rules");
+        std::fs::write(&dns, "x").expect("w");
+        assert!(ids.seed().expect("seed").1.is_empty());
+        // An older, different source file: replaced.
+        set_mtime(&dns, SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        assert_eq!(ids.seed().expect("seed").1, ["emerging-dns.rules"]);
+        // Older but the same content: kept.
+        set_mtime(&dns, SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        assert!(ids.seed().expect("seed").1.is_empty());
+        // An online download with OPNsense's marker is left alone even
+        // when older.
+        let scan = e.cfg.source_dir.join("emerging-scan.rules");
+        std::fs::write(&scan, "#@opnsense_download_hash:abc\nalert x\n").expect("w");
+        set_mtime(&scan, SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        assert!(ids.seed().expect("seed").1.is_empty());
+        // A directory in the way is a conflict.
+        std::fs::remove_file(&dns).expect("rm");
+        std::fs::create_dir(&dns).expect("mk");
+        assert!(matches!(ids.seed(), Err(GuestdError::Conflict(_))));
+        // The IDS switched off: nothing is seeded.
+        std::fs::write(
+            &e.xml,
+            XML.replace(
+                "<enabled>1</enabled></general>",
+                "<enabled>0</enabled></general>",
+            ),
+        )
+        .expect("w");
+        assert_eq!(ids.seed().expect("seed"), (vec![], vec![]));
+        // No config.xml: no IDS model, nothing enabled.
+        std::fs::remove_file(&e.xml).expect("rm");
+        assert_eq!(ids.seed().expect("seed"), (vec![], vec![]));
+        std::fs::write(&e.xml, "<opnsense").expect("w");
+        assert!(ids.seed().is_err());
+    }
+
+    #[tokio::test]
+    async fn ensure_installs_through_configctl_and_survives_reinstall() {
+        let e = env();
+        let ids = Arc::new(IdsRules::new(&e.cfg, &e.xml));
+        let runner = Arc::new(FakeRunner::new());
+        let cc = configctl(runner.clone(), &e.cfg);
+        std::fs::create_dir_all(&e.cfg.offline_dir).expect("mk");
+        std::fs::write(e.cfg.offline_dir.join("emerging-scan.rules"), SCAN).expect("w");
+        // The reload does not install them: error.
+        runner.on(&["/usr/local/sbin/configctl"], CmdOutput::ok("OK\n"));
+        let err = ids.ensure(&cc).await.expect_err("not installed");
+        assert!(err.contains("not installed"), "{err}");
+        // Simulate installRules.py: the reinstall keeps the seeded file.
+        install_rules(&e.cfg);
+        let rep = ids.ensure(&cc).await.expect("ensure");
+        assert!(rep.is_noop(), "{rep:?}");
+        // A direct copy into the installed dir is wiped by a reinstall,
+        // the seeded source survives it.
+        std::fs::write(e.cfg.rules_dir.join("hand.rules"), SCAN).expect("w");
+        install_rules(&e.cfg);
+        assert!(!e.cfg.rules_dir.join("hand.rules").exists());
+        assert!(e.cfg.rules_dir.join("emerging-scan.rules").exists());
+        // configctl failure.
+        std::fs::remove_file(e.cfg.rules_dir.join("emerging-scan.rules")).expect("rm");
+        runner.on(
+            &["/usr/local/sbin/configctl"],
+            CmdOutput::failed(1, "Action not allowed"),
+        );
+        let err = ids.ensure(&cc).await.expect_err("configctl");
+        assert!(err.contains("installing the offline IDS rules"), "{err}");
+        // after_action: only for a successful ids action.
+        let ok = vop_contracts::guest::ReloadResult {
+            action: "ids restart".into(),
+            ok: true,
+            detail: "OK".into(),
+        };
+        let restart = ConfigctlAction::new("ids", "restart", &[]);
+        let r = ids.after_action(&cc, &restart, ok.clone()).await;
+        assert!(!r.ok && r.detail.contains("installing"), "{r:?}");
+        let status = ConfigctlAction::new("ids", "status", &[]);
+        assert_eq!(ids.after_action(&cc, &status, ok.clone()).await, ok);
+        let failed = vop_contracts::guest::ReloadResult {
+            ok: false,
+            ..ok.clone()
+        };
+        assert_eq!(
+            ids.after_action(&cc, &restart, failed.clone()).await,
+            failed
+        );
+        runner.on(&["/usr/local/sbin/configctl"], CmdOutput::ok("OK\n"));
+        install_rules(&e.cfg);
+        assert_eq!(ids.after_action(&cc, &restart, ok.clone()).await, ok);
+        // A newer offline file: written and reloaded.
+        std::fs::write(
+            e.cfg.offline_dir.join("emerging-scan.rules"),
+            format!("{SCAN}alert ip any any -> any any (sid:9;)\n"),
+        )
+        .expect("w");
+        let r = ids.after_action(&cc, &restart, ok.clone()).await;
+        assert!(r.ok && r.detail.contains("1 written"), "{r:?}");
+        assert!(
+            runner
+                .call_lines()
+                .iter()
+                .any(|l| l == "/usr/local/sbin/configctl ids reload")
+        );
+        assert!(
+            !runner
+                .call_lines()
+                .iter()
+                .any(|l| l.ends_with("ids update")),
+            "a set with rules is not downloaded"
+        );
+    }
+
+    /// An activation with the IDS enabled and no offline content: the
+    /// `ids restart` runs `ids update`, which downloads the enabled files,
+    /// so the network instance gets a non-empty rule set.
+    #[tokio::test]
+    async fn an_enabled_ids_without_rules_downloads_them() {
+        let e = env();
+        let ids = Arc::new(IdsRules::new(&e.cfg, &e.xml));
+        let opn = FakeOpnsense::new(&e.cfg);
+        opn.online.store(true, Ordering::SeqCst);
+        let cc = configctl(opn.clone(), &e.cfg);
+        let ok = vop_contracts::guest::ReloadResult {
+            action: "ids restart".into(),
+            ok: true,
+            detail: "OK".into(),
+        };
+        let restart = ConfigctlAction::new("ids", "restart", &[]);
+        assert!(ids.fault().is_some(), "empty before the activation");
+        let r = ids.after_action(&cc, &restart, ok.clone()).await;
+        assert!(r.ok && r.detail.contains("downloaded"), "{r:?}");
+        assert_eq!(opn.calls(), ["ids update"]);
+        let s = ids.state().expect("state");
+        assert_eq!((s.files, s.active_rules), (1, 1));
+        assert_eq!(ids.fault(), None);
+        // Rules present: no further download.
+        assert_eq!(ids.after_action(&cc, &restart, ok.clone()).await, ok);
+        assert_eq!(opn.calls().len(), 1);
+
+        // Offline, with offline content: the update keeps the seeded
+        // files and the reload installs them; no download needed.
+        let e = env();
+        let ids = Arc::new(IdsRules::new(&e.cfg, &e.xml));
+        let opn = FakeOpnsense::new(&e.cfg);
+        let cc = configctl(opn.clone(), &e.cfg);
+        std::fs::create_dir_all(&e.cfg.offline_dir).expect("mk");
+        std::fs::write(e.cfg.offline_dir.join("emerging-scan.rules"), SCAN).expect("w");
+        let rep = ids.ensure(&cc).await.expect("ensure");
+        assert!(rep.reloaded && !rep.updated, "{rep:?}");
+        assert_eq!(ids.state().expect("state").active_rules, 2);
+        // An online update of the file replaces the installed set: the
+        // offline version no longer describes it.
+        std::fs::write(e.cfg.offline_dir.join("version.txt"), "10915\n").expect("w");
+        assert!(offline_version_applies(&e.cfg));
+        opn.online.store(true, Ordering::SeqCst);
+        let _ = cc.run(&ConfigctlAction::new("ids", "update", &[])).await;
+        assert!(!offline_version_applies(&e.cfg));
+
+        // Offline without content: the update cannot fill the set, an
+        // error that fails the action.
+        let e = env();
+        let ids = Arc::new(IdsRules::new(&e.cfg, &e.xml));
+        let opn = FakeOpnsense::new(&e.cfg);
+        let cc = configctl(opn.clone(), &e.cfg);
+        let r = ids.after_action(&cc, &restart, ok.clone()).await;
+        assert!(!r.ok && r.detail.contains("still empty"), "{r:?}");
+        // configctl ids update itself fails.
+        opn.fail.store(true, Ordering::SeqCst);
+        let err = ids.ensure(&cc).await.expect_err("update fails");
+        assert!(err.contains("configctl ids update"), "{err}");
+
+        // The IDS switched off: nothing is done.
+        std::fs::write(
+            &e.xml,
+            XML.replace(
+                "<enabled>1</enabled></general>",
+                "<enabled>0</enabled></general>",
+            ),
+        )
+        .expect("w");
+        let calls = opn.calls().len();
+        assert!(ids.ensure(&cc).await.expect("off").is_noop());
+        assert_eq!(opn.calls().len(), calls);
+    }
+
+    /// The background path backs off after failures; a success resets it.
+    #[tokio::test]
+    async fn background_reconcile_backs_off() {
+        let e = env();
+        let ids = Arc::new(IdsRules::new(&e.cfg, &e.xml));
+        let opn = FakeOpnsense::new(&e.cfg);
+        let cc = configctl(opn.clone(), &e.cfg);
+        let t0 = Instant::now();
+        assert!(matches!(ids.reconcile(&cc, t0).await, Some(Err(_))));
+        assert_eq!(opn.calls().len(), 1);
+        // Within the delay: skipped.
+        assert!(
+            ids.reconcile(&cc, t0 + Duration::from_secs(60))
+                .await
+                .is_none()
+        );
+        assert_eq!(opn.calls().len(), 1);
+        // After it: retried, fails again, the delay doubles.
+        let t1 = t0 + BACKOFF_BASE;
+        assert!(matches!(ids.reconcile(&cc, t1).await, Some(Err(_))));
+        assert!(ids.reconcile(&cc, t1 + BACKOFF_BASE).await.is_none());
+        assert_eq!(opn.calls().len(), 2);
+        // Online again: the next attempt succeeds and resets the delay.
+        opn.online.store(true, Ordering::SeqCst);
+        let t2 = t1 + BACKOFF_BASE * 2;
+        assert!(matches!(ids.reconcile(&cc, t2).await, Some(Ok(_))));
+        assert!(matches!(ids.reconcile(&cc, t2).await, Some(Ok(r)) if r.is_noop()));
+        assert_eq!(opn.calls().len(), 3);
+    }
+
+    #[test]
+    fn offline_version_describes_only_the_offline_content() {
+        let e = env();
+        // Nothing installed: no version.
+        assert!(!offline_version_applies(&e.cfg));
+        // A version file outside the offline directory always applies.
+        let other = IdsConfig {
+            version_file: e.cfg.rules_dir.join("version.txt"),
+            ..e.cfg.clone()
+        };
+        assert!(offline_version_applies(&other));
+        let ids = IdsRules::new(&e.cfg, &e.xml);
+        std::fs::create_dir_all(&e.cfg.offline_dir).expect("mk");
+        std::fs::write(e.cfg.offline_dir.join("emerging-scan.rules"), SCAN).expect("w");
+        ids.seed().expect("seed");
+        install_rules(&e.cfg);
+        std::fs::write(e.cfg.rules_dir.join(OPNSENSE_USER_RULES), "").expect("w");
+        assert!(offline_version_applies(&e.cfg));
+        // Same content, other time: still the offline content.
+        let src = e.cfg.source_dir.join("emerging-scan.rules");
+        set_mtime(&src, SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        assert!(offline_version_applies(&e.cfg));
+        // Same length, other content.
+        std::fs::write(&src, SCAN.replace("sid:1", "sid:5")).expect("w");
+        assert!(!offline_version_applies(&e.cfg));
+        // An installed file without an offline copy (online only).
+        ids.seed().expect("seed");
+        set_mtime(&src, SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        ids.seed().expect("seed");
+        assert!(offline_version_applies(&e.cfg));
+        std::fs::write(e.cfg.rules_dir.join("emerging-dns.rules"), SCAN).expect("w");
+        assert!(!offline_version_applies(&e.cfg));
+        // Unreadable installed directory.
+        let bad = IdsConfig {
+            rules_dir: e.xml.clone(),
+            ..e.cfg.clone()
+        };
+        assert!(!offline_version_applies(&bad));
+        // Source copy missing.
+        std::fs::remove_file(e.cfg.rules_dir.join("emerging-dns.rules")).expect("rm");
+        std::fs::remove_file(&src).expect("rm");
+        assert!(!offline_version_applies(&e.cfg));
+    }
+
+    #[test]
+    fn state_counts_installed_rules_and_reports_stubs() {
+        let e = env();
+        let ids = IdsRules::new(&e.cfg, &e.xml);
+        // No installed directory: empty, a fault.
+        let s = ids.state().expect("state");
+        assert_eq!(s, RuleSetState::default());
+        assert!(ids.fault().is_some());
+        // Only OPNsense.rules: the live stub.
+        std::fs::create_dir_all(&e.cfg.rules_dir).expect("mk");
+        std::fs::write(e.cfg.rules_dir.join(OPNSENSE_USER_RULES), SCAN).expect("w");
+        assert_eq!(ids.state().expect("state").active_rules, 0);
+        assert!(ids.fault().expect("stub").contains("0 other rule files"));
+        std::fs::write(e.cfg.rules_dir.join("emerging-scan.rules"), SCAN).expect("w");
+        std::fs::write(e.cfg.rules_dir.join("emerging-dns.rules"), SCAN).expect("w");
+        let s = ids.state().expect("state");
+        assert_eq!((s.files, s.active_rules, s.loaded), (2, 4, None));
+        assert_eq!(ids.fault(), None);
+        // Cached until a file changes.
+        assert_eq!(ids.state().expect("state"), s);
+        std::fs::write(e.cfg.rules_dir.join("emerging-dns.rules"), "# off\n").expect("w");
+        assert_eq!(ids.state().expect("state").active_rules, 2);
+        // Suricata's last load.
+        std::fs::write(
+            &e.cfg.load_log,
+            "a 1 rule files specified, but no rules were loaded!\n",
+        )
+        .expect("w");
+        assert_eq!(ids.state().expect("state").loaded, Some(0));
+        assert!(ids.fault().expect("no load").contains("loaded no rules"));
+        std::fs::write(
+            &e.cfg.load_log,
+            "b 2 rule files processed. 2 rules successfully loaded, 0 rules failed\n",
+        )
+        .expect("w");
+        assert_eq!(ids.state().expect("state").loaded, Some(2));
+        assert_eq!(ids.fault(), None);
+        // Unreadable installed path.
+        let mut cfg = e.cfg.clone();
+        cfg.rules_dir = e.xml.clone();
+        let bad = IdsRules::new(&cfg, &e.xml);
+        assert!(bad.state().is_err());
+        assert!(bad.fault().expect("fault").contains("unreadable"));
+    }
+}

@@ -837,3 +837,53 @@ fn snap_desktop_ids_are_recognised() {
         assert!(!super::is_snap_desktop_id(id), "{id}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_restore_imports_an_external_file_first() {
+    let (s, _b) = maintenance_controller();
+    let app = s.app.as_ref().expect("app");
+    let sys = FakeSys::default();
+    let outside = tempfile::tempdir().expect("tmp");
+    let (path, _) = crate::areas::maintenance::backups::create_now(
+        &app.ctx,
+        vop_maintenance::backup::BackupKind::Manual,
+        Some("kept off the host".into()),
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("backup");
+    let name = path.file_name().expect("name").to_owned();
+    let copy = outside.path().join(&name);
+    std::fs::copy(&path, &copy).expect("copy");
+    std::fs::remove_file(&path).expect("rm");
+    let file = copy.to_str().expect("utf8").to_owned();
+    // A damaged file under a valid name is refused before any prompt.
+    let bad_dir = tempfile::tempdir().expect("tmp");
+    let bad = bad_dir.path().join("20200101T000000Z-manual.vopbak");
+    std::fs::write(&bad, b"not a zip").expect("bad");
+    let (code, _, err) = exec(
+        parse(&["backup", "restore", bad.to_str().expect("utf8")]),
+        &s.env,
+        &sys,
+    )
+    .await;
+    assert_eq!(code, exit::USAGE, "{err}");
+    assert!(err.contains("not a vOPNsense backup"), "{err}");
+    // The external copy is uploaded, then restored by id.
+    app.clock.advance_ms(2_000);
+    sys.lines.lock().push_back("RESTORE".into());
+    let (code, out, err) = exec(parse(&["backup", "restore", &file]), &s.env, &sys).await;
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(err.contains("imported"), "{err}");
+    assert_eq!(
+        std::fs::read(&path).expect("imported"),
+        std::fs::read(&copy).expect("copy")
+    );
+    // Known now: no second upload.
+    app.clock.advance_ms(2_000);
+    sys.lines.lock().push_back("RESTORE".into());
+    let (code, out, err) = exec(parse(&["backup", "restore", &file]), &s.env, &sys).await;
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(!err.contains("imported"), "{err}");
+}

@@ -30,6 +30,7 @@ use vop_domain::config::DesiredConfig;
 use vop_domain::ids::{OperationId, RevisionId};
 use vop_domain::operation::Operation;
 use vop_storage::{FakeFsProbe, RootPolicy, RuntimeRoot};
+use vopnsense_privileged::dhcp_probe::DhcpProber;
 use vopnsensed::app::{AppContext, AppState, FakeApp, Mode, Ports, Settings};
 use vopnsensed::areas::lifecycle::fakes::{FakeConsole, FakeHost, FakeInstaller};
 use vopnsensed::areas::lifecycle::{LifecyclePorts, Tuning};
@@ -61,12 +62,25 @@ pub enum HarnessError {
 }
 
 /// Harness options.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Builder {
     mode: Mode,
     admin_group: String,
     https: bool,
     self_admin: bool,
+    dhcp_prober: Option<Arc<dyn DhcpProber>>,
+}
+
+impl std::fmt::Debug for Builder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Builder")
+            .field("mode", &self.mode)
+            .field("admin_group", &self.admin_group)
+            .field("https", &self.https)
+            .field("self_admin", &self.self_admin)
+            .field("dhcp_prober", &self.dhcp_prober.is_some())
+            .finish()
+    }
 }
 
 impl Default for Builder {
@@ -76,6 +90,7 @@ impl Default for Builder {
             admin_group: ADMIN_GROUP.to_owned(),
             https: false,
             self_admin: true,
+            dhcp_prober: None,
         }
     }
 }
@@ -108,6 +123,13 @@ impl Builder {
     /// (default true).
     pub fn self_admin(mut self, admin: bool) -> Self {
         self.self_admin = admin;
+        self
+    }
+
+    /// The rogue DHCP prober of the real helper (default: a quiet LAN,
+    /// every probe completes without offers).
+    pub fn dhcp_prober(mut self, prober: Arc<dyn DhcpProber>) -> Self {
+        self.dhcp_prober = Some(prober);
         self
     }
 
@@ -190,11 +212,13 @@ impl Itest {
         let key = approval_key()?;
         let root_path = base.join("root");
         let helper_clock = clock.clone();
-        let helper = RealHelper::start(
+        let helper = RealHelper::start_with(
             &base.join("helper"),
             key.clone(),
             Arc::new(move || helper_clock.now()),
             &root_path,
+            crate::helper::my_uid(),
+            b.dhcp_prober.clone(),
         )?;
         let privileged = Arc::new(RecordingPort::new(Arc::new(helper.client())));
         let accounts = Arc::new(FakeAccounts::new());

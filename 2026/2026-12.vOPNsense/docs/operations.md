@@ -616,12 +616,6 @@ complete list.
   placeholder destination address (see design 0.3). The clamd/c-icap limits
   (inclusive or not, nested archives, `SendPercentData` holding the tail)
   and the Suricata flow-record latency also need measurement.
-- **clamd offline.** The os-clamav rc script does not start clamd without a
-  signature database, which only freshclam provides. On the isolated live
-  runs clamd therefore never ran, so AV detection (EICAR blocked by
-  detection, clean file delivered) is not yet shown end to end. The QA
-  content cache (`scripts/dev/live-vm/qa-content.sh`) is meant to close this
-  on the next live run.
 - **OPNsense 26.7 clamd limits (AV-002).** os-clamav 1.8.1 cannot set
   `StreamMaxLength`, `MaxEmbeddedPE`, `MaxScanTime` or `AlertExceedsMax`.
   vop-guestd therefore runs clamd with a composed configuration:
@@ -647,11 +641,6 @@ complete list.
   reacquisition over PPPoE/DHCP, are unmeasured.
 - **FG-07: throughput.** 1 Gbps goodput, netmap IPS on virtio and
   single-worker Squid throughput are unmeasured.
-- **Payload IDS (`suricata_payload`).** On the live runs the payload
-  Suricata instance never started (it was never enabled), so every inspected
-  response hit the payload deadline. The fix (enable at first boot, guestd
-  enables and starts a configured but stopped bundle service) is untested on
-  a live guest. The `tap(4)` replay sink has not been exercised with traffic.
 - **Setup-mode handover.** The handover from the setup-mode controller to
   the installed service (installer adopting the runtime root created by the
   wizard, then `vopnsensed.service` starting on it) has been tested only with
@@ -669,12 +658,6 @@ complete list.
 - **Restore with a CA change.** Restoring a backup whose inspection CA
   differs from the active one is refused on an installed appliance. Restore
   it with `--keep-ca`, or rotate the CA instead.
-- **Restore location.** Restore looks a backup up by id in
-  `<runtime-root>/backups/`. Copy an external `.vopbak` there under its
-  original file name first.
-- **Protected configuration export.** The download route
-  `GET /api/v1/config/exports/{id}` is not part of the API contract yet, so
-  neither GUI downloads a protected export.
 - **Guest firmware snapshots.** Snapshots run `virsh` as the controller user.
   The VM directory must be writable by that user (group `libvirt-qemu`) for
   overlay removal and offline commit. Packaging does not set this up yet.
@@ -698,7 +681,11 @@ complete list.
   other server (typically the old router's DHCP) and run the operation
   again: it probes again and clears the alarm. Not yet verified on
   hardware: a NIC that filters VLAN tags in hardware even in promiscuous
-  mode could hide a foreign server on a VLAN (qualification item).
+  mode could hide a foreign server on a VLAN (qualification item). The
+  prober itself runs on real kernel interfaces in the integration tests
+  (`tests/integration/tests/rogue_dhcp_netns.rs`: veth pair and 802.1Q
+  sub-interface in an unprivileged network namespace, kernel DHCPv4 and
+  DHCPv6 servers, the controller gate through the real helper).
 - **Enrolled clients on new addresses (PRX-003, PRX-007).** Interception
   matches enrolled clients by their learned IP addresses
   (`vop_enrolled4/6`), not by MAC. When an enrolled client starts using a
@@ -716,5 +703,4 @@ complete list.
   controller stores the records (`vop_telemetry::redact`). The cache
   inventory (vop-cache, guestd) redacts them itself.
 - **Bazel pipeline.** The Bazel integration (`./build.sh --bazel`) is being
-  finished centrally. `docs/api/openapi.json` is not yet shipped in the
-  release's `share/doc/`.
+  finished centrally.

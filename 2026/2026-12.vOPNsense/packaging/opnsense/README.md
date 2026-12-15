@@ -18,3 +18,17 @@ composed configuration (`/usr/local/vopnsense/etc/clamav/clamd.conf` and
 `/usr/local/etc/rc.conf.d/clamav_clamd`), because os-clamav's model has no
 `StreamMaxLength`, `MaxEmbeddedPE`, `MaxScanTime` or `AlertExceedsMax`
 (design 0.3 "ClamAV limits on 26.7").
+
+The vOPNsense c-icap configuration is delivered the same way (design 0.3
+"c-icap configuration on 26.7"): vop-guestd fills
+`templates/c-icap/virus_scan.conf.tera` and `clamd_mod.conf.tera` into
+`/usr/local/vopnsense/etc/c-icap/`, composes os-c-icap's `c-icap.conf`
+with them and points `/usr/local/etc/rc.conf.d/c_icap` at the result.
+`templates/clamav/clamav.xml.tera` sets `enabletcp` 0 (clamd on its Unix
+socket only).
+
+`templates/block-page/block-page.html` is the one vOPNsense block page
+(marker `vop-block-page`; placeholders `{{ reason }}`, `{{ signature }}`,
+`{{ txn_ref }}`; no `%` characters, because c-icap treats them as format
+codes). vop-icapd embeds it for its own `403` answers, and vop-guestd
+installs it as c-icap's `virus_scan` `VIRUS_FOUND` template.

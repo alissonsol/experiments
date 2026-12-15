@@ -31,7 +31,10 @@ vop-guestd enroll-serve --www <dir> --user <name>   (started by guestd only)
      * probe expiry every 5 s;
      * enrollment page auto-off every 30 s;
      * configd allowlist reload every 300 s;
-     * NDP and lease watchers every `stream.watch_secs`.
+     * NDP and lease watchers every `stream.watch_secs`;
+     * network IDS rules ensured every 60 s, with a retry delay after
+       failures (with the ClamAV and bundle service reconcile; see
+       "Network IDS rule set" below).
   5. Shuts down gracefully on SIGTERM or SIGINT.
 * **`aclhelper <name>`** is the Squid external ACL helper. It is used as
   `external_acl_type vop_enrolled … %SRC /usr/local/vopnsense/bin/vop-guestd aclhelper enrolled`.
@@ -57,7 +60,7 @@ vop-guestd enroll-serve --www <dir> --user <name>   (started by guestd only)
 
 | Method + path | Body | Response | Notes |
 |---|---|---|---|
-| `GET /v1/health` | – | `GuestHealth` | 10 services, including `pf`. Also pf state count, interface carrier and speed, disk use, versions. Probes run concurrently with a 700 ms timeout each. |
+| `GET /v1/health` | – | `GuestHealth` | 10 services, including `pf`. Also pf state count, interface carrier and speed, disk use, versions. Probes run concurrently with a 700 ms timeout each. `opnsense_version` is the full core package version (`opnsense-version -v`, e.g. `26.7.11_1`; consumers derive the series with `vop_opnsense::compat::series` and match qualification records with `compat::opnsense_version_matches`), re-read when `/usr/local/opnsense/version/core` changes (in-place core update) or every 300 s without it. A running network Suricata with an empty or stub installed rule set is reported not running (see "Network IDS rule set"); otherwise its detail carries the rule count. |
 | `POST /v1/config/apply` | `ConfigApply` | `ConfigApplyResult` | See "Config apply" below. |
 | `PUT /v1/aliases/{name}` | `AliasUpdate` | `AliasApplied` (local) | `{name}` must equal `body.name`. See "pf tables" below. |
 | `GET /v1/stream?resume=<Checkpoint::to_query()>` | – | `application/x-ndjson`, one `StreamRecord` per line | See "Stream" below. |
@@ -83,8 +86,8 @@ so a `POST /v1/files` within the contract never fails with 413 first.
 | `PUT /v1/enroll-page` | `EnrollPageUpdate` | `EnrollPageStatus` (local) | See "Enrollment page" below. |
 | `GET /v1/trust/inspection-ca` | – | `InspectionTrustStatus` | vOPNsense `<ca>` entries (`descr` `vop:inspection-ca:gen<n>`, refid `vopica<n>`) in `config.xml`. |
 | `PUT /v1/trust/inspection-ca` | `InspectionTrustUpdate` | `InspectionTrustResult` | See "Inspection CA trust store" below. |
-| `GET /v1/ids/rules` | – | `IdsRuleFiles` | `*.rules` regular files of `[ids] rules_dir` (contract-checked names, size limits checked before reading) with the ruleset version (`[ids] version_file` or a content digest). |
-| `GET /v1/versions` | – | `GuestContentVersions` | IDS ruleset version (files stream-hashed, same digest as `/v1/ids/rules`, transfer limits not applied); ClamAV engine/signature version from `clamdscan --version` (fallback `freshclam --version`), freshclam last update = newest `*.cvd/*.cld/*.cud` mtime in `[clamav] db_dir`. Missing parts are listed in `errors`. |
+| `GET /v1/ids/rules` | – | `IdsRuleFiles` | `*.rules` regular files of `[ids] rules_dir` (contract-checked names, size limits checked before reading) with the ruleset version (`[ids] version_file` while it describes the installed set, else a content digest). |
+| `GET /v1/versions` | – | `GuestContentVersions` | IDS ruleset version (files stream-hashed, same digest as `/v1/ids/rules`, transfer limits not applied); ClamAV engine/signature version from `clamdscan --version` (fallback `freshclam --version`), freshclam last update = newest `*.cvd/*.cld/*.cud` mtime in `[clamav] db_dir`. Missing parts are listed in `errors`, and so is an empty or stub installed rule set while the network IDS is in use. The offline `version.txt` is the version only while the installed set is the offline content. |
 | `GET /v1/config/export?include_ca_keys=` | – | `ConfigExport` | `config.xml` read under the config lock; every `<ca><prv>` is removed unless `include_ca_keys=true`. `Cache-Control: no-store`. |
 
 Endpoint details:
@@ -194,6 +197,32 @@ changes. Then:
    clears. A failed restart therefore keeps clamd reported down. Nothing
    is enforced before the controller delivered `icapd.toml` or while
    os-clamav is not installed.
+9. **vOPNsense c-icap configuration on OPNsense 26.7** (`cicap_overlay`,
+   design 0.3 "c-icap configuration on 26.7"). os-c-icap 1.9 scans through
+   clamd TCP and shows its stock block page. Before every `cicap
+   start|restart` guestd writes, in `/usr/local/vopnsense/etc/c-icap/`:
+   `virus_scan.conf` and `clamd_mod.conf` (from the shared templates in
+   `packaging/opnsense/templates/c-icap/`; `clamd_mod` uses
+   `/var/run/clamav/clamd.sock`, `MaxObjectSize` = `icapd.toml` `[limits]
+   effective_av_limit` + 1 MiB), `templates/virus_scan/en/VIRUS_FOUND` (the
+   vOPNsense block page with `%VVN` and `%{X-Vop-Txid}>ih`), and
+   `c-icap.conf` = os-c-icap's rendered `/usr/local/etc/c-icap/c-icap.conf`
+   without its `Include`, `TemplateDir`, `TemplateDefaultLanguage` and AV
+   service/module lines, plus the overlay's `TemplateDir`,
+   `TemplateDefaultLanguage en` and `Include`.
+   `/usr/local/etc/rc.conf.d/c_icap` (refused if not written by guestd)
+   sets `c_icap_conf` and `c_icap_flags="-f <composed file>"`. After the
+   start, `pgrep -l -f -F /var/run/c-icap/c-icap.pid c-icap` must show the
+   composed file as the **last** `-f`, and an EICAR RESPMOD self-check
+   (`icap://127.0.0.1:1344/avscan`, `X-Vop-Txid: vop-guestd-selfcheck`)
+   must get HTTP `403` with the `vop-block-page` marker. It runs once per
+   c-icap pid; each run logs one detection in c-icap and clamd. The 60 s
+   task recomposes after template reloads, restarts a c-icap that runs
+   without (or with an outdated) composition, and repeats a failed
+   self-check. Any fault reports c-icap as not running in `/v1/health`
+   (fail closed). Nothing is composed while os-c-icap renders an empty
+   (disabled) `c-icap.conf` or before `icapd.toml` names an effective AV
+   limit.
 
 On any reload failure the backup is restored, the reloads run again, and
 the result has `rolled_back: true`.
@@ -393,7 +422,7 @@ The components can be used on their own. Each takes the `sys` traits.
 |---|---|
 | `config` | `GuestdConfig::load/from_toml`, `DEFAULT_CONFIG_PATH`, `Paths::{acl_snapshot, probe_arm, tables_dir, enroll_state, admission_state, guest_file, ndp_log, lease_log, enroll_log}` |
 | `config_merge` / `xml_dom` | `merge_sections(original, &[XmlSection]) -> MergeOutcome{xml, changes}`, `parse_document`, `apply_edits` |
-| `configctl` | `Allowlist::{parse_file, load_dir, resolve}`, `Configctl::{check, run, run_and_verify, reconcile_clamav, reconcile_clamd_limits, clamav_start_pending, with_squid_check, with_clamd_rc_probe, with_clamd_limits}` |
+| `configctl` | `Allowlist::{parse_file, load_dir, resolve}`, `Configctl::{check, run, run_and_verify, reconcile_clamav, reconcile_clamd_limits, reconcile_ids_rules, clamav_start_pending, with_squid_check, with_clamd_rc_probe, with_clamd_limits, with_ids_rules, with_cicap_overlay, reconcile_cicap_overlay}` |
 | `clamd_limits` | `ClamdLimitOverlay::{ensure, running_clamd, running_clamd_settled, observe, fault, set_fault, set_runtime_fault, installed, with_settle_delay}`, `RunningClamd`, `OverlayPaths::under`, `limits_from_icapd_toml`, `compose`, `check_clamconf`, `rc_conf_text`, `config_file_arg`, `runs_with_overlay` |
 | `probe_origin` | `ProbeOrigin::{new, tick, ensure_material, tls_config, gateways, problems, serving}`, `serve`, `peer_allowed`, `probe_host_from_icapd_toml`, `openssl_config` (design 15.5 [FG-04] fallback: TLS origin on every protected gateway, port 443, with a guest-generated probe-origin CA at `/usr/local/vopnsense/etc/probe-origin/ca.pem` that the proxy include trusts; only the guest itself is served) |
 | `leases` | `protected_interfaces` (enabled, described, static-addressed interfaces of `config.xml`, management excluded by guestd's listen address), `networks_from_config_xml`, `with_networks` |
@@ -405,18 +434,72 @@ The components can be used on their own. Each takes the `sys` traits.
 | `guest_files` | `GuestFiles::{write, reconcile_bundle_services}`, `reload_for`, `ReloadStep`, `group_for`, `BUNDLE_SERVICES` |
 | `probe_arm` | `ProbeArming::{arm, reset, expire_tick, state}`, `table_entries`, `PROBE_TABLE`; `ArmState`/`ArmEntry` are re-exported from `vop_contracts::probe` |
 | `tailer` / `stream` | `FileTailer::poll`, `StreamSession`, `ndjson_body`, `NdjsonLog` |
-| `ndp` / `leases` | `NdpWatcher::tick` (entries keyed by address **and** interface), `read_leases`, `LeaseWatcher::tick`, `import_leases`, `kea_companions`, the parsers |
+| `ndp` / `leases` | `NdpWatcher::{new(cfg, runner, clock, log), with_refresh, tick}` (writes contract `NdpObservation`s: new or changed neighbors at once, present ones again every `NDP_REFRESH` = 300 s; entries keyed by address **and** interface; network = protected network of the interface device (`config.xml` `<if>`), else of the subnet; permanent, incomplete, link-local, multicast and unprotected entries skipped), `parse_ndp` (FreeBSD 15 netlink `ndp -an`), `interface_devices`, `device_networks`, `read_leases`, `LeaseWatcher::tick`, `import_leases`, `kea_companions`, the parsers |
+| `ids_rules` | `IdsRules::{new, ensure, after_action, seed, missing_installed, state, fault, applies_to}`, `installed_fault`, `enabled_rule_files`, `count_active_rules`, `parse_load_log`, `RuleSetState`, `SeedReport` |
 | `cache_inventory` | `CacheInventory::{reconcile_now, page, remove, purge, purge_target, purge_all}`, `purge_outcome`; `cache_key_hash` is re-exported from `vop_contracts` |
-| `health` | `HealthCollector::collect`, `parse_ifconfig`, `parse_pf_info` |
+| `cicap_overlay` | `CicapOverlay::{ensure, running_cicap, observe, self_check, verify_started, reconcile_step, fault, set_fault, set_runtime_fault, installed, paths, with_settle_delay}`, `RunningCicap`, `OverlayState`, `ReconcileStep`, `OverlayPaths::under`, `effective_limit_from_icapd_toml`, `render`, `render_virus_scan`, `render_clamd_mod`, `render_virus_found`, `compose`, `base_enabled`, `listener`, `rc_conf_text`, `config_file_arg`, `selfcheck_request`, `parse_answer`, `answer_complete`, `judge_selfcheck` |
+| `health` | `HealthCollector::{collect, with_ids_rules, with_squid_check, with_clamd_limits, with_cicap_overlay}`, `parse_ifconfig`, `parse_pf_info` |
 | `limits` | `IcapdFacade::{new, with_limits_timeout, limits, quarantine, reinspect, delete}`, `DEFAULT_LIMITS_PROBE_TIMEOUT` |
 | `pkg_audit` | `run_audit`, `parse_pkg_audit` |
 | `payload_suricata` | `PayloadSuricata::{control, running, deploy}`, `validate_config` (library only; the contract has no endpoint) |
 | `enroll_page` | `EnrollPage::{new(www, state, log, clock, mgmt_listen), with_iface_check, with_isolation, update, restore, tick, start_listeners}`, `PageIsolation`, `serve_confined`, `bind_all`, `accept_child_event`, `check_network`, `IfaceCheck`, `parse_iface_addrs`, `render_index` |
-| `sys` | `CommandRunner`, `Clock`, `HostOps`, `IcapdControl` and the real implementations: `TokioRunner`, `SystemClock`, `RealHost`, `UdsIcapdControl`. `sys::fake` has the fakes used in tests. |
+| `sys` | `CommandRunner`, `Clock`, `HostOps`, `IcapdControl`, `IcapExchange` and the real implementations: `TokioRunner`, `SystemClock`, `RealHost`, `UdsIcapdControl`, `TcpIcapExchange` (loopback only). `sys::fake` has the fakes used in tests. |
 
 External commands always run with a fixed absolute argv, a cleared
 environment (`PATH`, `LANG=C`) and a timeout. They are never run through a
 shell.
+
+## Network IDS rule set (`ids_rules`)
+
+OPNsense 26.7 downloads rule files into the *source* directory
+(`/usr/local/etc/suricata/rules`, `configctl ids update` =
+`rule-updater.py`, which deletes metadata-listed files that are not
+enabled) and `installRules.py` (`configctl ids reload`, and the second half
+of `ids update`) rewrites the *installed* directory `opnsense.rules` from
+it, deleting every other `*.rules`/`*.txt` file there. Files copied
+straight into `opnsense.rules` therefore vanish at the next reload (live
+runs 8/9: only `OPNsense.rules` left, `ids_rules.files: 1`).
+
+Offline content (a guest without Internet) goes into `[ids] offline_dir`
+instead (`*.rules` plus an optional `version.txt`). All of the following
+happens only while the IDS model is enabled
+(`OPNsense/IDS/general/enabled` = 1). guestd copies every offline file
+whose name is an **enabled** rule file of the IDS model
+(`OPNsense/IDS/files/file` in `config.xml`) into the source directory
+(atomic, mode 0644, the offline modification time). A source file that is
+an online download is left alone: it carries OPNsense's
+`#@opnsense_download_hash:` marker or is newer than the offline copy.
+guestd runs `configctl ids reload` when a file was written or an enabled
+offline file is missing from the installed set, and checks the installed
+set again.
+
+Nothing else downloads rules (the IDS model is rendered without an update
+schedule and the controller applies it with `ids restart`). So when the
+model enables rule files and the installed set still has no active rule,
+guestd runs `configctl ids update` once. `rule-updater.py` downloads the
+enabled files and keeps an enabled file whose download fails, so offline
+content survives. A set that is still empty afterwards is an error.
+
+This runs after every successful `ids start|restart|reload|update` that
+guestd executes (immediately; a failure fails that action) and from the
+60 s background task. After a failed background attempt the task waits 2
+min, doubling up to 30 min, before the next one; a success resets the
+delay.
+
+The installed set is checked on every health probe (cached until a file
+changes): no active rule besides `OPNsense.rules`, or Suricata's last load
+line in `load_log` saying no rule was loaded, makes `/v1/health` report the
+running network Suricata as not running with the reason. `/v1/versions`
+lists it in `errors` only while the network IDS is in use (IDS model
+enabled or the network Suricata pid file live); a guest with the network
+IDS off reports no fault (fail closed).
+
+The offline `version.txt` is reported as the ruleset version only while the
+installed set is exactly the offline content: every installed file besides
+`OPNsense.rules` has an offline copy and its source file equals it (the
+install stamp or the same bytes). Once online downloads replaced a file the
+ruleset is identified by its digest. A `version_file` outside
+`offline_dir` is always reported.
 
 ## File formats shared with other components
 
@@ -442,7 +525,8 @@ These must match what vop-icapd and Squid expect.
     arms, probe key and CA fingerprint and reports `{ok, errors, ...}`
 * **Synthetic logs** under `log_dir` (default `/var/log/vopnsense/guestd`),
   as NDJSON that rotates to `.0` at 16 MiB:
-  * `ndp-events.ndjson` (`NdpDelta`)
+  * `ndp-events.ndjson` (`vop_contracts::guest::NdpObservation`, the
+    payload the controller parses for stream source `ndp`)
   * `lease-events.ndjson` (`LeaseChange`)
   * `enroll-downloads.ndjson` (`DownloadEvent`)
 * **Payload Suricata**: rc.d `vop_payload_suricata`. It writes its pid to
@@ -464,7 +548,12 @@ These must match what vop-icapd and Squid expect.
 
 Tables: `[server]`, `[paths]`, `[logs]`, `[squid]`, `[dhcp]`, `[health]`,
 `[stream]`, `[icapd]` (`control_timeout_secs`, default 30;
-`limits_probe_timeout_secs`, default 900, for `GET /v1/limits`) and
+`limits_probe_timeout_secs`, default 900, for `GET /v1/limits`), `[ids]`
+(`rules_dir` = installed set `/usr/local/etc/suricata/opnsense.rules`,
+`source_dir` = OPNsense rule source `/usr/local/etc/suricata/rules`,
+`offline_dir` = `/var/db/vopnsense/ids-rules`, `version_file` =
+`<offline_dir>/version.txt`, `load_log` = `/var/log/suricata/latest.log`),
+`[clamav]`, `[trust]` and
 `[[network]]` (`name`, `interface`, `subnets`). `[paths] files_root`
 (default `/`) prefixes every `POST /v1/files` target; tests point it at a
 temporary directory. Unknown keys
