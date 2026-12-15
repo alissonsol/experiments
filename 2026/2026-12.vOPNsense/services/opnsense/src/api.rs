@@ -1265,12 +1265,18 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_gui_while_waiting_is_retried_until_the_deadline() {
         // The web GUI restarts during an update: connection failures are
-        // polled through and end in a timeout, not a transport error.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("bind")
-            .local_addr()
-            .expect("addr")
-            .port();
+        // polled through and end in a timeout, not a transport error. The
+        // port stays held by a listener that closes every connection at once
+        // (a freed port could be reused by a concurrent test's server).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                drop(s);
+            }
+        });
         let c = OpnApiClient::with_client(
             Url::parse(&format!("http://127.0.0.1:{port}/")).expect("u"),
             creds(),

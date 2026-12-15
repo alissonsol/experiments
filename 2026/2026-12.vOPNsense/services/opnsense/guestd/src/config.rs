@@ -24,7 +24,9 @@ pub const DEFAULT_ICAPD_EVENTS: &str = vop_contracts::names::ICAPD_EVENTS_PATH;
 /// Payload Suricata eve file (`vop_filtering::payload_suricata` default
 /// `eve_file`).
 pub const DEFAULT_EVE_PAYLOAD: &str = "/var/log/vopnsense/payload-suricata/eve.json";
-/// clamd log (`vop_malware::clamd_conf` default `log_file`).
+/// clamd log: the `LogFile` guestd's composed clamd configuration sets
+/// (`clamd_limits`; os-clamav's template logs through syslog only) and
+/// `vop_malware::clamd_conf`'s default `log_file`.
 pub const DEFAULT_CLAMD_LOG: &str = "/var/log/clamav/clamd.log";
 /// Model defaults script of the guest bundle (`packaging/opnsense/**` is
 /// installed under `templates/`).
@@ -201,7 +203,8 @@ pub struct LogPaths {
     pub squid_cache: PathBuf,
     /// `vop-icapd` events.
     pub icapd_events: PathBuf,
-    /// clamd log.
+    /// clamd log; also the `LogFile` of guestd's composed clamd
+    /// configuration (`clamd_limits::OverlayPaths::for_config`).
     pub clamd: PathBuf,
 }
 

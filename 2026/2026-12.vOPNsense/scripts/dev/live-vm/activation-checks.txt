@@ -150,6 +150,10 @@ squid-access-log :: - :: tail -n 6 /var/log/squid/vop_access.log
 squid-cache-log :: - :: tail -n 25 /var/log/squid/cache.log
 cicap-log :: - :: ls -l /var/log/cicap; tail -n 15 ${xf:-/var/log/cicap/none.log}
 icapd-events :: - :: tail -n 6 /var/log/vopnsense/icapd.events
+# guestd's composed clamd.conf sets LogFile (os-clamav logs to syslog only): the file exists and has
+# clamd's EICAR FOUND lines (clamdscan above, the proxy EICAR test or guestd's c-icap self-check);
+# ls -ld shows the owner of /var/log/clamav (clamav, or root before guestd hands it over)
+clamd-log-file :: VOP_OK :: lf=/var/log/clamav/clamd.log; ls -ld /var/log/clamav $lf; grep -E '^Log(File|Rotate|FileMaxSize) ' /usr/local/vopnsense/etc/clamav/clamd.conf; grep -qE '(Vop.QA.Eicar|Eicar-(Test-)?Signature|Win.Test.EICAR).*FOUND' $lf && echo VOP_OK; true
 clamd-log :: - :: ls -l /var/log/clamav; tail -n 10 ${cf:-/var/log/clamav/clamd.log}
 # LAN client (VOP_QA_CLIENT=1): its enrolled address and its intercepted requests
 pf-enrolled4 :: - :: pfctl -t vop_enrolled4 -T show 2>&1

@@ -607,8 +607,11 @@ The stage 6 closeout changed code after that final live run (run 11): the
 enrolled set handed to recovery across controller restarts, OPNsense
 version matching (`26.7.11p1` = `26.7.11_1`, the most specific record
 decides), guest snapshot commit and revert through the VM lifecycle, the
-build summary's NET-004 skip count and the live-VM evidence checks. These
-changes are covered by automated tests but have not run on a live guest.
+build summary's NET-004 skip count, the live-VM evidence checks and
+clamd's file log (guestd's composed `clamd.conf` sets `LogFile`, which
+os-clamav's syslog-only template never did, so the streamed clamd log was
+empty on 26.7). These changes are covered by automated tests but have not
+run on a live guest.
 
 **Feasibility verification items (not yet run against real components):**
 
@@ -686,6 +689,17 @@ changes are covered by automated tests but have not run on a live guest.
   until c-icap-modules or clamd fix descriptor passing over the Unix
   socket, which would allow a group-restricted socket instead (design
   0.3, "c-icap configuration on 26.7").
+- **clamd's file log.** guestd's composed `clamd.conf` makes clamd write
+  `[logs] clamd` (default `/var/log/clamav/clamd.log`), and guestd streams
+  it to the controller. Two gaps remain. The controller does not yet turn
+  these records into security events, so clamd detections through c-icap
+  (`FOUND`) and limit hits (`Heuristics.Limits.Exceeded`) reach it but
+  are not shown or alarmed. And clamd exits when it cannot open that file
+  (for example a missing `/var/log/clamav` after a reboot with a RAM-disk
+  `/var/log`): a clamd started at boot, from the GUI or by configd that
+  exits for this reason is not restarted by guestd. Health reports clamd
+  down (fail closed) until clamd is started again (`configctl clamav
+  start`, an apply, or the ClamAV service page).
 - **Policy exceptions.** Only IDS-rule exceptions have a producer. Exceptions
   for the firewall, AV, HTTPS inspection and allow/block are refused with
   422. They are never stored and never silently ignored.

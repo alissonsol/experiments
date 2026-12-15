@@ -199,6 +199,39 @@ changes. Then:
    clears. A failed restart therefore keeps clamd reported down. Nothing
    is enforced before the controller delivered `icapd.toml` or while
    os-clamav is not installed.
+   **clamd log.** os-clamav's template logs through syslog only
+   (`LogSyslog yes`, OPNsense's `/var/log/clamav/clamav_<date>.log`), so
+   the streamed `[logs] clamd` file (`StreamSource::Clamd`) never existed
+   on 26.7 (live runs 9-11). The composed file also owns the file log: the
+   base's `LogFile`, `LogTime`, `LogFileMaxSize` and `LogRotate` lines are
+   dropped and `LogFile <[logs] clamd>`, `LogTime yes`, `LogFileMaxSize
+   16777216` and `LogRotate yes` are appended (`LogSyslog` stays as
+   rendered, so OPNsense's log view keeps working); clamconf must show
+   `LogFile` with that path. clamd (`User clamav`) rotates the file to
+   `<file>-<timestamp>` at 16 MiB; the tailer follows the new inode, and
+   every `ensure` keeps only the newest 4 rotated files. clamd exits when
+   it cannot open its `LogFile`, so before every composition guestd makes
+   the log usable (`ClamdLimitOverlay::with_host`, `prepare_log`): a
+   missing log directory is created (0755); a log directory owned by
+   guestd's own user (root: created now, or root-owned) gets the log file
+   (created 0640 when missing) and then itself chowned to `clamav:clamav`
+   through `HostOps::chown`, so clamd can append and rotate. A directory
+   owned by another user is left alone (expected: the FreeBSD
+   `security/clamav` package creates `/var/log/clamav` owned by `clamav`;
+   to be confirmed live, `clamd-log-file` shows `ls -ld`), because a
+   chown inside a directory another user can write could follow a planted
+   symlink. The log directives are then always composed; a log that
+   cannot be prepared is a composition fault (the previous composed file
+   stays). Without a host adapter the log lines are composed only while
+   the directory exists. The paths come from `OverlayPaths::for_config`
+   (`LogFile` = the configured `[logs] clamd`, the file the stream
+   tails). Open points: `app.rs` must build the overlay with
+   `OverlayPaths::for_config(&cfg)` and `.with_host(deps.host.clone())`
+   (until then it uses the default path and the directory-exists rule);
+   and a clamd that rc, the GUI or configd started and that exited on an
+   unopenable `LogFile` is not restarted by guestd
+   (`reconcile_clamd_limits` leaves a stopped clamd alone), so clamd stays
+   reported down until the next `configctl clamav start`.
 9. **vOPNsense c-icap configuration on OPNsense 26.7** (`cicap_overlay`,
    design 0.3 "c-icap configuration on 26.7"). os-c-icap 1.9 scans through
    clamd TCP and shows its stock block page. Before every `cicap
@@ -500,7 +533,7 @@ The components can be used on their own. Each takes the `sys` traits.
 | `config` | `GuestdConfig::load/from_toml`, `DEFAULT_CONFIG_PATH`, `Paths::{acl_snapshot, probe_arm, tables_dir, enroll_state, admission_state, guest_file, ndp_log, lease_log, enroll_log}` |
 | `config_merge` / `xml_dom` | `merge_sections(original, &[XmlSection]) -> MergeOutcome{xml, changes}`, `parse_document`, `apply_edits` |
 | `configctl` | `Allowlist::{parse_file, load_dir, resolve}`, `Configctl::{check, run, run_and_verify, reconcile_clamav, reconcile_clamd_limits, reconcile_ids_rules, clamav_start_pending, with_squid_check, with_clamd_rc_probe, with_clamd_limits, with_ids_rules, with_cicap_overlay, reconcile_cicap_overlay}` |
-| `clamd_limits` | `ClamdLimitOverlay::{ensure, running_clamd, running_clamd_settled, observe, fault, set_fault, set_runtime_fault, installed, with_settle_delay}`, `RunningClamd`, `OverlayPaths::under`, `limits_from_icapd_toml`, `compose`, `check_clamconf`, `rc_conf_text`, `config_file_arg`, `runs_with_overlay` |
+| `clamd_limits` | `ClamdLimitOverlay::{ensure, running_clamd, running_clamd_settled, observe, fault, set_fault, set_runtime_fault, installed, with_settle_delay}`, `RunningClamd`, `OverlayPaths::{under, for_config, with_log_file, log_file_on_disk}`, `ClamdLog`, `ClamdLimitOverlay::{prune_rotated_logs, with_host}`, `prepare_log`, `limits_from_icapd_toml`, `compose`, `check_clamconf`, `rc_conf_text`, `config_file_arg`, `runs_with_overlay`, `is_rotated_log`, `rotated_logs_to_prune` |
 | `probe_origin` | `ProbeOrigin::{new, tick, ensure_material, tls_config, gateways, problems, serving}`, `serve`, `peer_allowed`, `probe_host_from_icapd_toml`, `openssl_config` (design 15.5 [FG-04] fallback: TLS origin on every protected gateway, port 443, with a guest-generated probe-origin CA at `/usr/local/vopnsense/etc/probe-origin/ca.pem` that the proxy include trusts; only the guest itself is served) |
 | `leases` | `protected_interfaces` (enabled, described, static-addressed interfaces of `config.xml`, management excluded by guestd's listen address), `networks_from_config_xml`, `with_networks` |
 | `squid_check` | `SquidEffectiveCheck::{run, fault}`, `evaluate`, `applies_to` |
@@ -620,7 +653,8 @@ These must match what vop-icapd and Squid expect.
   `/var/log/vopnsense/payload-suricata/eve.json` (payload Suricata),
   `/var/log/suricata/eve.json`, `/var/log/filter/latest.log`,
   `/var/log/squid/store.log`, `/var/log/squid/cache.log`,
-  `/var/log/clamav/clamd.log`.
+  `/var/log/clamav/clamd.log` (written by clamd through guestd's composed
+  `LogFile`, item 8; absent until then, which the tailer tolerates).
 
 ## Configuration (`guestd.toml`)
 

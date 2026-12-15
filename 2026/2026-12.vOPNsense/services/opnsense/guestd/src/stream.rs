@@ -267,6 +267,105 @@ mod tests {
         drop(rx);
     }
 
+    fn data_payloads(r: &[StreamRecord]) -> Vec<&str> {
+        r.iter()
+            .filter(|r| r.kind == StreamKind::Data)
+            .map(|r| r.payload.as_str())
+            .collect()
+    }
+
+    /// clamd's log exists only once clamd writes it (and, on 26.7, once
+    /// guestd composed its LogFile): the source stays quiet until then and
+    /// streams the file from its start. clamd's own rotation (rename to
+    /// `<log>-<timestamp>`, reopen at the path) is followed without loss.
+    #[test]
+    fn clamd_log_absent_then_created_then_rotated_by_clamd() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let log = dir.path().join("clamd.log");
+        let srcs = vec![(StreamSource::Clamd, log.clone())];
+        let mut s = StreamSession::new(&srcs, &Checkpoint::default());
+        assert!(s.poll().is_empty());
+        assert!(s.poll().is_empty());
+        let found = "Tue Dec 15 19:12:38 2026 -> instream(127.0.0.1@41234): Vop.QA.Eicar-Test-File.UNOFFICIAL FOUND";
+        std::fs::write(
+            &log,
+            format!("+++ Started at Tue Dec 15 19:12:30 2026\n{found}\n"),
+        )
+        .expect("w");
+        let r = s.poll();
+        assert!(r.iter().all(|r| r.source == StreamSource::Clamd));
+        assert_eq!(data_payloads(&r)[1], found);
+        let mut cp = Checkpoint::default();
+        for x in &r {
+            cp.advance(x);
+        }
+        let before = cp.positions[&StreamSource::Clamd];
+        assert_eq!(
+            before.offset,
+            std::fs::metadata(&log).expect("m").len(),
+            "checkpoint at the end of the delivered lines"
+        );
+        // clamd rotates: the old file's last line, then the new file.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut f| f.write_all(b"last before rotation\n"))
+            .expect("append");
+        std::fs::rename(&log, dir.path().join("clamd.log-20261215_191300")).expect("mv");
+        std::fs::write(&log, "Heuristics.Limits.Exceeded.MaxFileSize FOUND\n").expect("w");
+        let r = s.poll();
+        assert_eq!(
+            data_payloads(&r),
+            [
+                "last before rotation",
+                "Heuristics.Limits.Exceeded.MaxFileSize FOUND"
+            ]
+        );
+        assert_eq!(
+            r.iter().filter(|r| r.kind == StreamKind::Rotated).count(),
+            1
+        );
+        // A resumed stream whose checkpointed file was rotated away and
+        // not yet recreated is quiet, then starts the new file from 0.
+        std::fs::remove_file(&log).expect("rm");
+        let mut resumed = StreamSession::new(&srcs, &cp);
+        assert!(resumed.poll().is_empty());
+        std::fs::write(&log, "after restart FOUND\n").expect("w");
+        let r = resumed.poll();
+        assert_eq!(data_payloads(&r), ["after restart FOUND"]);
+        assert_eq!(r[0].kind, StreamKind::Rotated);
+    }
+
+    /// The streamed clamd log is the file guestd's clamd overlay makes
+    /// clamd write (`LogFile`), also for a non-default `[logs] clamd`: the
+    /// overlay's wired paths (`OverlayPaths::for_config`) and the stream's
+    /// sources come from the same configuration value.
+    #[test]
+    fn the_clamd_source_is_the_overlay_log_file() {
+        let clamd_source = |cfg: &GuestdConfig| {
+            sources(cfg)
+                .into_iter()
+                .find(|(s, _)| *s == StreamSource::Clamd)
+                .map(|(_, p)| p)
+                .expect("clamd source")
+        };
+        let mut cfg = GuestdConfig::default();
+        cfg.logs.clamd = "/var/log/clamav/vop-clamd.log".into();
+        let overlay = crate::clamd_limits::OverlayPaths::for_config(&cfg);
+        assert_eq!(overlay.log_file, clamd_source(&cfg));
+        assert_eq!(overlay.log_file_on_disk(), clamd_source(&cfg));
+        assert_ne!(
+            overlay.log_file,
+            PathBuf::from(crate::config::DEFAULT_CLAMD_LOG)
+        );
+        // The defaults agree as well.
+        let cfg = GuestdConfig::default();
+        assert_eq!(
+            crate::clamd_limits::OverlayPaths::for_config(&cfg).log_file,
+            clamd_source(&cfg)
+        );
+    }
+
     #[test]
     fn ndjson_log_appends_and_rotates() {
         let dir = tempfile::tempdir().expect("tmp");
