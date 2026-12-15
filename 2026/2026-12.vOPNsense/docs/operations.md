@@ -673,6 +673,17 @@ run on a live guest.
   wizard, then `vopnsensed.service` starting on it) has been tested only with
   `vopnsense-install --dry-run`, not on a real host.
 
+**Target hardware (Minisforum MS-A2).** The appliance host has been
+inventoried, but nothing has been run on it as an appliance. Its own work
+items, HW-01 to HW-12 in
+[`qualification.md`](qualification.md#target-appliance-host-2026-12-15),
+cover the choice of role NICs and the administration path, X710 hardware
+VLAN filtering and NET-004, the active `ufw` and libvirt `default` network,
+NetworkManager/netplan coexistence, memory and storage headroom (the
+runtime root shares `/` with the source tree), dual boot and unattended
+restart, power and thermal recording, and the lab peers that FG-02, FG-06
+and FG-07 need.
+
 **Functional gaps:**
 
 - **Host firewall on the management bridge.** The guest fetches its
