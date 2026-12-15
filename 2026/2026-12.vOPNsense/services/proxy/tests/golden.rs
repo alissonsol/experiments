@@ -85,7 +85,7 @@ fn directives(conf: &str) -> Vec<&str> {
 
 // `sslcrtd_children` / `sslcrtd_program` are deliberately absent: the
 // OPNsense proxy model is their single owner.
-const KNOWN_SQUID_DIRECTIVES: [&str; 24] = [
+const KNOWN_SQUID_DIRECTIVES: [&str; 25] = [
     "external_acl_type",
     "acl",
     "http_access",
@@ -110,6 +110,7 @@ const KNOWN_SQUID_DIRECTIVES: [&str; 24] = [
     "client_persistent_connections",
     "cache",
     "http_port",
+    "https_port",
 ];
 
 fn check_squid_semantics(conf: &str) {
@@ -211,9 +212,13 @@ fn check_squid_semantics(conf: &str) {
         .find(|l| l.starts_with("acl vop_noinspect_sni "))
         .expect("vop_noinspect_sni");
     let file = sni.split_whitespace().last().expect("file");
+    // The splice mark matches the client-requested name only (SNI, else the
+    // CONNECT target), never the server certificate's names (live 26.7: a
+    // CONNECT inside a bumped connection was marked through the origin
+    // certificate's SAN and tunnelled).
     assert_eq!(
         *sni,
-        format!("acl vop_noinspect_sni ssl::server_name {file}")
+        format!("acl vop_noinspect_sni ssl::server_name --client-requested {file}")
     );
     assert!(lines.contains(&format!("acl bump_nobumpsites ssl::server_name {file}").as_str()));
     // Upstream trust: the public roots plus the probe-origin CA.
@@ -572,13 +577,17 @@ fn proxy_model() {
 }
 
 #[test]
-fn interception_rdr_loopback() {
+fn interception_rdr_gateway() {
     let params =
         InterceptionParams::from_config(&ProxyCfg::default(), InterceptionCapabilities::default());
     let r = interception_rules(&topo(), &params, &artifacts()).expect("rules");
     let text = pfpreview::render(&r);
     assert!(text.contains("rdr on lan inet proto tcp from <vop_enrolled4> to !<vop_noinspect_dst4> port 443 -> 127.0.0.1 port 3130"));
-    assert!(text.contains("rdr on opt1 inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 80 -> ::1 port 3129"));
+    // IPv6 targets the network's gateway address (FreeBSD drops rdr to ::1, live 26.7).
+    assert!(text.contains("rdr on opt1 inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 80 -> fd00:20::1 port 3129"));
+    assert!(text.contains(
+        "pass quick on opt1 inet6 proto tcp from <vop_enrolled6> to fd00:20::1 port 3130"
+    ));
     assert!(text.contains("rdr on lan inet proto tcp from <vop_probe_clients> to (lan) port 443 -> 127.0.0.1 port 3130"));
     golden("interception.rdr.pf", &text);
     golden(

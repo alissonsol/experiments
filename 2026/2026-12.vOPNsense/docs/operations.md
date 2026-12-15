@@ -474,6 +474,16 @@ secret XML elements, known secret values). If the scan finds anything, no
 bundle is produced and the findings are listed by file, line and kind.
 Nothing is uploaded.
 
+**Expected EICAR detections (c-icap self-check).** After every start of
+c-icap on the guest, vop-guestd sends the harmless EICAR test string through
+c-icap once (`icap://127.0.0.1:1344/avscan`) to prove that the antivirus
+chain blocks with the vOPNsense block page. Each check therefore logs one
+`Eicar-Test-Signature` detection in c-icap's log on the guest
+(`/var/log/cicap/`) and one `FOUND` line in clamd's log, once per c-icap
+process (after a boot, a proxy apply, an update or a c-icap restart). These
+lines are expected and need no action. A detection of EICAR or anything
+else at other times, or several per c-icap start, comes from real traffic.
+
 ### 4.9 Startup and stopping
 
 Configuration ▸ Startup controls whether `vopnsensed.service` starts at boot.
@@ -583,8 +593,10 @@ instance runs, and 78 configuration.
 
 ## Known open items
 
-These items are open in the implemented code. They are in addition to the
-fact that no FG or AT has been run. Each crate README carries its own
+These items are open in the implemented code. No authorized FG or AT run
+(`vop-qual`) has been made; the developer live runs on an isolated QA VM
+and what they showed are recorded in `docs/qualification.md` (latest:
+"Final live qualification (stage 6)"). Each crate README carries its own
 complete list.
 
 **Feasibility verification items (not yet run against real components):**
@@ -592,48 +604,41 @@ complete list.
 - **FG-01: DVD-only releases.** An OPNsense release that publishes only a
   DVD image cannot be provisioned. The scripted serial installer is not
   implemented, so such releases are flagged and refused. The console
-  automaton's prompts and the `first-boot.sh` commands have been tested only
-  against a scripted fake console.
-- **FG-03 / FG-08: OPNsense field names.** The developer live runs
-  (qualification.md "Live controller activation") applied the rendered
-  sections to OPNsense 26.7 with os-squid 1.5, os-c-icap 1.9 and os-clamav
-  1.8.1 installed; every merged model (CICAP, ClamAV, Firewall Alias, IDS,
-  Proxy, Unbound) passed the model validation, `squid -k parse` was clean,
-  and the IDS, c-icap and ClamAV field names were corrected against 26.7.
-  Still unconfirmed:
+  automaton's prompts and the `first-boot.sh` commands have been run only
+  against OPNsense 26.7 nano images and a scripted fake console.
+- **FG-02: remaining networking.** The live runs covered an untagged
+  dual-stack LAN and WAN (static ULA prefixes, SLAAC/DHCPv6, RA, NDP
+  learning). VLAN-tagged protected networks, PPPoE on the WAN and
+  delegated (tracked) IPv6 prefixes were not exercised.
+- **FG-03 / FG-08: OPNsense versions and privileges.** The developer live
+  runs applied every rendered section to OPNsense 26.7 (26.7.11p1) with
+  os-squid 1.5, os-c-icap 1.9, os-clamav 1.8.1 and Suricata 8; the models
+  validated and the services ran. Still unconfirmed:
   - the OPNsense API privileges (currently `page-all`);
   - the compat entries for 26.1 and 24.7 (only 26.7 was checked);
   - the base/kernel set update after a core update.
-- **FG-04: Squid, decrypted inspection and AV limits.** To confirm on the
-  qualified Squid and OPNsense 26.7:
-  - which port Squid's `localport`/`localip` report for intercepted
-    connections, and that the trust probe's fake CONNECT is allowed;
-  - that the include is the single ICAP owner, that `logformat vop` parses,
-    and which IPv6 interception form and transaction-id variant are used;
-  - that Unbound accepts the per-network `view:` include.
+- **FG-04: remaining measurements.** Transparent and explicit HTTP/HTTPS
+  inspection over IPv4 and IPv6, enrollment, SNI exclusions, the
+  transaction id and the recursion limit were shown live. Still to
+  measure on the qualified build:
+  - that c-icap streams while scanning and holds the tail
+    (`SendPercentData`, AT-15: bytes released before a detection), and
+    whether clamd's size limits are inclusive;
+  - the Suricata flow-record latency;
+  - IPS (drop) mode: the network IDS ran only in alert mode with the full
+    ET set, and the payload IDS only alerted (AT-11 is partly validated);
+    no drop verdict of either instance was observed live;
+  - the include's IPv6 gateway listeners (`http_port`/`https_port
+    [<IPv6 gateway>]`, design 15.1) after a guest reboot or an IPv6
+    address change. Squid binds them when it starts, and FreeBSD refuses
+    to bind an address that is absent or still tentative (duplicate
+    address detection). The live runs started Squid only after the
+    apply's interface reconfigure; whether Squid 7.7 then starts without
+    the listener (IPv6 interception of that network times out) or does
+    not start at all (an inspection outage, fail closed) is not verified.
 
   For explicit-proxy requests to host names, the payload-IDS replay uses a
-  placeholder destination address (see design 0.3). The clamd/c-icap limits
-  (inclusive or not, nested archives, `SendPercentData` holding the tail)
-  and the Suricata flow-record latency also need measurement.
-- **OPNsense 26.7 clamd limits (AV-002).** os-clamav 1.8.1 cannot set
-  `StreamMaxLength`, `MaxEmbeddedPE`, `MaxScanTime` or `AlertExceedsMax`.
-  vop-guestd therefore runs clamd with a composed configuration:
-  `/usr/local/vopnsense/etc/clamav/clamd.conf`, selected by
-  `/usr/local/etc/rc.conf.d/clamav_clamd`. Do not edit or remove these
-  files on the guest; guestd rewrites them within 60 s. A problem with them,
-  or a clamd that runs without them (also after a failed restart), shows
-  clamd as not running in the Health view (fail closed) until guestd has
-  seen clamd running with them. The
-  `clamconf` check and the rc.conf.d mechanism still have to be confirmed on
-  the live guest (design 0.3 "ClamAV limits on 26.7").
-- **Block page or terminated download.** When inspection fails or blocks a
-  response before any body byte was released, the client gets the `403`
-  block page (objects up to the 256 KiB tail-hold window). After bytes were
-  released (larger downloads streamed while scanning, AV-003), the download
-  is cut off instead (no final chunk). The browser then shows a network or
-  incomplete-download error, not a block page. The Security view records
-  both cases with the bytes released.
+  placeholder destination address (see design 0.3).
 - **FG-05: cache residency and verdict reuse.** Verify the REQMOD-before-hit
   ordering that verdict reuse relies on. Measure the cost of the PURGE that
   is sent for every GET/HEAD without a current verdict.
@@ -648,13 +653,44 @@ complete list.
 
 **Functional gaps:**
 
-- **IDS rule inventory sync.** The guest API has no endpoint that returns the
-  Suricata rule files after `configctl ids update`. Until one is added, the
-  controller cannot build the rule inventory from the guest. Network IDS then
-  runs alert-only without rule overrides, and the coverage statement says so.
+- **Host firewall on the management bridge.** The guest fetches its
+  bundle, plugin packages and content from the controller over the
+  management network (`vopnsense-mgmt`, bridge `vopmgmt0`). A host
+  firewall that drops inbound connections by default (ufw's default input
+  policy, firewalld zones) drops these connections too, and activation
+  stalls while the guest waits for the controller. vOPNsense does not
+  change the host's own firewall. On such hosts, allow inbound traffic on
+  `vopmgmt0` from the guest's management address before activation (for
+  ufw: `sudo ufw allow in on vopmgmt0`). Found on the developer QA host,
+  whose live runs therefore run the controller inside the QA client VM.
+- **Patch-level qualification records.** guestd reports the OPNsense
+  version as `opnsense-version -v` prints it (`26.7.11p1` on the live
+  guest), and records are compared as strings. A record keyed by the core
+  package form (`26.7.11_1`) never matches such a guest, so the running
+  combination is reported as unqualified. Key qualification records by the
+  series (`26.7`), which covers every patch level of the series, or by the
+  exact reported string.
+- **clamd command access on the guest.** clamd listens on loopback TCP
+  `127.0.0.1:3310` for c-icap (design 17.1) and on its Unix socket, which
+  os-clamav leaves world-writable (`srw-rw-rw-`). Every local process on
+  the guest (Squid and its helpers, the web GUI, the enrollment page) can
+  therefore send clamd commands, including `SHUTDOWN` (the antivirus chain
+  goes down; the failure policy then applies, fail closed by default),
+  `RELOAD` and `SCAN` of files the `clamav` user can read. pf cannot
+  restrict loopback traffic on OPNsense (it skips `lo0`). Accepted risk
+  until c-icap-modules or clamd fix descriptor passing over the Unix
+  socket, which would allow a group-restricted socket instead (design
+  0.3, "c-icap configuration on 26.7").
 - **Policy exceptions.** Only IDS-rule exceptions have a producer. Exceptions
   for the firewall, AV, HTTPS inspection and allow/block are refused with
   422. They are never stored and never silently ignored.
+- **Block page or terminated download.** When inspection fails or blocks a
+  response before any body byte was released, the client gets the `403`
+  block page (objects up to the 256 KiB tail-hold window). After bytes were
+  released (larger downloads streamed while scanning, AV-003), the download
+  is cut off instead (no final chunk). The browser then shows a network or
+  incomplete-download error, not a block page. The Security view records
+  both cases with the bytes released.
 - **Restore with a CA change.** Restoring a backup whose inspection CA
   differs from the active one is refused on an installed appliance. Restore
   it with `--keep-ca`, or rotate the CA instead.
@@ -667,64 +703,51 @@ complete list.
   gets remedy text only.
 - **Delegated IPv6 prefixes.** Until the delegated (tracked) IPv6 prefixes
   are known, a fail-closed IPS outage blocks all IPv6 forwarding (`::/0`),
-  and they are missing from Suricata's `HOME_NET`.
+  and they are missing from Suricata's `HOME_NET`. Until a network's IPv6
+  gateway address is known, enrolled clients' IPv6 web traffic on it is
+  dropped rather than intercepted: the interception rule then targets
+  `::1`, which FreeBSD discards, so connections time out without a reset
+  (it is never routed directly). Not exercised live.
 - **Kea backend.** With the Kea DHCP backend, local names are not registered
   in Unbound. NET-006 is met only with dnsmasq.
 - **Rogue DHCP check (NET-004).** Before a network's DHCPv4 or DHCPv6
   server goes from off to on (at activation: every network with DHCP), the
   privileged helper sends one DHCPDISCOVER and/or DHCPv6 Solicit on that
   segment of the physical LAN NIC (untagged or 802.1Q-tagged) and listens
-  5 s. Activation probes before it changes the host network; a
-  configuration apply probes before it writes anything. Any answer refuses
-  the operation with the critical alarm `rogue-dhcp-server` (server address
-  and MAC); an incomplete probe refuses it too. Disable or disconnect the
-  other server (typically the old router's DHCP) and run the operation
-  again: it probes again and clears the alarm. Not yet verified on
-  hardware: a NIC that filters VLAN tags in hardware even in promiscuous
-  mode could hide a foreign server on a VLAN (qualification item). The
-  prober itself runs on real kernel interfaces in the integration tests
-  (`tests/integration/tests/rogue_dhcp_netns.rs`: veth pair and 802.1Q
-  sub-interface in an unprivileged network namespace, kernel DHCPv4 and
-  DHCPv6 servers, the controller gate through the real helper).
-- **Enrolled clients on new addresses (PRX-003, PRX-007).** Implemented;
-  residual limits only. Interception matches enrolled clients by their
-  learned addresses (`vop_enrolled4/6`). A new address of an enrolled
-  client (an IPv6 temporary or new SLAAC address, a manually set IPv4) is
-  not routed directly: the guest's pf anchor `vop_ether` tags the frames of
-  every enrolled MAC on its bound network's interface, and TCP to ports 80
-  and 443 (and UDP 80/443 while QUIC is blocked) from a tagged source whose
-  address is not in the tables is reset at once. Approved no-interception
-  destinations (and QUIC exceptions) stay reachable. Once the address is
-  learned from the NDP/lease stream and the tables are pushed (the next
-  controller tick), the client's new connections are intercepted; dual-stack
-  browsers fall back to the learned address meanwhile. Clients that are not
-  enrolled are not affected (their frames match no rule), and nothing is
-  tagged while interception is stopped under fail-open, before the
-  exclusion policy is approved, or while recovery handles a failure under
-  the fail-open policy: the tags are withdrawn before recovery empties the
-  enrolled tables, so enrolled clients are routed directly as the policy
-  says, and they return after recovery has restored the tables. Under
-  fail-closed recovery only withdrawals (de-enrolled clients) are applied
-  until it ends. A de-enrolled client's tag is withdrawn before its
-  addresses leave the tables; if the guest does not accept the withdrawal,
-  its addresses stay in the tables (it stays intercepted) for up to four
-  controller ticks (about one minute) while the withdrawal is retried, and
-  the warning says that its web traffic may be refused until the guest
-  applies it. OPNsense 26.7 has no `ether` rules of its own, so guestd
-  inserts the two anchor hooks into OPNsense's ruleset under OPNsense's own
-  lock and re-inserts them within about a second after every filter reload
-  (its checks wait for a running reload to finish); until then new
-  addresses behave as before this feature. guestd reports a classification
-  that is not effective in `/v1/health` (pf detail) and the controller
-  raises the warning `link-layer-classification` and pushes again; it also
-  pushes again when the guest holds another policy than the last one pushed
-  (for example after a guest snapshot was restored). Limits: a MAC is not strong
-  identity (design 15.3): a device that changes its MAC (per-network
-  private MAC) is treated as a new, unenrolled client (direct routing), and
-  a device spoofing an enrolled MAC on the same segment has its unlearned
-  addresses reset. Validated on a live OPNsense 26.7 guest with a test
-  client in a vnet jail (design 0.3); the check with the QA client VM on
-  the LAN is part of the final live qualification.
+  5 s. Any answer, or an incomplete probe, refuses the operation with the
+  critical alarm `rogue-dhcp-server` (server address and MAC). Disable or
+  disconnect the other server (typically the old router's DHCP) and run
+  the operation again. Not yet verified on hardware: a NIC that filters
+  VLAN tags in hardware even in promiscuous mode could hide a foreign
+  server on a VLAN. The prober itself is tested on real kernel interfaces
+  in an unprivileged network namespace
+  (`tests/integration/tests/rogue_dhcp_netns.rs`).
+- **Enrolled clients on new addresses (PRX-003, PRX-007): residual
+  limits.** A new address of an enrolled client (an IPv6 temporary or new
+  SLAAC address, a manually set IPv4) is never routed directly: the guest's
+  pf anchor `vop_ether` resets TCP 80/443 (and UDP 80/443 while QUIC is
+  blocked) from an enrolled MAC whose address is not yet in the enrolled
+  tables. Once the address is learned from the NDP/lease stream and the
+  tables are pushed (the next controller tick), new connections are
+  intercepted; dual-stack browsers fall back to the learned address
+  meanwhile. Clients that are not enrolled are not affected. The final
+  live run showed all of this with a QA client VM on the LAN over IPv4 and
+  IPv6. Limits:
+  - about one second after each OPNsense filter reload, until guestd has
+    re-inserted the anchor hooks, new addresses are not reset (OPNsense
+    26.7 has no `ether` rules of its own);
+  - when the guest does not accept the withdrawal of a de-enrolled client,
+    its addresses stay in the tables (it stays intercepted) for up to four
+    controller ticks (about one minute) while the withdrawal is retried,
+    and the warning says that its web traffic may be refused meanwhile;
+  - a MAC is not strong identity (design 15.3): a device that changes its
+    MAC (per-network private MAC) is treated as a new, unenrolled client
+    (direct routing), and a device spoofing an enrolled MAC on the same
+    segment has its unlearned addresses reset.
+
+  guestd reports a classification that is not effective in `/v1/health`
+  (pf detail); the controller raises the warning
+  `link-layer-classification` and pushes again.
 - **URL redaction in icapd records.** `vop-icapd` strips user info, query
   and fragment only; token-like path segments are redacted when the
   controller stores the records (`vop_telemetry::redact`). The cache

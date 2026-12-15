@@ -587,7 +587,7 @@
       },
       "destination": {
         "kind": "addr",
-        "addr": "::1"
+        "addr": "fd00:20::1"
       },
       "destination_port": {
         "kind": "port",
@@ -614,7 +614,7 @@
       },
       "destination": {
         "kind": "addr",
-        "addr": "::1"
+        "addr": "fd00:20::1"
       },
       "destination_port": {
         "kind": "port",
@@ -641,7 +641,7 @@
       },
       "destination": {
         "kind": "addr",
-        "addr": "::1"
+        "addr": "fd00:20::1"
       },
       "destination_port": {
         "kind": "port",
@@ -995,7 +995,7 @@
         "kind": "port",
         "port": 443
       },
-      "target": "::1",
+      "target": "fd00:20::1",
       "target_port": 3130,
       "associated_pass": false
     },
@@ -1019,7 +1019,7 @@
         "kind": "port",
         "port": 80
       },
-      "target": "::1",
+      "target": "fd00:20::1",
       "target_port": 3129,
       "associated_pass": false
     },
@@ -1043,7 +1043,7 @@
         "kind": "port",
         "port": 443
       },
-      "target": "::1",
+      "target": "fd00:20::1",
       "target_port": 3130,
       "associated_pass": false
     }

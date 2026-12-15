@@ -36,6 +36,7 @@
 # Environment: VOP_QA_IMAGE (default ~/.cache/vopnsense-dev/OPNsense-26.7-nano-amd64.img),
 #              VOP_FREEBSD_SYSROOT (default: build.sh's verified extraction of the pinned
 #              release, ~/.cache/vopnsense/freebsd-<FREEBSD_RELEASE>-amd64/sysroot),
+#              VOP_QA_VCPUS (QA guest vCPUs, 1-16, default 4),
 #              VOP_QA_CONSOLE_PORT (default 47555), VOP_QA_TIMEOUT (seconds, default 900),
 #              VOP_QA_RULES (initial firewall rules: product = the controller's
 #              provision::initial_document, the default; base or empty are

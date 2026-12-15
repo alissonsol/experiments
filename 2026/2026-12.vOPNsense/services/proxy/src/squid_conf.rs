@@ -88,6 +88,10 @@ pub const HELPER_CONCURRENCY: u32 = 50;
 /// intercepted (3129) requests. os-squid's own loopback intercept listener
 /// is never a pf target.
 pub const MANAGER_PORT: u16 = vop_domain::config::SQUID_MANAGER_PORT;
+/// Certificate and key os-squid writes for SSL inspection (the inspection
+/// CA, OPNsense 26.7). The include's IPv6 gateway `https_port` listeners use
+/// it like os-squid's own loopback sslbump listener.
+pub const BUMP_CERT_PATH: &str = "/var/squid/ssl/ca.pem";
 /// Access log written in `logformat vop`.
 pub const ACCESS_LOG_PATH: &str = "/var/log/squid/vop_access.log";
 /// `vop-icapd` port on loopback.
@@ -178,7 +182,9 @@ pub struct SquidIncludeParams {
     /// original destination (`localip`) of probe connections, which
     /// lets the probe's fake CONNECT pass before `deny !vop_enrolled`, and
     /// are added to the recursion guard. Empty = no probe allow rendered
-    /// (the probe cannot complete).
+    /// (the probe cannot complete). Each IPv6 address also gets transparent
+    /// HTTP and HTTPS listeners: it is pf's IPv6 rdr target
+    /// ([`crate::interception::Ipv6InterceptForm::RdrGateway`]).
     pub gateway_addrs: Vec<IpAddr>,
     /// Origin trust bundle.
     pub tls_cafile: String,
@@ -344,9 +350,17 @@ pub fn render_include(
     let mut gws = params.gateway_addrs.clone();
     gws.sort();
     gws.dedup();
+    // pf's IPv6 rdr target (crate::interception, `RdrGateway`).
+    let gws6: Vec<String> = gws
+        .iter()
+        .filter(|a| a.is_ipv6())
+        .map(ToString::to_string)
+        .collect();
     let gws: Vec<String> = gws.iter().map(ToString::to_string).collect();
     ctx.insert("has_gateways", &!gws.is_empty());
     ctx.insert("gateway_addrs", &gws);
+    ctx.insert("gateway6_addrs", &gws6);
+    ctx.insert("bump_cert", BUMP_CERT_PATH);
     ctx.insert("helper_concurrency", &HELPER_CONCURRENCY);
     ctx.insert("txid_variant", variant);
     ctx.insert("txid_log_code", caps.txid.log_code());
@@ -864,6 +878,18 @@ pub enum EffectiveSquidIssue {
         /// A conflicting `http_port` line, if any.
         line: Option<String>,
     },
+    /// An include IPv6 gateway HTTPS listener (`https_port [<gw6>]:<https
+    /// port> ...`, pf's IPv6 rdr target) whose options differ from
+    /// os-squid's own loopback sslbump listener (`https_port
+    /// 127.0.0.1:<https port> ...`): IPv6 clients would get other
+    /// client-side TLS settings (certificate, DH, TLS options) than IPv4
+    /// clients.
+    Ipv6TlsListenerMismatch {
+        /// The include's listener (arguments of `https_port`).
+        listener: String,
+        /// os-squid's loopback sslbump listener (arguments of `https_port`).
+        expected: String,
+    },
 }
 
 impl EffectiveSquidIssue {
@@ -890,6 +916,10 @@ impl EffectiveSquidIssue {
                 Some(l) => format!("transparent HTTP listener conflict: http_port {l}"),
                 None => format!("transparent HTTP listener bound {count} times (expected 1)"),
             },
+            EffectiveSquidIssue::Ipv6TlsListenerMismatch { listener, expected } => format!(
+                "IPv6 transparent HTTPS listener differs from os-squid's sslbump listener: \
+                 https_port {listener} (expected the options of https_port {expected})"
+            ),
         }
     }
 }
@@ -927,6 +957,10 @@ pub fn check_effective_config(
     let transparent = format!("127.0.0.1:{}", params.http_port);
     let mut transparent_binds = 0usize;
     let mut transparent_bad: Option<String> = None;
+    let bump_loopback = format!("127.0.0.1:{}", params.https_port);
+    let bump_v6_suffix = format!("]:{}", params.https_port);
+    let mut bump_reference: Option<String> = None;
+    let mut bump_gateways: Vec<String> = Vec::new();
     for line in effective.lines().filter_map(effective_directive) {
         let mut it = line.split_whitespace();
         let directive = it.next().unwrap_or_default();
@@ -936,6 +970,14 @@ pub fn check_effective_config(
             "icap_service" if !OURS.contains(&first) => foreign.push(first.to_owned()),
             "icap_enable" => icap_on = Some(first == "on"),
             "logformat" if first == "vop" => logformats += 1,
+            // os-squid's loopback sslbump listener and the include's IPv6
+            // gateway listeners (every other `[addr]:<https port>`)
+            "https_port" if first == bump_loopback => {
+                bump_reference.get_or_insert_with(|| arguments(line).to_owned());
+            }
+            "https_port" if first.ends_with(&bump_v6_suffix) && !first.starts_with("[::1]") => {
+                bump_gateways.push(arguments(line).to_owned());
+            }
             "http_port" => {
                 let wildcard = [
                     port.clone(),
@@ -991,7 +1033,30 @@ pub fn check_effective_config(
             line: transparent_bad,
         });
     }
+    if let Some(expected) = bump_reference {
+        let options = |l: &str| -> Vec<String> {
+            let mut o: Vec<String> = l.split_whitespace().skip(1).map(str::to_owned).collect();
+            o.sort();
+            o
+        };
+        let want = options(&expected);
+        issues.extend(
+            bump_gateways
+                .into_iter()
+                .filter(|l| options(l) != want)
+                .map(|listener| EffectiveSquidIssue::Ipv6TlsListenerMismatch {
+                    listener,
+                    expected: expected.clone(),
+                }),
+        );
+    }
     issues
+}
+
+/// The arguments of a directive line (the text after the directive name).
+fn arguments(line: &str) -> &str {
+    line.split_once(char::is_whitespace)
+        .map_or("", |(_, rest)| rest.trim())
 }
 
 /// [`check_effective_config`] against the include text found on the guest
@@ -999,12 +1064,24 @@ pub fn check_effective_config(
 /// `http_port 127.0.0.1:<port>` line and the transparent HTTP port its
 /// `http_port 127.0.0.1:<port> intercept` line (defaults when absent).
 /// guestd does not know the controller's [`SquidIncludeParams`]; only
-/// these two ports enter the check.
+/// these two ports and the HTTPS port of the include's IPv6 gateway
+/// `https_port [<addr>]:<port>` lines enter the check.
 pub fn check_effective_include(effective: &str, include: &str) -> Vec<EffectiveSquidIssue> {
     let mut params = SquidIncludeParams::default();
     for line in include.lines().filter_map(effective_directive) {
         let mut it = line.split_whitespace();
-        if it.next() != Some("http_port") {
+        let directive = it.next();
+        if directive == Some("https_port") {
+            if let Some(port) = it
+                .next()
+                .and_then(|a| a.rsplit_once("]:"))
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+            {
+                params.https_port = port;
+            }
+            continue;
+        }
+        if directive != Some("http_port") {
             continue;
         }
         let Some(port) = it
@@ -1051,6 +1128,86 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_gateway_listeners_follow_the_ipv6_gateways_only() {
+        let caps = SquidCapabilities::default();
+        let mut p = params();
+        p.gateway_addrs = vec![
+            "192.168.1.1".parse().expect("a"),
+            "fd00:20::1".parse().expect("a"),
+            "fd00:20::1".parse().expect("a"),
+        ];
+        let s = render_include(&p, &caps).expect("render");
+        assert_eq!(
+            s.matches("http_port [fd00:20::1]:3129 intercept\n").count(),
+            1
+        );
+        assert_eq!(s.matches("https_port [").count(), 1);
+        assert!(!s.contains("192.168.1.1]:"));
+        assert!(!s.contains("http_port 192.168.1.1"));
+        p.gateway_addrs = vec!["192.168.1.1".parse().expect("a")];
+        let s = render_include(&p, &caps).expect("render");
+        assert!(!s.contains("https_port"));
+        assert_eq!(s.matches("http_port [").count(), 1, "{s}");
+        assert!(s.contains("http_port [::1]:3129 intercept"));
+        // the effective-config check still finds the single IPv4 listener
+        assert!(
+            check_effective_include(&s, &s)
+                .iter()
+                .all(|i| !matches!(i, EffectiveSquidIssue::TransparentListenerConflict { .. }))
+        );
+    }
+
+    /// Live 26.7 (run 10) `squid -k parse` lines: os-squid's loopback
+    /// sslbump listener and the include's IPv6 gateway listener carry the
+    /// same options; a differing gateway listener is a fault.
+    #[test]
+    fn ipv6_gateway_tls_listener_matches_os_squid_sslbump_listener() {
+        let include = render_include(&params(), &SquidCapabilities::default()).expect("r");
+        let opts = "intercept ssl-bump cert=/var/squid/ssl/ca.pem dynamic_cert_mem_cache_size=10MB generate-host-certificates=on";
+        let os_squid = format!(
+            "2026/12/15 19:12:38| Processing: http_port 127.0.0.1:3128 {opts}\n\
+             2026/12/15 19:12:38| Processing: https_port 127.0.0.1:3130 {opts}\n\
+             2026/12/15 19:12:38| Processing: https_port [::1]:3130 {opts}\n\
+             2026/12/15 19:12:38| Processing: icap_enable off\n"
+        );
+        let effective = format!("{os_squid}{include}");
+        assert!(
+            check_effective_include(&effective, &include).is_empty(),
+            "{:?}",
+            check_effective_include(&effective, &include)
+        );
+        // os-squid's listener gains an option the include does not render.
+        let tls_dh = os_squid.replace(
+            &format!("https_port 127.0.0.1:3130 {opts}"),
+            &format!("https_port 127.0.0.1:3130 {opts} tls-dh=prime256v1:/var/squid/ssl/dh.pem"),
+        );
+        let issues = check_effective_include(&format!("{tls_dh}{include}"), &include);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        let EffectiveSquidIssue::Ipv6TlsListenerMismatch { listener, expected } = &issues[0] else {
+            panic!("{issues:?}");
+        };
+        assert!(listener.starts_with("[fd00:20::1]:3130 "), "{listener}");
+        assert!(expected.ends_with("dh.pem"), "{expected}");
+        assert!(
+            issues[0]
+                .describe()
+                .contains("IPv6 transparent HTTPS listener")
+        );
+        // Option order does not matter; another HTTPS port is followed.
+        let reordered = include.replace(opts, "ssl-bump intercept cert=/var/squid/ssl/ca.pem generate-host-certificates=on dynamic_cert_mem_cache_size=10MB");
+        assert!(check_effective_include(&format!("{os_squid}{reordered}"), &reordered).is_empty());
+        let other_port = include.replace("]:3130 ", "]:4443 ");
+        let issues = check_effective_include(&format!("{os_squid}{other_port}"), &other_port);
+        assert!(
+            issues.is_empty(),
+            "no os-squid listener on 4443: {issues:?}"
+        );
+        // Without os-squid's loopback listener there is nothing to compare.
+        assert!(check_effective_include(&include, &include).is_empty());
+        assert_eq!(arguments("https_port"), "");
+    }
+
+    #[test]
     fn include_contains_required_directives() {
         let caps = SquidCapabilities {
             txid: TxidVariant::RequestHeader,
@@ -1060,6 +1217,8 @@ mod tests {
             "http_port 127.0.0.1:3127",
             "http_port 127.0.0.1:3129 intercept",
             "http_port [::1]:3129 intercept",
+            "http_port [fd00:20::1]:3129 intercept",
+            "https_port [fd00:20::1]:3130 intercept ssl-bump cert=/var/squid/ssl/ca.pem dynamic_cert_mem_cache_size=10MB generate-host-certificates=on",
             "external_acl_type vop_enrolled concurrency=50 ttl=5 negative_ttl=5 children-max=16 %SRC /usr/local/vopnsense/bin/vop-guestd aclhelper vop_enrolled",
             "acl vop_purge method PURGE",
             "acl vop_transparent localport 80 443 3129 3130",

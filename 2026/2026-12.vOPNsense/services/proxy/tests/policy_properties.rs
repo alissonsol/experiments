@@ -2,7 +2,10 @@
 //!
 //! Policy properties over generated topologies and table contents:
 //! * non-enrolled clients never match any interception (rdr/route-to) or
-//!   QUIC rule (PRX-006);
+//!   QUIC rule (PRX-006), for every IPv6 interception form;
+//! * every pass rule admits only an rdr target of its own network
+//!   (`check_invariants`); with the `RdrGateway` form the IPv6 target is
+//!   the network's gateway when it has one and `::1` otherwise;
 //! * the QUIC block applies only to enrolled clients (PRX-005);
 //! * WAN and management never get an enrollment page pass (16.2.1);
 //! * a pending client armed for the probe is only redirected for the
@@ -11,13 +14,14 @@
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use vop_contracts::pfrules::IpFamily;
 use vop_contracts::pfrules::{PortSpec, RuleAction, RuleEndpoint, RuleGroup, RuleProto};
 use vop_domain::UtcTimestamp;
 use vop_domain::config::{EnrollPageCfg, NetCfg, ProxyCfg};
 use vop_proxy::exclusions::{ExclusionArtifacts, ExclusionCatalogue, approve};
 use vop_proxy::interception::{
     ENROLLED4, ENROLLED6, InterceptionCapabilities, InterceptionParams, Ipv6InterceptForm,
-    PROBE_CLIENTS,
+    PROBE_CLIENTS, check_invariants,
 };
 use vop_proxy::topology::{FirewallTopology, ProtectedInterface};
 use vop_proxy::{enroll_page, proxy_rules};
@@ -30,6 +34,13 @@ fn artifacts() -> ExclusionArtifacts {
 }
 
 fn topology(n: usize) -> FirewallTopology {
+    topology_v6(n, &[])
+}
+
+/// `n` networks; network `i` has the static IPv6 prefix `fd00:<i+1>::/64`
+/// and gateway `fd00:<i+1>::1` when `gw6[i]` is true (a network without
+/// one is IPv4-only or a delegated prefix not learned yet).
+fn topology_v6(n: usize, gw6: &[bool]) -> FirewallTopology {
     let protected = (0..n)
         .map(|i| {
             let o = u8::try_from(i + 1).expect("small");
@@ -45,7 +56,14 @@ fn topology(n: usize) -> FirewallTopology {
             } else {
                 format!("opt{i}")
             };
-            ProtectedInterface::from_net(&net, &key, &format!("vtnet1_vlan{}", 10 + i), None)
+            let mut p =
+                ProtectedInterface::from_net(&net, &key, &format!("vtnet1_vlan{}", 10 + i), None);
+            if gw6.get(i).copied().unwrap_or(false) {
+                let o = u16::from(o);
+                p.v6 = Some(format!("fd00:{o:x}::/64").parse().expect("n6"));
+                p.gw6 = Some(Ipv6Addr::new(0xfd00, o, 0, 0, 0, 0, 0, 1));
+            }
+            p
         })
         .collect();
     FirewallTopology {
@@ -76,6 +94,14 @@ fn arb_ip() -> impl Strategy<Value = IpAddr> {
     ]
 }
 
+fn arb_form() -> impl Strategy<Value = Ipv6InterceptForm> {
+    prop_oneof![
+        Just(Ipv6InterceptForm::RdrGateway),
+        Just(Ipv6InterceptForm::RdrLoopback),
+        Just(Ipv6InterceptForm::RouteToLoopback),
+    ]
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -85,16 +111,50 @@ proptest! {
         enrolled in proptest::collection::btree_set(arb_ip(), 0..6),
         probing in proptest::collection::btree_set(arb_ip(), 0..3),
         others in proptest::collection::btree_set(arb_ip(), 1..10),
-        route_to in any::<bool>(),
+        gw6 in proptest::collection::vec(any::<bool>(), 5),
+        form in arb_form(),
         block_quic in any::<bool>(),
     ) {
         let cfg = ProxyCfg { block_quic, ..ProxyCfg::default() };
-        let caps = InterceptionCapabilities {
-            ipv6: if route_to { Ipv6InterceptForm::RouteToLoopback } else { Ipv6InterceptForm::RdrLoopback },
-        };
+        let caps = InterceptionCapabilities { ipv6: form };
         let params = InterceptionParams::from_config(&cfg, caps);
         let page = EnrollPageCfg::default();
-        let r = proxy_rules(&topology(nets), &params, &artifacts(), &page).expect("rules");
+        let topo = topology_v6(nets, &gw6);
+        let r = proxy_rules(&topo, &params, &artifacts(), &page).expect("rules");
+        prop_assert!(check_invariants(&r).is_ok(), "{:?}", check_invariants(&r));
+
+        // Every IPv6 rdr and pass of network N targets N's own address:
+        // its gateway with RdrGateway (`::1` while it has none), `::1`
+        // with the loopback forms.
+        for p in &topo.protected {
+            let expected = match (form, p.gw6) {
+                (Ipv6InterceptForm::RdrGateway, Some(g)) => IpAddr::V6(g),
+                _ => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            };
+            let rdr6: Vec<_> = r.rdr.iter()
+                .filter(|x| x.interface == p.key && x.family == IpFamily::Inet6)
+                .collect();
+            prop_assert_eq!(rdr6.is_empty(), form == Ipv6InterceptForm::RouteToLoopback);
+            for x in &rdr6 {
+                prop_assert_eq!(x.target, expected, "rdr {}", &x.descr);
+            }
+            let pass6: Vec<_> = r.filter.iter()
+                .filter(|f| f.action == RuleAction::Pass && f.family == IpFamily::Inet6
+                    && f.interfaces == vec![p.key.clone()] && f.descr.starts_with("vop:prx:"))
+                .collect();
+            prop_assert_eq!(pass6.is_empty(), form == Ipv6InterceptForm::RouteToLoopback);
+            for f in pass6 {
+                let target = RuleEndpoint::Addr { addr: expected };
+                prop_assert_eq!(&f.destination, &target, "pass {}", &f.descr);
+                let PortSpec::Port { port } = f.destination_port else {
+                    return Err(TestCaseError::fail(format!("pass {} without a port", f.descr)));
+                };
+                prop_assert!(
+                    rdr6.iter().any(|x| x.source == f.source && x.target == expected && x.target_port == port),
+                    "pass {} names no rdr target of {}", f.descr, p.network
+                );
+            }
+        }
 
         let e4: BTreeSet<IpAddr> = enrolled.iter().copied().filter(IpAddr::is_ipv4).collect();
         let e6: BTreeSet<IpAddr> = enrolled.iter().copied().filter(IpAddr::is_ipv6).collect();

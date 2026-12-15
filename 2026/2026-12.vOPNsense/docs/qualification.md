@@ -1052,3 +1052,268 @@ warnings` and `cargo fmt --check` all pass:
 | vop-live-vm (driver) | 11 (+1 ignored offline probe) | not measured (dev harness) |
 
 `shellcheck -x scripts/dev/live-vm/*.sh` is clean.
+
+## Final live qualification (stage 6)
+
+This is a developer live run with `scripts/dev/live-vm`, not an authorized `vop-qual` run, and
+the formal gate table does not change. "Validated" means positive live evidence on the isolated
+QA VMs for the parts named. It does not mean that the gate or test passed.
+
+**Setup.** The complete current tree ran as
+`VOP_QA_CONTENT=1 VOP_QA_CLIENT=1 VOP_QA_CONTROLLER=vm scripts/dev/live-vm/run.sh --keep`. The
+qualifying run is run 11 (2026-12-15); runs 5–10 found and verified the fixes below.
+
+- **Guest.** OPNsense 26.7 nano, updated offline to 26.7.11p1 on FreeBSD 15.1-RELEASE-p1.
+  - The plugins were os-squid 1.5_1 (squid 7.7_1), os-c-icap 1.9 (c-icap 0.6.6), os-clamav
+    1.8.1 (clamav 1.5.5) and Suricata 8.0.8.
+  - 2 vCPU and 8 GiB, the product minimum (`VM_MIN_MEMORY`). The QA runs used 4 GiB before, and
+    the network Suricata was killed for lack of memory during its rule reload.
+- **Content.** ClamAV main 63, daily 28212 and bytecode 339 ("Verification OK"), and ET Open
+  for Suricata 8, all from the verified host cache.
+- **LAN client.** The Ubuntu QA client VM, plus an unenrolled second client: a macvlan in a
+  network namespace with MAC `52:54:00:51:00:99`, `192.168.1.60` and `fd51:c0de:1::60`.
+- **Addressing.**
+  - IPv6 ULA prefixes: LAN `fd51:c0de:1::/64` (gateway `::1`, SLAAC and DHCPv6 from dnsmasq);
+    WAN `fd51:c0de:100::/64` (appliance `::10`).
+  - The QA origin answers on `198.51.100.1` and `fd51:c0de:100::1`, inside the client's
+    origin namespace, and reports the peer address it sees (`X-Vop-Origin-Peer`).
+- **Controller-VM mode (harness).** On this host, ufw's default input policy drops every
+  inbound connection on the management bridge, and the harness never changes the host
+  firewall. The QA driver (the real `vopnsensed` library) therefore runs inside the QA client
+  VM:
+  - the client VM owns `10.255.253.1` on `vop-qa-mgmt`, a network without a host address;
+  - the host fills the package cache first (`vop-live-vm preflight`) and stages the extracted
+    package catalogue;
+  - the console is reached through the host's SSH session, and the evidence is copied back.
+
+  The ufw finding is a product open item (operations guide, "Known open items": host firewall
+  on the management bridge).
+- **Isolation.** Every `vop-qa-*` network is isolated (no `<forward>`, no bridge to a physical
+  NIC), the guests have no Internet access, and only one QA VM set existed at a time.
+
+**Evidence retained.** Run 11 was followed by `teardown.sh` without `--keep-state`, which
+deleted `~/.cache/vopnsense-dev/vop-qa` including its `evidence/` directory. Run 11's
+`activation-checks.json`, `client-checks.json` and health snapshots therefore no longer exist.
+What remains, on the developer host only (not in the repository), in
+`~/.cache/vopnsense-dev/qa-evidence/2026-12-15-stage6/`:
+
+- `run11-console.log`: run 11's console output (driver, client and apply progress);
+- `run9/` and `run10/`: the full evidence directories of this stage's runs 9 and 10 (the same
+  code for every check cited below, except the fixes of runs 9 and 10 listed in the bug table).
+  Run 10's apply failed at its verify step (bug table), so its payload-IDS and proxy checks
+  failed as a consequence; only its observations that do not depend on the apply's success
+  are cited.
+
+Each result below names its source: **[R11 log]** is printed in run 11's console log,
+**[R11 pass]** is an expect-check whose output was not retained but which run 11 passed (the
+log ends with "all activation checks passed" and exit status 0; every expect-check must match
+for that), and **[R9]**/**[R10]** is read from the kept evidence of that run.
+
+**Run 11 results [R11 log].**
+
+- every apply step of `config.apply` was `Done`, then `ids.policy`, `clients.authorize`,
+  `clients.probe_arm` and the table push succeeded;
+- "all activation checks passed" (the activation-check `failures` list is empty);
+- the 24 client checks printed in the log passed, and the trust probe, the IPv6 client
+  address and the NDP learning of `fd51:c0de:1::12b3` were reported as completed;
+- the run ended with "steady state reached" and exit status 0. The controller's alarm list
+  was not retained (`controller-state-steady.json`). Run 9's steady state had only the
+  `cache-admission-stopped` warning that the harness fix of the bug table addresses [R9], and
+  run 10's activation snapshot had no alarm [R10].
+
+The details:
+
+- **c-icap overlay.**
+  - rc.d honours `c_icap_flags`: `cicap-overlay-args` [R11 pass] expects the composed
+    `/usr/local/vopnsense/etc/c-icap/c-icap.conf` in c-icap's argument list; runs 9 and 10
+    show `c-icap -f /usr/local/vopnsense/etc/c-icap/c-icap.conf` [R9, R10].
+  - The composed `virus_scan.conf` holds `clamd_mod.ClamdHost 127.0.0.1` and `ClamdPort 3310`
+    [R9, R10].
+  - `cicap-user-clamd` (`PONG` for the `c_icap` user) and `cicap-scan-errors` (no
+    `clamd_scan` errors) [R11 pass; R9, R10].
+  - guestd health reports c_icap running: "c-icap blocked the EICAR test file with the
+    vOPNsense block page (signature "Eicar-Test-Signature"; transaction reference shown)"
+    [R9, R10].
+  - EICAR got the vOPNsense block page with `X-Vop-Txid` filled, over every path [R11 log]:
+
+    | Check | Path | Transaction reference |
+    |---|---|---|
+    | `block-page-http` | HTTP | `192.168.1.50-48698-77` |
+    | `block-page-https` | intercepted HTTPS | `192.168.1.50-58654-103` |
+    | `block-page-https6` | intercepted IPv6 HTTPS | `fd51:c0de:1::12b3-52220-165` |
+- **clamd.**
+  - `clamd-tcp-loopback` [R11 pass]: the only listener is `127.0.0.1:3310` [R9, R10]. The
+    Unix socket is present too, mode `srw-rw-rw-` owner `clamav:clamav` [R9, R10].
+  - `clamconf` shows the approved limits [R9, R10]. `clamdscan` reports
+    `Eicar-Test-Signature FOUND` [R9, R10].
+- **`/v1/limits`.** `mismatches: []`, with `max_recursion` 16 configured and observed [R9,
+  R10]. The driver records `/v1/limits` without failing on a mismatch, so run 11 is not
+  evidence for it.
+- **Network Suricata.** It runs at 8 GiB with the ET set: 38 installed files (37 besides
+  `OPNsense.rules`) and 44276 active rules. guestd health reports "44276 rules in 37 files",
+  and `GET /v1/ids/rules` returns 38 [R9, R10].
+  - Load log: OPNsense syslog format in `/var/log/suricata/suricata_<YYYYMMDD>.log`. Run 10
+    [R10], one process (pid 74894): `<172>1 2026-12-15T19:12:16+00:00 vopnsense.home.arpa
+    suricata 74894 - [meta sequenceId="3"] [100504] <Warning> -- 1 rule files specified, but
+    no rules were loaded!`, then `<Notice> -- rule reload starting` (19:12:22) and `<Notice>
+    -- rule reload complete` (19:12:33).
+  - `latest.log` does not exist until OPNsense first rotates its logs [R9, R10]. guestd now
+    falls back to the dated file (below).
+- **Guest version.** guestd health reports `opnsense_version` `26.7.11p1` [R9, R10], the
+  `opnsense-version -v` form, not the package's `26.7.11_1`; run 11's bootstrap updated the
+  guest to `opnsense-26.7.11p1` [R11 log]. `compat::series` maps it to 26.7, and the `26.7`
+  record covers it (`opnsense_version_matches`, unit-tested with the live string). No
+  compatibility alarm was raised [R9, R10].
+- **IPv6.**
+  - The client got DHCPv6 `fd51:c0de:1::12b3/128` and SLAAC
+    `fd51:c0de:1:0:5054:ff:fe51:50/64` [R11 log].
+  - The controller learned `fd51:c0de:1::12b3` from guestd's NDP observations
+    (`ndp-learned-enrolled6`) and later `fd51:c0de:1::77` [R11 log]. The guest's
+    `ndp-events.ndjson` record format, `{"network":"LAN","address":...,"mac":
+    "52:54:00:51:00:50","seen_at":...}`, is from run 10 [R10]; run 9 read the wrong path (bug
+    table).
+  - Interception, through rdr to the gateway `fd51:c0de:1::1` port 3129/3130, where Squid
+    listens (include listeners `http_port [fd51:c0de:1::1]:3129 intercept` and `https_port
+    [fd51:c0de:1::1]:3130 ...` in `squid -k parse` [R10]) [R11 log]:
+    - `http6-clean-intercepted`: the origin saw peer `fd51:c0de:100::10`, the appliance;
+    - `https6-clean-inspected`: the leaf was issued by "vOPNsense Inspection CA 1";
+    - `https6-eicar-inspected`: `403`;
+    - `block-page-https6`: passed.
+  - The trust probe completed over IPv6 and the client became Active with both addresses
+    `[192.168.1.50, fd51:c0de:1::12b3]` [R11 log]; the probe answer naming the IPv6 client
+    (`"client":"fd51:c0de:1::1742"`, connected to `[fd51:c0de:1::1]:443`) is from run 9 [R9].
+- **PRX-003/007** [R11 log].
+  - A new IPv4 address of the enrolled client (`192.168.1.77`), over HTTP and HTTPS, and a new
+    IPv6 address (`fd51:c0de:1::77`) were refused at once (`VOP_REFUSED`, TCP reset), never
+    routed directly.
+  - After NDP learning and the next table push, `fd51:c0de:1::77` was intercepted
+    (`prx-new-ipv6-learned-intercepted`, peer `fd51:c0de:100::10`).
+  - The unenrolled client went direct over IPv4 HTTP and HTTPS (origin CA leaf) and over IPv6
+    HTTP (origin peer `fd51:c0de:1::60`).
+- **SNI exclusion** [R11 log].
+  - `sni-excluded-spliced`: `noinspect.vop-qa.test` presented the origin's own certificate
+    ("vOPNsense QA origin CA"), and `sni-excluded-content` returned `200`.
+  - `origin.vop-qa.test` on the same address was bumped (issuer "vOPNsense Inspection CA 1").
+  - `connect-inside-bump-refused`: `403`, `X-Vop-Reason: uninspectable`.
+- **Unchanged from the stage-5 run-9 section** ("Final live qualification: review follow-up
+  (2026-12-15, stage 5, run 9)"). These passed again:
+  - enrollment (`verify_code` → Active, tables pushed) [R11 log]; the kill of the client's
+    states is not visible in the retained evidence of this stage;
+  - transparent HTTP and HTTPS over IPv4 with clean and EICAR files [R11 log];
+  - the explicit proxy [R11 log];
+  - the probe origin and its CA (the trust probe completed through it) [R11 log];
+  - the payload Suricata with the icapd replay (ET sid 2034567 attributed in the icapd
+    events) [R9; the run-11 expect-checks on it passed, R11 pass];
+  - every guestd health service running at steady state [R9; run 11's snapshot was not
+    retained].
+- **Unbound** [R9, checked by hand on the kept run-9 guest, not in run 11]. The per-network
+  `view:` include is loaded on 26.7, and `enroll-probe.vopnsense.internal AAAA` resolves to
+  `fd51:c0de:1::1` from the LAN.
+
+**Bugs found live and fixed** (each with a test; crate gates below):
+
+| Run | Live symptom | Root cause | Fix | Test |
+|---|---|---|---|---|
+| 5 | Apply rolled back. The c-icap self-check got ICAP 500 even after the clamd wait and restart. c-icap logged "No file descriptor received". | c-icap-modules 0.5.7 `clamd_mod` uses `zFILDES` (descriptor passing) on a Unix socket, and clamd 1.5.5 on FreeBSD 15 rejects it. Over TCP, `clamd_mod` sends the path. | `clamd_mod` on loopback TCP `127.0.0.1:3310`: `clamd_mod.conf.tera`; vop-malware `CicapSettings::clamd_host`/`clamd_port` and `ClamdSettings::tcp_*` (loopback only); `<enabletcp>1`; guestd's composed `clamd.conf` sets `TCPAddr 127.0.0.1` | cicap_conf/clamd_conf golden and validation tests, guestd `cicap_overlay` tests, live `clamd-tcp-loopback`, `cicap-user-clamd`, `cicap-scan-errors` |
+| 5 | `/v1/limits` mismatch: "limit exceeded at 16 recursion levels (15 gzip layers)" | Measured with `clamdscan` and unique payloads: with MaxRecursion N, N − 2 gzip layers (N − 1 levels) scan clean and N − 1 layers exceed. Fixtures with identical inner layers hit clamd's scan cache. | `limits::recursion_allows` = levels < N; probe plan and icapd probe depths shifted by one; icapd probe payloads carry a nonce | `recursion_boundary_counts_the_scanned_object_as_level_one`, `recursion_boundary_is_n_minus_one_levels_allowed_n_exceeded`, nonce uniqueness, icapd e2e fixtures |
+| 5 | Catalogue check: "packagesite.pkg could not be extracted" | The client VM has no zstd | `run.sh` stages the extracted catalogue from the host cache; `verify.rs` uses it | driver build, live `package catalogue signature` |
+| 5 | `squid-parse-clean` failed | os-squid's `localnet` warning with a ULA LAN ("covered by fc00::/7") | the harness filter ignores that warning | live check |
+| 6 | `clamd-unix-socket` false negative | sockstat truncates the socket path | the check greps the prefix | live check |
+| 6 | Network Suricata killed during its rule reload | 4 GiB QA guest (OOM) | QA guest at `VM_MIN_MEMORY` (8 GiB) | live run |
+| 6 | No IPv6 addresses on WAN or LAN, no RA or NDP learning | The 26.7 migration `SET1_0_0` sets `disableipv6` = 1 when `system/ipv6allow` is absent; the initial document lacked it | `config_xml::document` writes `ipv6allow` = 1 | `golden_full_document` asserts it |
+| 6 | `connect-inside-bump-refused` timed out | `ssl::server_name` also matched the origin certificate's SAN (`noinspect.vop-qa.test`), so a CONNECT inside a bump got the splice mark and was tunnelled | `acl vop_noinspect_sni ssl::server_name --client-requested` | proxy golden test; live check passed (`403 uninspectable`) |
+| 7 | IPv6 HTTP and HTTPS of the enrolled client timed out | FreeBSD drops packets that pf translated to `::1` when they arrived on vtnet1 ("39 packets that violated scope rules"); the rdr counted packets, but no state was created | `Ipv6InterceptForm::RdrGateway` (default): rdr and pass to the network's IPv6 gateway address; the include adds `http_port [gw6]:3129 intercept` and `https_port [gw6]:3130 intercept ssl-bump`; `check_invariants` binds each pass to an rdr target | `rdr_gateway_form_targets_each_networks_ipv6_gateway`, `ipv6_gateway_listeners_follow_the_ipv6_gateways_only`, golden `interception_rdr_gateway`, live IPv6 checks |
+| 8 | Apply failed at guest-files: `squid -k parse`: "unable to load certificate file '/var/squid/ssl/ca.pem'" | os-squid generates its bump CA only at proxy start, after the first include delivery | guestd keeps the files and skips the reconfigure when the only parse errors are a missing `[trust] squid_ca_files` CA; the following proxy start loads them and runs the effective-config check | `a_missing_os_squid_bump_ca_defers_the_squid_reload_to_the_proxy_start`, `bump_ca_errors_still_fail_when_the_ca_exists_or_with_other_errors`, `only_bump_ca_missing_cases` |
+| 9 | Network IDS load check inert | `[ids] load_log` `/var/log/suricata/latest.log` does not exist until OPNsense's first log rotation. Once it appeared, the first start's "no rules were loaded" would have counted, because a live reload logs only "rule reload complete". | `resolve_load_log` falls back to the newest `suricata_<date>.log`; `parse_load_log` decides a completed reload by its own span (review follow-up below) | `the_load_log_falls_back_to_the_dated_file_while_latest_log_is_missing`, extended `parse_load_log` cases with the live lines |
+| 9 | Controller warning `cache-admission-stopped` | 16 GiB disk of the controller VM (harness) | client disk 32 GiB in controller-VM mode | run 11 reached steady state; its alarm list was not retained |
+| 9 | `ndp-events` check read the wrong file | guestd logs to `/var/log/vopnsense/guestd/` | check path corrected | live check |
+| 10 | Apply verify failed: "network Suricata loaded no rules" | The verification ran 1 s before Suricata logged "rule reload starting" for guestd's own `configctl ids reload` | after guestd requests a reload or update, the older load line does not count until the outcome is logged or 180 s pass (`RELOAD_GRACE`) | `a_requested_reload_hides_the_stale_load_line_until_its_outcome_is_logged`, `a_reload_outcome_in_a_rotated_log_ends_the_wait` |
+
+Earlier fixes of this item, for runs 1–4 and the bring-up: the cache include is named only
+when it is rendered; c-icap start waits up to 180 s for clamd and restarts once; the
+controller-VM mode, preflight and IPv6 origin in the harness.
+
+**FG/AT changes against the stage-5 run-9 table.**
+
+| Item | Status | Evidence / reason |
+|---|---|---|
+| FG-02 | Validated (partly) | as before, plus dual-stack ULA LAN and WAN with SLAAC/DHCPv6, RA and NDP learning; no VLAN, PPPoE or delegated prefix |
+| FG-04 | Validated (partly) | transparent and explicit HTTP/HTTPS inspection over IPv4 and IPv6, enrollment (also over IPv6), SNI exclusion splice, transaction id on c-icap block pages, recursion limit; c-icap tail holding, size-limit inclusiveness and Suricata latency not measured |
+| AT-11 | Validated (partly) | network IDS with the full ET set (44276 rules) and payload IDS in alert mode; IPS drop not tested |
+| AT-13 | Validated (partly) | explicit and transparent HTTP/HTTPS over IPv4 and IPv6 |
+| AT-14 | Validated (partly) | bumped leaf from the inspection CA; an approved exclusion spliced with the origin certificate while other names on the same address were bumped |
+| AT-15 | Validated (partly) | EICAR blocked with the vOPNsense block page over HTTP and intercepted HTTPS (IPv4 and IPv6); bytes released before a detection not measured |
+| AT-16 | Validated (partly) | `/v1/limits` without mismatches, `clamconf` limits |
+| AT-36 | Validated (partly) | as before, plus the probe over IPv6 and both addresses Active |
+| AT-37 | Validated (partly) | unenrolled client direct over IPv4 and IPv6; new addresses of an enrolled client refused, then intercepted once learned |
+
+All other FG/AT rows are unchanged from the stage-5 tables.
+
+**Deviations recorded in design 0.3:**
+
+- c-icap → clamd over loopback TCP instead of the Unix socket;
+- the measured `MaxRecursion` boundary;
+- `ipv6allow`;
+- IPv6 rdr to the network gateway;
+- `--client-requested` SNI exclusions;
+- the Suricata load-log handling.
+
+**Still open:**
+
+- the host firewall on the management bridge (above);
+- a patch-level qualification record keyed `26.7.11_1` would not match the reported
+  `26.7.11p1` (series records match);
+- FG-02: VLAN, PPPoE and delegated-prefix networking were not exercised;
+- IPS (drop) mode was not exercised (AT-11 alert mode only);
+- the include's IPv6 gateway listeners after a guest reboot or an IPv6 address change were not
+  exercised;
+- clamd command access for every local guest process (accepted risk, design 0.3);
+- the items in the operations guide, "Known open items".
+
+**Teardown.** After the last run, `teardown.sh` removed both domains, all networks, the pool
+and its volumes. `virsh list --all`, `net-list --all` and `pool-list --all` show no
+`vop-qa-*` object.
+
+**Gates for this item.** Crate-scoped `cargo test --locked`, `cargo clippy --all-targets -- -D
+warnings` and `cargo fmt --check` pass:
+
+| Crate | Tests | Line coverage of its own sources (`cargo llvm-cov`) |
+|---|---|---|
+| vop-guestd | 229 | 96.8 % |
+| vop-proxy | 76 | 99.4 % |
+| vop-icapd | 136 | 94.6 % |
+| vop-malware | 71 | 99.4 % |
+| vop-opnsense | 154 (+1 ignored) | 97.6 % |
+| vopnsensed | 410 | 92.4 % |
+| vop-live-vm (driver) | 13 (+1 ignored offline probe) | not measured (dev harness) |
+
+`shellcheck -x scripts/dev/live-vm/*.sh` is clean.
+
+### Review follow-up (stage 6 final live qualification)
+
+An independent review of this section's code fixes and documentation found the issues below.
+Each was checked against the code and the kept evidence; no VM was started.
+
+| Finding | Verdict | Change |
+|---|---|---|
+| `parse_load_log` returned "unknown" for every completed reload, so a reload that loaded no rule (Warning "N rule files specified, but no rules were loaded!" inside the reload, as run 10 logged at the first start) was not a fault | confirmed | a completed reload is decided by its own span back to `rule reload starting`: the Warning there gives 0 (a fault), an Info count gives that count, neither gives unknown; a `rule reload failed` span is skipped (the previous rule set stays); lines of another Suricata process id than the newest RFC 5424 record's do not count, so a restart that logged no count is unknown rather than the old process's outcome. Tests: `parsers` (live syslog lines of a zero-rule reload give `Some(0)` and the fault; failed reload; restart; `syslog_pid`) |
+| a reload request whose `configctl ids reload|update` failed still hid the last load line for `RELOAD_GRACE` (180 s) | confirmed | the pending reload is forgotten when `configctl` fails or answers not-ok (`reload_not_started`). Test: `a_requested_reload_hides_the_stale_load_line_until_its_outcome_is_logged` with a failing runner for both actions |
+| the property tests did not cover the default `RdrGateway` form | confirmed | `non_enrolled_never_intercepted` draws all three forms and topologies where each network may have a static IPv6 gateway; it asserts `check_invariants`, that every IPv6 rdr and pass of a network targets that network's gateway (`::1` without one, or with the loopback forms) and that every pass names an rdr target of its own table |
+| design 15.1, 15.2 and 15.5 still showed superseded rules; row 0.3 "Squid ports" called the rest an explicit + 1 sketch | confirmed | 15.1 is an excerpt of the implemented include; 15.2 shows the implemented rules and records FG-04 as resolved (`RdrGateway`); 15.5 describes the gateway:443 probe origin; the row and the 0.3 introduction were corrected |
+| the c-icap row claimed the TCP listener was no wider than the Unix socket's mode, while `clamd.conf` keeps `LocalSocketMode 660` / `LocalSocketGroup clamav` | partly refuted | the 660/`clamav` lines are in vop-malware's own `clamd.conf` renderer; the 26.7 guest runs os-clamav's rendered file (composed by guestd), which sets neither, and the socket was `srw-rw-rw-` [R9, R10]. So TCP does not widen access on 26.7, but every local process can send clamd commands (`SHUTDOWN`, `RELOAD`, `SCAN`) either way: recorded as an accepted risk (design 0.3, operations guide) |
+| "Known open items" lacked FG-02 networking, IPS drop mode and the patch-level record format; the delegated-prefix entry said "refused"; `compat.rs` named `26.7.11_1` as the reported form | confirmed | added; "dropped (connections time out)"; the `opnsense_version_matches` doc names `26.7.11p1` and the string comparison |
+| run-11 evidence cited in this section no longer exists; bug table out of order; Unbound result from run 9 | confirmed | provenance per result above (run-11 console log, expect-checks run 11 passed, kept run-9/10 evidence, archived on the developer host); table sorted by run |
+| the gateway listeners make Squid's start depend on a bindable IPv6 gateway address; their TLS options are only a partial copy of os-squid's listener | partly confirmed | TLS options: identical to os-squid's sslbump listener in runs 9 and 10 [R10]; guestd's effective-configuration check now compares the two option sets after every proxy start or reload and fails the action closed on a difference (`EffectiveSquidIssue::Ipv6TlsListenerMismatch`, test `ipv6_gateway_tls_listener_matches_os_squid_sslbump_listener`). Bind at start: FreeBSD refuses an absent or tentative address; a reboot or address change was **not exercised** and Squid 7.7's reaction is not verified; recorded as open (design 15.1, operations guide) with an informational live check `squid-ports-gw6` for the next run |
+
+
+**Gates of the follow-up.** Crate-scoped `cargo test --locked`, `cargo clippy --all-targets -- -D
+warnings` and `cargo fmt --check` pass for the changed crates:
+
+| Crate | Tests | Line coverage of its own sources (`cargo llvm-cov`) |
+|---|---|---|
+| vop-guestd | 229 | 97.9 % |
+| vop-proxy | 77 | 99.4 % |
+| vop-opnsense (doc comment only) | 154 (+1 ignored) | not re-measured |
+
+The vop-live-vm driver's `the_activation_checks_fit_the_console` test parses the extended
+`activation-checks.txt`.

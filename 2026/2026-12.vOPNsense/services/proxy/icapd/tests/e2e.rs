@@ -694,7 +694,7 @@ async fn quarantine_quota_evicts_lru_and_reinspection_via_control() {
         .control(
             "POST",
             "/v1/scan-fixture",
-            r#"{"kind":"nested_gzip","depth":16}"#,
+            r#"{"kind":"nested_gzip","depth":15}"#,
         )
         .await;
     assert_eq!(g["verdict"], "limit_exceeded");
@@ -702,7 +702,7 @@ async fn quarantine_quota_evicts_lru_and_reinspection_via_control() {
         .control(
             "POST",
             "/v1/scan-fixture",
-            r#"{"kind":"nested_gzip","depth":15}"#,
+            r#"{"kind":"nested_gzip","depth":14}"#,
         )
         .await;
     assert_eq!(g["verdict"], "clean");

@@ -25,13 +25,19 @@ squid-files :: - :: ls -l /usr/local/etc/squid /usr/local/etc/squid/pre-auth /us
 squid-parse :: VOP_OK :: squid -k parse -f /usr/local/etc/squid/squid.conf >/tmp/vop-parse.log 2>&1 && echo VOP_OK; tail -n 40 /tmp/vop-parse.log
 # "Processing:" lines echo directives (sslproxy_cert_error, error_directory);
 # "HTTP requires the use of Via" comes from OPNsense's own `via off`, the
-# empty bump_nobumpsites ACL from os-squid's empty "SSL no bump sites" list.
-squid-parse-clean :: VOP_CLEAN :: if grep -v 'Processing: ' /tmp/vop-parse.log | grep -v 'WARNING: HTTP requires the use of Via' | grep -v 'WARNING: empty ACL: acl bump_nobumpsites' | grep -Ei 'error|fatal|unrecognized|bungled|warning'; then echo VOP_NOT_CLEAN; else echo VOP_CLEAN; fi
+# empty bump_nobumpsites ACL from os-squid's empty "SSL no bump sites" list, and
+# "Ignoring earlier <LAN ULA prefix> because it is covered by fc00::/7" from os-squid's own
+# localnet ACL (fc00::/7 plus the interface subnets) with the QA ULA LAN prefix.
+squid-parse-clean :: VOP_CLEAN :: if grep -v 'Processing: ' /tmp/vop-parse.log | grep -v 'WARNING: HTTP requires the use of Via' | grep -v 'WARNING: empty ACL: acl bump_nobumpsites' | grep -v 'because it is covered by fc00::/7' | grep -Ei 'error|fatal|unrecognized|bungled|warning'; then echo VOP_NOT_CLEAN; else echo VOP_CLEAN; fi
 # effective-config check of guestd (vop_proxy/vop_cache check_effective_include) on the live parse
 squid-parse-processing :: - :: grep -E 'Processing: (http_port|https_port|icap_enable|icap_service|cache_dir|maximum_object_size|cache_store_log)' /tmp/vop-parse.log
 # 26.7 port model: the include's manager (3127) and transparent HTTP (3129) listeners;
 # os-squid's own intercept listener sits on 127.0.0.1:<explicit port>
 squid-ports :: VOP_OK :: s=$(sockstat -46l); echo "$s" | grep -q 'squid.*127\.0\.0\.1:3127' && echo "$s" | grep -q 'squid.*127\.0\.0\.1:3129' && echo VOP_OK; echo "$s" | grep squid
+# IPv6 interception: the include's listeners on each protected IPv6 gateway address (design 15.1);
+# Squid binds them at start: with a gateway address absent or tentative then, a listener may be
+# missing (or Squid may not start); informational until a reboot case is part of the run
+squid-ports-gw6 :: - :: sockstat -6l | awk '$2=="squid" && $6 ~ /:(3129|3130)$/ && $6 !~ /^::1:/'; true
 cache-manager :: HTTP/1.1 200 :: curl -sS -i --noproxy '*' --max-time 15 http://127.0.0.1:3127/squid-internal-mgr/info | head -n 1
 model-defaults-lint :: No syntax errors :: php -l /usr/local/vopnsense/templates/libexec/vop-model-defaults.php
 squid-icap-lines :: - :: grep -nE '^(icap_|adaptation_|ecap_|cache_dir|logformat|access_log|http_port|https_port|include)' /usr/local/etc/squid/squid.conf
@@ -60,7 +66,7 @@ clamd-limits-clamconf :: - :: clamconf -c /usr/local/vopnsense/etc/clamav 2>&1 |
 clamd-args :: - :: pgrep -l -f -F /var/run/clamav/clamd.pid clamd || echo 'clamd not running'
 # clamd listens on its Unix socket (vop-icapd, INSTREAM) and on loopback TCP 3310 only (c-icap's
 # clamd_mod: on a Unix socket it passes descriptors, which clamd on FreeBSD 15 does not receive)
-clamd-unix-socket :: VOP_OK :: s=/var/run/clamav/clamd.sock; ls -l $s; sockstat -lu | grep -E 'clamd|USER'; test -S $s && sockstat -lu | grep -q "clamd.*$s" && echo VOP_OK; true
+clamd-unix-socket :: VOP_OK :: s=/var/run/clamav/clamd.sock; ls -l $s; sockstat -lu | grep -E 'clamd|USER'; test -S $s && sockstat -lu | grep -q 'clamd.*/var/run/clamav/clamd' && echo VOP_OK; true
 clamd-tcp-loopback :: VOP_LOOPBACK_ONLY :: grep -E '^TCP(Socket|Addr) ' /usr/local/vopnsense/etc/clamav/clamd.conf; l=$(sockstat -46l | awk '$2=="clamd"{print $6}'); echo "listeners: $l"; [ "$l" = "127.0.0.1:3310" ] && echo VOP_LOOPBACK_ONLY; true
 # c-icap overlay (guestd cicap_overlay.rs, design 17.1): rc.conf.d flags (rc.d c_icap honors the last
 # -f), the running c-icap reads the composed c-icap.conf, the installed overlay files and the c_icap
@@ -83,9 +89,11 @@ clamav-db-info :: - :: for f in main daily bytecode; do [ -f /var/db/clamav/$f.c
 ids-rules-offline :: - :: ls /var/db/vopnsense/ids-rules 2>/dev/null | wc -l; cat /var/db/vopnsense/ids-rules/version.txt 2>/dev/null; true
 ids-rules-installed :: - :: ls /usr/local/etc/suricata/opnsense.rules 2>/dev/null | wc -l; ls /usr/local/etc/suricata/rules 2>/dev/null | wc -l; true
 listeners :: - :: sockstat -46l | grep -E 'squid|c-icap|clamd|vop-|suricata'
-suricata-log :: - :: tail -n 25 /var/log/suricata/suricata.log
-# guestd's network-IDS load check reads [ids] load_log (/var/log/suricata/latest.log): path and format
-suricata-load-log :: - :: ls -l /var/log/suricata; grep -hE 'rules successfully loaded|rule files processed|No rule files' /var/log/suricata/latest.log /var/log/suricata/suricata.log 2>/dev/null | tail -n 4
+suricata-log :: - :: tail -n 25 /var/log/suricata/suricata_*.log
+# guestd's network-IDS load check reads [ids] load_log (/var/log/suricata/latest.log, a link OPNsense
+# creates at its first log rotation; until then the newest suricata_<date>.log): syslog lines, and a
+# live reload logs only "rule reload complete" at OPNsense's notice level
+suricata-load-log :: - :: ls -l /var/log/suricata; grep -hE 'rules successfully loaded|rules were loaded|rule reload' /var/log/suricata/suricata_*.log 2>/dev/null | tail -n 4
 suricata-network-rules :: - :: f=$(ls /usr/local/etc/suricata/opnsense.rules | wc -l); echo "installed_files=$f"; echo "active_rules=$(cat /usr/local/etc/suricata/opnsense.rules/*.rules | grep -cE '^(alert|drop|pass|reject)')"
 
 # --- pf tables and aliases (vop_network / vop_proxy)
@@ -127,7 +135,7 @@ clamd-log :: - :: tail -n 10 /var/log/clamav/clamd.log
 pf-enrolled4 :: - :: pfctl -t vop_enrolled4 -T show 2>&1
 pf-enrolled6 :: - :: pfctl -t vop_enrolled6 -T show 2>&1
 pf-probe-clients :: - :: pfctl -t vop_probe_clients -T show 2>&1
-ndp-events :: - :: tail -n 6 /var/log/vopnsense/ndp-events.ndjson 2>&1 | cut -c 1-300
+ndp-events :: - :: tail -n 6 /var/log/vopnsense/guestd/ndp-events.ndjson 2>&1 | cut -c 1-300
 client6-access-log :: - :: grep -c 'fd51:c0de:1:' /var/log/squid/vop_access.log; grep -E 'fd51:c0de:1:|192\.168\.1\.(60|77) ' /var/log/squid/vop_access.log | tail -n 8
 client-access-log :: - :: grep -c ' 192.168.1.50 ' /var/log/squid/vop_access.log; grep ' 192.168.1.50 ' /var/log/squid/vop_access.log | tail -n 8
 client-icapd-events :: - :: grep '"client_addr":"192.168.1.50"' /var/log/vopnsense/icapd.events | tail -n 6 | cut -c 1-400

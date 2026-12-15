@@ -53,7 +53,10 @@
 //!
 //! [`IdsRules::state`] counts the active rules of the installed set
 //! (cached until a file changes) and reads Suricata's last rule load
-//! (`N rules successfully loaded` / `no rules were loaded`) from its log.
+//! (`N rules successfully loaded` / `no rules were loaded`) from its log
+//! ([`resolve_load_log`], [`parse_load_log`]); while a reload that guestd
+//! requested has not logged its outcome ([`RELOAD_GRACE`]) the older load
+//! line does not count.
 //! A running network instance whose installed set has no active rule
 //! besides `OPNsense.rules`, or that loaded no rule, is a fault: health
 //! reports it as not running and `/v1/versions` lists the reason while the
@@ -91,6 +94,21 @@ pub const LOAD_LOG_TAIL: u64 = 256 * 1024;
 pub const BACKOFF_BASE: Duration = Duration::from_secs(120);
 /// Longest background retry delay.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// How long a rule reload that guestd requested (`configctl ids
+/// reload|update`) may take before the Suricata log must show its outcome.
+/// Until then the last load line, which predates the request, does not
+/// count: OPNsense signals the running instance and Suricata reloads
+/// asynchronously (live 26.7: the apply's verification ran one second
+/// before Suricata logged "rule reload starting", after the first start
+/// had logged "no rules were loaded").
+pub const RELOAD_GRACE: Duration = Duration::from_secs(180);
+/// Log text that ends a rule load or reload.
+const LOAD_OUTCOMES: [&str; 4] = [
+    "rule reload complete",
+    "rules successfully loaded",
+    "no rules were loaded",
+    "rule reload failed",
+];
 /// Suricata rule actions (`suricata.yaml` action-order plus `config`).
 const RULE_ACTIONS: [&str; 8] = [
     "alert",
@@ -176,17 +194,130 @@ pub fn count_active_rules(r: impl Read) -> std::io::Result<u64> {
 /// Rules Suricata reported loaded by its last rule load in `log`
 /// (`... N rules successfully loaded, ...`, or 0 for `... but no rules
 /// were loaded`); `None` when the log has no load line.
+///
+/// OPNsense logs Suricata at notice level, where a successful load or
+/// reload reports no count (`N rules successfully loaded` is an Info
+/// line) but a load without rules still logs its Warning (`N rule files
+/// specified, but no rules were loaded!`), and `configctl ids reload`
+/// reloads the running instance (live 26.7: the first start, before the
+/// rules were installed, logged "no rules were loaded"; the reloads that
+/// installed 38 ET files logged only "rule reload starting" / "rule
+/// reload complete"). So the log is read backwards by load:
+///
+/// * a completed reload (`rule reload complete`) decides by the lines
+///   back to its `rule reload starting`: a load line in that span counts
+///   (`Some(0)` for a reload that loaded nothing), none means the count is
+///   unknown (`None`; the installed-set check still applies);
+/// * a failed reload (`rule reload failed`) keeps the previous rule set:
+///   its span is skipped and the load before it counts;
+/// * lines of an RFC 5424 syslog record whose process id differs from the
+///   newest record's are another (earlier) Suricata process and do not
+///   count, so a restart that logged no count is unknown rather than the
+///   old process's outcome.
 pub fn parse_load_log(log: &str) -> Option<u64> {
-    log.lines().rev().find_map(|l| {
-        if l.contains("no rules were loaded") {
-            return Some(0);
-        }
-        let before = l.split(" rules successfully loaded").next()?;
-        if before.len() == l.len() {
+    let current = log.lines().rev().find_map(syslog_pid);
+    let mut lines = log
+        .lines()
+        .rev()
+        .filter(|l| syslog_pid(l).is_none_or(|p| Some(p) == current));
+    while let Some(l) = lines.next() {
+        if l.contains("rule reload complete") {
+            for m in lines.by_ref() {
+                if m.contains("rule reload starting") {
+                    return None;
+                }
+                if let Some(n) = load_count(m) {
+                    return Some(n);
+                }
+            }
             return None;
         }
-        before.split_whitespace().last()?.parse().ok()
-    })
+        if l.contains("rule reload failed") {
+            if lines.by_ref().any(|m| m.contains("rule reload starting")) {
+                continue;
+            }
+            return None;
+        }
+        if let Some(n) = load_count(l) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// The rule count of a Suricata load line.
+fn load_count(l: &str) -> Option<u64> {
+    if l.contains("no rules were loaded") {
+        return Some(0);
+    }
+    l.split_once(" rules successfully loaded")
+        .and_then(|(before, _)| before.split_whitespace().last()?.parse().ok())
+}
+
+/// The PROCID of an RFC 5424 syslog line (`<PRI>1 TIMESTAMP HOST APP
+/// PROCID ...`, OPNsense's log format); `None` for other lines.
+fn syslog_pid(l: &str) -> Option<&str> {
+    let mut f = l.split_whitespace();
+    let (pri, version) = f.next()?.strip_prefix('<')?.split_once('>')?;
+    if pri.is_empty() || !pri.bytes().all(|b| b.is_ascii_digit()) || version != "1" {
+        return None;
+    }
+    let pid = f.nth(3)?;
+    (pid != "-").then_some(pid)
+}
+
+/// True when the Suricata log shows the outcome of the load or reload
+/// requested in `p`: a [`LOAD_OUTCOMES`] line written after the request (or
+/// any such line once the log was rotated to another file).
+fn reload_outcome_logged(p: &PendingReload, load_log: &Path) -> bool {
+    let Some(path) = resolve_load_log(load_log) else {
+        return false;
+    };
+    let start = match &p.log {
+        Some((before, len)) if *before == path => *len,
+        _ => 0,
+    };
+    let Ok(mut f) = std::fs::File::open(&path) else {
+        return false;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len <= start {
+        return false;
+    }
+    let start = start.max(len.saturating_sub(LOAD_LOG_TAIL));
+    let mut buf = Vec::new();
+    if f.seek(std::io::SeekFrom::Start(start)).is_err()
+        || f.take(LOAD_LOG_TAIL).read_to_end(&mut buf).is_err()
+    {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    LOAD_OUTCOMES.iter().any(|o| text.contains(o))
+}
+
+/// The Suricata log file to read for `load_log`: the path itself, or,
+/// when it does not exist and is OPNsense's `latest.log` link, the newest
+/// `<directory name>_<YYYYMMDD>.log` beside it. OPNsense creates the
+/// `latest.log` link only when it rotates the logs, so on live 26.7 it was
+/// missing for the whole first day while Suricata logged to
+/// `/var/log/suricata/suricata_<date>.log`.
+pub fn resolve_load_log(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return Some(path.to_path_buf());
+    }
+    if path.file_name()? != "latest.log" {
+        return None;
+    }
+    let dir = path.parent()?;
+    let prefix = format!("{}_", dir.file_name()?.to_str()?);
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let n = e.file_name().into_string().ok()?;
+            (n.starts_with(&prefix) && n.ends_with(".log")).then(|| e.path())
+        })
+        .max()
 }
 
 /// The network rule set as Suricata sees it.
@@ -273,7 +404,7 @@ pub fn backoff_delay(failures: u32) -> Duration {
 /// Stat identity of a file.
 type Stamp = (String, u64, Option<SystemTime>);
 /// Stat identity of the Suricata log.
-type LogStamp = (u64, Option<SystemTime>);
+type LogStamp = (PathBuf, u64, Option<SystemTime>);
 /// Installed files and their (file, active rule) counts.
 type RuleCounts = (Vec<Stamp>, u32, u64);
 
@@ -290,6 +421,16 @@ pub struct IdsRules {
     config_xml: PathBuf,
     cache: Mutex<Cache>,
     backoff: Mutex<Backoff>,
+    pending: Mutex<Option<PendingReload>>,
+    reload_grace: Duration,
+}
+
+/// A rule reload guestd requested whose outcome the log does not show yet.
+#[derive(Debug, Clone)]
+struct PendingReload {
+    at: Instant,
+    /// The Suricata log and its length when the reload was requested.
+    log: Option<(PathBuf, u64)>,
 }
 
 fn regular_rule_files(dir: &Path) -> std::io::Result<Vec<(String, PathBuf, std::fs::Metadata)>> {
@@ -412,7 +553,48 @@ impl IdsRules {
             config_xml: config_xml.to_path_buf(),
             cache: Mutex::new(Cache::default()),
             backoff: Mutex::new(Backoff::default()),
+            pending: Mutex::new(None),
+            reload_grace: RELOAD_GRACE,
         }
+    }
+
+    /// Records that guestd is about to make the running network Suricata
+    /// reload its rules ([`RELOAD_GRACE`]).
+    fn reload_requested(&self) {
+        let log = resolve_load_log(&self.cfg.load_log)
+            .and_then(|p| std::fs::metadata(&p).ok().map(|m| (p, m.len())));
+        *self.pending_state() = Some(PendingReload {
+            at: Instant::now(),
+            log,
+        });
+    }
+
+    /// Forgets the reload recorded by [`Self::reload_requested`] when its
+    /// `configctl` request failed (an error or a not-ok status): no reload
+    /// follows, so the last load line counts again. Returns `err`.
+    fn reload_not_started(&self, err: String) -> String {
+        *self.pending_state() = None;
+        err
+    }
+
+    fn pending_state(&self) -> std::sync::MutexGuard<'_, Option<PendingReload>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// True while a requested reload has no outcome in the log yet and
+    /// [`RELOAD_GRACE`] has not run out (blocking: reads the log).
+    fn reload_pending(&self) -> bool {
+        let mut pending = self.pending_state();
+        let Some(p) = pending.as_ref() else {
+            return false;
+        };
+        if p.at.elapsed() >= self.reload_grace || reload_outcome_logged(p, &self.cfg.load_log) {
+            *pending = None;
+            return false;
+        }
+        true
     }
 
     /// True for the `ids` actions after which the offline rules are
@@ -568,10 +750,10 @@ impl IdsRules {
             return Ok(());
         }
         let reload = ConfigctlAction::new("ids", "reload", &[]);
-        configctl
-            .run(&reload)
-            .await
-            .map_err(|e| format!("installing the offline IDS rules: {e}"))?;
+        self.reload_requested();
+        configctl.run(&reload).await.map_err(|e| {
+            self.reload_not_started(format!("installing the offline IDS rules: {e}"))
+        })?;
         report.reloaded = true;
         let names = report.offline.clone();
         let missing = self
@@ -599,10 +781,12 @@ impl IdsRules {
         report: &mut SeedReport,
     ) -> Result<(), String> {
         let update = ConfigctlAction::new("ids", "update", &[]);
-        configctl
-            .run(&update)
-            .await
-            .map_err(|e| format!("downloading the IDS rules (configctl ids update): {e}"))?;
+        self.reload_requested();
+        configctl.run(&update).await.map_err(|e| {
+            self.reload_not_started(format!(
+                "downloading the IDS rules (configctl ids update): {e}"
+            ))
+        })?;
         report.updated = true;
         let active = self.installed_rules().await?;
         if active == 0 {
@@ -739,7 +923,11 @@ impl IdsRules {
                 (count, active)
             }
         };
-        let loaded = self.load_log(&mut cache);
+        let loaded = if self.reload_pending() {
+            None
+        } else {
+            self.load_log(&mut cache)
+        };
         Ok(RuleSetState {
             files: count,
             active_rules: active,
@@ -748,16 +936,16 @@ impl IdsRules {
     }
 
     fn load_log(&self, cache: &mut Cache) -> Option<u64> {
-        let path = &self.cfg.load_log;
-        let meta = std::fs::metadata(path).ok()?;
-        let stamp = (meta.len(), meta.modified().ok());
+        let path = resolve_load_log(&self.cfg.load_log)?;
+        let meta = std::fs::metadata(&path).ok()?;
+        let stamp = (path.clone(), meta.len(), meta.modified().ok());
         if let Some((s, v)) = &cache.log
             && *s == stamp
         {
             return *v;
         }
         let v = (|| {
-            let mut f = std::fs::File::open(path).ok()?;
+            let mut f = std::fs::File::open(&path).ok()?;
             let start = meta.len().saturating_sub(LOAD_LOG_TAIL);
             f.seek(std::io::SeekFrom::Start(start)).ok()?;
             let mut buf = Vec::new();
@@ -871,6 +1059,64 @@ mod tests {
         assert_eq!(parse_load_log(&log2), Some(45123));
         assert_eq!(parse_load_log("nothing\n"), None);
         assert_eq!(parse_load_log("bad rules successfully loaded\n"), None);
+        // Live 26.7: the first start loaded nothing, the reloads that
+        // installed the rules log no count.
+        let live = "<172>1 2026-12-15T19:02:46+00:00 vopnsense.home.arpa suricata 62459 - [meta sequenceId=\"3\"] [100403] <Warning> -- 1 rule files specified, but no rules were loaded!\n\
+                    <173>1 2026-12-15T19:02:52+00:00 vopnsense.home.arpa suricata 62459 - [meta sequenceId=\"5\"] [100403] <Notice> -- rule reload starting\n\
+                    <173>1 2026-12-15T19:03:03+00:00 vopnsense.home.arpa suricata 62459 - [meta sequenceId=\"6\"] [100403] <Notice> -- rule reload complete\n";
+        assert_eq!(parse_load_log(live), None);
+        // A reload still in progress: the last completed load counts.
+        let starting = "x [1] <Warning> -- 1 rule files specified, but no rules were loaded!\ny [1] <Notice> -- rule reload starting\n";
+        assert_eq!(parse_load_log(starting), Some(0));
+        // A restart after the reload logs a count again.
+        assert_eq!(
+            parse_load_log(&format!(
+                "{live}z [2] <Info> -- 38 rule files processed. 44276 rules successfully loaded, 0 rules failed\n"
+            )),
+            Some(44276)
+        );
+        // Live 26.7 syslog lines of a reload that loaded no rule (every
+        // installed file failed to parse): the Warning inside the reload's
+        // span is its outcome, a fault.
+        let zero = format!(
+            "{live}<173>1 2026-12-15T19:10:01+00:00 vopnsense.home.arpa suricata 62459 - [meta sequenceId=\"7\"] [100403] <Notice> -- rule reload starting\n\
+             <172>1 2026-12-15T19:10:09+00:00 vopnsense.home.arpa suricata 62459 - [meta sequenceId=\"8\"] [100403] <Warning> -- 38 rule files specified, but no rules were loaded!\n\
+             <173>1 2026-12-15T19:10:09+00:00 vopnsense.home.arpa suricata 62459 - [meta sequenceId=\"9\"] [100403] <Notice> -- rule reload complete\n"
+        );
+        assert_eq!(parse_load_log(&zero), Some(0));
+        let zero_state = RuleSetState {
+            files: 38,
+            active_rules: 44276,
+            loaded: parse_load_log(&zero),
+        };
+        assert!(
+            zero_state
+                .fault()
+                .is_some_and(|f| f.contains("loaded no rules")),
+            "{zero_state:?}"
+        );
+        // An Info-level count inside the reload's span counts too.
+        let counted = "a rule reload starting\nb 38 rule files processed. 44276 rules successfully loaded, 0 rules failed\nc rule reload complete\n";
+        assert_eq!(parse_load_log(counted), Some(44276));
+        // A reload whose start fell out of the read tail: unknown.
+        assert_eq!(parse_load_log("x rule reload complete\n"), None);
+        // A failed reload keeps the previous rule set and its outcome.
+        let failed = "a 5 rules successfully loaded\nb rule reload starting\nc but no rules were loaded!\nd rule reload failed\n";
+        assert_eq!(parse_load_log(failed), Some(5));
+        assert_eq!(parse_load_log("d rule reload failed\n"), None);
+        // A restart (another process id) that logged no count at notice
+        // level: the earlier process's outcome does not count.
+        let restarted = format!(
+            "{}<173>1 2026-12-15T19:20:00+00:00 vopnsense.home.arpa suricata 70001 - [meta sequenceId=\"1\"] [100500] <Notice> -- This is Suricata version 8.0.2 RELEASE running in SYSTEM mode\n",
+            live.lines().next().unwrap_or_default().to_owned() + "\n"
+        );
+        assert_eq!(parse_load_log(&restarted), None);
+        assert_eq!(syslog_pid("<1>1 t h suricata - -"), None);
+        assert_eq!(syslog_pid("<x>1 t h suricata 5 -"), None);
+        assert_eq!(syslog_pid("<1>2 t h suricata 5 -"), None);
+        assert_eq!(syslog_pid("<>1 t h suricata 5 -"), None);
+        assert_eq!(syslog_pid("<1>1 t h"), None);
+        assert_eq!(syslog_pid("<14>1 t h suricata 5 -"), Some("5"));
         let s = RuleSetState {
             files: 2,
             active_rules: 5,
@@ -1287,6 +1533,152 @@ mod tests {
         std::fs::remove_file(e.cfg.rules_dir.join("emerging-dns.rules")).expect("rm");
         std::fs::remove_file(&src).expect("rm");
         assert!(!offline_version_applies(&e.cfg));
+    }
+
+    #[tokio::test]
+    async fn a_requested_reload_hides_the_stale_load_line_until_its_outcome_is_logged() {
+        let e = env();
+        std::fs::create_dir_all(&e.cfg.rules_dir).expect("mk");
+        std::fs::write(e.cfg.rules_dir.join("emerging-scan.rules"), SCAN).expect("w");
+        let append = |t: &str| {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&e.cfg.load_log)
+                .expect("open");
+            f.write_all(t.as_bytes()).expect("append");
+        };
+        // The first start ran before the rules were installed.
+        append("a [1] <Warning> -- 1 rule files specified, but no rules were loaded!\n");
+        let ids = IdsRules::new(&e.cfg, &e.xml);
+        assert_eq!(ids.state().expect("state").loaded, Some(0));
+        ids.reload_requested();
+        let s = ids.state().expect("state");
+        assert_eq!(
+            s.loaded, None,
+            "pending reload: the old line does not count"
+        );
+        assert_eq!(s.fault(), None);
+        append("b [1] <Notice> -- rule reload starting\n");
+        assert_eq!(ids.state().expect("state").loaded, None);
+        assert!(ids.pending_state().is_some());
+        append("c [1] <Notice> -- rule reload complete\n");
+        assert_eq!(ids.state().expect("state").loaded, None);
+        assert!(ids.pending_state().is_none(), "outcome logged");
+        // A failed reload keeps the old rule set: the earlier count is back.
+        ids.reload_requested();
+        append("d [1] <Error> -- rule reload failed\n");
+        assert!(!ids.reload_pending());
+        // A reload request that configctl refused (or that failed) starts
+        // no reload: the last load line counts again at once.
+        std::fs::write(
+            &e.cfg.load_log,
+            "e [1] <Warning> -- 1 rule files specified, but no rules were loaded!\n",
+        )
+        .expect("w");
+        std::fs::create_dir_all(&e.cfg.offline_dir).expect("mk");
+        std::fs::write(e.cfg.offline_dir.join("emerging-scan.rules"), SCAN).expect("w");
+        let ids = Arc::new(IdsRules::new(&e.cfg, &e.xml));
+        let opn = FakeOpnsense::new(&e.cfg);
+        opn.fail.store(true, Ordering::SeqCst);
+        let cc = configctl(opn.clone(), &e.cfg);
+        let err = ids.ensure(&cc).await.expect_err("reload fails");
+        assert!(err.contains("installing the offline IDS rules"), "{err}");
+        assert_eq!(opn.calls(), ["ids reload"]);
+        assert!(ids.pending_state().is_none(), "failed request forgotten");
+        assert_eq!(ids.state().expect("state").loaded, Some(0));
+        assert!(ids.fault().expect("fault").contains("loaded no rules"));
+        // The same for a failed `ids update`.
+        ids.reload_requested();
+        let mut report = SeedReport::default();
+        let err = ids
+            .download(&cc, &mut report)
+            .await
+            .expect_err("update fails");
+        assert!(err.contains("configctl ids update"), "{err}");
+        assert!(ids.pending_state().is_none());
+        // A reload without an outcome within the grace counts as not loaded.
+        let mut late = IdsRules::new(&e.cfg, &e.xml);
+        late.reload_grace = Duration::ZERO;
+        std::fs::write(
+            &e.cfg.load_log,
+            "x [1] <Warning> -- but no rules were loaded!\n",
+        )
+        .expect("w");
+        late.reload_requested();
+        assert_eq!(late.state().expect("state").loaded, Some(0));
+        assert!(late.fault().expect("fault").contains("loaded no rules"));
+    }
+
+    #[test]
+    fn a_reload_outcome_in_a_rotated_log_ends_the_wait() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let logs = dir.path().join("suricata");
+        std::fs::create_dir_all(&logs).expect("mk");
+        let latest = logs.join("latest.log");
+        let day1 = logs.join("suricata_20261215.log");
+        std::fs::write(&day1, "a no rules were loaded\n").expect("w");
+        let p = PendingReload {
+            at: Instant::now(),
+            log: Some((day1.clone(), 23)),
+        };
+        assert!(!reload_outcome_logged(&p, &latest), "nothing new");
+        std::fs::write(
+            logs.join("suricata_20261216.log"),
+            "b rule reload complete\n",
+        )
+        .expect("w");
+        assert!(
+            reload_outcome_logged(&p, &latest),
+            "new file read from its start"
+        );
+        let none = PendingReload {
+            at: Instant::now(),
+            log: None,
+        };
+        assert!(reload_outcome_logged(&none, &latest));
+        assert!(!reload_outcome_logged(
+            &none,
+            &dir.path().join("missing/latest.log")
+        ));
+    }
+
+    #[test]
+    fn the_load_log_falls_back_to_the_dated_file_while_latest_log_is_missing() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let logs = dir.path().join("suricata");
+        std::fs::create_dir_all(&logs).expect("mk");
+        let latest = logs.join("latest.log");
+        assert_eq!(resolve_load_log(&latest), None);
+        std::fs::write(logs.join("eve.json"), "{}\n").expect("w");
+        std::fs::write(logs.join("suricata_20261214.log"), "old\n").expect("w");
+        std::fs::write(logs.join("suricata_20261215.log"), "new\n").expect("w");
+        assert_eq!(
+            resolve_load_log(&latest),
+            Some(logs.join("suricata_20261215.log"))
+        );
+        std::fs::write(&latest, "link\n").expect("w");
+        assert_eq!(resolve_load_log(&latest), Some(latest.clone()));
+        // Only OPNsense's latest.log name falls back.
+        assert_eq!(resolve_load_log(&logs.join("other.log")), None);
+        assert_eq!(
+            resolve_load_log(Path::new("/nonexistent-vop/latest.log")),
+            None
+        );
+
+        let e = env();
+        let mut cfg = e.cfg.clone();
+        let dir2 = tempfile::tempdir().expect("tmp");
+        cfg.load_log = dir2.path().join("suricata/latest.log");
+        std::fs::create_dir_all(dir2.path().join("suricata")).expect("mk");
+        std::fs::write(
+            dir2.path().join("suricata/suricata_20261215.log"),
+            "a 1 rule files specified, but no rules were loaded!\n",
+        )
+        .expect("w");
+        let ids = IdsRules::new(&cfg, &e.xml);
+        assert_eq!(ids.state().expect("state").loaded, Some(0));
     }
 
     #[test]

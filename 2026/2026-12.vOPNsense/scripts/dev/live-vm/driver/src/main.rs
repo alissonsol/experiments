@@ -109,12 +109,27 @@ impl Args {
 
 /// The configuration the QA guest is provisioned with: the controller's
 /// defaults (management 10.255.253.0/30, guestd on 8443) with small resources.
+/// Memory stays at the product minimum (`VM_MIN_MEMORY`, 8 GiB): with 4 GiB
+/// the network Suricata was killed ("failed to reclaim memory") during its
+/// first rule reload with the full ET set, next to clamd with the full CVDs
+/// and the payload Suricata (live 26.7, stage 6).
 pub(crate) fn qa_config() -> DesiredConfig {
     let mut cfg = DesiredConfig::default();
-    cfg.resources.vcpus = 2;
-    cfg.resources.memory = Bytes::from_gib(4);
+    cfg.resources.vcpus = qa_vcpus(std::env::var("VOP_QA_VCPUS").ok().as_deref());
+    cfg.resources.memory = vop_domain::config::VM_MIN_MEMORY;
     cfg.resources.cache_disk = Bytes(0);
     cfg
+}
+
+/// Default vCPUs of the QA guest: boot, activation and the Suricata/ClamAV
+/// signature loads are CPU-bound in the guest.
+const QA_DEFAULT_VCPUS: u32 = 4;
+
+/// vCPUs of the QA guest: `VOP_QA_VCPUS` (1-16), otherwise the default.
+fn qa_vcpus(env: Option<&str>) -> u32 {
+    env.and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| (1..=16).contains(n))
+        .unwrap_or(QA_DEFAULT_VCPUS)
 }
 
 pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
@@ -714,5 +729,20 @@ async fn main() -> Result<()> {
         "export-secrets" => activate::export_secrets(&args).await,
         "verify" => verify::verify(&args).await,
         other => bail!("unknown subcommand {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qa_vcpus_default_override_and_bounds() {
+        assert_eq!(qa_vcpus(None), QA_DEFAULT_VCPUS);
+        assert_eq!(qa_vcpus(Some("8")), 8);
+        assert_eq!(qa_vcpus(Some(" 2 ")), 2);
+        assert_eq!(qa_vcpus(Some("0")), QA_DEFAULT_VCPUS);
+        assert_eq!(qa_vcpus(Some("17")), QA_DEFAULT_VCPUS);
+        assert_eq!(qa_vcpus(Some("many")), QA_DEFAULT_VCPUS);
     }
 }

@@ -147,6 +147,104 @@ async fn squid_parse_error_restores_previous_files() {
     );
 }
 
+fn parse_says(e: &TestEnv, stderr: &str) {
+    e.runner.on(
+        &[SQUID, "-k", "parse"],
+        CmdOutput {
+            status: Some(1),
+            stdout: String::new(),
+            stderr: stderr.into(),
+        },
+    );
+}
+
+fn missing_ca_lines(ca: &Path) -> String {
+    format!(
+        "2026/12/15| ERROR: unable to load certificate file '{}': error:80000002:system library::No such file or directory\n\
+         2026/12/15| WARNING: 'HTTPS_port [fd00:20::1]:3130' missing certificate in '{}'\n\
+         2026/12/15| FATAL: No valid signing certificate configured for HTTPS_port [fd00:20::1]:3130\n",
+        ca.display(),
+        ca.display()
+    )
+}
+
+#[tokio::test]
+async fn a_missing_os_squid_bump_ca_defers_the_squid_reload_to_the_proxy_start() {
+    let e = env();
+    squid_ok(&e);
+    let ca = e.g.cfg.trust.squid_ca_files[0].clone();
+    assert!(!ca.exists());
+    parse_says(&e, &missing_ca_lines(&ca));
+    e.runner.clear_calls();
+    let inc = GuestFileWrite::new(GuestFileTarget::SquidVopInclude, "# with gw6 https_port\n");
+    let r = e.g.files.write(&req(vec![inc])).await.expect("write");
+    assert!(r.applied && !r.rolled_back, "{r:?}");
+    assert!(
+        r.reloads[0].ok && r.reloads[0].detail.contains("bump CA is not generated yet"),
+        "{:?}",
+        r.reloads
+    );
+    assert_eq!(
+        read(&e, GuestFileTarget::SquidVopInclude).as_deref(),
+        Some("# with gw6 https_port\n")
+    );
+    // No reconfigure: Squid cannot load the listeners before the CA exists.
+    assert_eq!(e.runner.call_lines(), vec![format!("{SQUID} -k parse")]);
+}
+
+#[tokio::test]
+async fn bump_ca_errors_still_fail_when_the_ca_exists_or_with_other_errors() {
+    let e = env();
+    squid_ok(&e);
+    let ca = e.g.cfg.trust.squid_ca_files[0].clone();
+    // Another parse error next to the missing CA: rolled back.
+    parse_says(
+        &e,
+        &format!(
+            "2026/12/15| ERROR: unknown directive\n{}",
+            missing_ca_lines(&ca)
+        ),
+    );
+    let inc = GuestFileWrite::new(GuestFileTarget::SquidVopInclude, "bogus\n");
+    let r = e.g.files.write(&req(vec![inc])).await.expect("write");
+    assert!(!r.applied && r.rolled_back, "{r:?}");
+    // The CA exists but cannot be loaded: a real fault.
+    std::fs::create_dir_all(ca.parent().expect("dir")).expect("mk");
+    std::fs::write(&ca, "not a pem\n").expect("ca");
+    parse_says(&e, &missing_ca_lines(&ca));
+    let inc = GuestFileWrite::new(GuestFileTarget::SquidVopInclude, "# again\n");
+    let r = e.g.files.write(&req(vec![inc])).await.expect("write");
+    assert!(!r.applied && r.rolled_back, "{r:?}");
+}
+
+#[test]
+fn only_bump_ca_missing_cases() {
+    let cas = vec![PathBuf::from("/nonexistent/vop/ca.pem")];
+    let missing = "ERROR: unable to load certificate file '/nonexistent/vop/ca.pem': x".to_owned();
+    let fatal =
+        "FATAL: No valid signing certificate configured for HTTPS_port [::1]:3130".to_owned();
+    assert!(only_bump_ca_missing(
+        &[missing.clone(), fatal.clone()],
+        &cas
+    ));
+    assert!(
+        !only_bump_ca_missing(std::slice::from_ref(&fatal), &cas),
+        "no missing file named"
+    );
+    assert!(!only_bump_ca_missing(&[], &cas));
+    let other = "ERROR: unable to load certificate file '/nonexistent/other.pem': x".to_owned();
+    assert!(
+        !only_bump_ca_missing(&[other, fatal.clone()], &cas),
+        "not a bump CA"
+    );
+    let unquoted = "ERROR: unable to load certificate file '/nonexistent/vop/ca.pem".to_owned();
+    assert!(!only_bump_ca_missing(&[unquoted], &cas));
+    assert!(!only_bump_ca_missing(
+        &[missing, "FATAL: bungled".into()],
+        &cas
+    ));
+}
+
 #[tokio::test]
 async fn squid_states() {
     let e = env();

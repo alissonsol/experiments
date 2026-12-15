@@ -34,6 +34,7 @@
     <primaryconsole>serial</primaryconsole>
     <serialspeed>115200</serialspeed>
     <disableconsolemenu>1</disableconsolemenu>
+    <ipv6allow>1</ipv6allow>
     <group>
       <name>admins</name>
       <description>System Administrators</description>

@@ -200,6 +200,13 @@ pub fn render_document(
         // always starts at `login:` (root + the stored password), never at
         // an unauthenticated root menu (live 26.7 VM finding).
         .text("disableconsolemenu", "1")
+        // "Allow IPv6". OPNsense 26.7 migrates it into
+        // `OPNsense/Interfaces/settings/disableipv6` (model migration
+        // SET1_0_0), which sets `disableipv6` = 1 when `system/ipv6allow` is
+        // absent. Without it the migration that runs after first boot
+        // disabled IPv6, so no static IPv6 address reached WAN or LAN (live
+        // 26.7, stage 6). Older releases read `ipv6allow` directly.
+        .text("ipv6allow", "1")
         .child(
             El::new("group")
                 .text("name", "admins")
@@ -333,6 +340,11 @@ pub(crate) mod tests {
             d.text_at("system/disableconsolemenu"),
             Some("1"),
             "console menu is password-protected"
+        );
+        assert_eq!(
+            d.text_at("system/ipv6allow"),
+            Some("1"),
+            "IPv6 stays enabled through 26.7's Interfaces settings migration"
         );
         let root = d
             .path("system")

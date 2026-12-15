@@ -157,7 +157,8 @@ changes. Then:
    `vop_cache::squid_cache_conf::check_effective_include`): any issue
    (e.g. the manager listener colliding with os-squid's intercept
    listener, a foreign ICAP service, a later `icap_enable off`, a foreign
-   `cache_dir`) fails the action and is kept as a Squid configuration
+   `cache_dir`, an IPv6 gateway HTTPS listener whose options differ from
+   os-squid's sslbump listener) fails the action and is kept as a Squid configuration
    fault, which `/v1/health` reports as Squid not running. The check is
    skipped while the proxy include does not exist yet.
 7. A `clamav start|restart` that fails only because no signature database
@@ -364,7 +365,7 @@ replaced.
 
 | Target | Group | Reload after a change |
 |---|---|---|
-| `squid_*` | – | `squid -k parse` (any `FATAL`/`ERROR:` line fails), then `squid -k reconfigure` (once per request; "No running copy" is fine) |
+| `squid_*` | – | `squid -k parse` (any `FATAL`/`ERROR:` line fails), then `squid -k reconfigure` (once per request; "No running copy" is fine). One exception: when the only errors say that os-squid's SSL-bump CA (a `[trust] squid_ca_files` path, `/var/squid/ssl/ca.pem`) does not exist yet, the files are kept and the reconfigure is skipped. os-squid generates that CA only at the proxy start, and the include's IPv6 gateway `https_port` listeners name it, so the first delivery precedes it (live 26.7, stage 6); the following `proxy start|restart` loads the files and runs the effective-configuration check |
 | `suricata_threshold` | – | `configctl ids reload` if allowlisted, else `configctl ids restart` |
 | `payload_suricata_*` | – | `service vop_payload_suricata restart` (configtest, restart, status). The YAML is validated first (422 if invalid). |
 | `icapd_config` | – | `service vop_icapd restart` (same sequence) |
@@ -629,7 +630,21 @@ Tables: `[server]`, `[paths]`, `[logs]`, `[squid]`, `[dhcp]`, `[health]`,
 (`rules_dir` = installed set `/usr/local/etc/suricata/opnsense.rules`,
 `source_dir` = OPNsense rule source `/usr/local/etc/suricata/rules`,
 `offline_dir` = `/var/db/vopnsense/ids-rules`, `version_file` =
-`<offline_dir>/version.txt`, `load_log` = `/var/log/suricata/latest.log`),
+`<offline_dir>/version.txt`, `load_log` = `/var/log/suricata/latest.log`;
+OPNsense creates that link only at its first log rotation, so until then
+guestd reads the newest `suricata_<YYYYMMDD>.log` beside it. The log is
+read backwards by load: a completed live reload (`rule reload complete`)
+is decided by its lines back to `rule reload starting` (the Warning
+"N rule files specified, but no rules were loaded!" makes it 0, a fault;
+an Info count line counts; otherwise the count is unknown, because
+OPNsense's notice level logs no count for a successful reload), a
+`rule reload failed` span keeps the previous outcome, and lines of
+another Suricata process id than the newest syslog record's do not count.
+After guestd itself runs `configctl ids reload|update`, a load line
+written before that request does not count until the log shows the
+reload's outcome or 180 s passed, because Suricata reloads
+asynchronously; a request that `configctl` refuses or fails is forgotten
+at once),
 `[clamav]`, `[trust]` and
 `[[network]]` (`name`, `interface`, `subnets`). `[paths] files_root`
 (default `/`) prefixes every `POST /v1/files` target; tests point it at a

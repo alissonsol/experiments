@@ -24,8 +24,11 @@ The vOPNsense c-icap configuration is delivered the same way (design 0.3
 `templates/c-icap/virus_scan.conf.tera` and `clamd_mod.conf.tera` into
 `/usr/local/vopnsense/etc/c-icap/`, composes os-c-icap's `c-icap.conf`
 with them and points `/usr/local/etc/rc.conf.d/c_icap` at the result.
-`templates/clamav/clamav.xml.tera` sets `enabletcp` 0 (clamd on its Unix
-socket only).
+`templates/clamav/clamav.xml.tera` sets `enabletcp` 1 and
+`templates/clamav/clamd.conf.tera` binds clamd's TCP listener to
+`127.0.0.1:3310` (loopback only): c-icap's `clamd_mod` uses it, because
+over the Unix socket it passes file descriptors, which clamd on FreeBSD 15
+rejects (live stage 6).
 
 `templates/block-page/block-page.html` is the one vOPNsense block page
 (marker `vop-block-page`; placeholders `{{ reason }}`, `{{ signature }}`,

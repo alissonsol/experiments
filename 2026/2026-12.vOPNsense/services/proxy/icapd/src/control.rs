@@ -56,7 +56,8 @@ pub enum Fixture {
     },
     /// A small payload wrapped in `depth` gzip layers (0 = the bare
     /// payload). Its innermost member sits at clamd recursion level
-    /// `depth + 1` (see [`probe_limits`]).
+    /// `depth + 1` (see [`probe_limits`]). The payload is unique per scan,
+    /// so clamd's scan cache never answers for an inner layer.
     NestedGzip {
         /// Number of gzip layers.
         depth: u32,
@@ -293,7 +294,7 @@ pub async fn scan_fixture(
             Ok(ScanResult::from_verdict(&v, *size))
         }
         Fixture::NestedGzip { depth } => {
-            let data = nested_gzip(*depth).map_err(|e| unavailable(&e))?;
+            let data = nested_gzip(*depth, &probe_nonce()).map_err(|e| unavailable(&e))?;
             let len = data.len() as u64;
             let mut r = data.as_slice();
             let v = scanner.scan(&mut r).await.map_err(|e| unavailable(&e))?;
@@ -327,13 +328,16 @@ async fn probe_one(scanner: &dyn AvScanner, f: Fixture) -> Result<Probe, Control
 /// Size limits: `effective-1` and `effective` must scan clean and
 /// `effective+1` must exceed a limit.
 ///
-/// Recursion (`vop_malware::limits::recursion_allows`): clamd's
-/// `MaxRecursion` is the number of levels of its scan stack, the scanned
-/// object itself being level 1, so a payload inside `n` gzip layers sits at
-/// level `n + 1`. `MaxRecursion` levels (`MaxRecursion − 1` gzip layers)
-/// must scan clean and `MaxRecursion + 1` levels (`MaxRecursion` layers)
-/// must exceed (live OPNsense 26.7, ClamAV 1.5.5: `MaxRecursion 16`
-/// refused 16 gzip layers).
+/// Recursion (`vop_malware::limits::recursion_allows`): the scanned object
+/// is level 1, so a payload inside `n` gzip layers sits at level `n + 1`.
+/// A member at level `MaxRecursion` already exceeds the limit:
+/// `MaxRecursion − 1` levels (`MaxRecursion − 2` gzip layers) must scan
+/// clean and `MaxRecursion` levels (`MaxRecursion − 1` layers) must exceed
+/// (live OPNsense 26.7, ClamAV 1.5.5: `MaxRecursion 16` scanned 14 gzip
+/// layers and refused 15). Each fixture carries a unique payload: clamd
+/// caches clean results by content, and a cached inner layer would end
+/// the descent early (the deeper fixture wraps the shallower one's bytes
+/// otherwise). `MaxRecursion` must be at least 2.
 ///
 /// A deviation is reported in `mismatches`, and `observed` holds the bound
 /// learned (the largest clean size, or `effective+1` when no limit was
@@ -346,7 +350,7 @@ pub async fn probe_limits(
 ) -> Result<EffectiveLimits, ControlError> {
     let limit = configured.effective().0;
     let depth = configured.max_recursion;
-    if limit < 2 || limit + 1 > MAX_FIXTURE || depth == 0 || depth > MAX_DEPTH {
+    if limit < 2 || limit + 1 > MAX_FIXTURE || !(2..=MAX_DEPTH).contains(&depth) {
         return Err(ControlError::BadRequest(
             "configured limits outside the probe range".into(),
         ));
@@ -359,9 +363,9 @@ pub async fn probe_limits(
     let below = probe_one(scanner, Fixture::Random { size: limit - 1 }).await?;
     let at = probe_one(scanner, Fixture::Random { size: limit }).await?;
     let above = probe_one(scanner, Fixture::Random { size: limit + 1 }).await?;
-    // `depth` levels = `depth - 1` layers (allowed); one more level exceeds.
-    let rec_at = probe_one(scanner, Fixture::NestedGzip { depth: depth - 1 }).await?;
-    let rec_above = probe_one(scanner, Fixture::NestedGzip { depth }).await?;
+    // `depth - 1` levels = `depth - 2` layers (allowed); `depth` levels exceed.
+    let rec_at = probe_one(scanner, Fixture::NestedGzip { depth: depth - 2 }).await?;
+    let rec_above = probe_one(scanner, Fixture::NestedGzip { depth: depth - 1 }).await?;
 
     let mut observed = configured.clone();
     let mut mismatches = Vec::new();
@@ -397,15 +401,16 @@ pub async fn probe_limits(
         (Probe::Clean, Probe::Clean) => Some((
             depth + 1,
             format!(
-                "{} recursion levels ({depth} gzip layers) scanned without a limit",
-                depth + 1
+                "{depth} recursion levels ({} gzip layers) scanned without a limit",
+                depth - 1
             ),
         )),
         (Probe::Exceeded, _) => Some((
             depth - 1,
             format!(
-                "limit exceeded at {depth} recursion levels ({} gzip layers)",
-                depth - 1
+                "limit exceeded at {} recursion levels ({} gzip layers)",
+                depth - 1,
+                depth - 2
             ),
         )),
     };
@@ -490,14 +495,26 @@ impl AsyncRead for RandomFixture {
 }
 
 /// A payload wrapped in `depth` gzip layers.
-pub fn nested_gzip(depth: u32) -> std::io::Result<Vec<u8>> {
-    let mut data = b"vOPNsense limits probe payload\n".to_vec();
+pub fn nested_gzip(depth: u32, nonce: &str) -> std::io::Result<Vec<u8>> {
+    let mut data = format!("vOPNsense limits probe payload {nonce}\n").into_bytes();
     for _ in 0..depth {
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         enc.write_all(&data)?;
         data = enc.finish()?;
     }
     Ok(data)
+}
+
+/// A payload nonce unique within this process and across restarts (wall
+/// clock plus a counter), so clamd's scan cache never knows a fixture.
+pub fn probe_nonce() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("{nanos}-{seq}")
 }
 
 /// Binds the control socket (replacing a stale file) with mode 0660.
@@ -658,7 +675,8 @@ mod tests {
                     "INSTREAM size limit exceeded".into(),
                 ));
             }
-            if gzip_layers(v) + 1 > self.depth {
+            // Live ClamAV 1.5.5: a member at level `MaxRecursion` exceeds.
+            if gzip_layers(v) + 1 >= self.depth {
                 return Ok(ClamdVerdict::LimitExceeded(
                     "Heuristics.Limits.Exceeded.MaxRecursion".into(),
                 ));
@@ -749,25 +767,25 @@ mod tests {
         ));
     }
 
-    /// The recursion boundary (clamd `MaxRecursion` = scan-stack levels):
-    /// `N` levels (`N - 1` gzip layers) scan clean, `N + 1` levels exceed.
+    /// The recursion boundary (measured on live ClamAV 1.5.5):
+    /// `N - 1` levels (`N - 2` gzip layers) scan clean, `N` levels exceed.
     #[tokio::test]
-    async fn recursion_boundary_is_n_levels_allowed_n_plus_one_exceeded() {
+    async fn recursion_boundary_is_n_minus_one_levels_allowed_n_exceeded() {
         let now = UtcTimestamp(1);
-        for n in [1u32, 2, 16, 17] {
+        for n in [2u32, 3, 16, 17] {
             let s = scanner(5000, n);
-            let at = scan_fixture(&s, &Fixture::NestedGzip { depth: n - 1 })
+            let at = scan_fixture(&s, &Fixture::NestedGzip { depth: n - 2 })
                 .await
                 .unwrap();
-            assert_eq!(at.verdict, "clean", "{n} levels");
-            let above = scan_fixture(&s, &Fixture::NestedGzip { depth: n })
+            assert_eq!(at.verdict, "clean", "{} levels", n - 1);
+            let above = scan_fixture(&s, &Fixture::NestedGzip { depth: n - 1 })
                 .await
                 .unwrap();
-            assert_eq!(above.verdict, "limit_exceeded", "{} levels", n + 1);
+            assert_eq!(above.verdict, "limit_exceeded", "{n} levels");
             let r = probe_limits(&s, &limits(5000, n), now).await.unwrap();
             assert!(r.verified(), "{n}: {:?}", r.mismatches);
         }
-        // The live 26.7 case: configured 16, clamd honours 16 levels.
+        // The live 26.7 case: configured 16, clamd scans 15 levels.
         let live = probe_limits(&scanner(5000, 16), &limits(5000, 16), now)
             .await
             .unwrap();
@@ -784,7 +802,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             m.observed,
-            "limit exceeded at 16 recursion levels (15 gzip layers)"
+            "limit exceeded at 15 recursion levels (14 gzip layers)"
         );
         let more = probe_limits(&scanner(5000, 17), &limits(5000, 16), now)
             .await
@@ -794,10 +812,15 @@ mod tests {
             more.mismatches
                 .iter()
                 .any(|m| m.observed
-                    == "17 recursion levels (16 gzip layers) scanned without a limit")
+                    == "16 recursion levels (15 gzip layers) scanned without a limit")
         );
         assert!(matches!(
             probe_limits(&scanner(5000, 16), &limits(5000, MAX_DEPTH + 1), now).await,
+            Err(ControlError::BadRequest(_))
+        ));
+        // MaxRecursion 1 has no completely scanned level to probe.
+        assert!(matches!(
+            probe_limits(&scanner(5000, 16), &limits(5000, 1), now).await,
             Err(ControlError::BadRequest(_))
         ));
     }
@@ -933,8 +956,12 @@ mod tests {
         );
         assert!(validate_fixture(&Fixture::NestedGzip { depth: 2 }).is_ok());
         assert!(validate_fixture(&Fixture::NestedGzip { depth: 0 }).is_ok());
-        assert_eq!(gzip_layers(nested_gzip(0).unwrap()), 0);
-        assert_eq!(gzip_layers(nested_gzip(3).unwrap()), 3);
+        assert_eq!(gzip_layers(nested_gzip(0, "n").unwrap()), 0);
+        assert_eq!(gzip_layers(nested_gzip(3, "n").unwrap()), 3);
+        // Unique payloads: clamd's scan cache must never answer a fixture.
+        let (a, b) = (probe_nonce(), probe_nonce());
+        assert_ne!(a, b);
+        assert_ne!(nested_gzip(0, &a).unwrap(), nested_gzip(0, &b).unwrap());
         for v in [
             ClamdVerdict::Found("x".into()),
             ClamdVerdict::LimitExceeded("y".into()),

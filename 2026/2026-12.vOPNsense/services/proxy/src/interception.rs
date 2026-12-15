@@ -6,15 +6,22 @@
 //! ```text
 //! rdr on N inet  proto tcp from <vop_enrolled4> to !<vop_noinspect_dst4> port 80  -> 127.0.0.1 port 3129
 //! rdr on N inet  proto tcp from <vop_enrolled4> to !<vop_noinspect_dst4> port 443 -> 127.0.0.1 port 3130
-//! rdr on N inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 80  -> ::1 port 3129
-//! rdr on N inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 443 -> ::1 port 3130
-//! rdr on N inet/inet6 proto tcp from <vop_probe_clients> to (N) port 443 -> loopback port 3130
+//! rdr on N inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 80  -> <gw6 of N> port 3129
+//! rdr on N inet6 proto tcp from <vop_enrolled6> to !<vop_noinspect_dst6> port 443 -> <gw6 of N> port 3130
+//! rdr on N inet/inet6 proto tcp from <vop_probe_clients> to (N) port 443 -> 127.0.0.1 / <gw6 of N> port 3130
 //! block quick on N proto udp from <vop_enrolled4|6> to !<vop_quic_except> port {443, 80}
 //! block quick on N from <vop_inspect_down4|6>
 //! pass in quick on N inet  proto tcp from <vop_enrolled4> to 127.0.0.1 port {3129, 3130}
-//! pass in quick on N inet6 proto tcp from <vop_enrolled6> to ::1 port {3129, 3130}
-//! pass in quick on N inet/inet6 proto tcp from <vop_probe_clients> to loopback port 3130
+//! pass in quick on N inet6 proto tcp from <vop_enrolled6> to <gw6 of N> port {3129, 3130}
+//! pass in quick on N inet/inet6 proto tcp from <vop_probe_clients> to the rdr target port 3130
 //! ```
+//!
+//! IPv6 targets the network's own gateway address, not `::1`: FreeBSD
+//! drops a packet that arrives on a non-loopback interface with a loopback
+//! destination after pf translated it (`in6_setscope`, "packets that
+//! violated scope rules"), so `rdr ... -> ::1` never reached Squid (live
+//! OPNsense 26.7, stage 6). The Squid include listens on each IPv6 gateway
+//! address on the same ports (`vop_proxy::squid_conf`).
 //!
 //! The rdr rules carry no associated pass (`rdr pass` would skip the
 //! fail-closed blocks); the explicit pass rules for the translated
@@ -63,8 +70,15 @@ pub const INTERCEPT_SOURCE_TABLES: [&str; 3] = [ENROLLED4, ENROLLED6, PROBE_CLIE
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ipv6InterceptForm {
-    /// `rdr on N inet6 ... -> ::1 port 3129/3130`.
+    /// `rdr on N inet6 ... -> <gateway address of N> port 3129/3130`, with
+    /// Squid listening on that address (the include). Networks whose IPv6
+    /// gateway is not known yet (a delegated prefix before it is learned)
+    /// keep the `::1` target, which FreeBSD drops: their enrolled clients'
+    /// IPv6 web traffic fails closed instead of going direct.
     #[default]
+    RdrGateway,
+    /// `rdr on N inet6 ... -> ::1 port 3129/3130`. Does not work on FreeBSD
+    /// (scope check after pf translation, live 26.7); kept for comparison.
     RdrLoopback,
     /// `pass in on N route-to (lo0 ::1) ...` plus `rdr on lo0 inet6 ... -> ::1`.
     RouteToLoopback,
@@ -286,8 +300,12 @@ pub fn interception_rules(
                 tport,
             ));
         }
+        let target6 = match params.caps.ipv6 {
+            Ipv6InterceptForm::RdrGateway => n.gw6.map_or(lo6, IpAddr::V6),
+            _ => lo6,
+        };
         match params.caps.ipv6 {
-            Ipv6InterceptForm::RdrLoopback => {
+            Ipv6InterceptForm::RdrGateway | Ipv6InterceptForm::RdrLoopback => {
                 out.rdr.push(rdr(
                     format!("vop:prx:probe:{net}:inet6"),
                     k,
@@ -297,7 +315,7 @@ pub fn interception_rules(
                         interface: k.to_owned(),
                     },
                     443,
-                    lo6,
+                    target6,
                     params.https_port,
                 ));
                 for (dport, tport) in ports {
@@ -308,7 +326,7 @@ pub fn interception_rules(
                         alias(ENROLLED6),
                         not_alias(NOINSPECT_DST6),
                         dport,
-                        lo6,
+                        target6,
                         tport,
                     ));
                 }
@@ -353,8 +371,8 @@ pub fn interception_rules(
         // Pass the redirected (translated) traffic to the Squid listeners.
         // With the route-to form the IPv6 route-to rules are the pass rules.
         let mut fams = vec![(IpFamily::Inet, ENROLLED4, lo4)];
-        if params.caps.ipv6 == Ipv6InterceptForm::RdrLoopback {
-            fams.push((IpFamily::Inet6, ENROLLED6, lo6));
+        if params.caps.ipv6 != Ipv6InterceptForm::RouteToLoopback {
+            fams.push((IpFamily::Inet6, ENROLLED6, target6));
         }
         for (fam, table, target) in fams {
             let tag = fam_tag(fam);
@@ -440,8 +458,9 @@ fn source_is_client_table(e: &RuleEndpoint) -> bool {
 /// * every rdr and route-to rule is sourced from a client table;
 /// * probe-table rules only target the gateway (or lo0) on port 443;
 /// * every QUIC block is sourced from an enrolled table;
-/// * every pass rule is sourced from a client table and only admits a
-///   loopback Squid listener port that an rdr of the same table targets.
+/// * every pass rule is sourced from a client table and only admits the
+///   Squid listener (address and port) that an rdr of the same table
+///   targets.
 pub fn check_invariants(r: &RuleSet) -> Result<(), ProxyError> {
     let bad = |what: &str, descr: &str| {
         Err(ProxyError::Rule(vop_contracts::pfrules::RuleError::Descr(
@@ -471,8 +490,8 @@ pub fn check_invariants(r: &RuleSet) -> Result<(), ProxyError> {
             return bad("QUIC block not limited to enrolled clients", &f.descr);
         }
     }
-    // Pass rules: only client tables, only to a Squid listener on loopback
-    // that some rdr of the same source table targets.
+    // Pass rules: only client tables, only to a Squid listener (address and
+    // port) that some rdr of the same source table targets.
     for f in r.filter.iter().filter(|f| f.action == RuleAction::Pass) {
         if !source_is_client_table(&f.source) {
             return bad("pass not sourced from a client table", &f.descr);
@@ -482,10 +501,10 @@ pub fn check_invariants(r: &RuleSet) -> Result<(), ProxyError> {
         else {
             return bad("pass wider than a Squid listener", &f.descr);
         };
-        let targeted = addr.is_loopback()
-            && r.rdr
-                .iter()
-                .any(|x| x.source == f.source && x.target_port == *port);
+        let targeted = r
+            .rdr
+            .iter()
+            .any(|x| x.source == f.source && x.target == *addr && x.target_port == *port);
         if !targeted {
             return bad("pass wider than a Squid listener", &f.descr);
         }
@@ -568,6 +587,63 @@ pub(crate) mod tests {
                 .count()
                 == 5
         );
+    }
+
+    #[test]
+    fn rdr_gateway_form_targets_each_networks_ipv6_gateway() {
+        assert_eq!(Ipv6InterceptForm::default(), Ipv6InterceptForm::RdrGateway);
+        let r = interception_rules(
+            &topo(),
+            &params(Ipv6InterceptForm::RdrGateway),
+            &artifacts(),
+        )
+        .expect("rules");
+        assert!(r.route_to.is_empty());
+        assert_eq!(r.rdr.len(), 12);
+        let gw: IpAddr = "fd00:20::1".parse().expect("a");
+        let lo6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let v6 = |iface: &str| {
+            r.rdr
+                .iter()
+                .filter(|x| x.family == IpFamily::Inet6 && x.interface == iface)
+                .map(|x| x.target)
+                .collect::<Vec<_>>()
+        };
+        // opt1 has a static IPv6 gateway; lan has none yet (fails closed on ::1).
+        assert_eq!(v6("opt1"), vec![gw; 3]);
+        assert_eq!(v6("lan"), vec![lo6; 3]);
+        assert!(
+            r.rdr
+                .iter()
+                .filter(|x| x.family == IpFamily::Inet)
+                .all(|x| x.target == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        let pass6: Vec<&FilterRule> = r
+            .filter
+            .iter()
+            .filter(|f| {
+                f.action == RuleAction::Pass
+                    && f.family == IpFamily::Inet6
+                    && f.interfaces == ["opt1"]
+            })
+            .collect();
+        assert_eq!(pass6.len(), 3);
+        assert!(
+            pass6
+                .iter()
+                .all(|f| f.destination == RuleEndpoint::Addr { addr: gw })
+        );
+        // A pass to an address no rdr of the table targets is too wide.
+        let mut bad = r.clone();
+        let i = bad
+            .filter
+            .iter()
+            .position(|f| f.action == RuleAction::Pass && f.family == IpFamily::Inet6)
+            .expect("pass6");
+        bad.filter[i].destination = RuleEndpoint::Addr {
+            addr: "fd00:20::2".parse().expect("a"),
+        };
+        assert!(check_invariants(&bad).is_err());
     }
 
     #[test]

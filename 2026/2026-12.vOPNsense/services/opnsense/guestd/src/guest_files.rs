@@ -178,6 +178,36 @@ pub fn squid_parse_errors(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// True when every `squid -k parse` error only says that os-squid's SSL-bump
+/// CA is not generated yet: `unable to load certificate file '<path>'` for a
+/// `[trust] squid_ca_files` path that does not exist, and the resulting
+/// `No valid signing certificate configured for HTTPS_port` fatal. os-squid
+/// writes that file (`/var/squid/ssl/ca.pem`, `scripts/proxy/setup.sh`) only
+/// when the proxy starts, but the include's IPv6 gateway `https_port`
+/// listeners name it (`vop_proxy::squid_conf::BUMP_CERT_PATH`), so the very
+/// first `guest-files` delivery runs before it exists (live OPNsense 26.7,
+/// stage 6). Squid reports this only after it has processed every
+/// configuration line, so any other parse error is still reported.
+pub fn only_bump_ca_missing(errors: &[String], bump_cas: &[PathBuf]) -> bool {
+    const LOAD: &str = "unable to load certificate file '";
+    let mut missing = 0usize;
+    for e in errors {
+        if let Some(rest) = e.split_once(LOAD).map(|(_, r)| r) {
+            let Some((path, _)) = rest.split_once('\'') else {
+                return false;
+            };
+            let path = Path::new(path);
+            if !bump_cas.iter().any(|c| c == path) || path.exists() {
+                return false;
+            }
+            missing += 1;
+        } else if !e.contains("No valid signing certificate configured for HTTPS_port") {
+            return false;
+        }
+    }
+    missing > 0
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -541,6 +571,16 @@ impl GuestFiles {
             Err(e) => return (false, format!("squid -k parse: {e}")),
         };
         let errors = squid_parse_errors(&format!("{}\n{}", parse.stdout, parse.stderr));
+        if !errors.is_empty() && only_bump_ca_missing(&errors, &self.cfg.trust.squid_ca_files) {
+            // Squid cannot run its SSL-bump listeners without that CA either;
+            // the next `proxy start|restart` generates it, starts Squid with
+            // these files and runs the effective-configuration check.
+            tracing::info!("squid include parsed; os-squid's bump CA is not generated yet");
+            return (
+                true,
+                "parsed; os-squid's SSL-bump CA is not generated yet, squid reads the files at its next start".into(),
+            );
+        }
         if !parse.success() || !errors.is_empty() {
             let first = errors.first().cloned().unwrap_or_else(|| parse.detail());
             return (false, format!("squid -k parse: {first}"));

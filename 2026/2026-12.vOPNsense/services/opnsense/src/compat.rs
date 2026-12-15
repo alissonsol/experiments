@@ -256,9 +256,14 @@ pub fn series(version: &str) -> Option<String> {
 }
 
 /// True when a qualification record's OPNsense version (`record`) covers
-/// the version a guest reports (`reported`, the full core package version
-/// such as `26.7.11_1`): the same string, or a record keyed by a bare
-/// series (`26.7`) and a reported version of that series.
+/// the version a guest reports (`reported`, the full core version as
+/// `opnsense-version -v` prints it, such as `26.7.11p1` on the live 26.7
+/// guest): the same string, or a record keyed by a bare series (`26.7`)
+/// and a reported version of that series.
+///
+/// Versions are compared as strings: a patch-level record must use the
+/// reported form, so `26.7.11_1` (the core *package* version) does not
+/// cover a guest reporting `26.7.11p1`. Series records cover both forms.
 pub fn opnsense_version_matches(record: &str, reported: &str) -> bool {
     let (record, reported) = (record.trim(), reported.trim());
     if record == reported {
@@ -675,6 +680,12 @@ mod tests {
         // A series-keyed record covers every patch level of the series.
         assert!(opnsense_version_matches("26.7", "26.7.11_1"));
         assert!(opnsense_version_matches("26.7", "26.7"));
+        // `opnsense-version -v` on the live 26.7 guest (stage 6) prints the
+        // core version with OPNsense's patch suffix, not the package's `_1`.
+        assert_eq!(series("26.7.11p1").as_deref(), Some("26.7"));
+        assert_eq!(lookup("26.7.11p1").map(|r| r.series), Some("26.7"));
+        assert!(opnsense_version_matches("26.7", "26.7.11p1"));
+        assert!(!opnsense_version_matches("26.7.11_1", "26.7.11p1"));
         assert!(opnsense_version_matches("26.7.11_1", "26.7.11_1"));
         // A patch-level record matches only that patch level.
         assert!(!opnsense_version_matches("26.7.11_1", "26.7.12"));

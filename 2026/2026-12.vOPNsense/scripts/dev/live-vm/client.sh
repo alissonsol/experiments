@@ -264,8 +264,9 @@ up() {
   cloud-localds --network-config="$work/network-config" "$work/seed.iso" "$work/user-data" "$work/meta-data"
   qemu-img convert -q -O qcow2 "$image" "$work/client.qcow2"
   # Controller-VM mode: the controller sizes the Squid cache store from
-  # the free space of its runtime root, here on this disk (sparse).
-  qemu-img resize -q "$work/client.qcow2" "$([[ $controller_vm -eq 1 ]] && echo 16G || echo 8G)"
+  # the free space of its runtime root, here on this disk (sparse). 16G left
+  # it below the cache reserve (warning cache-admission-stopped, stage 6).
+  qemu-img resize -q "$work/client.qcow2" "$([[ $controller_vm -eq 1 ]] && echo 32G || echo 8G)"
   upload_volume "$QA_CLIENT_VOLUME" "$work/client.qcow2" qcow2
   upload_volume "$QA_CLIENT_SEED" "$work/seed.iso" raw
   rm -f -- "$work/client.qcow2" "$work/user-data"
