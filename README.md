@@ -6,6 +6,7 @@ The random experiments by Alisson Sol
 
 ## 2026
 
+- 2026-12 - vOPNsense: a VM with OPNsense and [selected controls](2026/2026-12.vOPNsense/)
 - 2026-07 - Early release: example of VS Code extension for [Local Code AI](2026/2026-07.local.code.ai/) assistant
 - 2026-07 - A cross-framework workflow [lab](2026/2026-07.workflow/), with an encapsulation layer
 - 2026-03 - Scripts to perform [OCR](2026/2026-03.screen-ocr/) in image sequence (PowerShell + C# + Tesseract)
