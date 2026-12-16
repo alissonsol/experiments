@@ -39,7 +39,10 @@ test_controller_unit() {
   grep -qE '^Wants=.*libvirtd\.service' "$f" || fail "Wants=libvirtd.service"
   if grep -qE '^User=root|^AmbientCapabilities=.+' "$f"; then fail "controller must be unprivileged"; fi
   # Diagnostics read the journal of the vOPNsense units: read-only group.
-  assert_line "$f" "SupplementaryGroups=systemd-journal"
+  # vopnsense-admin: the controller can only hand api.sock to the operators'
+  # group when its process is a member (chown EPERM otherwise; no operator
+  # could connect).
+  assert_line "$f" "SupplementaryGroups=systemd-journal vopnsense-admin"
   if grep -qE '^SupplementaryGroups=.*\b(adm|sudo|root|disk|wheel)\b' "$f"; then fail "over-privileged group"; fi
   # /run/vopnsense comes from tmpfiles.d (shared with privileged.sock and
   # console.sock); a RuntimeDirectory= would delete it at every stop.

@@ -137,6 +137,16 @@ uninstall while the network is activated).
   `SupplementaryGroups=systemd-journal`. It is the narrowest standard grant
   of journal read access (read only; no write or configuration), and it
   applies to the service's processes only, not to the `vopnsense` account.
+- **API socket group**: `vopnsensed.service` also has
+  `SupplementaryGroups=vopnsense-admin`. The controller hands
+  `/run/vopnsense/api.sock` (0660) to the operators' group with `chown`, which
+  the kernel allows the owner only for a group its process is a member of.
+  Without it the chown fails with `EPERM` and no operator can connect; the
+  controller then refuses to start ("API socket ...: cannot give ... to the
+  operators' group") instead of serving a socket nobody can use. The
+  `vopnsense` account does not become an operator: the API authorizes peers
+  by the account database. Setup mode does not chown its socket (it runs as
+  the operator, who is the only client).
   The helper's own operation journal stays root-only and is read through
   the privileged `ReadJournal` operation.
 - **VM serial console** (`/run/vopnsense/console.sock`, `mode="bind"` in the
@@ -258,7 +268,7 @@ action.
 | 4.3: the first install runs `pkexec <release>/libexec/vopnsense-install` under action `com.vopnsense.install` | The first install is authorized by polkit's generic `org.freedesktop.policykit.exec` action (`auth_admin` on Ubuntu); `com.vopnsense.install` governs every later run of `/opt/vopnsense/current/libexec/vopnsense-install` | No vOPNsense action is installed before the first install, and a polkit `org.freedesktop.policykit.exec.path` annotation must name one fixed path; it cannot name a per-build `dist/releases/<id>/` path in an operator-writable tree. Administrator authentication is required either way. |
 | 4.2: `vopnsensed.service` "enabled by default after successful activation" | The installer enables `vopnsensed.service` at installation | Before network activation the controller only serves Initial Configuration and changes no networking. If it were enabled only after activation, a reboot between installation and activation would leave an installed service that does not run, and `run.sh` (which never starts a second controller next to an installed one, APP-004) would have nothing to connect to. The operator can still disable it in Configuration ▸ Startup. |
 | — (4.2 lists no such unit) | `vopnsense-mgmt-guard.service` + `/etc/vopnsense/mgmt-guard.nft`; `vopnsensed.service` `BindsTo=` it | Design 11.2 binds the package repository "only to vopmgmt0"; binding to the address does not stop other interfaces from reaching it, so an nftables drop rule enforces it (see "Management-link guard"). |
-| 4.2: `vopnsensed.service` sandbox | `SupplementaryGroups=systemd-journal` | The diagnostics bundle reads the journal of the vOPNsense units and of `systemd-oomd.service`. |
+| 4.2: `vopnsensed.service` sandbox | `SupplementaryGroups=systemd-journal vopnsense-admin` | The diagnostics bundle reads the journal of the vOPNsense units and of `systemd-oomd.service`. `vopnsense-admin` lets the controller hand `api.sock` to the operators' group (found at the first installed run on the target host, 2026-12-16: without it the socket stayed in group `vopnsense` and no operator could connect). |
 | 4.1: runtime root `vopnsense:vopnsense 0750` | plus search-only POSIX ACLs for the QEMU user (`/etc/tmpfiles.d/vopnsense-runtime-root.conf`) | QEMU must reach the VM disks below the root. |
 | — | `--uninstall --keep-network-guard` removes the controller and helper | Keeping a half-installed controller would leave stale units on the host; recovery is reinstall + deactivate-and-restore, stated in `--help` and above. |
 

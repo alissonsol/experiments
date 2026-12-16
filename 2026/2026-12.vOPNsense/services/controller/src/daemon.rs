@@ -468,7 +468,15 @@ pub async fn serve(
 ) -> Result<(), DaemonError> {
     let ctx = prepared.ctx.clone();
     let router = crate::api::router(ctx.clone());
-    let gid = ctx.ports.accounts.group_gid(&ctx.settings.admin_group);
+    // The installed service hands its API socket to the operators' group.
+    // Setup mode runs as the operator in their own session and only that
+    // user connects, so its socket keeps the operator's own group (the
+    // operator need not be in vopnsense-admin yet).
+    let gid = if ctx.is_setup() {
+        None
+    } else {
+        ctx.ports.accounts.group_gid(&ctx.settings.admin_group)
+    };
     let guard_is_api =
         matches!(&prepared.socket, SocketName::Abstract(n) if n == prepared.guard.name());
     let guard = tokio::net::UnixListener::from_std(prepared.guard.into_listener())

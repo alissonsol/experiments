@@ -212,7 +212,7 @@ impl Client {
             .await
             .map_err(|e| ClientError::Unreachable {
                 endpoint: self.endpoint.to_string(),
-                reason: e.to_string(),
+                reason: unreachable_reason(&e),
             })?;
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake::<_, B>(TokioIo::new(stream))
@@ -250,9 +250,35 @@ impl Client {
     }
 }
 
+/// The reason text of a failed connection. A refused permission gets the
+/// two causes seen on installed hosts, since the controller itself may be
+/// running fine.
+fn unreachable_reason(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "{e}; this session may not be in the group vopnsense-admin yet (the \
+             installer adds you; log in again or run `newgrp vopnsense-admin`), or the \
+             socket is not in that group (check `journalctl -u vopnsensed` for the API \
+             socket error)"
+        )
+    } else {
+        e.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_permission_names_the_group_and_the_socket() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let r = unreachable_reason(&denied);
+        assert!(r.contains("newgrp vopnsense-admin"), "{r}");
+        assert!(r.contains("journalctl -u vopnsensed"), "{r}");
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(unreachable_reason(&gone), gone.to_string());
+    }
 
     #[test]
     fn endpoint_resolution() {

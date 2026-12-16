@@ -74,6 +74,11 @@ impl std::fmt::Display for SocketName {
 
 /// Binds a filesystem socket (`0660`, group `gid` if given); a stale
 /// socket is replaced, any other existing file is an error.
+///
+/// When `gid` is given and the socket cannot be handed to that group, the
+/// socket is removed and binding fails: a `0660` socket left in the
+/// controller's own group answers no operator, so the service must fail
+/// visibly instead (the unit grants the group with `SupplementaryGroups=`).
 pub fn bind_path(path: &Path, gid: Option<u32>) -> io::Result<UnixListener> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
@@ -94,7 +99,17 @@ pub fn bind_path(path: &Path, gid: Option<u32>) -> io::Result<UnixListener> {
     if let Some(g) = gid
         && let Err(e) = nix::unistd::chown(path, None, Some(nix::unistd::Gid::from_raw(g)))
     {
-        tracing::warn!(error = %e, socket = %path.display(), "could not set the socket group");
+        drop(l);
+        let _ = std::fs::remove_file(path);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "cannot give {} to the operators' group (gid {g}): {e}; the controller \
+                 process must be a member of that group (vopnsensed.service: \
+                 SupplementaryGroups=... vopnsense-admin), otherwise no operator can connect",
+                path.display()
+            ),
+        ));
     }
     Ok(l)
 }
@@ -328,6 +343,29 @@ mod tests {
         let file = dir.path().join("plain");
         std::fs::write(&file, b"x").expect("write");
         assert!(bind_path(&file, None).is_err());
+    }
+
+    // Regression (target host, 2026-12-16): the installed controller ran
+    // without the operators' group, the chown failed with EPERM and only a
+    // warning was logged, so api.sock stayed in group vopnsense and no
+    // operator could connect. Binding must fail and leave no socket behind.
+    #[tokio::test]
+    async fn a_socket_group_the_process_lacks_fails_the_bind() {
+        let me = nix::unistd::getgroups().expect("groups");
+        let primary = nix::unistd::getgid();
+        if nix::unistd::geteuid().is_root() {
+            return; // root may chown to any group
+        }
+        let foreign = (1u32..60_000)
+            .map(nix::unistd::Gid::from_raw)
+            .find(|g| *g != primary && !me.contains(g))
+            .expect("a group this process is not in");
+        let dir = tempfile::tempdir().expect("tmp");
+        let sock = dir.path().join("api.sock");
+        let err = bind_path(&sock, Some(foreign.as_raw())).expect_err("must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("SupplementaryGroups"), "{err}");
+        assert!(!sock.exists(), "no unusable socket is left behind");
     }
 
     #[tokio::test]

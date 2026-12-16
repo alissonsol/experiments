@@ -37,7 +37,14 @@ Group=vopnsense
 # systemd-journal is the narrowest group that grants it; it gives read
 # access only (no write, no configuration) and applies to this unit's
 # processes, not to the account.
-SupplementaryGroups=systemd-journal
+# vopnsense-admin: the controller hands /run/vopnsense/api.sock to the
+# operators' group (0660, design 4.1, D08). An owner may only change a file's
+# group to a group its process is a member of, so without it the chown fails
+# with EPERM and no operator can connect (found at the first installed run on
+# the target host, 2026-12-16). It applies to this unit's processes only: the
+# vopnsense account does not become an operator (the API authorizes peers by
+# the account database, not by the controller's own groups).
+SupplementaryGroups=systemd-journal vopnsense-admin
 # The guard table must actually be loaded (another nftables loader may have
 # flushed it while the guard unit stayed active). "+": this one fixed,
 # read-only command runs with full privileges (listing needs CAP_NET_ADMIN);

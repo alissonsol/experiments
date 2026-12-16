@@ -120,7 +120,10 @@ impl Accounts for FakeAccounts {
             .lock()
             .values()
             .any(|u| u.1.iter().any(|g| g == group));
-        found.then_some(4242)
+        // A gid this process really has, so binding a socket for the admin
+        // group succeeds in tests as it does for the installed service
+        // (whose unit grants vopnsense-admin).
+        found.then(|| nix::unistd::getgid().as_raw())
     }
 }
 
@@ -629,7 +632,10 @@ mod tests {
             setup.authorize_peer(1001).expect("own uid in setup").user,
             "bob"
         );
-        assert_eq!(accounts.group_gid("vopnsense-admin"), Some(4242));
+        assert_eq!(
+            accounts.group_gid("vopnsense-admin"),
+            Some(nix::unistd::getgid().as_raw())
+        );
         assert_eq!(accounts.group_gid("nope"), None);
         assert_eq!(s.config().https_port, 47443);
     }
