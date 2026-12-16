@@ -183,8 +183,22 @@ What worked:
   - `vopnsensectl` names the two causes when the socket refuses permission.
 - The earlier tests passed only because the fake account database returned a gid (4242) the test process lacked, and the failed chown was only a warning. The fake now returns the process's own gid.
 
+**Upgrade to the fixed release (2026-12-16, 12:4x UTC).** The operator ran `scripts/host/install-service.sh --runtime-root /srv/vopnsense --start` (polkit).
+- What worked: the installer verified and installed `20261216T115035Z`, switched `current` and `install.toml`, installed the new unit (with `SupplementaryGroups=systemd-journal vopnsense-admin`) and ran `daemon-reload`.
+
+**Second defect:** the controller kept running the previous release.
+- It was still active since 11:43:12, with its old groups (no `vopnsense-admin`) and the old `EPERM` warning, so `api.sock` stayed `vopnsense:vopnsense`.
+- Cause: the installer's last step ran `systemctl start vopnsensed.service`, which does nothing for a running service. Every upgrade through `install-service.sh --start` left the controller on the previous release, next to a privileged helper already restarted on the new one. That contradicts the operations guide's "The VM keeps forwarding while the controller restarts".
+- Fixed in `start_units`: `--start` runs `systemctl restart`, `--handover` keeps the queued start, and without either flag `systemctl try-restart` restarts only a running controller. Tests are in `install_test.sh`, and the help texts and packaging README are updated. The fix takes effect from the next release onward, because an upgrade runs the new release's installer.
+- On this host, `sudo systemctl restart vopnsensed.service` (12:42:18 UTC) did what the upgrade should have done.
+
+Checked afterwards:
+- the controller's groups include `vopnsense-admin`;
+- `api.sock` is `vopnsense:vopnsense-admin` 0660, with no warning;
+- `vopnsensectl status` from a `vopnsense-admin` shell answers `state: configuration_required` (`runtime_storage` and `gui` verified).
+
 **Next steps:**
-1. Rebuild, then upgrade the installed service with the fixed unit: `scripts/host/install-service.sh --runtime-root /srv/vopnsense --start` (polkit, from the console). Check that `stat -c '%U:%G %a' /run/vopnsense/api.sock` gives `vopnsense:vopnsense-admin 660` and that `vopnsensectl status` answers in a shell with the group. Then `newgrp vopnsense-admin` and `./run.sh`.
+1. `newgrp vopnsense-admin`, then `./run.sh`: the installed controller's wizard.
 2. The installed controller's wizard (roles, networks, failure policy, IDS and exclusions approval, CA, cache, telemetry), then Validate, Plan and Activate with `ACTIVATE` and the `APPROVE` of the administration path, all from the console.
 3. Evidence to record:
    - the activation operation's steps;

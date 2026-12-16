@@ -101,6 +101,7 @@ test_dry_run_install_creates_everything() {
   assert_line "$plan" "systemctl enable vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsensed.service"
   grep -q '^systemd-creds encrypt --with-key=auto --name=vopnsense-master - ' "$plan" || fail "no systemd-creds step"
   assert_not_contains "$(cat "$plan")" "systemctl start vopnsensed.service" "plan without --start"
+  assert_line "$plan" "systemctl try-restart vopnsensed.service"
   # never touches host networking (design 4.3)
   if grep -E '^(ip|nft|networkctl|nmcli|netplan|sysctl|virsh|resolvectl) ' "$plan"; then
     fail "installer ran a networking or VM command"
@@ -121,7 +122,8 @@ test_dry_run_reinstall_keeps_keys_and_runtime_root() {
   assert_eq "$(cat "$DEST/etc/vopnsense/approval.key")" "$key" "approval key"
   assert_line "$DEST/etc/vopnsense/install.toml" "runtime_root_uuid = \"$uuid\""
   assert_file "$DEST$RR/state.txt"
-  assert_line "$DEST/.vopnsense-install-plan" "systemctl start vopnsensed.service"
+  assert_line "$DEST/.vopnsense-install-plan" "systemctl restart vopnsensed.service"
+  assert_not_contains "$(cat "$DEST/.vopnsense-install-plan")" "systemctl start vopnsensed.service" "--start restarts"
 }
 
 test_dry_run_handover_queues_the_start() {
@@ -129,6 +131,7 @@ test_dry_run_handover_queues_the_start() {
   assert_rc 0 dry_install --runtime-root "$RR" --handover
   assert_line "$DEST/.vopnsense-install-plan" "systemctl start --no-block vopnsensed.service"
   assert_not_contains "$(cat "$DEST/.vopnsense-install-plan")" "systemctl start vopnsensed.service" "handover never waits"
+  assert_not_contains "$(cat "$DEST/.vopnsense-install-plan")" "restart vopnsensed.service" "handover: the service is not running yet"
   assert_contains "$OUT" "start queued"
   assert_rc 64 "$INSTALLER" --dry-run --root "$TEST_TMP" --uninstall --handover
 }
@@ -412,7 +415,7 @@ test_upgrade_hands_off_to_the_release_installer() {
   PKEXEC_UID="$(id -u)" assert_rc 0 dry_install --runtime-root "$RR" --start
   assert_contains "$OUT" "handing off to the installer of release"
   assert_contains "$OUT" "release already in place"
-  assert_line "$DEST/.vopnsense-install-plan" "systemctl start vopnsensed.service"
+  assert_line "$DEST/.vopnsense-install-plan" "systemctl restart vopnsensed.service"
   assert_file "$DEST/etc/vopnsense/install.toml"
   # Same installer: no handoff.
   local rel2="$TEST_TMP/dist/releases/20261215T000000Z-def456"
@@ -508,6 +511,8 @@ test_mgmt_guard_installed_and_reloaded_in_place() {
   assert_line "$plan" "systemctl start vopnsense-mgmt-guard.service"
   assert_line "$plan" "systemctl reload vopnsense-mgmt-guard.service"
   if grep -q '^systemctl start vopnsensed' "$plan"; then fail "controller started without --start"; fi
+  # but a controller that is already running is moved to the new release
+  assert_line "$plan" "systemctl try-restart vopnsensed.service"
 }
 
 # VM disks below the runtime root: search-only ACL for the QEMU user on the

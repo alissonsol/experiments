@@ -76,7 +76,11 @@ the helper socket, start the management-link guard (a no-op when it is
 already active; it may be inactive on an upgrade from a release without it,
 or when the controller already runs and `--start` is not given) and reload
 it, so the new ruleset is loaded in place (never a restart, which would also
-restart the controller). `--start` also starts the controller. If any earlier step
+restart the controller). The controller then moves to the new release: `--start`
+restarts it (or starts it when stopped); without `--start` a running controller
+is restarted (`systemctl try-restart`) and a stopped one stays stopped, so a
+controller never keeps running the previous release next to the new helper
+(found on the target host, 2026-12-16). If any earlier step
 fails, `current` and `install.toml` still name the previous release. It never
 changes host networking, never starts the VM and never installs passwordless
 elevation.

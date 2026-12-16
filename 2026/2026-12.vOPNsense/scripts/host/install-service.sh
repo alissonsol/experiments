@@ -26,7 +26,8 @@ service through pkexec (administrator authentication). Normally Initial
 Configuration in the GUI does this; the script is the manual equivalent.
 
   --runtime-root PATH  Runtime root (required on the first install).
-  --start              Start vopnsensed.service right away.
+  --start              (Re)start vopnsensed.service right away (an upgrade
+                       restarts a running controller on the new release).
   --allow-untested     Allow installing a build made with --skip-tests.
 
 Exit codes: 0 ok, 64 usage, 69 pkexec missing, 70 failure, 77 authorization

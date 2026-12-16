@@ -138,8 +138,11 @@ as root through pkexec (polkit action com.vopnsense.install).
                        script). Its SHA256SUMS manifest is verified first.
   --runtime-root PATH  Runtime root selected in Initial Configuration. Required
                        on first install; later installs reuse install.toml.
-  --start              Also start vopnsensed.service now and wait until it
-                       is ready.
+  --start              Also (re)start vopnsensed.service now and wait until
+                       it is ready: a running controller is restarted on the
+                       new release. Without --start, a running controller is
+                       restarted too (systemctl try-restart) and a stopped one
+                       stays stopped.
   --handover           Like --start, but queue the start without waiting
                        (systemctl start --no-block). Used by the setup-mode
                        controller, which still holds the instance socket and
@@ -922,13 +925,22 @@ start_units() {
   # restart, which would also restart the controller (BindsTo=).
   priv systemctl start vopnsense-mgmt-guard.service
   priv systemctl reload vopnsense-mgmt-guard.service
+  # The controller itself is restarted, not only started: on an upgrade it
+  # is already running, and `start` would leave it on the previous release
+  # and the previous unit settings (found on the target host, 2026-12-16:
+  # the new SupplementaryGroups= only applied after a manual restart), while
+  # the privileged helper above already runs the new release. The VM keeps
+  # forwarding while the controller restarts.
   if [[ $HANDOVER -eq 1 ]]; then
     priv systemctl start --no-block vopnsensed.service
     log "vopnsensed.service start queued; it takes over once the setup-mode controller exits"
   elif [[ $START -eq 1 ]]; then
-    priv systemctl start vopnsensed.service
+    # restart = start when stopped, and a running controller moves to this release
+    priv systemctl restart vopnsensed.service
   else
-    log "vopnsensed.service is enabled and starts at boot (or: systemctl start vopnsensed.service)"
+    # only a running controller is restarted; a stopped one stays stopped
+    priv systemctl try-restart vopnsensed.service
+    log "vopnsensed.service is enabled and starts at boot (or: systemctl start vopnsensed.service); if it was running, it was restarted on this release"
   fi
 }
 
