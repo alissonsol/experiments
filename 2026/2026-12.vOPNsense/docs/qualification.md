@@ -198,7 +198,11 @@ Checked afterwards:
 - `vopnsensectl status` from a `vopnsense-admin` shell answers `state: configuration_required` (`runtime_storage` and `gui` verified).
 
 **Next steps:**
-1. `newgrp vopnsense-admin`, then `./run.sh`: the installed controller's wizard.
+1. `./run.sh`: the installed controller's wizard.
+
+**Usability follow-ups from the first GUI start (2026-12-16).**
+- `newgrp` was needed because group membership applies to new login sessions only. `run.sh` now runs itself through `sg vopnsense-admin` when the group lists the user and the process lacks the group. This was verified on this host.
+- `run.sh` opened both GUIs. Firefox (a snap) then showed a certificate warning for `https://127.0.0.1:47443`: the local admin CA (design D18) is not trusted, `vopnsensectl trust-admin-cert` would import it, and `certutil` (`libnss3-tools`) is not installed. `run.sh` now opens only the native GUI by default in a graphical session; the browser GUI opens with `--browser`.
 2. The installed controller's wizard (roles, networks, failure policy, IDS and exclusions approval, CA, cache, telemetry), then Validate, Plan and Activate with `ACTIVATE` and the `APPROVE` of the administration path, all from the console.
 3. Evidence to record:
    - the activation operation's steps;

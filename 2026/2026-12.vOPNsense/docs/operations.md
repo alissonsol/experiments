@@ -286,9 +286,13 @@ does the following:
 - as its last step, switches `/opt/vopnsense/current` and writes
   `install.toml`.
 
-It never changes host networking or starts the VM. Log out and back in, or
-use `newgrp vopnsense-admin`, so that the new group membership applies to
-your session.
+It never changes host networking or starts the VM. The new membership in
+`vopnsense-admin` applies from your next login. Until then `./run.sh` notices
+that the group lists you but your session lacks it, says so, and runs itself
+again through `sg vopnsense-admin` (no password for members), so you need
+neither `newgrp` nor a new login to open the GUI. Other commands
+(`vopnsensectl` used directly) need `newgrp vopnsense-admin` or a new login
+until then; a refused socket names this cause.
 
 ### 3.4 What activation does
 
@@ -334,7 +338,12 @@ verifies. The objective is 180 s from the later of "Ubuntu ready" and
 
 ### 4.1 Opening the GUIs
 
-- `./run.sh` (both GUIs), `./run.sh --native`, `./run.sh --browser`.
+- `./run.sh` (in a graphical session: the native GUI only; without one, or
+  when the build has no native GUI: the status and the browser login URL),
+  `./run.sh --native`, `./run.sh --browser` (the browser GUI; it uses HTTPS
+  with the local admin CA, which the browser does not trust until
+  `vopnsensectl trust-admin-cert`, which needs `certutil` from
+  `libnss3-tools`).
 - The desktop entry "vOPNsense" (`vopnsensectl open-gui --native`).
 - Browser login: `vopnsensectl login-url` prints
   `https://127.0.0.1:47443/login#ott=…`, valid once for 60 s. The session

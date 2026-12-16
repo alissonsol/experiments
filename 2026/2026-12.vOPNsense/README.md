@@ -122,8 +122,13 @@ cd ~/git/vOPNsense
   If the service is already installed, `./run.sh` connects to it. It never
   starts a second controller (APP-004).
 
-`./run.sh --browser` prints a one-time login URL for the loopback browser GUI.
-`./run.sh --native` opens only the native GUI. Both work from any directory.
+In a graphical session `./run.sh` opens the native GUI.
+`./run.sh --browser` opens the loopback browser GUI with a one-time login URL
+instead (it uses HTTPS with the local admin CA; `vopnsensectl
+trust-admin-cert` makes the browser trust it). Both work from any directory.
+After the installation adds you to `vopnsense-admin`, `./run.sh` works in the
+same session: it runs itself through `sg vopnsense-admin` until your next
+login.
 
 The full procedure, including installation, activation, day-2 operations,
 backups, updates and uninstallation, is in
