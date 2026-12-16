@@ -24,6 +24,7 @@ import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
 import { configEditor, planView } from './page';
 import { CONFIRMATION_PHRASES as CONFIRM } from '../../generated/constants';
+import { lanForm, mgmtForm, wanForm } from './net-forms';
 import { nicRoles } from './nic-roles';
 import { DISCLOSURE_TEXT, FIELDS } from './sections';
 
@@ -31,7 +32,7 @@ import { DISCLOSURE_TEXT, FIELDS } from './sections';
 export const ACTIVATE_PHRASE = CONFIRM.activate;
 
 /** Kind of wizard step. */
-export type StepKind = 'runtime-root' | 'prerequisites' | 'os-check' | 'install-service' | 'interfaces' | 'fields' | 'ids' | 'exclusions' | 'review';
+export type StepKind = 'runtime-root' | 'prerequisites' | 'os-check' | 'install-service' | 'interfaces' | 'form' | 'fields' | 'ids' | 'exclusions' | 'review';
 
 /** One wizard step. */
 export interface WizardStep {
@@ -39,6 +40,8 @@ export interface WizardStep {
   readonly label: string;
   readonly kind: StepKind;
   readonly fields?: readonly FieldDef[];
+  /** The section form of a `form` step. */
+  readonly form?: (ctx: ViewContext) => HTMLElement;
   readonly note?: string;
 }
 
@@ -49,9 +52,9 @@ export const WIZARD_STEPS: readonly WizardStep[] = Object.freeze([
   { id: 'runtime-root', label: 'Runtime root', kind: 'runtime-root' },
   { id: 'prerequisites', label: 'Prerequisites', kind: 'prerequisites' },
   { id: 'interfaces', label: 'Interfaces & roles', kind: 'interfaces' },
-  { id: 'wan', label: 'WAN', kind: 'fields', fields: pick(FIELDS.network, 'wan.') },
-  { id: 'lan', label: 'LAN/VLANs', kind: 'fields', fields: [...pick(FIELDS.network, 'lan.'), ...pick(FIELDS.network, 'vlans')] },
-  { id: 'management', label: 'Management', kind: 'fields', fields: pick(FIELDS.network, 'mgmt') },
+  { id: 'wan', label: 'WAN', kind: 'form', form: wanForm },
+  { id: 'lan', label: 'LAN/VLANs', kind: 'form', form: lanForm },
+  { id: 'management', label: 'Management', kind: 'form', form: mgmtForm },
   { id: 'resources', label: 'Resources', kind: 'fields', fields: FIELDS.vm },
   { id: 'dns', label: 'DNS', kind: 'fields', fields: pick(FIELDS.network, 'dns.') },
   { id: 'firewall', label: 'Firewall/port-forwards', kind: 'fields', fields: FIELDS.firewall },
@@ -319,6 +322,21 @@ export function setupView(ctx: ViewContext): HTMLElement {
         break;
       case 'interfaces':
         content = nicRoles(c);
+        break;
+      case 'form':
+        content = h(
+          'div',
+          null,
+          (step.form as (ctx: ViewContext) => HTMLElement)(c),
+          toolbar(
+            actionButton({
+              label: 'Validate',
+              notify: c.notify,
+              run: () => c.config.validate(),
+              onDone: (valid) => (valid ? c.notify.success('Validation passed.') : c.notify.info('Validation found issues; they are shown next to the fields.')),
+            }),
+          ),
+        );
         break;
       case 'ids':
         content = h('div', null, configEditor(c, step.fields ?? [], true), idsStep(c));

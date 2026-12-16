@@ -9,11 +9,11 @@ import { actionButton } from '../../components/action';
 import { confirmDialog } from '../../components/dialog';
 import { compareTable, diffTable, threeWayDiff } from '../../components/diff';
 import { planStepsTable } from '../../components/plan';
-import { fieldInput, formatFieldValue, getPath, mapIssues, type FieldDef } from '../../components/form';
+import { fieldInput, formatFieldValue, getPath, mapIssues, normalizePath, type FieldDef } from '../../components/form';
 import { val } from '../../components/value';
 import { h, type Child } from '../../dom';
 import { fmtTs, humanize } from '../../format';
-import type { Plan } from '../../generated/index';
+import type { Plan, ValidationIssue } from '../../generated/index';
 import { panel, reactive, toolbar, type ViewContext } from '../../view';
 import { APPLY_PHRASE } from './session';
 
@@ -76,6 +76,13 @@ export function revisionHistory(ctx: ViewContext): HTMLElement {
 export interface ConfigPageOptions {
   readonly title: string;
   readonly fields: readonly FieldDef[];
+  /** Section forms shown above the field editor. */
+  readonly forms?: (ctx: ViewContext) => Child;
+  /**
+   * Path prefixes whose validation issues the forms show next to their
+   * fields: left out of the editor's "Other validation issues".
+   */
+  readonly shownElsewhere?: readonly string[];
   /** Operational panels shown below the editor. */
   readonly extras?: (ctx: ViewContext) => Child;
   readonly intro?: string;
@@ -84,7 +91,7 @@ export interface ConfigPageOptions {
 }
 
 /** The editor part: compare table, fields, actions, plan and conflict. */
-export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], compact = false): HTMLElement {
+export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], compact = false, shownElsewhere: readonly string[] = []): HTMLElement {
   const cs = ctx.config;
   const paths = fields.map((f) => f.path);
   const editor = reactive(ctx.scope, () => {
@@ -105,7 +112,11 @@ export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], comp
         cs.edit(f.path, v).catch((e: unknown) => ctx.notify.error(e));
       }),
     );
-    const sectionIssues = issues.filter((i) => mapped.unmapped.includes(i));
+    const elsewhere = (i: ValidationIssue): boolean => {
+      const n = normalizePath(i.path);
+      return shownElsewhere.some((p) => n === p || n.startsWith(`${p}.`));
+    };
+    const sectionIssues = issues.filter((i) => mapped.unmapped.includes(i) && !elsewhere(i));
     return [
       applied.value === null ? h('p', { class: 'muted' }, 'Applied configuration: ', val(null, applied.error ?? 'not loaded')) : null,
       draft ? h('p', { class: 'draft-note' }, `Editing draft revision ${draft.id} (based on ${draft.base ?? 'empty configuration'}, ${draft.status}).`) : null,
@@ -176,7 +187,8 @@ export function configPage(ctx: ViewContext, opts: ConfigPageOptions): HTMLEleme
     { class: 'config-page' },
     h('h1', null, opts.title),
     opts.intro ? h('p', null, opts.intro) : null,
-    opts.fields.length ? configEditor(ctx, opts.fields, opts.compact) : null,
+    opts.forms ? opts.forms(ctx) : null,
+    opts.fields.length ? configEditor(ctx, opts.fields, opts.compact, opts.shownElsewhere) : null,
     opts.extras ? opts.extras(ctx) : null,
   );
 }

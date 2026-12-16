@@ -217,13 +217,26 @@ Checked afterwards:
    - Wi-Fi, virtual interfaces, and the port already used by the other role are listed but disabled (NET-002).
    - A configured NIC that discovery no longer finds stays selected, marked missing.
    - The draft stores the NIC's stable identity.
-   - Open: the WAN, LAN/VLANs, Management, port-forward, exclusion and AV-limit steps are still JSON text boxes.
+   - Fixed since: the WAN, LAN/VLANs and Management steps are forms too (`net-forms.ts`), also used on Configuration › Network. They have:
+     - a mode list per section with the chosen mode's fields;
+     - row tables for DHCP options, reservations and static routes;
+     - **Add VLAN** and **Remove VLAN**;
+     - the management suggestion;
+     - validation issues next to their fields.
+
+     Each change sends the merge patch from the section's current value to the new one, so a mode switch leaves no keys of the old mode.
+   - Still JSON: port forwards, inter-VLAN exceptions, exclusions, AV limits and CPU pinning.
 3. **Validate always failed** with "storage.runtime_root: a runtime storage root must be selected".
    - Cause: the runtime root is set up in setup mode and by the installer, and the wizard shows the field read-only. Yet no code put it into a draft, so a fresh installation's draft could never validate.
    - Why the tests missed it: they all start from `testkit::valid_config()`, which presets the field.
    - Fixed: `ConfigTxn` now knows the controller's runtime root (at startup, and from "Create runtime root"), and every new draft without a root gets it. The wizard resumes its draft with an empty patch, so an existing draft gets it too. A root a draft already carries (from an import or restore) is kept.
    - Tests: `config_txn::tests::drafts_without_a_runtime_root_get_the_controllers` and `runtime_root_and_setup_handover`.
    - On this host, until the next upgrade: draft 5 was patched through the API with `{"storage":{"runtime_root":"/srv/vopnsense"}}`, giving draft 6, which validates with warnings only.
+4. **An optional network setting turned off came back on.** This was found while building the forms.
+   - Affected fields: `lan.untagged`; `v4`, `gw4`, `dhcp4` and `v6` of a network; and `enroll_page.auto_disable_after_hours`.
+   - The revision store is TOML, which has no null and omits `None`, and a merge patch removes a key set to null. On reading back, the container's `#[serde(default)]` then filled the key from `Default`, which is `Some` for these fields. An IPv4-only VLAN was therefore stored as tracking IPv6, and "no untagged LAN" or "never auto-disable" could not be saved.
+   - Fixed: these fields have a field-level `#[serde(default)]`, so a missing key is `None`. A missing section is still the default. Test: `config::tests::optional_settings_turned_off_stay_off`.
+   - The runbook's earlier advice to paste `"v6": null` into the LAN JSON did not work before this fix.
 
 2. The installed controller's wizard (roles, networks, failure policy, IDS and exclusions approval, CA, cache, telemetry), then Validate, Plan and Activate with `ACTIVATE` and the `APPROVE` of the administration path, all from the console.
 3. Evidence to record:

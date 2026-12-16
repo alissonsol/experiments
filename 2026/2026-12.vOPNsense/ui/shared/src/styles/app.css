@@ -109,6 +109,11 @@ tr.row td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-
 .field { display: grid; grid-template-columns: 260px 1fr; gap: 4px 12px; margin: 6px 0; align-items: start; }
 .field .help, .field .field-error { grid-column: 2; font-size: 12px; }
 .field-error { color: var(--bad); }
+fieldset.subform { border: 1px solid var(--border); border-radius: 4px; margin: 10px 0; padding: 4px 12px 8px; }
+fieldset.subform > legend { font-weight: 600; padding: 0 4px; }
+.row-editor { margin: 6px 0; }
+.row-editor h4 { margin: 6px 0 2px; font-size: 13px; }
+.row-editor table.data input { width: 100%; box-sizing: border-box; }
 .issue-warning { color: var(--warn); }
 .issue-error { color: var(--bad); }
 textarea { width: 100%; font-family: ui-monospace, monospace; font-size: 12px; }

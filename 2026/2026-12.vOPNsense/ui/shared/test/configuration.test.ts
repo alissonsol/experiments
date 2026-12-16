@@ -278,10 +278,14 @@ describe('configuration pages', () => {
     }
   });
 
-  it('network extras: rediscover, PPPoE secret, management proposal', async () => {
+  it('network page: role lists and section forms above the DNS fields; rediscover, PPPoE secret, management suggestion', async () => {
     m = await mountView('configuration', 'network');
     expect(text(m.el)).toContain('enp3s0');
-    expect(text(m.el)).toContain('Rejected candidates: 10.0.0.0/30');
+    // No JSON text boxes for the network sections.
+    expect(m.el.querySelector('textarea[data-path^="wan"], textarea[data-path^="lan"], textarea[data-path^="vlans"], textarea[data-path^="mgmt"]')).toBeNull();
+    const order = ['Choose the WAN and LAN ports', 'WAN', 'LAN and VLANs', 'Management network', 'Discovery'].map((t) => Array.from(m?.el.querySelectorAll('section.panel > h2') ?? []).findIndex((e) => e.textContent === t));
+    expect(order.every((x, i) => x >= 0 && (i === 0 || x > (order[i - 1] as number)))).toBe(true);
+    expect(text(m.el)).toContain('Skipped (in use on this host): 10.0.0.0/30');
     await click(m.el, 'Rediscover host');
     expect(m.transport.callsTo('POST', '/host/rediscover')).toHaveLength(1);
     await click(m.el, 'Set PPPoE password');
@@ -289,7 +293,7 @@ describe('configuration pages', () => {
     expect(m.transport.callsTo('PATCH', '/config/drafts/10')[0]?.body).toEqual({ expected: 10, patch: {}, secrets: { 'secret:pppoe': 'hunter2' } });
     await click(m.el, 'Set PPPoE password');
     await answerDialog({}, false);
-    await click(m.el, 'Use proposal');
+    await click(m.el, 'Use suggestion');
     expect(m.transport.callsTo('PATCH', '/config/drafts/10').at(-1)?.body).toMatchObject({ patch: { mgmt: DESIRED.mgmt } });
   });
 
@@ -439,10 +443,10 @@ describe('configuration pages', () => {
     expect(m.el.querySelector('ul.advisories')).toBeNull();
   });
 
-  it('PPPoE password requires PPPoE mode', async () => {
-    m = await mountView('configuration', 'network', { 'POST /config/drafts': draftView(10, { wan: { ...DESIRED.wan, mode4: { kind: 'dhcp4', client_id: null } } }) });
-    await click(m.el, 'Set PPPoE password');
-    expect(text(m.ctx.notify.el)).toContain('not PPPoE');
+  it('the PPPoE password is offered only in PPPoE mode', async () => {
+    m = await mountView('configuration', 'network', { 'GET /config': { revision: 3, config: { ...DESIRED, wan: { ...DESIRED.wan, mode4: { kind: 'dhcp4', client_id: null } } }, applied_at: NOW - 1000 } });
+    expect(Array.from(m.el.querySelectorAll('button')).some((b) => b.textContent === 'Set PPPoE password')).toBe(false);
+    expect(text(m.el)).toContain('DHCP client ID');
   });
 
   it('inspection and clients extras', async () => {

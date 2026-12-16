@@ -29,6 +29,7 @@ import { resource } from '../../store/resource';
 import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, toolbar, type ViewContext } from '../../view';
 import { CONFIRMATION_PHRASES, MIN_PASSPHRASE_LEN } from '../../generated/constants';
+import { lanForm, mgmtForm, wanForm } from './net-forms';
 import { managedBy, nicRolePanel } from './nic-roles';
 import { configPage, type ConfigPageOptions } from './page';
 
@@ -41,17 +42,9 @@ const f = (path: string, label: string, kind: FieldDef['kind'], extra: Partial<F
 
 /** Section field definitions (paths of `DesiredConfig`). */
 export const FIELDS = {
+  // WAN, LAN/VLANs and management are forms (net-forms.ts); the role
+  // lists are nic-roles.ts.
   network: [
-    f('wan.mode4', 'WAN IPv4 mode', 'json', { help: '{"kind":"dhcp4","client_id":null} | {"kind":"static4",...} | {"kind":"pppoe",...}' }),
-    f('wan.v6', 'WAN IPv6', 'json'),
-    f('wan.vlan', 'WAN VLAN tag', 'optional-number'),
-    f('wan.mac', 'WAN MAC override', 'optional-text'),
-    f('wan.mtu', 'WAN MTU', 'optional-number'),
-    f('wan.custom_dhcp_options', 'WAN DHCP options', 'json'),
-    f('lan.untagged', 'LAN (untagged network)', 'json'),
-    f('lan.preserve_existing', 'Preserve existing LAN settings', 'bool'),
-    f('vlans', 'VLANs', 'json'),
-    f('mgmt', 'Management network', 'json'),
     f('dns.mode', 'DNS mode', 'select', { options: ['recursive', 'forward'] }),
     f('dns.upstreams', 'DNS upstreams', 'list'),
     f('dns.dot', 'DNS over TLS', 'bool'),
@@ -122,26 +115,12 @@ export const FIELDS = {
 function networkExtras(ctx: ViewContext): HTMLElement {
   const ifs = resource(ctx.scope, ctx.store, () => ctx.api.interfaces(), { refreshMs: 5000 });
   const inv = resource(ctx.scope, ctx.store, () => ctx.api.hostInventory(), { collectedAt: (v) => v.collected_at });
-  const proposal = resource(ctx.scope, ctx.store, () => ctx.api.mgmtProposal());
-  const setPppoe = actionButton({
-    label: 'Set PPPoE password',
-    notify: ctx.notify,
-    run: async () => {
-      const d = await ctx.config.ensureDraft();
-      const mode: WanMode = d.config.wan.mode4;
-      if (mode.kind !== 'pppoe') throw new Error('WAN IPv4 mode is not PPPoE');
-      const r = await formDialog({ title: 'PPPoE password', fields: [{ name: 'pw', label: 'Password', type: 'password', required: true }] });
-      if (!r) return null;
-      return ctx.config.patch({}, { [mode.secret]: r['pw'] ?? '' });
-    },
-  });
   return h(
     'div',
     null,
-    nicRolePanel(ctx, inv),
     panel(
       'Discovery',
-      toolbar(actionButton({ label: 'Rediscover host', notify: ctx.notify, run: () => ctx.api.rediscover() }), setPppoe),
+      toolbar(actionButton({ label: 'Rediscover host', notify: ctx.notify, run: () => ctx.api.rediscover() })),
       loaded(ctx, inv, (v) =>
         grid(
           ['NIC', 'MAC', 'Driver', 'Kind', 'Link', 'Speed', 'Addresses', 'Default route', 'IOMMU group', 'Master', 'Managed by', 'Role'],
@@ -168,17 +147,13 @@ function networkExtras(ctx: ViewContext): HTMLElement {
       loaded(ctx, inv, (v) => advisoryList(v.advisories)),
       loaded(ctx, ifs, (v) => grid(['Interface', 'Role', 'Link'], v.interfaces.map((i) => [i.name, i.role, val(fmtBool(i.link))]), 'Interfaces')),
     ),
-    panel(
-      'Management network proposal',
-      loaded(ctx, proposal, (p) => [
-        p.proposal ? kv([['Host network', p.proposal.v4], ['Host address', p.proposal.host4], ['Guest address', p.proposal.guest4]]) : val(null, 'no proposal'),
-        p.rejected.length ? h('p', { class: 'muted' }, `Rejected candidates: ${p.rejected.join(', ')}`) : null,
-        p.proposal
-          ? actionButton({ label: 'Use proposal', notify: ctx.notify, run: () => ctx.config.edit('mgmt', p.proposal) })
-          : null,
-      ]),
-    ),
   );
+}
+
+/** The network forms: roles, WAN, LAN/VLANs, management. */
+function networkForms(ctx: ViewContext): HTMLElement {
+  const inv = resource(ctx.scope, ctx.store, () => ctx.api.hostInventory(), { collectedAt: (v) => v.collected_at });
+  return h('div', null, nicRolePanel(ctx, inv), panel('WAN', wanForm(ctx)), panel('LAN and VLANs', lanForm(ctx)), panel('Management network', mgmtForm(ctx)));
 }
 
 function inspectionExtras(ctx: ViewContext): HTMLElement {
@@ -884,7 +859,7 @@ function componentsExtras(ctx: ViewContext): HTMLElement {
 
 /** Section page options by view id. */
 export const SECTIONS: Record<string, ConfigPageOptions> = {
-  network: { title: 'Network', fields: FIELDS.network, extras: networkExtras },
+  network: { title: 'Network', fields: FIELDS.network, forms: networkForms, shownElsewhere: ['interfaces', 'wan', 'lan', 'vlans', 'mgmt'], extras: networkExtras },
   firewall: { title: 'Firewall & Segmentation', fields: FIELDS.firewall, intro: 'VLANs are isolated from each other unless an exception is listed.' },
   inspection: { title: 'Inspection & Exclusions', fields: FIELDS.inspection, extras: inspectionExtras },
   clients: { title: 'Clients & Enrollment', fields: FIELDS.clients, extras: clientsExtras },

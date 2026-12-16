@@ -241,6 +241,24 @@ controller's wizard has the steps, in order:
    finds stays selected and is marked "configured, but not found on this
    host"; it is never replaced by another NIC. Configuration › Network uses
    the same lists.
+
+   WAN, LAN/VLANs and Management are forms; Configuration › Network uses the
+   same forms.
+   - **WAN:** choose the IPv4 connection (DHCP, static address or PPPoE) and
+     IPv6 (none, DHCPv6 prefix delegation or static). The fields of the
+     chosen mode appear; the PPPoE password is set with **Set PPPoE
+     password** and never shown again. Choose "No IPv6" when the upstream
+     delegates no prefix.
+   - **LAN/VLANs:** the untagged network (on or off; off means the LAN port
+     carries only VLANs) and **Add VLAN**. Each network has its IPv4 subnet
+     and gateway, the DHCP server and pool, IPv6 (off, tracking the WAN's
+     delegated prefix with a subnet ID, or a static prefix) with the
+     router-advertisement mode, client DNS servers, reservations, static
+     routes and managed-network mode.
+   - **Management:** the private /30 between Ubuntu and the VM; **Use
+     suggestion** takes the controller's conflict-free proposal.
+
+   **Validate** shows each issue next to the field it concerns.
 4. **Failure policy.** Fail-closed is the default. Fail-open requires you to
    acknowledge the disclosures (absent protections; explicit proxy
    unavailable) and to type `FAIL OPEN`. See [recovery.md](recovery.md).

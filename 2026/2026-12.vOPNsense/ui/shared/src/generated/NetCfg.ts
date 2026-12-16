@@ -25,7 +25,7 @@ gw4: string | null,
  */
 dhcp4: Dhcp4Cfg | null, 
 /**
- * IPv6.
+ * IPv6 (`None` = IPv4 only).
  */
 v6: V6NetCfg | null, 
 /**

@@ -346,7 +346,12 @@ pub struct WanCfg {
 #[serde(default)]
 #[ts(export, export_to = crate::TS_EXPORT_DIR)]
 pub struct LanCfg {
+    // `#[serde(default)]` on the field: a missing key is `None`, not the
+    // container default. TOML (the revision store) has no null and omits
+    // `None`, and a JSON merge patch removes a key set to null, so with the
+    // container default an operator's "off" came back as the default value.
     /// Untagged LAN network (`None` = trunk carries only VLANs).
+    #[serde(default)]
     pub untagged: Option<NetCfg>,
     /// Preserve-existing mode: values were entered from the existing LAN.
     pub preserve_existing: bool,
@@ -469,14 +474,22 @@ pub struct V6NetCfg {
 pub struct NetCfg {
     /// Unique name (e.g. `LAN`, `IoT`).
     pub name: String,
+    // `#[serde(default)]` on the field: a missing key is `None`, not the
+    // container default. TOML (the revision store) has no null and omits
+    // `None`, and a JSON merge patch removes a key set to null, so with the
+    // container default an operator's "off" came back as the default value.
     /// IPv4 subnet.
     #[ts(type = "string | null")]
+    #[serde(default)]
     pub v4: Option<Ipv4Net>,
     /// Appliance gateway address in the subnet.
+    #[serde(default)]
     pub gw4: Option<Ipv4Addr>,
     /// DHCPv4 server.
+    #[serde(default)]
     pub dhcp4: Option<Dhcp4Cfg>,
-    /// IPv6.
+    /// IPv6 (`None` = IPv4 only).
+    #[serde(default)]
     pub v6: Option<V6NetCfg>,
     /// DNS servers handed to clients (empty = the appliance).
     pub dns_servers: Vec<IpAddr>,
@@ -1125,7 +1138,12 @@ pub struct EnrollPageCfg {
     pub enabled_networks: Vec<String>,
     /// TCP port.
     pub port: u16,
+    // `#[serde(default)]` on the field: a missing key is `None`, not the
+    // container default. TOML (the revision store) has no null and omits
+    // `None`, and a JSON merge patch removes a key set to null, so with the
+    // container default an operator's "off" came back as the default value.
     /// Automatic switch-off after this many hours (`None` = never).
+    #[serde(default)]
     pub auto_disable_after_hours: Option<u32>,
 }
 
@@ -1309,6 +1327,47 @@ pub(crate) mod tests {
         assert!(!partial.cache.enabled);
         assert_eq!(partial.cache.max_object, DEFAULT_CACHE_MAX_OBJECT);
         assert_eq!(partial.telemetry, TelemetryCfg::default());
+    }
+
+    /// An operator's "off" for an optional setting survives the revision
+    /// store (TOML, which omits `None`) and a merge patch that sets it to
+    /// null. Before, the container default brought the value back: an
+    /// IPv4-only VLAN was stored as tracking IPv6.
+    #[test]
+    fn optional_settings_turned_off_stay_off() {
+        let mut c = valid_config();
+        let mut net = c.lan.untagged.clone().expect("lan");
+        net.v6 = None;
+        net.dhcp4 = None;
+        net.v4 = None;
+        net.gw4 = None;
+        c.vlans.push(VlanCfg {
+            id: 99,
+            net: NetCfg {
+                name: "V4ONLY".into(),
+                v6: None,
+                ..NetCfg::default()
+            },
+        });
+        c.lan.untagged = Some(net);
+        c.enroll_page.auto_disable_after_hours = None;
+        let back: DesiredConfig = toml::from_str(&toml::to_string(&c).expect("ser")).expect("de");
+        assert_eq!(back, c);
+        c.lan.untagged = None;
+        let back: DesiredConfig = toml::from_str(&toml::to_string(&c).expect("ser")).expect("de");
+        assert_eq!(back.lan.untagged, None);
+        // A section given without these keys means "off"; a missing section
+        // is still the default.
+        let partial: DesiredConfig =
+            serde_json::from_str(r#"{"lan":{"untagged":{"name":"LAN"}}}"#).expect("de");
+        let net = partial.lan.untagged.expect("untagged");
+        assert_eq!(
+            (net.v4, net.gw4, net.dhcp4, net.v6),
+            (None, None, None, None)
+        );
+        assert_eq!(DesiredConfig::default().lan, LanCfg::default());
+        let empty: DesiredConfig = serde_json::from_str("{}").expect("de");
+        assert_eq!(empty.lan, LanCfg::default());
     }
 
     fn arb_wan_mode() -> impl Strategy<Value = WanMode> {
