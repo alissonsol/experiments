@@ -283,6 +283,7 @@ impl AppContext {
             approvals.clone(),
             ops.clone(),
         ));
+        config_txn.set_runtime_root(runtime_root.as_ref().map(|r| r.path().to_path_buf()));
         let auth = Arc::new(AuthService::new(
             AuthConfig {
                 admin_group: settings.admin_group.clone(),
@@ -401,6 +402,8 @@ impl AppContext {
 
     /// Records the runtime root (created during setup).
     pub fn set_runtime_root(&self, root: RuntimeRoot) {
+        self.config_txn
+            .set_runtime_root(Some(root.path().to_path_buf()));
         *self.runtime_root.write() = Some(root);
     }
 

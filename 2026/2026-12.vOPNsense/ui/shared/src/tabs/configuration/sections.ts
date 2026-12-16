@@ -23,14 +23,16 @@ import type {
   FailOpenDisclosure,
   FailurePolicy,
   ImportConfig,
-  NicInfo,
   WanMode,
 } from '../../generated/index';
 import { resource } from '../../store/resource';
 import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, toolbar, type ViewContext } from '../../view';
 import { CONFIRMATION_PHRASES, MIN_PASSPHRASE_LEN } from '../../generated/constants';
+import { managedBy, nicRolePanel } from './nic-roles';
 import { configPage, type ConfigPageOptions } from './page';
+
+export { managedBy };
 
 /** Typed confirmation phrases of destructive operations (CFG-002). */
 export const PHRASES = CONFIRMATION_PHRASES;
@@ -40,8 +42,6 @@ const f = (path: string, label: string, kind: FieldDef['kind'], extra: Partial<F
 /** Section field definitions (paths of `DesiredConfig`). */
 export const FIELDS = {
   network: [
-    f('interfaces.wan', 'WAN NIC (identity from discovery)', 'json'),
-    f('interfaces.lan', 'LAN NIC (identity from discovery)', 'json'),
     f('wan.mode4', 'WAN IPv4 mode', 'json', { help: '{"kind":"dhcp4","client_id":null} | {"kind":"static4",...} | {"kind":"pppoe",...}' }),
     f('wan.v6', 'WAN IPv6', 'json'),
     f('wan.vlan', 'WAN VLAN tag', 'optional-number'),
@@ -119,18 +119,6 @@ export const FIELDS = {
   failure: [f('failure.policy', 'Failure policy', 'select', { options: ['fail_closed', 'fail_open'], readonly: true, help: 'Changed below with the required disclosures.' })],
 } satisfies Record<string, readonly FieldDef[]>;
 
-/**
- * Which host network manager configures a NIC (HW-05): the NetworkManager
- * device state and connection, and the systemd-networkd `.network` file
- * (base name), or `null` when neither does.
- */
-export function managedBy(n: Pick<NicInfo, 'networkd_file' | 'nm_state' | 'nm_connection'>): string | null {
-  const parts: string[] = [];
-  if (n.nm_state !== null) parts.push(`NetworkManager: ${n.nm_state}${n.nm_connection === null ? '' : ` (${n.nm_connection})`}`);
-  if (n.networkd_file !== null) parts.push(`networkd: ${n.networkd_file.split('/').pop() ?? n.networkd_file}`);
-  return parts.length ? parts.join('; ') : null;
-}
-
 function networkExtras(ctx: ViewContext): HTMLElement {
   const ifs = resource(ctx.scope, ctx.store, () => ctx.api.interfaces(), { refreshMs: 5000 });
   const inv = resource(ctx.scope, ctx.store, () => ctx.api.hostInventory(), { collectedAt: (v) => v.collected_at });
@@ -150,6 +138,7 @@ function networkExtras(ctx: ViewContext): HTMLElement {
   return h(
     'div',
     null,
+    nicRolePanel(ctx, inv),
     panel(
       'Discovery',
       toolbar(actionButton({ label: 'Rediscover host', notify: ctx.notify, run: () => ctx.api.rediscover() }), setPppoe),

@@ -16,6 +16,7 @@ import { routeDef } from '../src/routes';
 import { AppStore } from '../src/store/store';
 import { configurationTab } from '../src/tabs/configuration/index';
 import { confirmPlan, planView } from '../src/tabs/configuration/page';
+import { nicLabel, unusableReason } from '../src/tabs/configuration/nic-roles';
 import { managedBy, PHRASES, SECTIONS, sectionView } from '../src/tabs/configuration/sections';
 import { APPLY_PHRASE, ConfigSession, isDisruptive } from '../src/tabs/configuration/session';
 import { ACKNOWLEDGE_NOTE, ACTIVATE_PHRASE, SETUP_MODE_STEPS, WIZARD_STEPS, wizardSteps } from '../src/tabs/configuration/setup';
@@ -317,6 +318,102 @@ describe('configuration pages', () => {
     expect(rows[1]?.[col('Managed by')]).toBe('NetworkManager: connected (netplan-enp4s0); networkd: 10-netplan-enp4s0.network');
     expect(managedBy({ nm_state: 'unmanaged', nm_connection: null, networkd_file: null })).toBe('NetworkManager: unmanaged');
     expect(managedBy({ nm_state: null, nm_connection: null, networkd_file: '00-lan.network' })).toBe('networkd: 00-lan.network');
+  });
+
+  it('WAN and LAN ports are chosen from lists of the discovered NICs (NET-002)', async () => {
+    const inv = defaultResponses()['GET /host/inventory'] as HostInventory;
+    const base = inv.nics[0];
+    if (!base) throw new Error('fixture NIC');
+    const lanId = { pci_path: '0000:03:00.0', perm_mac: '38:05:25:36:a6:85', name: 'enp3s0', kind: 'ethernet' } as const;
+    const wanId = { pci_path: '0000:04:00.0', perm_mac: '38:05:25:36:a6:86', name: 'enp4s0', kind: 'ethernet' } as const;
+    const nics: HostInventory['nics'] = [
+      { ...base, identity: lanId, driver: 'r8169', carrier: true, speed_mbps: 1000, addresses: ['169.254.24.226/16', 'fe80::1/64'] },
+      { ...base, identity: wanId, driver: 'igc', carrier: true, speed_mbps: 2500, addresses: ['192.168.7.204/24', 'fe80::2/64'], default_route: true },
+      { ...base, identity: { pci_path: '0000:06:00.0', perm_mac: '90:7a:be:e7:b6:03', name: 'wlp6s0', kind: 'wireless' }, driver: 'mt7925e', carrier: false },
+    ];
+    const inventory = { ...inv, nics, qualification_profile: { 'nic.pci:0000:04:00.0+38:05:25:36:a6:86.model': 'Intel I226-V' } } satisfies HostInventory;
+    m = await mountView('configuration', 'setup', {
+      'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: 10, activation: null, setup_mode: false, os_supported: true },
+      'GET /host/inventory': inventory,
+      'PATCH /config/drafts/:id': (c: { body?: unknown }) => {
+        const patch = (c.body as { patch: { interfaces?: { wan?: unknown } } }).patch;
+        return draftView(10, { interfaces: { wan: (patch.interfaces?.wan ?? null) as typeof wanId | null, lan: null } });
+      },
+    });
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'Interfaces & roles');
+    // No JSON to type: one list per role, with what each port is.
+    expect(m.el.querySelector('textarea[data-path^="interfaces"]')).toBeNull();
+    const wan = m.el.querySelector('#nic-role-wan') as HTMLSelectElement;
+    const opts = (s: HTMLSelectElement): string[] => Array.from(s.options).map((o) => o.text);
+    expect(opts(wan)).toEqual([
+      '(choose a port)',
+      'enp3s0 · r8169 · 38:05:25:36:a6:85 · link up at 1 Gbit/s',
+      "enp4s0 · Intel I226-V · 38:05:25:36:a6:86 · link up at 2.5 Gbit/s · 192.168.7.204/24 · carries the host's default route",
+      'wlp6s0 · mt7925e · 90:7a:be:e7:b6:03 · no link (Wi-Fi cannot be used (NET-002))',
+    ]);
+    expect(Array.from(wan.options).map((o) => o.disabled)).toEqual([false, false, false, true]);
+    expect(text(m.el)).toContain('Ports found on this host');
+    // Choosing stores the stable identity, and the other role cannot take the same port.
+    wan.value = '1';
+    wan.dispatchEvent(new Event('change'));
+    await settle();
+    expect(m.transport.callsTo('PATCH', '/config/drafts/10').at(-1)?.body).toMatchObject({ patch: { interfaces: { wan: wanId } } });
+    const lan2 = m.el.querySelector('#nic-role-lan') as HTMLSelectElement;
+    expect(lan2.options[2]?.text).toContain('(already the WAN port)');
+    expect(lan2.options[2]?.disabled).toBe(true);
+    expect((m.el.querySelector('#nic-role-wan') as HTMLSelectElement).value).toBe('1');
+    // Back to no choice clears the role.
+    const wan2 = m.el.querySelector('#nic-role-wan') as HTMLSelectElement;
+    wan2.value = '';
+    wan2.dispatchEvent(new Event('change'));
+    await settle();
+    expect(m.transport.callsTo('PATCH', '/config/drafts/10').at(-1)?.body).toMatchObject({ patch: { interfaces: { wan: null } } });
+  });
+
+  it('role lists explain unusable ports and show the validation of the roles', async () => {
+    const base = (defaultResponses()['GET /host/inventory'] as HostInventory).nics[0];
+    if (!base) throw new Error('fixture NIC');
+    const virt = { ...base, identity: { ...base.identity, name: 'veth0', kind: 'virtual' as const } };
+    expect(unusableReason(virt)).toBe('not a physical Ethernet port (NET-002)');
+    expect(nicLabel(base, null)).toBe('enp3s0 · igc · 00:11:22:33:44:55 · link unknown');
+    expect(nicLabel({ ...base, carrier: true }, 'X')).toBe('enp3s0 · X · 00:11:22:33:44:55 · link up');
+    m = await mountView('configuration', 'setup', {
+      'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: 10, activation: null, setup_mode: false, os_supported: true },
+      'POST /config/drafts/:id/validate': {
+        valid: false,
+        issues: [
+          { path: 'interfaces.wan', severity: 'error', message: 'WAN and LAN must be distinct', req: 'NET-002' },
+          { path: 'interfaces.lan.name', severity: 'warning', message: 'renamed', req: 'NET-002' },
+          { path: 'interfaces', severity: 'warning', message: 'NIC facts incomplete', req: 'NET-002' },
+        ],
+      },
+    });
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'Review plan & activate');
+    await click(m.el, 'Validate');
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'Interfaces & roles');
+    expect(m.el.querySelector('#nic-role-wan')?.getAttribute('aria-invalid')).toBe('true');
+    expect(text(m.el.querySelector('#nic-role-wan-err') as HTMLElement)).toBe('WAN and LAN must be distinct (NET-002)');
+    expect(text(m.el.querySelector('#nic-role-lan-err') as HTMLElement)).toBe('renamed (NET-002)');
+    expect(text(m.el.querySelector('.nic-roles .issues') as HTMLElement)).toBe('NIC facts incomplete (NET-002)');
+    await click(m.el, 'Rediscover host');
+    expect(m.transport.callsTo('POST', '/host/rediscover')).toHaveLength(1);
+  });
+
+  it('a configured port that discovery no longer finds stays selected as missing, never replaced', async () => {
+    const gone = { pci_path: '0000:09:00.0', perm_mac: '00:00:00:00:00:09', name: 'enp9s0', kind: 'ethernet' } as const;
+    m = await mountView('configuration', 'network', {
+      'GET /config': { revision: 3, config: { ...DESIRED, interfaces: { wan: gone, lan: null } }, applied_at: NOW - 1000 },
+    });
+    const wan = m.el.querySelector('#nic-role-wan') as HTMLSelectElement;
+    expect(wan.selectedOptions[0]?.text).toBe('enp9s0 · 00:00:00:00:00:09 · configured, but not found on this host');
+    expect(wan.selectedOptions[0]?.disabled).toBe(true);
+    // The network page no longer offers JSON fields for the roles.
+    expect(m.el.querySelector('[data-path="interfaces.wan"]')?.tagName).toBe('SELECT');
+    // Selecting the missing entry again changes nothing.
+    wan.value = 'missing';
+    wan.dispatchEvent(new Event('change'));
+    await settle();
+    expect(m.transport.callsTo('PATCH', '/config/drafts/10').filter((c) => JSON.stringify(c.body).includes('interfaces'))).toHaveLength(0);
   });
 
   it('the discovery panel shows the inventory advisories, which the prerequisites view does not carry', async () => {

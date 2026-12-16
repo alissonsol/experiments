@@ -231,7 +231,16 @@ controller's wizard has the steps, in order:
    applied revision; the "check prerequisites" step evaluates the roles of
    the draft being activated.
 3. **Interfaces & roles, WAN, LAN/VLANs, Management, Resources, DNS,
-   Firewall/port-forwards.**
+   Firewall/port-forwards.** In Interfaces & roles, choose the WAN port and
+   the LAN port from lists of the host's discovered NICs. Each entry shows
+   the port's name, model, MAC, link state, addresses, and whether it
+   carries the host's default route. Wi-Fi and virtual interfaces are
+   listed but cannot be chosen (NET-002), and a port taken by one role is
+   disabled for the other. The draft stores the NIC's stable identity
+   (PCI path and permanent MAC). A configured NIC that discovery no longer
+   finds stays selected and is marked "configured, but not found on this
+   host"; it is never replaced by another NIC. Configuration › Network uses
+   the same lists.
 4. **Failure policy.** Fail-closed is the default. Fail-open requires you to
    acknowledge the disclosures (absent protections; explicit proxy
    unavailable) and to type `FAIL OPEN`. See [recovery.md](recovery.md).

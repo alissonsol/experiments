@@ -802,3 +802,69 @@ async fn an_apply_that_cannot_be_started_marks_the_revision_failed() {
         OperationState::Succeeded
     );
 }
+
+/// DAT-001: the runtime root is set up by setup mode or the installer, not
+/// in a configuration page. Before this, a fresh installation's wizard
+/// draft had no `storage.runtime_root` and never validated.
+#[test]
+fn drafts_without_a_runtime_root_get_the_controllers() {
+    let f = fx();
+    let create = |config: Option<DesiredConfig>| {
+        f.txn
+            .create_draft(
+                &operator(),
+                CreateDraft {
+                    base: None,
+                    config,
+                    secrets: BTreeMap::new(),
+                },
+            )
+            .expect("draft")
+    };
+    // Unknown root (setup mode before "Create runtime root"): left empty.
+    let before = create(None);
+    assert_eq!(before.config.storage.runtime_root, None);
+    f.txn
+        .set_runtime_root(Some(PathBuf::from("/srv/vopnsense")));
+    // An existing draft without a root gets it with its next edit, here an
+    // empty patch (the wizard resumes its draft with one).
+    let resumed = f
+        .txn
+        .patch_draft(
+            &operator(),
+            before.id,
+            PatchDraft {
+                expected: before.id,
+                patch: serde_json::json!({}),
+                secrets: BTreeMap::new(),
+            },
+        )
+        .expect("patch");
+    assert_eq!(
+        resumed.config.storage.runtime_root,
+        Some(PathBuf::from("/srv/vopnsense"))
+    );
+    let mut cfg = valid_config();
+    cfg.storage.runtime_root = None;
+    let filled = create(Some(cfg));
+    assert_eq!(
+        filled.config.storage.runtime_root,
+        Some(PathBuf::from("/srv/vopnsense"))
+    );
+    assert!(
+        !f.txn
+            .validate(filled.id)
+            .expect("validate")
+            .issues
+            .iter()
+            .any(|i| i.path == "storage.runtime_root"),
+        "the filled root validates"
+    );
+    // A root the draft carries (an import or restore) is kept.
+    let mut other = valid_config();
+    other.storage.runtime_root = Some(PathBuf::from("/data/vop"));
+    assert_eq!(
+        create(Some(other)).config.storage.runtime_root,
+        Some(PathBuf::from("/data/vop"))
+    );
+}

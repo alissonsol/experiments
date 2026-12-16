@@ -1000,6 +1000,22 @@ mod tests {
             .await
         );
         let uuid = ctx.runtime_root().expect("root").uuid();
+        // DAT-001: the wizard's drafts carry the chosen root from now on.
+        let draft = ctx
+            .config_txn
+            .create_draft(
+                &crate::testkit::operator(),
+                vop_contracts::api::CreateDraft {
+                    base: None,
+                    config: None,
+                    secrets: std::collections::BTreeMap::new(),
+                },
+            )
+            .expect("draft");
+        assert_eq!(
+            draft.config.storage.runtime_root.as_deref(),
+            Some(root.as_path())
+        );
         // Reopening keeps the identity.
         assert_eq!(open_or_init(&ctx, &root).expect("reopen").uuid(), uuid);
         let wrong = ActivateRequest {

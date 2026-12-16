@@ -203,6 +203,28 @@ Checked afterwards:
 **Usability follow-ups from the first GUI start (2026-12-16).**
 - `newgrp` was needed because group membership applies to new login sessions only. `run.sh` now runs itself through `sg vopnsense-admin` when the group lists the user and the process lacks the group. This was verified on this host.
 - `run.sh` opened both GUIs. Firefox (a snap) then showed a certificate warning for `https://127.0.0.1:47443`: the local admin CA (design D18) is not trusted, `vopnsensectl trust-admin-cert` would import it, and `certutil` (`libnss3-tools`) is not installed. `run.sh` now opens only the native GUI by default in a graphical session; the browser GUI opens with `--browser`.
+
+**Findings in the installed controller's wizard (2026-12-16).**
+
+1. **Stale GUI window.** The native GUI showed "controller unreachable: @vopnsense-controller: untrusted peer (uid 971)".
+   - Cause: the setup-mode GUI from 11:37 was still running, without `vopnsense-admin`. Closing its window only hides it in the tray (APP-005), and the single-instance guard showed that window again on every relaunch.
+   - Without the group, the GUI cannot see `/run/vopnsense/api.sock` (`/run/vopnsense` is 0750 `vopnsense-admin`) or `/etc/vopnsense/install.toml` (`/etc/vopnsense` is 0750 `root:vopnsense`). It therefore fell back to the abstract socket, which the installed controller holds as its instance guard, and rejected that peer.
+   - Workaround: quit from the tray, then run `./run.sh`.
+   - Open: the message should name the missing group instead.
+2. **Interfaces & roles was unusable.** The step showed two JSON text boxes for NIC identities, with Current and Proposed both `null`.
+   - Fixed: the step now has a WAN list and a LAN list of the discovered NICs (`ui/shared/src/tabs/configuration/nic-roles.ts`), and Configuration › Network uses the same lists.
+   - Each entry shows the name, model, MAC, link, addresses and default route.
+   - Wi-Fi, virtual interfaces, and the port already used by the other role are listed but disabled (NET-002).
+   - A configured NIC that discovery no longer finds stays selected, marked missing.
+   - The draft stores the NIC's stable identity.
+   - Open: the WAN, LAN/VLANs, Management, port-forward, exclusion and AV-limit steps are still JSON text boxes.
+3. **Validate always failed** with "storage.runtime_root: a runtime storage root must be selected".
+   - Cause: the runtime root is set up in setup mode and by the installer, and the wizard shows the field read-only. Yet no code put it into a draft, so a fresh installation's draft could never validate.
+   - Why the tests missed it: they all start from `testkit::valid_config()`, which presets the field.
+   - Fixed: `ConfigTxn` now knows the controller's runtime root (at startup, and from "Create runtime root"), and every new draft without a root gets it. The wizard resumes its draft with an empty patch, so an existing draft gets it too. A root a draft already carries (from an import or restore) is kept.
+   - Tests: `config_txn::tests::drafts_without_a_runtime_root_get_the_controllers` and `runtime_root_and_setup_handover`.
+   - On this host, until the next upgrade: draft 5 was patched through the API with `{"storage":{"runtime_root":"/srv/vopnsense"}}`, giving draft 6, which validates with warnings only.
+
 2. The installed controller's wizard (roles, networks, failure policy, IDS and exclusions approval, CA, cache, telemetry), then Validate, Plan and Activate with `ACTIVATE` and the `APPROVE` of the administration path, all from the console.
 3. Evidence to record:
    - the activation operation's steps;

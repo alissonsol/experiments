@@ -44,6 +44,7 @@ use parking_lot::{Mutex, RwLock};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use vop_contracts::api::{
     ApplyDraft, ApproveDraft, ConfigDiff, ConfigFormat, ConfigView, CreateDraft, DraftView,
@@ -240,6 +241,10 @@ pub struct ConfigTxn {
     /// and the supersede of the patched one must be one step, or two
     /// concurrent patches of the same draft would both succeed (CFG-001).
     patching: Mutex<()>,
+    /// The controller's runtime root (DAT-001): set up by setup mode or the
+    /// installer, never chosen in a configuration page. A new draft without
+    /// `storage.runtime_root` gets it, so the wizard's drafts validate.
+    runtime_root: RwLock<Option<PathBuf>>,
 }
 
 /// The revision whose apply operation is queued or running.
@@ -332,7 +337,14 @@ impl ConfigTxn {
             tokens: Mutex::new(HashMap::new()),
             applying: Arc::new(Mutex::new(None)),
             patching: Mutex::new(()),
+            runtime_root: RwLock::new(None),
         }
+    }
+
+    /// Records the controller's runtime root, which new drafts without
+    /// `storage.runtime_root` receive (DAT-001).
+    pub fn set_runtime_root(&self, path: Option<PathBuf>) {
+        *self.runtime_root.write() = path;
     }
 
     /// The revision currently being applied, if any.
@@ -546,6 +558,12 @@ impl ConfigTxn {
             return Err(ApiError::validation(issues));
         }
         config.revision = meta.base_applied.unwrap_or_default();
+        if config.storage.runtime_root.is_none() {
+            config
+                .storage
+                .runtime_root
+                .clone_from(&self.runtime_root.read());
+        }
         let toml = to_toml(&config)?;
         let json = serde_json::to_string(&meta).map_err(internal)?;
         let new = NewConfigRevision {

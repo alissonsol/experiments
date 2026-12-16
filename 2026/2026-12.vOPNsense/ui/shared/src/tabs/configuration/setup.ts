@@ -24,13 +24,14 @@ import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
 import { configEditor, planView } from './page';
 import { CONFIRMATION_PHRASES as CONFIRM } from '../../generated/constants';
+import { nicRoles } from './nic-roles';
 import { DISCLOSURE_TEXT, FIELDS } from './sections';
 
 /** Typed confirmation of activation. */
 export const ACTIVATE_PHRASE = CONFIRM.activate;
 
 /** Kind of wizard step. */
-export type StepKind = 'runtime-root' | 'prerequisites' | 'os-check' | 'install-service' | 'fields' | 'ids' | 'exclusions' | 'review';
+export type StepKind = 'runtime-root' | 'prerequisites' | 'os-check' | 'install-service' | 'interfaces' | 'fields' | 'ids' | 'exclusions' | 'review';
 
 /** One wizard step. */
 export interface WizardStep {
@@ -47,7 +48,7 @@ const pick = (fields: readonly FieldDef[], prefix: string): FieldDef[] => fields
 export const WIZARD_STEPS: readonly WizardStep[] = Object.freeze([
   { id: 'runtime-root', label: 'Runtime root', kind: 'runtime-root' },
   { id: 'prerequisites', label: 'Prerequisites', kind: 'prerequisites' },
-  { id: 'interfaces', label: 'Interfaces & roles', kind: 'fields', fields: pick(FIELDS.network, 'interfaces.') },
+  { id: 'interfaces', label: 'Interfaces & roles', kind: 'interfaces' },
   { id: 'wan', label: 'WAN', kind: 'fields', fields: pick(FIELDS.network, 'wan.') },
   { id: 'lan', label: 'LAN/VLANs', kind: 'fields', fields: [...pick(FIELDS.network, 'lan.'), ...pick(FIELDS.network, 'vlans')] },
   { id: 'management', label: 'Management', kind: 'fields', fields: pick(FIELDS.network, 'mgmt') },
@@ -315,6 +316,9 @@ export function setupView(ctx: ViewContext): HTMLElement {
         break;
       case 'install-service':
         content = installServiceStep(c, status);
+        break;
+      case 'interfaces':
+        content = nicRoles(c);
         break;
       case 'ids':
         content = h('div', null, configEditor(c, step.fields ?? [], true), idsStep(c));
