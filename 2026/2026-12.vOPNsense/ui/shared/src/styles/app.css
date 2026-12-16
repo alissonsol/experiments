@@ -135,3 +135,6 @@ textarea { width: 100%; font-family: ui-monospace, monospace; font-size: 12px; }
 .wizard-steps li[aria-current='step'] button { font-weight: 700; }
 .wizard-steps li.done button { color: var(--ok); }
 .warnings li { color: var(--warn); }
+.advisories { padding-left: 20px; }
+.advisories li.warning { color: var(--warn); }
+.advisories li.note { color: var(--muted); }

@@ -74,7 +74,7 @@ impl FakePorts {
     /// fallback checks pass, routing verifies, 3 restarts allowed.
     pub fn new() -> Self {
         let st = FakeState {
-            forwarding: forwarding_status(true, false, false),
+            forwarding: forwarding_status(true, false, false, true),
             fallback_check: fallback_report(true, ""),
             routing_ok: true,
             restart_budget: 3,

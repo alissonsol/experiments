@@ -118,9 +118,15 @@ pub fn tables(
 
 /// Entry steps for an enforcement loss (VM or guest firewall/routing): the
 /// links are cut first (for a VM failure this is best effort, see
-/// [`crate::policy`]), then the boot guard is applied and verified.
+/// [`crate::policy`]), then the boot guard and the route guard are applied
+/// and the result verified.
 pub fn entry_steps(_class: FailureClass) -> Vec<Step> {
-    vec![Step::CutLinks, Step::Guard, Step::VerifyClosed]
+    vec![
+        Step::CutLinks,
+        Step::Guard,
+        Step::RouteGuard,
+        Step::VerifyClosed,
+    ]
 }
 
 /// Exit steps once guest health is independently verified: links up, boot
@@ -224,14 +230,14 @@ mod tests {
 
     #[test]
     fn steps() {
-        assert_eq!(
-            entry_steps(FailureClass::Vm),
-            vec![Step::CutLinks, Step::Guard, Step::VerifyClosed]
-        );
-        assert_eq!(
-            entry_steps(FailureClass::FirewallRouting),
-            vec![Step::CutLinks, Step::Guard, Step::VerifyClosed]
-        );
+        let closed = vec![
+            Step::CutLinks,
+            Step::Guard,
+            Step::RouteGuard,
+            Step::VerifyClosed,
+        ];
+        assert_eq!(entry_steps(FailureClass::Vm), closed);
+        assert_eq!(entry_steps(FailureClass::FirewallRouting), closed);
         assert_eq!(
             exit_steps(),
             vec![Step::LinksUp, Step::ReleaseGuard, Step::VerifyRouting]

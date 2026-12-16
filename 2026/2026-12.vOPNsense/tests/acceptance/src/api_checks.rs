@@ -315,8 +315,20 @@ async fn run_inner(
         }
         ApiCheck::HostInventoryRecorded => {
             let (inv, raw) = get::<HostInventory>(api, paths::HOST_INVENTORY).await?;
+            // The fingerprint identifies the qualified hardware and host
+            // settings (QUAL-001); the raw JSON keeps the profile items and
+            // the inventory advisories.
+            let fingerprint = if inv.qualification_fingerprint.is_empty() {
+                "no qualification fingerprint".to_owned()
+            } else {
+                format!(
+                    "qualification fingerprint {} ({} profile items)",
+                    inv.qualification_fingerprint,
+                    inv.qualification_profile.len()
+                )
+            };
             let observed = format!(
-                "{} / {}, {} CPUs, {} NICs, kvm={}",
+                "{} / {}, {} CPUs, {} NICs, kvm={}, {fingerprint}",
                 inv.os,
                 inv.kernel,
                 inv.cpus,

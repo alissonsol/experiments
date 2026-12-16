@@ -148,13 +148,14 @@ fn vm_failure_fail_closed_guard_restart_and_restore() {
 #[test]
 fn fail_closed_reapplies_guard_when_forwarding_is_not_disabled() {
     let mut s = Sim::steady(FailurePolicy::FailClosed);
-    s.forwarding = forwarding_status(true, true, false);
+    // forwarding on and no route guard: the closed state does not verify
+    s.forwarding = forwarding_status(true, true, false, false);
     s.crash();
     assert!(
         s.alarm_codes()
             .contains(&"host-forwarding-not-disabled".to_owned())
     );
-    s.forwarding = forwarding_status(true, false, false);
+    s.forwarding = forwarding_status(true, false, false, false);
     s.run_secs(6);
     assert!(
         s.count(|a| matches!(
@@ -165,11 +166,97 @@ fn fail_closed_reapplies_guard_when_forwarding_is_not_disabled() {
             }
         )) >= 2
     );
+    // the rewind re-applies the route guard with the boot guard
+    assert!(
+        s.count(|a| matches!(
+            a,
+            Action::NftApply {
+                purpose: NftPurpose::RouteGuard,
+                ..
+            }
+        )) >= 2
+    );
     assert!(
         s.events()
             .iter()
             .any(|e| matches!(e, RecoveryEvent::PolicyEntered { .. }))
     );
+}
+
+/// HW-04: libvirt's `default` NAT network writes `ip_forward` 0->1, which
+/// sets every interface's IPv4 `forwarding` to 1, br-wan and br-lan
+/// included. With the route guard loaded the host still does not route, so
+/// the fail-closed episode verifies closed instead of alarming and
+/// re-applying the guard forever.
+#[test]
+fn libvirt_flipped_bridge_forwarding_still_verifies_closed() {
+    let mut s = Sim::steady(FailurePolicy::FailClosed);
+    s.forwarding = forwarding_status(true, true, false, true);
+    assert!(s.forwarding.bridge_forwarding_enabled());
+    let acts = s.crash();
+    let pos = |p: &dyn Fn(&Action) -> bool| acts.iter().position(p).expect("action");
+    let guard = pos(&|a| {
+        matches!(
+            a,
+            Action::NftApply {
+                purpose: NftPurpose::BootGuard,
+                ..
+            }
+        )
+    });
+    let route_guard = pos(&|a| {
+        matches!(
+            a,
+            Action::NftApply {
+                purpose: NftPurpose::RouteGuard,
+                table,
+            } if table.table == "vopnsense_failclosed"
+        )
+    });
+    let verify = pos(&|a| *a == Action::VerifyHostForwarding);
+    assert!(guard < route_guard && route_guard < verify);
+    assert!(
+        !s.alarm_codes()
+            .contains(&"host-forwarding-not-disabled".to_owned()),
+        "{:?}",
+        s.alarm_codes()
+    );
+    let rec = s.eng.current_record().expect("record");
+    assert!(rec.verified.is_some(), "the episode verified closed");
+    assert_eq!(rec.effective, FailurePolicy::FailClosed);
+    // without the route guard the same sysctls fail the verification
+    let mut s = Sim::steady(FailurePolicy::FailClosed);
+    s.forwarding = forwarding_status(true, true, false, false);
+    s.crash();
+    assert!(
+        s.alarm_codes()
+            .contains(&"host-forwarding-not-disabled".to_owned())
+    );
+}
+
+/// A failing route guard load is retried like the boot guard; the episode
+/// does not verify closed until it is in place.
+#[test]
+fn route_guard_failure_is_retried_before_verification() {
+    let mut s = Sim::steady(FailurePolicy::FailClosed);
+    s.fail.insert("route_guard");
+    s.crash();
+    assert_eq!(s.count(|a| *a == Action::VerifyHostForwarding), 0);
+    s.run_secs(12);
+    assert!(
+        s.count(|a| matches!(
+            a,
+            Action::NftApply {
+                purpose: NftPurpose::RouteGuard,
+                ..
+            }
+        )) >= 2
+    );
+    assert_eq!(s.count(|a| *a == Action::VerifyHostForwarding), 0);
+    s.fail.remove("route_guard");
+    s.run_secs(12);
+    assert!(s.count(|a| *a == Action::VerifyHostForwarding) >= 1);
+    assert!(s.eng.current_record().is_some_and(|r| r.verified.is_some()));
 }
 
 // ------------------------------------------------------------------ VM, fail-open
@@ -289,6 +376,26 @@ fn fail_open_activation_failures_fall_back_to_closed() {
             }
         )) >= 1
     );
+    // the fail-closed fallback path loads the route guard after the guard
+    let guard = s.log.iter().position(|(_, a)| {
+        matches!(
+            a,
+            Action::NftApply {
+                purpose: NftPurpose::BootGuard,
+                ..
+            }
+        )
+    });
+    let route_guard = s.log.iter().position(|(_, a)| {
+        matches!(
+            a,
+            Action::NftApply {
+                purpose: NftPurpose::RouteGuard,
+                ..
+            }
+        )
+    });
+    assert!(guard.is_some() && guard < route_guard, "{route_guard:?}");
     assert_eq!(
         s.eng.current_record().map(|r| r.effective),
         Some(FailurePolicy::FailClosed)
@@ -469,6 +576,15 @@ fn routing_not_verified_within_deadline_relapses_with_backoff() {
         .filter(|(ts, a)| *ts > t && matches!(a, Action::SetVmLinks { up: false }))
         .count();
     assert!(downs_after >= 1);
+    // the fail-closed relapse re-applies the route guard too
+    assert!(s.log.iter().any(|(ts, a)| *ts > t
+        && matches!(
+            a,
+            Action::NftApply {
+                purpose: NftPurpose::RouteGuard,
+                ..
+            }
+        )));
     s.routing_ok = true;
     s.run_until(200, |a| {
         matches!(a, Action::Emit(RecoveryEvent::PolicyExited { .. }))

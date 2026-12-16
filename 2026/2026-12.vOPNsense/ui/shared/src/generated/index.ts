@@ -162,6 +162,8 @@ export type { GuestHealth } from "./GuestHealth";
 export type { GuestService } from "./GuestService";
 export type { GuestServiceName } from "./GuestServiceName";
 export type { GuiCfg } from "./GuiCfg";
+export type { HostAdvisory } from "./HostAdvisory";
+export type { HostAdvisoryLevel } from "./HostAdvisoryLevel";
 export type { HostCapture } from "./HostCapture";
 export type { HostCaptureList } from "./HostCaptureList";
 export type { HostInventory } from "./HostInventory";

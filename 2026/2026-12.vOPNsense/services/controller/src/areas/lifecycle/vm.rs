@@ -104,7 +104,10 @@ fn applied_config(ctx: &AppState) -> Result<DesiredConfig, ApiFailure> {
 /// link reconnected and recovery started in boot mode; recovery raises the
 /// links and releases the guard once the guest is verified healthy. An
 /// already running VM is adopted: recovery starts in normal mode and the
-/// links are left as they are.
+/// links are left as they are. In both cases the route guard is loaded
+/// when the helper reports it missing and the fail-open fallback is not
+/// loaded ([`recovery::ensure_route_guard`]); the boot guard is never
+/// loaded for an adopted VM.
 pub async fn bring_up(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), String> {
     let uuid = support::vm_uuid(ctx).ok_or("the VM is not defined")?;
     let state = ctx
@@ -118,6 +121,18 @@ pub async fn bring_up(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), String>
     if !adopt {
         let nics = support::host_nics(ctx, cfg).await?;
         recovery::boot_guard_on(ctx, &nics).await?;
+    }
+    // The route guard, when the helper reports it missing (an installation
+    // activated before it existed, or `nft flush ruleset` from a stop or
+    // restart of nftables.service); never during fail-open. Best effort:
+    // recovery's fail-closed steps load it as well, and the prerequisites
+    // view warns while it is missing (`forwarding.route_guard`).
+    match recovery::ensure_route_guard(ctx).await {
+        Ok(true) => tracing::info!("route guard inet vopnsense_failclosed was missing: loaded"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(error = %e, "route guard not checked or not loaded"),
+    }
+    if !adopt {
         ctx.ports
             .hypervisor
             .start(uuid)

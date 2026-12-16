@@ -30,7 +30,16 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
      add to `cfg.validate()`. It covers Wi-Fi, reserved names, role
      conflicts, host connectivity that activation will remove (warning),
      management overlap with discovered addresses, IPv6 port forwards
-     that would need NAT66, and fail-open DNS disclosures.
+     that would need NAT66, and fail-open DNS disclosures. For a present
+     role NIC it also warns (HW-05) when a non-vOPNsense systemd-networkd
+     `.network` file (`NicInfo::networkd_file`) sorts before
+     `00-vopnsense-port-<nic>.network`
+     (`vop_contracts::privileged::NETWORKD_PORT_PREFIX`, the helper's
+     prefix) and so would configure the NIC first, when the NIC is a port
+     of another bridge or bond (`master`), and when NetworkManager has an
+     active connection on it that is not only observed (`nm_state` without
+     `externally`). The controller shows the warnings on draft validation
+     without changing validity.
 2. **Management proposal** (NET-009):
    `mgmt::propose(&cfg, &MgmtDiscovery { routes, addresses }, machine_id)`
    returns the API type `MgmtProposal { proposal: Option<MgmtCfg>, rejected }`
@@ -38,9 +47,19 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
    `mgmt::check_current` re-checks an approved configuration.
 3. **Capture before change** (NET-010):
    `capture::capture_plan(runtime_root, now, "pre-activation") -> CapturePlan`
-   lists the directories, fixed-argv JSON dumps and sysctls that
-   `PrivOp::CaptureHostNetwork` copies. `CapturePlan::summary(now)` gives the
-   `HostCapture` API record. Store `capture_id` with the applied revision.
+   lists the directories, fixed-argv dumps and sysctls that
+   `PrivOp::CaptureHostNetwork` copies. The directory list is
+   `vop_contracts::privileged::HOST_NETWORK_CAPTURE_DIRS`, the same list
+   the helper's capture sources are built from (`/etc/netplan`, the
+   NetworkManager `system-connections` and `conf.d`, `/etc/systemd/network`;
+   tests in both crates pin it). The command outputs are named by
+   `HOST_NETWORK_CAPTURE_OUTPUTS` (`ip-addr.json`, `ip-link.json`,
+   `ip-route4.json`, `ip-route6.json`, `nft-ruleset.nft`), paired with the
+   fixed argv the helper runs, and the sysctls go into
+   `HOST_NETWORK_CAPTURE_MANIFEST` (`manifest.json`). `CapturePlan::summary(now)`
+   gives the `HostCapture` API record: the directories, the outputs and
+   `manifest.json`, which is what the helper writes
+   (`capture_summary_names_what_the_helper_writes`). Store `capture_id` with the applied revision.
 4. **Host topology** (design 12.1):
    - `HostTopology::from_config(&cfg, &nics)?` then `.render()? -> TopologyFiles`
      (`90-vopnsense-*` networkd files plus the NetworkManager drop-in).
@@ -54,10 +73,21 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
      the identities against the live NICs (udev `ID_PATH`, `ip -j link`
      permanent MAC) before writing, and adds `Path=`/`PermanentMACAddress=`
      to its own port files' `[Match]` (next to `Name=`).
-   - `sysctl::topology_sysctls()` (bridge netfilter off) -> `SysctlSetting::priv_op()`.
-   - nftables: `nft::boot_guard_on(&nics)` before the VM starts,
-     `nft::bridge_table(&nics, probe_port)`, and `nft::boot_guard_off()` once
-     the VM links are up. Use `NftTable::priv_op()` for each.
+   - `sysctl::topology_sysctls()` (bridge netfilter off) lists the keys;
+     the helper's `ApplyHostTopology` writes them itself when
+     `br_netfilter` is loaded, so the controller does not send them.
+   - nftables: `nft::boot_guard_on(&nics)` and `nft::route_guard()` before
+     the VM starts, `nft::bridge_table(&nics, probe_port)`, and
+     `nft::boot_guard_off()` once the VM links are up. Use
+     `NftTable::priv_op()` for each. The route guard
+     `inet vopnsense_failclosed` (forward hook, priority -200) drops
+     every routed packet entering or leaving `br-wan`, `br-lan`,
+     `br-wan.*`, `br-lan.*` (VLAN devices), `vop-ppp0` and `vopmgmt0`. It
+     stays loaded in normal operation, so the host does not route even when
+     `ip_forward` and the per-bridge `forwarding` read 1 (libvirt's NAT
+     network sets them). It relies on bridge netfilter being off: with
+     `bridge-nf-call-*=1` it would drop bridged traffic too.
+     `nft::route_guard_off()` removes it.
 5. **Guest firewall** (NET-007, design 12.4; static-route destinations
    of a network get their own default pass, are isolated from the other
    networks, are covered by exceptions and, inside RFC 1918, are NATed):
@@ -110,7 +140,9 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
    - `activate_op()` gives `PrivOp::FallbackActivate { profile_id }`. The
      helper's order is fixed; `activation: Vec<ActivationStep>` describes
      it (capture sysctls, detach taps, load the fallback and bridge
-     tables, set MACs, install the networkd files, reload, announce
+     tables, then remove the route guard (`failclosed.nft` in the
+     profile is the guard to load again at deactivation, before the
+     fallback table is deleted), set MACs, install the networkd files, reload, announce
      gateways, dnsmasq, WAN (`networkctl reconfigure br-wan` or pppd),
      apply sysctls, verify ≤ 30 s, the verification being the
      controller's job), and `deactivation: Vec<DeactivationStep>`
@@ -118,6 +150,12 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
      recorded by `CaptureSysctls`; its `defaults` (0) are only a last
      resort when no value was recorded, so host forwarding that was on
      before stays on.
+   - **IPv4 routing in fail-open**: `sysctl::fallback_activation` emits
+     `net.ipv4.ip_forward=1` and then `net.ipv4.conf.<if>.forwarding=1`
+     for `br-wan`, the WAN link when it differs (`br-wan.<vid>`) and every
+     protected host interface (`br-lan`, its VLAN devices). Writing 1 to an
+     `ip_forward` that already reads 1 does not reset per-interface values
+     that were set to 0. They are captured and reverted like the other keys.
    - **IPv6 routing in fail-open**: the kernel forwards IPv6 received on
      an interface only with `net.ipv6.conf.all.forwarding=1` or the
      per-interface `force_forwarding=1` (kernel ≥ 6.17; Ubuntu 26.04 ships
@@ -141,12 +179,22 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
      (`ifname vop-ppp0`, `nic-<br-wan|br-wan.vid>`, `rp_pppoe_service`,
      `usepeerdns`, `replacedefaultroute`) in `/run/vopnsense-privileged/fallback`.
 7. **Deactivate and restore** (NET-010):
-   `capture::restore_plan(capture_id, &topology_files, &nics, &captured_sysctls, disable_autostart)? -> RestorePlan`.
-   Step order: stop VM, deactivate fallback, remove the nft tables, remove
-   the vOPNsense files, delete `br-wan`/`br-lan`, restore the capture,
-   regenerate netplan (fixed argv `netplan generate`), restore sysctls,
-   reload NetworkManager/networkd, `networkctl reconfigure <wan nic> <lan nic>`.
-   `RestorePlan::priv_ops()` returns the privileged operations in order.
+   `capture::restore_plan(capture_id, &topology_files, &nics, disable_autostart)? -> RestorePlan`.
+   Step order: stop VM, deactivate fallback, remove the nft tables (the
+   fallback, bridge and boot guard tables), then the steps the helper's
+   `RestoreHostNetwork` runs as one operation: remove the vOPNsense files,
+   delete `br-wan`/`br-lan`, restore the capture, regenerate netplan
+   (fixed argv `netplan generate`), reload networkd/NetworkManager,
+   `networkctl reconfigure <wan nic> <lan nic>`, restore the captured
+   sysctls (from the capture's `manifest.json`; the helper also removes
+   the persisted boot guard file at the end). Then remove the route guard
+   (only after the bridges are gone, so a failed restore leaves the host
+   closed; the deleting script also removes the persisted
+   `/etc/nftables.d/vopnsense_failclosed.nft`) and disable autostart.
+   `RestorePlan::priv_ops()` returns the privileged operations in order
+   (`FallbackDeactivate`, three `NftApply` removals,
+   `RestoreHostNetwork`, the route guard removal, `ServiceControl`
+   disable); it sends no `SetSysctl`.
    `disclosures` tells the operator that cables must be moved back by hand;
    the VM, cache and telemetry are kept.
 
@@ -157,7 +205,7 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
 | `model` | fixed names, all from `vop_contracts::names` (`br-wan`, `br-lan`, VM taps `vop-wan`/`vop-lan`/`vop-mgmt` — the same constants `vop-virtualization`'s `domain_xml` re-exports, never using libvirt's reserved `vnet`/`vif`/`macvtap` prefixes —, `vopmgmt0`, `vop-ppp0`), install paths, `HostNics`, `ProtectedNet` (incl. static-route destinations), `WanIfaces`, NAT sources |
 | `networkd` | unit-file model, injection-safe renderer, parser for semantic checks |
 | `host_topology`, `nm`, `vlan` | normal topology files |
-| `nft` | `vopnsense_bridge`, `vopnsense_boot_guard`, `vopnsense_fallback` |
+| `nft` | `vopnsense_bridge`, `vopnsense_boot_guard`, `vopnsense_fallback`, route guard `inet vopnsense_failclosed` |
 | `firewall` | base pf policy, `InterfaceMap` |
 | `wan`, `lan`, `dnsmasq`, `sysctl` | fallback pieces (WAN identity reuse: client ID, DUID; gateway identity: guest MACs, EUI-64 link-local, same gateway addresses) |
 | `fallback_render` | `FallbackProfile` bundle |
@@ -205,7 +253,7 @@ fragments, the tmpfiles/sysusers lines and the unit lines. The exact list:
 | `d /var/lib/vopnsense 0755 root vopnsense -` | `vopnsense.tmpfiles` (fragment `packaging/host/vopnsense-privileged.tmpfiles`) | helper base directory: root-owned, not group/other-writable (helper refuses to start otherwise) |
 | `d /var/lib/vopnsense/privileged 0700 root root -` | same | helper state, journal, fallback and topology records |
 | `d /var/lib/vopnsense/staged-releases 0750 vopnsense vopnsense -` | same | controller download area (never read by the helper; `InstallRelease` only activates root-installed releases) |
-| `d /etc/nftables.d 0755 root root -` | same | persisted boot guard |
+| `d /etc/nftables.d 0755 root root -` | same | persisted boot guard and route guard |
 | `u vopnsense - "vOPNsense controller" /var/lib/vopnsense /usr/sbin/nologin` | `vopnsense.sysusers` (fragment `packaging/host/vopnsense-privileged.sysusers`) | controller UID (peer check) and owner of the runtime root and the fallback profiles |
 | `RuntimeDirectory=vopnsense-privileged`, `RuntimeDirectoryMode=0700`, `RuntimeDirectoryPreserve=yes` | `vopnsense-privileged.service` | `/run/vopnsense-privileged/fallback` (dnsmasq.conf, leases, pid, pppoe.options). `RuntimeDirectoryPreserve=yes` is required: without it systemd deletes the directory whenever the helper stops (`Restart=on-failure`, `InstallRelease` restarts) while the transient `vopnsense-fallback-dnsmasq` / `-pppd` units still run from it, and the fail-open leases could no longer be exported at `FallbackDeactivate` |
 | `ReadWritePaths=/etc/systemd/network /var/lib/vopnsense /etc/nftables.d` | `vopnsense-privileged.service` | topology files, fallback drop-ins/VLAN files, state |

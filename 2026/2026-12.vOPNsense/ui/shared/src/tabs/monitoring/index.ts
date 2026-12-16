@@ -5,6 +5,7 @@
 // Security health, Proxy & cache health, and the operations and events
 // timeline. Units and measurement intervals are explicit; unavailable
 // values show "—".
+import { advisoryList } from '../../components/advisories';
 import { imageRetentionPanel } from '../../components/images';
 import { DataTable } from '../../components/table';
 import { agoText, badge, val } from '../../components/value';
@@ -102,6 +103,14 @@ function host(ctx: ViewContext): HTMLElement {
         { label: 'CPU utilization', name: METRIC.hostCpu, max: 100 },
         { label: 'Memory used', name: METRIC.hostMemUsed },
         { label: 'Memory utilization', name: METRIC.hostMemUtil, max: 100 },
+        { label: 'Swap used', name: METRIC.hostSwapUsed },
+        { label: 'Memory pressure, some (10 s)', name: METRIC.hostMemPressureSomeAvg10, max: 100 },
+        { label: 'Memory pressure, some (60 s)', name: METRIC.hostMemPressureSomeAvg60, max: 100 },
+        { label: 'Memory pressure, full (60 s)', name: METRIC.hostMemPressureFullAvg60, max: 100 },
+        { label: 'CPU temperature', name: METRIC.hostCpuTemp, perSeries: true },
+        { label: 'CPU clock, average', name: METRIC.hostCpuFreqAvg },
+        { label: 'CPU clock, lowest CPU', name: METRIC.hostCpuFreqMin },
+        { label: 'CPU clock, highest CPU', name: METRIC.hostCpuFreqMax },
         { label: 'Disk utilization', name: METRIC.hostDiskUtil, max: 100, perSeries: true },
         { label: 'Disk used', name: METRIC.hostDiskUsed, perSeries: true },
         { label: 'Disk total', name: METRIC.hostDiskTotal, perSeries: true },
@@ -119,8 +128,10 @@ function host(ctx: ViewContext): HTMLElement {
           ['IOMMU', v.iommu ? 'enabled' : 'disabled'],
           ['Filesystem total', val(fmtBytes(v.fs_total))],
           ['Filesystem free', val(fmtBytes(v.fs_free))],
+          ['Qualification fingerprint', val(v.qualification_fingerprint || null, 'not computed')],
         ]),
       ),
+      loaded(ctx, inv, (v) => advisoryList(v.advisories)),
     ),
   );
 }

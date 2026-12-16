@@ -6,18 +6,27 @@
 //! diff into planned impact steps, and an approved plan into operation
 //! steps in dependency order:
 //!
-//! 1. `store-secrets` (secret values supplied with the draft);
-//! 2. `host-topology` (privileged `ApplyHostTopology`);
-//! 3. `vm-definition` (lifecycle hook);
-//! 4. `guest-config`: the vOPNsense-owned `config.xml` sections, the
+//! 1. `host-admin-path`, only when an applied configuration changes which
+//!    NIC is WAN or LAN: the host administration path for the new roles,
+//!    with an acknowledgement (typed `APPROVE`) when a session runs over a
+//!    new role NIC or no wired NIC stays outside the roles (HW-01). The
+//!    activation has its own step: the apply of a running activation skips
+//!    this one for the roles that step checked, which matters on a
+//!    re-activation after deactivate-and-restore (the applied revision is
+//!    kept, so that apply has a previous configuration);
+//! 2. `rogue-dhcp-check` (NET-004), when a network switches DHCP on;
+//! 3. `store-secrets` (secret values supplied with the draft);
+//! 4. `host-topology` (privileged `ApplyHostTopology`);
+//! 5. `vm-definition` (lifecycle hook);
+//! 6. `guest-config`: the vOPNsense-owned `config.xml` sections, the
 //!    merged firewall rule set, the IDS and proxy models;
-//! 5. `guest-files`: Squid, cache, Suricata and icapd files (guestd runs
+//! 7. `guest-files`: Squid, cache, Suricata and icapd files (guestd runs
 //!    the built-in reload of every changed file);
-//! 6. `service-reloads`: the `configctl` reloads, in order;
-//! 7. `enrollment-aliases`: `vop_enrolled4/6` pushed live again;
-//! 8. `fallback-profile`: the fail-open profile re-rendered and stored;
-//! 9. `verify`: guest health after the change;
-//! 10. `record`: the interface map, fingerprint and digests of the
+//! 8. `service-reloads`: the `configctl` reloads, in order;
+//! 9. `enrollment-aliases`: `vop_enrolled4/6` pushed live again;
+//! 10. `fallback-profile`: the fail-open profile re-rendered and stored;
+//! 11. `verify`: guest health after the change;
+//! 12. `record`: the interface map, fingerprint and digests of the
 //!     revision are persisted.
 //!
 //! Every step with an external effect has an undo that re-delivers the
@@ -507,6 +516,23 @@ impl ApplyPipeline for VopPipeline {
             },
             Scope::All,
         ));
+        // HW-01: a change of the interface roles after activation moves
+        // other NICs into the bridges; before anything changes, the
+        // operator acknowledges a session or the only administration NIC
+        // on a new role NIC. Not inside a running activation that checked
+        // these roles itself (a re-activation after deactivate-and-restore
+        // applies with the kept revision as the previous configuration).
+        if s.host
+            && input.previous.as_ref().is_some_and(|(_, prev)| {
+                crate::areas::lifecycle::admin_path::roles_changed(prev, &input.target)
+            })
+            && !crate::areas::lifecycle::admin_path::checked_by_running_activation(
+                &ctx,
+                &input.target,
+            )
+        {
+            steps.push(Box::new(HostAdminPath { run: run.clone() }));
+        }
         // NET-004: before anything changes, no network may switch its DHCP
         // server on while another DHCP server answers there.
         if s.guest
@@ -880,6 +906,40 @@ impl OpStep for RogueDhcpGate {
     }
 }
 
+/// The host administration path for changed interface roles (HW-01,
+/// `lifecycle::admin_path`): read-only, but may wait for the operator's
+/// acknowledgement; a denial fails the apply before the host changes.
+struct HostAdminPath {
+    run: Arc<Run>,
+}
+
+#[async_trait]
+impl OpStep for HostAdminPath {
+    fn name(&self) -> String {
+        "host-admin-path".into()
+    }
+    async fn run(&self, cx: &StepCx) -> Result<(), StepError> {
+        cx.report("checking the host administration path for the new interface roles");
+        let note = self
+            .run
+            .ports
+            .acknowledge_host_access(cx, self.run.actor.as_ref(), &self.run.target_cfg)
+            .await
+            .map_err(port_err)?;
+        if let Some(m) = note {
+            cx.note_step(m);
+        }
+        Ok(())
+    }
+    // Read-only: nothing to restore.
+    fn undoable(&self) -> bool {
+        true
+    }
+    async fn undo(&self, _cx: &StepCx) -> Result<(), StepError> {
+        Ok(())
+    }
+}
+
 struct HostTopology {
     run: Arc<Run>,
 }
@@ -905,11 +965,19 @@ impl OpStep for HostTopology {
             )
         })?;
         cx.report("applying the host bridge topology");
-        self.run
+        let message = self
+            .run
             .ports
             .apply_host_topology(self.run.actor()?, spec)
             .await
-            .map_err(port_err)
+            .map_err(port_err)?;
+        // the helper's result: bridge netfilter keys turned off and the
+        // HW-05 warnings (NetworkManager still managing a role NIC, an
+        // address left on it), kept on this step
+        if !message.is_empty() {
+            cx.note_step(message);
+        }
+        Ok(())
     }
     fn undoable(&self) -> bool {
         self.run
@@ -929,6 +997,7 @@ impl OpStep for HostTopology {
             .ports
             .apply_host_topology(self.run.actor()?, spec)
             .await
+            .map(|_| ())
             .map_err(port_err)
     }
 }

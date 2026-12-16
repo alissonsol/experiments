@@ -58,6 +58,26 @@
       "value": "1"
     },
     {
+      "key": "net.ipv4.conf.br-wan.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv4.conf.br-wan.7.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv4.conf.br-lan.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv4.conf.br-lan.20.forwarding",
+      "value": "1"
+    },
+    {
+      "key": "net.ipv4.conf.br-lan.30.forwarding",
+      "value": "1"
+    },
+    {
       "key": "net.ipv6.conf.br-wan.forwarding",
       "value": "1"
     },

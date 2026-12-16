@@ -712,6 +712,35 @@ fn recheck_compatibility(ctx: &AppContext, plan: &ApplyPlan) -> Result<(), StepE
     Ok(())
 }
 
+/// Operator text for a failed snapshot creation. The create list saves the
+/// domain XML into the VM directory first; when that write is refused, the
+/// VM directory is not writable by the controller user (it must be
+/// vopnsense:vopnsense 0750, which the installer restores) and nothing was
+/// changed yet.
+fn snapshot_create_error(
+    vm_dir: &std::path::Path,
+    rep: &snapshot::ExecReport,
+    e: &vop_maintenance::MaintenanceError,
+) -> String {
+    use vop_maintenance::MaintenanceError as M;
+    let denied = |s: &std::io::Error| s.kind() == std::io::ErrorKind::PermissionDenied;
+    let refused = match e {
+        M::Io { source, .. } | M::Storage(vop_storage::StorageError::Io { source, .. }) => {
+            denied(source)
+        }
+        _ => false,
+    };
+    if rep.completed.is_empty() && refused {
+        format!(
+            "{e}: the controller user cannot write {}; run scripts/host/install-service.sh \
+             again (it restores vopnsense:vopnsense 0750 on the VM directory); nothing was changed",
+            vm_dir.display()
+        )
+    } else {
+        e.to_string()
+    }
+}
+
 fn snapshot_step(ctx: &AppState, slot: SnapshotSlot, snapshot_only: bool) -> crate::ops::FnStep {
     let (c, s) = (ctx.clone(), slot.clone());
     let (cu, su) = (ctx.clone(), slot);
@@ -753,7 +782,7 @@ fn snapshot_step(ctx: &AppState, slot: SnapshotSlot, snapshot_only: bool) -> cra
                 snapshot::plan_firmware_snapshot(&target, c.clock.now()).map_err(step_err)?;
             snapshot::execute(&*backend.runner(), &plan.create)
                 .await
-                .map_err(|f| step_err(f.1))?;
+                .map_err(|f| StepError::new(snapshot_create_error(&target.vm_dir, &f.0, &f.1)))?;
             cx.report(format!("snapshot {} created", plan.name));
             *s.lock() = SlotState::Taken(plan);
             Ok(())

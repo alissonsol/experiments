@@ -29,6 +29,16 @@ export const METRIC_NAMES = Object.freeze({
   hostDiskTotal: "host.disk.total",
   hostDiskUtil: "host.disk.util",
   hostDiskUsed: "host.disk.used",
+  hostSwapTotal: "host.swap.total",
+  hostSwapUsed: "host.swap.used",
+  hostMemPressureSomeAvg10: "host.mem.pressure.some.avg10",
+  hostMemPressureSomeAvg60: "host.mem.pressure.some.avg60",
+  hostMemPressureFullAvg10: "host.mem.pressure.full.avg10",
+  hostMemPressureFullAvg60: "host.mem.pressure.full.avg60",
+  hostCpuTemp: "host.cpu.temp",
+  hostCpuFreqMin: "host.cpu.freq.min",
+  hostCpuFreqAvg: "host.cpu.freq.avg",
+  hostCpuFreqMax: "host.cpu.freq.max",
   vmCpu: "vm.cpu.util",
   vmMemActual: "vm.mem.actual",
   guestCpu: "guest.cpu.util",
@@ -60,3 +70,14 @@ export const METRIC_NAMES = Object.freeze({
   proxyRequests: "proxy.requests",
   cacheUtil: "cache.util",
 } as const);
+
+/** Monitoring metric label names (vop_contracts::metrics::LABELS); `host` is on every host sampler series. */
+export const METRIC_LABELS = Object.freeze({
+  host: "host",
+  path: "path",
+  iface: "iface",
+  sensor: "sensor",
+} as const);
+
+/** Host firewall warnings about the guest's connections on vopmgmt0 (vop_contracts::api::GUEST_INPUT_FIREWALL_IDS). */
+export const GUEST_INPUT_FIREWALL_IDS: readonly string[] = Object.freeze(["firewall.ufw","firewall.firewalld","firewall.nftables"]);

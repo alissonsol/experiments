@@ -24,7 +24,7 @@ use crate::error::{NetworkError, Result};
 use crate::files::{RenderedFile, manifest, sha256_hex};
 use crate::helper_profile::{
     BRIDGE_NFT_FILE, BRIDGE_RESTORE_NFT_FILE, EXPORTED_LEASES_FILE, HelperProfile, NFT_FILE,
-    PPPOE_SECRET_FILE, PROFILE_JSON, helper_profile, map_networkd,
+    PPPOE_SECRET_FILE, PROFILE_JSON, ROUTE_GUARD_NFT_FILE, helper_profile, map_networkd,
 };
 use crate::lan::render_lan_networkd;
 use crate::model::{
@@ -33,6 +33,7 @@ use crate::model::{
 };
 use crate::nft::{
     NftFamily, NftTable, TABLE_FALLBACK, bridge_table, bridge_table_fallback, fallback_table,
+    route_guard, route_guard_off,
 };
 use crate::sysctl::{
     SysctlSetting, fallback_activation, fallback_deactivation, fallback_sysctl_limitations,
@@ -114,7 +115,10 @@ pub enum ActivationStep {
         /// Taps.
         taps: Vec<String>,
     },
-    /// Load nft tables atomically, in order.
+    /// Load nft tables atomically, in order: the fallback table, the
+    /// fail-open bridge variant, then the removal of the route guard
+    /// (`inet vopnsense_failclosed`), so nothing routes before the
+    /// fallback policy exists.
     LoadNft {
         /// Tables.
         tables: Vec<NftTable>,
@@ -233,7 +237,9 @@ pub enum DeactivationStep {
         /// Keys in revert order with their last-resort values.
         defaults: Vec<SysctlSetting>,
     },
-    /// Load nft tables (fallback removal, normal bridge confinement).
+    /// Load nft tables, in order: normal bridge confinement, the route
+    /// guard (before the fallback table goes, so there is no unguarded
+    /// moment), fallback removal.
     LoadNft {
         /// Tables.
         tables: Vec<NftTable>,
@@ -377,6 +383,8 @@ pub fn render_fallback_profile(
     let fb = fallback_table(cfg)?;
     let fb_remove = NftTable::removal(NftFamily::Inet, TABLE_FALLBACK)?;
     let bridge_normal = bridge_table(&ctx.nics, ctx.probe_port.as_deref())?;
+    let guard = route_guard()?;
+    let guard_remove = route_guard_off()?;
 
     // profile.json in the helper's schema.
     let sysctls = fallback_activation(cfg)?;
@@ -390,6 +398,7 @@ pub fn render_fallback_profile(
         nft_file(NFT_FILE, &fb),
         nft_file(BRIDGE_NFT_FILE, &bridge_fb),
         nft_file(BRIDGE_RESTORE_NFT_FILE, &bridge_normal),
+        nft_file(ROUTE_GUARD_NFT_FILE, &guard),
         dns.conf.clone(),
         dns.leases.clone(),
     ];
@@ -411,7 +420,7 @@ pub fn render_fallback_profile(
             taps: helper.vm_taps.clone(),
         },
         ActivationStep::LoadNft {
-            tables: vec![fb, bridge_fb],
+            tables: vec![fb, bridge_fb, guard_remove],
         },
         ActivationStep::SetMac {
             iface: BR_WAN.into(),
@@ -526,7 +535,7 @@ pub fn render_fallback_profile(
     }
     deactivation.push(DeactivationStep::DeleteLinks { names: links });
     deactivation.push(DeactivationStep::LoadNft {
-        tables: vec![fb_remove, bridge_normal],
+        tables: vec![bridge_normal, guard, fb_remove],
     });
     deactivation.push(DeactivationStep::RevertSysctls {
         defaults: fallback_deactivation(cfg, &BTreeMap::new())?,
@@ -628,11 +637,48 @@ mod tests {
             "nftables.nft",
             "bridge.nft",
             "bridge-restore.nft",
+            "failclosed.nft",
             "dnsmasq.conf",
             "dnsmasq.leases",
         ] {
             assert!(p.file(f).is_some(), "{f}");
         }
+        // The route guard goes only once the fallback policy is loaded and
+        // returns before the fallback table is removed.
+        assert_eq!(
+            p.file("failclosed.nft").expect("route guard").content,
+            route_guard().expect("guard").ruleset
+        );
+        let names = |tables: &[NftTable]| -> Vec<(String, bool)> {
+            tables
+                .iter()
+                .map(|t| (t.name.clone(), t.ruleset.contains("chain")))
+                .collect()
+        };
+        let load = p.activation.iter().find_map(|s| match s {
+            ActivationStep::LoadNft { tables } => Some(names(tables)),
+            _ => None,
+        });
+        assert_eq!(
+            load,
+            Some(vec![
+                ("vopnsense_fallback".to_owned(), true),
+                ("vopnsense_bridge".to_owned(), true),
+                ("vopnsense_failclosed".to_owned(), false),
+            ])
+        );
+        let unload = p.deactivation.iter().find_map(|s| match s {
+            DeactivationStep::LoadNft { tables } => Some(names(tables)),
+            _ => None,
+        });
+        assert_eq!(
+            unload,
+            Some(vec![
+                ("vopnsense_bridge".to_owned(), true),
+                ("vopnsense_failclosed".to_owned(), true),
+                ("vopnsense_fallback".to_owned(), false),
+            ])
+        );
         assert!(
             p.file("nftables.nft")
                 .expect("nft")

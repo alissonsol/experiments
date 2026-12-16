@@ -222,6 +222,12 @@ kind only) and no bundle is offered.
   is started by the controller's lifecycle first, review finding
   snapshot-1). This keeps the design's "no snapshot `PrivOp`" decision
   (design 0.3). Removing the overlay and the saved XML only needs the VM
-  directory to be writable by the controller user (group `libvirt-qemu`,
-  setgid directory), which packaging must provision; a failed removal is
-  reported as a step error.
+  directory to be writable by the controller user. The controller user owns
+  `<root>/vm` (0750; vop-storage creates it and `vopnsense-install` restores
+  owner and mode, without setgid, at every install and upgrade; QEMU gets
+  search access through an ACL). It must never be group-writable for the
+  QEMU user: a compromised QEMU could then swap the saved domain XML that
+  the revert redefines. A failed removal is reported as a step error. The
+  create list saves the domain XML into the VM directory first, so a VM
+  directory the controller cannot write fails before any snapshot exists
+  (test `unwritable_vm_dir_fails_before_the_snapshot`).

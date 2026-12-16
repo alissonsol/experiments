@@ -13,24 +13,34 @@ use std::sync::Arc;
 use vop_contracts::privileged::{validate_ifname, validate_package_name};
 use vop_domain::UtcTimestamp;
 
+use crate::access;
+use crate::advisories::{self, AdvisoryFacts, HostChecks, LocalHostCheck};
 use crate::cpu::{CpuInfo, parse_cpuinfo};
 use crate::error::HostError;
+use crate::firewall;
+use crate::forwarding;
 use crate::hypervisors::{ExclusivityReport, OwnVm, detect_foreign_vms};
-use crate::inventory::{CollectionError, HostInventory, KvmInfo, RuntimeRootFs};
+use crate::inventory::{
+    BUILD_PATHS, COMPONENT_NETWORK_MANAGEMENT, COMPONENT_NICS, COMPONENT_PLATFORM,
+    COMPONENT_SERVICES, CollectionError, HostInventory, KvmInfo, RuntimeRootFs,
+};
 use crate::memory::{MemInfo, parse_meminfo};
+use crate::netmgmt;
 use crate::nics::{
     HostNic, NicProbe, apply_default_routes, apply_ethtool, apply_ip_addr,
-    parse_default_route_devs, parse_ethtool, parse_ethtool_features, parse_ip_addr_json,
-    read_sysfs_nics,
+    parse_default_route_devs, parse_ethtool, parse_ethtool_driver_info, parse_ethtool_features,
+    parse_ethtool_priv_flags, parse_fixed_features, parse_ip_addr_json, read_sysfs_nics,
 };
 use crate::os::{GateInputs, HostGate, OsRelease, evaluate_gate, parse_os_release};
 use crate::packages::{
     AptPolicy, DPKG_SHOWFORMAT, InstalledPackage, RequiredPackage, parse_apt_policy,
     parse_dpkg_query, required_packages,
 };
+use crate::platform;
 use crate::prereq::{PrereqInputs, PrerequisiteReport, evaluate};
+use crate::procnet::read_sockets;
 use crate::services::{
-    QUERIED_UNITS, SHOW_PROPERTIES, UnitState, evaluate_services, parse_systemctl_show,
+    QUERIED_UNITS, SHOW_PROPERTIES, UnitState, evaluate_services, parse_systemctl_show, unit,
 };
 use crate::source::{CommandRunner, CommandSpec, FileSource, read_trimmed, tools};
 use crate::storage::{
@@ -66,8 +76,9 @@ pub struct InventoryRequest {
     pub runtime_root: Option<String>,
     /// Run the foreign hypervisor detectors, excluding this VM.
     pub hypervisors: Option<OwnVm>,
-    /// Query supported link modes and offload settings with ethtool (two
-    /// commands per physical NIC).
+    /// Query supported link modes, offload settings, private flags and
+    /// driver/firmware versions with ethtool (four commands per physical
+    /// NIC).
     pub link_modes: bool,
 }
 
@@ -81,6 +92,17 @@ impl InventoryRequest {
             link_modes: true,
         }
     }
+}
+
+/// Whether systemd-networkd and NetworkManager run: `networkctl` and
+/// `nmcli` are only asked while their service runs (neither starts it,
+/// and an idle service has nothing to say about a link).
+fn managers_active(units: &[UnitState]) -> (bool, bool) {
+    let active = |id: &str| unit(units, id).is_some_and(UnitState::active);
+    (
+        active("systemd-networkd.service"),
+        active("NetworkManager.service"),
+    )
 }
 
 /// Host discovery service.
@@ -285,7 +307,10 @@ impl HostDiscovery {
                 let spec = CommandSpec::new(tools::ETHTOOL, &["-k", nic.name.as_str()]);
                 match self.deps.commands.run(&spec).await {
                     Ok(out) if out.success() => match parse_ethtool_features(&out.stdout) {
-                        Ok(f) => nic.offloads = f,
+                        Ok(f) => {
+                            nic.offloads = f;
+                            nic.fixed_offloads = parse_fixed_features(&out.stdout);
+                        }
                         Err(e) => nic.notes.push(format!("offload settings unavailable: {e}")),
                     },
                     Ok(out) => nic.notes.push(format!(
@@ -294,8 +319,66 @@ impl HostDiscovery {
                     )),
                     Err(e) => nic.notes.push(format!("offload settings unavailable: {e}")),
                 }
+                // driver private flags (i40e `disable-fw-lldp`, ...); a
+                // driver without any answers "No private flags defined" or
+                // EOPNOTSUPP, which is not worth a note.
+                let spec =
+                    CommandSpec::new(tools::ETHTOOL, &["--show-priv-flags", nic.name.as_str()]);
+                match self.deps.commands.run(&spec).await {
+                    Ok(out) if out.success() => match parse_ethtool_priv_flags(&out.stdout) {
+                        Ok(f) => nic.private_flags = f,
+                        Err(e) => nic.notes.push(format!("private flags unavailable: {e}")),
+                    },
+                    Ok(out) if out.stderr.contains("Operation not supported") => {}
+                    Ok(out) => nic.notes.push(format!(
+                        "private flags unavailable: {}",
+                        out.error_summary()
+                    )),
+                    Err(e) => nic.notes.push(format!("private flags unavailable: {e}")),
+                }
+                // NIC firmware version (QUAL-001, HW-08).
+                let spec = CommandSpec::new(tools::ETHTOOL, &["-i", nic.name.as_str()]);
+                match self.deps.commands.run(&spec).await {
+                    Ok(out) if out.success() => {
+                        nic.firmware_version = parse_ethtool_driver_info(&out.stdout);
+                    }
+                    Ok(out) => nic.notes.push(format!(
+                        "firmware version unavailable: {}",
+                        out.error_summary()
+                    )),
+                    Err(e) => nic.notes.push(format!("firmware version unavailable: {e}")),
+                }
             }
         }
+        Ok((nics, errors))
+    }
+
+    /// [`Self::nics`] without ethtool plus which service configures each
+    /// NIC (`networkd_file`, `nm_state`, `nm_connection`; HW-05): the
+    /// systemd unit states and `networkctl`/`nmcli` only while the service
+    /// each one talks to runs, as in [`Self::host_check`]. Cheap enough for
+    /// draft validation, which must not collect a full inventory. Unit
+    /// states or link facts that cannot be read are collection errors.
+    pub async fn managed_nics(&self) -> Result<(Vec<HostNic>, Vec<CollectionError>), HostError> {
+        let (mut nics, mut errors) = self.nics(false).await?;
+        let units = match self.services().await {
+            Ok(u) => u,
+            Err(e) => {
+                errors.push(CollectionError {
+                    component: COMPONENT_SERVICES.into(),
+                    message: e.to_string(),
+                });
+                return Ok((nics, errors));
+            }
+        };
+        let (networkd, nm) = managers_active(&units);
+        let network =
+            netmgmt::collect(self.files(), self.deps.commands.as_ref(), networkd, nm).await;
+        netmgmt::apply_to_nics(&network, &mut nics);
+        errors.extend(network.notes.into_iter().map(|message| CollectionError {
+            component: COMPONENT_NETWORK_MANAGEMENT.into(),
+            message,
+        }));
         Ok((nics, errors))
     }
 
@@ -356,6 +439,86 @@ impl HostDiscovery {
         report
     }
 
+    /// Non-blocking host findings (see [`crate::advisories`]) from cheap
+    /// facts only: the NIC list without ethtool, the unit states, file and
+    /// `/proc` reads, and `virsh -r`, `networkctl`, `nmcli` and `busctl
+    /// --auto-start=no` only while the service each one talks to runs (so
+    /// asking never starts a service). `roles` maps NIC stable IDs to roles
+    /// (empty before a configuration exists). Facts that cannot be read
+    /// become notes.
+    pub async fn host_check(&self, roles: &BTreeMap<String, String>) -> HostChecks {
+        let mut notes = Vec::new();
+        let nics = match self.nics(false).await {
+            Ok((n, errors)) => {
+                notes.extend(
+                    errors
+                        .into_iter()
+                        .map(|e| format!("network {}: {}", e.component, e.message)),
+                );
+                Some(n)
+            }
+            Err(e) => {
+                notes.push(format!("network interfaces: {e}"));
+                None
+            }
+        };
+        let units = self.services().await.unwrap_or_else(|e| {
+            notes.push(format!("systemd unit state: {e}"));
+            Vec::new()
+        });
+        let memory = self
+            .memory()
+            .map_err(|e| notes.push(format!("memory: {e}")))
+            .ok();
+        let block_devices = collect_block_devices(self.files()).unwrap_or_else(|e| {
+            notes.push(format!(
+                "block devices (other operating systems not checked): {e}"
+            ));
+            Vec::new()
+        });
+        let (sockets, socket_notes) = read_sockets(self.files());
+        notes.extend(socket_notes);
+        let files = self.files();
+        let commands = self.deps.commands.as_ref();
+        let firewall = firewall::collect(files, &units);
+        let forwarding = forwarding::collect(files, commands, &units).await;
+        let (networkd, nm) = managers_active(&units);
+        let network = netmgmt::collect(files, commands, networkd, nm).await;
+        // Without the NIC list the administration path is unknown, not
+        // absent.
+        let access = nics
+            .as_ref()
+            .map(|n| access::collect(files, &units, n, &sockets));
+        let (platform, platform_notes) =
+            platform::collect(files, commands, &units, &block_devices, &sockets).await;
+        notes.extend(platform_notes);
+        let facts = AdvisoryFacts {
+            nics: nics.unwrap_or_default(),
+            units,
+            firewall: Some(firewall),
+            forwarding: Some(forwarding),
+            network: Some(network),
+            access,
+            platform: Some(platform),
+            memory,
+        };
+        let (advisories, detector_notes) = advisories::evaluate(&facts, roles);
+        notes.extend(detector_notes);
+        HostChecks { advisories, notes }
+    }
+
+    /// `vopnsensectl host check` without a controller: the OS gate plus
+    /// [`Self::host_check`] with no roles.
+    pub async fn local_check(&self) -> LocalHostCheck {
+        let gate = self.gate().await;
+        let HostChecks { advisories, notes } = self.host_check(&BTreeMap::new()).await;
+        LocalHostCheck {
+            gate,
+            advisories,
+            notes,
+        }
+    }
+
     /// Foreign VM detection (VM-002).
     pub async fn exclusivity(&self, own: &OwnVm) -> ExclusivityReport {
         detect_foreign_vms(self.files(), self.deps.commands.as_ref(), own).await
@@ -376,14 +539,14 @@ impl HostDiscovery {
         let memory = self.memory().map_err(|e| note("memory", e)).ok();
         let gate = self.gate().await;
         let (storage, mounts, storage_errors) = self.storage();
-        let nics = match self.nics(req.link_modes).await {
+        let mut nics = match self.nics(req.link_modes).await {
             Ok((n, e)) => {
                 errors.extend(e);
                 n
             }
             Err(e) => {
                 errors.push(CollectionError {
-                    component: "nics".into(),
+                    component: COMPONENT_NICS.into(),
                     message: e.to_string(),
                 });
                 Vec::new()
@@ -410,7 +573,7 @@ impl HostDiscovery {
         };
         let services = self.services().await.unwrap_or_else(|e| {
             errors.push(CollectionError {
-                component: "services".into(),
+                component: COMPONENT_SERVICES.into(),
                 message: e.to_string(),
             });
             Vec::new()
@@ -422,8 +585,38 @@ impl HostDiscovery {
                 fs_type: m.fs_type.clone(),
                 source: m.source.clone(),
                 capacity: self.deps.fs_stats.stat(&m.mount_point).ok(),
+                shared_with: BUILD_PATHS
+                    .iter()
+                    .filter(|p| mount_for_path(&mounts, p).is_some_and(|o| o.dev == m.dev))
+                    .map(|p| (*p).to_owned())
+                    .collect(),
             })
         });
+        // Which service manages each NIC (HW-05); only here, not in
+        // `nics()`, which the management discovery also uses.
+        let (networkd, nm) = managers_active(&services);
+        let network =
+            netmgmt::collect(self.files(), self.deps.commands.as_ref(), networkd, nm).await;
+        netmgmt::apply_to_nics(&network, &mut nics);
+        let (sockets, mut platform_notes) = read_sockets(self.files());
+        let (platform, notes) = platform::collect(
+            self.files(),
+            self.deps.commands.as_ref(),
+            &services,
+            &storage.block_devices,
+            &sockets,
+        )
+        .await;
+        platform_notes.extend(notes);
+        for (component, list) in [
+            (COMPONENT_NETWORK_MANAGEMENT, network.notes),
+            (COMPONENT_PLATFORM, platform_notes),
+        ] {
+            errors.extend(list.into_iter().map(|message| CollectionError {
+                component: component.into(),
+                message,
+            }));
+        }
         let hypervisors = match &req.hypervisors {
             Some(own) => Some(self.exclusivity(own).await),
             None => None,
@@ -444,6 +637,7 @@ impl HostDiscovery {
             packages,
             services,
             hypervisors,
+            platform,
             errors,
         }
     }

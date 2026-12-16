@@ -40,4 +40,22 @@ sriov: boolean,
 /**
  * Role assigned in the applied configuration.
  */
-role: string | null, };
+role: string | null, 
+/**
+ * Bridge, bond or VRF the NIC is enslaved to (`/sys/class/net/<nic>/master`).
+ */
+master: string | null, 
+/**
+ * systemd-networkd `.network` file that configures the NIC, if any
+ * (`networkctl list`).
+ */
+networkd_file: string | null, 
+/**
+ * NetworkManager device state (`connected`, `unmanaged`,
+ * `connected (externally)`, ...), if NetworkManager runs.
+ */
+nm_state: string | null, 
+/**
+ * Active NetworkManager connection (profile) on the NIC, if any.
+ */
+nm_connection: string | null, };

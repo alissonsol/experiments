@@ -102,7 +102,7 @@ Area responsibilities:
 | `lifecycle` | setup runtime root and activation, the rogue DHCP gate (`rogue_dhcp::check`, NET-004: activation step "rogue DHCP check" before the host network changes, and the config pipeline's first step `rogue-dhcp-check` through `ApplyPorts::rogue_dhcp_check` whenever a network's DHCP goes from off to on; the helper's read-only `DhcpProbe` on the LAN NIC, a foreign offer raises the critical `rogue-dhcp-server` alarm and refuses, an incomplete probe refuses, a clean one clears the alarm), the startup sequence (moves the state out of `Starting`), host inventory and prerequisites, VM, network, failure handling and recovery wiring, `ctx.setup` progress, filling `ctx.ports.guest` / `ctx.ports.opn_api` after enrollment |
 | `config_security` | apply pipeline, filtering, IDS, exceptions, guest stream ingestion, security events, protected export (`POST /config/export`) |
 | `proxy_ca_cache` | clients, enrollment and probes, proxy, inspection CA (package, download page, rotation), cache, quarantine, AV limits |
-| `maintenance` | updates, versions, OPNsense image retention (`GET /images`, IMG-002: the stored verified images classified by the last retention run recorded in `images/retention.json` as latest verified, previous known-good or in use, the released files and every limitation), advisories, backups and restore (including the import of an external `.vopbak` with `PUT /backups/{id}`: streamed into a hidden partial file of at most 4 GiB, manifest read from that file (never the whole upload in memory), linked under its original name without replacing anything; identical content (compared in chunks) is accepted again, different content is 409; the answer is built from the manifest just read; `vopnsensectl backup restore <file>` streams every readable local file it is given with a size-scaled timeout (at least 60 s plus 1 s per 20 MiB), so the file named is the one restored: a different file under a stored backup's name stops with the 409 and restores nothing, and an unreadable file falls back to the controller's stored copy only when the controller lists that id), diagnostics, telemetry export |
+| `maintenance` | updates, versions, OPNsense image retention (`GET /images`, IMG-002: the stored verified images classified by the last retention run recorded in `images/retention.json` as latest verified, previous known-good or in use, the released files and every limitation), advisories, backups and restore (including the import of an external `.vopbak` with `PUT /backups/{id}`: streamed into a hidden partial file of at most 4 GiB, manifest read from that file (never the whole upload in memory), linked under its original name without replacing anything; identical content (compared in chunks) is accepted again, different content is 409; the answer is built from the manifest just read; `vopnsensectl backup restore <file>` streams every readable local file it is given with a size-scaled timeout (at least 60 s plus 1 s per 20 MiB), so the file named is the one restored: a different file under a stored backup's name stops with the 409 and restores nothing, and an unreadable file falls back to the controller's stored copy only when the controller lists that id), diagnostics (the bundle's logs hold the journal of the vOPNsense units and, as `host-journal.txt` with its own 1000-line budget, that of `systemd-oomd.service`), telemetry export (a metrics export can be limited to named metrics, `TelemetryExportRequest.metrics`; more than 64 names is refused with 400 before an operation starts, a dataset the telemetry store does not hold with 501) |
 
 ### Adding an operation
 
@@ -309,6 +309,86 @@ FLT-002 statistics count those as `incomplete_scans`, so a clamd
   polkit agent is reported as such (with the terminal command), not as a
   denial. Setup-mode drafts are not carried over (the operation message
   says so).
+* The installed controller keeps the runtime root of `install.toml`:
+  `POST /setup/runtime-root` with another path answers `invalid_state`
+  with the reinstall remedy (`scripts/host/install-service.sh
+  --runtime-root <path>`; data is not moved). The tmpfiles ACL conf, the
+  `ReadWritePaths` drop-ins, the helper and the next start all name the
+  installed root, and the sandboxed controller cannot rewrite them. The
+  installed root always exists while the controller runs: `daemon.rs`
+  opens it at start (`RuntimeRoot::open` with the UUID of `install.toml`),
+  and a missing or replaced root stops the start with
+  `DaemonError::Unavailable` (exit 69). The remedy is restoring the
+  directory with its marker, or the same reinstall, which creates an empty
+  root and records its UUID.
+* Host advisories (PRE-002; design 0.3 "Host advisories"):
+  `evaluate_prerequisites` adds `HostPort::advisories(roles)`
+  (`HostDiscovery::host_check`) to the prerequisite report's `advisories`
+  and `notes`; they never enter `blocking`. The roles come from
+  `support::host_check_config`: the applied configuration while
+  activated, otherwise the newest open draft (the one the wizard
+  activates), so after deactivate-and-restore, which keeps the applied
+  revision, `GET /host/prerequisites` evaluates the draft's roles. The
+  activation's "check prerequisites" step passes the draft it activates
+  (`evaluate_prerequisites_for`). The activation step "check
+  prerequisites" records the warnings (one `warnings: a | b` line) with
+  `StepCx::note_step`, which sets the running step's `message` (kept after
+  the step ends, unlike `StepCx::report`, which later reports and the
+  final message replace). Tested by `host_advisories_do_not_block_activation`
+  and `ops::tests::step_note_outlives_later_reports`.
+  `vopnsensectl host check` without a controller runs
+  `HostDiscovery::local_check` on its own runtime; in text mode it prints
+  each warning as a `warning:` line on stderr after the JSON, with the exit
+  code unchanged.
+* Host administration path (HW-01; design 0.3 "Host administration
+  path"): `areas::lifecycle::admin_path::ensure_admin_path` runs
+  `HostPort::advisories` with the roles of the configuration being
+  applied, records the `access.*` warnings on the step and, when one is
+  `ack_required`, requests one approval (typed `APPROVE`) through
+  `exclusivity::request`/`decided`; a denial, an expiry or no operator
+  fails the step. Activation runs it as the step "host administration
+  path" right after "check prerequisites"; the config pipeline runs it as
+  `host-admin-path` (`ApplyPorts::acknowledge_host_access`, a no-op in
+  `NoPorts`) when an applied configuration exists and `roles_changed`
+  (stable identity of WAN or LAN). The activation step records the roles
+  it checked (`admin_path::record_checked`), and the pipeline leaves the
+  step out while that activation runs and applies the same roles
+  (`admin_path::checked_by_running_activation`): a re-activation after
+  deactivate-and-restore applies with the kept revision as the previous
+  configuration, and by then its topology step has already moved the
+  NICs. Tested by
+  `host_administration_path_is_acknowledged_before_the_host_changes`,
+  `denied_administration_path_aborts_with_nothing_changed`,
+  `reactivation_with_new_roles_checks_the_administration_path_once`,
+  `changed_interface_roles_check_the_administration_path_first` and the
+  module's own tests.
+* Draft validation host warnings (HW-05): `POST
+  /config/drafts/{id}/validate` appends
+  `areas::lifecycle::host::draft_host_warnings`, the warning-severity
+  issues of `vop_network::validate::validate_network` for the draft. The
+  NICs come from the cached inventory, else from `HostPort::nics`
+  (`HostDiscovery::managed_nics`: no ethtool, `networkctl`/`nmcli` only
+  while their service runs). `HostPort::nics` returns a `NicList`: the
+  NICs plus the errors `managed_nics` reported (as `component: message`).
+  When there are errors, one more warning on `interfaces` says the NIC
+  facts are incomplete and which warnings may be missing. Not stored
+  with the draft; `valid` is unchanged. Tested by
+  `draft_warnings_say_when_the_nic_facts_are_incomplete`,
+  `draft_validation_adds_host_warnings_without_changing_validity` (no
+  inventory is collected) and
+  `draft_validation_uses_the_cached_inventory_and_leaves_errors_out`.
+* Bootstrap firewall hint (HW-03): a failed bootstrap, or a `vop-guestd`
+  that does not answer after it, gets the first input-path firewall
+  warning of the cached prerequisites report appended
+  (`vop_host::firewall::drops_guest_connections`; the ids are
+  `vop_contracts::api::GUEST_INPUT_FIREWALL_IDS`, which the UI gets from
+  the generated `constants.ts`). Tested by
+  `a_failed_bootstrap_names_the_host_firewall` and
+  `a_silent_guest_agent_after_the_bootstrap_names_the_host_firewall`.
+* Guest snapshots: a snapshot whose VM directory the controller user
+  cannot write fails before the domain is touched, naming the remedy (run
+  `scripts/host/install-service.sh` again, which restores
+  `vopnsense:vopnsense` 0750 on `<root>/vm`).
 * FAIL-001: with fail-open selected the `fallback` capability is mandatory;
   it is verified only after the helper's `FallbackValidate` dry run of the
   stored profile, and every render/store/validation failure marks it failed.
@@ -361,5 +441,46 @@ FLT-002 statistics count those as `incomplete_scans`, so a clamd
   `vm::bring_up`; on an appliance that is not activated the result is
   "reverted, but the VM could not be started".
 * The activation's host-topology step restores the pre-activation capture
-  itself when it fails (the helper may already have written files).
+  itself when it fails (the helper may already have written files). On
+  success it records the helper's result message on the step
+  (`note_step`: the bridge netfilter keys turned off and the HW-05
+  warnings about NetworkManager still managing a role NIC or an address
+  left on it); the configuration apply's `host-topology` step does the
+  same (`ApplyPorts::apply_host_topology` returns the message).
+* The activation's boot guard step also loads the route guard `inet
+  vopnsense_failclosed` (`recovery::route_guard_on`, approval-exempt,
+  persisted by the helper; HW-04). Its undo removes only the boot guard;
+  the route guard (table and persisted file) is removed by the
+  host-topology step's undo after `RestoreHostNetwork` succeeded, as in
+  deactivate-and-restore, so a failed restore leaves the host closed.
+  When the route guard cannot be loaded the step removes the boot guard
+  it loaded before failing. The route guard stays loaded
+  after activation, and recovery's configuration carries it
+  (`RecoveryConfig.route_guard`, `Step::RouteGuard`).
+* `vm::bring_up` (controller start, VM start, the end of a guest
+  snapshot operation) calls `recovery::ensure_route_guard` after its boot
+  guard step: it asks the helper for `HostForwardingStatus`
+  (`recovery::forwarding_status`) and loads the route guard when neither
+  `route_guard_loaded` nor `fallback_loaded` is set. Best effort: a
+  failure is logged and the bring-up goes on. This covers installs
+  activated before the guard existed and a `nft flush ruleset` from a stop
+  or restart of `nftables.service`; the host check's remedy after such a
+  flush is to restart `vopnsensed.service`. An adopted (running) VM still
+  never gets the boot guard. Tested by
+  `route_guard_is_loaded_only_when_missing_outside_fail_open` and
+  `lifecycle_startup::startup_keeps_links_down_until_healthy` (status
+  query after the boot guard, no route guard load when it is reported
+  loaded).
+* While vOPNsense is activated, `host::evaluate_prerequisites_for` asks the
+  helper for `HostForwardingStatus` and adds
+  `vop_host::forwarding::route_guard_advisories` (the warning
+  `forwarding.route_guard` when the route guard is missing outside
+  fail-open), or a note that the state is unknown when the helper does
+  not answer. Tested by
+  `route_guard_state_comes_from_the_helper_while_activated`.
+* Deactivate-and-restore's `restore_ops` builds
+  `vop_network::capture::restore_plan` without sysctls: the helper's
+  `RestoreHostNetwork` writes the captured sysctls back from the capture's
+  `manifest.json` (the controller used to read a `sysctl.json` the helper
+  never writes) and removes the persisted boot guard file.
 

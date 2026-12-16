@@ -51,11 +51,21 @@ pub mod tools {
     pub const LOGINCTL: &str = "/usr/bin/loginctl";
     /// uname (architecture fallback).
     pub const UNAME: &str = "/usr/bin/uname";
+    /// systemd-networkd link state (`networkctl list --json=short`). Run
+    /// only while networkd is active: the query goes over D-Bus and could
+    /// otherwise bus-activate a stopped networkd.
+    pub const NETWORKCTL: &str = "/usr/bin/networkctl";
+    /// NetworkManager CLI (device and connection state, read-only `-g`
+    /// queries). Run only while NetworkManager is active.
+    pub const NMCLI: &str = "/usr/bin/nmcli";
+    /// D-Bus property reads (`busctl --auto-start=no get-property`). Run
+    /// only while the target service is active, so nothing is started.
+    pub const BUSCTL: &str = "/usr/bin/busctl";
 
     /// Every program discovery may execute.
-    pub const ALL: [&str; 13] = [
+    pub const ALL: [&str; 16] = [
         VIRSH, VBOXMANAGE, VMRUN, LXC, INCUS, MULTIPASS, DPKG_QUERY, APT_CACHE, SYSTEMCTL, IP,
-        ETHTOOL, LOGINCTL, UNAME,
+        ETHTOOL, LOGINCTL, UNAME, NETWORKCTL, NMCLI, BUSCTL,
     ];
 }
 
@@ -102,6 +112,19 @@ pub fn read_number<T: std::str::FromStr>(files: &dyn FileSource, path: &str) -> 
     read_trimmed(files, path).and_then(|s| s.parse().ok())
 }
 
+/// Value of an `E:KEY=value` property in a udev database record
+/// (`/run/udev/data/<id>`); `None` when absent or empty.
+pub fn udev_property(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| {
+            l.strip_prefix("E:")
+                .and_then(|kv| kv.strip_prefix(key))
+                .and_then(|v| v.strip_prefix('='))
+        })
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
 /// Last path component of a symbolic link target.
 pub fn link_basename(files: &dyn FileSource, path: &str) -> Option<String> {
     files
@@ -132,8 +155,9 @@ impl FakeFiles {
         Self::default()
     }
 
-    /// Adds a text file.
+    /// Adds a text file (replacing an injected error for `path`).
     pub fn file(mut self, path: &str, content: impl AsRef<[u8]>) -> Self {
+        self.errors.remove(path);
         self.files
             .insert(path.to_owned(), content.as_ref().to_vec());
         self

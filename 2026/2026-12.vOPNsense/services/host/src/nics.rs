@@ -13,10 +13,14 @@
 //!   read through [`NicProbe`] (`ETHTOOL_GPERMADDR`, real adapter in
 //!   [`crate::sys::EthtoolNicProbe`]);
 //! * MTU, operstate, carrier, speed, duplex and counters from sysfs;
-//! * parsers for `ip -j addr`, `ip -j route` and `ethtool <if>` (supported
-//!   link modes) output.
+//! * parsers for `ip -j addr`, `ip -j route`, `ethtool <if>` (supported
+//!   link modes), `ethtool -k <if>` (offloads and which are `[fixed]`),
+//!   `ethtool --show-priv-flags <if>` (driver private flags) and
+//!   `ethtool -i <if>` (NIC firmware version) output;
+//! * the master (bridge, bond) and lower devices of an interface from the
+//!   sysfs adjacency links.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -25,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use vop_contracts::api::NicInfo;
 use vop_domain::network::{MacAddr, NicIdentity, NicKind};
 
-use crate::source::{FileSource, link_basename, read_number, read_trimmed};
+use crate::source::{FileSource, link_basename, read_number, read_trimmed, udev_property};
 
 /// `ARPHRD_ETHER`.
 const ARPHRD_ETHER: u32 = 1;
@@ -239,6 +243,37 @@ pub struct HostNic {
     /// Only [`RELEVANT_OFFLOADS`] are kept.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub offloads: BTreeMap<String, bool>,
+    /// Offloads of [`RELEVANT_OFFLOADS`] that the driver reports as
+    /// `[fixed]` (cannot be changed), best effort.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fixed_offloads: BTreeSet<String>,
+    /// Driver private flags (`ethtool --show-priv-flags`), best effort:
+    /// flag → on. Empty when the driver defines none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub private_flags: BTreeMap<String, bool>,
+    /// NIC firmware version (`ethtool -i`, `firmware-version:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware_version: Option<String>,
+    /// Bridge, bond or VRF this interface is a port of
+    /// (`/sys/class/net/<if>/master`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master: Option<String>,
+    /// Lower devices (`/sys/class/net/<if>/lower_*`): the ports of a
+    /// bridge or bond, the parent of a VLAN.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lower: Vec<String>,
+    /// systemd-networkd `.network` file configuring the interface
+    /// (`networkctl list`; filled by the inventory only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub networkd_file: Option<String>,
+    /// NetworkManager device state (`nmcli device`; filled by the
+    /// inventory only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nm_state: Option<String>,
+    /// Active NetworkManager connection on the interface (filled by the
+    /// inventory only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nm_connection: Option<String>,
     /// Counters.
     pub counters: Option<NicCounters>,
     /// Discovery notes and limitations.
@@ -282,6 +317,10 @@ impl HostNic {
             iommu_group: self.iommu_group,
             sriov: self.sriov_total_vfs.is_some_and(|n| n > 0),
             role,
+            master: self.master.clone(),
+            networkd_file: self.networkd_file.clone(),
+            nm_state: self.nm_state.clone(),
+            nm_connection: self.nm_connection.clone(),
         })
     }
 }
@@ -521,6 +560,20 @@ fn read_one(files: &dyn FileSource, probe: &dyn NicProbe, name: &str) -> HostNic
         vendor_name: hwdb.as_ref().and_then(|h| h.vendor.clone()),
         model_name: hwdb.and_then(|h| h.model),
         offloads: BTreeMap::new(),
+        fixed_offloads: BTreeSet::new(),
+        private_flags: BTreeMap::new(),
+        firmware_version: None,
+        master: link_basename(files, &at("master")),
+        lower: files
+            .read_dir(&base)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|e| e.strip_prefix("lower_").map(str::to_owned))
+            .filter(|l| !l.is_empty())
+            .collect(),
+        networkd_file: None,
+        nm_state: None,
+        nm_connection: None,
         counters,
         notes,
     };
@@ -544,19 +597,9 @@ pub struct UdevHwdb {
 /// Parses a udev database record (`/run/udev/data/n<ifindex>`, lines
 /// `E:KEY=value`) for the hardware database names.
 pub fn parse_udev_hwdb(text: &str) -> UdevHwdb {
-    let get = |key: &str| {
-        text.lines()
-            .find_map(|l| {
-                l.strip_prefix("E:")
-                    .and_then(|kv| kv.strip_prefix(key))
-                    .and_then(|v| v.strip_prefix('='))
-            })
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-    };
     UdevHwdb {
-        vendor: get("ID_VENDOR_FROM_DATABASE"),
-        model: get("ID_MODEL_FROM_DATABASE"),
+        vendor: udev_property(text, "ID_VENDOR_FROM_DATABASE"),
+        model: udev_property(text, "ID_MODEL_FROM_DATABASE"),
     }
 }
 
@@ -743,8 +786,10 @@ pub fn parse_ethtool(text: &str) -> Result<EthtoolInfo, NicParseError> {
 
 /// Offload features recorded in the inventory and the qualification
 /// profile (QUAL-001): checksum, segmentation, receive coalescing, VLAN
-/// and flow-steering offloads that change the forwarding data path.
-pub const RELEVANT_OFFLOADS: [&str; 12] = [
+/// and flow-steering offloads that change the forwarding data path, and
+/// hardware VLAN filtering (`rx-vlan-filter`, which can hide frames of
+/// VLANs not configured on the NIC; HW-02).
+pub const RELEVANT_OFFLOADS: [&str; 13] = [
     "rx-checksumming",
     "tx-checksumming",
     "scatter-gather",
@@ -757,6 +802,7 @@ pub const RELEVANT_OFFLOADS: [&str; 12] = [
     "ntuple-filters",
     "receive-hashing",
     "rx-gro-hw",
+    "rx-vlan-filter",
 ];
 
 /// Parses `ethtool -k <ifname>` (`Features for ...:` then `name: on|off
@@ -785,14 +831,71 @@ pub fn parse_ethtool_features(text: &str) -> Result<BTreeMap<String, bool>, NicP
         .collect())
 }
 
-/// Compact `name=on,name=off` rendering of offloads (qualification
-/// profile value).
-pub fn offloads_summary(offloads: &BTreeMap<String, bool>) -> String {
-    offloads
+/// The [`RELEVANT_OFFLOADS`] that `ethtool -k` reports as `[fixed]` (the
+/// driver does not let them change), whatever their value.
+pub fn parse_fixed_features(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .skip_while(|l| !l.starts_with("Features for "))
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, v)| RELEVANT_OFFLOADS.contains(&k.trim()) && v.contains("[fixed]"))
+        .map(|(k, _)| k.trim().to_owned())
+        .collect()
+}
+
+/// Parses `ethtool --show-priv-flags <ifname>` (`Private flags for ...:`
+/// then `name<padding>: on|off`). `No private flags defined` (older
+/// ethtool) is an empty map.
+pub fn parse_ethtool_priv_flags(text: &str) -> Result<BTreeMap<String, bool>, NicParseError> {
+    if text.contains("No private flags defined") {
+        return Ok(BTreeMap::new());
+    }
+    if !text.lines().any(|l| l.starts_with("Private flags for ")) {
+        return Err(NicParseError {
+            what: "ethtool --show-priv-flags",
+            message: "no \"Private flags for\" header".into(),
+        });
+    }
+    Ok(text
+        .lines()
+        .skip_while(|l| !l.starts_with("Private flags for "))
+        .skip(1)
+        .filter_map(|l| l.rsplit_once(':'))
+        .filter_map(|(k, v)| {
+            let on = match v.trim() {
+                "on" => true,
+                "off" => false,
+                _ => return None,
+            };
+            let k = k.trim();
+            (!k.is_empty()).then(|| (k.to_owned(), on))
+        })
+        .collect())
+}
+
+/// The `firmware-version:` value of `ethtool -i <ifname>`; `None` when
+/// absent or empty.
+pub fn parse_ethtool_driver_info(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("firmware-version:"))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Compact `name=on,name=off` rendering of a flag map (qualification
+/// profile value of offloads and private flags).
+pub fn flags_summary(flags: &BTreeMap<String, bool>) -> String {
+    flags
         .iter()
         .map(|(k, v)| format!("{k}={}", if *v { "on" } else { "off" }))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Compact `name=on,name=off` rendering of offloads (qualification
+/// profile value).
+pub fn offloads_summary(offloads: &BTreeMap<String, bool>) -> String {
+    flags_summary(offloads)
 }
 
 /// Merges `ip -j addr` results (addresses; `permaddr` when ethtool gave no
@@ -846,9 +949,10 @@ pub(crate) mod tests {
         s.parse().unwrap()
     }
 
-    /// A realistic appliance: two Realtek 2.5G ports, a dual-port Mellanox
-    /// card with a changed MAC on port 1, Wi-Fi, a USB NIC, loopback,
-    /// libvirt bridge, a tap and a VLAN.
+    /// A realistic appliance modelled on the MS-A2: a Realtek and an Intel
+    /// I226-V 2.5G port, a dual-port Intel X710 (SFP+) with a changed MAC
+    /// on port 1, Wi-Fi, a USB NIC, loopback, a libvirt bridge with a tap
+    /// port, a VLAN and a bond.
     pub(crate) fn appliance_files() -> FakeFiles {
         let mut f = FakeFiles::new().file("/sys/class/net/bonding_masters", "\n");
         let phys = [
@@ -869,7 +973,7 @@ pub(crate) mod tests {
             (
                 "enp4s0",
                 "../../devices/pci0000:00/0000:00:03.2/0000:04:00.0/net/enp4s0",
-                "r8169",
+                "igc",
                 "38:05:25:36:a6:86",
                 "0",
                 "1000",
@@ -877,13 +981,13 @@ pub(crate) mod tests {
                 "up",
                 "1",
                 "19",
-                "0x10ec",
-                "0x8125",
+                "0x8086",
+                "0x125c",
             ),
             (
                 "enp5s0f0np0",
                 "../../devices/pci0000:00/0000:00:02.1/0000:05:00.0/net/enp5s0f0np0",
-                "mlx5_core",
+                "i40e",
                 "b8:ce:f6:10:20:30",
                 "0",
                 "10000",
@@ -891,13 +995,13 @@ pub(crate) mod tests {
                 "up",
                 "1",
                 "20",
-                "0x15b3",
-                "0x1015",
+                "0x8086",
+                "0x1572",
             ),
             (
                 "enp5s0f1np1",
                 "../../devices/pci0000:00/0000:00:02.1/0000:05:00.1/net/enp5s0f1np1",
-                "mlx5_core",
+                "i40e",
                 "02:11:22:33:44:55",
                 "3",
                 "-1",
@@ -905,8 +1009,8 @@ pub(crate) mod tests {
                 "down",
                 "0",
                 "20",
-                "0x15b3",
-                "0x1015",
+                "0x8086",
+                "0x1572",
             ),
             (
                 "wlp6s0",
@@ -916,7 +1020,7 @@ pub(crate) mod tests {
                 "0",
                 "",
                 "",
-                "dormant",
+                "down",
                 "0",
                 "21",
                 "0x14c3",
@@ -1019,11 +1123,14 @@ pub(crate) mod tests {
             .link("/sys/class/net/vnet0", "../../devices/virtual/net/vnet0")
             .file("/sys/class/net/vnet0/type", "1\n")
             .file("/sys/class/net/vnet0/tun_flags", "0x5002\n")
+            .link("/sys/class/net/vnet0/master", "../virbr0")
+            .link("/sys/class/net/virbr0/lower_vnet0", "../vnet0")
             .link(
                 "/sys/class/net/enp4s0.20",
                 "../../devices/virtual/net/enp4s0.20",
             )
             .file("/sys/class/net/enp4s0.20/type", "1\n")
+            .link("/sys/class/net/enp4s0.20/lower_enp4s0", "../enp4s0")
             .file("/proc/net/vlan/enp4s0.20", "enp4s0.20  VID: 20\n")
             .link("/sys/class/net/bond0", "../../devices/virtual/net/bond0")
             .dir("/sys/class/net/bond0/bonding")
@@ -1105,6 +1212,11 @@ pub(crate) mod tests {
                 ("vnet0", VirtualKind::TunTap)
             ]
         );
+        // adjacency: the tap is a port of virbr0, the VLAN sits on enp4s0
+        assert_eq!(by_name(&nics, "vnet0").master.as_deref(), Some("virbr0"));
+        assert_eq!(by_name(&nics, "virbr0").lower, vec!["vnet0"]);
+        assert_eq!(by_name(&nics, "enp4s0.20").lower, vec!["enp4s0"]);
+        assert!(e3.master.is_none() && e3.lower.is_empty());
         let lo = by_name(&nics, "lo");
         assert_eq!((lo.mac, lo.perm_mac, lo.mtu), (None, None, Some(65536)));
         assert!(lo.to_api(None).is_none());
@@ -1205,7 +1317,7 @@ pub(crate) mod tests {
         );
         assert!(
             up.supported_link_modes
-                .contains(&"25000baseCR/Full".to_owned())
+                .contains(&"10000baseSR/Full".to_owned())
         );
         let lo = parse_ethtool(
             "netlink error: Operation not permitted\nSettings for lo:\n\tLink detected: yes\n",
@@ -1236,6 +1348,17 @@ pub(crate) mod tests {
         let m = parse_ethtool_features(include_str!("../tests/fixtures/ethtool-k.enp5s0f0np0"))
             .unwrap();
         assert!(m["tcp-segmentation-offload"] && m["receive-hashing"]);
+        assert!(m["rx-vlan-filter"], "X710 filters VLANs in hardware");
+        // [fixed]: only relevant features are kept, whatever their value
+        let fixed = parse_fixed_features(include_str!("../tests/fixtures/ethtool-k.enp5s0f0np0"));
+        assert_eq!(
+            fixed.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["large-receive-offload", "rx-gro-hw", "rx-vlan-filter"]
+        );
+        let fixed3 = parse_fixed_features(include_str!("../tests/fixtures/ethtool-k.enp3s0"));
+        assert!(fixed3.contains("rx-vlan-filter") && !k["rx-vlan-filter"]);
+        assert!(!fixed3.contains("vlan-challenged"));
+        assert!(parse_fixed_features("rx-vlan-filter: on [fixed]\n").is_empty());
         assert!(parse_ethtool_features("netlink error: no device matches name\n").is_err());
         assert!(
             parse_ethtool_features("Features for x:\nrx-checksumming: maybe\n")
@@ -1268,6 +1391,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn private_flags_and_driver_info() {
+        let f = parse_ethtool_priv_flags(include_str!(
+            "../tests/fixtures/ethtool-priv-flags.enp5s0f0np0"
+        ))
+        .unwrap();
+        assert_eq!(f.len(), 15);
+        assert_eq!(f.get("disable-fw-lldp"), Some(&false));
+        assert_eq!(f.get("flow-director-atr"), Some(&true));
+        assert_eq!(f.get("vf-true-promisc-support"), Some(&false));
+        let igc =
+            parse_ethtool_priv_flags(include_str!("../tests/fixtures/ethtool-priv-flags.enp4s0"))
+                .unwrap();
+        assert_eq!(
+            flags_summary(&igc),
+            "legacy-rx=off,reverse-tsn-txq-prio=off"
+        );
+        assert!(
+            parse_ethtool_priv_flags("Private flags for x:\nNo private flags defined\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_ethtool_priv_flags("netlink error: Operation not supported\n").is_err());
+        assert!(
+            parse_ethtool_priv_flags("Private flags for x:\nodd: maybe\n: on\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            parse_ethtool_driver_info(include_str!("../tests/fixtures/ethtool-i.enp5s0f0np0"))
+                .as_deref(),
+            Some("9.20 0x8000d8c5 1.3602.0")
+        );
+        assert_eq!(
+            parse_ethtool_driver_info(include_str!("../tests/fixtures/ethtool-i.enp3s0"))
+                .as_deref(),
+            Some("rtl8125b-2_0.0.2 07/13/20")
+        );
+        assert_eq!(
+            parse_ethtool_driver_info("driver: x\nfirmware-version: \n"),
+            None
+        );
+    }
+
+    #[test]
     fn merges() {
         let mut nics = read_sysfs_nics(&appliance_files(), &appliance_probe()).unwrap();
         let addrs = parse_ip_addr_json(include_str!("../tests/fixtures/ip-addr.json")).unwrap();
@@ -1285,7 +1452,7 @@ pub(crate) mod tests {
         assert_eq!(api.addresses[0], "192.168.7.204/24");
         assert_eq!(
             (api.driver.as_str(), api.role.as_deref(), api.sriov),
-            ("r8169", Some("wan"), false)
+            ("igc", Some("wan"), false)
         );
         let i = nics.iter().position(|n| n.name == "enp3s0").unwrap();
         let info = parse_ethtool(include_str!("../tests/fixtures/ethtool.enp3s0")).unwrap();
@@ -1304,7 +1471,7 @@ pub(crate) mod tests {
                 one.duplex.as_deref(),
                 one.max_link_speed_mbps
             ),
-            (Some(10000), Some("full"), Some(25000))
+            (Some(10000), Some("full"), Some(10000))
         );
         assert!(one.to_api(None).unwrap().sriov);
         let usb = by_name(&nics, "enx001122334455").to_api(None).unwrap();

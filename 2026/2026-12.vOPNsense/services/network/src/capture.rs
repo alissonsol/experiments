@@ -4,42 +4,52 @@
 //!
 //! Capture before change and deactivate-and-restore (design 12.1, NET-010).
 //!
-//! * [`capture_plan`] lists exactly what `CaptureHostNetwork` copies into
-//!   `<root>/host-capture/<id>/`: the netplan, NetworkManager, networkd and
-//!   sysctl configuration directories, fixed-argv JSON dumps of links,
-//!   addresses, routes, bridge VLANs and the nft ruleset, and the
-//!   forwarding/bridge-netfilter sysctls.
+//! * [`capture_plan`] lists exactly what `CaptureHostNetwork` writes into
+//!   `<root>/host-capture/<id>/`: the netplan, NetworkManager and networkd
+//!   configuration directories, the fixed-argv dumps of addresses, links
+//!   and routes (`ip -j`) and of the nft ruleset (`nft list ruleset`,
+//!   text), and `manifest.json`, which also holds the forwarding and
+//!   bridge-netfilter sysctl values (the names come from
+//!   [`vop_contracts::privileged::HOST_NETWORK_CAPTURE_OUTPUTS`] and
+//!   [`vop_contracts::privileged::HOST_NETWORK_CAPTURE_MANIFEST`], which
+//!   the helper uses as well).
 //! * [`restore_plan`] is the ordered deactivate-and-restore procedure:
-//!   stop the VM (confirmed), deactivate the fallback, remove every
-//!   vOPNsense nft table, remove the vOPNsense host files, delete the
+//!   stop the VM (confirmed), deactivate the fallback, remove the
+//!   vOPNsense bridge, fallback and boot guard tables, then the helper's
+//!   `RestoreHostNetwork`: remove the vOPNsense host files, delete the
 //!   bridges (releasing the physical NICs), restore the captured files,
-//!   regenerate netplan's networkd/NM output, restore the sysctls, reload
-//!   NetworkManager and networkd, reconfigure the released NICs, and
-//!   optionally disable autostart. The VM, cache and telemetry are kept,
-//!   and the operator is told that cables must be moved back by hand.
+//!   regenerate netplan's networkd/NM output, reload networkd and
+//!   NetworkManager, reconfigure the released NICs, restore the captured
+//!   sysctls from its manifest and remove the persisted boot guard. Only
+//!   then the route guard (`inet vopnsense_failclosed`, once the bridges
+//!   it closes are gone and forwarding is back at its captured value; the
+//!   helper deletes its persisted file with it), and optionally disable
+//!   autostart. The VM, cache and telemetry are kept, and the operator is
+//!   told that cables must be moved back by hand.
 //! * [`RestorePlan::priv_ops`] maps the plan to privileged operations.
 
 use crate::error::Result;
 use crate::host_topology::TopologyFiles;
 use crate::model::{BR_LAN, BR_WAN, HostNics};
-use crate::nft::{NftFamily, NftTable, TABLE_BOOT_GUARD, TABLE_BRIDGE, TABLE_FALLBACK};
-use crate::sysctl::{BRIDGE_NF_KEYS, IPV4_FORWARD, SysctlSetting};
+use crate::nft::{
+    NftFamily, NftTable, TABLE_BOOT_GUARD, TABLE_BRIDGE, TABLE_FALLBACK, route_guard_off,
+};
+use crate::sysctl::{BRIDGE_NF_KEYS, IPV4_FORWARD};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use vop_contracts::api::HostCapture;
-use vop_contracts::privileged::{PrivOp, ServiceAction, validate_ident};
+use vop_contracts::privileged::{
+    HOST_NETWORK_CAPTURE_MANIFEST, HOST_NETWORK_CAPTURE_OUTPUTS, PrivOp, ServiceAction,
+    validate_ident,
+};
 use vop_domain::UtcTimestamp;
 
-/// Directories copied by the capture (missing ones are recorded as absent).
-pub const CAPTURE_DIRS: [&str; 6] = [
-    "/etc/netplan",
-    "/etc/NetworkManager/system-connections",
-    "/etc/NetworkManager/conf.d",
-    "/etc/systemd/network",
-    "/etc/sysctl.d",
-    "/etc/ppp/peers",
-];
+/// Directories copied by the capture (missing ones are recorded as absent):
+/// the helper's capture sources
+/// ([`vop_contracts::privileged::HOST_NETWORK_CAPTURE_DIRS`]). `/etc/sysctl.d`
+/// and `/etc/ppp/peers` are not copied; the forwarding and bridge-netfilter
+/// sysctls are recorded as values instead.
+pub const CAPTURE_DIRS: [&str; 4] = vop_contracts::privileged::HOST_NETWORK_CAPTURE_DIRS;
 
 /// One command whose JSON output is stored in the capture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,16 +73,18 @@ pub struct CapturePlan {
     pub dirs: Vec<PathBuf>,
     /// Command outputs.
     pub commands: Vec<CaptureCommand>,
-    /// sysctl keys whose values are recorded.
+    /// sysctl keys whose values are recorded (in the manifest).
     pub sysctls: Vec<String>,
 }
 
 impl CapturePlan {
-    /// The capture summary in the API contract.
+    /// The capture summary in the API contract: the copied directories,
+    /// the command outputs and the manifest, which holds the sysctl
+    /// values. Exactly the names the helper writes.
     pub fn summary(&self, captured_at: UtcTimestamp) -> HostCapture {
         let mut files: Vec<String> = self.dirs.iter().map(|d| d.display().to_string()).collect();
         files.extend(self.commands.iter().map(|c| c.output.clone()));
-        files.push("sysctl.json".into());
+        files.push(HOST_NETWORK_CAPTURE_MANIFEST.into());
         HostCapture {
             id: self.capture_id.clone(),
             captured_at,
@@ -113,35 +125,28 @@ pub fn capture_plan(runtime_root: &Path, at: UtcTimestamp, reason: &str) -> Capt
         capture_id: id,
         reason: reason.to_owned(),
         dirs: CAPTURE_DIRS.iter().map(PathBuf::from).collect(),
-        commands: vec![
-            CaptureCommand {
-                output: "ip-link.json".into(),
-                argv: argv(&["ip", "-j", "-d", "link", "show"]),
-            },
-            CaptureCommand {
-                output: "ip-addr.json".into(),
-                argv: argv(&["ip", "-j", "address", "show"]),
-            },
-            CaptureCommand {
-                output: "ip-route4.json".into(),
-                argv: argv(&["ip", "-j", "-4", "route", "show", "table", "all"]),
-            },
-            CaptureCommand {
-                output: "ip-route6.json".into(),
-                argv: argv(&["ip", "-j", "-6", "route", "show", "table", "all"]),
-            },
-            CaptureCommand {
-                output: "bridge-vlan.json".into(),
-                argv: argv(&["bridge", "-j", "vlan", "show"]),
-            },
-            CaptureCommand {
-                output: "nft-ruleset.json".into(),
-                argv: argv(&["nft", "-j", "list", "ruleset"]),
-            },
-        ],
+        commands: HOST_NETWORK_CAPTURE_OUTPUTS
+            .iter()
+            .zip(CAPTURE_ARGV)
+            .map(|(output, a)| CaptureCommand {
+                output: (*output).to_owned(),
+                argv: argv(a),
+            })
+            .collect(),
         sysctls,
     }
 }
+
+/// The helper's capture commands, in the order of
+/// [`HOST_NETWORK_CAPTURE_OUTPUTS`] (no `bridge vlan` dump: the topology
+/// sets no bridge VLANs on the host side).
+const CAPTURE_ARGV: [&[&str]; 5] = [
+    &["ip", "-j", "addr", "show"],
+    &["ip", "-j", "link", "show"],
+    &["ip", "-j", "route", "show", "table", "all"],
+    &["ip", "-j", "-6", "route", "show", "table", "all"],
+    &["nft", "list", "ruleset"],
+];
 
 /// Fixed argv of [`RestoreStep::RegenerateNetplan`].
 pub const NETPLAN_GENERATE_ARGV: [&str; 2] = ["netplan", "generate"];
@@ -169,11 +174,10 @@ pub enum RestoreStep {
         /// Capture identifier.
         capture_id: String,
     },
-    /// Restore captured sysctl values.
-    RestoreSysctls {
-        /// Settings.
-        settings: Vec<SysctlSetting>,
-    },
+    /// Restore the sysctl values the capture recorded (forwarding, bridge
+    /// netfilter). Part of `RestoreHostNetwork`: the values are in the
+    /// capture's root-only manifest, which only the helper reads.
+    RestoreSysctls,
     /// Delete the vOPNsense links (bridges, fallback VLAN devices).
     DeleteLinks {
         /// Interface names.
@@ -210,18 +214,21 @@ pub struct RestorePlan {
 }
 
 /// Builds the restore plan. `topology` gives the vOPNsense files to
-/// remove; `nics` are the physical NICs released from the bridges;
-/// `captured_sysctls` are the values recorded by the capture.
+/// remove; `nics` are the physical NICs released from the bridges. The
+/// captured sysctl values are restored by the helper from the capture's
+/// manifest ([`RestoreStep::RestoreSysctls`]).
 ///
 /// Order: the vOPNsense files go first and the bridges are deleted before
 /// the captured configuration returns, so networkd never re-creates the
 /// bridges and the NICs are no longer bridge ports when their restored
-/// configuration is applied.
+/// configuration is applied. The steps from [`RestoreStep::RemoveFiles`]
+/// to [`RestoreStep::RestoreSysctls`] are the helper's
+/// `RestoreHostNetwork`, in the order it runs them; the route guard goes
+/// after it.
 pub fn restore_plan(
     capture_id: &str,
     topology: &TopologyFiles,
     nics: &HostNics,
-    captured_sysctls: &BTreeMap<String, String>,
     disable_autostart: bool,
 ) -> Result<RestorePlan> {
     validate_ident("capture_id", capture_id)
@@ -246,17 +253,18 @@ pub fn restore_plan(
         capture_id: capture_id.to_owned(),
     });
     steps.push(RestoreStep::RegenerateNetplan);
-    let mut settings = Vec::new();
-    for (k, v) in captured_sysctls {
-        // Only allowlisted keys with a 0/1 value can be restored.
-        if let Ok(s) = SysctlSetting::new(k.clone(), v.trim()) {
-            settings.push(s);
-        }
-    }
-    steps.push(RestoreStep::RestoreSysctls { settings });
     steps.push(RestoreStep::ReloadNetworkServices);
     steps.push(RestoreStep::Reconfigure {
         ifaces: vec![nics.wan.clone(), nics.lan.clone()],
+    });
+    steps.push(RestoreStep::RestoreSysctls);
+    // The route guard closes host routing on br-wan/br-lan whatever the
+    // forwarding sysctls say: it goes only after `RestoreHostNetwork`
+    // deleted the bridges and put the captured forwarding values back (if
+    // that fails, the host stays closed). A deleting script also removes
+    // the persisted `/etc/nftables.d/vopnsense_failclosed.nft`.
+    steps.push(RestoreStep::RemoveNftTable {
+        table: route_guard_off()?,
     });
     if disable_autostart {
         steps.push(RestoreStep::DisableAutostart);
@@ -280,11 +288,12 @@ pub fn restore_plan(
 }
 
 impl RestorePlan {
-    /// Privileged operations for the host-side steps, in order. `StopVm`,
-    /// `RemoveFiles`, `DeleteLinks`, `RegenerateNetplan`,
-    /// `ReloadNetworkServices` and `Reconfigure` are part of the helper's
-    /// `RestoreHostNetwork` and VM stop paths (executed in the order of
-    /// [`RestorePlan::steps`]) and produce no separate operation.
+    /// Privileged operations for the host-side steps, in order. `StopVm`
+    /// is the VM stop path; `RemoveFiles`, `DeleteLinks`,
+    /// `RegenerateNetplan`, `ReloadNetworkServices`, `Reconfigure` and
+    /// `RestoreSysctls` are part of the helper's `RestoreHostNetwork`
+    /// (mapped from `RestoreCapture`); they produce no separate
+    /// operation.
     pub fn priv_ops(&self) -> Vec<PrivOp> {
         let mut ops = Vec::new();
         for s in &self.steps {
@@ -296,9 +305,6 @@ impl RestorePlan {
                         capture_id: capture_id.clone(),
                     })
                 }
-                RestoreStep::RestoreSysctls { settings } => {
-                    ops.extend(settings.iter().map(SysctlSetting::priv_op))
-                }
                 RestoreStep::DisableAutostart => ops.push(PrivOp::ServiceControl {
                     unit: "vopnsensed.service".into(),
                     action: ServiceAction::Disable,
@@ -308,7 +314,8 @@ impl RestorePlan {
                 | RestoreStep::DeleteLinks { .. }
                 | RestoreStep::RegenerateNetplan
                 | RestoreStep::ReloadNetworkServices
-                | RestoreStep::Reconfigure { .. } => {}
+                | RestoreStep::Reconfigure { .. }
+                | RestoreStep::RestoreSysctls => {}
             }
         }
         ops
@@ -337,7 +344,55 @@ mod tests {
         assert!(p.sysctls.contains(&"net.ipv4.ip_forward".to_owned()));
         let s = p.summary(NOW);
         assert_eq!(s.id, p.capture_id);
-        assert!(s.files.contains(&"nft-ruleset.json".to_owned()));
+        assert!(s.files.contains(&"nft-ruleset.nft".to_owned()));
+    }
+
+    #[test]
+    fn capture_summary_names_what_the_helper_writes() {
+        // The helper writes the four directories (files/<n>/), the five
+        // command outputs and manifest.json (which holds the sysctls);
+        // nothing else. No sysctl.json, no bridge-vlan.json, and the nft
+        // dump is text (`nft list ruleset`), not JSON.
+        let p = capture_plan(Path::new("/srv/vopnsense"), NOW, "pre-activation");
+        let s = p.summary(NOW);
+        let mut expected: Vec<String> = vop_contracts::privileged::HOST_NETWORK_CAPTURE_DIRS
+            .iter()
+            .chain(HOST_NETWORK_CAPTURE_OUTPUTS.iter())
+            .map(|f| (*f).to_owned())
+            .collect();
+        expected.push("manifest.json".into());
+        assert_eq!(s.files, expected);
+        for gone in ["sysctl.json", "bridge-vlan.json", "nft-ruleset.json"] {
+            assert!(!s.files.iter().any(|f| f == gone), "{gone}");
+        }
+        let argvs: Vec<String> = p.commands.iter().map(|c| c.argv.join(" ")).collect();
+        assert_eq!(
+            argvs,
+            [
+                "ip -j addr show",
+                "ip -j link show",
+                "ip -j route show table all",
+                "ip -j -6 route show table all",
+                "nft list ruleset",
+            ]
+        );
+    }
+
+    #[test]
+    fn capture_dirs_are_what_the_helper_copies() {
+        // HW-05 G4b: the recorded summary must not name directories the
+        // helper's CaptureHostNetwork does not copy (its production
+        // capture sources are built from the same contract list).
+        let p = capture_plan(Path::new("/srv/vopnsense"), NOW, "pre-activation");
+        let expected: Vec<PathBuf> = vop_contracts::privileged::HOST_NETWORK_CAPTURE_DIRS
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(p.dirs, expected);
+        let s = p.summary(NOW);
+        for d in ["/etc/sysctl.d", "/etc/ppp/peers"] {
+            assert!(!s.files.iter().any(|f| f == d), "{d} is not copied");
+        }
     }
 
     #[test]
@@ -348,10 +403,7 @@ mod tests {
             .expect("t")
             .render()
             .expect("r");
-        let mut cap = BTreeMap::new();
-        cap.insert("net.ipv4.ip_forward".to_owned(), "0\n".to_owned());
-        cap.insert("net.ipv6.conf.all.forwarding".to_owned(), "0".to_owned());
-        let p = restore_plan("cap-1", &topo, &nics, &cap, true).expect("plan");
+        let p = restore_plan("cap-1", &topo, &nics, true).expect("plan");
         assert_eq!(p.steps[0], RestoreStep::StopVm);
         assert!(matches!(
             p.steps.last(),
@@ -367,24 +419,37 @@ mod tests {
             ops.iter()
                 .filter(|o| matches!(o, PrivOp::NftApply { .. }))
                 .count(),
-            3
+            4
         );
-        // Both captured keys are on the helper allowlist (`all.forwarding`
-        // since the IPv6 fallback routing extension).
-        assert_eq!(
-            ops.iter()
-                .filter(|o| matches!(o, PrivOp::SetSysctl { .. }))
-                .count(),
-            2
+        // The route guard is removed only after the restore deleted the
+        // bridges it closes.
+        let at = |f: &dyn Fn(&PrivOp) -> bool| ops.iter().position(f).expect("op");
+        let restored = at(&|o| matches!(o, PrivOp::RestoreHostNetwork { .. }));
+        let guard_off = at(&|o| {
+            matches!(o, PrivOp::NftApply { table, ruleset }
+                if table == "vopnsense_failclosed"
+                    && ruleset.ends_with("delete table inet vopnsense_failclosed\n"))
+        });
+        assert!(restored < guard_off, "{ops:#?}");
+        assert!(ops[..restored].iter().all(
+            |o| !matches!(o, PrivOp::NftApply { table, .. } if table == "vopnsense_failclosed")
+        ));
+        // The sysctls come back inside RestoreHostNetwork (from the
+        // capture's root-only manifest): no separate SetSysctl operation.
+        assert!(
+            !ops.iter().any(|o| matches!(o, PrivOp::SetSysctl { .. })),
+            "{ops:#?}"
         );
+        assert_eq!(ops.len(), 7, "{ops:#?}");
         assert!(p.disclosures[0].contains("cables"));
         let RestoreStep::RemoveFiles { paths } = &p.steps[5] else {
             panic!("remove files")
         };
         assert_eq!(paths.len(), 9);
-        // Ordering (NET-010): files removed, bridges deleted, capture
-        // restored, netplan regenerated, services reloaded, NICs
-        // reconfigured.
+        // Ordering (NET-010), as the helper runs RestoreHostNetwork: files
+        // removed, bridges deleted, capture restored, netplan regenerated,
+        // services reloaded, NICs reconfigured, sysctls restored; the
+        // route guard only after all of it.
         let pos = |f: &dyn Fn(&RestoreStep) -> bool| p.steps.iter().position(f).expect("step");
         let remove = pos(&|s| matches!(s, RestoreStep::RemoveFiles { .. }));
         let delete = pos(&|s| matches!(s, RestoreStep::DeleteLinks { .. }));
@@ -392,12 +457,18 @@ mod tests {
         let netplan = pos(&|s| matches!(s, RestoreStep::RegenerateNetplan));
         let reload = pos(&|s| matches!(s, RestoreStep::ReloadNetworkServices));
         let reconf = pos(&|s| matches!(s, RestoreStep::Reconfigure { .. }));
+        let sysctls = pos(&|s| matches!(s, RestoreStep::RestoreSysctls));
+        let route_guard = pos(
+            &|s| matches!(s, RestoreStep::RemoveNftTable { table } if table.name == "vopnsense_failclosed"),
+        );
         assert!(
             remove < delete
                 && delete < restore
                 && restore < netplan
                 && netplan < reload
                 && reload < reconf
+                && reconf < sysctls
+                && sysctls < route_guard
         );
         assert_eq!(
             p.steps[reconf],
@@ -412,8 +483,8 @@ mod tests {
             }
         );
         assert_eq!(NETPLAN_GENERATE_ARGV, ["netplan", "generate"]);
-        let p = restore_plan("cap-1", &topo, &nics, &cap, false).expect("plan");
+        let p = restore_plan("cap-1", &topo, &nics, false).expect("plan");
         assert!(!p.steps.contains(&RestoreStep::DisableAutostart));
-        assert!(restore_plan("../x", &topo, &nics, &cap, false).is_err());
+        assert!(restore_plan("../x", &topo, &nics, false).is_err());
     }
 }

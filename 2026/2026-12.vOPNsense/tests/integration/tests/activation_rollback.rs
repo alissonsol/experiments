@@ -10,11 +10,14 @@
 //!   topology (helper verifies the NIC identities and writes the networkd
 //!   files), loads the boot guard, starts the VM with its links down,
 //!   bootstraps the guest (mTLS), applies the configuration, raises the
-//!   links once the guest is healthy and releases the boot guard;
+//!   links once the guest is healthy and releases the boot guard; the
+//!   route guard `inet vopnsense_failclosed` loaded with the boot guard
+//!   stays loaded and persisted;
 //! * a failed bootstrap undoes the completed steps in reverse order: the
-//!   VM is stopped, the boot guard is removed from the (modelled) kernel
-//!   and the host network is restored from the pre-activation capture by
-//!   the helper; the configuration stays unapplied;
+//!   VM is stopped, the boot guard is removed from the (modelled) kernel,
+//!   the host network is restored from the pre-activation capture by the
+//!   helper and only then the route guard is removed with its persisted
+//!   file; the configuration stays unapplied;
 //! * a failing topology step (networkd reload, or NICs that never join
 //!   their bridges) cleans up after itself: the helper restores the
 //!   pre-activation capture, so no staged vOPNsense networkd file stays
@@ -44,7 +47,21 @@ async fn activation_happy_path_through_the_real_helper() {
     let capture = pos(&ops, "capture_host_network");
     let topo = pos(&ops, "apply_host_topology");
     let guard = pos(&ops, "nft_apply:vopnsense_boot_guard");
-    assert!(capture < topo && topo < guard, "{ops:?}");
+    let route_guard = pos(&ops, "nft_apply:vopnsense_failclosed");
+    assert!(
+        capture < topo && topo < guard && guard < route_guard,
+        "{ops:?}"
+    );
+    // HW-04: the route guard stays after activation, persisted for boot
+    assert!(
+        h.helper.host.table_loaded("inet", "vopnsense_failclosed"),
+        "{:?}",
+        h.helper.host.tables()
+    );
+    assert!(
+        h.host_path("/etc/nftables.d/vopnsense_failclosed.nft")
+            .exists()
+    );
     // The helper really did the work: journal, files, kernel model.
     let journal = h.helper.journal_ops();
     assert!(
@@ -110,11 +127,27 @@ async fn failed_bootstrap_rolls_back_in_reverse_order() {
     let ops = h.priv_ops();
     let topo = pos(&ops, "apply_host_topology");
     let guard = pos(&ops, "nft_apply:vopnsense_boot_guard");
+    let route_guard = pos(&ops, "nft_apply:vopnsense_failclosed");
+    let route_guard_off = pos(&ops, "nft_apply:vopnsense_failclosed:remove");
     let guard_off = pos(&ops, "nft_apply:vopnsense_boot_guard:remove");
     let restore = pos(&ops, "restore_host_network");
+    // the route guard goes with the topology's undo, after the restore
     assert!(
-        topo < guard && guard < guard_off && guard_off < restore,
+        topo < guard
+            && guard < route_guard
+            && route_guard < guard_off
+            && guard_off < restore
+            && restore < route_guard_off,
         "undo in reverse order: {ops:?}"
+    );
+    assert!(
+        !h.helper.host.table_loaded("inet", "vopnsense_failclosed"),
+        "{:?}",
+        h.helper.host.tables()
+    );
+    assert!(
+        !h.host_path("/etc/nftables.d/vopnsense_failclosed.nft")
+            .exists()
     );
     let journal = h.helper.journal_ops();
     assert!(

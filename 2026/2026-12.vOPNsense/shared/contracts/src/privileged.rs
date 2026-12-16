@@ -55,9 +55,54 @@ pub const APPROVAL_SKEW_MS: i64 = 5_000;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 /// Maximum nftables ruleset size: 1 MiB.
 pub const MAX_RULESET_LEN: usize = 1024 * 1024;
+/// The boot guard, `bridge vopnsense_boot_guard` (design 4.2): drops
+/// bridged frames to and from the physical WAN/LAN NICs until the guest
+/// enforces. Persisted as `/etc/nftables.d/<name>.nft`, which
+/// `vopnsense-boot-guard.service` and `vopnsense-install` name literally
+/// (a test in `vopnsense-privileged` holds them equal).
+pub const NFT_BOOT_GUARD_TABLE: &str = "vopnsense_boot_guard";
+/// The route guard, `inet vopnsense_failclosed` (design 12.1, FAIL-003):
+/// drops every packet the host would route to or from the vOPNsense
+/// interfaces. Persisted like the boot guard.
+pub const NFT_ROUTE_GUARD_TABLE: &str = "vopnsense_failclosed";
 /// nftables tables that may be applied without approval (fail-closed
 /// guards, design 4.2 and 8).
-pub const NFT_APPROVAL_EXEMPT_TABLES: [&str; 2] = ["vopnsense_boot_guard", "vopnsense_failclosed"];
+pub const NFT_APPROVAL_EXEMPT_TABLES: [&str; 2] = [NFT_BOOT_GUARD_TABLE, NFT_ROUTE_GUARD_TABLE];
+/// Host configuration directories `CaptureHostNetwork` copies and
+/// `RestoreHostNetwork` writes back (NET-010). The helper's capture sources
+/// and the controller's capture summary (`vop_network::capture`) both use
+/// this list, so the recorded summary names exactly what was saved.
+pub const HOST_NETWORK_CAPTURE_DIRS: [&str; 4] = [
+    "/etc/netplan",
+    "/etc/NetworkManager/system-connections",
+    "/etc/NetworkManager/conf.d",
+    "/etc/systemd/network",
+];
+/// Command outputs `CaptureHostNetwork` writes into the capture directory,
+/// in this order: `ip -j addr show`, `ip -j link show`, `ip -j route show
+/// table all`, `ip -j -6 route show table all` and `nft list ruleset`
+/// (nft's text format, not JSON). The helper and the controller's capture
+/// summary (`vop_network::capture`) both use this list.
+pub const HOST_NETWORK_CAPTURE_OUTPUTS: [&str; 5] = [
+    "ip-addr.json",
+    "ip-link.json",
+    "ip-route4.json",
+    "ip-route6.json",
+    "nft-ruleset.nft",
+];
+/// The capture's manifest: the copied files per source directory, the
+/// command outputs and the captured sysctl values (forwarding and bridge
+/// netfilter), which `RestoreHostNetwork` writes back. The capture
+/// directory is root-only (0700); only the helper reads it.
+pub const HOST_NETWORK_CAPTURE_MANIFEST: &str = "manifest.json";
+/// File name prefix of the systemd-networkd files `ApplyHostTopology`
+/// writes for the physical WAN and LAN NICs
+/// (`00-vopnsense-port-<nic>.network`, bridge ports). networkd uses the
+/// first `.network` file in lexical order that matches a link, so a host
+/// file whose name sorts before it keeps the NIC out of its bridge; the
+/// controller's draft validation warns about such a file
+/// (`vop_network::validate`).
+pub const NETWORKD_PORT_PREFIX: &str = "00-vopnsense-port-";
 /// Host packages that may be installed as prerequisites (design 3.1, 9).
 pub const PREREQUISITE_PACKAGES: [&str; 17] = [
     "qemu-system-x86",
@@ -1776,6 +1821,13 @@ pub struct HostForwardingStatus {
     pub bridge_table_loaded: bool,
     /// The fallback table (`inet vopnsense_fallback`) is loaded.
     pub fallback_loaded: bool,
+    /// The route guard (`inet vopnsense_failclosed`) is loaded: it drops
+    /// every routed packet that enters or leaves `br-wan`, `br-lan`, their
+    /// VLAN devices, `vop-ppp0` or `vopmgmt0`, whatever the forwarding
+    /// sysctls say (design 12.1, FAIL-003). Absent in answers of helpers
+    /// that predate it (`false`).
+    #[serde(default)]
+    pub route_guard_loaded: bool,
     /// Forwarding sysctls of the vOPNsense interfaces and the globals.
     #[serde(default)]
     pub forwarding: Vec<SysctlReading>,
@@ -1839,14 +1891,18 @@ impl HostForwardingStatus {
 
     /// True only when it is established that nothing on the host forwards
     /// between the protected networks and the WAN (fail-closed VM failure,
-    /// design 13.3): the boot guard is loaded, the fallback is not, every
-    /// forwarding reading is known and none enables forwarding. An unknown
-    /// state is never reported as disabled.
+    /// design 13.3): the boot guard is loaded, the fallback is not, and
+    /// either the route guard is loaded (it drops routed traffic on the
+    /// vOPNsense interfaces whatever the sysctls say, so a libvirt or other
+    /// `net.ipv4.ip_forward` 0→1 write that turned per-bridge forwarding on
+    /// does not matter) or every forwarding reading is known and none
+    /// enables forwarding. An unknown state without the route guard is never
+    /// reported as disabled.
     pub fn forwarding_disabled(&self) -> bool {
         self.boot_guard_loaded
             && !self.fallback_loaded
-            && !self.forwarding_unknown()
-            && !self.bridge_forwarding_enabled()
+            && (self.route_guard_loaded
+                || (!self.forwarding_unknown() && !self.bridge_forwarding_enabled()))
     }
 }
 
@@ -1862,7 +1918,9 @@ pub enum FallbackCheckKind {
     LanAddresses,
     /// dnsmasq is running.
     DnsmasqRunning,
-    /// The fallback nft table is loaded.
+    /// The fallback nft table is loaded and the route guard
+    /// (`inet vopnsense_failclosed`), which would drop what the fallback
+    /// routes, is not.
     FallbackTable,
     /// Forwarding is enabled on the bridges.
     Forwarding,
@@ -2541,6 +2599,7 @@ mod tests {
             boot_guard_loaded: true,
             bridge_table_loaded: false,
             fallback_loaded: false,
+            route_guard_loaded: false,
             forwarding,
         };
         let off = vec![
@@ -2638,7 +2697,53 @@ mod tests {
             serde_json::from_str(r#"{"boot_guard_loaded":true,"fallback_loaded":true}"#)
                 .expect("d");
         assert!(old.forwarding.is_empty() && !old.forwarding_disabled());
+        assert!(!old.route_guard_loaded, "serde default");
         assert!(!HostForwardingStatus::default().forwarding_disabled());
+        // The route guard makes per-bridge forwarding (libvirt's ip_forward
+        // 0->1 write flips it on every interface) and unreadable keys
+        // harmless; it never excuses a missing boot guard or a loaded
+        // fallback table.
+        let mut flipped = off.clone();
+        flipped.retain(|x| !x.key.contains("br-"));
+        flipped.extend([
+            r("net.ipv4.conf.br-lan.forwarding", Some("1")),
+            r("net.ipv4.conf.br-wan.forwarding", Some("1")),
+            r("net.ipv6.conf.all.forwarding", None),
+        ]);
+        let guarded = HostForwardingStatus {
+            route_guard_loaded: true,
+            ..base(flipped.clone())
+        };
+        assert!(guarded.bridge_forwarding_enabled() || guarded.forwarding_unknown());
+        assert!(guarded.forwarding_disabled());
+        assert!(
+            !base(flipped).forwarding_disabled(),
+            "without the route guard"
+        );
+        assert!(
+            !HostForwardingStatus {
+                boot_guard_loaded: false,
+                ..guarded.clone()
+            }
+            .forwarding_disabled()
+        );
+        assert!(
+            !HostForwardingStatus {
+                fallback_loaded: true,
+                ..guarded.clone()
+            }
+            .forwarding_disabled()
+        );
+        assert!(
+            HostForwardingStatus {
+                route_guard_loaded: true,
+                ..base(vec![])
+            }
+            .forwarding_disabled(),
+            "no reading needed with the route guard"
+        );
+        let json = serde_json::to_value(&guarded).expect("json");
+        assert_eq!(json["route_guard_loaded"], true);
 
         let ok = |check| FallbackCheckResult {
             check,

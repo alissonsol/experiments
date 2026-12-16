@@ -13,6 +13,12 @@
 //! * interface role conflicts: a role NIC that is a vOPNsense-reserved
 //!   name, is assigned another role, or carries host addresses / the
 //!   default route (expected interruption, NET-010);
+//! * how the host configures a role NIC today (HW-05, warnings only): a
+//!   systemd-networkd file whose name sorts before vOPNsense's port file
+//!   (networkd takes the first matching file, so the NIC would stay out of
+//!   its bridge and the apply would fail and restore the host network), a
+//!   bridge, bond or VRF the NIC is enslaved to, and an active
+//!   NetworkManager connection that activation deactivates;
 //! * management overlap with addresses discovered on the host (NET-009);
 //! * IPv6 port forwards that would need NAT66 (NET-005/007);
 //! * fail-open fallback disclosures (DNS over TLS, static WAN DNS).
@@ -22,6 +28,8 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use vop_contracts::api::NicInfo;
+use vop_contracts::names::{BRIDGE_LAN, BRIDGE_WAN};
+use vop_contracts::privileged::NETWORKD_PORT_PREFIX;
 use vop_domain::capability::CapabilityId;
 use vop_domain::config::{DesiredConfig, DnsMode, Wan6, WanMode};
 use vop_domain::network::{NicIdentity, NicKind, nets_overlap};
@@ -130,22 +138,84 @@ fn issue(sev: IssueSeverity, path: &str, req: &str, msg: impl Into<String>) -> V
 
 const RESERVED: [&str; 6] = ["br-", "vnet", "vif", "macvtap", "vop", "ppp"];
 
+/// A networkd or NetworkManager file vOPNsense writes (`00-vopnsense-*`,
+/// `90-vopnsense-*`), by base name.
+fn is_vopnsense_file(base: &str) -> bool {
+    base.starts_with("00-vopnsense-") || base.starts_with("90-vopnsense-")
+}
+
+/// HW-05 warnings: how the host configures the role NIC `info` today.
+/// `bridge` is the bridge the role puts it in.
+fn host_management_warnings(
+    info: &NicInfo,
+    path: &str,
+    role: &str,
+    bridge: &str,
+    v: &mut Vec<ValidationIssue>,
+) {
+    use IssueSeverity::Warning;
+    let name = info.identity.name.as_str();
+    if let Some(file) = info.networkd_file.as_deref() {
+        let base = file.rsplit('/').next().unwrap_or(file);
+        let port_file = format!("{NETWORKD_PORT_PREFIX}{name}.network");
+        if !is_vopnsense_file(base) && base < port_file.as_str() {
+            v.push(issue(
+                Warning,
+                path,
+                "NET-001",
+                format!(
+                    "{file} configures {name} and its name sorts before {port_file}: systemd-networkd uses the first matching file, so {name} would stay out of {bridge} and applying the configuration would fail and restore the host network; rename the file so it sorts after {port_file}, or narrow its [Match] section to other links"
+                ),
+            ));
+        }
+    }
+    if let Some(master) = info.master.as_deref()
+        && master != bridge
+    {
+        v.push(issue(
+            Warning,
+            path,
+            "NET-010",
+            format!(
+                "{name} is a port of {master}; as {role} NIC it moves into {bridge}, and {master} loses it, with any host address or route that depends on it"
+            ),
+        ));
+    }
+    if let Some(conn) = info.nm_connection.as_deref()
+        && !info
+            .nm_state
+            .as_deref()
+            .is_some_and(|s| s.contains("externally"))
+    {
+        v.push(issue(
+            Warning,
+            path,
+            "NET-001",
+            format!(
+                "NetworkManager connection {conn} is active on {name}; as {role} NIC, {name} becomes unmanaged in NetworkManager, which deactivates the connection (the profile stays defined and is used again after deactivate-and-restore)"
+            ),
+        ));
+    }
+}
+
 /// Validation with host facts beyond the domain checks. Returns issues
 /// in the same format as [`DesiredConfig::validate`].
 pub fn validate_network(cfg: &DesiredConfig, inventory: &[NicInfo]) -> Vec<ValidationIssue> {
     use IssueSeverity::{Error, Warning};
     let mut v = Vec::new();
     let roles = resolve_roles(cfg, inventory);
-    for (path, role, state, other) in [
+    for (path, role, bridge, state, other) in [
         (
             "interfaces.wan",
             "WAN",
+            BRIDGE_WAN,
             &roles.wan,
             cfg.interfaces.wan.as_ref(),
         ),
         (
             "interfaces.lan",
             "LAN",
+            BRIDGE_LAN,
             &roles.lan,
             cfg.interfaces.lan.as_ref(),
         ),
@@ -185,6 +255,7 @@ pub fn validate_network(cfg: &DesiredConfig, inventory: &[NicInfo]) -> Vec<Valid
                         ),
                     ));
                 }
+                host_management_warnings(info, path, role, bridge, &mut v);
                 if other.is_some_and(|o| o.name != *name) {
                     v.push(issue(
                         Warning,
@@ -276,6 +347,10 @@ mod tests {
             iommu_group: None,
             sriov: false,
             role: None,
+            master: None,
+            networkd_file: None,
+            nm_state: None,
+            nm_connection: None,
         }
     }
 
@@ -372,6 +447,129 @@ mod tests {
         );
         assert!(msgs.iter().any(|m| m.contains("now named vnet-x")));
         assert!(msgs.iter().any(|m| m.starts_with("mgmt.v4")), "{msgs:#?}");
+    }
+
+    fn warnings_at(issues: &[ValidationIssue], path: &str, req: &str) -> Vec<String> {
+        issues
+            .iter()
+            .filter(|i| i.path == path && i.req == req && i.severity == IssueSeverity::Warning)
+            .map(|i| i.message.clone())
+            .collect()
+    }
+
+    #[test]
+    fn role_nic_outranked_by_early_networkd_file_warns() {
+        let cfg = dual_stack();
+        let mut inv = inventory();
+        inv[0].networkd_file = Some("/etc/systemd/network/00-aaa.network".into());
+        let issues = validate_network(&cfg, &inv);
+        assert!(!vop_domain::validation::has_errors(&issues), "{issues:#?}");
+        let w = warnings_at(&issues, "interfaces.wan", "NET-001");
+        assert_eq!(w.len(), 1, "{issues:#?}");
+        assert!(
+            w[0].contains("sorts before 00-vopnsense-port-enp1s0.network")
+                && w[0].contains("out of br-wan"),
+            "{}",
+            w[0]
+        );
+        // A file without a directory is compared by its name as well.
+        inv[0].networkd_file = Some("0-x.network".into());
+        assert_eq!(
+            warnings_at(&validate_network(&cfg, &inv), "interfaces.wan", "NET-001").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn role_nic_with_netplan_dracut_or_own_file_is_fine() {
+        let cfg = dual_stack();
+        for file in [
+            "/run/systemd/network/10-netplan-enp1s0.network",
+            "/run/systemd/network/zzzz-dracut-default.network",
+            "/etc/systemd/network/00-vopnsense-port-enp1s0.network",
+            "/etc/systemd/network/00-vopnsense-port-enp2s0.network",
+        ] {
+            let mut inv = inventory();
+            inv[0].networkd_file = Some(file.into());
+            let issues = validate_network(&cfg, &inv);
+            assert!(issues.is_empty(), "{file}: {issues:#?}");
+        }
+    }
+
+    #[test]
+    fn role_nic_enslaved_elsewhere_warns() {
+        let cfg = dual_stack();
+        let mut inv = inventory();
+        inv[1].master = Some("br0".into());
+        let w = warnings_at(&validate_network(&cfg, &inv), "interfaces.lan", "NET-010");
+        assert_eq!(w.len(), 1);
+        assert!(
+            w[0].contains("enp2s0 is a port of br0") && w[0].contains("into br-lan"),
+            "{}",
+            w[0]
+        );
+        // Already in its own bridge (an applied configuration): nothing.
+        inv[1].master = Some("br-lan".into());
+        assert!(validate_network(&cfg, &inv).is_empty());
+        // Swapped roles after activation: the NIC moves to the other bridge.
+        inv[0].master = Some("br-lan".into());
+        let w = warnings_at(&validate_network(&cfg, &inv), "interfaces.wan", "NET-010");
+        assert!(w[0].contains("port of br-lan") && w[0].contains("into br-wan"));
+    }
+
+    #[test]
+    fn role_nic_nm_connection_warns() {
+        let cfg = dual_stack();
+        let mut inv = inventory();
+        inv[0].nm_state = Some("connected".into());
+        inv[0].nm_connection = Some("netplan-enp1s0".into());
+        // Observed only ("connected (externally)", e.g. a bridge NetworkManager
+        // does not manage): nothing.
+        inv[1].nm_state = Some("connected (externally)".into());
+        inv[1].nm_connection = Some("enp2s0".into());
+        let issues = validate_network(&cfg, &inv);
+        let w = warnings_at(&issues, "interfaces.wan", "NET-001");
+        assert_eq!(w.len(), 1, "{issues:#?}");
+        assert!(
+            w[0].contains("connection netplan-enp1s0 is active on enp1s0")
+                && w[0].contains("deactivate-and-restore"),
+            "{}",
+            w[0]
+        );
+        assert!(warnings_at(&issues, "interfaces.lan", "NET-001").is_empty());
+    }
+
+    /// The MS-A2 on 2026-12-16 (HW-01, HW-05): both role NICs have an
+    /// active netplan connection, and systemd-networkd matches them only
+    /// through the dracut catch-all, which sorts after the vOPNsense port
+    /// file. Validation warns for each connection and not for the file.
+    #[test]
+    fn ms_a2_roles_warn_for_both_netplan_connections() {
+        let cfg = dual_stack();
+        let mut inv = inventory();
+        for (n, name) in inv.iter_mut().zip(["enp4s0", "enp3s0"]) {
+            n.identity.name = name.into();
+            n.nm_state = Some("connected".into());
+            n.nm_connection = Some(format!("netplan-{name}"));
+            n.networkd_file = Some("/run/systemd/network/zzzz-dracut-default.network".into());
+        }
+        inv[0].addresses = vec!["192.168.7.204/24".into()];
+        inv[0].default_route = true;
+        let issues = validate_network(&cfg, &inv);
+        let wan = warnings_at(&issues, "interfaces.wan", "NET-001");
+        let lan = warnings_at(&issues, "interfaces.lan", "NET-001");
+        assert_eq!(wan.len(), 1, "{issues:#?}");
+        assert_eq!(lan.len(), 1, "{issues:#?}");
+        assert!(wan[0].contains("netplan-enp4s0"), "{}", wan[0]);
+        assert!(lan[0].contains("netplan-enp3s0"), "{}", lan[0]);
+        assert!(
+            !issues.iter().any(|i| i.message.contains("zzzz-dracut")),
+            "{issues:#?}"
+        );
+        assert!(
+            issues.iter().all(|i| i.severity == IssueSeverity::Warning),
+            "{issues:#?}"
+        );
     }
 
     #[test]

@@ -80,6 +80,25 @@ pub fn current_config(ctx: &AppState) -> Option<DesiredConfig> {
     ctx.config_txn.draft(id).ok().map(|d| d.config)
 }
 
+/// The configuration whose interface roles the host checks evaluate
+/// (`GET /host/prerequisites`, the review step of the setup wizard). While
+/// vOPNsense is activated, the applied one. Otherwise the newest open
+/// draft, the one the setup wizard activates, and without one
+/// [`current_config`]: deactivate-and-restore keeps the applied revision,
+/// but the next activation applies the draft and moves its role NICs.
+pub fn host_check_config(ctx: &AppState) -> Option<DesiredConfig> {
+    if !ctx.setup.read().activated
+        && let Some(c) = ctx
+            .open_draft()
+            .ok()
+            .flatten()
+            .and_then(|id| ctx.config_txn.draft(id).ok())
+    {
+        return Some(c.config);
+    }
+    current_config(ctx)
+}
+
 /// NIC stable id → role of the configuration.
 pub fn roles(cfg: Option<&DesiredConfig>) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();

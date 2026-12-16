@@ -281,9 +281,27 @@ pub fn nmcli_reload_conf() -> CommandSpec {
     CommandSpec::new(NMCLI, ["general", "reload", "conf"])
 }
 
-/// `nmcli general reload` (configuration, DNS and connections).
+/// `nmcli general reload`: NetworkManager re-reads its configuration
+/// (`NetworkManager.conf`, `conf.d`) and DNS settings, like SIGHUP. It
+/// does not reload connection profiles from disk; that is
+/// [`nmcli_connection_reload`] (NetworkManager(8)).
 pub fn nmcli_reload() -> CommandSpec {
     CommandSpec::new(NMCLI, ["general", "reload"])
+}
+
+/// `nmcli connection reload`: NetworkManager re-reads every connection
+/// profile from disk (`/etc/NetworkManager/system-connections`, the
+/// netplan-generated `/run/NetworkManager/system-connections`); profiles
+/// are never reloaded automatically.
+pub fn nmcli_connection_reload() -> CommandSpec {
+    CommandSpec::new(NMCLI, ["connection", "reload"])
+}
+
+/// `nmcli -g GENERAL.STATE device show <iface>`: the device state as
+/// `<number> (<name>)`, e.g. `10 (unmanaged)`. Exits 8 when NetworkManager
+/// is not running and 10 when it does not know the device.
+pub fn nmcli_device_state(iface: &str) -> CommandSpec {
+    CommandSpec::new(NMCLI, ["-g", "GENERAL.STATE", "device", "show", iface])
 }
 
 /// `ip -j link show dev <iface>`.

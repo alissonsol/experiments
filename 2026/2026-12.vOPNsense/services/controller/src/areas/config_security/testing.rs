@@ -10,6 +10,7 @@
 use super::ingest::{Forward, RecordSource, StreamPort};
 use super::ports::{ApplyPorts, PortError, RuleFileText};
 use crate::config_txn::SecretInputs;
+use crate::ops::StepCx;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -73,12 +74,16 @@ pub struct Recorded {
     pub aliases: Vec<AliasUpdate>,
     /// Host topologies applied.
     pub topologies: Vec<HostTopologySpec>,
+    /// Result message `apply_host_topology` returns (the helper's).
+    pub topology_message: String,
     /// VM resources defined.
     pub vms: Vec<VmResources>,
     /// Stored fallback profiles.
     pub fallbacks: Vec<FallbackProfile>,
     /// Stored secrets (id → value).
     pub secrets: BTreeMap<String, String>,
+    /// Interface roles whose administration path was checked.
+    pub admin_paths: Vec<vop_domain::config::InterfaceRoles>,
 }
 
 /// Recording, scriptable ports.
@@ -93,6 +98,7 @@ pub struct RecordingPorts {
     nics: Mutex<Option<HostNics>>,
     macs: Mutex<Option<(MacAddr, MacAddr)>>,
     rule_files: Mutex<Option<Vec<RuleFileText>>>,
+    admin_path_note: Mutex<Option<String>>,
 }
 
 impl Default for RecordingPorts {
@@ -106,6 +112,7 @@ impl Default for RecordingPorts {
             nics: Mutex::new(HostNics::new("enp1s0", "enp2s0").ok()),
             macs: Mutex::new(None),
             rule_files: Mutex::new(None),
+            admin_path_note: Mutex::new(None),
         }
     }
 }
@@ -156,6 +163,12 @@ impl RecordingPorts {
     /// Sets the guest rule files (`None`: unavailable).
     pub fn set_rule_files(&self, files: Option<Vec<RuleFileText>>) {
         *self.rule_files.lock() = files;
+    }
+
+    /// Sets what the host administration path check records on its step
+    /// (`None`: no warning).
+    pub fn set_admin_path_note(&self, note: Option<String>) {
+        *self.admin_path_note.lock() = note;
     }
 
     /// Recorded call names.
@@ -217,6 +230,16 @@ impl ApplyPorts for RecordingPorts {
         self.call("leases")?;
         Ok(Leases::default())
     }
+    async fn acknowledge_host_access(
+        &self,
+        _cx: &StepCx,
+        _actor: Option<&Actor>,
+        next: &DesiredConfig,
+    ) -> Result<Option<String>, PortError> {
+        self.call("host-admin-path")?;
+        self.rec.lock().admin_paths.push(next.interfaces.clone());
+        Ok(self.admin_path_note.lock().clone())
+    }
     async fn rogue_dhcp_check(
         &self,
         _applied: Option<&DesiredConfig>,
@@ -256,10 +279,11 @@ impl ApplyPorts for RecordingPorts {
         &self,
         _actor: &Actor,
         spec: &HostTopologySpec,
-    ) -> Result<(), PortError> {
+    ) -> Result<String, PortError> {
         self.call("host-topology")?;
-        self.rec.lock().topologies.push(spec.clone());
-        Ok(())
+        let mut rec = self.rec.lock();
+        rec.topologies.push(spec.clone());
+        Ok(rec.topology_message.clone())
     }
     async fn define_vm(&self, _actor: &Actor, resources: &VmResources) -> Result<(), PortError> {
         self.call("define-vm")?;

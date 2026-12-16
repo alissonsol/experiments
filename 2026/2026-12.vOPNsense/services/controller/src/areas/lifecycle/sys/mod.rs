@@ -19,7 +19,7 @@
 //!   releases what the service waits for).
 
 use super::ports::{
-    BootstrapRequest, ConsolePort, GateSummary, HostPort, InstallerPort, LifecyclePorts,
+    BootstrapRequest, ConsolePort, GateSummary, HostPort, InstallerPort, LifecyclePorts, NicList,
     PreparedImage, PrereqSummary, Provisioner, Reporter,
 };
 use crate::app::AppState;
@@ -32,9 +32,10 @@ use std::time::Duration;
 use uuid::Uuid;
 use vop_contracts::api;
 use vop_domain::config::{DesiredConfig, VmResources};
+use vop_host::advisories::HostChecks;
 use vop_host::hypervisors::ExclusivityReport;
 use vop_host::prereq::PlanOptions;
-use vop_host::source::CommandSpec;
+use vop_host::source::{CommandSpec, tools};
 use vop_host::{HostDeps, HostDiscovery, InventoryRequest, OwnVm};
 use vop_network::mgmt::{HostNet, MgmtDiscovery};
 
@@ -95,6 +96,39 @@ impl HostPort for SysHost {
         self.discovery().inventory(&req).await.to_api(roles)
     }
 
+    async fn advisories(&self, roles: &BTreeMap<String, String>) -> HostChecks {
+        self.discovery().host_check(roles).await
+    }
+
+    async fn nics(&self, roles: &BTreeMap<String, String>) -> NicList {
+        let (nics, errors) = match self.discovery().managed_nics().await {
+            Ok(r) => r,
+            Err(e) => {
+                return NicList {
+                    nics: Vec::new(),
+                    errors: vec![format!("{}: {e}", vop_host::inventory::COMPONENT_NICS)],
+                };
+            }
+        };
+        NicList {
+            nics: nics
+                .iter()
+                .filter_map(|n| {
+                    let role = n
+                        .identity
+                        .as_ref()
+                        .and_then(|i| roles.get(&i.stable_id()))
+                        .cloned();
+                    n.to_api(role)
+                })
+                .collect(),
+            errors: errors
+                .into_iter()
+                .map(|e| format!("{}: {}", e.component, e.message))
+                .collect(),
+        }
+    }
+
     async fn exclusivity(&self, own_vm: Option<Uuid>) -> ExclusivityReport {
         self.discovery()
             .exclusivity(&OwnVm::new(own_vm.map(|u| u.to_string())))
@@ -130,10 +164,9 @@ impl HostPort for SysHost {
             }
         }
         for fam in ["-4", "-6"] {
-            let spec = CommandSpec::new(
-                "/usr/sbin/ip",
-                &["-j", fam, "route", "show", "table", "all"],
-            );
+            // `tools::IP` (/usr/bin/ip): `CommandSpec::validate` accepts
+            // only the programs in `tools::ALL`.
+            let spec = CommandSpec::new(tools::IP, &["-j", fam, "route", "show", "table", "all"]);
             let Ok(o) = self.deps.commands.run(&spec).await else {
                 continue;
             };
@@ -429,5 +462,54 @@ pub fn production_ports(ctx: &AppState) -> LifecyclePorts {
         installer: Arc::new(SysInstaller { script }),
         fs_probe: Arc::new(vop_storage::sys::statfs::LinuxFsProbe),
         forbidden_roots: forbidden,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vop_host::source::FakeCommands;
+
+    fn host(commands: FakeCommands) -> SysHost {
+        SysHost {
+            deps: HostDeps {
+                files: Arc::new(vop_host::source::FakeFiles::new()),
+                commands: Arc::new(commands),
+                fs_stats: Arc::new(vop_host::storage::FakeFsStats::new()),
+                nic_probe: Arc::new(vop_host::nics::FakeNicProbe::new()),
+            },
+        }
+    }
+
+    /// NET-009: the host routes come from `ip -j route` run as `tools::IP`;
+    /// a program outside `tools::ALL` is refused by `CommandSpec::validate`
+    /// and left the routes empty without an error.
+    #[tokio::test]
+    async fn mgmt_discovery_reads_the_host_routes() {
+        let route = |fam: &str| format!("{} -j {fam} route show table all", tools::IP);
+        let h = host(
+            FakeCommands::new()
+                .ok(
+                    &route("-4"),
+                    r#"[{"dst":"default","gateway":"192.168.7.1","dev":"enp4s0"},
+                        {"dst":"192.168.122.0/24","dev":"virbr0"},
+                        {"dst":"192.168.7.1","dev":"enp4s0"}]"#,
+                )
+                .ok(&route("-6"), r#"[{"dst":"fe80::/64","dev":"enp4s0"}]"#),
+        );
+        let d = h.mgmt_discovery().await;
+        let routes: Vec<(String, Option<String>)> = d
+            .routes
+            .iter()
+            .map(|r| (r.net.to_string(), r.dev.clone()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("192.168.122.0/24".to_owned(), Some("virbr0".to_owned())),
+                ("192.168.7.1/32".to_owned(), Some("enp4s0".to_owned())),
+                ("fe80::/64".to_owned(), Some("enp4s0".to_owned())),
+            ]
+        );
     }
 }

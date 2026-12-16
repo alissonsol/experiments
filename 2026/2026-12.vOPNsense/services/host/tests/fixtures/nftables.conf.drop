@@ -1,0 +1,18 @@
+#!/usr/sbin/nft -f
+
+include "/etc/nftables.d/*.nft"
+
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ct state established,related accept
+		iifname "lo" accept
+		tcp dport 22 accept # ssh only
+	}
+	chain forward {
+		type filter hook forward priority filter;
+	}
+	chain output {
+		type filter hook output priority filter;
+	}
+}

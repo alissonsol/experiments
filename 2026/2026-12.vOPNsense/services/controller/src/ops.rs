@@ -129,6 +129,7 @@ pub struct StepCx {
     pub actor: Option<Actor>,
     cancel: CancellationToken,
     report: Arc<dyn Fn(String) + Send + Sync>,
+    note: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl std::fmt::Debug for StepCx {
@@ -155,6 +156,14 @@ impl StepCx {
         (self.report)(message.into());
     }
 
+    /// Records a message on the running step and publishes it as progress.
+    /// Unlike [`StepCx::report`], which later reports and the operation's
+    /// final message replace, the step keeps this message after it ends
+    /// (it is in the operation's `steps[].message`).
+    pub fn note_step(&self, message: impl Into<String>) {
+        (self.note)(message.into());
+    }
+
     /// A context for tests and synchronous helpers (no reporting).
     pub fn detached(operation_id: OperationId) -> Self {
         StepCx {
@@ -162,6 +171,7 @@ impl StepCx {
             actor: None,
             cancel: CancellationToken::new(),
             report: Arc::new(|_| {}),
+            note: Arc::new(|_| {}),
         }
     }
 }
@@ -543,12 +553,22 @@ impl OpsEngine {
             op.started_at = Some(now);
         });
         let engine = Arc::clone(&self);
+        let noter = Arc::clone(&self);
         let cx = StepCx {
             operation_id: id,
             actor: requested_by,
             cancel: cancel.clone(),
             report: Arc::new(move |m| {
                 engine.modify(id, |op| op.message = Some(m));
+            }),
+            // Steps run one at a time, so the running step is the caller.
+            note: Arc::new(move |m| {
+                noter.modify(id, |op| {
+                    if let Some(s) = op.steps.iter_mut().find(|s| s.state == StepState::Running) {
+                        s.message = Some(m.clone());
+                    }
+                    op.message = Some(m);
+                });
             }),
         };
         let mut completed = Vec::new();
@@ -1038,6 +1058,47 @@ mod tests {
                 })
             }),
         )
+    }
+
+    #[tokio::test]
+    async fn step_note_outlives_later_reports() {
+        let f = fx();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let noting = FnStep::new(
+            "noting",
+            Arc::new(|cx: StepCx| {
+                Box::pin(async move {
+                    cx.note_step("warnings: a; b");
+                    Ok(())
+                })
+            }),
+        );
+        let reporting = FnStep::new(
+            "reporting",
+            Arc::new(|cx: StepCx| {
+                Box::pin(async move {
+                    cx.report("later progress");
+                    Ok(())
+                })
+            }),
+        );
+        let id = f
+            .ops
+            .submit(
+                OpSpec::new("t.note", ResourceDomain::Independent)
+                    .step(noting)
+                    .step(reporting)
+                    .step(ok_step("c", log, false)),
+            )
+            .expect("submit");
+        let op = f.ops.wait(id).await.expect("op");
+        assert_eq!(op.state, OperationState::Succeeded);
+        assert_eq!(op.steps[0].message.as_deref(), Some("warnings: a; b"));
+        assert_eq!(op.steps[1].message, None, "report() leaves steps alone");
+        assert_eq!(op.message.as_deref(), Some("later progress"));
+        let stored = f.ops.get(id).expect("get").expect("stored");
+        assert_eq!(stored.steps[0].message.as_deref(), Some("warnings: a; b"));
+        StepCx::detached(id).note_step("ignored");
     }
 
     #[tokio::test]

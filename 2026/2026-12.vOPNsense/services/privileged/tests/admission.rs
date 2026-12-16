@@ -254,7 +254,7 @@ async fn long_package_operation_does_not_delay_fail_open() {
     assert_eq!(ok_message(&r), "fallback not active");
     let failclosed = PrivOp::NftApply {
         table: "vopnsense_failclosed".into(),
-        ruleset: "table bridge vopnsense_failclosed { chain f { type filter hook forward priority -200; policy drop; } }"
+        ruleset: "table inet vopnsense_failclosed { chain forward { type filter hook forward priority -200; policy accept; iifname \"br-lan\" counter drop; } }"
             .into(),
     };
     let r = tokio::time::timeout(Duration::from_secs(5), h.unapproved(failclosed))

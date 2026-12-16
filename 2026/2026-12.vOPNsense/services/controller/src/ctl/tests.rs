@@ -54,7 +54,18 @@ impl CtlSys for FakeSys {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no input"))
     }
     fn local_host_check(&self) -> Result<Value, String> {
-        Ok(json!({"local": true}))
+        Ok(json!({
+            "local": true,
+            "advisories": [
+                {"id": "firewall.ufw", "level": "warning", "req": "PRE-001",
+                 "subject": "ufw.service", "message": "ufw drops input",
+                 "remedy": "allow vop-mgmt", "ack_required": false},
+                {"id": "service.networkd", "level": "note", "req": "PRE-002",
+                 "subject": null, "message": "networkd inactive", "remedy": null,
+                 "ack_required": false}
+            ],
+            "notes": []
+        }))
     }
 }
 
@@ -465,9 +476,25 @@ async fn unreachable_controller_and_open_gui() {
         exit::UNAVAILABLE
     );
     // host check falls back to the local check without a controller.
-    let (code, out, _) = exec(parse(&["host", "check", "--json"]), &env, &sys).await;
+    let (code, out, err) = exec(parse(&["host", "check", "--json"]), &env, &sys).await;
     assert_eq!(code, 0);
     assert!(out.contains("\"local\":true"), "{out}");
+    assert!(
+        !err.contains("warning:"),
+        "JSON mode prints no extra lines: {err}"
+    );
+    // Text mode: one stderr line per warning advisory; notes stay in the
+    // JSON only; the exit code is unchanged.
+    let (code, out, err) = exec(parse(&["host", "check"]), &env, &sys).await;
+    assert_eq!(code, 0);
+    assert!(out.contains("\"local\": true"), "{out}");
+    assert_eq!(
+        err.lines()
+            .filter(|l| l.starts_with("warning: "))
+            .collect::<Vec<_>>(),
+        vec!["warning: ufw.service: ufw drops input; allow vop-mgmt"],
+        "{err}"
+    );
     // Not installed, no release dir: configuration error.
     assert_eq!(exec(parse(&["open-gui"]), &env, &sys).await.0, exit::CONFIG);
     // Not installed: starts a setup controller (the fake spawn starts an

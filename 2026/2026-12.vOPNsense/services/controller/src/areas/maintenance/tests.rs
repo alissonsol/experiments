@@ -246,6 +246,7 @@ async fn telemetry_policy_and_failed_export() {
         format: vop_contracts::api::ExportFormat::Csv,
         from: None,
         to: None,
+        metrics: None,
     };
     let err = telemetry::run_export(ctx, &req, OperationId::new())
         .await

@@ -508,6 +508,33 @@ async fn telemetry_export_job_lifecycle() {
     )
     .await;
     assert_eq!(ct, "application/json");
+    // The metric-name filter (vop-qual's host resource record).
+    let op = run_op(
+        &f,
+        "POST",
+        "/telemetry/export",
+        json!({"dataset": "metrics", "format": "jsonl", "metrics": ["host.cpu.util"]}),
+    )
+    .await;
+    assert_eq!(op.state, OperationState::Succeeded, "{:?}", op.message);
+    let (_, v) = call(&f, "GET", &format!("/telemetry/exports/{}", op.id), None).await;
+    assert_eq!(v["rows"], 3, "{v}");
+    // More names than one export selects: refused synchronously, no
+    // operation is started.
+    let ops_before = ctx.ops.list(1000).expect("ops").len();
+    let names: Vec<String> = (0..=vop_telemetry::export::MAX_EXPORT_NAMES)
+        .map(|i| format!("host.m{i}"))
+        .collect();
+    let (st, v) = call(
+        &f,
+        "POST",
+        "/telemetry/export",
+        Some(json!({"dataset": "metrics", "format": "jsonl", "metrics": names})),
+    )
+    .await;
+    assert_eq!(st, 400, "{v}");
+    assert!(v.to_string().contains("at most 64 metric names"), "{v}");
+    assert_eq!(ctx.ops.list(1000).expect("ops").len(), ops_before);
     // Unsupported datasets and unknown jobs.
     let (st, v) = call(
         &f,

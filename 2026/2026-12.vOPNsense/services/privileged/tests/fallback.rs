@@ -18,6 +18,7 @@ use vopnsense_privileged::CommandOutput;
 use vopnsense_privileged::commands::*;
 
 const NFT_TEXT: &str = "table inet vopnsense_fallback {\n chain forward { type filter hook forward priority 0; policy drop; }\n}\n";
+const ROUTE_GUARD_TEXT: &str = "table inet vopnsense_failclosed {\n chain forward { type filter hook forward priority -200; policy accept; iifname \"br-lan\" counter drop; }\n}\n";
 const PPPOE_PASSWORD: &str = "Sup3r-S3cret-PPPoE";
 const WAN_DROPIN_DIR: &str = "90-vopnsense-br-wan.network.d";
 const LAN_DROPIN_DIR: &str = "90-vopnsense-br-lan.network.d";
@@ -121,6 +122,7 @@ fn script_host(h: &Harness) {
 async fn activate_and_deactivate_exact_sequence() {
     let h = Harness::new();
     let dir = write_profile(&h, "r12", false);
+    fs::write(dir.join("failclosed.nft"), ROUTE_GUARD_TEXT).expect("route guard");
     script_host(&h);
 
     // policy grant required
@@ -143,6 +145,8 @@ async fn activate_and_deactivate_exact_sequence() {
         .await;
     assert_eq!(ok_message(&r), "fallback profile r12 active");
     let scratch = h.p("var/lib/vopnsense/privileged/privileged-scratch/vopnsense_fallback.nft");
+    let guard_scratch =
+        h.p("var/lib/vopnsense/privileged/privileged-scratch/vopnsense_failclosed.nft");
     let run = h.p("run/vopnsense-privileged/fallback");
     let expected = vec![
         v(&[IP, "-j", "link", "show", "dev", "br-wan"]),
@@ -155,6 +159,9 @@ async fn activate_and_deactivate_exact_sequence() {
         v(&[IP, "-j", "link", "show", "dev", "vnet-lan"]),
         v(&[NFT, "-c", "-f", &scratch]),
         v(&[NFT, "-f", &scratch]),
+        // the route guard goes once the fallback policy filters
+        v(&[NFT, "-c", "-f", &guard_scratch]),
+        v(&[NFT, "-f", &guard_scratch]),
         v(&[
             IP,
             "link",
@@ -309,6 +316,9 @@ async fn activate_and_deactivate_exact_sequence() {
             ]),
             v(&[NETWORKCTL, "reload"]),
             v(&[NETWORKCTL, "delete", "br-lan.20"]),
+            // the route guard returns before the fallback table goes
+            v(&[NFT, "-c", "-f", &guard_scratch]),
+            v(&[NFT, "-f", &guard_scratch]),
             v(&[NFT, "delete", "table", "inet", "vopnsense_fallback"]),
             v(&[SYSCTL, "-w", "net/ipv4/ip_forward=0"]),
             v(&[SYSCTL, "-w", "net/ipv6/conf/br-lan/forwarding=0"]),
@@ -513,6 +523,20 @@ async fn tampered_profiles_are_rejected_before_any_change() {
             Box::new(|d| fs::write(d.join("nftables.nft"), "table inet filter { }\n").expect("w")),
         ),
         (
+            "route guard that only deletes",
+            Box::new(|d| {
+                fs::write(
+                    d.join("failclosed.nft"),
+                    "delete table inet vopnsense_failclosed\n",
+                )
+                .expect("w")
+            }),
+        ),
+        (
+            "route guard naming another table",
+            Box::new(|d| fs::write(d.join("failclosed.nft"), NFT_TEXT).expect("w")),
+        ),
+        (
             "networkd name",
             Box::new(|d| fs::write(d.join("networkd/10-evil.network"), "x").expect("w")),
         ),
@@ -631,6 +655,217 @@ async fn tampered_profiles_are_rejected_before_any_change() {
         )
         .await;
     assert_eq!(err_code(&r), PrivErrorCode::InvalidArgument);
+}
+
+/// A profile without `failclosed.nft` (rendered before the route guard
+/// existed): activation still deletes the route guard but keeps its
+/// persisted file (a reboot during fail-open comes back closed), the
+/// helper's start-up re-apply leaves it out while the fallback is active,
+/// and deactivation loads the persisted definition before it removes the
+/// fallback table.
+#[tokio::test]
+async fn route_guard_comes_back_from_the_persisted_file() {
+    let h = Harness::new();
+    write_profile(&h, "r30", false);
+    script_host(&h);
+    let persisted = h.root().join("etc/nftables.d/vopnsense_failclosed.nft");
+    fs::create_dir_all(persisted.parent().expect("dir")).expect("mkdir");
+    fs::write(&persisted, ROUTE_GUARD_TEXT).expect("persisted guard");
+    let guard_scratch =
+        h.p("var/lib/vopnsense/privileged/privileged-scratch/vopnsense_failclosed.nft");
+    let fb_scratch = h.p("var/lib/vopnsense/privileged/privileged-scratch/vopnsense_fallback.nft");
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r30".into(),
+            },
+            1,
+        )
+        .await;
+    assert_eq!(ok_message(&r), "fallback profile r30 active");
+    let argvs = h.argvs();
+    let pos = |a: Vec<String>| argvs.iter().position(|x| *x == a);
+    let fb = pos(v(&[NFT, "-f", &fb_scratch])).expect("fallback table");
+    let gone = pos(v(&[NFT, "-f", &guard_scratch])).expect("route guard removed");
+    let fwd = pos(v(&[SYSCTL, "-w", "net/ipv4/ip_forward=1"])).expect("forwarding");
+    assert!(fb < gone && gone < fwd, "{argvs:?}");
+    assert_eq!(
+        fs::read_to_string(&persisted).expect("kept"),
+        ROUTE_GUARD_TEXT,
+        "the persisted route guard survives fail-open"
+    );
+    // a helper restart while failed open re-applies the boot guard only
+    h.exec.clear_calls();
+    assert!(!h.helper.apply_boot_guard().await.expect("no boot guard"));
+    assert!(h.argvs().is_empty(), "{:?}", h.argvs());
+
+    h.exec.clear_calls();
+    let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
+    assert_eq!(ok_message(&r), "fallback profile r30 deactivated");
+    let argvs = h.argvs();
+    let pos = |a: Vec<String>| argvs.iter().position(|x| *x == a);
+    let back = pos(v(&[NFT, "-f", &guard_scratch])).expect("route guard loaded");
+    let del = pos(v(&[NFT, "delete", "table", "inet", "vopnsense_fallback"])).expect("fallback");
+    assert!(back < del, "{argvs:?}");
+    // with no fallback active, the start-up re-apply loads it again
+    h.exec.clear_calls();
+    h.helper.apply_boot_guard().await.expect("applied");
+    assert_eq!(
+        h.argvs(),
+        vec![
+            v(&[NFT, "-c", "-f", &guard_scratch]),
+            v(&[NFT, "-f", &guard_scratch])
+        ]
+    );
+}
+
+/// Activation fails, before the WAN or forwarding change, when the route
+/// guard cannot be removed (the fallback could not route anyway), and what
+/// it already did is undone: the fallback table goes, the record is
+/// removed, and a later attempt starts from the original host state.
+#[tokio::test]
+async fn route_guard_removal_failure_stops_activation() {
+    let h = Harness::new();
+    write_profile(&h, "r31", false);
+    script_host(&h);
+    let guard_scratch =
+        h.p("var/lib/vopnsense/privileged/privileged-scratch/vopnsense_failclosed.nft");
+    let fb_scratch = h.p("var/lib/vopnsense/privileged/privileged-scratch/vopnsense_fallback.nft");
+    h.exec.once(
+        &[NFT, "-f", &guard_scratch],
+        CommandOutput::fail(1, "netlink: Error"),
+    );
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r31".into(),
+            },
+            1,
+        )
+        .await;
+    assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
+    assert!(
+        err_message(&r).contains("route guard could not be removed")
+            && err_message(&r).contains("the activation was undone"),
+        "{r:?}"
+    );
+    let argvs = h.argvs();
+    assert!(
+        !argvs
+            .iter()
+            .any(|a| a[0] == SYSCTL && a[1] == "-w" && a[2].ends_with("=1")),
+        "no forwarding after a failed removal: {argvs:?}"
+    );
+    assert!(
+        !argvs.iter().any(|a| a[0] == SYSTEMD_RUN),
+        "nothing started: {argvs:?}"
+    );
+    let pos = |a: Vec<String>| argvs.iter().position(|x| *x == a);
+    let loaded = pos(v(&[NFT, "-f", &fb_scratch])).expect("fallback table loaded");
+    let removed = pos(v(&[NFT, "delete", "table", "inet", "vopnsense_fallback"]))
+        .expect("fallback table removed by the undo");
+    assert!(loaded < removed, "{argvs:?}");
+    assert!(!h.paths.fallback_state_file().exists());
+    // the next attempt is a fresh activation and succeeds
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r31".into(),
+            },
+            1,
+        )
+        .await;
+    assert_eq!(ok_message(&r), "fallback profile r31 active");
+}
+
+/// Deactivation fails when the route guard cannot be loaded again (an nft
+/// error, or a persisted definition that does not declare the table) and
+/// keeps the fallback table, the forwarding sysctls and the record: the
+/// host never ends up routing with neither table. A retry completes it.
+#[tokio::test]
+async fn route_guard_reload_failure_keeps_the_fallback_until_a_retry() {
+    let h = Harness::new();
+    let dir = write_profile(&h, "r32", false);
+    fs::write(dir.join("failclosed.nft"), ROUTE_GUARD_TEXT).expect("route guard");
+    script_host(&h);
+    let guard_scratch =
+        h.p("var/lib/vopnsense/privileged/privileged-scratch/vopnsense_failclosed.nft");
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r32".into(),
+            },
+            1,
+        )
+        .await;
+    assert_eq!(ok_message(&r), "fallback profile r32 active");
+    let kept = |h: &Harness| {
+        let argvs = h.argvs();
+        assert!(
+            !argvs.contains(&v(&[NFT, "delete", "table", "inet", "vopnsense_fallback"])),
+            "fallback table kept: {argvs:?}"
+        );
+        assert!(
+            !argvs.iter().any(|a| a[0] == SYSCTL && a[1] == "-w"),
+            "forwarding sysctls kept: {argvs:?}"
+        );
+        assert!(h.paths.fallback_state_file().exists(), "record kept");
+    };
+    h.exec.once(
+        &[NFT, "-f", &guard_scratch],
+        CommandOutput::fail(1, "netlink: Error"),
+    );
+    h.exec.clear_calls();
+    let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
+    assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
+    assert!(
+        err_message(&r).contains("route guard not restored")
+            && err_message(&r).contains("were kept"),
+        "{r:?}"
+    );
+    kept(&h);
+    // the retry runs the whole undo again and completes
+    h.exec.clear_calls();
+    let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
+    assert_eq!(ok_message(&r), "fallback profile r32 deactivated");
+    let argvs = h.argvs();
+    let pos = |a: Vec<String>| argvs.iter().position(|x| *x == a);
+    let back = pos(v(&[NFT, "-f", &guard_scratch])).expect("route guard loaded");
+    let del = pos(v(&[NFT, "delete", "table", "inet", "vopnsense_fallback"])).expect("fallback");
+    assert!(back < del, "{argvs:?}");
+    assert!(argvs.contains(&v(&[SYSCTL, "-w", "net/ipv4/ip_forward=0"])));
+    assert!(!h.paths.fallback_state_file().exists());
+    assert!(dir.join("dnsmasq.leases.final").exists());
+
+    // a profile without failclosed.nft and a persisted file that does not
+    // declare the table: the same, until the file is fixed
+    let h = Harness::new();
+    write_profile(&h, "r33", false);
+    script_host(&h);
+    let persisted = h.root().join("etc/nftables.d/vopnsense_failclosed.nft");
+    fs::create_dir_all(persisted.parent().expect("dir")).expect("mkdir");
+    fs::write(&persisted, "delete table inet vopnsense_failclosed\n").expect("broken guard");
+    let r = h
+        .with_grant(
+            PrivOp::FallbackActivate {
+                profile_id: "r33".into(),
+            },
+            1,
+        )
+        .await;
+    assert_eq!(ok_message(&r), "fallback profile r33 active");
+    h.exec.clear_calls();
+    let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
+    assert!(
+        err_message(&r).contains("route guard not restored")
+            && err_message(&r).contains("does not declare"),
+        "{r:?}"
+    );
+    kept(&h);
+    fs::write(&persisted, ROUTE_GUARD_TEXT).expect("fixed guard");
+    let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
+    assert_eq!(ok_message(&r), "fallback profile r33 deactivated");
+    assert!(!h.paths.fallback_state_file().exists());
 }
 
 /// Reads every `.network` file of the networkd directory (top level only,

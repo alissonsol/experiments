@@ -22,4 +22,10 @@ from: UtcTimestamp | null,
 /**
  * To.
  */
-to: UtcTimestamp | null, };
+to: UtcTimestamp | null, 
+/**
+ * Metrics dataset only: export just these metric names (for example
+ * the host resource series vop-qual records for FG-07 and the soak).
+ * Absent or empty: every metric.
+ */
+metrics?: Array<string>, };

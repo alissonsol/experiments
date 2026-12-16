@@ -12,17 +12,28 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vop_contracts::api::HostInventory as ApiHostInventory;
+use vop_contracts::api::{HostAdvisory, HostAdvisoryLevel, HostInventory as ApiHostInventory};
+use vop_domain::network::NicKind;
 use vop_domain::{Bytes, UtcTimestamp};
 
+use crate::advisories::{advisory, sort_advisories};
 use crate::cpu::CpuInfo;
 use crate::hypervisors::ExclusivityReport;
 use crate::memory::MemInfo;
-use crate::nics::{HostNic, offloads_summary};
+use crate::nics::{HostNic, flags_summary, offloads_summary};
 use crate::os::{HostGate, OsRelease};
 use crate::packages::InstalledPackage;
+use crate::platform::{PlatformInfo, network_services, wifi_up};
 use crate::services::UnitState;
 use crate::storage::{FsCapacity, StorageInfo};
+
+/// Paths whose filesystem the runtime root should not share (HW-07): home
+/// directories hold the source trees and the build caches (`~/.cargo`,
+/// `~/.cache/bazel`, `target/`).
+pub const BUILD_PATHS: [&str; 2] = ["/home", "/root"];
+
+/// The i40e private flag that hands LLDP to the NIC firmware when off.
+pub const FW_LLDP_FLAG: &str = "disable-fw-lldp";
 
 /// KVM facilities.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -48,12 +59,27 @@ pub struct RuntimeRootFs {
     pub source: String,
     /// Capacity.
     pub capacity: Option<FsCapacity>,
+    /// Paths of [`BUILD_PATHS`] on the same filesystem (same device), so
+    /// that builds and the cache compete for its free space (HW-07).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
 }
+
+/// [`CollectionError::component`] of the NIC list.
+pub const COMPONENT_NICS: &str = "nics";
+/// [`CollectionError::component`] of the systemd unit states.
+pub const COMPONENT_SERVICES: &str = "services";
+/// [`CollectionError::component`] of the network-management facts
+/// (`networkctl`, `nmcli`, HW-05), wherever they are collected.
+pub const COMPONENT_NETWORK_MANAGEMENT: &str = "network_management";
+/// [`CollectionError::component`] of the platform facts (QUAL-001).
+pub const COMPONENT_PLATFORM: &str = "platform";
 
 /// A component that could not be inventoried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionError {
-    /// Component (`cpu`, `memory`, `nics`, ...).
+    /// Component (`cpu`, `memory`, [`COMPONENT_NICS`], ...): one id per
+    /// subsystem, whichever collection reports it.
     pub component: String,
     /// Error text.
     pub message: String,
@@ -92,6 +118,9 @@ pub struct HostInventory {
     pub services: Vec<UnitState>,
     /// Foreign hypervisors (when requested).
     pub hypervisors: Option<ExclusivityReport>,
+    /// System identity, power, memory pressure, boot and listeners.
+    #[serde(default)]
+    pub platform: PlatformInfo,
     /// Components that could not be collected (shown as unavailable).
     pub errors: Vec<CollectionError>,
 }
@@ -105,9 +134,97 @@ impl HostInventory {
             .map(|p| p.version.as_str())
     }
 
+    /// Advisories that need the full inventory (ethtool facts and the
+    /// runtime root), sorted. `roles` maps NIC stable IDs to `wan`/`lan`.
+    ///
+    /// * `nic.vlan_filter_fixed`: the NIC filters VLAN tags in hardware and
+    ///   the filter cannot be turned off (`rx-vlan-filter: on [fixed]`,
+    ///   X710/i40e). Frames of VLANs the host has not configured may never
+    ///   reach `br-lan`, so the NET-004 probe can miss a foreign DHCP
+    ///   server on such a VLAN (HW-02). Warning on the LAN NIC, else a
+    ///   note.
+    /// * `nic.fw_lldp`: the NIC firmware's LLDP agent consumes LLDP frames
+    ///   (i40e `disable-fw-lldp` off). Note, recorded for QUAL-001.
+    /// * `storage.runtime_root_shared`: the runtime root shares its
+    ///   filesystem with home directories, where source trees and build
+    ///   caches grow (HW-07). Note.
+    pub fn advisories(&self, roles: &BTreeMap<String, String>) -> Vec<HostAdvisory> {
+        use HostAdvisoryLevel::{Note, Warning};
+        let mut out = Vec::new();
+        for n in self
+            .nics
+            .iter()
+            .filter(|n| n.is_physical() && n.kind == NicKind::Ethernet)
+        {
+            let role = n
+                .identity
+                .as_ref()
+                .and_then(|i| roles.get(&i.stable_id()))
+                .map(String::as_str);
+            if n.offloads.get("rx-vlan-filter") == Some(&true)
+                && n.fixed_offloads.contains("rx-vlan-filter")
+            {
+                let lan = role == Some("lan");
+                out.push(advisory(
+                    "nic.vlan_filter_fixed",
+                    if lan { Warning } else { Note },
+                    "NET-002, NET-004, QUAL-001",
+                    Some(&n.name),
+                    format!(
+                        "{} filters VLAN tags in hardware and the filter cannot be turned off (rx-vlan-filter on [fixed]): frames of VLANs that are not configured may not reach br-lan, so the NET-004 probe may not see a DHCP server on such a VLAN{}",
+                        n.name,
+                        if lan { "; this is the LAN NIC" } else { "" }
+                    ),
+                    Some(
+                        "verify FG-02 and the NET-004 probe on tagged VLANs with this NIC as LAN (HW-02), or use a NIC without a fixed VLAN filter for the LAN".into(),
+                    ),
+                ));
+            }
+            if n.private_flags.get(FW_LLDP_FLAG) == Some(&false) {
+                out.push(advisory(
+                    "nic.fw_lldp",
+                    Note,
+                    "QUAL-001",
+                    Some(&n.name),
+                    format!(
+                        "the firmware LLDP agent of {} is on ({FW_LLDP_FLAG} off): it consumes LLDP frames, so neither the host nor the guest sees them",
+                        n.name
+                    ),
+                    None,
+                ));
+            }
+        }
+        if let Some(r) = &self.runtime_root
+            && !r.shared_with.is_empty()
+        {
+            out.push(advisory(
+                "storage.runtime_root_shared",
+                Note,
+                "CACHE-005, QUAL-001",
+                Some(&r.path),
+                format!(
+                    "the runtime root {} is on the filesystem of {} ({} {}), which holds the source trees and build caches: builds compete with the cache for its free space, and CACHE-005 counts them as unrelated writers (HW-07)",
+                    r.path,
+                    r.shared_with.join(", "),
+                    r.mount_point,
+                    r.source
+                ),
+                Some(
+                    "keep builds off the appliance during qualification, and recompute the cache reserve after any resize".into(),
+                ),
+            ));
+        }
+        sort_advisories(&mut out);
+        out
+    }
+
     /// API view (`GET /host/inventory`). `roles` maps NIC stable IDs to the
-    /// role assigned in the applied configuration.
+    /// role assigned in the applied configuration. It carries the
+    /// inventory advisories ([`Self::advisories`]) and the qualification
+    /// profile with its fingerprint ([`Self::qualification_profile`]), the
+    /// QUAL-001 evidence that `vop-qual` records.
     pub fn to_api(&self, roles: &BTreeMap<String, String>) -> ApiHostInventory {
+        let profile = self.qualification_profile();
         ApiHostInventory {
             collected_at: self.collected_at,
             os: self
@@ -142,14 +259,21 @@ impl HostInventory {
                 .as_ref()
                 .and_then(|r| r.capacity)
                 .map(|c| c.available),
+            advisories: self.advisories(roles),
+            qualification_fingerprint: profile.fingerprint(),
+            qualification_profile: profile.items,
         }
     }
 
     /// Qualification-relevant subset (QUAL-001): OS, kernel, CPU, memory,
     /// KVM/IOMMU, NIC driver, PCI IDs, subsystem IDs, model name, link
-    /// speed, MTU and offload settings keyed by the NIC stable identity,
-    /// disks keyed by [`crate::storage::BlockDevice::stable_id`], the
-    /// runtime root filesystem and installed package versions.
+    /// speed, MTU, offload settings, private flags and firmware keyed by
+    /// the NIC stable identity, disks keyed by
+    /// [`crate::storage::BlockDevice::stable_id`], the runtime root
+    /// filesystem, installed package versions, the system model and
+    /// firmware, the CPU power settings (HW-09), the boot settings and
+    /// other operating systems (HW-08), and the desktop services that
+    /// answer on the network and Wi-Fi links that are up (HW-10).
     pub fn qualification_profile(&self) -> QualificationProfile {
         let mut items = BTreeMap::new();
         let mut put = |k: String, v: String| {
@@ -213,6 +337,15 @@ impl HostInventory {
                     format!("{k}.mtu"),
                     n.mtu.map(|s| s.to_string()).unwrap_or_default(),
                 );
+                if !n.private_flags.is_empty() {
+                    put(
+                        format!("{k}.private_flags"),
+                        flags_summary(&n.private_flags),
+                    );
+                }
+                if let Some(fw) = &n.firmware_version {
+                    put(format!("{k}.firmware"), fw.clone());
+                }
             }
         }
         for d in &self.storage.block_devices {
@@ -235,6 +368,81 @@ impl HostInventory {
         for p in self.packages.iter().filter(|p| p.is_installed()) {
             put(format!("package.{}", p.name), p.version.clone());
         }
+        let pf = &self.platform;
+        let join = |v: &[Option<&String>]| -> String {
+            v.iter()
+                .flatten()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if let Some(sys) = &pf.system {
+            put(
+                "system.model".into(),
+                join(&[
+                    sys.sys_vendor.as_ref(),
+                    sys.product_name.as_ref(),
+                    sys.product_version.as_ref(),
+                ]),
+            );
+            put(
+                "system.firmware".into(),
+                join(&[
+                    sys.bios_vendor.as_ref(),
+                    sys.bios_version.as_ref(),
+                    sys.bios_date.as_ref(),
+                ]),
+            );
+        }
+        if let Some(pw) = &pf.power {
+            for (k, v) in [
+                ("power.scaling_driver", &pw.scaling_driver),
+                ("power.pstate_status", &pw.pstate_status),
+                ("power.governor", &pw.governor),
+                ("power.epp", &pw.energy_performance_preference),
+                ("power.platform_profile", &pw.platform_profile),
+                ("power.profile", &pw.power_profile),
+            ] {
+                if let Some(v) = v {
+                    put(k.into(), v.clone());
+                }
+            }
+            if let Some(b) = pw.boost {
+                put("power.boost".into(), b.to_string());
+            }
+        }
+        if let Some(g) = &pf.boot.grub {
+            let v = |o: &Option<String>| o.clone().unwrap_or_else(|| "unset".into());
+            put(
+                "boot.grub".into(),
+                format!(
+                    "default={} timeout={} style={} recordfail={}",
+                    v(&g.default),
+                    v(&g.timeout),
+                    v(&g.timeout_style),
+                    v(&g.recordfail_timeout)
+                ),
+            );
+        }
+        if let Some(e) = pf.boot.efi_boot_order.first() {
+            put("boot.efi_first".into(), e.description.clone());
+        }
+        put(
+            "boot.other_os".into(),
+            pf.boot
+                .other_os
+                .iter()
+                .map(|o| o.kind.label())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        put(
+            "host.network_services".into(),
+            network_services(&self.services, &pf.listeners).join(","),
+        );
+        put("host.wifi_up".into(), wifi_up(&self.nics).join(","));
         QualificationProfile { items }
     }
 }

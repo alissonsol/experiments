@@ -5483,6 +5483,60 @@
           }
         }
       },
+      "HostAdvisory": {
+        "type": "object",
+        "description": "A non-blocking finding about the host (host firewall, forwarding,\nnetwork management, administration path, NIC, power, boot, ...).\nAdvisories never block activation; blocking conditions stay in\n[`PrerequisiteReport::conditions`].",
+        "required": [
+          "id",
+          "level",
+          "req",
+          "message"
+        ],
+        "properties": {
+          "ack_required": {
+            "type": "boolean",
+            "description": "Activation asks for an explicit acknowledgement (APPROVE) before it\nproceeds."
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable identifier (`firewall.ufw`, `network.dual_managed`,\n`service.networkd`, ...)."
+          },
+          "level": {
+            "$ref": "#/components/schemas/HostAdvisoryLevel",
+            "description": "Weight."
+          },
+          "message": {
+            "type": "string",
+            "description": "What was found."
+          },
+          "remedy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the operator can do (text only; never a privileged operation)."
+          },
+          "req": {
+            "type": "string",
+            "description": "Requirement IDs the finding relates to (`PRE-001, NET-009`)."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "NIC, unit or libvirt network the finding is about."
+          }
+        }
+      },
+      "HostAdvisoryLevel": {
+        "type": "string",
+        "description": "Weight of a [`HostAdvisory`]. Neither level blocks activation.",
+        "enum": [
+          "note",
+          "warning"
+        ]
+      },
       "HostCapture": {
         "type": "object",
         "description": "A captured host network state.",
@@ -5545,6 +5599,13 @@
           "nics"
         ],
         "properties": {
+          "advisories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostAdvisory"
+            },
+            "description": "Non-blocking findings from the inventory (per-NIC facts such as\nfixed VLAN filtering; QUAL-001)."
+          },
           "collected_at": {
             "type": "integer",
             "format": "int64",
@@ -5602,6 +5663,20 @@
           "os": {
             "type": "string",
             "description": "OS description (`Ubuntu 26.04 LTS`)."
+          },
+          "qualification_fingerprint": {
+            "type": "string",
+            "description": "SHA-256 over the qualification profile (QUAL-001); empty when not\ncomputed."
+          },
+          "qualification_profile": {
+            "type": "object",
+            "description": "The qualification-relevant subset of the inventory as key/value\nitems (`cpu.model`, `nic.<id>.driver`, ...), the input of the\nfingerprint.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -6099,6 +6174,34 @@
             "description": "NIC is in an IOMMU group usable for passthrough.",
             "minimum": 0
           },
+          "master": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Bridge, bond or VRF the NIC is enslaved to (`/sys/class/net/<nic>/master`)."
+          },
+          "networkd_file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "systemd-networkd `.network` file that configures the NIC, if any\n(`networkctl list`)."
+          },
+          "nm_connection": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Active NetworkManager connection (profile) on the NIC, if any."
+          },
+          "nm_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "NetworkManager device state (`connected`, `unmanaged`,\n`connected (externally)`, ...), if NetworkManager runs."
+          },
           "role": {
             "type": [
               "string",
@@ -6311,12 +6414,19 @@
           "conditions"
         ],
         "properties": {
+          "advisories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostAdvisory"
+            },
+            "description": "Non-blocking findings (warnings and notes). They never affect\n[`PrerequisiteReport::satisfied`]."
+          },
           "conditions": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Other unmet conditions (KVM, IOMMU, groups)."
+            "description": "Other unmet conditions (KVM, IOMMU, groups). Each one blocks\nactivation."
           },
           "items": {
             "type": "array",
@@ -6324,6 +6434,13 @@
               "$ref": "#/components/schemas/PrerequisiteItem"
             },
             "description": "Packages."
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Parts of the evaluation that could not be completed (a command\nfailed, a file was unreadable)."
           }
         }
       },
@@ -7124,6 +7241,16 @@
             ],
             "format": "int64",
             "description": "From."
+          },
+          "metrics": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Metrics dataset only: export just these metric names (for example\nthe host resource series vop-qual records for FG-07 and the soak).\nAbsent or empty: every metric."
           },
           "to": {
             "type": [

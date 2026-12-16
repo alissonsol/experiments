@@ -13,11 +13,12 @@
 // creation → cache/AV → telemetry → startup → review plan → activate.
 // Configuration steps edit one setup draft; activation runs its plan.
 import { actionButton } from '../../components/action';
+import { activationAdvisories, advisoryList } from '../../components/advisories';
 import { confirmDialog } from '../../components/dialog';
 import type { FieldDef } from '../../components/form';
 import { val } from '../../components/value';
 import { h } from '../../dom';
-import type { IdsRuleDecision, OperationId, SetupStatus } from '../../generated/index';
+import type { HostAdvisory, IdsRuleDecision, OperationId, SetupStatus } from '../../generated/index';
 import { resource, type Resource } from '../../store/resource';
 import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
@@ -101,6 +102,7 @@ function prerequisitesStep(ctx: ViewContext): HTMLElement {
     loaded(ctx, pre, (p) => [
       grid(['Package', 'Installed', 'Candidate', 'Satisfied'], p.items.map((i) => [i.package, val(i.installed, 'not installed'), val(i.candidate), i.satisfied ? 'yes' : 'no']), 'Prerequisites'),
       p.conditions.length ? h('ul', { class: 'warnings' }, p.conditions.map((c) => h('li', null, c))) : null,
+      advisoryList(p.advisories, p.notes),
     ]),
     actionButton({ label: 'Install missing prerequisites', notify: ctx.notify, run: () => ctx.api.installPrerequisites() }),
   );
@@ -115,6 +117,7 @@ function osCheckStep(ctx: ViewContext, status: Resource<SetupStatus>): HTMLEleme
     kv([['Host operating system', st === null ? 'unknown' : st.os_supported ? 'supported' : 'not supported']]),
     loaded(ctx, pre, (p) => [
       p.conditions.length ? h('ul', { class: 'warnings' }, p.conditions.map((c) => h('li', null, c))) : null,
+      advisoryList(p.advisories, p.notes),
       h(
         'p',
         { class: 'note' },
@@ -214,8 +217,28 @@ function exclusionsStep(ctx: ViewContext): HTMLElement {
   );
 }
 
+/** Text under the host warnings of the review step and the Activate dialog. */
+export const ACKNOWLEDGE_NOTE =
+  'Activation asks for an approval (type APPROVE in Approvals) before it changes the host when a warning above needs an acknowledgement; denying it stops the activation with nothing changed.';
+
+/** The host warnings to read before Activate, or `null` when there are none. */
+function activationWarnings(list: readonly HostAdvisory[]): HTMLElement | null {
+  if (list.length === 0) return null;
+  return h(
+    'div',
+    { class: 'activation-advisories' },
+    h('p', null, 'Host warnings for this configuration:'),
+    advisoryList(list),
+    list.some((a) => a.ack_required) ? h('p', { class: 'note' }, ACKNOWLEDGE_NOTE) : null,
+  );
+}
+
 function reviewStep(ctx: ViewContext): HTMLElement {
   const cs = ctx.config;
+  // Until vOPNsense is activated (also after deactivate-and-restore, which
+  // keeps the applied revision), the controller evaluates these with the
+  // roles of the newest open draft, the one this step activates.
+  const pre = resource(ctx.scope, ctx.store, () => ctx.api.prerequisites(), { topics: ['operations'] });
   return panel(
     'Review and activate',
     toolbar(
@@ -228,9 +251,14 @@ function reviewStep(ctx: ViewContext): HTMLElement {
         run: async () => {
           const d = await cs.ensureDraft();
           const plan = cs.plan.peek() ?? (await cs.makePlan());
+          // Fresh host facts for the draft's roles; activation does not
+          // depend on them (it checks again itself).
+          const current = await ctx.api.prerequisites().catch(() => null);
+          const before = activationWarnings(activationAdvisories(current?.advisories));
+          const what = 'The host network is reconfigured and the OPNsense VM is provisioned. Forwarding is interrupted during activation.';
           const ok = await confirmDialog({
             title: 'Activate vOPNsense',
-            message: 'The host network is reconfigured and the OPNsense VM is provisioned. Forwarding is interrupted during activation.',
+            message: before === null ? what : h('div', null, h('p', null, what), before),
             phrase: ACTIVATE_PHRASE,
             danger: true,
             okLabel: 'Activate',
@@ -240,6 +268,7 @@ function reviewStep(ctx: ViewContext): HTMLElement {
         },
       }),
     ),
+    loaded(ctx, pre, (p) => activationWarnings(activationAdvisories(p.advisories))),
     reactive(ctx.scope, () => {
       const issues = cs.issues.get();
       const plan = cs.plan.get();

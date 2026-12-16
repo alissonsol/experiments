@@ -10,7 +10,7 @@ import { badge, val } from '../../components/value';
 import { h } from '../../dom';
 import { fmtDuration, fmtMetric, fmtTs } from '../../format';
 import { classify } from '../../store/freshness';
-import type { MetricSeries } from '../../store/store';
+import { seriesLabels, type MetricSeries } from '../../store/store';
 import { METRIC_NAMES } from '../../generated/constants';
 import { reactive, type ViewContext } from '../../view';
 
@@ -18,8 +18,10 @@ import { reactive, type ViewContext } from '../../view';
  * Metric names (controller telemetry, design 19 "Monitoring metrics"),
  * generated from `vop_contracts::metrics` so the GUI cannot drift from the
  * producers. The `host.*` and `nic.*` names are emitted by vop-telemetry
- * (`host.disk.*` carry a `path` label, `nic.*` an `iface` label); the
- * remaining names display "—" until the controller emits them.
+ * (every one with a `host` label, which the store ignores; `host.disk.*`
+ * also carry a `path` label, `nic.*` an `iface` label, `host.cpu.temp` a
+ * `sensor` label such as `k10temp/Tctl`); the remaining names display "—"
+ * until the controller emits them.
  */
 export const METRIC = METRIC_NAMES;
 
@@ -33,6 +35,16 @@ export const PRODUCED_METRICS: readonly string[] = Object.freeze([
   METRIC.hostDiskTotal,
   METRIC.hostDiskUtil,
   METRIC.hostDiskUsed,
+  METRIC.hostSwapTotal,
+  METRIC.hostSwapUsed,
+  METRIC.hostMemPressureSomeAvg10,
+  METRIC.hostMemPressureSomeAvg60,
+  METRIC.hostMemPressureFullAvg10,
+  METRIC.hostMemPressureFullAvg60,
+  METRIC.hostCpuTemp,
+  METRIC.hostCpuFreqMin,
+  METRIC.hostCpuFreqAvg,
+  METRIC.hostCpuFreqMax,
   METRIC.nicRxBytes,
   METRIC.nicTxBytes,
   METRIC.nicRxPackets,
@@ -51,7 +63,7 @@ export const PRODUCED_METRICS: readonly string[] = Object.freeze([
 export interface MetricSpec {
   readonly label: string;
   readonly name: string;
-  /** Exact labels of the series (default: none). */
+  /** Labels of the series, without `host` (default: none). */
   readonly labels?: Record<string, string>;
   /**
    * Show one row per reported series of `name`, whatever its labels (e.g.
@@ -74,7 +86,7 @@ export function expandSpecs(series: ReadonlyMap<string, MetricSeries>, specs: re
     if (!s.perSeries) return [s];
     const found = [...series.values()]
       .filter((m) => m.latest.name === s.name)
-      .map((m) => m.latest.labels)
+      .map((m) => seriesLabels(m.latest.labels))
       .sort((a, b) => labelText(a).localeCompare(labelText(b)));
     if (found.length === 0) return [{ label: s.label, name: s.name }];
     return found.map((labels) => {

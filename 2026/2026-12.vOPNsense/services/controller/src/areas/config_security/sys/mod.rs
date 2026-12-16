@@ -15,6 +15,7 @@ use super::ports::{ApplyPorts, LifecycleHooks, PortError, SECRET_STORE_FILE};
 use crate::app::AppContext;
 use crate::app::AppState;
 use crate::config_txn::SecretInputs;
+use crate::ops::StepCx;
 use crate::privileged_client::run_approved;
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -26,7 +27,7 @@ use vop_contracts::guest::{
     GuestHealth, Leases, paths as guest_paths,
 };
 use vop_contracts::guest::{Checkpoint, NdpObservation, StreamRecord};
-use vop_contracts::privileged::{HostTopologySpec, PrivOp};
+use vop_contracts::privileged::{HostTopologySpec, PrivOp, PrivOutput};
 use vop_contracts::probe::IcapdEvent;
 use vop_domain::approval::ApprovalKind;
 use vop_domain::config::{DesiredConfig, VmResources};
@@ -187,7 +188,7 @@ impl ApplyPorts for LivePorts {
         &self,
         actor: &Actor,
         spec: &HostTopologySpec,
-    ) -> Result<(), PortError> {
+    ) -> Result<String, PortError> {
         let ctx = self.ctx()?;
         run_approved(
             ctx.ports.privileged.as_ref(),
@@ -198,7 +199,10 @@ impl ApplyPorts for LivePorts {
             "apply the host bridge topology",
         )
         .await
-        .map(|_| ())
+        .map(|out| match out {
+            PrivOutput::Done { message } => message,
+            _ => String::new(),
+        })
         .map_err(|e| PortError::Failed(e.message))
     }
 
@@ -238,6 +242,25 @@ impl ApplyPorts for LivePorts {
             .put_alias(update)
             .await
             .map_err(|e| PortError::Failed(e.to_string()))
+    }
+
+    async fn acknowledge_host_access(
+        &self,
+        cx: &StepCx,
+        actor: Option<&Actor>,
+        next: &DesiredConfig,
+    ) -> Result<Option<String>, PortError> {
+        let ctx = self.ctx()?;
+        crate::areas::lifecycle::admin_path::ensure_admin_path(
+            &ctx,
+            cx,
+            actor,
+            next,
+            ApprovalKind::ConfigApply,
+            "this change of the interface roles",
+        )
+        .await
+        .map_err(|e| PortError::Failed(e.0))
     }
 
     async fn rogue_dhcp_check(

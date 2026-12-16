@@ -34,12 +34,15 @@ use vop_domain::versions::{
 };
 
 type Queue = VecDeque<(u16, Vec<u8>)>;
+/// Request bodies received, with their `METHOD target`.
+type Bodies = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 /// A fake controller on a Unix socket.
 pub struct FakeController {
     socket: String,
     routes: Arc<Mutex<HashMap<String, Queue>>>,
     requests: Arc<Mutex<Vec<String>>>,
+    bodies: Bodies,
     task: tokio::task::JoinHandle<()>,
     _dir: tempfile::TempDir,
 }
@@ -62,13 +65,18 @@ impl FakeController {
         let listener = UnixListener::bind(&path).unwrap();
         let routes: Arc<Mutex<HashMap<String, Queue>>> = Arc::new(Mutex::new(HashMap::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (r, q) = (Arc::clone(&routes), Arc::clone(&requests));
+        let bodies: Bodies = Arc::new(Mutex::new(Vec::new()));
+        let (r, q, b) = (
+            Arc::clone(&routes),
+            Arc::clone(&requests),
+            Arc::clone(&bodies),
+        );
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let (r, q) = (Arc::clone(&r), Arc::clone(&q));
+                let (r, q, b) = (Arc::clone(&r), Arc::clone(&q), Arc::clone(&b));
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -105,6 +113,10 @@ impl FakeController {
                         .map(|(a, _)| a.to_owned())
                         .unwrap_or_default();
                     q.lock().unwrap().push(k.clone());
+                    let end = buf.len().min(head_end + len);
+                    b.lock()
+                        .unwrap()
+                        .push((k.clone(), buf[head_end..end].to_vec()));
                     let (status, body) = {
                         let mut map = r.lock().unwrap();
                         // Exact target first, then the path without its query.
@@ -135,12 +147,14 @@ impl FakeController {
             socket: path.to_string_lossy().into_owned(),
             routes,
             requests,
+            bodies,
             task,
             _dir: dir,
         };
         for (method, path, value) in healthy() {
             fake.set(method, path, 200, &value);
         }
+        fake.raw("GET", EXPORT_DOWNLOAD, 200, host_resource_rows().as_bytes());
         fake
     }
 
@@ -178,6 +192,19 @@ impl FakeController {
     /// Requests received (`METHOD target`).
     pub fn requests(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// JSON bodies of the requests to `METHOD path` (relative to the API
+    /// prefix), in order.
+    pub fn bodies(&self, method: &str, path: &str) -> Vec<Value> {
+        let k = key(method, path);
+        self.bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| *t == k)
+            .map(|(_, b)| serde_json::from_slice(b).unwrap_or(Value::Null))
+            .collect()
     }
 }
 
@@ -355,15 +382,138 @@ pub fn healthy_inventory() -> String {
         .collect()
 }
 
-/// A trial evidence document recorded under the [`healthy`] configuration.
+/// Operation id of the fake telemetry export.
+pub const EXPORT_OP: &str = "00000000-0000-4000-8000-0000000000e1";
+/// `GET /telemetry/exports/{EXPORT_OP}`.
+pub const EXPORT_ITEM: &str = "/telemetry/exports/00000000-0000-4000-8000-0000000000e1";
+/// Its download target.
+pub const EXPORT_DOWNLOAD: &str =
+    "/telemetry/exports/00000000-0000-4000-8000-0000000000e1?download=true";
+
+/// The export file of the fake controller: minute rows of the host
+/// resource metrics during the two [`bound_trial`]s of the performance
+/// tests (00:00-00:06 and 01:00-01:06 on 2026-12-01), with MS-A2 figures
+/// (k10temp, amd-pstate-epp clocks, 8 GiB swap), plus a row of another
+/// metric that the harness must ignore.
+pub fn host_resource_rows() -> String {
+    let row = |ts: &str, name: &str, labels: &str, unit: &str, v: f64, lo: f64, hi: f64| {
+        serde_json::json!({
+            "ts": ts, "resolution_ms": 60000, "name": name, "labels": labels, "unit": unit,
+            "value": v, "min": lo, "max": hi, "samples": 30,
+        })
+        .to_string()
+    };
+    let tctl = r#"{"host":"host","sensor":"k10temp/Tctl"}"#;
+    [
+        row(
+            "2026-12-01T00:01:00.000Z",
+            "host.cpu.util",
+            "{}",
+            "percent",
+            40.0,
+            30.0,
+            55.0,
+        ),
+        row(
+            "2026-12-01T00:01:00.000Z",
+            "host.cpu.temp",
+            tctl,
+            "celsius",
+            70.0,
+            60.5,
+            78.375,
+        ),
+        row(
+            "2026-12-01T00:01:00.000Z",
+            "host.cpu.freq.max",
+            "{}",
+            "hertz",
+            4.9e9,
+            4.6e9,
+            5.06e9,
+        ),
+        row(
+            "2026-12-01T00:01:00.000Z",
+            "host.swap.used",
+            "{}",
+            "bytes",
+            1.5e9,
+            1.5e9,
+            1_560_342_528.0,
+        ),
+        row(
+            "2026-12-01T00:01:00.000Z",
+            "host.mem.pressure.some.avg10",
+            "{}",
+            "percent",
+            0.0,
+            0.0,
+            0.0,
+        ),
+        row(
+            "2026-12-01T00:01:00.000Z",
+            "nic.rx.rate",
+            r#"{"host":"host","iface":"enp4s0"}"#,
+            "bits_per_second",
+            9.4e8,
+            9e8,
+            9.5e8,
+        ),
+        row(
+            "2026-12-01T01:02:00.000Z",
+            "host.cpu.util",
+            "{}",
+            "percent",
+            80.0,
+            70.0,
+            97.5,
+        ),
+        row(
+            "2026-12-01T01:02:00.000Z",
+            "host.cpu.temp",
+            tctl,
+            "celsius",
+            90.0,
+            85.0,
+            95.375,
+        ),
+        row(
+            "2026-12-01T01:02:00.000Z",
+            "host.cpu.freq.max",
+            "{}",
+            "hertz",
+            3.4e9,
+            3.2e9,
+            3.6e9,
+        ),
+        row(
+            "2026-12-01T01:02:00.000Z",
+            "host.mem.pressure.some.avg10",
+            "{}",
+            "percent",
+            2.0,
+            0.0,
+            4.5,
+        ),
+    ]
+    .join("\n")
+        + "\n"
+}
+
+/// A trial evidence document recorded under the [`healthy`] configuration
+/// (six minutes long).
 pub fn bound_trial(started_at: &str) -> Value {
     let versions: serde_json::Map<String, Value> = HEALTHY_COMPONENTS
         .iter()
         .map(|c| ((*c).to_owned(), Value::String("1.0".into())))
         .collect();
+    let finished_at = UtcTimestamp::parse_rfc3339(started_at)
+        .map(|t| UtcTimestamp(t.as_millis() + 360_000).to_rfc3339())
+        .unwrap_or_default();
     serde_json::json!({
         "cell": { "mode": "ids" },
         "started_at": started_at,
+        "finished_at": finished_at,
         "configuration": {
             "declared_security_configuration": { "config_revision": 3, "versions": versions, "ids_mode": "ids" },
         },
@@ -411,6 +561,19 @@ pub fn healthy() -> Vec<(&'static str, &'static str, Value)> {
         ("GET", paths::ALARMS, v(&AlarmList { alarms: vec![] })),
         ("GET", paths::EVENTS, v(&events_page(vec![], 0, false))),
         (
+            "POST",
+            paths::TELEMETRY_EXPORT,
+            serde_json::json!({ "operation_id": EXPORT_OP }),
+        ),
+        (
+            "GET",
+            EXPORT_ITEM,
+            serde_json::json!({
+                "operation_id": EXPORT_OP, "ready": true, "size": 2048, "rows": 10,
+                "download": EXPORT_DOWNLOAD,
+            }),
+        ),
+        (
             "GET",
             paths::FAILURE_EVENTS,
             v(&FailureEventList { events: vec![] }),
@@ -426,6 +589,8 @@ pub fn healthy() -> Vec<(&'static str, &'static str, Value)> {
                     satisfied: true,
                 }],
                 conditions: vec![],
+                advisories: vec![],
+                notes: vec![],
             }),
         ),
         (
@@ -449,9 +614,16 @@ pub fn healthy() -> Vec<(&'static str, &'static str, Value)> {
                     iommu_group: None,
                     sriov: false,
                     role: None,
+                    master: None,
+                    networkd_file: None,
+                    nm_state: None,
+                    nm_connection: None,
                 }],
                 fs_total: None,
                 fs_free: None,
+                advisories: vec![],
+                qualification_fingerprint: String::new(),
+                qualification_profile: Default::default(),
             }),
         ),
         (

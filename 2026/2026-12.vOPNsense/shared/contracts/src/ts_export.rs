@@ -7,7 +7,8 @@
 //! value on the wire is below 2^53) into `<Name>.ts`, and an `index.ts`
 //! re-exports them all. `constants.ts` carries the shared value constants:
 //! the typed-confirmation phrases ([`crate::confirm`]), the monitoring
-//! metric names ([`crate::metrics`]) and `MIN_PASSPHRASE_LEN`. Files are
+//! metric names and label names ([`crate::metrics`]) and
+//! `MIN_PASSPHRASE_LEN`. Files are
 //! written atomically and only when their content changed; stale `.ts`
 //! files of removed types are deleted.
 
@@ -251,6 +252,8 @@ pub fn render_bindings() -> Result<Vec<Rendered>, ExportError> {
         crate::api::ApprovalDecisionRequest,
         crate::api::ApprovalDecisionResponse,
         crate::api::NicInfo,
+        crate::api::HostAdvisoryLevel,
+        crate::api::HostAdvisory,
         crate::api::HostInventory,
         crate::api::PrerequisiteItem,
         crate::api::PrerequisiteReport,
@@ -489,6 +492,22 @@ pub fn constants_ts() -> String {
         "METRIC_NAMES",
         &crate::metrics::ALL,
     );
+    frozen_table(
+        &mut s,
+        "Monitoring metric label names (vop_contracts::metrics::LABELS); `host` is on every host sampler series.",
+        "METRIC_LABELS",
+        &crate::metrics::LABELS,
+    );
+    // Plain ASCII ids; JSON array syntax is valid TypeScript.
+    let ids = serde_json::Value::from(
+        crate::api::GUEST_INPUT_FIREWALL_IDS
+            .iter()
+            .map(|i| serde_json::Value::String((*i).to_owned()))
+            .collect::<Vec<_>>(),
+    );
+    s.push_str(&format!(
+        "\n/** Host firewall warnings about the guest's connections on vopmgmt0 (vop_contracts::api::GUEST_INPUT_FIREWALL_IDS). */\nexport const GUEST_INPUT_FIREWALL_IDS: readonly string[] = Object.freeze({ids});\n"
+    ));
     s
 }
 
@@ -627,7 +646,18 @@ mod tests {
             constants.contains("  hostCpu: \"host.cpu.util\",\n"),
             "{constants}"
         );
-        assert_eq!(constants.matches("} as const);").count(), 2);
+        assert!(
+            constants.contains("export const METRIC_LABELS = Object.freeze({\n  host: \"host\",\n"),
+            "{constants}"
+        );
+        assert_eq!(constants.matches("} as const);").count(), 3);
+        assert!(
+            constants.contains(
+                "export const GUEST_INPUT_FIREWALL_IDS: readonly string[] = \
+                 Object.freeze([\"firewall.ufw\",\"firewall.firewalld\",\"firewall.nftables\"]);\n"
+            ),
+            "{constants}"
+        );
         assert!(dir.path().join("keep.txt").exists());
         let second = export_bindings(dir.path()).expect("export");
         assert!(second.written.is_empty() && second.removed.is_empty());

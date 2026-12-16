@@ -77,13 +77,58 @@ impl CtlSys for RealCtlSys {
     }
 
     fn local_host_check(&self) -> Result<Value, String> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        let discovery = vop_host::HostDiscovery::new(vop_host::sys::real_deps());
-        let gate = std::thread::scope(|s| s.spawn(|| rt.block_on(discovery.gate())).join())
-            .map_err(|_| "host check panicked".to_owned())?;
-        serde_json::to_value(gate).map_err(|e| e.to_string())
+        // The OS gate (fields at the top level, as before) plus the host
+        // advisories and notes.
+        let check = run_on_own_runtime(|| async {
+            vop_host::HostDiscovery::new(vop_host::sys::real_deps())
+                .local_check()
+                .await
+        })?;
+        serde_json::to_value(check).map_err(|e| e.to_string())
+    }
+}
+
+/// Runs the future made by `make` to completion on a fresh current-thread
+/// runtime owned by a dedicated thread. `vopnsensectl` calls the host check
+/// from inside its own runtime; a runtime may neither block nor be dropped
+/// there, so the runtime is built, driven and dropped on the worker thread.
+fn run_on_own_runtime<F, Fut, T>(make: F) -> Result<T, String>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = T>,
+    T: Send,
+{
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok(rt.block_on(make()))
+        })
+        .join()
+    })
+    .map_err(|_| "host check panicked".to_owned())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_on_own_runtime;
+
+    // Regression: the host check built its runtime on the caller's thread and
+    // dropped it there, inside vopnsensectl's runtime, which panics
+    // ("Cannot drop a runtime in a context where blocking is not allowed").
+    #[tokio::test]
+    async fn own_runtime_runs_and_drops_inside_an_async_context() {
+        let v = run_on_own_runtime(|| async {
+            tokio::task::yield_now().await;
+            42
+        });
+        assert_eq!(v, Ok(42));
+    }
+
+    #[test]
+    fn own_runtime_runs_outside_an_async_context() {
+        assert_eq!(run_on_own_runtime(|| async { "ok" }), Ok("ok"));
     }
 }

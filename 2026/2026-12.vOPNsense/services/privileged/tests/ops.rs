@@ -486,6 +486,10 @@ async fn capture_apply_restore_cycle() {
             v(&[NMCLI, "general", "reload", "conf"]),
             v(&[IP, "-j", "link", "show", "dev", "enp1s0"]),
             v(&[IP, "-j", "link", "show", "dev", "enp2s0"]),
+            v(&[NMCLI, "-g", "GENERAL.STATE", "device", "show", "enp1s0"]),
+            v(&[NMCLI, "-g", "GENERAL.STATE", "device", "show", "enp2s0"]),
+            v(&[IP, "-j", "addr", "show", "dev", "enp1s0"]),
+            v(&[IP, "-j", "addr", "show", "dev", "enp2s0"]),
         ]
     );
     assert!(!nd.join("90-vopnsense-stale.network").exists());
@@ -518,6 +522,12 @@ async fn capture_apply_restore_cycle() {
     )
     .expect("w");
 
+    // the boot guard persisted at activation (its live table is removed
+    // before the restore; the file stays until the restore succeeded)
+    let boot_guard = h.root().join("etc/nftables.d/vopnsense_boot_guard.nft");
+    fs::create_dir_all(boot_guard.parent().expect("dir")).expect("mkdir");
+    fs::write(&boot_guard, "table bridge vopnsense_boot_guard { }\n").expect("w");
+
     // modify captured config and restore
     fs::write(netplan.join("01-wifi.yaml"), "changed").expect("w");
     fs::write(netplan.join("99-new.yaml"), "added later").expect("w");
@@ -531,6 +541,9 @@ async fn capture_apply_restore_cycle() {
     let msg = ok_message(&r);
     assert!(msg.contains("restored from 20261213T102500123Z"), "{msg}");
     assert!(msg.contains("99-new.yaml was added after the capture"));
+    // deactivated: no boot guard at the next boot, uninstall not refused
+    assert!(!boot_guard.exists());
+    assert!(msg.contains("persisted boot guard"), "{msg}");
     assert_eq!(
         fs::read_to_string(netplan.join("01-wifi.yaml")).expect("r"),
         "password: wifi-secret\n"
@@ -562,11 +575,214 @@ async fn capture_apply_restore_cycle() {
             v(&[NETPLAN, "generate"]),
             v(&[NETWORKCTL, "reload"]),
             v(&[NETWORKCTL, "reconfigure", "enp1s0", "enp2s0"]),
+            v(&[NMCLI, "connection", "reload"]),
             v(&[NMCLI, "general", "reload"]),
             v(&[SYSCTL, "-w", "net/ipv4/ip_forward=0"]),
         ]
     );
     assert!(!h.paths.topology_file().exists());
+}
+
+/// Design 12.1: bridge netfilter is off for the topology. With
+/// `br_netfilter` loaded, `ApplyHostTopology` sets every
+/// `bridge-nf-call-*` that is not already 0 (before any file is written,
+/// and on the idempotent path too); the restore puts back the values the
+/// capture recorded.
+#[tokio::test]
+async fn topology_turns_bridge_netfilter_off_and_restore_puts_it_back() {
+    let h = Harness::new();
+    // without the module nothing is written
+    h.script_ports("enp1s0", "enp2s0");
+    let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
+    assert_eq!(ok_message(&r), "host topology applied");
+    assert!(!h.argvs().iter().any(|a| a[0] == SYSCTL));
+    // the module is loaded with two of the three keys on
+    let nf = h.root().join("proc/sys/net/bridge");
+    fs::create_dir_all(&nf).expect("mkdir");
+    fs::write(nf.join("bridge-nf-call-iptables"), "1\n").expect("w");
+    fs::write(nf.join("bridge-nf-call-ip6tables"), "1\n").expect("w");
+    fs::write(nf.join("bridge-nf-call-arptables"), "0\n").expect("w");
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/bridge/bridge-nf-call-iptables"],
+        CommandOutput::ok("1\n"),
+    );
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/bridge/bridge-nf-call-ip6tables"],
+        CommandOutput::ok("1\n"),
+    );
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/bridge/bridge-nf-call-arptables"],
+        CommandOutput::ok("0\n"),
+    );
+    let r = h.unapproved(PrivOp::CaptureHostNetwork).await;
+    let PrivOutcome::Ok {
+        output: PrivOutput::Captured { capture_id, .. },
+    } = r.outcome
+    else {
+        panic!("capture failed")
+    };
+    h.exec.clear_calls();
+    let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
+    assert_eq!(
+        ok_message(&r),
+        "host topology unchanged; bridge netfilter turned off (net.bridge.bridge-nf-call-iptables=0, net.bridge.bridge-nf-call-ip6tables=0)"
+    );
+    assert_eq!(
+        h.argvs()[..2],
+        [
+            v(&[SYSCTL, "-w", "net/bridge/bridge-nf-call-iptables=0"]),
+            v(&[SYSCTL, "-w", "net/bridge/bridge-nf-call-ip6tables=0"]),
+        ]
+    );
+    // a changed topology writes them before networkd sees the bridges
+    fs::remove_file(
+        h.root()
+            .join("etc/systemd/network/90-vopnsense-br-lan.netdev"),
+    )
+    .expect("rm");
+    h.exec.clear_calls();
+    let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
+    assert!(
+        ok_message(&r).starts_with("host topology applied; bridge netfilter turned off"),
+        "{r:?}"
+    );
+    let argvs = h.argvs();
+    let at = |a: Vec<String>| argvs.iter().position(|x| *x == a).expect("argv");
+    assert!(
+        at(v(&[SYSCTL, "-w", "net/bridge/bridge-nf-call-ip6tables=0"]))
+            < at(v(&[NETWORKCTL, "reload"]))
+    );
+    // a failing write fails the operation before any file is written
+    let h2 = Harness::new();
+    let nf2 = h2.root().join("proc/sys/net/bridge");
+    fs::create_dir_all(&nf2).expect("mkdir");
+    fs::write(nf2.join("bridge-nf-call-iptables"), "1\n").expect("w");
+    h2.exec
+        .on(&[SYSCTL, "-w"], CommandOutput::fail(1, "permission denied"));
+    let r = h2
+        .approved(PrivOp::ApplyHostTopology { spec: topo() })
+        .await;
+    assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
+    assert!(err_message(&r).contains("cannot turn bridge netfilter off"));
+    assert!(
+        !h2.root()
+            .join("etc/systemd/network/90-vopnsense-br-lan.netdev")
+            .exists()
+    );
+    // deactivate-and-restore puts back what the capture recorded
+    h.exec.clear_calls();
+    let r = h.approved(PrivOp::RestoreHostNetwork { capture_id }).await;
+    assert!(ok_message(&r).contains("restored from"), "{r:?}");
+    let argvs = h.argvs();
+    for (key, value) in [
+        ("net/bridge/bridge-nf-call-iptables", "1"),
+        ("net/bridge/bridge-nf-call-ip6tables", "1"),
+        ("net/bridge/bridge-nf-call-arptables", "0"),
+    ] {
+        assert!(
+            argvs.contains(&v(&[SYSCTL, "-w", &format!("{key}={value}")])),
+            "{key}: {argvs:?}"
+        );
+    }
+}
+
+/// `sysctl -w` does not survive a reboot: `br_netfilter` loaded at boot
+/// comes back with `bridge-nf-call-*=1`, and the route guard would then
+/// drop every bridged frame. The helper's start turns the keys off again
+/// while a topology is applied; a failing write is logged, not an error
+/// (both guards are loaded); without a topology nothing is written.
+#[tokio::test]
+async fn helper_start_turns_bridge_netfilter_off_again_after_a_reboot() {
+    let h = Harness::new();
+    h.script_ports("enp1s0", "enp2s0");
+    let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
+    assert_eq!(ok_message(&r), "host topology applied");
+    // the reboot: the module is loaded again with its defaults
+    let nf = h.root().join("proc/sys/net/bridge");
+    fs::create_dir_all(&nf).expect("mkdir");
+    fs::write(nf.join("bridge-nf-call-iptables"), "1\n").expect("w");
+    fs::write(nf.join("bridge-nf-call-ip6tables"), "1\n").expect("w");
+    fs::write(nf.join("bridge-nf-call-arptables"), "0\n").expect("w");
+    h.exec.clear_calls();
+    assert!(!h.helper.apply_boot_guard().await.expect("no boot guard"));
+    assert_eq!(
+        h.argvs(),
+        vec![
+            v(&[SYSCTL, "-w", "net/bridge/bridge-nf-call-iptables=0"]),
+            v(&[SYSCTL, "-w", "net/bridge/bridge-nf-call-ip6tables=0"]),
+        ]
+    );
+    // a failing write does not fail the start-up re-apply
+    h.exec
+        .on(&[SYSCTL, "-w"], CommandOutput::fail(1, "permission denied"));
+    assert!(!h.helper.apply_boot_guard().await.expect("still applied"));
+    assert_eq!(h.helper.boot_guard_status(), BootGuardStatus::Absent);
+    // no topology (never activated, or restored): nothing is written
+    let h2 = Harness::new();
+    let nf2 = h2.root().join("proc/sys/net/bridge");
+    fs::create_dir_all(&nf2).expect("mkdir");
+    fs::write(nf2.join("bridge-nf-call-iptables"), "1\n").expect("w");
+    assert!(!h2.helper.apply_boot_guard().await.expect("none"));
+    assert!(h2.argvs().is_empty(), "{:?}", h2.argvs());
+}
+
+/// HW-05 G3: NetworkManager still managing a role NIC, or an address left
+/// on it, is a warning in the result, not a failure (promoted to an error
+/// only after the live check confirms nmcli's report).
+#[tokio::test]
+async fn topology_warns_when_networkmanager_keeps_a_nic_or_an_address_stays() {
+    let h = Harness::new();
+    h.script_ports("enp1s0", "enp2s0");
+    h.exec.on(
+        &[NMCLI, "-g", "GENERAL.STATE", "device", "show", "enp1s0"],
+        CommandOutput::ok("100 (connected)\n"),
+    );
+    h.exec.on(
+        &[NMCLI, "-g", "GENERAL.STATE", "device", "show", "enp2s0"],
+        CommandOutput::ok("10 (unmanaged)\n"),
+    );
+    h.exec.on(
+        &[IP, "-j", "addr", "show", "dev", "enp2s0"],
+        CommandOutput::ok(
+            r#"[{"ifname":"enp2s0","addr_info":[{"local":"192.168.7.50","prefixlen":24,"scope":"global"},{"local":"fe80::1","prefixlen":64,"scope":"link"}]}]"#,
+        ),
+    );
+    let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
+    let msg = ok_message(&r);
+    assert!(
+        msg.starts_with("host topology applied (warnings: "),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("NetworkManager still manages enp1s0 (state 100 (connected))"),
+        "{msg}"
+    );
+    assert!(!msg.contains("manages enp2s0"), "{msg}");
+    assert!(
+        msg.contains("enp2s0 still carries 192.168.7.50/24 from before activation"),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("fe80::1"),
+        "link-local addresses are expected"
+    );
+    // polled like the port check (3 attempts in the harness)
+    assert_eq!(
+        h.argvs()
+            .iter()
+            .filter(|a| **a == v(&[NMCLI, "-g", "GENERAL.STATE", "device", "show", "enp1s0"]))
+            .count(),
+        3
+    );
+    // NetworkManager not running (exit 8) or nmcli missing: no warning
+    let h = Harness::new();
+    h.script_ports("enp1s0", "enp2s0");
+    h.exec.on(
+        &[NMCLI, "-g"],
+        CommandOutput::fail(8, "Error: NetworkManager is not running."),
+    );
+    let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
+    assert_eq!(ok_message(&r), "host topology applied");
 }
 
 #[tokio::test]
@@ -779,6 +995,66 @@ async fn boot_guard_needs_no_approval_and_is_reapplied() {
             .iter()
             .any(|e| e.op == "boot_guard" && e.detail == "boot guard applied")
     );
+    // the route guard is approval-exempt, persisted, and re-applied at
+    // start after the boot guard
+    fs::write(
+        &persisted,
+        "table bridge vopnsense_boot_guard {\n chain forward { type filter hook forward priority -100; policy drop; }\n}\n",
+    )
+    .expect("w");
+    let route_guard = "table inet vopnsense_failclosed {\n chain forward { type filter hook forward priority -200; policy accept; iifname \"br-wan\" counter drop; }\n}\n";
+    let r = h
+        .unapproved(PrivOp::NftApply {
+            table: "vopnsense_failclosed".into(),
+            ruleset: route_guard.into(),
+        })
+        .await;
+    assert_eq!(
+        ok_message(&r),
+        "nftables table vopnsense_failclosed applied"
+    );
+    let guard_file = h.root().join("etc/nftables.d/vopnsense_failclosed.nft");
+    assert_eq!(
+        fs::read_to_string(&guard_file).expect("persisted"),
+        route_guard
+    );
+    h.exec.clear_calls();
+    assert!(h.helper.apply_boot_guard().await.expect("both applied"));
+    let scratch = |t: &str| {
+        h.p(&format!(
+            "var/lib/vopnsense/privileged/privileged-scratch/{t}.nft"
+        ))
+    };
+    assert_eq!(
+        h.argvs(),
+        vec![
+            v(&[NFT, "-c", "-f", &scratch("vopnsense_boot_guard")]),
+            v(&[NFT, "-f", &scratch("vopnsense_boot_guard")]),
+            v(&[NFT, "-c", "-f", &scratch("vopnsense_failclosed")]),
+            v(&[NFT, "-f", &scratch("vopnsense_failclosed")]),
+        ]
+    );
+    // a persisted route guard that does not declare its table fails the
+    // start-up check like a broken boot guard
+    fs::write(&guard_file, "delete table inet vopnsense_failclosed\n").expect("w");
+    assert!(h.helper.apply_boot_guard().await.is_err());
+    assert!(
+        matches!(h.helper.boot_guard_status(), BootGuardStatus::Failed(m) if m.contains("vopnsense_failclosed"))
+    );
+    // deactivate-and-restore removes the route guard with its file
+    let r = h
+        .unapproved(PrivOp::NftApply {
+            table: "vopnsense_failclosed".into(),
+            ruleset:
+                "table inet vopnsense_failclosed {\n}\ndelete table inet vopnsense_failclosed\n"
+                    .into(),
+        })
+        .await;
+    assert_eq!(
+        ok_message(&r),
+        "nftables table vopnsense_failclosed applied (not persisted)"
+    );
+    assert!(!guard_file.exists());
     // other tables: a deleting script removes the persisted file
     let r = h
         .approved(PrivOp::NftApply {
@@ -1560,6 +1836,11 @@ async fn status_queries_without_fallback() {
         panic!("{r:?}")
     };
     assert!(status.boot_guard_loaded && status.bridge_table_loaded && !status.fallback_loaded);
+    assert!(!status.route_guard_loaded);
+    assert!(
+        h.argvs()
+            .contains(&v(&[NFT, "list", "table", "inet", "vopnsense_failclosed"]))
+    );
     assert_eq!(
         status.forwarding.len(),
         4,
@@ -1598,6 +1879,24 @@ async fn status_queries_without_fallback() {
     let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
     assert_eq!(ok_message(&r), "fallback not active");
     assert_eq!(deactivated_leases(&r), None);
+
+    // HW-04: libvirt's ip_forward 0->1 write turned forwarding on for the
+    // bridges; with the route guard loaded the host still does not route
+    let h = Harness::new();
+    h.exec.on(
+        &[NFT, "list", "table", "inet", "vopnsense_fallback"],
+        CommandOutput::fail(1, "No such file or directory"),
+    );
+    h.exec.on(&[SYSCTL, "-e", "-n"], CommandOutput::ok("1\n"));
+    let r = h.unapproved(PrivOp::HostForwardingStatus).await;
+    let PrivOutcome::Ok {
+        output: PrivOutput::ForwardingStatus { status },
+    } = &r.outcome
+    else {
+        panic!("{r:?}")
+    };
+    assert!(status.route_guard_loaded && status.bridge_forwarding_enabled());
+    assert!(status.forwarding_disabled(), "{status:?}");
 }
 
 #[tokio::test]

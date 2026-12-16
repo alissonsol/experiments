@@ -9,7 +9,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { routeDef } from '../src/routes';
 import { monitoringTab, ratioText } from '../src/tabs/monitoring/index';
 import { METRIC } from '../src/tabs/monitoring/metrics';
-import { cap, NOW, snapshot } from './fixtures';
+import type { HostInventory } from '../src/generated/index';
+import { cap, defaultResponses, NOW, snapshot } from './fixtures';
 import { mountView, settle, text, unknownCount, type Mounted } from './harness';
 
 let m: Mounted | null = null;
@@ -19,6 +20,14 @@ afterEach(() => {
 });
 
 const withSnapshot = (s = snapshot()) => (x: { store: { setSnapshot(v: typeof s): void } }) => x.store.setSnapshot(s);
+
+/**
+ * Labels of the host.* and nic.* samples exactly as the controller sends
+ * them: vop-telemetry's HostSampler adds `host` (HOST_LABEL "host" in
+ * services/controller/src/sys/wiring.rs) to every sample, plus `path`,
+ * `iface` or `sensor` where the metric has one.
+ */
+const HOST = Object.freeze({ host: 'host' });
 
 describe('monitoring tab', () => {
   it('has a view for every route', () => {
@@ -40,7 +49,7 @@ describe('monitoring tab', () => {
     const capRow = [...m.el.querySelectorAll('tr')].find((r) => r.textContent?.startsWith('cache') || r.textContent?.startsWith('Cache'));
     expect(capRow?.querySelector('span.unknown')?.getAttribute('title')).toBe('never verified');
     expect(t).toContain('No operation in progress.');
-    m.store.apply({ type: 'metric', data: { name: METRIC.hostUptime, labels: {}, value: 3600, unit: 'seconds', ts: NOW, interval_ms: 2000 } });
+    m.store.apply({ type: 'metric', data: { name: METRIC.hostUptime, labels: { ...HOST }, value: 3600, unit: 'seconds', ts: NOW, interval_ms: 2000 } });
     m.store.apply({ type: 'operation', data: { operation_id: 'o9', kind: 'vm.start', state: 'running', progress_pct: 40, step: 'boot', message: null, ts: NOW } });
     await settle();
     expect(uptimeRow?.isConnected).toBe(false);
@@ -63,13 +72,13 @@ describe('monitoring tab', () => {
     const fsRow = [...m.el.querySelectorAll('tr')].find((r) => r.textContent?.startsWith('Filesystem total'));
     expect(fsRow?.querySelector('span.unknown')).not.toBeNull();
     for (const [i, v] of [12, 50, null].entries()) {
-      m.store.apply({ type: 'metric', data: { name: METRIC.hostCpu, labels: {}, value: v, unit: 'percent', ts: NOW - (2 - i) * 2000, interval_ms: 2000 } });
+      m.store.apply({ type: 'metric', data: { name: METRIC.hostCpu, labels: { ...HOST }, value: v, unit: 'percent', ts: NOW - (2 - i) * 2000, interval_ms: 2000 } });
     }
     await settle();
     expect(row().querySelector('svg')).not.toBeNull();
     // Latest value is null: shown as "—" rather than 0.
     expect(row().querySelector('td span.unknown')).not.toBeNull();
-    m.store.apply({ type: 'metric', data: { name: METRIC.hostCpu, labels: {}, value: 33, unit: 'percent', ts: NOW - 60_000, interval_ms: 2000 } });
+    m.store.apply({ type: 'metric', data: { name: METRIC.hostCpu, labels: { ...HOST }, value: 33, unit: 'percent', ts: NOW - 60_000, interval_ms: 2000 } });
     await settle();
     expect(text(row())).toContain('stale');
   });
@@ -80,21 +89,71 @@ describe('monitoring tab', () => {
     // Nothing reported yet: one "—" row per disk metric.
     expect(diskRows()).toHaveLength(1);
     expect(diskRows()[0]?.querySelectorAll('span.unknown').length).toBe(4);
-    // Exactly as services/telemetry/src/metrics.rs emits them: `path` label.
+    // Exactly as services/telemetry/src/metrics.rs emits them: `host` and
+    // `path` labels; the row names the path only.
     for (const path of ['/var/lib/vopnsense', '/']) {
-      m.store.apply({ type: 'metric', data: { name: 'host.disk.util', labels: { path }, value: 40, unit: 'percent', ts: NOW, interval_ms: 2000 } });
-      m.store.apply({ type: 'metric', data: { name: 'host.disk.used', labels: { path }, value: 2 ** 30, unit: 'bytes', ts: NOW, interval_ms: 2000 } });
+      m.store.apply({ type: 'metric', data: { name: 'host.disk.util', labels: { ...HOST, path }, value: 40, unit: 'percent', ts: NOW, interval_ms: 2000 } });
+      m.store.apply({ type: 'metric', data: { name: 'host.disk.used', labels: { ...HOST, path }, value: 2 ** 30, unit: 'bytes', ts: NOW, interval_ms: 2000 } });
     }
     await settle();
     expect(diskRows().map((r) => r.querySelector('th')?.textContent)).toEqual(['Disk utilization (/)', 'Disk utilization (/var/lib/vopnsense)']);
     expect(diskRows()[0]?.textContent).toContain('40');
     expect(text(m.el)).toContain('Disk used (/var/lib/vopnsense)');
+    // HW-06/HW-09 series: swap, memory pressure, CPU temperature per
+    // `sensor` (k10temp on the MS-A2) and clock, in their own units.
+    const row = (name: string): HTMLElement[] => [...m!.el.querySelectorAll(`tr[data-metric="${name}"]`)] as HTMLElement[];
+    expect(row(METRIC.hostCpuTemp)).toHaveLength(1);
+    expect(row(METRIC.hostCpuTemp)[0]?.querySelectorAll('span.unknown').length).toBe(4);
+    for (const [sensor, c] of [['k10temp/Tctl', 41.625], ['k10temp/Tccd1', 37.25]] as const) {
+      m.store.apply({ type: 'metric', data: { name: 'host.cpu.temp', labels: { ...HOST, sensor }, value: c, unit: 'celsius', ts: NOW, interval_ms: 2000 } });
+    }
+    m.store.apply({ type: 'metric', data: { name: 'host.cpu.freq.avg', labels: { ...HOST }, value: 2_745_906_656, unit: 'hertz', ts: NOW, interval_ms: 2000 } });
+    m.store.apply({ type: 'metric', data: { name: 'host.swap.used', labels: { ...HOST }, value: 1_560_342_528, unit: 'bytes', ts: NOW, interval_ms: 2000 } });
+    m.store.apply({ type: 'metric', data: { name: 'host.mem.pressure.some.avg10', labels: { ...HOST }, value: 0, unit: 'percent', ts: NOW, interval_ms: 2000 } });
+    await settle();
+    expect(row(METRIC.hostCpuTemp).map((r) => r.querySelector('th')?.textContent)).toEqual(['CPU temperature (k10temp/Tccd1)', 'CPU temperature (k10temp/Tctl)']);
+    expect(row(METRIC.hostCpuTemp)[1]?.textContent).toContain('41.6 °C');
+    expect(row(METRIC.hostCpuFreqAvg)[0]?.textContent).toContain('2.75 GHz');
+    expect(row(METRIC.hostSwapUsed)[0]?.textContent).toContain('1.45 GiB');
+    // A measured 0 % pressure is a value, not "unavailable".
+    expect(row(METRIC.hostMemPressureSomeAvg10)[0]?.querySelectorAll('span.unknown').length).toBe(0);
+    expect(row(METRIC.hostMemPressureSomeAvg10)[0]?.textContent).toContain('0.0 %');
+    expect(row(METRIC.hostCpuFreqMin)[0]?.querySelectorAll('span.unknown').length).toBe(4);
     m.dispose();
     m = await mountView('monitoring', 'overview', {}, withSnapshot());
-    m.store.apply({ type: 'metric', data: { name: 'host.uptime', labels: {}, value: 7200, unit: 'seconds', ts: NOW, interval_ms: 2000 } });
+    m.store.apply({ type: 'metric', data: { name: 'host.uptime', labels: { ...HOST }, value: 7200, unit: 'seconds', ts: NOW, interval_ms: 2000 } });
     await settle();
     const uptimeRow = [...m.el.querySelectorAll('tr')].find((r) => r.textContent?.startsWith('Uptime'));
     expect(uptimeRow?.textContent).toContain('2h 0m');
+  });
+
+  it('host inventory shows the qualification fingerprint and the inventory advisories', async () => {
+    m = await mountView('monitoring', 'host');
+    expect(text(m.el)).toContain('Qualification fingerprint');
+    expect(m.el.querySelector('ul.advisories')).toBeNull();
+    m.dispose();
+    m = await mountView('monitoring', 'host', {
+      'GET /host/inventory': {
+        ...(defaultResponses()['GET /host/inventory'] as HostInventory),
+        qualification_fingerprint: 'ab'.repeat(32),
+        advisories: [{ id: 'nic.fw_lldp', level: 'note', req: 'QUAL-001', subject: 'enp5s0f0np0', message: 'firmware LLDP agent on', remedy: null, ack_required: false }],
+      } satisfies HostInventory,
+    });
+    expect(text(m.el)).toContain('ab'.repeat(32));
+    const li = m.el.querySelector('ul.advisories li.note');
+    expect(li?.textContent).toContain('enp5s0f0np0: firmware LLDP agent on');
+  });
+
+  it('host without a CPU sensor driver shows one unavailable temperature row', async () => {
+    m = await mountView('monitoring', 'host');
+    // vop-telemetry sends one unavailable host.cpu.temp sample, labelled
+    // with `host` only.
+    m.store.apply({ type: 'metric', data: { name: METRIC.hostCpuTemp, labels: { ...HOST }, value: null, unit: 'celsius', ts: NOW, interval_ms: 2000 } });
+    await settle();
+    const rows = [...m.el.querySelectorAll(`tr[data-metric="${METRIC.hostCpuTemp}"]`)];
+    expect(rows.map((r) => r.querySelector('th')?.textContent)).toEqual(['CPU temperature']);
+    expect(rows[0]?.querySelector('td span.unknown')).not.toBeNull();
+    expect(rows[0]?.textContent).toContain('2s');
   });
 
   it('vm shows allocated vs actual with unknown actual memory', async () => {
@@ -135,7 +194,13 @@ describe('monitoring tab', () => {
     expect(row.querySelectorAll('span.unknown').length).toBe(4);
     expect(t).toContain('RX packets');
     expect(t).toContain('1,234,567');
-    expect(m.el.querySelector(`tr[data-metric="${METRIC.nicRxRate}"]`)).not.toBeNull();
+    const rx = (): HTMLElement => m?.el.querySelector(`tr[data-metric="${METRIC.nicRxRate}"]`) as HTMLElement;
+    expect(rx()).not.toBeNull();
+    expect(rx().querySelectorAll('span.unknown').length).toBe(4);
+    // As the host sampler sends it: `host` and `iface` labels.
+    m.store.apply({ type: 'metric', data: { name: METRIC.nicRxRate, labels: { ...HOST, iface: 'vtnet0' }, value: 9.4e8, unit: 'bits_per_second', ts: NOW, interval_ms: 2000 } });
+    await settle();
+    expect(rx().querySelectorAll('span.unknown').length).toBe(0);
   });
 
   it('security health lists protection capabilities, counters and window totals', async () => {

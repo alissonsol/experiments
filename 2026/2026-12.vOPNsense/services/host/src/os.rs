@@ -53,21 +53,7 @@ impl OsRelease {
 /// Parses os-release text. Unknown keys are kept in `fields`; malformed
 /// lines are ignored, as os-release(5) requires.
 pub fn parse_os_release(text: &str) -> OsRelease {
-    let mut fields = BTreeMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, raw)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            continue;
-        }
-        fields.insert(key.to_owned(), unquote(raw.trim()));
-    }
+    let fields = parse_assignments(text);
     let get = |k: &str| fields.get(k).cloned().filter(|v: &String| !v.is_empty());
     OsRelease {
         // os-release(5): ID defaults to "linux".
@@ -80,6 +66,32 @@ pub fn parse_os_release(text: &str) -> OsRelease {
             .unwrap_or_default(),
         fields,
     }
+}
+
+/// Parses shell-style `KEY=value` assignment files (os-release, `/etc/default/*`,
+/// `/etc/ufw/ufw.conf`): blank lines and `#` comments are skipped, a leading
+/// `export ` is ignored, keys must be `[A-Za-z0-9_]+`, and one level of
+/// single or double quotes is removed from the value. Nothing is expanded
+/// (`$VAR` and backquotes stay literal). A later assignment of the same key
+/// wins, as in the shell.
+pub fn parse_assignments(text: &str) -> BTreeMap<String, String> {
+    let mut fields = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        fields.insert(key.to_owned(), unquote(raw.trim()));
+    }
+    fields
 }
 
 fn unquote(raw: &str) -> String {
@@ -302,6 +314,26 @@ mod tests {
     use super::*;
 
     const UBUNTU: &str = include_str!("../tests/fixtures/os-release.ubuntu-26.04");
+
+    #[test]
+    fn assignments_of_default_files() {
+        // /etc/default/ufw and /etc/ufw/ufw.conf as shipped on Ubuntu 26.04.
+        let a = parse_assignments(
+            "# comment\nIPV6=yes\nDEFAULT_INPUT_POLICY=\"DROP\"\n\n  ENABLED=no\nexport GRUB_TIMEOUT='0'\nbad key=1\n=x\nnoequals\nGRUB_CMDLINE=\"$X quiet\"\nIPV6=no\n",
+        );
+        assert_eq!(
+            a.get("DEFAULT_INPUT_POLICY").map(String::as_str),
+            Some("DROP")
+        );
+        assert_eq!(a.get("ENABLED").map(String::as_str), Some("no"));
+        assert_eq!(a.get("GRUB_TIMEOUT").map(String::as_str), Some("0"));
+        assert_eq!(a.get("GRUB_CMDLINE").map(String::as_str), Some("$X quiet"));
+        // The last assignment wins.
+        assert_eq!(a.get("IPV6").map(String::as_str), Some("no"));
+        assert_eq!(a.len(), 5);
+        // os-release goes through the same parser.
+        assert_eq!(parse_os_release(UBUNTU).fields, parse_assignments(UBUNTU));
+    }
 
     fn good() -> GateInputs {
         GateInputs {

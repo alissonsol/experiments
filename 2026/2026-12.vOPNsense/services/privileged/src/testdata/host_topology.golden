@@ -81,4 +81,4 @@ RequiredForOnline=no
 ==> 90-vopnsense-unmanaged.conf <==
 # Managed by vOPNsense (vopnsense-privileged). Do not edit.
 [keyfile]
-unmanaged-devices=interface-name:enp1s0;interface-name:enp2s0;interface-name:br-wan;interface-name:br-lan
+unmanaged-devices+=interface-name:enp1s0;interface-name:enp2s0;interface-name:br-wan;interface-name:br-lan

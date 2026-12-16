@@ -642,6 +642,52 @@ async fn firmware_update_snapshots_backs_up_and_commits() {
 }
 
 #[tokio::test]
+async fn unwritable_vm_dir_fails_before_the_snapshot_with_a_remedy() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, target) = firmware_fx();
+    let ctx = &f.app.ctx;
+    run_check(ctx).await;
+    snapshot_answers(&f, &target, true);
+    let mode = |m| std::fs::set_permissions(&target.vm_dir, std::fs::Permissions::from_mode(m));
+    mode(0o550).expect("chmod");
+    if std::fs::write(target.vm_dir.join("probe"), b"").is_ok() {
+        mode(0o750).expect("chmod");
+        return; // running as root: the directory mode is not enforced
+    }
+    let (st, v) = call(
+        &f,
+        "POST",
+        "/updates/apply",
+        Some(json!({"items": ["opnsense:firmware"], "confirmation": DISRUPTIVE_CONFIRMATION})),
+    )
+    .await;
+    assert_eq!(st, 202, "{v}");
+    let op = wait_op(ctx, op_id(&v)).await;
+    mode(0o750).expect("chmod");
+    assert_ne!(op.state, OperationState::Succeeded);
+    let m = op.message.unwrap_or_default();
+    assert!(
+        m.contains("cannot write")
+            && m.contains("install-service.sh")
+            && m.contains("nothing was changed"),
+        "{m}"
+    );
+    assert!(
+        !f.backend
+            .runner
+            .calls()
+            .iter()
+            .any(|c| c.iter().any(|a| a == "snapshot-create-as")),
+        "no snapshot was attempted: {:?}",
+        f.backend.runner.calls()
+    );
+    assert!(
+        f.backend.script.lock().firmware_calls.is_empty(),
+        "no update ran"
+    );
+}
+
+#[tokio::test]
 async fn failed_firmware_update_reverts_the_snapshot() {
     let (f, target, h) = firmware_fx_activated().await;
     let uuid = h.vm().expect("vm");

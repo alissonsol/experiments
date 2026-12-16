@@ -1,0 +1,3 @@
+Private flags for enp4s0:
+legacy-rx           : off
+reverse-tsn-txq-prio: off

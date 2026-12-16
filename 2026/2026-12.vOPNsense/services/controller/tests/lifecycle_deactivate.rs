@@ -71,6 +71,12 @@ async fn deactivate_and_restore() {
             .unwrap_or_else(|| panic!("{t} not removed: {ops:?}"));
         assert!(i < restore, "{ops:?}");
     }
+    // the route guard goes only after the restore deleted the bridges
+    let route_guard = ops
+        .iter()
+        .position(|o| o == "nft_apply:vopnsense_failclosed:remove")
+        .unwrap_or_else(|| panic!("route guard not removed: {ops:?}"));
+    assert!(restore < route_guard, "{ops:?}");
     assert!(ops.iter().any(|o| o == "service_control"), "{ops:?}");
     // Always sent (idempotent in the helper), before the restore.
     let fb = ops

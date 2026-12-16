@@ -36,6 +36,23 @@ fn journal_command_is_fixed() {
         assert!(v.iter().any(|a| a == u), "{u}");
     }
     assert!(v.iter().any(|a| a == "--no-pager"));
+    // systemd-oomd's kills (HW-06) have their own command and line budget.
+    let h = host_journal_command().argv();
+    assert_eq!(
+        refs(&h),
+        [
+            JOURNALCTL,
+            "-u",
+            "systemd-oomd.service",
+            "-n",
+            HOST_JOURNAL_LINES,
+            "-o",
+            "short-iso-precise",
+            "--no-pager",
+            "-q"
+        ]
+    );
+    assert!(!v.iter().any(|a| a == "systemd-oomd.service"));
 }
 
 #[test]
@@ -60,10 +77,17 @@ async fn host_logs_collect_journal_and_transcript() {
     runner.answer(&refs(&argv()), "Dec 14 vopnsensed[1]: started\n");
     std::fs::create_dir_all(dir.path().join("guest")).expect("dir");
     std::fs::write(dir.path().join(BOOTSTRAP_TRANSCRIPT), b"login: root\n").expect("write");
+    let oomd = host_journal_command().argv();
+    runner.answer(
+        &refs(&oomd),
+        "2026-12-16T03:12:44.123456+00:00 ms-a2 systemd-oomd[1123]: Killed /user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-code-4242.scope due to memory pressure for /user.slice/user-1000.slice/user@1000.service being 63.12% > 50.00% for > 20s with reclaim activity\n",
+    );
     let files = host_logs(&runner, Some(dir.path())).await;
     assert_eq!(files[0].path, "journal.txt");
     assert!(String::from_utf8_lossy(&files[0].content).contains("started"));
     assert_eq!(files[1].path, "guest-bootstrap-transcript.log");
+    assert_eq!(files[2].path, "host-journal.txt");
+    assert!(String::from_utf8_lossy(&files[2].content).contains("systemd-oomd[1123]: Killed"));
     // A failing or missing journal becomes a note; no transcript, no file.
     runner.push(
         &refs(&argv()),
@@ -74,8 +98,10 @@ async fn host_logs_collect_journal_and_transcript() {
         }),
     );
     let files = host_logs(&runner, None).await;
-    assert_eq!(files.len(), 1);
+    assert_eq!(files.len(), 2);
     assert!(String::from_utf8_lossy(&files[0].content).contains("insufficient permissions"));
+    assert_eq!(files[1].path, "host-journal.txt");
+    assert!(String::from_utf8_lossy(&files[1].content).starts_with("journal unavailable"));
     let files = host_logs(&runner, Some(&dir.path().join("none"))).await;
     assert!(String::from_utf8_lossy(&files[0].content).starts_with("journal unavailable"));
     // An unreadable transcript (a directory) is noted.

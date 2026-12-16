@@ -103,12 +103,10 @@ impl HelperPaths {
             runtime_root_override: runtime_root,
             networkd_dir: PathBuf::from("/etc/systemd/network"),
             nm_conf_dir: PathBuf::from("/etc/NetworkManager/conf.d"),
-            capture_sources: vec![
-                PathBuf::from("/etc/netplan"),
-                PathBuf::from("/etc/NetworkManager/system-connections"),
-                PathBuf::from("/etc/NetworkManager/conf.d"),
-                PathBuf::from("/etc/systemd/network"),
-            ],
+            capture_sources: vop_contracts::privileged::HOST_NETWORK_CAPTURE_DIRS
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
             nft_dir: PathBuf::from("/etc/nftables.d"),
             run_dir: PathBuf::from("/run/vopnsense-privileged"),
             opt_dir: PathBuf::from("/opt/vopnsense"),
@@ -293,6 +291,18 @@ impl HelperConfig {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn capture_sources_are_the_contract_list() {
+        // HW-05 G4b: `vop_network::capture::CAPTURE_DIRS` (the controller's
+        // capture summary) is the same contract list.
+        let p = HelperPaths::production(PathBuf::from("/var/lib/vopnsense"), None, None);
+        let expected: Vec<PathBuf> = vop_contracts::privileged::HOST_NETWORK_CAPTURE_DIRS
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(p.capture_sources, expected);
+    }
 
     #[test]
     fn install_toml_parsing() {

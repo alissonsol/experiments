@@ -19,6 +19,7 @@ import type {
   UserAttentionPrefs,
 } from '../generated/index';
 import type { ApiClient } from '../api/client';
+import { METRIC_LABELS } from '../generated/constants';
 import type { ConnectionStatus } from '../transport/Transport';
 import { tracked, unavailable, type Tracked } from './freshness';
 import { batch, signal, type Signal } from './signal';
@@ -56,6 +57,23 @@ export function metricKey(name: string, labels: Record<string, string> = {}): st
   return l ? `${name}{${l}}` : name;
 }
 
+/**
+ * The labels that tell series of one metric apart: all but `host`. The
+ * controller's host sampler (vop-telemetry) puts `host` on every `host.*`
+ * and `nic.*` sample, with the same value on an appliance (one host), so
+ * views name a series by its other labels (`{}`, `{ sensor }`,
+ * `{ iface }`, `{ path }`).
+ */
+export function seriesLabels(labels: Record<string, string>): Record<string, string> {
+  if (!(METRIC_LABELS.host in labels)) return labels;
+  return Object.fromEntries(Object.entries(labels).filter(([k]) => k !== METRIC_LABELS.host));
+}
+
+/** Store key of a series: {@link metricKey} of its {@link seriesLabels}. */
+export function seriesKey(name: string, labels: Record<string, string> = {}): string {
+  return metricKey(name, seriesLabels(labels));
+}
+
 const TERMINAL = new Set(['succeeded', 'failed', 'rolled_back', 'cancelled']);
 
 /** The shared GUI store. */
@@ -75,7 +93,7 @@ export class AppStore {
   readonly attention: Signal<readonly AttentionItem[]>;
   /** The operator's attention preferences. */
   readonly prefs: Signal<UserAttentionPrefs | null>;
-  /** Metric series by {@link metricKey}. */
+  /** Metric series by {@link seriesKey}. */
   readonly metrics: Signal<ReadonlyMap<string, MetricSeries>>;
   /** Live security events, newest first. */
   readonly securityEvents: Signal<readonly SecurityEvent[]>;
@@ -161,7 +179,7 @@ export class AppStore {
 
   /** Records a metric sample. */
   addMetric(m: MetricSample): void {
-    const key = metricKey(m.name, m.labels);
+    const key = seriesKey(m.name, m.labels);
     const next = new Map(this.metrics.peek());
     const prev = next.get(key);
     const history = [...(prev?.history ?? []), m.value].slice(-this.historyLen);
@@ -169,9 +187,12 @@ export class AppStore {
     this.metrics.set(next);
   }
 
-  /** Latest sample of a series, if any. */
+  /**
+   * Latest sample of a series, if any. `labels` are the series' labels;
+   * `host` may be given or left out ({@link seriesLabels}).
+   */
   metric(name: string, labels: Record<string, string> = {}): MetricSeries | undefined {
-    return this.metrics.get().get(metricKey(name, labels));
+    return this.metrics.get().get(seriesKey(name, labels));
   }
 
   /** Applies one stream event. */

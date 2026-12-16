@@ -21,6 +21,7 @@
 use crate::api_checks::StepRun;
 use crate::inventory::normalize;
 use crate::remote::{CommandRunner, render_log};
+use crate::resources::Window;
 use crate::results::StepOutcome;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -154,6 +155,28 @@ fn trial_evidence_paths(matrix: &Value) -> Vec<String> {
         .filter_map(|cell| cell.get("trials").and_then(Value::as_array))
         .flatten()
         .filter_map(|t| t.get("evidence").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+/// The start and end (`started_at`, `finished_at`) of every trial the
+/// matrix lists, labelled with its evidence path; trials without valid
+/// times are left out. These are the windows of the host resource record
+/// ([`crate::resources`], PERF-003).
+pub fn trial_windows(run_dir: &Path, matrix: &Value) -> Vec<Window> {
+    trial_evidence_paths(matrix)
+        .into_iter()
+        .filter(|rel| is_contained(rel))
+        .filter_map(|rel| {
+            let ev: Value =
+                serde_json::from_slice(&std::fs::read(run_dir.join(&rel)).ok()?).ok()?;
+            let from = UtcTimestamp::parse_rfc3339(ev["started_at"].as_str()?).ok()?;
+            let to = UtcTimestamp::parse_rfc3339(ev["finished_at"].as_str()?).ok()?;
+            (to >= from).then_some(Window {
+                label: rel,
+                from,
+                to,
+            })
+        })
         .collect()
 }
 

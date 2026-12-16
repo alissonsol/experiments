@@ -84,11 +84,16 @@ fn strings(v: &serde_json::Value, field: &str) -> Vec<String> {
 
 fn slash(key: &str) -> String {
     // the helper passes keys in slash form so VLAN device dots survive
-    let rest = key.strip_prefix("net.ipv6.conf.").map(|r| {
-        let (iface, leaf) = r.rsplit_once('.').expect("leaf");
-        format!("net/ipv6/conf/{iface}/{leaf}")
-    });
-    rest.unwrap_or_else(|| key.replace('.', "/"))
+    for (dotted, slashed) in [
+        ("net.ipv6.conf.", "net/ipv6/conf"),
+        ("net.ipv4.conf.", "net/ipv4/conf"),
+    ] {
+        if let Some(r) = key.strip_prefix(dotted) {
+            let (iface, leaf) = r.rsplit_once('.').expect("leaf");
+            return format!("{slashed}/{iface}/{leaf}");
+        }
+    }
+    key.replace('.', "/")
 }
 
 async fn activate_and_deactivate(case: &str) {
@@ -120,6 +125,10 @@ async fn activate_and_deactivate(case: &str) {
     let fb = pos(&v(&[NFT, "-f", &scratch("vopnsense_fallback")])).expect("fallback table");
     let br = pos(&v(&[NFT, "-f", &scratch("vopnsense_bridge")])).expect("bridge table");
     assert!(fb < br, "{case}");
+    // the route guard goes only after both fail-open tables are in place
+    let guard_off =
+        pos(&v(&[NFT, "-f", &scratch("vopnsense_failclosed")])).expect("route guard removed");
+    assert!(br < guard_off, "{case}");
     // taps detached before any table change
     let detach = pos(&v(&[IP, "link", "set", "dev", "vop-lan", "nomaster"])).expect("detach");
     assert!(detach < fb);
@@ -199,9 +208,12 @@ async fn activate_and_deactivate(case: &str) {
         );
     }
 
-    // forwarding: read before, written after everything else
+    // forwarding: read before, written after everything else; IPv4 is
+    // also turned on per interface, since an `ip_forward` that already
+    // reads 1 does not reset the per-interface values
     let keys = strings(&profile["sysctls"], "key");
     assert!(keys.contains(&"net.ipv4.ip_forward".to_owned()));
+    assert!(keys.contains(&"net.ipv4.conf.br-lan.forwarding".to_owned()));
     for k in &keys {
         let read = pos(&v(&[SYSCTL, "-e", "-n", &slash(k)])).expect("captured");
         let write = pos(&v(&[SYSCTL, "-w", &format!("{}=1", slash(k))])).expect("applied");
@@ -239,7 +251,9 @@ async fn activate_and_deactivate(case: &str) {
     let restore = pos(&v(&[NFT, "-f", &scratch("vopnsense_bridge")])).expect("bridge restored");
     let del =
         pos(&v(&[NFT, "delete", "table", "inet", "vopnsense_fallback"])).expect("fallback removed");
-    assert!(restore < del);
+    let guard_on =
+        pos(&v(&[NFT, "-f", &scratch("vopnsense_failclosed")])).expect("route guard reloaded");
+    assert!(restore < guard_on && guard_on < del, "{case}");
     for k in &keys {
         assert!(
             pos(&v(&[SYSCTL, "-w", &format!("{}=0", slash(k))])).is_some(),
@@ -299,6 +313,12 @@ async fn query_status(h: &Harness, case: &str, profile: &serde_json::Value) {
         &[SYSTEMCTL, "--no-ask-password", "is-active"],
         CommandOutput::ok("active\n"),
     );
+    // the activation removed the route guard (the fake answers `nft list
+    // table` with success otherwise)
+    h.exec.once(
+        &[NFT, "list", "table", "inet", "vopnsense_failclosed"],
+        CommandOutput::fail(1, "No such file or directory"),
+    );
 
     let r = h.unapproved(PrivOp::FallbackVerify).await;
     let PrivOutcome::Ok {
@@ -316,7 +336,8 @@ async fn query_status(h: &Harness, case: &str, profile: &serde_json::Value) {
     assert!(
         report
             .get(FallbackCheckKind::FallbackTable)
-            .is_some_and(|c| c.passed)
+            .is_some_and(|c| c.passed),
+        "{case}: {report:?}"
     );
     let fwd = report
         .get(FallbackCheckKind::Forwarding)
@@ -326,6 +347,26 @@ async fn query_status(h: &Harness, case: &str, profile: &serde_json::Value) {
         "{case}: {fwd:?}"
     );
     assert!(!report.passed());
+    // the route guard loaded again behind the fallback's back (a restart of
+    // the boot-guard unit) drops what the fallback routes: the fallback
+    // table check fails
+    let r = h.unapproved(PrivOp::FallbackVerify).await;
+    let PrivOutcome::Ok {
+        output: PrivOutput::FallbackChecks { report },
+    } = &r.outcome
+    else {
+        panic!("{case}: {r:?}")
+    };
+    let table = report
+        .get(FallbackCheckKind::FallbackTable)
+        .expect("fallback table check");
+    assert!(
+        !table.passed
+            && table
+                .detail
+                .contains("route guard inet vopnsense_failclosed is loaded"),
+        "{case}: {table:?}"
+    );
 
     let r = h.unapproved(PrivOp::HostForwardingStatus).await;
     let PrivOutcome::Ok {
@@ -446,6 +487,16 @@ async fn fallback_validate_is_a_dry_run_of_the_stored_profile() {
             "-f",
             &scratch("vopnsense_fallback.check.nft")
         ])));
+        // every fixture carries the route guard (failclosed.nft)
+        assert!(
+            argvs.contains(&v(&[
+                NFT,
+                "-c",
+                "-f",
+                &scratch("vopnsense_failclosed.check.nft")
+            ])),
+            "{case}: {argvs:?}"
+        );
         let conf = format!(
             "--conf-file={}",
             scratch(&format!("fallback-{id}.dnsmasq.conf"))
@@ -496,4 +547,19 @@ async fn fallback_validate_reports_a_failing_check() {
         })
         .await;
     assert!(!matches!(r.outcome, PrivOutcome::Ok { .. }), "{r:?}");
+    // a route guard nft rejects fails the dry run as well
+    let h = Harness::new();
+    install(&h, "dual_stack", "r10");
+    let guard =
+        h.p("var/lib/vopnsense/privileged/privileged-scratch/vopnsense_failclosed.check.nft");
+    h.exec.on(
+        &[NFT, "-c", "-f", &guard],
+        CommandOutput::fail(1, "Error: syntax error"),
+    );
+    let r = h
+        .unapproved(PrivOp::FallbackValidate {
+            profile_id: "r10".into(),
+        })
+        .await;
+    assert!(err_message(&r).contains("syntax error"), "{r:?}");
 }

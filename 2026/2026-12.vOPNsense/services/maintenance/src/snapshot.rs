@@ -34,10 +34,15 @@
 //! stops. The controller user therefore never reads or writes the overlay
 //! contents (no offline `qemu-img commit`; design 0.3: there is no
 //! snapshot `PrivOp`). [`Step::RemoveFile`] only needs the VM directory to
-//! be writable by the controller user (group `libvirt-qemu`, setgid
-//! directory) as provisioned by packaging; unlinking does not depend on
+//! be writable by the controller user: the controller user owns `<root>/vm`
+//! (0750, created by vop-storage and kept so by the installer at every
+//! install and upgrade; QEMU gets search access through an ACL). It is
+//! never group-writable for the QEMU user, which could otherwise swap the
+//! saved domain XML that the revert redefines. Unlinking does not depend on
 //! the file's owner or mode. A removal failure is reported as an error of
-//! the step, never ignored.
+//! the step, never ignored. The create list starts with [`Step::SaveOutput`]
+//! into the VM directory, so a VM directory the controller cannot write
+//! fails before any snapshot exists.
 //!
 //! The plan is pure data (fixed argv); [`execute`] runs a step list through
 //! a [`CommandRunner`].
@@ -533,6 +538,48 @@ mod tests {
         );
         assert!(!argv.iter().any(|a| a.starts_with("vdb,snapshot=external")));
         assert_eq!(&argv[..3], &["/usr/bin/virsh", "-c", "qemu:///system"]);
+    }
+
+    #[test]
+    fn create_plan_saves_domain_xml_first() {
+        let vm = Path::new("/srv/vopnsense/vm");
+        let p = plan_firmware_snapshot(&target(vm), t0()).unwrap();
+        let Step::SaveOutput(_, _, path) = &p.create[0] else {
+            panic!("the create list starts with the saved domain XML")
+        };
+        assert_eq!(path.parent(), Some(vm));
+        assert_eq!(path, &p.saved_domain_xml);
+    }
+
+    #[tokio::test]
+    async fn unwritable_vm_dir_fails_before_the_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = plan_firmware_snapshot(&target(dir.path()), t0()).unwrap();
+        let f = FakeCommandRunner::new();
+        answer(&f, &argv_of(&p.create[0]), "<domain/>");
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
+        mode(0o550).unwrap();
+        if std::fs::write(dir.path().join("probe"), b"").is_ok() {
+            mode(0o750).unwrap();
+            return; // running as root: the directory mode is not enforced
+        }
+        let r = execute(&f, &p.create).await;
+        mode(0o750).unwrap();
+        let (rep, e) = *r.unwrap_err();
+        assert!(rep.completed.is_empty());
+        assert!(
+            matches!(
+                e,
+                MaintenanceError::Storage(_) | MaintenanceError::Io { .. }
+            ),
+            "{e}"
+        );
+        assert_eq!(
+            f.calls(),
+            vec![argv_of(&p.create[0])],
+            "no snapshot-create-as"
+        );
     }
 
     #[test]

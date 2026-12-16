@@ -24,6 +24,9 @@
 #     (systemd-creds encrypt --with-key=auto), prepares the runtime root
 #     (marker; a marked root initialized in setup mode by the operator is
 #     handed over to vopnsense) and adds the invoking operator (PKEXEC_UID) to vopnsense-admin;
+#   * keeps the VM directories of the runtime root (vm/, cache/, images/)
+#     owned by vopnsense, 0750, without setgid or sticky bit (never
+#     group-writable for the QEMU user), at every install and upgrade;
 #   * installs the management-link guard ruleset (/etc/vopnsense/mgmt-guard.nft:
 #     the guest package repository port 47480 only on vopmgmt0);
 #   * grants the QEMU user of libvirt search access to the runtime root
@@ -82,6 +85,10 @@ readonly POLKIT_RULES="/etc/polkit-1/rules.d/00-vopnsense.rules"
 # Persisted fail-closed boot guard, written by the privileged helper when the
 # network is activated and removed by deactivate-and-restore (NET-010).
 readonly BOOT_GUARD_NFT="/etc/nftables.d/vopnsense_boot_guard.nft"
+# Persisted route guard (table inet vopnsense_failclosed, HW-04), written at
+# activation, loaded by vopnsense-boot-guard.service and removed by
+# deactivate-and-restore.
+readonly ROUTE_GUARD_NFT="/etc/nftables.d/vopnsense_failclosed.nft"
 readonly DESKTOP_FILE="/usr/local/share/applications/vopnsense.desktop"
 # Management-link guard ruleset (vopnsense-mgmt-guard.service).
 readonly MGMT_GUARD_NFT="$ETC_DIR/mgmt-guard.nft"
@@ -90,7 +97,8 @@ readonly RUNTIME_ACL_CONF="/etc/tmpfiles.d/vopnsense-runtime-root.conf"
 # libvirt QEMU driver configuration (read only: user, group, dynamic_ownership).
 readonly QEMU_CONF="/etc/libvirt/qemu.conf"
 # Runtime-root subdirectories QEMU opens files in (design 5.1: VM disks and
-# NVRAM, cache disk, OPNsense images).
+# NVRAM, cache disk, OPNsense images). Used for the QEMU search ACL
+# (grant_qemu_access) and by normalize_vm_dirs.
 readonly VM_SUBDIRS=(vm cache images)
 readonly RUNTIME_DROPIN="50-vopnsense-runtime-root.conf"
 # Top-level runtime-root layout directories (vop-storage Subdir::ALL, design
@@ -143,13 +151,15 @@ as root through pkexec (polkit action com.vopnsense.install).
                        and the release copies. Keeps the runtime root, accounts,
                        credentials and /var/lib/vopnsense; renames install.toml
                        to install.toml.removed. Refused (exit 78) while the
-                       network is still activated (persisted boot guard
-                       present): run deactivate-and-restore first.
+                       network is still activated (persisted boot guard or
+                       route guard present): run deactivate-and-restore
+                       first.
   --keep-network-guard With --uninstall while the network is activated: remove
                        everything else but keep the boot guard unit and its
-                       nftables file, so bridged forwarding through the
-                       physical NICs stays blocked (fail-closed). Never lifts
-                       the guard. The controller and helper are removed too,
+                       nftables files (boot guard and route guard), so
+                       bridged forwarding through the physical NICs and host
+                       routing on the vOPNsense bridges stay blocked
+                       (fail-closed). Never lifts either guard. The controller and helper are removed too,
                        so lifting the guard later REQUIRES REINSTALLING
                        (scripts/host/install-service.sh; the runtime root is
                        taken from install.toml.removed) and then running
@@ -632,6 +642,33 @@ adopt_marked_root() {
   done
 }
 
+# normalize_vm_dirs RR: the directories QEMU opens files in (VM_SUBDIRS:
+# vm/ for the system disk, NVRAM, snapshot overlay and saved domain XML;
+# cache/; images/) belong to the controller user, 0750, without setgid or
+# sticky bit. The controller creates and removes files there (qemu-img, the
+# saved domain XML; removing the snapshot overlay and the XML needs only
+# w+x on the directory, whoever owns the file); QEMU only traverses them
+# (search ACL, grant_qemu_access). Never group-writable for the QEMU user:
+# a compromised QEMU could then swap the saved domain XML that a snapshot
+# revert redefines. Repairs a directory set up by hand as group
+# libvirt-qemu with setgid (earlier HW-12 text) and the setgid bit that
+# `chmod 0750` keeps on directories. Only the directory inodes change
+# (never recursive: disks may be open by a running VM). Runs inside
+# prepare_runtime_root's subshell (cwd = the root, root:root 0700).
+normalize_vm_dirs() {
+  local rr="$1" d
+  for d in "${VM_SUBDIRS[@]}"; do
+    [[ -e "$d" || -L "$d" ]] || continue
+    if [[ -L "$d" || ! -d "$d" ]]; then
+      log "WARNING: runtime root $rr: VM directory $d is a symlink or not a directory; owner and mode not normalized"
+      continue
+    fi
+    priv chown -h -- vopnsense:vopnsense "./$d"
+    chmod 0750 -- "./$d"
+    chmod ug-s -- "./$d"
+  done
+}
+
 RUNTIME_UUID=""
 # prepare_runtime_root: create or adopt the runtime root and write its marker.
 #
@@ -681,6 +718,7 @@ prepare_runtime_root() {
       mv -f -- "$tmp" "$MARKER_FILE"
       log "runtime root $rr created with marker $id"
     fi
+    normalize_vm_dirs "$rr"
     priv chown -h -- vopnsense:vopnsense .
     chmod 0750 .
     printf '%s\n' "$id"
@@ -924,18 +962,24 @@ do_install() {
 # Uninstall (keeps data)
 # ---------------------------------------------------------------------------
 # The boot guard unit has no ExecStop on purpose: stopping or disabling it
-# never lifts the guard (FAIL-003). Only deactivate-and-restore removes the
-# nftables table and BOOT_GUARD_NFT. The installer never changes networking,
-# so uninstalling while the network is activated is refused unless the guard
-# is explicitly kept.
+# never lifts the guards (FAIL-003). Only deactivate-and-restore removes the
+# nftables tables and ROUTE_GUARD_NFT. The installer never changes
+# networking, so uninstalling while the network is activated (either file
+# present) is refused unless the guards are explicitly kept; both files stay
+# with the unit, which loads them at boot.
 do_uninstall() {
-  local u toml keep=() disable=(vopnsensed.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsense-privileged.service)
-  if [[ -e "$(p "$BOOT_GUARD_NFT")" ]]; then
+  local u toml f found="" keep=() disable=(vopnsensed.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsense-privileged.service)
+  for f in "$BOOT_GUARD_NFT" "$ROUTE_GUARD_NFT"; do
+    if [[ -e "$(p "$f")" ]]; then
+      found="${found:+$found, }$f"
+    fi
+  done
+  if [[ -n "$found" ]]; then
     if [[ $KEEP_GUARD -eq 0 ]]; then
-      die "$EX_CONFIG" "the network is still activated ($BOOT_GUARD_NFT exists): run deactivate-and-restore first (scripts/host/uninstall-service.sh --deactivate), or pass --keep-network-guard to keep bridged forwarding blocked; nothing was changed"
+      die "$EX_CONFIG" "the network is still activated ($found exists): run deactivate-and-restore first (scripts/host/uninstall-service.sh --deactivate), or pass --keep-network-guard to keep bridged forwarding and host routing blocked; nothing was changed"
     fi
     keep=(vopnsense-boot-guard.service)
-    log "keeping vopnsense-boot-guard.service and $BOOT_GUARD_NFT: bridged forwarding through the physical NICs stays blocked (fail-closed) until deactivate-and-restore"
+    log "keeping vopnsense-boot-guard.service and $found: bridged forwarding through the physical NICs and host routing on the vOPNsense bridges stay blocked (fail-closed) until deactivate-and-restore"
     log "to lift the guard later: reinstall (scripts/host/install-service.sh reuses the runtime root from install.toml.removed), then run deactivate-and-restore"
   else
     disable+=(vopnsense-boot-guard.service)

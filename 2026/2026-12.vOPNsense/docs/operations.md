@@ -90,7 +90,46 @@ prerequisite, 70 build failure, 71 test failure, 75 lock mismatch.
   console or out-of-band access in case the host network changes under you.
 - Check the host without changing anything:
   `scripts/host/check-prerequisites.sh` (wraps `vopnsensectl host check
-  --json`; it works without a controller).
+  --json`; it works without a controller). The result lists blocking
+  conditions and, separately, `advisories` (notes and warnings about the
+  host that never block) and `notes` (facts that could not be read). In
+  text mode (`vopnsensectl host check` without `--json`) each warning is
+  also printed as a `warning:` line on stderr; the exit code does not
+  change.
+- Plan how you reach the host while activation runs. The WAN and LAN NICs
+  move into `br-wan`/`br-lan` and lose their host addresses, so a session
+  over either of them drops. When the controller finds an administration
+  session over a NIC you assign a role (`access.role_nic_session`), or no
+  wired NIC with carrier and a global address outside WAN and LAN
+  (`access.no_admin_path`), the activation step "host administration
+  path" stops before anything on the host changes and asks for an
+  approval with the typed `APPROVE` (Approvals, or `vopnsensectl approvals
+  approve <id> --confirm APPROVE`). Denying it, letting it expire, or
+  giving no decision within the approval wait ends the activation with
+  nothing changed. Approve only from the local console or another path that
+  stays up. The same approval is asked when an applied configuration moves
+  the WAN or LAN role to another NIC (apply step `host-admin-path`). An
+  activation asks once: its own configuration apply does not ask again for
+  the roles the activation step checked, also on a re-activation after
+  deactivate-and-restore, which keeps the previously applied revision.
+  Two limits: the configuration Apply dialog does not say in advance that
+  the apply will ask for this approval (the run stops at
+  `host-admin-path` and the approval appears under Approvals), and an
+  activation that waits for the approval cannot be cancelled; deny the
+  approval instead, which ends the activation with nothing changed.
+- Check that each role NIC has one network manager. When both
+  NetworkManager and systemd-networkd configure a NIC
+  (`network.dual_managed`), it gets two DHCP clients and, with a lease
+  from each, two default routes; let one of them manage it. On hosts
+  installed with a dracut initrd that carries the networkd catch-all
+  (`network.initrd_networkd`), the initrd runs DHCP on every NIC, the role
+  NICs included, for a few seconds at boot before the boot guard loads.
+  If `/` is not on network storage, create
+  `/etc/dracut.conf.d/90-no-network.conf` with
+  `omit_dracutmodules+=" net-lib systemd-networkd "`, run `sudo dracut -f`
+  and reboot. When the NIC facts are incomplete (for example `nmcli`
+  fails while NetworkManager runs), draft validation says so with a
+  warning on `interfaces` instead of showing no dual-management warning.
 - Other hypervisors and VMs must not run at activation (VM-002). The wizard
   lists them and asks for approval to stop each one gracefully. Foreign VMs
   that the helper cannot address (for example, names with spaces, or LXD/Incus
@@ -158,7 +197,19 @@ controller's wizard has the steps, in order:
    In setup mode a directory you can create yourself is created at once; one
    that needs administrator rights (for example `/srv/vopnsense`) must be
    absent or empty and is created by the polkit installer at **Activate**.
-   In the installed controller it is created through the privileged helper.
+   The installed controller keeps the root named in
+   `/etc/vopnsense/install.toml`, which the installer created: a different
+   path is refused, because the service's sandbox, the QEMU access ACL and
+   the helper are set up for the installed root. To move it, run
+   `scripts/host/install-service.sh --runtime-root <path>` again; the data
+   is not moved. The controller opens that root when it starts, so a
+   missing or replaced root (marker absent or with another UUID) stops the
+   service at startup (exit code 69, "unavailable") and no wizard is
+   served. Restore the directory with its `.vopnsense-root` marker from
+   your own storage backup ([recovery.md](recovery.md), "Lost runtime
+   root"), or run `scripts/host/install-service.sh --runtime-root <path>`
+   again, which creates an empty root and records its new UUID in
+   `install.toml`.
 2. **Prerequisites.** The installed controller installs the missing
    packages after an approval, through the helper's `apt` operation. (In
    setup mode only the operating-system check runs; there the API answers a
@@ -167,7 +218,18 @@ controller's wizard has the steps, in order:
    boots with BIOS (SeaBIOS, part of `qemu-system-x86`), because the
    OPNsense nano image has no EFI system partition. The UEFI firmware
    package `ovmf` is therefore optional: it is offered but blocks activation
-   only when UEFI boot is configured.
+   only when UEFI boot is configured. Host advisories (notes and warnings)
+   are listed below the prerequisites; they never block activation. The
+   "check prerequisites" step of the activation records the warnings in
+   its own step message (`steps[].message` of the operation, shown by
+   `GET /operations/{id}` and `vopnsensectl operations list`), which later
+   progress does not replace. Until vOPNsense is activated, the
+   prerequisites are evaluated with the roles of the newest open draft (the
+   one the wizard activates), so the administration path findings
+   (`access.*`) appear once you have assigned the WAN and LAN NICs. This
+   also holds after deactivate-and-restore, which keeps the previously
+   applied revision; the "check prerequisites" step evaluates the roles of
+   the draft being activated.
 3. **Interfaces & roles, WAN, LAN/VLANs, Management, Resources, DNS,
    Firewall/port-forwards.**
 4. **Failure policy.** Fail-closed is the default. Fail-open requires you to
@@ -179,7 +241,19 @@ controller's wizard has the steps, in order:
    entries. Edit them before you approve.
 6. **CA creation, Cache/AV, Telemetry, Startup.**
 7. **Review plan & activate.** Validate, Plan, then **Activate** with
-   `ACTIVATE`.
+   `ACTIVATE`. **Validate** also lists host warnings for the draft's role
+   NICs (severity `warning`; they never make a draft invalid): host
+   addresses or the default route on a role NIC (NET-010), a
+   systemd-networkd `.network` file that sorts before vOPNsense's
+   `00-vopnsense-port-<nic>.network` and so would configure the NIC first
+   (the apply would fail and restore the host network), a NIC that is a
+   port of another bridge or bond, and an active NetworkManager connection
+   on a role NIC (NET-001). They use the last collected host inventory, or
+   a cheap NIC list when none was collected; validation never collects a
+   full inventory. The review step and the **Activate** dialog list the
+   host warnings activation will ask you to acknowledge, and the host
+   firewall warnings for the management network (`firewall.ufw`,
+   `firewall.firewalld`, `firewall.nftables`).
 
 From setup mode, **Activate** only installs the system service through
 polkit (administrator authentication) and hands over: the installer queues
@@ -223,22 +297,31 @@ completed steps in reverse order:
 
 | Step | Undo |
 |---|---|
-| prerequisites, hypervisor exclusivity | — |
+| prerequisites, host administration path (acknowledgement, see 3.1), hypervisor exclusivity | — |
 | host network capture (kept for deactivate-and-restore) | — |
 | OPNsense image download and verification (stable releases only, nano image, RSA signature with the pinned key for the release series) | — (verified image kept) |
 | VM definition and disks | — |
 | host bridge topology | restore the pre-activation capture |
-| boot guard (fail-closed nftables bridge table) | removed |
+| boot guard (fail-closed nftables bridge table) and route guard (`inet vopnsense_failclosed`: the host does not route to or from the vOPNsense bridges, their VLAN devices, `vop-ppp0` and `vopmgmt0`; stays loaded after activation) | both removed |
 | VM start with links down | VM stopped |
 | unattended bootstrap over the serial console (config.xml, guest bundle, `vop-guestd`) | guest link dropped |
 | configuration apply | — (revision stays applied) |
 | links up once the guest is healthy | recovery stopped |
 
+When the bootstrap fails, or `vop-guestd` does not answer after it, and
+the last prerequisites check found a host firewall warning on the input
+path (`firewall.ufw`, `firewall.firewalld`, `firewall.nftables`), the
+operation's message adds that the host firewall may be dropping the
+guest's connections to the controller on `vopmgmt0`, with the first such
+warning and its remedy. It is a hint, not a diagnosis: the controller does
+not read the live ruleset.
+
 After a reboot, `vopnsensed` follows the startup sequence of design 4.4:
 
 1. prerequisites;
 2. interface identities;
-3. boot guard;
+3. boot guard (and the route guard; `vopnsense-boot-guard.service` loads both
+   at sysinit, before libvirt starts its networks);
 4. VM start with links down;
 5. guest health and capability verification;
 6. links up.
@@ -289,7 +372,7 @@ The **header** shows:
 | View | Content |
 |---|---|
 | Overview | state, uptime, version, capability grid with last-verified times, failure policy |
-| Host | CPU, memory, disk |
+| Host | CPU, memory, swap, memory pressure (PSI `some` 10 s and 60 s, `full` 60 s), CPU temperature per sensor (hwmon `k10temp`, `zenpower` or `coretemp`), CPU clock (mean, lowest and highest over the cpufreq policies), disk |
 | VM | status, allocated vs actual resources |
 | OPNsense | installed, available and qualified versions; service health |
 | Interfaces | link, speed, errors, counters and rates per NIC/VLAN |
@@ -374,7 +457,9 @@ Each change on the approval list must be approved before it runs:
 - IDS rule reviews;
 - foreign VM shutdowns;
 - CA rotation and regeneration;
-- restores.
+- restores;
+- the host administration path, when activation or an apply that moves a
+  role to another NIC would cut the host's administration access (3.1).
 
 Approve in the GUI, or with
 `vopnsensectl approvals approve <id> [--confirm APPROVE]`. An approval token
@@ -473,7 +558,11 @@ scripts/ops/collect-diagnostics.sh [-o PATH]   # default ./vopnsense-diagnostics
 ```
 
 The bundle contains redacted logs, a state snapshot, versions, inventory,
-guest health, the privileged journal tail and the console tail. Every file
+guest health, the privileged journal tail and the console tail. The logs
+include the journal of the vOPNsense units (`journal.txt`) and, with its
+own budget of 1000 lines, the journal of `systemd-oomd.service`
+(`host-journal.txt`), which names every cgroup oomd killed under memory
+pressure or swap use. Every file
 in the bundle is scanned for secrets (private keys, tokens, `password=`,
 secret XML elements, known secret values). If the scan finds anything, no
 bundle is produced and the findings are listed by file, line and kind.
@@ -514,8 +603,12 @@ reports "controller unresponsive" and never starts a second controller.
 
 2. Without `--deactivate`, removal is refused (exit 78) while the network is
    still activated.
-   - `--keep-network-guard` removes everything but the fail-closed boot guard.
-     Bridged forwarding through the NICs then stays blocked across reboots.
+   - The network counts as activated while
+     `/etc/nftables.d/vopnsense_boot_guard.nft` or
+     `/etc/nftables.d/vopnsense_failclosed.nft` exists.
+   - `--keep-network-guard` removes everything but the fail-closed boot guard
+     unit and both files. Bridged forwarding through the NICs and host
+     routing on the vOPNsense bridges then stay blocked across reboots.
    - Lifting that guard later requires reinstalling and then running
      deactivate-and-restore.
 
@@ -570,7 +663,7 @@ Options:
 | `approvals deny <ID>` | — | Denies a request |
 | `operations list` | — | Recent operations |
 | `operations watch <ID>` | — | Follows an operation until it ends |
-| `host check` | `--json` | Host compatibility and prerequisites (works without a controller) |
+| `host check` | `--json` | Host compatibility and prerequisites (works without a controller). Advisories never block; in text mode each warning is also printed as a `warning:` line on stderr. Through the controller, the advisories use the roles of the applied configuration while vOPNsense is activated (otherwise, also after deactivate-and-restore, of the newest open draft), so the administration path findings that activation asks to acknowledge (`ack_required`) appear; without a controller no roles are known and they do not. |
 | `host install-prereqs` | — | Installs missing prerequisites (through the controller and polkit) |
 | `backup create` | `--output <OUTPUT>`, `--include-ca-key` (asks for a passphrase) | Creates a backup |
 | `backup restore <FILE>` | `--keep-ca` (keep the active inspection CA) | Restores a backup. The file's stem is the backup id. Asks for the passphrase of an encrypted backup, and for `RESTORE`, or `RESTORE AND CHANGE CA IDENTITY` when the backup holds another inspection CA. |
@@ -678,13 +771,161 @@ inventoried, but nothing has been run on it as an appliance. Its own work
 items, HW-01 to HW-12 in
 [`qualification.md`](qualification.md#target-appliance-host-2026-12-15),
 cover the choice of role NICs and the administration path, X710 hardware
-VLAN filtering and NET-004, the active `ufw` and libvirt `default` network,
-NetworkManager/netplan coexistence, memory and storage headroom (the
-runtime root shares `/` with the source tree), dual boot and unattended
-restart, power and thermal recording, and the lab peers that FG-02, FG-06
-and FG-07 need.
+VLAN filtering and NET-004, the host firewall (ufw is installed but
+`ENABLED=no` on this host, so it filters nothing) and libvirt `default`
+network, NetworkManager/netplan coexistence, memory and storage headroom
+(since the 2026-12-16 reinstall `/srv` is a separate volume), unattended
+restart, power and thermal recording, and the lab peers that
+FG-02, FG-06 and FG-07 need. `vopnsensectl host check` and the
+prerequisites view now report the host-side findings of these items as
+advisories (host firewalls, libvirt NAT networks and IP forwarding, NICs
+managed by both NetworkManager and systemd-networkd, the administration
+path, power, memory, boot and desktop services). vop-host's inventory
+also computes the matching QUAL-001 facts (platform identity, CPU power,
+GRUB and EFI boot settings, NIC private flags and firmware) with the
+qualification profile and the NIC and runtime-root advisories
+(`nic.vlan_filter_fixed`, `nic.fw_lldp`, `storage.runtime_root_shared`).
+`GET /host/inventory` carries the advisories, the qualification profile
+and its fingerprint, and per NIC the master and the systemd-networkd and
+NetworkManager facts; `vop-qual` records the fingerprint with
+`HostInventoryRecorded` (QUAL-001). Activation and an apply that moves a
+role to another NIC ask for an acknowledgement of the administration
+path findings (3.1), draft validation warns about role NICs that another
+network manager configures (3.3), and a failed bootstrap names the host
+firewall (3.4). This is tested with fixtures captured on the MS-A2
+(2026-12-16) and fake host ports; it has not run there as part of an
+installed controller. With IPv4 forwarding on at activation (libvirt's NAT network turns it on),
+the bridges inherit `forwarding=1` (`forwarding.ipv4_on`: a warning before
+activation; a note once vOPNsense is activated, and while the fail-open
+fallback, which needs forwarding, is active). Fail-closed
+no longer depends on that: the route guard `inet vopnsense_failclosed`
+drops the host's routing on the vOPNsense interfaces, and the fail-closed
+check passes while it is loaded (see "libvirt NAT networks and host
+forwarding" below). A stop or restart of an active or enabled
+`nftables.service` still removes every nftables table, the boot guard, the
+route guard and the management-link guard included, because the unit's
+stock `ExecStop` is `nft flush ruleset` whatever `/etc/nftables.conf`
+contains (`firewall.nftables_flush`). A reload (with `flush ruleset` in that
+file, Ubuntu's stock one) is followed by a reload of
+`vopnsense-boot-guard.service`, which loads the route guard again but not
+the boot guard, and skips the route guard while the fail-open fallback
+table `inet vopnsense_fallback` is loaded. systemd passes the reload on only
+while that unit is active, and the unit becomes active only at the first
+boot after activation (activation writes the guard files but does not
+start it). Until that reboot, a reload with `flush ruleset` removes the
+route guard as well. After a stop or restart, or such a reload, run
+`sudo systemctl reload vopnsense-mgmt-guard.service` and then `sudo
+systemctl restart vopnsensed.service`: the controller loads the route
+guard again when it brings the VM up, if the helper reports it missing
+and the fail-open fallback is not loaded. While vOPNsense is activated,
+the prerequisites view warns when the route guard is missing
+(`forwarding.route_guard`, from the helper's `HostForwardingStatus`).
+The boot guard comes back only with the privileged helper's next start
+or the next boot. Do not restart `vopnsense-privileged.service` for this
+while the VM runs: its start loads the boot guard, which drops all
+bridged LAN and WAN traffic until the VM is started again.
+
+Memory and thermal series (HW-06, HW-09): the controller samples swap
+(`host.swap.total`, `host.swap.used`), memory pressure
+(`host.mem.pressure.{some,full}.{avg10,avg60}`), the CPU temperature per
+sensor (`host.cpu.temp`, label `sensor`, e.g. `k10temp/Tctl`) and the CPU
+clock (`host.cpu.freq.{min,avg,max}` from `scaling_cur_freq`) every 2 s,
+next to CPU, memory and disk. vop-qual exports these series through
+`POST /telemetry/export` for the windows of the FG-07/AT-32 trials and of
+the soak (one export per group of trials less than 15 minutes apart) and
+keeps them as `logs/host-resources.jsonl`, with the peaks per trial in the
+step's evidence. systemd-oomd's kills reach the evidence only
+through a diagnostics bundle (`host-journal.txt`), for example from the
+soak's evidence checkpoint; vop-qual does not read the journal itself, and
+the privileged `ReadJournal` operation reads only the helper's own
+operation journal. None of this has run on the MS-A2 under load.
 
 **Functional gaps:**
+
+- **libvirt NAT networks and host forwarding (HW-04).** libvirt's `default`
+  network (NAT, `virbr0`) writes `net.ipv4.ip_forward=1` when it starts,
+  and the kernel then sets `forwarding=1` on every interface, `br-wan` and
+  `br-lan` included. vOPNsense does not turn it off. Its route guard, the
+  nftables table `inet vopnsense_failclosed`, drops every packet the host
+  would route to or from `br-wan`, `br-lan`, their VLAN devices, `vop-ppp0`
+  and `vopmgmt0`. It is loaded at activation, at every boot by
+  `vopnsense-boot-guard.service` (before libvirt), and by the privileged
+  helper when it starts; the controller loads it when it brings the VM up
+  and the helper reports it missing (not during fail-open). While
+  vOPNsense is activated, the prerequisites view shows
+  `route_guard_loaded` from the helper's `HostForwardingStatus` as the
+  warning `forwarding.route_guard` when the guard is missing outside
+  fail-open, and the libvirt network and forwarding findings as notes. It
+  stays loaded in normal operation, so other VMs
+  on `virbr0` keep their NAT while the host never routes the protected
+  networks. The fail-open fallback removes it while it routes and loads it
+  again before it stops. Limits:
+  - the route guard relies on bridge netfilter being off. Activation turns
+    `net.bridge.bridge-nf-call-*` off when `br_netfilter` is loaded, the
+    privileged helper turns them off again when it starts while the
+    topology is applied (a module loaded at boot comes back with the keys
+    on), and deactivate-and-restore puts the captured values back. If
+    something loads the module, or turns the keys on, after the helper
+    started (Docker does), the route guard and the host firewall's FORWARD
+    rules drop all bridged traffic (fail closed) until the helper's next
+    start. The host check warns (`forwarding.br_netfilter`). A file in
+    `/etc/sysctl.d` that sets the three keys to 0 covers a module loaded
+    at boot (`/etc/modules-load.d`); a service that turns them on itself,
+    as Docker does, should not run on the appliance;
+  - an install activated before the route guard existed gets it the next
+    time `vopnsensed` brings the VM up (controller start, VM start), when
+    it is activated again, or with the first fail-closed episode. Each of
+    these also writes its persisted file, which
+    `vopnsense-boot-guard.service` loads at boot;
+  - if no other VM uses the `default` network, disabling it before
+    activation (`sudo virsh net-autostart --disable default; sudo virsh
+    net-destroy default`, then `sudo sysctl -w net.ipv4.ip_forward=0`) is
+    still the simpler host. Deactivate-and-restore puts back the
+    `ip_forward` value captured at activation.
+
+  Not run on the appliance host.
+- **ufw's FORWARD policy and fail-open (HW-03).** With ufw enabled and its
+  default forward policy `DROP` (`DEFAULT_FORWARD_POLICY="DROP"` in
+  `/etc/default/ufw`), the host's `filter FORWARD` chain drops what the
+  fail-open fallback routes between `br-lan` and the WAN. vOPNsense's
+  fallback table accepts the traffic, but a drop in another table still
+  drops it. Fail-open then does not route (the outcome is fail-closed).
+  The host check warns (`firewall.ufw_forward`). The remedy is ufw route
+  rules for the protected networks or `DEFAULT_FORWARD_POLICY="ACCEPT"`;
+  that the remedy lets the fallback route is not verified (it needs the
+  FG-06 fail-open run).
+  Normal operation is not affected: bridged traffic does not pass the
+  host's forward hooks while bridge netfilter is off.
+- **No bridge confinement table in normal operation (design 12.1).**
+  Releasing the boot guard removes it; the `bridge vopnsense_bridge`
+  table that would confine each bridge to {physical NIC ↔ VM tap} is loaded
+  only by the fail-open fallback: its fail-open variant while it routes,
+  then the normal variant at its deactivation, which stays loaded until the
+  next boot or deactivate-and-restore. Loading it in normal operation is
+  open.
+  It needs a live check that it does not block the routing probe's veth or
+  the rogue DHCP probe first.
+- **A fallback activation that fails after its tables are loaded.** A
+  `FallbackActivate` that fails after it loaded `inet vopnsense_fallback`
+  (for example when dnsmasq or the WAN does not start) keeps the table and
+  its record, so the next attempt resumes. When recovery gives up on
+  fail-open after `fallback_max_attempts` and switches to fail-closed, it
+  loads both guards but does not deactivate the fallback first, so the
+  fail-closed check (`fallback_loaded`) never passes and the
+  `host-forwarding-not-disabled` alarm repeats. The host is closed (the
+  route guard is loaded again). A failed route guard removal no longer
+  ends here: that activation is undone. Not changed in this work; today
+  only deactivate-and-restore, which always sends `FallbackDeactivate`,
+  clears it.
+- **NetworkManager release check (HW-05).** After the topology is applied,
+  a role NIC that NetworkManager still manages (`nmcli` state other than
+  `10 (unmanaged)`) or that still carries a global address is reported as a
+  warning in the operation's result, not as a failure: the activation's
+  "apply host bridge topology" step and the configuration apply's
+  `host-topology` step show the helper's message, with these warnings and
+  the bridge netfilter keys it turned off. It becomes an error
+  only after the HW-05 live check confirms that NetworkManager reports
+  state 10 after `nmcli general reload conf`.
 
 - **Host firewall on the management bridge.** The guest fetches its
   bundle, plugin packages and content from the controller over the
@@ -696,6 +937,17 @@ and FG-07 need.
   `vopmgmt0` from the guest's management address before activation (for
   ufw: `sudo ufw allow in on vopmgmt0`). Found on the developer QA host,
   whose live runs therefore run the controller inside the QA client VM.
+  The host check now warns before activation (`firewall.ufw` when ufw is
+  enabled with a deny input policy and no `vopmgmt0` rule,
+  `firewall.firewalld`, `firewall.nftables` for an input `policy drop` in
+  `/etc/nftables.conf`; `firewall.ufw_forward` when ufw's forward policy
+  would drop the fail-open fallback's routing), the review step lists the
+  input-path warnings next to Activate, and a bootstrap that fails or a
+  `vop-guestd` that does not answer adds the first of them to the
+  operation's message. It cannot see rules loaded
+  by other tools (Docker, iptables-persistent, a hand-loaded ruleset),
+  files included from `nftables.conf`, or whether ufw's root-only
+  `user.rules` already allows `vopmgmt0`; it says so instead.
 - **clamd command access on the guest.** clamd listens on loopback TCP
   `127.0.0.1:3310` for c-icap (design 17.1, the final transport) and on its
   Unix socket for vop-icapd and clamdscan, which os-clamav leaves
@@ -746,11 +998,16 @@ and FG-07 need.
   differs from the active one is refused on an installed appliance. Restore
   it with `--keep-ca`, or rotate the CA instead.
 - **Guest firmware snapshots.** Snapshots run `virsh` as the controller user.
-  The VM directory must be writable by that user (group `libvirt-qemu`,
-  setgid) for removing the overlay and the saved domain XML. libvirt itself
-  merges the overlay with `blockcommit` on the running domain; a VM shut off
-  after the update is started through the lifecycle first. Packaging does
-  not set the directory up yet. Further limits:
+  The VM directory `<root>/vm` is owned by that user (`vopnsense:vopnsense`
+  0750, never group-writable for QEMU), so it can write and remove the
+  overlay and the saved domain XML; the installer restores that ownership
+  and mode on every install and upgrade. If the directory is not writable,
+  the snapshot fails before the domain is touched and names the remedy (run
+  `scripts/host/install-service.sh` again). libvirt itself merges the
+  overlay with `blockcommit` on the running domain; a VM shut off after the
+  update is started through the lifecycle first. A live snapshot create,
+  commit and revert on the appliance host has not been run yet. Further
+  limits:
   - a commit that stops after `blockcommit` was issued is never reverted
     automatically: the operation fails with the manual steps, and the
     critical alarm `vm-snapshot-intervention` stays until you acknowledge
@@ -782,7 +1039,8 @@ and FG-07 need.
   disconnect the other server (typically the old router's DHCP) and run
   the operation again. Not yet verified on hardware: a NIC that filters
   VLAN tags in hardware even in promiscuous mode could hide a foreign
-  server on a VLAN. The prober itself is tested on real kernel interfaces
+  server on a VLAN. The host inventory flags such NICs
+  (`nic.vlan_filter_fixed`, for example the MS-A2's X710 ports, HW-02). The prober itself is tested on real kernel interfaces
   in an unprivileged network namespace
   (`tests/integration/tests/rogue_dhcp_netns.rs`).
 - **Enrolled clients on new addresses (PRX-003, PRX-007): residual

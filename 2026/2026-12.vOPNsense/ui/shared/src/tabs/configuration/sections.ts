@@ -6,6 +6,7 @@
 // updates, backups, VM lifecycle, failure policy, diagnostics,
 // deactivate-and-restore, components and compatibility).
 import { actionButton } from '../../components/action';
+import { advisoryList } from '../../components/advisories';
 import { approvalsPanel } from '../../components/approvals';
 import { imageRetentionPanel } from '../../components/images';
 import { confirmDialog, formDialog } from '../../components/dialog';
@@ -22,6 +23,7 @@ import type {
   FailOpenDisclosure,
   FailurePolicy,
   ImportConfig,
+  NicInfo,
   WanMode,
 } from '../../generated/index';
 import { resource } from '../../store/resource';
@@ -117,6 +119,18 @@ export const FIELDS = {
   failure: [f('failure.policy', 'Failure policy', 'select', { options: ['fail_closed', 'fail_open'], readonly: true, help: 'Changed below with the required disclosures.' })],
 } satisfies Record<string, readonly FieldDef[]>;
 
+/**
+ * Which host network manager configures a NIC (HW-05): the NetworkManager
+ * device state and connection, and the systemd-networkd `.network` file
+ * (base name), or `null` when neither does.
+ */
+export function managedBy(n: Pick<NicInfo, 'networkd_file' | 'nm_state' | 'nm_connection'>): string | null {
+  const parts: string[] = [];
+  if (n.nm_state !== null) parts.push(`NetworkManager: ${n.nm_state}${n.nm_connection === null ? '' : ` (${n.nm_connection})`}`);
+  if (n.networkd_file !== null) parts.push(`networkd: ${n.networkd_file.split('/').pop() ?? n.networkd_file}`);
+  return parts.length ? parts.join('; ') : null;
+}
+
 function networkExtras(ctx: ViewContext): HTMLElement {
   const ifs = resource(ctx.scope, ctx.store, () => ctx.api.interfaces(), { refreshMs: 5000 });
   const inv = resource(ctx.scope, ctx.store, () => ctx.api.hostInventory(), { collectedAt: (v) => v.collected_at });
@@ -141,7 +155,7 @@ function networkExtras(ctx: ViewContext): HTMLElement {
       toolbar(actionButton({ label: 'Rediscover host', notify: ctx.notify, run: () => ctx.api.rediscover() }), setPppoe),
       loaded(ctx, inv, (v) =>
         grid(
-          ['NIC', 'MAC', 'Driver', 'Kind', 'Link', 'Speed', 'Addresses', 'Default route', 'IOMMU group', 'Role'],
+          ['NIC', 'MAC', 'Driver', 'Kind', 'Link', 'Speed', 'Addresses', 'Default route', 'IOMMU group', 'Master', 'Managed by', 'Role'],
           v.nics.map((n) => [
             n.identity.name,
             n.identity.perm_mac,
@@ -152,11 +166,17 @@ function networkExtras(ctx: ViewContext): HTMLElement {
             n.addresses.join(', ') || '(none)',
             n.default_route ? 'yes' : 'no',
             val(n.iommu_group === null ? null : String(n.iommu_group)),
+            n.master ?? '(none)',
+            managedBy(n) ?? '(none)',
             val(n.role),
           ]),
           'Host NICs',
         ),
       ),
+      // The inventory's own findings (per-NIC ethtool facts such as fixed
+      // VLAN filtering, the runtime root sharing a filesystem): only the
+      // inventory collects them, so the prerequisites view never shows them.
+      loaded(ctx, inv, (v) => advisoryList(v.advisories)),
       loaded(ctx, ifs, (v) => grid(['Interface', 'Role', 'Link'], v.interfaces.map((i) => [i.name, i.role, val(fmtBool(i.link))]), 'Interfaces')),
     ),
     panel(
@@ -860,6 +880,7 @@ function componentsExtras(ctx: ViewContext): HTMLElement {
       loaded(ctx, pre, (p) => [
         grid(['Package', 'Installed', 'Candidate', 'Satisfied'], p.items.map((i) => [i.package, val(i.installed, 'not installed'), val(i.candidate), i.satisfied ? 'yes' : badge('missing', 'missing')]), 'Prerequisites'),
         p.conditions.length ? h('ul', { class: 'warnings' }, p.conditions.map((c) => h('li', null, c))) : null,
+        advisoryList(p.advisories, p.notes),
       ]),
       actionButton({
         label: 'Install missing prerequisites',

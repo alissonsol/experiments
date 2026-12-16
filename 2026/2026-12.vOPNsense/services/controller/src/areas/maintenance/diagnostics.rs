@@ -4,8 +4,8 @@
 //!
 //! Diagnostics bundles (design 22): a zip with versions, the inventory, the
 //! state snapshot, guest versions, recent operations, diagnostic logs (the
-//! journal of the vOPNsense units, the guest bootstrap transcript and guest
-//! health, see [`host_logs`]), and
+//! journal of the vOPNsense units, the journal of `systemd-oomd`, the guest
+//! bootstrap transcript and guest health, see [`host_logs`]), and
 //! on request the privileged journal, the VM console tail and the applied
 //! configuration (secret references only). Everything is redacted, then
 //! the secret scanner runs over the zipped files with the values of the
@@ -49,6 +49,14 @@ pub const JOURNAL_UNITS: [&str; 3] = [
     "vopnsense-boot-guard.service",
 ];
 
+/// Host units whose journal goes into the bundle as `host-journal.txt`,
+/// with its own line budget so the controller's own messages cannot push
+/// them out: `systemd-oomd` logs every cgroup it kills under memory
+/// pressure or swap use (HW-06; the soak's evidence checkpoint keeps them).
+pub const HOST_JOURNAL_UNITS: [&str; 1] = ["systemd-oomd.service"];
+/// Journal lines of [`HOST_JOURNAL_UNITS`] collected per bundle.
+pub const HOST_JOURNAL_LINES: &str = "1000";
+
 /// Guest bootstrap transcript under the runtime root (written by the
 /// lifecycle area's provisioning).
 pub const BOOTSTRAP_TRANSCRIPT: &str = "guest/bootstrap-transcript.log";
@@ -79,21 +87,36 @@ async fn privileged_journal(ctx: &AppContext, req: &DiagnosticsRequest) -> Optio
     }
 }
 
-/// The fixed `journalctl` argv for the controller units.
-pub fn journal_command() -> CommandSpec {
+fn journalctl(units: &[&str], lines: &str) -> CommandSpec {
     let mut args: Vec<&str> = Vec::new();
-    for u in JOURNAL_UNITS {
+    for u in units {
         args.extend(["-u", u]);
     }
-    args.extend([
-        "-n",
-        JOURNAL_LINES,
-        "-o",
-        "short-iso-precise",
-        "--no-pager",
-        "-q",
-    ]);
+    args.extend(["-n", lines, "-o", "short-iso-precise", "--no-pager", "-q"]);
     CommandSpec::new(JOURNALCTL, &args, std::time::Duration::from_secs(30))
+}
+
+/// The fixed `journalctl` argv for the controller units.
+pub fn journal_command() -> CommandSpec {
+    journalctl(&JOURNAL_UNITS, JOURNAL_LINES)
+}
+
+/// The fixed `journalctl` argv for [`HOST_JOURNAL_UNITS`].
+pub fn host_journal_command() -> CommandSpec {
+    journalctl(&HOST_JOURNAL_UNITS, HOST_JOURNAL_LINES)
+}
+
+/// The output of a journal command, or a note saying why it is missing.
+async fn journal_text(runner: &dyn CommandRunner, spec: &CommandSpec) -> String {
+    match runner.run(spec).await {
+        Ok(out) if out.success() => tail_bytes(&out.stdout).to_owned(),
+        Ok(out) => format!(
+            "journal unavailable (exit {:?}): {}\n",
+            out.status,
+            out.stderr.lines().last().unwrap_or_default()
+        ),
+        Err(e) => format!("journal unavailable: {e}\n"),
+    }
 }
 
 /// The newest [`MAX_LOG_BYTES`] of `text` (cut at a line start).
@@ -109,23 +132,16 @@ pub fn tail_bytes(text: &str) -> &str {
     rest.find('\n').map_or(rest, |i| &rest[i + 1..])
 }
 
-/// Host-side logs for the bundle: the journal of the vOPNsense units
-/// (through `runner`, fixed argv) and the guest bootstrap transcript under
-/// the runtime root. A source that cannot be read becomes a short note in
-/// its file, so the bundle shows why it is missing.
+/// Host-side logs for the bundle: the journal of the vOPNsense units and of
+/// [`HOST_JOURNAL_UNITS`] (through `runner`, fixed argv) and the guest
+/// bootstrap transcript under the runtime root. A source that cannot be
+/// read becomes a short note in its file, so the bundle shows why it is
+/// missing.
 pub async fn host_logs(
     runner: &dyn CommandRunner,
     root: Option<&std::path::Path>,
 ) -> Vec<BundleFile> {
-    let journal = match runner.run(&journal_command()).await {
-        Ok(out) if out.success() => tail_bytes(&out.stdout).to_owned(),
-        Ok(out) => format!(
-            "journal unavailable (exit {:?}): {}\n",
-            out.status,
-            out.stderr.lines().last().unwrap_or_default()
-        ),
-        Err(e) => format!("journal unavailable: {e}\n"),
-    };
+    let journal = journal_text(runner, &journal_command()).await;
     let mut files = vec![BundleFile {
         path: "journal.txt".to_owned(),
         content: journal.into_bytes(),
@@ -144,6 +160,12 @@ pub async fn host_logs(
             }),
         }
     }
+    files.push(BundleFile {
+        path: "host-journal.txt".to_owned(),
+        content: journal_text(runner, &host_journal_command())
+            .await
+            .into_bytes(),
+    });
     files
 }
 

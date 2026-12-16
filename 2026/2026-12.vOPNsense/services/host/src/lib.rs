@@ -9,6 +9,14 @@
 //! * [`cpu`], [`memory`], [`storage`], [`nics`]: hardware inventory;
 //! * [`packages`], [`services`], [`prereq`]: prerequisite evaluation and the
 //!   install plan (PRE-002);
+//! * [`advisories`]: non-blocking host findings ([`advisories::HostChecks`])
+//!   for the prerequisites view and `vopnsensectl host check`, from the
+//!   detectors [`firewall`] (ufw, firewalld, nftables), [`forwarding`]
+//!   (libvirt NAT networks, IP forwarding, br_netfilter), [`netmgmt`]
+//!   (networkd and NetworkManager on the same link), [`access`] (the host
+//!   administration path) and [`platform`] (power, memory pressure, boot,
+//!   desktop services; also inventory facts);
+//! * [`procnet`]: the kernel socket tables (sessions and listeners);
 //! * [`hypervisors`]: foreign VM detection and the exclusivity report
 //!   (VM-002);
 //! * [`inventory`]: the serializable [`inventory::HostInventory`] used by
@@ -20,16 +28,23 @@
 //!
 //! Discovery only reads: it never modifies the host.
 
+pub mod access;
+pub mod advisories;
 pub mod cpu;
 pub mod discovery;
 pub mod error;
+pub mod firewall;
+pub mod forwarding;
 pub mod hypervisors;
 pub mod inventory;
 pub mod memory;
+pub mod netmgmt;
 pub mod nics;
 pub mod os;
 pub mod packages;
+pub mod platform;
 pub mod prereq;
+pub mod procnet;
 pub mod services;
 pub mod source;
 pub mod storage;

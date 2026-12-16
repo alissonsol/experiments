@@ -9,8 +9,10 @@
 //! ([`crate::fallback_profile`]) in this order: detach VM taps, load the
 //! `inet vopnsense_fallback` table (`nft -c` then `nft -f`) and the
 //! fail-open variant of `bridge vopnsense_bridge` (when the profile has
-//! one; the normal variant is restored at deactivation), set the bridge
-//! MACs to the guest's, install the networkd files (bridge drop-ins and
+//! one; the normal variant is restored at deactivation), delete the route
+//! guard `inet vopnsense_failclosed` (it would drop the routed traffic;
+//! its persisted file stays, so a reboot during fail-open comes back
+//! closed), set the bridge MACs to the guest's, install the networkd files (bridge drop-ins and
 //! VLAN device files) and `networkctl reload`, wait for the VLAN devices,
 //! add the gateway addresses
 //! (`nodad` for IPv6), send gratuitous ARP / unsolicited NA, start dnsmasq
@@ -20,8 +22,16 @@
 //! sysctls.
 //!
 //! Before changing anything the helper records what it needs to undo the
-//! change (previous MACs and sysctls) in `privileged-fallback.json`;
-//! deactivation reverses every step from that record and is idempotent.
+//! change (previous MACs and sysctls, the route guard) in
+//! `privileged-fallback.json`; deactivation reverses every step from that
+//! record and is idempotent. It loads the route guard (the profile's
+//! `failclosed.nft`, else the persisted
+//! `/etc/nftables.d/vopnsense_failclosed.nft`) before it removes the
+//! fallback table, so the host never routes unguarded; when the guard
+//! cannot be loaded it fails before the fallback table, the forwarding
+//! sysctls and the record go, and a retry runs it again. An activation
+//! whose route guard removal fails is undone the same way (the guard is
+//! still loaded) and fails.
 //! An interrupted activation is resumed (every step is idempotent: the
 //! transient units are stopped and reset before they are started again);
 //! an interrupted activation of an *older* profile is undone first so a
@@ -39,14 +49,14 @@
 //! descriptor-pinned profile directory ([`DirHandle`]) and returned parsed
 //! in `PrivOutput::FallbackDeactivated` ([`crate::leases`]).
 
-use super::nft::{check_and_load, check_only};
+use super::nft::{check_and_load, check_only, persisted_definition, route_guard_removal};
 use super::system::link_master;
 use super::{OpContext, Warnings, done};
 use crate::commands::{self, FALLBACK_DNSMASQ_UNIT, FALLBACK_PPPD_UNIT};
 use crate::error::OpError;
 use crate::fallback_profile::{
     ActiveFallback, BRIDGE_TABLE, FALLBACK_TABLE, FallbackWan, LoadedProfile, PPP_IFNAME,
-    PppoeOptions, load_profile, pppd_options,
+    PppoeOptions, ROUTE_GUARD_TABLE, load_profile, pppd_options,
 };
 use crate::fsutil::{EntryKind, list_dir, read_no_follow, read_text_no_follow};
 use crate::journal::Redactor;
@@ -231,6 +241,7 @@ pub(super) async fn activate(
     st.vlan_devices = prof.vlan_devices.clone();
     st.pppoe = matches!(p.wan, FallbackWan::Pppoe { .. });
     st.bridge_restore = prof.bridge.as_ref().map(|(_, restore)| restore.clone());
+    st.route_guard = prof.route_guard.clone();
     st.sysctls = p
         .sysctls
         .iter()
@@ -257,6 +268,22 @@ pub(super) async fn activate(
     check_and_load(ctx, FALLBACK_TABLE, &prof.nft).await?;
     if let Some((on, _)) = &prof.bridge {
         check_and_load(ctx, BRIDGE_TABLE, on).await?;
+    }
+    //    the route guard drops everything routed through the vOPNsense
+    //    interfaces: it goes only now that the fallback policy filters
+    //    (its persisted file is kept for the next boot). If it cannot be
+    //    removed the fallback could not route: undo what was done so far
+    //    (the guard is still loaded, so the host stays closed) and fail.
+    if let Err(e) = check_and_load(ctx, ROUTE_GUARD_TABLE, &route_guard_removal()).await {
+        let mut ignored = Warnings::default();
+        return Err(match undo(ctx, &st, false, &mut ignored).await {
+            Ok(_) => OpError::Failed(format!(
+                "route guard could not be removed: {e}; the activation was undone"
+            )),
+            Err(u) => OpError::Failed(format!(
+                "route guard could not be removed: {e}; undoing the activation also failed: {u}"
+            )),
+        });
     }
     // 4. gateway identity: bridge MACs
     for b in &p.bridge_macs {
@@ -496,6 +523,21 @@ async fn undo(
     {
         w.push(format!("normal bridge table not restored: {e}"));
     }
+    // the route guard returns before the fallback table goes, so nothing
+    // routes unguarded in between (FAIL-003). If it cannot be loaded, stop
+    // here: the fallback table, the forwarding sysctls and the record stay,
+    // the operation fails and a retry runs the whole (idempotent) undo
+    // again. Going on would leave the host routing with neither table.
+    let restored = match route_guard_source(ctx, st) {
+        Ok(Some(guard)) => check_and_load(ctx, ROUTE_GUARD_TABLE, &guard).await,
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = restored {
+        return Err(OpError::Failed(format!(
+            "route guard not restored: {e}; inet {FALLBACK_TABLE}, the forwarding sysctls and the fallback record were kept"
+        )));
+    }
     ctx.run_tolerant(
         commands::nft_delete_table("inet", FALLBACK_TABLE),
         &["delete"],
@@ -513,6 +555,17 @@ async fn undo(
     Ok(leases)
 }
 
+/// The route guard to load at deactivation: the one recorded from the
+/// profile, else the persisted definition written at activation (profiles
+/// rendered before the route guard existed have none); `None` on hosts
+/// activated before it.
+fn route_guard_source(ctx: &OpContext, st: &ActiveFallback) -> Result<Option<String>, OpError> {
+    match &st.route_guard {
+        Some(g) => Ok(Some(g.clone())),
+        None => persisted_definition(ctx, ROUTE_GUARD_TABLE),
+    }
+}
+
 /// `FallbackValidate`: dry run of profile `profile_id` (see the module
 /// documentation).
 pub(super) async fn validate(ctx: &OpContext, profile_id: &str) -> Result<PrivOutput, OpError> {
@@ -522,6 +575,9 @@ pub(super) async fn validate(ctx: &OpContext, profile_id: &str) -> Result<PrivOu
     if let Some((on, restore)) = &prof.bridge {
         check_only(ctx, BRIDGE_TABLE, on).await?;
         check_only(ctx, BRIDGE_TABLE, restore).await?;
+    }
+    if let Some(guard) = &prof.route_guard {
+        check_only(ctx, ROUTE_GUARD_TABLE, guard).await?;
     }
     let conf = ctx
         .cfg

@@ -11,7 +11,7 @@ use crate::fallback_render::{FallbackContext, render_fallback_profile};
 use crate::firewall::{InterfaceMap, base_policy};
 use crate::host_topology::HostTopology;
 use crate::model::HostNics;
-use crate::nft::{boot_guard_off, boot_guard_on, bridge_table};
+use crate::nft::{boot_guard_off, boot_guard_on, bridge_table, route_guard, route_guard_off};
 use crate::test_fixtures::{
     NOW, dual_stack, guest_lan_mac, guest_wan_mac, leases, pppoe, static_wan,
 };
@@ -130,6 +130,17 @@ fn golden_bridge_and_boot_guard() {
 }
 
 #[test]
+fn golden_route_guard() {
+    let on = route_guard().expect("route guard");
+    let off = route_guard_off().expect("off");
+    for t in [&on, &off] {
+        validate_ruleset(&t.name, &t.ruleset).expect("privileged grammar");
+    }
+    golden!("nft_route_guard.nft", on.ruleset);
+    golden!("nft_route_guard_off.nft", off.ruleset);
+}
+
+#[test]
 fn golden_fallback_profiles() {
     golden!("fallback_dual_stack.txt", profile_text(&dual_stack()));
     golden!("fallback_pppoe.txt", profile_text(&pppoe()));
@@ -174,6 +185,8 @@ fn nft_syntax_check_in_private_namespace() {
         bridge_table(&nics, Some("vop-probe")).expect("bridge"),
         boot_guard_on(&nics).expect("on"),
         boot_guard_off().expect("off"),
+        route_guard().expect("route guard"),
+        route_guard_off().expect("route guard off"),
     ];
     for cfg in [dual_stack(), pppoe(), static_wan()] {
         let p = render_fallback_profile(&cfg, &leases(), &ctx()).expect("profile");

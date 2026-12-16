@@ -61,7 +61,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (0u8..5, any::<bool>()).prop_map(|(s, e)| Op::Libvirt(s, e)),
         1 => (0u8..4, any::<bool>()).prop_map(|(c, a)| Op::Condition(c, a)),
         1 => (0u8..4).prop_map(Op::Enrolled),
-        4 => (0u8..15, any::<bool>()).prop_map(|(k, ok)| Op::Result(k, ok)),
+        4 => (0u8..16, any::<bool>()).prop_map(|(k, ok)| Op::Result(k, ok)),
         1 => Just(Op::OperatorRestart),
         1 => Just(Op::Profile),
         2 => Just(Op::Tick),
@@ -121,7 +121,11 @@ fn result(kind: u8, ok: bool) -> ActionResult {
             },
             result: Ok(()),
         },
-        4 => ActionResult::HostForwarding(Ok(forwarding_status(ok, false, false))),
+        4 => ActionResult::HostForwarding(Ok(forwarding_status(ok, false, false, false))),
+        15 => ActionResult::NftApplied {
+            purpose: NftPurpose::RouteGuard,
+            result: err(ok),
+        },
         5 => ActionResult::AliasUpdated {
             name: ALIAS_INSPECT_DOWN4.into(),
             result: err(ok),
@@ -231,14 +235,15 @@ fn world_op() -> impl Strategy<Value = WorldOp> {
         2 => any::<u8>().prop_map(WorldOp::Down),
         1 => any::<bool>().prop_map(WorldOp::Pf),
         1 => prop::option::of(any::<bool>()).prop_map(WorldOp::Arp),
-        2 => (0u8..10, any::<bool>()).prop_map(|(k, f)| WorldOp::Fail(k, f)),
+        2 => (0u8..11, any::<bool>()).prop_map(|(k, f)| WorldOp::Fail(k, f)),
         1 => (0u8..3, any::<bool>()).prop_map(|(c, a)| WorldOp::Condition(c, a)),
         1 => Just(WorldOp::Operator),
     ]
 }
 
-const FAIL_KEYS: [&str; 10] = [
+const FAIL_KEYS: [&str; 11] = [
     "guard",
+    "route_guard",
     "release",
     "host_forwarding",
     "update_alias",

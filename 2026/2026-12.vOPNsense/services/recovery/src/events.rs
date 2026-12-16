@@ -83,6 +83,11 @@ pub enum NftPurpose {
     BootGuard,
     /// Normal bridge confinement (NIC ↔ VM tap); releases the boot guard.
     BridgeNormal,
+    /// Route guard (`inet vopnsense_failclosed`): the host does not route
+    /// to or from br-wan, br-lan, their VLAN devices, vop-ppp0 or
+    /// vopmgmt0, whatever the forwarding sysctls say (FAIL-003). It stays
+    /// loaded in normal operation; only `FallbackActivate` removes it.
+    RouteGuard,
 }
 
 /// Readiness signals for the boot objective (design 4.4, FAIL-005).
@@ -503,6 +508,13 @@ mod tests {
         assert!(
             !Action::NftApply {
                 purpose: NftPurpose::BootGuard,
+                table: NftTable::default()
+            }
+            .may_enable_forwarding()
+        );
+        assert!(
+            !Action::NftApply {
+                purpose: NftPurpose::RouteGuard,
                 table: NftTable::default()
             }
             .may_enable_forwarding()

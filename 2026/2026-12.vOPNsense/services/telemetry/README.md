@@ -5,7 +5,8 @@ Local telemetry persistence, query, statistics and export for the vOPNsense
 controller (design section 19).
 
 **Requirements:** LOG-001, LOG-002, LOG-003, MON-001, FLT-001, FLT-002 (query
-side), PXY-003 (transactions and metrics); acceptance AT-23 / AT-24.
+side), PXY-003 (transactions and metrics), PERF-003 (host resource series);
+acceptance AT-23 / AT-24.
 
 Nothing in this crate transmits telemetry. It contains no network client code
 (LOG-002).
@@ -89,6 +90,26 @@ Call these in order at startup:
    - It samples every 2 s: CPU %, memory, disk per path, uptime, and per-NIC
      bytes, packets, errors, drops, rates (bit/s and packets/s), link up and
      link speed.
+   - It also samples the memory and thermal figures of the qualification
+     host items HW-06 and HW-09 (names in `vop_contracts::metrics`):
+
+     | Metric | Unit | Source |
+     |---|---|---|
+     | `host.swap.total`, `host.swap.used` | bytes | `/proc/meminfo` `SwapTotal`, `SwapTotal − SwapFree` |
+     | `host.mem.pressure.some.avg10`, `.some.avg60`, `.full.avg10`, `.full.avg60` | percent | `/proc/pressure/memory` (PSI) |
+     | `host.cpu.temp` (label `sensor`, e.g. `k10temp/Tctl`) | celsius | `/sys/class/hwmon/<dev>/temp<N>_input` and `temp<N>_label` of the CPU drivers `k10temp`, `zenpower` and `coretemp` (files are 0444; no lm-sensors) |
+     | `host.cpu.freq.min`, `.avg`, `.max` | hertz | lowest, mean and highest `scaling_cur_freq` (kHz) over `/sys/devices/system/cpu/cpufreq/policy<N>` |
+
+     Other hwmon chips (NVMe, NIC, DIMM, Wi-Fi, GPU) are not sampled. A
+     second chip with the same driver and label (a second socket) gets
+     `@<hwmonN>` appended to its sensor name. Without a CPU sensor driver,
+     one `host.cpu.temp` sample without a `sensor` label is unavailable.
+     Policies that report no number (offline CPUs) are left out of the
+     clock figures. The unit tests use values read on the MS-A2
+     (`metrics::tests::ms_a2`: k10temp `Tctl` 41.625 °C, 32
+     `amd-pstate-epp` policies between 1.49 and 4.05 GHz, 1.45 GiB of 8 GiB
+     swap in use, PSI 0.00), also through `LinuxHostSource::under` on a
+     copied `/proc` and `/sys` tree.
    - Values that cannot be read, and rates before the second reading, are
      `None` (unavailable).
 
@@ -107,6 +128,20 @@ blocks them.
 | `GET /proxy/metrics` | `stats::proxy_metrics(&store, TimeRange{..}, now)` or `stats::proxy_metrics_windows(&store, now, &[5 min, 1 h, 24 h])` | `ProxyWindowStats` (`.cache` is a `CacheMetricsReport`) |
 | Metric charts | `metrics::series(&store, name, labels, &range)` / `metrics::latest(&store, name, now, max_age)` | `Vec<MetricSeries>` / `Vec<MetricSample>` |
 | `POST /telemetry/export` | `export::export_from_api(&store, &req, &exports_dir, &operation_id.to_string())` | `ExportSummary {path, rows, bytes, sha256}` |
+
+A metrics export takes the optional `metrics` list of the request
+(`TelemetryExportRequest.metrics`, at most `export::MAX_EXPORT_NAMES` = 64
+names; absent or empty exports every metric). `ExportQuery::from_api`
+checks the limit, so the controller refuses a longer list with 400 before
+it starts an export operation. vop-qual uses the list to export only the
+host resource series of a trial or soak window.
+
+Every host sampler sample carries the label `host`
+(`vop_contracts::metrics::LABEL_HOST`). `host.disk.*` also carries
+`path`, `nic.*` carries `iface` and `host.cpu.temp` carries `sensor`
+(`LABEL_PATH`, `LABEL_IFACE`, `LABEL_SENSOR`). An appliance has one host,
+so `host` has the same value on every sample. The GUI store and vop-qual's
+host resource record ignore it when they tell series apart.
 
 ### Filtering and paging
 

@@ -54,12 +54,18 @@ notifications ─┘      ▲   (pure, no I/O)                         ├──
 
 1. Build the configuration:
    ```rust
-   let cfg = RecoveryConfig::from_desired(&desired, boot_guard_table, bridge_normal_table);
+   let cfg = RecoveryConfig::from_desired(&desired, boot_guard_table, bridge_normal_table, route_guard_table);
    cfg.validate()?;            // table names vopnsense_*, non-empty rulesets, timings > 0
    ```
-   `boot_guard_table` / `bridge_normal_table` are the `NftTable`s rendered by
-   `vop-network` (boot guard: drop bridge forwarding to/from the physical NICs;
-   normal: NIC ↔ VM tap confinement). Set `start_in_boot = false` when the
+   `boot_guard_table` / `bridge_normal_table` / `route_guard_table` are the
+   `NftTable`s rendered by `vop-network`. The boot guard drops bridge
+   forwarding to and from the physical NICs. `bridge_normal` is what the
+   engine applies to release the boot guard; the controller passes the boot
+   guard removal (`nft::boot_guard_off`), not a confinement table. The route
+   guard `inet vopnsense_failclosed` (`nft::route_guard`) drops host routing
+   on the vOPNsense interfaces whatever the forwarding sysctls say (HW-04).
+   It defaults to an empty ruleset (fails `validate`) when a stored
+   configuration lacks it. Set `start_in_boot = false` when the
    controller attaches to an already running, verified appliance.
    `from_desired` also fills `cfg.protected` (`ProtectedNetworks`: LAN/VLAN
    IPv4 subnets, static IPv6 prefixes, static routes). Delegated (tracked)
@@ -137,7 +143,7 @@ logged and not sent (`tables::kill_requests`). The table names are the
 | | `fallback_verify()` | privileged `FallbackVerify` → contract `FallbackVerifyReport` (WAN address, upstream gateway, LAN addresses, dnsmasq; fallback table and forwarding when run); `passed()` requires every required check |
 | | `fallback_deactivate()` | `FallbackDeactivate`; returns the dnsmasq leases (`PrivOutput::FallbackDeactivated { leases }`) |
 | | `nft_apply(table, ruleset)` | `NftApply` (atomic) |
-| | `host_forwarding_status()` | privileged `HostForwardingStatus` → contract `HostForwardingStatus` (tables loaded, forwarding sysctls; `forwarding_disabled()` is false when any relevant reading is unknown) |
+| | `host_forwarding_status()` | privileged `HostForwardingStatus` → contract `HostForwardingStatus` (tables loaded, forwarding sysctls). `forwarding_disabled()` requires the boot guard loaded and the fallback table not loaded, and then either `route_guard_loaded` or every relevant reading known and 0 (an unknown reading counts only without the route guard) |
 | `GuestPort` | `update_alias` / `kill_states(&PfKillStates) -> killed` / `import_leases` / `set_cache_admission` | guestd `/v1/aliases/{name}`, `POST /v1/pf/kill-states`, `/v1/leases/import`, Squid `cache deny all` reconfigure |
 | `VmPort` | `restart_links_down` / `set_links` / `verify_routing` | libvirt restart with links DOWN, `domif-setlink`, probe netns routing check |
 | `RestartLimiter` | `try_begin` / `record_outcome` | VM-005 sliding window (3 per 10 min, `restart_attempt` table); never reimplemented here |
@@ -150,18 +156,32 @@ logged and not sent (`tables::kill_requests`). The table names are the
 | Squid / icapd / c-icap / clamd / payload Suricata down (confirmed) | enrolled IPv4 → `vop_inspect_down4`, IPv6 → `vop_inspect_down6` (their states are killed) | `vop_enrolled4/6` emptied, `vop_failopen` filled; absent `[TlsInspection, IdsPayload, Antivirus, Cache]` |
 | Network Suricata down, IPS mode | protected prefixes (+ enrolled) → `vop_inspect_down4/6`; a family without known prefixes: `0.0.0.0/0` / `::/0` | reported, absent `[IdsNetwork]` |
 | Inspection recovered | tables restored after 10 s of continuous verification | same, plus state kill for re-enrolled sources |
-| VM failure | links cut (best effort when the domain is not running) + boot guard + verified no host forwarding; restart (links down) via limiter | links cut (best effort) + `FallbackActivate` + verify (absent: 6 protections); restart via limiter |
+| VM failure | links cut (best effort when the domain is not running) + boot guard + route guard + verified no host forwarding; restart (links down) via limiter | links cut (best effort) + `FallbackActivate` + verify (absent: 6 protections); restart via limiter |
 | Boot: guest live (running, heartbeat, pf) but an inspection service not up after `inspection_grace_ms` (60 s) | outage tables applied first, then links up + guard released; `Operational` when inspection verifies | same with fail-open tables |
 | Boot: guest not live after `boot_health_timeout_ms` (300 s) | VM failure | VM failure |
 | Episode held, guest live but inspection incomplete for `inspection_grace_ms` | episode ends (restart counted as success), continues as an inspection outage: tables first, then links up | same; the bring-up first runs `FallbackDeactivate` and the lease copy |
 | Enforcement loss during an inspection outage | outage suspended in the episode (tables stay, persisted); resumed at episode exit and restored only after 10 s of verified inspection | same |
-| pf disabled / routing fault (5 ARP misses) | links cut + boot guard; no restart | links cut + fallback |
-| Exit (guest health verified independently) | links up → boot guard released → routing verified | `FallbackDeactivate` → leases → links up → routing verified |
+| pf disabled / routing fault (5 ARP misses) | links cut + boot guard + route guard; no restart | links cut + fallback |
+| Exit (guest health verified independently) | links up → boot guard released → routing verified (the route guard stays) | `FallbackDeactivate` (the helper loads the route guard again) → leases → links up → routing verified |
 | Restart limit reached | `Error`, policy kept | `Error`, fallback kept |
 | GUI / controller / telemetry / guestd only | report only | report only |
 | Cache store failure | cache admission off | cache admission off |
 | Carrier loss | report, never a fallback | report, never a fallback |
 | Runtime storage failure | config changes blocked; VM presumed failed if heartbeat stops (restart deferred until storage returns) | same |
+
+Fail-closed steps: `CutLinks` → `Guard` (`NftPurpose::BootGuard`) →
+`RouteGuard` (`NftPurpose::RouteGuard`) → `VerifyClosed`, in the entry
+sequence (`failclosed::entry_steps`), after a fallback activation that
+failed `fallback_max_attempts` times, and in a fail-closed relapse. A
+`VerifyClosed` failure raises `host-forwarding-not-disabled` and rewinds to
+`Guard`, so both guards are applied again. The record's `activation_end` is
+stamped when the route guard is loaded; the automatic VM restart waits for
+it (or 30 s). The route guard is never released by the engine; fail-open
+removes and restores it inside the helper's `FallbackActivate` /
+`FallbackDeactivate`. A `FallbackDeactivate` that cannot load it again
+fails with the fallback kept, and the `Deactivate` step is retried with
+the usual backoff; a `FallbackActivate` whose guard removal fails is
+undone by the helper and counts as a failed activation.
 
 Hysteresis: service outages need 2 consecutive down reports; inspection exit
 needs 10 s of continuous verification; a failed restoration (relapse) or a
@@ -192,7 +212,9 @@ the later of `UbuntuReady` and `WanReady`.
 `cargo test -p vop-recovery`: unit tests per module, `tests/scenarios.rs`
 (every class, both policies, flapping, relapse during fallback, deadlines,
 link loss, runtime storage, guest-agent-only, boot with incomplete
-inspection, outage suspended by an episode, best-effort link cut),
+inspection, outage suspended by an episode, best-effort link cut, libvirt
+flipped bridge forwarding with the route guard loaded, route guard
+failures retried),
 `tests/runtime.rs` (port ordering, timeouts, limiter failure, unpersisted
 records, spawned loop with lanes, slow sink never delays probes) and
 `tests/property.rs` (fail-closed safety, determinism).

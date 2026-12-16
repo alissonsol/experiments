@@ -66,7 +66,9 @@ Parsing is strict, and the harness reports all validation problems together.
 - **Controller API**: HTTP/1.1 over the Unix socket, typed with the `vop-contracts` API structs.
   The checks cover state, capabilities, alarms, prerequisites, host inventory, versions,
   advisories, updates, failure policy, CA identity, scanner limits, operations, attention, and a
-  configuration draft that must be rejected. Error mapping:
+  configuration draft that must be rejected. The host inventory check (`HostInventoryRecorded`)
+  puts the qualification fingerprint and the number of profile items in its observed text, or says
+  "no qualification fingerprint" when the controller sends none (QUAL-001). Error mapping:
   - unreachable socket: `Blocked` (nothing was observed);
   - HTTP 401/403: `Blocked` (the harness user lacks access to the socket; it must be in
     `vopnsense-admin`);
@@ -116,6 +118,34 @@ Parsing is strict, and the harness reports all validation problems together.
   A load that ends more than 60 s before the window end fails, because its traffic type was
   removed (REL-001). See `tests/soak/README.md`.
 
+- **Host resources** (PERF-003, REL-001; qualification items HW-06 and HW-09): after the
+  LoadgenMatrix step (AT-32, FG-07) and after the soak (AT-33), whatever their outcome, the harness
+  exports the controller's host series for the window through `POST /telemetry/export`
+  (metrics dataset, JSON lines, the `metrics` filter): CPU, memory, swap, memory pressure (PSI),
+  CPU temperature per sensor, CPU clock (lowest, mean, highest) and disk utilization
+  (`resources::HOST_RESOURCE_METRICS`). The windows come from the `started_at` and `finished_at`
+  of the trial evidence files the matrix lists, or from the soak. Each export window is widened by
+  a minute on each side, because minute rows start before the window. The soak is one export. The
+  trials are grouped: trials less than 15 minutes apart (`resources::GROUP_GAP_MS`) share an
+  export, and trials further apart get their own. The exported time therefore grows with the time
+  the trials ran, not with the days between the first and the last trial of a matrix. A single
+  export over a matrix recorded over weeks could pass vop-qual's 64 MiB response limit and lose
+  the record of every trial. Of each export it keeps only the rows that start inside the requested
+  window, so no row is counted twice. It waits up to 300 s for each export operation and keeps:
+  - the rows as `logs/host-resources.jsonl`;
+  - in the step's raw evidence, `host_resources`: per series (name and labels) the unit,
+    minimum, maximum with its time and sample-weighted mean, over the window and for each trial;
+  - in the observed text, the peaks: CPU and memory, swap used, PSI `some`/`full` 10 s, the
+    hottest CPU sensor and the range of the highest CPU clock (a drop under load is throttling).
+
+  `host_resources.exports` lists each export with its window, the trials it covers, its operation
+  and its row count. This record never changes the step's outcome. If every export fails, or no
+  trial has start and end times, the observed text says `host resources not recorded: ...`. If some
+  exports fail, the figures of the others are kept and the observed text adds
+  `N of M host resource exports failed: <window>: <error>`. The harness does
+  not read the journal: systemd-oomd's kills are in a diagnostics bundle (`host-journal.txt`),
+  for example one taken by the soak's evidence checkpoint.
+
 Steps run in order. The first step that does not pass ends the procedure; later steps are
 recorded as not executed.
 
@@ -125,6 +155,7 @@ recorded as not executed.
 <evidence-dir>/<run-id>/
   run.json  environment.json  appliance/*.json         configuration snapshot (authorized runs)
   <test-id>/result.json  procedure.md  logs/*  hashes.sha256
+                                     (logs/host-resources.jsonl for AT-32, AT-33, FG-07)
   summary.json  summary.md  hashes.sha256              explicit Pass/Fail/Blocked/Skipped counts
 ```
 

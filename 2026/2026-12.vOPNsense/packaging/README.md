@@ -12,7 +12,7 @@ installation.
 | `systemd/vopnsensed.service` | `/etc/systemd/system/vopnsensed.service` | Controller, `User=vopnsense`, `Type=notify`, watchdog, `LoadCredentialEncrypted=vopnsense-master:/etc/vopnsense/master.cred` |
 | `systemd/vopnsense-privileged.service` | `/etc/systemd/system/` | Privileged helper (root, sandboxed, closed operation list) |
 | `systemd/vopnsense-privileged.socket` | `/etc/systemd/system/` | `ListenSequentialPacket=/run/vopnsense/privileged.sock`, root:vopnsense 0660 |
-| `systemd/vopnsense-boot-guard.service` | `/etc/systemd/system/` | Loads the persisted fail-closed nftables table before `network-pre.target` (FAIL-003) |
+| `systemd/vopnsense-boot-guard.service` | `/etc/systemd/system/` | Loads the persisted fail-closed nftables table before `network-pre.target`, then the persisted route guard `inet vopnsense_failclosed` when it exists (tolerated if missing); a reload of `nftables.service` reloads the route guard only, and not while the fail-open table `inet vopnsense_fallback` is loaded; systemd passes the reload on only once the unit is active, that is from the first boot after activation (FAIL-003, HW-04) |
 | `systemd/vopnsense-mgmt-guard.service` | `/etc/systemd/system/` | Loads `inet vopnsense_mgmt_guard` before `network-pre.target` (after `nftables.service`, re-loaded on its reloads; the ruleset file is asserted): the guest package repository port 47480 only on `vopmgmt0`; `vopnsensed.service` `BindsTo=` it |
 | `systemd/vopnsense-mgmt-guard.nft` | `/etc/vopnsense/mgmt-guard.nft` (root:root 0644) | The guard ruleset (atomic table replacement, drop-only) |
 | `systemd/vopnsense.sysusers` | `/etc/sysusers.d/vopnsense.conf` | User `vopnsense` (in `libvirt`, `kvm`), group `vopnsense-admin` |
@@ -93,13 +93,17 @@ guard, whose `ExecStop` deletes its table), polkit files, desktop entry,
 `/etc/vopnsense/mgmt-guard.nft`, the runtime-root ACL file and the release
 copies and renames `install.toml` to `install.toml.removed`. It keeps
 the runtime root, accounts, keys and `/var/lib/vopnsense`. While the network
-is still activated (`/etc/nftables.d/vopnsense_boot_guard.nft` exists) it
+is still activated (`/etc/nftables.d/vopnsense_boot_guard.nft` or the route
+guard `/etc/nftables.d/vopnsense_failclosed.nft` exists) it
 refuses (exit 78): run deactivate-and-restore first
 (`scripts/host/uninstall-service.sh --deactivate`). With
 `--keep-network-guard` it removes everything else but keeps
-`vopnsense-boot-guard.service` and the nftables file, so bridged forwarding
-through the physical NICs stays blocked (fail-closed) across reboots until
-deactivate-and-restore runs. The controller, the helper and the release
+`vopnsense-boot-guard.service` and both nftables files, so bridged forwarding
+through the physical NICs and host routing on the vOPNsense bridges stay
+blocked (fail-closed) across reboots until
+deactivate-and-restore runs. A successful deactivate-and-restore removes
+both files (`RestoreHostNetwork` the boot guard file, the route guard
+removal its own file), so an uninstall after it is not refused. The controller, the helper and the release
 copies are removed too, so lifting the guard afterwards **requires
 reinstalling** (`scripts/host/install-service.sh`; the installer reuses the
 runtime root recorded in `install.toml.removed`) and then running
@@ -128,7 +132,8 @@ uninstall while the network is activated).
   leases are exported from there at deactivation. `/run` is a tmpfs, so it
   is gone after a reboot.
 - **Journal** (diagnostics bundle, `journalctl -u vopnsensed -u
-  vopnsense-privileged ...`): `vopnsensed.service` has
+  vopnsense-privileged ...`, and `journalctl -u systemd-oomd.service` for
+  the kills of systemd-oomd): `vopnsensed.service` has
   `SupplementaryGroups=systemd-journal`. It is the narrowest standard grant
   of journal read access (read only; no write or configuration), and it
   applies to the service's processes only, not to the `vopnsense` account.
@@ -253,7 +258,7 @@ action.
 | 4.3: the first install runs `pkexec <release>/libexec/vopnsense-install` under action `com.vopnsense.install` | The first install is authorized by polkit's generic `org.freedesktop.policykit.exec` action (`auth_admin` on Ubuntu); `com.vopnsense.install` governs every later run of `/opt/vopnsense/current/libexec/vopnsense-install` | No vOPNsense action is installed before the first install, and a polkit `org.freedesktop.policykit.exec.path` annotation must name one fixed path; it cannot name a per-build `dist/releases/<id>/` path in an operator-writable tree. Administrator authentication is required either way. |
 | 4.2: `vopnsensed.service` "enabled by default after successful activation" | The installer enables `vopnsensed.service` at installation | Before network activation the controller only serves Initial Configuration and changes no networking. If it were enabled only after activation, a reboot between installation and activation would leave an installed service that does not run, and `run.sh` (which never starts a second controller next to an installed one, APP-004) would have nothing to connect to. The operator can still disable it in Configuration ▸ Startup. |
 | — (4.2 lists no such unit) | `vopnsense-mgmt-guard.service` + `/etc/vopnsense/mgmt-guard.nft`; `vopnsensed.service` `BindsTo=` it | Design 11.2 binds the package repository "only to vopmgmt0"; binding to the address does not stop other interfaces from reaching it, so an nftables drop rule enforces it (see "Management-link guard"). |
-| 4.2: `vopnsensed.service` sandbox | `SupplementaryGroups=systemd-journal` | The diagnostics bundle reads the journal of the vOPNsense units. |
+| 4.2: `vopnsensed.service` sandbox | `SupplementaryGroups=systemd-journal` | The diagnostics bundle reads the journal of the vOPNsense units and of `systemd-oomd.service`. |
 | 4.1: runtime root `vopnsense:vopnsense 0750` | plus search-only POSIX ACLs for the QEMU user (`/etc/tmpfiles.d/vopnsense-runtime-root.conf`) | QEMU must reach the VM disks below the root. |
 | — | `--uninstall --keep-network-guard` removes the controller and helper | Keeping a half-installed controller would leave stale units on the host; recovery is reinstall + deactivate-and-restore, stated in `--help` and above. |
 
@@ -275,7 +280,7 @@ these recorded additions:
 | `/opt/vopnsense` | `InstallRelease` writes `releases/<id>` and the `current` symlink (design 8, 22). |
 | `/etc/systemd/system` | The runtime-root sandbox drop-ins of both services. |
 | `-/etc/NetworkManager/system-connections`, `-/etc/netplan` | `RestoreHostNetwork` writes the captured originals back (NET-010). Nothing else writes there. |
-| `-/etc/ppp` | Fail-open PPPoE: `pppd usepeerdns` writes `/etc/ppp/resolv.conf` (the pppd options file lives in `/run/vopnsense-privileged/fallback/`; no peers file is written); `RestoreHostNetwork` puts captured `/etc/ppp/peers` originals back (NET-010). |
+| `-/etc/ppp` | Fail-open PPPoE: `pppd usepeerdns` writes `/etc/ppp/resolv.conf` (the pppd options file lives in `/run/vopnsense-privileged/fallback/`; no peers file is written). `/etc/ppp/peers` is not captured, so deactivate-and-restore does not put it back (design 0.3, "Host network capture"). |
 | `CAP_NET_RAW`, `AF_PACKET` | The fail-open path sends gratuitous ARP and unsolicited NA frames. |
 | `RuntimeDirectory=vopnsense-privileged` (0700) | Private fallback `dnsmasq`/`pppd` files. |
 

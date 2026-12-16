@@ -19,7 +19,9 @@ use axum::extract::State;
 use axum::response::Response;
 use vop_contracts::api::{HostInventory, PrerequisiteReport};
 use vop_domain::approval::ApprovalKind;
+use vop_domain::config::DesiredConfig;
 use vop_domain::operation::ResourceDomain;
+use vop_domain::validation::{IssueSeverity, ValidationIssue};
 
 /// Last discovery results.
 #[derive(Debug, Default)]
@@ -47,14 +49,99 @@ pub async fn collect_inventory(ctx: &AppState) -> HostInventory {
     inv
 }
 
+/// Host-dependent warnings for a draft (`POST /config/drafts/{id}/validate`;
+/// HW-01, HW-05): the warning-severity issues of
+/// [`vop_network::validate::validate_network`] (a role NIC that carries
+/// host addresses or the default route, a networkd file that would outrank
+/// vOPNsense's port file, a NIC enslaved to another bridge, an active
+/// NetworkManager connection, the fail-open disclosures). The NICs come
+/// from the cached inventory, or from the cheap NIC list
+/// ([`super::ports::HostPort::nics`]) before one was collected; a
+/// validation never collects a full inventory. Errors are left out: they
+/// would change validity on volatile host facts, and the role checks that
+/// matter run again at activation against a fresh inventory.
+pub async fn draft_host_warnings(ctx: &AppState, cfg: &DesiredConfig) -> Vec<ValidationIssue> {
+    let cached = ctx
+        .areas
+        .lifecycle
+        .host
+        .lock()
+        .inventory
+        .as_ref()
+        .map(|i| i.nics.clone());
+    let (nics, errors) = match cached {
+        Some(n) => (n, Vec::new()),
+        None => {
+            let applied = support::applied(ctx).map(|(_, c)| c);
+            let l = ctx
+                .areas
+                .lifecycle
+                .ports(ctx)
+                .host
+                .nics(&support::roles(applied.as_ref()))
+                .await;
+            (l.nics, l.errors)
+        }
+    };
+    let mut out: Vec<ValidationIssue> = vop_network::validate::validate_network(cfg, &nics)
+        .into_iter()
+        .filter(|i| i.severity == IssueSeverity::Warning)
+        .collect();
+    if !errors.is_empty() {
+        // Without these facts the warnings below may be missing (no
+        // dual-management warning when nmcli timed out): say so.
+        tracing::warn!(errors = %errors.join("; "), "host NIC facts incomplete for draft validation");
+        out.push(ValidationIssue {
+            path: "interfaces".into(),
+            severity: IssueSeverity::Warning,
+            message: format!(
+                "host NIC facts are incomplete ({}): warnings about role NICs that carry host addresses or that another network manager configures may be missing",
+                errors.join("; ")
+            ),
+            req: "NET-001".into(),
+        });
+    }
+    out
+}
+
 /// Evaluates the prerequisites, caches them and records the setup
-/// progress.
+/// progress. The host advisories and their notes are attached to the
+/// report; they never block (only `report.conditions` does). The
+/// advisories use the roles of [`support::host_check_config`]: the applied
+/// configuration while activated, else the draft the wizard activates.
 pub async fn evaluate_prerequisites(ctx: &AppState) -> PrereqSummary {
+    let cfg = support::host_check_config(ctx);
+    evaluate_prerequisites_for(ctx, cfg.as_ref()).await
+}
+
+/// [`evaluate_prerequisites`] with the advisories evaluated for the roles
+/// of `cfg` (the activation passes the draft it activates).
+pub async fn evaluate_prerequisites_for(
+    ctx: &AppState,
+    cfg: Option<&DesiredConfig>,
+) -> PrereqSummary {
     let ports = ctx.areas.lifecycle.ports(ctx);
     let mut s = ports.prerequisites_and_gate().await;
     if s.blocking.is_empty() && !s.report.conditions.is_empty() {
         s.blocking.clone_from(&s.report.conditions);
     }
+    let checks = ports.host.advisories(&support::roles(cfg)).await;
+    s.report.advisories.extend(checks.advisories);
+    s.report.notes.extend(checks.notes);
+    if ctx.setup.read().activated {
+        // Only the helper sees nftables tables: the route guard's state
+        // comes from its forwarding status (read-only, approval-exempt).
+        match super::recovery::forwarding_status(ctx).await {
+            Ok(st) => {
+                vop_host::forwarding::route_guard_advisories(&st, &mut s.report.advisories);
+            }
+            Err(e) => s.report.notes.push(format!(
+                "whether the route guard (inet {}) is loaded is unknown: the privileged helper's forwarding status could not be read ({e})",
+                vop_contracts::privileged::NFT_ROUTE_GUARD_TABLE
+            )),
+        }
+    }
+    vop_host::advisories::sort_advisories(&mut s.report.advisories);
     {
         let mut setup = ctx.setup.write();
         setup.prerequisites_ok = !s.blocks();
@@ -300,6 +387,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn advisories_are_attached_and_never_block() {
+        use vop_contracts::api::{HostAdvisory, HostAdvisoryLevel};
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let ctx = app.ctx.clone();
+        let f = fakes::install(&ctx).await.expect("fakes");
+        let adv = |id: &str, level| HostAdvisory {
+            id: id.into(),
+            level,
+            req: "PRE-001".into(),
+            subject: None,
+            message: format!("{id} message"),
+            remedy: None,
+            ack_required: false,
+        };
+        f.host.set_advisories(
+            vec![
+                adv("service.example", HostAdvisoryLevel::Note),
+                adv("firewall.ufw", HostAdvisoryLevel::Warning),
+            ],
+            vec!["live ruleset not readable".into()],
+        );
+        let Json(p) = prerequisites(State(ctx.clone())).await.expect("prereq");
+        assert!(p.satisfied(), "advisories never block");
+        assert!(ctx.setup.read().prerequisites_ok);
+        let ids: Vec<_> = p.advisories.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["firewall.ufw", "service.example"],
+            "warnings first"
+        );
+        assert_eq!(p.notes, vec!["live ruleset not readable".to_owned()]);
+        let cached = ctx.areas.lifecycle.host.lock().prerequisites.clone();
+        let cached = cached.expect("cached");
+        assert!(cached.blocking.is_empty());
+        assert_eq!(cached.report.advisories.len(), 2);
+        assert!(f.host.advisory_roles().is_some(), "roles were passed");
+    }
+
+    #[tokio::test]
+    async fn draft_warnings_say_when_the_nic_facts_are_incomplete() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let ctx = app.ctx.clone();
+        let f = fakes::install(&ctx).await.expect("fakes");
+        let cfg = crate::testkit::valid_config();
+        let incomplete = |w: &[ValidationIssue]| {
+            w.iter()
+                .filter(|i| i.message.contains("facts are incomplete"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(incomplete(&draft_host_warnings(&ctx, &cfg).await).is_empty());
+        // nmcli timed out: no dual-management warning can be derived, and
+        // the validation says so instead of showing nothing.
+        f.host.set_nic_errors(vec![
+            "network_management: NetworkManager device state unknown: timed out".into(),
+        ]);
+        let w = incomplete(&draft_host_warnings(&ctx, &cfg).await);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].severity, IssueSeverity::Warning);
+        assert_eq!(w[0].path, "interfaces");
+        assert!(w[0].message.contains("NetworkManager device state unknown"));
+        assert_eq!(f.host.nic_lists(), 2);
+    }
+
+    #[tokio::test]
+    async fn route_guard_state_comes_from_the_helper_while_activated() {
+        use vop_contracts::api::HostAdvisoryLevel;
+        use vop_contracts::privileged::{PrivOp, PrivOutput};
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let ctx = app.ctx.clone();
+        let _f = fakes::install(&ctx).await.expect("fakes");
+        let asked = || {
+            app.privileged
+                .requests()
+                .iter()
+                .filter(|r| r.op.name() == PrivOp::HostForwardingStatus.name())
+                .count()
+        };
+        let route_guard = |p: &PrerequisiteReport| {
+            p.advisories
+                .iter()
+                .find(|a| a.id == vop_host::forwarding::ROUTE_GUARD_ID)
+                .cloned()
+        };
+        // Not activated: no route guard expected, the helper is not asked.
+        let Json(p) = prerequisites(State(ctx.clone())).await.expect("prereq");
+        assert!(route_guard(&p).is_none());
+        assert_eq!(asked(), 0);
+        ctx.setup.write().activated = true;
+        let status = |boot, fallback, route| {
+            app.privileged.script(
+                PrivOp::HostForwardingStatus.name(),
+                Ok(PrivOutput::ForwardingStatus {
+                    status: fakes::forwarding(boot, fallback, route),
+                }),
+            );
+        };
+        status(false, false, false);
+        let Json(p) = prerequisites(State(ctx.clone())).await.expect("prereq");
+        let a = route_guard(&p).expect("missing route guard");
+        assert_eq!(a.level, HostAdvisoryLevel::Warning);
+        assert!(p.satisfied(), "an advisory never blocks");
+        assert_eq!(p.advisories[0].id, a.id, "warnings first");
+        status(false, false, true);
+        let Json(p) = prerequisites(State(ctx.clone())).await.expect("prereq");
+        assert!(route_guard(&p).is_none(), "loaded");
+        status(false, true, false);
+        let Json(p) = prerequisites(State(ctx.clone())).await.expect("prereq");
+        assert!(route_guard(&p).is_none(), "fail-open removes it on purpose");
+        // No status (the fake's default answer): a note, no guess.
+        let Json(p) = prerequisites(State(ctx.clone())).await.expect("prereq");
+        assert!(route_guard(&p).is_none());
+        assert!(
+            p.notes
+                .iter()
+                .any(|n| n.contains("route guard") && n.contains("unknown")),
+            "{:?}",
+            p.notes
+        );
+        assert_eq!(asked(), 4);
+    }
+
+    #[tokio::test]
     async fn setup_mode_explains_how_prerequisites_get_installed() {
         let dir = tempfile::tempdir().expect("tmp");
         let app = AppContext::fake_with(dir.path(), crate::app::Mode::Setup).expect("fake");
@@ -323,6 +536,8 @@ mod tests {
             report: PrerequisiteReport {
                 items: vec![],
                 conditions: vec![],
+                advisories: vec![],
+                notes: vec![],
             },
             blocking: vec![],
             install_plan: Some(vop_contracts::privileged::PrivOp::InstallPackages {

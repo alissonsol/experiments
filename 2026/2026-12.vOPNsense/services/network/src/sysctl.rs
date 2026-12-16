@@ -3,12 +3,14 @@
 // GUID 42514e00-bbae-4055-8502-b7fe34f34270
 //!
 //! sysctl settings applied by the privileged helper (`SetSysctl`, design
-//! 8): bridge netfilter off for the normal topology (host `inet` rules
-//! never see bridged traffic), and for the fail-open fallback IPv4
-//! forwarding plus IPv6 forwarding on the vOPNsense interfaces only
-//! (design 13.3), reverted at deactivation to the values captured before
-//! activation (the helper records them in the `CaptureSysctls` activation
-//! step).
+//! 8): bridge netfilter off for the normal topology (host `inet` rules,
+//! the route guard included, never see bridged traffic; the helper's
+//! `ApplyHostTopology` writes these keys itself whenever `br_netfilter` is
+//! loaded, [`topology_sysctls`] lists them), and for the fail-open
+//! fallback IPv4 forwarding plus IPv6 forwarding on the vOPNsense
+//! interfaces only (design 13.3), reverted at deactivation to the values
+//! captured before activation (the helper records them in the
+//! `CaptureSysctls` activation step).
 //!
 //! IPv6: the per-interface `forwarding` key only switches router behaviour
 //! (RA handling, `IsRouter`); the kernel routes IPv6 received on an
@@ -21,6 +23,16 @@
 //! `net.ipv6.conf.all.forwarding=1` (restored at deactivation). Every
 //! setting is checked against the privileged allowlist
 //! ([`vop_contracts::privileged::validate_sysctl`]).
+//!
+//! IPv4: `net.ipv4.ip_forward` 0→1 turns `forwarding` on for every
+//! existing interface and for `conf/default`, but a 1→1 write changes
+//! nothing. The fallback therefore also sets `net.ipv4.conf.<if>.forwarding`
+//! on `br-wan`, the WAN link and every protected interface, so it does not
+//! depend on what the bridges inherited (another tool may have turned it
+//! off on them); deactivation puts back the values recorded before. Since
+//! the route guard (`inet vopnsense_failclosed`) closes host routing on
+//! the vOPNsense interfaces outside fail-open, no setting here is needed
+//! for FAIL-003, and none is turned off by the topology.
 //!
 //! Keys use the allowlist spelling: a VLAN device `br-lan.20` is written
 //! `net.ipv6.conf.br-lan.20.force_forwarding`; the helper maps it to
@@ -72,7 +84,10 @@ pub const BRIDGE_NF_KEYS: [&str; 3] = [
     "net.bridge.bridge-nf-call-arptables",
 ];
 
-/// Settings applied with the normal topology.
+/// Settings of the normal topology: bridge netfilter off. The helper's
+/// `ApplyHostTopology` writes them when `/proc/sys/net/bridge` exists
+/// (the module is loaded); deactivate-and-restore puts back the captured
+/// values.
 pub fn topology_sysctls() -> Result<Vec<SysctlSetting>> {
     BRIDGE_NF_KEYS
         .iter()
@@ -82,6 +97,10 @@ pub fn topology_sysctls() -> Result<Vec<SysctlSetting>> {
 
 /// Global IPv6 forwarding key (PPPoE WAN with IPv6 only).
 pub const IPV6_ALL_FORWARDING: &str = "net.ipv6.conf.all.forwarding";
+
+fn fwd4(ifname: &str) -> String {
+    format!("net.ipv4.conf.{ifname}.forwarding")
+}
 
 fn fwd6(ifname: &str) -> String {
     format!("net.ipv6.conf.{ifname}.forwarding")
@@ -119,11 +138,33 @@ fn v6_ifaces(cfg: &DesiredConfig) -> Vec<String> {
     out
 }
 
+/// Interfaces whose IPv4 `forwarding` the fallback sets: `br-wan`, the WAN
+/// link (`br-wan.<vid>` under a WAN VLAN) and every protected interface.
+/// `vop-ppp0` exists only after pppd connected (after the sysctl step); it
+/// inherits `conf/default`, which the `ip_forward` 0→1 write turned on.
+fn v4_ifaces(cfg: &DesiredConfig) -> Vec<String> {
+    let mut out = vec![BR_WAN.to_owned()];
+    let link = wan_ifaces(cfg).link;
+    if link != BR_WAN {
+        out.push(link);
+    }
+    for n in protected_nets(cfg) {
+        if !out.contains(&n.host_if) {
+            out.push(n.host_if.clone());
+        }
+    }
+    out
+}
+
 /// Settings applied at fallback activation, in order: IPv4 forwarding,
-/// then per IPv6 interface `forwarding` and `force_forwarding`, then
-/// `all.forwarding` for a PPPoE WAN with IPv6.
+/// then per IPv4 interface `forwarding` ([`v4_ifaces`]), then per IPv6
+/// interface `forwarding` and `force_forwarding`, then `all.forwarding`
+/// for a PPPoE WAN with IPv6.
 pub fn fallback_activation(cfg: &DesiredConfig) -> Result<Vec<SysctlSetting>> {
     let mut v = vec![SysctlSetting::new(IPV4_FORWARD, "1")?];
+    for i in v4_ifaces(cfg) {
+        v.push(SysctlSetting::new(fwd4(&i), "1")?);
+    }
     for i in v6_ifaces(cfg) {
         v.push(SysctlSetting::new(fwd6(&i), "1")?);
         v.push(SysctlSetting::new(force_fwd6(&i), "1")?);
@@ -187,6 +228,10 @@ mod tests {
             keys(&a),
             vec![
                 "net.ipv4.ip_forward",
+                "net.ipv4.conf.br-wan.forwarding",
+                "net.ipv4.conf.br-lan.forwarding",
+                "net.ipv4.conf.br-lan.20.forwarding",
+                "net.ipv4.conf.br-lan.30.forwarding",
                 "net.ipv6.conf.br-wan.forwarding",
                 "net.ipv6.conf.br-wan.force_forwarding",
                 "net.ipv6.conf.br-lan.forwarding",
@@ -237,7 +282,19 @@ mod tests {
         assert!(!fallback_needs_ipv6_forwarding(&v4));
         assert_eq!(
             keys(&fallback_activation(&v4).expect("v4")),
-            vec![IPV4_FORWARD]
+            vec![
+                IPV4_FORWARD,
+                "net.ipv4.conf.br-wan.forwarding",
+                "net.ipv4.conf.br-lan.forwarding",
+                "net.ipv4.conf.br-lan.20.forwarding",
+                "net.ipv4.conf.br-lan.30.forwarding",
+            ]
+        );
+        assert!(
+            keys(&fallback_activation(&v4).expect("v4"))
+                .iter()
+                .all(|k| !k.starts_with("net.ipv6")),
+            "IPv4-only: no IPv6 key at all"
         );
         // A protected network with IPv6 alone also needs forwarding.
         let mut lan6 = v4.clone();
@@ -249,8 +306,20 @@ mod tests {
             keys(&fallback_activation(&c).expect("a"))
                 .contains(&"net.ipv6.conf.br-lan.force_forwarding")
         );
+        // The WAN VLAN link carries IPv4 forwarding as well as br-wan.
+        let pk = keys(&p);
+        let at = |k: &str| pk.iter().position(|x| *x == k).expect(k);
+        assert!(at("net.ipv4.conf.br-wan.forwarding") < at("net.ipv4.conf.br-wan.7.forwarding"));
+        assert!(!pk.contains(&"net.ipv4.conf.vop-ppp0.forwarding"));
+        assert!(at(IPV4_FORWARD) < at("net.ipv4.conf.br-wan.forwarding"));
         let s = fallback_activation(&static_wan()).expect("static");
-        assert_eq!(s.len(), 7);
+        assert_eq!(
+            s.iter()
+                .filter(|x| x.key.starts_with("net.ipv4.conf."))
+                .count(),
+            keys(&s).len() - 7,
+            "IPv4 per-interface keys come on top of the 7 others"
+        );
         assert!(SysctlSetting::new("kernel.panic", "1").is_err());
         assert!(SysctlSetting::new(IPV4_FORWARD, "2").is_err());
     }

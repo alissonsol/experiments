@@ -102,6 +102,10 @@ pub enum MetricUnit {
     Seconds,
     /// Ratio 0–1.
     Ratio,
+    /// Degrees Celsius (hardware sensors, e.g. `host.cpu.temp`).
+    Celsius,
+    /// Hertz (clock frequencies, e.g. `host.cpu.freq.avg`).
+    Hertz,
 }
 
 /// One metric sample.

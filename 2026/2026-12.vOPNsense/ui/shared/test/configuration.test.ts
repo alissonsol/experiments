@@ -10,17 +10,41 @@
 // deactivate) send the right requests with typed confirmations.
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiClient } from '../src/api/client';
-import type { ConflictBody, Operation, StateSnapshot } from '../src/generated/index';
+import { activationAdvisories, advisoryList } from '../src/components/advisories';
+import type { ConflictBody, HostInventory, Operation, PrerequisiteReport, StateSnapshot } from '../src/generated/index';
 import { routeDef } from '../src/routes';
 import { AppStore } from '../src/store/store';
 import { configurationTab } from '../src/tabs/configuration/index';
 import { confirmPlan, planView } from '../src/tabs/configuration/page';
-import { PHRASES, SECTIONS, sectionView } from '../src/tabs/configuration/sections';
+import { managedBy, PHRASES, SECTIONS, sectionView } from '../src/tabs/configuration/sections';
 import { APPLY_PHRASE, ConfigSession, isDisruptive } from '../src/tabs/configuration/session';
-import { ACTIVATE_PHRASE, SETUP_MODE_STEPS, WIZARD_STEPS, wizardSteps } from '../src/tabs/configuration/setup';
+import { ACKNOWLEDGE_NOTE, ACTIVATE_PHRASE, SETUP_MODE_STEPS, WIZARD_STEPS, wizardSteps } from '../src/tabs/configuration/setup';
 import { ApiError } from '../src/transport/Transport';
-import { DESIRED, draftView, FakeTransport, NOW, plan } from './fixtures';
+import { DESIRED, defaultResponses, draftView, FakeTransport, NOW, plan } from './fixtures';
 import { answerDialog, button, click, makeCtx, mountView, openDialog, settle, text, type Mounted } from './harness';
+
+const ADVISED_PREREQUISITES: PrerequisiteReport = {
+  items: [{ package: 'qemu-kvm', installed: null, candidate: '1:9', satisfied: false }],
+  conditions: ['KVM missing'],
+  advisories: [
+    { id: 'firewall.ufw', level: 'warning', req: 'PRE-001, NET-009', subject: 'ufw.service', message: 'ufw drops input on the host', remedy: 'allow input on vop-mgmt', ack_required: true },
+    { id: 'service.networkd', level: 'note', req: 'PRE-002', subject: null, message: 'systemd-networkd is not active', remedy: null, ack_required: false },
+  ],
+  notes: ['live ruleset not readable'],
+};
+
+/** Prerequisites as evaluated for a draft whose WAN NIC carries the session. */
+const ACCESS_PREREQUISITES: PrerequisiteReport = {
+  items: [],
+  conditions: [],
+  advisories: [
+    { id: 'access.role_nic_session', level: 'warning', req: 'NET-010', subject: 'enp4s0', message: 'this session reaches the host over enp4s0', remedy: 'activate from the local console', ack_required: true },
+    { id: 'firewall.ufw', level: 'warning', req: 'PRE-001, NET-009', subject: 'ufw', message: 'ufw drops input on the host', remedy: 'sudo ufw allow in on vopmgmt0', ack_required: false },
+    { id: 'firewall.ufw_forward', level: 'warning', req: 'NET-009', subject: 'ufw', message: 'ufw forward policy DROP', remedy: null, ack_required: false },
+    { id: 'service.networkd', level: 'note', req: 'PRE-002', subject: null, message: 'systemd-networkd is not active', remedy: null, ack_required: false },
+  ],
+  notes: [],
+};
 
 let m: Mounted | null = null;
 afterEach(() => {
@@ -266,6 +290,56 @@ describe('configuration pages', () => {
     await answerDialog({}, false);
     await click(m.el, 'Use proposal');
     expect(m.transport.callsTo('PATCH', '/config/drafts/10').at(-1)?.body).toMatchObject({ patch: { mgmt: DESIRED.mgmt } });
+  });
+
+  it('host NICs show their master and the network manager that configures them', async () => {
+    const inv = defaultResponses()['GET /host/inventory'] as HostInventory;
+    const nic = inv.nics[0];
+    if (!nic) throw new Error('fixture NIC');
+    m = await mountView('configuration', 'network', {
+      'GET /host/inventory': {
+        ...inv,
+        nics: [
+          nic,
+          { ...nic, identity: { ...nic.identity, name: 'enp4s0' }, master: 'br0', nm_state: 'connected', nm_connection: 'netplan-enp4s0', networkd_file: '/run/systemd/network/10-netplan-enp4s0.network' },
+        ],
+      } satisfies HostInventory,
+    });
+    const table = Array.from(m.el.querySelectorAll('table')).find((t) => text(t).includes('enp4s0')) as HTMLTableElement;
+    const headers = Array.from(table.querySelectorAll('th')).map((th) => th.textContent);
+    expect(headers).toContain('Master');
+    expect(headers).toContain('Managed by');
+    const rows = Array.from(table.querySelectorAll('tbody tr')).map((tr) => Array.from(tr.querySelectorAll('td')).map((td) => td.textContent));
+    const col = (name: string): number => headers.indexOf(name);
+    expect(rows[0]?.[col('Master')]).toBe('(none)');
+    expect(rows[0]?.[col('Managed by')]).toBe('(none)');
+    expect(rows[1]?.[col('Master')]).toBe('br0');
+    expect(rows[1]?.[col('Managed by')]).toBe('NetworkManager: connected (netplan-enp4s0); networkd: 10-netplan-enp4s0.network');
+    expect(managedBy({ nm_state: 'unmanaged', nm_connection: null, networkd_file: null })).toBe('NetworkManager: unmanaged');
+    expect(managedBy({ nm_state: null, nm_connection: null, networkd_file: '00-lan.network' })).toBe('networkd: 00-lan.network');
+  });
+
+  it('the discovery panel shows the inventory advisories, which the prerequisites view does not carry', async () => {
+    const inv = defaultResponses()['GET /host/inventory'] as HostInventory;
+    m = await mountView('configuration', 'network', {
+      'GET /host/inventory': {
+        ...inv,
+        advisories: [
+          { id: 'nic.vlan_filter_fixed', level: 'warning', req: 'NET-004', subject: 'enp5s0f0np0', message: 'rx-vlan-filter is on [fixed]', remedy: 'probe each VLAN', ack_required: false },
+          { id: 'storage.runtime_root_shared', level: 'note', req: 'CACHE-005', subject: '/srv/vopnsense', message: 'shares its filesystem with /home', remedy: null, ack_required: false },
+        ],
+      } satisfies HostInventory,
+    });
+    const list = m.el.querySelector('ul.advisories');
+    expect(list).not.toBeNull();
+    const items = Array.from(list?.querySelectorAll('li') ?? []);
+    expect(items.map((li) => li.className)).toEqual(['warning', 'note']);
+    expect(items[0]?.dataset['advisory']).toBe('nic.vlan_filter_fixed');
+    expect(text(items[0] as HTMLElement)).toContain('enp5s0f0np0: rx-vlan-filter is on [fixed]; probe each VLAN');
+    m.dispose();
+    // none: no list
+    m = await mountView('configuration', 'network');
+    expect(m.el.querySelector('ul.advisories')).toBeNull();
   });
 
   it('PPPoE password requires PPPoE mode', async () => {
@@ -595,6 +669,24 @@ describe('configuration pages', () => {
     expect(m.transport.callsTo('POST', '/host/prerequisites/install')).toHaveLength(1);
   });
 
+  it('lists host advisories and notes apart from blocking conditions', async () => {
+    m = await mountView('configuration', 'components', { 'GET /host/prerequisites': ADVISED_PREREQUISITES });
+    const warnings = Array.from(m.el.querySelectorAll('ul.warnings li')).map((li) => li.textContent);
+    expect(warnings).toEqual(['KVM missing']);
+    const adv = m.el.querySelector('ul.advisories') as HTMLUListElement;
+    expect(adv).not.toBeNull();
+    const items = Array.from(adv.querySelectorAll('li'));
+    expect(items.map((li) => li.className)).toEqual(['warning', 'note', 'note']);
+    expect(items[0]?.textContent).toBe('Warning: ufw.service: ufw drops input on the host; allow input on vop-mgmt (activation asks for an acknowledgement)');
+    expect(items[0]?.getAttribute('title')).toBe('firewall.ufw (PRE-001, NET-009)');
+    expect(items[1]?.textContent).toBe('Note: systemd-networkd is not active');
+    expect(items[2]?.textContent).toBe('Not checked: live ruleset not readable');
+    // Advisories never hide or replace the install action.
+    expect(text(m.el)).toContain('Install missing prerequisites');
+    expect(advisoryList([], [])).toBeNull();
+    expect(advisoryList(undefined)).toBeNull();
+  });
+
   it('plan view and confirmation helpers', async () => {
     const el = planView(plan(true));
     expect(text(el)).toContain('Host network');
@@ -743,6 +835,71 @@ describe('setup wizard', () => {
     expect(m.transport.callsTo('GET', '/operations/op-x').length).toBeGreaterThan(0);
     expect(text(m.el)).toContain(finalMessage);
     expect(m.transport.callsTo('POST', '/config/drafts/:id/plan')).toHaveLength(0);
+  });
+
+  it('review previews the host warnings activation asks about and repeats them in the Activate dialog', async () => {
+    expect(activationAdvisories(ACCESS_PREREQUISITES.advisories).map((a) => a.id)).toEqual(['access.role_nic_session', 'firewall.ufw']);
+    expect(activationAdvisories(undefined)).toEqual([]);
+    const prerequisites = { current: ACCESS_PREREQUISITES };
+    m = await mountView(
+      'configuration',
+      'setup',
+      {
+        'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: 10, activation: null, setup_mode: false, os_supported: true },
+        'GET /host/prerequisites': () => prerequisites.current,
+      },
+      unconfigured,
+    );
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'Review plan & activate');
+    expect(text(m.el)).toContain('Step 17 of 17');
+    const preview = m.el.querySelector('.activation-advisories') as HTMLElement;
+    expect(preview).not.toBeNull();
+    // Only what activation acknowledges or names on a failed bootstrap.
+    expect(Array.from(preview.querySelectorAll('ul.advisories li')).map((li) => li.textContent)).toEqual([
+      'Warning: enp4s0: this session reaches the host over enp4s0; activate from the local console (activation asks for an acknowledgement)',
+      'Warning: ufw: ufw drops input on the host; sudo ufw allow in on vopmgmt0',
+    ]);
+    expect(text(preview)).toContain(ACKNOWLEDGE_NOTE);
+    expect(text(m.el)).not.toContain('ufw forward policy DROP');
+    await click(m.el, 'Activate');
+    await settle();
+    const dialog = openDialog() as HTMLFormElement;
+    expect(text(dialog)).toContain('Forwarding is interrupted during activation.');
+    expect(text(dialog)).toContain('this session reaches the host over enp4s0');
+    expect(text(dialog)).toContain(ACKNOWLEDGE_NOTE);
+    await answerDialog({}, false);
+    expect(m.transport.callsTo('POST', '/setup/activate')).toHaveLength(0);
+    // Without such warnings the dialog keeps its plain text and activation proceeds.
+    prerequisites.current = { ...ACCESS_PREREQUISITES, advisories: [] };
+    await click(m.el, 'Activate');
+    await settle();
+    expect(text(openDialog() as HTMLFormElement)).not.toContain('Host warnings');
+    await answerDialog({ confirmation: ACTIVATE_PHRASE });
+    expect(m.transport.callsTo('POST', '/setup/activate')).toHaveLength(1);
+  });
+
+  it('shows host advisories on the prerequisites and OS-check steps', async () => {
+    m = await mountView(
+      'configuration',
+      'setup',
+      { 'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: 10, activation: null, setup_mode: false, os_supported: true }, 'GET /host/prerequisites': ADVISED_PREREQUISITES },
+      unconfigured,
+    );
+    await click(m.el, 'Next');
+    expect(text(m.el)).toContain('Step 2 of 17: Prerequisites');
+    expect(m.el.querySelectorAll('ul.advisories li.warning')).toHaveLength(1);
+    expect(m.el.querySelectorAll('ul.advisories li.note')).toHaveLength(2);
+    m.dispose();
+    m = await mountView(
+      'configuration',
+      'setup',
+      { 'GET /setup/status': { step: 'prerequisites', runtime_root: '/srv/vopnsense', prerequisites_ok: false, draft: 7, activation: null, setup_mode: true, os_supported: true }, 'GET /host/prerequisites': ADVISED_PREREQUISITES },
+      unconfigured,
+    );
+    await click(m.el, 'Next');
+    expect(text(m.el)).toContain('Step 2 of 3: Operating-system check');
+    expect(text(m.el)).toContain('ufw drops input on the host');
+    expect(m.el.querySelectorAll('ul.advisories li')).toHaveLength(3);
   });
 
   it('shows completion once setup is complete', async () => {

@@ -54,6 +54,25 @@ export function fmtRatio(r: number | null | undefined): string | null {
   return `${(r * 100).toFixed(1)} %`;
 }
 
+/** Degrees Celsius with one decimal, e.g. `41.6 °C`. */
+export function fmtCelsius(c: number | null | undefined): string | null {
+  if (!isNum(c)) return null;
+  return `${c.toFixed(1)} °C`;
+}
+
+/** A frequency with decimal prefixes, e.g. `4.05 GHz` or `800 MHz`. */
+export function fmtHertz(n: number | null | undefined): string | null {
+  if (!isNum(n)) return null;
+  const units = ['Hz', 'kHz', 'MHz', 'GHz'];
+  let v = n;
+  let i = 0;
+  while (Math.abs(v) >= 1000 && i < units.length - 1) {
+    v /= 1000;
+    i += 1;
+  }
+  return `${i === 0 ? String(Math.round(v)) : v.toFixed(Math.abs(v) >= 100 ? 0 : 2)} ${units[i]}`;
+}
+
 /** A value that is already a percentage. */
 export function fmtPercent(p: number | null | undefined): string | null {
   if (!isNum(p)) return null;
@@ -117,6 +136,10 @@ export function fmtMetric(value: number | null | undefined, unit: MetricUnit): s
       return fmtDuration(value * 1000);
     case 'ratio':
       return fmtRatio(value);
+    case 'celsius':
+      return fmtCelsius(value);
+    case 'hertz':
+      return fmtHertz(value);
   }
 }
 

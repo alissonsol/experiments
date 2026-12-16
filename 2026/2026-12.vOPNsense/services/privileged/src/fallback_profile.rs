@@ -13,6 +13,10 @@
 //!                     variant (host may send/receive on the bridges)
 //! bridge-restore.nft  optional (required with bridge.nft): table bridge
 //!                     vopnsense_bridge, normal variant, loaded at deactivation
+//! failclosed.nft      optional: table inet vopnsense_failclosed (the route
+//!                     guard), loaded at deactivation before the fallback
+//!                     table is removed; without it the persisted
+//!                     /etc/nftables.d/vopnsense_failclosed.nft is used
 //! dnsmasq.conf        DHCP/RA/DNS for the protected networks (allowlisted options)
 //! dnsmasq.leases      optional lease seed from the guest snapshot
 //! networkd/90-vopnsense-fallback-*.{netdev,network}
@@ -59,6 +63,9 @@ pub const PROFILE_SCHEMA: u32 = 1;
 pub const FALLBACK_TABLE: &str = "vopnsense_fallback";
 /// Bridge confinement table replaced during fail-open.
 pub const BRIDGE_TABLE: &str = "vopnsense_bridge";
+/// Route guard (`inet`): deleted while the fallback routes, loaded again
+/// before its table is removed (design 12.1, FAIL-003).
+pub const ROUTE_GUARD_TABLE: &str = vop_contracts::privileged::NFT_ROUTE_GUARD_TABLE;
 /// Interface name of the fallback pppd session (`ifname`). The
 /// `inet vopnsense_fallback` ruleset rendered by `vop-network` refers to it
 /// (`vop_contracts::names::FALLBACK_PPP_IFACE`).
@@ -189,6 +196,8 @@ pub struct LoadedProfile {
     pub nft: String,
     /// `bridge.nft` and `bridge-restore.nft` (both or neither).
     pub bridge: Option<(String, String)>,
+    /// `failclosed.nft`: the route guard loaded at deactivation.
+    pub route_guard: Option<String>,
     /// Normalized `dnsmasq.conf`.
     pub dnsmasq: String,
     /// Lease seed.
@@ -377,6 +386,10 @@ pub fn load_profile(runtime_root: &Path, id: &str) -> Result<LoadedProfile, OpEr
             ));
         }
     };
+    let route_guard = read_optional(&dir, "failclosed.nft")?;
+    if let Some(g) = &route_guard {
+        check_route_guard(g).map_err(|e| invalid(format!("failclosed.nft: {e}")))?;
+    }
     let dnsmasq = check_dnsmasq_conf(&read_file(&dir, "dnsmasq.conf")?)?;
     let leases = read_optional(&dir, "dnsmasq.leases")?;
     if let Some(l) = &leases {
@@ -437,12 +450,24 @@ pub fn load_profile(runtime_root: &Path, id: &str) -> Result<LoadedProfile, OpEr
         profile,
         nft,
         bridge,
+        route_guard,
         dnsmasq,
         leases,
         networkd,
         vlan_devices,
         pppoe_password,
     })
+}
+
+/// A route-guard ruleset passes the contract grammar for
+/// `vopnsense_failclosed` and leaves the table declared (a script that only
+/// deletes it would leave the host unguarded after deactivation).
+pub fn check_route_guard(text: &str) -> Result<(), String> {
+    validate_ruleset(ROUTE_GUARD_TABLE, text).map_err(|e| e.to_string())?;
+    if !crate::ops::declares_table(text, ROUTE_GUARD_TABLE) {
+        return Err(format!("does not declare table {ROUTE_GUARD_TABLE}"));
+    }
+    Ok(())
 }
 
 /// Sections a bridge drop-in may contain (no `[Match]`: a drop-in must
@@ -610,6 +635,10 @@ pub struct ActiveFallback {
     /// it with its fail-open variant).
     #[serde(default)]
     pub bridge_restore: Option<String>,
+    /// Route guard to load at deactivation before the fallback table is
+    /// removed (the profile's `failclosed.nft`).
+    #[serde(default)]
+    pub route_guard: Option<String>,
     /// Sysctls the activation sets (checked by `FallbackVerify`).
     #[serde(default)]
     pub sysctls: Vec<(String, String)>,
@@ -649,6 +678,10 @@ impl ActiveFallback {
         if let Some(r) = &self.bridge_restore {
             validate_ruleset(BRIDGE_TABLE, r)
                 .map_err(|e| invalid(format!("fallback record: bridge table: {e}")))?;
+        }
+        if let Some(g) = &self.route_guard {
+            check_route_guard(g)
+                .map_err(|e| invalid(format!("fallback record: route guard: {e}")))?;
         }
         for (k, v) in &self.sysctls {
             check_sysctl(k, v)?;
@@ -859,6 +892,10 @@ mod tests {
             vlan_devices: vec!["br-lan.20".into()],
             complete: true,
             bridge_restore: Some("table bridge vopnsense_bridge {\n}\n".into()),
+            route_guard: Some(
+                "table inet vopnsense_failclosed {\n chain forward { type filter hook forward priority -200; policy accept; }\n}\n"
+                    .into(),
+            ),
             sysctls: vec![(
                 "net.ipv6.conf.br-lan.20.force_forwarding".into(),
                 "1".into(),
@@ -906,6 +943,22 @@ mod tests {
         let mut b = ok.clone();
         b.vlan_devices[0] = "br-lan".into();
         assert!(b.validate().is_err());
+        let mut b = ok.clone();
+        b.route_guard = Some("delete table inet vopnsense_failclosed\n".into());
+        assert!(
+            b.validate()
+                .is_err_and(|e| e.to_string().contains("does not declare"))
+        );
+        let mut b = ok.clone();
+        b.route_guard = Some("table inet vopnsense_fallback {\n}\n".into());
+        assert!(b.validate().is_err());
+        let mut b = ok.clone();
+        b.route_guard = None;
+        assert!(b.validate().is_ok(), "records of older profiles");
+        let old: ActiveFallback =
+            serde_json::from_str(r#"{"profile_id":"r1","prev_macs":[],"prev_sysctls":[],"addresses":[],"networkd_files":[],"pppoe":false}"#)
+                .expect("old record");
+        assert_eq!(old.route_guard, None);
         let mut b = ok;
         b.bridge_restore = Some("table inet filter {\n}\n".into());
         assert!(b.validate().is_err());

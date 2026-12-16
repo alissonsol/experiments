@@ -11,7 +11,7 @@ and the recorded deviations from design 4.2.
 | `vopnsensed.service` | `/etc/systemd/system/vopnsensed.service` (controller, `User=vopnsense`) |
 | `vopnsense-privileged.service` | `/etc/systemd/system/vopnsense-privileged.service` (root helper, socket-activated) |
 | `vopnsense-privileged.socket` | `/etc/systemd/system/vopnsense-privileged.socket` (`SOCK_SEQPACKET`, root:vopnsense 0660) |
-| `vopnsense-boot-guard.service` | `/etc/systemd/system/vopnsense-boot-guard.service` (fail-closed nftables guard before `network-pre.target`; no `ExecStop` by design) |
+| `vopnsense-boot-guard.service` | `/etc/systemd/system/vopnsense-boot-guard.service` (fail-closed nftables guard before `network-pre.target`, then the route guard `/etc/nftables.d/vopnsense_failclosed.nft` with `ExecStart=-`; `ReloadPropagatedFrom=nftables.service` with an `ExecReload=-` that reloads the route guard only, skipped while `inet vopnsense_fallback` is loaded; a propagated reload reaches the unit only while it is active, from the first boot after activation; no `ExecStop` by design) |
 | `vopnsense-mgmt-guard.service` | `/etc/systemd/system/vopnsense-mgmt-guard.service` (management-link guard: port 47480 only on `vopmgmt0`; `vopnsensed.service` `BindsTo=` it; `AssertPathExists=` on the ruleset; after `nftables.service`, re-loaded on its reloads) |
 | `vopnsense-mgmt-guard.nft` | `/etc/vopnsense/mgmt-guard.nft` (ruleset of the management-link guard) |
 | `vopnsense.sysusers` | `/etc/sysusers.d/vopnsense.conf` |

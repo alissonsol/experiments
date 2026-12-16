@@ -3,4 +3,4 @@
 /**
  * Unit of a metric sample (MON-001: units are always explicit).
  */
-export type MetricUnit = "percent" | "bytes" | "bits_per_second" | "count" | "per_second" | "milliseconds" | "seconds" | "ratio";
+export type MetricUnit = "percent" | "bytes" | "bits_per_second" | "count" | "per_second" | "milliseconds" | "seconds" | "ratio" | "celsius" | "hertz";

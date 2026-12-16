@@ -17,11 +17,22 @@
 //!   to or from the physical NICs until enforcement exists (FAIL-003).
 //! * `inet vopnsense_fallback` (design 13.3, FAIL-004): the fail-open
 //!   router policy.
+//! * `inet vopnsense_failclosed`, the route guard (design 12.1, FAIL-003,
+//!   approval-exempt): a forward hook that drops every routed packet
+//!   entering or leaving `br-wan`, `br-lan`, their VLAN devices,
+//!   `vop-ppp0` or `vopmgmt0`. It is loaded at activation and stays loaded
+//!   in normal operation and fail-closed; only the fail-open fallback
+//!   removes it while it routes. With `br_netfilter` off (enforced by the
+//!   helper's `ApplyHostTopology`), bridged frames never reach the inet
+//!   forward hook, so the guard stops only host routing, whatever the
+//!   forwarding sysctls say: a libvirt NAT network that turns
+//!   `net.ipv4.ip_forward` on also turns on forwarding on every interface,
+//!   the vOPNsense bridges included.
 
 use crate::error::{NetworkError, Result};
 use crate::files::GENERATED_HEADER;
 use crate::model::{
-    BR_LAN, BR_WAN, HostNics, MGMT_BRIDGE, ProtectedNet, TAP_LAN, TAP_WAN, nat_sources,
+    BR_LAN, BR_WAN, HostNics, MGMT_BRIDGE, PPP_IFNAME, ProtectedNet, TAP_LAN, TAP_WAN, nat_sources,
     protected_nets, wan_has_v6, wan_ifaces,
 };
 use serde::{Deserialize, Serialize};
@@ -34,9 +45,11 @@ use vop_domain::network::{PortRange, Proto};
 /// Bridge confinement table.
 pub const TABLE_BRIDGE: &str = "vopnsense_bridge";
 /// Boot guard table (approval-exempt, design 8).
-pub const TABLE_BOOT_GUARD: &str = "vopnsense_boot_guard";
+pub const TABLE_BOOT_GUARD: &str = vop_contracts::privileged::NFT_BOOT_GUARD_TABLE;
 /// Fail-open fallback table.
 pub const TABLE_FALLBACK: &str = "vopnsense_fallback";
+/// Route guard table (`inet`, approval-exempt, design 8 and 12.1).
+pub const TABLE_ROUTE_GUARD: &str = vop_contracts::privileged::NFT_ROUTE_GUARD_TABLE;
 /// Maximum ports a port forward with a shifted range expands to.
 pub const MAX_EXPANDED_PORTS: u32 = 256;
 
@@ -300,6 +313,52 @@ pub fn boot_guard_on(nics: &HostNics) -> Result<NftTable> {
 /// Removes the boot guard ("boot-guard off").
 pub fn boot_guard_off() -> Result<NftTable> {
     NftTable::removal(NftFamily::Bridge, TABLE_BOOT_GUARD)
+}
+
+/// Interfaces the route guard closes: the vOPNsense bridges, their VLAN
+/// devices (`br-wan.*`, `br-lan.*`, nft prefix wildcards), the fallback
+/// PPPoE link and the management bridge. The same set the helper reports
+/// forwarding sysctls for (`HostForwardingStatus`), plus `vopmgmt0`,
+/// which the host never routes (NET-009).
+fn route_guard_ifaces() -> Vec<String> {
+    vec![
+        BR_WAN.to_owned(),
+        BR_LAN.to_owned(),
+        format!("{BR_WAN}.*"),
+        format!("{BR_LAN}.*"),
+        PPP_IFNAME.to_owned(),
+        MGMT_BRIDGE.to_owned(),
+    ]
+}
+
+/// Route guard (design 12.1, FAIL-003): an `inet` forward hook ahead of
+/// every other filter that drops routed packets entering or leaving a
+/// vOPNsense interface ([`route_guard_ifaces`]). It replaces the
+/// forwarding sysctls as the proof that the host does not route between
+/// the protected networks and the WAN; the fail-open fallback deletes it
+/// while it routes and loads it again before it removes its own table.
+pub fn route_guard() -> Result<NftTable> {
+    let ifaces = route_guard_ifaces();
+    let mut t = Text::new();
+    t.open(format!("table inet {TABLE_ROUTE_GUARD}"));
+    t.open("chain forward");
+    t.line("type filter hook forward priority -200; policy accept;");
+    t.line(format!("iifname {} counter drop", set_of(&ifaces)));
+    t.line(format!("oifname {} counter drop", set_of(&ifaces)));
+    t.close();
+    t.close();
+    NftTable::build(
+        NftFamily::Inet,
+        TABLE_ROUTE_GUARD,
+        "Route guard: the host never routes to or from br-wan, br-lan, their VLAN devices, vop-ppp0 or vopmgmt0 outside fail-open (FAIL-003).",
+        &t.out,
+    )
+}
+
+/// Removes the route guard (deactivate-and-restore; the fail-open
+/// fallback deletes it in the helper).
+pub fn route_guard_off() -> Result<NftTable> {
+    NftTable::removal(NftFamily::Inet, TABLE_ROUTE_GUARD)
 }
 
 fn net_for(nets: &[ProtectedNet<'_>], addr: IpAddr) -> Option<String> {
@@ -632,6 +691,43 @@ mod tests {
         assert_eq!(comment("x", "bad id"), "");
         assert_eq!(l4_only(Proto::Udp), "meta l4proto udp");
         assert_eq!(l4_only(Proto::TcpUdp), "meta l4proto { tcp, udp }");
+    }
+
+    #[test]
+    fn route_guard_closes_every_vopnsense_interface() {
+        let g = route_guard().expect("route guard");
+        g.validate().expect("privileged grammar");
+        assert_eq!(g.family, NftFamily::Inet);
+        assert_eq!(g.name, TABLE_ROUTE_GUARD);
+        assert!(vop_contracts::privileged::NFT_APPROVAL_EXEMPT_TABLES.contains(&g.name.as_str()));
+        assert!(
+            g.ruleset
+                .contains("type filter hook forward priority -200; policy accept;")
+        );
+        for dir in ["iifname", "oifname"] {
+            let line = g
+                .ruleset
+                .lines()
+                .find(|l| l.trim_start().starts_with(dir))
+                .expect(dir);
+            for i in [
+                "br-wan", "br-lan", "br-wan.*", "br-lan.*", "vop-ppp0", "vopmgmt0",
+            ] {
+                assert!(line.contains(&format!("\"{i}\"")), "{dir}: {i}");
+            }
+            assert!(line.ends_with("counter drop"), "{line}");
+        }
+        // only drops: no accept rule, no other hook
+        assert!(!g.ruleset.contains(" accept\n"));
+        assert_eq!(g.ruleset.matches("hook").count(), 1);
+        let off = route_guard_off().expect("off");
+        assert!(
+            off.ruleset
+                .ends_with("delete table inet vopnsense_failclosed\n")
+        );
+        assert!(
+            matches!(g.priv_op(), PrivOp::NftApply { ref table, .. } if table == "vopnsense_failclosed")
+        );
     }
 
     #[test]

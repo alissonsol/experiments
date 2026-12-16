@@ -43,14 +43,15 @@ pub use vop_contracts::privileged::FallbackVerifyReport;
 pub use vop_contracts::privileged::HostForwardingStatus;
 use vop_contracts::privileged::{FallbackCheckKind, SysctlReading};
 
-/// A forwarding status in the helper's shape: guard and fallback table
-/// state plus `net.ipv4.ip_forward`, `net.ipv6.conf.all.forwarding` and
-/// the per-bridge IPv4/IPv6 `forwarding` keys all set to
-/// `bridge_forwarding` (for fakes and tests).
+/// A forwarding status in the helper's shape: boot guard, fallback and
+/// route guard table state plus `net.ipv4.ip_forward`,
+/// `net.ipv6.conf.all.forwarding` and the per-bridge IPv4/IPv6
+/// `forwarding` keys all set to `bridge_forwarding` (for fakes and tests).
 pub fn forwarding_status(
     boot_guard_loaded: bool,
     bridge_forwarding: bool,
     fallback_loaded: bool,
+    route_guard_loaded: bool,
 ) -> HostForwardingStatus {
     let v = if bridge_forwarding { "1" } else { "0" };
     let forwarding = [
@@ -71,6 +72,7 @@ pub fn forwarding_status(
         boot_guard_loaded,
         bridge_table_loaded: true,
         fallback_loaded,
+        route_guard_loaded,
         forwarding,
     }
 }
@@ -218,11 +220,16 @@ mod tests {
 
     #[test]
     fn forwarding_disabled_requires_guard_and_no_forwarding() {
-        let s = forwarding_status(true, false, false);
+        let s = forwarding_status(true, false, false, false);
         assert!(s.forwarding_disabled() && !s.forwarding_unknown());
-        assert!(!forwarding_status(true, true, false).forwarding_disabled());
-        assert!(!forwarding_status(true, false, true).forwarding_disabled());
-        assert!(!forwarding_status(false, false, false).forwarding_disabled());
+        assert!(!forwarding_status(true, true, false, false).forwarding_disabled());
+        assert!(!forwarding_status(true, false, true, false).forwarding_disabled());
+        assert!(!forwarding_status(false, false, false, false).forwarding_disabled());
+        // HW-04: libvirt's ip_forward 0->1 write turns the per-bridge keys
+        // on; the route guard keeps the host from routing anyway
+        assert!(forwarding_status(true, true, false, true).forwarding_disabled());
+        assert!(!forwarding_status(true, true, true, true).forwarding_disabled());
+        assert!(!forwarding_status(false, true, false, true).forwarding_disabled());
         assert!(
             !HostForwardingStatus::default().forwarding_disabled(),
             "unknown forwarding is not disabled"

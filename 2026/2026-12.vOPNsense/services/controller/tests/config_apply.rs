@@ -23,6 +23,24 @@ fn names(op: &vop_domain::operation::Operation) -> Vec<String> {
     op.steps.iter().map(|s| s.name.clone()).collect()
 }
 
+/// The helper's topology result (bridge netfilter keys turned off, the
+/// HW-05 NetworkManager and address warnings) is kept on the step.
+#[tokio::test]
+async fn host_topology_result_is_kept_on_its_step() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    let msg = "host topology applied (warnings: NetworkManager still manages enp1s0 (state 100 (connected)))";
+    h.ports.rec.lock().topology_message = msg.to_owned();
+    let (_, op) = h.apply(valid_config()).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let step = op
+        .steps
+        .iter()
+        .find(|s| s.name == "host-topology")
+        .expect("step");
+    assert_eq!(step.message.as_deref(), Some(msg));
+}
+
 #[tokio::test]
 async fn first_apply_runs_the_pipeline_in_dependency_order() {
     let dir = tempfile::tempdir().expect("tmp");

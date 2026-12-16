@@ -15,6 +15,9 @@
 //! nftables.nft        table inet vopnsense_fallback
 //! bridge.nft          table bridge vopnsense_bridge, fail-open variant
 //! bridge-restore.nft  table bridge vopnsense_bridge, normal variant
+//! failclosed.nft      table inet vopnsense_failclosed (the route guard),
+//!                     loaded again at deactivation before the fallback
+//!                     table is removed
 //! dnsmasq.conf        allowlisted options only (no lease/pid file)
 //! dnsmasq.leases      lease seed from the guest snapshot
 //! networkd/90-vopnsense-br-{wan,lan}.network.d/50-vopnsense-fallback.conf
@@ -56,6 +59,10 @@ pub const NFT_FILE: &str = "nftables.nft";
 pub const BRIDGE_NFT_FILE: &str = "bridge.nft";
 /// Normal variant of `bridge vopnsense_bridge`, loaded at deactivation.
 pub const BRIDGE_RESTORE_NFT_FILE: &str = "bridge-restore.nft";
+/// The route guard `inet vopnsense_failclosed`, loaded at deactivation
+/// before the fallback table is removed (activation deletes it once the
+/// fallback table is loaded).
+pub const ROUTE_GUARD_NFT_FILE: &str = "failclosed.nft";
 /// dnsmasq configuration.
 pub const DNSMASQ_CONF_FILE: &str = "dnsmasq.conf";
 /// dnsmasq lease seed.

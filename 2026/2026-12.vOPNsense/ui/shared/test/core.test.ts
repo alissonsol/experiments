@@ -185,6 +185,11 @@ describe('format', () => {
     expect(F.fmtMetric(12.4, 'milliseconds')).toBe('12 ms');
     expect(F.fmtMetric(65, 'seconds')).toBe('1m 5s');
     expect(F.fmtMetric(0.25, 'ratio')).toBe('25.0 %');
+    expect(F.fmtMetric(41.625, 'celsius')).toBe('41.6 °C');
+    expect(F.fmtMetric(4_051_806_000, 'hertz')).toBe('4.05 GHz');
+    expect(F.fmtMetric(800_000_000, 'hertz')).toBe('800 MHz');
+    expect(F.fmtMetric(999, 'hertz')).toBe('999 Hz');
+    expect(F.fmtMetric(null, 'celsius')).toBeNull();
   });
 });
 

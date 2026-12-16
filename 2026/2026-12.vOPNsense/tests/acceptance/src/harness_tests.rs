@@ -259,6 +259,8 @@ async fn api_failures_and_blocks() {
                 satisfied: false,
             }],
             conditions: vec!["kvm".into()],
+            advisories: vec![],
+            notes: vec![],
         },
     );
     let o = check(&fake, ApiCheck::PrerequisitesSatisfied).await;
@@ -274,6 +276,36 @@ async fn api_failures_and_blocks() {
             .body,
     )
     .unwrap();
+    // The observed text names the qualification fingerprint (QUAL-001).
+    async fn observed(fake: &FakeController) -> String {
+        let mut ctx = TestCtx::default();
+        api_checks::run(
+            &client(fake),
+            &ApiCheck::HostInventoryRecorded,
+            &mut ctx,
+            POLL,
+        )
+        .await
+        .observed
+    }
+    assert!(
+        observed(&fake)
+            .await
+            .ends_with(", no qualification fingerprint"),
+        "the healthy fixture has none"
+    );
+    inv["qualification_fingerprint"] = json!("ab".repeat(32));
+    inv["qualification_profile"] =
+        json!({"cpu.model": "AMD Ryzen 9 9955HX", "system.firmware": "1.02"});
+    fake.set("GET", paths::HOST_INVENTORY, 200, &inv);
+    let o = observed(&fake).await;
+    assert!(
+        o.ends_with(&format!(
+            ", qualification fingerprint {} (2 profile items)",
+            "ab".repeat(32)
+        )),
+        "{o}"
+    );
     inv["kvm"] = json!(false);
     fake.set("GET", paths::HOST_INVENTORY, 200, &inv);
     assert!(is_fail(
@@ -1834,4 +1866,370 @@ async fn cli_authorized_feasibility_pass_fail_and_skip() {
     let (code, out, _) = cli(&["performance", "--env", env, "--authorized-test-environment"]).await;
     assert_eq!(code, 4);
     assert!(out.contains("blocked 2"), "{out}");
+}
+
+// ------------------------------------------------- host resources (PERF-003)
+
+fn host_resources_step(r: &TestResult) -> &crate::results::StepRecord {
+    r.steps
+        .iter()
+        .find(|s| s.raw.get("host_resources").is_some())
+        .expect("a step with host resources")
+}
+
+#[tokio::test]
+async fn performance_steps_record_host_resources_of_the_trials() {
+    let fake = FakeController::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let perf = tempfile::tempdir().unwrap();
+    let env = env_text(
+        fake.socket(),
+        true,
+        &format!(
+            "[tools]\nloadgen = \"/opt/vop/bin/vop-loadgen\"\nloadgen_evidence_root = \"{}\"\nloadgen_run_id = \"perf-1\"\n",
+            perf.path().display()
+        ),
+    );
+    let run_dir = perf.path().join("perf-1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    write_perf_run(
+        &run_dir,
+        &[
+            bound_trial("2026-12-01T00:00:00Z"),
+            bound_trial("2026-12-01T01:00:00Z"),
+        ],
+    );
+    let h = harness(&fake, &env, true, FakeCommands::exiting(0));
+    let (r, dir) = run_one(&h, "FG-07", root.path()).await;
+    assert_eq!(r.verdict, Verdict::Pass, "{:?}", r.verdict);
+    let step = host_resources_step(&r);
+    let hr = &step.raw["host_resources"];
+    assert_eq!(hr["rows"], 9, "{hr}");
+    assert_eq!(hr["window"]["from"], "2026-12-01T00:00:00.000Z");
+    assert_eq!(hr["window"]["to"], "2026-12-01T01:06:00.000Z");
+    assert_eq!(hr["log"], "logs/host-resources.jsonl");
+    // Trials an hour apart are exported separately, each widened by a
+    // minute; each export keeps only the rows of its own window (the fake
+    // serves the same file for both).
+    let exports = hr["exports"].as_array().unwrap();
+    assert_eq!(exports.len(), 2, "{hr}");
+    assert_eq!(exports[0]["window"]["from"], "2026-11-30T23:59:00.000Z");
+    assert_eq!(exports[0]["window"]["to"], "2026-12-01T00:07:00.000Z");
+    assert_eq!(exports[1]["window"]["from"], "2026-12-01T00:59:00.000Z");
+    assert_eq!(exports[1]["window"]["to"], "2026-12-01T01:07:00.000Z");
+    assert_eq!(
+        exports[0]["parts"],
+        json!(["TEST-P02/cell/trial-1/attempt-1/evidence.json"])
+    );
+    assert_eq!(
+        (&exports[0]["rows"], &exports[1]["rows"]),
+        (&json!(5), &json!(4))
+    );
+    assert_eq!(exports[0]["outside_window"], 4);
+    assert_eq!(
+        exports[0]["export"]["ignored_lines"], 1,
+        "the NIC row is not kept"
+    );
+    assert_eq!(exports[1]["export"]["operation_id"], EXPORT_OP);
+    let ms = |t: &str| UtcTimestamp::parse_rfc3339(t).unwrap().as_millis();
+    let posted = fake.bodies("POST", paths::TELEMETRY_EXPORT);
+    assert_eq!(
+        posted
+            .iter()
+            .map(|b| (b["from"].as_i64(), b["to"].as_i64()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                Some(ms("2026-11-30T23:59:00Z")),
+                Some(ms("2026-12-01T00:07:00Z"))
+            ),
+            (
+                Some(ms("2026-12-01T00:59:00Z")),
+                Some(ms("2026-12-01T01:07:00Z"))
+            ),
+        ]
+    );
+    assert_eq!(posted[0]["dataset"], "metrics");
+    assert_eq!(
+        posted[0]["metrics"].as_array().map(Vec::len),
+        Some(crate::resources::HOST_RESOURCE_METRICS.len())
+    );
+    // Per trial: the first ran cool at full clock, the second hot and
+    // throttled (the figures of each trial window only).
+    let parts = hr["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        parts[0]["label"],
+        "TEST-P02/cell/trial-1/attempt-1/evidence.json"
+    );
+    let p0 = parts[0]["peaks"].as_str().unwrap();
+    assert!(
+        p0.contains("CPU temperature max 78.4 °C (k10temp/Tctl)"),
+        "{p0}"
+    );
+    assert!(p0.contains("highest CPU clock 4.60 GHz..5.06 GHz"), "{p0}");
+    assert!(p0.contains("swap used max 1.45 GiB"), "{p0}");
+    let p1 = parts[1]["peaks"].as_str().unwrap();
+    assert!(
+        p1.contains("CPU temperature max 95.4 °C (k10temp/Tctl)"),
+        "{p1}"
+    );
+    assert!(p1.contains("highest CPU clock 3.20 GHz..3.60 GHz"), "{p1}");
+    assert!(p1.contains("memory pressure some/10 s max 4.5 %"), "{p1}");
+    assert!(p1.contains("swap used not recorded"), "{p1}");
+    assert!(
+        step.observed
+            .contains("host resources (host-resources.jsonl): CPU max 97.5 %"),
+        "{}",
+        step.observed
+    );
+    let log = std::fs::read_to_string(dir.join("logs/host-resources.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 9);
+    assert!(!log.contains("nic.rx.rate"));
+    let hashes = std::fs::read_to_string(dir.join(HASHES_FILE)).unwrap();
+    assert!(hashes.contains("logs/host-resources.jsonl"), "{hashes}");
+    assert!(
+        fake.requests()
+            .contains(&"POST /api/v1/telemetry/export".to_owned())
+    );
+    assert!(
+        fake.requests()
+            .contains(&format!("GET /api/v1{EXPORT_DOWNLOAD}"))
+    );
+
+    // The export is polled until it is ready.
+    let status = |ready: bool| json!({ "operation_id": EXPORT_OP, "ready": ready, "size": null, "rows": null, "download": null });
+    fake.sequence(
+        "GET",
+        EXPORT_ITEM,
+        vec![
+            (200, status(false)),
+            (200, status(false)),
+            (200, status(true)),
+        ],
+    );
+    let (r, _) = run_one(&h, "AT-32", root.path()).await;
+    assert_eq!(r.verdict, Verdict::Pass);
+    assert_eq!(host_resources_step(&r).raw["host_resources"]["rows"], 9);
+
+    // A failing export never changes the verdict; the gap is stated.
+    fake.set(
+        "POST",
+        paths::TELEMETRY_EXPORT,
+        503,
+        &json!({ "code": "unavailable", "message": "telemetry store unavailable" }),
+    );
+    let (r, dir) = run_one(&h, "AT-32", root.path()).await;
+    assert_eq!(r.verdict, Verdict::Pass);
+    let step = host_resources_step(&r);
+    assert!(
+        step.observed.contains(
+            "host resources not recorded: 2026-11-30T23:59:00.000Z..2026-12-01T00:07:00.000Z: \
+             POST /telemetry/export returned HTTP 503"
+        ),
+        "{}",
+        step.observed
+    );
+    assert!(
+        step.observed
+            .contains("; 2026-12-01T00:59:00.000Z..2026-12-01T01:07:00.000Z: POST /telemetry/export returned HTTP 503"),
+        "{}",
+        step.observed
+    );
+    assert!(step.raw["host_resources"]["error"].is_string());
+    assert!(step.raw["host_resources"]["exports"][1]["error"].is_string());
+    assert!(!dir.join("logs/host-resources.jsonl").exists());
+
+    // One export of two fails: the other trial's figures are kept and the
+    // gap is stated.
+    fake.sequence(
+        "POST",
+        paths::TELEMETRY_EXPORT,
+        vec![
+            (200, json!({ "operation_id": EXPORT_OP })),
+            (
+                503,
+                json!({ "code": "unavailable", "message": "telemetry store unavailable" }),
+            ),
+        ],
+    );
+    let (r, dir) = run_one(&h, "AT-32", root.path()).await;
+    assert_eq!(r.verdict, Verdict::Pass);
+    let step = host_resources_step(&r);
+    let hr = &step.raw["host_resources"];
+    assert_eq!(hr["rows"], 5, "{hr}");
+    assert!(hr.get("error").is_none(), "{hr}");
+    assert_eq!(hr["errors"].as_array().map(Vec::len), Some(1));
+    assert!(
+        step.observed
+            .contains("host resources (host-resources.jsonl): CPU max 55.0 %"),
+        "{}",
+        step.observed
+    );
+    assert!(
+        step.observed.contains(
+            "; 1 of 2 host resource exports failed: 2026-12-01T00:59:00.000Z..2026-12-01T01:07:00.000Z: \
+             POST /telemetry/export returned HTTP 503"
+        ),
+        "{}",
+        step.observed
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("logs/host-resources.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
+
+    // A failed matrix still records the resources (they may explain it);
+    // trials without end times leave no window.
+    fake.set(
+        "POST",
+        paths::TELEMETRY_EXPORT,
+        200,
+        &json!({ "operation_id": EXPORT_OP }),
+    );
+    let h = harness(&fake, &env, true, FakeCommands::exiting(3));
+    let (r, _) = run_one(&h, "FG-07", root.path()).await;
+    assert!(matches!(r.verdict, Verdict::Fail { .. }));
+    assert_eq!(host_resources_step(&r).raw["host_resources"]["rows"], 9);
+    let mut open = bound_trial("2026-12-01T00:00:00Z");
+    open.as_object_mut().unwrap().remove("finished_at");
+    write_perf_run(&run_dir, &[open]);
+    let (r, _) = run_one(&h, "AT-32", root.path()).await;
+    let step = host_resources_step(&r);
+    assert!(
+        step.observed
+            .contains("host resources not recorded: no trial or soak start and end times"),
+        "{}",
+        step.observed
+    );
+}
+
+#[tokio::test]
+async fn trials_days_apart_are_exported_per_session_not_as_one_span() {
+    // A matrix whose trials ran 15 days apart (a retried cell): one export
+    // over the whole span would hold 15 days of minute rows and could pass
+    // the response limit, losing the record of every trial. Each session
+    // is exported on its own, a few minutes long.
+    let fake = FakeController::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let perf = tempfile::tempdir().unwrap();
+    let env = env_text(
+        fake.socket(),
+        true,
+        &format!(
+            "[tools]\nloadgen = \"/opt/vop/bin/vop-loadgen\"\nloadgen_evidence_root = \"{}\"\nloadgen_run_id = \"perf-1\"\n",
+            perf.path().display()
+        ),
+    );
+    let run_dir = perf.path().join("perf-1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    write_perf_run(
+        &run_dir,
+        &[
+            bound_trial("2026-12-01T00:00:00Z"),
+            bound_trial("2026-12-01T00:06:30Z"),
+            bound_trial("2026-12-16T00:00:00Z"),
+        ],
+    );
+    let h = harness(&fake, &env, true, FakeCommands::exiting(0));
+    let (r, _) = run_one(&h, "AT-32", root.path()).await;
+    assert_eq!(r.verdict, Verdict::Pass, "{:?}", r.verdict);
+    let hr = &host_resources_step(&r).raw["host_resources"];
+    assert_eq!(hr["window"]["from"], "2026-12-01T00:00:00.000Z");
+    assert_eq!(hr["window"]["to"], "2026-12-16T00:06:00.000Z");
+    let posted = fake.bodies("POST", paths::TELEMETRY_EXPORT);
+    assert_eq!(posted.len(), 2, "back-to-back trials share an export");
+    let spans: Vec<i64> = posted
+        .iter()
+        .map(|b| b["to"].as_i64().unwrap() - b["from"].as_i64().unwrap())
+        .collect();
+    // 00:00..00:12:30 widened by a minute on each side; 6 min + 2 min.
+    assert_eq!(spans, vec![870_000, 480_000]);
+    let exports = hr["exports"].as_array().unwrap();
+    assert_eq!(exports[0]["parts"].as_array().map(Vec::len), Some(2));
+    assert_eq!(exports[1]["parts"].as_array().map(Vec::len), Some(1));
+    assert_eq!(exports[1]["window"]["from"], "2026-12-15T23:59:00.000Z");
+    // Only the first session has rows in the fixture.
+    assert_eq!(
+        (&exports[0]["rows"], &exports[1]["rows"]),
+        (&json!(5), &json!(0))
+    );
+    assert_eq!(hr["rows"], 5);
+}
+
+#[tokio::test]
+async fn host_resource_export_waits_a_bounded_time_and_checks_the_contract() {
+    let fake = FakeController::start().await;
+    let api = client(&fake);
+    let t = |s: &str| UtcTimestamp::parse_rfc3339(s).unwrap();
+    let status = json!({ "operation_id": EXPORT_OP, "ready": false, "size": null, "rows": null, "download": null });
+    fake.set("GET", EXPORT_ITEM, 200, &status);
+    let err = crate::resources::export(
+        &api,
+        t("2026-12-01T00:00:00Z"),
+        t("2026-12-01T01:00:00Z"),
+        POLL,
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("was not ready within"), "{err}");
+    fake.set("GET", EXPORT_ITEM, 200, &json!({ "ready": "yes" }));
+    let err = crate::resources::export(
+        &api,
+        t("2026-12-01T00:00:00Z"),
+        t("2026-12-01T01:00:00Z"),
+        POLL,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("does not match the contract"), "{err}");
+    fake.set("POST", paths::TELEMETRY_EXPORT, 202, &json!({ "id": 1 }));
+    let err = crate::resources::export(
+        &api,
+        t("2026-12-01T00:00:00Z"),
+        t("2026-12-01T01:00:00Z"),
+        POLL,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("POST /telemetry/export"), "{err}");
+
+    // An empty window is stated as such.
+    let fake = FakeController::start().await;
+    fake.raw("GET", EXPORT_DOWNLOAD, 200, b"");
+    let span = crate::resources::Window {
+        label: "soak".into(),
+        from: t("2026-12-02T00:00:00Z"),
+        to: t("2026-12-03T00:00:00Z"),
+    };
+    let rec =
+        crate::resources::record(&client(&fake), &span, &[], POLL, Duration::from_secs(5)).await;
+    assert!(
+        rec.observed
+            .contains("no host samples for 2026-12-02T00:00:00.000Z..2026-12-03T00:00:00.000Z"),
+        "{}",
+        rec.observed
+    );
+    assert_eq!(rec.log, None);
+    assert_eq!(rec.raw["rows"], 0);
+}
+
+#[test]
+fn the_soak_window_runs_from_its_wall_start() {
+    let now = UtcTimestamp::parse_rfc3339("2026-12-02T00:00:10Z").unwrap();
+    let w = crate::runner::soak_window(&json!({ "wall_start": "2026-12-01T00:00:10.000Z" }), now)
+        .expect("window");
+    assert_eq!(w.label, "soak");
+    assert_eq!(w.to.as_millis() - w.from.as_millis(), 86_400_000);
+    assert_eq!(crate::runner::soak_window(&json!({}), now), None);
+    assert_eq!(
+        crate::runner::soak_window(&json!({ "wall_start": "2026-12-03T00:00:00Z" }), now),
+        None
+    );
 }

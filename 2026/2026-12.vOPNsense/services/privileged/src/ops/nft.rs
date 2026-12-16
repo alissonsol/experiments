@@ -6,23 +6,37 @@
 //! passes the contract's allowlist grammar (`validate_ruleset`, checked at
 //! admission). The script is written to a helper-private file, checked with
 //! `nft -c -f`, applied atomically with `nft -f`, and persisted to
-//! `/etc/nftables.d/<table>.nft` so the boot guard can be re-applied at
-//! helper start ([`apply_boot_guard`], design 4.2).
+//! `/etc/nftables.d/<table>.nft` so the boot guard and the route guard
+//! can be re-applied at helper start ([`apply_boot_guard`], design 4.2;
+//! `vopnsense-boot-guard.service` loads both files at boot). The helper
+//! start also turns bridge netfilter off again while a topology is
+//! applied (the route guard needs it off; `sysctl -w` does not survive a
+//! reboot).
 //!
 //! Only scripts that leave the table *declared* ([`declares_table`]) are
 //! persisted. A script that only flushes or deletes a table is applied but
 //! never replaces the persisted definition of the boot guard (FAIL-003: a
-//! guard must exist at every boot); for other tables a deleting script
-//! removes the persisted file.
+//! guard must exist at every boot); for other tables, the route guard
+//! `inet vopnsense_failclosed` included, a deleting script removes the
+//! persisted file (deactivate-and-restore).
 
 use super::{OpContext, done};
 use crate::commands;
 use crate::error::OpError;
+pub use crate::fallback_profile::ROUTE_GUARD_TABLE;
 use crate::fsutil::read_text_no_follow;
 use vop_contracts::privileged::{PrivOutput, validate_ruleset};
 
 /// Table applied at boot before the controller starts the guest.
-pub const BOOT_GUARD_TABLE: &str = "vopnsense_boot_guard";
+pub const BOOT_GUARD_TABLE: &str = vop_contracts::privileged::NFT_BOOT_GUARD_TABLE;
+
+/// Idempotent script that removes the route guard (`inet
+/// vopnsense_failclosed`) whether or not it is loaded, without touching
+/// its persisted file: the fail-open fallback deletes the table while it
+/// routes, and a reboot during fail-open comes back closed (FAIL-003).
+pub(super) fn route_guard_removal() -> String {
+    format!("table inet {ROUTE_GUARD_TABLE} {{\n}}\ndelete table inet {ROUTE_GUARD_TABLE}\n")
+}
 
 /// Checks and applies a validated ruleset for `table` (no persistence).
 pub(super) async fn check_and_load(
@@ -162,28 +176,73 @@ pub(super) async fn apply(
     }
 }
 
-/// Re-applies the persisted boot guard (`<nft_dir>/vopnsense_boot_guard.nft`)
-/// if present. Returns whether a guard was applied.
-pub async fn apply_boot_guard(ctx: &OpContext) -> Result<bool, OpError> {
-    let path = ctx
-        .cfg
-        .paths
-        .nft_dir
-        .join(format!("{BOOT_GUARD_TABLE}.nft"));
+/// The persisted definition of `table` (`<nft_dir>/<table>.nft`),
+/// validated and required to declare the table; `None` when absent.
+pub(super) fn persisted_definition(
+    ctx: &OpContext,
+    table: &str,
+) -> Result<Option<String>, OpError> {
+    let path = ctx.cfg.paths.nft_dir.join(format!("{table}.nft"));
     let text = match read_text_no_follow(&path, vop_contracts::privileged::MAX_RULESET_LEN as u64) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(OpError::io(&path, e)),
     };
-    validate_ruleset(BOOT_GUARD_TABLE, &text).map_err(|e| OpError::Invalid(e.to_string()))?;
-    if !declares_table(&text, BOOT_GUARD_TABLE) {
+    validate_ruleset(table, &text)
+        .map_err(|e| OpError::Invalid(format!("{}: {e}", path.display())))?;
+    if !declares_table(&text, table) {
         return Err(OpError::Invalid(format!(
-            "{} does not declare table {BOOT_GUARD_TABLE}",
+            "{} does not declare table {table}",
             path.display()
         )));
     }
-    check_and_load(ctx, BOOT_GUARD_TABLE, &text).await?;
-    Ok(true)
+    Ok(Some(text))
+}
+
+/// Re-applies the persisted boot guard (`<nft_dir>/vopnsense_boot_guard.nft`)
+/// if present, then the persisted route guard
+/// (`<nft_dir>/vopnsense_failclosed.nft`) if present, unless the helper's
+/// fail-open record says the fallback is active (it deleted the route
+/// guard on purpose; deactivation loads it again). Returns whether a boot
+/// guard was applied; a route guard that fails to load is an error like a
+/// failing boot guard.
+///
+/// While a host topology is applied (the helper's topology record
+/// exists), it then turns bridge netfilter off again: `br_netfilter`
+/// loaded at boot (listed in `modules-load.d`, or loaded by another
+/// service before the helper starts) comes back with
+/// `bridge-nf-call-*=1`, and the route guard would then drop every bridged
+/// LAN/WAN frame (design 12.1). A failure there is logged, not an error:
+/// both guards are in place and the host stays closed.
+pub async fn apply_boot_guard(ctx: &OpContext) -> Result<bool, OpError> {
+    let applied = match persisted_definition(ctx, BOOT_GUARD_TABLE)? {
+        Some(text) => {
+            check_and_load(ctx, BOOT_GUARD_TABLE, &text).await?;
+            true
+        }
+        None => false,
+    };
+    // A record that cannot be read counts as no fallback: closing is the
+    // safe side.
+    let fallback_active = matches!(super::fallback::load_state(ctx), Ok(Some(_)));
+    if !fallback_active && let Some(text) = persisted_definition(ctx, ROUTE_GUARD_TABLE)? {
+        check_and_load(ctx, ROUTE_GUARD_TABLE, &text)
+            .await
+            .map_err(|e| OpError::Failed(format!("route guard {ROUTE_GUARD_TABLE}: {e}")))?;
+    }
+    if ctx.cfg.paths.topology_file().exists() {
+        match super::hostnet::disable_bridge_netfilter(ctx).await {
+            Ok(keys) if !keys.is_empty() => {
+                tracing::info!(keys = %keys.join(", "), "bridge netfilter turned off");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                "bridge netfilter could not be turned off; bridged LAN/WAN traffic is dropped by the route guard"
+            ),
+        }
+    }
+    Ok(applied)
 }
 
 #[cfg(test)]
@@ -224,5 +283,33 @@ mod tests {
             "table bridge vopnsense_boot_guard { chain c { } }",
             t
         ));
+    }
+
+    /// The guard table names live in the contracts; the unit file, the
+    /// installer and the tmpfiles entry spell the persisted files out.
+    #[test]
+    fn packaging_names_the_contract_guard_tables() {
+        let unit = include_str!("../../../../packaging/systemd/vopnsense-boot-guard.service");
+        let install = include_str!("../../../../packaging/libexec/vopnsense-install");
+        let boot = format!("/etc/nftables.d/{BOOT_GUARD_TABLE}.nft");
+        let route = format!("/etc/nftables.d/{ROUTE_GUARD_TABLE}.nft");
+        assert!(unit.contains(&format!("ExecStart=/usr/sbin/nft -f {boot}\n")));
+        assert!(unit.contains(&format!("ExecStart=-/usr/sbin/nft -f {route}\n")));
+        assert!(unit.contains(&format!("ConditionPathExists={boot}\n")));
+        assert!(unit.contains(&format!("nft -f {route}'")), "ExecReload");
+        assert!(install.contains(&format!("readonly BOOT_GUARD_NFT=\"{boot}\"")));
+        assert!(install.contains(&format!("readonly ROUTE_GUARD_NFT=\"{route}\"")));
+        assert_eq!(
+            vop_contracts::privileged::NFT_APPROVAL_EXEMPT_TABLES,
+            [BOOT_GUARD_TABLE, ROUTE_GUARD_TABLE]
+        );
+    }
+
+    #[test]
+    fn route_guard_removal_is_valid_and_deletes() {
+        let r = route_guard_removal();
+        validate_ruleset(ROUTE_GUARD_TABLE, &r).expect("grammar");
+        assert!(!declares_table(&r, ROUTE_GUARD_TABLE));
+        assert!(r.ends_with("delete table inet vopnsense_failclosed\n"));
     }
 }

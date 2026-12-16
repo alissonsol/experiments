@@ -8,7 +8,7 @@
 //! integration tests. Nothing here touches the host.
 
 use super::ports::{
-    BootstrapRequest, ConsolePort, GateSummary, HostPort, InstallerPort, LifecyclePorts,
+    BootstrapRequest, ConsolePort, GateSummary, HostPort, InstallerPort, LifecyclePorts, NicList,
     PreparedImage, PrereqSummary, Provisioner, Reporter,
 };
 use crate::app::AppState;
@@ -37,6 +37,7 @@ use vop_contracts::privileged::{
 };
 use vop_domain::config::{DesiredConfig, VmResources};
 use vop_domain::{Bytes, UtcTimestamp};
+use vop_host::advisories::HostChecks;
 use vop_host::hypervisors::{
     DetectionStatus, DetectorReport, EvidenceSource, ExclusivityReport, ForeignVmEntry,
     HypervisorKind, VmRunState,
@@ -103,6 +104,10 @@ pub fn inventory_nics() -> Vec<api::NicInfo> {
             iommu_group: None,
             sriov: false,
             role: None,
+            master: None,
+            networkd_file: None,
+            nm_state: None,
+            nm_connection: None,
         })
         .collect()
 }
@@ -162,6 +167,10 @@ struct HostState {
     mgmt: MgmtDiscovery,
     inventories: u32,
     bridges: BTreeMap<String, Vec<String>>,
+    advisories: HostChecks,
+    advisory_roles: Vec<BTreeMap<String, String>>,
+    nic_lists: u32,
+    nic_errors: Vec<String>,
 }
 
 /// Fake host discovery.
@@ -195,6 +204,8 @@ impl FakeHost {
                             satisfied: true,
                         }],
                         conditions: vec![],
+                        advisories: vec![],
+                        notes: vec![],
                     },
                     blocking: vec![],
                     install_plan: None,
@@ -211,6 +222,10 @@ impl FakeHost {
                     .zip(["br-wan", "br-lan"])
                     .map(|(n, b)| (b.to_owned(), vec![n.identity.name]))
                     .collect(),
+                advisories: HostChecks::default(),
+                advisory_roles: Vec::new(),
+                nic_lists: 0,
+                nic_errors: Vec::new(),
             }),
         }
     }
@@ -288,6 +303,31 @@ impl FakeHost {
     pub fn inventories(&self) -> u32 {
         self.st.lock().inventories
     }
+
+    /// Replaces the host advisories and notes ([`HostPort::advisories`]).
+    pub fn set_advisories(&self, advisories: Vec<api::HostAdvisory>, notes: Vec<String>) {
+        self.st.lock().advisories = HostChecks { advisories, notes };
+    }
+
+    /// The roles passed to the last [`HostPort::advisories`] call.
+    pub fn advisory_roles(&self) -> Option<BTreeMap<String, String>> {
+        self.st.lock().advisory_roles.last().cloned()
+    }
+
+    /// The roles passed to every [`HostPort::advisories`] call, in order.
+    pub fn advisory_role_calls(&self) -> Vec<BTreeMap<String, String>> {
+        self.st.lock().advisory_roles.clone()
+    }
+
+    /// Number of [`HostPort::nics`] calls.
+    pub fn nic_lists(&self) -> u32 {
+        self.st.lock().nic_lists
+    }
+
+    /// Collection errors [`HostPort::nics`] reports next to the NICs.
+    pub fn set_nic_errors(&self, errors: Vec<String>) {
+        self.st.lock().nic_errors = errors;
+    }
 }
 
 #[async_trait]
@@ -328,6 +368,30 @@ impl HostPort for FakeHost {
             nics,
             fs_total: Some(Bytes::new(1 << 40)),
             fs_free: Some(Bytes::new(1 << 39)),
+            ..Default::default()
+        }
+    }
+
+    async fn advisories(&self, roles: &BTreeMap<String, String>) -> HostChecks {
+        let mut s = self.st.lock();
+        s.advisory_roles.push(roles.clone());
+        s.advisories.clone()
+    }
+
+    async fn nics(&self, roles: &BTreeMap<String, String>) -> NicList {
+        let mut s = self.st.lock();
+        s.nic_lists += 1;
+        NicList {
+            nics: s
+                .nics
+                .iter()
+                .cloned()
+                .map(|mut n| {
+                    n.role = roles.get(&n.identity.stable_id()).cloned();
+                    n
+                })
+                .collect(),
+            errors: s.nic_errors.clone(),
         }
     }
 
@@ -717,12 +781,14 @@ impl FakeGuest {
     }
 }
 
-/// A host forwarding status: boot guard as given, forwarding off.
-pub fn forwarding(boot_guard: bool, fallback: bool) -> HostForwardingStatus {
+/// A host forwarding status: boot guard, fallback table and route guard
+/// as given, forwarding on only with the fallback.
+pub fn forwarding(boot_guard: bool, fallback: bool, route_guard: bool) -> HostForwardingStatus {
     HostForwardingStatus {
         boot_guard_loaded: boot_guard,
         bridge_table_loaded: true,
         fallback_loaded: fallback,
+        route_guard_loaded: route_guard,
         forwarding: ["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"]
             .iter()
             .map(|k| SysctlReading {
@@ -750,14 +816,14 @@ pub fn fallback_passed() -> FallbackVerifyReport {
 }
 
 /// Queues `n` answers for the read-only helper queries recovery makes
-/// (forwarding status with the guard loaded, fallback verification passed,
+/// (forwarding status with both guards loaded, fallback verification passed,
 /// fallback deactivation with empty leases).
 pub fn script_helper_queries(p: &FakePrivileged, n: usize) {
     for _ in 0..n {
         p.script(
             PrivOp::HostForwardingStatus.name(),
             Ok(PrivOutput::ForwardingStatus {
-                status: forwarding(true, false),
+                status: forwarding(true, false, true),
             }),
         );
         p.script(
@@ -1220,7 +1286,9 @@ mod tests {
             .expect("install");
         i.deny.store(true, Ordering::SeqCst);
         assert!(i.install_service(Path::new("/srv/x")).await.is_err());
-        assert!(forwarding(true, true).fallback_loaded);
+        assert!(forwarding(true, true, false).fallback_loaded);
+        assert!(forwarding(true, false, true).forwarding_disabled());
+        assert!(!forwarding(true, true, false).forwarding_disabled());
         assert!(fallback_passed().passed());
     }
 }

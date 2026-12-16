@@ -10,6 +10,8 @@
 //!   with rollback (`/setup/runtime-root`, `/setup/activate`, D09);
 //! * [`exclusivity`]: the VM-002 approval flow (one approval per foreign
 //!   VM, graceful shutdown, re-check);
+//! * [`admin_path`]: the host administration path (HW-01) at activation
+//!   and at a change of the interface roles, with its acknowledgement;
 //! * [`vm`]: VM controls with confirmations, console tail, foreign VMs,
 //!   the shared bring-up sequence and VM-003 detection (`/vm/*`, design 10);
 //! * [`network`]: interfaces, management proposal, captures and
@@ -35,6 +37,7 @@
 //! (`api::core`); this area maintains `ctx.setup`, which the former reads.
 
 pub mod activation;
+pub mod admin_path;
 pub mod capabilities;
 pub mod exclusivity;
 pub mod failure;
@@ -244,6 +247,9 @@ pub struct Lifecycle {
     supervising: AtomicBool,
     nics: Mutex<Option<NicCache>>,
     startup_error: RwLock<Option<String>>,
+    /// The activation whose "host administration path" step checked the
+    /// interface roles it applies ([`admin_path::record_checked`]).
+    admin_path_checked: Mutex<Option<admin_path::Checked>>,
 }
 
 /// Role NICs resolved for a pair of stable identities (WAN, LAN).

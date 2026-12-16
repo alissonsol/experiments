@@ -37,6 +37,10 @@ pub fn config(policy: FailurePolicy, boot: bool) -> RecoveryConfig {
             table: "vopnsense_bridge".into(),
             ruleset: "table bridge vopnsense_bridge { }".into(),
         },
+        route_guard: NftTable {
+            table: "vopnsense_failclosed".into(),
+            ruleset: "table inet vopnsense_failclosed { }".into(),
+        },
         ..RecoveryConfig::default()
     }
 }
@@ -167,7 +171,7 @@ impl Sim {
             booting_until: None,
             crash_after_restart_ms: None,
             crash_at: None,
-            forwarding: forwarding_status(true, false, false),
+            forwarding: forwarding_status(true, false, false, true),
             fallback_ok: true,
             routing_ok: true,
             leases: Some(sample_leases()),
@@ -233,10 +237,15 @@ impl Sim {
             Action::NftApply { purpose, .. } => {
                 let r = self.err(match purpose {
                     NftPurpose::BootGuard => "guard",
+                    NftPurpose::RouteGuard => "route_guard",
                     NftPurpose::BridgeNormal => "release",
                 });
                 if r.is_ok() {
-                    self.guard_loaded = *purpose == NftPurpose::BootGuard;
+                    match purpose {
+                        NftPurpose::BootGuard => self.guard_loaded = true,
+                        NftPurpose::BridgeNormal => self.guard_loaded = false,
+                        NftPurpose::RouteGuard => {}
+                    }
                 }
                 ActionResult::NftApplied {
                     purpose: *purpose,

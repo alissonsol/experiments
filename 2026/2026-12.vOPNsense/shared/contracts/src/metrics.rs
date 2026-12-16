@@ -1,4 +1,4 @@
-//! Requirements: MON-001, GUI-002, PXY-003, SEC-005, AV-001
+//! Requirements: MON-001, GUI-002, PXY-003, SEC-005, AV-001, PERF-003
 // COPYRIGHT (c) 2026 by Alisson Sol et al.
 // GUID 42b6f557-2bfb-4556-aeff-319f379cb5df
 //!
@@ -7,7 +7,9 @@
 //! these constants; [`crate::ts_export`] writes them to
 //! `ui/shared/src/generated/constants.ts` (`METRIC_NAMES`).
 //!
-//! Labels: `host.disk.*` carry `path`; `nic.*` carry `iface`.
+//! Labels: `host.disk.*` carry `path`; `nic.*` carry `iface`;
+//! `host.cpu.temp` carries `sensor` (`<hwmon chip>/<label>`, e.g.
+//! `k10temp/Tctl`).
 
 /// Host uptime (seconds).
 pub const HOST_UPTIME: &str = "host.uptime";
@@ -19,6 +21,30 @@ pub const HOST_MEM_TOTAL: &str = "host.mem.total";
 pub const HOST_MEM_USED: &str = "host.mem.used";
 /// Host memory utilisation (percent).
 pub const HOST_MEM_UTIL: &str = "host.mem.util";
+/// Host swap total (bytes, `SwapTotal`).
+pub const HOST_SWAP_TOTAL: &str = "host.swap.total";
+/// Host swap used (bytes, `SwapTotal − SwapFree`).
+pub const HOST_SWAP_USED: &str = "host.swap.used";
+/// Memory pressure stall information, share of time some tasks stalled on
+/// memory, 10 s average (percent, `/proc/pressure/memory` `some avg10`).
+pub const HOST_MEM_PRESSURE_SOME_AVG10: &str = "host.mem.pressure.some.avg10";
+/// As above, 60 s average (`some avg60`).
+pub const HOST_MEM_PRESSURE_SOME_AVG60: &str = "host.mem.pressure.some.avg60";
+/// Share of time all non-idle tasks stalled on memory, 10 s average
+/// (percent, `full avg10`).
+pub const HOST_MEM_PRESSURE_FULL_AVG10: &str = "host.mem.pressure.full.avg10";
+/// As above, 60 s average (`full avg60`).
+pub const HOST_MEM_PRESSURE_FULL_AVG60: &str = "host.mem.pressure.full.avg60";
+/// CPU temperature (degrees Celsius; label `sensor`, from the hwmon CPU
+/// drivers `k10temp`, `zenpower` and `coretemp`).
+pub const HOST_CPU_TEMP: &str = "host.cpu.temp";
+/// Lowest current CPU clock over the cpufreq policies (hertz,
+/// `scaling_cur_freq`).
+pub const HOST_CPU_FREQ_MIN: &str = "host.cpu.freq.min";
+/// Mean current CPU clock over the cpufreq policies (hertz).
+pub const HOST_CPU_FREQ_AVG: &str = "host.cpu.freq.avg";
+/// Highest current CPU clock over the cpufreq policies (hertz).
+pub const HOST_CPU_FREQ_MAX: &str = "host.cpu.freq.max";
 /// Host disk total (bytes; label `path`).
 pub const HOST_DISK_TOTAL: &str = "host.disk.total";
 /// Host disk used (bytes; label `path`).
@@ -88,7 +114,7 @@ pub const CACHE_UTIL: &str = "cache.util";
 
 /// Every metric with its key in the generated TypeScript table
 /// (`METRIC_NAMES.<key>`; the keys of `ui/shared/src/tabs/monitoring/metrics.ts`).
-pub const ALL: [(&str, &str); 38] = [
+pub const ALL: [(&str, &str); 48] = [
     ("hostUptime", HOST_UPTIME),
     ("hostCpu", HOST_CPU_UTIL),
     ("hostMemTotal", HOST_MEM_TOTAL),
@@ -97,6 +123,16 @@ pub const ALL: [(&str, &str); 38] = [
     ("hostDiskTotal", HOST_DISK_TOTAL),
     ("hostDiskUtil", HOST_DISK_UTIL),
     ("hostDiskUsed", HOST_DISK_USED),
+    ("hostSwapTotal", HOST_SWAP_TOTAL),
+    ("hostSwapUsed", HOST_SWAP_USED),
+    ("hostMemPressureSomeAvg10", HOST_MEM_PRESSURE_SOME_AVG10),
+    ("hostMemPressureSomeAvg60", HOST_MEM_PRESSURE_SOME_AVG60),
+    ("hostMemPressureFullAvg10", HOST_MEM_PRESSURE_FULL_AVG10),
+    ("hostMemPressureFullAvg60", HOST_MEM_PRESSURE_FULL_AVG60),
+    ("hostCpuTemp", HOST_CPU_TEMP),
+    ("hostCpuFreqMin", HOST_CPU_FREQ_MIN),
+    ("hostCpuFreqAvg", HOST_CPU_FREQ_AVG),
+    ("hostCpuFreqMax", HOST_CPU_FREQ_MAX),
     ("vmCpu", VM_CPU_UTIL),
     ("vmMemActual", VM_MEM_ACTUAL),
     ("guestCpu", GUEST_CPU_UTIL),
@@ -129,10 +165,26 @@ pub const ALL: [(&str, &str); 38] = [
     ("cacheUtil", CACHE_UTIL),
 ];
 
+/// Label carrying the host name on every sample of vop-telemetry's host
+/// sampler (`host.*` and `nic.*`). An appliance has one host, so the value
+/// is the same on every such sample; consumers that tell series apart
+/// (the GUI, vop-qual's host resource record) ignore it.
+pub const LABEL_HOST: &str = "host";
 /// Label carrying the mount path of `host.disk.*`.
 pub const LABEL_PATH: &str = "path";
 /// Label carrying the interface of `nic.*`.
 pub const LABEL_IFACE: &str = "iface";
+/// Label carrying the sensor of `host.cpu.temp`.
+pub const LABEL_SENSOR: &str = "sensor";
+
+/// Metric label names by GUI key (exported to TypeScript as
+/// `METRIC_LABELS`).
+pub const LABELS: [(&str, &str); 4] = [
+    ("host", LABEL_HOST),
+    ("path", LABEL_PATH),
+    ("iface", LABEL_IFACE),
+    ("sensor", LABEL_SENSOR),
+];
 
 #[cfg(test)]
 mod tests {
@@ -147,10 +199,16 @@ mod tests {
         assert_eq!(names.len(), ALL.len());
         for (k, n) in ALL {
             assert!(k.bytes().all(|b| b.is_ascii_alphanumeric()), "{k}");
+            // Dotted lowercase segments; a digit may follow a letter (the
+            // PSI window names `avg10`/`avg60`), never start a segment.
             assert!(
                 n.contains('.')
-                    && n.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_'),
+                    && n.split('.').all(|seg| {
+                        seg.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+                            && seg
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    }),
                 "{n}"
             );
         }

@@ -322,6 +322,73 @@ async fn rejected_file_writes_restore_the_previous_files() {
 }
 
 #[tokio::test]
+async fn changed_interface_roles_check_the_administration_path_first() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    let (_, op) = h.apply(valid_config()).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(
+        !h.ports.calls().iter().any(|c| c == "host-admin-path"),
+        "the first apply belongs to the activation, which has its own step: {:?}",
+        h.ports.calls()
+    );
+
+    // WAN and LAN swapped after activation: checked before anything else.
+    h.ports.reset();
+    h.ports.set_admin_path_note(Some(
+        "acknowledged: enp2s0: enp2s0 (WAN) carries the ssh session".to_owned(),
+    ));
+    let mut swapped = valid_config();
+    std::mem::swap(&mut swapped.interfaces.wan, &mut swapped.interfaces.lan);
+    let (_, op) = h.apply(swapped.clone()).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let calls = h.ports.calls();
+    assert_eq!(calls[0], "host-admin-path", "{calls:?}");
+    assert!(calls.iter().any(|c| c == "host-topology"), "{calls:?}");
+    let step = op
+        .steps
+        .iter()
+        .find(|s| s.name == "host-admin-path")
+        .expect("step");
+    assert_eq!(
+        step.message.as_deref(),
+        Some("acknowledged: enp2s0: enp2s0 (WAN) carries the ssh session")
+    );
+    assert_eq!(
+        h.ports.rec.lock().admin_paths,
+        vec![swapped.interfaces.clone()],
+        "the roles being applied"
+    );
+
+    // Not acknowledged: the apply fails before the host changes.
+    h.ports.reset();
+    h.ports.fail_once("host-admin-path");
+    let (_, op) = h.apply(valid_config()).await;
+    assert_ne!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(
+        op.message
+            .as_deref()
+            .is_some_and(|m| m.contains("host-admin-path failed")),
+        "{op:?}"
+    );
+    assert_eq!(h.ports.calls(), ["host-admin-path"]);
+
+    // Other changes, a renamed role NIC included, have no such step.
+    h.ports.reset();
+    let mut renamed = swapped;
+    if let Some(w) = renamed.interfaces.wan.as_mut() {
+        w.name = "eth7".into();
+    }
+    renamed.dns.local_domain = "r.example".into();
+    let (_, op) = h.apply(renamed).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(
+        !op.steps.iter().any(|s| s.name == "host-admin-path"),
+        "{op:?}"
+    );
+}
+
+#[tokio::test]
 async fn unresolved_host_nics_fail_the_host_stage() {
     let dir = tempfile::tempdir().expect("tmp");
     let h = Harness::new(dir.path());

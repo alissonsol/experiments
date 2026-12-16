@@ -124,47 +124,20 @@ impl Accounts for FakeAccounts {
     }
 }
 
-/// Parses one `/proc/net/tcp{,6}` address (`0100007F:B953`): the address
-/// words are in host byte order, the port is plain hex.
-fn parse_proc_addr(field: &str) -> Option<SocketAddr> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let (addr, port) = field.split_once(':')?;
-    let port = u16::from_str_radix(port, 16).ok()?;
-    let word = |hex: &str| u32::from_str_radix(hex, 16).ok().map(u32::to_ne_bytes);
-    let ip = match addr.len() {
-        8 => IpAddr::V4(Ipv4Addr::from(word(addr)?)),
-        32 => {
-            let mut b = [0u8; 16];
-            for (i, chunk) in b.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                *chunk = word(addr.get(i * 8..i * 8 + 8)?)?;
-            }
-            IpAddr::V6(Ipv6Addr::from(b))
-        }
-        _ => return None,
-    };
-    Some(SocketAddr::new(ip, port))
-}
-
 fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
     a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
 }
 
 /// Finds the uid owning the established client socket `peer` -> `local`
-/// in the text of `/proc/net/tcp` / `/proc/net/tcp6` tables.
+/// in the text of `/proc/net/tcp` / `/proc/net/tcp6` tables (parsed by
+/// [`vop_host::procnet::parse_proc_net`]).
 pub fn tcp_owner_uid(tables: &[&str], local: SocketAddr, peer: SocketAddr) -> Option<u32> {
-    const ESTABLISHED: &str = "01";
+    use vop_host::procnet::{Proto, parse_proc_net};
     tables
         .iter()
-        .flat_map(|t| t.lines().skip(1))
-        .find_map(|line| {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            let (l, r, st, uid) = (f.get(1)?, f.get(2)?, f.get(3)?, f.get(7)?);
-            (*st == ESTABLISHED
-                && same_endpoint(parse_proc_addr(l)?, peer)
-                && same_endpoint(parse_proc_addr(r)?, local))
-            .then(|| uid.parse().ok())
-            .flatten()
-        })
+        .flat_map(|t| parse_proc_net(t, Proto::Tcp))
+        .find(|s| s.established() && same_endpoint(s.local, peer) && same_endpoint(s.remote, local))
+        .map(|s| s.uid)
 }
 
 /// How a connection reached the controller (inserted per connection by

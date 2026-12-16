@@ -443,6 +443,43 @@ test_uninstall_refused_while_network_activated() {
   fi
 }
 
+# The persisted route guard (inet vopnsense_failclosed, HW-04) counts as an
+# activated network like the boot guard, and is kept with the unit.
+test_uninstall_refused_while_route_guard_persisted() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR"
+  mkdir -p "$DEST/etc/nftables.d"
+  printf 'table inet vopnsense_failclosed {}\n' > "$DEST/etc/nftables.d/vopnsense_failclosed.nft"
+  assert_rc 78 "$INSTALLER" --dry-run --root "$DEST" --uninstall
+  assert_contains "$OUT" "vopnsense_failclosed.nft"
+  assert_file "$DEST/etc/systemd/system/vopnsensed.service"
+  printf 'table bridge vopnsense_boot_guard {}\n' > "$DEST/etc/nftables.d/vopnsense_boot_guard.nft"
+  assert_rc 78 "$INSTALLER" --dry-run --root "$DEST" --uninstall
+  assert_contains "$OUT" "vopnsense_boot_guard.nft, /etc/nftables.d/vopnsense_failclosed.nft"
+  assert_rc 0 "$INSTALLER" --dry-run --root "$DEST" --uninstall --keep-network-guard
+  assert_no_path "$DEST/etc/systemd/system/vopnsensed.service"
+  assert_file "$DEST/etc/systemd/system/vopnsense-boot-guard.service"
+  assert_file "$DEST/etc/nftables.d/vopnsense_boot_guard.nft"
+  assert_file "$DEST/etc/nftables.d/vopnsense_failclosed.nft"
+}
+
+# The boot guard unit loads the route guard tolerantly at boot and again on
+# a propagated reload of nftables.service (unless the fail-open fallback
+# table is loaded), never the boot guard on reload.
+test_boot_guard_unit_loads_the_route_guard() {
+  local unit="$PROJECT/packaging/systemd/vopnsense-boot-guard.service"
+  assert_line "$unit" "ExecStart=/usr/sbin/nft -f /etc/nftables.d/vopnsense_boot_guard.nft"
+  assert_line "$unit" "ExecStart=-/usr/sbin/nft -f /etc/nftables.d/vopnsense_failclosed.nft"
+  assert_line "$unit" "ExecReload=-/bin/sh -c '/usr/sbin/nft list table inet vopnsense_fallback >/dev/null 2>&1 || exec /usr/sbin/nft -f /etc/nftables.d/vopnsense_failclosed.nft'"
+  assert_line "$unit" "ReloadPropagatedFrom=nftables.service"
+  if grep -q '^ExecReload=.*vopnsense_boot_guard' "$unit"; then
+    fail "the boot guard must not be reloaded"
+  fi
+  if grep -q '^ExecStop' "$unit"; then
+    fail "the boot guard unit must not lift the guards"
+  fi
+}
+
 # Management-link guard (port 47480 on vopmgmt0 only): unit installed and
 # enabled, ruleset installed root-only-writable, started when inactive (an
 # upgrade from a release without it, or no --start) and then reloaded in
@@ -674,6 +711,9 @@ test_adopts_root_initialized_in_setup_mode() {
   printf 'db\n' > "$root/state/vopnsense.db"
   chmod 0666 "$root/state/vopnsense.db"
   chmod 0777 "$root/telemetry"
+  # vm/ set up by hand as the old HW-12 text said (setgid): `chmod 0750`
+  # alone keeps the setgid bit on a directory.
+  chmod 2750 "$root/vm"
   ln -s /etc "$root/state/link"
   assert_rc 0 dry_install --runtime-root "$RR"
   assert_contains "$OUT" "handing the root over to vopnsense"
@@ -728,4 +768,55 @@ test_libvirt_dropins_reapply_runtime_root_acl() {
   assert_rc 0 "$INSTALLER" --dry-run --root "$DEST" --uninstall
   assert_no_path "$DEST/etc/systemd/system/libvirtd.service.d"
   assert_no_path "$DEST/etc/systemd/system/virtqemud.service.d"
+}
+
+# HW-12: the VM directories (vm/, cache/, images/) belong to the controller
+# user, 0750, without setgid or sticky bit, after every install and upgrade
+# (only the directory inodes; before the root itself is handed over).
+test_vm_dirs_normalized_on_install_and_upgrade() {
+  setup_release
+  local plan="$DEST/.vopnsense-install-plan" d n_vm n_root
+  assert_rc 0 dry_install --runtime-root "$RR"
+  mkdir "$DEST$RR"/{vm,cache,images}
+  chmod 2770 "$DEST$RR/vm"
+  chmod 3777 "$DEST$RR/cache"
+  chmod 0700 "$DEST$RR/images"
+  : > "$DEST$RR/vm/system.qcow2"
+  chmod 0600 "$DEST$RR/vm/system.qcow2"
+  # upgrade: the runtime root comes from install.toml
+  assert_rc 0 dry_install
+  for d in vm cache images; do
+    assert_mode "$DEST$RR/$d" 750
+    assert_line "$plan" "[in $RR] chown -h -- vopnsense:vopnsense ./$d"
+  done
+  # files inside keep their mode (normalize_vm_dirs changes only the
+  # directory inodes; a dry-run reinstall also re-runs the setup-mode
+  # adoption, whose recursive pass leaves a 0600 file as it is)
+  assert_mode "$DEST$RR/vm/system.qcow2" 600
+  n_vm="$(grep -n -xF "[in $RR] chown -h -- vopnsense:vopnsense ./vm" "$plan" | tail -n 1 | cut -d: -f1)"
+  n_root="$(grep -n -xF "[in $RR] chown -h -- vopnsense:vopnsense ." "$plan" | tail -n 1 | cut -d: -f1)"
+  [[ -n "$n_vm" && -n "$n_root" && $n_vm -lt $n_root ]] || fail "vm/ ($n_vm) normalized before the root is handed over ($n_root)"
+  # idempotent
+  assert_rc 0 dry_install
+  for d in vm cache images; do
+    assert_mode "$DEST$RR/$d" 750
+  done
+}
+
+# A symlinked VM directory is reported and never followed. The warning text
+# is normalize_vm_dirs' own: in dry-run the marker belongs to the test user,
+# so adopt_marked_root also runs and logs its "is not a directory" line.
+test_vm_dir_symlink_left_untouched() {
+  setup_release
+  local victim="$TEST_TMP/victim" plan="$DEST/.vopnsense-install-plan"
+  mkdir "$victim"
+  chmod 2755 "$victim"
+  assert_rc 0 dry_install --runtime-root "$RR"
+  ln -s "$victim" "$DEST$RR/vm"
+  assert_rc 0 dry_install
+  assert_contains "$OUT" "VM directory vm is a symlink or not a directory; owner and mode not normalized"
+  assert_mode "$victim" 2755
+  if grep -qxF "[in $RR] chown -h -- vopnsense:vopnsense ./vm" "$plan"; then
+    fail "a symlinked vm/ must not be chowned"
+  fi
 }

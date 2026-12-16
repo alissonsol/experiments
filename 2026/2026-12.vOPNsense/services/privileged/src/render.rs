@@ -28,8 +28,9 @@ use vop_domain::network::NicIdentity;
 /// Prefix of the vOPNsense bridge networkd files.
 pub const NETWORKD_PREFIX: &str = "90-vopnsense-";
 /// Prefix of the bridge-port files of the physical NICs (sorts before
-/// netplan's `10-netplan-*`).
-pub const PORT_PREFIX: &str = "00-vopnsense-port-";
+/// netplan's `10-netplan-*`); the contract constant the controller's
+/// draft validation compares host files with.
+pub const PORT_PREFIX: &str = vop_contracts::privileged::NETWORKD_PORT_PREFIX;
 /// Name of the fail-open drop-in inside a bridge drop-in directory.
 pub const FALLBACK_DROPIN_NAME: &str = "50-vopnsense-fallback.conf";
 /// The two bridges.
@@ -132,11 +133,19 @@ pub fn networkd_files(spec: &HostTopologySpec) -> Vec<RenderedFile> {
 }
 
 /// Renders the NetworkManager drop-in (selected NICs and bridges only).
+///
+/// The list is *appended* (`unmanaged-devices+=`), as `vop_network::nm`
+/// renders it: `/etc/NetworkManager/conf.d` is read after
+/// `/usr/lib/NetworkManager/conf.d` and `/run/NetworkManager/conf.d`, so a
+/// plain assignment would replace the host's own unmanaged list (Ubuntu's
+/// `10-globally-managed-devices.conf`, netplan's
+/// `/run/NetworkManager/conf.d/netplan.conf` for networkd-rendered NICs)
+/// and could make NetworkManager take over the administration NIC.
 pub fn nm_unmanaged(spec: &HostTopologySpec) -> RenderedFile {
     file(
         NM_UNMANAGED_FILE.into(),
         format!(
-            "[keyfile]\nunmanaged-devices=interface-name:{};interface-name:{};interface-name:br-wan;interface-name:br-lan\n",
+            "[keyfile]\nunmanaged-devices+=interface-name:{};interface-name:{};interface-name:br-wan;interface-name:br-lan\n",
             spec.wan_nic, spec.lan_nic
         ),
     )
@@ -334,7 +343,7 @@ mod tests {
         assert!(has(
             &nm,
             "keyfile",
-            "unmanaged-devices",
+            "unmanaged-devices+",
             "interface-name:enp1s0;interface-name:enp2s0;interface-name:br-wan;interface-name:br-lan"
         ));
         assert!(!is_vopnsense_networkd_file("10-netplan-x.network"));
@@ -415,6 +424,26 @@ mod tests {
         let mut wild = topo.clone();
         wild.push(("05-all.network".into(), "[Match]\nName=br-*\n".into()));
         assert!(shadowed(&wild, &vlan).is_some());
+    }
+
+    #[test]
+    fn nm_unmanaged_appends_to_host_list() {
+        // HW-05: append to the host's list, never replace it.
+        let nm = nm_unmanaged(&spec());
+        let lines: Vec<&str> = nm.content.lines().collect();
+        assert!(lines.contains(&"[keyfile]"), "{}", nm.content);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("unmanaged-devices+=interface-name:enp1s0;")),
+            "{}",
+            nm.content
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("unmanaged-devices=")),
+            "{}",
+            nm.content
+        );
     }
 
     #[test]

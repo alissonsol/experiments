@@ -46,7 +46,7 @@ ReadWritePaths=-/etc/NetworkManager/conf.d
 #  /etc/ppp                  fail-open PPPoE: pppd usepeerdns writes
 #                            /etc/ppp/resolv.conf (no peers file is written;
 #                            options live in /run/vopnsense-privileged);
-#                            RestoreHostNetwork puts captured /etc/ppp/peers back
+#                            /etc/ppp/peers is neither captured nor restored
 ReadWritePaths=/opt/vopnsense /etc/systemd/system
 ReadWritePaths=-/etc/NetworkManager/system-connections -/etc/netplan -/etc/ppp
 PrivateTmp=yes

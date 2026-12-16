@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use vop_domain::Bytes;
 
-use crate::source::{FileSource, read_number, read_trimmed};
+use crate::source::{FileSource, read_number, read_trimmed, udev_property};
 
 /// One line of `mountinfo` (proc(5)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +342,56 @@ pub struct Partition {
     pub name: String,
     /// Size.
     pub size: Bytes,
+    /// Filesystem type from the udev database (`ID_FS_TYPE`: `vfat`,
+    /// `ext4`, `ntfs`, `LVM2_member`, ...), best effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_type: Option<String>,
+    /// GPT partition type GUID or MBR type (`ID_PART_ENTRY_TYPE`), best
+    /// effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_type: Option<String>,
+}
+
+/// GPT type of a Microsoft basic data partition (NTFS, exFAT, FAT data).
+pub const GPT_MICROSOFT_BASIC_DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+/// GPT type of the Microsoft reserved partition.
+pub const GPT_MICROSOFT_RESERVED: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
+/// GPT type of the Windows recovery environment partition.
+pub const GPT_WINDOWS_RECOVERY: &str = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
+
+impl Partition {
+    /// Evidence of a Windows installation on this partition, as a short
+    /// label: an NTFS filesystem, the Windows recovery or Microsoft
+    /// reserved partition type, or the Microsoft basic data type when the
+    /// filesystem is unknown. A basic data partition with a known other
+    /// filesystem is not evidence: exFAT/FAT data partitions and the
+    /// ISO9660 partition of Ubuntu's own hybrid installer image use that
+    /// type too.
+    pub fn windows_evidence(&self) -> Option<&'static str> {
+        let pt = self.part_type.as_deref().map(str::to_ascii_lowercase);
+        match (self.fs_type.as_deref(), pt.as_deref()) {
+            (Some("ntfs"), _) => Some("ntfs"),
+            (_, Some(GPT_WINDOWS_RECOVERY)) => Some("windows_recovery"),
+            (_, Some(GPT_MICROSOFT_RESERVED)) => Some("microsoft_reserved"),
+            (None, Some(GPT_MICROSOFT_BASIC_DATA)) => Some("microsoft_basic_data"),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the udev record of a partition (`/run/udev/data/b<major:minor>`,
+/// the number from `<dir>/dev`): filesystem type and partition type.
+fn partition_types(files: &dyn FileSource, dir: &str) -> (Option<String>, Option<String>) {
+    let Some(dev) = read_trimmed(files, &format!("{dir}/dev")) else {
+        return (None, None);
+    };
+    match files.read_to_string(&format!("/run/udev/data/b{dev}")) {
+        Ok(t) => (
+            udev_property(&t, "ID_FS_TYPE"),
+            udev_property(&t, "ID_PART_ENTRY_TYPE"),
+        ),
+        Err(_) => (None, None),
+    }
 }
 
 /// A block device from `/sys/block`.
@@ -413,13 +463,18 @@ pub fn collect_block_devices(files: &dyn FileSource) -> io::Result<Vec<BlockDevi
             .filter(|p| {
                 p.starts_with(name.as_str()) && files.exists(&format!("{base}/{p}/partition"))
             })
-            .map(|p| Partition {
-                size: Bytes(
-                    read_number::<u64>(files, &format!("{base}/{p}/size"))
-                        .unwrap_or(0)
-                        .saturating_mul(512),
-                ),
-                name: p,
+            .map(|p| {
+                let (fs_type, part_type) = partition_types(files, &format!("{base}/{p}"));
+                Partition {
+                    size: Bytes(
+                        read_number::<u64>(files, &format!("{base}/{p}/size"))
+                            .unwrap_or(0)
+                            .saturating_mul(512),
+                    ),
+                    name: p,
+                    fs_type,
+                    part_type,
+                }
             })
             .collect();
         out.push(BlockDevice {
@@ -565,8 +620,18 @@ mod tests {
             .file("/sys/block/vda/serial", "vop-data\n")
             .file("/sys/block/nvme0n1/nvme0n1p1/partition", "1\n")
             .file("/sys/block/nvme0n1/nvme0n1p1/size", "2201600\n")
+            .file("/sys/block/nvme0n1/nvme0n1p1/dev", "259:1\n")
+            .file(
+                "/run/udev/data/b259:1",
+                "E:ID_FS_TYPE=vfat\nE:ID_PART_ENTRY_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b\n",
+            )
             .file("/sys/block/nvme0n1/nvme0n1p4/partition", "4\n")
             .file("/sys/block/nvme0n1/nvme0n1p4/size", "1998204928\n")
+            .file("/sys/block/nvme0n1/nvme0n1p4/dev", "259:4\n")
+            .file(
+                "/run/udev/data/b259:4",
+                "E:ID_FS_TYPE=ntfs\nE:ID_PART_ENTRY_TYPE=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n",
+            )
             .dir("/sys/block/nvme0n1/holders")
             .file("/sys/block/sda/size", "7814037168\n")
             .file("/sys/block/sda/queue/rotational", "1\n")
@@ -607,9 +672,46 @@ mod tests {
             nvme.partitions[0],
             Partition {
                 name: "nvme0n1p1".into(),
-                size: Bytes(2_201_600 * 512)
+                size: Bytes(2_201_600 * 512),
+                fs_type: Some("vfat".into()),
+                part_type: Some("c12a7328-f81f-11d2-ba4b-00a0c93ec93b".into()),
             }
         );
+        assert_eq!(nvme.partitions[0].windows_evidence(), None);
+        assert_eq!(nvme.partitions[1].windows_evidence(), Some("ntfs"));
+        let p = |fs: Option<&str>, pt: &str| Partition {
+            name: "x".into(),
+            size: Bytes(0),
+            fs_type: fs.map(str::to_owned),
+            part_type: Some(pt.into()),
+        };
+        assert_eq!(
+            p(None, GPT_WINDOWS_RECOVERY).windows_evidence(),
+            Some("windows_recovery")
+        );
+        // basic data counts only with an unknown filesystem: FAT, exFAT
+        // and the installer's ISO9660 partition use the type as well
+        assert_eq!(
+            p(None, GPT_MICROSOFT_BASIC_DATA).windows_evidence(),
+            Some("microsoft_basic_data")
+        );
+        for fs in ["vfat", "exfat", "iso9660"] {
+            assert_eq!(
+                p(Some(fs), GPT_MICROSOFT_BASIC_DATA).windows_evidence(),
+                None,
+                "{fs}"
+            );
+        }
+        assert_eq!(
+            p(Some("ntfs"), GPT_MICROSOFT_BASIC_DATA).windows_evidence(),
+            Some("ntfs")
+        );
+        assert_eq!(
+            p(None, GPT_MICROSOFT_RESERVED).windows_evidence(),
+            Some("microsoft_reserved")
+        );
+        // no dev number or no udev record: unknown types
+        assert_eq!(d[0].partitions.len(), 0);
         assert_eq!(d[2].rotational, Some(true));
         assert!(d[2].read_only);
         assert_eq!(d[0].kind, BlockKind::DeviceMapper);

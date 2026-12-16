@@ -31,7 +31,9 @@ use vop_domain::ids::{Actor, ApprovalId};
 use vop_host::hypervisors::{ExclusivityReport, ForeignVmEntry};
 
 /// One pending approval and the channel its continuation answers on.
-struct Pending {
+/// Also used by the host administration path acknowledgement
+/// ([`super::admin_path`]).
+pub(super) struct Pending {
     id: ApprovalId,
     rx: oneshot::Receiver<ApprovalToken>,
 }
@@ -48,7 +50,9 @@ fn continuation(tx: oneshot::Sender<ApprovalToken>) -> Continuation {
     })
 }
 
-fn request(
+/// Requests an approval answered through a continuation; `disruptive`
+/// approvals need the typed `APPROVE`.
+pub(super) fn request(
     ctx: &AppState,
     actor: &Actor,
     kind: ApprovalKind,
@@ -76,8 +80,9 @@ fn request(
     Ok(Pending { id: a.id, rx })
 }
 
-/// Waits for the decision of `p`; returns the token when approved.
-async fn decided(
+/// Waits for the decision of `p`; returns the token when approved. A
+/// denial, an expiry or no decision within `wait` is an error.
+pub(super) async fn decided(
     ctx: &AppState,
     p: &mut Pending,
     wait: Duration,

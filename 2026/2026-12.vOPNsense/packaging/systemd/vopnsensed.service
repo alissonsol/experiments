@@ -29,10 +29,14 @@ Type=notify
 NotifyAccess=main
 User=vopnsense
 Group=vopnsense
-# Read access to the system journal for the diagnostics bundle (journalctl -u
-# vopnsensed -u vopnsense-privileged ..., fixed argv). systemd-journal is the
-# narrowest group that grants it; it gives read access only (no write, no
-# configuration) and applies to this unit's processes, not to the account.
+# Read access to the system journal for the diagnostics bundle (fixed argv):
+# the vOPNsense units (journalctl -u vopnsensed -u vopnsense-privileged ...)
+# and systemd-oomd.service, whose memory-pressure kills go into
+# host-journal.txt (HOST_JOURNAL_UNITS in the controller's diagnostics).
+# Narrowing journal access to the vOPNsense units would empty that file.
+# systemd-journal is the narrowest group that grants it; it gives read
+# access only (no write, no configuration) and applies to this unit's
+# processes, not to the account.
 SupplementaryGroups=systemd-journal
 # The guard table must actually be loaded (another nftables loader may have
 # flushed it while the guard unit stayed active). "+": this one fixed,
@@ -78,6 +82,13 @@ LockPersonality=yes
 RestrictNamespaces=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Deliberately no ProcSubset=pid and no PrivateNetwork=: the telemetry reads
+# /proc/pressure/memory, /proc/meminfo, /proc/stat and /sys/class/net (host
+# series, HW-06/HW-09) and host discovery reads /proc/net/tcp* (sessions
+# and listeners, HW-01); ProcSubset=pid would hide the /proc files, and a
+# private network namespace would show its own empty /proc/net and
+# /sys/class/net instead of the host's. ProtectKernelTunables= only makes
+# /proc/sys and /sys read-only.
 CapabilityBoundingSet=
 AmbientCapabilities=
 

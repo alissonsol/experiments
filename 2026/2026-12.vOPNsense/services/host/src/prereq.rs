@@ -19,7 +19,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use vop_contracts::api::{PrerequisiteItem, PrerequisiteReport as ApiPrerequisiteReport};
+use vop_contracts::api::{
+    HostAdvisory, HostAdvisoryLevel, PrerequisiteItem, PrerequisiteReport as ApiPrerequisiteReport,
+};
 use vop_contracts::privileged::{PrivOp, ServiceAction};
 
 use crate::os::{CheckStatus, HostGate};
@@ -407,7 +409,9 @@ impl PrerequisiteReport {
     }
 
     /// API view (`GET /host/prerequisites`): package items as observed,
-    /// blocking conditions as text.
+    /// blocking conditions as text, non-blocking conditions as note
+    /// advisories (their remedy as text; the remedy operations stay
+    /// internal) and the evaluation notes.
     pub fn to_api(&self) -> ApiPrerequisiteReport {
         ApiPrerequisiteReport {
             items: self
@@ -426,6 +430,21 @@ impl PrerequisiteReport {
                 .filter(|c| c.blocking)
                 .map(|c| format!("{}; {}", c.message, c.remedy))
                 .collect(),
+            advisories: self
+                .conditions
+                .iter()
+                .filter(|c| !c.blocking)
+                .map(|c| HostAdvisory {
+                    id: c.id.clone(),
+                    level: HostAdvisoryLevel::Note,
+                    req: "PRE-002".into(),
+                    subject: None,
+                    message: c.message.clone(),
+                    remedy: (!c.remedy.is_empty()).then(|| c.remedy.clone()),
+                    ack_required: false,
+                })
+                .collect(),
+            notes: self.notes.clone(),
         }
     }
 }
@@ -606,6 +625,19 @@ mod tests {
         assert!(api.conditions.is_empty());
         assert!(!api.satisfied());
         assert_eq!(api.missing().len(), 9);
+        // The non-blocking networkd condition is a note advisory with its
+        // remedy as text; the enable operation stays internal.
+        assert_eq!(api.advisories.len(), 1);
+        let a = &api.advisories[0];
+        assert_eq!(a.id, "service.networkd");
+        assert_eq!(a.level, HostAdvisoryLevel::Note);
+        assert_eq!(a.req, "PRE-002");
+        assert_eq!(
+            a.remedy.as_deref(),
+            Some("approve enabling systemd-networkd")
+        );
+        assert!(!a.ack_required);
+        assert_eq!(api.notes, r.notes);
     }
 
     #[test]
@@ -632,7 +664,12 @@ mod tests {
             })
             .is_none()
         );
-        assert!(r.to_api().satisfied());
+        let api = r.to_api();
+        assert!(api.satisfied());
+        assert!(api.advisories.is_empty());
+        // The evaluation notes (here: no apt candidates) reach the API.
+        assert_eq!(api.notes, r.notes);
+        assert_eq!(api.notes.len(), 1);
         assert!(
             r.packages
                 .iter()
@@ -713,6 +750,10 @@ mod tests {
         );
         let api = r.to_api();
         assert_eq!(api.conditions.len(), 3);
+        assert!(
+            api.advisories.is_empty(),
+            "blocking conditions are no advisories"
+        );
         assert!(!api.satisfied());
     }
 

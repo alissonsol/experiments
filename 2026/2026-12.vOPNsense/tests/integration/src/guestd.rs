@@ -705,5 +705,7 @@ pub fn no_prerequisites() -> api::PrerequisiteReport {
     api::PrerequisiteReport {
         items: vec![],
         conditions: vec![],
+        advisories: vec![],
+        notes: vec![],
     }
 }

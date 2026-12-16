@@ -128,8 +128,15 @@ pub struct RecoveryConfig {
     pub max_exit_backoff_ms: u64,
     /// Boot-guard bridge table.
     pub boot_guard: NftTable,
-    /// Normal bridge confinement table (releases the boot guard).
+    /// Table applied when the boot guard is released. The controller
+    /// passes the boot guard removal (`vop-network` `boot_guard_off`); no
+    /// `vopnsense_bridge` confinement table is loaded in normal operation.
     pub bridge_normal: NftTable,
+    /// Route guard table `inet vopnsense_failclosed` (applied after the
+    /// boot guard on every fail-closed entry; never released by the
+    /// engine).
+    #[serde(default = "default_route_guard")]
+    pub route_guard: NftTable,
     /// Start in boot mode (controller start) instead of normal mode.
     pub start_in_boot: bool,
 }
@@ -158,18 +165,29 @@ impl Default for RecoveryConfig {
                 table: "vopnsense_bridge".into(),
                 ruleset: String::new(),
             },
+            route_guard: default_route_guard(),
             start_in_boot: true,
         }
     }
 }
 
+/// The route guard table name with an empty ruleset (fails validation
+/// until the controller supplies the rendered table).
+fn default_route_guard() -> NftTable {
+    NftTable {
+        table: vop_contracts::privileged::NFT_ROUTE_GUARD_TABLE.into(),
+        ruleset: String::new(),
+    }
+}
+
 impl RecoveryConfig {
-    /// Configuration for a desired configuration, with the boot-guard and
-    /// normal bridge tables rendered by `vop-network`.
+    /// Configuration for a desired configuration, with the boot-guard,
+    /// guard-release and route guard tables rendered by `vop-network`.
     pub fn from_desired(
         cfg: &DesiredConfig,
         boot_guard: NftTable,
         bridge_normal: NftTable,
+        route_guard: NftTable,
     ) -> Self {
         RecoveryConfig {
             policy: cfg.failure.policy,
@@ -178,13 +196,14 @@ impl RecoveryConfig {
             protected: ProtectedNetworks::from_desired(cfg),
             boot_guard,
             bridge_normal,
+            route_guard,
             ..RecoveryConfig::default()
         }
     }
 
     /// Validates table names, rulesets and timings.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        for t in [&self.boot_guard, &self.bridge_normal] {
+        for t in [&self.boot_guard, &self.bridge_normal, &self.route_guard] {
             if !t.table.starts_with("vopnsense_") {
                 return Err(ConfigError::TableName(t.table.clone()));
             }
@@ -226,6 +245,9 @@ pub enum Step {
     CutLinks,
     /// Apply the boot-guard bridge table.
     Guard,
+    /// Apply the route guard (`inet vopnsense_failclosed`), so the host
+    /// does not route whatever the forwarding sysctls say.
+    RouteGuard,
     /// Verify that nothing on the host forwards.
     VerifyClosed,
     /// `FallbackActivate`.
@@ -596,6 +618,10 @@ fn step_actions(
         Step::Guard => vec![Action::NftApply {
             purpose: NftPurpose::BootGuard,
             table: cfg.boot_guard.clone(),
+        }],
+        Step::RouteGuard => vec![Action::NftApply {
+            purpose: NftPurpose::RouteGuard,
+            table: cfg.route_guard.clone(),
         }],
         Step::VerifyClosed => vec![Action::VerifyHostForwarding],
         Step::Activate => profile
@@ -1026,10 +1052,16 @@ impl RecoveryEngine {
             }
             ActionResult::NftApplied { purpose, result } => {
                 if result.is_ok() {
-                    self.guard_on = purpose == NftPurpose::BootGuard;
+                    match purpose {
+                        NftPurpose::BootGuard => self.guard_on = true,
+                        NftPurpose::BridgeNormal => self.guard_on = false,
+                        // the route guard is not the bridge boot guard
+                        NftPurpose::RouteGuard => {}
+                    }
                 }
                 let step = match purpose {
                     NftPurpose::BootGuard => Step::Guard,
+                    NftPurpose::RouteGuard => Step::RouteGuard,
                     NftPurpose::BridgeNormal => Step::ReleaseGuard,
                 };
                 self.step_result(
@@ -1102,7 +1134,9 @@ impl RecoveryEngine {
                             e.fallback_active = true;
                             e.record.activation_end = Some(now);
                         }
-                        Step::Guard => e.record.activation_end = Some(now),
+                        // the closed state is in place once the route
+                        // guard (the last guard step) is loaded
+                        Step::RouteGuard => e.record.activation_end = Some(now),
                         Step::VerifyOpen | Step::VerifyClosed => {
                             if let Some(re) = e
                                 .record
@@ -1130,7 +1164,11 @@ impl RecoveryEngine {
                             e.record
                                 .notes
                                 .push(format!("fallback activation failed: {detail}"));
-                            e.runner = Runner::new(vec![Step::Guard, Step::VerifyClosed]);
+                            e.runner = Runner::new(vec![
+                                Step::Guard,
+                                Step::RouteGuard,
+                                Step::VerifyClosed,
+                            ]);
                             out.push(alarm(
                                 "fallback-activation-failed",
                                 AlarmSeverity::Critical,
@@ -2112,6 +2150,7 @@ impl RecoveryEngine {
         } else {
             e.record.effective = FailurePolicy::FailClosed;
             steps.push(Step::Guard);
+            steps.push(Step::RouteGuard);
             steps.push(Step::VerifyClosed);
         }
         e.runner = Runner::new(steps);

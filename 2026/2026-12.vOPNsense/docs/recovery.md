@@ -54,8 +54,8 @@ outage. They are outside the mandatory inspection scope.
 |---|---|---|
 | Inspection service outage (VM alive) | Enrolled clients' addresses go into `vop_inspect_down4/6`; a pre-installed block rule takes effect at once and their pf states are killed. Enrolled clients cannot forward at all. | `vop_enrolled4/6` are emptied, so enrolled clients route directly, and they are listed in `vop_failopen`. Absent: TLS inspection, payload IDS, antivirus, cache. |
 | Network Suricata down in IPS mode | Protected prefixes (and enrolled clients) go into `vop_inspect_down4/6`. If no IPv6 prefix is known yet, all IPv6 is blocked (`::/0`). | Reported; absent: network IDS. |
-| VM failure | Links cut, boot guard on, and the helper verifies that the host does not forward. **Nothing forwards.** | Host fail-open fallback (Section 3). Absent: network IDS, payload IDS, TLS inspection, antivirus, proxy, cache. |
-| pf disabled / routing fault | Links cut and boot guard on | Links cut, then the fallback |
+| VM failure | Links cut, boot guard and route guard on, and the helper verifies that the host does not forward. **Nothing forwards.** | Host fail-open fallback (Section 3). Absent: network IDS, payload IDS, TLS inspection, antivirus, proxy, cache. |
+| pf disabled / routing fault | Links cut, boot guard and route guard on | Links cut, then the fallback |
 | Restart limit reached | `Error`, fail-closed kept | `Error`, fallback kept |
 
 **Recovery from an inspection outage.** The tables are restored once all
@@ -74,10 +74,25 @@ recovery then reads the guest's leases once, and if the guest cannot be
 reached it starts without a set (a warning is logged) until the first
 classification. See the operations guide, "Known open items".
 
+**The route guard.** Activation also loads the nftables table `inet
+vopnsense_failclosed`, which drops every packet the host would route to or
+from `br-wan`, `br-lan`, their VLAN devices, `vop-ppp0` or `vopmgmt0`. It
+stays loaded in normal operation and is persisted in
+`/etc/nftables.d/vopnsense_failclosed.nft`. With it, the host does not route
+even when IPv4 forwarding is on. libvirt's `default` NAT network turns
+forwarding on for every interface, the bridges included, when it starts.
+Fail-closed is verified with the route guard loaded, whatever the forwarding
+sysctls read. Only the fail-open fallback removes it while it routes, and
+puts it back before it stops routing; if it cannot put it back, the
+fallback stays up and the deactivation is retried. While the fallback
+routes, its verification fails if the route guard is loaded again. The
+route guard needs bridge netfilter off; the privileged helper turns it off
+again when it starts after a reboot.
+
 **At boot**, before the guest is verified, the boot guard
 (`vopnsense-boot-guard.service`, a fail-closed nftables bridge table loaded
 before `network-pre.target`) blocks bridged forwarding through the physical
-NICs. Nothing forwards before enforcement exists (FAIL-003). If the guest is
+NICs, and the same unit loads the route guard. Nothing forwards before enforcement exists (FAIL-003). If the guest is
 alive but an inspection service has not come up within 60 s, the outage
 tables are applied first, and only then are the links brought up.
 
@@ -152,14 +167,22 @@ You can also use Configuration ▸ Deactivate & Restore. The steps, in order:
 1. stop the VM;
 2. deactivate the fallback if it is active;
 3. remove the vOPNsense nftables tables, including the boot guard;
-4. remove the vOPNsense networkd and NetworkManager files;
-5. delete `br-wan`/`br-lan`;
-6. write the captured originals back (netplan, NetworkManager connections,
-   `/etc/ppp/peers`);
-7. regenerate netplan if it is installed;
-8. restore the captured sysctls;
-9. reload networkd/NetworkManager and reconfigure the NICs;
-10. disable autostart.
+4. restore the host network (one helper step, `RestoreHostNetwork`):
+   write the captured originals back (`/etc/netplan`, the
+   NetworkManager connections and `conf.d`, `/etc/systemd/network`) and
+   remove the vOPNsense networkd and NetworkManager files, delete
+   `br-wan`/`br-lan`, regenerate netplan if it is installed, reload
+   networkd, reconfigure the NICs, re-read the NetworkManager connection
+   profiles and reload NetworkManager, restore the captured sysctls
+   (forwarding and bridge netfilter, from the capture's `manifest.json`),
+   and finally remove the topology record and the persisted boot guard
+   file (`/etc/nftables.d/vopnsense_boot_guard.nft`);
+5. remove the route guard and its persisted file (only now, so a restore
+   that failed earlier leaves the host closed);
+6. disable autostart.
+
+After a successful deactivate-and-restore neither guard file is left in
+`/etc/nftables.d`, so `vopnsense-install --uninstall` does not refuse.
 
 The VM, cache, telemetry, CA and backups are **kept**. If you moved cables
 for the appliance, move them back by hand. Afterwards the host routes and

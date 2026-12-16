@@ -17,16 +17,39 @@
 //! | step                         | undo                                   |
 //! |------------------------------|----------------------------------------|
 //! | prerequisites                | –                                      |
+//! | host administration path     | –                                      |
 //! | hypervisor exclusivity       | –                                      |
 //! | host network capture         | – (kept for deactivate-and-restore)    |
 //! | image download and verify    | – (verified image kept)                |
 //! | VM definition and disks      | – (identity and disks kept)            |
-//! | host bridge topology         | restore the pre-activation capture     |
+//! | host bridge topology         | restore the capture, then route guard  |
+//! |                              | removed                                |
 //! | boot guard                   | boot guard removed                     |
 //! | VM start, links down         | VM stopped                             |
 //! | unattended bootstrap         | guest link dropped                     |
 //! | configuration apply          | – (revision stays applied)             |
 //! | links up once healthy        | recovery stopped                       |
+//!
+//! The boot guard step also loads the route guard `inet
+//! vopnsense_failclosed` (HW-04): with libvirt's `default` NAT network
+//! active, `ip_forward` is 1 and every interface's IPv4 `forwarding` with
+//! it, so the host would route between br-wan and br-lan; the route guard
+//! drops that whatever the sysctls say, and stays loaded after activation.
+//! A rollback removes it only after the capture is restored (the bridges
+//! are gone), as deactivate-and-restore does, so a failed restore leaves
+//! the host closed.
+//!
+//! The prerequisites step records the host's warning advisories on itself;
+//! the host bridge topology step records the helper's result (bridge
+//! netfilter keys turned off, the HW-05 NetworkManager and address
+//! warnings).
+//! The host administration path step (HW-01, [`super::admin_path`]) asks
+//! for an acknowledgement (typed `APPROVE`) when an administration session
+//! runs over a role NIC or no wired NIC stays outside the roles; a denial
+//! fails activation before the host changes. When the unattended
+//! bootstrap fails or the guest agent does not answer, the error names
+//! the first host firewall warning about the guest's connections on
+//! `vopmgmt0` (HW-03) from the prerequisites evaluated in the first step.
 //!
 //! In setup mode the controller runs unprivileged: activation checks only
 //! the OS gate (DEV-001) and runs the polkit installer (`--handover`),
@@ -40,7 +63,7 @@
 
 use super::ports::{BootstrapRequest, PreparedImage, Reporter};
 use super::support::{self, invalid_state, read_only, step, step_fn};
-use super::{capabilities, exclusivity, host, network, recovery, startup, vm};
+use super::{admin_path, capabilities, exclusivity, host, network, recovery, startup, vm};
 use crate::api::{self, extract::Json as JsonBody, extract::Operator};
 use crate::app::AppState;
 use crate::confirm;
@@ -53,7 +76,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vop_contracts::api::{ActivateRequest, ApplyDraft, ApproveDraft, RuntimeRootRequest};
 use vop_contracts::errors::ApiErrorCode;
-use vop_contracts::privileged::PrivOp;
+use vop_contracts::privileged::{PrivOp, PrivOutput};
 use vop_domain::approval::ApprovalKind;
 use vop_domain::config::DesiredConfig;
 use vop_domain::ids::RevisionId;
@@ -89,6 +112,23 @@ fn permission_denied(e: &StorageError) -> bool {
     e.to_string().to_lowercase().contains("permission denied")
 }
 
+/// The runtime root of the installed service (normal mode): the root
+/// recorded in install.toml, else the one opened at startup. `None` in
+/// setup mode, where the root is still being chosen. The installer writes
+/// the QEMU search ACL, the `ReadWritePaths=` sandbox drop-ins and
+/// install.toml (which the privileged helper and the next start read) for
+/// this root only, so another root must not be adopted at run time.
+fn installed_runtime_root(ctx: &AppState) -> Option<PathBuf> {
+    if ctx.is_setup() {
+        return None;
+    }
+    ctx.settings
+        .install
+        .as_ref()
+        .map(|i| i.runtime_root.clone())
+        .or_else(|| ctx.runtime_root().map(|r| r.path().to_path_buf()))
+}
+
 /// `POST /setup/runtime-root`.
 pub async fn runtime_root(
     State(ctx): State<AppState>,
@@ -109,6 +149,20 @@ pub async fn runtime_root(
     }
     vop_storage::runtime_root::validate_root_path(&path, &root_policy(&ctx))
         .map_err(|e| ApiFailure::new(ApiErrorCode::ValidationFailed, e.to_string()))?;
+    if let Some(installed) = installed_runtime_root(&ctx)
+        && installed != path
+    {
+        return Err(invalid_state(format!(
+            "the installed service uses the runtime root {} (/etc/vopnsense/install.toml); the QEMU \
+             access ACL (/etc/tmpfiles.d/vopnsense-runtime-root.conf), the service sandboxes and \
+             the privileged helper are set up for that root only. To use {} instead, reinstall \
+             the service with scripts/host/install-service.sh --runtime-root {} (the data in the \
+             current root is not moved)",
+            installed.display(),
+            path.display(),
+            path.display()
+        )));
+    }
     let c = ctx.clone();
     let spec = OpSpec::new("setup.runtime-root", ResourceDomain::Independent)
         .by(Some(op.actor), op.origin)
@@ -366,6 +420,34 @@ async fn restore_capture(
     .map_err(StepError::new)
 }
 
+/// `msg` plus the first host firewall warning about the guest's
+/// connections to the controller on `vopmgmt0` (HW-03), from the
+/// prerequisites evaluated at the start of the activation: a firewall that
+/// drops them makes the unattended bootstrap wait until it times out.
+fn with_firewall_hint(c: &AppState, msg: String) -> String {
+    let hint = c
+        .areas
+        .lifecycle
+        .host
+        .lock()
+        .prerequisites
+        .as_ref()
+        .and_then(|p| {
+            p.report
+                .advisories
+                .iter()
+                .find(|a| vop_host::firewall::drops_guest_connections(a))
+                .map(vop_host::advisories::text)
+        });
+    match hint {
+        Some(h) => format!(
+            "{msg}; the host firewall may be dropping the guest's connections to the controller \
+             on vopmgmt0: {h}"
+        ),
+        None => msg,
+    }
+}
+
 /// The activation plan (D09).
 fn plan(
     ctx: &AppState,
@@ -380,13 +462,56 @@ fn plan(
         .by(Some(op.actor.clone()), op.origin)
         .not_cancellable();
 
-    let c = ctx.clone();
-    spec = spec.step(read_only("check prerequisites", move |_| {
-        let c = c.clone();
+    let (c, cf) = (ctx.clone(), cfg.clone());
+    spec = spec.step(read_only("check prerequisites", move |cx| {
+        let (c, cf) = (c.clone(), cf.clone());
         async move {
-            let p = host::evaluate_prerequisites(&c).await;
+            // The advisories for the roles being activated (also on a
+            // re-activation after deactivate-and-restore, which keeps the
+            // previously applied revision).
+            let p = host::evaluate_prerequisites_for(&c, Some(&*cf)).await;
             if p.blocks() {
                 return Err(StepError::new(p.blocking.join("; ")));
+            }
+            // Host advisories never block. The warnings are recorded on this
+            // step (steps[].message), which later progress reports and the
+            // operation's final message do not replace.
+            let warnings: Vec<String> = p
+                .report
+                .advisories
+                .iter()
+                .filter(|a| a.level == vop_contracts::api::HostAdvisoryLevel::Warning)
+                .map(vop_host::advisories::text)
+                .collect();
+            if !warnings.is_empty() {
+                cx.note_step(format!("warnings: {}", warnings.join(" | ")));
+            }
+            Ok(())
+        }
+    }));
+
+    // HW-01: before anything on the host changes, the administration path
+    // for the roles being activated; a session over a role NIC or no wired
+    // NIC left outside the roles needs an acknowledgement (APPROVE). The
+    // configuration apply of this activation does not ask again for these
+    // roles (it has a previous configuration on a re-activation after
+    // deactivate-and-restore).
+    let (c, cf) = (ctx.clone(), cfg.clone());
+    spec = spec.step(read_only("host administration path", move |cx| {
+        let (c, cf) = (c.clone(), cf.clone());
+        async move {
+            let note = admin_path::ensure_admin_path(
+                &c,
+                &cx,
+                cx.actor.as_ref(),
+                &cf,
+                ApprovalKind::Activation,
+                "activation",
+            )
+            .await?;
+            admin_path::record_checked(&c, cx.operation_id, &cf);
+            if let Some(m) = note {
+                cx.note_step(m);
             }
             Ok(())
         }
@@ -518,7 +643,20 @@ fn plan(
                     "activation: host bridge topology",
                 )
                 .await;
-                let Err(e) = applied else { return Ok(()) };
+                let e = match applied {
+                    Ok(out) => {
+                        // The helper's result names the bridge netfilter
+                        // keys it turned off and carries the HW-05
+                        // warnings (NetworkManager still managing a role
+                        // NIC, an address left on it): keep it on this
+                        // step (steps[].message).
+                        if let PrivOutput::Done { message } = out {
+                            cx.note_step(message);
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => e,
+                };
                 // The helper writes the networkd/NetworkManager files before
                 // it reloads and verifies, and the engine never undoes a
                 // failed step: restore the capture here so a failure leaves
@@ -537,7 +675,17 @@ fn plan(
         })
         .with_undo(step_fn(move |_| {
             let (c, s, actor) = (c2.clone(), s.clone(), ua.clone());
-            async move { restore_capture(&c, &s, &actor).await }
+            async move {
+                restore_capture(&c, &s, &actor).await?;
+                // The route guard (loaded by the boot guard step) goes only
+                // once the restore has deleted the bridges, as in
+                // deactivate-and-restore: a restore that fails leaves the
+                // host closed, with the guard live and persisted. Removing
+                // an absent guard is a no-op.
+                recovery::route_guard_off(&c)
+                    .await
+                    .map_err(|e| StepError::new(format!("route guard: {e}")))
+            }
         })),
     );
 
@@ -549,9 +697,23 @@ fn plan(
                 let nics = support::host_nics(&c, &cf).await.map_err(StepError::new)?;
                 recovery::boot_guard_on(&c, &nics)
                     .await
-                    .map_err(StepError::new)
+                    .map_err(StepError::new)?;
+                if let Err(e) = recovery::route_guard_on(&c).await {
+                    // a failed step is not undone: take the boot guard
+                    // back here, like the undo would
+                    let off = recovery::boot_guard_off(&c).await.err();
+                    return Err(StepError::new(match off {
+                        None => format!("route guard: {e}"),
+                        Some(o) => {
+                            format!("route guard: {e}; removing the boot guard also failed: {o}")
+                        }
+                    }));
+                }
+                Ok(())
             }
         })
+        // The undo removes the boot guard only; the route guard goes with
+        // the topology step's undo, after the host network is restored.
         .with_undo(step_fn(move |_| {
             let c = c2.clone();
             async move { recovery::boot_guard_off(&c).await.map_err(StepError::new) }
@@ -614,7 +776,7 @@ fn plan(
                     .provisioner
                     .bootstrap(&req, &c.ports.guest, &c.ports.opn_api, reporter(&cx))
                     .await
-                    .map_err(StepError::new)?;
+                    .map_err(|e| StepError::new(with_firewall_hint(&c, e)))?;
                 let link = c.ports.guest.clone();
                 let ok = support::wait_until(t.activation_health_timeout, t.poll, || {
                     let link = link.clone();
@@ -627,9 +789,10 @@ fn plan(
                 })
                 .await;
                 if !ok {
-                    return Err(StepError::new(
-                        "vop-guestd did not answer after the bootstrap",
-                    ));
+                    return Err(StepError::new(with_firewall_hint(
+                        &c,
+                        "vop-guestd did not answer after the bootstrap".to_owned(),
+                    )));
                 }
                 capabilities::heartbeat(&c, true);
                 Ok(())
@@ -884,6 +1047,82 @@ mod tests {
         assert!(!permission_denied(&StorageError::NotEmpty {
             path: "/x".into()
         }));
+    }
+
+    #[tokio::test]
+    async fn installed_service_keeps_its_runtime_root() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake_with(&dir.path().join("state"), Mode::Normal).expect("fake");
+        let ctx = app.ctx.clone();
+        let _f = fakes::install(&ctx).await.expect("fakes");
+        let root = dir.path().join("root");
+        ctx.set_runtime_root(open_or_init(&ctx, &root).expect("root"));
+        let req = |p: &std::path::Path| {
+            JsonBody(RuntimeRootRequest {
+                path: p.display().to_string(),
+            })
+        };
+        let other = dir.path().join("other");
+        let e = runtime_root(State(ctx.clone()), op(), req(&other))
+            .await
+            .expect_err("another root");
+        assert!(
+            e.0.message.contains(&format!(
+                "install-service.sh --runtime-root {}",
+                other.display()
+            )),
+            "{e:?}"
+        );
+        assert!(!other.exists(), "nothing created");
+        assert!(app.privileged.requests().is_empty(), "no CreateRuntimeRoot");
+        // The installed root itself is accepted (reopened).
+        let resp = runtime_root(State(ctx.clone()), op(), req(&root))
+            .await
+            .expect("same root");
+        assert_eq!(resp.status(), 202);
+        assert_eq!(installed_runtime_root(&ctx), Some(root));
+    }
+
+    /// Production normal mode always has install.toml (daemon.rs): its root
+    /// decides, even where the root opened in this process differs.
+    #[tokio::test]
+    async fn install_toml_root_wins_over_the_opened_root() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let installed = dir.path().join("installed");
+        let mut settings = crate::app::Settings::in_dir(Mode::Normal, &dir.path().join("state"));
+        settings.install = Some(vop_storage::bootstrap::InstallToml::new(
+            installed.clone(),
+            uuid::Uuid::new_v4(),
+            dir.path().join("release"),
+            time::OffsetDateTime::now_utc(),
+        ));
+        let app = AppContext::fake_with_settings(settings).expect("fake");
+        let ctx = app.ctx.clone();
+        let _f = fakes::install(&ctx).await.expect("fakes");
+        let opened = dir.path().join("opened");
+        ctx.set_runtime_root(open_or_init(&ctx, &opened).expect("root"));
+        assert_eq!(installed_runtime_root(&ctx), Some(installed.clone()));
+        let req = |p: &std::path::Path| {
+            JsonBody(RuntimeRootRequest {
+                path: p.display().to_string(),
+            })
+        };
+        // The opened root is not the installed one: refused.
+        let e = runtime_root(State(ctx.clone()), op(), req(&opened))
+            .await
+            .expect_err("not the installed root");
+        assert_eq!(e.0.code, ApiErrorCode::InvalidState, "{e:?}");
+        assert!(
+            e.0.message
+                .contains(&format!("uses the runtime root {}", installed.display())),
+            "{e:?}"
+        );
+        assert!(app.privileged.requests().is_empty(), "no CreateRuntimeRoot");
+        // install.toml's root is accepted.
+        let resp = runtime_root(State(ctx.clone()), op(), req(&installed))
+            .await
+            .expect("installed root");
+        assert_eq!(resp.status(), 202);
     }
 
     #[tokio::test]

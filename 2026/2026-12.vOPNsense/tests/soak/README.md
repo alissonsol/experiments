@@ -37,4 +37,13 @@ The samples, including the raw history responses that produced findings, go to
 `<run>/AT-33/logs/soak-samples.jsonl`. The step's `raw` holds the start and end of every action
 and the final `/alarms`, `/failure/events` and `/operations` responses.
 
+After the window, the harness exports the controller's host resource series for it (CPU,
+memory, swap, memory pressure, CPU temperature and clock, disk; per-minute mean, minimum and
+maximum, 2 s samples for the last hour) into `<run>/AT-33/logs/host-resources.jsonl`, with the
+per-series summary in `raw.host_resources` and the peaks in the observed text (REL-001 resource
+consumption; HW-06 and HW-09). This does not change the verdict. To keep systemd-oomd's kills,
+let the `soak.evidence-checkpoint` action take a diagnostics bundle (`vopnsensectl diagnostics
+--output ...`): its `host-journal.txt` holds `journalctl -u systemd-oomd.service`. The harness
+does not read the journal and does not fail the soak on an oomd kill.
+
 The soak has not been run; nothing is qualified.

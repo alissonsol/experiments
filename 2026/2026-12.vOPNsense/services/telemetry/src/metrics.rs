@@ -1,4 +1,4 @@
-//! Requirements: MON-001, LOG-001, GUI-002
+//! Requirements: MON-001, LOG-001, GUI-002, PERF-003
 // COPYRIGHT (c) 2026 by Alisson Sol et al.
 // GUID 423f272c-7f49-4833-8b83-f11341a5e914
 //!
@@ -12,10 +12,12 @@
 //! * [`series`] / [`latest`]: reads combining both resolutions; stale or
 //!   missing values are reported as `None` (MON-001: unavailable values are
 //!   identified, never shown as 0).
-//! * [`HostSampler`]: CPU, memory, disk, uptime and NIC counters/rates,
-//!   errors, link state and speed, from a [`HostSource`] (the Linux adapter
-//!   is [`crate::sys::LinuxHostSource`]). `sysinfo` is not a dependency of
-//!   this crate, so `/proc` and `/sys/class/net` are parsed directly.
+//! * [`HostSampler`]: CPU, memory, swap, memory pressure (PSI), CPU
+//!   temperature and clock, disk, uptime and NIC counters/rates, errors,
+//!   link state and speed, from a [`HostSource`] (the Linux adapter is
+//!   [`crate::sys::LinuxHostSource`]). `sysinfo` is not a dependency of
+//!   this crate, so `/proc`, `/sys/class/net`, `/sys/class/hwmon` and the
+//!   cpufreq policies are parsed directly (no `lm-sensors`).
 
 use rusqlite::params;
 use rusqlite::types::Value;
@@ -26,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
+use vop_contracts::metrics::{LABEL_HOST, LABEL_IFACE, LABEL_PATH, LABEL_SENSOR};
 use vop_domain::UtcTimestamp;
 use vop_domain::events::{MetricSample, MetricUnit};
 
@@ -339,6 +342,20 @@ pub trait HostSource: Send + Sync {
     fn net_attr(&self, iface: &str, attr: &str) -> io::Result<String>;
     /// `(total, available)` bytes of the filesystem holding `path`.
     fn fs_usage(&self, path: &Path) -> io::Result<(u64, u64)>;
+    /// Contents of `/proc/pressure/memory` (PSI; absent when the kernel
+    /// runs without PSI).
+    fn memory_pressure(&self) -> io::Result<String>;
+    /// hwmon devices (`/sys/class/hwmon/<dev>`, e.g. `hwmon2`).
+    fn hwmon_devices(&self) -> io::Result<Vec<String>>;
+    /// File names in `/sys/class/hwmon/<dev>`.
+    fn hwmon_files(&self, dev: &str) -> io::Result<Vec<String>>;
+    /// `/sys/class/hwmon/<dev>/<file>` (`name`, `temp1_input`, ...).
+    fn hwmon_attr(&self, dev: &str, file: &str) -> io::Result<String>;
+    /// cpufreq policies (`/sys/devices/system/cpu/cpufreq/policy<N>`).
+    fn cpufreq_policies(&self) -> io::Result<Vec<String>>;
+    /// `/sys/devices/system/cpu/cpufreq/<policy>/<attr>`
+    /// (`scaling_cur_freq`, in kHz).
+    fn cpufreq_attr(&self, policy: &str, attr: &str) -> io::Result<String>;
 }
 
 /// Aggregate CPU jiffies.
@@ -390,20 +407,198 @@ pub struct MemInfo {
 
 /// Parses `/proc/meminfo` (values in kB).
 pub fn parse_meminfo(text: &str) -> Option<MemInfo> {
-    let get = |key: &str| {
-        text.lines().find_map(|l| {
-            let rest = l.strip_prefix(key)?.strip_prefix(':')?;
-            rest.split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-                .map(|kb| kb * 1024)
+    Some(MemInfo {
+        total: meminfo_bytes(text, "MemTotal")?,
+        available: meminfo_bytes(text, "MemAvailable")?,
+    })
+}
+
+/// Swap totals from `/proc/meminfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapInfo {
+    /// `SwapTotal` bytes.
+    pub total: u64,
+    /// `SwapFree` bytes.
+    pub free: u64,
+}
+
+impl SwapInfo {
+    /// Swap in use (bytes).
+    pub fn used(self) -> u64 {
+        self.total.saturating_sub(self.free)
+    }
+}
+
+fn meminfo_bytes(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let rest = l.strip_prefix(key)?.strip_prefix(':')?;
+        rest.split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+            .map(|kb| kb * 1024)
+    })
+}
+
+/// Parses `SwapTotal`/`SwapFree` of `/proc/meminfo` (values in kB).
+pub fn parse_swap(text: &str) -> Option<SwapInfo> {
+    Some(SwapInfo {
+        total: meminfo_bytes(text, "SwapTotal")?,
+        free: meminfo_bytes(text, "SwapFree")?,
+    })
+}
+
+/// PSI averages of one line (percent of wall time).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PsiAverages {
+    /// 10 s average.
+    pub avg10: f64,
+    /// 60 s average.
+    pub avg60: f64,
+}
+
+/// Memory pressure stall information (`/proc/pressure/memory`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryPressure {
+    /// Some tasks stalled on memory.
+    pub some: PsiAverages,
+    /// All non-idle tasks stalled (absent on kernels that do not report it).
+    pub full: Option<PsiAverages>,
+}
+
+/// Parses `/proc/pressure/memory`:
+/// `some avg10=0.00 avg60=0.00 avg300=0.00 total=66695270` and a `full`
+/// line of the same shape.
+pub fn parse_memory_pressure(text: &str) -> Option<MemoryPressure> {
+    let line = |kind: &str| -> Option<PsiAverages> {
+        let l = text
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(kind))?;
+        let field = |k: &str| -> Option<f64> {
+            l.split_whitespace()
+                .skip(1)
+                .filter_map(|x| x.split_once('='))
+                .find(|(key, _)| *key == k)
+                .and_then(|(_, v)| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        };
+        Some(PsiAverages {
+            avg10: field("avg10")?,
+            avg60: field("avg60")?,
         })
     };
-    Some(MemInfo {
-        total: get("MemTotal")?,
-        available: get("MemAvailable")?,
+    Some(MemoryPressure {
+        some: line("some")?,
+        full: line("full"),
     })
+}
+
+/// hwmon drivers whose temperatures are CPU temperatures: AMD `k10temp`
+/// (`Tctl`, `Tccd<n>`), the out-of-tree `zenpower`, and Intel `coretemp`
+/// (`Package id <n>`, `Core <n>`). Other chips (NVMe, NIC, GPU, DIMM, Wi-Fi)
+/// are not sampled.
+pub const CPU_HWMON_DRIVERS: [&str; 3] = ["k10temp", "zenpower", "coretemp"];
+
+/// One CPU temperature sensor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CpuTemp {
+    /// `<driver>/<label>`, e.g. `k10temp/Tctl` (`temp<N>` without a label).
+    pub sensor: String,
+    /// Degrees Celsius; `None` when the input cannot be read.
+    pub celsius: Option<f64>,
+}
+
+/// Parses a hwmon `temp<N>_input` (millidegrees Celsius).
+pub fn parse_millidegrees(text: &str) -> Option<f64> {
+    text.trim().parse::<i64>().ok().map(|m| m as f64 / 1000.0)
+}
+
+/// `N` of a `temp<N>_input` file name.
+fn temp_input_index(file: &str) -> Option<u32> {
+    file.strip_prefix("temp")?
+        .strip_suffix("_input")?
+        .parse()
+        .ok()
+}
+
+/// CPU temperature sensors of `source`, in hwmon device then sensor
+/// order. Sensors of a second chip with the same driver and label (a
+/// second socket) get `@<dev>` appended so their series stay apart.
+pub fn cpu_temperatures<S: HostSource + ?Sized>(source: &S) -> Vec<CpuTemp> {
+    let mut devs = source.hwmon_devices().unwrap_or_default();
+    devs.sort_by_key(|d| (d.trim_start_matches("hwmon").parse::<u32>().ok(), d.clone()));
+    let mut out: Vec<CpuTemp> = Vec::new();
+    for dev in devs {
+        let Ok(name) = source.hwmon_attr(&dev, "name") else {
+            continue;
+        };
+        let name = name.trim();
+        if !CPU_HWMON_DRIVERS.contains(&name) {
+            continue;
+        }
+        let mut inputs: Vec<u32> = source
+            .hwmon_files(&dev)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|f| temp_input_index(f))
+            .collect();
+        inputs.sort_unstable();
+        for n in inputs {
+            let label = source
+                .hwmon_attr(&dev, &format!("temp{n}_label"))
+                .ok()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| format!("temp{n}"));
+            let mut sensor = format!("{name}/{label}");
+            if out.iter().any(|t| t.sensor == sensor) {
+                sensor = format!("{sensor}@{dev}");
+            }
+            let celsius = source
+                .hwmon_attr(&dev, &format!("temp{n}_input"))
+                .ok()
+                .as_deref()
+                .and_then(parse_millidegrees);
+            out.push(CpuTemp { sensor, celsius });
+        }
+    }
+    out
+}
+
+/// Lowest, mean and highest current clock over the cpufreq policies (Hz).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreqStats {
+    /// Lowest.
+    pub min: f64,
+    /// Mean.
+    pub avg: f64,
+    /// Highest.
+    pub max: f64,
+}
+
+/// Statistics of `scaling_cur_freq` readings in kHz; `None` without any.
+pub fn freq_stats(khz: &[u64]) -> Option<FreqStats> {
+    let min = *khz.iter().min()?;
+    let max = *khz.iter().max()?;
+    let sum: u128 = khz.iter().map(|k| u128::from(*k)).sum();
+    Some(FreqStats {
+        min: min as f64 * 1000.0,
+        avg: sum as f64 / khz.len() as f64 * 1000.0,
+        max: max as f64 * 1000.0,
+    })
+}
+
+/// `scaling_cur_freq` (kHz) of every policy that reports a number
+/// (offline CPUs and drivers without the attribute are skipped).
+pub fn current_freqs_khz<S: HostSource + ?Sized>(source: &S) -> Vec<u64> {
+    source
+        .cpufreq_policies()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| source.cpufreq_attr(p, "scaling_cur_freq").ok())
+        .filter_map(|v| v.trim().parse::<u64>().ok())
+        .filter(|k| *k > 0)
+        .collect()
 }
 
 /// Parses `/proc/uptime` into seconds.
@@ -491,7 +686,7 @@ impl<S: HostSource> HostSampler<S> {
         unit: MetricUnit,
         extra: &[(&str, &str)],
     ) -> MetricSample {
-        let mut labels = BTreeMap::from([("host".to_owned(), self.host.clone())]);
+        let mut labels = BTreeMap::from([(LABEL_HOST.to_owned(), self.host.clone())]);
         for (k, v) in extra {
             labels.insert((*k).to_owned(), (*v).to_owned());
         }
@@ -502,6 +697,73 @@ impl<S: HostSource> HostSampler<S> {
             unit,
             interval_ms: self.interval_ms,
             labels,
+        }
+    }
+
+    /// Swap and memory pressure (HW-06: FG-07 and the soak record them).
+    fn sample_memory_extras(
+        &self,
+        now: UtcTimestamp,
+        meminfo: Option<&str>,
+        out: &mut Vec<MetricSample>,
+    ) {
+        let swap = meminfo.and_then(parse_swap);
+        out.push(self.sample_of(
+            "host.swap.total",
+            now,
+            swap.map(|s| s.total as f64),
+            MetricUnit::Bytes,
+            &[],
+        ));
+        out.push(self.sample_of(
+            "host.swap.used",
+            now,
+            swap.map(|s| s.used() as f64),
+            MetricUnit::Bytes,
+            &[],
+        ));
+        let psi = self
+            .source
+            .memory_pressure()
+            .ok()
+            .as_deref()
+            .and_then(parse_memory_pressure);
+        let some = psi.map(|p| p.some);
+        let full = psi.and_then(|p| p.full);
+        for (name, v) in [
+            ("host.mem.pressure.some.avg10", some.map(|a| a.avg10)),
+            ("host.mem.pressure.some.avg60", some.map(|a| a.avg60)),
+            ("host.mem.pressure.full.avg10", full.map(|a| a.avg10)),
+            ("host.mem.pressure.full.avg60", full.map(|a| a.avg60)),
+        ] {
+            out.push(self.sample_of(name, now, v, MetricUnit::Percent, &[]));
+        }
+    }
+
+    /// CPU temperature per sensor and the current clock over the cpufreq
+    /// policies (HW-09: thermal throttling under load).
+    fn sample_cpu_extras(&self, now: UtcTimestamp, out: &mut Vec<MetricSample>) {
+        let temps = cpu_temperatures(&self.source);
+        if temps.is_empty() {
+            // No CPU sensor driver: one unavailable value, never a 0.
+            out.push(self.sample_of("host.cpu.temp", now, None, MetricUnit::Celsius, &[]));
+        }
+        for t in &temps {
+            out.push(self.sample_of(
+                "host.cpu.temp",
+                now,
+                t.celsius,
+                MetricUnit::Celsius,
+                &[(LABEL_SENSOR, t.sensor.as_str())],
+            ));
+        }
+        let freq = freq_stats(&current_freqs_khz(&self.source));
+        for (name, v) in [
+            ("host.cpu.freq.min", freq.map(|f| f.min)),
+            ("host.cpu.freq.avg", freq.map(|f| f.avg)),
+            ("host.cpu.freq.max", freq.map(|f| f.max)),
+        ] {
+            out.push(self.sample_of(name, now, v, MetricUnit::Hertz, &[]));
         }
     }
 
@@ -522,12 +784,8 @@ impl<S: HostSource> HostSampler<S> {
         self.prev_cpu = cpu;
         out.push(self.sample_of("host.cpu.util", now, util, MetricUnit::Percent, &[]));
 
-        let mem = self
-            .source
-            .meminfo()
-            .ok()
-            .as_deref()
-            .and_then(parse_meminfo);
+        let meminfo = self.source.meminfo().ok();
+        let mem = meminfo.as_deref().and_then(parse_meminfo);
         out.push(self.sample_of(
             "host.mem.total",
             now,
@@ -546,6 +804,8 @@ impl<S: HostSource> HostSampler<S> {
             .filter(|m| m.total > 0)
             .map(|m| 100.0 * m.total.saturating_sub(m.available) as f64 / m.total as f64);
         out.push(self.sample_of("host.mem.util", now, mem_util, MetricUnit::Percent, &[]));
+        self.sample_memory_extras(now, meminfo.as_deref(), &mut out);
+        self.sample_cpu_extras(now, &mut out);
 
         let up = self.source.uptime().ok().as_deref().and_then(parse_uptime);
         out.push(self.sample_of("host.uptime", now, up, MetricUnit::Seconds, &[]));
@@ -559,14 +819,14 @@ impl<S: HostSource> HostSampler<S> {
                 now,
                 fs.map(|(t, _)| t as f64),
                 MetricUnit::Bytes,
-                &[("path", &path)],
+                &[(LABEL_PATH, &path)],
             ));
             out.push(self.sample_of(
                 "host.disk.used",
                 now,
                 used.map(|u| u as f64),
                 MetricUnit::Bytes,
-                &[("path", &path)],
+                &[(LABEL_PATH, &path)],
             ));
             let util = fs
                 .filter(|(t, _)| *t > 0)
@@ -576,7 +836,7 @@ impl<S: HostSource> HostSampler<S> {
                 now,
                 util,
                 MetricUnit::Percent,
-                &[("path", &path)],
+                &[(LABEL_PATH, &path)],
             ));
         }
 
@@ -605,7 +865,7 @@ impl<S: HostSource> HostSampler<S> {
             } else {
                 None
             };
-            let l: &[(&str, &str)] = &[("iface", iface.as_str())];
+            let l: &[(&str, &str)] = &[(LABEL_IFACE, iface.as_str())];
             let prev = self.prev_nic.get(&iface).copied();
             let rate = |f: fn(&NicCounters) -> u64| match (prev, cur) {
                 (Some((pt, p)), Some(c)) => counter_rate(f(&p), f(&c), now.millis_since(pt)),
@@ -1004,6 +1264,119 @@ pub(crate) mod tests {
                 Ok((1000, 250))
             }
         }
+        fn memory_pressure(&self) -> io::Result<String> {
+            self.get("pressure/memory")
+        }
+        fn hwmon_devices(&self) -> io::Result<Vec<String>> {
+            Ok(self.children("hwmon/"))
+        }
+        fn hwmon_files(&self, dev: &str) -> io::Result<Vec<String>> {
+            Ok(self.children(&format!("hwmon/{dev}/")))
+        }
+        fn hwmon_attr(&self, dev: &str, file: &str) -> io::Result<String> {
+            self.get(&format!("hwmon/{dev}/{file}"))
+        }
+        fn cpufreq_policies(&self) -> io::Result<Vec<String>> {
+            Ok(self.children("cpufreq/"))
+        }
+        fn cpufreq_attr(&self, policy: &str, attr: &str) -> io::Result<String> {
+            self.get(&format!("cpufreq/{policy}/{attr}"))
+        }
+    }
+
+    impl FakeHost {
+        /// First path components below `prefix` (a directory listing).
+        fn children(&self, prefix: &str) -> Vec<String> {
+            let mut v: Vec<String> = self
+                .files
+                .lock()
+                .keys()
+                .filter_map(|k| k.strip_prefix(prefix))
+                .map(|rest| rest.split('/').next().unwrap_or(rest).to_owned())
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        }
+    }
+
+    /// Values read on the target appliance host (Minisforum MS-A2, AMD
+    /// Ryzen 9 9955HX, Ubuntu 26.04, `amd-pstate-epp`) on 2026-12-16:
+    /// `/proc/meminfo`, `/proc/pressure/memory`, the hwmon chips (k10temp
+    /// plus NIC, NVMe, DIMM, Wi-Fi, iGPU and a mouse battery, which are not
+    /// CPU sensors) and `scaling_cur_freq` of the 32 cpufreq policies.
+    pub mod ms_a2 {
+        use super::FakeHost;
+
+        /// `/proc/meminfo` (excerpt).
+        pub const MEMINFO: &str = "MemTotal:       29919776 kB\nMemFree:         2111460 kB\nMemAvailable:   25817952 kB\nSwapCached:       205936 kB\nSwapTotal:       8388604 kB\nSwapFree:        6864832 kB\n";
+        /// `/proc/pressure/memory`.
+        pub const PRESSURE: &str = "some avg10=0.00 avg60=0.00 avg300=0.00 total=66695270\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=63691034\n";
+        /// `(temp index, label, millidegrees)` of one hwmon input.
+        pub type TempInput = (u32, Option<&'static str>, &'static str);
+
+        /// `(hwmon device, name, temperature inputs)`.
+        pub const HWMON: &[(&str, &str, &[TempInput])] = &[
+            ("hwmon0", "r8169_0_300:00", &[(1, None, "46500")]),
+            (
+                "hwmon1",
+                "nvme",
+                &[
+                    (1, Some("Composite"), "39850"),
+                    (2, Some("Sensor 1"), "39850"),
+                    (3, Some("Sensor 2"), "42850"),
+                    (4, Some("Sensor 3"), "39850"),
+                ],
+            ),
+            (
+                "hwmon2",
+                "k10temp",
+                &[
+                    (1, Some("Tctl"), "41625"),
+                    (3, Some("Tccd1"), "37250"),
+                    (4, Some("Tccd2"), "32875"),
+                ],
+            ),
+            ("hwmon3", "spd5118", &[(1, None, "36250")]),
+            ("hwmon4", "mt7921_phy0", &[(1, None, "45000")]),
+            ("hwmon5", "amdgpu", &[(1, Some("edge"), "38000")]),
+            ("hwmon6", "hidpp_battery_6", &[]),
+        ];
+        /// `scaling_cur_freq` (kHz) of policy0..policy31.
+        pub const CUR_FREQ_KHZ: [u64; 32] = [
+            2656711, 1493903, 1493903, 4044996, 4046470, 4028843, 1493903, 1493903, 2225771,
+            4047844, 4046000, 4038953, 4025481, 1493903, 1493903, 1493903, 4051626, 4051217,
+            4040627, 4039253, 4051806, 4042105, 3984282, 4038483, 1493903, 1493903, 1493903,
+            1493903, 1493903, 1493903, 1493903, 1493903,
+        ];
+
+        /// A fake host with these values.
+        pub fn host() -> FakeHost {
+            let h = FakeHost::default();
+            h.set("meminfo", MEMINFO);
+            h.set("pressure/memory", PRESSURE);
+            for (dev, name, temps) in HWMON {
+                h.set(&format!("hwmon/{dev}/name"), &format!("{name}\n"));
+                h.set(&format!("hwmon/{dev}/uevent"), "");
+                for (n, label, milli) in *temps {
+                    h.set(&format!("hwmon/{dev}/temp{n}_input"), &format!("{milli}\n"));
+                    if let Some(l) = label {
+                        h.set(&format!("hwmon/{dev}/temp{n}_label"), &format!("{l}\n"));
+                    }
+                }
+            }
+            for (i, f) in CUR_FREQ_KHZ.iter().enumerate() {
+                h.set(
+                    &format!("cpufreq/policy{i}/scaling_cur_freq"),
+                    &format!("{f}\n"),
+                );
+                h.set(
+                    &format!("cpufreq/policy{i}/scaling_driver"),
+                    "amd-pstate-epp\n",
+                );
+            }
+            h
+        }
     }
 
     fn set_nic(h: &FakeHost, iface: &str, rx: u64, tx: u64) {
@@ -1115,5 +1488,232 @@ pub(crate) mod tests {
         let out = s.sample(UtcTimestamp(0));
         assert_eq!(val(&out, "host.disk.total", None), None);
         assert_eq!(val(&out, "host.cpu.util", None), None);
+    }
+
+    fn unit_of(s: &[MetricSample], name: &str) -> Option<MetricUnit> {
+        s.iter().find(|m| m.name == name).map(|m| m.unit)
+    }
+
+    #[test]
+    fn swap_pressure_parsers() {
+        let swap = parse_swap(ms_a2::MEMINFO).expect("swap");
+        assert_eq!(swap.total, 8_388_604 * 1024);
+        assert_eq!(swap.used(), (8_388_604 - 6_864_832) * 1024);
+        assert_eq!(
+            parse_swap("SwapTotal: 0 kB\nSwapFree: 0 kB\n").map(SwapInfo::used),
+            Some(0)
+        );
+        assert_eq!(parse_swap("MemTotal: 1 kB\n"), None);
+        // Inconsistent readings never underflow.
+        assert_eq!(
+            parse_swap("SwapTotal: 1 kB\nSwapFree: 2 kB\n").map(SwapInfo::used),
+            Some(0)
+        );
+
+        let p = parse_memory_pressure(ms_a2::PRESSURE).expect("psi");
+        assert_eq!(
+            p.some,
+            PsiAverages {
+                avg10: 0.0,
+                avg60: 0.0
+            }
+        );
+        assert_eq!(
+            p.full,
+            Some(PsiAverages {
+                avg10: 0.0,
+                avg60: 0.0
+            })
+        );
+        let loaded = "some avg10=12.34 avg60=3.10 avg300=0.80 total=99\nfull avg10=4.50 avg60=1.25 avg300=0.10 total=9\n";
+        let p = parse_memory_pressure(loaded).expect("psi");
+        assert_eq!(
+            p.some,
+            PsiAverages {
+                avg10: 12.34,
+                avg60: 3.1
+            }
+        );
+        assert_eq!(
+            p.full,
+            Some(PsiAverages {
+                avg10: 4.5,
+                avg60: 1.25
+            })
+        );
+        // Kernels without the full line; malformed or negative values.
+        let p = parse_memory_pressure("some avg10=1.00 avg60=2.00 avg300=3.00 total=1\n")
+            .expect("some only");
+        assert_eq!(p.full, None);
+        assert_eq!(parse_memory_pressure("full avg10=1.00 avg60=2.00\n"), None);
+        assert_eq!(parse_memory_pressure("some avg10=x avg60=1.00\n"), None);
+        assert_eq!(parse_memory_pressure("some avg10=-1 avg60=1.00\n"), None);
+        assert_eq!(parse_memory_pressure(""), None);
+    }
+
+    #[test]
+    fn temperature_and_clock_parsers() {
+        assert_eq!(parse_millidegrees("41625\n"), Some(41.625));
+        assert_eq!(parse_millidegrees("-5000"), Some(-5.0));
+        assert_eq!(parse_millidegrees("n/a"), None);
+        assert_eq!(temp_input_index("temp12_input"), Some(12));
+        assert_eq!(temp_input_index("temp1_label"), None);
+        assert_eq!(temp_input_index("tempx_input"), None);
+
+        let temps = cpu_temperatures(&ms_a2::host());
+        assert_eq!(
+            temps,
+            vec![
+                CpuTemp {
+                    sensor: "k10temp/Tctl".into(),
+                    celsius: Some(41.625)
+                },
+                CpuTemp {
+                    sensor: "k10temp/Tccd1".into(),
+                    celsius: Some(37.25)
+                },
+                CpuTemp {
+                    sensor: "k10temp/Tccd2".into(),
+                    celsius: Some(32.875)
+                },
+            ],
+            "only the CPU driver's sensors, in index order (no temp2 on k10temp)"
+        );
+
+        // Intel: coretemp; two sockets with the same labels stay apart; an
+        // unreadable input is unavailable; a missing label names the input.
+        let h = FakeHost::default();
+        for dev in ["hwmon3", "hwmon10"] {
+            h.set(&format!("hwmon/{dev}/name"), "coretemp\n");
+            h.set(&format!("hwmon/{dev}/temp1_label"), "Package id 0\n");
+            h.set(&format!("hwmon/{dev}/temp1_input"), "55000\n");
+        }
+        h.set("hwmon/hwmon10/temp2_input", "garbage");
+        h.set("hwmon/hwmon3/temp7_input", "50000");
+        let t = cpu_temperatures(&h);
+        assert_eq!(
+            t.iter()
+                .map(|t| (t.sensor.as_str(), t.celsius))
+                .collect::<Vec<_>>(),
+            vec![
+                ("coretemp/Package id 0", Some(55.0)),
+                ("coretemp/temp7", Some(50.0)),
+                ("coretemp/Package id 0@hwmon10", Some(55.0)),
+                ("coretemp/temp2", None),
+            ]
+        );
+        assert!(cpu_temperatures(&FakeHost::default()).is_empty());
+
+        let khz = current_freqs_khz(&ms_a2::host());
+        assert_eq!(khz.len(), 32);
+        let f = freq_stats(&khz).expect("freq");
+        assert_eq!(f.min, 1_493_903_000.0);
+        assert_eq!(f.max, 4_051_806_000.0);
+        let mean = ms_a2::CUR_FREQ_KHZ.iter().sum::<u64>() as f64 / 32.0 * 1000.0;
+        assert!((f.avg - mean).abs() < 1e-3, "{} vs {mean}", f.avg);
+        assert_eq!(freq_stats(&[]), None);
+        // Offline CPUs or drivers without the attribute are skipped.
+        let h = FakeHost::default();
+        h.set("cpufreq/policy0/scaling_cur_freq", "<unknown>\n");
+        h.set("cpufreq/policy1/scaling_cur_freq", "0\n");
+        h.set("cpufreq/policy2/scaling_cur_freq", "3000000\n");
+        h.set("cpufreq/policy3/scaling_driver", "acpi-cpufreq\n");
+        assert_eq!(current_freqs_khz(&h), vec![3_000_000]);
+    }
+
+    #[test]
+    fn host_sampler_reports_ms_a2_swap_pressure_temperature_and_clock() {
+        let h = ms_a2::host();
+        let mut s = HostSampler::new(h, "ubuntu", vec![], HOST_SAMPLE_INTERVAL);
+        let out = s.sample(UtcTimestamp(0));
+        assert_eq!(val(&out, "host.swap.total", None), Some(8_589_930_496.0));
+        assert_eq!(val(&out, "host.swap.used", None), Some(1_560_342_528.0));
+        assert_eq!(unit_of(&out, "host.swap.used"), Some(MetricUnit::Bytes));
+        for n in [
+            "host.mem.pressure.some.avg10",
+            "host.mem.pressure.some.avg60",
+            "host.mem.pressure.full.avg10",
+            "host.mem.pressure.full.avg60",
+        ] {
+            assert_eq!(val(&out, n, None), Some(0.0), "{n}: idle host, measured 0");
+            assert_eq!(unit_of(&out, n), Some(MetricUnit::Percent));
+        }
+        let temps: Vec<(&str, Option<f64>)> = out
+            .iter()
+            .filter(|m| m.name == "host.cpu.temp")
+            .map(|m| (m.labels["sensor"].as_str(), m.value))
+            .collect();
+        assert_eq!(
+            temps,
+            vec![
+                ("k10temp/Tctl", Some(41.625)),
+                ("k10temp/Tccd1", Some(37.25)),
+                ("k10temp/Tccd2", Some(32.875)),
+            ]
+        );
+        assert_eq!(unit_of(&out, "host.cpu.temp"), Some(MetricUnit::Celsius));
+        assert_eq!(val(&out, "host.cpu.freq.min", None), Some(1_493_903_000.0));
+        assert_eq!(val(&out, "host.cpu.freq.max", None), Some(4_051_806_000.0));
+        assert!(val(&out, "host.cpu.freq.avg", None).is_some_and(|f| f > 2.74e9 && f < 2.75e9));
+        assert_eq!(unit_of(&out, "host.cpu.freq.avg"), Some(MetricUnit::Hertz));
+        assert!(out.iter().all(|m| m.labels["host"] == "ubuntu"));
+
+        // Under load: pressure rises and the cores are throttled.
+        s.source.set(
+            "pressure/memory",
+            "some avg10=12.34 avg60=3.10 avg300=0.80 total=99\nfull avg10=4.50 avg60=1.25 avg300=0.10 total=9\n",
+        );
+        s.source.set("hwmon/hwmon2/temp1_input", "95125\n");
+        for i in 0..32 {
+            s.source
+                .set(&format!("cpufreq/policy{i}/scaling_cur_freq"), "2400000\n");
+        }
+        let out = s.sample(UtcTimestamp(2_000));
+        assert_eq!(val(&out, "host.mem.pressure.some.avg10", None), Some(12.34));
+        assert_eq!(val(&out, "host.mem.pressure.full.avg60", None), Some(1.25));
+        assert_eq!(
+            val(&out, "host.cpu.temp", Some(("sensor", "k10temp/Tctl"))),
+            Some(95.125)
+        );
+        assert_eq!(val(&out, "host.cpu.freq.max", None), Some(2.4e9));
+        assert_eq!(val(&out, "host.cpu.freq.min", None), Some(2.4e9));
+    }
+
+    #[test]
+    fn host_sampler_reports_missing_sources_as_unavailable() {
+        // A VM or container: no swap line, no PSI, no CPU hwmon driver and
+        // no cpufreq. Every value is unavailable, none is reported as 0.
+        let h = FakeHost::default();
+        h.set("meminfo", "MemTotal: 1000 kB\nMemAvailable: 250 kB\n");
+        h.set("hwmon/hwmon0/name", "nvme\n");
+        h.set("hwmon/hwmon0/temp1_input", "40000\n");
+        let mut s = HostSampler::new(h, "vm", vec![], HOST_SAMPLE_INTERVAL);
+        let out = s.sample(UtcTimestamp(0));
+        for n in [
+            "host.swap.total",
+            "host.swap.used",
+            "host.mem.pressure.some.avg10",
+            "host.mem.pressure.full.avg60",
+            "host.cpu.freq.min",
+            "host.cpu.freq.avg",
+            "host.cpu.freq.max",
+        ] {
+            assert!(out.iter().any(|m| m.name == n), "{n} is reported");
+            assert_eq!(val(&out, n, None), None, "{n}");
+        }
+        let temps: Vec<&MetricSample> = out.iter().filter(|m| m.name == "host.cpu.temp").collect();
+        assert_eq!(temps.len(), 1, "one unavailable value without a CPU sensor");
+        assert_eq!(temps[0].value, None);
+        assert!(!temps[0].labels.contains_key("sensor"));
+        assert_eq!(val(&out, "host.mem.util", None), Some(75.0));
+
+        // PSI without the full line (older kernels): some is still reported.
+        s.source.set(
+            "pressure/memory",
+            "some avg10=1.50 avg60=0.75 avg300=0.10 total=5\n",
+        );
+        let out = s.sample(UtcTimestamp(2_000));
+        assert_eq!(val(&out, "host.mem.pressure.some.avg10", None), Some(1.5));
+        assert_eq!(val(&out, "host.mem.pressure.full.avg10", None), None);
     }
 }

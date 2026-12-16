@@ -80,10 +80,11 @@ async fn fail_closed_vm_failure_executes_guard_verify_and_restart_in_order() {
     let calls = fakes.calls();
     let idx = |p: &str| calls.iter().position(|c| c.starts_with(p));
     let guard = idx("priv.nft_apply vopnsense_bridge").expect("guard");
+    let route_guard = idx("priv.nft_apply vopnsense_failclosed").expect("route guard");
     let verify = idx("priv.host_forwarding_status").expect("verify");
     let limiter = idx("limiter.try_begin").expect("limiter");
     let restart = idx("vm.restart_links_down").expect("restart");
-    assert!(guard < verify && verify < limiter && limiter < restart);
+    assert!(guard < route_guard && route_guard < verify && verify < limiter && limiter < restart);
     assert!(idx("priv.fallback_activate").is_none());
     assert_eq!(rt.engine().status().phase, RecoveryPhase::EnforcementLoss);
     assert!(

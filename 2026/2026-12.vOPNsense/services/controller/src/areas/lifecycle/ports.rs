@@ -26,6 +26,7 @@ use uuid::Uuid;
 use vop_contracts::api;
 use vop_contracts::privileged::PrivOp;
 use vop_domain::config::{DesiredConfig, VmResources};
+use vop_host::advisories::HostChecks;
 use vop_host::hypervisors::ExclusivityReport;
 use vop_network::mgmt::MgmtDiscovery;
 use vop_storage::fsprobe::FsProbe;
@@ -36,6 +37,18 @@ pub type Reporter = Arc<dyn Fn(String) + Send + Sync>;
 /// A reporter that drops every message.
 pub fn silent() -> Reporter {
     Arc::new(|_| {})
+}
+
+/// [`HostPort::nics`]: the NICs and the facts that could not be read
+/// (`<component>: <message>`, e.g. `nmcli` failing while NetworkManager
+/// runs), so a caller can say that its findings are incomplete instead of
+/// reporting nothing.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NicList {
+    /// NICs in the API shape.
+    pub nics: Vec<api::NicInfo>,
+    /// Collection errors.
+    pub errors: Vec<String>,
 }
 
 /// Result of the OS gate (DEV-001).
@@ -84,6 +97,18 @@ pub trait HostPort: Send + Sync + std::fmt::Debug {
         own_vm: Option<Uuid>,
         roles: &BTreeMap<String, String>,
     ) -> api::HostInventory;
+    /// Non-blocking host findings (advisories and the notes of facts that
+    /// could not be read) from cheap facts only (no ethtool, no hypervisor
+    /// scan); `roles` maps NIC stable ids to roles.
+    async fn advisories(&self, roles: &BTreeMap<String, String>) -> HostChecks;
+    /// Physical NICs in the API shape from cheap facts only (sysfs,
+    /// addresses, default routes, and `networkd_file`/`nm_state`/
+    /// `nm_connection` from `networkctl`/`nmcli` while those services run;
+    /// no ethtool, no hypervisor scan); `roles` maps NIC stable ids to
+    /// roles. No NICs and an error when the NIC list cannot be read; the
+    /// unit states, `networkctl` or `nmcli` failing are errors next to the
+    /// NICs.
+    async fn nics(&self, roles: &BTreeMap<String, String>) -> NicList;
     /// Foreign hypervisor detection (VM-002/VM-003).
     async fn exclusivity(&self, own_vm: Option<Uuid>) -> ExclusivityReport;
     /// Host routes and addresses for the management proposal (NET-009).
@@ -216,6 +241,8 @@ mod tests {
             report: api::PrerequisiteReport {
                 items: vec![],
                 conditions: vec![],
+                advisories: vec![],
+                notes: vec![],
             },
             blocking: vec!["x".into()],
             install_plan: None,

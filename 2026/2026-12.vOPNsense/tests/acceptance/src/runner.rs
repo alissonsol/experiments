@@ -1,4 +1,4 @@
-//! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004, REL-003
+//! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004, REL-001, REL-003, PERF-003
 // COPYRIGHT (c) 2026 by Alisson Sol et al.
 // GUID 42f88697-fd50-49e9-acec-bf20357efbe0
 //!
@@ -26,6 +26,7 @@ use crate::loadgen;
 use crate::model::{EndpointKind, Step, TestDef, TestKind};
 use crate::origin::OriginClient;
 use crate::remote::{self, CommandRunner};
+use crate::resources::{self, Window};
 use crate::results::{StepOutcome, StepRecord, TestResult, Verdict, combine};
 use crate::soak::{self, SoakMix};
 use crate::uds::ApiTransport;
@@ -457,7 +458,11 @@ impl Harness {
                     .await;
                     let config = self.snapshot_body("config", paths::CONFIG).await;
                     let versions = self.snapshot_body("versions", paths::VERSIONS).await;
-                    loadgen::bind_to_appliance(run, &root.join(id), config, versions)
+                    let run_dir = root.join(id);
+                    let run = loadgen::bind_to_appliance(run, &run_dir, config, versions);
+                    let trials = loadgen::trial_windows(&run_dir, &run.raw["matrix"]);
+                    let span = Window::span("trials", &trials);
+                    self.with_host_resources(run, span, &trials, dir).await?
                 }
                 _ => blocked_run("performance evidence location not declared".into()),
             },
@@ -484,13 +489,59 @@ impl Harness {
                             return Err(e);
                         }
                         run.raw["mix"] = json!(mix_path);
-                        run
+                        let span = soak_window(&run.raw, UtcTimestamp::now());
+                        self.with_host_resources(run, span, &[], dir).await?
                     }
                     Err(errs) => blocked_run(errs.join("; ")),
                 },
                 Err(e) => blocked_run(e),
             },
         })
+    }
+
+    /// Adds the host resource record of `span` (and its `parts`) to a
+    /// step that ran: `raw.host_resources`, a sentence in the observed
+    /// text and `logs/host-resources.jsonl`. The outcome is unchanged
+    /// (PERF-003 and REL-001 evidence, [`crate::resources`]).
+    async fn with_host_resources(
+        &self,
+        mut run: StepRun,
+        span: Option<Window>,
+        parts: &[Window],
+        dir: &TestDir,
+    ) -> Result<StepRun, EvidenceError> {
+        let rec = match span {
+            Some(span) => {
+                resources::record(
+                    self.api.as_ref(),
+                    &span,
+                    parts,
+                    self.timing.poll,
+                    resources::EXPORT_TIMEOUT,
+                )
+                .await
+            }
+            None => resources::Recording {
+                raw: json!({ "error": "no time window: no trial or soak start and end times were recorded" }),
+                observed: "host resources not recorded: no trial or soak start and end times"
+                    .into(),
+                log: None,
+            },
+        };
+        let mut raw = rec.raw;
+        if let Some(bytes) = &rec.log {
+            raw["log"] = json!(dir.write_log(resources::LOG_NAME, bytes)?);
+        }
+        if run.raw.is_null() {
+            run.raw = json!({});
+        }
+        run.raw["host_resources"] = raw;
+        run.observed = if run.observed.is_empty() {
+            rec.observed
+        } else {
+            format!("{}; {}", run.observed, rec.observed)
+        };
+        Ok(run)
     }
 
     fn result(
@@ -524,6 +575,16 @@ impl Harness {
             verdict,
         }
     }
+}
+
+/// The soak's window: `wall_start` of its raw evidence until `now`.
+pub fn soak_window(raw: &Value, now: UtcTimestamp) -> Option<Window> {
+    let from = UtcTimestamp::parse_rfc3339(raw["wall_start"].as_str()?).ok()?;
+    (now >= from).then(|| Window {
+        label: "soak".into(),
+        from,
+        to: now,
+    })
 }
 
 fn push_unique(v: &mut Vec<String>, s: String) {

@@ -1265,10 +1265,73 @@ pub struct NicInfo {
     pub sriov: bool,
     /// Role assigned in the applied configuration.
     pub role: Option<String>,
+    /// Bridge, bond or VRF the NIC is enslaved to (`/sys/class/net/<nic>/master`).
+    #[serde(default)]
+    pub master: Option<String>,
+    /// systemd-networkd `.network` file that configures the NIC, if any
+    /// (`networkctl list`).
+    #[serde(default)]
+    pub networkd_file: Option<String>,
+    /// NetworkManager device state (`connected`, `unmanaged`,
+    /// `connected (externally)`, ...), if NetworkManager runs.
+    #[serde(default)]
+    pub nm_state: Option<String>,
+    /// Active NetworkManager connection (profile) on the NIC, if any.
+    #[serde(default)]
+    pub nm_connection: Option<String>,
 }
 
-/// `GET /host/inventory` response.
+/// Weight of a [`HostAdvisory`]. Neither level blocks activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub enum HostAdvisoryLevel {
+    /// Recorded for the operator and qualification (QUAL-001); no action
+    /// expected.
+    Note,
+    /// Can affect activation, qualification or operation; the operator
+    /// should act or accept it.
+    Warning,
+}
+
+/// A non-blocking finding about the host (host firewall, forwarding,
+/// network management, administration path, NIC, power, boot, ...).
+/// Advisories never block activation; blocking conditions stay in
+/// [`PrerequisiteReport::conditions`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct HostAdvisory {
+    /// Stable identifier (`firewall.ufw`, `network.dual_managed`,
+    /// `service.networkd`, ...).
+    pub id: String,
+    /// Weight.
+    pub level: HostAdvisoryLevel,
+    /// Requirement IDs the finding relates to (`PRE-001, NET-009`).
+    pub req: String,
+    /// NIC, unit or libvirt network the finding is about.
+    pub subject: Option<String>,
+    /// What was found.
+    pub message: String,
+    /// What the operator can do (text only; never a privileged operation).
+    pub remedy: Option<String>,
+    /// Activation asks for an explicit acknowledgement (APPROVE) before it
+    /// proceeds.
+    #[serde(default)]
+    pub ack_required: bool,
+}
+
+/// Ids of the host firewall warnings about the guest's connections to the
+/// controller on `vopmgmt0`, the input path (HW-03). Such a firewall makes
+/// the unattended bootstrap stall: the activation names the first one when
+/// the bootstrap fails or `vop-guestd` does not answer, and the setup
+/// wizard lists them before Activate (`GUEST_INPUT_FIREWALL_IDS` in
+/// `ui/shared/src/generated/constants.ts`). `firewall.ufw_forward` and
+/// `firewall.nftables_flush` concern other paths and are not among them.
+pub const GUEST_INPUT_FIREWALL_IDS: [&str; 3] =
+    ["firewall.ufw", "firewall.firewalld", "firewall.nftables"];
+
+/// `GET /host/inventory` response.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct HostInventory {
     /// Collection time.
@@ -1295,6 +1358,21 @@ pub struct HostInventory {
     /// Filesystem free.
     #[schema(value_type = Option<u64>)]
     pub fs_free: Option<Bytes>,
+    /// Non-blocking findings from the inventory (per-NIC facts such as
+    /// fixed VLAN filtering; QUAL-001).
+    #[serde(default)]
+    pub advisories: Vec<HostAdvisory>,
+    /// SHA-256 over the qualification profile (QUAL-001); empty when not
+    /// computed.
+    #[serde(default)]
+    pub qualification_fingerprint: String,
+    /// The qualification-relevant subset of the inventory as key/value
+    /// items (`cpu.model`, `nic.<id>.driver`, ...), the input of the
+    /// fingerprint.
+    #[serde(default)]
+    #[ts(type = "Record<string, string>")]
+    #[schema(value_type = std::collections::HashMap<String, String>)]
+    pub qualification_profile: BTreeMap<String, String>,
 }
 
 /// Status of one prerequisite package.
@@ -1312,13 +1390,22 @@ pub struct PrerequisiteItem {
 }
 
 /// `GET /host/prerequisites` response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct PrerequisiteReport {
     /// Packages.
     pub items: Vec<PrerequisiteItem>,
-    /// Other unmet conditions (KVM, IOMMU, groups).
+    /// Other unmet conditions (KVM, IOMMU, groups). Each one blocks
+    /// activation.
     pub conditions: Vec<String>,
+    /// Non-blocking findings (warnings and notes). They never affect
+    /// [`PrerequisiteReport::satisfied`].
+    #[serde(default)]
+    pub advisories: Vec<HostAdvisory>,
+    /// Parts of the evaluation that could not be completed (a command
+    /// failed, a file was unreadable).
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 impl PrerequisiteReport {
@@ -2977,6 +3064,12 @@ pub struct TelemetryExportRequest {
     /// To.
     #[schema(value_type = Option<i64>)]
     pub to: Option<UtcTimestamp>,
+    /// Metrics dataset only: export just these metric names (for example
+    /// the host resource series vop-qual records for FG-07 and the soak).
+    /// Absent or empty: every metric.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub metrics: Option<Vec<String>>,
 }
 
 /// `GET /telemetry/exports/{id}` response.
@@ -3326,10 +3419,43 @@ mod tests {
                 },
             ],
             conditions: vec![],
+            advisories: vec![],
+            notes: vec![],
         };
         assert_eq!(r.missing(), vec!["libvirt-daemon-system"]);
         assert!(!r.satisfied());
         json_round_trip(&r);
+    }
+
+    #[test]
+    fn advisories_and_notes_never_block() {
+        let r = PrerequisiteReport {
+            advisories: vec![HostAdvisory {
+                id: "firewall.ufw".into(),
+                level: HostAdvisoryLevel::Warning,
+                req: "PRE-001".into(),
+                subject: Some("ufw.service".into()),
+                message: "ufw drops input".into(),
+                remedy: Some("allow the bridge".into()),
+                ack_required: true,
+            }],
+            notes: vec!["live ruleset not readable".into()],
+            ..Default::default()
+        };
+        assert!(r.satisfied());
+        assert!(r.missing().is_empty());
+        json_round_trip(&r);
+        let v = serde_json::to_value(&r).expect("json");
+        assert_eq!(v["advisories"][0]["level"], "warning");
+        // Reports written before the fields existed still parse.
+        let old: PrerequisiteReport =
+            serde_json::from_str(r#"{"items":[],"conditions":["x"]}"#).expect("old report");
+        assert!(old.advisories.is_empty() && old.notes.is_empty() && !old.satisfied());
+        let a: HostAdvisory = serde_json::from_str(
+            r#"{"id":"a","level":"note","req":"PRE-001","subject":null,"message":"m","remedy":null}"#,
+        )
+        .expect("advisory without ack_required");
+        assert!(!a.ack_required);
     }
 
     #[test]
@@ -3669,7 +3795,20 @@ mod tests {
             format: ExportFormat::Csv,
             from: None,
             to: None,
+            metrics: None,
         });
+        json_round_trip(&TelemetryExportRequest {
+            dataset: ExportDataset::Metrics,
+            format: ExportFormat::Jsonl,
+            from: Some(UtcTimestamp(1)),
+            to: Some(UtcTimestamp(2)),
+            metrics: Some(vec![crate::metrics::HOST_CPU_TEMP.into()]),
+        });
+        // Requests without `metrics` (older clients) still parse.
+        let old: TelemetryExportRequest =
+            serde_json::from_str(r#"{"dataset":"metrics","format":"csv","from":null,"to":null}"#)
+                .expect("older request");
+        assert_eq!(old.metrics, None);
         json_round_trip(&IdsRuleReview {
             version: "v".into(),
             decisions: vec![IdsRuleDecision {

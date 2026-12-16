@@ -4,7 +4,9 @@
 //!
 //! Configuration transaction endpoints (design 20.2 `/config/*`): the
 //! applied configuration, revisions, drafts (create, patch, validate,
-//! plan, approve, apply, discard), import and plain export. The protected
+//! plan, approve, apply, discard), import and plain export. Validation
+//! adds the host-dependent warnings of the lifecycle area
+//! (`lifecycle::host::draft_host_warnings`) to its answer. The protected
 //! export (`POST /config/export`) belongs to the configuration & security
 //! area.
 
@@ -76,7 +78,16 @@ async fn validate(
     State(ctx): State<AppState>,
     Path(id): Path<RevisionId>,
 ) -> ApiResult<axum::Json<ValidationReport>> {
-    Ok(axum::Json(ctx.config_txn.validate(id)?))
+    let mut report = ctx.config_txn.validate(id)?;
+    // Host-dependent warnings (role NICs as the host uses them today;
+    // HW-01, HW-05) are added to this answer only: they never change
+    // validity and are not stored with the draft, because host facts
+    // change.
+    let cfg = ctx.config_txn.draft(id)?.config;
+    report
+        .issues
+        .extend(crate::areas::lifecycle::host::draft_host_warnings(&ctx, &cfg).await);
+    Ok(axum::Json(report))
 }
 
 async fn plan(

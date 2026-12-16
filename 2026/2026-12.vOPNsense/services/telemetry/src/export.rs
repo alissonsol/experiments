@@ -77,12 +77,12 @@ pub enum ExportQuery {
     Proxy(ProxyFilter),
     /// Operational events.
     Operational(OpEventFilter),
-    /// Metrics (both resolutions), optionally one metric name.
+    /// Metrics (both resolutions), optionally restricted to some names.
     Metrics {
         /// Time range.
         range: TimeRange,
-        /// Metric name.
-        name: Option<String>,
+        /// Metric names to export (empty: every metric).
+        names: Vec<String>,
     },
 }
 
@@ -103,7 +103,11 @@ impl ExportQuery {
                 range,
                 ..Default::default()
             })),
-            ExportDataset::Metrics => Ok(ExportQuery::Metrics { range, name: None }),
+            ExportDataset::Metrics => {
+                let names = req.metrics.clone().unwrap_or_default();
+                check_metric_names(&names)?;
+                Ok(ExportQuery::Metrics { range, names })
+            }
             other => Err(TelemetryError::UnsupportedDataset(enum_name(&other))),
         }
     }
@@ -434,19 +438,40 @@ fn stream_pages<T: serde::de::DeserializeOwned, W: Write>(
     }
 }
 
+/// Most metric names one export may select (each is a bound parameter).
+pub const MAX_EXPORT_NAMES: usize = 64;
+
+/// The metric-name selection of a metrics export is bounded
+/// ([`MAX_EXPORT_NAMES`]). [`ExportQuery::from_api`] applies it, so the
+/// controller rejects such a request before it starts an export operation.
+fn check_metric_names(names: &[String]) -> TelemetryResult<()> {
+    if names.len() > MAX_EXPORT_NAMES {
+        return Err(TelemetryError::InvalidQuery(format!(
+            "at most {MAX_EXPORT_NAMES} metric names per export, {} given",
+            names.len()
+        )));
+    }
+    Ok(())
+}
+
 fn stream_metrics<W: Write>(
     store: &Store,
     range: &TimeRange,
-    name: Option<&str>,
+    names: &[String],
     rw: &mut RowWriter<W>,
 ) -> TelemetryResult<()> {
+    check_metric_names(names)?;
     let mut w = Where::default();
     w.range(range);
     let mut params = w.params.clone();
     let mut cond = w.sql();
-    if let Some(n) = name {
-        params.push(rusqlite::types::Value::Text(n.to_owned()));
-        cond.push_str(&format!(" AND name = ?{}", params.len()));
+    if !names.is_empty() {
+        let mut slots = Vec::with_capacity(names.len());
+        for n in names {
+            params.push(rusqlite::types::Value::Text(n.clone()));
+            slots.push(format!("?{}", params.len()));
+        }
+        cond.push_str(&format!(" AND name IN ({})", slots.join(", ")));
     }
     let sql = format!(
         "SELECT ts, interval_ms, name, labels, unit, value, value, value, CASE WHEN value IS NULL THEN 0 ELSE 1 END \
@@ -526,9 +551,7 @@ pub fn export_to_file(
                 let w = op_where(f, store.fts_enabled());
                 stream_pages(store, OPERATIONAL, &f.range, &w, &mut rw, op_row)?;
             }
-            ExportQuery::Metrics { range, name } => {
-                stream_metrics(store, range, name.as_deref(), &mut rw)?
-            }
+            ExportQuery::Metrics { range, names } => stream_metrics(store, range, names, &mut rw)?,
         }
         let (out, rows, bytes, sha256) = rw.finish().map_err(|e| TelemetryError::io(&tmp, e))?;
         let file = out
@@ -819,6 +842,7 @@ mod tests {
             format: ApiFormat::Csv,
             from: None,
             to: None,
+            metrics: None,
         };
         let s = export_from_api(&store, &req, &dir, "op-1").expect("export");
         assert_eq!(s.path, dir.join("op-1-metrics.csv"));
@@ -830,7 +854,7 @@ mod tests {
             &store,
             &ExportQuery::Metrics {
                 range: TimeRange::default(),
-                name: Some("host.cpu.util".into()),
+                names: vec!["host.cpu.util".into()],
             },
             ExportFormat::Jsonl,
             &dir.join("m.jsonl"),
@@ -843,12 +867,70 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| r["resolution_ms"] == 60_000));
+        // The API's metric-name filter (vop-qual's host resource series):
+        // only the named metrics, none for an unknown name, and a bounded
+        // number of names.
+        let named = |metrics: Vec<&str>| TelemetryExportRequest {
+            dataset: ExportDataset::Metrics,
+            format: ApiFormat::Jsonl,
+            from: None,
+            to: None,
+            metrics: Some(metrics.into_iter().map(str::to_owned).collect()),
+        };
+        let s = export_from_api(&store, &named(vec!["host.cpu.util", "nope"]), &dir, "n1")
+            .expect("export");
+        assert_eq!(s.rows, 2);
+        assert!(
+            std::fs::read_to_string(&s.path)
+                .expect("r")
+                .lines()
+                .all(|l| l.contains("\"host.cpu.util\""))
+        );
+        let s = export_from_api(&store, &named(vec!["nope"]), &dir, "n2").expect("export");
+        assert_eq!(s.rows, 0);
+        let s = export_from_api(&store, &named(vec![]), &dir, "n3").expect("export");
+        assert_eq!(s.rows, 2, "an empty list exports every metric");
+        let many: Vec<String> = (0..=MAX_EXPORT_NAMES).map(|i| format!("m.{i}")).collect();
+        let too_many = named(many.iter().map(String::as_str).collect());
+        assert!(matches!(
+            export_from_api(&store, &too_many, &dir, "n4"),
+            Err(TelemetryError::InvalidQuery(_))
+        ));
+        // The bound is part of request validation (the controller checks
+        // the request with `from_api` before it starts an export), not
+        // only of the export run.
+        assert!(matches!(
+            ExportQuery::from_api(&too_many),
+            Err(TelemetryError::InvalidQuery(m)) if m.contains("at most 64 metric names")
+        ));
+        let limit = named(
+            many[..MAX_EXPORT_NAMES]
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        );
+        assert!(ExportQuery::from_api(&limit).is_ok());
+        assert!(!dir.join("n4-metrics.jsonl").exists());
+        // Direct queries keep the bound as well.
+        assert!(matches!(
+            export_to_file(
+                &store,
+                &ExportQuery::Metrics {
+                    range: TimeRange::default(),
+                    names: many.clone(),
+                },
+                ExportFormat::Jsonl,
+                &dir.join("n5.jsonl"),
+            ),
+            Err(TelemetryError::InvalidQuery(_))
+        ));
 
         let req = TelemetryExportRequest {
             dataset: ExportDataset::SecurityEvents,
             format: ApiFormat::Jsonl,
             from: Some(UtcTimestamp(DAY1 + 1_500)),
             to: None,
+            metrics: None,
         };
         let s = export_from_api(&store, &req, &dir, "op_2").expect("export");
         assert_eq!(s.rows, 1);
@@ -858,6 +940,7 @@ mod tests {
             format: ApiFormat::Csv,
             from: None,
             to: None,
+            metrics: None,
         };
         assert_eq!(export_from_api(&store, &req, &dir, "p").expect("e").rows, 1);
         let bad = TelemetryExportRequest {
@@ -865,6 +948,7 @@ mod tests {
             format: ApiFormat::Csv,
             from: None,
             to: None,
+            metrics: None,
         };
         assert!(matches!(
             export_from_api(&store, &bad, &dir, "x"),
@@ -875,6 +959,7 @@ mod tests {
             format: ApiFormat::Csv,
             from: None,
             to: None,
+            metrics: None,
         };
         assert!(ExportQuery::from_api(&bad).is_err());
         assert!(matches!(

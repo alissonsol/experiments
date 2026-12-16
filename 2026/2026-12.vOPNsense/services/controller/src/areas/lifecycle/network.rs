@@ -162,22 +162,6 @@ pub async fn capture(
     Ok(summary)
 }
 
-/// Sysctl values recorded by a capture (empty when unreadable).
-fn captured_sysctls(ctx: &AppState, capture_id: &str) -> BTreeMap<String, String> {
-    let Some(root) = ctx.runtime_root() else {
-        return BTreeMap::new();
-    };
-    let path = root
-        .path()
-        .join("host-capture")
-        .join(capture_id)
-        .join("sysctl.json");
-    vop_storage::atomic::read_json(&path)
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-}
-
 /// The restore operations of `capture_id`, in order.
 pub async fn restore_ops(
     ctx: &AppState,
@@ -188,14 +172,10 @@ pub async fn restore_ops(
     let topo = vop_network::HostTopology::from_config(cfg, &nics)
         .and_then(|t| t.render())
         .map_err(|e| e.to_string())?;
-    let plan = vop_network::capture::restore_plan(
-        capture_id,
-        &topo,
-        &nics,
-        &captured_sysctls(ctx, capture_id),
-        true,
-    )
-    .map_err(|e| e.to_string())?;
+    // The captured sysctl values are in the capture's root-only manifest;
+    // the helper's RestoreHostNetwork puts them back itself.
+    let plan = vop_network::capture::restore_plan(capture_id, &topo, &nics, true)
+        .map_err(|e| e.to_string())?;
     Ok(plan.priv_ops())
 }
 
@@ -326,7 +306,6 @@ mod tests {
         );
         assert!(resolve_capture(&ctx, None).is_err());
         assert!(resolve_capture(&ctx, Some("cap-x".into())).is_err());
-        assert!(captured_sysctls(&ctx, "cap-x").is_empty());
         let op = Operator {
             actor: crate::testkit::operator(),
             via: crate::auth::Via::Socket,

@@ -19,6 +19,7 @@
 
 use crate::config_txn::SecretInputs;
 use crate::guest::GuestError;
+use crate::ops::StepCx;
 use async_trait::async_trait;
 use vop_contracts::guest::{
     AliasUpdate, ConfigApply, ConfigApplyResult, GuestFileWriteRequest, GuestFileWriteResult,
@@ -140,12 +141,13 @@ pub trait ApplyPorts: Send + Sync {
     async fn secret(&self, r: &SecretRef) -> Option<Secret<String>>;
     /// Stores secret values supplied with a draft (DAT-003).
     async fn store_secrets(&self, secrets: &SecretInputs) -> Result<(), PortError>;
-    /// Applies the host bridge topology (privileged).
+    /// Applies the host bridge topology (privileged). Returns the helper's
+    /// result message (bridge netfilter keys turned off, HW-05 warnings).
     async fn apply_host_topology(
         &self,
         actor: &Actor,
         spec: &HostTopologySpec,
-    ) -> Result<(), PortError>;
+    ) -> Result<String, PortError>;
     /// Redefines the VM with new resources.
     async fn define_vm(&self, actor: &Actor, resources: &VmResources) -> Result<(), PortError>;
     /// `POST /v1/config/apply`.
@@ -159,6 +161,21 @@ pub trait ApplyPorts: Send + Sync {
     async fn put_alias(&self, update: &AliasUpdate) -> Result<(), PortError>;
     /// Stores the fail-open fallback profile under the runtime root.
     async fn save_fallback(&self, profile: &FallbackProfile) -> Result<(), PortError>;
+    /// The host administration path before a change of the interface
+    /// roles moves other NICs into the bridges (HW-01): records the
+    /// `access.*` warnings for the roles of `next` and asks `actor` for an
+    /// acknowledgement (typed `APPROVE`) of those that need one; a denial
+    /// fails. Returns the text to record on the step (`None`: no warning).
+    /// The default finds nothing: without host discovery there are no
+    /// facts to check.
+    async fn acknowledge_host_access(
+        &self,
+        _cx: &StepCx,
+        _actor: Option<&Actor>,
+        _next: &DesiredConfig,
+    ) -> Result<Option<String>, PortError> {
+        Ok(None)
+    }
     /// The rogue DHCP gate (NET-004): probes the networks whose DHCP goes
     /// from off (`applied`) to on (`next`) and fails, raising the
     /// `rogue-dhcp-server` alarm for a foreign server, unless every one is
@@ -214,7 +231,7 @@ impl ApplyPorts for NoPorts {
         &self,
         _actor: &Actor,
         _spec: &HostTopologySpec,
-    ) -> Result<(), PortError> {
+    ) -> Result<String, PortError> {
         none()
     }
     async fn define_vm(&self, _actor: &Actor, _resources: &VmResources) -> Result<(), PortError> {

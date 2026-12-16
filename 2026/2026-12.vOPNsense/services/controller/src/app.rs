@@ -36,7 +36,7 @@ use vop_contracts::errors::ApiError;
 use vop_contracts::privileged::ApprovalKey;
 use vop_domain::UtcTimestamp;
 use vop_domain::capability::{Capability, CapabilityId};
-use vop_domain::ids::OperationId;
+use vop_domain::ids::{OperationId, RevisionId};
 use vop_host::HostDeps;
 use vop_storage::bootstrap::InstallToml;
 use vop_storage::runtime_root::RuntimeRoot;
@@ -330,6 +330,12 @@ impl AppContext {
 
     /// Like [`AppContext::fake`] in the given mode.
     pub fn fake_with(dir: &Path, mode: Mode) -> Result<FakeApp, AppError> {
+        Self::fake_with_settings(Settings::in_dir(mode, dir))
+    }
+
+    /// Like [`AppContext::fake`] with the given settings (for example an
+    /// installed controller's `install.toml`).
+    pub fn fake_with_settings(settings: Settings) -> Result<FakeApp, AppError> {
         let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
         let clock = Arc::new(ManualClock::new(UtcTimestamp::from_millis(
             i64::try_from(now_ms).unwrap_or(0),
@@ -359,14 +365,7 @@ impl AppContext {
             accounts: accounts.clone(),
         };
         let tls = admin_tls::ephemeral(time::OffsetDateTime::now_utc())?;
-        let ctx = Self::build(
-            Settings::in_dir(mode, dir),
-            ports,
-            clock.clone(),
-            key,
-            tls,
-            None,
-        )?;
+        let ctx = Self::build(settings, ports, clock.clone(), key, tls, None)?;
         ctx.secrets
             .set_master_key(vop_storage::secrets::MasterKey::from_bytes([0x6d; 32]));
         Ok(FakeApp {
@@ -405,11 +404,10 @@ impl AppContext {
         *self.runtime_root.write() = Some(root);
     }
 
-    /// `GET /setup/status`.
-    pub fn setup_status(&self) -> Result<SetupStatus, ApiError> {
-        let progress = self.setup.read().clone();
-        let root = self.runtime_root();
-        let draft = self
+    /// The newest open draft (draft, validated, planned or approved): the
+    /// one the setup wizard resumes and activates.
+    pub fn open_draft(&self) -> Result<Option<RevisionId>, ApiError> {
+        Ok(self
             .config_txn
             .revisions()?
             .revisions
@@ -424,7 +422,14 @@ impl AppContext {
                 )
             })
             .map(|r| r.id)
-            .max();
+            .max())
+    }
+
+    /// `GET /setup/status`.
+    pub fn setup_status(&self) -> Result<SetupStatus, ApiError> {
+        let progress = self.setup.read().clone();
+        let root = self.runtime_root();
+        let draft = self.open_draft()?;
         let applied = self.config_txn.applied()?.is_some();
         let root_path = root
             .as_ref()

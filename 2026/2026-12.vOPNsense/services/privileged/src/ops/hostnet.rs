@@ -14,19 +14,35 @@
 //!   a descriptor-pinned [`DirHandle`] (no path re-resolution, no symlinks);
 //!   `host-capture` itself must be owned by the helper.
 //! * `ApplyHostTopology` first checks the NIC identities the spec carries
-//!   (udev `ID_PATH` and permanent MAC of each named NIC), then writes the `90-vopnsense-*` bridge files, the
+//!   (udev `ID_PATH` and permanent MAC of each named NIC) and turns bridge
+//!   netfilter off when `br_netfilter` is loaded (`/proc/sys/net/bridge`
+//!   exists: every `net.bridge.bridge-nf-call-*` that is not `0` is set
+//!   to `0`, design 12.1; with it on, bridged LAN/WAN frames would pass
+//!   the host's iptables/nftables forward hooks, where the route guard
+//!   `inet vopnsense_failclosed` and a host firewall's FORWARD policy would
+//!   drop them; the helper's start turns it off again while the topology
+//!   is applied, because `sysctl -w` does not survive a reboot). Then it
+//!   writes the `90-vopnsense-*` bridge files, the
 //!   `00-vopnsense-port-*` port files and the NetworkManager unmanaged
 //!   drop-in atomically, removes stale vOPNsense files, then `networkctl
 //!   reload` + `reconfigure`, and verifies with `ip -j link show dev <nic>`
 //!   that each NIC's master is its bridge (retried for
 //!   `link_verify_attempts`); a NIC kept out of its bridge by another
-//!   configuration fails the operation. Unchanged files with both NICs
+//!   configuration fails the operation. It then checks, as warnings in
+//!   the result (HW-05), that NetworkManager reports each NIC `10
+//!   (unmanaged)` (`nmcli -g GENERAL.STATE device show`; skipped without
+//!   nmcli or a running NetworkManager) and that no address other than a
+//!   link-local one is left on the NICs. Unchanged files with both NICs
 //!   already enslaved run nothing else (idempotent).
 //! * `RestoreHostNetwork` removes the vOPNsense files, restores the captured
-//!   files, deletes the bridges, reloads networkd and NetworkManager and
-//!   restores the captured sysctls. It accepts only a capture directory
-//!   owned by the helper and restores only into the configured source
-//!   directories.
+//!   files, deletes the bridges, reloads networkd, reloads NetworkManager's
+//!   connection profiles from disk (`nmcli connection reload`) and its
+//!   configuration (`nmcli general reload`), restores the captured
+//!   sysctls (the bridge-netfilter values included) and, once all of that
+//!   succeeded, removes the topology record and the persisted boot guard
+//!   (`/etc/nftables.d/vopnsense_boot_guard.nft`). It accepts only a
+//!   capture directory owned by the helper and restores only into the
+//!   configured source directories.
 
 use super::system::link_master;
 use super::{OpContext, Warnings, done};
@@ -45,7 +61,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use vop_contracts::privileged::{HostTopologySpec, PrivOutput};
+use vop_contracts::privileged::{
+    HOST_NETWORK_CAPTURE_MANIFEST, HOST_NETWORK_CAPTURE_OUTPUTS, HostTopologySpec, PrivOutput,
+};
 use vop_domain::network::MacAddr;
 use vop_domain::units::UtcTimestamp;
 
@@ -57,6 +75,17 @@ const MAX_FILES: usize = 2000;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// Maximum directory depth captured.
 const MAX_DEPTH: usize = 4;
+/// `br_netfilter`'s sysctl directory; it exists only while the module is
+/// loaded.
+const BRIDGE_NF_DIR: &str = "/proc/sys/net/bridge";
+/// Bridge netfilter keys `ApplyHostTopology` turns off (design 12.1).
+const BRIDGE_NF_KEYS: [&str; 3] = [
+    "net.bridge.bridge-nf-call-iptables",
+    "net.bridge.bridge-nf-call-ip6tables",
+    "net.bridge.bridge-nf-call-arptables",
+];
+/// NetworkManager device state "unmanaged".
+const NM_STATE_UNMANAGED: u32 = 10;
 /// Sysctls recorded by the capture.
 const CAPTURED_SYSCTLS: [&str; 6] = [
     "net.ipv4.ip_forward",
@@ -253,18 +282,19 @@ pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
     }
 
     let mut cmds = Vec::new();
+    let [addr, link, route4, route6, ruleset] = HOST_NETWORK_CAPTURE_OUTPUTS;
     let specs = [
-        (commands::ip_json(&["addr", "show"]), "ip-addr.json"),
-        (commands::ip_json(&["link", "show"]), "ip-link.json"),
+        (commands::ip_json(&["addr", "show"]), addr),
+        (commands::ip_json(&["link", "show"]), link),
         (
             commands::ip_json(&["route", "show", "table", "all"]),
-            "ip-route4.json",
+            route4,
         ),
         (
             commands::ip_json(&["-6", "route", "show", "table", "all"]),
-            "ip-route6.json",
+            route6,
         ),
-        (commands::nft_list_ruleset(), "nft-ruleset.nft"),
+        (commands::nft_list_ruleset(), ruleset),
     ];
     let mut failures = 0;
     for (spec, file) in specs {
@@ -304,8 +334,8 @@ pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
         sysctls,
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| OpError::Failed(e.to_string()))?;
-    dir.write("manifest.json", &bytes, 0o600, None)
-        .map_err(|e| OpError::io(&dir_path.join("manifest.json"), e))?;
+    dir.write(HOST_NETWORK_CAPTURE_MANIFEST, &bytes, 0o600, None)
+        .map_err(|e| OpError::io(&dir_path.join(HOST_NETWORK_CAPTURE_MANIFEST), e))?;
     tracing::info!(capture_id = %id, failures, "host network captured");
     Ok(PrivOutput::Captured {
         capture_id: id,
@@ -411,11 +441,114 @@ async fn verify_identities(ctx: &OpContext, spec: &HostTopologySpec) -> Result<(
     Ok(())
 }
 
+/// Turns bridge netfilter off when `br_netfilter` is loaded: every
+/// `bridge-nf-call-*` key whose `/proc/sys/net/bridge` file does not read
+/// `0` is set to `0` with `sysctl -w`. Returns the keys it changed. The
+/// capture taken before activation recorded the previous values, which
+/// `RestoreHostNetwork` puts back. `sysctl -w` lasts until the next boot,
+/// where the module comes back with its defaults (`1`), so the helper's
+/// start runs this again while a topology is applied
+/// ([`super::nft::apply_boot_guard`]).
+pub(super) async fn disable_bridge_netfilter(ctx: &OpContext) -> Result<Vec<String>, OpError> {
+    let dir = ctx.cfg.paths.host_path(Path::new(BRIDGE_NF_DIR));
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut changed = Vec::new();
+    for key in BRIDGE_NF_KEYS {
+        let leaf = key.rsplit('.').next().unwrap_or(key);
+        let current = std::fs::read_to_string(dir.join(leaf)).ok();
+        if current.as_deref().map(str::trim) == Some("0") {
+            continue;
+        }
+        ctx.run(commands::sysctl_write(key, "0"), &[])
+            .await
+            .map_err(|e| OpError::Failed(format!("cannot turn bridge netfilter off: {e}")))?;
+        changed.push(format!("{key}=0"));
+    }
+    Ok(changed)
+}
+
+/// The leading number of `nmcli -g GENERAL.STATE device show` output
+/// (`10 (unmanaged)` → 10).
+fn nm_state_number(text: &str) -> Option<u32> {
+    text.split_whitespace().next()?.parse().ok()
+}
+
+/// The role NICs NetworkManager still reports as managed (`(nic, state)`).
+/// A NIC NetworkManager does not know, NetworkManager not running (exit 8)
+/// or nmcli missing count as unmanaged.
+async fn nm_still_managing(ctx: &OpContext, spec: &HostTopologySpec) -> Vec<(String, String)> {
+    let mut managed = Vec::new();
+    for nic in [&spec.wan_nic, &spec.lan_nic] {
+        let Some(out) = ctx.probe(commands::nmcli_device_state(nic)).await else {
+            return Vec::new();
+        };
+        if !out.success() {
+            continue;
+        }
+        let text = out.stdout_text();
+        if nm_state_number(&text).is_some_and(|n| n != NM_STATE_UNMANAGED) {
+            managed.push((nic.clone(), text.trim().to_owned()));
+        }
+    }
+    managed
+}
+
+/// HW-05 checks after the bridges took the NICs, reported as warnings:
+/// NetworkManager let go of both NICs (polled like the port check, since
+/// `nmcli general reload conf` takes effect asynchronously), and no
+/// address other than a link-local one is left on them.
+async fn check_released(ctx: &OpContext, spec: &HostTopologySpec, w: &mut Warnings) {
+    let attempts = ctx.cfg.link_verify_attempts.max(1);
+    let mut managed = Vec::new();
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            tokio::time::sleep(ctx.cfg.link_verify_interval).await;
+        }
+        managed = nm_still_managing(ctx, spec).await;
+        if managed.is_empty() {
+            break;
+        }
+    }
+    for (nic, state) in managed {
+        w.push(format!(
+            "NetworkManager still manages {nic} (state {state}); a NetworkManager configuration file read after {} may override unmanaged-devices, and a connection that activates on {nic} would take it out of its bridge",
+            NM_UNMANAGED_FILE
+        ));
+    }
+    for nic in [&spec.wan_nic, &spec.lan_nic] {
+        let Some(out) = ctx.probe(commands::ip_addr_show(nic)).await else {
+            continue;
+        };
+        if !out.success() {
+            continue;
+        }
+        let left: Vec<String> = super::status::addresses(&out.stdout_text())
+            .into_iter()
+            .filter(|(_, _, scope)| scope != "link" && scope != "host")
+            .map(|(a, p, _)| format!("{a}/{p}"))
+            .collect();
+        if !left.is_empty() {
+            w.push(format!(
+                "{nic} still carries {} from before activation",
+                left.join(", ")
+            ));
+        }
+    }
+}
+
 pub(super) async fn apply_topology(
     ctx: &OpContext,
     spec: &HostTopologySpec,
 ) -> Result<PrivOutput, OpError> {
     verify_identities(ctx, spec).await?;
+    let nf_off = disable_bridge_netfilter(ctx).await?;
+    let nf_note = if nf_off.is_empty() {
+        String::new()
+    } else {
+        format!("; bridge netfilter turned off ({})", nf_off.join(", "))
+    };
     let paths = &ctx.cfg.paths;
     let files = networkd_files(spec);
     let mut changed = false;
@@ -442,7 +575,7 @@ pub(super) async fn apply_topology(
     let bytes = serde_json::to_vec_pretty(&record).map_err(|e| OpError::Failed(e.to_string()))?;
     ctx.write_file(&paths.topology_file(), &bytes, 0o600)?;
     if !changed && unenslaved_ports(ctx, spec).await?.is_empty() {
-        return Ok(done("host topology unchanged"));
+        return Ok(done(format!("host topology unchanged{nf_note}")));
     }
     let mut w = Warnings::default();
     ctx.run(commands::networkctl_reload(), &[]).await?;
@@ -454,7 +587,11 @@ pub(super) async fn apply_topology(
     ctx.run_optional(commands::nmcli_reload_conf(), &[], &mut w)
         .await;
     verify_ports(ctx, spec).await?;
-    Ok(done(format!("host topology applied{}", w.suffix())))
+    check_released(ctx, spec, &mut w).await;
+    Ok(done(format!(
+        "host topology applied{nf_note}{}",
+        w.suffix()
+    )))
 }
 
 fn safe_rel(rel: &str) -> Option<PathBuf> {
@@ -542,9 +679,9 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
         .open_dir(capture_id)
         .map_err(|e| OpError::io(&dir_path, e))?;
     check_owned(&dir, "capture directory")?;
-    let mp = dir_path.join("manifest.json");
+    let mp = dir_path.join(HOST_NETWORK_CAPTURE_MANIFEST);
     let manifest: CaptureManifest = serde_json::from_slice(
-        &dir.read("manifest.json", MAX_FILE)
+        &dir.read(HOST_NETWORK_CAPTURE_MANIFEST, MAX_FILE)
             .map_err(|e| OpError::io(&mp, e))?,
     )
     .map_err(|e| OpError::Invalid(format!("capture manifest: {e}")))?;
@@ -619,6 +756,12 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
         )
         .await;
     }
+    // NetworkManager never reloads connection profiles by itself: the
+    // restored /etc/NetworkManager/system-connections and the profiles
+    // netplan generated are read again before its configuration is
+    // (HW-05)
+    ctx.run_optional(commands::nmcli_connection_reload(), &[], &mut w)
+        .await;
     ctx.run_optional(commands::nmcli_reload(), &[], &mut w)
         .await;
     for (key, value) in &manifest.sysctls {
@@ -628,8 +771,23 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
         }
     }
     ctx.remove_file(&paths.topology_file())?;
+    // The persisted boot guard belongs to the applied topology. With the
+    // bridges gone, `vopnsense-boot-guard.service` would load it at every
+    // boot for nothing, and `vopnsense-install --uninstall` refuses while
+    // it exists. Removing the live table never deletes it (FAIL-003: a
+    // guard at every boot while vOPNsense is active); this successful
+    // restore does. The route guard's file goes with its removal, which
+    // the controller sends after this operation.
+    let guard = paths
+        .nft_dir
+        .join(format!("{}.nft", super::nft::BOOT_GUARD_TABLE));
+    let guard_note = if ctx.remove_file(&guard)? {
+        format!("; persisted boot guard {} removed", guard.display())
+    } else {
+        String::new()
+    };
     Ok(done(format!(
-        "host network restored from {capture_id} ({restored} files){}",
+        "host network restored from {capture_id} ({restored} files){guard_note}{}",
         w.suffix()
     )))
 }
@@ -665,5 +823,9 @@ mod tests {
             m("00:11:22:33:44:56")
         );
         assert_eq!(link_perm_mac("[]"), None);
+        assert_eq!(nm_state_number("10 (unmanaged)\n"), Some(10));
+        assert_eq!(nm_state_number("100 (connected)"), Some(100));
+        assert_eq!(nm_state_number(""), None);
+        assert_eq!(nm_state_number("unmanaged"), None);
     }
 }

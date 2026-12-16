@@ -78,6 +78,8 @@ fn contract_schemas() -> Schemas {
         ApprovalDecisionRequest,
         ApprovalDecisionResponse,
         NicInfo,
+        HostAdvisoryLevel,
+        HostAdvisory,
         HostInventory,
         PrerequisiteItem,
         PrerequisiteReport,

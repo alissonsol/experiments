@@ -4,7 +4,7 @@
 // Store: stream event application, resync, metric history and resources.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, qs, seg } from '../src/api/client';
-import { metricKey, AppStore } from '../src/store/store';
+import { metricKey, seriesKey, seriesLabels, AppStore } from '../src/store/store';
 import { resource } from '../src/store/resource';
 import { Scope } from '../src/store/scope';
 import { ApiError, isEventKind, parseStreamEvent, resyncEvent } from '../src/transport/Transport';
@@ -62,6 +62,30 @@ describe('store', () => {
   it('metric keys sort labels', () => {
     expect(metricKey('a')).toBe('a');
     expect(metricKey('a', { z: '1', b: '2' })).toBe('a{b=2,z=1}');
+  });
+
+  it('series are found without the host label of the host sampler', () => {
+    // vop-telemetry's HostSampler labels every host.* and nic.* sample
+    // with `host` (the controller passes "host"); controller metrics such
+    // as vm.cpu.util carry no labels.
+    const s = new AppStore({ now: () => NOW });
+    const sample = (name: string, labels: Record<string, string>, value: number) =>
+      s.apply({ type: 'metric', data: { name, ts: NOW, value, unit: 'percent', interval_ms: 2000, labels } });
+    sample('host.swap.used', { host: 'host' }, 1);
+    sample('host.cpu.temp', { host: 'host', sensor: 'k10temp/Tctl' }, 41.625);
+    sample('nic.rx.rate', { host: 'host', iface: 'enp4s0' }, 9);
+    sample('vm.cpu.util', {}, 7);
+    expect(s.metric('host.swap.used')?.latest.value).toBe(1);
+    expect(s.metric('host.swap.used', { host: 'host' })?.latest.value).toBe(1);
+    expect(s.metric('host.cpu.temp', { sensor: 'k10temp/Tctl' })?.latest.value).toBe(41.625);
+    expect(s.metric('host.cpu.temp')).toBeUndefined();
+    expect(s.metric('nic.rx.rate', { iface: 'enp4s0' })?.latest.value).toBe(9);
+    expect(s.metric('vm.cpu.util')?.latest.value).toBe(7);
+    // The sample keeps its labels; only the key leaves `host` out.
+    expect(s.metric('host.swap.used')?.latest.labels).toEqual({ host: 'host' });
+    expect(seriesKey('a', { host: 'h', z: '1' })).toBe('a{z=1}');
+    const plain = { path: '/' };
+    expect(seriesLabels(plain)).toBe(plain);
   });
 
   it('resync reloads snapshot, attention, operations and preferences', async () => {

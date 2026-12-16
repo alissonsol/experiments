@@ -43,11 +43,32 @@ async fn startup_keeps_links_down_until_healthy() {
     let hv_before = h.app.hypervisor.calls().len();
     lifecycle::start(ctx.clone()).await;
     assert!(h.until(10, Harness::vm_running).await, "VM started");
-    let ops: Vec<String> = h.priv_ops().split_off(before);
+    // The first change is the boot guard; the read-only forwarding status
+    // queries (the prerequisites' route guard check, then bring-up's
+    // "is the route guard loaded") change nothing. The harness reports
+    // the route guard loaded, so bring-up does not load it.
+    let all: Vec<String> = h.priv_ops().split_off(before);
+    let ops: Vec<&String> = all
+        .iter()
+        .filter(|o| o.as_str() != "host_forwarding_status")
+        .collect();
     assert_eq!(
-        ops.first().map(String::as_str),
+        ops.first().map(|s| s.as_str()),
         Some("nft_apply:vopnsense_boot_guard"),
-        "{ops:?}"
+        "{all:?}"
+    );
+    let guard = all
+        .iter()
+        .position(|o| o == "nft_apply:vopnsense_boot_guard")
+        .expect("boot guard");
+    assert!(
+        all[guard..].iter().any(|o| o == "host_forwarding_status"),
+        "bring-up checks the route guard: {all:?}"
+    );
+    assert!(
+        !all.iter()
+            .any(|o| o.starts_with("nft_apply:vopnsense_failclosed")),
+        "{all:?}"
     );
     let calls: Vec<String> = h.app.hypervisor.calls().split_off(hv_before);
     assert!(calls.iter().any(|c| c.starts_with("start")), "{calls:?}");

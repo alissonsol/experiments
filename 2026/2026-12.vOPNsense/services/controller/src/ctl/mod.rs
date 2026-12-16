@@ -276,6 +276,33 @@ fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
+/// `warning: [subject: ]message; remedy` for every `advisories[]` entry of
+/// level `warning` in a host check result (the controller's prerequisite
+/// report or the local check; both carry `advisories`). Advisories never
+/// change the exit code.
+fn advisory_warnings(v: &Value) -> Vec<String> {
+    let s = |a: &Value, k: &str| a.get(k).and_then(Value::as_str).map(str::to_owned);
+    v.get("advisories")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|a| a.get("level").and_then(Value::as_str) == Some("warning"))
+        .map(|a| {
+            let mut line = String::from("warning: ");
+            if let Some(subject) = s(a, "subject") {
+                line.push_str(&subject);
+                line.push_str(": ");
+            }
+            line.push_str(&s(a, "message").unwrap_or_default());
+            if let Some(r) = s(a, "remedy") {
+                line.push_str("; ");
+                line.push_str(&r);
+            }
+            line
+        })
+        .collect()
+}
+
 /// Exit code for an HTTP error status.
 pub fn code_for_status(status: u16) -> i32 {
     match status {
@@ -1201,6 +1228,9 @@ pub async fn run(cli: Cli, env: &CtlEnv, sys: &dyn CtlSys, io: &mut Io<'_>) -> i
                 }
                 Ok(v) => {
                     emit(io.out, &pretty(&v));
+                    for w in advisory_warnings(&v) {
+                        emit(io.err, &w);
+                    }
                     exit::OK
                 }
                 Err(e) => {

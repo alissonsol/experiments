@@ -1,4 +1,4 @@
-//! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004, REL-001, REL-002, REL-003
+//! Requirements: QUAL-001, QUAL-002, QUAL-003, QUAL-004, REL-001, REL-002, REL-003, PERF-003
 // COPYRIGHT (c) 2026 by Alisson Sol et al.
 // GUID 4262cdb4-99f8-45a1-96c8-b854d4ae2ef6
 //!
@@ -22,6 +22,7 @@ pub mod loadgen;
 pub mod model;
 pub mod origin;
 pub mod remote;
+pub mod resources;
 pub mod results;
 pub mod runner;
 pub mod soak;

@@ -6,8 +6,9 @@
 //!
 //! * `HostForwardingStatus`: whether the boot guard (`bridge
 //!   vopnsense_boot_guard`), the bridge confinement table (`bridge
-//!   vopnsense_bridge`) and the fallback table (`inet vopnsense_fallback`)
-//!   are loaded (`nft list table`), plus the forwarding sysctls of the
+//!   vopnsense_bridge`), the fallback table (`inet vopnsense_fallback`)
+//!   and the route guard (`inet vopnsense_failclosed`) are loaded (`nft
+//!   list table`), plus the forwarding sysctls of the
 //!   host (`net.ipv4.ip_forward`, `net.ipv6.conf.all.forwarding`) and of
 //!   the vOPNsense interfaces (`br-wan`, `br-lan`, the active fallback's
 //!   VLAN devices and `vop-ppp0`). A global key that cannot be read is
@@ -17,14 +18,15 @@
 //! * `FallbackVerify`: the FAIL-004 verification of an active fallback —
 //!   WAN address and default route on the WAN layer-3 interface, every
 //!   gateway address present, the dnsmasq unit active, the fallback table
-//!   loaded and the applied sysctls in effect. Without an active fallback
-//!   every required check fails.
+//!   loaded with the route guard absent (`fallback_table`: the guard
+//!   would drop what the fallback routes) and the applied sysctls in
+//!   effect. Without an active fallback every required check fails.
 //!
 //! Neither changes anything; both run without a lock.
 
 use super::OpContext;
 use super::fallback::load_state;
-use super::nft::BOOT_GUARD_TABLE;
+use super::nft::{BOOT_GUARD_TABLE, ROUTE_GUARD_TABLE};
 use crate::commands::{self, FALLBACK_DNSMASQ_UNIT};
 use crate::error::OpError;
 use crate::fallback_profile::{ActiveFallback, BRIDGE_TABLE, FALLBACK_TABLE, PPP_IFNAME};
@@ -91,6 +93,7 @@ pub(super) async fn forwarding_status(ctx: &OpContext) -> Result<PrivOutput, OpE
         boot_guard_loaded: table_loaded(ctx, "bridge", BOOT_GUARD_TABLE).await,
         bridge_table_loaded: table_loaded(ctx, "bridge", BRIDGE_TABLE).await,
         fallback_loaded: table_loaded(ctx, "inet", FALLBACK_TABLE).await,
+        route_guard_loaded: table_loaded(ctx, "inet", ROUTE_GUARD_TABLE).await,
         forwarding,
     };
     Ok(PrivOutput::ForwardingStatus { status })
@@ -101,7 +104,7 @@ type AddrInfo = (String, u8, String);
 
 /// `(address, prefix length, scope)` of every address in `ip -j addr`
 /// output.
-fn addresses(json: &str) -> Vec<AddrInfo> {
+pub(super) fn addresses(json: &str) -> Vec<AddrInfo> {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
     v.as_array()
         .into_iter()
@@ -294,14 +297,25 @@ pub(super) async fn fallback_verify(ctx: &OpContext) -> Result<PrivOutput, OpErr
         check_lan_addresses(ctx, &st.addresses).await,
         check_dnsmasq(ctx).await,
     ];
+    // the fallback policy is in effect only while the route guard, which
+    // drops everything routed on the interfaces the fallback uses, is
+    // absent (a restart of the boot-guard unit or a manual `nft -f` could
+    // load it again behind the fallback's back)
     let loaded = table_loaded(ctx, "inet", FALLBACK_TABLE).await;
+    let guarded = table_loaded(ctx, "inet", ROUTE_GUARD_TABLE).await;
+    let mut detail = format!(
+        "inet {FALLBACK_TABLE} {}",
+        if loaded { "loaded" } else { "not loaded" }
+    );
+    if guarded {
+        detail.push_str(&format!(
+            "; the route guard inet {ROUTE_GUARD_TABLE} is loaded and drops the routed traffic"
+        ));
+    }
     checks.push(result(
         FallbackCheckKind::FallbackTable,
-        loaded,
-        format!(
-            "inet {FALLBACK_TABLE} {}",
-            if loaded { "loaded" } else { "not loaded" }
-        ),
+        loaded && !guarded,
+        detail,
     ));
     if !st.sysctls.is_empty() {
         checks.push(check_sysctls(ctx, &st.sysctls).await);

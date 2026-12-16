@@ -460,6 +460,55 @@ pub async fn boot_guard_off(ctx: &AppState) -> Result<(), String> {
     support::priv_call(ctx, off.priv_op()).await.map(|_| ())
 }
 
+/// The route guard `inet vopnsense_failclosed` (HW-04): the host does not
+/// route to or from br-wan, br-lan, their VLAN devices, vop-ppp0 or
+/// vopmgmt0, whatever the forwarding sysctls say.
+pub fn route_guard_table() -> Result<NftTable, String> {
+    vop_network::nft::route_guard()
+        .map(|t| table(&t))
+        .map_err(|e| e.to_string())
+}
+
+/// Loads the route guard (approval-exempt; the helper persists it to
+/// `/etc/nftables.d/vopnsense_failclosed.nft`, which the boot-guard unit
+/// and the helper's start load again at boot).
+pub async fn route_guard_on(ctx: &AppState) -> Result<(), String> {
+    let on = vop_network::nft::route_guard().map_err(|e| e.to_string())?;
+    support::priv_call(ctx, on.priv_op()).await.map(|_| ())
+}
+
+/// The helper's host forwarding state (`HostForwardingStatus`, read-only,
+/// approval-exempt): guards loaded, fallback table, forwarding sysctls.
+pub async fn forwarding_status(ctx: &AppState) -> Result<HostForwardingStatus, String> {
+    match support::priv_call(ctx, PrivOp::HostForwardingStatus).await? {
+        PrivOutput::ForwardingStatus { status } => Ok(status),
+        other => Err(unexpected("host_forwarding_status", &other).to_string()),
+    }
+}
+
+/// Loads the route guard when the helper reports it missing, unless the
+/// fail-open fallback table is loaded (the fallback removes the guard
+/// while it routes and loads it again when it is deactivated; a guard
+/// loaded behind it would drop everything it routes). Returns whether the
+/// guard was loaded. [`super::vm::bring_up`] calls it, so a controller
+/// start loads the guard on an installation activated before the guard
+/// existed, and after `nft flush ruleset` (a stop or restart of
+/// `nftables.service`) removed it. It never touches the boot guard.
+pub async fn ensure_route_guard(ctx: &AppState) -> Result<bool, String> {
+    let s = forwarding_status(ctx).await?;
+    if s.route_guard_loaded || s.fallback_loaded {
+        return Ok(false);
+    }
+    route_guard_on(ctx).await?;
+    Ok(true)
+}
+
+/// Removes the route guard and its persisted file.
+pub async fn route_guard_off(ctx: &AppState) -> Result<(), String> {
+    let off = vop_network::nft::route_guard_off().map_err(|e| e.to_string())?;
+    support::priv_call(ctx, off.priv_op()).await.map(|_| ())
+}
+
 fn recovery_config(
     ctx: &AppState,
     cfg: &DesiredConfig,
@@ -468,7 +517,7 @@ fn recovery_config(
 ) -> Result<RecoveryConfig, String> {
     let (bg, bn) = guard_tables(nics)?;
     let t = ctx.areas.lifecycle.tuning().recovery;
-    let mut rc = RecoveryConfig::from_desired(cfg, bg, bn);
+    let mut rc = RecoveryConfig::from_desired(cfg, bg, bn, route_guard_table()?);
     rc.retry_backoff_ms = t.retry_backoff_ms;
     rc.inspection_recovery_hold_ms = t.inspection_recovery_hold_ms;
     rc.restart_success_window_ms = t.restart_success_window_ms;
@@ -932,6 +981,53 @@ mod tests {
             h.fakes.guest.aliases()
         );
         ctx.areas.lifecycle.stop();
+    }
+
+    #[tokio::test]
+    async fn route_guard_is_loaded_only_when_missing_outside_fail_open() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let ctx = app.ctx.clone();
+        let _f = fakes::install(&ctx).await.expect("fakes");
+        let loads = || {
+            app.privileged
+                .requests()
+                .iter()
+                .filter(|r| {
+                    matches!(&r.op, PrivOp::NftApply { table, ruleset }
+                        if table == vop_contracts::privileged::NFT_ROUTE_GUARD_TABLE
+                            && ruleset.contains("chain"))
+                })
+                .count()
+        };
+        let status = |boot, fallback, route| {
+            app.privileged.script(
+                PrivOp::HostForwardingStatus.name(),
+                Ok(PrivOutput::ForwardingStatus {
+                    status: fakes::forwarding(boot, fallback, route),
+                }),
+            );
+        };
+        status(false, false, true);
+        assert_eq!(ensure_route_guard(&ctx).await, Ok(false), "loaded");
+        status(false, true, false);
+        assert_eq!(
+            ensure_route_guard(&ctx).await,
+            Ok(false),
+            "fail-open removed it on purpose"
+        );
+        assert_eq!(loads(), 0);
+        status(false, false, false);
+        assert_eq!(ensure_route_guard(&ctx).await, Ok(true), "missing");
+        assert_eq!(loads(), 1);
+        // The boot guard is never part of it.
+        assert!(app.privileged.requests().iter().all(|r| !matches!(
+            &r.op,
+            PrivOp::NftApply { table, .. } if table == vop_contracts::privileged::NFT_BOOT_GUARD_TABLE
+        )));
+        // An answer that is not a status: an error, nothing loaded.
+        assert!(ensure_route_guard(&ctx).await.is_err());
+        assert_eq!(loads(), 1);
     }
 
     #[tokio::test]

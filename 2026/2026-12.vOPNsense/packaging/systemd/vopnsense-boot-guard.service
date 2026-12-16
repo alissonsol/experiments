@@ -7,17 +7,47 @@
 # NICs, so nothing forwards before enforcement exists. The privileged helper
 # writes /etc/nftables.d/vopnsense_boot_guard.nft (NftApply) and re-applies it
 # when it starts; vopnsensed lifts the guard only for the VM taps once the
-# guest enforces policy. Ordered like nftables.service and after it, so a
-# boot-time load of /etc/nftables.conf ("flush ruleset") cannot erase the
-# guard. Reloads of nftables.service are deliberately not propagated: the
-# persisted file is the activation-time guard, and re-loading it later could
-# re-block taps the controller has released; a later "flush ruleset" (restart
-# or reload of nftables.service, another tool) removes it until the privileged
-# helper re-applies it at its next start (or the next boot).
+# guest enforces policy.
+# The second ExecStart= loads the route guard "inet vopnsense_failclosed"
+# (/etc/nftables.d/vopnsense_failclosed.nft, written at activation): it drops
+# every packet the host would route to or from br-wan, br-lan, their VLAN
+# devices, vop-ppp0 and vopmgmt0, so the host does not route even when a
+# libvirt NAT network (started later, at libvirtd start) turns
+# net.ipv4.ip_forward and with it every interface's forwarding on (HW-04,
+# FAIL-003). The "-" prefix tolerates a missing file (installs activated
+# before the route guard existed, or none yet); the helper also re-applies it
+# when it starts, except while the fail-open fallback is active.
+# Ordered like nftables.service and after it, so a boot-time load of
+# /etc/nftables.conf ("flush ruleset") cannot erase either table. A reload of
+# nftables.service is propagated (ReloadPropagatedFrom=), and ExecReload=
+# loads the route guard again after nftables' own ruleset, unless the
+# fail-open fallback table "inet vopnsense_fallback" is loaded: the guard
+# would drop what the fallback routes. A reload whose "flush ruleset" removed
+# the fallback table loads the guard, so the host is closed rather than
+# routing unfiltered. ExecReload= deliberately does not reload the boot
+# guard: the persisted file is the activation-time guard, and re-loading it
+# later could re-block taps the controller has released.
+# systemd propagates a reload only to an active unit. This unit becomes
+# active at the first boot with the boot guard file in place; activation
+# writes the file but does not start the unit, so until that reboot a reload
+# of nftables.service with "flush ruleset" removes the route guard until
+# vopnsensed or the helper starts again (and "systemctl reload" of this unit
+# is refused). A restart or stop of nftables.service (its stock ExecStop is
+# "nft flush ruleset"), or "flush ruleset" from another tool, removes both
+# tables. vopnsensed loads the route guard again when it starts (not during
+# fail-open; never the boot guard), so after a flush: "systemctl reload
+# vopnsense-mgmt-guard.service", then "systemctl restart vopnsensed.service".
+# The privileged helper's start, and the next boot, load both; do not restart
+# the helper for this while the VM runs: the boot guard then drops all
+# bridged LAN/WAN traffic until the VM is started again. A restart of this
+# unit loads both files as well, the route guard even during fail-open (the
+# fallback verification then fails).
 # There is deliberately no ExecStop: stopping or disabling this unit never
-# lifts the guard (fail-closed). Only deactivate-and-restore (NET-010) deletes
-# the table and the persisted file; vopnsense-install --uninstall refuses to
-# run while the file exists unless --keep-network-guard keeps this unit.
+# lifts either guard (fail-closed). Only deactivate-and-restore (NET-010)
+# deletes the tables and both files (the boot guard file once
+# RestoreHostNetwork has succeeded, the route guard file with the route
+# guard after it); vopnsense-install --uninstall refuses to run while either
+# file exists unless --keep-network-guard keeps this unit and the files.
 [Unit]
 Description=vOPNsense fail-closed boot guard (nftables)
 Documentation=file:///opt/vopnsense/current/packaging/README.md
@@ -25,6 +55,7 @@ DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target shutdown.target
 After=local-fs.target nftables.service
+ReloadPropagatedFrom=nftables.service
 Conflicts=shutdown.target
 ConditionPathExists=/etc/nftables.d/vopnsense_boot_guard.nft
 
@@ -32,6 +63,8 @@ ConditionPathExists=/etc/nftables.d/vopnsense_boot_guard.nft
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/nftables.d/vopnsense_boot_guard.nft
+ExecStart=-/usr/sbin/nft -f /etc/nftables.d/vopnsense_failclosed.nft
+ExecReload=-/bin/sh -c '/usr/sbin/nft list table inet vopnsense_fallback >/dev/null 2>&1 || exec /usr/sbin/nft -f /etc/nftables.d/vopnsense_failclosed.nft'
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

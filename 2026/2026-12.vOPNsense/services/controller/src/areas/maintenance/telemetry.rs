@@ -4,9 +4,12 @@
 //!
 //! Telemetry export jobs and the telemetry maintenance task (design 19).
 //!
-//! * `POST /telemetry/export {dataset, format, from, to}` starts an
-//!   operation that streams the dataset through `vop_telemetry::export`
-//!   (the same redaction as ingest) into `<root>/telemetry/exports/`.
+//! * `POST /telemetry/export {dataset, format, from, to, metrics}` starts
+//!   an operation that streams the dataset through `vop_telemetry::export`
+//!   (the same redaction as ingest) into `<root>/telemetry/exports/`. A
+//!   request the telemetry store cannot serve is refused before the
+//!   operation starts: 501 for a dataset it does not hold, 400 for an
+//!   invalid selection (more than 64 metric names).
 //!   `GET /telemetry/exports/{id}` reports the job (from memory, or from
 //!   the export file after a controller restart); with `?download=true`
 //!   it returns the file through the authenticated API. Nothing is sent
@@ -32,9 +35,9 @@ use vop_domain::config::TelemetryCfg;
 use vop_domain::ids::OperationId;
 use vop_domain::operation::{OperationState, ResourceDomain};
 use vop_domain::{Bytes, UtcTimestamp};
-use vop_telemetry::RetentionPolicy;
 use vop_telemetry::export::{ExportQuery, export_from_api};
 use vop_telemetry::retention::{MaintenanceSchedule, spawn_maintenance};
+use vop_telemetry::{RetentionPolicy, TelemetryError};
 
 /// How often the retention policy is refreshed from the configuration.
 pub const POLICY_REFRESH: Duration = Duration::from_secs(300);
@@ -91,11 +94,14 @@ pub async fn create(
     op: Operator,
     Json(req): Json<TelemetryExportRequest>,
 ) -> ApiResult<Response> {
-    ExportQuery::from_api(&req).map_err(|e| {
-        ApiFailure::new(
+    ExportQuery::from_api(&req).map_err(|e| match e {
+        // E.g. more metric names than one export selects: rejected here,
+        // before an operation is started.
+        TelemetryError::InvalidQuery(_) => ApiFailure::new(ApiErrorCode::BadRequest, e.to_string()),
+        _ => ApiFailure::new(
             ApiErrorCode::Unsupported,
             format!("{e}; the cache inventory and the audit log are exported from their own pages"),
-        )
+        ),
     })?;
     let c = ctx.clone();
     let step = fn_step("Export telemetry", move |cx| {

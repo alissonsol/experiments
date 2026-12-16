@@ -231,7 +231,20 @@
         "model": "KINGSTON OM8TAP41024K1-A00",
         "dm_name": null,
         "wwid": "eui.0026b7683c5a1e25",
-        "partitions": []
+        "partitions": [
+          {
+            "name": "nvme0n1p1",
+            "size": 1073741824,
+            "fs_type": "vfat",
+            "part_type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+          },
+          {
+            "name": "nvme0n1p2",
+            "size": 1020928000000,
+            "fs_type": "LVM2_member",
+            "part_type": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+          }
+        ]
       }
     ],
     "filesystems": [
@@ -310,7 +323,11 @@
       "total": 1000000000000,
       "free": 400000000000,
       "available": 400000000000
-    }
+    },
+    "shared_with": [
+      "/home",
+      "/root"
+    ]
   },
   "nics": [
     {
@@ -392,12 +409,23 @@
         "receive-hashing": false,
         "rx-checksumming": true,
         "rx-gro-hw": false,
+        "rx-vlan-filter": false,
         "rx-vlan-offload": true,
         "scatter-gather": false,
         "tcp-segmentation-offload": false,
         "tx-checksumming": true,
         "tx-vlan-offload": true
       },
+      "fixed_offloads": [
+        "large-receive-offload",
+        "ntuple-filters",
+        "receive-hashing",
+        "rx-gro-hw",
+        "rx-vlan-filter"
+      ],
+      "firmware_version": "rtl8125b-2_0.0.2 07/13/20",
+      "nm_state": "connected",
+      "nm_connection": "netplan-enp3s0",
       "counters": {
         "rx_bytes": 123456789,
         "tx_bytes": 987654,
@@ -418,9 +446,9 @@
       "bus": "pci",
       "pci_path": "0000:04:00.0",
       "usb_port": null,
-      "driver": "r8169",
-      "vendor_id": "0x10ec",
-      "device_id": "0x8125",
+      "driver": "igc",
+      "vendor_id": "0x8086",
+      "device_id": "0x125c",
       "mac": "38:05:25:36:a6:86",
       "perm_mac": "38:05:25:36:a6:86",
       "perm_mac_source": "ethtool",
@@ -460,6 +488,8 @@
       "default_route": true,
       "iommu_group": 19,
       "sriov_total_vfs": null,
+      "nm_state": "connected",
+      "nm_connection": "netplan-enp4s0",
       "counters": {
         "rx_bytes": 123456789,
         "tx_bytes": 987654,
@@ -472,7 +502,9 @@
       },
       "notes": [
         "link modes unavailable: cannot parse ethtool: no \"Settings for\" header",
-        "offload settings unavailable: netlink error: no device matches name"
+        "offload settings unavailable: netlink error: no device matches name",
+        "private flags unavailable: netlink error: no device matches name",
+        "firmware version unavailable: netlink error: no device matches name"
       ]
     },
     {
@@ -501,6 +533,9 @@
       "default_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
+      "lower": [
+        "enp4s0"
+      ],
       "counters": null,
       "notes": []
     },
@@ -512,9 +547,9 @@
       "bus": "pci",
       "pci_path": "0000:05:00.0",
       "usb_port": null,
-      "driver": "mlx5_core",
-      "vendor_id": "0x15b3",
-      "device_id": "0x1015",
+      "driver": "i40e",
+      "vendor_id": "0x8086",
+      "device_id": "0x1572",
       "mac": "b8:ce:f6:10:20:30",
       "perm_mac": "b8:ce:f6:10:20:30",
       "perm_mac_source": "ethtool",
@@ -530,13 +565,12 @@
       "speed_mbps": 10000,
       "duplex": "full",
       "supported_link_modes": [
-        "1000baseKX/Full",
-        "10000baseKR/Full",
-        "25000baseCR/Full",
-        "25000baseKR/Full",
-        "25000baseSR/Full"
+        "10000baseT/Full",
+        "1000baseX/Full",
+        "10000baseSR/Full",
+        "10000baseLR/Full"
       ],
-      "max_link_speed_mbps": 25000,
+      "max_link_speed_mbps": 10000,
       "addresses": [],
       "default_route": false,
       "iommu_group": 20,
@@ -545,16 +579,41 @@
         "generic-receive-offload": true,
         "generic-segmentation-offload": true,
         "large-receive-offload": false,
-        "ntuple-filters": false,
+        "ntuple-filters": true,
         "receive-hashing": true,
         "rx-checksumming": true,
         "rx-gro-hw": false,
+        "rx-vlan-filter": true,
         "rx-vlan-offload": true,
         "scatter-gather": true,
         "tcp-segmentation-offload": true,
         "tx-checksumming": true,
         "tx-vlan-offload": true
       },
+      "fixed_offloads": [
+        "large-receive-offload",
+        "rx-gro-hw",
+        "rx-vlan-filter"
+      ],
+      "private_flags": {
+        "LinkPolling": false,
+        "MFP": false,
+        "base-r-fec": false,
+        "disable-fw-lldp": false,
+        "disable-source-pruning": false,
+        "flow-director-atr": true,
+        "hw-atr-eviction": false,
+        "legacy-rx": false,
+        "link-down-on-close": false,
+        "mdd-auto-reset-vf": false,
+        "rs-fec": false,
+        "total-port-shutdown": false,
+        "veb-stats": false,
+        "vf-true-promisc-support": false,
+        "vf-vlan-pruning": false
+      },
+      "firmware_version": "9.20 0x8000d8c5 1.3602.0",
+      "nm_state": "unavailable",
       "counters": {
         "rx_bytes": 123456789,
         "tx_bytes": 987654,
@@ -575,9 +634,9 @@
       "bus": "pci",
       "pci_path": "0000:05:00.1",
       "usb_port": null,
-      "driver": "mlx5_core",
-      "vendor_id": "0x15b3",
-      "device_id": "0x1015",
+      "driver": "i40e",
+      "vendor_id": "0x8086",
+      "device_id": "0x1572",
       "mac": "02:11:22:33:44:55",
       "perm_mac": "b8:ce:f6:10:20:31",
       "perm_mac_source": "iproute",
@@ -598,6 +657,7 @@
       "default_route": false,
       "iommu_group": 20,
       "sriov_total_vfs": null,
+      "nm_state": "unavailable",
       "counters": {
         "rx_bytes": 123456789,
         "tx_bytes": 987654,
@@ -610,7 +670,9 @@
       },
       "notes": [
         "link modes unavailable: /usr/sbin/ethtool is not installed",
-        "offload settings unavailable: cannot parse ethtool -k: no \"Features for\" header"
+        "offload settings unavailable: cannot parse ethtool -k: no \"Features for\" header",
+        "private flags unavailable: /usr/sbin/ethtool is not installed",
+        "firmware version unavailable: /usr/sbin/ethtool is not installed"
       ]
     },
     {
@@ -653,7 +715,9 @@
         "permanent MAC unavailable through ethtool: injected ethtool failure",
         "USB adapter: no stable PCI identity; not eligible for the WAN/LAN roles",
         "link modes unavailable: /usr/sbin/ethtool is not installed",
-        "offload settings unavailable: /usr/sbin/ethtool is not installed"
+        "offload settings unavailable: /usr/sbin/ethtool is not installed",
+        "private flags unavailable: /usr/sbin/ethtool is not installed",
+        "firmware version unavailable: /usr/sbin/ethtool is not installed"
       ]
     },
     {
@@ -695,6 +759,8 @@
       "default_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
+      "nm_state": "connected (externally)",
+      "nm_connection": "lo",
       "counters": null,
       "notes": []
     },
@@ -760,6 +826,11 @@
       "default_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
+      "lower": [
+        "vnet0"
+      ],
+      "nm_state": "connected (externally)",
+      "nm_connection": "virbr0",
       "counters": null,
       "notes": []
     },
@@ -789,6 +860,7 @@
       "default_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
+      "master": "virbr0",
       "counters": null,
       "notes": []
     },
@@ -813,7 +885,7 @@
         "kind": "wireless"
       },
       "mtu": 1500,
-      "operstate": "dormant",
+      "operstate": "down",
       "carrier": false,
       "speed_mbps": null,
       "duplex": null,
@@ -823,6 +895,7 @@
       "default_route": false,
       "iommu_group": 21,
       "sriov_total_vfs": null,
+      "nm_state": "disconnected",
       "counters": {
         "rx_bytes": 123456789,
         "tx_bytes": 987654,
@@ -835,7 +908,9 @@
       },
       "notes": [
         "link modes unavailable: /usr/sbin/ethtool is not installed",
-        "offload settings unavailable: /usr/sbin/ethtool is not installed"
+        "offload settings unavailable: /usr/sbin/ethtool is not installed",
+        "private flags unavailable: /usr/sbin/ethtool is not installed",
+        "firmware version unavailable: /usr/sbin/ethtool is not installed"
       ]
     }
   ],
@@ -948,6 +1023,107 @@
       "active_state": "active",
       "sub_state": "running",
       "unit_file_state": "enabled"
+    },
+    {
+      "id": "ufw.service",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "exited",
+      "unit_file_state": "enabled"
+    },
+    {
+      "id": "firewalld.service",
+      "load_state": "not-found",
+      "active_state": "inactive",
+      "sub_state": "dead",
+      "unit_file_state": ""
+    },
+    {
+      "id": "nftables.service",
+      "load_state": "loaded",
+      "active_state": "inactive",
+      "sub_state": "dead",
+      "unit_file_state": "disabled"
+    },
+    {
+      "id": "systemd-oomd.service",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "running",
+      "unit_file_state": "enabled"
+    },
+    {
+      "id": "power-profiles-daemon.service",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "running",
+      "unit_file_state": "enabled"
+    },
+    {
+      "id": "cups.service",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "running",
+      "unit_file_state": "enabled"
+    },
+    {
+      "id": "cups.socket",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "running",
+      "unit_file_state": "enabled",
+      "listen": [
+        "/run/cups/cups.sock (Stream)"
+      ]
+    },
+    {
+      "id": "cups-browsed.service",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "running",
+      "unit_file_state": "enabled"
+    },
+    {
+      "id": "avahi-daemon.service",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "running",
+      "unit_file_state": "enabled"
+    },
+    {
+      "id": "avahi-daemon.socket",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "running",
+      "unit_file_state": "enabled",
+      "listen": [
+        "/run/avahi-daemon/socket (Stream)"
+      ]
+    },
+    {
+      "id": "bluetooth.service",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "running",
+      "unit_file_state": "enabled"
+    },
+    {
+      "id": "ModemManager.service",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "running",
+      "unit_file_state": "enabled"
+    },
+    {
+      "id": "ssh.socket",
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "listening",
+      "unit_file_state": "enabled",
+      "listen": [
+        "0.0.0.0:22 (Stream)",
+        "[::]:22 (Stream)"
+      ]
     }
   ],
   "hypervisors": {
@@ -1323,6 +1499,102 @@
     "limitations": [
       "LXD: containers are excluded (VM-002)",
       "Incus: containers are excluded (VM-002)"
+    ]
+  },
+  "platform": {
+    "system": {
+      "sys_vendor": "Micro Computer (HK) Tech Limited",
+      "product_name": "MS-A2",
+      "product_version": "1.0",
+      "board_vendor": "Shenzhen Meigao Electronic Equipment Co.,Ltd",
+      "board_name": "F1WSA",
+      "bios_vendor": "American Megatrends International, LLC.",
+      "bios_version": "1.02",
+      "bios_date": "06/16/2025"
+    },
+    "power": {
+      "scaling_driver": "amd-pstate-epp",
+      "governor": "powersave",
+      "energy_performance_preference": "balance_performance",
+      "pstate_status": "active",
+      "boost": true,
+      "platform_profile": null,
+      "platform_profile_choices": [],
+      "power_profile": "balanced"
+    },
+    "memory_pressure": {
+      "some": {
+        "avg10": 0,
+        "avg60": 0,
+        "avg300": 0,
+        "total_us": 63301676
+      },
+      "full": {
+        "avg10": 0,
+        "avg60": 0,
+        "avg300": 0,
+        "total_us": 60810155
+      }
+    },
+    "boot": {
+      "efi": true,
+      "grub": {
+        "default": "0",
+        "timeout": "0",
+        "timeout_style": "hidden",
+        "recordfail_timeout": null,
+        "disable_os_prober": null,
+        "unparsed": [],
+        "sources": [
+          "/etc/default/grub",
+          "/etc/default/grub.d/kdump-tools.cfg"
+        ]
+      },
+      "efi_boot_order": [
+        {
+          "id": "0001",
+          "description": "Ubuntu",
+          "current": true
+        },
+        {
+          "id": "0004",
+          "description": "UEFI: Built-in EFI Shell",
+          "current": false
+        }
+      ],
+      "other_os": []
+    },
+    "listeners": [
+      {
+        "proto": "tcp",
+        "address": "0.0.0.0",
+        "port": 22
+      },
+      {
+        "proto": "tcp",
+        "address": "::",
+        "port": 22
+      },
+      {
+        "proto": "udp",
+        "address": "0.0.0.0",
+        "port": 5353
+      },
+      {
+        "proto": "udp",
+        "address": "0.0.0.0",
+        "port": 44961
+      },
+      {
+        "proto": "udp",
+        "address": "::",
+        "port": 5353
+      },
+      {
+        "proto": "udp",
+        "address": "::",
+        "port": 56157
+      }
     ]
   },
   "errors": []
