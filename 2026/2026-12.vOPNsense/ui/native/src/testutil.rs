@@ -95,6 +95,15 @@ impl StreamScript {
             hold_open: false,
         }
     }
+
+    /// Failing response whose body never completes.
+    pub fn stalled_error() -> Self {
+        StreamScript {
+            status: 503,
+            chunks: vec![Bytes::from_static(b"{")],
+            hold_open: true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -207,6 +216,12 @@ async fn handle(
             )
         }
         "/api/v1/empty" => full(204, "", Bytes::new()),
+        "/api/v1/partial" => full(
+            202,
+            "application/json; charset=utf-8",
+            b"{\"operation_id\":".as_slice(),
+        ),
+        "/api/v1/unexpected-range" => json_response(206, json!({"partial":true})),
         "/api/v1/ca/package" => full(200, "application/zip", Bytes::from_static(b"PK\x03\x04zip")),
         "/api/v1/slow" => {
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -233,8 +248,8 @@ async fn handle(
             }
             match (fixed, script) {
                 (Some(code), _) => json_response(code, json!({"code": "forbidden", "message": "not a vopnsense-admin member"})),
-                (None, Some(s)) if s.status != 200 => json_response(s.status, json!({"code": "service_unavailable", "message": "busy"})),
-                (None, Some(s)) => channel_response(200, s.chunks.into_iter().map(Ok).collect(), s.hold_open),
+                (None, Some(s)) if s.status != 200 && !s.hold_open => json_response(s.status, json!({"code": "service_unavailable", "message": "busy"})),
+                (None, Some(s)) => channel_response(s.status, s.chunks.into_iter().map(Ok).collect(), s.hold_open),
                 (None, None) => channel_response(
                     200,
                     vec![Ok(Bytes::from_static(

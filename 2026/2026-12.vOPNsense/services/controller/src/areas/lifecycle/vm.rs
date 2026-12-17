@@ -192,30 +192,76 @@ pub async fn reconnect_guest(ctx: &AppState, cfg: &DesiredConfig) {
     }
 }
 
-/// Stops the VM gracefully (announced, recovery stopped first so an
-/// operator stop is never a failure). Boot guard on afterwards: the host
-/// never forwards while the appliance is down.
-pub async fn stop_vm(ctx: &AppState, uuid: Uuid) -> Result<(), String> {
-    let timeout = ctx.areas.lifecycle.tuning().shutdown_timeout;
-    recovery::stop(ctx);
-    ctx.areas.lifecycle.expect_stop();
-    match ctx
-        .ports
-        .hypervisor
-        .shutdown_graceful(uuid, timeout)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        ShutdownOutcome::Stopped | ShutdownOutcome::AlreadyStopped => {
-            capabilities::guest_lost(ctx, "VM stopped by the operator");
-            ctx.ports.guest.clear();
-            Ok(())
+/// Only confirmed transitions may suppress a later libvirt stop event.
+pub(super) async fn shutdown(
+    ctx: &AppState,
+    uuid: Uuid,
+    force: Option<&StopAuthorization>,
+) -> Result<ShutdownOutcome, String> {
+    let l = &ctx.areas.lifecycle;
+    let expected = l.expect_stop();
+    let hv = &ctx.ports.hypervisor;
+    let outcome = match force {
+        Some(auth) => hv
+            .destroy(uuid, auth)
+            .await
+            .map(|()| ShutdownOutcome::Stopped),
+        None => {
+            hv.shutdown_graceful(uuid, l.tuning().shutdown_timeout)
+                .await
         }
+    };
+    if !matches!(outcome, Ok(ShutdownOutcome::Stopped)) {
+        l.cancel_expected_stop(expected);
+    }
+    outcome.map_err(|e| e.to_string())
+}
+
+/// Disconnect both management clients together after a confirmed stop.
+pub(super) fn disconnect_guest(ctx: &AppState) {
+    ctx.ports.guest.clear();
+    ctx.ports.opn_api.clear();
+    capabilities::guest_lost(ctx, "VM stopped by the operator");
+}
+
+/// Drain outstanding recovery actions before an operator stop. A refused
+/// stop can leave a running router that still needs supervision.
+pub(super) async fn operator_stop(
+    ctx: &AppState,
+    action: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let supervised = ctx.areas.lifecycle.subscribe_recovery().is_some();
+    recovery::stop_and_wait(ctx).await?;
+    if let Err(error) = action.await {
+        if supervised {
+            let Some((_, cfg)) = support::applied(ctx) else {
+                return Err(format!(
+                    "{error}. Cannot resume recovery without the applied configuration"
+                ));
+            };
+            if let Err(e) = recovery::start(ctx, &cfg, false).await {
+                return Err(format!("{error}. Automatic recovery could not resume: {e}"));
+            }
+        }
+        return Err(error);
+    }
+    disconnect_guest(ctx);
+    Ok(())
+}
+
+pub(super) async fn graceful_shutdown(ctx: &AppState, uuid: Uuid) -> Result<(), String> {
+    match shutdown(ctx, uuid, None).await? {
+        ShutdownOutcome::Stopped | ShutdownOutcome::AlreadyStopped => Ok(()),
         ShutdownOutcome::TimedOut => Err(format!(
             "the VM did not shut down within {} s; use force stop",
-            timeout.as_secs()
+            ctx.areas.lifecycle.tuning().shutdown_timeout.as_secs()
         )),
     }
+}
+
+/// Stops the VM gracefully with recovery suspended.
+pub async fn stop_vm(ctx: &AppState, uuid: Uuid) -> Result<(), String> {
+    operator_stop(ctx, graceful_shutdown(ctx, uuid)).await
 }
 
 async fn guard_after_stop(ctx: &AppState) {
@@ -289,14 +335,7 @@ pub async fn stop(
     let s = spec("vm.stop", &op).step(step("stop VM", move |_| {
         let c = c.clone();
         async move {
-            let r = stop_vm(&c, uuid).await;
-            if r.is_err()
-                && let Some((_, cfg)) = support::applied(&c)
-                && let Err(e) = recovery::start(&c, &cfg, false).await
-            {
-                tracing::warn!(error = %e, "recovery not restarted after a failed stop");
-            }
-            r.map_err(StepError::new)?;
+            stop_vm(&c, uuid).await.map_err(StepError::new)?;
             guard_after_stop(&c).await;
             c.state
                 .set_operator_stopped(Some("the VM was stopped by an operator".into()));
@@ -386,15 +425,13 @@ pub async fn force_stop(
                 let c = c.clone();
                 let conf = conf.clone();
                 async move {
-                    recovery::stop(&c);
-                    c.areas.lifecycle.expect_stop();
-                    c.ports
-                        .hypervisor
-                        .destroy(uuid, &StopAuthorization::Operator(conf))
-                        .await
-                        .map_err(|e| StepError::new(e.to_string()))?;
-                    capabilities::guest_lost(&c, "VM force-stopped by the operator");
-                    c.ports.guest.clear();
+                    operator_stop(&c, async {
+                        shutdown(&c, uuid, Some(&StopAuthorization::Operator(conf)))
+                            .await
+                            .map(|_| ())
+                    })
+                    .await
+                    .map_err(StepError::new)?;
                     guard_after_stop(&c).await;
                     c.state.set_operator_stopped(Some(
                         "the VM was force-stopped by an operator".into(),

@@ -5,7 +5,7 @@
 // `/api/v1` path, answers and bridge failures map to ApiError, downloads
 // return the raw bytes, and the relayed `vop-event` stream delivers parsed
 // domain events (including the shell's synthetic resync) and status.
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@vopnsense/shared/transport/Transport';
 
 const mocks = vi.hoisted(() => ({
@@ -64,6 +64,8 @@ describe('helpers', () => {
     expect(asErrorBody({ code: 1 })).toBeNull();
     expect(asErrorBody([])).toBeNull();
     expect(asErrorBody(ERR)).toEqual({ ...ERR, issues: [], conflict: null });
+    const issue = { path: 'lan', message: 'network missing' };
+    expect(asErrorBody({ ...ERR, issues: [null, issue, 'invalid'] })?.issues).toEqual([issue]);
   });
 
   it('maps bridge failures to ApiError', () => {
@@ -107,6 +109,13 @@ describe('requests', () => {
     await expect(t.request('POST', '/vm/start')).resolves.toBeUndefined();
   });
 
+  it('rejects a truncated bridge response without trying the action twice', async () => {
+    const invoke = vi.fn().mockResolvedValue({ body: null });
+    const transport = new TauriTransport({ invoke });
+    await expect(transport.request('POST', '/network/deactivate-restore')).rejects.toMatchObject({ status: 0, code: 'service_unavailable' });
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
   it('throws ApiError for HTTP errors and reports 401/403', async () => {
     const onUnauthorized = vi.fn();
     const invoke = vi
@@ -146,6 +155,14 @@ describe('requests', () => {
     expect((await t.download('/x')).size).toBe(3);
   });
 
+  it('rejects malformed bridge bytes instead of saving a damaged file', async () => {
+    const invoke = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce([256]).mockResolvedValueOnce(new Uint8Array([7]));
+    const t = new TauriTransport({ invoke });
+    await expect(t.download('/x')).rejects.toThrow('invalid download');
+    await expect(t.download('/x')).rejects.toThrow('invalid download');
+    expect((await t.download('/x')).size).toBe(1);
+  });
+
   it('download failures are ApiErrors', async () => {
     const invoke = vi.fn().mockRejectedValue({ status: 404, body: { code: 'not_found', message: 'gone' }, message: 'HTTP 404' });
     const t = new TauriTransport({ invoke });
@@ -156,6 +173,8 @@ describe('requests', () => {
 });
 
 describe('event relay', () => {
+  afterEach(() => vi.useRealTimers());
+
   it('listens on vop-event, asks for the status and delivers parsed events', async () => {
     const l = fakeListen();
     mocks.listen.mockImplementation(l.listen);
@@ -206,18 +225,42 @@ describe('event relay', () => {
     expect(emit).not.toHaveBeenCalled();
   });
 
-  it('reports closed when listening fails', async () => {
+  it('recovers from a failed registration and a lost subscribe handshake without duplicate listeners', async () => {
+    vi.useFakeTimers();
+    const unlisten = vi.fn();
+    const listen = vi.fn().mockRejectedValueOnce(new Error('listener unavailable')).mockResolvedValue(unlisten);
+    const emit = vi.fn().mockRejectedValueOnce(new Error('IPC interrupted')).mockResolvedValue(undefined);
+    const events: string[] = [];
+    const statuses: string[] = [];
+    const stop = new TauriTransport({ listen, emit }).subscribe((e) => events.push(e.type), (s) => statuses.push(s));
+    await flush();
+    expect(statuses.at(-1)).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(emit).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(listen).toHaveBeenCalledTimes(2);
+    expect(emit).toHaveBeenCalledTimes(2);
+    expect(events).toEqual(['resync']);
+    stop();
+    expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops retrying when disposed after a listener failure', async () => {
+    vi.useFakeTimers();
     const listen = vi.fn(async () => {
       throw new Error('event plugin denied');
     });
     const statuses: string[] = [];
     const t = new TauriTransport({ listen: listen as never, emit: vi.fn() });
-    t.subscribe(
+    const stopRetrying = t.subscribe(
       () => undefined,
       (s) => statuses.push(s),
     );
     await flush();
-    expect(statuses).toEqual(['connecting', 'closed']);
+    expect(statuses).toEqual(['connecting', 'reconnecting']);
+    stopRetrying();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(listen).toHaveBeenCalledTimes(1);
     // After an explicit stop a late failure reports nothing more.
     const statuses2: string[] = [];
     const t2 = new TauriTransport({ listen: listen as never, emit: vi.fn() });

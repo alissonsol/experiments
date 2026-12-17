@@ -184,6 +184,68 @@ struct Shared {
     claimed: AtomicBool,
 }
 
+/// A timed-out or cancelled send must release the one-shot claim. The
+/// flag stays set only after a complete transfer.
+struct TransferClaim<'a> {
+    flag: &'a AtomicBool,
+    delivered: bool,
+}
+
+impl<'a> TransferClaim<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
+        if flag.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(Self {
+            flag,
+            delivered: false,
+        })
+    }
+}
+
+impl Drop for TransferClaim<'_> {
+    fn drop(&mut self) {
+        if !self.delivered {
+            self.flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(crate) enum Head {
+    Complete(Vec<u8>),
+    Closed,
+    TooLarge,
+}
+
+/// Both provisioning servers serve one request per connection. Bound
+/// the entire header, even if a stalled guest drip-feeds single bytes.
+pub(crate) async fn read_head(
+    reader: &mut (impl AsyncReadExt + Unpin),
+    budget: Duration,
+) -> std::io::Result<Head> {
+    let mut head = Vec::with_capacity(1024);
+    let mut buf = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let limit = buf.len().min(MAX_HEAD - head.len());
+        let n = tokio::time::timeout_at(deadline, reader.read(&mut buf[..limit]))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "request"))??;
+        if n == 0 {
+            return Ok(Head::Closed);
+        }
+        let start = head.len().saturating_sub(3);
+        head.extend_from_slice(&buf[..n]);
+        if let Some(i) = head[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            head.truncate(start + i + 4);
+            return Ok(Head::Complete(head));
+        }
+        if head.len() == MAX_HEAD {
+            return Ok(Head::TooLarge);
+        }
+    }
+}
+
 async fn serve(
     listener: TcpListener,
     state: Arc<Shared>,
@@ -199,7 +261,14 @@ async fn serve(
             _ = tokio::time::sleep_until(deadline) => break BundleOutcome::TimedOut,
             Some((peer, bytes)) = rx.recv() => break BundleOutcome::Served { peer, bytes },
             acc = listener.accept() => {
-                let Ok((sock, peer)) = acc else { continue };
+                let (sock, peer) = match acc {
+                    Ok(connection) => connection,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "provisioning accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 if allowed_peer.is_some_and(|p| p != peer.ip()) {
                     drop(sock);
                     continue;
@@ -212,12 +281,17 @@ async fn serve(
                 let tx = tx.clone();
                 conns.spawn(async move {
                     let _permit = permit;
-                    if let Ok(Ok(Some(bytes))) = tokio::time::timeout(CONN_TIMEOUT * 20, handle(sock, &st)).await {
-                        let _ = tx.send((peer, bytes)).await;
+                    match tokio::time::timeout(CONN_TIMEOUT * 20, handle(sock, &st)).await {
+                        Ok(Ok(Some(bytes))) => { let _ = tx.send((peer, bytes)).await; }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(e)) => tracing::debug!(%peer, error = %e, "bundle connection interrupted"),
+                        Err(_) => tracing::warn!(%peer, "bundle transfer timed out"),
                     }
                 });
             }
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            Some(joined) = conns.join_next(), if !conns.is_empty() => {
+                if let Err(e) = joined { tracing::warn!(error = %e, "provisioning connection task failed"); }
+            }
         }
     };
     conns.abort_all();
@@ -252,20 +326,11 @@ async fn handle(sock: tokio::net::TcpStream, st: &Shared) -> std::io::Result<Opt
     let mut tls = tokio::time::timeout(CONN_TIMEOUT, st.acceptor.accept(sock))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake"))??;
-    let mut head = Vec::with_capacity(1024);
-    let mut buf = [0u8; 1024];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        if head.len() > MAX_HEAD {
-            return respond(&mut tls, "431 Request Header Fields Too Large").await;
-        }
-        let n = tokio::time::timeout(CONN_TIMEOUT, tls.read(&mut buf))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "request"))??;
-        if n == 0 {
-            return Ok(None);
-        }
-        head.extend_from_slice(&buf[..n]);
-    }
+    let head = match read_head(&mut tls, CONN_TIMEOUT).await? {
+        Head::Closed => return Ok(None),
+        Head::TooLarge => return respond(&mut tls, "431 Request Header Fields Too Large").await,
+        Head::Complete(bytes) => bytes,
+    };
     let Some(req) = parse_request_head(&head) else {
         return respond(&mut tls, "400 Bad Request").await;
     };
@@ -275,15 +340,12 @@ async fn handle(sock: tokio::net::TcpStream, st: &Shared) -> std::io::Result<Opt
     if req.path != st.path {
         return respond(&mut tls, "404 Not Found").await;
     }
-    if st.claimed.swap(true, Ordering::SeqCst) {
+    let Some(mut claim) = TransferClaim::acquire(&st.claimed) else {
         return respond(&mut tls, "410 Gone").await;
-    }
-    let result = send_file(&mut tls, &st.file, st.size).await;
-    if result.is_err() {
-        // Allow a retry after a failed transfer.
-        st.claimed.store(false, Ordering::SeqCst);
-    }
-    result.map(Some)
+    };
+    let sent = send_file(&mut tls, &st.file, st.size).await?;
+    claim.delivered = true;
+    Ok(Some(sent))
 }
 
 async fn respond<S: AsyncWriteExt + Unpin>(
@@ -327,6 +389,60 @@ mod tests {
     use rustls::pki_types::ServerName;
     use tokio::net::TcpStream;
     use tokio_rustls::TlsConnector;
+
+    #[tokio::test]
+    async fn timed_out_connection_frees_the_transfer_claim() {
+        let claimed = AtomicBool::new(false);
+        let result = tokio::time::timeout(Duration::from_millis(10), async {
+            let _claim = TransferClaim::acquire(&claimed).expect("claim");
+            assert!(TransferClaim::acquire(&claimed).is_none());
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!claimed.load(Ordering::SeqCst));
+        let mut claim = TransferClaim::acquire(&claimed).expect("reopened");
+        claim.delivered = true;
+        drop(claim);
+        assert!(TransferClaim::acquire(&claimed).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_truncated_bundle_is_not_a_complete_transfer() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("bundle");
+        std::fs::write(&file, b"short").expect("file");
+        let err = send_file(&mut Vec::new(), &file, 10)
+            .await
+            .expect_err("truncated");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        let mut input = b"GET /file HTTP/1.1\r\n".as_slice();
+        assert!(matches!(
+            read_head(&mut input, CONN_TIMEOUT).await.expect("head"),
+            Head::Closed
+        ));
+    }
+
+    #[tokio::test]
+    async fn header_read_observes_deadline_size_boundary_and_split_terminator() {
+        for length in [MAX_HEAD, MAX_HEAD + 1] {
+            let mut input = vec![b'x'; length - 4];
+            input.extend_from_slice(b"\r\n\r\n");
+            let result = read_head(&mut input.as_slice(), CONN_TIMEOUT)
+                .await
+                .expect("head");
+            assert_eq!(matches!(result, Head::Complete(_)), length == MAX_HEAD);
+        }
+        let mut short = vec![b'x'; 1022];
+        short.extend_from_slice(b"\r\n\r\nignored");
+        let head = read_head(&mut short.as_slice(), CONN_TIMEOUT)
+            .await
+            .expect("head");
+        assert!(matches!(head,Head::Complete(h) if h.len()==1026));
+        let (mut reader, _writer) = tokio::io::duplex(32);
+        let result = read_head(&mut reader, Duration::from_millis(20)).await;
+        assert!(matches!(result,Err(e) if e.kind()==std::io::ErrorKind::TimedOut));
+    }
 
     async fn get(addr: SocketAddr, pin: [u8; 32], req: &str) -> std::io::Result<Vec<u8>> {
         let cfg = crate::tls::pinned_client_config(pin).map_err(std::io::Error::other)?;

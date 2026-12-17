@@ -127,6 +127,46 @@ describe('requests', () => {
     expect(e2.message).toContain('plain');
   });
 
+  it('times out a stuck JSON request without replaying a mutation', async () => {
+    vi.useFakeTimers();
+    const m = mockFetch((_url, init) => new Promise((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+    }));
+    const transport = new HttpTransport({ fetch: m.fetch });
+    const result = transport.request('POST', '/network/deactivate-restore', {}).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await result).toMatchObject({ status: 0, message: 'The local controller did not respond within 30 seconds.' });
+    expect(m.calls).toHaveLength(1);
+  });
+
+  it('reports an interrupted success body as a transport failure and clears the timeout', async () => {
+    vi.useFakeTimers();
+    const m = mockFetch(() => new Response('{"operations":['));
+    const transport = new HttpTransport({ fetch: m.fetch });
+    await expect(transport.request('GET', '/operations')).rejects.toMatchObject({ status: 0, code: 'service_unavailable' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('bounds the entire download and rejects unsolicited ranges for binary and JSON replies', async () => {
+    vi.useFakeTimers();
+    const m = mockFetch((url, init) => {
+      if (!url.endsWith('/stalled')) return json({ ok: true }, 206);
+      const response = new Response('zip');
+      response.blob = () => new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+      return response;
+    });
+    const transport = new HttpTransport({ fetch: m.fetch });
+    await expect(transport.download('/partial')).rejects.toThrow('only part');
+    await expect(transport.request('GET', '/partial')).rejects.toThrow('only part');
+    const stalled = transport.download('/stalled').catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(await stalled).toMatchObject({ status: 0, message: 'The local controller did not respond within 300 seconds.' });
+    expect(m.calls).toHaveLength(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('downloads blobs with the session', async () => {
     const m = mockFetch(() => new Response('zipdata', { status: 200 }));
     const t = new HttpTransport({ fetch: m.fetch, document, base: '/api/v1' });
@@ -169,6 +209,38 @@ describe('requests', () => {
 
 describe('event stream', () => {
   beforeEach(() => vi.useFakeTimers());
+
+  it('survives EventSource construction failure, ignores retired streams and cancels duplicate reconnects', () => {
+    const es = eventSources();
+    const factory = vi.fn(es.factory).mockImplementationOnce(() => { throw new Error('temporary failure'); });
+    const transport = new HttpTransport({ eventSource: factory, reconnectMs: 1000 });
+    const events: string[] = [];
+    const statuses: string[] = [];
+    const stop = transport.subscribe((e) => events.push(e.type), (s) => statuses.push(s));
+    expect(statuses.at(-1)).toBe('reconnecting');
+    vi.advanceTimersByTime(1000);
+    const retired = es.created[0]!;
+    retired.open();
+    expect(events).toEqual(['resync']);
+    retired.fail(true);
+    retired.fail(true);
+    vi.advanceTimersByTime(1000);
+    expect(es.created).toHaveLength(2);
+    retired.open();
+    retired.emit('state', snapshot());
+    expect(events).toEqual(['resync']);
+    const current = es.created[1]!;
+    current.open();
+    stop();
+    stop();
+    current.emit('state', snapshot());
+    current.open();
+    current.fail(true);
+    vi.advanceTimersByTime(2000);
+    expect(es.created).toHaveLength(2);
+    expect(events).toEqual(['resync', 'resync']);
+    expect(statuses.at(-1)).toBe('closed');
+  });
 
   it('delivers named and default events with their sequence numbers', () => {
     const es = eventSources();

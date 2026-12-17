@@ -25,6 +25,138 @@ use vopnsense_privileged::commands::*;
 
 const PPPOE_PASSWORD: &str = "fixture-pppoe-pw";
 
+#[tokio::test]
+async fn fallback_requires_completed_activation_and_unambiguous_local_evidence() {
+    for fault in [
+        "none",
+        "interrupted",
+        "unreadable guard",
+        "missing fallback table",
+        "unreadable fallback table",
+        "down route",
+        "failed route query",
+        "bad address",
+        "tentative WAN",
+        "wrong WAN device",
+        "failed LAN query",
+        "wrong LAN prefix",
+        "empty LAN profile",
+        "failed service query",
+    ] {
+        let h = Harness::new();
+        let addresses = if fault == "empty LAN profile" {
+            serde_json::json!([])
+        } else {
+            serde_json::json!([["br-lan", "192.0.2.1/24"]])
+        };
+        fs::write(h.paths.fallback_state_file(), serde_json::json!({
+            "profile_id":"test", "prev_macs":[], "prev_sysctls":[], "networkd_files":[], "pppoe":false,
+            "complete":fault != "interrupted", "addresses":addresses
+        }).to_string()).expect("state");
+        if fault == "failed LAN query" {
+            h.exec.on(
+                &[IP, "-j", "addr", "show", "dev", "br-lan"],
+                CommandOutput::fail(1, "netlink busy"),
+            );
+        }
+        for (dev, ip) in [("br-wan", "203.0.113.5"), ("br-lan", "192.0.2.1")] {
+            let ip = if dev == "br-wan" && fault == "bad address" {
+                "not-an-address"
+            } else {
+                ip
+            };
+            let ifname = if dev == "br-wan" && fault == "wrong WAN device" {
+                "other"
+            } else {
+                dev
+            };
+            let prefix = if dev == "br-lan" && fault == "wrong LAN prefix" {
+                16
+            } else {
+                24
+            };
+            let tentative = dev == "br-wan" && fault == "tentative WAN";
+            h.exec.on(
+                &[IP, "-j", "addr", "show", "dev", dev],
+                CommandOutput::ok(
+                    serde_json::json!([{
+                        "ifname":ifname,"addr_info":[{"local":ip,"prefixlen":prefix,"scope":"global","tentative":tentative}]
+                    }])
+                    .to_string(),
+                ),
+            );
+        }
+        if fault == "failed route query" {
+            h.exec
+                .on(&[IP, "-j", "-4"], CommandOutput::fail(1, "query failed"));
+        }
+        h.exec.on(&[IP, "-j", "-4"], CommandOutput::ok(if fault == "down route" {
+            r#"[{"dst":"default","dev":"br-wan","flags":["linkdown"]},{"dst":"192.0.2.0/24","dev":"br-wan"}]"#
+        } else {
+            r#"[{"dst":"default","dev":"br-wan"}]"#
+        }));
+        h.exec.on(&[IP, "-j", "-6"], CommandOutput::ok("[]"));
+        h.exec.on(
+            &[SYSTEMCTL],
+            CommandOutput {
+                status: i32::from(fault == "failed service query"),
+                ..CommandOutput::ok("active\n")
+            },
+        );
+        let table = &[NFT, "list", "table", "inet", "vopnsense_fallback"];
+        match fault {
+            "missing fallback table" => h
+                .exec
+                .on(table, CommandOutput::fail(1, "No such file or directory")),
+            "unreadable fallback table" => h
+                .exec
+                .on(table, CommandOutput::fail(1, "permission denied")),
+            _ => h.loaded_table("inet", "vopnsense_fallback"),
+        }
+        h.exec.on(
+            &[NFT, "list", "table", "inet", "vopnsense_failclosed"],
+            CommandOutput::fail(
+                1,
+                if fault == "unreadable guard" {
+                    "bus failed"
+                } else {
+                    "No such file or directory"
+                },
+            ),
+        );
+        let reply = h.unapproved(PrivOp::FallbackVerify).await;
+        let PrivOutcome::Ok {
+            output: PrivOutput::FallbackChecks { report },
+        } = reply.outcome
+        else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(report.passed(), fault == "none", "{fault}: {report:?}");
+        if fault != "none" {
+            let check = match fault {
+                "down route" | "failed route query" => FallbackCheckKind::UpstreamGateway,
+                "bad address" | "tentative WAN" | "wrong WAN device" => {
+                    FallbackCheckKind::WanAddress
+                }
+                "failed LAN query" | "wrong LAN prefix" | "empty LAN profile" => {
+                    FallbackCheckKind::LanAddresses
+                }
+                "failed service query" => FallbackCheckKind::DnsmasqRunning,
+                _ => FallbackCheckKind::FallbackTable,
+            };
+            assert!(
+                !report.get(check).expect("failed check").passed,
+                "{report:?}"
+            );
+            assert_eq!(
+                report.checks.iter().filter(|c| !c.passed).count(),
+                1,
+                "{fault}: {report:?}"
+            );
+        }
+    }
+}
+
 fn fixture(case: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/testdata/network-profiles")
@@ -278,9 +410,7 @@ async fn query_status(h: &Harness, case: &str, profile: &serde_json::Value) {
     .to_owned();
     h.exec.on(
         &[IP, "-j", "addr", "show", "dev", &wan],
-        CommandOutput::ok(
-            r#"[{"addr_info":[{"local":"203.0.113.5","prefixlen":24,"scope":"global"}]}]"#,
-        ),
+        CommandOutput::ok(serde_json::json!([{"ifname":wan, "addr_info":[{"local":"203.0.113.5","prefixlen":24,"scope":"global"}]}]).to_string()),
     );
     let mut by_iface: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
         Default::default();
@@ -300,7 +430,9 @@ async fn query_status(h: &Harness, case: &str, profile: &serde_json::Value) {
     for (iface, info) in &by_iface {
         h.exec.on(
             &[IP, "-j", "addr", "show", "dev", iface],
-            CommandOutput::ok(serde_json::json!([{ "addr_info": info }]).to_string()),
+            CommandOutput::ok(
+                serde_json::json!([{ "ifname":iface, "addr_info": info }]).to_string(),
+            ),
         );
     }
     h.exec.on(
@@ -319,6 +451,12 @@ async fn query_status(h: &Harness, case: &str, profile: &serde_json::Value) {
         &[NFT, "list", "table", "inet", "vopnsense_failclosed"],
         CommandOutput::fail(1, "No such file or directory"),
     );
+    h.loaded_table("bridge", "vopnsense_boot_guard");
+    h.loaded_table("bridge", "vopnsense_bridge");
+    h.loaded_table("inet", "vopnsense_fallback");
+    h.loaded_table("inet", "vopnsense_failclosed");
+    h.exec
+        .on(&[IP, "-j", "-6", "route"], CommandOutput::ok("[]"));
 
     let r = h.unapproved(PrivOp::FallbackVerify).await;
     let PrivOutcome::Ok {

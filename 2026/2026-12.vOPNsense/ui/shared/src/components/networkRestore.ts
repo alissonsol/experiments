@@ -10,8 +10,8 @@ import { CONFIRMATION_PHRASES } from '../generated/constants';
 import type { HostCapture, Operation, OperationId } from '../generated/index';
 import { resource } from '../store/resource';
 import type { Scope } from '../store/scope';
-import { signal, type ReadonlySignal } from '../store/signal';
-import type { AppStore } from '../store/store';
+import { signal, type ReadonlySignal, type Signal } from '../store/signal';
+import { validOperation, type AppStore } from '../store/store';
 import { ApiError } from '../transport/Transport';
 import { grid, loaded, panel, reactive, type ViewContext } from '../view';
 import { actionButton } from './action';
@@ -24,12 +24,15 @@ const EMPTY = 'No Ubuntu network backup is listed. vOPNsense saves one before ch
 const CABLES = 'Reconnect the original cables and router if you moved them, then check Ubuntu’s network connection.';
 
 export interface NetworkRestore {
+  readonly preparing: Signal<boolean>;
   readonly busy: ReadonlySignal<boolean>;
+  readonly lastOperation: OperationId | null;
+  refresh(): void;
   follow(id: OperationId, blocker?: boolean): void;
 }
 
-function recoveryMessage(op: Operation | null, blocked: boolean, error?: string): [string, string?] {
-  if (error) return ['Operation status unavailable', 'Check the local controller with systemctl status vopnsensed before trying again.'];
+function recoveryMessage(op: Operation | null, blocked: boolean, stale: boolean): [string, string?] {
+  if (stale) return ['Operation status unavailable', 'Still checking the local controller. The operation may still be running. Check systemctl status vopnsensed before trying again.'];
   const pending = !op || op.state === 'running' || op.state === 'queued';
   if (blocked && op?.kind !== RESTORE_KIND) {
     return ['Restore has not started', pending
@@ -43,11 +46,14 @@ function recoveryMessage(op: Operation | null, blocked: boolean, error?: string)
 
 /** Keep following the operation across tab changes. The full operation carries
  * the helper’s step notes, which the final progress event omits. */
-export function networkRestore(api: ApiClient, store: AppStore, scope: Scope): NetworkRestore & { el: HTMLElement } {
+export function networkRestore(api: ApiClient, store: AppStore, scope: Scope, refresh: () => void): NetworkRestore & { el: HTMLElement } {
+  const preparing = signal(false);
   const busy = signal(false);
   const task = signal<{ id: OperationId; blocker: boolean } | null>(null);
   let seen: OperationId | null = null;
   const follow = (id: OperationId, blocker = false): void => {
+    // Progress can arrive on the event stream before the POST returns.
+    if (scope.disposed || task.peek()?.id === id) return;
     seen = id;
     busy.set(true);
     task.set({ id, blocker });
@@ -65,37 +71,54 @@ export function networkRestore(api: ApiClient, store: AppStore, scope: Scope): N
     if (!current) return null;
     const { id, blocker } = current;
     const poll = s.child();
-    const query = resource(poll, store, () => api.operation(id), { topics: ['operations'], refreshMs: 2_000 });
+    const query = resource(poll, store, async () => {
+      const op = await api.operation(id);
+      if (!validOperation(op) || op.id !== id || (!blocker && op.kind !== RESTORE_KIND)) {
+        throw new Error('The controller returned an unexpected operation status.');
+      }
+      return op;
+    }, { topics: ['operations'], refreshMs: 2_000 });
     return reactive(s, () => {
       const { value: op, error } = query.state.get();
+      const stale = error !== undefined || query.status.get() === 'stale';
       const finished = op && op.state !== 'running' && op.state !== 'queued';
-      if (finished || error) {
+      if (finished && !poll.disposed) {
         poll.dispose();
+        store.finishOperation(op);
+        if (store.connection.peek() !== 'open') refresh();
         busy.set(false);
       }
-      const [title, guidance] = recoveryMessage(op, blocker, error);
+      const [title, guidance] = recoveryMessage(op, blocker, stale);
       return h('section', { class: 'restore-result', 'aria-label': 'Network recovery' },
         h('strong', null, title),
         guidance ? h('p', null, guidance) : null,
         error ? h('p', { role: 'alert' }, error) : null,
-        h('p', null, op ? `${op.kind} · ${humanize(op.state)} · ${op.progress_pct}%` : `Operation ${id}`),
+        h('p', null, op && stale ? 'Last reported · ' : null, op ? `${op.kind} · ${humanize(op.state)} · ${op.progress_pct}%` : `Operation ${id}`),
         op?.message && !op.steps.some((step) => step.message === op.message) ? h('p', null, op.message) : null,
         op?.steps.map((step) => step.message || step.state === 'running'
           ? h('p', null, h('strong', null, step.name), ' · ', step.message ?? humanize(step.state)) : null),
         h('a', { href: '#/monitoring/timeline' }, 'Operations & events'),
-        error ? h('button', { type: 'button', onclick: () => follow(id, blocker) }, 'Check again') : null,
-        finished || error ? h('button', { type: 'button', onclick: () => task.set(null) }, 'Dismiss') : null,
+        error ? h('button', { type: 'button', disabled: query.loading.get(), onclick: () => void query.reload() }, 'Check again') : null,
+        finished || error ? h('button', { type: 'button', onclick: () => {
+          task.set(null);
+          busy.set(false);
+        } }, finished ? 'Dismiss' : 'Stop checking') : null,
       );
     });
   }, { class: 'restore-progress' });
-  return { busy, follow, el };
+  return { preparing, busy, get lastOperation() { return seen; }, follow, refresh, el };
 }
 
 async function backups(api: ApiClient): Promise<HostCapture[]> {
   try {
-    return (await api.hostCaptures()).captures;
+    const list = (await api.hostCaptures()).captures;
+    if (!Array.isArray(list) || list.some((b) => typeof b?.id !== 'string' || !b.id || !Number.isFinite(b.captured_at)
+      || typeof b.reason !== 'string' || !Array.isArray(b.files))) {
+      throw new Error('The backup list is incomplete.');
+    }
+    return list;
   } catch (e) {
-    if (e instanceof ApiError && e.status === 503 && await api.setupStatus().then((s) => s.setup_mode, () => false)) {
+    if (e instanceof ApiError && e.status === 503 && await api.setupStatus().then((s) => s?.setup_mode === true, () => false)) {
       throw new Error('Setup mode has no Ubuntu network backups. Reopen the GUI after the installed controller starts. It saves a backup before changing networking.');
     }
     throw new Error(`Cannot list Ubuntu network backups. ${describeError(e)}. Check the installed controller with systemctl status vopnsensed.`);
@@ -111,13 +134,16 @@ function backupLabel(backup: HostCapture, original: boolean): string {
  * opens the same confirmation for its specific backup. Always post the
  * explicit ID the operator saw, even if the list changes in the meantime. */
 export function restoreButton(ctx: ViewContext, row?: { backup: HostCapture; original: boolean }): HTMLButtonElement {
+  const recovery = ctx.networkRestore;
   const button = actionButton({
     label: row ? row.original ? 'Restore original backup' : 'Restore this backup' : TITLE,
     kind: 'danger',
     notify: ctx.notify,
     run: async () => {
+      const lastOperation = recovery?.lastOperation;
+      recovery?.preparing.set(true);
       const available = row ? [row.backup] : await backups(ctx.api);
-      if (ctx.scope.disposed) return;
+      if (ctx.scope.disposed || recovery?.busy.peek()) return;
       const first = available[0];
       if (!first) throw new Error(EMPTY);
       const choice = h('select', { 'aria-label': 'Ubuntu network backup' }, available.map((b, i) =>
@@ -146,22 +172,34 @@ export function restoreButton(ctx: ViewContext, row?: { backup: HostCapture; ori
         okLabel: 'Deactivate and restore',
         danger: true,
       });
-      if (!confirmed || ctx.scope.disposed) return;
-      const result = await ctx.api.deactivateRestore({ capture_id: choice.value, confirmation: CONFIRMATION_PHRASES.deactivate });
-      return result.operation_id;
-    },
-    onDone: (id) => { if (id) ctx.networkRestore?.follow(id); },
-    onError: (e) => {
-      if (ctx.networkRestore && e instanceof ApiError && e.code === 'operation_in_progress' && e.body?.operation_id) {
-        ctx.networkRestore.follow(e.body.operation_id, true);
-        return true;
+      if (!confirmed || ctx.scope.disposed || recovery?.busy.peek() || lastOperation !== recovery?.lastOperation) return;
+      if (!available.some((b) => b.id === choice.value)) throw new Error('Select a listed Ubuntu network backup.');
+      try {
+        const result = await ctx.api.deactivateRestore({ capture_id: choice.value, confirmation: CONFIRMATION_PHRASES.deactivate });
+        if (typeof result?.operation_id !== 'string' || !result.operation_id.trim()) throw new Error('Missing operation ID.');
+        return result.operation_id;
+      } catch (e) {
+        if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408) throw e;
+        // A lost acknowledgement is not proof of a failed restore. Only
+        // refresh reads. Never repeat the confirmed request.
+        recovery?.refresh();
+        throw new Error(`The controller did not confirm the restore request. It may be running. Check Operations & events before trying again. ${describeError(e)}`);
       }
+    },
+    onDone: (id) => {
+      if (id) recovery?.follow(id);
+      recovery?.preparing.set(false);
+    },
+    onError: (e) => {
+      const blocker = e instanceof ApiError && e.code === 'operation_in_progress' && e.body?.operation_id;
+      if (blocker) recovery?.follow(blocker, true);
+      recovery?.preparing.set(false);
+      return !!(blocker && recovery);
     },
   });
   if (!row) button.classList.add('restore-ubuntu');
-  const recovery = ctx.networkRestore;
   if (recovery) ctx.scope.effect(() => {
-    button.disabled = recovery.busy.get() || button.getAttribute('aria-busy') === 'true';
+    button.disabled = recovery.preparing.get() || recovery.busy.get();
   });
   return button;
 }

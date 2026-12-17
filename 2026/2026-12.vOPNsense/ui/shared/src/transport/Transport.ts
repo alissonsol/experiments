@@ -80,6 +80,16 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+/** Normalise optional error details before either GUI displays them. */
+export function asErrorBody(v: unknown): ErrorBody | null {
+  if (!isRecord(v) || typeof v['code'] !== 'string' || typeof v['message'] !== 'string') return null;
+  const body = v as unknown as ErrorBody;
+  const issues = Array.isArray(body.issues)
+    ? body.issues.filter((i) => typeof i?.path === 'string' && typeof i.message === 'string')
+    : [];
+  return { ...body, issues, conflict: body.conflict ?? null };
+}
+
 /**
  * Parses one SSE message. `data` is a JSON `DomainEvent`
  * (`{"type": ..., "data": ...}`) or a `SequencedEvent`; a bare payload is
@@ -108,7 +118,7 @@ export function parseStreamEvent(
     ev = parsed['event'];
   }
   if (typeof ev['type'] === 'string') {
-    if (!isEventKind(ev['type']) || !('data' in ev)) return null;
+    if (!isEventKind(ev['type']) || !isRecord(ev['data'])) return null;
     return { event: ev as unknown as DomainEvent, seq };
   }
   if (name !== 'message' && isEventKind(name)) {

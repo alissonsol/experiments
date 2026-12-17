@@ -34,6 +34,7 @@ pub mod download;
 pub mod firmware;
 pub mod first_boot;
 pub mod guest_client;
+mod http_read;
 pub mod image_store;
 pub mod images;
 pub mod pkgcache;

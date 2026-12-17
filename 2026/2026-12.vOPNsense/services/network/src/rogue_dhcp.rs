@@ -134,12 +134,22 @@ pub fn results_from(
     targets
         .iter()
         .filter_map(|t| {
-            let o = outcomes.iter().find(|o| o.vlan == t.vlan)?;
+            // The helper promises one outcome per VLAN. A duplicate or
+            // contradictory completion is not evidence of a quiet network.
+            // Retain all offers, even from an interrupted probe.
+            let mut matches = outcomes.iter().filter(|o| o.vlan == t.vlan);
+            let first = matches.next()?;
+            let mut offers = first.offers.clone();
+            let mut completed = first.completed && first.error.is_none();
+            for other in matches {
+                completed = false;
+                offers.extend_from_slice(&other.offers);
+            }
             Some(DhcpProbeResult {
                 network: t.network.clone(),
-                families: o.families.clone(),
-                completed: o.completed,
-                offers: o.offers.clone(),
+                families: first.families.clone(),
+                completed,
+                offers,
                 at,
             })
         })
@@ -492,6 +502,46 @@ mod tests {
         );
         assert!(d.refusal().is_none());
         assert_eq!(PROBE_LISTEN_MS, 5_000);
+    }
+
+    #[test]
+    fn contradictory_or_duplicate_replies_never_hide_an_offer_or_allow_dhcp() {
+        let targets = &probe_targets(None, &dual_stack())[..1];
+        let target = &targets[0];
+        let mut outcome = DhcpProbeOutcome {
+            vlan: target.vlan,
+            families: target.families.clone(),
+            completed: true,
+            offers: vec![],
+            error: Some("connection reset".into()),
+        };
+        let decide = |outcomes: &[DhcpProbeOutcome]| {
+            evaluate(
+                targets,
+                &results_from(targets, outcomes, NOW),
+                &OwnServers::default(),
+            )
+        };
+        assert_eq!(
+            decide(&[outcome.clone()]).unverified,
+            vec![target.network.clone()]
+        );
+        outcome.error = None;
+        let quiet = outcome.clone();
+        assert_eq!(
+            decide(&[quiet.clone(), outcome.clone()]).unverified,
+            vec![target.network.clone()]
+        );
+        outcome.offers.push(DhcpOffer {
+            family: DhcpFamily::V4,
+            server: "192.0.2.10".parse().expect("ip"),
+            server_mac: None,
+        });
+        for replies in [[quiet.clone(), outcome.clone()], [outcome, quiet]] {
+            let d = decide(&replies);
+            assert_eq!(d.blocked.len(), 1);
+            assert!(d.allowed.is_empty());
+        }
     }
 
     #[test]

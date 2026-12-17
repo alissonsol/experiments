@@ -113,12 +113,39 @@ the runtime root defaults to `runtime_root` from `/etc/vopnsense/install.toml`.
 | `ShutdownForeignVm{kind,id,uri,owner,project}` | `virsh -c <uri> shutdown --domain <id>`, `VBoxManage controlvm <id> acpipowerbutton`, `vmrun -T ws stop <vmx> soft`, `lxc stop [--project <p>] <id>`, `incus stop [--project <p>] <id>` (`/usr/bin/incus`), `multipass stop <id>` (`project` only for LXD/Incus, contract-validated); per-user tools via `runuser -u <owner> --` with `XDG_RUNTIME_DIR`; `qemu:///session` requires `owner` |
 | `ReadJournal{since}` | `PrivOutput::Journal{entries}` (≤ 2000, oldest first) |
 
+### Network command failures
+
+The helper retries short, read-only queries for network state up to three
+times when the command fails or the response is inconclusive. Each attempt
+has a two-second limit. The pause between attempts is at most 250 ms.
+Missing executables return immediately. Checks for forwarding and fallback
+health each have a ten-second limit across all their queries.
+
+The helper issues network changes once. The `networkctl` commands,
+NetworkManager reloads and profile activation have a 15-second process
+limit. A failed profile activation triggers a read of the active profiles
+in case the connection completed as `nmcli` timed out. A failed read
+leaves that connection pending for a later restore.
+
+If the original forwarding sysctls or active NetworkManager profiles
+cannot be read after retries, capture fails before a topology change.
+A kernel key absent under `sysctl -e` and a missing or inactive
+NetworkManager are supported. Diagnostic route and nftables dumps
+remain optional.
+
+Forwarding checks distinguish a missing nftables table from a failed
+query. An unreadable per-interface forwarding key is reported as unknown.
+Fallback checks require a completed activation, a usable default route
+on the selected WAN and a confirmed absence of the route guard.
+
 ### Restoring Ubuntu network services
 
 The helper checks whether `systemd-networkd.service` is inactive before
 using `networkctl`. When networkd is running it asks it to delete
 `br-wan` and `br-lan`. It uses `ip link delete` for either bridge that
-remains, including when networkd is stopped.
+remains, including when networkd is stopped. If the kernel still shows
+the bridge after removal, recovery stops and keeps the topology record
+and guard for another attempt.
 
 The helper runs `netplan generate` in a transient system service with a
 fixed command and a 60-second limit. The service can write Netplan's

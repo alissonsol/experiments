@@ -10,6 +10,7 @@ import type { HttpMethod } from '@vopnsense/shared/generated/index';
 import {
   API_PREFIX,
   ApiError,
+  asErrorBody,
   CSRF_HEADER,
   EVENT_KINDS,
   parseStreamEvent,
@@ -51,17 +52,15 @@ export interface HttpTransportOptions {
 }
 
 const CLOSED = 2;
-
-function isErrorBody(v: unknown): v is ErrorBody {
-  return typeof v === 'object' && v !== null && typeof (v as ErrorBody).code === 'string' && typeof (v as ErrorBody).message === 'string';
-}
+// Match the native bridge. Long-running operations return an ID immediately.
+const JSON_TIMEOUT_MS = 30_000;
+const DOWNLOAD_TIMEOUT_MS = 300_000;
 
 /** Builds an ApiError from a failed response. */
 export async function toApiError(res: Response): Promise<ApiError> {
   let body: ErrorBody | null = null;
   try {
-    const parsed: unknown = JSON.parse(await res.text());
-    if (isErrorBody(parsed)) body = { ...parsed, issues: parsed.issues ?? [], conflict: parsed.conflict ?? null };
+    body = asErrorBody(JSON.parse(await res.text()));
   } catch {
     body = null;
   }
@@ -105,7 +104,7 @@ export class HttpTransport implements Transport {
     return null;
   }
 
-  private async send(method: HttpMethod, path: string, body: unknown, accept: string): Promise<Response> {
+  private async send(method: HttpMethod, path: string, body: unknown, accept: string, signal: AbortSignal): Promise<Response> {
     const headers: Record<string, string> = { Accept: accept };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (method !== 'GET') {
@@ -119,11 +118,15 @@ export class HttpTransport implements Transport {
         headers,
         credentials: 'same-origin',
         cache: 'no-store',
+        signal,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
     } catch (e) {
       throw new ApiError(0, null, `controller unreachable: ${e instanceof Error ? e.message : String(e)}`);
     }
+    // No GUI request asks for a byte range. Reject even a syntactically
+    // valid partial response before handing bytes to the caller.
+    if (res.status === 206) throw new ApiError(0, null, 'The local controller returned only part of the response.');
     if (!res.ok) {
       if (res.status === 401) this.onUnauthorized?.();
       throw await toApiError(res);
@@ -131,16 +134,34 @@ export class HttpTransport implements Transport {
     return res;
   }
 
-  async request<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
-    const res = await this.send(method, path, body, 'application/json');
-    if (res.status === 204) return undefined as T;
-    const text = await res.text();
-    return (text === '' ? undefined : JSON.parse(text)) as T;
+  private async withDeadline<T>(ms: number, read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    try {
+      return await read(controller.signal);
+    } catch (e) {
+      if (controller.signal.aborted) throw new ApiError(0, null, `The local controller did not respond within ${ms / 1000} seconds.`);
+      if (e instanceof ApiError) throw e;
+      throw new ApiError(0, null, 'The local controller response could not be read.');
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  async download(path: string): Promise<Blob> {
-    const res = await this.send('GET', path, undefined, '*/*');
-    return res.blob();
+  request<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
+    return this.withDeadline(JSON_TIMEOUT_MS, async (signal) => {
+      const res = await this.send(method, path, body, 'application/json', signal);
+      if (res.status === 204) return undefined as T;
+      const text = await res.text();
+      return (text === '' ? undefined : JSON.parse(text)) as T;
+    });
+  }
+
+  download(path: string): Promise<Blob> {
+    return this.withDeadline(DOWNLOAD_TIMEOUT_MS, async (signal) => {
+      const res = await this.send('GET', path, undefined, '*/*', signal);
+      return res.blob();
+    });
   }
 
   subscribe(onEvent: EventHandler, onStatus?: StatusHandler): Unsubscribe {
@@ -149,24 +170,37 @@ export class HttpTransport implements Transport {
     let interrupted = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const status = (s: ConnectionStatus): void => onStatus?.(s);
-    const handle = (name: string, ev: MessageEvent): void => {
-      const parsed = parseStreamEvent(name, String(ev.data), ev.lastEventId);
-      if (parsed) onEvent(parsed.event, parsed.seq);
-    };
     const connect = (): void => {
       if (closed) return;
       status(interrupted ? 'reconnecting' : 'connecting');
-      const es = this.es(`${this.base}/events/stream`);
+      let es: EventSourceLike;
+      try {
+        es = this.es(`${this.base}/events/stream`);
+      } catch {
+        // Keep the GUI available for local reads and recovery actions.
+        interrupted = true;
+        status('reconnecting');
+        timer = setTimeout(connect, this.reconnectMs);
+        return;
+      }
       source = es;
+      const handle = (name: string, ev: MessageEvent): void => {
+        if (closed || source !== es) return;
+        const parsed = parseStreamEvent(name, String(ev.data), ev.lastEventId);
+        if (parsed) onEvent(parsed.event, parsed.seq);
+      };
       es.onopen = () => {
+        if (closed || source !== es) return;
         status('open');
         if (interrupted) onEvent(resyncEvent('reconnected'), null);
         interrupted = false;
       };
       es.onerror = () => {
+        if (closed || source !== es) return;
         interrupted = true;
         status('reconnecting');
-        if (es.readyState === CLOSED && !closed) {
+        if (es.readyState === CLOSED) {
+          source = null;
           es.close();
           timer = setTimeout(connect, this.reconnectMs);
         }
@@ -176,6 +210,7 @@ export class HttpTransport implements Transport {
     };
     connect();
     return () => {
+      if (closed) return;
       closed = true;
       if (timer !== null) clearTimeout(timer);
       source?.close();

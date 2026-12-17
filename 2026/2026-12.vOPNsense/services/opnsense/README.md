@@ -42,7 +42,8 @@ These files are compiled into the crate with `include_str!`, so Bazel needs them
    - `Accepted` (its `.pub.sig` verifies with an already pinned key) and `AlreadyPinned` (already pinned for this series) mean you can pin the returned key with `keys.pin(key)`. It is pinned for `series` only.
    - `ApprovalRequired` must be shown to the operator, and the key must not be used until they approve it. This also applies to key material that is pinned only for another series.
 3. `download::DownloadPlan::new(files, images_dir)`, then `download::acquire(&fetch, &plan, &keys, DEFAULT_MAX_IMAGE_BYTES, progress).await` returns a `StoredImage`.
-   - The download resumes if interrupted.
+   - A temporary interruption allows up to three attempts. The client resumes from the flushed partial file. A partial response must cover the requested offset through the end of the file. A server that ignores the range can return a complete file instead. An invalid range leaves the partial file intact.
+   - Bounded metadata and management reads share one deadline across attempts. The HTTP client can repeat a bodyless GET on a transient transport failure or HTTP 408, 429, 502, 503 or 504. It respects short retry delays and returns the error for a longer or unrecognized delay. It never automatically replays a write.
    - The `.bz2` file is checked against the BSD checksums file.
    - The decompressed `.img` is checked against the RSA/SHA-256 `.sig`, using the pinned key for the series.
    - Partial files are deleted when verification fails.

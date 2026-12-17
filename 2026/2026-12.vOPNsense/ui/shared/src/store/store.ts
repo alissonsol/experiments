@@ -11,6 +11,7 @@ import type {
   Capability,
   DomainEvent,
   MetricSample,
+  Operation,
   OperationProgress,
   ProxyTransaction,
   SecurityEvent,
@@ -76,6 +77,36 @@ export function seriesKey(name: string, labels: Record<string, string> = {}): st
 
 const TERMINAL = new Set(['succeeded', 'failed', 'rolled_back', 'cancelled']);
 
+function validProgress(o: Operation | OperationProgress): boolean {
+  return typeof o?.kind === 'string' && o.kind.length > 0 && Number.isInteger(o.progress_pct) && o.progress_pct >= 0 && o.progress_pct <= 100
+    && (o.state === 'running' || o.state === 'queued' || TERMINAL.has(o.state));
+}
+
+/** A partial reply must never turn into a successful recovery result. */
+export function validOperation(o: Operation): boolean {
+  return validProgress(o) && typeof o.id === 'string' && o.id.length > 0 && Array.isArray(o.steps)
+    && o.steps.every((s) => typeof s?.name === 'string' && typeof s.state === 'string');
+}
+
+function validSnapshot(s: StateSnapshot): boolean {
+  return typeof s?.state === 'string' && Array.isArray(s.capabilities) && Array.isArray(s.alarms)
+    && s.capabilities.every((c) => c?.id) && s.alarms.every((a) => a?.id);
+}
+
+/** The operations list and the individual operation endpoint use the same
+ * representation. Keep their results consistent with stream progress. */
+function progress(o: Operation): OperationProgress {
+  return {
+    operation_id: o.id,
+    kind: o.kind,
+    state: o.state,
+    progress_pct: o.progress_pct,
+    step: o.steps.find((s) => s.state === 'running')?.name ?? null,
+    message: o.message,
+    ts: o.ended_at ?? o.started_at ?? o.requested_at,
+  };
+}
+
 /** The shared GUI store. */
 export class AppStore {
   readonly now: () => number;
@@ -111,6 +142,7 @@ export class AppStore {
   private readonly historyLen: number;
   private readonly liveLen: number;
   private readonly opsKept: number;
+  private syncGeneration = 0;
 
   constructor(opts: StoreOptions = {}) {
     this.now = opts.now ?? (() => Date.now());
@@ -170,11 +202,22 @@ export class AppStore {
 
   /** Records an operation progress update. */
   upsertOperation(p: OperationProgress): void {
+    const previous = this.operations.peek().get(p.operation_id);
+    if (previous && TERMINAL.has(previous.state) && !TERMINAL.has(p.state)) return;
     const next = new Map(this.operations.peek());
     next.set(p.operation_id, p);
     const done = [...next.values()].filter((o) => TERMINAL.has(o.state)).sort((a, b) => a.ts - b.ts);
     for (let i = 0; i < done.length - this.opsKept; i += 1) next.delete((done[i] as OperationProgress).operation_id);
     this.operations.set(next);
+  }
+
+  /** Feed a terminal poll result back to the header and timeline when
+   * the event stream missed the final progress update. */
+  finishOperation(o: Operation): void {
+    const current = this.operations.peek().get(o.id);
+    if (TERMINAL.has(o.state) && current?.state !== o.state) {
+      this.apply({ type: 'operation', data: progress(o) });
+    }
   }
 
   /** Records a metric sample. */
@@ -200,6 +243,7 @@ export class AppStore {
     if (seq !== null) this.lastSeq = seq;
     switch (event.type) {
       case 'state':
+        if (!validSnapshot(event.data)) return;
         this.setSnapshot(event.data);
         this.invalidate('state');
         break;
@@ -222,6 +266,7 @@ export class AppStore {
         break;
       }
       case 'operation':
+        if (!validProgress(event.data) || !event.data.operation_id) return;
         this.upsertOperation(event.data);
         if (TERMINAL.has(event.data.state)) this.invalidate('operations');
         break;
@@ -232,6 +277,7 @@ export class AppStore {
         this.proxyTx.set([event.data, ...this.proxyTx.peek()].slice(0, this.liveLen));
         break;
       case 'metric':
+        if (!event.data.labels) return;
         this.addMetric(event.data);
         break;
       case 'cache_object':
@@ -258,36 +304,51 @@ export class AppStore {
    * Failures leave the previous (now stale) values in place.
    */
   async resync(api: ApiClient): Promise<void> {
-    const [state, attention, ops, prefs] = await Promise.allSettled([
-      api.state(),
-      api.attention(),
-      api.operations(),
-      api.attentionPrefs(),
-    ]);
-    batch(() => {
-      if (state.status === 'fulfilled') this.setSnapshot(state.value);
-      if (attention.status === 'fulfilled') {
-        this.attention.set(attention.value.items.filter((i) => i.acknowledged_at === null));
-      }
-      if (ops.status === 'fulfilled') {
-        const m = new Map<string, OperationProgress>();
-        for (const o of ops.value.operations) {
-          m.set(o.id, {
-            operation_id: o.id,
-            kind: o.kind,
-            state: o.state,
-            progress_pct: o.progress_pct,
-            step: o.steps.find((s) => s.state === 'running')?.name ?? null,
-            message: o.message,
-            ts: o.ended_at ?? o.started_at ?? o.requested_at,
-          });
+    const generation = ++this.syncGeneration;
+    const stateBefore = this.snapshot.peek();
+    const attentionBefore = this.attention.peek();
+    const prefsBefore = this.prefs.peek();
+    const opsBefore = this.operations.peek();
+    // Operation tracking must start even if an unrelated endpoint stalls.
+    // A later reconnect or an event delivered during the read wins.
+    const [state, ops] = await Promise.allSettled([
+      api.state().then((s) => {
+        if (!validSnapshot(s)) throw new Error('The controller returned an incomplete state snapshot.');
+        if (generation === this.syncGeneration && this.snapshot.peek() === stateBefore) this.setSnapshot(s);
+      }),
+      api.operations().then(({ operations }) => {
+        if (generation !== this.syncGeneration) return;
+        if (!Array.isArray(operations) || !operations.every(validOperation)) throw new Error('The controller returned an incomplete operations list.');
+        const next = new Map(operations.map((o) => [o.id, progress(o)]));
+        for (const [id, current] of this.operations.peek()) {
+          const listed = next.get(id);
+          if (current !== opsBefore.get(id) || (listed && TERMINAL.has(current.state) && !TERMINAL.has(listed.state))) {
+            next.set(id, current);
+          }
         }
-        this.operations.set(m);
+        // Refresh existing watchers before starting any newly discovered ones.
+        this.invalidate('operations');
+        this.operations.set(next);
+      }),
+      api.attention().then(({ items }) => {
+        if (generation === this.syncGeneration && this.attention.peek() === attentionBefore) {
+          this.attention.set(items.filter((i) => i.acknowledged_at === null));
+        }
+      }),
+      api.attentionPrefs().then((prefs) => {
+        if (generation === this.syncGeneration && this.prefs.peek() === prefsBefore) this.prefs.set(prefs);
+      }),
+    ]);
+    if (generation !== this.syncGeneration) return;
+    batch(() => {
+      if (state.status === 'rejected' && this.snapshot.peek() === stateBefore) {
+        const error = state.reason instanceof Error ? state.reason.message : String(state.reason);
+        this.snapshot.set({ ...stateBefore, status: stateBefore.value ? 'stale' : 'unavailable', error });
       }
-      if (prefs.status === 'fulfilled') this.prefs.set(prefs.value);
       this.resyncs.update((n) => n + 1);
-      for (const t of ALL_TOPICS) this.invalidate(t);
+      for (const t of ALL_TOPICS) if (t !== 'operations' || ops.status === 'rejected') this.invalidate(t);
     });
     if (state.status === 'rejected') throw state.reason;
+    if (ops.status === 'rejected') throw ops.reason;
   }
 }

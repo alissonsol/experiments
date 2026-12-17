@@ -15,7 +15,7 @@
 //! disks, the cache, telemetry and the revisions are kept.
 
 use super::support::{self, invalid_state, read_only, step};
-use super::{recovery, vm};
+use super::vm;
 use crate::api::{self, extract::Json as JsonBody, extract::Operator};
 use crate::app::AppState;
 use crate::confirm;
@@ -178,33 +178,19 @@ fn resolve_capture(ctx: &AppState, requested: Option<String>) -> Result<String, 
 async fn stop_for_restore(ctx: &AppState) -> Result<(), String> {
     let l = &ctx.areas.lifecycle;
     let domain = l.store(ctx).load().map_err(|e| e.message)?.vm;
-    let supervised = l.subscribe_recovery().is_some();
     // Recovery may already have queued a restart, even for a stopped VM.
     // Check its state only after all such actions have completed.
-    recovery::stop_and_wait(ctx).await?;
-    let Some(vm) = domain else { return Ok(()) };
-    let error = match ctx.ports.hypervisor.domain_state(vm.uuid).await {
-        Ok(state) if state.is_active() => match vm::stop_vm(ctx, vm.uuid).await {
-            Ok(()) => return Ok(()),
-            Err(e) => e,
-        },
-        Ok(vop_virt::DomainState::ShutOff | vop_virt::DomainState::Crashed)
-        | Err(vop_virt::VirtError::DomainNotFound(_)) => return Ok(()),
-        Ok(_) => "cannot verify that the VM is stopped".to_owned(),
-        Err(e) => e.to_string(),
-    };
-    // A failed stop can leave the router running. Preserve its supervision.
-    if supervised {
-        let Some((_, cfg)) = support::applied(ctx) else {
-            return Err(format!(
-                "{error}. Cannot resume recovery without the applied configuration"
-            ));
-        };
-        if let Err(e) = recovery::start(ctx, &cfg, false).await {
-            return Err(format!("{error}. Automatic recovery could not resume: {e}"));
+    vm::operator_stop(ctx, async {
+        let Some(vm) = domain else { return Ok(()) };
+        match ctx.ports.hypervisor.domain_state(vm.uuid).await {
+            Ok(state) if state.is_active() => vm::graceful_shutdown(ctx, vm.uuid).await,
+            Ok(vop_virt::DomainState::ShutOff | vop_virt::DomainState::Crashed)
+            | Err(vop_virt::VirtError::DomainNotFound(_)) => Ok(()),
+            Ok(_) => Err("cannot verify that the VM is stopped".to_owned()),
+            Err(e) => Err(e.to_string()),
         }
-    }
-    Err(error)
+    })
+    .await
 }
 
 async fn run_restore(
@@ -304,6 +290,12 @@ pub async fn deactivate_restore(
                     .update(|p| p.activated = false)
                     .map_err(|e| StepError::new(e.message))?;
                 c.setup.write().activated = false;
+                // A deactivated fallback and a drained recovery runtime
+                // must no longer mask the restored host as FailOpen,
+                // FailClosed or Recovering. Preserve storage errors.
+                c.areas.lifecycle.set_startup_error(&c, None);
+                c.state.set_failure(None);
+                c.state.set_recovering(None);
                 c.state.set_operator_stopped(Some(
                     "vOPNsense was deactivated and the host network restored".into(),
                 ));

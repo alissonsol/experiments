@@ -77,7 +77,351 @@ const changedElsewhere = () => ({
   'PATCH /config/drafts/13': draftView(14),
 });
 
+function operationResult(state: Operation['state'], kind = 'setup.activate'): Operation {
+  const { operations } = defaultResponses()['GET /operations'] as { operations: Operation[] };
+  return { ...operations[0]!, id: 'op-x', kind, state, progress_pct: 100, steps: [] };
+}
+
 describe('configuration session', () => {
+  it('keeps the last good snapshot and discloses malformed and failed reads, including a non-Error rejection', async () => {
+    m = await mountView('configuration', 'network');
+    const cs = m.ctx.config;
+    m.transport.responses['GET /config'] = () => Promise.reject(null);
+    m.transport.responses['GET /config/revisions'] = new Error('history offline');
+    await cs.load();
+    expect(cs.applied.peek()).toMatchObject({ status: 'stale', value: { revision: 3 } });
+    expect(cs.revisions.peek()).toMatchObject({ status: 'stale', error: 'history offline' });
+    expect(text(m.el)).toContain('Showing the last known applied settings');
+    expect(text(m.el)).toContain('history offline');
+    m.transport.responses['GET /config'] = { config: null, revision: 'broken' };
+    m.transport.responses['GET /config/revisions'] = { revisions: [null] };
+    await cs.load();
+    expect(cs.applied.peek().error).toContain('Invalid configuration');
+    expect(cs.revisions.peek().error).toContain('Invalid revision');
+    expect(cs.proposed()).toEqual(DESIRED);
+    Object.assign(m.transport.responses, defaultResponses());
+    await cs.load();
+    expect(cs.applied.peek().status).toBe('fresh');
+    expect(cs.revisions.peek().error).toBeUndefined();
+  });
+
+  it('holds a submitted proposal through incorrect operation IDs, invalid states, failed reads and delayed commit', async () => {
+    const proposed = draftView(10, { dns: { ...DESIRED.dns, local_domain: 'pending' } });
+    const { ctx: { config: cs }, transport: t } = makeCtx({ 'POST /config/drafts': proposed });
+    await cs.load();
+    await cs.apply(async () => null);
+    const final = operationResult('succeeded', 'config.apply');
+    for (const op of [{ state: 'succeeded' }, { ...final, id: 'different' }, { ...final, state: 'unknown' },
+      { ...final, kind: 'setup.activate' }, { ...final, progress_pct: 101 }]) {
+      t.responses['GET /operations/op-x'] = op;
+      await expect(cs.refreshSubmission()).rejects.toThrow('verify');
+      expect(cs.submitted.peek()?.id).toBe('op-x');
+    }
+    t.responses['GET /operations/op-x'] = operationResult('succeeded', 'config.apply');
+    await expect(cs.refreshSubmission()).rejects.toThrow('confirm');
+    t.responses['GET /config'] = new Error('disconnected');
+    await expect(cs.validate()).rejects.toThrow('confirm');
+    expect(cs.proposed()?.dns.local_domain).toBe('pending');
+    t.responses['GET /config'] = { revision: 10, config: proposed.config, applied_at: NOW };
+    await cs.refreshSubmission();
+    expect(cs.submitted.peek()).toBeNull();
+    expect(cs.applied.peek().value?.revision).toBe(10);
+    expect(t.callsTo('POST', '/config/drafts/10/apply')).toHaveLength(1);
+    expect(t.calls.filter(c => c.method === 'POST' && c.path === '/config/drafts')).toHaveLength(1);
+  });
+
+  it('ignores a late configuration response when another refresh won the race', async () => {
+    let finish!: (value: unknown) => void;
+    const old = new Promise(resolve => { finish = resolve; });
+    const { ctx: { config: cs }, transport: t } = makeCtx({ 'GET /config': () => old });
+    const first = cs.load();
+    t.responses['GET /config'] = { revision: 12, config: DESIRED, applied_at: NOW };
+    await cs.load();
+    finish({ revision: 5, config: DESIRED, applied_at: NOW });
+    await first;
+    expect(cs.applied.peek().value?.revision).toBe(12);
+  });
+
+  it('rechecks a failed activation after an interrupted draft lookup and permits an absent retired draft', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'GET /operations/op-x': operationResult('failed'),
+      'GET /config/drafts/10': new Error('connection reset'),
+    });
+    await cs.activate(async () => true);
+    await expect(cs.refreshSubmission()).rejects.toThrow('reset');
+    expect(cs.submitted.peek()?.id).toBe('op-x');
+    t.responses['GET /config/drafts/10'] = new ApiError(404, null);
+    await cs.refreshSubmission();
+    expect(cs.retry.peek()?.id).toBe(10);
+    expect(cs.submitted.peek()).toBeNull();
+    expect(t.callsTo('POST', '/setup/activate')).toHaveLength(1);
+  });
+
+  it('does not replay apply or activation after a missing or malformed acknowledgement', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'POST /config/drafts/10/apply': new ApiError(0, null, 'reset'),
+      'POST /setup/activate': { operation_id: ' ' },
+    });
+    await expect(cs.apply(async () => null)).rejects.toThrow('Operations & events');
+    expect(cs.plan.peek()).toBeNull();
+    expect(cs.draft.peek()?.id).toBe(10);
+    await expect(cs.activate(async () => true)).rejects.toThrow('no operation ID');
+    expect(cs.submitted.peek()).toBeNull();
+    expect(t.callsTo('POST', '/config/drafts/10/apply')).toHaveLength(1);
+    expect(t.callsTo('POST', '/setup/activate')).toHaveLength(1);
+  });
+
+  it('accepts a saved successor after a lost reply without sending another PATCH', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      ...changedElsewhere(),
+      'PATCH /config/drafts/10': new Error('lost reply'),
+    });
+    await expect(cs.edit('dns.local_domain', 'elsewhere')).rejects.toThrow('lost reply');
+    t.responses['GET /config/drafts/10'] = new Error('still down');
+    await expect(cs.resolveEdit(true)).rejects.toThrow('still down');
+    expect(cs.saveFailed.peek()).toBe(true);
+    Object.assign(t.responses, changedElsewhere());
+    await cs.resolveEdit(true);
+    expect(cs.saveFailed.peek()).toBe(false);
+    expect(cs.draft.peek()?.id).toBe(13);
+    expect(t.calls.filter(c => c.method === 'PATCH')).toHaveLength(1);
+    await cs.resolveEdit(true);
+  });
+
+  it('preserves queued input and requires a decision when a failed save overlaps a later change', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      ...changedElsewhere(),
+      'PATCH /config/drafts/10': new Error('lost reply'),
+    });
+    const results = await Promise.allSettled([cs.edit('dns.local_domain', 'mine'), cs.edit('dns.dot', true)]);
+    expect(results.map(r => r.status)).toEqual(['rejected', 'rejected']);
+    await expect(cs.resolveEdit(true)).rejects.toThrow('Review both');
+    await expect(cs.validate()).rejects.toThrow('conflicting settings');
+    expect(cs.saveFailed.peek()).toBe(false);
+    expect(cs.editConflict.peek()?.[0]?.path).toBe('dns.local_domain');
+    await cs.resolveEdit(false);
+    expect(t.callsTo('PATCH', '/config/drafts/13')[0]?.body).toMatchObject({ patch: { dns: { dot: true } } });
+  });
+
+  it('guards against mismatched, cyclic and malformed draft responses', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'GET /config/drafts/10': draftView(99),
+      'GET /config/drafts/12': { ...draftView(12), status: 'discarded', replaced_by: 12 },
+      'PATCH /config/drafts/10': { id: 13 },
+    });
+    await expect(cs.resume(10)).rejects.toThrow('verify');
+    await expect(cs.resume(12)).rejects.toThrow('follow');
+    expect(t.callsTo('GET', '/config/drafts/12')).toHaveLength(1);
+    await expect(cs.edit('dns.local_domain', 'mine')).rejects.toThrow('verify');
+    expect(cs.draft.peek()?.id).toBe(10);
+    await cs.resolveEdit(false);
+    expect(cs.saveFailed.peek()).toBe(false);
+    expect(cs.proposed()?.dns.local_domain).toBe('lan');
+  });
+
+  it('merges two fast edits made in different cells of the same table row', async () => {
+    const row = { id: 4, net: { name: 'Work', v4: '10.4.0.0/24', gw4: '10.4.0.1', v6: null, dhcp4: null, dns_servers: [], reservations: [], static_routes: [], managed_network: false } };
+    const first = { ...row, net: { ...row.net, name: 'Office' } };
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'GET /config/drafts/10': { ...draftView(10), config: { ...DESIRED, vlans: [row] } },
+      'PATCH /config/drafts/10': { ...draftView(11), config: { ...DESIRED, vlans: [first] } },
+      'PATCH /config/drafts/11': draftView(12),
+    });
+    await cs.resume(10);
+    await Promise.all([cs.edit('vlans', [first]), cs.edit('vlans', [{ ...row, id: 9 }])]);
+    expect(t.callsTo('PATCH', '/config/drafts/11')[0]?.body).toMatchObject({ patch: { vlans: [{ ...first, id: 9 }] } });
+  });
+
+  it('stops after another editor supersedes two successive plan or save attempts', async () => {
+    for (const action of ['plan', 'edit']) {
+      const { ctx: { config: cs }, transport: t } = makeCtx({
+        ...changedElsewhere(),
+        'POST /config/drafts/10/plan': staleDraft(),
+        'POST /config/drafts/13/plan': () => {
+          t.responses['GET /config/drafts/13'] = { ...draftView(13), status: 'discarded', replaced_by: 14 };
+          return staleDraft();
+        },
+        'PATCH /config/drafts/13': () => {
+          t.responses['GET /config/drafts/13'] = { ...draftView(13), status: 'discarded', replaced_by: 14 };
+          return staleDraft();
+        },
+      });
+      if (action === 'plan') await expect(cs.makePlan()).rejects.toThrow('changed again');
+      else await expect(cs.edit('dns.dot', true)).rejects.toThrow('Review both');
+      expect(cs.draft.peek()?.id).toBe(14);
+      expect(cs.plan.peek()).toBeNull();
+      expect(t.calls.filter(c => c.method !== 'GET')).toHaveLength(3);
+    }
+  });
+
+  it('keeps a successful rebase visible if retiring the old draft fails', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'POST /config/drafts/10/apply': conflictError(),
+      'POST /config/drafts/10/discard': new Error('disconnected'),
+    });
+    await expect(cs.apply(async () => null)).rejects.toThrow('revision conflict');
+    t.responses['POST /config/drafts'] = draftView(12);
+    t.responses['PATCH /config/drafts/12'] = draftView(13);
+    await expect(cs.rebase()).rejects.toThrow('saved as r13');
+    expect(cs.draft.peek()?.id).toBe(13);
+    expect(cs.conflict.peek()).toBeNull();
+    expect(t.callsTo('PATCH', '/config/drafts/12')).toHaveLength(1);
+  });
+
+  it('refuses an incomplete validation result or an unverifiable plan before asking for approval', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'POST /config/drafts/10/validate': { valid: true, issues: [null] },
+    });
+    await expect(cs.validate()).rejects.toThrow('validation report');
+    let asked = false;
+    for (const invalid of [{ draft: 11 }, { base: 2 }, { plan_hash: '' }, { requires_approval: null },
+      { diff: [null] }, { steps: null }, { diff: null }, { steps: [{ name: 'bad', description: 'unknown', impact: '???' }] }]) {
+      t.responses['POST /config/drafts/10/plan'] = { ...plan(), ...invalid };
+      await expect(cs.apply(async () => { asked = true; return APPLY_PHRASE; })).rejects.toThrow('verify the plan');
+      expect(cs.plan.peek()).toBeNull();
+    }
+    expect(asked).toBe(false);
+    expect(t.callsTo('POST', '/config/drafts/10/approve')).toHaveLength(0);
+    expect(t.callsTo('POST', '/config/drafts/10/apply')).toHaveLength(0);
+  });
+
+  it('refreshes a frozen proposal, and leaves an in-flight or unconfirmed revision untouched', async () => {
+    for (const status of ['approved', 'applying', 'draft', 'discarded']) {
+      const { ctx: { config: cs }, transport: t } = makeCtx({
+        'PATCH /config/drafts/10': staleDraft(),
+        'POST /config/drafts': draftView(15),
+        'PATCH /config/drafts/15': draftView(16),
+      });
+      await cs.load();
+      await cs.resume(10);
+      t.responses['GET /config/drafts/10'] = { ...draftView(10), status };
+      if (status === 'applying' || status === 'draft') {
+        await expect(cs.edit('dns.dot', true)).rejects.toThrow(status === 'applying' ? 'being applied' : 'could not confirm');
+        expect(cs.saveFailed.peek()).toBe(true);
+        expect(t.callsTo('PATCH', '/config/drafts/15')).toHaveLength(0);
+      } else {
+        await cs.edit('dns.dot', true);
+        expect(cs.draft.peek()?.id).toBe(16);
+        expect(t.callsTo('POST', '/config/drafts')[0]?.body).toMatchObject({ config: status === 'approved' ? DESIRED : null });
+      }
+    }
+  });
+
+  it('handles a second failed preview, a failed replacement save and an already saved edit', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      ...changedElsewhere(),
+      'POST /config/drafts/10/validate': staleDraft(),
+      'POST /config/drafts/13/validate': new Error('offline'),
+    });
+    await expect(cs.validate()).rejects.toThrow('offline');
+    expect(cs.draft.peek()?.id).toBe(13);
+    await cs.discard();
+    t.responses['PATCH /config/drafts/13'] = new Error('offline');
+    await expect(cs.edit('dns.dot', true)).rejects.toThrow('offline');
+    expect(cs.saveFailed.peek()).toBe(true);
+    await cs.discard();
+    await cs.edit('dns.local_domain', 'elsewhere');
+    expect(cs.draft.peek()?.id).toBe(13);
+    expect(t.callsTo('PATCH', '/config/drafts/13')).toHaveLength(1);
+  });
+
+  it('cancels a failed first edit and only dismisses a stale discard when the revision really closed', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'POST /config/drafts': new Error('offline'),
+      'POST /config/drafts/10/discard': staleDraft(),
+    });
+    await expect(cs.edit('dns.local_domain', 'mine')).rejects.toThrow('offline');
+    expect(await cs.resume(10)).toBeNull();
+    await cs.resolveEdit(false);
+    expect(cs.applied.peek().value?.revision).toBe(3);
+    await cs.resume(10);
+    await expect(cs.discard()).rejects.toThrow('draft is still saved');
+    expect(cs.draft.peek()?.id).toBe(10);
+    t.responses['GET /config/drafts/10'] = { ...draftView(10), status: 'discarded' };
+    await cs.discard();
+    expect(cs.draft.peek()).toBeNull();
+    expect(await cs.refreshSubmission()).toBeUndefined();
+  });
+
+  it('keeps editing locked during a lost progress reply and resumes polling on a new event', async () => {
+    let finish!: (op: Operation) => void;
+    m = await mountView('configuration', 'network', {
+      'GET /operations/op-x': () => new Promise(resolve => { finish = resolve; }),
+    });
+    const cs = m.ctx.config;
+    await cs.activate(async () => true);
+    await settle();
+    m.store.invalidate('operations');
+    expect(m.transport.callsTo('GET', '/operations/op-x')).toHaveLength(1);
+    finish({ ...operationResult('running'), progress_pct: 29, message: 'checking links' });
+    await settle();
+    expect(text(m.el)).toContain('29% checking links');
+    m.transport.responses['GET /operations/op-x'] = new Error('offline');
+    m.store.invalidate('operations');
+    await settle();
+    expect(text(m.el)).toContain('Waiting for the local controller');
+    expect(m.el.querySelector<HTMLFieldSetElement>('.edit-fields')?.disabled).toBe(true);
+    m.transport.responses['GET /operations/op-x'] = operationResult('failed');
+    m.store.invalidate('operations');
+    await settle();
+    expect(text(m.el)).toContain('Your proposed settings are here for review');
+    expect(m.el.querySelector<HTMLFieldSetElement>('.edit-fields')?.disabled).toBe(false);
+    expect(m.transport.callsTo('POST', '/setup/activate')).toHaveLength(1);
+  });
+
+  it('ignores a late failed status when another window refresh already confirmed success', async () => {
+    let finish!: (op: Operation) => void;
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'GET /operations/op-x': () => new Promise(resolve => { finish = resolve; }),
+      'GET /config': { revision: 10, config: DESIRED, applied_at: NOW },
+    });
+    await cs.apply(async () => null);
+    const earlier = cs.refreshSubmission();
+    t.responses['GET /operations/op-x'] = operationResult('succeeded', 'config.apply');
+    await cs.refreshSubmission();
+    finish(operationResult('failed', 'config.apply'));
+    await earlier;
+    expect(cs.submitted.peek()).toBeNull();
+    expect(cs.retry.peek()).toBeNull();
+    expect(t.callsTo('GET', '/config/drafts/10')).toHaveLength(0);
+  });
+
+  it('does not apply a stale retry when a refreshed snapshot arrived during the draft lookup', async () => {
+    let finish!: (draft: unknown) => void;
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'GET /operations/op-x': operationResult('failed'),
+      'GET /config/drafts/10': () => new Promise(resolve => { finish = resolve; }),
+    });
+    await cs.activate(async () => true);
+    const earlier = cs.refreshSubmission();
+    await settle();
+    t.responses['GET /config'] = { revision: 10, config: DESIRED, applied_at: NOW };
+    await cs.load();
+    finish(draftView(10));
+    await expect(earlier).rejects.toThrow('Checking the result again');
+    await cs.refreshSubmission();
+    expect(cs.retry.peek()).toBeNull();
+    expect(cs.submitted.peek()).toBeNull();
+    expect(t.callsTo('POST', '/setup/activate')).toHaveLength(1);
+  });
+
+  it('cancelling a pending retry prevents an edit from being replayed after reconnection', async () => {
+    let finish!: (draft: unknown) => void;
+    m = await mountView('configuration', 'network', {
+      'PATCH /config/drafts/10': new Error('lost reply'),
+      'GET /config/drafts/10': () => new Promise(resolve => { finish = resolve; }),
+    });
+    const cs = m.ctx.config;
+    await expect(cs.edit('dns.local_domain', 'mine')).rejects.toThrow('lost reply');
+    const earlier = cs.resolveEdit(true);
+    await click(m.el, 'Cancel unsaved edit');
+    finish(draftView(10));
+    await earlier;
+    expect(cs.saveFailed.peek()).toBe(false);
+    expect(m.transport.callsTo('PATCH', '/config/drafts/10')).toHaveLength(1);
+    expect(cs.proposed()?.dns.local_domain).toBe('lan');
+  });
+
   it('serializes edits, validation, plan and approval against the returned revision each time', async () => {
     const { ctx: { config: cs }, transport: t } = makeCtx({
       'PATCH /config/drafts/10': draftView(11),
@@ -159,11 +503,11 @@ describe('configuration session', () => {
     const proposed = draftView(10, { dns: { ...DESIRED.dns, local_domain: 'kept' } });
     const { ctx: { config: cs }, transport: t } = makeCtx({
       'POST /config/drafts': proposed,
-      'GET /operations/op-x': { state: 'running' },
+      'GET /operations/op-x': operationResult('running'),
     });
     await cs.activate(async () => true);
     await expect(cs.validate()).rejects.toThrow('Wait for');
-    t.responses['GET /operations/op-x'] = { state: 'failed' };
+    t.responses['GET /operations/op-x'] = operationResult('failed');
     await cs.refreshSubmission();
     expect(cs.proposed()?.dns.local_domain).toBe('kept');
     t.responses['POST /config/drafts'] = draftView(15);
@@ -189,7 +533,7 @@ describe('configuration session', () => {
 
   it('edits the linked replacement after failed provisioning without creating a second retry draft', async () => {
     const { ctx: { config: cs }, transport: t } = makeCtx({
-      'GET /operations/op-x': { state: 'rolled_back' },
+      'GET /operations/op-x': operationResult('rolled_back'),
       'GET /config/drafts/10': { ...draftView(10), status: 'failed', replaced_by: 11 },
       'GET /config/drafts/11': draftView(11),
       'PATCH /config/drafts/11': draftView(12),

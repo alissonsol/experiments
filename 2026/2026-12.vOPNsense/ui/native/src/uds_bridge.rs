@@ -296,6 +296,14 @@ pub struct UdsBridge {
     install_marker: Option<PathBuf>,
 }
 
+fn content_type(resp: &Response<Incoming>, expected: &str) -> bool {
+    resp.headers()
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(expected))
+}
+
 /// Parses a response body as JSON (string when not JSON, `null` when empty).
 pub fn json_body(bytes: &[u8]) -> serde_json::Value {
     if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -432,6 +440,12 @@ impl UdsBridge {
             .to_http()
             .map_err(|e| BridgeError::Protocol(e.to_string()))?;
         let resp = self.send(req).await?;
+        // This bridge requests whole documents and downloads only.
+        if resp.status() == StatusCode::PARTIAL_CONTENT {
+            return Err(BridgeError::Protocol(
+                "unexpected partial response from the controller".into(),
+            ));
+        }
         if v.binary {
             let (status, bytes) = Self::collect(resp, self.cfg.max_download).await?;
             if !status.is_success() {
@@ -442,10 +456,21 @@ impl UdsBridge {
             }
             return Ok(BridgeReply::Bytes(bytes.to_vec()));
         }
+        let expect_json = resp.status().is_success()
+            && resp.status() != StatusCode::NO_CONTENT
+            && content_type(&resp, "application/json");
         let (status, bytes) = Self::collect(resp, self.cfg.max_json).await?;
+        // A truncated JSON document may still have valid HTTP framing.
+        // Never forward its contents as a successful plain-text reply.
+        let body = if expect_json {
+            serde_json::from_slice(&bytes)
+                .map_err(|_| BridgeError::Protocol("invalid JSON from the controller".to_owned()))?
+        } else {
+            json_body(&bytes)
+        };
         Ok(BridgeReply::Json(ApiReply {
             status: status.as_u16(),
-            body: json_body(&bytes),
+            body,
         }))
     }
 
@@ -486,25 +511,32 @@ impl UdsBridge {
     pub async fn open_stream(&self, last_event_id: Option<&str>) -> Result<Incoming, BridgeError> {
         let req =
             stream_request(last_event_id).map_err(|e| BridgeError::Protocol(e.to_string()))?;
-        let resp = tokio::time::timeout(self.cfg.request, self.send(req))
-            .await
-            .map_err(|_| BridgeError::Timeout(self.cfg.request))??;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = Self::collect(resp, self.cfg.max_json)
-                .await
-                .map(|(_, b)| json_body(&b))
-                .unwrap_or_default();
-            return Err(BridgeError::Status { status, body });
-        }
-        Ok(resp.into_body())
+        // A stalled error body must not prevent the relay from reconnecting.
+        // After a valid handshake the relay owns the stream idle timeout.
+        tokio::time::timeout(self.cfg.request, async {
+            let resp = self.send(req).await?;
+            if !resp.status().is_success() {
+                let status = resp.status().as_u16();
+                let body = Self::collect(resp, self.cfg.max_json)
+                    .await
+                    .map(|(_, b)| json_body(&b))
+                    .unwrap_or_default();
+                return Err(BridgeError::Status { status, body });
+            }
+            if resp.status() != StatusCode::OK || !content_type(&resp, "text/event-stream") {
+                return Err(BridgeError::Protocol("expected an event stream".into()));
+            }
+            Ok(resp.into_body())
+        })
+        .await
+        .map_err(|_| BridgeError::Timeout(self.cfg.request))?
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::testutil::{TestDir, TestServer};
+    use crate::testutil::{StreamScript, TestDir, TestServer};
     use serde_json::json;
 
     fn api(method: &str, path: &str, body: Option<serde_json::Value>, binary: bool) -> ApiRequest {
@@ -659,6 +691,13 @@ pub(crate) mod tests {
         let dir = TestDir::new("bridge-dl");
         let srv = TestServer::start(&dir.path().join("api.sock")).await;
         let bridge = UdsBridge::new(vec![srv.endpoint()], BridgeConfig::default());
+        for binary in [true, false] {
+            let err = bridge
+                .call(&api("GET", "/api/v1/unexpected-range", None, binary))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, BridgeError::Protocol(reason) if reason.contains("partial")));
+        }
         let BridgeReply::Bytes(b) = bridge
             .call(&api("GET", "/api/v1/ca/package", None, true))
             .await
@@ -863,6 +902,43 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, BridgeError::Protocol(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_json_even_when_http_framing_is_complete() {
+        let dir = TestDir::new("bridge-partial");
+        let srv = TestServer::start(&dir.path().join("api.sock")).await;
+        let bridge = UdsBridge::new(vec![srv.endpoint()], BridgeConfig::default());
+        let err = bridge
+            .call(&api("POST", "/api/v1/partial", None, false))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::Protocol(_)));
+        assert!(!err.to_string().contains("operation_id"));
+    }
+
+    #[tokio::test]
+    async fn rejects_non_stream_responses_and_times_out_a_stalled_error_body() {
+        let dir = TestDir::new("bridge-stream-error");
+        let srv = TestServer::start(&dir.path().join("api.sock")).await;
+        let bridge = UdsBridge::new(
+            vec![srv.endpoint()],
+            BridgeConfig {
+                request: Duration::from_millis(200),
+                ..BridgeConfig::default()
+            },
+        );
+        srv.push_stream(StreamScript::stalled_error());
+        let err = tokio::time::timeout(Duration::from_secs(3), bridge.open_stream(None))
+            .await
+            .expect("error body timed out")
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::Timeout(_)));
+        srv.set_stream_status(200);
+        assert!(matches!(
+            bridge.open_stream(None).await,
+            Err(BridgeError::Protocol(_))
+        ));
     }
 
     #[tokio::test]

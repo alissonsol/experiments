@@ -19,6 +19,78 @@ async fn run(h: &Harness, method: &str, path: &str, body: serde_json::Value) -> 
 }
 
 #[tokio::test]
+async fn failed_restart_and_force_stop_keep_monitoring_the_next_outage() {
+    use std::time::Duration;
+    use vop_opnsense::api::{ApiCredentials, OpnApiClient};
+    use vop_virt::{Hypervisor, ShutdownOutcome};
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let op = h
+        .activate(&dir.path().join("root"), valid_config())
+        .await
+        .expect("activation");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let uuid = h.vm().expect("vm");
+    let ctx = h.ctx();
+    ctx.ports.opn_api.set(OpnApiClient::with_client(
+        reqwest::Url::parse("https://127.0.0.1/").expect("url"),
+        ApiCredentials {
+            key: "test".into(),
+            secret: vop_domain::secret::Secret::new("test".into()),
+        },
+        reqwest::Client::new(),
+    ));
+    for (path, body, fail) in [
+        ("/vm/restart", serde_json::json!({}), "shutdown_graceful"),
+        (
+            "/vm/force-stop",
+            serde_json::json!({"confirmation": "FORCE STOP"}),
+            "destroy",
+        ),
+    ] {
+        h.app.hypervisor.fail_next(fail, 1, "virsh failed");
+        assert_ne!(run(&h, "POST", path, body).await, OperationState::Succeeded);
+        assert!(h.vm_running());
+        assert!(ctx.ports.guest.is_connected());
+        assert!(ctx.ports.opn_api.client().is_ok());
+        assert!(ctx.areas.lifecycle.subscribe_recovery().is_some());
+    }
+
+    // A power-off outside the controller must not consume the failed
+    // operator stops as an excuse to suppress automatic recovery.
+    let starts = h.app.hypervisor.domain(uuid).expect("vm").starts;
+    assert_eq!(
+        h.app
+            .hypervisor
+            .shutdown_graceful(uuid, Duration::from_secs(1))
+            .await
+            .expect("outage"),
+        ShutdownOutcome::Stopped
+    );
+    assert!(
+        h.until(10, |h| h
+            .app
+            .hypervisor
+            .domain(uuid)
+            .is_some_and(|d| d.starts > starts)
+            && h.links_up())
+            .await
+    );
+
+    assert_eq!(
+        run(&h, "POST", "/vm/stop", serde_json::json!({})).await,
+        OperationState::Succeeded
+    );
+    assert!(!ctx.ports.guest.is_connected());
+    assert!(ctx.ports.opn_api.client().is_err());
+    assert!(ctx.areas.lifecycle.subscribe_recovery().is_none());
+    ctx.areas.lifecycle.stop();
+}
+
+#[tokio::test]
 async fn vm_controls_and_policy() {
     let dir = tempfile::tempdir().expect("tmp");
     let h = Harness::new(dir.path(), Mode::Normal)

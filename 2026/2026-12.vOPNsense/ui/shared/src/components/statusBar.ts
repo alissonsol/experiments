@@ -33,14 +33,13 @@ export function statusBar(ctx: ViewContext, onApprovals: () => void): HTMLElemen
       const conn = store.connection.get();
       const ops = [...store.operations.get().values()].filter((o) => o.state === 'running' || o.state === 'queued');
       const s = snap.value;
-      const live =
-        conn === 'open'
-          ? badge('live', 'live', 'Event stream connected')
-          : badge(conn === 'closed' ? 'disconnected' : 'reconnecting', 'stale', `Event stream ${conn}; values may be stale`);
+      const live = conn !== 'open'
+        ? badge(conn === 'closed' ? 'disconnected' : 'reconnecting', 'stale', `Event stream ${conn}; values may be stale`)
+        : snap.status === 'stale' ? badge('stale', 'stale', snap.error) : badge('live', 'live', 'Event stream connected');
       if (!s) {
         return [h('span', { class: 'state' }, 'State: ', val(null, snap.error ?? 'not yet loaded')), live];
       }
-      const stale = conn !== 'open';
+      const stale = conn !== 'open' || snap.status === 'stale';
       const degraded = degradedServices(s);
       const critical = s.alarms.filter((a) => a.severity === 'critical').length;
       const active = policyActive(s);

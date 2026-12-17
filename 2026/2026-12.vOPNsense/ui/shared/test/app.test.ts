@@ -178,6 +178,29 @@ describe('app shell', () => {
     expect(text(s.root.querySelector('.status-bar') as HTMLElement)).toContain('after resync');
   });
 
+  it('marks an old snapshot stale, retries failed reads and stops retries on disposal', async () => {
+    vi.useFakeTimers();
+    const s = await setup();
+    const reconnect = (): void => s.transport.emit({ type: 'resync', data: { reason: 'reconnected', skipped: null } });
+    s.transport.responses['GET /state'] = new Error('controller starting');
+    reconnect();
+    await settle();
+    expect(s.root.querySelector('.status-bar .state.stale')).not.toBeNull();
+    expect(s.root.querySelector('.status-bar .badge-stale')?.textContent).toBe('stale');
+    s.transport.responses['GET /state'] = snapshot({ reason: 'fresh state' });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(text(s.root.querySelector('.status-bar .state')!)).toContain('fresh state');
+    expect(s.root.querySelector('.status-bar .state.stale')).toBeNull();
+    s.transport.responses['GET /operations'] = new Error('operations unavailable');
+    reconnect();
+    await settle();
+    s.app.dispose();
+    app = null;
+    const calls = s.transport.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(s.transport.calls).toHaveLength(calls);
+  });
+
   it('opens pending approvals; disruptive approval needs typed confirmation; deny asks a reason', async () => {
     const s = await setup();
     await click(s.root, 'Pending approvals: 2');
@@ -285,6 +308,7 @@ describe('local Ubuntu network recovery', () => {
     s.app.navigate({ tab: 'configuration', view: 'deactivate' });
     await settle();
     expect(button(s.root, 'Restore original backup').disabled).toBe(true);
+    s.transport.responses['GET /state'] = snapshot({ reason: 'deactivated' });
     s.transport.responses['GET /operations/op-x'] = {
       ...running, state: 'succeeded', progress_pct: 100,
       steps: [{ name: 'restore host network', state: 'done', message: 'Check the uplink cable', started_at: NOW, ended_at: NOW }],
@@ -292,6 +316,7 @@ describe('local Ubuntu network recovery', () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(text(s.app.notify.el)).toContain('Ubuntu network settings restored');
     expect(text(s.app.notify.el)).toContain('Check the uplink cable');
+    expect(text(s.root.querySelector('.status-bar')!)).toContain('deactivated');
     expect(button(header, label).disabled).toBe(false);
     await vi.advanceTimersByTimeAsync(2000);
     expect(s.transport.callsTo('GET', '/operations/op-x')).toHaveLength(2);
@@ -330,17 +355,157 @@ describe('local Ubuntu network recovery', () => {
     });
     expect(text(s.app.notify.el)).toContain('Restoring Ubuntu networking');
     expect(button(s.root, label).disabled).toBe(true);
+    expect(s.transport.callsTo('GET', '/operations/op-x')).toHaveLength(1);
     expect(s.transport.callsTo('POST', endpoint)).toHaveLength(0);
+  });
+
+  it.each(['running', 'succeeded'])('rejects stale confirmation if another restore is already %s', async (state) => {
+    const s = await setup({ 'GET /operations/op-x': { ...running, state } });
+    await click(s.root, label);
+    s.transport.emit({ type: 'operation', data: {
+      operation_id: 'op-x', kind: running.kind, state: 'running', step: null, message: null, ts: NOW, progress_pct: 50,
+    } });
+    await answerDialog({ confirmation: 'DEACTIVATE' });
+    expect(button(s.root, label).disabled).toBe(state === 'running');
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(0);
+  });
+
+  it('recovers from an unavailable operations list and completes even when the stream misses the final update', async () => {
+    vi.useFakeTimers();
+    const s = await setup({
+      'GET /operations': new ApiError(503, null),
+      'GET /operations/op-x': running,
+    });
+    s.transport.responses['GET /operations'] = { operations: [running] };
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(button(s.root, label).disabled).toBe(true);
+    expect(text(s.root.querySelector('.status-bar')!)).toContain('1 running');
+    s.transport.responses['GET /operations/op-x'] = new ApiError(0, null, 'connection reset');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(text(s.app.notify.el)).toContain('Operation status unavailable');
+    expect(text(s.app.notify.el)).toContain('Last reported');
+    expect(text(s.app.notify.el)).toContain('connection reset');
+    expect(button(s.root, label).disabled).toBe(true);
+    s.transport.responses['GET /operations/op-x'] = { ...running, state: 'succeeded', steps: [], progress_pct: 100 };
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(text(s.app.notify.el)).toContain('Ubuntu network settings restored');
+    expect(text(s.app.notify.el)).not.toContain('Last reported');
+    expect(s.root.querySelector('.status-bar .ops')).toBeNull();
+    expect(button(s.root, label).disabled).toBe(false);
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(0);
+  });
+
+  it('starts monitoring without waiting for preferences and never treats the wrong operation as a success', async () => {
+    vi.useFakeTimers();
+    const s = await setup({
+      'GET /attention/preferences': () => new Promise(() => undefined),
+      'GET /operations': { operations: [running] },
+      'GET /operations/op-x': { ...running, state: 'succeeded', kind: 'setup.activate' },
+    });
+    expect(text(s.app.notify.el)).toContain('unexpected operation status');
+    expect(text(s.app.notify.el)).not.toContain('settings restored');
+    expect(button(s.root, label).disabled).toBe(true);
+    await click(s.app.notify.el, 'Stop checking');
+    expect(button(s.root, label).disabled).toBe(false);
+    expect(s.root.querySelector('.restore-result')).toBeNull();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(s.transport.callsTo('GET', '/operations/op-x')).toHaveLength(1);
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(0);
+  });
+
+  it('coalesces progress events and keeps all controls locked when the stream beats the acceptance reply', async () => {
+    vi.useFakeTimers();
+    let accepted!: (value: { operation_id: string }) => void;
+    const s = await setup({
+      'GET /network/host-captures': backups,
+      'POST /network/deactivate-restore': () => new Promise((resolve) => { accepted = resolve; }),
+      'GET /operations/op-x': running,
+    }, '#/configuration/deactivate');
+    await click(s.root, 'Restore this backup');
+    expect(button(s.root, label).disabled).toBe(true);
+    await answerDialog({ confirmation: 'DEACTIVATE' });
+    s.transport.emit({ type: 'operation', data: {
+      operation_id: 'op-x', kind: running.kind, state: 'running', step: null, message: null, ts: NOW, progress_pct: 50,
+    } });
+    await settle();
+    accepted({ operation_id: 'op-x' });
+    await settle();
+    expect(button(s.root, label).disabled).toBe(true);
+    expect(button(s.root, 'Restore this backup').disabled).toBe(true);
+    expect(s.transport.callsTo('GET', '/operations/op-x')).toHaveLength(1);
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(1);
+  });
+
+  it('checks status when a restore response omits the operation ID and never treats it as success', async () => {
+    const s = await setup({ 'POST /network/deactivate-restore': { operation_id: ' ' } });
+    await click(s.root, label);
+    s.transport.responses['GET /operations'] = { operations: [running] };
+    s.transport.responses['GET /operations/op-x'] = running;
+    await answerDialog({ confirmation: 'DEACTIVATE' });
+    expect(text(s.app.notify.el)).toContain('Missing operation ID');
+    expect(button(s.root, label).disabled).toBe(true);
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(1);
+  });
+
+  it('checks the chosen backup after confirmation and refuses a missing selection', async () => {
+    const s = await setup({ 'GET /network/host-captures': backups });
+    await click(s.root, label);
+    const choice = openDialog()!.querySelector('select')!;
+    choice.replaceChildren();
+    await answerDialog({ confirmation: 'DEACTIVATE' });
+    expect(text(s.app.notify.el)).toContain('Select a listed Ubuntu network backup');
+    expect(button(s.root, label).disabled).toBe(false);
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(0);
+  });
+
+  it('does not open a pending backup selection if a restore starts in the meantime', async () => {
+    let finish!: (v: typeof backups) => void;
+    const s = await setup({
+      'GET /network/host-captures': () => new Promise(resolve => { finish = resolve; }),
+      'GET /operations/op-x': running,
+    });
+    await click(s.root, label);
+    s.transport.emit({ type: 'operation', data: {
+      operation_id: 'op-x', kind: running.kind, state: 'running', step: null, message: null, ts: NOW, progress_pct: 50,
+    } });
+    await settle();
+    finish(backups);
+    await settle();
+    expect(openDialog()).toBeNull();
+    expect(button(s.root, label).disabled).toBe(true);
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(0);
+  });
+
+  it('checks for an active restore after losing the acceptance reply without resending the mutation', async () => {
+    vi.useFakeTimers();
+    const s = await setup({
+      'POST /network/deactivate-restore': new ApiError(0, null, 'controller connection lost'),
+      'GET /operations/op-x': running,
+    });
+    await click(s.root, label);
+    s.transport.responses['GET /operations'] = { operations: [running] };
+    await answerDialog({ confirmation: 'DEACTIVATE' });
+    expect(text(s.app.notify.el)).toContain('did not confirm');
+    expect(text(s.app.notify.el)).toContain('Restoring Ubuntu networking');
+    expect(button(s.root, label).disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(1);
   });
 
   it('never submits without an available backup', async () => {
     const s = await setup({ 'GET /network/host-captures': { captures: [] } });
     await click(s.root, label);
     expect(text(s.app.notify.el)).toContain('No Ubuntu network backup');
+    s.transport.responses['GET /network/host-captures'] = { captures: [{ id: '', files: [] }] };
+    await click(s.root, label);
+    expect(text(s.app.notify.el)).toContain('backup list is incomplete');
     s.transport.responses['GET /network/host-captures'] = new Error('controller unavailable');
     await click(s.root, label);
     expect(text(s.app.notify.el)).toContain('systemctl status vopnsensed');
     s.transport.responses['GET /network/host-captures'] = new ApiError(503, null);
+    s.transport.responses['GET /setup/status'] = new Error('setup status unavailable');
+    await click(s.root, label);
+    expect(text(s.app.notify.el)).toContain('Cannot list Ubuntu network backups');
     s.transport.responses['GET /setup/status'] = { setup_mode: true };
     await click(s.root, label);
     expect(text(s.app.notify.el)).toContain('Setup mode has no Ubuntu network backups');

@@ -580,16 +580,16 @@ fn caps_of(version: &str) -> Result<&'static ReleaseCapabilities, ProvisionError
 /// Failure of one repository download.
 #[derive(Debug)]
 enum FetchFailure {
-    /// The mirror answered with a non-success status (not retried).
-    Status(String),
-    /// Transport or local I/O failure (retried, see [`FETCH_ATTEMPTS`]).
-    Transport(String),
+    /// A permanent HTTP, integrity or local I/O failure.
+    Permanent(String),
+    /// An interrupted transfer (retried, see [`FETCH_ATTEMPTS`]).
+    Interrupted(String),
 }
 
 impl FetchFailure {
     fn message(self) -> String {
         match self {
-            FetchFailure::Status(m) | FetchFailure::Transport(m) => m,
+            FetchFailure::Permanent(m) | FetchFailure::Interrupted(m) => m,
         }
     }
 }
@@ -610,29 +610,49 @@ async fn fetch_to(
     dest: &Path,
     mut hasher: Option<pkgcache_sum::SumHasher>,
 ) -> Result<bool, FetchFailure> {
-    let io = |e: std::io::Error| FetchFailure::Transport(format!("{}: {e}", dest.display()));
+    let io = |e: std::io::Error| FetchFailure::Permanent(format!("{}: {e}", dest.display()));
     let net = |e: vop_opnsense::sys::FetchError| match e {
         vop_opnsense::sys::FetchError::Status(s) => {
-            FetchFailure::Status(format!("{url}: HTTP {s}"))
+            FetchFailure::Permanent(format!("{url}: HTTP {s}"))
         }
-        other => FetchFailure::Transport(format!("{url}: {other}")),
+        vop_opnsense::sys::FetchError::Interrupted(reason) => {
+            FetchFailure::Interrupted(format!("{url}: {reason}"))
+        }
+        other => FetchFailure::Permanent(format!("{url}: {other}")),
     };
     if let Some(dir) = dest.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(io)?;
     }
     let resp = fetch.get_stream(url, 0).await.map_err(net)?;
     if resp.status != 200 {
-        return Err(FetchFailure::Status(format!("{url}: HTTP {}", resp.status)));
+        return Err(FetchFailure::Permanent(format!(
+            "{url}: HTTP {}",
+            resp.status
+        )));
     }
     let partial = dest.with_extension("partial");
     let mut file = tokio::fs::File::create(&partial).await.map_err(io)?;
     let mut body = resp.body;
+    let mut received = 0_u64;
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(net)?;
+        received = received
+            .checked_add(chunk.len() as u64)
+            .filter(|n| resp.content_length.is_none_or(|expected| *n <= expected))
+            .ok_or_else(|| {
+                FetchFailure::Permanent(format!("{url}: response exceeds declared length"))
+            })?;
         if let Some(h) = hasher.as_mut() {
             h.update(&chunk);
         }
         file.write_all(&chunk).await.map_err(io)?;
+    }
+    if let Some(expected) = resp.content_length
+        && received != expected
+    {
+        return Err(FetchFailure::Interrupted(format!(
+            "{url}: received {received} of {expected} bytes"
+        )));
     }
     file.sync_all().await.map_err(io)?;
     drop(file);
@@ -656,7 +676,7 @@ async fn fetch_with_retry(
     loop {
         match fetch_to(fetch, url, &f.dest, f.hasher()).await {
             Ok(v) => return Ok(v),
-            Err(FetchFailure::Transport(m)) if attempt < FETCH_ATTEMPTS => {
+            Err(FetchFailure::Interrupted(m)) if attempt < FETCH_ATTEMPTS => {
                 tracing::debug!(url = %url, attempt, error = %m, "repository download retried");
                 tokio::time::sleep(delay).await;
                 delay = delay.saturating_mul(2);

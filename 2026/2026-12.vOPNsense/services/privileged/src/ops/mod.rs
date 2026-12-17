@@ -34,6 +34,7 @@ use crate::neighbor::NeighborAnnouncer;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use vop_contracts::privileged::{PrivOp, PrivOutput};
 use vop_domain::units::UtcTimestamp;
 
@@ -128,6 +129,42 @@ impl OpContext {
     pub(crate) async fn probe(&self, spec: CommandSpec) -> Option<CommandOutput> {
         check_argv(spec.program, &spec.args, &[]).ok()?;
         self.exec.run(&spec).await.ok()
+    }
+
+    /// Short local reads only. A busy daemon or netlink error can produce
+    /// a transient failure or a partial answer. A known negative answer
+    /// (such as an absent nftables table) is conclusive. Never use this
+    /// for writes, service control, or commands which activate a profile.
+    async fn network_read(
+        &self,
+        spec: CommandSpec,
+        conclusive: impl Fn(&CommandOutput) -> bool,
+    ) -> Result<CommandOutput, OpError> {
+        check_argv(spec.program, &spec.args, &[])?;
+        let spec = spec.with_timeout(Duration::from_secs(2));
+        let mut attempts = 3;
+        loop {
+            let result = tokio::time::timeout(spec.timeout, self.exec.run(&spec))
+                .await
+                .unwrap_or_else(|_| Err(ExecError::Timeout(spec.program.into())));
+            let error = match result {
+                Ok(out) if conclusive(&out) => return Ok(out),
+                Ok(out) if !out.success() => OpError::command(&spec, &out),
+                Ok(_) => OpError::Failed(format!("invalid response from {}", spec.display())),
+                Err(e @ ExecError::NotFound(_)) => return Err(e.into()),
+                Err(e) => e.into(),
+            };
+            attempts -= 1;
+            if attempts == 0 {
+                return Err(error);
+            }
+            tokio::time::sleep(
+                self.cfg
+                    .link_verify_interval
+                    .min(Duration::from_millis(250)),
+            )
+            .await;
+        }
     }
 
     /// Runs `spec`; failures become warnings.
@@ -240,8 +277,16 @@ impl OpContext {
                 )
                 .await
             }
-            PrivOp::HostForwardingStatus => status::forwarding_status(self).await,
-            PrivOp::FallbackVerify => status::fallback_verify(self).await,
+            PrivOp::HostForwardingStatus => {
+                tokio::time::timeout(Duration::from_secs(10), status::forwarding_status(self))
+                    .await
+                    .map_err(|_| OpError::Failed("Timed out checking host forwarding".into()))?
+            }
+            PrivOp::FallbackVerify => {
+                tokio::time::timeout(Duration::from_secs(10), status::fallback_verify(self))
+                    .await
+                    .map_err(|_| OpError::Failed("Timed out checking fallback networking".into()))?
+            }
             PrivOp::FallbackValidate { profile_id } => fallback::validate(self, profile_id).await,
             PrivOp::DhcpProbe {
                 nic,

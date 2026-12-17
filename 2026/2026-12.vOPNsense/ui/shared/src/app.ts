@@ -63,15 +63,29 @@ export function mountApp(opts: AppOptions): AppHandle {
   const notify = new Notifier();
   const config = new ConfigSession(api, store);
   const scope = new Scope();
-  const recovery = networkRestore(api, store, scope);
-  notify.el.appendChild(recovery.el);
   const attention = new AttentionController({ store, api, audio: opts.audio, channel: opts.channel ?? null, notify });
   attention.start();
   scope.add(() => attention.stop());
 
+  // An open event stream does not imply that the initial state and
+  // operations reads succeeded. Retry those reads even without more events.
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let delay = 2_000;
   const resync = (): void => {
-    store.resync(api).catch((e: unknown) => notify.error(e));
+    if (scope.disposed) return;
+    clearTimeout(retry);
+    void store.resync(api).then(() => {
+      delay = 2_000;
+    }, (e: unknown) => {
+      if (scope.disposed) return;
+      if (delay === 2_000) notify.error(e);
+      retry = setTimeout(resync, delay);
+      delay = Math.min(30_000, delay * 2);
+    });
   };
+  const recovery = networkRestore(api, store, scope, resync);
+  notify.el.appendChild(recovery.el);
+  scope.add(() => clearTimeout(retry));
   const unsubscribe = opts.transport.subscribe(
     (event, seq) => {
       store.apply(event, seq);

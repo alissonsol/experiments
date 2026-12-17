@@ -22,7 +22,9 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use vop_contracts::api::paths;
+use vop_contracts::api::{OperationAccepted, paths};
+use vop_domain::ids::OperationId;
+use vop_domain::operation::Operation;
 
 /// Exit codes.
 pub mod exit {
@@ -331,7 +333,21 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> Result<Reply, i32> {
-    match c.request(method, path, body.as_ref()).await {
+    checked_reply(
+        io,
+        method,
+        path,
+        c.request(method, path, body.as_ref()).await,
+    )
+}
+
+fn checked_reply(
+    io: &mut Io<'_>,
+    method: &str,
+    path: &str,
+    reply: Result<Reply, ClientError>,
+) -> Result<Reply, i32> {
+    match reply {
         Ok(r) if r.ok() => Ok(r),
         Ok(r) => {
             emit(
@@ -348,29 +364,82 @@ async fn call(
     }
 }
 
-async fn watch(c: &Client, env: &CtlEnv, io: &mut Io<'_>, id: &str) -> i32 {
+async fn watch(c: &Client, env: &CtlEnv, io: &mut Io<'_>, id: OperationId) -> i32 {
+    let path = format!("/operations/{id}");
     let mut last = String::new();
+    let mut retries = 0;
     loop {
-        let r = match call(c, io, "GET", &format!("/operations/{id}"), None).await {
-            Ok(r) => r,
-            Err(code) => return code,
+        // Only retry status reads. Losing the socket during a network
+        // change says nothing about the outcome of the accepted operation.
+        let reply = c.request("GET", &path, None).await;
+        let transient = match &reply {
+            Ok(r) => matches!(r.status, 408 | 429 | 500 | 502 | 503 | 504),
+            Err(_) => true,
         };
-        let state = r.json["state"].as_str().unwrap_or("unknown").to_owned();
+        if transient && retries < 2 {
+            retries += 1;
+            emit(
+                io.err,
+                &format!(
+                    "Status of operation {id} unavailable. Retrying the status check ({retries}/2)."
+                ),
+            );
+            tokio::time::sleep(env.poll).await;
+            continue;
+        }
+        let r = match checked_reply(io, "GET", &path, reply) {
+            Ok(r) => r,
+            Err(code) => {
+                if transient {
+                    emit(
+                        io.err,
+                        &format!(
+                            "The operation may still be running. Check with `vopnsensectl operations watch {id}`."
+                        ),
+                    );
+                }
+                return code;
+            }
+        };
+        retries = 0;
+        let state = r.json["state"].as_str().unwrap_or_default().to_owned();
+        let op = match serde_json::from_value::<Operation>(r.json) {
+            Ok(op) if op.id == id && op.progress_pct <= 100 => op,
+            _ => {
+                emit(
+                    io.err,
+                    &format!(
+                        "Invalid status for operation {id}. Check `vopnsensectl operations list` before trying again."
+                    ),
+                );
+                return exit::FAILURE;
+            }
+        };
         let line = format!(
             "{} {}% {}",
             state,
-            r.json["progress_pct"].as_u64().unwrap_or(0),
-            r.json["message"].as_str().unwrap_or("")
+            op.progress_pct,
+            op.message.as_deref().unwrap_or("")
         );
         if line != last {
             emit(io.out, &line);
             last = line;
         }
-        match state.as_str() {
-            "succeeded" => return exit::OK,
-            "failed" | "cancelled" | "rolled_back" => return exit::FAILURE,
-            _ => tokio::time::sleep(env.poll).await,
+        if op.state.is_terminal() {
+            if op.kind == crate::ops::RESTORE_NETWORK {
+                for step in op.steps {
+                    if let Some(note) = step.message {
+                        emit(io.out, &format!("{} — {note}", step.name));
+                    }
+                }
+            }
+            return if op.state.is_failure() {
+                exit::FAILURE
+            } else {
+                exit::OK
+            };
         }
+        tokio::time::sleep(env.poll).await;
     }
 }
 
@@ -381,13 +450,16 @@ async fn accepted_then_watch(
     r: Reply,
     wait: bool,
 ) -> i32 {
-    let Some(id) = r.json["operation_id"].as_str().map(str::to_owned) else {
-        emit(io.out, &pretty(&r.json));
-        return exit::OK;
+    let Ok(OperationAccepted { operation_id: id }) = serde_json::from_value(r.json) else {
+        emit(
+            io.err,
+            "The controller did not return a valid operation ID. Check `vopnsensectl operations list` before trying again.",
+        );
+        return exit::FAILURE;
     };
     emit(io.out, &format!("operation {id}"));
     if wait {
-        watch(c, env, io, &id).await
+        watch(c, env, io, id).await
     } else {
         exit::OK
     }
@@ -1215,7 +1287,16 @@ pub async fn run(cli: Cli, env: &CtlEnv, sys: &dyn CtlSys, io: &mut Io<'_>) -> i
         Command::Operations(OperationsCmd::List) => {
             print_call(&c, io, "GET", paths::OPERATIONS, None).await
         }
-        Command::Operations(OperationsCmd::Watch { id }) => watch(&c, env, io, &id).await,
+        Command::Operations(OperationsCmd::Watch { id }) => match id.parse() {
+            Ok(id) => watch(&c, env, io, id).await,
+            Err(_) => {
+                emit(
+                    io.err,
+                    "Expected an operation ID from `vopnsensectl operations list`.",
+                );
+                exit::USAGE
+            }
+        },
         Command::Host(HostCmd::Check { json: as_json }) => {
             let report = match c.request("GET", paths::HOST_PREREQUISITES, None).await {
                 Ok(r) if r.ok() => Ok(r.json),

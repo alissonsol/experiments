@@ -130,7 +130,7 @@ enum Msg {
         cursor: Option<StreamCursor>,
     },
     Flush(oneshot::Sender<TelemetryResult<FlushAck>>),
-    StreamResynced,
+    StreamResynced(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<TelemetryResult<FlushAck>>),
 }
 
@@ -200,10 +200,13 @@ impl IngestHandle {
     /// Signals that the guest stream reader reconnected from
     /// [`IngestHandle::checkpoint`] after a [`IngestStats::stream_gap`].
     /// Positions submitted after this call advance the checkpoint again.
-    /// Ordered with the submissions: call it before submitting the first
-    /// record of the new connection.
+    /// Waits for the writer to clear the previous gap before the reader
+    /// checks the first replayed record. Otherwise a ready connection can
+    /// observe the old gap and repeatedly reopen at the same checkpoint.
     pub async fn stream_resynced(&self) -> TelemetryResult<()> {
-        self.send(Msg::StreamResynced).await
+        let (tx, rx) = oneshot::channel();
+        self.send(Msg::StreamResynced(tx)).await?;
+        rx.await.map_err(|_| TelemetryError::IngestClosed)
     }
 
     /// Writes everything pending now and waits for the result.
@@ -324,11 +327,14 @@ impl Writer {
                     Some(Msg::Flush(tx)) => {
                         let _ = tx.send(self.flush().await);
                     }
-                    Some(Msg::StreamResynced) => {
+                    Some(Msg::StreamResynced(ack)) => {
                         self.gap = false;
-                        let mut g = self.shared.lock();
-                        g.stats.stream_gap = false;
-                        g.stats.dropped_since = None;
+                        {
+                            let mut g = self.shared.lock();
+                            g.stats.stream_gap = false;
+                            g.stats.dropped_since = None;
+                        }
+                        let _ = ack.send(());
                     }
                     Some(Msg::Shutdown(tx)) => {
                         let _ = tx.send(self.flush().await);
@@ -754,6 +760,8 @@ mod tests {
 
         // The reader reconnects from the committed checkpoint and replays.
         h.stream_resynced().await.expect("resync");
+        assert!(!h.stats().stream_gap, "the writer has acknowledged resync");
+        assert_eq!(h.stats().dropped_since, None);
         h.submit_stream(rows(), cur).await.expect("s");
         let ack = h.flush().await.expect("flush");
         assert_eq!(
@@ -771,6 +779,27 @@ mod tests {
                 offset: 10
             }
         );
+    }
+
+    #[tokio::test]
+    async fn resync_reports_a_writer_lost_before_or_after_submission() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let h = IngestHandle {
+            tx,
+            shared: Arc::new(Mutex::new(Shared::default())),
+        };
+        let (result, ()) = tokio::join!(h.stream_resynced(), async {
+            let Some(Msg::StreamResynced(ack)) = rx.recv().await else {
+                panic!("expected resync")
+            };
+            drop(ack);
+        });
+        assert!(matches!(result, Err(TelemetryError::IngestClosed)));
+        drop(rx);
+        assert!(matches!(
+            h.stream_resynced().await,
+            Err(TelemetryError::IngestClosed)
+        ));
     }
 
     #[tokio::test]

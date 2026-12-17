@@ -13,6 +13,7 @@
 //! (no insecure fallback, no SSRF into the host's own listeners).
 
 use super::{FetchError, FetchResponse, HttpFetch};
+use crate::http_read::{self, ReadError};
 use async_trait::async_trait;
 use futures::StreamExt;
 use std::net::{IpAddr, Ipv4Addr};
@@ -91,6 +92,7 @@ impl ReqwestFetcher {
     pub fn new() -> Result<Self, FetchError> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
+            .retry(reqwest::retry::never())
             .read_timeout(Duration::from_secs(120))
             .user_agent(concat!("vopnsense/", env!("CARGO_PKG_VERSION")))
             .https_only(false)
@@ -133,32 +135,48 @@ fn transport(e: reqwest::Error) -> FetchError {
         msg.push_str(&s.to_string());
         src = s.source();
     }
-    FetchError::Transport(msg)
+    if http_read::temporary_transport(&e) {
+        FetchError::Interrupted(msg)
+    } else {
+        FetchError::Transport(msg)
+    }
+}
+
+/// An open-ended range request must return the tail starting exactly at
+/// the saved offset. A 206 status alone cannot establish this.
+fn range_length(range: &str, offset: u64, length: Option<u64>) -> Option<u64> {
+    let (unit, value) = range.trim().split_once(' ')?;
+    let (bounds, total) = value.split_once('/')?;
+    let (start, end) = bounds.split_once('-')?;
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?;
+    let total = total.parse::<u64>().ok()?;
+    let bytes = total.checked_sub(start)?;
+    (unit.eq_ignore_ascii_case("bytes")
+        && offset > 0
+        && start == offset
+        && end.checked_add(1) == Some(total)
+        && bytes > 0
+        && length.is_none_or(|n| n == bytes))
+    .then_some(bytes)
 }
 
 #[async_trait]
 impl HttpFetch for ReqwestFetcher {
     async fn get_bytes(&self, url: &Url, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
         Self::check_scheme(url)?;
-        let resp = self
-            .client
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(transport)?;
-        if !resp.status().is_success() {
-            return Err(FetchError::Status(resp.status().as_u16()));
-        }
-        let mut out = Vec::new();
-        let mut body = resp.bytes_stream();
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(transport)?;
-            if out.len() + chunk.len() > max_bytes {
-                return Err(FetchError::TooLarge(max_bytes));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
+        http_read::fetch(
+            self.client.get(url.clone()),
+            max_bytes,
+            Duration::from_secs(120),
+        )
+        .await
+        .map_err(|e| match e {
+            ReadError::TooLarge(n) => FetchError::TooLarge(n),
+            ReadError::Http(status, _) => FetchError::Status(status),
+            ReadError::Transport(e) => transport(e),
+            ReadError::Timeout => FetchError::Transport("mirror metadata deadline exceeded".into()),
+        })
     }
 
     async fn get_stream(&self, url: &Url, offset: u64) -> Result<FetchResponse, FetchError> {
@@ -169,10 +187,24 @@ impl HttpFetch for ReqwestFetcher {
         }
         let resp = req.send().await.map_err(transport)?;
         let status = resp.status().as_u16();
-        if !(status == 200 || status == 206) {
-            return Err(FetchError::Status(status));
+        if http_read::temporary_status(status)
+            && !resp.headers().contains_key(reqwest::header::RETRY_AFTER)
+        {
+            return Err(FetchError::Interrupted(format!("HTTP {status}")));
         }
-        let content_length = resp.content_length();
+        let content_length = match status {
+            200 => resp.content_length(),
+            206 => {
+                let value = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| range_length(s, offset, resp.content_length()))
+                    .ok_or(FetchError::InvalidRange(offset))?;
+                Some(value)
+            }
+            _ => return Err(FetchError::Status(status)),
+        };
         let body = resp.bytes_stream().map(|r| r.map_err(transport)).boxed();
         Ok(FetchResponse {
             status,
@@ -188,6 +220,26 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse(s).expect("url")
+    }
+
+    #[test]
+    fn ranges_must_match_the_request_and_body_size() {
+        assert_eq!(range_length("bytes 10-19/20", 10, None), Some(10));
+        for value in [
+            "bytes 0-19/20",
+            "bytes 10-19/*",
+            "bytes 10-17/20",
+            "bytes 10-9/10",
+            "bytes 10-18446744073709551615/20",
+            "bytes */20",
+            "bad 10-19/20",
+            "bytes 10-19/20, 4-5/20",
+            "bytes 10-20/9",
+        ] {
+            assert_eq!(range_length(value, 10, None), None, "{value}");
+        }
+        assert_eq!(range_length("bytes 10-19/20", 10, Some(8)), None);
+        assert_eq!(range_length("bytes 0-19/20", 0, None), None);
     }
 
     #[test]

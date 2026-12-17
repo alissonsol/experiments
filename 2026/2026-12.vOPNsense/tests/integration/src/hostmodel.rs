@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 use vopnsense_privileged::commands::{
-    IP, NETWORKCTL, NFT, SYSCTL, SYSTEMCTL, SYSTEMD_RUN, UDEVADM,
+    IP, NETWORKCTL, NFT, NMCLI, SYSCTL, SYSTEMCTL, SYSTEMD_RUN, UDEVADM,
 };
 use vopnsense_privileged::{CommandOutput, CommandSpec, ExecError, Executor};
 
@@ -426,6 +426,9 @@ impl Executor for HostModel {
             p if p == SYSTEMD_RUN => self.systemd_run(args),
             p if p == SYSTEMCTL => self.systemctl(args),
             p if p == NETWORKCTL => self.networkctl(args),
+            p if p == NMCLI && args.get(1).is_some_and(|v| v == "GENERAL.STATE") => {
+                ok("10 (unmanaged)\n")
+            }
             _ => ok(""),
         })
     }

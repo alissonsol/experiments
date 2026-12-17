@@ -11,6 +11,7 @@
 //! authentication is HTTP basic with the `vopnsense` user's API key and
 //! secret. The secret is held in a [`Secret`] and never logged.
 
+use crate::http_read::{self, ReadError};
 use crate::plugins::{PackageInfo, validate_plugin_name};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -349,6 +350,9 @@ impl OpnApiClient {
             .map_err(|e| OpnApiError::Invalid(e.to_string()))?;
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
             .build()
@@ -385,28 +389,33 @@ impl OpnApiClient {
             // OPNsense expects a JSON body on POST actions.
             req = req.json(body);
         }
-        let resp = req
-            .send()
+        let budget = Duration::from_secs(120);
+        let bytes = http_read::fetch(req, 32 << 20, budget)
             .await
-            .map_err(|e| OpnApiError::Transport(chain(&e)))?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(OpnApiError::Http {
-                status,
-                path: path.to_owned(),
-            });
-        }
-        let text = resp.text().await.map_err(|e| OpnApiError::Decode {
+            .map_err(|e| match e {
+                // A rejected certificate or invalid request cannot be fixed
+                // by waiting for a firmware restart. Stop the outer poll too.
+                ReadError::Transport(e) if !http_read::temporary_transport(&e) => {
+                    OpnApiError::Invalid(chain(&e))
+                }
+                ReadError::Transport(e) => OpnApiError::Transport(chain(&e)),
+                ReadError::Timeout => OpnApiError::Transport(format!("timed out reading {path}")),
+                ReadError::Http(status, _) => OpnApiError::Http {
+                    status,
+                    path: path.to_owned(),
+                },
+                ReadError::TooLarge(limit) => OpnApiError::Decode {
+                    path: path.to_owned(),
+                    reason: format!("response body exceeds {limit} bytes"),
+                },
+            })?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| OpnApiError::Decode {
             path: path.to_owned(),
-            reason: if e.is_timeout() {
-                format!("reading the answer timed out: {}", chain(&e))
-            } else {
-                chain(&e)
-            },
+            reason: e.to_string(),
         })?;
-        serde_json::from_str::<Value>(&text).map_err(|e| OpnApiError::Decode {
+        serde_json::from_str::<Value>(text).map_err(|e| OpnApiError::Decode {
             path: path.to_owned(),
-            reason: format!("{e} (answer starts with {:?})", snippet(&text)),
+            reason: format!("{e} (answer starts with {:?})", snippet(text)),
         })
     }
 
@@ -530,9 +539,12 @@ impl OpnApiClient {
             // The web GUI restarts during updates and some installations
             // (`rc.restart_webgui`): a failed connection is retried until
             // the deadline.
-            let st = match self.upgrade_status().await {
+            let st = match tokio::time::timeout_at(deadline, self.upgrade_status())
+                .await
+                .map_err(|_| OpnApiError::Timeout(timeout))?
+            {
                 Ok(st) => st,
-                Err(OpnApiError::Transport(_)) => {
+                Err(OpnApiError::Transport(_) | OpnApiError::Timeout(_)) => {
                     if tokio::time::Instant::now() + interval > deadline {
                         return Err(OpnApiError::Timeout(timeout));
                     }
@@ -1296,6 +1308,102 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn incomplete_malformed_and_unconfirmed_firmware_results_are_errors() {
+        let server = MockServer::start().await;
+        let c = client(&server).await;
+        for status in [206, 200] {
+            Mock::given(method("GET"))
+                .and(path("/api/core/firmware/status"))
+                .respond_with(ResponseTemplate::new(status).set_body_bytes(vec![0xff]))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        assert!(matches!(
+            c.firmware_status().await,
+            Err(OpnApiError::Http { status: 206, .. })
+        ));
+        assert!(matches!(
+            c.firmware_status().await,
+            Err(OpnApiError::Decode { .. })
+        ));
+        Mock::given(method("GET"))
+            .and(path("/api/core/firmware/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            c.firmware_mirror().await,
+            Err(OpnApiError::Decode { .. })
+        ));
+        mock(
+            &server,
+            "POST",
+            "/api/core/firmware/set",
+            json!({"status":"ok"}),
+        )
+        .await;
+        mock(
+            &server,
+            "GET",
+            "/api/core/firmware/get",
+            json!({"firmware":{"mirror":"http://old/"}}),
+        )
+        .await;
+        assert!(matches!(
+            c.firmware_reset_mirror().await,
+            Err(OpnApiError::ActionFailed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn firmware_deadline_includes_a_stalled_status_request() {
+        let server = MockServer::start().await;
+        let c = client(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/core/firmware/upgradestatus"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(10)))
+            .mount(&server)
+            .await;
+        let timeout = Duration::from_millis(80);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            c.wait_for_action(Duration::from_millis(5), timeout),
+        )
+        .await
+        .expect("deadline must interrupt the request");
+        assert!(matches!(result, Err(OpnApiError::Timeout(d)) if d == timeout));
+    }
+
+    #[tokio::test]
+    async fn firmware_reads_survive_gateway_restart_but_an_update_is_never_replayed() {
+        let server = MockServer::start().await;
+        let c = client(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/core/firmware/status"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        mock(&server, "GET", "/api/core/firmware/status", json!({})).await;
+        c.firmware_status().await.expect("retry");
+        Mock::given(method("POST"))
+            .and(path("/api/core/firmware/update"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            c.firmware_update().await,
+            Err(OpnApiError::Http { status: 503, .. })
+        ));
+    }
+
     #[test]
     fn baseline_freshness() {
         let b = ActionBaseline {
@@ -1355,7 +1463,13 @@ mod tests {
         let wrong = OpnApiClient::connect_pinned(base, creds(), [7; 32]).expect("c");
         assert!(matches!(
             wrong.services().await,
-            Err(OpnApiError::Transport(_))
+            Err(OpnApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            wrong
+                .wait_for_action(Duration::from_millis(10), Duration::from_secs(1))
+                .await,
+            Err(OpnApiError::Invalid(_))
         ));
         srv.abort();
     }

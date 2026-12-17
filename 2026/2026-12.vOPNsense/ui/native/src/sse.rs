@@ -38,6 +38,7 @@ pub struct SseParser {
     event: String,
     data: String,
     has_data: bool,
+    pending_id: Option<String>,
     last_id: Option<String>,
     retry_ms: Option<u64>,
 }
@@ -48,7 +49,15 @@ impl SseParser {
         Self::default()
     }
 
-    /// The last event ID seen (sent as `Last-Event-ID` on reconnect).
+    /// Resume from the previous connection's last complete event.
+    pub(crate) fn resume(last_id: Option<String>) -> Self {
+        Self {
+            last_id,
+            ..Self::default()
+        }
+    }
+
+    /// The last complete event ID (sent as `Last-Event-ID` on reconnect).
     pub fn last_event_id(&self) -> Option<&str> {
         self.last_id.as_deref()
     }
@@ -119,11 +128,7 @@ impl SseParser {
             }
             "id" => {
                 if !value.contains('\0') {
-                    self.last_id = if value.is_empty() {
-                        None
-                    } else {
-                        Some(value.to_owned())
-                    };
+                    self.pending_id = Some(value.to_owned());
                 }
             }
             "retry" if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) => {
@@ -135,6 +140,11 @@ impl SseParser {
     }
 
     fn dispatch(&mut self, out: &mut Vec<SseMessage>) {
+        // A disconnect between the id line and the blank line must not
+        // advance the cursor past an undelivered event.
+        if let Some(id) = self.pending_id.take() {
+            self.last_id = (!id.is_empty()).then_some(id);
+        }
         let event = std::mem::take(&mut self.event);
         if !self.has_data {
             return;

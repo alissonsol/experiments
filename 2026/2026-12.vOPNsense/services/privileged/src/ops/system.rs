@@ -21,11 +21,15 @@ fn is_vop_bridge(name: &str) -> bool {
             .is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// A per-device query must describe exactly the requested interface.
+pub(super) fn device_link(json: &str, iface: &str) -> Option<serde_json::Value> {
+    let [link]: [serde_json::Value; 1] = serde_json::from_str(json).ok()?;
+    (link["ifname"] == iface).then_some(link)
+}
+
 /// Extracts the `master` of the interface from `ip -j link show dev` output.
-pub(crate) fn link_master(json: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    v.as_array()?
-        .first()?
+pub(super) fn link_master(json: &str, iface: &str) -> Option<String> {
+    device_link(json, iface)?
         .get("master")?
         .as_str()
         .map(str::to_owned)
@@ -37,8 +41,12 @@ pub(super) async fn set_link_state(
     up: bool,
 ) -> Result<PrivOutput, OpError> {
     if !is_vop_bridge(iface) {
-        let out = ctx.run(commands::ip_link_show(iface), &[]).await?;
-        match link_master(&out.stdout_text()) {
+        let out = ctx
+            .network_read(commands::ip_link_show(iface), |o| {
+                o.success() && device_link(&o.stdout_text(), iface).is_some()
+            })
+            .await?;
+        match link_master(&out.stdout_text(), iface) {
             Some(m) if is_vop_bridge(&m) => {}
             _ => {
                 return Err(OpError::Refused(format!(
@@ -86,10 +94,10 @@ mod tests {
         assert!(!is_vop_bridge("vopmgmt10"));
         assert!(!is_vop_bridge("vnet-lan"));
         assert_eq!(
-            link_master(r#"[{"ifname":"vnet3","master":"br-lan"}]"#).as_deref(),
+            link_master(r#"[{"ifname":"vnet3","master":"br-lan"}]"#, "vnet3").as_deref(),
             Some("br-lan")
         );
-        assert_eq!(link_master(r#"[{"ifname":"vnet3"}]"#), None);
-        assert_eq!(link_master("garbage"), None);
+        assert_eq!(link_master(r#"[{"ifname":"vnet3"}]"#, "vnet3"), None);
+        assert_eq!(link_master("garbage", "vnet3"), None);
     }
 }

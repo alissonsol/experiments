@@ -30,6 +30,10 @@ impl vop_telemetry::Clock for TClock {
 
 impl TelemetryFx {
     fn new() -> Self {
+        Self::with_config(vop_telemetry::IngestConfig::default())
+    }
+
+    fn with_config(config: vop_telemetry::IngestConfig) -> Self {
         let dir = tempfile::tempdir().expect("tmp");
         let store = Arc::new(vop_telemetry::Store::open(dir.path().join("t")).expect("store"));
         let now = UtcTimestamp::from_millis(1_797_300_000_000);
@@ -37,7 +41,7 @@ impl TelemetryFx {
             store.clone(),
             Arc::new(TClock(now.as_millis())),
             None,
-            vop_telemetry::IngestConfig::default(),
+            config,
         )
         .expect("spawn");
         let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(now));
@@ -247,6 +251,228 @@ async fn every_source_and_kind_is_handled() {
     assert_eq!(first.offset, 10);
     fx.handle.flush().await.expect("flush");
     assert!(fx.handle.stats().inserted >= 2);
+}
+
+struct SilentStream(tokio::sync::Notify);
+
+#[async_trait]
+impl StreamPort for SilentStream {
+    async fn open(&self, _: Checkpoint) -> Result<Box<dyn RecordSource>, PortError> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[async_trait]
+impl RecordSource for SilentStream {
+    async fn next_record(&mut self) -> Option<Result<StreamRecord, String>> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_a_stalled_open_and_idle_connections_expire() {
+    let fx = TelemetryFx::new();
+    let ing = Arc::new(Ingestor::new(
+        fx.handle.clone(),
+        fx.bus.clone(),
+        fx.clock.clone(),
+    ));
+    let cancel = CancellationToken::new();
+    let mut silent = SilentStream(tokio::sync::Notify::new());
+    let before = ing.resume_checkpoint();
+    assert!(
+        !ing.read_with_idle_limit(&mut silent, &cancel, Duration::from_millis(10))
+            .await
+            .expect("read")
+    );
+    assert!(
+        ing.counters()
+            .last_error
+            .expect("timeout")
+            .contains("heartbeat")
+    );
+    assert_eq!(ing.resume_checkpoint(), before);
+    let port = Arc::new(silent);
+    let task = tokio::spawn(run_stream(
+        ing.clone(),
+        port.clone(),
+        cancel.clone(),
+        RECONNECT_DELAY,
+        |_| {},
+    ));
+    tokio::time::timeout(Duration::from_secs(2), port.0.notified())
+        .await
+        .expect("opening");
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("cancelled")
+        .expect("join");
+    assert_eq!(ing.counters().connections, 0);
+}
+
+#[tokio::test]
+async fn a_closed_writer_is_visible_and_does_not_cause_a_reconnect_loop() {
+    use crate::areas::config_security::testing::{ScriptedConnection, ScriptedStream};
+    let fx = TelemetryFx::new();
+    let ing = Arc::new(Ingestor::new(
+        fx.handle.clone(),
+        fx.bus.clone(),
+        fx.clock.clone(),
+    ));
+    let before = ing.resume_checkpoint();
+    fx.handle.shutdown().await.expect("stop writer");
+    let port = Arc::new(ScriptedStream::new(vec![ScriptedConnection {
+        records: vec![srec(StreamSource::SquidCache, 17, StreamKind::Data, "test")],
+        error: None,
+    }]));
+    let task = run_stream(
+        ing.clone(),
+        port,
+        CancellationToken::new(),
+        RECONNECT_DELAY,
+        |_| {},
+    );
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("stopped");
+    assert_eq!(ing.counters().connections, 1);
+    assert!(
+        ing.counters()
+            .last_error
+            .expect("writer")
+            .contains("telemetry writer stopped")
+    );
+    assert_eq!(ing.resume_checkpoint(), before);
+}
+
+#[tokio::test]
+async fn a_stream_gap_replays_from_the_commit_even_when_records_are_ready_immediately() {
+    use crate::areas::config_security::testing::{ScriptedConnection, ScriptedStream};
+    let (fx, replay) = writer_with_stream_gap().await;
+    let ing = Arc::new(Ingestor::new(
+        fx.handle.clone(),
+        fx.bus.clone(),
+        fx.clock.clone(),
+    ));
+    let committed = fx.handle.checkpoint();
+    let port = Arc::new(ScriptedStream::new(vec![
+        ScriptedConnection {
+            records: vec![srec(StreamSource::Icapd, 0, StreamKind::Heartbeat, "")],
+            error: None,
+        },
+        ScriptedConnection {
+            records: replay,
+            error: None,
+        },
+    ]));
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = run_stream(
+        ing.clone(),
+        port.clone(),
+        cancel,
+        Duration::from_millis(1),
+        move |ing| {
+            if ing.counters().connections == 2 {
+                stop.cancel();
+            }
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("resumed");
+    assert_eq!(*port.opened.lock(), [committed.clone(), committed]);
+    let c = ing.counters();
+    assert_eq!((c.connections, c.resyncs, c.heartbeats), (2, 1, 1));
+    assert_eq!((c.duplicates, c.proxy_transactions), (1, 2));
+    assert_eq!(c.last_error, None);
+    fx.handle.flush().await.expect("replay committed");
+    let stats = fx.handle.stats();
+    assert!(!stats.stream_gap);
+    assert_eq!((stats.inserted, stats.duplicates), (2, 1));
+    assert_eq!(stats.checkpoint.positions[&StreamSource::Icapd].offset, 30);
+}
+
+/// Commit offset 10, then make a temporary partition unwritable. The
+/// bounded retry buffer retains row 30 and drops row 20, freezing the cursor.
+async fn writer_with_stream_gap() -> (TelemetryFx, Vec<StreamRecord>) {
+    let fx = TelemetryFx::with_config(vop_telemetry::IngestConfig {
+        max_pending: 1,
+        flush_interval: Duration::from_secs(60),
+        ..Default::default()
+    });
+    let first = srec(StreamSource::Icapd, 10, StreamKind::Data, "committed");
+    fx.handle
+        .submit_stream(vec![], StreamCursor::of(&first))
+        .await
+        .expect("seed");
+    fx.handle.flush().await.expect("committed");
+    let blocker = fx.store.root().join("2026");
+    std::fs::write(&blocker, b"temporary failure").expect("block partition");
+    let mut replay = vec![first];
+    for (txid, offset) in [("lost", 20), ("retained", 30)] {
+        let tx = proxy_tx(txid, fx.clock.now());
+        let line = IcapdEvent::Transaction(tx.clone()).to_line().expect("line");
+        let rec = srec(StreamSource::Icapd, offset, StreamKind::Data, &line);
+        fx.handle
+            .submit_stream(vec![TelemetryRecord::Proxy(tx)], StreamCursor::of(&rec))
+            .await
+            .expect("submit");
+        replay.push(rec);
+    }
+    assert!(fx.handle.flush().await.is_err());
+    std::fs::remove_file(blocker).expect("unblock partition");
+    fx.handle.flush().await.expect("retry retained row");
+    let stats = fx.handle.stats();
+    assert_eq!((stats.dropped, stats.inserted), (1, 1));
+    assert!(stats.stream_gap);
+    assert_eq!(stats.checkpoint.positions[&StreamSource::Icapd].offset, 10);
+    (fx, replay)
+}
+
+#[tokio::test]
+async fn a_writer_closed_during_a_gap_stops_the_reconnect_loop_before_replay() {
+    use crate::areas::config_security::testing::{ScriptedConnection, ScriptedStream};
+    let (fx, replay) = writer_with_stream_gap().await;
+    let ing = Arc::new(Ingestor::new(
+        fx.handle.clone(),
+        fx.bus.clone(),
+        fx.clock.clone(),
+    ));
+    let committed = fx.handle.checkpoint();
+    fx.handle.shutdown().await.expect("close writer");
+    let port = Arc::new(ScriptedStream::new(vec![
+        ScriptedConnection {
+            records: vec![srec(StreamSource::Icapd, 0, StreamKind::Heartbeat, "")],
+            error: None,
+        },
+        ScriptedConnection {
+            records: replay,
+            error: None,
+        },
+    ]));
+    let task = run_stream(
+        ing.clone(),
+        port.clone(),
+        CancellationToken::new(),
+        Duration::from_secs(60),
+        |_| {},
+    );
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("gap reconnect skips backoff");
+    assert_eq!(*port.opened.lock(), [committed.clone(), committed.clone()]);
+    let c = ing.counters();
+    assert_eq!((c.connections, c.resyncs, c.records), (2, 0, 1));
+    assert!(
+        c.last_error
+            .expect("closed")
+            .contains("telemetry writer stopped")
+    );
+    assert_eq!(fx.handle.checkpoint(), committed);
+    assert!(fx.handle.stats().stream_gap);
 }
 
 #[tokio::test]

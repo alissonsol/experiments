@@ -119,7 +119,7 @@ fn apply_effects(app: &AppHandle, shared: &Arc<Shared>, effects: Effects) {
     if effects.tray_changed {
         refresh_tray(app, shared);
     }
-    if effects.needs_seed {
+    if let Some(version) = effects.seed {
         let app = app.clone();
         let shared = shared.clone();
         tauri::async_runtime::spawn(async move {
@@ -127,7 +127,7 @@ fn apply_effects(app: &AppHandle, shared: &Arc<Shared>, effects: Effects) {
             let effects = shared
                 .shell
                 .lock()
-                .map(|mut s| s.on_seed(&seed))
+                .map(|mut s| s.on_seed(version, &seed))
                 .unwrap_or_default();
             apply_effects(&app, &shared, effects);
         });

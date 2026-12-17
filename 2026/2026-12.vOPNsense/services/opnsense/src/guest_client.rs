@@ -21,6 +21,7 @@
 //! checkpoint and advances its own [`Checkpoint`] so a reconnect resumes
 //! exactly where it stopped (LOG-003).
 
+use crate::http_read::{self, ReadError};
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -102,6 +103,10 @@ impl GuestClient {
         let tls = crate::tls::mtls_client_config(ca_pem, client_cert_pem, client_key_pem)?;
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .tcp_keepalive(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| GuestClientError::Transport(e.to_string()))?;
@@ -135,16 +140,10 @@ impl GuestClient {
             .await
             .map_err(|e| GuestClientError::Transport(e.to_string()))?;
         let status = resp.status().as_u16();
-        if (200..300).contains(&status) {
+        if (200..300).contains(&status) && status != 206 {
             return Ok(resp);
         }
-        let body: String = resp
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(512)
-            .collect();
+        let body = http_read::excerpt(resp).await;
         Err(GuestClientError::Http {
             status,
             path: path.to_owned(),
@@ -153,15 +152,19 @@ impl GuestClient {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, GuestClientError> {
-        let resp = self
-            .send(
-                self.http
-                    .get(self.url(path)?)
-                    .timeout(Duration::from_secs(60)),
-                path,
-            )
-            .await?;
-        decode_bounded(resp, MAX_BODY).await
+        self.get_json(path, self.url(path)?, MAX_BODY, 60).await
+    }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        url: Url,
+        cap: usize,
+        seconds: u64,
+    ) -> Result<T, GuestClientError> {
+        let bytes =
+            fetch_guest(self.http.get(url), path, cap, Duration::from_secs(seconds)).await?;
+        serde_json::from_slice(&bytes).map_err(|e| GuestClientError::Decode(e.to_string()))
     }
 
     async fn with_body<B: Serialize + ?Sized, T: DeserializeOwned>(
@@ -232,13 +235,8 @@ impl GuestClient {
         if let Some(c) = cursor {
             url.query_pairs_mut().append_pair("cursor", c);
         }
-        let resp = self
-            .send(
-                self.http.get(url).timeout(Duration::from_secs(120)),
-                paths::CACHE_INVENTORY,
-            )
-            .await?;
-        decode_bounded(resp, MAX_BODY).await
+        self.get_json(paths::CACHE_INVENTORY, url, MAX_BODY, 120)
+            .await
     }
 
     /// `POST /v1/cache/purge` (whole cache; `confirm` must be true).
@@ -388,15 +386,14 @@ impl GuestClient {
     /// `GET /v1/ids/rules`: the network IDS rule files, validated (names,
     /// per-file digests, version digest).
     pub async fn ids_rules(&self) -> Result<IdsRuleFiles, GuestClientError> {
-        let resp = self
-            .send(
-                self.http
-                    .get(self.url(paths::IDS_RULES)?)
-                    .timeout(Duration::from_secs(300)),
+        let files: IdsRuleFiles = self
+            .get_json(
                 paths::IDS_RULES,
+                self.url(paths::IDS_RULES)?,
+                MAX_IDS_RULES_BODY,
+                300,
             )
             .await?;
-        let files: IdsRuleFiles = decode_bounded(resp, MAX_IDS_RULES_BODY).await?;
         files
             .validate()
             .map_err(|e| GuestClientError::Decode(e.to_string()))?;
@@ -416,13 +413,9 @@ impl GuestClient {
     ) -> Result<ConfigExport, GuestClientError> {
         let mut url = self.url(paths::CONFIG_EXPORT)?;
         url.set_query(Some(&query.to_query()));
-        let resp = self
-            .send(
-                self.http.get(url).timeout(Duration::from_secs(120)),
-                paths::CONFIG_EXPORT,
-            )
+        let export: ConfigExport = self
+            .get_json(paths::CONFIG_EXPORT, url, MAX_CONFIG_EXPORT_BODY, 120)
             .await?;
-        let export: ConfigExport = decode_bounded(resp, MAX_CONFIG_EXPORT_BODY).await?;
         export
             .verify()
             .map_err(|e| GuestClientError::Decode(e.to_string()))?;
@@ -441,7 +434,15 @@ impl GuestClient {
         if !q.is_empty() {
             url.query_pairs_mut().append_pair("resume", &q);
         }
-        let resp = self.send(self.http.get(url), paths::STREAM).await?;
+        // Limit opening the stream without imposing a total runtime on it.
+        let resp = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.send(self.http.get(url), paths::STREAM),
+        )
+        .await
+        .map_err(|_| {
+            GuestClientError::Transport("guest stream did not open within 30s".into())
+        })??;
         let body = resp
             .bytes_stream()
             .map(|r| r.map_err(|e| GuestClientError::Transport(e.to_string())))
@@ -450,42 +451,38 @@ impl GuestClient {
     }
 }
 
-/// Reads a response body of at most `cap` bytes: a larger
-/// `Content-Length` is refused up front, and the running total is checked
-/// per chunk so a chunked or lying peer cannot make the controller buffer
-/// more than `cap` (+ one chunk).
-async fn read_bounded(
-    mut resp: reqwest::Response,
+/// Read a guest response under a single deadline. Only bodyless GETs
+/// can be retried, before parsing or handing any response to the caller.
+pub async fn fetch_guest(
+    req: reqwest::RequestBuilder,
+    path: &str,
     cap: usize,
+    budget: Duration,
 ) -> Result<Vec<u8>, GuestClientError> {
-    let too_large = || GuestClientError::Decode(format!("response body exceeds {cap} bytes"));
-    let declared = resp
-        .content_length()
-        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-    if declared.is_some_and(|n| n > cap) {
-        return Err(too_large());
-    }
-    let mut body = Vec::with_capacity(declared.unwrap_or(0));
-    while let Some(chunk) = resp
-        .chunk()
+    http_read::fetch(req, cap, budget)
         .await
-        .map_err(|e| GuestClientError::Transport(e.to_string()))?
-    {
-        if body.len() + chunk.len() > cap {
-            return Err(too_large());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        .map_err(|e| read_error(path, e))
 }
 
-/// [`read_bounded`] then JSON-decodes the body.
-async fn decode_bounded<T: DeserializeOwned>(
-    resp: reqwest::Response,
-    cap: usize,
-) -> Result<T, GuestClientError> {
-    let body = read_bounded(resp, cap).await?;
-    serde_json::from_slice(&body).map_err(|e| GuestClientError::Decode(e.to_string()))
+fn read_error(path: &str, e: ReadError) -> GuestClientError {
+    match e {
+        ReadError::Http(status, body) => GuestClientError::Http {
+            status,
+            path: path.to_owned(),
+            body,
+        },
+        ReadError::TooLarge(cap) => {
+            GuestClientError::Decode(format!("response body exceeds {cap} bytes"))
+        }
+        ReadError::Timeout => GuestClientError::Transport(format!("timed out reading {path}")),
+        ReadError::Transport(e) => GuestClientError::Transport(e.to_string()),
+    }
+}
+
+async fn read_bounded(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, GuestClientError> {
+    http_read::bounded(resp, cap)
+        .await
+        .map_err(|e| read_error("guest", e))
 }
 
 /// Incremental NDJSON line splitter with a line-length bound.
@@ -497,23 +494,30 @@ pub struct NdjsonDecoder {
 impl NdjsonDecoder {
     /// Feeds bytes; returns complete non-empty lines.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, GuestClientError> {
-        self.buf.extend_from_slice(data);
         let mut out = Vec::new();
-        while let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=i).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if line.len() > MAX_LINE {
+        for part in data.split_inclusive(|b| *b == b'\n') {
+            let line = part.strip_suffix(b"\n");
+            let bytes = line.unwrap_or(part);
+            // Permit a CR on the exact boundary even when the LF is
+            // delivered by the next socket read. Never copy an oversized chunk.
+            if self.buf.len() + bytes.len() > MAX_LINE + 1 {
+                self.buf.clear();
                 return Err(GuestClientError::LineTooLong);
             }
-            if !line.iter().all(u8::is_ascii_whitespace) {
-                out.push(line);
+            self.buf.extend_from_slice(bytes);
+            if self.buf.strip_suffix(b"\r").unwrap_or(&self.buf).len() > MAX_LINE {
+                self.buf.clear();
+                return Err(GuestClientError::LineTooLong);
             }
-        }
-        if self.buf.len() > MAX_LINE {
-            return Err(GuestClientError::LineTooLong);
+            if line.is_some() {
+                let mut record = std::mem::take(&mut self.buf);
+                if record.last() == Some(&b'\r') {
+                    record.pop();
+                }
+                if !record.iter().all(u8::is_ascii_whitespace) {
+                    out.push(record);
+                }
+            }
         }
         Ok(out)
     }
@@ -531,6 +535,7 @@ pub struct RecordStream {
     queue: std::collections::VecDeque<Vec<u8>>,
     checkpoint: Checkpoint,
     skipped_duplicates: u64,
+    ended: bool,
 }
 
 impl std::fmt::Debug for RecordStream {
@@ -554,6 +559,7 @@ impl RecordStream {
             queue: Default::default(),
             checkpoint,
             skipped_duplicates: 0,
+            ended: false,
         }
     }
 
@@ -574,12 +580,23 @@ impl RecordStream {
                 }
                 self.skipped_duplicates += 1;
             }
-            match self.body.next().await? {
-                Ok(chunk) => match self.decoder.push(&chunk) {
-                    Ok(lines) => self.queue.extend(lines),
-                    Err(e) => return Some(Err(e)),
-                },
-                Err(e) => return Some(Err(e)),
+            if self.ended {
+                return None;
+            }
+            let Some(chunk) = self.body.next().await else {
+                self.ended = true;
+                return (self.decoder.pending() != 0).then(|| {
+                    Err(GuestClientError::Transport(
+                        "guest stream ended during a record".into(),
+                    ))
+                });
+            };
+            match chunk.and_then(|bytes| self.decoder.push(&bytes)) {
+                Ok(lines) => self.queue.extend(lines),
+                Err(e) => {
+                    self.ended = true;
+                    return Some(Err(e));
+                }
             }
         }
     }
@@ -636,6 +653,30 @@ mod tests {
         let mut long = vec![b'x'; MAX_LINE + 1];
         long.push(b'\n');
         assert!(matches!(d.push(&long), Err(GuestClientError::LineTooLong)));
+    }
+
+    #[tokio::test]
+    async fn stream_distinguishes_truncation_from_eof_and_preserves_the_last_checkpoint() {
+        let record = rec(StreamSource::EveNetwork, 1, 150, StreamKind::Data);
+        let text = ndjson(std::slice::from_ref(&record)) + "{";
+        let body = futures::stream::iter([Ok(Bytes::from(text))]).boxed();
+        let mut stream = RecordStream::new(body, Checkpoint::default());
+        assert_eq!(
+            stream.next_record().await.expect("some").expect("data"),
+            record
+        );
+        assert!(matches!(
+            stream.next_record().await,
+            Some(Err(GuestClientError::Transport(_)))
+        ));
+        assert_eq!(stream.checkpoint().to_query(), "eve_network:1:150");
+        assert!(stream.next_record().await.is_none());
+        let mut decoder = NdjsonDecoder::default();
+        decoder.push(&vec![b'x'; MAX_LINE]).expect("allowed");
+        decoder.push(b"\r").expect("cr");
+        assert_eq!(decoder.push(b"\n").expect("lf")[0].len(), MAX_LINE);
+        assert!(decoder.push(&vec![0; MAX_LINE * 4]).is_err());
+        assert_eq!(decoder.pending(), 0);
     }
 
     #[tokio::test]
@@ -701,6 +742,33 @@ mod tests {
             freebsd_version: "15.0".into(),
             opnsense_version: "26.7".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_partial_stream_is_rejected_and_read_deadlines_are_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(paths::STREAM))
+            .respond_with(ResponseTemplate::new(206))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base = Url::parse(&server.uri()).expect("url");
+        let client = GuestClient::with_client(base.clone(), reqwest::Client::new());
+        assert!(matches!(
+            client.stream(Checkpoint::default()).await,
+            Err(GuestClientError::Http { status: 206, .. })
+        ));
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+            .mount(&server)
+            .await;
+        let req = client.http.get(base.join("/health").expect("url"));
+        assert!(
+            matches!(fetch_guest(req, "/health", 100, Duration::from_millis(40)).await,
+            Err(GuestClientError::Transport(msg)) if msg.contains("timed out reading /health"))
+        );
     }
 
     #[tokio::test]
@@ -1249,11 +1317,12 @@ mod tests {
             .await
             .expect("get");
         assert_eq!(read_bounded(resp, 64).await.expect("fits").len(), 64);
-        let resp = reqwest::get(format!("{}/big", server.uri()))
-            .await
-            .expect("get");
+        let client = GuestClient::with_client(
+            Url::parse(&server.uri()).expect("url"),
+            reqwest::Client::new(),
+        );
         assert!(matches!(
-            decode_bounded::<serde_json::Value>(resp, 64).await,
+            client.get::<serde_json::Value>("/big").await,
             Err(GuestClientError::Decode(_))
         ));
 

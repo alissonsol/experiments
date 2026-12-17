@@ -12,7 +12,7 @@
 use crate::notify::{AttentionTracker, Notification, parse_domain_event};
 use crate::relay::{RelayPayload, StreamStatus};
 use crate::tray::{TrayModel, TrayView};
-use crate::uds_bridge::{BridgeError, UdsBridge};
+use crate::uds_bridge::UdsBridge;
 use serde_json::Value;
 use vop_contracts::api::paths;
 
@@ -23,8 +23,16 @@ pub struct Effects {
     pub notifications: Vec<Notification>,
     /// The tray view changed.
     pub tray_changed: bool,
-    /// Fetch a [`Seed`] and apply it with [`ShellState::on_seed`].
-    pub needs_seed: bool,
+    /// Fetch a [`Seed`] and apply it with this version using [`ShellState::on_seed`].
+    pub seed: Option<SeedVersion>,
+}
+
+/// The two reads can race independent updates from the live relay.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SeedVersion {
+    state: u64,
+    alarms: u64,
+    attention: u64,
 }
 
 /// Snapshot used to rebuild the shell state after a (re)connect.
@@ -38,10 +46,13 @@ pub struct Seed {
 
 /// Fetches the seed over the bridge; failed parts are `None`.
 pub async fn fetch_seed(bridge: &UdsBridge) -> Seed {
-    let ok = |r: Result<Value, BridgeError>| r.ok();
+    let (state, attention) = tokio::join!(
+        bridge.get_json(paths::STATE),
+        bridge.get_json(paths::ATTENTION),
+    );
     Seed {
-        state: ok(bridge.get_json(paths::STATE).await),
-        attention: ok(bridge.get_json(paths::ATTENTION).await),
+        state: state.ok(),
+        attention: attention.ok(),
     }
 }
 
@@ -50,6 +61,7 @@ pub async fn fetch_seed(bridge: &UdsBridge) -> Seed {
 pub struct ShellState {
     tray: TrayModel,
     tracker: AttentionTracker,
+    version: SeedVersion,
 }
 
 impl ShellState {
@@ -78,15 +90,19 @@ impl ShellState {
         Effects {
             notifications,
             tray_changed: self.tray.view() != before,
-            needs_seed,
+            seed: needs_seed.then_some(self.version),
         }
     }
 
-    fn apply_snapshot(&mut self, snapshot: &Value) -> Vec<Notification> {
+    fn apply_snapshot(&mut self, snapshot: &Value, alarms_current: bool) -> Vec<Notification> {
         if let Some(s) = snapshot.get("state").and_then(Value::as_str) {
             self.tray.state = Some(s.to_owned());
         }
-        self.tracker.on_snapshot(snapshot)
+        if alarms_current {
+            self.tracker.on_snapshot(snapshot)
+        } else {
+            Vec::new()
+        }
     }
 
     /// Applies one relay payload.
@@ -94,8 +110,13 @@ impl ShellState {
         let before = self.view();
         match payload {
             RelayPayload::Status { status } => {
+                self.version.state += 1;
+                self.version.attention += 1;
                 self.tray.connection = *status;
                 let reopened = *status == StreamStatus::Open;
+                if !reopened {
+                    self.tray.state = None;
+                }
                 self.finish(before, Vec::new(), reopened)
             }
             RelayPayload::Message { event, data, .. } => {
@@ -105,10 +126,23 @@ impl ShellState {
                 let mut notes = Vec::new();
                 let mut seed = false;
                 match kind.as_str() {
-                    "state" => notes = self.apply_snapshot(&body),
-                    "alarm" => notes.extend(self.tracker.on_alarm(&body)),
-                    "attention" => notes.extend(self.tracker.on_attention(&body)),
-                    "resync" => seed = true,
+                    "state" => {
+                        self.version.state += 1;
+                        notes = self.apply_snapshot(&body, true);
+                    }
+                    "alarm" => {
+                        self.version.alarms += 1;
+                        notes.extend(self.tracker.on_alarm(&body));
+                    }
+                    "attention" => {
+                        self.version.attention += 1;
+                        notes.extend(self.tracker.on_attention(&body));
+                    }
+                    "resync" => {
+                        self.version.state += 1;
+                        self.version.attention += 1;
+                        seed = true;
+                    }
                     _ => {}
                 }
                 self.finish(before, notes, seed)
@@ -116,14 +150,18 @@ impl ShellState {
         }
     }
 
-    /// Applies a seed fetched after a (re)connect.
-    pub fn on_seed(&mut self, seed: &Seed) -> Effects {
+    /// Apply only the parts still current after the asynchronous reads.
+    pub fn on_seed(&mut self, version: SeedVersion, seed: &Seed) -> Effects {
         let before = self.view();
         let mut notes = Vec::new();
-        if let Some(s) = &seed.state {
-            notes.extend(self.apply_snapshot(s));
+        if version.state == self.version.state
+            && let Some(s) = &seed.state
+        {
+            notes.extend(self.apply_snapshot(s, version.alarms == self.version.alarms));
         }
-        if let Some(a) = &seed.attention {
+        if version.attention == self.version.attention
+            && let Some(a) = &seed.attention
+        {
             notes.extend(self.tracker.reseed(a));
         }
         self.finish(before, notes, false)
@@ -156,7 +194,7 @@ mod tests {
         let mut s = ShellState::new();
         assert_eq!(s.connection(), StreamStatus::Connecting);
         let e = s.on_payload(&RelayPayload::status(StreamStatus::Open));
-        assert!(e.needs_seed);
+        assert!(e.seed.is_some());
         assert!(
             e.tray_changed,
             "tooltip changes from not connected to unknown"
@@ -170,7 +208,7 @@ mod tests {
         assert!(e.tray_changed);
         assert_eq!(s.view().colour, TrayColour::Green);
         let e = s.on_payload(&RelayPayload::status(StreamStatus::Reconnecting));
-        assert!(!e.needs_seed);
+        assert!(e.seed.is_none());
         assert_eq!(s.view().colour, TrayColour::Grey);
         assert_eq!(s.connection(), StreamStatus::Reconnecting);
     }
@@ -203,7 +241,8 @@ mod tests {
                 "resync",
                 json!({"type": "resync", "data": {"reason": "lagged", "skipped": 3}})
             ))
-            .needs_seed
+            .seed
+            .is_some()
         );
         let e = s.on_payload(&msg("metric", json!({"type": "metric", "data": {}})));
         assert_eq!(e, Effects::default());
@@ -223,17 +262,48 @@ mod tests {
             ]})),
             attention: Some(json!({"items": [attention("p1", false)]})),
         };
-        let e = s.on_seed(&seed);
+        let e = s.on_seed(s.version, &seed);
         assert_eq!(e.notifications.len(), 2);
         assert!(e.tray_changed);
         assert_eq!(s.view().colour, TrayColour::Red);
         assert!(s.view().flashing);
-        assert_eq!(s.on_seed(&Seed::default()), Effects::default());
-        let e = s.on_seed(&Seed {
-            state: None,
-            attention: Some(json!({"items": []})),
-        });
+        assert_eq!(s.on_seed(s.version, &Seed::default()), Effects::default());
+        let e = s.on_seed(
+            s.version,
+            &Seed {
+                state: None,
+                attention: Some(json!({"items": []})),
+            },
+        );
         assert!(e.tray_changed);
+        assert!(!s.view().flashing);
+    }
+
+    #[test]
+    fn late_reads_cannot_hide_failure_or_reinstate_acknowledged_items() {
+        let mut s = ShellState::new();
+        let initial = s
+            .on_payload(&RelayPayload::status(StreamStatus::Open))
+            .seed
+            .unwrap();
+        let seed = Seed {
+            state: Some(json!({"state": "operational", "alarms": []})),
+            attention: Some(json!({"items": [attention("a1", false)]})),
+        };
+        s.on_payload(&msg("state", json!({"state": "fail_closed", "alarms": []})));
+        s.on_seed(initial, &seed);
+        assert_eq!(s.view().colour, TrayColour::Red);
+        assert!(s.view().flashing);
+        let resync = s.on_payload(&msg("resync", json!({}))).seed.unwrap();
+        s.on_payload(&msg("attention", attention("a1", true)));
+        s.on_payload(&msg("alarm", json!({"id": "a2", "severity": "warning"})));
+        s.on_seed(resync, &seed);
+        assert!(!s.view().flashing);
+        assert_eq!(s.view().colour, TrayColour::Green);
+        s.on_payload(&RelayPayload::status(StreamStatus::Reconnecting));
+        s.on_payload(&RelayPayload::status(StreamStatus::Open));
+        s.on_seed(resync, &seed);
+        assert_eq!(s.view().colour, TrayColour::Grey);
         assert!(!s.view().flashing);
     }
 

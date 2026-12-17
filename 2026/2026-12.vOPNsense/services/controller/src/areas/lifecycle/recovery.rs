@@ -241,10 +241,12 @@ pub async fn restart_links_down(ctx: &AppState, uuid: Uuid, attempt: u32) -> Res
     let hv = &ctx.ports.hypervisor;
     let state = hv.domain_state(uuid).await.map_err(|e| e.to_string())?;
     if state.is_active() {
-        ctx.areas.lifecycle.expect_stop();
-        hv.destroy(uuid, &StopAuthorization::AutomaticRecovery { attempt })
-            .await
-            .map_err(|e| e.to_string())?;
+        super::vm::shutdown(
+            ctx,
+            uuid,
+            Some(&StopAuthorization::AutomaticRecovery { attempt }),
+        )
+        .await?;
     }
     hv.start(uuid).await.map_err(|e| e.to_string())?;
     if let Err(e) = set_links(ctx, uuid, false).await {
@@ -303,7 +305,7 @@ impl VmPort for VmAdapter {
         }
         let c = ctx.ports.guest.client().map_err(guest_err)?;
         let h = c.health().await.map_err(failed)?;
-        Ok(h.pf_enabled)
+        Ok(ctx.ports.guest.is_current(&c) && h.pf_enabled)
     }
 }
 
@@ -797,12 +799,65 @@ pub async fn render_fallback(ctx: &AppState, cfg: &DesiredConfig) -> Option<Stri
     Some(id)
 }
 
+/// libvirt does not replay events missed during a disconnect. Sample the
+/// domain after subscribing, and between retries if the stream stays down.
+/// An ambiguous answer is not evidence of a crash.
+async fn reconcile_domain(ctx: &AppState) {
+    let l = &ctx.areas.lifecycle;
+    let Some(runtime) = l.subscribe_recovery() else {
+        return;
+    };
+    let Some(uuid) = support::vm_uuid(ctx) else {
+        return;
+    };
+    let state = match ctx.ports.hypervisor.domain_state(uuid).await {
+        Err(_) | Ok(DomainState::NoState | DomainState::Unknown | DomainState::ShuttingDown) => {
+            return;
+        }
+        Ok(state) => libvirt_state(state),
+    };
+    let events = l
+        .recovery
+        .read()
+        .as_ref()
+        .filter(|h| h.status.same_channel(&runtime))
+        .map(|h| h.events.clone());
+    let Some(events) = events else { return };
+    let running = state == VmRunState::Running;
+    // The actual stop event may already be queued on the new stream.
+    // Only that event should consume the expected-stop marker.
+    let expected = running
+        || (state == VmRunState::ShutOff
+            && l.expected_stops
+                .lock()
+                .iter()
+                .any(|t| *t >= std::time::Instant::now()));
+    let detail = format!("libvirt state after subscription attempt: {state:?}");
+    if !expected {
+        capabilities::guest_lost(ctx, &detail);
+    }
+    capabilities::mark(
+        ctx,
+        vop_domain::capability::CapabilityId::Vm,
+        running,
+        &detail,
+    );
+    let _ = events
+        .send(Event::Libvirt(LibvirtEvent {
+            state,
+            expected,
+            detail,
+        }))
+        .await;
+}
+
 /// libvirt event pump: forwards transitions of the managed domain.
 pub async fn libvirt_pump(ctx: Weak<AppContext>) {
     loop {
         let Some(c) = ctx.upgrade() else { return };
         let resub = c.areas.lifecycle.tuning().libvirt_resubscribe;
         let stream = c.ports.hypervisor.events().await;
+        reconcile_domain(&c).await;
         drop(c);
         let mut stream = match stream {
             Ok(s) => s,
@@ -881,25 +936,51 @@ pub async fn health_feeder(ctx: Weak<AppContext>) {
 }
 
 async fn feed_once(c: &AppState, t: &super::Tuning, n: u32) {
-    let health = match c.ports.guest.client() {
-        Ok(client) => match tokio::time::timeout(t.heartbeat_timeout, client.health()).await {
-            Ok(Ok(h)) => Some(h),
-            _ => None,
-        },
-        Err(_) => None,
-    };
     let l = &c.areas.lifecycle;
-    l.send(Event::Heartbeat {
-        ok: health.is_some(),
-    })
-    .await;
+    let Some(runtime) = l.subscribe_recovery() else {
+        return;
+    };
+    let client = c.ports.guest.client().ok();
+    let health = match &client {
+        Some(client) => tokio::time::timeout(t.heartbeat_timeout, client.health())
+            .await
+            .ok()
+            .and_then(Result::ok),
+        None => None,
+    };
+    // A slow response can outlive both a guest connection and an entire
+    // recovery runtime. Never send it to the replacement or mark the new
+    // guest healthy. Do not keep the old runtime alive during the probe.
+    let current = || {
+        let same_guest = match &client {
+            Some(client) => c.ports.guest.is_current(client),
+            None => !c.ports.guest.is_connected(),
+        };
+        l.recovery
+            .read()
+            .as_ref()
+            .filter(|h| same_guest && h.status.same_channel(&runtime))
+            .map(|h| h.events.clone())
+    };
+    let Some(events) = current() else { return };
+    if events
+        .send(Event::Heartbeat {
+            ok: health.is_some(),
+        })
+        .await
+        .is_err()
+    {
+        return;
+    }
+    drop(events);
     match health {
         Some(h) => {
-            capabilities::heartbeat(c, true);
             let links = match support::vm_uuid(c) {
                 Some(u) => links_up(c, u).await,
                 None => false,
             };
+            let Some(events) = current() else { return };
+            capabilities::heartbeat(c, true);
             capabilities::from_guest_health(c, &h, links);
             capabilities::mark(
                 c,
@@ -922,10 +1003,11 @@ async fn feed_once(c: &AppState, t: &super::Tuning, n: u32) {
                 },
             );
             if n.is_multiple_of(t.health_every.max(1)) {
-                l.send(Event::GuestHealth(Box::new(h))).await;
+                let _ = events.send(Event::GuestHealth(Box::new(h))).await;
             }
         }
-        None => capabilities::heartbeat(c, false),
+        None if current().is_some() => capabilities::heartbeat(c, false),
+        None => {}
     }
 }
 
@@ -951,6 +1033,139 @@ mod tests {
     use crate::app::AppContext;
     use crate::areas::lifecycle::fakes;
     use crate::areas::lifecycle::ports::Provisioner;
+
+    fn isolated_runtime() -> (
+        vop_recovery::RecoveryHandle,
+        tokio::sync::mpsc::Receiver<Event>,
+    ) {
+        let status = RecoveryEngine::new(
+            RecoveryConfig::default(),
+            vop_recovery::Stamp {
+                mono_ms: 0,
+                utc: UtcTimestamp::from_millis(0),
+            },
+        )
+        .status();
+        let (events, receiver) = tokio::sync::mpsc::channel(4);
+        let (_, status) = tokio::sync::watch::channel(status);
+        (vop_recovery::RecoveryHandle { events, status }, receiver)
+    }
+
+    #[tokio::test]
+    async fn missing_libvirt_events_are_reconciled_only_on_definite_evidence() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let ctx = &app.ctx;
+        let l = &ctx.areas.lifecycle;
+        let uuid = Uuid::new_v4();
+        l.store(ctx)
+            .update(|p| {
+                p.vm = Some(store::VmRecord {
+                    uuid,
+                    install_id: Uuid::new_v4(),
+                })
+            })
+            .expect("vm");
+        let (runtime, mut events) = isolated_runtime();
+        *l.recovery.write() = Some(runtime);
+        app.hypervisor.add_foreign_domain(
+            vop_virt::domain_xml::DOMAIN_NAME,
+            uuid,
+            DomainState::Running,
+        );
+        app.hypervisor
+            .fail_next("domain_state", 1, "temporary virsh error");
+        reconcile_domain(ctx).await;
+        for state in [
+            DomainState::Unknown,
+            DomainState::NoState,
+            DomainState::ShuttingDown,
+        ] {
+            app.hypervisor.set_state(uuid, state);
+            reconcile_domain(ctx).await;
+        }
+        assert!(events.try_recv().is_err());
+        for (state, expected) in [
+            (DomainState::Running, true),
+            (DomainState::ShutOff, false),
+            (DomainState::Paused, false),
+            (DomainState::Crashed, false),
+            (DomainState::ShutOff, true),
+        ] {
+            if state == DomainState::ShutOff && expected {
+                l.expect_stop();
+            }
+            app.hypervisor.set_state(uuid, state);
+            reconcile_domain(ctx).await;
+            let Event::Libvirt(ev) = events.try_recv().expect("observed state") else {
+                unreachable!()
+            };
+            assert_eq!(ev.state, libvirt_state(state));
+            assert_eq!(ev.expected, expected);
+        }
+        assert!(
+            l.take_expected_stop(),
+            "queued events still consume their own marker"
+        );
+        stop(ctx);
+        reconcile_domain(ctx).await;
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_previous_connection_or_runtime_cannot_report_guest_health() {
+        use vop_domain::capability::CapabilityId;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        for replace_guest in [true, false] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let app = AppContext::fake(dir.path()).expect("fake");
+            let ctx = &app.ctx;
+            let l = &ctx.areas.lifecycle;
+            let (old, mut previous) = isolated_runtime();
+            *l.recovery.write() = Some(old);
+            let (next, mut replacement) = isolated_runtime();
+            let server = MockServer::start().await;
+            let base = reqwest::Url::parse(&server.uri()).expect("url");
+            let http = reqwest::Client::new();
+            ctx.ports.guest.set(base.clone(), http.clone());
+            let c = ctx.clone();
+            Mock::given(method("GET"))
+                .respond_with(move |_: &wiremock::Request| {
+                    if replace_guest {
+                        c.ports.guest.set(base.clone(), http.clone());
+                    } else {
+                        *c.areas.lifecycle.recovery.write() = Some(next.clone());
+                    }
+                    ResponseTemplate::new(200).set_body_json(fakes::healthy_guest())
+                })
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(fakes::healthy_guest()))
+                .mount(&server)
+                .await;
+            let tuning = super::super::Tuning::fast();
+            let before = ctx.state.capability(CapabilityId::GuestAgent);
+            feed_once(ctx, &tuning, 1).await;
+            assert_eq!(ctx.state.capability(CapabilityId::GuestAgent), before);
+            assert!(previous.try_recv().is_err());
+            assert!(replacement.try_recv().is_err());
+            feed_once(ctx, &tuning, 2).await;
+            let active = if replace_guest {
+                &mut previous
+            } else {
+                &mut replacement
+            };
+            assert!(matches!(
+                active.try_recv(),
+                Ok(Event::Heartbeat { ok: true })
+            ));
+            assert!(matches!(active.try_recv(), Ok(Event::GuestHealth(_))));
+        }
+    }
 
     #[tokio::test]
     async fn a_set_forwarded_while_a_runtime_starts_reaches_it() {

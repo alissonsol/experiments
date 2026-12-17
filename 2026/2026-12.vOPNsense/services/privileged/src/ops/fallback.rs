@@ -212,21 +212,24 @@ pub(super) async fn activate(
                 ..ActiveFallback::default()
             };
             for b in &p.bridge_macs {
-                let out = ctx.run(commands::ip_link_show(&b.iface), &[]).await?;
+                let out = ctx
+                    .network_read(commands::ip_link_show(&b.iface), |o| {
+                        o.success()
+                            && super::system::device_link(&o.stdout_text(), &b.iface).is_some()
+                            && mac_from_link_json(&o.stdout_text()).is_some()
+                    })
+                    .await?;
                 let mac = mac_from_link_json(&out.stdout_text()).ok_or_else(|| {
                     OpError::Failed(format!("cannot read the MAC of {}", b.iface))
                 })?;
                 st.prev_macs.push((b.iface.clone(), mac));
             }
             for s in &p.sysctls {
-                let out = ctx.run(commands::sysctl_read(&s.key), &[]).await?;
-                let prev = out.stdout_text().trim().to_owned();
-                if prev.is_empty() && !created_by_fallback(&prof, &s.key) {
+                if let Some(prev) = super::status::read_sysctl(ctx, &s.key).await? {
+                    st.prev_sysctls.push((s.key.clone(), prev));
+                } else if !created_by_fallback(&prof, &s.key) {
                     // nothing has been changed yet: refuse before step 2
                     return Err(OpError::Refused(missing_sysctl(&s.key)));
-                }
-                if prev == "0" || prev == "1" {
-                    st.prev_sysctls.push((s.key.clone(), prev));
                 }
             }
             st
@@ -256,9 +259,18 @@ pub(super) async fn activate(
 
     // 2. detach VM taps (absent taps are fine)
     for tap in &p.vm_taps {
-        if let Ok(out) = ctx.run(commands::ip_link_show(tap), &[]).await
-            && link_master(&out.stdout_text()).is_some()
-        {
+        let out = ctx
+            .network_read(commands::ip_link_show(tap), |o| {
+                if o.success() {
+                    return super::system::device_link(&o.stdout_text(), tap).is_some();
+                }
+                let reason = o.stderr_text();
+                reason.contains("does not exist")
+                    || reason.contains("Cannot find device")
+                    || reason.contains("No such device")
+            })
+            .await?;
+        if out.success() && link_master(&out.stdout_text(), tap).is_some() {
             ctx.run(commands::ip_link_nomaster(tap), &[]).await?;
         }
     }

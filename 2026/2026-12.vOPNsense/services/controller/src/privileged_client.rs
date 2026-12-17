@@ -37,8 +37,9 @@ use vop_domain::ids::Actor;
 pub const PRIVILEGED_SOCKET: &str = "/run/vopnsense/privileged.sock";
 /// Largest packet sent to the helper (its `server::PACKET_CHUNK`).
 pub const PACKET_CHUNK: usize = 32 * 1024;
-/// Receive buffer size.
-const RECV_BUF: usize = 64 * 1024;
+/// One extra byte distinguishes an oversized packet from a full chunk
+/// even when the socket truncates it to the size of the buffer.
+const RECV_BUF: usize = PACKET_CHUNK + 1;
 
 /// Failure of a privileged request.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -100,13 +101,23 @@ pub trait PacketIo {
     fn recv_packet(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
+/// An interrupted packet syscall transferred no data. Never resend a
+/// completed packet or restart an exchange after a lost reply.
+fn packet(mut f: impl FnMut() -> io::Result<usize>) -> Result<usize, PrivError> {
+    loop {
+        match f() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(PrivError::Unavailable(e.to_string())),
+            Ok(n) => return Ok(n),
+        }
+    }
+}
+
 /// Sends `req` and reads the response over `io`.
 pub fn exchange(io: &mut dyn PacketIo, req: &PrivRequest) -> Result<PrivResponse, PrivError> {
     let frame = encode_frame(req).map_err(|e| PrivError::Protocol(e.to_string()))?;
     for chunk in frame.chunks(PACKET_CHUNK) {
-        let sent = io
-            .send_packet(chunk)
-            .map_err(|e| PrivError::Unavailable(e.to_string()))?;
+        let sent = packet(|| io.send_packet(chunk))?;
         if sent != chunk.len() {
             return Err(PrivError::Protocol(format!(
                 "short send: {sent} of {} bytes",
@@ -117,19 +128,25 @@ pub fn exchange(io: &mut dyn PacketIo, req: &PrivRequest) -> Result<PrivResponse
     let mut decoder = FrameDecoder::new();
     let mut buf = vec![0u8; RECV_BUF];
     loop {
-        let n = io
-            .recv_packet(&mut buf)
-            .map_err(|e| PrivError::Unavailable(e.to_string()))?;
+        let n = packet(|| io.recv_packet(&mut buf))?;
         if n == 0 {
             return Err(PrivError::Protocol(
                 "the helper closed the connection".to_owned(),
             ));
         }
-        decoder.push(buf.get(..n).unwrap_or_default());
+        if n > PACKET_CHUNK {
+            return Err(PrivError::Protocol("oversized helper packet".into()));
+        }
+        decoder.push(&buf[..n]);
         if let Some(resp) = decoder
             .next_message::<PrivResponse>()
             .map_err(|e| PrivError::Protocol(e.to_string()))?
         {
+            if decoder.buffered() != 0 {
+                return Err(PrivError::Protocol(
+                    "trailing bytes after helper response".into(),
+                ));
+            }
             return Ok(resp);
         }
     }
@@ -147,7 +164,32 @@ pub fn into_result(req: &PrivRequest, resp: PrivResponse) -> Result<PrivOutput, 
             "response for request {} while waiting for {}",
             resp.request_id, req.request_id
         ))),
-        PrivOutcome::Ok { output } => Ok(output),
+        PrivOutcome::Ok { output } => {
+            // A matching id alone cannot confirm that a requested guard,
+            // topology change, or fallback operation took effect.
+            let valid = match req.op {
+                PrivOp::CaptureHostNetwork => matches!(output, PrivOutput::Captured { .. }),
+                PrivOp::ReadJournal { .. } => matches!(output, PrivOutput::Journal { .. }),
+                PrivOp::HostForwardingStatus => {
+                    matches!(output, PrivOutput::ForwardingStatus { .. })
+                }
+                PrivOp::FallbackVerify => matches!(output, PrivOutput::FallbackChecks { .. }),
+                PrivOp::FallbackDeactivate => matches!(
+                    output,
+                    PrivOutput::FallbackDeactivated { .. } | PrivOutput::Done { .. }
+                ),
+                PrivOp::DhcpProbe { .. } => matches!(output, PrivOutput::DhcpProbe { .. }),
+                _ => matches!(output, PrivOutput::Done { .. }),
+            };
+            if valid {
+                Ok(output)
+            } else {
+                Err(PrivError::Protocol(format!(
+                    "unexpected response for {}",
+                    req.op.name()
+                )))
+            }
+        }
         PrivOutcome::Err { code, message } => Err(PrivError::Refused { code, message }),
     }
 }
@@ -393,6 +435,171 @@ mod tests {
                 message: "ok".into()
             })
         );
+    }
+
+    #[test]
+    fn interrupted_packet_io_resumes_without_replaying_a_mutation() {
+        struct Interrupted {
+            stream: Loop,
+            interrupt_at: Option<usize>,
+        }
+        impl PacketIo for Interrupted {
+            fn send_packet(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.interrupt_at == Some(self.stream.sent.len()) {
+                    self.interrupt_at = None;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.stream.send_packet(buf)
+            }
+            fn recv_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.stream.recv_packet(buf)
+            }
+        }
+        let req = PrivRequest::new(
+            PrivOp::NftApply {
+                table: "vopnsense_bridge".into(),
+                ruleset: "#".repeat(PACKET_CHUNK * 2),
+            },
+            None,
+        );
+        let reply = reply_for(
+            &req,
+            PrivOutcome::Ok {
+                output: PrivOutput::Done {
+                    message: "ok".into(),
+                },
+            },
+        );
+        let mut io = Interrupted {
+            stream: Loop {
+                sent: vec![],
+                replies: VecDeque::from([
+                    Ok(reply[..3].to_vec()),
+                    Err(io::ErrorKind::Interrupted.into()),
+                    Ok(reply[3..].to_vec()),
+                ]),
+                short: false,
+            },
+            interrupt_at: Some(1),
+        };
+        let resp = exchange(&mut io, &req).expect("resumed");
+        assert!(into_result(&req, resp).is_ok());
+        assert_eq!(
+            io.stream.sent.concat(),
+            encode_frame(&req).expect("request")
+        );
+    }
+
+    #[test]
+    fn incomplete_oversized_and_ambiguous_answers_never_replay() {
+        let req = PrivRequest::new(op(), None);
+        let reply = reply_for(
+            &req,
+            PrivOutcome::Ok {
+                output: PrivOutput::Done {
+                    message: "ok".into(),
+                },
+            },
+        );
+        for replies in [
+            vec![Ok(reply[..reply.len() - 1].to_vec())],
+            vec![Ok([reply.as_slice(), &[0]].concat())],
+            vec![Ok([reply.as_slice(), reply.as_slice()].concat())],
+            vec![Ok(vec![0; RECV_BUF])],
+            vec![Ok(u32::MAX.to_be_bytes().to_vec())],
+            vec![Err(io::ErrorKind::TimedOut.into()), Ok(reply.clone())],
+            vec![
+                Err(io::ErrorKind::ConnectionReset.into()),
+                Ok(reply.clone()),
+            ],
+        ] {
+            let mut io = Loop {
+                sent: vec![],
+                replies: replies.into(),
+                short: false,
+            };
+            assert!(exchange(&mut io, &req).is_err());
+            assert_eq!(io.sent, [encode_frame(&req).expect("request")]);
+        }
+    }
+
+    #[test]
+    fn responses_must_match_the_requested_operation() {
+        use vop_contracts::privileged::FallbackVerifyReport;
+        let cases = [
+            (
+                op(),
+                PrivOutput::Done {
+                    message: "ok".into(),
+                },
+            ),
+            (
+                PrivOp::CaptureHostNetwork,
+                PrivOutput::Captured {
+                    capture_id: "c".into(),
+                    path: "/backup".into(),
+                },
+            ),
+            (
+                PrivOp::ReadJournal { since: None },
+                PrivOutput::Journal { entries: vec![] },
+            ),
+            (
+                PrivOp::HostForwardingStatus,
+                PrivOutput::ForwardingStatus {
+                    status: Default::default(),
+                },
+            ),
+            (
+                PrivOp::FallbackVerify,
+                PrivOutput::FallbackChecks {
+                    report: FallbackVerifyReport {
+                        checked_at: UtcTimestamp::from_millis(1),
+                        checks: vec![],
+                    },
+                },
+            ),
+            (
+                PrivOp::FallbackDeactivate,
+                PrivOutput::FallbackDeactivated {
+                    message: "ok".into(),
+                    leases: None,
+                },
+            ),
+            (
+                PrivOp::DhcpProbe {
+                    nic: "en0".into(),
+                    probes: vec![],
+                    listen_ms: 1_000,
+                },
+                PrivOutput::DhcpProbe { results: vec![] },
+            ),
+        ];
+        for (i, (op, _)) in cases.iter().enumerate() {
+            let req = PrivRequest::new(op.clone(), None);
+            for (j, (_, output)) in cases.iter().enumerate() {
+                let resp = PrivResponse {
+                    request_id: req.request_id.clone(),
+                    outcome: PrivOutcome::Ok {
+                        output: output.clone(),
+                    },
+                };
+                let result = into_result(&req, resp);
+                if i == j
+                    || matches!(
+                        (op, output),
+                        (PrivOp::FallbackDeactivate, PrivOutput::Done { .. })
+                    )
+                {
+                    assert_eq!(result, Ok(output.clone()));
+                } else {
+                    assert!(
+                        matches!(result, Err(PrivError::Protocol(_))),
+                        "{op:?} {output:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

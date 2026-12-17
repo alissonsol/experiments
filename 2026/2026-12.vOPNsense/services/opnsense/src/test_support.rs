@@ -53,6 +53,8 @@ pub struct FakeFetch {
     pub ignore_range: bool,
     /// Fail the stream after this many bytes (once).
     pub cut_after: Mutex<Option<usize>>,
+    /// Override the stream length to simulate a dishonest or interrupted mirror.
+    pub reported_length: Option<u64>,
     /// Offsets requested by `get_stream`.
     pub requested_offsets: Mutex<Vec<u64>>,
 }
@@ -118,13 +120,13 @@ impl crate::sys::HttpFetch for FakeFetch {
             chunks.push(Ok(bytes::Bytes::copy_from_slice(c)));
         }
         if cut.is_some() {
-            chunks.push(Err(crate::sys::FetchError::Transport(
+            chunks.push(Err(crate::sys::FetchError::Interrupted(
                 "connection reset".into(),
             )));
         }
         Ok(crate::sys::FetchResponse {
             status,
-            content_length: Some(body.len() as u64),
+            content_length: self.reported_length.or(Some(body.len() as u64)),
             body: futures::stream::iter(chunks).boxed(),
         })
     }

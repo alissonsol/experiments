@@ -403,7 +403,7 @@ async fn capture_apply_restore_cycle() {
     .expect("chmod");
     fs::write(netplan.join("sub/x.yaml"), "x").expect("w");
     std::os::unix::fs::symlink("01-wifi.yaml", netplan.join("link.yaml")).expect("ln");
-    h.exec.on(
+    h.exec.once(
         &[IP, "-j", "addr"],
         CommandOutput::ok("[{\"ifname\":\"lo\"}]"),
     );
@@ -480,6 +480,8 @@ async fn capture_apply_restore_cycle() {
 
     // apply the topology
     h.script_ports("enp1s0", "enp2s0");
+    h.exec
+        .on(&[NMCLI, "-g"], CommandOutput::ok("10 (unmanaged)"));
     h.exec.clear_calls();
     let nd = h.root().join("etc/systemd/network");
     fs::create_dir_all(&nd).expect("mkdir");
@@ -618,6 +620,8 @@ async fn capture_apply_restore_cycle() {
 #[tokio::test]
 async fn topology_turns_bridge_netfilter_off_and_restore_puts_it_back() {
     let h = Harness::new();
+    h.exec
+        .on(&[NMCLI, "-g"], CommandOutput::ok("10 (unmanaged)"));
     // without the module nothing is written
     h.script_ports("enp1s0", "enp2s0");
     let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
@@ -721,6 +725,8 @@ async fn topology_turns_bridge_netfilter_off_and_restore_puts_it_back() {
 #[tokio::test]
 async fn helper_start_turns_bridge_netfilter_off_again_after_a_reboot() {
     let h = Harness::new();
+    h.exec
+        .on(&[NMCLI, "-g"], CommandOutput::ok("10 (unmanaged)"));
     h.script_ports("enp1s0", "enp2s0");
     let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
     assert_eq!(ok_message(&r), "host topology applied");
@@ -759,7 +765,6 @@ async fn helper_start_turns_bridge_netfilter_off_again_after_a_reboot() {
 #[tokio::test]
 async fn topology_warns_when_networkmanager_keeps_a_nic_or_an_address_stays() {
     let h = Harness::new();
-    h.script_ports("enp1s0", "enp2s0");
     h.exec.on(
         &[NMCLI, "-g", "GENERAL.STATE", "device", "show", "enp1s0"],
         CommandOutput::ok("100 (connected)\n"),
@@ -774,6 +779,7 @@ async fn topology_warns_when_networkmanager_keeps_a_nic_or_an_address_stays() {
             r#"[{"ifname":"enp2s0","addr_info":[{"local":"192.168.7.50","prefixlen":24,"scope":"global"},{"local":"fe80::1","prefixlen":64,"scope":"link"}]}]"#,
         ),
     );
+    h.script_ports("enp1s0", "enp2s0");
     let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
     let msg = ok_message(&r);
     assert!(
@@ -981,6 +987,7 @@ async fn network_manager_desktop_reconnects_only_previous_wired_role_profiles() 
                 "ifname",
                 "enp1s0"
             ]),
+            nmcli_active_connections().argv(),
         ]
     );
     assert!(!h.paths.topology_file().exists());
@@ -1109,6 +1116,18 @@ async fn mixed_managers_keep_the_active_profile_and_reconfigure_the_networkd_por
         CommandOutput::fail(1, "bridge still in use"),
     );
     assert!(err_message(&h.approved(restore.clone()).await).contains("bridge still in use"));
+    h.exec.clear_calls();
+    assert!(
+        err_message(&h.approved(restore.clone()).await).contains("still reports bridge br-wan")
+    );
+    assert_eq!(
+        h.argvs()
+            .iter()
+            .filter(|a| **a == ip_delete_bridge("br-wan").argv())
+            .count(),
+        1
+    );
+    assert!(h.paths.topology_file().exists());
     fs::remove_dir(bridge).expect("bridge gone");
     ok_message(&h.approved(restore.clone()).await);
     assert!(
@@ -1123,6 +1142,224 @@ async fn mixed_managers_keep_the_active_profile_and_reconfigure_the_networkd_por
     h.exec.clear_calls();
     ok_message(&h.approved(restore).await);
     assert!(!h.argvs().iter().any(|a| a.contains(&"delete".to_owned())));
+}
+
+#[tokio::test]
+async fn unreliable_capture_probes_preserve_the_original_profile_and_sysctl_or_refuse_backup() {
+    let h = Harness::new();
+    let key = &[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"];
+    h.exec.once(key, CommandOutput::ok("1\n0\n"));
+    h.exec.once(
+        key,
+        CommandOutput::fail(1, "resource temporarily unavailable"),
+    );
+    h.exec.on(key, CommandOutput::ok("1\n"));
+    h.exec.once(&[NMCLI, "-t"], CommandOutput::fail(1, "busy"));
+    h.exec.once(&[NMCLI, "-t"], CommandOutput::ok("partial"));
+    h.exec.on(
+        &[NMCLI, "-t"],
+        CommandOutput::ok("24698b92-96f3-4cd4-8dd3-d06a9623de31:ethernet:enp1s0\n"),
+    );
+    let (_, dir) = backup(&h).await;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json")).expect("manifest"))
+            .expect("JSON");
+    assert_eq!(manifest["sysctls"]["net.ipv4.ip_forward"], "1");
+    assert_eq!(
+        manifest["nm_connections"]["enp1s0"],
+        "24698b92-96f3-4cd4-8dd3-d06a9623de31"
+    );
+    for query in [&key[..], &[NMCLI, "-t"]] {
+        let h = Harness::new();
+        h.exec.on_error(
+            query,
+            vopnsense_privileged::ExecError::Timeout(query[0].into()),
+        );
+        let r = h.unapproved(PrivOp::CaptureHostNetwork).await;
+        assert!(err_message(&r).contains("timed out"), "{r:?}");
+        let reads: Vec<_> = h
+            .exec
+            .calls()
+            .into_iter()
+            .filter(|c| c.argv().starts_with(&v(query)))
+            .collect();
+        assert_eq!(reads.len(), 3);
+        assert!(
+            reads
+                .iter()
+                .all(|c| c.timeout == std::time::Duration::from_secs(2))
+        );
+        assert!(!h.paths.topology_file().exists());
+    }
+}
+
+#[tokio::test]
+async fn transient_link_queries_do_not_repeat_network_changes_or_hide_manager_warnings() {
+    let h = Harness::new();
+    let link = &[IP, "-j", "link", "show", "dev", "enp1s0"];
+    h.exec.once(link, CommandOutput::fail(1, "netlink busy"));
+    h.exec.once(
+        link,
+        CommandOutput::ok(r#"[{"ifname":"other","master":"br-wan"}]"#),
+    );
+    h.exec.on(
+        &[IP, "-j", "addr", "show", "dev", "enp1s0"],
+        CommandOutput::ok(r#"[{"ifname":"other","addr_info":[]}]"#),
+    );
+    h.script_ports("enp1s0", "enp2s0");
+    h.exec.on(
+        &[NMCLI, "-g", "GENERAL.STATE", "device", "show", "enp1s0"],
+        CommandOutput::ok("100 (connected)"),
+    );
+    h.exec.on_error(
+        &[NMCLI, "-g", "GENERAL.STATE", "device", "show", "enp2s0"],
+        vopnsense_privileged::ExecError::Timeout(NMCLI.into()),
+    );
+    let msg = ok_message(&h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await);
+    assert!(
+        msg.contains("still manages enp1s0")
+            && msg.contains("whether NetworkManager released enp2s0")
+            && msg.contains("remaining addresses on enp1s0"),
+        "{msg}"
+    );
+    assert_eq!(h.argvs().iter().filter(|a| **a == v(link)).count(), 3);
+    for command in [
+        networkctl_reload(),
+        networkctl_reconfigure(&["enp1s0".into(), "enp2s0".into()]),
+        nmcli_reload_conf(),
+    ] {
+        assert_eq!(
+            h.argvs().iter().filter(|a| **a == command.argv()).count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn networkd_stopping_during_reload_requires_recovery_for_any_networkd_role() {
+    for all_nm in [true, false] {
+        let h = Harness::new();
+        let mut profiles = "24698b92-96f3-4cd4-8dd3-d06a9623de31:ethernet:enp1s0\n".to_owned();
+        if all_nm {
+            profiles.push_str("02195d3b-639a-4cc5-b549-fefca66f0c6c:ethernet:enp2s0\n");
+        }
+        h.exec.on(&[NMCLI, "-t"], CommandOutput::ok(profiles));
+        let (capture_id, _) = backup(&h).await;
+        h.script_ports("enp1s0", "enp2s0");
+        ok_message(&h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await);
+        h.exec.clear_calls();
+        h.exec.once(&[SYSTEMCTL], CommandOutput::ok("active\n"));
+        h.exec.on(&[SYSTEMCTL], CommandOutput::fail(3, "inactive"));
+        h.exec.on(
+            &[NETWORKCTL, "reload"],
+            CommandOutput::fail(1, "service exited"),
+        );
+        let r = h.approved(PrivOp::RestoreHostNetwork { capture_id }).await;
+        if all_nm {
+            assert!(ok_message(&r).contains("networkd stopped"));
+        } else {
+            assert!(err_message(&r).contains("service exited"));
+        }
+        assert_eq!(h.paths.topology_file().exists(), !all_nm);
+        assert!(h.argvs().contains(&nmcli_connection_reload().argv()));
+        assert_eq!(
+            h.argvs()
+                .iter()
+                .filter(|a| **a == networkctl_reload().argv())
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn wrong_device_or_ambiguous_probe_never_authorizes_a_link_change() {
+    for reply in [
+        r#"[{"ifname":"other","master":"br-wan"}]"#,
+        r#"[{"ifname":"vnet3","master":"br-wan"},{"ifname":"other"}]"#,
+        "not-json",
+    ] {
+        let h = Harness::new();
+        h.exec.on(&[IP, "-j", "link"], CommandOutput::ok(reply));
+        let response = h
+            .unapproved(PrivOp::SetLinkState {
+                iface: "vnet3".into(),
+                up: false,
+            })
+            .await;
+        assert_eq!(err_code(&response), PrivErrorCode::ExecutionFailed);
+        assert_eq!(h.argvs(), vec![ip_link_show("vnet3").argv(); 3]);
+    }
+}
+
+#[tokio::test]
+async fn uncertain_active_profiles_and_late_nm_success_never_duplicate_connection_up() {
+    let h = Harness::new();
+    let original = "24698b92-96f3-4cd4-8dd3-d06a9623de31:ethernet:enp1s0\n";
+    h.exec.once(&[NMCLI, "-t"], CommandOutput::ok(original));
+    let (capture_id, _) = backup(&h).await;
+    h.script_ports("enp1s0", "enp2s0");
+    ok_message(&h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await);
+    h.exec.clear_calls();
+    for _ in 0..3 {
+        h.exec.once(
+            &[NMCLI, "-t"],
+            CommandOutput::ok("broken:ethernet:enp1s0\n"),
+        );
+    }
+    let restore = PrivOp::RestoreHostNetwork { capture_id };
+    let msg = ok_message(&h.approved(restore.clone()).await);
+    assert!(msg.contains("could not list active"), "{msg}");
+    assert!(h.paths.reconnect_file().exists());
+    assert!(
+        !h.argvs()
+            .iter()
+            .any(|a| a.starts_with(&v(&[NMCLI, "--wait"])))
+    );
+    h.exec.once(&[NMCLI, "-t"], CommandOutput::ok(""));
+    h.exec
+        .once(&[NMCLI, "--wait"], CommandOutput::fail(3, "timeout"));
+    h.exec.once(&[NMCLI, "-t"], CommandOutput::ok(original));
+    let msg = ok_message(&h.approved(restore).await);
+    assert!(!msg.contains("could not reconnect"), "{msg}");
+    assert!(!h.paths.reconnect_file().exists());
+    assert_eq!(
+        h.argvs()
+            .iter()
+            .filter(|a| a.starts_with(&v(&[NMCLI, "--wait"])))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn transient_networkd_states_are_rechecked_before_skipping_a_renderer() {
+    for active in [true, false] {
+        let h = Harness::new();
+        let (capture_id, _) = backup(&h).await;
+        h.exec
+            .once(&[SYSTEMCTL], CommandOutput::fail(1, "bus busy"));
+        h.exec.once(
+            &[SYSTEMCTL],
+            CommandOutput {
+                status: 3,
+                ..CommandOutput::ok("activating\n")
+            },
+        );
+        h.exec.once(
+            &[SYSTEMCTL],
+            if active {
+                CommandOutput::ok("active\n")
+            } else {
+                CommandOutput::fail(3, "inactive")
+            },
+        );
+        h.exec.clear_calls();
+        ok_message(&h.approved(PrivOp::RestoreHostNetwork { capture_id }).await);
+        assert_eq!(h.argvs().iter().filter(|a| a[0] == SYSTEMCTL).count(), 3);
+        assert_eq!(h.argvs().contains(&networkctl_reload().argv()), active);
+        assert!(h.argvs().contains(&nmcli_connection_reload().argv()));
+    }
 }
 
 #[tokio::test]
@@ -1181,6 +1418,132 @@ async fn restore_reports_generation_and_manager_failures_and_keeps_recovery_stat
     assert!(h.paths.topology_file().exists());
     ok_message(&h.approved(restore).await);
     assert!(!guard.exists());
+}
+
+#[tokio::test]
+async fn invalid_or_interrupted_backups_leave_live_networking_untouched() {
+    use serde_json::json;
+    let h = Harness::new();
+    let netplan = h.root().join("etc/netplan");
+    fs::create_dir_all(&netplan).expect("netplan");
+    let live = netplan.join("01.yaml");
+    fs::write(&live, "original").expect("save");
+    let (capture_id, dir) = backup(&h).await;
+    let path = dir.join("manifest.json");
+    let intact: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("read")).expect("manifest");
+    fs::write(&live, "current").expect("modify");
+    h.exec.clear_calls();
+    let restore = PrivOp::RestoreHostNetwork {
+        capture_id: capture_id.clone(),
+    };
+    let verify = PrivOp::ValidateHostCapture { capture_id };
+    let file = intact["sources"][0]["files"][0].clone();
+    for (field, value, expected) in [
+        ("/sources", json!([]), "incomplete capture source list"),
+        (
+            "/sources/0/files/0/rel",
+            json!("../outside"),
+            "unsafe captured path",
+        ),
+        (
+            "/sources/0/files/0/mode",
+            json!(0o10000),
+            "invalid captured file",
+        ),
+        (
+            "/sources/0/files",
+            json!([file, file]),
+            "invalid captured file",
+        ),
+        (
+            "/sources/0/files",
+            json!([
+                {"rel":"extra", "mode":511, "link_target":"other"},
+                {"rel":"extra/name", "mode":511, "link_target":"target"}
+            ]),
+            "conflicting captured paths",
+        ),
+        (
+            "/sysctls",
+            json!({"net.ipv4.ip_forward":"2"}),
+            "invalid captured sysctl",
+        ),
+        (
+            "/sysctls",
+            json!({"kernel.sysrq":"1"}),
+            "invalid captured sysctl",
+        ),
+        (
+            "/nm_connections",
+            json!({"--invalid":"24698b92-96f3-4cd4-8dd3-d06a9623de31"}),
+            "invalid NetworkManager interface",
+        ),
+    ] {
+        let mut damaged = intact.clone();
+        *damaged.pointer_mut(field).expect("field") = value;
+        fs::write(&path, damaged.to_string()).expect("modify manifest");
+        let check = h.unapproved(verify.clone()).await;
+        let attempt = h.approved(restore.clone()).await;
+        for reply in [check, attempt] {
+            assert_eq!(err_code(&reply), PrivErrorCode::InvalidArgument);
+            assert!(err_message(&reply).contains(expected), "{field}: {reply:?}");
+        }
+        assert_eq!(fs::read_to_string(&live).expect("profile"), "current");
+    }
+    fs::write(&path, "{").expect("interrupted write");
+    assert!(err_message(&h.approved(restore.clone()).await).contains("capture manifest"));
+    fs::remove_file(&path).expect("missing manifest");
+    assert!(err_message(&h.approved(restore.clone()).await).contains("manifest.json"));
+    fs::write(&path, intact.to_string()).expect("repair");
+    fs::rename(&live, netplan.join("save")).expect("move profile");
+    fs::create_dir(&live).expect("directory conflict");
+    assert!(err_message(&h.approved(restore.clone()).await).contains("over directory"));
+    assert!(live.is_dir());
+    fs::remove_dir(&live).expect("clear conflict");
+    let moved = dir.with_extension("temporarily-offline");
+    fs::rename(&dir, &moved).expect("unmount backup");
+    assert_eq!(
+        err_code(&h.approved(restore).await),
+        PrivErrorCode::ExecutionFailed
+    );
+    assert!(h.argvs().is_empty());
+}
+
+#[tokio::test]
+async fn networkd_restore_skips_invalid_role_and_validates_multipath_default() {
+    let h = Harness::new();
+    h.exec.on_error(
+        &[NMCLI],
+        vopnsense_privileged::ExecError::NotFound(NMCLI.into()),
+    );
+    h.exec.once(
+        &[IP, "-j", "route"],
+        CommandOutput::ok(
+            r#"[{"dst":"default","nexthops":[{"dev":"enp2s0","gateway":"192.0.2.1"}]}]"#,
+        ),
+    );
+    let (capture_id, _) = backup(&h).await;
+    fs::write(
+        h.paths.topology_file(),
+        r#"{"wan_nic":"--invalid","lan_nic":"enp2s0"}"#,
+    )
+    .expect("topology");
+    h.exec.clear_calls();
+    h.exec.on(
+        &[IP, "-j", "-4"],
+        CommandOutput::ok(r#"[{"dst":"default","nexthops":[]}]"#),
+    );
+    let msg = ok_message(&h.approved(PrivOp::RestoreHostNetwork { capture_id }).await);
+    assert!(
+        msg.contains("invalid NIC name") && msg.contains("IPv4 default route"),
+        "{msg}"
+    );
+    assert!(
+        h.argvs()
+            .contains(&v(&[NETWORKCTL, "reconfigure", "enp2s0"]))
+    );
+    assert!(!h.argvs().iter().flatten().any(|a| a == "--invalid"));
 }
 
 #[tokio::test]
@@ -2203,8 +2566,65 @@ async fn topology_identities_are_verified_and_matched() {
 }
 
 #[tokio::test]
+async fn unknown_forwarding_readings_and_failed_nft_queries_never_prove_isolation() {
+    let h = Harness::new();
+    h.loaded_table("bridge", "vopnsense_boot_guard");
+    h.loaded_table("bridge", "vopnsense_bridge");
+    h.exec.on(
+        &[SYSCTL, "-e", "-n", "net/ipv4/conf/br-lan/forwarding"],
+        CommandOutput::fail(1, "access denied"),
+    );
+    h.exec.on(&[SYSCTL, "-e"], CommandOutput::ok("0"));
+    h.exec.on(
+        &[NFT, "list", "table", "inet"],
+        CommandOutput::fail(1, "No such file or directory"),
+    );
+    let reply = h.unapproved(PrivOp::HostForwardingStatus).await;
+    let PrivOutcome::Ok {
+        output: PrivOutput::ForwardingStatus { status },
+    } = reply.outcome
+    else {
+        panic!("{reply:?}")
+    };
+    assert!(
+        status.forwarding_unknown() && !status.forwarding_disabled(),
+        "{status:?}"
+    );
+    assert!(
+        status
+            .forwarding
+            .iter()
+            .any(|r| r.key == "net.ipv4.conf.br-lan.forwarding" && r.value.is_none())
+    );
+
+    for response in [
+        CommandOutput::fail(1, "Operation not permitted"),
+        CommandOutput::ok("table inet another {}"),
+    ] {
+        let h = Harness::new();
+        h.loaded_table("bridge", "vopnsense_boot_guard");
+        h.loaded_table("bridge", "vopnsense_bridge");
+        h.exec.on(
+            &[NFT, "list", "table", "inet", "vopnsense_fallback"],
+            response,
+        );
+        let r = h.unapproved(PrivOp::HostForwardingStatus).await;
+        assert!(err_message(&r).contains("vopnsense_fallback"), "{r:?}");
+        assert_eq!(
+            h.argvs()
+                .iter()
+                .filter(|a| a.ends_with(&["vopnsense_fallback".to_owned()]))
+                .count(),
+            3
+        );
+    }
+}
+
+#[tokio::test]
 async fn status_queries_without_fallback() {
     let h = Harness::new();
+    h.loaded_table("bridge", "vopnsense_boot_guard");
+    h.loaded_table("bridge", "vopnsense_bridge");
     h.exec.on(
         &[NFT, "list", "table", "inet"],
         CommandOutput::fail(1, "No such file or directory"),
@@ -2281,6 +2701,9 @@ async fn status_queries_without_fallback() {
     // HW-04: libvirt's ip_forward 0->1 write turned forwarding on for the
     // bridges; with the route guard loaded the host still does not route
     let h = Harness::new();
+    h.loaded_table("bridge", "vopnsense_boot_guard");
+    h.loaded_table("bridge", "vopnsense_bridge");
+    h.loaded_table("inet", "vopnsense_failclosed");
     h.exec.on(
         &[NFT, "list", "table", "inet", "vopnsense_fallback"],
         CommandOutput::fail(1, "No such file or directory"),

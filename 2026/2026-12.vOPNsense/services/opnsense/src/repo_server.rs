@@ -21,13 +21,13 @@
 //! host-only mgmt segment, and no TLS trust anchor has to be installed in
 //! the guest (see the [`crate::pkgcache`] module documentation).
 
-use crate::bundle_server::parse_request_head;
+use crate::bundle_server::{Head, parse_request_head, read_head};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
@@ -38,7 +38,6 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 4;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time allowed to send one file.
 pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(1800);
-const MAX_HEAD: usize = 8192;
 
 /// Server errors.
 #[derive(Debug, thiserror::Error)]
@@ -208,7 +207,14 @@ async fn accept_loop(
         tokio::select! {
             _ = &mut stop => break,
             acc = listener.accept() => {
-                let Ok((sock, peer)) = acc else { continue };
+                let (sock, peer) = match acc {
+                    Ok(connection) => connection,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "provisioning accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 if st.allowed_peer.is_some_and(|p| p != peer.ip()) {
                     st.counters.rejected.fetch_add(1, Ordering::Relaxed);
                     drop(sock);
@@ -222,10 +228,15 @@ async fn accept_loop(
                 let st = st.clone();
                 conns.spawn(async move {
                     let _permit = permit;
-                    let _ = handle(sock, &st).await;
+                    if let Err(e) = handle(sock, &st).await {
+                        st.counters.errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(%peer, error = %e, "repository connection interrupted");
+                    }
                 });
             }
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            Some(joined) = conns.join_next(), if !conns.is_empty() => {
+                if let Err(e) = joined { tracing::warn!(error = %e, "provisioning connection task failed"); }
+            }
         }
     }
     conns.abort_all();
@@ -269,20 +280,11 @@ pub fn resolve_request_path(root: &Path, path: &str) -> Option<PathBuf> {
 }
 
 async fn handle(mut sock: TcpStream, st: &State) -> std::io::Result<()> {
-    let mut head = Vec::with_capacity(512);
-    let mut buf = [0u8; 1024];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        if head.len() > MAX_HEAD {
-            return error(&mut sock, st, "431 Request Header Fields Too Large").await;
-        }
-        let n = tokio::time::timeout(REQUEST_TIMEOUT, sock.read(&mut buf))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "request"))??;
-        if n == 0 {
-            return Ok(());
-        }
-        head.extend_from_slice(&buf[..n]);
-    }
+    let head = match read_head(&mut sock, REQUEST_TIMEOUT).await? {
+        Head::Closed => return Ok(()),
+        Head::TooLarge => return error(&mut sock, st, "431 Request Header Fields Too Large").await,
+        Head::Complete(bytes) => bytes,
+    };
     let Some(req) = parse_request_head(&head) else {
         return error(&mut sock, st, "400 Bad Request").await;
     };
@@ -320,9 +322,13 @@ async fn handle(mut sock: TcpStream, st: &State) -> std::io::Result<()> {
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "transfer"))??;
     sock.shutdown().await?;
     st.counters.bytes.fetch_add(sent, Ordering::Relaxed);
-    if sent == size {
-        st.counters.files.fetch_add(1, Ordering::Relaxed);
+    if sent != size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "file changed while serving",
+        ));
     }
+    st.counters.files.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -338,6 +344,7 @@ async fn error(sock: &mut TcpStream, st: &State, status: &str) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     async fn raw(addr: SocketAddr, req: &str) -> std::io::Result<Vec<u8>> {
         let mut s = TcpStream::connect(addr).await?;

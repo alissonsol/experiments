@@ -395,5 +395,8 @@ async fn deactivate_during_fail_open_tears_down_the_fallback() {
         .expect("restore");
     assert!(fb < restore, "{ops:?}");
     assert!(!h.vm_running());
+    assert_eq!(h.ctx().state.snapshot().state, Shown::Stopped);
+    assert!(h.ctx().state.inputs().failure.is_none());
+    assert!(h.ctx().state.inputs().recovering.is_none());
     h.ctx().areas.lifecycle.stop();
 }

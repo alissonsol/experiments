@@ -119,6 +119,46 @@ fn script_host(h: &Harness) {
 }
 
 #[tokio::test]
+async fn ambiguous_tap_or_sysctl_never_enables_forwarding() {
+    for (command, output) in [
+        (
+            v(&[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"]),
+            CommandOutput::ok("invalid"),
+        ),
+        (
+            ip_link_show("vnet-wan").argv(),
+            CommandOutput::fail(1, "netlink unavailable"),
+        ),
+        (
+            ip_link_show("vnet-wan").argv(),
+            CommandOutput::ok(r#"[{"ifname":"other","master":"br-wan"}]"#),
+        ),
+    ] {
+        let h = Harness::new();
+        write_profile(&h, "r12", false);
+        let prefix: Vec<_> = command.iter().map(String::as_str).collect();
+        h.exec.on(&prefix, output);
+        script_host(&h);
+        let r = h
+            .with_grant(
+                PrivOp::FallbackActivate {
+                    profile_id: "r12".into(),
+                },
+                5,
+            )
+            .await;
+        assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
+        assert_eq!(h.argvs().iter().filter(|argv| **argv == command).count(), 3);
+        assert!(
+            h.argvs()
+                .iter()
+                .all(|argv| argv.starts_with(&v(&[IP, "-j"]))
+                    || argv.starts_with(&v(&[SYSCTL, "-e"])))
+        );
+    }
+}
+
+#[tokio::test]
 async fn activate_and_deactivate_exact_sequence() {
     let h = Harness::new();
     let dir = write_profile(&h, "r12", false);

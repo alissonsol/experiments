@@ -19,7 +19,13 @@ pub enum FetchError {
     /// Non-success HTTP status.
     #[error("HTTP status {0}")]
     Status(u16),
-    /// Transport failure (DNS, TLS, connection reset, ...).
+    /// A connection was interrupted or the mirror is temporarily unavailable.
+    #[error("interrupted transfer: {0}")]
+    Interrupted(String),
+    /// A partial response cannot be safely appended.
+    #[error("invalid Content-Range for requested byte offset {0}")]
+    InvalidRange(u64),
+    /// Other transport failure, including rejected TLS or redirects.
     #[error("transport error: {0}")]
     Transport(String),
     /// The response exceeded the allowed size.

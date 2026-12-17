@@ -248,6 +248,7 @@ pub fn sysctl_write(key: &str, value: &str) -> CommandSpec {
         SYSCTL,
         ["-w".to_owned(), format!("{}={value}", sysctl_path(key))],
     )
+    .with_timeout(Duration::from_secs(5))
 }
 
 /// Netplan generates files in several locations below /run, read-only in
@@ -271,26 +272,27 @@ pub fn netplan_generate() -> CommandSpec {
 
 /// `networkctl reload`.
 pub fn networkctl_reload() -> CommandSpec {
-    CommandSpec::new(NETWORKCTL, ["reload"])
+    CommandSpec::new(NETWORKCTL, ["reload"]).with_timeout(Duration::from_secs(15))
 }
 
 /// `networkctl reconfigure <ifaces...>`.
 pub fn networkctl_reconfigure(ifaces: &[String]) -> CommandSpec {
     let mut v = vec!["reconfigure".to_owned()];
     v.extend(ifaces.iter().cloned());
-    CommandSpec::new(NETWORKCTL, v)
+    CommandSpec::new(NETWORKCTL, v).with_timeout(Duration::from_secs(15))
 }
 
 /// `networkctl delete <ifaces...>` (removes netdevs such as bridges).
 pub fn networkctl_delete(ifaces: &[&str]) -> CommandSpec {
     let mut v = vec!["delete".to_owned()];
     v.extend(ifaces.iter().map(|s| (*s).to_owned()));
-    CommandSpec::new(NETWORKCTL, v)
+    CommandSpec::new(NETWORKCTL, v).with_timeout(Duration::from_secs(15))
 }
 
 /// Only for the two appliance bridges if networkd cannot remove them.
 pub fn ip_delete_bridge(bridge: &str) -> CommandSpec {
     CommandSpec::new(IP, ["link", "delete", "dev", bridge, "type", "bridge"])
+        .with_timeout(Duration::from_secs(5))
 }
 
 /// Active connections by UUID and device. No connection names or secrets.
@@ -324,11 +326,12 @@ pub fn nmcli_connection_up(id: uuid::Uuid, nic: &str) -> CommandSpec {
             nic,
         ],
     )
+    .with_timeout(Duration::from_secs(15))
 }
 
 /// `nmcli general reload conf`.
 pub fn nmcli_reload_conf() -> CommandSpec {
-    CommandSpec::new(NMCLI, ["general", "reload", "conf"])
+    CommandSpec::new(NMCLI, ["general", "reload", "conf"]).with_timeout(Duration::from_secs(15))
 }
 
 /// `nmcli general reload`: NetworkManager re-reads its configuration
@@ -336,7 +339,7 @@ pub fn nmcli_reload_conf() -> CommandSpec {
 /// does not reload connection profiles from disk; that is
 /// [`nmcli_connection_reload`] (NetworkManager(8)).
 pub fn nmcli_reload() -> CommandSpec {
-    CommandSpec::new(NMCLI, ["general", "reload"])
+    CommandSpec::new(NMCLI, ["general", "reload"]).with_timeout(Duration::from_secs(15))
 }
 
 /// `nmcli connection reload`: NetworkManager re-reads every connection
@@ -344,7 +347,7 @@ pub fn nmcli_reload() -> CommandSpec {
 /// netplan-generated `/run/NetworkManager/system-connections`); profiles
 /// are never reloaded automatically.
 pub fn nmcli_connection_reload() -> CommandSpec {
-    CommandSpec::new(NMCLI, ["connection", "reload"])
+    CommandSpec::new(NMCLI, ["connection", "reload"]).with_timeout(Duration::from_secs(15))
 }
 
 /// `nmcli -g GENERAL.STATE device show <iface>`: the device state as

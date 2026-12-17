@@ -168,12 +168,8 @@ pub async fn run_relay(
     let mut backoff = Backoff::new(cfg.backoff_initial, cfg.backoff_max);
     let mut last_id: Option<String> = None;
     let mut interrupted = false;
+    sink.deliver(RelayPayload::status(StreamStatus::Connecting));
     loop {
-        sink.deliver(RelayPayload::status(if interrupted {
-            StreamStatus::Reconnecting
-        } else {
-            StreamStatus::Connecting
-        }));
         let opened = tokio::select! {
             r = bridge.open_stream(last_id.as_deref()) => r,
             () = stopped(&mut stop) => break,
@@ -184,7 +180,7 @@ pub async fn run_relay(
                 sink.deliver(RelayPayload::resync("reconnected"));
             }
             backoff.reset();
-            let mut parser = SseParser::new();
+            let mut parser = SseParser::resume(last_id.clone());
             let end = loop {
                 tokio::select! {
                     () = stopped(&mut stop) => break StreamEnd::Stopped,
@@ -196,6 +192,9 @@ pub async fn run_relay(
                                     for m in msgs {
                                         sink.deliver(RelayPayload::Message { event: m.event, data: m.data, id: m.id });
                                     }
+                                    if parser.last_event_id() != last_id.as_deref() {
+                                        last_id = parser.last_event_id().map(str::to_owned);
+                                    }
                                 }
                                 Err(_) => break StreamEnd::Broken,
                             }
@@ -205,9 +204,6 @@ pub async fn run_relay(
                     },
                 }
             };
-            if let Some(id) = parser.last_event_id() {
-                last_id = Some(id.to_owned());
-            }
             if let Some(ms) = parser.retry_ms() {
                 backoff.set_base(Duration::from_millis(ms));
             }
@@ -216,6 +212,7 @@ pub async fn run_relay(
             }
         }
         interrupted = true;
+        sink.deliver(RelayPayload::status(StreamStatus::Reconnecting));
         let delay = backoff.next_delay();
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
@@ -371,6 +368,34 @@ mod tests {
             srv.last_event_ids(),
             vec![None, Some("2".into()), Some("2".into())]
         );
+    }
+
+    #[tokio::test]
+    async fn reconnects_from_last_complete_event_and_honours_an_id_reset() {
+        let dir = TestDir::new("relay-partial");
+        let srv = TestServer::start(&dir.path().join("api.sock")).await;
+        srv.push_stream(StreamScript::raw(
+            b"id: 7\ndata: {}\n\nid: 8\ndata: cut",
+            false,
+        ));
+        srv.push_stream(StreamScript::raw(b": keepalive\n\n", false));
+        srv.push_stream(StreamScript::raw(b"id: 8\ndata: {}\n\nid:\n\n", false));
+        srv.push_stream(StreamScript::events(&[("state", "9", "{}")], true));
+        let bridge = Arc::new(UdsBridge::new(
+            vec![srv.endpoint()],
+            BridgeConfig::default(),
+        ));
+        let rec = Arc::new(Recorder::default());
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(run_relay(bridge, rec.clone(), fast(), rx));
+        wait_for(&rec, |_| rec.events().contains(&"state#9".to_owned())).await;
+        tx.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(
+            srv.last_event_ids(),
+            vec![None, Some("7".into()), Some("7".into()), None]
+        );
+        assert!(rec.events().contains(&"message#8".to_owned()));
     }
 
     #[tokio::test]

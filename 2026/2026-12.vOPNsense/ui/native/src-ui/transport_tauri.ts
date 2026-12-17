@@ -9,11 +9,13 @@
 // GUI opens no network listener and makes no network request.
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { emit as tauriEmit, listen as tauriListen } from '@tauri-apps/api/event';
-import type { ErrorBody, HttpMethod } from '@vopnsense/shared/generated/index';
+import type { HttpMethod } from '@vopnsense/shared/generated/index';
 import {
   API_PREFIX,
   ApiError,
+  asErrorBody,
   parseStreamEvent,
+  resyncEvent,
   type ConnectionStatus,
   type EventHandler,
   type StatusHandler,
@@ -76,12 +78,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-/** Narrows a JSON value to the API error body. */
-export function asErrorBody(v: unknown): ErrorBody | null {
-  if (!isRecord(v) || typeof v['code'] !== 'string' || typeof v['message'] !== 'string') return null;
-  const b = v as unknown as ErrorBody;
-  return { ...b, issues: b.issues ?? [], conflict: b.conflict ?? null };
-}
+export { asErrorBody };
 
 /** Converts a rejection of `invoke('api')` into an {@link ApiError}. */
 export function failureToApiError(e: unknown): ApiError {
@@ -137,6 +134,7 @@ export class TauriTransport implements Transport {
 
   async request<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
     const reply = await this.call<BridgeReply>(method, path, body, false);
+    if (!Number.isInteger(reply?.status)) throw new ApiError(0, null, 'The native bridge returned an incomplete response.');
     if (reply.status < 200 || reply.status > 299) {
       throw this.fail(new ApiError(reply.status, asErrorBody(reply.body), `HTTP ${reply.status}`));
     }
@@ -145,6 +143,10 @@ export class TauriTransport implements Transport {
 
   async download(path: string): Promise<Blob> {
     const data = await this.call<ArrayBuffer | Uint8Array | number[]>('GET', path, undefined, true);
+    if (!(data instanceof ArrayBuffer || data instanceof Uint8Array
+      || (Array.isArray(data) && data.every(n => Number.isInteger(n) && n >= 0 && n <= 255)))) {
+      throw new ApiError(0, null, 'The native bridge returned an invalid download.');
+    }
     const bytes = Array.isArray(data) ? new Uint8Array(data) : data;
     return new Blob([bytes as BlobPart]);
   }
@@ -152,9 +154,9 @@ export class TauriTransport implements Transport {
   subscribe(onEvent: EventHandler, onStatus?: StatusHandler): Unsubscribe {
     let closed = false;
     let unlisten: (() => void) | null = null;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     const status = (s: ConnectionStatus): void => onStatus?.(s);
-    status('connecting');
-    this.listenFn<unknown>(EVENT_CHANNEL, ({ payload }) => {
+    const receive = ({ payload }: { payload: unknown }): void => {
       if (closed) return;
       const p = parseRelayPayload(payload);
       if (p === null) return;
@@ -164,22 +166,34 @@ export class TauriTransport implements Transport {
       }
       const parsed = parseStreamEvent(p.event, p.data, p.id);
       if (parsed) onEvent(parsed.event, parsed.seq);
-    })
-      .then((stop) => {
-        if (closed) {
-          stop();
-          return;
+    };
+    // The Rust relay handles controller reconnects. Separately, retry a
+    // failed webview registration without stacking event handlers.
+    const connect = async (): Promise<void> => {
+      try {
+        if (!unlisten) {
+          const stop = await this.listenFn(EVENT_CHANNEL, receive);
+          if (closed) {
+            stop();
+            return;
+          }
+          unlisten = stop;
         }
-        unlisten = stop;
-        // Ask the shell for the current status (the stream may already be open).
-        return this.emitFn(SUBSCRIBE_EVENT);
-      })
-      .catch(() => {
-        if (!closed) status('closed');
-      });
+        await this.emitFn(SUBSCRIBE_EVENT);
+      } catch {
+        if (closed) return;
+        status('reconnecting');
+        retry = setTimeout(() => void connect(), 3000);
+        return;
+      }
+      if (!closed && retry !== undefined) onEvent(resyncEvent('reconnected'), null);
+    };
+    status('connecting');
+    void connect();
     return () => {
       if (closed) return;
       closed = true;
+      clearTimeout(retry);
       unlisten?.();
       status('closed');
     };

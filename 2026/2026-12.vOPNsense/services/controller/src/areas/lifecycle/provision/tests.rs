@@ -194,6 +194,7 @@ struct FakeFetch {
     /// Transport failures still to report per URL (stale kept-alive
     /// connection of the mirror).
     transient: Mutex<BTreeMap<String, u32>>,
+    reported_length: Option<u64>,
 }
 
 impl FakeFetch {
@@ -238,7 +239,7 @@ impl HttpFetch for FakeFetch {
         _offset: u64,
     ) -> Result<FetchResponse, FetchError> {
         if self.transport_failure(url) {
-            return Err(FetchError::Transport(
+            return Err(FetchError::Interrupted(
                 "error sending request (connection closed)".into(),
             ));
         }
@@ -248,9 +249,29 @@ impl HttpFetch for FakeFetch {
         };
         Ok(FetchResponse {
             status,
-            content_length: Some(body.len() as u64),
+            content_length: self.reported_length.or(Some(body.len() as u64)),
             body: futures::stream::once(async move { Ok(Bytes::from(body)) }).boxed(),
         })
+    }
+}
+
+#[tokio::test]
+async fn truncated_and_overlong_repository_files_never_replace_the_cached_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dest = dir.path().join("catalog.txz");
+    std::fs::write(&dest, b"old").expect("cache");
+    let url = reqwest::Url::parse("https://mirror.example/catalog.txz").expect("url");
+    for length in [2, 4] {
+        let fetch = FakeFetch {
+            reported_length: Some(length),
+            ..Default::default()
+        };
+        fetch.add(url.as_str(), b"new");
+        let error = fetch_to(&fetch, &url, &dest, None)
+            .await
+            .expect_err("length");
+        assert_eq!(matches!(error, FetchFailure::Interrupted(_)), length == 4);
+        assert_eq!(std::fs::read(&dest).expect("cache"), b"old");
     }
 }
 

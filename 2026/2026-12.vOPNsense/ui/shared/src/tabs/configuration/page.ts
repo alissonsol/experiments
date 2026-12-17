@@ -48,6 +48,7 @@ export function revisionHistory(ctx: ViewContext): HTMLElement {
       return h(
         'table',
         { class: 'data' },
+        t.error ? h('caption', { class: 'warnings', role: 'status' }, 'Showing the last revision history. ', t.error) : null,
         h('thead', null, h('tr', null, ['Revision', 'Status', 'Author', 'Created', 'Applied', 'Summary'].map((c) => h('th', { scope: 'col' }, c)))),
         h(
           'tbody',
@@ -118,6 +119,7 @@ export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], comp
     const sectionIssues = issues.filter((i) => mapped.unmapped.includes(i) && !elsewhere(i));
     return [
       applied.value === null ? h('p', { class: 'muted' }, 'Applied configuration: ', val(null, applied.error ?? 'not loaded')) : null,
+      applied.value && applied.error ? h('p', { class: 'warnings', role: 'status' }, 'Showing the last known applied settings. ', applied.error) : null,
       compareTable(rows),
       h('form', { class: 'config-form', onsubmit: (e: Event) => e.preventDefault() }, inputs),
       sectionIssues.length

@@ -40,18 +40,32 @@ use vop_contracts::privileged::{
 /// Global forwarding keys always reported.
 const GLOBAL_KEYS: [&str; 2] = ["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"];
 
-/// Reads one sysctl; `None` when the key does not exist or cannot be read.
-async fn read_sysctl(ctx: &OpContext, key: &str) -> Option<String> {
-    let out = ctx.probe(commands::sysctl_read(key)).await?;
+/// `sysctl -e` exits successfully with no value for a missing kernel
+/// key. A failed or malformed read must remain unknown.
+pub(super) async fn read_sysctl(ctx: &OpContext, key: &str) -> Result<Option<String>, OpError> {
+    let out = ctx
+        .network_read(commands::sysctl_read(key), |o| {
+            o.success() && matches!(o.stdout_text().trim(), "" | "0" | "1")
+        })
+        .await?;
     let v = out.stdout_text().trim().to_owned();
-    (out.success() && !v.is_empty()).then_some(v)
+    Ok((!v.is_empty()).then_some(v))
 }
 
-/// True if `nft list table <family> <table>` succeeds.
-async fn table_loaded(ctx: &OpContext, family: &str, table: &str) -> bool {
-    ctx.probe(commands::nft_list_table(family, table))
-        .await
-        .is_some_and(|o| o.success())
+/// A transport, permission or parsing error is not proof of absence.
+async fn table_loaded(ctx: &OpContext, family: &str, table: &str) -> Result<bool, OpError> {
+    let out = ctx
+        .network_read(commands::nft_list_table(family, table), |o| {
+            if !o.success() {
+                return o.status == 1 && o.stderr_text().contains("No such file or directory");
+            }
+            let text = o.stdout_text();
+            text.split_whitespace().take(3).eq(["table", family, table])
+                && text.trim_end().ends_with('}')
+                && super::nft::declares_table(&text, table)
+        })
+        .await?;
+    Ok(out.success())
 }
 
 /// The vOPNsense interfaces whose forwarding is reported.
@@ -72,7 +86,7 @@ pub(super) async fn forwarding_status(ctx: &OpContext) -> Result<PrivOutput, OpE
     for key in GLOBAL_KEYS {
         forwarding.push(SysctlReading {
             key: key.to_owned(),
-            value: read_sysctl(ctx, key).await,
+            value: read_sysctl(ctx, key).await.unwrap_or_default(),
         });
     }
     for iface in forwarding_ifaces(st.as_ref()) {
@@ -81,19 +95,18 @@ pub(super) async fn forwarding_status(ctx: &OpContext) -> Result<PrivOutput, OpE
             format!("net.ipv6.conf.{iface}.forwarding"),
             format!("net.ipv6.conf.{iface}.force_forwarding"),
         ] {
-            if let Some(value) = read_sysctl(ctx, &key).await {
-                forwarding.push(SysctlReading {
-                    key,
-                    value: Some(value),
-                });
+            match read_sysctl(ctx, &key).await {
+                Ok(None) => {}
+                Ok(value) => forwarding.push(SysctlReading { key, value }),
+                Err(_) => forwarding.push(SysctlReading { key, value: None }),
             }
         }
     }
     let status = HostForwardingStatus {
-        boot_guard_loaded: table_loaded(ctx, "bridge", BOOT_GUARD_TABLE).await,
-        bridge_table_loaded: table_loaded(ctx, "bridge", BRIDGE_TABLE).await,
-        fallback_loaded: table_loaded(ctx, "inet", FALLBACK_TABLE).await,
-        route_guard_loaded: table_loaded(ctx, "inet", ROUTE_GUARD_TABLE).await,
+        boot_guard_loaded: table_loaded(ctx, "bridge", BOOT_GUARD_TABLE).await?,
+        bridge_table_loaded: table_loaded(ctx, "bridge", BRIDGE_TABLE).await?,
+        fallback_loaded: table_loaded(ctx, "inet", FALLBACK_TABLE).await?,
+        route_guard_loaded: table_loaded(ctx, "inet", ROUTE_GUARD_TABLE).await?,
         forwarding,
     };
     Ok(PrivOutput::ForwardingStatus { status })
@@ -112,24 +125,52 @@ pub(super) fn addresses(json: &str) -> Vec<AddrInfo> {
         .filter_map(|link| link.get("addr_info")?.as_array())
         .flatten()
         .filter_map(|a| {
-            let local = a.get("local")?.as_str()?.to_owned();
+            let local = a.get("local")?.as_str()?.parse::<std::net::IpAddr>().ok()?;
             let prefix = u8::try_from(a.get("prefixlen")?.as_u64()?).ok()?;
+            if IpNet::new(local, prefix).is_err()
+                || local.is_unspecified()
+                || local.is_loopback()
+                || local.is_multicast()
+                || a["tentative"] == true
+                || a["dadfailed"] == true
+            {
+                return None;
+            }
             let scope = a
                 .get("scope")
                 .and_then(|s| s.as_str())
                 .unwrap_or_default()
                 .to_owned();
-            Some((local, prefix, scope))
+            Some((local.to_string(), prefix, scope))
         })
         .collect()
 }
 
-/// `(gateway, dev)` of every route in `ip -j route` output.
+/// Only count usable main-table defaults in route checks and backups.
+pub(super) fn is_default_route(r: &serde_json::Value) -> bool {
+    matches!(r["dst"].as_str(), Some("default" | "0.0.0.0/0" | "::/0"))
+        && (r["table"].is_null() || r["table"] == "main" || r["table"] == 254)
+        && (r["type"].is_null() || r["type"] == "unicast")
+        && (r["dev"].as_str().is_some_and(|dev| !dev.is_empty())
+            || r["nexthops"]
+                .as_array()
+                .is_some_and(|hops| !hops.is_empty()))
+        && (r["gateway"].is_null()
+            || r["gateway"]
+                .as_str()
+                .is_some_and(|g| g.parse::<std::net::IpAddr>().is_ok()))
+        && !r["flags"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|v| v == "linkdown" || v == "dead"))
+}
+
+/// `(gateway, dev)` of every usable default in `ip -j route` output.
 fn routes(json: &str) -> Vec<(Option<String>, String)> {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
     v.as_array()
         .into_iter()
         .flatten()
+        .filter(|r| is_default_route(r))
         .filter_map(|r| {
             let dev = r.get("dev")?.as_str()?.to_owned();
             let gw = r.get("gateway").and_then(|g| g.as_str()).map(str::to_owned);
@@ -138,11 +179,18 @@ fn routes(json: &str) -> Vec<(Option<String>, String)> {
         .collect()
 }
 
-async fn iface_addresses(ctx: &OpContext, iface: &str) -> Vec<AddrInfo> {
-    match ctx.probe(commands::ip_addr_show(iface)).await {
-        Some(o) if o.success() => addresses(&o.stdout_text()),
-        _ => Vec::new(),
-    }
+pub(super) async fn iface_addresses(
+    ctx: &OpContext,
+    iface: &str,
+) -> Result<Vec<AddrInfo>, OpError> {
+    let out = ctx
+        .network_read(commands::ip_addr_show(iface), |o| {
+            o.success()
+                && super::system::device_link(&o.stdout_text(), iface)
+                    .is_some_and(|dev| dev["addr_info"].is_array())
+        })
+        .await?;
+    Ok(addresses(&out.stdout_text()))
 }
 
 fn result(check: FallbackCheckKind, passed: bool, detail: String) -> FallbackCheckResult {
@@ -154,8 +202,17 @@ fn result(check: FallbackCheckKind, passed: bool, detail: String) -> FallbackChe
 }
 
 async fn check_wan_address(ctx: &OpContext, wan: &str) -> FallbackCheckResult {
-    let global: Vec<String> = iface_addresses(ctx, wan)
-        .await
+    let addresses = match iface_addresses(ctx, wan).await {
+        Ok(a) => a,
+        Err(e) => {
+            return result(
+                FallbackCheckKind::WanAddress,
+                false,
+                format!("cannot check {wan}: {e}"),
+            );
+        }
+    };
+    let global: Vec<String> = addresses
         .into_iter()
         .filter(|(_, _, scope)| scope == "global")
         .map(|(a, p, _)| format!("{a}/{p}"))
@@ -178,8 +235,11 @@ async fn check_wan_address(ctx: &OpContext, wan: &str) -> FallbackCheckResult {
 async fn check_gateway(ctx: &OpContext, wan: &str) -> FallbackCheckResult {
     let mut found = Vec::new();
     for v6 in [false, true] {
-        if let Some(o) = ctx.probe(commands::ip_route_default(v6)).await
-            && o.success()
+        if let Ok(o) = ctx
+            .network_read(commands::ip_route_default(v6), |o| {
+                o.success() && serde_json::from_slice::<Vec<serde_json::Value>>(&o.stdout).is_ok()
+            })
+            .await
         {
             found.extend(
                 routes(&o.stdout_text())
@@ -215,7 +275,16 @@ async fn check_lan_addresses(ctx: &OpContext, wanted: &[(String, IpNet)]) -> Fal
     let mut cache: Vec<(String, Vec<AddrInfo>)> = Vec::new();
     for (iface, cidr) in wanted {
         if !cache.iter().any(|(i, _)| i == iface) {
-            let addrs = iface_addresses(ctx, iface).await;
+            let addrs = match iface_addresses(ctx, iface).await {
+                Ok(a) => a,
+                Err(e) => {
+                    return result(
+                        FallbackCheckKind::LanAddresses,
+                        false,
+                        format!("cannot check {iface}: {e}"),
+                    );
+                }
+            };
             cache.push((iface.clone(), addrs));
         }
         let present = cache
@@ -244,12 +313,17 @@ async fn check_lan_addresses(ctx: &OpContext, wanted: &[(String, IpNet)]) -> Fal
 
 async fn check_dnsmasq(ctx: &OpContext) -> FallbackCheckResult {
     let unit = format!("{FALLBACK_DNSMASQ_UNIT}.service");
-    let state = ctx
-        .probe(commands::systemctl_is_active(&unit))
-        .await
-        .map(|o| o.stdout_text().trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into());
+    let out = ctx
+        .network_read(commands::systemctl_is_active(&unit), |o| {
+            matches!(o.status, 0 | 3 | 4)
+                && matches!(
+                    o.stdout_text().trim(),
+                    "active" | "inactive" | "failed" | "unknown"
+                )
+                && o.success() == (o.stdout_text().trim() == "active")
+        })
+        .await;
+    let state = out.map_or_else(|_| "unknown".into(), |o| o.stdout_text().trim().to_owned());
     result(
         FallbackCheckKind::DnsmasqRunning,
         state == "active",
@@ -260,7 +334,7 @@ async fn check_dnsmasq(ctx: &OpContext) -> FallbackCheckResult {
 async fn check_sysctls(ctx: &OpContext, wanted: &[(String, String)]) -> FallbackCheckResult {
     let mut wrong = Vec::new();
     for (key, value) in wanted {
-        let cur = read_sysctl(ctx, key).await;
+        let cur = read_sysctl(ctx, key).await.unwrap_or_default();
         if cur.as_deref() != Some(value.as_str()) {
             wrong.push(format!(
                 "{key}={} (expected {value})",
@@ -303,27 +377,31 @@ pub(super) async fn fallback_verify(ctx: &OpContext) -> Result<PrivOutput, OpErr
     // load it again behind the fallback's back)
     let loaded = table_loaded(ctx, "inet", FALLBACK_TABLE).await;
     let guarded = table_loaded(ctx, "inet", ROUTE_GUARD_TABLE).await;
-    let mut detail = format!(
-        "inet {FALLBACK_TABLE} {}",
-        if loaded { "loaded" } else { "not loaded" }
-    );
-    if guarded {
+    let passed = matches!(loaded, Ok(true)) && matches!(guarded, Ok(false));
+    let mut detail = match loaded {
+        Ok(true) => format!("inet {FALLBACK_TABLE} loaded"),
+        Ok(false) => format!("inet {FALLBACK_TABLE} not loaded"),
+        Err(e) => format!("cannot verify inet {FALLBACK_TABLE}: {e}"),
+    };
+    if matches!(guarded, Ok(true)) {
         detail.push_str(&format!(
             "; the route guard inet {ROUTE_GUARD_TABLE} is loaded and drops the routed traffic"
         ));
+    } else if let Err(e) = guarded {
+        detail.push_str(&format!(
+            "; cannot verify route guard inet {ROUTE_GUARD_TABLE}: {e}"
+        ));
+    }
+    if !st.complete {
+        detail.push_str(" (activation incomplete)");
     }
     checks.push(result(
         FallbackCheckKind::FallbackTable,
-        loaded && !guarded,
+        passed && st.complete,
         detail,
     ));
     if !st.sysctls.is_empty() {
         checks.push(check_sysctls(ctx, &st.sysctls).await);
-    }
-    if !st.complete
-        && let Some(c) = checks.first_mut()
-    {
-        c.detail.push_str(" (activation incomplete)");
     }
     Ok(PrivOutput::FallbackChecks {
         report: FallbackVerifyReport { checked_at, checks },

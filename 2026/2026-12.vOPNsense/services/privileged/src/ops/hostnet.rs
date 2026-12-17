@@ -51,6 +51,7 @@ use super::{OpContext, Warnings, done};
 use crate::allowlist::check_sysctl;
 use crate::commands;
 use crate::error::OpError;
+use crate::exec::{CommandOutput, ExecError};
 use crate::fsutil::{
     EntryKind, atomic_write, ensure_real_dir, list_dir, read_no_follow, read_text_no_follow,
 };
@@ -306,29 +307,50 @@ fn real_directory(ctx: &OpContext, path: &Path) -> Result<bool, OpError> {
     }
 }
 
+fn connection(line: &str) -> Option<(Uuid, &str, &str)> {
+    let (uuid, rest) = line.split_once(':')?;
+    let (kind, nic) = rest.split_once(':')?;
+    Some((uuid.parse().ok()?, kind, nic))
+}
+
 async fn active_connections(
     ctx: &OpContext,
-    ethernet_only: bool,
-) -> Option<BTreeMap<String, Uuid>> {
+    capture: bool,
+) -> Result<BTreeMap<String, Uuid>, OpError> {
     let out = ctx
-        .probe(commands::nmcli_active_connections())
-        .await
-        .filter(|o| o.success())?;
-    Some(
-        out.stdout_text()
-            .lines()
-            .filter_map(|line| {
-                let (uuid, rest) = line.split_once(':')?;
-                let (kind, nic) = rest.split_once(':')?;
-                if (ethernet_only && !matches!(kind, "802-3-ethernet" | "ethernet"))
-                    || validate_ifname(nic).is_err()
-                {
-                    return None;
+        .network_read(commands::nmcli_active_connections(), |o| {
+            // Do not treat malformed output on retry as evidence that a
+            // port is idle. A device-less connection (e.g. VPN) is valid.
+            if !o.success() {
+                return capture && o.status == 8;
+            }
+            let text = o.stdout_text();
+            let mut valid = false;
+            for line in text.lines().filter(|s| !s.is_empty()) {
+                if connection(line).is_some() {
+                    valid = true;
+                } else if !capture {
+                    return false;
                 }
-                Some((nic.to_owned(), uuid.parse().ok()?))
-            })
-            .collect(),
-    )
+            }
+            valid || text.trim().is_empty()
+        })
+        .await;
+    let out = match out {
+        Err(OpError::Exec(ExecError::NotFound(_))) if capture => return Ok(BTreeMap::new()),
+        Ok(o) if o.status == 8 => return Ok(BTreeMap::new()),
+        other => other?,
+    };
+    Ok(out
+        .stdout_text()
+        .lines()
+        .filter_map(connection)
+        .filter(|(_, kind, nic)| {
+            (!capture || matches!(*kind, "802-3-ethernet" | "ethernet"))
+                && validate_ifname(nic).is_ok()
+        })
+        .map(|(id, _, nic)| (nic.to_owned(), id))
+        .collect())
 }
 
 pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
@@ -381,7 +403,14 @@ pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
     let mut failures = 0;
     for (spec, file) in specs {
         let argv = spec.argv();
-        let error = match ctx.run(spec, &[]).await {
+        let result = if spec.program == commands::IP {
+            ctx.network_read(spec, CommandOutput::success).await
+        } else {
+            // Listing a potentially large ruleset is only diagnostic.
+            ctx.run(spec.with_timeout(Duration::from_secs(5)), &[])
+                .await
+        };
+        let error = match result {
             Ok(out) => {
                 dir.write(file, &out.stdout, 0o600, None)
                     .map_err(|e| OpError::io(&dir_path.join(file), e))?;
@@ -400,11 +429,11 @@ pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
     }
     let mut sysctls = BTreeMap::new();
     for key in CAPTURED_SYSCTLS {
-        if let Ok(out) = ctx.run(commands::sysctl_read(key), &[]).await {
-            let v = out.stdout_text().trim().to_owned();
-            if !v.is_empty() {
-                sysctls.insert(key.to_owned(), v);
-            }
+        // `sysctl -e` succeeds with no output for a missing kernel key.
+        // A failed read is different: losing the original would make a
+        // later change to forwarding impossible to undo reliably.
+        if let Some(v) = super::status::read_sysctl(ctx, key).await? {
+            sysctls.insert(key.to_owned(), v);
         }
     }
     let manifest = CaptureManifest {
@@ -414,7 +443,7 @@ pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
         sources,
         commands: cmds,
         sysctls,
-        nm_connections: active_connections(ctx, true).await.unwrap_or_default(),
+        nm_connections: active_connections(ctx, true).await?,
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| OpError::Failed(e.to_string()))?;
     if bytes.len() as u64 > MAX_FILE {
@@ -449,8 +478,12 @@ async fn unenslaved_ports(
 ) -> Result<Vec<(String, String, String)>, OpError> {
     let mut bad = Vec::new();
     for (nic, bridge) in [(&spec.wan_nic, "br-wan"), (&spec.lan_nic, "br-lan")] {
-        let out = ctx.run(commands::ip_link_show(nic), &[]).await?;
-        let master = link_master(&out.stdout_text());
+        let out = ctx
+            .network_read(commands::ip_link_show(nic), |o| {
+                o.success() && super::system::device_link(&o.stdout_text(), nic).is_some()
+            })
+            .await?;
+        let master = link_master(&out.stdout_text(), nic);
         if master.as_deref() != Some(bridge) {
             bad.push((
                 nic.clone(),
@@ -514,9 +547,19 @@ async fn verify_identities(ctx: &OpContext, spec: &HostTopologySpec) -> Result<(
         (&spec.lan_nic, &spec.lan_identity),
     ] {
         let Some(id) = id else { continue };
-        let udev = ctx.run(commands::udevadm_net_properties(nic), &[]).await?;
+        let udev = ctx
+            .network_read(commands::udevadm_net_properties(nic), |o| {
+                o.success() && udev_id_path(&o.stdout_text()).is_some()
+            })
+            .await?;
         let path = udev_id_path(&udev.stdout_text());
-        let link = ctx.run(commands::ip_link_show(nic), &[]).await?;
+        let link = ctx
+            .network_read(commands::ip_link_show(nic), |o| {
+                o.success()
+                    && super::system::device_link(&o.stdout_text(), nic).is_some()
+                    && link_perm_mac(&o.stdout_text()).is_some()
+            })
+            .await?;
         let mac = link_perm_mac(&link.stdout_text());
         let want_path = format!("pci-{}", id.pci_path);
         if path.as_deref() != Some(want_path.as_str()) || mac != Some(id.perm_mac) {
@@ -565,21 +608,35 @@ fn nm_state_number(text: &str) -> Option<u32> {
     text.split_whitespace().next()?.parse().ok()
 }
 
-/// The role NICs NetworkManager still reports as managed (`(nic, state)`).
-/// A NIC NetworkManager does not know, NetworkManager not running (exit 8)
-/// or nmcli missing count as unmanaged.
-async fn nm_still_managing(ctx: &OpContext, spec: &HostTopologySpec) -> Vec<(String, String)> {
+/// A failed probe for one port must not hide another port still being
+/// managed. Only documented "not running" / "device unknown" statuses
+/// and a missing nmcli are safe to ignore.
+async fn nm_still_managing(
+    ctx: &OpContext,
+    spec: &HostTopologySpec,
+) -> Vec<(String, Option<String>)> {
     let mut managed = Vec::new();
     for nic in [&spec.wan_nic, &spec.lan_nic] {
-        let Some(out) = ctx.probe(commands::nmcli_device_state(nic)).await else {
-            return Vec::new();
-        };
-        if !out.success() {
-            continue;
-        }
-        let text = out.stdout_text();
-        if nm_state_number(&text).is_some_and(|n| n != NM_STATE_UNMANAGED) {
-            managed.push((nic.clone(), text.trim().to_owned()));
+        match ctx
+            .run(
+                commands::nmcli_device_state(nic).with_timeout(Duration::from_secs(2)),
+                &[],
+            )
+            .await
+        {
+            Ok(out) => {
+                let text = out.stdout_text();
+                match nm_state_number(&text) {
+                    Some(NM_STATE_UNMANAGED) => {}
+                    Some(_) => managed.push((nic.clone(), Some(text.trim().to_owned()))),
+                    None => managed.push((nic.clone(), None)),
+                }
+            }
+            Err(
+                OpError::CommandFailed { status: 8 | 10, .. }
+                | OpError::Exec(ExecError::NotFound(_)),
+            ) => {}
+            Err(_) => managed.push((nic.clone(), None)),
         }
     }
     managed
@@ -602,19 +659,23 @@ async fn check_released(ctx: &OpContext, spec: &HostTopologySpec, w: &mut Warnin
         }
     }
     for (nic, state) in managed {
+        let Some(state) = state else {
+            w.push(format!("Could not confirm whether NetworkManager released {nic}. Check the device in Ubuntu."));
+            continue;
+        };
         w.push(format!(
             "NetworkManager still manages {nic} (state {state}); a NetworkManager configuration file read after {} may override unmanaged-devices, and a connection that activates on {nic} would take it out of its bridge",
             NM_UNMANAGED_FILE
         ));
     }
     for nic in [&spec.wan_nic, &spec.lan_nic] {
-        let Some(out) = ctx.probe(commands::ip_addr_show(nic)).await else {
+        let Ok(addresses) = super::status::iface_addresses(ctx, nic).await else {
+            w.push(format!(
+                "Could not verify the remaining addresses on {nic}. Check the device in Ubuntu."
+            ));
             continue;
         };
-        if !out.success() {
-            continue;
-        }
-        let left: Vec<String> = super::status::addresses(&out.stdout_text())
+        let left: Vec<String> = addresses
             .into_iter()
             .filter(|(_, _, scope)| scope != "link" && scope != "host")
             .map(|(a, p, _)| format!("{a}/{p}"))
@@ -687,8 +748,15 @@ pub(super) async fn apply_topology(
     .await?;
     ctx.run_optional(commands::nmcli_reload_conf(), &[], &mut w)
         .await;
-    verify_ports(ctx, spec).await?;
-    check_released(ctx, spec, &mut w).await;
+    tokio::time::timeout(Duration::from_secs(10), verify_ports(ctx, spec))
+        .await
+        .map_err(|_| OpError::Failed("Timed out verifying Ubuntu bridge membership".into()))??;
+    if tokio::time::timeout(Duration::from_secs(10), check_released(ctx, spec, &mut w))
+        .await
+        .is_err()
+    {
+        w.push("Timed out checking NetworkManager and port addresses. Check the role interfaces in Ubuntu.");
+    }
     Ok(done(format!(
         "host topology applied{nf_note}{}",
         w.suffix()
@@ -906,9 +974,17 @@ fn restore_source(
 /// Skip an inactive networkd on Ubuntu Desktop, but never mistake a
 /// failure to query systemd for evidence that the service is stopped.
 async fn networkd_inactive(ctx: &OpContext) -> bool {
-    ctx.probe(commands::systemctl_is_active("systemd-networkd.service"))
-        .await
-        .is_some_and(|out| matches!(out.status, 3 | 4))
+    ctx.network_read(
+        commands::systemctl_is_active("systemd-networkd.service"),
+        |out| {
+            matches!(
+                (out.status, out.stdout_text().trim()),
+                (0, "active" | "") | (3 | 4, "inactive" | "failed" | "unknown" | "")
+            )
+        },
+    )
+    .await
+    .is_ok_and(|out| matches!(out.status, 3 | 4))
 }
 
 async fn remove_bridges(ctx: &OpContext, networkd: bool, w: &mut Warnings) -> Result<(), OpError> {
@@ -924,13 +1000,20 @@ async fn remove_bridges(ctx: &OpContext, networkd: bool, w: &mut Warnings) -> Re
             .paths
             .host_path(Path::new("/sys/class/net"))
             .join(bridge);
-        if dev.join("bridge").is_dir()
-            && let Err(e) = ctx
+        let marker = dev.join("bridge");
+        if marker.try_exists().map_err(|e| OpError::io(&marker, e))? {
+            let result = ctx
                 .run(commands::ip_delete_bridge(bridge), &["delete"])
-                .await
-            && dev.join("bridge").is_dir()
-        {
-            return Err(e);
+                .await;
+            // A concurrent networkd removal can make the command fail
+            // harmlessly. Conversely, an exit code alone must not release
+            // the guard if the kernel still shows the bridge.
+            if marker.try_exists().map_err(|e| OpError::io(&marker, e))? {
+                result?;
+                return Err(OpError::Failed(format!(
+                    "Ubuntu still reports bridge {bridge} after removal. Check the network service and retry."
+                )));
+            }
         }
     }
     Ok(())
@@ -947,17 +1030,18 @@ async fn reload_nm(
 ) -> Result<bool, OpError> {
     match ctx.run(commands::nmcli_connection_reload(), &[]).await {
         Ok(_) => {}
-        Err(
-            OpError::Exec(crate::exec::ExecError::NotFound(_))
-            | OpError::CommandFailed { status: 8, .. },
-        ) if profiles.is_empty() => return Ok(false),
+        Err(OpError::Exec(ExecError::NotFound(_)) | OpError::CommandFailed { status: 8, .. })
+            if profiles.is_empty() =>
+        {
+            return Ok(false);
+        }
         Err(e) => return Err(e),
     }
     ctx.run(commands::nmcli_reload(), &[]).await?;
     if profiles.is_empty() {
         return Ok(true);
     }
-    let Some(active) = active_connections(ctx, false).await else {
+    let Ok(active) = active_connections(ctx, false).await else {
         w.push("NetworkManager could not list active connections. Retry the restore to reconnect the original wired profiles.");
         return Ok(true);
     };
@@ -975,6 +1059,14 @@ async fn reload_nm(
             .run(commands::nmcli_connection_up(uuid, &nic), &[])
             .await
         {
+            // nmcli can hit its wait deadline just as DHCP succeeds.
+            // Read back the target instead of repeating the activation.
+            if active_connections(ctx, false)
+                .await
+                .is_ok_and(|now| now.get(&nic) == Some(&uuid))
+            {
+                continue;
+            }
             w.push(format!("NetworkManager could not reconnect {nic}. Check the cable and retry the restore or reconnect the original wired profile: {e}"));
             profiles.insert(nic, uuid);
         }
@@ -1032,7 +1124,16 @@ async fn reload_managers(
     if !networkd && !nm {
         return Err(OpError::Failed("Ubuntu network files restored, but neither systemd-networkd nor NetworkManager is running. Start the original network service and retry.".into()));
     }
-    result?;
+    if let Err(e) = result {
+        if !nm
+            || !ports.is_empty()
+            || manifest.nm_connections.is_empty()
+            || !networkd_inactive(ctx).await
+        {
+            return Err(e);
+        }
+        w.push("systemd-networkd stopped during recovery. NetworkManager reloaded the Ubuntu profiles. Check any ports managed by networkd.");
+    }
     if profiles.is_empty() {
         ctx.remove_file(&paths.reconnect_file())?;
     } else {
@@ -1049,16 +1150,8 @@ async fn reload_managers(
 /// The backup includes every routing table. Only compare usable defaults
 /// from the main table with `ip route show default` after the reload.
 fn has_default_route(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<Vec<serde_json::Value>>(bytes).is_ok_and(|routes| {
-        routes.iter().any(|r| {
-            matches!(r["dst"].as_str(), Some("default" | "0.0.0.0/0" | "::/0"))
-                && (r["table"].is_null() || r["table"] == "main" || r["table"] == 254)
-                && (r["type"].is_null() || r["type"] == "unicast")
-                && !r["flags"]
-                    .as_array()
-                    .is_some_and(|f| f.iter().any(|v| v == "linkdown"))
-        })
-    })
+    serde_json::from_slice::<Vec<serde_json::Value>>(bytes)
+        .is_ok_and(|routes| routes.iter().any(super::status::is_default_route))
 }
 
 /// DHCP and IPv6 router advertisements can arrive after the manager's

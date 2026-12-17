@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_opnsense::api::OpnApiClient;
-use vop_opnsense::guest_client::GuestClient;
+use vop_opnsense::guest_client::{GuestClient, GuestClientError, MAX_BODY, fetch_guest};
 
 /// Guest link failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -64,6 +64,17 @@ struct Endpoint {
     typed: Arc<GuestClient>,
 }
 
+// The management link goes straight to the enrolled guest. A redirect
+// cannot establish its identity and could replay a request body.
+fn guest_http() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+}
+
 /// Slot for the `vop-guestd` connection.
 #[derive(Debug, Default)]
 pub struct GuestLink {
@@ -88,9 +99,9 @@ impl GuestLink {
     ) -> Result<(), GuestError> {
         let tls = vop_opnsense::tls::mtls_client_config(ca_pem, cert_pem, key_pem)
             .map_err(|e| GuestError::Transport(e.to_string()))?;
-        let http = reqwest::Client::builder()
+        let http = guest_http()
             .tls_backend_preconfigured(tls)
-            .connect_timeout(Duration::from_secs(10))
+            .https_only(true)
             .build()
             .map_err(|e| GuestError::Transport(e.to_string()))?;
         let host = match addr {
@@ -128,6 +139,15 @@ impl GuestLink {
             .ok_or(GuestError::NotConnected)
     }
 
+    /// A reply from a previous connection cannot establish health after
+    /// a disconnect or a new enrollment at the same address.
+    pub(crate) fn is_current(&self, client: &Arc<GuestClient>) -> bool {
+        self.inner
+            .read()
+            .as_ref()
+            .is_some_and(|ep| Arc::ptr_eq(&ep.typed, client))
+    }
+
     /// Calls a guest endpoint with an optional JSON body and returns the
     /// JSON answer (`null` for an empty body).
     pub async fn call_json(
@@ -141,28 +161,33 @@ impl GuestLink {
             .base
             .join(path)
             .map_err(|e| GuestError::Transport(e.to_string()))?;
-        let mut req = ep
-            .http
-            .request(method, url)
-            .timeout(Duration::from_secs(120));
+        if url.origin() != ep.base.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(GuestError::Transport(
+                "path is outside the enrolled guest".into(),
+            ));
+        }
+        let mut req = ep.http.request(method, url);
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = req
-            .send()
+        let bytes = fetch_guest(req, path, MAX_BODY, Duration::from_secs(120))
             .await
-            .map_err(|e| GuestError::Transport(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(GuestError::Http {
-                status,
-                path: path.to_owned(),
-            });
+            .map_err(|e| match e {
+                GuestClientError::Http { status, path, .. } => GuestError::Http { status, path },
+                GuestClientError::Decode(reason) => GuestError::Decode {
+                    path: path.to_owned(),
+                    reason,
+                },
+                other => GuestError::Transport(other.to_string()),
+            })?;
+        if !self.is_current(&ep.typed) {
+            return Err(GuestError::Transport(
+                "guest connection changed during request, outcome unknown".into(),
+            ));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| GuestError::Transport(e.to_string()))?;
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(Value::Null);
         }
@@ -206,6 +231,110 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn transient_guest_failure_retries_only_a_bodyless_read() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/read"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/read"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("true"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/write"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let link = GuestLink::new();
+        link.set(
+            Url::parse(&server.uri()).expect("url"),
+            guest_http().build().expect("http"),
+        );
+        assert_eq!(
+            link.call_json(Method::GET, "v1/read", None).await,
+            Ok(Value::Bool(true))
+        );
+        assert!(matches!(
+            link.call_json(Method::POST, "v1/write", Some(&Value::Bool(true)))
+                .await,
+            Err(GuestError::Http { status: 503, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn redirect_and_foreign_url_do_not_forward_guest_mutations() {
+        let server = MockServer::start().await;
+        let other = MockServer::start().await;
+        let target = format!("{}/another", other.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/write"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", target.as_str()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let link = GuestLink::new();
+        link.set(
+            Url::parse(&server.uri()).expect("url"),
+            guest_http().build().expect("http"),
+        );
+        let body = serde_json::json!({"update": true});
+        let result = link.call_json(Method::POST, "v1/write", Some(&body)).await;
+        assert!(matches!(result, Err(GuestError::Http { status: 307, .. })));
+        for foreign in [
+            target.as_str(),
+            target.trim_start_matches("http:"),
+            "http://other@127.0.0.1/",
+        ] {
+            assert!(matches!(
+                link.call_json(Method::POST, foreign, Some(&body)).await,
+                Err(GuestError::Transport(_))
+            ));
+        }
+        assert!(
+            other
+                .received_requests()
+                .await
+                .expect("requests")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delayed_reply_cannot_succeed_on_a_replaced_guest_link() {
+        let server = MockServer::start().await;
+        let base = Url::parse(&server.uri()).expect("url");
+        let link = Arc::new(GuestLink::new());
+        let http = guest_http().build().expect("http");
+        link.set(base.clone(), http.clone());
+        let first = link.client().expect("connected");
+        let other = link.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/write"))
+            .respond_with(move |_: &wiremock::Request| {
+                assert!(other.is_current(&first));
+                other.clear();
+                assert!(!other.is_current(&first));
+                other.set(base.clone(), http.clone());
+                assert!(!other.is_current(&first));
+                ResponseTemplate::new(200).set_body_string("{}")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = link.call_json(Method::POST, "v1/write", None).await;
+        assert!(
+            matches!(result, Err(GuestError::Transport(message)) if message.contains("outcome unknown"))
+        );
+    }
 
     #[tokio::test]
     async fn json_calls_and_errors() {

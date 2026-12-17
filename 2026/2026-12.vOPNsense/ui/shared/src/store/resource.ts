@@ -73,9 +73,12 @@ export function resource<T>(
   const status = signal<ValueFreshness>('unavailable');
   const loading = signal(false);
   let generation = 0;
+  let invalidated = false;
 
   const reload = async (): Promise<void> => {
+    if (scope.disposed) return;
     const gen = ++generation;
+    invalidated = false;
     loading.set(true);
     try {
       const v = await loader();
@@ -92,7 +95,10 @@ export function resource<T>(
       const msg = e instanceof Error ? e.message : String(e);
       state.set({ ...prev, status: prev.value === null ? 'unavailable' : 'stale', error: msg });
     } finally {
-      if (!scope.disposed && gen === generation) loading.set(false);
+      if (!scope.disposed && gen === generation) {
+        if (invalidated) void reload();
+        else loading.set(false);
+      }
     }
   };
 
@@ -107,9 +113,14 @@ export function resource<T>(
   const topics = opts.topics ?? [];
   scope.effect(() => {
     for (const t of topics) store.topics[t].get();
-    untracked(() => void reload());
+    // A controller slower than the polling interval still needs to be
+    // heard. Coalesce events during a read into one follow-up read.
+    if (loading.peek()) invalidated = true;
+    else untracked(() => void reload());
   });
-  if (opts.refreshMs !== undefined) scope.interval(() => void reload(), refreshMs);
+  if (opts.refreshMs !== undefined) scope.interval(() => {
+    if (!loading.peek()) void reload();
+  }, refreshMs);
 
   return {
     state,

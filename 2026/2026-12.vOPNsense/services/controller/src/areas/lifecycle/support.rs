@@ -223,22 +223,45 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if f().await {
-            return true;
+    // Include the probe itself in the budget. A stalled guest response
+    // must not extend the activation or shutdown stage indefinitely.
+    tokio::time::timeout(timeout, async {
+        while !f().await {
+            tokio::time::sleep(poll).await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(poll).await;
-    }
+    })
+    .await
+    .is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::AppContext;
+
+    #[tokio::test]
+    async fn polling_deadline_bounds_hung_probes_and_long_intervals() {
+        let deadline = Duration::from_millis(15);
+        for hung in [false, true] {
+            let calls = std::cell::Cell::new(0);
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                wait_until(deadline, Duration::from_secs(60), || {
+                    calls.set(calls.get() + 1);
+                    async move {
+                        if hung {
+                            std::future::pending::<()>().await;
+                        }
+                        false
+                    }
+                }),
+            )
+            .await
+            .expect("polling respects the deadline");
+            assert!(!result);
+            assert_eq!(calls.get(), 1);
+        }
+    }
 
     #[tokio::test]
     async fn helpers() {

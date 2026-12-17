@@ -145,6 +145,14 @@ fn controller() -> Served {
     serve_router(router, Some(app), dir)
 }
 
+fn completed_operation(id: &str, message: &str) -> Value {
+    json!({
+        "id": id, "kind": "test", "domain": "independent", "steps": [],
+        "state": "succeeded", "progress_pct": 100, "message": message,
+        "cancellable": false, "requested_at": 1
+    })
+}
+
 /// Stub for area endpoints that are `501` in the core build.
 fn stub(dir: &Path) -> Router {
     let op = "11111111-1111-4111-8111-111111111111";
@@ -190,9 +198,7 @@ fn stub(dir: &Path) -> Router {
             "/api/v1/operations/{id}",
             get(move || {
                 let m = bundle_msg.clone();
-                async move {
-                    axum::Json(json!({"state": "succeeded", "progress_pct": 100, "message": m}))
-                }
+                async move { axum::Json(completed_operation(op, &m)) }
             }),
         )
         .route(
@@ -325,6 +331,106 @@ async fn operations_watch_follows_to_the_end() {
     )
     .await;
     assert_eq!(code, exit::FAILURE);
+}
+
+#[tokio::test]
+async fn restore_retries_only_the_status_read_and_surfaces_the_helpers_warnings() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let id = "11111111-1111-4111-8111-111111111111";
+    let posts = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let post_count = posts.clone();
+    let read_count = reads.clone();
+    let router = Router::new()
+        .route("/api/v1/network/deactivate-restore", post(move || {
+            post_count.fetch_add(1, Ordering::Relaxed);
+            async move { (StatusCode::ACCEPTED, axum::Json(json!({"operation_id": id}))) }
+        }))
+        .route("/api/v1/operations/{id}", get(move || {
+            let n = read_count.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if n == 0 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(Value::Null));
+                }
+                let mut op = completed_operation(id, "restored");
+                op["kind"] = json!(crate::ops::RESTORE_NETWORK);
+                op["steps"] = json!([{"name":"restore host network", "state":"done", "message":"Check the cable"}]);
+                (StatusCode::OK, axum::Json(op))
+            }
+        }));
+    let s = serve_router(router, None, tempfile::tempdir().unwrap());
+    let sys = FakeSys::default();
+    sys.lines.lock().push_back("DEACTIVATE".into());
+    let (code, out, err) = exec(parse(&["network", "deactivate-restore"]), &s.env, &sys).await;
+    assert_eq!(code, exit::OK, "{err}");
+    assert!(err.contains("Retrying the status check"));
+    assert!(out.contains("Check the cable"), "{out}");
+    assert_eq!(posts.load(Ordering::Relaxed), 1);
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn watch_bounds_transient_retries_and_does_not_retry_authorization_errors() {
+    use axum::http::StatusCode;
+    let id = "11111111-1111-4111-8111-111111111111";
+    for (status, code, retries) in [
+        (StatusCode::SERVICE_UNAVAILABLE, exit::TEMPFAIL, 2),
+        (StatusCode::FORBIDDEN, exit::NOPERM, 0),
+    ] {
+        let router = Router::new().route(
+            "/api/v1/operations/{id}",
+            get(move || async move { status }),
+        );
+        let s = serve_router(router, None, tempfile::tempdir().unwrap());
+        let (actual, _, err) = tokio::time::timeout(
+            Duration::from_secs(3),
+            exec(
+                parse(&["operations", "watch", id]),
+                &s.env,
+                &FakeSys::default(),
+            ),
+        )
+        .await
+        .expect("bounded watch");
+        assert_eq!(actual, code, "{err}");
+        assert_eq!(err.matches("Retrying the status check").count(), retries);
+        assert_eq!(err.contains(&format!("operations watch {id}")), retries > 0);
+    }
+}
+
+#[tokio::test]
+async fn watch_refuses_invalid_acceptance_and_mismatched_or_incomplete_status() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let router = Router::new()
+        .route(
+            "/api/v1/network/deactivate-restore",
+            post(|| async { (axum::http::StatusCode::ACCEPTED, "{\"operation_id\":") }),
+        )
+        .route(
+            "/api/v1/operations/{id}",
+            get(move || async move { axum::Json(completed_operation(id, "restored")) }),
+        );
+    let s = serve_router(router, None, tempfile::tempdir().unwrap());
+    let sys = FakeSys::default();
+    sys.lines.lock().push_back("DEACTIVATE".into());
+    let (code, _, err) = exec(parse(&["network", "deactivate-restore"]), &s.env, &sys).await;
+    assert_eq!(code, exit::FAILURE);
+    assert!(err.contains("operations list"));
+    let watch_cmd = |id: &str| parse(&["operations", "watch", id]);
+    assert_eq!(exec(watch_cmd("bad-id"), &s.env, &sys).await.0, exit::USAGE);
+    let (code, out, err) = exec(watch_cmd(&OperationId::new().to_string()), &s.env, &sys).await;
+    assert_eq!(code, exit::FAILURE);
+    assert!(!out.contains("restored"));
+    assert!(err.contains("Invalid status"));
+    let router = Router::new().route("/api/v1/operations/{id}", get(|| async { "{\"state\":" }));
+    let s = serve_router(router, None, tempfile::tempdir().unwrap());
+    let (code, _, err) =
+        tokio::time::timeout(Duration::from_secs(3), exec(watch_cmd(id), &s.env, &sys))
+            .await
+            .expect("invalid status must not hang");
+    assert_eq!(code, exit::FAILURE);
+    assert!(err.contains("Invalid status"));
 }
 
 #[tokio::test]
@@ -1023,11 +1129,7 @@ async fn a_slow_import_is_not_cut_off_by_the_request_timeout() {
         )
         .route(
             "/api/v1/operations/{id}",
-            get(move || async move {
-                axum::Json(
-                    json!({"state": "succeeded", "progress_pct": 100, "message": "restored"}),
-                )
-            }),
+            get(move || async move { axum::Json(completed_operation(op, "restored")) }),
         );
     let mut s = serve_router(router, None, dir);
     s.env.timeout = Duration::from_millis(250);

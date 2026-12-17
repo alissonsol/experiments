@@ -4,6 +4,7 @@
 // Store: stream event application, resync, metric history and resources.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, qs, seg } from '../src/api/client';
+import type { OperationList, StateSnapshot } from '../src/generated/index';
 import { metricKey, seriesKey, seriesLabels, AppStore } from '../src/store/store';
 import { resource } from '../src/store/resource';
 import { Scope } from '../src/store/scope';
@@ -101,9 +102,91 @@ describe('store', () => {
     await expect(s.resync(new ApiClient(failing))).rejects.toThrow('down');
     expect(s.snapshot.peek().value?.state).toBe('operational');
   });
+
+  it('preserves live state and operation progress when an older snapshot arrives late', async () => {
+    const store = new AppStore();
+    let resolveState!: (s: StateSnapshot) => void;
+    let resolveOps!: (o: OperationList) => void;
+    const api = new ApiClient(new FakeTransport({
+      'GET /state': () => new Promise((resolve) => { resolveState = resolve; }),
+      'GET /operations': () => new Promise((resolve) => { resolveOps = resolve; }),
+    }));
+    const pending = store.resync(api);
+    const event = { kind: 'network.deactivate-restore', operation_id: 'op-x', message: null, ts: NOW, progress_pct: 50, step: null };
+    store.apply({ type: 'state', data: snapshot({ reason: 'from stream' }) });
+    store.apply({ type: 'operation', data: { ...event, state: 'running' } });
+    resolveState(snapshot({ reason: 'outdated snapshot' }));
+    resolveOps({ operations: [] });
+    await pending;
+    expect(store.snapshot.peek().value?.reason).toBe('from stream');
+    expect(store.operations.peek().get('op-x')?.state).toBe('running');
+    store.apply({ type: 'operation', data: { ...event, state: 'succeeded', progress_pct: 100 } });
+    store.apply({ type: 'operation', data: { ...event, state: 'running' } });
+    expect(store.operations.peek().get('op-x')?.state).toBe('succeeded');
+  });
+
+  it('ignores stale resync results when a newer reconnect already succeeded', async () => {
+    const store = new AppStore();
+    let reply!: (o: OperationList) => void;
+    const pending = store.resync(new ApiClient(new FakeTransport({
+      'GET /state': new Error('old disconnect'),
+      'GET /operations': () => new Promise((resolve) => { reply = resolve; }),
+    })));
+    await store.resync(new ApiClient(new FakeTransport()));
+    reply({ operations: [] });
+    await pending;
+    expect(store.resyncs.peek()).toBe(1);
+    expect(store.operations.peek().get('op1')?.state).toBe('failed');
+    expect(store.snapshot.peek().status).toBe('fresh');
+  });
+
+  it('keeps the last valid values if a partial response or malformed stream event arrives', async () => {
+    const store = new AppStore();
+    await store.resync(new ApiClient(new FakeTransport()));
+    const initial = store.snapshot.peek().value;
+    store.apply({ type: 'state', data: { state: 'operational' } as never });
+    store.apply({ type: 'metric', data: {} as never });
+    store.apply({ type: 'operation', data: { state: 'running' } as never });
+    expect(store.snapshot.peek().value).toBe(initial);
+    expect(store.operations.peek().size).toBe(1);
+    expect(store.metrics.peek().size).toBe(0);
+    await expect(store.resync(new ApiClient(new FakeTransport({ 'GET /state': {} })))).rejects.toThrow('incomplete state');
+    expect(store.snapshot.peek().value).toBe(initial);
+    expect(store.snapshot.peek().status).toBe('stale');
+    await expect(store.resync(new ApiClient(new FakeTransport({
+      'GET /operations': { operations: [{ id: 'op1', kind: 'config.apply', progress_pct: 50, state: 'failed', steps: [null] }] },
+    })))).rejects.toThrow('incomplete operations list');
+    expect(store.operations.peek().get('op1')?.state).toBe('failed');
+  });
 });
 
 describe('resource', () => {
+  it('lets slow reads finish, combines invalidations and drops work on disposal', async () => {
+    vi.useFakeTimers();
+    const store = new AppStore();
+    const scope = new Scope();
+    let reply!: (n: number) => void;
+    const load = vi.fn(() => new Promise<number>((resolve) => { reply = resolve; }));
+    const r = resource(scope, store, load, { refreshMs: 2000, topics: ['operations'] });
+    await vi.advanceTimersByTimeAsync(5000);
+    store.invalidate('operations');
+    store.invalidate('operations');
+    expect(load).toHaveBeenCalledTimes(1);
+    reply(1);
+    await flush();
+    expect(r.data.peek()).toBe(1);
+    expect(r.loading.peek()).toBe(true);
+    expect(load).toHaveBeenCalledTimes(2);
+    store.invalidate('operations');
+    scope.dispose();
+    reply(2);
+    await flush();
+    await r.reload();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(r.data.peek()).toBe(1);
+  });
+
   it('loads, refreshes, keeps stale values on error and reloads on topics', async () => {
     vi.useFakeTimers();
     let n = 0;
@@ -154,6 +237,7 @@ describe('transport helpers', () => {
     expect(parseStreamEvent('state', 'not json')).toBeNull();
     expect(parseStreamEvent('state', '[1]')).toBeNull();
     expect(parseStreamEvent('x', JSON.stringify({ type: 'bogus', data: 1 }))).toBeNull();
+    expect(parseStreamEvent('message', JSON.stringify({ type: 'operation', data: null }))).toBeNull();
     const d = parseStreamEvent('state', JSON.stringify({ type: 'state', data: snapshot() }), '42');
     expect(d?.seq).toBe(42);
     expect(d?.event.type).toBe('state');

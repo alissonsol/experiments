@@ -8,11 +8,12 @@ import type {
   ConfigView, ConflictBody, DesiredConfig, DiffEntry, DraftView, ImportConfig, Operation,
   OperationAccepted, Plan, RevisionList, ValidationIssue,
 } from '../../generated/index';
+import { describeError, isAccepted } from '../../components/notify';
 import { mergePatchFor, mergePatches } from '../../components/form';
 import { tracked, unavailable, type Tracked } from '../../store/freshness';
 import { sameData } from '../../store/resource';
 import { batch, signal } from '../../store/signal';
-import type { AppStore } from '../../store/store';
+import { validOperation, type AppStore } from '../../store/store';
 import { ApiError } from '../../transport/Transport';
 import { CONFIRMATION_PHRASES as CONFIRM } from '../../generated/constants';
 
@@ -37,6 +38,32 @@ const editable = (d: DraftView): boolean => ['draft', 'validated', 'planned'].in
 const stale = (e: unknown): boolean =>
   e instanceof ApiError && !e.body?.conflict && (e.code === 'conflict' || e.code === 'invalid_state');
 const object = (v: unknown): v is Patch => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+function failedRead<T>(previous: Tracked<T>, error: unknown): Tracked<T> {
+  return {
+    ...previous, status: previous.value === null ? 'unavailable' : 'stale',
+    error: error == null ? 'The controller did not return a result.' : describeError(error),
+  };
+}
+
+function validIssues(issues: ValidationIssue[]): boolean {
+  return Array.isArray(issues) && issues.every(i => typeof i?.path === 'string' && typeof i.message === 'string');
+}
+
+function checkedDraft(d: DraftView, expected?: number): DraftView {
+  if (!Number.isSafeInteger(d?.id) || (expected !== undefined && d.id !== expected) || !object(d.config)
+    || !validIssues(d.issues) || !['draft', 'validated', 'planned', 'approved', 'applying', 'applied', 'superseded', 'failed', 'rolled_back', 'discarded'].includes(d.status)) {
+    throw new Error('Could not verify the saved draft. Reload the configuration.');
+  }
+  return d;
+}
+
+/** A lost PATCH response may have left a saved successor. Compare only the
+ * requested fields. Write-only values always require explicit review. */
+function alreadySaved(config: unknown, patch: unknown): boolean {
+  if (object(config) && object(patch)) return Object.entries(patch).every(([key, value]) => alreadySaved(config[key], value));
+  return sameData(config, patch);
+}
 
 /** Only consider fields the pending merge patch would write. Arrays and
  * switches of a tagged mode are atomic. Secrets never enter the diff. */
@@ -108,7 +135,7 @@ export class ConfigSession {
   readonly editConflict = signal<DiffEntry[] | null>(null);
   readonly saveFailed = signal(false);
   readonly saving = signal(0);
-  readonly submitted = signal<{ id: string; draft: DraftView } | null>(null);
+  readonly submitted = signal<{ id: string; draft: DraftView; kind: 'setup.activate' | 'config.apply' } | null>(null);
   readonly retry = signal<DraftView | null>(null);
   private pendingEdit: { edit: Edit; before?: DesiredConfig } | null = null;
   private externalChanges = 0;
@@ -134,19 +161,29 @@ export class ConfigSession {
     const [cfg, revs] = await Promise.allSettled([this.api.config(), this.api.revisions()]);
     if (generation !== this.loading) return;
     const now = this.store.now();
-    if (cfg.status === 'fulfilled') this.applied.set(tracked(cfg.value, now, now, 60_000));
-    else this.applied.set({ ...this.applied.peek(), error: String((cfg.reason as Error).message ?? cfg.reason) });
-    if (revs.status === 'fulfilled') this.revisions.set(tracked(revs.value, now, now, 60_000));
+    batch(() => {
+      if (cfg.status === 'fulfilled' && object(cfg.value?.config)
+        && (cfg.value.revision === null || Number.isSafeInteger(cfg.value.revision))) {
+        this.applied.set(tracked(cfg.value, now, now, 60_000));
+      } else {
+        this.applied.set(failedRead(this.applied.peek(), cfg.status === 'rejected' ? cfg.reason : 'Invalid configuration response.'));
+      }
+      if (revs.status === 'fulfilled' && Array.isArray(revs.value?.revisions)
+        && revs.value.revisions.every(r => Number.isSafeInteger(r?.id))) {
+        this.revisions.set(tracked(revs.value, now, now, 60_000));
+      } else {
+        this.revisions.set(failedRead(this.revisions.peek(), revs.status === 'rejected' ? revs.reason : 'Invalid revision history response.'));
+      }
+    });
   }
 
   /** Follow only replacements of this draft. Another editor can have an
    * independent proposal on the same base that must never be adopted. */
   private async latest(id: number): Promise<DraftView> {
-    let d = await this.api.draft(id);
+    let d = checkedDraft(await this.api.draft(id), id);
     while ((d.status === 'discarded' || d.status === 'failed') && d.replaced_by !== undefined) {
-      const next = await this.api.draft(d.replaced_by);
-      if (next.id !== d.replaced_by || next.id <= d.id) throw new Error('Could not follow the saved draft. Reload the configuration.');
-      d = next;
+      if (!Number.isSafeInteger(d.replaced_by) || d.replaced_by <= d.id) throw new Error('Could not follow the saved draft. Reload the configuration.');
+      d = checkedDraft(await this.api.draft(d.replaced_by), d.replaced_by);
     }
     return d;
   }
@@ -172,16 +209,36 @@ export class ConfigSession {
     const sent = this.submitted.peek();
     if (!sent) return;
     const op = await this.api.operation(sent.id);
-    if (op.state === 'running' || op.state === 'queued') return op;
-    await this.load();
-    const retry = op.state !== 'succeeded' && this.applied.peek().value?.revision !== sent.draft.id;
-    const replacement = retry ? await this.latest(sent.draft.id).catch(() => null) : null;
     if (sent !== this.submitted.peek()) return;
+    if (!validOperation(op) || op.id !== sent.id || op.kind !== sent.kind) {
+      throw new Error('Could not verify the operation result. Check Operations & events.');
+    }
+    if (op.state === 'running' || op.state === 'queued') return op;
+    const generation = this.loading + 1;
+    await this.load();
+    if (sent !== this.submitted.peek()) return;
+    const applied = this.applied.peek();
+    // Terminal operation events can arrive before the corresponding
+    // configuration snapshot. Never use an old snapshot as a fresh base.
+    if (generation !== this.loading || applied.error !== undefined || !applied.value
+      || (op.state === 'succeeded' && (applied.value.revision ?? 0) < sent.draft.id)) {
+      throw new Error('Waiting for the controller to confirm the applied configuration.');
+    }
+    const retry = op.state !== 'succeeded' && applied.value.revision !== sent.draft.id;
+    let replacement: DraftView | null = null;
+    if (retry) {
+      try { replacement = await this.latest(sent.draft.id); }
+      catch (e) {
+        if (!(e instanceof ApiError && e.status === 404)) throw e;
+      }
+    }
+    if (sent !== this.submitted.peek()) return;
+    if (generation !== this.loading) throw new Error('The configuration changed. Checking the result again.');
     batch(() => {
       // Activation can have already saved an unapproved replacement. Only
       // use a linked successor, never a separate proposal on the same base.
       if (replacement && replacement.id !== sent.draft.id && editable(replacement)) this.setDraft(replacement);
-      if (retry) this.retry.set(sent.draft);
+      else if (retry) this.retry.set(sent.draft);
       this.submitted.set(null);
     });
   }
@@ -221,6 +278,7 @@ export class ConfigSession {
   }
 
   private setDraft<T extends DraftView | null>(d: T): T {
+    if (d) checkedDraft(d);
     batch(() => {
       this.draft.set(d);
       this.retry.set(null);
@@ -240,7 +298,7 @@ export class ConfigSession {
     const next = await this.latest(old.id);
     this.externalChanges++;
     if (editable(next)) {
-      if (next.id === old.id) throw e;
+      if (next.id === old.id) throw new Error('The controller could not confirm the latest draft. Try again.', { cause: e });
       return this.setDraft(next);
     }
     if (next.status === 'applying') throw new Error('The configuration is being applied. Wait for it to finish.');
@@ -322,6 +380,7 @@ export class ConfigSession {
       return this.setDraft(await send(d.id));
     } catch (e) {
       const next = await this.recover(d, e);
+      if (!edit.secrets && alreadySaved(next.config, edit.patch)) return next;
       const fields = overlaps(d.config, next.config, edit.patch);
       if (fields.length || edit.secrets) return this.hold(edit, d.config);
       try {
@@ -340,6 +399,26 @@ export class ConfigSession {
     const pending = this.pendingEdit;
     if (!pending) return;
     const conflicts = this.editConflict.peek();
+    const old = this.draft.peek();
+    if (keepMine && !conflicts && old) {
+      // Ask the controller before repeating a save whose response was lost.
+      // Keep the pending edit intact if that read also fails.
+      const next = await this.latest(old.id);
+      if (pending !== this.pendingEdit || old !== this.draft.peek()) return;
+      if (next.id !== old.id && editable(next)) {
+        this.externalChanges++;
+        this.setDraft(next);
+        if (pending.edit.secrets || overlaps(old.config, next.config, pending.edit.patch).length) {
+          this.saveFailed.set(false);
+          return this.hold(pending.edit, old.config);
+        }
+        if (alreadySaved(next.config, pending.edit.patch)) {
+          this.pendingEdit = null;
+          this.saveFailed.set(false);
+          return;
+        }
+      }
+    }
     this.pendingEdit = null;
     this.editConflict.set(null);
     this.saveFailed.set(false);
@@ -377,6 +456,7 @@ export class ConfigSession {
   validate(): Promise<boolean> {
     return this.queue(async () => {
       const r = await this.preview((id) => this.api.validateDraft(id));
+      if (typeof r?.valid !== 'boolean' || !validIssues(r.issues)) throw new Error('Incomplete validation report. Validate again.');
       this.issues.set(r.issues);
       return r.valid;
     });
@@ -385,6 +465,14 @@ export class ConfigSession {
   private async computePlan(): Promise<Plan> {
     this.plan.set(null);
     const p = await this.preview((id) => this.api.planDraft(id));
+    const current = this.draft.peek();
+    if (!current || p?.draft !== current.id || p.base !== current.base
+      || typeof p.plan_hash !== 'string' || !p.plan_hash.trim() || typeof p.requires_approval !== 'boolean'
+      || !Array.isArray(p.diff) || !p.diff.every(d => typeof d?.path === 'string')
+      || !Array.isArray(p.steps) || !p.steps.every(s => typeof s?.name === 'string' && typeof s.description === 'string'
+        && ['none', 'reload', 'brief_interruption', 'forwarding_interruption', 'host_network'].includes(s.impact))) {
+      throw new Error('Could not verify the plan for this draft. Review the settings and plan again.');
+    }
     this.plan.set(p);
     return p;
   }
@@ -395,7 +483,7 @@ export class ConfigSession {
 
   /** Keep review, confirmation and submission bound to the exact same
    * revision. Never replay an approval or a disruptive request. */
-  private submit(run: (p: Plan) => Promise<OperationAccepted | null>): Promise<OperationAccepted | null> {
+  private submit(kind: 'setup.activate' | 'config.apply', run: (p: Plan) => Promise<OperationAccepted | null>): Promise<OperationAccepted | null> {
     return this.queue(async () => {
       await this.ready();
       const plan = this.plan.peek() ?? await this.computePlan();
@@ -404,7 +492,7 @@ export class ConfigSession {
       try {
         const accepted = await run(plan);
         if (accepted) batch(() => {
-          this.submitted.set({ id: accepted.operation_id, draft });
+          this.submitted.set({ id: accepted.operation_id, draft, kind });
           this.setDraft(null);
         });
         return accepted;
@@ -420,21 +508,32 @@ export class ConfigSession {
     });
   }
 
+  private async acknowledge(request: Promise<OperationAccepted>): Promise<OperationAccepted> {
+    try {
+      const accepted = await request;
+      if (isAccepted(accepted) && accepted.operation_id.trim()) return accepted;
+    } catch (e) {
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408) throw e;
+      throw new Error('The controller did not confirm the request. Check Operations & events before trying again. ' + describeError(e), { cause: e });
+    }
+    throw new Error('The controller returned no operation ID. Check Operations & events before trying again.');
+  }
+
   apply(confirm: PlanConfirm): Promise<OperationAccepted | null> {
-    return this.submit(async (plan) => {
+    return this.submit('config.apply', async (plan) => {
       const disruptive = isDisruptive(plan);
       const confirmation = await confirm(plan, disruptive);
       if (confirmation === false) return null;
       if (plan.requires_approval || disruptive) {
         await this.api.approveDraft(plan.draft, { plan_hash: plan.plan_hash, confirmation });
       }
-      return this.api.applyDraft(plan.draft, { plan_hash: plan.plan_hash });
+      return this.acknowledge(this.api.applyDraft(plan.draft, { plan_hash: plan.plan_hash }));
     });
   }
 
   activate(confirm: (p: Plan) => Promise<boolean>): Promise<OperationAccepted | null> {
-    return this.submit(async (plan) => (await confirm(plan))
-      ? this.api.activate({ draft: plan.draft, plan_hash: plan.plan_hash, confirmation: CONFIRM.activate })
+    return this.submit('setup.activate', async (plan) => (await confirm(plan))
+      ? this.acknowledge(this.api.activate({ draft: plan.draft, plan_hash: plan.plan_hash, confirmation: CONFIRM.activate }))
       : null);
   }
 
@@ -445,7 +544,10 @@ export class ConfigSession {
         try {
           await this.api.discardDraft(d.id);
         } catch (e) {
-          if (!stale(e) || editable(await this.api.draft(d.id))) throw e;
+          if (!stale(e)) throw e;
+          if (editable(checkedDraft(await this.api.draft(d.id), d.id))) {
+            throw new Error('The draft is still saved. Review the current settings before trying to discard it again.', { cause: e });
+          }
         }
       }
       this.pendingEdit = null;
@@ -468,7 +570,15 @@ export class ConfigSession {
       }
       const fresh = await this.api.createDraft({ base: c.current_revision, config: null });
       const result = Object.keys(patch).length ? await this.write(fresh, { patch }) : this.setDraft(fresh);
-      if (old) await this.api.discardDraft(old.id).catch(() => undefined);
+      if (old) {
+        try { await this.api.discardDraft(old.id); }
+        catch (e) {
+          if (!stale(e)) {
+            await this.load();
+            throw new Error(`Rebased settings saved as r${result.id}. Could not confirm removal of old draft r${old.id}. ${describeError(e)}`, { cause: e });
+          }
+        }
+      }
       await this.load();
       return result;
     });

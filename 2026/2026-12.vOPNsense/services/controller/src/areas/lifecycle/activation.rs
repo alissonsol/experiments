@@ -931,15 +931,8 @@ async fn stop_for_rollback(c: &AppState, actor: &vop_domain::ids::Actor) -> Resu
     let Some(uuid) = support::vm_uuid(c) else {
         return Ok(());
     };
-    recovery::stop(c);
-    c.areas.lifecycle.expect_stop();
-    let t = c.areas.lifecycle.tuning();
-    let out = c
-        .ports
-        .hypervisor
-        .shutdown_graceful(uuid, t.shutdown_timeout)
-        .await
-        .map_err(|e| StepError::new(e.to_string()))?;
+    recovery::stop_and_wait(c).await.map_err(StepError::new)?;
+    let out = vm::shutdown(c, uuid, None).await.map_err(StepError::new)?;
     if out == ShutdownOutcome::TimedOut {
         let conf = OperatorConfirmation::verify(
             &actor.user,
@@ -947,14 +940,11 @@ async fn stop_for_rollback(c: &AppState, actor: &vop_domain::ids::Actor) -> Resu
             ConfirmableAction::ForceStop.confirmation_phrase(),
         )
         .map_err(|e| StepError::new(e.to_string()))?;
-        c.areas.lifecycle.expect_stop();
-        c.ports
-            .hypervisor
-            .destroy(uuid, &StopAuthorization::Operator(conf))
+        vm::shutdown(c, uuid, Some(&StopAuthorization::Operator(conf)))
             .await
-            .map_err(|e| StepError::new(e.to_string()))?;
+            .map_err(StepError::new)?;
     }
-    c.ports.guest.clear();
+    vm::disconnect_guest(c);
     Ok(())
 }
 

@@ -481,8 +481,14 @@ Choose **Apply** and confirm, or **Discard** to drop the proposal. The setup
 wizard ends with **Activate**. Saving a draft leaves the running settings
 unchanged.
 
-- If a save fails, the edit stays in this window. **Retry save** when the
-  controller is ready, or **Cancel unsaved edit** to return to the saved draft.
+- If a save fails, the edit stays in this window. **Retry save** checks
+  whether the controller already saved the edit before sending it again.
+  Choose **Cancel unsaved edit** to return to the saved draft.
+- If the controller disconnects during **Apply**, **Activate** or **Restore
+  Ubuntu networking**, check **Operations & events** before trying again.
+  A missing reply can mean the operation is already running. When an
+  operation ID is available, the GUI continues checking its status.
+  A warning identifies settings or history from the last successful read.
 - If another window edits the same draft, the GUI follows the newer draft
   and retries a change to a different field. For overlapping edits or a
   password change, choose **Keep my edit** or **Use newer settings**.
@@ -574,6 +580,10 @@ scripts/ops/status.sh [--json]          # vopnsensectl status
 vopnsensectl operations list
 vopnsensectl operations watch <id>      # exit 0 succeeded, 70 failed/cancelled/rolled back
 ```
+
+If a status read fails temporarily, `operations watch` retries the read up
+to twice. After a longer outage, list the operations and resume watching
+the same ID. Watching an operation never submits it again.
 
 ### 4.6 Updates
 

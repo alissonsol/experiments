@@ -421,11 +421,22 @@ impl Lifecycle {
     /// (operator stop, automatic restart, deactivation): the next
     /// non-crash `Stopped` event within the expected window is reported to
     /// recovery as expected. Crashes are never expected.
-    pub fn expect_stop(&self) {
-        let w = self.tuning.read().expected_window;
-        self.expected_stops
-            .lock()
-            .push(std::time::Instant::now() + w);
+    pub fn expect_stop(&self) -> std::time::Instant {
+        let now = std::time::Instant::now();
+        let deadline = now + self.tuning.read().expected_window;
+        let mut stops = self.expected_stops.lock();
+        stops.retain(|t| *t >= now);
+        stops.push(deadline);
+        deadline
+    }
+
+    /// An unsuccessful shutdown generates no expected stop. Leave any
+    /// earlier pending events alone, including one already consumed.
+    fn cancel_expected_stop(&self, deadline: std::time::Instant) {
+        let mut stops = self.expected_stops.lock();
+        if let Some(index) = stops.iter().rposition(|t| *t == deadline) {
+            stops.remove(index);
+        }
     }
 
     /// Consumes one announced stop, if any is still pending.

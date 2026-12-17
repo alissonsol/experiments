@@ -159,11 +159,31 @@ pub async fn acquire(
     let checksums = verify::parse_checksums(&String::from_utf8_lossy(&sums_text))?;
     let signature = verify::decode_signature(&sig_bytes)?;
 
-    download_resumable(fetch, plan, progress).await?;
+    // Each interruption leaves only flushed bytes in the partial. Reopen
+    // the file and request just the tail. Never retry verification failures.
+    for attempt in 0..3 {
+        match download_resumable(fetch, plan, progress).await {
+            Err(DownloadError::Fetch {
+                source: FetchError::Interrupted(_),
+                ..
+            }) if attempt < 2 => {
+                tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
+            }
+            result => {
+                result?;
+                break;
+            }
+        }
+    }
 
     let compressed_name = plan.files.kind.compressed_name(&plan.files.version);
-    let bz_hash =
-        verify::sha256_file(&plan.compressed_partial).inspect_err(|_| plan.discard_partials())?;
+    // Hashing the full image must not hold up health checks or other
+    // connection deadlines on the async runtime.
+    let compressed = plan.compressed_partial.clone();
+    let bz_hash = tokio::task::spawn_blocking(move || verify::sha256_file(&compressed))
+        .await
+        .map_err(|e| io_err(&plan.compressed_partial)(std::io::Error::other(e)))?
+        .inspect_err(|_| plan.discard_partials())?;
     if let Err(e) = verify::check_checksum(&checksums, &compressed_name, &hex::encode(bz_hash)) {
         plan.discard_partials();
         return Err(e.into());
@@ -235,16 +255,32 @@ async fn download_resumable(
         url: url.to_string(),
         source,
     };
-    let offset = plan.resume_offset();
+    let mut offset = match tokio::fs::metadata(&plan.compressed_partial).await {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(io_err(&plan.compressed_partial)(e)),
+    };
     let resp = match fetch.get_stream(url, offset).await {
         // Range not satisfiable: the partial file is unusable; restart.
-        Err(FetchError::Status(416)) => {
-            let _ = tokio::fs::remove_file(&plan.compressed_partial).await;
-            fetch.get_stream(url, 0).await.map_err(fetch_err)?
+        Err(FetchError::Status(416)) if offset > 0 => {
+            // Preserve the partial until a fresh response is available.
+            offset = 0;
+            fetch.get_stream(url, offset).await.map_err(fetch_err)?
         }
         other => other.map_err(fetch_err)?,
     };
     let append = resp.status == 206 && offset > 0;
+    if resp.status != 200 && !append {
+        return Err(fetch_err(FetchError::Status(resp.status)));
+    }
+    let mut done = if append { offset } else { 0 };
+    let total = resp
+        .content_length
+        .map(|n| {
+            n.checked_add(done)
+                .ok_or_else(|| fetch_err(FetchError::InvalidRange(done)))
+        })
+        .transpose()?;
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -253,8 +289,16 @@ async fn download_resumable(
         .open(&plan.compressed_partial)
         .await
         .map_err(io_err(&plan.compressed_partial))?;
-    let mut done = if append { offset } else { 0 };
-    let total = resp.content_length.map(|l| l + done);
+    if append
+        && file
+            .metadata()
+            .await
+            .map_err(io_err(&plan.compressed_partial))?
+            .len()
+            != offset
+    {
+        return Err(fetch_err(FetchError::InvalidRange(offset)));
+    }
     let mut body = resp.body;
     while let Some(chunk) = body.next().await {
         let chunk = match chunk {
@@ -266,15 +310,26 @@ async fn download_resumable(
                 return Err(fetch_err(e));
             }
         };
+        let next = done
+            .checked_add(chunk.len() as u64)
+            .filter(|n| total.is_none_or(|t| *n <= t))
+            .ok_or_else(|| fetch_err(FetchError::InvalidRange(done)))?;
         file.write_all(&chunk)
             .await
             .map_err(io_err(&plan.compressed_partial))?;
-        done += chunk.len() as u64;
+        done = next;
         progress(Progress::Downloading { done, total });
     }
     file.flush()
         .await
         .map_err(io_err(&plan.compressed_partial))?;
+    if let Some(expected) = total
+        && expected != done
+    {
+        return Err(fetch_err(FetchError::Interrupted(format!(
+            "received {done} of {expected} bytes"
+        ))));
+    }
     file.sync_all()
         .await
         .map_err(io_err(&plan.compressed_partial))?;
@@ -400,8 +455,9 @@ mod tests {
     #[tokio::test]
     async fn resumes_after_interruption() {
         let f = fixture(false, false);
+        std::fs::create_dir_all(f.plan.compressed_partial.parent().expect("p")).expect("mk");
         *f.fetch.cut_after.lock().expect("l") = Some(5_000);
-        let err = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {})
+        let err = download_resumable(&f.fetch, &f.plan, &|_| {})
             .await
             .expect_err("cut");
         assert!(matches!(err, DownloadError::Fetch { .. }));
@@ -415,6 +471,154 @@ mod tests {
             vec![0, 5_000]
         );
         assert_eq!(std::fs::read(&f.plan.image_final).expect("img"), f.image);
+    }
+
+    #[tokio::test]
+    async fn uninterrupted_acquire_resumes_a_transient_failure_automatically() {
+        let f = fixture(false, false);
+        *f.fetch.cut_after.lock().expect("l") = Some(2500);
+        acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {})
+            .await
+            .expect("auto resume");
+        assert_eq!(*f.fetch.requested_offsets.lock().expect("l"), vec![0, 2500]);
+        assert_eq!(std::fs::read(f.plan.image_final).expect("img"), f.image);
+    }
+
+    #[tokio::test]
+    async fn repeated_interruptions_stop_after_three_attempts_and_preserve_partial() {
+        let mut f = fixture(false, false);
+        std::fs::create_dir_all(f.plan.compressed_partial.parent().expect("p")).expect("mk");
+        std::fs::write(&f.plan.compressed_partial, b"previous").expect("partial");
+        f.fetch.fail(
+            f.plan.files.image.as_str(),
+            FetchError::Interrupted("reset".into()),
+        );
+        let err = acquire(&f.fetch, &f.plan, &f.ring, DEFAULT_MAX_IMAGE_BYTES, &|_| {})
+            .await
+            .expect_err("bounded");
+        assert!(matches!(
+            err,
+            DownloadError::Fetch {
+                source: FetchError::Interrupted(_),
+                ..
+            }
+        ));
+        assert_eq!(*f.fetch.requested_offsets.lock().expect("l"), vec![8, 8, 8]);
+        assert_eq!(
+            std::fs::read(f.plan.compressed_partial).expect("unchanged"),
+            b"previous"
+        );
+        assert!(!f.plan.image_final.exists());
+    }
+
+    #[tokio::test]
+    async fn silent_truncation_is_resumable_and_an_overlong_chunk_is_not_appended() {
+        let mut f = fixture(false, false);
+        let partial = &f.plan.compressed_partial;
+        std::fs::create_dir_all(partial.parent().expect("p")).expect("mk");
+        f.fetch.add(f.plan.files.image.as_str(), b"abcde");
+        f.fetch.reported_length = Some(6);
+        let result = download_resumable(&f.fetch, &f.plan, &|_| {}).await;
+        assert!(matches!(
+            result,
+            Err(DownloadError::Fetch {
+                source: FetchError::Interrupted(_),
+                ..
+            })
+        ));
+        assert_eq!(std::fs::read(partial).expect("saved"), b"abcde");
+        f.fetch.add(f.plan.files.image.as_str(), b"abcdefgh");
+        for length in [2, u64::MAX] {
+            f.fetch.reported_length = Some(length);
+            let result = download_resumable(&f.fetch, &f.plan, &|_| {}).await;
+            assert!(matches!(
+                result,
+                Err(DownloadError::Fetch {
+                    source: FetchError::InvalidRange(5),
+                    ..
+                })
+            ));
+            assert_eq!(std::fs::read(partial).expect("unchanged"), b"abcde");
+        }
+        assert!(!f.plan.image_final.exists());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_partial_path_stops_before_fetching_any_data() {
+        let f = fixture(false, false);
+        let parent = f.plan.compressed_partial.parent().expect("p");
+        std::fs::write(parent, b"existing file").expect("file");
+        let result = download_resumable(&f.fetch, &f.plan, &|_| {}).await;
+        assert!(matches!(result, Err(DownloadError::Io { .. })));
+        assert!(f.fetch.requested_offsets.lock().expect("lock").is_empty());
+        assert_eq!(std::fs::read(parent).expect("unchanged"), b"existing file");
+    }
+
+    #[tokio::test]
+    async fn bad_range_preserves_partial_and_416_restarts_only_after_a_fresh_response() {
+        use crate::sys::http::ReqwestFetcher;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+        let server = MockServer::start().await;
+        let fetch = ReqwestFetcher::new().expect("client");
+        let mut f = fixture(false, false);
+        std::fs::create_dir_all(f.plan.compressed_partial.parent().expect("p")).expect("mk");
+        std::fs::write(&f.plan.compressed_partial, b"abc").expect("partial");
+        for (route, response) in [
+            (
+                "wrong",
+                ResponseTemplate::new(206).insert_header("Content-Range", "bytes 2-4/5"),
+            ),
+            ("missing", ResponseTemplate::new(206)),
+        ] {
+            f.plan.files.image =
+                url::Url::parse(&format!("{}/{route}", server.uri())).expect("url");
+            Mock::given(method("GET"))
+                .and(path(format!("/{route}")))
+                .and(header("Range", "bytes=3-"))
+                .respond_with(response.set_body_string("xyz"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = download_resumable(&fetch, &f.plan, &|_| {}).await;
+            assert!(matches!(
+                result,
+                Err(DownloadError::Fetch {
+                    source: FetchError::InvalidRange(3),
+                    ..
+                })
+            ));
+            assert_eq!(
+                std::fs::read(&f.plan.compressed_partial).expect("partial"),
+                b"abc"
+            );
+        }
+        for (route, status) in [("unavailable", 503), ("restart", 200)] {
+            f.plan.files.image =
+                url::Url::parse(&format!("{}/{route}", server.uri())).expect("url");
+            Mock::given(method("GET"))
+                .and(path(format!("/{route}")))
+                .and(header("Range", "bytes=3-"))
+                .respond_with(ResponseTemplate::new(416))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/{route}")))
+                .respond_with(ResponseTemplate::new(status).set_body_string("fresh"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = download_resumable(&fetch, &f.plan, &|_| {}).await;
+            assert_eq!(result.is_ok(), status == 200);
+            let expected: &[u8] = if status == 200 { b"fresh" } else { b"abc" };
+            assert_eq!(
+                std::fs::read(&f.plan.compressed_partial).expect("partial"),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
@@ -522,7 +726,11 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/f"))
             .and(header("Range", "bytes=4000-"))
-            .respond_with(ResponseTemplate::new(206).set_body_bytes(body[4000..].to_vec()))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", "bytes 4000-9999/10000")
+                    .set_body_bytes(body[4000..].to_vec()),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))

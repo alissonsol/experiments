@@ -206,6 +206,20 @@ impl Harness {
             &[IP, "-j", "link", "show", "dev", lan],
             CommandOutput::ok(format!(r#"[{{"ifname":"{lan}","master":"br-lan"}}]"#)),
         );
+        for nic in [wan, lan] {
+            self.exec.on(
+                &[IP, "-j", "addr", "show", "dev", nic],
+                CommandOutput::ok(format!(r#"[{{"ifname":"{nic}","addr_info":[]}}]"#)),
+            );
+        }
+    }
+
+    pub fn loaded_table(&self, family: &str, name: &str) {
+        use vopnsense_privileged::{CommandOutput, commands::NFT};
+        self.exec.on(
+            &[NFT, "list", "table", family, name],
+            CommandOutput::ok(format!("table {family} {name} {{\n}}\n")),
+        );
     }
 
     pub fn argvs(&self) -> Vec<Vec<String>> {

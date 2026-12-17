@@ -433,6 +433,13 @@ impl Ingestor {
         out
     }
 
+    // A closed telemetry writer cannot recover by reopening the network
+    // connection. Report why ingestion stopped and leave its checkpoint intact.
+    fn writer_stopped(&self, error: TelemetryError) {
+        tracing::error!(%error, "guest stream ingestion stopped");
+        self.bump(|c| c.last_error = Some(format!("telemetry writer stopped: {error}")));
+    }
+
     /// Reads one connection to its end. Returns `Ok(true)` when the
     /// telemetry writer reported a stream gap (reconnect from the
     /// checkpoint), `Ok(false)` when the connection ended.
@@ -441,10 +448,24 @@ impl Ingestor {
         src: &mut dyn RecordSource,
         cancel: &CancellationToken,
     ) -> Result<bool, TelemetryError> {
+        // A quiet guest still sends heartbeats. Respect the full supported
+        // interval (1..=3600s), allowing a missed heartbeat before reconnect.
+        self.read_with_idle_limit(src, cancel, Duration::from_secs(2 * 3600))
+            .await
+    }
+
+    async fn read_with_idle_limit(
+        &self,
+        src: &mut dyn RecordSource,
+        cancel: &CancellationToken,
+        idle: Duration,
+    ) -> Result<bool, TelemetryError> {
         loop {
             let next = tokio::select! {
+                biased;
                 () = cancel.cancelled() => return Ok(false),
                 n = src.next_record() => n,
+                () = tokio::time::sleep(idle) => Some(Err("guest stream timed out waiting for a record or heartbeat".into())),
             };
             match next {
                 None => return Ok(false),
@@ -478,11 +499,22 @@ pub async fn run_stream(
     while !cancel.is_cancelled() {
         refresh(&ing);
         let cp = ing.resume_checkpoint();
-        match port.open(cp).await {
+        let opened = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            result = port.open(cp) => result,
+        };
+        match opened {
             Ok(mut src) => {
                 ing.bump(|c| c.connections += 1);
                 if gap {
-                    if ing.ingest.stream_resynced().await.is_err() {
+                    let acknowledged = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        result = ing.ingest.stream_resynced() => result,
+                    };
+                    if let Err(e) = acknowledged {
+                        ing.writer_stopped(e);
                         return;
                     }
                     ing.bump(|c| c.resyncs += 1);
@@ -493,7 +525,10 @@ pub async fn run_stream(
                         continue;
                     }
                     Ok(false) => gap = false,
-                    Err(_) => return,
+                    Err(e) => {
+                        ing.writer_stopped(e);
+                        return;
+                    }
                 }
             }
             Err(e) => ing.bump(|c| c.last_error = Some(e.to_string())),
