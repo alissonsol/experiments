@@ -24,7 +24,7 @@
 #     (systemd-creds encrypt --with-key=auto), prepares the runtime root
 #     (marker; a marked root initialized in setup mode by the operator is
 #     handed over to vopnsense) and adds the invoking operator (PKEXEC_UID) to vopnsense-admin;
-#   * keeps the VM directories of the runtime root (vm/, cache/, images/)
+#   * creates missing VM directories (vm/, cache/, images/) and keeps them
 #     owned by vopnsense, 0750, without setgid or sticky bit (never
 #     group-writable for the QEMU user), at every install and upgrade;
 #   * installs the management-link guard ruleset (/etc/vopnsense/mgmt-guard.nft:
@@ -661,7 +661,11 @@ adopt_marked_root() {
 normalize_vm_dirs() {
   local rr="$1" d
   for d in "${VM_SUBDIRS[@]}"; do
-    [[ -e "$d" || -L "$d" ]] || continue
+    # The controller opens an installer-created marker without initializing
+    # the layout. qemu-img and fallocate need their parent directories.
+    if [[ ! -e "$d" && ! -L "$d" ]]; then
+      mkdir -m 0750 -- "./$d" || die "$EX_SOFTWARE" "cannot create VM directory $rr/$d"
+    fi
     if [[ -L "$d" || ! -d "$d" ]]; then
       log "WARNING: runtime root $rr: VM directory $d is a symlink or not a directory; owner and mode not normalized"
       continue
@@ -815,8 +819,8 @@ check_qemu_reach() {
 # it to the QEMU user:group); "kvm" is already granted by vopnsense.sysusers.
 # (2) The runtime root is vopnsense:vopnsense 0750, so QEMU could not reach
 # the disks below it: a tmpfiles.d file gives the QEMU user search-only
-# access (--x) to the root and, as a default ACL, to every directory created
-# below it later (vm/, cache/, images/...). Files gain nothing: their ACL mask
+# access (--x) to the root and VM directories, with a default ACL for
+# directories created below them later. Files gain nothing: their ACL mask
 # is their group mode (0640 -> r--), so the --x entry is ineffective on them,
 # and the default base entries equal the controller's UMask=0027. The file is
 # applied now and at every boot; systemd-tmpfiles refuses unsafe symlink

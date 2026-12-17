@@ -338,7 +338,8 @@ does the following:
   entry;
 - creates `/etc/vopnsense/approval.key` and the encrypted credential
   `/etc/vopnsense/master.cred`;
-- prepares the runtime root and adds you to `vopnsense-admin`;
+- prepares the runtime root, creates missing `vm/`, `cache/` and `images/`
+  directories and adds you to `vopnsense-admin`;
 - enables `vopnsense-boot-guard.service`, `vopnsense-privileged.socket` and
   `vopnsensed.service`;
 - as its last step, switches `/opt/vopnsense/current` and writes
@@ -376,6 +377,14 @@ backup before that step. Either operation stops before changing the
 topology if the backup cannot be saved and recorded. Automatic activation
 rollback uses that attempt’s backup. [Manual recovery](recovery.md#4-deactivate-and-restore)
 defaults to the first backup, even after a failed activation or later retries.
+
+If **define VM** fails with `No such file or directory` when creating
+`vm/system.qcow2.partial`, check that the runtime volume is mounted.
+Older installers could leave the VM disk directories missing. With the
+volume mounted, [update the installation](#23-update-an-existing-installation)
+to create the directories and apply QEMU access permissions. Review the
+plan again from the local console before retrying activation. This failure
+occurs before the host bridge changes.
 
 When the bootstrap fails, or `vop-guestd` does not answer after it, and
 the last prerequisites check found a host firewall warning on the input

@@ -168,10 +168,12 @@ uninstall while the network is activated).
 - **VM disks below the runtime root.** The runtime root is
   `vopnsense:vopnsense 0750`, so QEMU (user `libvirt-qemu`) could not reach
   `vm/system.qcow2`, `vm/nvram.fd` or `cache/cache.raw`: libvirt changes the
-  ownership of the image files only, not of their directories. The installer
-  writes `/etc/tmpfiles.d/vopnsense-runtime-root.conf` with
+  ownership of the image files only, not of their directories. On every
+  install or upgrade the installer creates any missing `vm/`, `cache/` and
+  `images/` directories and sets them to `vopnsense:vopnsense 0750`.
+  It writes `/etc/tmpfiles.d/vopnsense-runtime-root.conf` with
   `a+ <root> - - - - u:libvirt-qemu:--x,d:u::rwx,d:g::r-x,d:o::---,d:u:libvirt-qemu:--x`
-  (and the same for `vm/`, `cache/` and `images/` when they already exist),
+  (and the same for each of those three directories),
   applies it, and `systemd-tmpfiles-setup` re-applies it at every boot.
   libvirt is often installed after the service (the prerequisites operation
   in normal mode), and the QEMU user does not exist before that, so the ACL

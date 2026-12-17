@@ -195,7 +195,7 @@ test_user_owned_existing_root_is_taken_over_safely() {
   grep -qE "^\[in $RR\] chown -h -- vopnsense:vopnsense \./\.vopnsense-root\.[A-Za-z0-9]{6}\$" "$plan" \
     || fail "marker not chowned cwd-relative"
   n_root="$(grep -n -F "[in $RR] chown -h -- root:root ." "$plan" | cut -d: -f1)"
-  n_marker="$(grep -n -F "[in $RR] chown -h -- vopnsense:vopnsense ./" "$plan" | cut -d: -f1)"
+  n_marker="$(grep -n -F "[in $RR] chown -h -- vopnsense:vopnsense ./.vopnsense-root." "$plan" | cut -d: -f1)"
   n_dir="$(grep -n -xF "[in $RR] chown -h -- vopnsense:vopnsense ." "$plan" | cut -d: -f1)"
   [[ $n_root -lt $n_marker && $n_marker -lt $n_dir ]] || fail "order: take over ($n_root), marker ($n_marker), hand over ($n_dir)"
   if grep -E '^chown ' "$plan" | grep -v -- ' -h ' | grep -v -- '--no-dereference'; then
@@ -524,12 +524,16 @@ test_runtime_root_acl_for_default_qemu_user() {
   assert_mode "$conf" 644
   local acl="u:libvirt-qemu:--x,d:u::rwx,d:g::r-x,d:o::---,d:u:libvirt-qemu:--x"
   assert_line "$conf" "a+ $RR - - - - $acl"
-  [[ "$(grep -c '^a+ ' "$conf")" -eq 1 ]] || fail "only the root exists on a fresh install"
+  local d
+  for d in vm cache images; do
+    assert_line "$conf" "a+ $RR/$d - - - - $acl"
+  done
+  assert_eq "$(grep -c '^a+ ' "$conf")" 4 "ACLs for the root and VM directories"
   assert_line "$DEST/.vopnsense-install-plan" "systemd-tmpfiles --create $conf"
   # kvm is granted by sysusers: no extra group membership
   if grep -q '^gpasswd -a vopnsense ' "$DEST/.vopnsense-install-plan"; then fail "unneeded group change"; fi
-  # reinstall with existing VM directories: each gets the ACL too; links never
-  mkdir -p "$DEST$RR/vm" "$DEST$RR/images"
+  # Reinstall with a symlink in place of a VM directory. It gets no ACL.
+  rmdir "$DEST$RR/cache"
   ln -s /etc "$DEST$RR/cache"
   assert_rc 0 dry_install
   assert_line "$conf" "a+ $RR/vm - - - - $acl"
@@ -656,9 +660,6 @@ test_runtime_root_acl_applies_with_systemd_tmpfiles() {
   mkdir -p "$DEST/etc/libvirt"
   printf 'user = "%s"\ngroup = "kvm"\n' "$who" > "$DEST/etc/libvirt/qemu.conf"
   assert_rc 0 dry_install --runtime-root "$RR"
-  # a reinstall once the controller has created vm/
-  mkdir -m 0750 "$DEST$RR/vm"
-  assert_rc 0 dry_install
   local conf="$DEST/etc/tmpfiles.d/vopnsense-runtime-root.conf"
   assert_rc 0 systemd-tmpfiles --create --root="$DEST" "$conf"
   local acl
@@ -782,11 +783,15 @@ test_vm_dirs_normalized_on_install_and_upgrade() {
   setup_release
   local plan="$DEST/.vopnsense-install-plan" d n_vm n_root
   assert_rc 0 dry_install --runtime-root "$RR"
-  mkdir "$DEST$RR"/{vm,cache,images}
+  for d in vm cache images; do
+    [[ -d "$DEST$RR/$d" && ! -L "$DEST$RR/$d" ]] || fail "missing VM directory on fresh install: $d"
+    assert_mode "$DEST$RR/$d" 750
+    assert_line "$plan" "[in $RR] chown -h -- vopnsense:vopnsense ./$d"
+  done
   chmod 2770 "$DEST$RR/vm"
   chmod 3777 "$DEST$RR/cache"
   chmod 0700 "$DEST$RR/images"
-  : > "$DEST$RR/vm/system.qcow2"
+  printf 'existing disk\n' > "$DEST$RR/vm/system.qcow2"
   chmod 0600 "$DEST$RR/vm/system.qcow2"
   # upgrade: the runtime root comes from install.toml
   assert_rc 0 dry_install
@@ -798,6 +803,7 @@ test_vm_dirs_normalized_on_install_and_upgrade() {
   # directory inodes; a dry-run reinstall also re-runs the setup-mode
   # adoption, whose recursive pass leaves a 0600 file as it is)
   assert_mode "$DEST$RR/vm/system.qcow2" 600
+  assert_eq "$(cat "$DEST$RR/vm/system.qcow2")" "existing disk"
   n_vm="$(grep -n -xF "[in $RR] chown -h -- vopnsense:vopnsense ./vm" "$plan" | tail -n 1 | cut -d: -f1)"
   n_root="$(grep -n -xF "[in $RR] chown -h -- vopnsense:vopnsense ." "$plan" | tail -n 1 | cut -d: -f1)"
   [[ -n "$n_vm" && -n "$n_root" && $n_vm -lt $n_root ]] || fail "vm/ ($n_vm) normalized before the root is handed over ($n_root)"
@@ -805,6 +811,25 @@ test_vm_dirs_normalized_on_install_and_upgrade() {
   assert_rc 0 dry_install
   for d in vm cache images; do
     assert_mode "$DEST$RR/$d" 750
+  done
+}
+
+# Older installers could leave a marked root with downloaded images but
+# neither parent directory for qemu-img and fallocate.
+test_reinstall_repairs_missing_vm_directories() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR"
+  local root="$DEST$RR" marker d
+  marker="$(cat "$root/.vopnsense-root")"
+  printf 'verified image\n' > "$root/images/appliance.img"
+  rmdir "$root/vm" "$root/cache"
+  assert_rc 0 dry_install
+  assert_eq "$(cat "$root/.vopnsense-root")" "$marker"
+  assert_eq "$(cat "$root/images/appliance.img")" "verified image"
+  for d in vm cache; do
+    assert_mode "$root/$d" 750
+    assert_line "$DEST/.vopnsense-install-plan" "[in $RR] chown -h -- vopnsense:vopnsense ./$d"
+    assert_contains "$(cat "$DEST/etc/tmpfiles.d/vopnsense-runtime-root.conf")" "a+ $RR/$d - - - - u:libvirt-qemu:--x,"
   done
 }
 
@@ -817,6 +842,7 @@ test_vm_dir_symlink_left_untouched() {
   mkdir "$victim"
   chmod 2755 "$victim"
   assert_rc 0 dry_install --runtime-root "$RR"
+  rmdir "$DEST$RR/vm"
   ln -s "$victim" "$DEST$RR/vm"
   assert_rc 0 dry_install
   assert_contains "$OUT" "VM directory vm is a symlink or not a directory; owner and mode not normalized"
