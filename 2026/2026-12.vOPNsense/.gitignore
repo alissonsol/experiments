@@ -12,6 +12,8 @@
 .DS_Store
 
 # Never check in deployment state, logs, qualification runs or guest images.
+/net_reset.sh
+/.net_reset.sh.*
 /.data/
 /runtime/
 /.local/

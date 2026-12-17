@@ -66,9 +66,11 @@ required=(
   'packaging/systemd/vopnsense-privileged.socket'
   'packaging/systemd/vopnsensed.service'
   'run.sh'
+  'setup.sh'
   'scripts/BUILD.bazel'
   'scripts/README.md'
   'scripts/bootstrap/install-build-prerequisites.sh'
+  'scripts/bootstrap/network_snapshot.py'
   'scripts/client/Install-vOPNsenseCA.ps1'
   'scripts/client/README.md'
   'scripts/client/Remove-vOPNsenseCA.ps1'
@@ -199,7 +201,7 @@ check_script() {
 while IFS= read -r -d '' f; do
   check_script "$f"
 done < <(find scripts -type f -name '*.sh' -print0 | LC_ALL=C sort -z)
-for f in build.sh run.sh packaging/libexec/vopnsense-install; do
+for f in setup.sh build.sh run.sh packaging/libexec/vopnsense-install; do
   [[ -f "$f" ]] && check_script "$f"
 done
 for f in scripts/client/Install-vOPNsenseCA.ps1 scripts/client/Remove-vOPNsenseCA.ps1; do

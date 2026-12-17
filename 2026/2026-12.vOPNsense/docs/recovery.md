@@ -155,6 +155,34 @@ untested on a real kernel.
 
 ## 4. Deactivate and restore
 
+### Offline recovery from setup
+
+If you ran `./setup.sh`, you can return to the Ubuntu network settings saved
+**before prerequisite installation**, even if the build or installed
+controller is broken. At the local console, run `./net_reset.sh`, authenticate
+with sudo, check the backup date and type `DEACTIVATE`. **This can disconnect
+SSH, stops appliance routing and protection, and disables appliance autostart.**
+Reconnect the original router and cables. Check `ip -brief address`, `ip route`
+and DNS. DHCP leases and temporary addresses or routes may change.
+
+The script restores Netplan, NetworkManager profiles and settings,
+systemd-networkd, DNS, network service states, forwarding and bridge
+netfilter settings. Files added later in the saved configuration directories
+are removed. Recovery shuts down the identified appliance VM, removes
+appliance bridges and firewall rules, and keeps installed packages, VM disks
+and application data. If shutdown or network restoration fails, correct the
+reported problem and retry. Other services such as libvirt can change
+forwarding again when they start.
+
+The Git-ignored launcher works independently of the checkout. The recovery
+code and backup live in `/var/lib/vopnsense-net-reset/` (root only). The
+backup can contain network credentials. Each checkout on this machine uses
+the same backup. Rerunning `./setup.sh` regenerates the launcher and keeps
+that backup. To replace it, first deactivate the appliance and verify
+connectivity, then run `./setup.sh --refresh-snapshot`.
+
+### Restore from the installed controller
+
 **If Ubuntu loses connectivity after activation or Apply**, use the local
 console. No internet connection, working guest, saved draft or previously
 applied revision is required. This also works after a first activation

@@ -19,6 +19,7 @@ exports_files([
     "MODULE.bazel.lock",
     "build.sh",
     "run.sh",
+    "setup.sh",
 ])
 
 # ---------------------------------------------------------------------------
@@ -242,6 +243,7 @@ filegroup(
         ".gitattributes",
         "build.sh",
         "run.sh",
+        "setup.sh",
         "//bazel:skeleton",
         "//docs:skeleton",
         "//packaging:skeleton",

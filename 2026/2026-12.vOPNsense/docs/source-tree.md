@@ -46,7 +46,7 @@ Golden files, fixtures and test data are only summarized.
 
 ```text
 2026-12.vOPNsense/
-├── README.md, build.sh, run.sh
+├── README.md, setup.sh, build.sh, run.sh
 ├── Cargo.toml, Cargo.lock, rust-toolchain.toml            Cargo workspace (edition 2024)
 ├── package.json, pnpm-workspace.yaml, pnpm-lock.yaml, tsconfig.base.json
 ├── MODULE.bazel, MODULE.bazel.lock, BUILD.bazel, .bazelrc, .bazelversion

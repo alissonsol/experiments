@@ -914,10 +914,10 @@ step_pester() {
 }
 
 # Every shell script of the project: *.sh under scripts/, bazel/, packaging/,
-# the installer, build.sh and run.sh.
+# the installer and the project entry points.
 shell_files() {
   find "$ROOT/scripts" "$ROOT/bazel" "$ROOT/packaging" -type f -name '*.sh' -print0 2>/dev/null
-  printf '%s\0' "$ROOT/packaging/libexec/vopnsense-install" "$ROOT/build.sh" "$ROOT/run.sh"
+  printf '%s\0' "$ROOT/packaging/libexec/vopnsense-install" "$ROOT/setup.sh" "$ROOT/build.sh" "$ROOT/run.sh"
 }
 
 step_shellcheck() {

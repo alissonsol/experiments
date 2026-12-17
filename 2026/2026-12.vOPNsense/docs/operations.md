@@ -56,12 +56,20 @@ The project is delivered as a source tree. Place it at `~/git/vOPNsense`
 ```bash
 git clone <repository-url> ~/git/vOPNsense
 cd ~/git/vOPNsense
+./setup.sh            # on the appliance host, before the first build
 ./build.sh
 ```
 
-`build.sh` and `run.sh` locate the project from their own path, so they work
+`setup.sh`, `build.sh` and `run.sh` locate the project from their own path, so they work
 from any working directory (for example `~/git/vOPNsense/run.sh`). Keep the
 runtime root outside this tree (section 3.3).
+
+Run `./setup.sh` as your regular user. It uses sudo to save a
+[network recovery point](recovery.md#offline-recovery-from-setup) and
+install missing Ubuntu packages. Package installation may start services
+such as libvirt. The build toolchains and FreeBSD sysroot stay in your
+account. Service installation, VM provisioning and network activation
+remain in the wizard. For a separate build host, skip `./setup.sh`.
 
 ### 2.2 Build commands
 

@@ -414,6 +414,7 @@ test_shell_files_cover_every_script() {
   local files
   files="$(shell_files | tr '\0' '\n')"
   assert_contains "$files" "$P/packaging/libexec/vopnsense-install"
+  assert_contains "$files" "$P/setup.sh"
   assert_contains "$files" "$P/build.sh"
   assert_contains "$files" "$P/run.sh"
 }

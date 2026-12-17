@@ -132,7 +132,7 @@ test_tracked_scripts_are_committed_executable() {
       continue
     fi
     bad+="$path ($mode) "
-  done < <(git -C "$PROJECT" ls-files -s -- scripts ':(glob)scripts/**/*.sh' build.sh run.sh packaging/libexec/vopnsense-install \
+  done < <(git -C "$PROJECT" ls-files -s -- scripts ':(glob)scripts/**/*.sh' setup.sh build.sh run.sh packaging/libexec/vopnsense-install \
     | awk '$4 ~ /\.sh$/ || $4 ~ /(^|\/)vopnsense-install$/')
   [[ -z "$bad" ]] || fail "scripts not executable in git: $bad"
 }

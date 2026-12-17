@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Requirements: DEV-005, APP-002
+# Requirements: DEV-005, PRE-002, APP-002
 # COPYRIGHT (c) 2026 by Alisson Sol et al.
 # GUID 421bfc79-fd94-4db6-80c1-f0dcc49a9d5e
-# Check or install the build prerequisites of vOPNsense.
+# Check or install the build prerequisites and, with --with-host, host packages.
 #
 #   install-build-prerequisites.sh --check     report what is missing (exit 69 if anything required is)
 #   install-build-prerequisites.sh --install   install what is missing, then re-check
@@ -15,7 +15,8 @@
 # System packages: only the missing apt packages, through `sudo apt-get update`
 # and `sudo apt-get install` (the only elevated steps, APP-002); stops if authorization is denied.
 #
-# Never activates the appliance, starts a VM, or changes network settings.
+# Never activates the appliance or starts a VM. Ubuntu package installation
+# can start system services such as libvirt.
 set -euo pipefail
 
 readonly EX_USAGE=64
@@ -46,15 +47,26 @@ readonly APT_REQUIRED=(
   libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
 )
 
+# setup.sh runs before vopnsensectl exists. Complete the host package list
+# from shared/contracts/src/privileged.rs (including optional firmware and
+# diagnostics). zstd, ca-certificates and pkexec are already in APT_REQUIRED.
+readonly APT_HOST=(
+  qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients ovmf
+  nftables dnsmasq-base ppp systemd iproute2 ethtool bridge-utils
+  libwebkit2gtk-4.1-0 polkitd
+)
+
 usage() {
   cat <<'EOF'
-Usage: install-build-prerequisites.sh --check | --install [--help]
+Usage: install-build-prerequisites.sh (--check | --install) [--with-host] [--help]
 
   --check      Report missing build prerequisites. Exit 0 if all required ones
                are present, 69 otherwise. Optional ones are reported only.
   --install    Install missing prerequisites: user-scope tools without
                elevation; missing apt packages with `sudo apt-get update`
                and `sudo apt-get install`.
+  --with-host  Include appliance host, network and browser GUI packages.
+               Does not install or activate the vOPNsense service.
   --with-gui   Accepted for compatibility; the native GUI (Tauri/WebKitGTK)
                packages are always required.
 EOF
@@ -112,11 +124,25 @@ check_cmd() {
   fi
 }
 
+# .npmrc enforces the Node engine range of Vitest in pnpm-lock.yaml.
+node_compatible() {
+  local version
+  version="$(node --version 2>/dev/null)" || return 1
+  [[ "$version" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || return 1
+  local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
+  (( (major == 22 && minor >= 12) || major == 24 || major >= 26 ))
+}
+
+pnpm_compatible() {
+  local want have
+  want="$(pinned_pnpm)" && have="$(pnpm --version 2>/dev/null)" && [[ "$have" == "$want" ]]
+}
+
 run_checks() {
   MISSING=()
   OPTIONAL_MISSING=()
   local p
-  mapfile -t apt_req < <(apt_missing "${APT_REQUIRED[@]}")
+  mapfile -t apt_req < <(apt_missing "${APT_REQUIRED[@]}" "$@")
   for p in "${apt_req[@]}"; do log "MISSING  apt:$p"; MISSING+=("apt:$p"); done
 
   check_cmd rustup rustup
@@ -157,12 +183,15 @@ run_checks() {
   fi
   check_cmd bazelisk bazelisk
   check_cmd "bazel (bazelisk)" bazel
-  check_cmd node node
-  check_cmd pnpm pnpm
-  local want_pnpm have_pnpm
-  if want_pnpm="$(pinned_pnpm)" && have_pnpm="$(pnpm --version 2>/dev/null)" \
-      && [[ "$have_pnpm" != "$want_pnpm" ]]; then
-    log "MISSING  pnpm ${want_pnpm} (found ${have_pnpm}; package.json packageManager)"; MISSING+=("pnpm-version")
+  if node_compatible; then
+    log "ok       node ($(command -v node))"
+  else
+    log "MISSING  node (^22.12.0 || ^24.0.0 || >=26.0.0)"; MISSING+=("node")
+  fi
+  if pnpm_compatible; then
+    log "ok       pnpm ($(command -v pnpm))"
+  else
+    log "MISSING  pnpm $(pinned_pnpm) (package.json packageManager)"; MISSING+=("pnpm")
   fi
   if command -v pwsh >/dev/null 2>&1; then
     log "ok       pwsh (optional; PowerShell tests run)"
@@ -243,7 +272,9 @@ install_bazelisk() {
 }
 
 install_node() {
-  if ! command -v node >/dev/null 2>&1; then
+  # Ubuntu can supply Node without npm. The local LTS distribution includes
+  # npm, which is only needed when installing the pinned pnpm.
+  if ! node_compatible || { ! pnpm_compatible && ! npm --version >/dev/null 2>&1; }; then
     local tmp ver file want b
     tmp="$(mktemp -d)" || return "$EX_UNAVAILABLE"
     download "${NODE_DIST_URL}/index.json" "$tmp/index.json" || { rm -rf -- "$tmp"; return "$EX_UNAVAILABLE"; }
@@ -266,14 +297,16 @@ install_node() {
     for b in node npm npx; do
       ln -sfn "$NODE_HOME/bin/$b" "$LOCAL_BIN/$b" || { rm -rf -- "$tmp"; return "$EX_UNAVAILABLE"; }
     done
+    hash -r
     rm -rf -- "$tmp"
     log "installed Node.js $ver in $NODE_HOME"
   fi
   local want_pnpm
   want_pnpm="$(pinned_pnpm)" || { log "package.json has no \"packageManager\": \"pnpm@<version>\""; return "$EX_UNAVAILABLE"; }
-  if [[ "$(pnpm --version 2>/dev/null || true)" != "$want_pnpm" ]]; then
+  if ! pnpm_compatible; then
     # npm verifies the registry integrity (sha512) of the package tarball.
     npm install --global --prefix "${HOME}/.local" "pnpm@${want_pnpm}" || return "$EX_UNAVAILABLE"
+    hash -r
   fi
 }
 
@@ -293,11 +326,15 @@ install_pester() {
 }
 
 main() {
-  local mode=""
+  local mode="" scope=build extra=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --check) mode=check ;;
       --install) mode=install ;;
+      --with-host)
+        scope="build and host"
+        # netplan, sysctl, xdg-open and certutil for recovery and browser use.
+        extra=("${APT_HOST[@]}" netplan.io procps xdg-utils libnss3-tools) ;;
       --with-gui) ;;
       -h|--help) usage; return 0 ;;
       *) usage >&2; return "$EX_USAGE" ;;
@@ -306,13 +343,13 @@ main() {
   done
   [[ -n "$mode" ]] || { usage >&2; return "$EX_USAGE"; }
 
-  run_checks
+  run_checks "${extra[@]}"
   if [[ "$mode" == check ]]; then
     if [[ ${#MISSING[@]} -gt 0 ]]; then
       log "missing required prerequisites: ${MISSING[*]}"
       return "$EX_UNAVAILABLE"
     fi
-    log "all required build prerequisites are present"
+    log "all required $scope prerequisites are present"
     return 0
   fi
 
@@ -324,12 +361,12 @@ main() {
   install_node || return "$EX_UNAVAILABLE"
   install_pester
 
-  run_checks
+  run_checks "${extra[@]}"
   if [[ ${#MISSING[@]} -gt 0 ]]; then
     log "still missing after install: ${MISSING[*]}"
     return "$EX_UNAVAILABLE"
   fi
-  log "build prerequisites installed"
+  log "$scope prerequisites installed"
 }
 
 # Run only when executed; the test suite sources the file to call the

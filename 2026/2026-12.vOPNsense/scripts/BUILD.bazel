@@ -9,7 +9,7 @@
 filegroup(
     name = "skeleton",
     srcs = glob(
-        ["README.md", "**/*.sh", "**/*.ps1", "**/*.md", "**/*.txt"],
+        ["README.md", "**/*.sh", "**/*.py", "**/*.ps1", "**/*.md", "**/*.txt"],
         exclude = ["BUILD.bazel", "dev/live-vm/driver/**"],
     ),
     visibility = ["//:__pkg__"],

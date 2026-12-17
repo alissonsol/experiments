@@ -1,9 +1,8 @@
 <!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42d8cd74-9456-43db-a388-bc5715bb42b8 -->
 # Script inventory
 
-Every shell script uses `set -euo pipefail`, resolves the project root from
-`BASH_SOURCE` (works from any directory), and contains no policy logic: the
-operational wrappers delegate to `vopnsensectl` (or `vop-qual`, `pkexec`) and
+The project entry points work from any directory. The operational
+wrappers delegate to `vopnsensectl` (or `vop-qual`, `pkexec`) and
 map its exit status onto the documented set (design 23):
 
 | Code | Meaning |
@@ -35,17 +34,18 @@ For these, read the printed message or run the delegate directly. The
 `vopnsensectl` is located in this order: `$VOPNSENSECTL`,
 `dist/current/bin/vopnsensectl` (only with `dist/current/BUILD_OK`),
 `/opt/vopnsense/current/bin/vopnsensectl`, `vopnsensectl` on `PATH`; none
-found is exit 78. No script uses `sudo` except
-`install-build-prerequisites.sh --install` (interactive `apt-get install`,
-design 4.3), and none changes network settings or certificate trust by
-itself.
+found is exit 78. System package installation and the
+[offline backup and recovery scripts](recovery.md#offline-recovery-from-setup)
+use `sudo`.
 
 | Script | Delegates to | Specification | Exit codes |
 |---|---|---|---|
+| `setup.sh [--refresh-snapshot]` | `scripts/bootstrap/network_snapshot.py`, the prerequisite installer with `--with-host`, and the build's verified sysroot step | DEV-005, PRE-002, APP-002, NET-010 | 0, 64, 69, 77, 78 or the failed command's status |
+| `net_reset.sh` (generated locally) | Root-only copy of the recovery helper, after typed confirmation | NET-010, APP-002 | 0, 64 or the failed command's status |
 | `build.sh [--locked] [--skip-prereq] [--offline] [--skip-tests] [--no-native] [--jobs N] [--bazel] [--skeleton]` | Cargo/pnpm pipeline (default) or Bazel (`--bazel`); see design 3.3 and `./build.sh --help` | DEV-001, DEV-005 | 0, 64, 69, 70, 71, 75 |
 | `run.sh [--native \| --browser] [--skeleton] [-- ARGS]` | `dist/current/bin/vopnsensectl open-gui [--native\|--browser]` (design 3.4); warns for an untested build | DEV-006, APP-004 | 0, 64, 78; otherwise the `vopnsensectl` status |
 | `scripts/dev/check-tree.sh` | none: required files (design 23.1), specification checksum, shell syntax, executable flags | DEV-002 | 0, 64, 69 (`sha256sum` missing), 70 (any structural problem; all are reported) |
-| `scripts/bootstrap/install-build-prerequisites.sh --check \| --install` | `sudo apt-get install` for missing packages; user-scope rustup, cargo-llvm-cov, Bazelisk, Node.js, pnpm (checksums verified) | DEV-005, APP-002 | 0, 64, 69 |
+| `scripts/bootstrap/install-build-prerequisites.sh (--check \| --install) [--with-host]` | `sudo apt-get install` for missing packages and user-scope rustup, cargo-llvm-cov, Bazelisk, Node.js and pnpm | DEV-005, PRE-002, APP-002 | 0, 64, 69 |
 | `scripts/host/check-prerequisites.sh` | `vopnsensectl host check --json` (read-only) | PRE-001, PRE-002 | 0, 64, 69, 70, 78 |
 | `scripts/host/install-prerequisites.sh` | `vopnsensectl host install-prereqs` (controller approval, else pkexec) | PRE-002 | 0, 64, 69, 70, 77, 78 |
 | `scripts/host/install-service.sh [--runtime-root PATH] [--start] [--allow-untested]` | `pkexec <installer> --release <dist/current release> ...`; `<installer>` is `/opt/vopnsense/current/libexec/vopnsense-install` when installed, else the build's (first install) | APP-002, APP-005 | 0, 64, 69 (no pkexec), 70, 77, 78 (no build, untested build) |
@@ -77,6 +77,7 @@ never reported as Pass.
 | `scripts/lib/common.sh` | Shared helpers sourced by the wrappers: `vop_find_ctl`, `vop_ctl`, `vop_map_status`, `vop_pkexec_status`, `vop_qual_run` |
 | `scripts/tests/run-shell-tests.sh [REGEX]` | Plain bash (no bats) TAP runner for `scripts/tests/*_test.sh`; run by `build.sh` (step "shell tests"). Hermetic: no root, no network, temporary directories only |
 | `scripts/tests/lib.sh` | Assertions and fixtures (`assert_rc`, `fake_cmd`, `make_release`, `fake_tree`) |
+| `scripts/tests/setup*_test.sh`, `scripts/tests/network_snapshot_test.py` | Setup ordering, host packages, tool versions, recovery launcher, temporary network archives and simulated restoration |
 | `scripts/tests/build_test.sh` | `build.sh` options and exit codes, step bookkeeping and summary, `final_status`, prerequisites and tree steps, lock-error detection, vitest gate (json-summary reporter requested, a missing or low summary fails; the native frontend `ui/native/src-ui` coverage is run and gated too), `docs/api/openapi.json` shipped as `share/doc/api/openapi.json` (missing is a release failure), native build with `tauri/custom-protocol`, FreeBSD sysroot sources (caller-provided, verified local `base.txz`, mismatch refused), manifest, release assembly verified by the installer, promotion and retention |
 | `scripts/tests/run_test.sh` | `run.sh` options, exit 78, delegation, the native default in a graphical session, the `sg vopnsense-admin` re-run (and when it must not happen), untested warning, `--skeleton` |
 | `scripts/tests/wrappers_test.sh` | argv forwarding and exit-code mapping of every `scripts/{ops,host,qualification}` wrapper, the `vopnsensectl` lookup order and the qualification refusals |
