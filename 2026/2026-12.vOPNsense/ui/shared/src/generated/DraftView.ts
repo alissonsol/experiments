@@ -17,6 +17,10 @@ id: RevisionId,
  */
 base: RevisionId | null, 
 /**
+ * Direct successor after an edit or interrupted activation. Absent after explicit discard.
+ */
+replaced_by?: RevisionId, 
+/**
  * Status.
  */
 status: RevisionStatus, 

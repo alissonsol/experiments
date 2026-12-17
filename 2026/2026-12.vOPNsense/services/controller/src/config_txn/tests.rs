@@ -344,6 +344,10 @@ async fn patch_rules_and_discard() {
             },
         )
         .expect("patch");
+    assert_eq!(
+        f.txn.draft(d.id).expect("read back").replaced_by,
+        Some(p.id)
+    );
     let twice = f.txn.patch_draft(
         &operator(),
         d.id,
@@ -355,6 +359,7 @@ async fn patch_rules_and_discard() {
     );
     assert_eq!(twice.expect_err("superseded").code, ApiErrorCode::Conflict);
     f.txn.discard(p.id).expect("discard");
+    assert_eq!(f.txn.draft(p.id).expect("discarded").replaced_by, None);
     assert_eq!(
         f.txn.validate(p.id).expect_err("discarded").code,
         ApiErrorCode::InvalidState
@@ -511,6 +516,82 @@ async fn disruptive_plans_need_typed_confirmation_and_failures_keep_previous() {
         f.txn.draft(d2.id).expect("get").status,
         RevisionStatus::RolledBack
     );
+}
+
+#[tokio::test]
+async fn failed_activation_revokes_approval_without_replacing_a_newer_proposal() {
+    let f = fx();
+    let first = create_valid(&f);
+    let plan = plan_and_approve(&f, first.id).await.expect("approval");
+    let other = create_valid(&f);
+    f.txn
+        .activation_failed(&operator(), first.id)
+        .expect("fail");
+    let old = f.txn.draft(first.id).expect("old");
+    assert_eq!(old.status, RevisionStatus::Failed);
+    assert_eq!(old.replaced_by, None);
+    assert!(start_apply(&f, first.id, &plan).await.is_err());
+    assert!(f.txn.validate(other.id).expect("other").valid);
+    assert_eq!(f.txn.revisions().expect("list").revisions.len(), 2);
+
+    plan_and_approve(&f, other.id).await.expect("approve other");
+    f.txn
+        .activation_failed(&operator(), other.id)
+        .expect("fail");
+    let next = f
+        .txn
+        .draft(other.id)
+        .expect("retired")
+        .replaced_by
+        .expect("retry");
+    let retry = f.txn.draft(next).expect("draft");
+    assert_eq!(retry.status, RevisionStatus::Draft);
+    assert_eq!(retry.config, other.config);
+    f.txn
+        .activation_failed(&operator(), other.id)
+        .expect("idempotent");
+    assert_eq!(f.txn.revisions().expect("list").revisions.len(), 3);
+}
+
+#[tokio::test]
+async fn a_delayed_plan_cannot_revive_a_superseded_draft() {
+    struct SlowPlan(tokio::sync::Notify);
+    #[async_trait]
+    impl ApplyPipeline for SlowPlan {
+        async fn plan(&self, input: PlanInput<'_>) -> Result<Vec<PlanStep>, ApiError> {
+            self.0.notified().await;
+            RecordOnlyPipeline.plan(input).await
+        }
+        async fn steps(&self, _: &ApplyInput) -> Result<Vec<Box<dyn OpStep>>, ApiError> {
+            unreachable!()
+        }
+    }
+    let f = fx();
+    let d = create_valid(&f);
+    let slow = Arc::new(SlowPlan(tokio::sync::Notify::new()));
+    f.txn.set_pipeline(slow.clone());
+    let mut plan = Box::pin(f.txn.plan(d.id));
+    assert!(futures::poll!(&mut plan).is_pending());
+    let edited = f
+        .txn
+        .patch_draft(
+            &operator(),
+            d.id,
+            PatchDraft {
+                expected: d.id,
+                patch: serde_json::json!({"telemetry":{"retention_days":7}}),
+                secrets: BTreeMap::new(),
+            },
+        )
+        .expect("patch");
+    slow.0.notify_one();
+    assert_eq!(
+        plan.await.expect_err("stale").code,
+        ApiErrorCode::InvalidState
+    );
+    let old = f.txn.draft(d.id).expect("read");
+    assert_eq!(old.status, RevisionStatus::Discarded);
+    assert_eq!(old.replaced_by, Some(edited.id));
 }
 
 /// Pipeline whose single step waits until released.
@@ -827,7 +908,7 @@ fn drafts_without_a_runtime_root_get_the_controllers() {
     f.txn
         .set_runtime_root(Some(PathBuf::from("/srv/vopnsense")));
     // An existing draft without a root gets it with its next edit, here an
-    // empty patch (the wizard resumes its draft with one).
+    // empty patch. Read-only draft retrieval never creates a new revision.
     let resumed = f
         .txn
         .patch_draft(

@@ -4861,7 +4861,7 @@
               "string",
               "null"
             ],
-            "description": "Capture to restore (`None` = the pre-activation capture)."
+            "description": "Capture to restore (`None` selects the original host network backup)."
           },
           "confirmation": {
             "type": "string",
@@ -5006,6 +5006,15 @@
               "type": "object"
             },
             "description": "Latest validation issues."
+          },
+          "replaced_by": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Direct successor after an edit or interrupted activation. Absent after explicit discard.",
+            "minimum": 0
           },
           "status": {
             "$ref": "#/components/schemas/RevisionStatus",
@@ -5581,7 +5590,7 @@
             "items": {
               "$ref": "#/components/schemas/HostCapture"
             },
-            "description": "Captures."
+            "description": "Oldest first. The original backup stays first across later changes."
           }
         }
       },

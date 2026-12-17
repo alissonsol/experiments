@@ -9,6 +9,7 @@ import { actionButton } from '../../components/action';
 import { advisoryList } from '../../components/advisories';
 import { approvalsPanel } from '../../components/approvals';
 import { imageRetentionPanel } from '../../components/images';
+import { networkBackups } from '../../components/networkRestore';
 import { confirmDialog, formDialog } from '../../components/dialog';
 import type { FieldDef } from '../../components/form';
 import { badge, val } from '../../components/value';
@@ -631,8 +632,7 @@ function backupsExtras(ctx: ViewContext): HTMLElement {
             });
             if (!r) return null;
             const body: ImportConfig = { content: r['content'] ?? '', format: r['format'] === 'json' ? 'json' : 'toml' };
-            const d = await ctx.api.importConfig(body);
-            ctx.config.adopt(d);
+            const d = await ctx.config.importConfig(body);
             ctx.navigate({ tab: 'configuration', view: 'network' });
             return d;
           },
@@ -787,31 +787,6 @@ function diagnosticsExtras(ctx: ViewContext): HTMLElement {
   );
 }
 
-function deactivateExtras(ctx: ViewContext): HTMLElement {
-  const caps = resource(ctx.scope, ctx.store, () => ctx.api.hostCaptures());
-  const run = (captureId: string | null): HTMLButtonElement =>
-    actionButton({
-      label: captureId ? `Restore capture ${captureId}` : 'Deactivate and restore latest capture',
-      kind: 'danger',
-      notify: ctx.notify,
-      confirm: () =>
-        confirmDialog({
-          title: 'Deactivate vOPNsense',
-          message: 'The VM stops, routing through vOPNsense ends and the captured host network configuration is restored.',
-          phrase: PHRASES.deactivate,
-          danger: true,
-        }),
-      run: () => ctx.api.deactivateRestore({ capture_id: captureId, confirmation: PHRASES.deactivate }),
-    });
-  return panel(
-    'Deactivate and restore',
-    loaded(ctx, caps, (l) =>
-      grid(['Capture', 'Captured', 'Reason', 'Files', ''], l.captures.map((c) => [c.id, val(fmtTs(c.captured_at)), c.reason, String(c.files.length), run(c.id)]), 'Host network captures'),
-    ),
-    run(null),
-  );
-}
-
 function componentsExtras(ctx: ViewContext): HTMLElement {
   const ver = resource(ctx.scope, ctx.store, () => ctx.api.versions());
   const pre = resource(ctx.scope, ctx.store, () => ctx.api.prerequisites(), { topics: ['operations'] });
@@ -873,7 +848,7 @@ export const SECTIONS: Record<string, ConfigPageOptions> = {
   startup: { title: 'Startup', fields: FIELDS.startup, extras: startupExtras },
   failure: { title: 'Failure behavior', fields: FIELDS.failure, extras: failureExtras },
   diagnostics: { title: 'Diagnostics', fields: [], extras: diagnosticsExtras },
-  deactivate: { title: 'Deactivate & Restore', fields: [], extras: deactivateExtras },
+  deactivate: { title: 'Deactivate & Restore', fields: [], extras: networkBackups },
   components: { title: 'Components & Compatibility', fields: [], extras: componentsExtras },
 };
 

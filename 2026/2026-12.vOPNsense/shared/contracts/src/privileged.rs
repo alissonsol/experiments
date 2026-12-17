@@ -315,6 +315,11 @@ pub enum PrivOp {
     },
     /// Capture the host network configuration (NET-010).
     CaptureHostNetwork,
+    /// Verify the manifest and files before disrupting the VM (NET-010).
+    ValidateHostCapture {
+        /// Capture identifier.
+        capture_id: String,
+    },
     /// Apply the host bridge topology.
     ApplyHostTopology {
         /// Topology.
@@ -1043,6 +1048,7 @@ impl PrivOp {
             PrivOp::InstallPackages { .. } => "install_packages",
             PrivOp::AptUpgrade { .. } => "apt_upgrade",
             PrivOp::CaptureHostNetwork => "capture_host_network",
+            PrivOp::ValidateHostCapture { .. } => "validate_host_capture",
             PrivOp::ApplyHostTopology { .. } => "apply_host_topology",
             PrivOp::RestoreHostNetwork { .. } => "restore_host_network",
             PrivOp::NftApply { .. } => "nft_apply",
@@ -1067,6 +1073,7 @@ impl PrivOp {
         use ApprovalRequirement::*;
         match self {
             PrivOp::CaptureHostNetwork
+            | PrivOp::ValidateHostCapture { .. }
             | PrivOp::SetLinkState { .. }
             | PrivOp::ReadJournal { .. }
             | PrivOp::HostForwardingStatus
@@ -1144,7 +1151,8 @@ impl PrivOp {
                 }
                 Ok(())
             }
-            PrivOp::RestoreHostNetwork { capture_id } => validate_ident("capture_id", capture_id),
+            PrivOp::ValidateHostCapture { capture_id }
+            | PrivOp::RestoreHostNetwork { capture_id } => validate_ident("capture_id", capture_id),
             PrivOp::NftApply { table, ruleset } => validate_ruleset(table, ruleset),
             PrivOp::FallbackActivate { profile_id } | PrivOp::FallbackValidate { profile_id } => {
                 validate_ident("profile_id", profile_id)
@@ -2113,6 +2121,7 @@ mod tests {
             PrivOp::InstallPackages { names: vec!["qemu-utils".into(), "libvirt-clients".into()] },
             PrivOp::AptUpgrade { mode: AptMode::Safe, phased: false },
             PrivOp::CaptureHostNetwork,
+            PrivOp::ValidateHostCapture { capture_id: "20261213T101500Z".into() },
             PrivOp::ApplyHostTopology {
                 spec: HostTopologySpec {
                     wan_nic: "enp1s0".into(),
@@ -2164,7 +2173,7 @@ mod tests {
             assert_eq!(v["op"], op.name());
             assert!(names.insert(op.name()));
         }
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), 21);
     }
 
     #[test]
@@ -2179,6 +2188,7 @@ mod tests {
             ("install_packages", Required),
             ("apt_upgrade", Required),
             ("capture_host_network", NotRequired),
+            ("validate_host_capture", NotRequired),
             ("apply_host_topology", Required),
             ("restore_host_network", Required),
             ("nft_apply", Required),

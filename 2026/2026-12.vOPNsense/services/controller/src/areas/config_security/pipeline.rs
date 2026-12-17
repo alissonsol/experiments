@@ -217,7 +217,7 @@ pub fn plan_steps(
     if s.host {
         out.push(plan_step(
             "host-topology",
-            "reconfigure the host bridges br-wan/br-lan and their VLANs".into(),
+            "back up Ubuntu networking and reconfigure the host bridges br-wan/br-lan and their VLANs".into(),
             ImpactKind::HostNetwork,
             Some(5_000),
             true,
@@ -522,14 +522,13 @@ impl ApplyPipeline for VopPipeline {
         // on a new role NIC. Not inside a running activation that checked
         // these roles itself (a re-activation after deactivate-and-restore
         // applies with the kept revision as the previous configuration).
+        let in_activation =
+            crate::areas::lifecycle::admin_path::checked_by_running_activation(&ctx, &input.target);
         if s.host
             && input.previous.as_ref().is_some_and(|(_, prev)| {
                 crate::areas::lifecycle::admin_path::roles_changed(prev, &input.target)
             })
-            && !crate::areas::lifecycle::admin_path::checked_by_running_activation(
-                &ctx,
-                &input.target,
-            )
+            && !in_activation
         {
             steps.push(Box::new(HostAdminPath { run: run.clone() }));
         }
@@ -551,7 +550,10 @@ impl ApplyPipeline for VopPipeline {
             }));
         }
         if s.host {
-            steps.push(Box::new(HostTopology { run: run.clone() }));
+            steps.push(Box::new(HostTopology {
+                run: run.clone(),
+                capture: !in_activation,
+            }));
         }
         if s.vm {
             steps.push(Box::new(VmDefinition { run: run.clone() }));
@@ -942,6 +944,7 @@ impl OpStep for HostAdminPath {
 
 struct HostTopology {
     run: Arc<Run>,
+    capture: bool,
 }
 
 #[async_trait]
@@ -964,6 +967,16 @@ impl OpStep for HostTopology {
                 "the host NIC roles are not resolved; the host topology cannot be applied",
             )
         })?;
+        // Activation has already saved the pre-bridge state. A standalone
+        // apply must obtain its own backup before touching either NIC.
+        if self.capture {
+            cx.report("backing up Ubuntu networking");
+            self.run
+                .ports
+                .capture_host_network()
+                .await
+                .map_err(port_err)?;
+        }
         cx.report("applying the host bridge topology");
         let message = self
             .run

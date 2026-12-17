@@ -41,6 +41,18 @@ pre.console { max-height: 320px; overflow: auto; background: #0e1116; color: #d8
 .status-bar button { font: inherit; }
 .time-zone { margin-left: auto; }
 .time-zone button { font: inherit; }
+.app-header .restore-ubuntu { flex: 0 0 auto; max-width: 17em; padding: 7px 10px; font-weight: 600; border-color: #b3261e; background: #fde7e5; color: #8c211b; }
+.app-header .restore-ubuntu:hover { background: #fbd2cf; }
+.restore-confirm { max-width: 34rem; }
+.restore-confirm select { display: block; font: inherit; width: 100%; margin-top: 5px; padding: 6px; }
+.restore-progress:empty { display: none; }
+.restore-result { max-height: 55vh; overflow: auto; overflow-wrap: anywhere; background: var(--panel); border: 2px solid var(--accent); border-radius: 6px; padding: 12px; }
+.restore-result p { margin: 6px 0; }
+.restore-result button { margin-left: 8px; }
+@media (max-width: 840px) {
+  .app-header { flex-wrap: wrap; }
+  .status-bar { order: 1; flex-basis: 100%; }
+}
 
 .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 12px; border: 1px solid var(--border); background: var(--bg); white-space: nowrap; }
 .badge-state-operational, .badge-cap-verified, .badge-avail-available, .badge-live { background: #e3f4e8; color: var(--ok); border-color: #b5dfc2; }
@@ -109,6 +121,9 @@ tr.row td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-
 .field { display: grid; grid-template-columns: 260px 1fr; gap: 4px 12px; margin: 6px 0; align-items: start; }
 .field .help, .field .field-error { grid-column: 2; font-size: 12px; }
 .field-error { color: var(--bad); }
+fieldset.edit-fields { min-width: 0; border: 0; padding: 0; margin: 0; }
+.edit-status > div > p { margin: 8px 0; }
+.draft-note { color: var(--muted); }
 fieldset.subform { border: 1px solid var(--border); border-radius: 4px; margin: 10px 0; padding: 4px 12px 8px; }
 fieldset.subform > legend { font-weight: 600; padding: 0 4px; }
 .row-editor { margin: 6px 0; }

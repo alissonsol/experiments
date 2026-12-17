@@ -206,6 +206,9 @@ impl OpContext {
                 apt::upgrade(self, request_id, *mode, *phased).await
             }
             PrivOp::CaptureHostNetwork => hostnet::capture(self).await,
+            PrivOp::ValidateHostCapture { capture_id } => {
+                hostnet::validate_capture(self, capture_id)
+            }
             PrivOp::ApplyHostTopology { spec } => hostnet::apply_topology(self, spec).await,
             PrivOp::RestoreHostNetwork { capture_id } => hostnet::restore(self, capture_id).await,
             PrivOp::NftApply { table, ruleset } => nft::apply(self, table, ruleset).await,

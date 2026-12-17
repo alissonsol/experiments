@@ -52,6 +52,10 @@ use vop_domain::operation::{
 /// Terminal operations kept in memory (older ones are read from the DB).
 pub const KEPT_IN_MEMORY: usize = 500;
 
+/// Restoring Ubuntu networking tears down both the VM and its network.
+/// It must never overlap (or be queued behind) a change to either.
+pub const RESTORE_NETWORK: &str = "network.deactivate-restore";
+
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
@@ -413,6 +417,12 @@ impl OpsEngine {
         }
     }
 
+    /// Startup can bring up the router outside an operation. Serialize it
+    /// with network operations, including deactivate-and-restore.
+    pub(crate) async fn network_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.locks[&ResourceDomain::Network].lock().await
+    }
+
     /// Marks operations left non-terminal by a previous controller process
     /// as failed (an incomplete operation is never reported as applied,
     /// DAT-004). Returns how many were closed.
@@ -447,6 +457,29 @@ impl OpsEngine {
 
     /// Records and starts an operation; returns its id immediately.
     pub fn submit(self: &Arc<Self>, spec: OpSpec) -> Result<OperationId, ApiError> {
+        // Check and register atomically. In particular, a second window
+        // cannot submit an apply between checking and registering restore.
+        let mut records = self.records.lock();
+        let affects_host = |d| {
+            matches!(
+                d,
+                ResourceDomain::Vm
+                    | ResourceDomain::GuestConfig
+                    | ResourceDomain::Network
+                    | ResourceDomain::Updates
+            )
+        };
+        if affects_host(spec.domain) {
+            for record in records.values() {
+                let other = record.tx.borrow();
+                if !other.state.is_terminal()
+                    && affects_host(other.domain)
+                    && (spec.kind == RESTORE_NETWORK || other.kind == RESTORE_NETWORK)
+                {
+                    return Err(ApiError::busy(other.id));
+                }
+            }
+        }
         let now = self.clock.now();
         let row = self
             .db
@@ -463,13 +496,14 @@ impl OpsEngine {
         let id = op.id;
         let cancel = CancellationToken::new();
         let (tx, _rx) = watch::channel(op.clone());
-        self.records.lock().insert(
+        records.insert(
             id,
             Record {
                 tx,
                 cancel: cancel.clone(),
             },
         );
+        drop(records);
         self.publish(&op);
         let engine = Arc::clone(self);
         tokio::spawn(async move { engine.execute(id, spec, cancel).await });
@@ -892,6 +926,28 @@ mod tests {
             uid: 1000,
             user: "op".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn network_restore_is_exclusive_across_domains() {
+        let f = fx();
+        let restore = || OpSpec::new(RESTORE_NETWORK, ResourceDomain::Network);
+        let apply = || OpSpec::new("config.apply", ResourceDomain::GuestConfig);
+        let id = f.ops.submit(apply()).expect("apply");
+        assert_eq!(
+            f.ops.submit(restore()).expect_err("busy").operation_id,
+            Some(id)
+        );
+        f.ops.wait(id).await.expect("finished");
+        let id = f.ops.submit(restore()).expect("restore");
+        for spec in [
+            apply(),
+            restore(),
+            OpSpec::new("vm.start", ResourceDomain::Vm),
+        ] {
+            assert_eq!(f.ops.submit(spec).expect_err("busy").operation_id, Some(id));
+        }
+        f.ops.wait(id).await.expect("restored");
     }
 
     #[tokio::test]

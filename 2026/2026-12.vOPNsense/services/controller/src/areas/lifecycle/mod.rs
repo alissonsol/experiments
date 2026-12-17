@@ -222,6 +222,8 @@ pub struct Lifecycle {
     store: OnceLock<store::Store>,
     host: Mutex<host::HostCache>,
     recovery: RwLock<Option<RecoveryHandle>>,
+    /// Stopped runtimes may still be finishing queued VM and host actions.
+    draining: Mutex<Vec<watch::Receiver<RecoveryStatus>>>,
     status: RwLock<Option<RecoveryStatus>>,
     owns_enrolled: AtomicBool,
     /// Serializes the claim of the enrolled tables with the status

@@ -636,6 +636,14 @@ pub async fn start(ctx: &AppState, cfg: &DesiredConfig, boot: bool) -> Result<()
         while rx.changed().await.is_ok() {
             let s = rx.borrow_and_update().clone();
             let Some(ctx) = w.upgrade() else { break };
+            if !ctx
+                .areas
+                .lifecycle
+                .subscribe_recovery()
+                .is_some_and(|active| active.same_channel(&rx))
+            {
+                break;
+            }
             apply_status(&ctx, &s);
         }
     });
@@ -670,12 +678,35 @@ pub async fn start(ctx: &AppState, cfg: &DesiredConfig, boot: bool) -> Result<()
 /// Stops the recovery runtime (the background feeders keep running and
 /// find no runtime).
 pub fn stop(ctx: &AppState) {
-    *ctx.areas.lifecycle.recovery.write() = None;
-    *ctx.areas.lifecycle.status.write() = None;
-    ctx.areas
-        .lifecycle
-        .owns_enrolled
+    let l = &ctx.areas.lifecycle;
+    if let Some(handle) = l.recovery.write().take() {
+        let mut draining = l.draining.lock();
+        draining.retain(|rx| rx.has_changed().is_ok());
+        draining.push(handle.status);
+    }
+    *l.status.write() = None;
+    l.owns_enrolled
         .store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The runtime closes its status channel after the last queued action
+/// finishes. Keep receivers across timeouts so a retry cannot race an old
+/// restart or fallback activation.
+pub(super) async fn stop_and_wait(ctx: &AppState) -> Result<(), String> {
+    let l = &ctx.areas.lifecycle;
+    stop(ctx);
+    let pending = l.draining.lock().clone();
+    tokio::time::timeout(l.tuning().shutdown_timeout, async move {
+        for mut rx in pending {
+            while rx.changed().await.is_ok() {}
+        }
+    })
+    .await
+    .map_err(|_| {
+        "Automatic recovery is still finishing. Retry restoration once it has stopped.".to_owned()
+    })?;
+    l.draining.lock().retain(|rx| rx.has_changed().is_ok());
+    Ok(())
 }
 
 /// Marks the fallback capability failed and raises the profile alarm.

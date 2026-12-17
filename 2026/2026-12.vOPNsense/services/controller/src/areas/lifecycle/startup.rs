@@ -132,6 +132,8 @@ fn stop_with(ctx: &AppState, phase: LifecyclePhase, reason: String) {
 
 /// The startup sequence.
 pub async fn run(ctx: AppState) {
+    // Read activation state under the same lock that protects restoration.
+    let _guard = ctx.ops.network_guard().await;
     let Some((_, cfg)) = support::applied(&ctx) else {
         stop_with(
             &ctx,
@@ -280,6 +282,31 @@ mod tests {
         h.vm()
             .and_then(|u| h.app.hypervisor.domain(u))
             .map_or(0, |d| d.starts)
+    }
+
+    #[tokio::test]
+    async fn startup_waits_for_restore_before_reading_activation_state() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let h = restarted(dir.path()).await;
+        let before = starts(&h);
+        let guard = h.ctx().ops.network_guard().await;
+        let mut startup = Box::pin(run(h.ctx().clone()));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut startup)
+                .await
+                .is_err()
+        );
+        h.ctx()
+            .areas
+            .lifecycle
+            .store(h.ctx())
+            .update(|p| p.activated = false)
+            .expect("deactivated");
+        drop(guard);
+        startup.await;
+        assert_eq!(starts(&h), before);
+        assert!(!h.ctx().setup.read().activated);
+        h.ctx().areas.lifecycle.stop();
     }
 
     #[tokio::test]

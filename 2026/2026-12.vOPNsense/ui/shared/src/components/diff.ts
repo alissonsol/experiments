@@ -65,7 +65,7 @@ export function isConflicting(e: DiffEntry): boolean {
 }
 
 /** Three-way diff (base / your draft / currently applied). */
-export function threeWayDiff(entries: readonly DiffEntry[]): HTMLElement {
+export function threeWayDiff(entries: readonly DiffEntry[], current = 'Currently applied'): HTMLElement {
   return h(
     'table',
     { class: 'diff three-way' },
@@ -78,7 +78,7 @@ export function threeWayDiff(entries: readonly DiffEntry[]): HTMLElement {
         h('th', { scope: 'col' }, 'Path'),
         h('th', { scope: 'col' }, 'Base'),
         h('th', { scope: 'col' }, 'Your draft'),
-        h('th', { scope: 'col' }, 'Currently applied'),
+        h('th', { scope: 'col' }, current),
       ),
     ),
     h(

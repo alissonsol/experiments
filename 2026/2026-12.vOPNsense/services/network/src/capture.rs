@@ -27,6 +27,8 @@
 //!   autostart. The VM, cache and telemetry are kept, and the operator is
 //!   told that cables must be moved back by hand.
 //! * [`RestorePlan::priv_ops`] maps the plan to privileged operations.
+//!   [`restore_ops`] supplies the same host recovery operations without
+//!   requiring an applied revision or a working NIC inventory.
 
 use crate::error::Result;
 use crate::host_topology::TopologyFiles;
@@ -231,6 +233,29 @@ pub fn restore_plan(
     nics: &HostNics,
     disable_autostart: bool,
 ) -> Result<RestorePlan> {
+    build_plan(capture_id, Some((topology, nics)), disable_autostart)
+}
+
+/// Host recovery needs only the capture id. The helper reads its own
+/// topology record to release and reconfigure the original ports. The
+/// controller can persist deactivation before [`disable_autostart_op`].
+pub fn restore_ops(capture_id: &str) -> Result<Vec<PrivOp>> {
+    Ok(build_plan(capture_id, None, false)?.priv_ops())
+}
+
+/// Disable autostart after the network has been restored.
+pub fn disable_autostart_op() -> PrivOp {
+    PrivOp::ServiceControl {
+        unit: "vopnsensed.service".into(),
+        action: ServiceAction::Disable,
+    }
+}
+
+fn build_plan(
+    capture_id: &str,
+    details: Option<(&TopologyFiles, &HostNics)>,
+    disable_autostart: bool,
+) -> Result<RestorePlan> {
     validate_ident("capture_id", capture_id)
         .map_err(|e| crate::error::NetworkError::invalid("capture_id", e.to_string()))?;
     let mut steps = vec![RestoreStep::StopVm, RestoreStep::FallbackDeactivate];
@@ -243,9 +268,11 @@ pub fn restore_plan(
             table: NftTable::removal(family, name)?,
         });
     }
-    steps.push(RestoreStep::RemoveFiles {
-        paths: topology.install_paths(),
-    });
+    if let Some((topology, _)) = details {
+        steps.push(RestoreStep::RemoveFiles {
+            paths: topology.install_paths(),
+        });
+    }
     steps.push(RestoreStep::DeleteLinks {
         names: vec![BR_WAN.to_owned(), BR_LAN.to_owned()],
     });
@@ -254,9 +281,11 @@ pub fn restore_plan(
     });
     steps.push(RestoreStep::RegenerateNetplan);
     steps.push(RestoreStep::ReloadNetworkServices);
-    steps.push(RestoreStep::Reconfigure {
-        ifaces: vec![nics.wan.clone(), nics.lan.clone()],
-    });
+    if let Some((_, nics)) = details {
+        steps.push(RestoreStep::Reconfigure {
+            ifaces: vec![nics.wan.clone(), nics.lan.clone()],
+        });
+    }
     steps.push(RestoreStep::RestoreSysctls);
     // The route guard closes host routing on br-wan/br-lan whatever the
     // forwarding sysctls say: it goes only after `RestoreHostNetwork`
@@ -305,10 +334,7 @@ impl RestorePlan {
                         capture_id: capture_id.clone(),
                     })
                 }
-                RestoreStep::DisableAutostart => ops.push(PrivOp::ServiceControl {
-                    unit: "vopnsensed.service".into(),
-                    action: ServiceAction::Disable,
-                }),
+                RestoreStep::DisableAutostart => ops.push(disable_autostart_op()),
                 RestoreStep::StopVm
                 | RestoreStep::RemoveFiles { .. }
                 | RestoreStep::DeleteLinks { .. }
@@ -410,6 +436,10 @@ mod tests {
             Some(RestoreStep::DisableAutostart)
         ));
         let ops = p.priv_ops();
+        let mut recovery = restore_ops("cap-1").expect("recovery without live NICs");
+        recovery.push(disable_autostart_op());
+        assert_eq!(recovery, ops);
+        assert!(restore_ops("../x").is_err());
         assert_eq!(ops[0], PrivOp::FallbackDeactivate);
         assert!(ops.iter().all(|o| o.validate().is_ok()), "{ops:#?}");
         assert!(ops.contains(&PrivOp::RestoreHostNetwork {

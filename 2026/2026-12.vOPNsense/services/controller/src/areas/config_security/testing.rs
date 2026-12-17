@@ -275,6 +275,9 @@ impl ApplyPorts for RecordingPorts {
         }
         Ok(())
     }
+    async fn capture_host_network(&self) -> Result<(), PortError> {
+        self.call("capture-host-network")
+    }
     async fn apply_host_topology(
         &self,
         _actor: &Actor,

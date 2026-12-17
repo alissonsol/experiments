@@ -1610,6 +1610,11 @@ pub struct DraftView {
     /// Base revision.
     #[schema(value_type = Option<u64>)]
     pub base: Option<RevisionId>,
+    /// Direct successor after an edit or interrupted activation. Absent after explicit discard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schema(value_type = Option<u64>)]
+    pub replaced_by: Option<RevisionId>,
     /// Status.
     pub status: RevisionStatus,
     /// Configuration.
@@ -2044,7 +2049,7 @@ pub struct MgmtProposal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct DeactivateRestoreRequest {
-    /// Capture to restore (`None` = the pre-activation capture).
+    /// Capture to restore (`None` selects the original host network backup).
     pub capture_id: Option<String>,
     /// Typed confirmation.
     pub confirmation: String,
@@ -2069,7 +2074,7 @@ pub struct HostCapture {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct HostCaptureList {
-    /// Captures.
+    /// Oldest first. The original backup stays first across later changes.
     pub captures: Vec<HostCapture>,
 }
 

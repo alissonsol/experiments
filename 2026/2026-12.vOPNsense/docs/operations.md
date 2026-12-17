@@ -29,8 +29,8 @@ design (`vOPNsense.design.md`) remain normative. Failure handling is in
 | Runtime root | the absolute directory chosen during setup, outside the project tree (VM disks, cache disk, database, telemetry, CA, secrets, backups). `/etc/vopnsense/install.toml` points to it. When the privileged helper creates it (setup wizard), every existing parent directory must be owned by root and not writable by group or others (so not below a home directory), and no part of the path may be a symlink. |
 | Releases | `build.sh` writes `dist/releases/<id>/`, and `dist/current` points to the last successful one. Installed copies live in `/opt/vopnsense/releases/<id>`, and `/opt/vopnsense/current` points to the active one. |
 
-Every change to the appliance follows **draft → validate → plan → approve →
-apply**. Disruptive actions require a typed confirmation phrase:
+Configuration edits follow **draft → validate → plan → approve → apply**.
+Disruptive actions require a typed confirmation phrase.
 
 | Phrase | Used for |
 |---|---|
@@ -40,9 +40,9 @@ apply**. Disruptive actions require a typed confirmation phrase:
 | `FAIL OPEN` | switching the failure policy to fail-open |
 | `FORCE STOP` | a forced VM stop |
 | `PURGE` | purging the whole cache |
-| `RESTORE` | restoring a backup |
+| `RESTORE` | restoring a `.vopbak` appliance backup |
 | `RESTORE AND CHANGE CA IDENTITY` | restoring a backup that holds a different inspection CA |
-| `DEACTIVATE` | deactivate-and-restore |
+| `DEACTIVATE` | stopping the appliance and restoring Ubuntu networking |
 | `COMPROMISED` | marking the inspection CA compromised |
 | `UPDATE` | applying disruptive updates |
 
@@ -80,6 +80,28 @@ promoted to `dist/current` only when every step has passed. If you build with
 `--skip-tests`, the release is marked untested, and the installer refuses it
 unless you pass `--allow-untested`. Exit codes: 0, 64 usage, 69 missing
 prerequisite, 70 build failure, 71 test failure, 75 lock mismatch.
+
+### 2.3 Update an existing installation
+
+Install the updated GUI, controller and privileged helper together **before
+changing networking**. Building may need internet access. Wait for any
+running operation to finish, then use **Quit GUI (the appliance keeps
+running)** in the tray. Closing the window only hides it.
+
+From the updated source tree, run each command after the previous one succeeds.
+
+```bash
+./build.sh --locked
+scripts/host/install-service.sh --start
+./run.sh
+```
+
+Authenticate to polkit when prompted. The installer reuses the existing
+runtime root and restarts the service on the new release. `./run.sh`
+launches the last successful build and connects to the installed service.
+It does not upgrade either one. Check that **Restore Ubuntu networking**
+appears in the header. On older installations, [check the backup dates](recovery.md#4-deactivate-and-restore)
+before relying on the default.
 
 ## 3. First run, installation and activation
 
@@ -145,8 +167,9 @@ If no controller answers and the service is not installed, `vopnsensectl
 open-gui` starts `vopnsensed --setup-mode` in your session, without
 elevation. Its state is ephemeral, in `$XDG_RUNTIME_DIR/vopnsense-setup`, and
 it serves only the setup subset of the API (other endpoints answer 503). In a
-graphical session the native GUI opens, and the browser login URL is also
-printed. Without a graphical session, status and the URL are printed.
+graphical session `./run.sh` opens the native GUI. Use `./run.sh --browser`
+for the loopback browser GUI. Without a graphical session, status and the URL
+are printed.
 
 Over SSH you can forward the loopback port as an operator practice (not a
 product feature), then open the printed URL locally:
@@ -332,12 +355,19 @@ completed steps in reverse order:
 | host network capture (kept for deactivate-and-restore) | — |
 | OPNsense image download and verification (stable releases only, nano image, RSA signature with the pinned key for the release series) | — (verified image kept) |
 | VM definition and disks | — |
-| host bridge topology | restore the pre-activation capture |
+| host bridge topology | restore the backup taken for this activation attempt |
 | boot guard (fail-closed nftables bridge table) and route guard (`inet vopnsense_failclosed`: the host does not route to or from the vOPNsense bridges, their VLAN devices, `vop-ppp0` and `vopmgmt0`; stays loaded after activation) | both removed |
 | VM start with links down | VM stopped |
 | unattended bootstrap over the serial console (config.xml, guest bundle, `vop-guestd`) | guest link dropped |
 | configuration apply | — (revision stays applied) |
 | links up once the guest is healthy | recovery stopped |
+
+Activation saves Ubuntu network settings before taking over the NICs.
+A later **Apply** that changes the host bridge topology also takes a
+backup before that step. Either operation stops before changing the
+topology if the backup cannot be saved and recorded. Automatic activation
+rollback uses that attempt’s backup. [Manual recovery](recovery.md#4-deactivate-and-restore)
+defaults to the first backup, even after a failed activation or later retries.
 
 When the bootstrap fails, or `vop-guestd` does not answer after it, and
 the last prerequisites check found a host firewall warning on the input
@@ -403,6 +433,11 @@ The **header** shows:
 - the number of alarms and pending approvals;
 - the progress of running operations.
 
+**Restore Ubuntu networking** is available from every tab in both GUIs.
+It works without a loaded draft or an applied revision. Use the
+[local recovery procedure](recovery.md#4-deactivate-and-restore) if you
+lose connectivity.
+
 **Monitoring.**
 
 | View | Content |
@@ -430,10 +465,31 @@ The **header** shows:
 - **Failure behavior**, **Diagnostics**, **Deactivate & Restore**,
   **Components & Compatibility**.
 
-Every configuration page shows current vs proposed values and has Validate,
-Plan (impact), Apply, Discard and the revision history. When two operators
-edit concurrently, the later save gets a 409 with a three-way diff. It is
-never merged silently.
+**Editing settings.** Change a value and leave the field. The GUI saves
+edits in order to a draft shared across configuration pages in this window.
+Wait for **Draft saved**. Compare current and proposed settings, **Validate**,
+then **Plan** to review the impact. Each edit clears the previous plan.
+Choose **Apply** and confirm, or **Discard** to drop the proposal. The setup
+wizard ends with **Activate**. Saving a draft leaves the running settings
+unchanged.
+
+- If a save fails, the edit stays in this window. **Retry save** when the
+  controller is ready, or **Cancel unsaved edit** to return to the saved draft.
+- If another window edits the same draft, the GUI follows the newer draft
+  and retries a change to a different field. For overlapping edits or a
+  password change, choose **Keep my edit** or **Use newer settings**.
+  Resolve this before closing the window. The pending edit is held locally.
+- If another change was applied, compare the original, proposed and current
+  values. **Rebase my draft on the current revision** carries your edits
+  onto the current settings. **Discard my draft** drops them.
+- During Apply or Activate, editing pauses until the controller reports
+  the result. If the operation fails before applying the proposal, review
+  the values retained in this window, re-enter any new passwords and plan
+  again. If activation stops before the configuration apply starts, the
+  controller cancels the unused approval and saves a new editable draft
+  for the next wizard session, provided the base is unchanged and nobody
+  has started a newer draft. Approvals and submissions are never replayed
+  automatically.
 
 **Filtering.**
 
@@ -566,8 +622,12 @@ unassessed advisory, or missing or stale evidence, exists.
 
 ### 4.7 Backups
 
-Automatic backups are taken before every disruptive change. Retention keeps
-the newest 10, one per day for 7 days, and pinned backups. On demand:
+For Ubuntu networking, use [Deactivate & Restore](recovery.md#4-deactivate-and-restore).
+The appliance backups below have separate storage and retention.
+
+Automatic appliance backups are taken before every disruptive change.
+Retention keeps the newest 10, one per day for 7 days, and pinned backups.
+To create one on demand, run
 
 ```bash
 scripts/ops/backup.sh [--include-ca-key] [--output PATH]
@@ -705,7 +765,7 @@ Options:
 | `backup restore <FILE>` | `--keep-ca` (keep the active inspection CA) | Restores a backup. The file's stem is the backup id. Asks for the passphrase of an encrypted backup, and for `RESTORE`, or `RESTORE AND CHANGE CA IDENTITY` when the backup holds another inspection CA. |
 | `updates check` | `--wait` | Checks for updates (installs nothing) |
 | `diagnostics` | `--output <OUTPUT>` | Creates a diagnostics bundle |
-| `network deactivate-restore` | — | Deactivates vOPNsense and restores the captured host network (asks for `DEACTIVATE`) |
+| `network deactivate-restore` | — | Stops vOPNsense and restores the first retained Ubuntu network backup (asks for `DEACTIVATE`) |
 | `open-gui` | `--native` \| `--browser` | Opens the GUIs, starting a setup-mode controller if none runs |
 
 Exit codes:
@@ -950,9 +1010,9 @@ operation journal. None of this has run on the MS-A2 under load.
   fail-closed check (`fallback_loaded`) never passes and the
   `host-forwarding-not-disabled` alarm repeats. The host is closed (the
   route guard is loaded again). A failed route guard removal no longer
-  ends here: that activation is undone. Not changed in this work; today
-  only deactivate-and-restore, which always sends `FallbackDeactivate`,
-  clears it.
+  ends here because that activation is undone. Deactivate-and-restore
+  sends `FallbackDeactivate` when an applied revision exists and clears
+  this state.
 - **NetworkManager release check (HW-05).** After the topology is applied,
   a role NIC that NetworkManager still manages (`nmcli` state other than
   `10 (unmanaged)`) or that still carries a global address is reported as a

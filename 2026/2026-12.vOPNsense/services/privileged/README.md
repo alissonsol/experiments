@@ -78,7 +78,7 @@ the runtime root defaults to `runtime_root` from `/etc/vopnsense/install.toml`.
   redacted.
 * Several requests may be sent sequentially on one connection. Operations are
   serialized per `server::LockClass`: `Package` (`InstallPackages`,
-  `AptUpgrade`), `Network` (capture/topology/restore, `NftApply`, fallback
+  `AptUpgrade`), `Network` (capture/validation/topology/restore, `NftApply`, fallback
   including the `FallbackValidate` dry run,
   `SetLinkState`, `SetSysctl`), `System` (runtime root, releases,
   `ServiceControl`, `ShutdownForeignVm`); `ReadJournal`,
@@ -94,9 +94,10 @@ the runtime root defaults to `runtime_root` from `/etc/vopnsense/install.toml`.
 | `CreateRuntimeRoot{path}` | resolved one component at a time from `/` with `openat(O_DIRECTORY\|O_NOFOLLOW)` (no path-based `mkdir`/`chown`/`chmod`): a symlink anywhere in the path is refused; every existing ancestor must be owned by root and not group/other-writable unless sticky (so the controller cannot redirect it through its own runtime root or staging directory); missing ancestors are created root `0755` with `mkdirat`; the leaf is created with `mkdirat` or, when it exists, accepted only if empty or carrying `.vopnsense-root` (listed through the pinned descriptor); owner `vopnsense:vopnsense` and mode `0750` are set with `fchown`/`fchmod` on the descriptor. Refused while the `vopnsense` group cannot be resolved |
 | `InstallPackages{names}` | names: prerequisites or `apt list --upgradable` (run by the helper); `systemd-run --unit=vopnsense-apt-<id>-update … apt-get -q update` (failure = warning) then `systemd-run --unit=vopnsense-apt-<id> --wait --pipe --collect --quiet --setenv=DEBIAN_FRONTEND=noninteractive -- apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install --no-install-recommends <names>` |
 | `AptUpgrade{mode,phased}` | update, then `apt-get -y -o APT::Get::Always-Include-Phased-Updates=<phased> … upgrade|dist-upgrade` in the same transient-unit form; `do-release-upgrade` is refused by the argv guard |
-| `CaptureHostNetwork` | copies `/etc/netplan`, `/etc/NetworkManager/system-connections`, `/etc/NetworkManager/conf.d`, `/etc/systemd/network`; `ip -j addr/link/route` (v4 and v6, all tables), `nft list ruleset`, forwarding/bridge sysctls → `<root>/host-capture/<id>/` (root 0700, files 0600): `files/<n>/` per source, the outputs `ip-addr.json`, `ip-link.json`, `ip-route4.json`, `ip-route6.json`, `nft-ruleset.nft` (`vop_contracts::privileged::HOST_NETWORK_CAPTURE_OUTPUTS`, the names the controller's capture summary shows) and `manifest.json` (`HOST_NETWORK_CAPTURE_MANIFEST`: the copied files and the sysctls). Returns `PrivOutput::Captured{capture_id, path}`; `<id>` = `YYYYMMDDThhmmssmmmZ[-n]` |
+| `CaptureHostNetwork` | copies `/etc/netplan`, `/etc/NetworkManager/system-connections`, `/etc/NetworkManager/conf.d`, `/etc/systemd/network`; `ip -j addr/link/route` (v4 and v6, all tables), `nft list ruleset`, forwarding/bridge sysctls → `<root>/host-capture/<id>/` (root 0700, files 0600): `files/<n>/` per source, the outputs `ip-addr.json`, `ip-link.json`, `ip-route4.json`, `ip-route6.json`, `nft-ruleset.nft` (`vop_contracts::privileged::HOST_NETWORK_CAPTURE_OUTPUTS`, the names the controller's capture summary shows) and `manifest.json` (`HOST_NETWORK_CAPTURE_MANIFEST`). The schema 2 manifest records SHA-256 for each regular configuration file, sysctls and any active wired NetworkManager profiles by UUID and interface. The helper reads back and validates the backup before returning `PrivOutput::Captured{capture_id, path}`. The ID format is `YYYYMMDDThhmmssmmmZ[-n]`. |
+| `ValidateHostCapture{capture_id}` | Read-only. Opens the helper-owned backup by descriptor, checks the complete source list, paths and sysctls, and reads each configuration file to verify its checksum. Older schema 1 backups can be read but have no checksums or active profile list. This check runs before the controller stops the VM and again before the helper restores any files. |
 | `ApplyHostTopology{spec}` | when the spec carries `wan_identity`/`lan_identity`: `udevadm info --query=property /sys/class/net/<nic>` (`ID_PATH` must be `pci-<pci_path>`) and `ip -j link show dev <nic>` (`permaddr`, else `address`, must be the permanent MAC) for each NIC, refused (`AuthorizationDenied`) before anything is written when a NIC name now belongs to another device; the port files then match `Name=` **and** `Path=`/`PermanentMACAddress=`. Then writes `90-vopnsense-{br-wan,br-lan}.{netdev,network}`, `00-vopnsense-port-<nic>.network` (sorts before netplan's `/run/systemd/network/10-netplan-*`, see Deviations), `NetworkManager/conf.d/90-vopnsense-unmanaged.conf`; removes stale `90-vopnsense-*`/`00-vopnsense-port-*` files (not `90-vopnsense-fallback-*`); `networkctl reload`, `networkctl reconfigure <wan> <lan>`, `nmcli general reload conf` (skipped if absent); then `ip -j link show dev <nic>` until both NICs have their bridge as `master` (`link_verify_attempts` × `link_verify_interval`, default 20 × 250 ms), otherwise `ExecutionFailed` naming the NIC. Unchanged files with both NICs enslaved run only the two `ip -j link show` checks. `spec.wan_mac` is for the VM NIC and is not used here. **Bridge netfilter** (design 12.1): after the identity check and before any file is written (also when nothing changed), when `/proc/sys/net/bridge` exists, `sysctl -w net/bridge/bridge-nf-call-{iptables,ip6tables,arptables}=0` for each key that does not read 0; the message ends with `; bridge netfilter turned off (<keys>)`; a failed write is `ExecutionFailed`; the helper's start repeats this while the topology is applied (see Startup). **NetworkManager release check** (HW-05): after the port check, `nmcli -g GENERAL.STATE device show <nic>` (polled like the port check) and `ip -j addr show dev <nic>` for both NICs; a state other than `10 (unmanaged)` or a non-link-local address left on a NIC is a warning in the message (`(warnings: …)`), not an error; nmcli failing (exit 8: NetworkManager not running) or missing skips it |
-| `RestoreHostNetwork{capture_id}` | `host-capture` and the capture dir must be helper-owned and not group/world-writable (opened by descriptor, no symlinks); the whole manifest is validated first; restores captured files (modes, symlinks) into the configured sources only, removes vOPNsense files (bridge, port, fallback files and the fallback drop-ins), `networkctl delete br-wan br-lan`, `netplan generate` (skipped if absent), `networkctl reload`, `networkctl reconfigure <nics>`, `nmcli connection reload` (re-reads the restored profiles; `nmcli general reload` alone re-reads only the configuration and DNS), `nmcli general reload`, `sysctl -w` captured values from `manifest.json` (the forwarding keys and the `bridge-nf-call-*` values the capture recorded; the controller sends no separate `SetSysctl` for them), removes the topology record and finally the persisted boot guard `<nft_dir>/vopnsense_boot_guard.nft` (the message ends with `; persisted boot guard <path> removed`; `NftApply` itself never deletes it), so neither `vopnsense-boot-guard.service` nor `vopnsense-install --uninstall` finds it after a successful restore |
+| `RestoreHostNetwork{capture_id}` | Restores captured files, modes and symlinks into the configured sources. Always removes vOPNsense bridge, port, fallback and NetworkManager overrides, including those present in a later backup. Leaves unrelated new files in place and reports them. Releases the bridges, reloads network services as described below, and restores the allowlisted forwarding and bridge-netfilter sysctls. Removes the topology record and the persisted boot guard `<nft_dir>/vopnsense_boot_guard.nft` after success. |
 | `NftApply{table,ruleset}` | contract grammar check, scratch file 0600, `nft -c -f`, `nft -f`; persisted to `/etc/nftables.d/<table>.nft` only when the script leaves the table declared (`table … { … }` after any delete). A flush/delete-only script never replaces the persisted `vopnsense_boot_guard` definition (a guard exists at every boot; only a successful `RestoreHostNetwork` deletes that file); for other tables, the route guard `vopnsense_failclosed` included, it removes the persisted file |
 | `FallbackActivate{profile_id}` | see below |
 | `FallbackValidate{profile_id}` | read-only dry run, no approval (FAIL-001): `load_profile` (profile validation, ruleset grammar), `nft -c -f` of `nftables.nft`, of `bridge.nft`/`bridge-restore.nft` and of the route guard `failclosed.nft` when the profile has one (scratch `<table>.check.nft`), `dnsmasq --test --conf-file=<scratch copy>`, and `pppd --version` for a PPPoE WAN. `PrivOutput::Done` ("fallback profile <id> validated"); any failure is the error. Nothing is applied |
@@ -111,6 +112,35 @@ the runtime root defaults to `runtime_root` from `/etc/vopnsense/install.toml`.
 | `SetSysctl{key,value}` | `sysctl -w <key in slash form>=value` (contract allowlist: `ip_forward`, `all.forwarding`, bridge-nf keys, IPv4/IPv6 `forwarding` and IPv6 `force_forwarding` of `br-wan`, `br-lan`, their VLAN devices and `vop-ppp0`). Keys are mapped with the contract's `sysctl_proc_path` and passed as `net/ipv6/conf/br-lan.20/forwarding`: procps swaps dots and slashes when the first separator is a dot, which would break VLAN device names |
 | `ShutdownForeignVm{kind,id,uri,owner,project}` | `virsh -c <uri> shutdown --domain <id>`, `VBoxManage controlvm <id> acpipowerbutton`, `vmrun -T ws stop <vmx> soft`, `lxc stop [--project <p>] <id>`, `incus stop [--project <p>] <id>` (`/usr/bin/incus`), `multipass stop <id>` (`project` only for LXD/Incus, contract-validated); per-user tools via `runuser -u <owner> --` with `XDG_RUNTIME_DIR`; `qemu:///session` requires `owner` |
 | `ReadJournal{since}` | `PrivOutput::Journal{entries}` (≤ 2000, oldest first) |
+
+### Restoring Ubuntu network services
+
+The helper checks whether `systemd-networkd.service` is inactive before
+using `networkctl`. When networkd is running it asks it to delete
+`br-wan` and `br-lan`. It uses `ip link delete` for either bridge that
+remains, including when networkd is stopped.
+
+The helper runs `netplan generate` in a transient system service with a
+fixed command and a 60-second limit. The service can write Netplan's
+generated files under `/run` while the helper keeps `ProtectSystem=strict`.
+Generation errors stop recovery and keep the backup available for retry.
+
+Networkd reloads and reconfigures released ports. For NetworkManager the
+helper runs `nmcli connection reload` followed by `nmcli general reload`.
+It asks NetworkManager to reconnect only previously active wired profiles
+on released role NICs, using the saved UUID and interface. A disconnected
+cable or failed reconnect produces a warning. Restoring the same backup
+after reconnecting the cable retries the failed profiles on idle ports.
+A different active connection takes precedence on retry. A new topology
+or another successful restore clears the retry record. With neither
+manager available, recovery reports a failure.
+
+If the backup had a default route in the main routing table, the helper
+checks for its return by address family for up to five seconds. It uses
+only local `ip route` queries. A missing route produces a warning. Older
+backups without routing diagnostics skip this check. A successful restore
+covers saved settings only. It cannot guarantee an address from DHCP or
+upstream access.
 
 ### Fail-open profile (`<runtime-root>/fallback/<profile_id>/`)
 
@@ -223,6 +253,7 @@ argv prefix, `on_gated` to block a command until a `Notify` fires),
 | `<state-dir>/privileged/privileged-state.json` | root 0600 | used nonces (until expiry), policy floor |
 | `<state-dir>/privileged/privileged-journal.jsonl` (+ `.1`…`.4`) | root 0600 | `JournalEntry` per request (plus `boot_guard` and `connect` events), rotated at 8 MiB |
 | `<state-dir>/privileged/privileged-topology.json` | root 0600 | NICs of the applied topology |
+| `<state-dir>/privileged/privileged-reconnect.json` | root 0600 | backup ID and failed wired profile UUIDs by role NIC, retained for retry |
 | `<state-dir>/privileged/privileged-fallback.json` | root 0600 | active fallback record (re-validated on every load) |
 | `<state-dir>/privileged/privileged-scratch/` | root 0600 files | nft scripts during apply |
 | `<state-dir>/staged-releases/` | controller | controller-side download area; never read by the helper (`InstallRelease` only activates root-installed releases) |

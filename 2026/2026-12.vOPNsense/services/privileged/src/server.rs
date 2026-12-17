@@ -77,6 +77,7 @@ impl LockClass {
         match op {
             PrivOp::InstallPackages { .. } | PrivOp::AptUpgrade { .. } => LockClass::Package,
             PrivOp::CaptureHostNetwork
+            | PrivOp::ValidateHostCapture { .. }
             | PrivOp::ApplyHostTopology { .. }
             | PrivOp::RestoreHostNetwork { .. }
             | PrivOp::NftApply { .. }

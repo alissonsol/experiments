@@ -128,6 +128,9 @@ impl DirHandle {
         let d = self.open_dir(name)?;
         if created {
             fchmod(&d.fd, mode_of(mode)).map_err(nix_io)?;
+            // Persist the new directory entry itself. A later fsync on a
+            // file inside the directory does not flush this parent.
+            fsync(&self.fd).map_err(nix_io)?;
         }
         Ok(d)
     }
@@ -138,6 +141,7 @@ impl DirHandle {
         mkdirat(&self.fd, name, mode_of(mode)).map_err(nix_io)?;
         let d = self.open_dir(name)?;
         fchmod(&d.fd, mode_of(mode)).map_err(nix_io)?;
+        fsync(&self.fd).map_err(nix_io)?;
         Ok(d)
     }
 

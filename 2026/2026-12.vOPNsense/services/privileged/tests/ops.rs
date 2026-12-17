@@ -392,6 +392,7 @@ async fn apt_upgrade_exact_argv_and_no_release_upgrade() {
 #[tokio::test]
 async fn capture_apply_restore_cycle() {
     let h = Harness::new();
+    fs::create_dir_all(&h.paths.nm_conf_dir).expect("NetworkManager installed");
     let netplan = h.root().join("etc/netplan");
     fs::create_dir_all(netplan.join("sub")).expect("mkdir");
     fs::write(netplan.join("01-wifi.yaml"), "password: wifi-secret\n").expect("w");
@@ -461,6 +462,15 @@ async fn capture_apply_restore_cycle() {
     ] {
         expected.push(v(&[SYSCTL, "-e", "-n", &k.replace('.', "/")]));
     }
+    expected.push(v(&[
+        NMCLI,
+        "-t",
+        "--fields",
+        "UUID,TYPE,DEVICE",
+        "connection",
+        "show",
+        "--active",
+    ]));
     assert_eq!(h.argvs(), expected);
     // a second capture in the same millisecond gets a distinct id
     let r2 = h.unapproved(PrivOp::CaptureHostNetwork).await;
@@ -571,8 +581,25 @@ async fn capture_apply_restore_cycle() {
     assert_eq!(
         h.argvs(),
         vec![
+            v(&[
+                SYSTEMCTL,
+                "--no-ask-password",
+                "is-active",
+                "--",
+                "systemd-networkd.service"
+            ]),
             v(&[NETWORKCTL, "delete", "br-wan", "br-lan"]),
-            v(&[NETPLAN, "generate"]),
+            v(&[
+                SYSTEMD_RUN,
+                "--wait",
+                "--pipe",
+                "--collect",
+                "--quiet",
+                "--property=RuntimeMaxSec=60s",
+                "--",
+                NETPLAN,
+                "generate"
+            ]),
             v(&[NETWORKCTL, "reload"]),
             v(&[NETWORKCTL, "reconfigure", "enp1s0", "enp2s0"]),
             v(&[NMCLI, "connection", "reload"]),
@@ -783,6 +810,377 @@ async fn topology_warns_when_networkmanager_keeps_a_nic_or_an_address_stays() {
     );
     let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
     assert_eq!(ok_message(&r), "host topology applied");
+}
+
+async fn backup(h: &Harness) -> (String, std::path::PathBuf) {
+    let r = h.unapproved(PrivOp::CaptureHostNetwork).await;
+    match r.outcome {
+        PrivOutcome::Ok {
+            output: PrivOutput::Captured { capture_id, path },
+        } => (capture_id, path),
+        o => panic!("capture failed: {o:?}"),
+    }
+}
+
+#[tokio::test]
+async fn validate_and_restore_check_the_whole_backup_before_the_first_change() {
+    let h = Harness::new();
+    let missing = h
+        .unapproved(PrivOp::ValidateHostCapture {
+            capture_id: "missing".into(),
+        })
+        .await;
+    assert_eq!(err_code(&missing), PrivErrorCode::ExecutionFailed);
+    assert!(!h.runtime_root().join("host-capture").exists());
+    let netplan = h.root().join("etc/netplan");
+    let nd = &h.paths.networkd_dir;
+    fs::create_dir_all(&netplan).expect("mkdir");
+    fs::create_dir_all(nd).expect("mkdir");
+    let yaml = netplan.join("01.yaml");
+    fs::write(&yaml, "before").expect("write");
+    fs::write(nd.join("99.network"), "before").expect("write");
+    let (id, path) = backup(&h).await;
+    let validate = PrivOp::ValidateHostCapture {
+        capture_id: id.clone(),
+    };
+    let restore = PrivOp::RestoreHostNetwork { capture_id: id };
+    h.exec.clear_calls();
+    assert!(ok_message(&h.unapproved(validate.clone()).await).contains("validated"));
+    fs::write(&yaml, "current").expect("write");
+    let owned = nd.join("00-vopnsense-port-enp1s0.network");
+    fs::write(&owned, "keep").expect("write");
+    let last = path.join("files/3/99.network");
+    fs::write(&last, "corrupt").expect("write");
+    assert!(err_message(&h.unapproved(validate.clone()).await).contains("checksum"));
+    assert!(err_message(&h.approved(restore.clone()).await).contains("checksum"));
+    fs::remove_file(last).expect("remove");
+    assert!(err_message(&h.unapproved(validate).await).contains("99.network"));
+    assert!(err_message(&h.approved(restore).await).contains("99.network"));
+    assert_eq!(fs::read_to_string(yaml).expect("read"), "current");
+    assert!(owned.exists());
+    assert!(h.argvs().is_empty());
+}
+
+#[tokio::test]
+async fn restoring_a_legacy_pre_change_capture_removes_appliance_files() {
+    let h = Harness::new();
+    h.script_ports("enp1s0", "enp2s0");
+    ok_message(&h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await);
+    let nd = &h.paths.networkd_dir;
+    let dropin = nd.join("90-vopnsense-br-wan.network.d");
+    fs::create_dir_all(&dropin).expect("mkdir");
+    fs::write(dropin.join("50-vopnsense-fallback.conf"), "remove").expect("write");
+    fs::write(dropin.join("other.conf"), "preserve").expect("write");
+    fs::write(nd.join("90-vopnsense-fallback-wan.network"), "remove").expect("write");
+    let (id, path) = backup(&h).await;
+    let mp = path.join("manifest.json");
+    let mut m: serde_json::Value =
+        serde_json::from_slice(&fs::read(&mp).expect("read")).expect("json");
+    m["schema"] = 1.into();
+    m.as_object_mut()
+        .expect("manifest")
+        .remove("nm_connections");
+    for src in m["sources"].as_array_mut().expect("sources") {
+        for f in src["files"].as_array_mut().expect("files") {
+            f.as_object_mut().expect("file").remove("sha256");
+        }
+    }
+    fs::write(mp, serde_json::to_vec(&m).expect("encode")).expect("write");
+    fs::write(dropin.join("other.conf"), "newer").expect("write");
+    h.exec.on_error(
+        &[NMCLI],
+        vopnsense_privileged::ExecError::NotFound(NMCLI.into()),
+    );
+    let msg = ok_message(
+        &h.approved(PrivOp::RestoreHostNetwork { capture_id: id })
+            .await,
+    );
+    assert!(!msg.contains("warnings"), "{msg}");
+    assert!(!nd.join("90-vopnsense-br-wan.network").exists());
+    assert!(!nd.join("00-vopnsense-port-enp1s0.network").exists());
+    assert!(!nd.join("90-vopnsense-fallback-wan.network").exists());
+    assert!(!dropin.join("50-vopnsense-fallback.conf").exists());
+    assert_eq!(
+        fs::read_to_string(dropin.join("other.conf")).expect("read"),
+        "preserve"
+    );
+    assert!(
+        !h.paths
+            .nm_conf_dir
+            .join("90-vopnsense-unmanaged.conf")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn networkd_only_server_never_needs_a_network_manager_directory() {
+    let h = Harness::new();
+    let networkd = &h.paths.networkd_dir;
+    fs::create_dir_all(networkd).expect("networkd");
+    let profile = networkd.join("10-uplink.network");
+    let contents = "[Match]\nName=enp1s0\n[Network]\nDHCP=yes\n";
+    fs::write(&profile, contents).expect("networkd profile");
+    h.exec.on(&[NMCLI], CommandOutput::fail(8, "not running"));
+    let (capture_id, _) = backup(&h).await;
+    h.script_ports("enp1s0", "enp2s0");
+    ok_message(&h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await);
+    assert!(!h.root().join("etc/NetworkManager").exists());
+    fs::write(&profile, "changed").expect("change");
+    h.exec.clear_calls();
+    ok_message(&h.approved(PrivOp::RestoreHostNetwork { capture_id }).await);
+    assert_eq!(fs::read_to_string(profile).expect("restored"), contents);
+    assert!(
+        h.argvs()
+            .contains(&v(&[NETWORKCTL, "reconfigure", "enp1s0", "enp2s0"]))
+    );
+    assert!(!h.root().join("etc/NetworkManager").exists());
+}
+
+#[tokio::test]
+async fn network_manager_desktop_reconnects_only_previous_wired_role_profiles() {
+    let h = Harness::new();
+    let profile = h
+        .root()
+        .join("etc/NetworkManager/system-connections/uplink.nmconnection");
+    fs::create_dir_all(profile.parent().expect("dir")).expect("mkdir");
+    fs::write(&profile, "original").expect("write");
+    let uuid = "24698b92-96f3-4cd4-8dd3-d06a9623de31";
+    h.exec.once(&[NMCLI, "-t"], CommandOutput::ok(format!(
+        "{uuid}:802-3-ethernet:enp1s0\n{uuid}:ethernet:enp4s0\n{uuid}:wifi:enp2s0\nbad:ethernet:enp2s0\n{uuid}:ethernet:--invalid"
+    )));
+    let (capture_id, _) = backup(&h).await;
+    h.script_ports("enp1s0", "enp2s0");
+    ok_message(&h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await);
+    h.exec.clear_calls();
+    fs::remove_file(&profile).expect("remove");
+    h.exec.on(&[SYSTEMCTL], CommandOutput::fail(3, "inactive"));
+    h.exec
+        .on(&[NETWORKCTL], CommandOutput::fail(1, "networkd inactive"));
+    h.exec
+        .once(&[NMCLI, "--wait"], CommandOutput::fail(3, "no carrier"));
+    let restore = PrivOp::RestoreHostNetwork { capture_id };
+    let msg = ok_message(&h.approved(restore.clone()).await);
+    assert!(msg.contains("could not reconnect enp1s0"), "{msg}");
+    assert_eq!(fs::read_to_string(profile).expect("read"), "original");
+    assert!(!h.argvs().iter().any(|a| a[0] == NETWORKCTL));
+    let nm: Vec<_> = h.argvs().into_iter().filter(|a| a[0] == NMCLI).collect();
+    assert_eq!(
+        nm,
+        vec![
+            v(&[NMCLI, "connection", "reload"]),
+            v(&[NMCLI, "general", "reload"]),
+            nmcli_active_connections().argv(),
+            v(&[
+                NMCLI,
+                "--wait",
+                "10",
+                "connection",
+                "up",
+                "uuid",
+                uuid,
+                "ifname",
+                "enp1s0"
+            ]),
+        ]
+    );
+    assert!(!h.paths.topology_file().exists());
+    assert!(h.paths.reconnect_file().exists());
+    // Restoring again after reconnecting the cable retries only the
+    // failed profile. No marker can trigger another bridge deletion.
+    h.exec.clear_calls();
+    let msg = ok_message(&h.approved(restore.clone()).await);
+    assert!(!msg.contains("could not reconnect"), "{msg}");
+    assert!(h.argvs().contains(&nm[3]));
+    assert!(!h.argvs().iter().any(|a| a.contains(&"delete".to_owned())));
+    assert!(!h.paths.reconnect_file().exists());
+    h.exec.clear_calls();
+    ok_message(&h.approved(restore).await);
+    assert!(!h.argvs().contains(&nm[3]));
+}
+
+#[tokio::test]
+async fn reconnect_retry_respects_the_selected_backup_and_current_connection() {
+    for same_capture in [true, false] {
+        let h = Harness::new();
+        let original = "24698b92-96f3-4cd4-8dd3-d06a9623de31:ethernet:enp1s0\n";
+        h.exec.once(&[NMCLI, "-t"], CommandOutput::ok(original));
+        h.exec.once(&[NMCLI, "-t"], CommandOutput::ok(original));
+        let (capture_id, _) = backup(&h).await;
+        let (other, _) = backup(&h).await;
+        h.script_ports("enp1s0", "enp2s0");
+        ok_message(&h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await);
+        h.exec
+            .once(&[NMCLI, "--wait"], CommandOutput::fail(3, "no carrier"));
+        ok_message(
+            &h.approved(PrivOp::RestoreHostNetwork {
+                capture_id: capture_id.clone(),
+            })
+            .await,
+        );
+        assert!(h.paths.reconnect_file().exists());
+        h.exec.clear_calls();
+        let capture_id = if same_capture {
+            h.exec.once(
+                &[NMCLI, "-t"],
+                CommandOutput::ok("02195d3b-639a-4cc5-b549-fefca66f0c6c:ethernet:enp1s0\n"),
+            );
+            capture_id
+        } else {
+            other
+        };
+        let msg = ok_message(&h.approved(PrivOp::RestoreHostNetwork { capture_id }).await);
+        assert_eq!(msg.contains("Another connection"), same_capture, "{msg}");
+        assert!(
+            !h.argvs()
+                .iter()
+                .any(|a| a.starts_with(&v(&[NMCLI, "--wait"])))
+        );
+        assert!(!h.paths.reconnect_file().exists());
+    }
+}
+
+#[tokio::test]
+async fn restore_waits_briefly_for_captured_default_routes_and_warns_only_if_missing() {
+    let h = Harness::new();
+    let v4 = r#"[{"dst":"default","dev":"enp1s0","gateway":"192.0.2.1"}]"#;
+    let v6 = r#"[{"dst":"::/0","table":"main","dev":"enp1s0"}]"#;
+    h.exec.once(&[IP, "-j", "route"], CommandOutput::ok(v4));
+    h.exec
+        .once(&[IP, "-j", "-6", "route"], CommandOutput::ok(v6));
+    let (capture_id, _) = backup(&h).await;
+    h.exec.clear_calls();
+    h.exec.once(&[IP, "-j", "-4"], CommandOutput::ok("[]"));
+    h.exec.on(&[IP, "-j", "-4"], CommandOutput::ok(v4));
+    h.exec.on(&[IP, "-j", "-6"], CommandOutput::ok("[]"));
+    let msg = ok_message(&h.approved(PrivOp::RestoreHostNetwork { capture_id }).await);
+    assert!(!msg.contains("IPv4 default route"), "{msg}");
+    assert!(msg.contains("IPv6 default route"), "{msg}");
+    let probes: Vec<_> = h.argvs().into_iter().filter(|a| a[0] == IP).collect();
+    assert_eq!(
+        probes
+            .iter()
+            .filter(|a| **a == ip_route_default(false).argv())
+            .count(),
+        2
+    );
+    assert_eq!(
+        probes
+            .iter()
+            .filter(|a| **a == ip_route_default(true).argv())
+            .count(),
+        3
+    );
+    assert_eq!(probes.len(), 5);
+}
+
+#[tokio::test]
+async fn restore_skips_missing_diagnostics_and_non_main_or_unusable_routes() {
+    let h = Harness::new();
+    h.exec.once(&[IP, "-j", "route"], CommandOutput::ok(
+        r#"[{"dst":"default","table":100},{"type":"blackhole","dst":"default"},{"dst":"default","flags":["linkdown"]},{"dst":"192.0.2.0/24"}]"#,
+    ));
+    h.exec.once(
+        &[IP, "-j", "-6", "route"],
+        CommandOutput::fail(1, "unavailable"),
+    );
+    let (capture_id, _) = backup(&h).await;
+    h.exec.clear_calls();
+    let msg = ok_message(&h.approved(PrivOp::RestoreHostNetwork { capture_id }).await);
+    assert!(!msg.contains("default route"), "{msg}");
+    assert!(!h.argvs().iter().any(|a| a[0] == IP));
+}
+
+#[tokio::test]
+async fn mixed_managers_keep_the_active_profile_and_reconfigure_the_networkd_port() {
+    let h = Harness::new();
+    h.exec.on(
+        &[NMCLI, "-t"],
+        CommandOutput::ok("02195d3b-639a-4cc5-b549-fefca66f0c6c:ethernet:enp1s0\n"),
+    );
+    let (capture_id, _) = backup(&h).await;
+    h.script_ports("enp1s0", "enp2s0");
+    ok_message(&h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await);
+    h.exec.clear_calls();
+    let restore = PrivOp::RestoreHostNetwork { capture_id };
+    let bridge = h.root().join("sys/class/net/br-wan/bridge");
+    fs::create_dir_all(&bridge).expect("bridge");
+    h.exec.once(
+        &[IP, "link", "delete"],
+        CommandOutput::fail(1, "bridge still in use"),
+    );
+    assert!(err_message(&h.approved(restore.clone()).await).contains("bridge still in use"));
+    fs::remove_dir(bridge).expect("bridge gone");
+    ok_message(&h.approved(restore.clone()).await);
+    assert!(
+        h.argvs()
+            .contains(&v(&[NETWORKCTL, "reconfigure", "enp2s0"]))
+    );
+    assert!(
+        !h.argvs()
+            .iter()
+            .any(|a| a.starts_with(&v(&[NMCLI, "--wait"])))
+    );
+    h.exec.clear_calls();
+    ok_message(&h.approved(restore).await);
+    assert!(!h.argvs().iter().any(|a| a.contains(&"delete".to_owned())));
+}
+
+#[tokio::test]
+async fn invalid_source_or_symlinked_destination_cannot_hide_a_missing_backup() {
+    let h = Harness::new();
+    let netplan = h.root().join("etc/netplan");
+    std::os::unix::fs::symlink("other", &netplan).expect("link");
+    assert_eq!(
+        err_code(&h.unapproved(PrivOp::CaptureHostNetwork).await),
+        PrivErrorCode::ExecutionFailed
+    );
+    fs::remove_file(&netplan).expect("unlink");
+    fs::create_dir_all(netplan.join("sub/a")).expect("mkdir");
+    fs::write(netplan.join("sub/a/01.yaml"), "saved").expect("file");
+    let (capture_id, _) = backup(&h).await;
+    fs::rename(netplan.join("sub"), h.root().join("other")).expect("move");
+    std::os::unix::fs::symlink(h.root().join("other"), netplan.join("sub")).expect("link");
+    h.exec.clear_calls();
+    let r = h
+        .unapproved(PrivOp::ValidateHostCapture { capture_id })
+        .await;
+    assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
+    assert!(h.argvs().is_empty());
+}
+
+#[tokio::test]
+async fn restore_reports_generation_and_manager_failures_and_keeps_recovery_state() {
+    let h = Harness::new();
+    let netplan = h.root().join("etc/netplan");
+    fs::create_dir_all(&netplan).expect("mkdir");
+    fs::write(netplan.join("01.yaml"), "original").expect("write");
+    let (capture_id, _) = backup(&h).await;
+    let restore = PrivOp::RestoreHostNetwork { capture_id };
+    h.script_ports("enp1s0", "enp2s0");
+    ok_message(&h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await);
+    fs::create_dir_all(&h.paths.nft_dir).expect("mkdir");
+    let guard = h.paths.nft_dir.join("vopnsense_boot_guard.nft");
+    fs::write(&guard, "guard").expect("write");
+    h.exec.once(
+        &[SYSTEMD_RUN],
+        CommandOutput::fail(1, "invalid YAML: wifi-secret"),
+    );
+    assert!(err_message(&h.approved(restore.clone()).await).contains("Netplan"));
+    assert!(!h.journal_text().contains("wifi-secret"));
+    h.exec
+        .once(&[SYSTEMCTL], CommandOutput::fail(3, "inactive"));
+    h.exec
+        .once(&[NMCLI, "connection"], CommandOutput::fail(8, "inactive"));
+    assert!(err_message(&h.approved(restore.clone()).await).contains("neither"));
+    h.exec.once(
+        &[NETWORKCTL, "reload"],
+        CommandOutput::fail(1, "cannot reload"),
+    );
+    assert!(err_message(&h.approved(restore.clone()).await).contains("cannot reload"));
+    assert!(guard.exists());
+    assert!(h.paths.topology_file().exists());
+    ok_message(&h.approved(restore).await);
+    assert!(!guard.exists());
 }
 
 #[tokio::test]

@@ -6,20 +6,24 @@
 // progress, stream freshness), the four tabs in fixed order with ARIA
 // roles, hash routing that never awaits loads, SSE resync, approvals
 // overlay with typed confirmation, audio unlock on first interaction.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mountApp, type AppHandle } from '../src/app';
 import { WebAudioEngine, type AudioContextLike } from '../src/audio/engine';
 import { APPROVE_PHRASE } from '../src/components/approvals';
 import { degradedServices, policyActive } from '../src/components/statusBar';
+import { fmtTs } from '../src/format';
+import type { Operation } from '../src/generated/index';
 import { AppStore } from '../src/store/store';
 import { TABS } from '../src/tabs/index';
+import { ApiError } from '../src/transport/Transport';
 import type { TabModule } from '../src/view';
 import { cap, FakeAudioContext, FakeTransport, NOW, snapshot, type Responder } from './fixtures';
-import { answerDialog, click, settle, text } from './harness';
+import { answerDialog, button, click, openDialog, settle, text } from './harness';
 
 let app: AppHandle | null = null;
 afterEach(() => {
   app?.dispose();
+  vi.useRealTimers();
   app = null;
   document.body.innerHTML = '';
 });
@@ -232,6 +236,137 @@ describe('app shell', () => {
     expect(s.audio.started).toBeGreaterThan(0);
     await click(s.root, 'Acknowledge');
     expect(s.transport.callsTo('POST', '/attention/att1/ack')).toHaveLength(1);
+  });
+});
+
+describe('local Ubuntu network recovery', () => {
+  const label = 'Restore Ubuntu networking';
+  const endpoint = '/network/deactivate-restore';
+  const backups = { captures: [
+    { id: 'original', captured_at: NOW - 1000, reason: 'pre-activation', files: [] },
+    // A clock correction must not change the default.
+    { id: 'later', captured_at: NOW - 2000, reason: 'pre-change', files: [] },
+  ] };
+  const running: Operation = {
+    id: 'op-x', kind: 'network.deactivate-restore', state: 'running', progress_pct: 50,
+    steps: [{ name: 'restore host network', state: 'running', message: null, started_at: NOW, ended_at: null }],
+    message: null, cancellable: false, requested_at: NOW, requested_by: null, domain: 'network',
+    started_at: NOW, ended_at: null, rollback: null,
+  };
+
+  it('offers the original from the header, independent of config, and tracks the helper across tabs without SSE', async () => {
+    vi.useFakeTimers();
+    const s = await setup({
+      'GET /network/host-captures': backups,
+      'GET /config': new Error('no applied revision'),
+      'GET /state': snapshot({ state: 'configuration_required' }),
+      'GET /operations/op-x': running,
+    });
+    s.transport.status('reconnecting');
+    const header = s.root.querySelector('header')!;
+    await click(header, label);
+    const dialog = openDialog()!;
+    const select = dialog.querySelector('select')!;
+    expect(select.value).toBe('original');
+    expect(select.options[0]?.textContent).toContain(fmtTs(NOW - 1000));
+    expect(text(dialog)).toContain('Original backup');
+    expect(text(dialog)).toContain('cables');
+    expect(text(dialog)).toContain('telemetry');
+    expect(text(dialog)).toContain('scripts/ops/deactivate.sh');
+    expect(button(dialog, 'Deactivate and restore').disabled).toBe(true);
+    await answerDialog({ confirmation: 'deactivate' });
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(0);
+    await answerDialog({ confirmation: 'DEACTIVATE' });
+    expect(s.transport.callsTo('POST', endpoint).map((c) => c.body)).toEqual([{ capture_id: 'original', confirmation: 'DEACTIVATE' }]);
+    expect(button(header, label).disabled).toBe(true);
+    expect(text(s.app.notify.el)).toContain('restore host network');
+    expect(text(s.app.notify.el)).toContain('50%');
+    expect(text(s.app.notify.el)).not.toContain('settings restored');
+    s.app.navigate({ tab: 'configuration', view: 'deactivate' });
+    await settle();
+    expect(button(s.root, 'Restore original backup').disabled).toBe(true);
+    s.transport.responses['GET /operations/op-x'] = {
+      ...running, state: 'succeeded', progress_pct: 100,
+      steps: [{ name: 'restore host network', state: 'done', message: 'Check the uplink cable', started_at: NOW, ended_at: NOW }],
+    };
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(text(s.app.notify.el)).toContain('Ubuntu network settings restored');
+    expect(text(s.app.notify.el)).toContain('Check the uplink cable');
+    expect(button(header, label).disabled).toBe(false);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(s.transport.callsTo('GET', '/operations/op-x')).toHaveLength(2);
+    await click(s.app.notify.el, 'Dismiss');
+    expect(s.root.querySelector('.restore-result')).toBeNull();
+  });
+
+  it('allows cancelling or choosing a later backup and reports an incomplete restore', async () => {
+    const s = await setup({
+      'GET /network/host-captures': backups,
+      'GET /operations/op-x': { ...running, state: 'failed', message: 'Capture missing', steps: [] },
+    });
+    await click(s.root, label);
+    await answerDialog({}, false);
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(0);
+    await click(s.root, label);
+    const dialog = openDialog()!;
+    const phrase = dialog.querySelector<HTMLInputElement>('input[name="confirmation"]')!;
+    phrase.value = 'DEACTIVATE';
+    phrase.dispatchEvent(new Event('input'));
+    const choice = dialog.querySelector('select')!;
+    choice.value = 'later';
+    choice.dispatchEvent(new Event('change'));
+    expect(text(dialog)).toContain('Backup ID later');
+    expect(button(dialog, 'Deactivate and restore').disabled).toBe(true);
+    await answerDialog({ confirmation: 'DEACTIVATE' });
+    expect(s.transport.callsTo('POST', endpoint)[0]?.body).toEqual({ capture_id: 'later', confirmation: 'DEACTIVATE' });
+    expect(text(s.app.notify.el)).toContain('restore incomplete');
+    expect(text(s.app.notify.el)).toContain('Capture missing');
+  });
+
+  it('resumes progress when the GUI reopens during a restore', async () => {
+    const s = await setup({
+      'GET /operations': { operations: [running] },
+      'GET /operations/op-x': running,
+    });
+    expect(text(s.app.notify.el)).toContain('Restoring Ubuntu networking');
+    expect(button(s.root, label).disabled).toBe(true);
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(0);
+  });
+
+  it('never submits without an available backup', async () => {
+    const s = await setup({ 'GET /network/host-captures': { captures: [] } });
+    await click(s.root, label);
+    expect(text(s.app.notify.el)).toContain('No Ubuntu network backup');
+    s.transport.responses['GET /network/host-captures'] = new Error('controller unavailable');
+    await click(s.root, label);
+    expect(text(s.app.notify.el)).toContain('systemctl status vopnsensed');
+    s.transport.responses['GET /network/host-captures'] = new ApiError(503, null);
+    s.transport.responses['GET /setup/status'] = { setup_mode: true };
+    await click(s.root, label);
+    expect(text(s.app.notify.el)).toContain('Setup mode has no Ubuntu network backups');
+    expect(openDialog()).toBeNull();
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(0);
+  });
+
+  it('reports a blocking activation, retries its status and never automatically submits again', async () => {
+    const s = await setup({
+      'POST /network/deactivate-restore': new ApiError(409, {
+        code: 'operation_in_progress', operation_id: 'op-active', message: 'Activation in progress', request_id: null, issues: [], conflict: null,
+      }),
+      'GET /operations/op-active': new Error('socket error'),
+    });
+    await click(s.root, label);
+    await answerDialog({ confirmation: 'DEACTIVATE' });
+    expect(text(s.app.notify.el)).toContain('socket error');
+    s.transport.responses['GET /operations/op-active'] = { ...running, id: 'op-active', kind: 'setup.activate' };
+    await click(s.app.notify.el, 'Check again');
+    expect(text(s.app.notify.el)).toContain('Restore has not started');
+    expect(text(s.app.notify.el)).toContain('50%');
+    s.transport.responses['GET /operations/op-active'] = { ...running, id: 'op-active', kind: 'setup.activate', state: 'failed', steps: [] };
+    s.app.store.invalidate('operations');
+    await settle();
+    expect(text(s.app.notify.el)).toContain('Select Restore Ubuntu networking again');
+    expect(s.transport.callsTo('POST', endpoint)).toHaveLength(1);
   });
 });
 

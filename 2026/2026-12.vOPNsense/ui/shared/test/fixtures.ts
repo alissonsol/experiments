@@ -180,6 +180,7 @@ export function defaultResponses(): Record<string, unknown> {
     'GET /attention': { items: [] } satisfies T.AttentionList,
     'GET /attention/preferences': { uid: 1000, sound: 'chime', volume_pct: 80, repeat_interval_secs: 10, muted_until: null } satisfies T.UserAttentionPrefs,
     'GET /operations': { operations: opsList } satisfies T.OperationList,
+    'GET /operations/:id': (c: Call) => ({ ...opsList[0], id: c.path.split('/').at(-1), state: 'succeeded', progress_pct: 100, message: null, steps: [] }),
     'GET /approvals': {
       approvals: [
         { id: 'ap1', kind: 'config_apply', subject_hash: 'h', summary: 'Apply revision 4', disruptive: true, impact: 'WAN interruption ~5 s', requested_at: NOW - 1000, requested_by: null, decided_at: null, decided_by: null, decision: null, expires_at: NOW + 60_000 },
@@ -338,6 +339,7 @@ export function defaultResponses(): Record<string, unknown> {
     'GET /host/prerequisites': { items: [{ package: 'qemu-kvm', installed: null, candidate: '1:9', satisfied: false }], conditions: ['KVM missing'], advisories: [], notes: [] } satisfies T.PrerequisiteReport,
     'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: null, activation: null, setup_mode: false, os_supported: true } satisfies T.SetupStatus,
     'GET /events': { events: [], next_since: 0, more: false } satisfies T.EventsPage,
+    'GET /config/drafts/:id': (c: Call) => draftView(Number(c.path.split('/').at(-1))),
     'POST /config/drafts': draftView(10),
     'PATCH /config/drafts/:id': draftView(10),
     'POST /config/drafts/:id/validate': { valid: false, issues: [{ path: 'dns.upstreams[0]', severity: 'error', message: 'bad address', req: 'NET-008' }, { path: 'zzz', severity: 'warning', message: 'other', req: 'CFG-001' }] } satisfies T.ValidationReport,

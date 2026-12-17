@@ -688,6 +688,7 @@ pub fn healthy() -> Vec<(&'static str, &'static str, Value)> {
             paths::CONFIG_DRAFTS,
             v(&DraftView {
                 id: RevisionId(7),
+                replaced_by: None,
                 base: Some(RevisionId(3)),
                 status: RevisionStatus::Draft,
                 config: config_view(true).config,

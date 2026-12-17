@@ -8,6 +8,13 @@ recovers it. The normative requirements are in
 [`docs/vOPNsense.spec.md`](docs/vOPNsense.spec.md) (Draft 5, Q01–Q89 and A01).
 The detailed design is [`docs/vOPNsense.design.md`](docs/vOPNsense.design.md).
 
+**Lost connectivity after activation or Apply?** At the Ubuntu console, run
+`./run.sh` and select **Restore Ubuntu networking** in the header. Check the
+backup date, type `DEACTIVATE` and choose **Deactivate and restore**. This
+stops appliance routing and protection. Reconnect the original cables and
+router if needed. [Recovery works without internet access](docs/recovery.md#4-deactivate-and-restore)
+using the installed controller and local backups.
+
 What the code covers:
 
 - **Routing.** Routed WAN/LAN/VLAN service in the OPNsense guest, with firewall,
@@ -129,6 +136,11 @@ trust-admin-cert` makes the browser trust it). Both work from any directory.
 After the installation adds you to `vopnsense-admin`, `./run.sh` works in the
 same session: it runs itself through `sg vopnsense-admin` until your next
 login.
+
+On an existing installation, [update the installed release](docs/operations.md#23-update-an-existing-installation)
+before making network changes. `./run.sh` alone does not update the GUI,
+controller or privileged helper. Configuration edits save automatically to a
+draft. Review the plan and confirm before applying changes.
 
 The full procedure, including installation, activation, day-2 operations,
 backups, updates and uninstallation, is in

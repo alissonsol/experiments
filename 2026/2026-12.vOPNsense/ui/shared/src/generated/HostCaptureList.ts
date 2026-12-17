@@ -6,6 +6,6 @@ import type { HostCapture } from "./HostCapture";
  */
 export type HostCaptureList = { 
 /**
- * Captures.
+ * Oldest first. The original backup stays first across later changes.
  */
 captures: Array<HostCapture>, };

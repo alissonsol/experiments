@@ -18,8 +18,8 @@ import { Scope } from '../src/store/scope';
 import { effect } from '../src/store/signal';
 import { AppStore } from '../src/store/store';
 import { keyedList, loaded } from '../src/view';
-import { attentionItem, FakeAudioContext, FakeTransport, flush, NOW } from './fixtures';
-import { makeCtx, mountView, settle, text, type Mounted } from './harness';
+import { attentionItem, DESIRED, draftView, FakeAudioContext, FakeTransport, flush, NOW } from './fixtures';
+import { click, makeCtx, mountView, settle, text, type Mounted } from './harness';
 
 let m: Mounted | null = null;
 afterEach(() => {
@@ -201,6 +201,85 @@ describe('loaded content stability', () => {
     expect(el.querySelector('.freshness .badge-stale')).toBeNull();
     scope.dispose();
     c.scope.dispose();
+  });
+});
+
+describe('configuration form focus', () => {
+  it('keeps the wizard input and current draft when the setup status reports another draft', async () => {
+    let draft = 10;
+    m = await mountView('configuration', 'setup', {
+      'GET /setup/status': () => ({ step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft, activation: null, setup_mode: false, os_supported: true }),
+    });
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'DNS');
+    const input = m.el.querySelector<HTMLInputElement>('input[data-path="dns.local_domain"]')!;
+    input.focus();
+    input.value = 'still.typing';
+    draft = 11;
+    m.store.invalidate('operations');
+    await settle();
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('still.typing');
+    expect(m.ctx.config.draft.peek()?.id).toBe(10);
+    expect(m.transport.callsTo('GET', '/config/drafts/11')).toHaveLength(0);
+  });
+
+  it('retains unsaved text through draft refreshes and submits exactly once on change and blur', async () => {
+    m = await mountView('configuration', 'network');
+    const input = m.el.querySelector<HTMLInputElement>('input[data-path="dns.local_domain"]')!;
+    input.focus();
+    input.value = 'home.lan';
+    input.setSelectionRange(2, 5);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    m.ctx.config.draft.set(draftView(11));
+    m.ctx.config.draft.set(draftView(12));
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('home.lan');
+    expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
+    expect(m.transport.callsTo('PATCH', '/config/drafts')).toHaveLength(0);
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    input.blur();
+    await settle();
+    const calls = m.transport.callsTo('PATCH', '/config/drafts');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.body).toEqual({ expected: 12, patch: { dns: { local_domain: 'home.lan' } } });
+  });
+
+  it('uses the newest row data when another cell was saved mid-edit', async () => {
+    m = await mountView('configuration', 'network');
+    const view = (id: number, code: number) => draftView(id, {
+      wan: { ...DESIRED.wan, custom_dhcp_options: [{ code, value: 'before' }] },
+    });
+    m.ctx.config.draft.set(view(10, 5));
+    const cell = m.el.querySelector<HTMLInputElement>('input[data-path="wan.custom_dhcp_options[0].value"]')!;
+    cell.focus();
+    cell.value = 'after';
+    cell.dispatchEvent(new Event('input', { bubbles: true }));
+    m.ctx.config.draft.set(view(11, 6));
+    expect(document.activeElement).toBe(cell);
+    cell.blur();
+    await settle();
+    expect(m.transport.callsTo('PATCH', '/config/drafts/11').map((c) => c.body)).toEqual([
+      { expected: 11, patch: { wan: { custom_dhcp_options: [{ code: 6, value: 'after' }] } } },
+    ]);
+  });
+
+  it('follows clean selects, text and number controls by data-path, and leaves focus outside the form alone', async () => {
+    m = await mountView('configuration', 'network');
+    for (const path of ['interfaces.wan', 'wan.mode4', 'wan.mtu', 'dns.local_domain', 'dns.upstreams']) {
+      const selector = `.config-form [data-path="${path}"]`;
+      const old = m.el.querySelector<HTMLInputElement>(selector)!;
+      old.focus();
+      if (path === 'dns.local_domain') old.setSelectionRange(1, 2);
+      m.ctx.config.draft.set(draftView(10));
+      const updated = m.el.querySelector<HTMLInputElement>(selector)!;
+      expect(document.activeElement, path).toBe(updated);
+      if (path === 'dns.local_domain') expect([updated.selectionStart, updated.selectionEnd]).toEqual([1, 2]);
+    }
+    const other = document.body.appendChild(document.createElement('button'));
+    other.focus();
+    m.ctx.config.draft.set(draftView(11));
+    expect(document.activeElement).toBe(other);
+    expect(m.transport.callsTo('PATCH', '/config/drafts')).toHaveLength(0);
   });
 });
 

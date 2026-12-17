@@ -155,42 +155,87 @@ untested on a real kernel.
 
 ## 4. Deactivate and restore
 
-Deactivate-and-restore (NET-010) returns the host to the network
-configuration captured before activation:
+**If Ubuntu loses connectivity after activation or Apply**, use the local
+console. No internet connection, working guest, saved draft or previously
+applied revision is required. This also works after a first activation
+fails and automatic rollback leaves the host disconnected. Both GUIs and
+the CLI need the installed controller, privileged helper and original
+runtime storage. [Update an older installation](operations.md#23-update-an-existing-installation)
+while you still have connectivity.
 
-```bash
-scripts/ops/deactivate.sh                 # vopnsensectl network deactivate-restore (type DEACTIVATE)
-```
+1. Run `./run.sh` on the Ubuntu desktop, or `./run.sh --browser` for the
+   loopback browser GUI. Select **Restore Ubuntu networking** in the header.
+2. Check the date and ID of **Original backup**. Choose a different backup
+   only if you know it has the settings you need. **Configuration ▸
+   Deactivate & Restore** also lists each backup and why it was taken.
+3. **This stops the VM and ends routing and protection through vOPNsense.**
+   Later changes to saved Ubuntu network files may be lost. Type
+   `DEACTIVATE` and select **Deactivate and restore**. Follow the progress
+   and read the step messages, including any reconnection warnings.
+4. Reconnect the original cables and router if you moved them. Verify the
+   expected interface, address and default route with `ip -brief address`
+   and `ip route`. Check DNS and upstream access. Restoring settings cannot
+   guarantee a DHCP lease or a reachable router.
 
-You can also use Configuration ▸ Deactivate & Restore. The steps, in order:
+From a local terminal, `scripts/ops/deactivate.sh` runs
+`vopnsensectl network deactivate-restore` through the same controller.
+It uses the first retained backup and asks for `DEACTIVATE`.
 
-1. stop the VM;
-2. deactivate the fallback if it is active;
-3. remove the vOPNsense nftables tables, including the boot guard;
-4. restore the host network (one helper step, `RestoreHostNetwork`):
-   write the captured originals back (`/etc/netplan`, the
-   NetworkManager connections and `conf.d`, `/etc/systemd/network`) and
-   remove the vOPNsense networkd and NetworkManager files, delete
-   `br-wan`/`br-lan`, regenerate netplan if it is installed, reload
-   networkd, reconfigure the NICs, re-read the NetworkManager connection
-   profiles and reload NetworkManager, restore the captured sysctls
-   (forwarding and bridge netfilter, from the capture's `manifest.json`),
-   and finally remove the topology record and the persisted boot guard
-   file (`/etc/nftables.d/vopnsense_boot_guard.nft`);
-5. remove the route guard and its persisted file (only now, so a restore
-   that failed earlier leaves the host closed);
-6. disable autostart.
+### Which backup to use
 
-After a successful deactivate-and-restore neither guard file is left in
-`/etc/nftables.d`, so `vopnsense-install --uninstall` does not refuse.
+The first backup stays at the top of the list alongside up to 49 newer
+ones. Activation retries and later changes to the host bridges can create
+backups that already include appliance settings. On upgrades, **Original
+backup** means the oldest entry still listed. An older release may already
+have dropped the first entry. Verify that the selected backup predates the
+change you want to undo. An upgrade cannot recreate missing settings.
 
-The VM, cache, telemetry, CA and backups are **kept**. If you moved cables
-for the appliance, move them back by hand. Afterwards the host routes and
-protects nothing. Every client is on its own.
+The helper stores these backups under `<runtime-root>/host-capture/<id>/`
+with root-only access. They are separate from the appliance backups in
+[section 5](#5-restoring-from-a-backup).
 
-Before uninstalling, always deactivate
-(`scripts/host/uninstall-service.sh --deactivate`). See
-[operations.md](operations.md#5-uninstall).
+### What changes and what stays
+
+The helper checks the selected backup before the VM stops, including file
+checksums when present. The controller stops the VM, clears the fallback
+if a policy was applied and removes the appliance firewall tables, keeping
+the route guard until host network restoration succeeds.
+
+The helper restores saved Netplan, NetworkManager and systemd-networkd
+configuration, removes appliance overrides and bridges, regenerates Netplan
+when installed, reloads the available network services and restores saved
+forwarding and bridge netfilter settings. It tries to reconnect previously
+active wired NetworkManager profiles on the released NICs when recorded.
+If reconnection fails, reconnect the cables and retry the same backup.
+The helper retries failed profiles on idle ports and checks for previously
+recorded default routes for up to five seconds. A route warning can mean
+that DHCP is still pending. Check the address and route again in Ubuntu.
+Older backups lack checksums and active profile IDs. You may need to select
+the original wired connection in Ubuntu. Unrelated new files are left in
+place and reported.
+
+Successful recovery removes both persisted guard files in
+`/etc/nftables.d`. The controller records deactivation and disables
+automatic startup. The VM disks, configuration history, cache, telemetry,
+CA and backups are kept. Deactivate before [uninstalling](operations.md#5-uninstall).
+After a reboot with automatic startup disabled, start the installed
+controller with `sudo systemctl start vopnsensed.service` before reopening
+`./run.sh`. The deactivated VM remains stopped.
+
+### If recovery does not finish
+
+- **Restore has not started.** A VM, network, configuration or update
+  operation is still running. Check **Pending approvals**, wait for the
+  operation to end, then request recovery again.
+- **No backup or failed verification.** Check that the original runtime
+  storage is mounted. Setup mode cannot access the installed backups.
+  Use **Refresh backups** after correcting the problem. A failed initial
+  check stops recovery before it shuts down the VM.
+- **Status unavailable.** Check `systemctl status vopnsensed` and use
+  **Check again**. Review **Operations & events** before resubmitting.
+- **Restore incomplete.** Check the failed step and correct the reported
+  problem before retrying. The backup remains available. If only disabling
+  autostart failed, Ubuntu networking was already restored.
 
 ## 5. Restoring from a backup
 

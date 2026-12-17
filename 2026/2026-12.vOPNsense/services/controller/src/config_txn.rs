@@ -143,6 +143,8 @@ impl ApplyPipeline for RecordOnlyPipeline {
 struct Meta {
     status: RevisionStatus,
     base_applied: Option<RevisionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_by: Option<RevisionId>,
     #[serde(default)]
     plan: Option<Plan>,
     #[serde(default)]
@@ -237,10 +239,9 @@ pub struct ConfigTxn {
     secrets: Mutex<HashMap<RevisionId, SecretInputs>>,
     tokens: Mutex<HashMap<RevisionId, ApprovalToken>>,
     applying: ApplySlot,
-    /// Serializes `patch_draft`: the live check, the insert of the new draft
-    /// and the supersede of the patched one must be one step, or two
-    /// concurrent patches of the same draft would both succeed (CFG-001).
-    patching: Mutex<()>,
+    /// Serialize checks and writes of editable revisions, including the
+    /// publication of an asynchronously computed plan (CFG-001).
+    editing: Mutex<()>,
     /// The controller's runtime root (DAT-001): set up by setup mode or the
     /// installer, never chosen in a configuration page. A new draft without
     /// `storage.runtime_root` gets it, so the wizard's drafts validate.
@@ -336,7 +337,7 @@ impl ConfigTxn {
             secrets: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
             applying: Arc::new(Mutex::new(None)),
-            patching: Mutex::new(()),
+            editing: Mutex::new(()),
             runtime_root: RwLock::new(None),
         }
     }
@@ -422,6 +423,7 @@ impl ConfigTxn {
             .unwrap_or_else(|| Meta {
                 status: revision_status_to_api(row.status),
                 base_applied: row.parent_id.map(rev_id),
+                replaced_by: None,
                 plan: None,
                 issues: Vec::new(),
                 summary: String::new(),
@@ -534,6 +536,7 @@ impl ConfigTxn {
         DraftView {
             id,
             base: l.meta.base_applied,
+            replaced_by: l.meta.replaced_by,
             status: l.meta.status,
             config: l.config.clone(),
             issues: l.meta.issues.clone(),
@@ -596,6 +599,7 @@ impl ConfigTxn {
         Ok(DraftView {
             id,
             base: meta.base_applied,
+            replaced_by: None,
             status: meta.status,
             config,
             issues: meta.issues,
@@ -647,6 +651,7 @@ impl ConfigTxn {
         let meta = Meta {
             status: RevisionStatus::Draft,
             base_applied: applied_id,
+            replaced_by: None,
             plan: None,
             issues: Vec::new(),
             summary: format!("draft by {}", actor.user),
@@ -669,7 +674,7 @@ impl ConfigTxn {
                 format!("expected draft {} but patching {id}", req.expected),
             ));
         }
-        let _one_patch = self.patching.lock();
+        let _edit = self.editing.lock();
         let l = self.load(id)?;
         if !is_live(l.meta.status) {
             return Err(ApiError::new(
@@ -690,6 +695,7 @@ impl ConfigTxn {
         let meta = Meta {
             status: RevisionStatus::Draft,
             base_applied: l.meta.base_applied,
+            replaced_by: None,
             plan: None,
             issues: Vec::new(),
             summary: format!("draft by {} (from {id})", actor.user),
@@ -698,6 +704,7 @@ impl ConfigTxn {
         let view = self.insert(actor, config, meta, secrets)?;
         let mut old = l.meta;
         old.status = RevisionStatus::Discarded;
+        old.replaced_by = Some(view.id);
         old.summary = format!("superseded by {}", view.id);
         self.store_meta(id, &old)?;
         self.secrets.lock().remove(&id);
@@ -725,6 +732,7 @@ impl ConfigTxn {
 
     /// `POST /config/drafts/{id}/validate`.
     pub fn validate(&self, id: RevisionId) -> Result<ValidationReport, ApiError> {
+        let _edit = self.editing.lock();
         let l = self.live(id)?;
         let issues = self.issues_of(id, &l.config);
         let report = ValidationReport::from_issues(issues);
@@ -743,7 +751,8 @@ impl ConfigTxn {
         self.check_base(&l)?;
         let issues = self.issues_of(id, &l.config);
         if has_errors(&issues) {
-            let mut meta = l.meta.clone();
+            let _edit = self.editing.lock();
+            let mut meta = self.live(id)?.meta;
             meta.issues = issues.clone();
             self.store_meta(id, &meta)?;
             return Err(ApiError::validation(issues));
@@ -778,7 +787,12 @@ impl ConfigTxn {
             plan_hash,
             requires_approval: true,
         };
-        let mut meta = l.meta;
+        // A patch, approval, discard or another apply can finish while the
+        // pipeline computes impact. Never revive the old revision.
+        let _edit = self.editing.lock();
+        let current = self.live(id)?;
+        self.check_base(&current)?;
+        let mut meta = current.meta;
         meta.issues = issues;
         meta.plan = Some(plan.clone());
         meta.status = RevisionStatus::Planned;
@@ -799,6 +813,7 @@ impl ConfigTxn {
         id: RevisionId,
         req: &ApproveDraft,
     ) -> Result<(), ApiError> {
+        let _edit = self.editing.lock();
         let l = self.load(id)?;
         if l.meta.status != RevisionStatus::Planned {
             return Err(invalid_state(format!(
@@ -959,6 +974,7 @@ impl ConfigTxn {
 
     /// `POST /config/drafts/{id}/discard`.
     pub fn discard(&self, id: RevisionId) -> Result<(), ApiError> {
+        let _edit = self.editing.lock();
         let l = self.live(id)?;
         let mut meta = l.meta;
         meta.status = RevisionStatus::Discarded;
@@ -968,12 +984,55 @@ impl ConfigTxn {
         Ok(())
     }
 
+    /// Activation approves before provisioning the VM. If provisioning
+    /// fails before apply consumes that approval, retire it and keep the
+    /// operator's settings editable even after the GUI is closed. Never
+    /// replace an independent proposal created during provisioning.
+    pub(crate) fn activation_failed(&self, actor: &Actor, id: RevisionId) -> Result<(), ApiError> {
+        let _edit = self.editing.lock();
+        let l = self.load(id)?;
+        if l.meta.status != RevisionStatus::Approved || self.tokens.lock().remove(&id).is_none() {
+            return Ok(());
+        }
+        self.set_storage_status(
+            id,
+            rec::RevisionStatus::Approved,
+            rec::RevisionStatus::Failed,
+        )?;
+        let mut meta = l.meta;
+        meta.status = RevisionStatus::Failed;
+        meta.summary = "activation stopped before applying settings".into();
+        self.store_meta(id, &meta)?;
+        let secrets = self.secrets.lock().remove(&id).unwrap_or_default();
+        self.event(id, ConfigChange::Failed);
+        if meta.base_applied != self.applied_id()?
+            || self
+                .revisions()?
+                .revisions
+                .iter()
+                .any(|r| r.id > id && is_live(r.status))
+        {
+            return Ok(());
+        }
+        let replacement = self.create_draft(
+            actor,
+            CreateDraft {
+                base: meta.base_applied,
+                config: Some(l.config),
+                secrets,
+            },
+        )?;
+        meta.replaced_by = Some(replacement.id);
+        self.store_meta(id, &meta)
+    }
+
     /// Discards a draft the controller created for a one-shot change
     /// (for example `PUT /ids/mode`) that was not started: like
     /// [`Self::discard`], but an approved draft is discarded too and its
     /// unused approval dropped. Applying or finished revisions are left
     /// alone.
     pub fn abandon(&self, id: RevisionId) -> Result<(), ApiError> {
+        let _edit = self.editing.lock();
         let l = self.load(id)?;
         if !is_live(l.meta.status) && l.meta.status != RevisionStatus::Approved {
             return Err(invalid_state(format!(

@@ -5,7 +5,7 @@
  */
 export type DeactivateRestoreRequest = { 
 /**
- * Capture to restore (`None` = the pre-activation capture).
+ * Capture to restore (`None` selects the original host network backup).
  */
 capture_id: string | null, 
 /**

@@ -270,9 +270,21 @@ pub async fn activate(
             confirmation: Some(confirm::APPLY.to_owned()),
         },
     )?;
-    let id = ctx
-        .ops
-        .submit(plan(&ctx, &op, draft.config, req.draft, req.plan_hash))?;
+    let txn = ctx.config_txn.clone();
+    let actor = op.actor.clone();
+    let revision = req.draft;
+    let on_failure = move || {
+        if let Err(e) = txn.activation_failed(&actor, revision) {
+            tracing::warn!(revision = %revision, error = %e, "could not preserve activation draft");
+        }
+    };
+    let failed = on_failure.clone();
+    let spec = plan(&ctx, &op, draft.config, revision, req.plan_hash).on_finish(move |result| {
+        if result.state != OperationState::Succeeded {
+            failed();
+        }
+    });
+    let id = ctx.ops.submit(spec).inspect_err(|_| on_failure())?;
     ctx.setup.write().activation = Some(id);
     Ok(api::accepted(id))
 }

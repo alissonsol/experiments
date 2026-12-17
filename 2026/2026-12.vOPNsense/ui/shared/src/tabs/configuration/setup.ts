@@ -19,10 +19,10 @@ import type { FieldDef } from '../../components/form';
 import { val } from '../../components/value';
 import { h } from '../../dom';
 import type { HostAdvisory, IdsRuleDecision, OperationId, SetupStatus } from '../../generated/index';
-import { resource, type Resource } from '../../store/resource';
+import { resource, sameData, type Resource } from '../../store/resource';
 import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
-import { configEditor, planView } from './page';
+import { configEditor, editFields, editStatus, planView } from './page';
 import { CONFIRMATION_PHRASES as CONFIRM } from '../../generated/constants';
 import { lanForm, mgmtForm, wanForm } from './net-forms';
 import { nicRoles } from './nic-roles';
@@ -252,24 +252,20 @@ function reviewStep(ctx: ViewContext): HTMLElement {
         label: 'Activate',
         kind: 'primary',
         notify: ctx.notify,
-        run: async () => {
-          const d = await cs.ensureDraft();
-          const plan = cs.plan.peek() ?? (await cs.makePlan());
+        run: () => cs.activate(async (plan) => {
           // Fresh host facts for the draft's roles; activation does not
           // depend on them (it checks again itself).
           const current = await ctx.api.prerequisites().catch(() => null);
           const before = activationWarnings(activationAdvisories(current?.advisories));
-          const what = 'The host network is reconfigured and the OPNsense VM is provisioned. Forwarding is interrupted during activation.';
-          const ok = await confirmDialog({
+          const what = 'Activation saves the Ubuntu network settings before changing the host and provisioning the VM. Forwarding is interrupted during activation. Use Restore Ubuntu networking in the header to recover offline.';
+          return confirmDialog({
             title: 'Activate vOPNsense',
-            message: before === null ? what : h('div', null, h('p', null, what), before),
+            message: h('div', null, h('p', null, what), before, planView(plan)),
             phrase: ACTIVATE_PHRASE,
             danger: true,
             okLabel: 'Activate',
           });
-          if (!ok) return null;
-          return ctx.api.activate({ draft: d.id, plan_hash: plan.plan_hash, confirmation: ACTIVATE_PHRASE });
-        },
+        }),
       }),
     ),
     loaded(ctx, pre, (p) => activationWarnings(activationAdvisories(p.advisories))),
@@ -289,17 +285,25 @@ export function setupView(ctx: ViewContext): HTMLElement {
   const status = resource(ctx.scope, ctx.store, () => ctx.api.setupStatus(), { topics: ['operations', 'state'] });
   const index = signal(0);
   void ctx.config.load();
+  // Every saved field can advance the server draft number. Keep that
+  // bookkeeping out of the wizard layout so the next input stays focused.
+  const layout = signal<SetupStatus | null>(null, sameData);
+  let checkedDraft = false;
   ctx.scope.effect(() => {
-    const st = status.state.get().value;
+    const st = status.data.get();
+    layout.set(st && { ...st, draft: null });
+    if (!st || checkedDraft) return;
+    checkedDraft = true;
     // Setup-mode drafts are not carried over the handover: nothing to resume.
-    if (st?.setup_mode === true) return;
-    if (st?.draft !== null && st?.draft !== undefined && ctx.config.draft.peek() === null) {
-      void ctx.config.resume(st.draft).catch((e: unknown) => ctx.notify.error(e));
+    if (st.setup_mode || st.step === 'complete') return;
+    if (st.draft !== null && ctx.config.draft.peek() === null) {
+      void ctx.config.resume(st.draft, st.runtime_root).catch((e: unknown) => ctx.notify.error(e));
     }
   });
   const body = reactive(ctx.scope, (scope) => {
     const c: ViewContext = { ...ctx, scope };
-    const st = status.state.get();
+    const value = layout.get();
+    const st = value ? { value, error: undefined } : status.state.get();
     if (st.value?.step === 'complete') {
       return panel('Setup complete', h('p', null, 'The appliance is configured. Use the sections of this tab to change settings.'), h('a', { href: '#/configuration/network' }, 'Network settings'));
     }
@@ -370,7 +374,7 @@ export function setupView(ctx: ViewContext): HTMLElement {
             ? kv([['Mode', 'setup mode (before the service is installed)'], ['Setup step', st.value.step]])
             : kv([['Setup step', st.value.step], ['Prerequisites satisfied', st.value.prerequisites_ok ? 'yes' : 'no']])
           : val(null, st.error ?? 'loading'),
-        content,
+        ['interfaces', 'form', 'fields', 'ids', 'exclusions', 'review'].includes(step.kind) ? editFields(c, content) : content,
         toolbar(
           h('button', { type: 'button', disabled: i === 0, onclick: () => index.set(Math.max(0, i - 1)) }, 'Back'),
           h('button', { type: 'button', class: 'primary', disabled: i === steps.length - 1, onclick: () => index.set(Math.min(steps.length - 1, i + 1)) }, 'Next'),
@@ -378,5 +382,5 @@ export function setupView(ctx: ViewContext): HTMLElement {
       ),
     );
   });
-  return h('div', { class: 'setup' }, h('h1', null, 'Setup'), body);
+  return h('div', { class: 'setup' }, h('h1', null, 'Setup'), editStatus(ctx), body);
 }

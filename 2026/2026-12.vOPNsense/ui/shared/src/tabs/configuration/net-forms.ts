@@ -15,7 +15,7 @@ import { val } from '../../components/value';
 import { h } from '../../dom';
 import type { DesiredConfig, Dhcp4Cfg, DhcpOption, MgmtCfg, NetCfg, RaMode, Reservation, StaticRoute, ValidationIssue, VlanCfg, Wan6, WanCfg, WanMode } from '../../generated/index';
 import { resource } from '../../store/resource';
-import { kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
+import { kv, loaded, panel, reactiveForm, toolbar, type ViewContext } from '../../view';
 
 /** The secret store key of the PPPoE password. */
 export const PPPOE_SECRET = 'pppoe-wan';
@@ -262,7 +262,7 @@ function rowEditor<R extends object>(sink: IssueSink, title: string, item: strin
 
 /** The proposed configuration (the draft, else the applied one). */
 function proposedOf(ctx: ViewContext): DesiredConfig | undefined {
-  return ctx.config.draft.get()?.config ?? ctx.config.applied.get().value?.config;
+  return ctx.config.proposed();
 }
 
 /** Saves a section: the merge patch from `old` to `next`, nothing when equal. */
@@ -276,7 +276,7 @@ function saver<T>(ctx: ViewContext, path: string, old: T): (next: T) => void {
 
 /** A section form re-rendered with the draft and the issues under `prefixes`. */
 function sectionForm(ctx: ViewContext, prefixes: readonly string[], render: (cfg: DesiredConfig, sink: IssueSink) => (HTMLElement | null)[]): HTMLElement {
-  return reactive(ctx.scope, () => {
+  return reactiveForm(ctx, () => {
     const cfg = proposedOf(ctx);
     if (!cfg) return val(null, 'configuration not loaded');
     const sink = new IssueSink(ctx.config.issues.get(), prefixes);

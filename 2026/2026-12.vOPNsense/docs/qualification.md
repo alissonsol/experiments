@@ -229,7 +229,7 @@ Checked afterwards:
 3. **Validate always failed** with "storage.runtime_root: a runtime storage root must be selected".
    - Cause: the runtime root is set up in setup mode and by the installer, and the wizard shows the field read-only. Yet no code put it into a draft, so a fresh installation's draft could never validate.
    - Why the tests missed it: they all start from `testkit::valid_config()`, which presets the field.
-   - Fixed: `ConfigTxn` now knows the controller's runtime root (at startup, and from "Create runtime root"), and every new draft without a root gets it. The wizard resumes its draft with an empty patch, so an existing draft gets it too. A root a draft already carries (from an import or restore) is kept.
+   - `ConfigTxn` fills a missing runtime root when it writes a draft and keeps an existing root from an import or restore. At the time of this run, the wizard sent an empty patch when resuming a draft. The current wizard reads the draft first and fills in the installed root only if the path is missing.
    - Tests: `config_txn::tests::drafts_without_a_runtime_root_get_the_controllers` and `runtime_root_and_setup_handover`.
    - On this host, until the next upgrade: draft 5 was patched through the API with `{"storage":{"runtime_root":"/srv/vopnsense"}}`, giving draft 6, which validates with warnings only.
 4. **An optional network setting turned off came back on.** This was found while building the forms.
@@ -247,7 +247,13 @@ Checked afterwards:
    - a reboot with the 180 s startup objective;
    - a fail-closed VM failure (episode verified closed with per-bridge `forwarding=1`);
    - `systemctl reload nftables`;
-   - deactivate-and-restore (HW-04, HW-05).
+   - deactivate-and-restore (HW-04, HW-05). During the live check, include
+     a failed first activation and a later host network change. Check
+     **Restore Ubuntu networking** from the local console without internet
+     access, verify the original backup remains selected, and record the
+     restored profile, address, default route and DNS after reconnecting
+     the original cables. Check that an unreadable backup stops recovery
+     before the VM shuts down.
 
 ## Live VM pre-validation (2026-12-14, stage 4 early)
 

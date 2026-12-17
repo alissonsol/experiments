@@ -30,8 +30,8 @@ use vop_recovery::timing::FailureEventRow;
 
 /// File name of the persisted lifecycle facts.
 pub const STATE_FILE: &str = "lifecycle.json";
-/// Captures kept in the list (the oldest are dropped from the list only;
-/// the capture directories stay under the runtime root).
+/// Keep the original backup and a rolling history of later backups.
+/// The capture directories stay under the runtime root.
 pub const CAPTURES_KEPT: usize = 50;
 
 /// Identity of the managed domain.
@@ -49,9 +49,11 @@ pub struct VmRecord {
 pub struct Persisted {
     /// Managed domain.
     pub vm: Option<VmRecord>,
-    /// Host network captures, oldest first.
+    /// Host network captures, in the order taken. The first is the default
+    /// restore target even if the clock moves backwards between captures.
     pub captures: Vec<HostCapture>,
-    /// Capture taken before activation (deactivate-and-restore default).
+    /// Pre-activation identifier retained for compatibility. Older versions
+    /// replaced it on each activation, so it cannot identify the original.
     pub activation_capture: Option<String>,
     /// Activation finished successfully.
     pub activated: bool,
@@ -83,7 +85,10 @@ impl Store {
 
     /// Current facts (empty when the file does not exist).
     pub fn load(&self) -> Result<Persisted, ApiError> {
-        let mut c = self.cached.lock();
+        self.load_locked(&mut self.cached.lock())
+    }
+
+    fn load_locked(&self, c: &mut Option<Persisted>) -> Result<Persisted, ApiError> {
         if let Some(p) = c.as_ref() {
             return Ok(p.clone());
         }
@@ -104,27 +109,33 @@ impl Store {
 
     /// Applies `f` and writes the result atomically (mode 0600).
     pub fn update<R>(&self, f: impl FnOnce(&mut Persisted) -> R) -> Result<R, ApiError> {
-        let mut p = self.load()?;
+        // Serialize the whole read-modify-write. An enrollment update must
+        // never write an older copy over a backup or a deactivation.
+        let mut cached = self.cached.lock();
+        let mut p = self.load_locked(&mut cached)?;
         let r = f(&mut p);
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(internal)?;
         }
         vop_storage::atomic::atomic_write_json(&self.path, &p, 0o600)
             .map_err(|e| storage_error(&e))?;
-        *self.cached.lock() = Some(p);
+        *cached = Some(p);
         Ok(r)
     }
 
-    /// Records a capture (and, for the pre-activation capture, its id).
+    /// Pin the first capture, including the oldest retained on upgrade.
+    /// A retry of an already recorded id must not move it to the end.
     pub fn add_capture(&self, capture: HostCapture, pre_activation: bool) -> Result<(), ApiError> {
         self.update(|p| {
-            if pre_activation {
+            if pre_activation && p.activation_capture.is_none() {
                 p.activation_capture = Some(capture.id.clone());
             }
-            p.captures.retain(|c| c.id != capture.id);
+            if p.captures.iter().any(|c| c.id == capture.id) {
+                return;
+            }
             p.captures.push(capture);
             let excess = p.captures.len().saturating_sub(CAPTURES_KEPT);
-            p.captures.drain(..excess);
+            p.captures.drain(1..1 + excess);
         })
     }
 }
@@ -235,13 +246,23 @@ mod tests {
                 reason: "test".into(),
                 files: vec![],
             };
-            s.add_capture(c, i == 1).expect("capture");
+            s.add_capture(c, i == 0 || i == 3).expect("capture");
         }
         let fresh = Store::in_dir(&dir.path().join("sub"));
         let p = fresh.load().expect("reload");
         assert_eq!(p.vm.map(|v| v.uuid), Some(uuid));
         assert_eq!(p.captures.len(), CAPTURES_KEPT);
-        assert_eq!(p.activation_capture.as_deref(), Some("cap-1"));
+        assert_eq!(p.activation_capture.as_deref(), Some("cap-0"));
+        assert_eq!(p.captures[0].id, "cap-0");
+        assert_eq!(p.captures[1].id, "cap-4");
+        assert_eq!(
+            p.captures.last().expect("last").id,
+            format!("cap-{}", CAPTURES_KEPT + 2)
+        );
+        fresh
+            .add_capture(p.captures[0].clone(), true)
+            .expect("duplicate");
+        assert_eq!(fresh.load().expect("load"), p);
         assert!(fresh.path().ends_with(STATE_FILE));
     }
 

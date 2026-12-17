@@ -14,7 +14,7 @@ import { val } from '../../components/value';
 import { h, type Child } from '../../dom';
 import { fmtTs, humanize } from '../../format';
 import type { Plan, ValidationIssue } from '../../generated/index';
-import { panel, reactive, toolbar, type ViewContext } from '../../view';
+import { panel, reactive, reactiveForm, toolbar, type ViewContext } from '../../view';
 import { APPLY_PHRASE } from './session';
 
 /** Plan steps with impact (CFG-001: impact before apply). */
@@ -30,7 +30,7 @@ export async function confirmPlan(plan: Plan, disruptive: boolean): Promise<stri
     .join('; ');
   const ok = await confirmDialog({
     title: disruptive ? 'Apply disruptive change' : 'Apply configuration',
-    message: h('p', null, summary || 'No interruption expected.'),
+    message: h('div', null, h('p', null, summary || 'No interruption expected.'), diffTable(plan.diff)),
     ...(disruptive ? { phrase: APPLY_PHRASE, danger: true } : {}),
     okLabel: 'Apply',
   });
@@ -94,12 +94,11 @@ export interface ConfigPageOptions {
 export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], compact = false, shownElsewhere: readonly string[] = []): HTMLElement {
   const cs = ctx.config;
   const paths = fields.map((f) => f.path);
-  const editor = reactive(ctx.scope, () => {
+  const editor = reactiveForm(ctx, () => {
     const applied = cs.applied.get();
-    const draft = cs.draft.get();
     const issues = cs.issues.get();
     const current = applied.value?.config;
-    const proposed = draft?.config ?? current;
+    const proposed = cs.proposed();
     const mapped = mapIssues(issues, paths);
     const rows = fields.map((f) => ({
       label: f.label,
@@ -119,7 +118,6 @@ export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], comp
     const sectionIssues = issues.filter((i) => mapped.unmapped.includes(i) && !elsewhere(i));
     return [
       applied.value === null ? h('p', { class: 'muted' }, 'Applied configuration: ', val(null, applied.error ?? 'not loaded')) : null,
-      draft ? h('p', { class: 'draft-note' }, `Editing draft revision ${draft.id} (based on ${draft.base ?? 'empty configuration'}, ${draft.status}).`) : null,
       compareTable(rows),
       h('form', { class: 'config-form', onsubmit: (e: Event) => e.preventDefault() }, inputs),
       sectionIssues.length
@@ -140,7 +138,8 @@ export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], comp
       onDone: (valid) => (valid ? ctx.notify.success('Validation passed.') : ctx.notify.info('Validation found issues.')),
     }),
     actionButton({ label: 'Plan', notify: ctx.notify, run: () => cs.makePlan() }),
-    actionButton({ label: 'Apply', kind: 'primary', notify: ctx.notify, run: () => cs.apply(confirmPlan) }),
+    compact ? h('span', { class: 'muted' }, 'Finish in Review plan & activate.') :
+      actionButton({ label: 'Apply', kind: 'primary', notify: ctx.notify, run: () => cs.apply(confirmPlan) }),
     actionButton({
       label: 'Discard',
       kind: 'danger',
@@ -152,6 +151,60 @@ export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], comp
   const planBox = reactive(ctx.scope, () => {
     const p = cs.plan.get();
     return p ? panel('Plan and impact', planView(p)) : null;
+  });
+  return h('div', { class: 'config-editor' }, editor, actions, planBox, compact ? null : revisionHistory(ctx));
+}
+
+/** Shared by all setup steps and pages so a pending save or conflict
+ * remains visible even if the operator navigates to another section. */
+export function editStatus(ctx: ViewContext): HTMLElement {
+  const cs = ctx.config;
+  const status = reactive(ctx.scope, (scope) => {
+    const submitted = cs.submitted.get();
+    if (submitted) {
+      const note = h('p', { role: 'status' }, 'Applying settings…');
+      let polling = false;
+      const refresh = (): void => {
+        if (polling) return;
+        polling = true;
+        void cs.refreshSubmission().then((op) => {
+          if (op) note.textContent = `Applying settings… ${op.progress_pct}% ${op.message ?? ''}`;
+        }).catch(() => {
+          note.textContent = 'Waiting for the local controller to report the result. Check Operations & events.';
+        }).finally(() => { polling = false; });
+      };
+      scope.effect(() => {
+        ctx.store.topics.operations.get();
+        refresh();
+      });
+      scope.interval(refresh, 2000);
+      return note;
+    }
+    if (cs.saveFailed.get()) return h('section', { class: 'panel warnings', role: 'alert' },
+      h('h2', null, 'Edit not saved'),
+      h('p', null, 'Your input is still in this window. Retry when the controller is ready, or cancel this edit to return to the saved draft.'),
+      toolbar(
+        actionButton({ label: 'Retry save', notify: ctx.notify, run: () => cs.resolveEdit(true) }),
+        actionButton({ label: 'Cancel unsaved edit', notify: ctx.notify, run: () => cs.resolveEdit(false) }),
+      ),
+    );
+    if (cs.retry.get()) return h('p', { class: 'warnings', role: 'status' }, 'The last change did not finish. Your proposed settings are here for review. Re-enter any new passwords before trying again.');
+    if (cs.saving.get()) return h('p', { role: 'status' }, 'Saving changes to the draft…');
+    if (cs.editConflict.get()) return null;
+    return cs.draft.get() ? h('p', { class: 'draft-note', role: 'status' }, 'Draft saved. Your changes take effect only after approval.') : null;
+  });
+  const overlap = reactive(ctx.scope, () => {
+    const fields = cs.editConflict.get();
+    if (!fields) return null;
+    return h('section', { class: 'panel conflict', role: 'alert' },
+      h('h2', null, 'Another editor changed this draft'),
+      h('p', null, 'Your edit is still in this window. Choose which settings to keep. Review the plan before applying.'),
+      fields.length ? threeWayDiff(fields, 'Newer draft') : h('p', null, 'The draft changed during saving. Passwords are never shown.'),
+      toolbar(
+        actionButton({ label: 'Keep my edit', notify: ctx.notify, run: () => cs.resolveEdit(true) }),
+        actionButton({ label: 'Use newer settings', notify: ctx.notify, run: () => cs.resolveEdit(false) }),
+      ),
+    );
   });
   const conflictBox = reactive(ctx.scope, () => {
     const c = cs.conflict.get();
@@ -168,7 +221,17 @@ export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], comp
       ),
     );
   });
-  return h('div', { class: 'config-editor' }, editor, actions, conflictBox, planBox, compact ? null : revisionHistory(ctx));
+  return h('div', { class: 'edit-status' }, status, overlap, conflictBox);
+}
+
+/** Prevent new input while an approved operation is running, without
+ * blocking navigation, recovery or any of the operational panels. */
+export function editFields(ctx: ViewContext, ...children: Child[]): HTMLElement {
+  const fields = h('fieldset', { class: 'edit-fields' }, ...children);
+  ctx.scope.effect(() => {
+    fields.disabled = !!ctx.config.submitted.get() || !!ctx.config.editConflict.get() || ctx.config.saveFailed.get();
+  });
+  return fields;
 }
 
 /** A complete configuration page. */
@@ -187,8 +250,10 @@ export function configPage(ctx: ViewContext, opts: ConfigPageOptions): HTMLEleme
     { class: 'config-page' },
     h('h1', null, opts.title),
     opts.intro ? h('p', null, opts.intro) : null,
-    opts.forms ? opts.forms(ctx) : null,
-    opts.fields.length ? configEditor(ctx, opts.fields, opts.compact, opts.shownElsewhere) : null,
+    opts.fields.length || opts.forms ? [
+      editStatus(ctx),
+      editFields(ctx, opts.forms?.(ctx), opts.fields.length ? configEditor(ctx, opts.fields, opts.compact, opts.shownElsewhere) : null),
+    ] : null,
     opts.extras ? opts.extras(ctx) : null,
   );
 }

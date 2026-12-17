@@ -81,6 +81,7 @@ export class ApiClient {
   // configuration (CFG-001)
   config(): Promise<T.ConfigView> { return this.get('/config'); }
   revisions(): Promise<T.RevisionList> { return this.get('/config/revisions'); }
+  draft(id: T.RevisionId): Promise<T.DraftView> { return this.get(`/config/drafts/${seg(id)}`); }
   createDraft(body: T.CreateDraft): Promise<T.DraftView> { return this.post('/config/drafts', body); }
   patchDraft(id: T.RevisionId, body: T.PatchDraft): Promise<T.DraftView> {
     return this.transport.request('PATCH', `/config/drafts/${seg(id)}`, body);

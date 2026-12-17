@@ -66,7 +66,244 @@ const conflict: ConflictBody = {
 const conflictError = (): ApiError =>
   new ApiError(409, { code: 'conflict', message: 'revision conflict', request_id: null, issues: [], conflict, operation_id: null });
 
+const staleDraft = (code: 'invalid_state' | 'conflict' = 'conflict'): ApiError =>
+  new ApiError(409, { code, message: 'revision r17 is not an editable draft', request_id: null, issues: [], conflict: null, operation_id: null });
+
+const changedElsewhere = () => ({
+  'PATCH /config/drafts/10': staleDraft(),
+  'GET /config/drafts/10': { ...draftView(10), status: 'discarded', replaced_by: 11 },
+  'GET /config/drafts/11': { ...draftView(11), status: 'discarded', replaced_by: 13 },
+  'GET /config/drafts/13': draftView(13, { dns: { ...DESIRED.dns, local_domain: 'elsewhere' } }),
+  'PATCH /config/drafts/13': draftView(14),
+});
+
 describe('configuration session', () => {
+  it('serializes edits, validation, plan and approval against the returned revision each time', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'PATCH /config/drafts/10': draftView(11),
+      'PATCH /config/drafts/11': draftView(12),
+      'POST /config/drafts/12/plan': { ...plan(true), draft: 12 },
+    });
+    await cs.load();
+    await Promise.all([
+      cs.edit('dns.mode', 'forward'),
+      cs.patch({}, { 'secret:pppoe': 'value' }),
+      cs.validate(), cs.makePlan(), cs.apply(async () => APPLY_PHRASE),
+    ]);
+    expect(t.calls.filter(c => c.method !== 'GET').map(c => c.path)).toEqual([
+      '/config/drafts', '/config/drafts/10', '/config/drafts/11', '/config/drafts/12/validate',
+      '/config/drafts/12/plan', '/config/drafts/12/approve', '/config/drafts/12/apply',
+    ]);
+    expect(cs.plan.peek()).toBeNull();
+    expect(cs.saving.peek()).toBe(0);
+    t.responses['GET /config'] = { revision: 12, config: DESIRED, applied_at: NOW };
+    t.responses['POST /config/drafts'] = { ...draftView(15), base: 12 };
+    await cs.edit('dns.mode', 'recursive');
+    expect(t.callsTo('POST', '/config/drafts').at(-1)?.body).toEqual({ base: 12, config: null });
+    expect(t.callsTo('PATCH', '/config/drafts/15')).toHaveLength(1);
+  });
+
+  it('follows only the edited draft and saves a disjoint field on its newest replacement', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx(changedElsewhere());
+    await cs.resume(10);
+    await cs.edit('dns.mode', 'forward');
+    expect(t.callsTo('PATCH', '/config/drafts/13')[0]?.body).toEqual({ expected: 13, patch: { dns: { mode: 'forward' } } });
+    expect(cs.draft.peek()?.id).toBe(14);
+    expect(cs.editConflict.peek()).toBeNull();
+    expect(t.callsTo('GET', '/config/drafts/12')).toHaveLength(0);
+  });
+
+  it('re-plans a superseded draft, but never transfers an approval to its successor', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      ...changedElsewhere(),
+      'POST /config/drafts/10/plan': staleDraft('invalid_state'),
+      'POST /config/drafts/13/plan': { ...plan(true), draft: 13 },
+      'POST /config/drafts/13/approve': staleDraft(),
+    });
+    expect((await cs.makePlan()).draft).toBe(13);
+    t.responses['GET /config/drafts/13'] = { ...draftView(13), status: 'discarded', replaced_by: 14 };
+    await expect(cs.apply(async () => APPLY_PHRASE)).rejects.toThrow('changed during review');
+    expect(cs.draft.peek()?.id).toBe(14);
+    expect(cs.plan.peek()).toBeNull();
+    expect(t.callsTo('POST', '/config/drafts/14/approve')).toHaveLength(0);
+    expect(t.calls.some(c => c.path.endsWith('/apply'))).toBe(false);
+  });
+
+  it.each([true, false])('offers both values before resolving a concurrent field edit (keep local = %s)', async (mine) => {
+    m = await mountView('configuration', 'network', changedElsewhere());
+    const cs = m.ctx.config;
+    await expect(cs.edit('dns.local_domain', 'mine')).rejects.toThrow('Review both');
+    expect(text(m.el)).toContain('mine');
+    expect(text(m.el)).toContain('elsewhere');
+    expect(m.transport.callsTo('PATCH', '/config/drafts/13')).toHaveLength(0);
+    await expect(cs.makePlan()).rejects.toThrow('Choose which');
+    await click(m.el, mine ? 'Keep my edit' : 'Use newer settings');
+    expect(cs.editConflict.peek()).toBeNull();
+    const calls = m.transport.callsTo('PATCH', '/config/drafts/13');
+    expect(calls).toHaveLength(mine ? 1 : 0);
+    if (mine) expect(calls[0]?.body).toEqual({ expected: 13, patch: { dns: { local_domain: 'mine' } } });
+    else expect(cs.proposed()?.dns.local_domain).toBe('elsewhere');
+  });
+
+  it('requires a decision for write-only changes without exposing the value', async () => {
+    m = await mountView('configuration', 'setup', changedElsewhere());
+    const cs = m.ctx.config;
+    await expect(cs.patch({}, { 'secret:pppoe': 'private-input' })).rejects.toThrow('Review both');
+    expect(text(m.el)).toContain('Passwords are never shown');
+    expect(text(m.el)).not.toContain('private-input');
+    await click(m.el, 'Keep my edit');
+    expect(m.transport.callsTo('PATCH', '/config/drafts/13')[0]?.body).toMatchObject({ secrets: { 'secret:pppoe': 'private-input' } });
+  });
+
+  it('keeps the proposed config after an unsuccessful activation and starts a fresh draft on retry', async () => {
+    const proposed = draftView(10, { dns: { ...DESIRED.dns, local_domain: 'kept' } });
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'POST /config/drafts': proposed,
+      'GET /operations/op-x': { state: 'running' },
+    });
+    await cs.activate(async () => true);
+    await expect(cs.validate()).rejects.toThrow('Wait for');
+    t.responses['GET /operations/op-x'] = { state: 'failed' };
+    await cs.refreshSubmission();
+    expect(cs.proposed()?.dns.local_domain).toBe('kept');
+    t.responses['POST /config/drafts'] = draftView(15);
+    await cs.validate();
+    expect(t.calls.filter(c => c.method === 'POST' && c.path === '/config/drafts').at(-1)?.body).toEqual({ base: 3, config: proposed.config });
+    expect(t.callsTo('POST', '/config/drafts/15/validate')).toHaveLength(1);
+    expect(t.callsTo('POST', '/setup/activate')).toHaveLength(1);
+  });
+
+  it('does not plan a stale draft after a save error and lets the operator retry without typing again', async () => {
+    m = await mountView('configuration', 'network', { 'PATCH /config/drafts/10': new Error('disconnected') });
+    const cs = m.ctx.config;
+    const results = await Promise.allSettled([cs.edit('dns.local_domain', 'pending'), cs.makePlan()]);
+    expect(results.map(r => r.status)).toEqual(['rejected', 'rejected']);
+    expect(m.transport.calls.some(c => c.path.endsWith('/plan'))).toBe(false);
+    expect(text(m.el)).toContain('Edit not saved');
+    m.transport.responses['PATCH /config/drafts/10'] = draftView(11);
+    await click(m.el, 'Retry save');
+    expect(m.transport.callsTo('PATCH', '/config/drafts/10').at(-1)?.body).toEqual({ expected: 10, patch: { dns: { local_domain: 'pending' } } });
+    expect(cs.draft.peek()?.id).toBe(11);
+    expect(text(m.el)).toContain('Draft saved');
+  });
+
+  it('edits the linked replacement after failed provisioning without creating a second retry draft', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'GET /operations/op-x': { state: 'rolled_back' },
+      'GET /config/drafts/10': { ...draftView(10), status: 'failed', replaced_by: 11 },
+      'GET /config/drafts/11': draftView(11),
+      'PATCH /config/drafts/11': draftView(12),
+    });
+    await cs.activate(async () => true);
+    await cs.refreshSubmission();
+    expect(cs.draft.peek()?.id).toBe(11);
+    await cs.edit('dns.mode', 'forward');
+    expect(t.calls.filter(c => c.method === 'POST' && c.path === '/config/drafts')).toHaveLength(1);
+    expect(t.callsTo('PATCH', '/config/drafts/11')).toHaveLength(1);
+    expect(cs.retry.peek()).toBeNull();
+  });
+
+  it('checks a stale first edit against the new applied revision and pauses on overlap', async () => {
+    const current = draftView(16, { dns: { ...DESIRED.dns, local_domain: 'elsewhere' } });
+    let creations = 0;
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'POST /config/drafts': () => ++creations === 1 ? conflictError() : { ...current, base: 4 },
+    });
+    await cs.load();
+    t.responses['GET /config'] = { revision: 4, config: current.config, applied_at: NOW };
+    await expect(cs.edit('dns.local_domain', 'mine')).rejects.toThrow('Review both');
+    expect(t.callsTo('PATCH', '/config/drafts/16')).toHaveLength(0);
+    await cs.resolveEdit(true);
+    expect(t.callsTo('PATCH', '/config/drafts/16')[0]?.body).toEqual({ expected: 16, patch: { dns: { local_domain: 'mine' } } });
+  });
+
+  it('will not resume an approved proposal or patch it directly', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'GET /config/drafts/17': { ...draftView(17), status: 'approved' },
+    });
+    expect(await cs.resume(17)).toBeNull();
+    await cs.edit('dns.mode', 'forward');
+    expect(t.callsTo('PATCH', '/config/drafts/17')).toHaveLength(0);
+    expect(t.callsTo('PATCH', '/config/drafts/10')).toHaveLength(1);
+  });
+
+  it('fills the read-only runtime root only for legacy proposals missing the installed path', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      'GET /config/drafts/17': draftView(17, { storage: { runtime_root: null } }),
+      'PATCH /config/drafts/17': draftView(18),
+    });
+    expect((await cs.resume(17, '/srv/vopnsense'))?.id).toBe(18);
+    expect(t.callsTo('PATCH', '/config/drafts/17')[0]?.body).toEqual({
+      expected: 17, patch: { storage: { runtime_root: '/srv/vopnsense' } },
+    });
+  });
+
+  it('compares input with the value seen at focus when a different save discovers an external change mid-typing', async () => {
+    m = await mountView('configuration', 'network', {
+      ...changedElsewhere(),
+      'PATCH /config/drafts/13': draftView(14, { dns: { ...DESIRED.dns, local_domain: 'elsewhere', mode: 'forward' } }),
+    });
+    const cs = m.ctx.config;
+    const input = m.el.querySelector<HTMLInputElement>('input[data-path="dns.local_domain"]')!;
+    input.focus();
+    input.value = 'still.typing';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await cs.edit('dns.mode', 'forward');
+    expect(document.activeElement).toBe(input);
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    input.blur();
+    await settle();
+    expect(m.transport.callsTo('PATCH', '/config/drafts/14')).toHaveLength(0);
+    expect(text(m.el)).toContain('still.typing');
+    expect(text(m.el)).toContain('elsewhere');
+    await click(m.el, 'Keep my edit');
+    expect(m.transport.callsTo('PATCH', '/config/drafts/14')[0]?.body).toMatchObject({ patch: { dns: { local_domain: 'still.typing' } } });
+  });
+
+  it('checks queued edits against changes discovered while saving the first one', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx({
+      ...changedElsewhere(),
+      'PATCH /config/drafts/13': draftView(14, { dns: { ...DESIRED.dns, local_domain: 'elsewhere', mode: 'forward' } }),
+    });
+    await cs.load();
+    const results = await Promise.allSettled([cs.edit('dns.mode', 'forward'), cs.edit('dns.local_domain', 'local')]);
+    expect(results.map(r => r.status)).toEqual(['fulfilled', 'rejected']);
+    expect(t.callsTo('PATCH', '/config/drafts/14')).toHaveLength(0);
+    expect(cs.editConflict.peek()?.[0]?.path).toBe('dns.local_domain');
+    await cs.resolveEdit(false);
+    expect(cs.proposed()?.dns.local_domain).toBe('elsewhere');
+  });
+
+  it('reviews and restores a whole WAN mode when a concurrent edit removed the field being typed', async () => {
+    const wan = { ...DESIRED.wan, mode4: { kind: 'dhcp4' as const, client_id: null } };
+    m = await mountView('configuration', 'network', {
+      ...changedElsewhere(),
+      'GET /config/drafts/13': draftView(13, { wan }),
+      'PATCH /config/drafts/13': draftView(14, { wan }),
+    });
+    const field = m.el.querySelector<HTMLInputElement>('input[data-path="wan.mode4.user"]')!;
+    field.focus();
+    field.value = 'new-user';
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    await m.ctx.config.edit('dns.mode', 'forward');
+    field.blur();
+    await settle();
+    expect(m.transport.callsTo('PATCH', '/config/drafts/14')).toHaveLength(0);
+    expect(text(m.el)).toContain('new-user');
+    await click(m.el, 'Keep my edit');
+    expect(m.transport.callsTo('PATCH', '/config/drafts/14')[0]?.body).toMatchObject({
+      patch: { wan: { mode4: { kind: 'pppoe', user: 'new-user', secret: 'secret:pppoe', client_id: null } } },
+    });
+  });
+
+  it('keeps unrelated pending input when choosing the newer value for a conflict', async () => {
+    const { ctx: { config: cs }, transport: t } = makeCtx(changedElsewhere());
+    await cs.load();
+    await Promise.allSettled([cs.edit('dns.local_domain', 'local'), cs.edit('dns.dot', true)]);
+    await cs.resolveEdit(false);
+    expect(t.callsTo('PATCH', '/config/drafts/13')[0]?.body).toEqual({ expected: 13, patch: { dns: { dot: true } } });
+  });
+
   it('creates a draft from the applied revision, patches, validates, plans and applies', async () => {
     const t = new FakeTransport();
     const cs = new ConfigSession(new ApiClient(t), new AppStore({ now: () => NOW }));
@@ -138,8 +375,8 @@ describe('configuration session', () => {
     expect(t.callsTo('POST', '/config/drafts/10/discard')).toHaveLength(1);
     await cs.discard();
     const resumed = await cs.resume(7);
-    expect(resumed.id).toBe(10);
-    cs.adopt(draftView(11));
+    expect(resumed?.id).toBe(7);
+    await cs.importConfig({ format: 'toml', content: 'settings' });
     expect(cs.draft.peek()?.id).toBe(11);
   });
 });
@@ -163,7 +400,7 @@ describe('configuration pages', () => {
     mode.dispatchEvent(new Event('change'));
     await settle();
     expect(m.transport.callsTo('PATCH', '/config/drafts/10')[0]?.body).toEqual({ expected: 10, patch: { dns: { mode: 'forward' } } });
-    expect(text(m.el)).toContain('Editing draft revision 10');
+    expect(text(m.el)).toContain('Draft saved.');
     await click(m.el, 'Validate');
     const upstreams = m.el.querySelector('textarea[data-path="dns.upstreams"]') as HTMLElement;
     expect(upstreams.getAttribute('aria-invalid')).toBe('true');
@@ -738,15 +975,26 @@ describe('configuration pages', () => {
     await click(m.el, 'Collect');
     await answerDialog({}, false);
     m.dispose();
-    m = await mountView('configuration', 'deactivate');
-    await click(m.el, 'Restore capture cap1');
+    m = await mountView('configuration', 'deactivate', {
+      'GET /network/host-captures': { captures: [
+        { id: 'cap1', captured_at: NOW - 100, reason: 'pre-activation', files: [] },
+        { id: 'cap2', captured_at: NOW, reason: 'pre-change', files: [] },
+      ] },
+    });
+    await click(m.el, 'Restore original backup');
+    expect(text(openDialog()!)).toContain('Original backup');
     await answerDialog({ confirmation: PHRASES.deactivate });
-    await click(m.el, 'Deactivate and restore latest capture');
+    await click(m.el, 'Restore this backup');
+    expect(text(openDialog()!)).toContain('cap2');
+    expect(text(openDialog()!)).not.toContain('cap1');
     await answerDialog({ confirmation: PHRASES.deactivate });
     expect(m.transport.callsTo('POST', '/network/deactivate-restore').map((c) => c.body)).toEqual([
       { capture_id: 'cap1', confirmation: 'DEACTIVATE' },
-      { capture_id: null, confirmation: 'DEACTIVATE' },
+      { capture_id: 'cap2', confirmation: 'DEACTIVATE' },
     ]);
+    m.transport.responses['GET /network/host-captures'] = { captures: [] };
+    await click(m.el, 'Refresh backups');
+    expect(text(m.el)).toContain('No Ubuntu network backup');
   });
 
   it('components: versions, prerequisites install and approvals', async () => {
@@ -827,8 +1075,9 @@ describe('setup wizard', () => {
       'Startup',
       'Review plan & activate',
     ]);
-    // The setup draft is resumed.
-    expect(m.transport.callsTo('PATCH', '/config/drafts/10')[0]?.body).toEqual({ expected: 10, patch: {} });
+    // Opening setup reads the draft without advancing the revision.
+    expect(m.transport.callsTo('GET', '/config/drafts/10')).toHaveLength(1);
+    expect(m.transport.callsTo('PATCH', '/config/drafts')).toHaveLength(0);
     expect(text(m.el)).toContain('Step 1 of 17: Runtime root');
     expect((button(m.el, 'Back')).disabled).toBe(true);
     const root = m.el.querySelector('#runtime-root') as HTMLInputElement;
@@ -1011,7 +1260,7 @@ describe('setup wizard', () => {
   it('reports resume failures and unavailable status', async () => {
     m = await mountView('configuration', 'setup', {
       'GET /setup/status': { step: 'configure', runtime_root: null, prerequisites_ok: false, draft: 5, activation: null, setup_mode: false, os_supported: true },
-      'PATCH /config/drafts/:id': new Error('draft gone'),
+      'GET /config/drafts/:id': new Error('draft gone'),
     });
     expect(text(m.ctx.notify.el)).toContain('draft gone');
     m.dispose();

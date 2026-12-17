@@ -9,13 +9,228 @@
 //! fallback is torn down even while fail-open forwards during a VM
 //! restart.
 
+use vop_contracts::privileged::{PrivOp, PrivOutput};
 use vop_domain::config::FailOpenDisclosure;
-use vop_domain::operation::OperationState;
+use vop_domain::operation::{Operation, OperationState};
 use vop_domain::policy::FailurePolicy;
 use vop_domain::state::{AppState as Shown, LifecyclePhase};
 use vopnsensed::app::Mode;
-use vopnsensed::areas::lifecycle::{self, fakes::Harness};
+use vopnsensed::areas::lifecycle::{self, fakes::Harness, network};
+use vopnsensed::privileged_client::PrivError;
 use vopnsensed::testkit::valid_config;
+
+async fn restore_backup(h: &Harness, capture_id: Option<&str>) -> Operation {
+    let (status, body) = h
+        .call(
+            "POST",
+            "/network/deactivate-restore",
+            Some(serde_json::json!({"capture_id": capture_id, "confirmation": "DEACTIVATE"})),
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+    h.wait_op(&body).await.expect("restore")
+}
+
+#[tokio::test]
+async fn original_backup_is_default_on_upgrade_and_later_backups_are_selectable() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    h.runtime_root(&dir.path().join("root")).expect("root");
+    let original = network::capture(h.ctx(), "pre-activation", true)
+        .await
+        .expect("first");
+    let retry = network::capture(h.ctx(), "pre-activation", true)
+        .await
+        .expect("retry");
+    let later = network::capture(h.ctx(), "pre-change", false)
+        .await
+        .expect("later");
+    // Versions which replaced activation_capture on each attempt still
+    // recorded the backups in order.
+    h.ctx()
+        .areas
+        .lifecycle
+        .store(h.ctx())
+        .update(|p| p.activation_capture = Some(retry.id.clone()))
+        .expect("old state");
+    h.forget_process_state();
+    let (_, backups) = h.call("GET", "/network/host-captures", None).await;
+    assert_eq!(backups["captures"][0]["id"], original.id);
+    assert_eq!(backups["captures"][1]["id"], retry.id);
+    assert_eq!(backups["captures"][2]["id"], later.id);
+    for (requested, expected) in [(None, &original.id), (Some(later.id.as_str()), &later.id)] {
+        let before = h.app.privileged.requests().len();
+        let op = restore_backup(&h, requested).await;
+        assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+        let requests = h.app.privileged.requests();
+        let ids: Vec<_> = requests[before..]
+            .iter()
+            .filter_map(|r| match &r.op {
+                PrivOp::ValidateHostCapture { capture_id }
+                | PrivOp::RestoreHostNetwork { capture_id } => Some(capture_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, [expected, expected]);
+    }
+    h.ctx().areas.lifecycle.stop();
+}
+
+#[tokio::test]
+async fn invalid_backup_does_not_stop_vm_or_touch_host_network() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let op = h
+        .activate(&dir.path().join("root"), valid_config())
+        .await
+        .expect("activate");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    for result in [
+        Err(PrivError::Unavailable("backup missing".into())),
+        Ok(PrivOutput::Journal {
+            entries: Vec::new(),
+        }),
+    ] {
+        h.app.privileged.script("validate_host_capture", result);
+        let mark = h.priv_ops().len();
+        let op = restore_backup(&h, None).await;
+        assert_eq!(op.state, OperationState::Failed, "{op:?}");
+        assert!(h.vm_running());
+        assert!(h.ctx().setup.read().activated);
+        assert!(
+            !h.priv_ops()[mark..]
+                .iter()
+                .any(|o| o == "fallback_deactivate"
+                    || o.starts_with("nft_apply")
+                    || o == "restore_host_network"
+                    || o == "service_control")
+        );
+    }
+    h.ctx().areas.lifecycle.stop();
+}
+
+#[tokio::test]
+async fn failed_shutdown_resumes_automatic_recovery_without_restoring_the_host() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let op = h
+        .activate(&dir.path().join("root"), valid_config())
+        .await
+        .expect("activate");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    for timeout in [true, false] {
+        h.app.hypervisor.set_acpi_honored(!timeout);
+        if !timeout {
+            h.app
+                .hypervisor
+                .fail_next("shutdown_graceful", 1, "virsh failed");
+        }
+        let l = &h.ctx().areas.lifecycle;
+        let before = l.subscribe_recovery().expect("active recovery");
+        let mark = h.priv_ops().len();
+        let op = restore_backup(&h, None).await;
+        assert_ne!(op.state, OperationState::Succeeded, "{op:?}");
+        assert!(h.vm_running());
+        assert!(h.ctx().setup.read().activated);
+        let after = l.subscribe_recovery().expect("resumed recovery");
+        assert!(!before.same_channel(&after));
+        assert!(
+            !h.priv_ops()[mark..]
+                .iter()
+                .any(|o| o == "fallback_deactivate"
+                    || o == "restore_host_network"
+                    || o == "service_control")
+        );
+    }
+    let op = restore_backup(&h, None).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(!h.vm_running());
+    h.ctx().areas.lifecycle.stop();
+}
+
+#[tokio::test]
+async fn unconfirmed_restore_leaves_the_route_guard_and_backup_in_place_for_retry() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    h.runtime_root(&dir.path().join("root")).expect("root");
+    network::capture(h.ctx(), "pre-activation", true)
+        .await
+        .expect("backup");
+    h.app.privileged.script(
+        "restore_host_network",
+        Ok(PrivOutput::FallbackDeactivated {
+            message: "unrelated".into(),
+            leases: None,
+        }),
+    );
+    let failed = restore_backup(&h, None).await;
+    assert_eq!(failed.state, OperationState::Failed, "{failed:?}");
+    assert!(
+        !h.priv_ops()
+            .iter()
+            .any(|o| o == "nft_apply:vopnsense_failclosed:remove" || o == "service_control")
+    );
+    let retry = restore_backup(&h, None).await;
+    assert_eq!(retry.state, OperationState::Succeeded, "{retry:?}");
+    h.ctx().areas.lifecycle.stop();
+}
+
+#[tokio::test]
+async fn restore_warnings_and_deactivation_survive_autostart_failure() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let op = h
+        .activate(&dir.path().join("root"), valid_config())
+        .await
+        .expect("activate");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    h.fakes.host.set_nics(Vec::new());
+    let warning = "restored (warnings: profile added after backup left in place)";
+    h.app.privileged.script(
+        "restore_host_network",
+        Ok(PrivOutput::Done {
+            message: warning.into(),
+        }),
+    );
+    h.app.privileged.script(
+        "service_control",
+        Err(PrivError::Unavailable("systemd unavailable".into())),
+    );
+    let op = restore_backup(&h, None).await;
+    assert_eq!(op.state, OperationState::Failed, "{op:?}");
+    assert!(
+        op.message
+            .as_deref()
+            .is_some_and(|m| m.contains("Ubuntu network restored"))
+    );
+    assert!(
+        op.steps.iter().any(|s| s.name == "restore host network"
+            && s.message.as_deref().is_some_and(|m| m.contains(warning))),
+        "{op:?}"
+    );
+    assert!(!h.vm_running());
+    assert!(!h.ctx().setup.read().activated);
+    h.forget_process_state();
+    assert!(
+        !h.ctx()
+            .areas
+            .lifecycle
+            .store(h.ctx())
+            .load()
+            .expect("state")
+            .activated
+    );
+}
 
 #[tokio::test]
 async fn deactivate_and_restore() {

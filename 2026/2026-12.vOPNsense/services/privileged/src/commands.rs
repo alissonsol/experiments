@@ -250,11 +250,23 @@ pub fn sysctl_write(key: &str, value: &str) -> CommandSpec {
     )
 }
 
-/// `netplan generate`: regenerates `/run/systemd/network/10-netplan-*`
-/// from the restored `/etc/netplan` (no apply; networkd is reloaded
-/// separately).
+/// Netplan generates files in several locations below /run, read-only in
+/// the helper's ProtectSystem=strict namespace. Use a transient service
+/// with fixed arguments and no caller-controlled environment or paths.
 pub fn netplan_generate() -> CommandSpec {
-    CommandSpec::new(NETPLAN, ["generate"])
+    CommandSpec::new(
+        SYSTEMD_RUN,
+        [
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--quiet",
+            "--property=RuntimeMaxSec=60s",
+            "--",
+            NETPLAN,
+            "generate",
+        ],
+    )
 }
 
 /// `networkctl reload`.
@@ -274,6 +286,44 @@ pub fn networkctl_delete(ifaces: &[&str]) -> CommandSpec {
     let mut v = vec!["delete".to_owned()];
     v.extend(ifaces.iter().map(|s| (*s).to_owned()));
     CommandSpec::new(NETWORKCTL, v)
+}
+
+/// Only for the two appliance bridges if networkd cannot remove them.
+pub fn ip_delete_bridge(bridge: &str) -> CommandSpec {
+    CommandSpec::new(IP, ["link", "delete", "dev", bridge, "type", "bridge"])
+}
+
+/// Active connections by UUID and device. No connection names or secrets.
+pub fn nmcli_active_connections() -> CommandSpec {
+    CommandSpec::new(
+        NMCLI,
+        [
+            "-t",
+            "--fields",
+            "UUID,TYPE,DEVICE",
+            "connection",
+            "show",
+            "--active",
+        ],
+    )
+}
+
+/// Reconnect one previously active wired profile on a released role NIC.
+/// Unlike `device connect`, this cannot invent a new DHCP profile.
+pub fn nmcli_connection_up(id: uuid::Uuid, nic: &str) -> CommandSpec {
+    CommandSpec::new(
+        NMCLI,
+        [
+            "--wait",
+            "10",
+            "connection",
+            "up",
+            "uuid",
+            &id.to_string(),
+            "ifname",
+            nic,
+        ],
+    )
 }
 
 /// `nmcli general reload conf`.

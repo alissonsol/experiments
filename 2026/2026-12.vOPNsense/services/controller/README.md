@@ -54,7 +54,7 @@ normal mode, the controller still starts but raises the critical alarm
 | `ops.rs` | Operation engine: per-domain serialization (VM, network, guest config, updates, CA), idempotent steps (`satisfied`), verify, reverse-order undo (complete or partial rollback), cancellation, persistence, restart recovery. A succeeded operation keeps its last progress report as its message. Attention items for operator operations longer than 5 s. |
 | `approvals.rs` | Approval requests and decisions. Tokens are bound to the exact operation/plan hash, valid for 5 minutes and single-use. Operator actions are recorded as approvals (`authorize_action`). Pending requests left by a previous run are expired at start (their continuations are gone). Lapsed requests are marked expired by pruning; in the `approval` table, an undecided row past `expires_at` counts as expired. |
 | `attention.rs` | Attention items, acknowledgement and per-user preferences (`attention-prefs.json` next to the DB). |
-| `config_txn.rs` | Configuration transactions: drafts with optimistic concurrency (409 with a three-way diff), validation, plan with hash, approval (typed `APPLY` when disruptive), apply as an operation through the `ApplyPipeline`, import/export. One apply at a time: approve/apply answer 409 while a revision is being applied or another `guest-config` operation runs, and the first step of every apply (`check-base`) re-checks the base once the operation holds the domain lock. |
+| `config_txn.rs` | Configuration transactions include drafts with optimistic concurrency, validation, plan with hash, approval (typed `APPLY` when disruptive), apply through the `ApplyPipeline` and import/export. A changed applied base returns a 409 with a three-way diff. Approve/apply answer 409 while a revision is being applied or another `guest-config` operation runs. The first step of every apply (`check-base`) rechecks the base once the operation holds the domain lock. |
 | `auth.rs` | Peer-credential checks (live group lookup), one-time login tokens (redeemed only from a loopback connection whose client socket belongs to the uid the token was issued to: `Accounts::tcp_peer_uid`, `/proc/net/tcp{,6}` in production; a token presented by another uid is refused and stays valid for its owner), sessions (12 h idle / 7 d absolute, membership re-checked every 60 s), CSRF double submit, Host/Origin checks. Each session has a revocation token. A browser event stream ends at once on logout, and within one re-check interval after expiry or loss of membership. |
 | `api/` | Axum router under `/api/v1`, plus middleware (security headers, loopback guard, authentication, setup gate, audit), core handlers, config handlers, web UI (SPA fallback). |
 | `server.rs` | Unix socket and loopback HTTPS transports. Non-loopback binds are refused. Each connection carries a `ConnInfo` (peer uid or addresses). |
@@ -167,7 +167,13 @@ contract endpoints):
   (`$XDG_RUNTIME_DIR/vopnsense-login.html`, meta refresh) and opens that.
 * `GET /api/v1/session/admin-ca`: the admin CA certificate (PEM), used by
   `vopnsensectl trust-admin-cert`.
-* `GET /api/v1/config/drafts/{id}`: reads a single draft.
+* `GET /api/v1/config/drafts/{id}` reads a draft without changing it.
+  After a successful patch, the old draft's `replaced_by` identifies its
+  successor. An explicit discard leaves no successor. An activation that
+  fails before consuming its approval retires that approval and links a
+  fresh editable draft if the base is unchanged and no newer draft is
+  open. The controller serializes edits and rechecks the draft and its
+  applied base before saving a plan computed asynchronously.
 * `GET /api/v1/diagnostics/{id}` and `GET /api/v1/diagnostics/{id}/download`:
   a diagnostics result and its bundle.
 * `GET /api/v1/backups/{id}/download`: a backup file.
@@ -440,7 +446,11 @@ FLT-002 statistics count those as `incomplete_scans`, so a clamd
   runs, executes the rollback and always restarts the VM through
   `vm::bring_up`; on an appliance that is not activated the result is
   "reverted, but the VM could not be started".
-* The activation's host-topology step restores the pre-activation capture
+* Activation and standalone configuration applies that change host topology
+  record the helper's verified backup ID in `lifecycle.json` before changing
+  the bridges. A failed capture or record write blocks the change. The list
+  retains the first entry and up to 49 newer ones, in creation order.
+  The activation's host-topology step restores that attempt's capture
   itself when it fails (the helper may already have written files). On
   success it records the helper's result message on the step
   (`note_step`: the bridge netfilter keys turned off and the HW-05
@@ -478,9 +488,14 @@ FLT-002 statistics count those as `incomplete_scans`, so a clamd
   fail-open), or a note that the state is unknown when the helper does
   not answer. Tested by
   `route_guard_state_comes_from_the_helper_while_activated`.
-* Deactivate-and-restore's `restore_ops` builds
-  `vop_network::capture::restore_plan` without sysctls: the helper's
-  `RestoreHostNetwork` writes the captured sysctls back from the capture's
-  `manifest.json` (the controller used to read a `sysctl.json` the helper
-  never writes) and removes the persisted boot guard file.
+* `POST /network/deactivate-restore` requires `DEACTIVATE` and uses the
+  requested ID from `GET /network/host-captures`, defaulting to the first
+  entry. Recovery is exclusive with VM, network, guest configuration and
+  update operations. Startup shares the network lock. After
+  `ValidateHostCapture` succeeds, the controller waits for queued
+  recovery actions to finish before checking and stopping the VM.
+  `vop_network::capture::restore_ops` needs no live NIC discovery, so
+  recovery works after a failed first activation. The controller skips
+  `FallbackDeactivate` until a revision has been applied. After restoring
+  the host network it persists deactivation before disabling autostart.
 

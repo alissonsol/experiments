@@ -281,8 +281,16 @@ impl PrivilegedPort for FakePrivileged {
         let name = req.op.name().to_owned();
         match st.scripted.get_mut(&name).and_then(VecDeque::pop_front) {
             Some(r) => r,
-            // A quiet network: every segment probed, no DHCP server.
             None => Ok(match &req.op {
+                PrivOp::CaptureHostNetwork => {
+                    // Unique even when the test clock has not advanced.
+                    let capture_id = format!("cap-{}", req.request_id);
+                    PrivOutput::Captured {
+                        path: std::path::Path::new("host-capture").join(&capture_id),
+                        capture_id,
+                    }
+                }
+                // A quiet network: every segment probed, no DHCP server.
                 PrivOp::DhcpProbe { probes, .. } => PrivOutput::DhcpProbe {
                     results: probes
                         .iter()

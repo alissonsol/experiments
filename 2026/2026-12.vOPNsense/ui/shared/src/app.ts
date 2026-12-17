@@ -10,6 +10,7 @@ import type { AudioEngine } from './audio/engine';
 import { approvalsPanel } from './components/approvals';
 import { AttentionController, attentionBanner, type BroadcastLike } from './components/attention';
 import { saveBlob, type SaveFn } from './components/exporter';
+import { networkRestore, restoreButton } from './components/networkRestore';
 import { Notifier } from './components/notify';
 import { statusBar } from './components/statusBar';
 import { timeZoneToggle } from './components/timeZone';
@@ -62,6 +63,8 @@ export function mountApp(opts: AppOptions): AppHandle {
   const notify = new Notifier();
   const config = new ConfigSession(api, store);
   const scope = new Scope();
+  const recovery = networkRestore(api, store, scope);
+  notify.el.appendChild(recovery.el);
   const attention = new AttentionController({ store, api, audio: opts.audio, channel: opts.channel ?? null, notify });
   attention.start();
   scope.add(() => attention.stop());
@@ -91,7 +94,7 @@ export function mountApp(opts: AppOptions): AppHandle {
     render(r);
   };
 
-  const baseCtx = (s: Scope): ViewContext => ({ api, store, scope: s, notify, config, navigate, save: opts.save ?? saveBlob, attention });
+  const baseCtx = (s: Scope): ViewContext => ({ api, store, scope: s, notify, config, navigate, save: opts.save ?? saveBlob, attention, networkRestore: recovery });
 
   const renderNav = (): void => {
     replace(
@@ -167,7 +170,12 @@ export function mountApp(opts: AppOptions): AppHandle {
     opts.root.appendChild(overlay);
   };
 
-  const header = h('header', { class: 'app-header' }, h('div', { class: 'brand' }, 'vOPNsense'), statusBar(baseCtx(scope), openApprovals), timeZoneToggle(scope));
+  const header = h('header', { class: 'app-header' },
+    h('div', { class: 'brand' }, 'vOPNsense'),
+    statusBar(baseCtx(scope), openApprovals),
+    timeZoneToggle(scope),
+    restoreButton(baseCtx(scope)),
+  );
   const banner = attentionBanner(attention, store);
   scope.add(banner.dispose);
   replace(opts.root, header, banner.el, nav, subnav, main, notify.el);

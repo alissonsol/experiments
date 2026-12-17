@@ -714,10 +714,54 @@ async fn activation_rollback_on_bootstrap_failure() {
     assert!(!h.vm_running(), "VM stopped by the rollback");
     assert!(!h.links_up());
     assert!(!h.ctx().setup.read().activated);
+    let ctx = h.ctx();
+    let retry = ctx
+        .setup_status()
+        .expect("setup")
+        .draft
+        .expect("editable retry");
+    let draft = ctx.config_txn.draft(retry).expect("retry");
+    assert_eq!(draft.status, vop_contracts::api::RevisionStatus::Draft);
+    assert_eq!(draft.config.interfaces, valid_config().interfaces);
+    assert!(
+        ctx.config_txn
+            .validate(retry)
+            .expect("validate retry")
+            .valid
+    );
     assert!(
         h.ctx().config_txn.applied().expect("applied").is_none(),
         "configuration not applied"
     );
+    h.ctx().areas.lifecycle.stop();
+}
+
+#[tokio::test]
+async fn activation_stops_if_helper_does_not_confirm_the_backup() {
+    use vop_contracts::privileged::PrivOutput;
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    h.app.privileged.script(
+        "capture_host_network",
+        Ok(PrivOutput::Done {
+            message: "ok".into(),
+        }),
+    );
+    let op = h
+        .activate(&dir.path().join("root"), valid_config())
+        .await
+        .expect("activate");
+    assert_ne!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(
+        op.message
+            .as_deref()
+            .is_some_and(|m| m.contains("did not confirm"))
+    );
+    assert!(!h.priv_ops().iter().any(|op| op == "apply_host_topology"));
+    let (_, caps) = h.call("GET", "/network/host-captures", None).await;
+    assert_eq!(caps["captures"], serde_json::json!([]));
     h.ctx().areas.lifecycle.stop();
 }
 
@@ -758,6 +802,28 @@ async fn failed_restore_keeps_the_route_guard() {
         "the route guard stays when the restore failed: {ops:?}"
     );
     assert!(!h.vm_running());
+    // The first apply never happened. A local operator can still retry
+    // recovery after a restart, even with no role NICs in the inventory.
+    assert!(h.ctx().config_txn.applied().expect("applied").is_none());
+    h.forget_process_state();
+    h.fakes.host.set_nics(Vec::new());
+    let (s, body) = h
+        .call(
+            "POST",
+            "/network/deactivate-restore",
+            Some(serde_json::json!({"confirmation": "DEACTIVATE"})),
+        )
+        .await;
+    assert_eq!(s, 202, "{body}");
+    let retry = h.wait_op(&body).await.expect("manual restore");
+    assert_eq!(retry.state, OperationState::Succeeded, "{retry:?}");
+    let retry_ops = h.priv_ops().split_off(ops.len());
+    assert!(!retry_ops.iter().any(|o| o == "fallback_deactivate"));
+    assert!(pos(&retry_ops, "validate_host_capture") < pos(&retry_ops, "restore_host_network"));
+    assert!(
+        pos(&retry_ops, "restore_host_network")
+            < pos(&retry_ops, "nft_apply:vopnsense_failclosed:remove")
+    );
     h.ctx().areas.lifecycle.stop();
 }
 

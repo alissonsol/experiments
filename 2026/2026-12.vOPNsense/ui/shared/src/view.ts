@@ -8,6 +8,7 @@
 import type { ApiClient } from './api/client';
 import type { AttentionController } from './components/attention';
 import type { Notifier } from './components/notify';
+import type { NetworkRestore } from './components/networkRestore';
 import { h, replace, type Child } from './dom';
 import type { Route, TabId } from './routes';
 import { Scope } from './store/scope';
@@ -29,6 +30,8 @@ export interface ViewContext {
   readonly navigate: (r: Route) => void;
   readonly save: SaveFn;
   readonly attention?: AttentionController;
+  /** Shared by the header and the Deactivate & Restore view. */
+  readonly networkRestore?: NetworkRestore;
 }
 
 /** Builds a view. */
@@ -55,6 +58,84 @@ export function reactive(scope: Scope, render: (s: Scope) => Child, attrs?: Reco
     child = s;
     replace(el, render(s));
   });
+  return el;
+}
+
+type TextField = HTMLInputElement | HTMLTextAreaElement;
+
+function textField(node: EventTarget | null | undefined): node is TextField {
+  return node instanceof HTMLTextAreaElement || (node instanceof HTMLInputElement && (node.type === 'text' || node.type === 'number'));
+}
+
+/** Config form fields commit on change. A reply for the preceding field
+ * can arrive while the operator is already typing in the next one. Keep
+ * the live input (including the browser's edit buffer) until it commits.
+ * Clean controls follow their data-path across ordinary refreshes. */
+export function reactiveForm(ctx: ViewContext, render: () => Child): HTMLElement {
+  const { scope } = ctx;
+  const el = h('div');
+  let initial = '';
+  let commit = (run: () => void): void => run();
+  let pending: HTMLElement | null = null;
+  const matching = (next: HTMLElement, field: HTMLElement): HTMLElement | undefined =>
+    [...next.querySelectorAll<HTMLElement>('[data-path]')].find((n) => n.tagName === field.tagName && n.dataset.path === field.dataset.path);
+  scope.listen(el, 'focusin', (e) => {
+    if (textField(e.target)) {
+      initial = e.target.value;
+      commit = ctx.config.fieldCommit();
+    }
+  });
+  const show = (next: HTMLElement): void => {
+    const active = document.activeElement;
+    const field = active instanceof HTMLElement && el.contains(active) && active.dataset.path ? active : null;
+    if (textField(field) && (field.value !== initial || field.validity.badInput)) {
+      pending = next;
+      return;
+    }
+    pending = null;
+    const replacement = field && matching(next, field);
+    const selection = textField(field) ? field.selectionStart : null;
+    const end = textField(field) ? field.selectionEnd : null;
+    el.replaceChildren(...next.childNodes);
+    replacement?.focus({ preventScroll: true });
+    if (textField(replacement) && selection !== null && end !== null && replacement.selectionStart !== null) {
+      replacement.setSelectionRange(selection, end);
+    }
+  };
+  const flush = (): void => {
+    // Let the browser finish moving focus before replacing any controls.
+    queueMicrotask(() => { if (pending && !scope.disposed) show(pending); });
+  };
+  const change = (e: Event): void => {
+    const field = e.target;
+    if (!textField(field)) return;
+    initial = field.value;
+    if (!pending) return;
+    // The latest form's handlers include edits already saved to the same
+    // array (VLANs, reservations, etc.). Run that handler exactly once.
+    const updated = matching(pending, field);
+    e.stopPropagation();
+    if (textField(updated)) {
+      updated.value = field.value;
+      commit(() => updated.dispatchEvent(new Event('change', { bubbles: true })));
+    } else {
+      // The field disappeared (for example, another editor switched WAN
+      // modes). Let the original handler submit it for conflict review.
+      const next = pending;
+      pending = null;
+      commit(() => field.dispatchEvent(new Event('change', { bubbles: true })));
+      pending = next;
+    }
+    flush();
+  };
+  el.addEventListener('change', change, true);
+  scope.add(() => el.removeEventListener('change', change, true));
+  scope.listen(el, 'focusout', (e) => {
+    if (!pending || !textField(e.target)) return;
+    if (e.target.value !== initial) e.target.dispatchEvent(new Event('change', { bubbles: true }));
+    else flush();
+  });
+  scope.effect(() => show(h('div', null, render())));
   return el;
 }
 

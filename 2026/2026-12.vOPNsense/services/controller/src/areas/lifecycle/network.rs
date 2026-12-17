@@ -8,19 +8,19 @@
 //! activation and before every host network change.
 //!
 //! Deactivate-and-restore (typed phrase `DEACTIVATE`) is an operation:
-//! stop the VM, deactivate the fallback (idempotent), then the
+//! validate the backup, stop the VM, deactivate any fallback, then the
 //! restore plan of `vop-network` (vOPNsense nft tables removed, captured
 //! configuration restored, sysctls restored, autostart disabled), each
 //! privileged step authorized by the requesting operator. The VM, its
 //! disks, the cache, telemetry and the revisions are kept.
 
-use super::support::{self, invalid_state, step};
+use super::support::{self, invalid_state, read_only, step};
 use super::{recovery, vm};
 use crate::api::{self, extract::Json as JsonBody, extract::Operator};
 use crate::app::AppState;
 use crate::confirm;
 use crate::error::{ApiFailure, ApiResult};
-use crate::ops::{OpSpec, StepError};
+use crate::ops::{OpSpec, RESTORE_NETWORK, StepError};
 use axum::Json;
 use axum::extract::State;
 use axum::response::Response;
@@ -31,9 +31,8 @@ use vop_contracts::api::{
     MgmtProposal,
 };
 use vop_contracts::errors::ApiErrorCode;
-use vop_contracts::privileged::{PrivOp, PrivOutput};
+use vop_contracts::privileged::{PrivOp, PrivOutput, validate_ident};
 use vop_domain::approval::ApprovalKind;
-use vop_domain::config::DesiredConfig;
 use vop_domain::ids::Actor;
 use vop_domain::operation::ResourceDomain;
 use vop_domain::{BitsPerSecond, Bytes};
@@ -130,7 +129,7 @@ pub async fn mgmt_proposal(State(ctx): State<AppState>) -> ApiResult<Json<MgmtPr
     Ok(Json(vop_network::mgmt::propose(&cfg, &discovery, &seed)))
 }
 
-/// `GET /network/host-captures`.
+/// `GET /network/host-captures`. The original backup is always first.
 pub async fn host_captures(State(ctx): State<AppState>) -> ApiResult<Json<HostCaptureList>> {
     let p = ctx.areas.lifecycle.store(&ctx).load()?;
     Ok(Json(HostCaptureList {
@@ -138,9 +137,8 @@ pub async fn host_captures(State(ctx): State<AppState>) -> ApiResult<Json<HostCa
     }))
 }
 
-/// Captures the host network configuration (approval-exempt) and records
-/// it; `pre_activation` marks the capture deactivate-and-restore returns
-/// to.
+/// Record only a confirmed helper capture. A locally predicted id need
+/// not name any backup, especially on an activation retry.
 pub async fn capture(
     ctx: &AppState,
     reason: &str,
@@ -149,11 +147,13 @@ pub async fn capture(
     let root = ctx.runtime_root().ok_or("no runtime root")?;
     let now = ctx.clock.now();
     let mut summary = vop_network::capture::capture_plan(root.path(), now, reason).summary(now);
-    if let PrivOutput::Captured { capture_id, .. } =
+    let PrivOutput::Captured { capture_id, .. } =
         support::priv_call(ctx, PrivOp::CaptureHostNetwork).await?
-    {
-        summary.id = capture_id;
-    }
+    else {
+        return Err("the helper did not confirm a host network backup".into());
+    };
+    validate_ident("capture_id", &capture_id).map_err(|e| e.to_string())?;
+    summary.id = capture_id;
     ctx.areas
         .lifecycle
         .store(ctx)
@@ -162,58 +162,85 @@ pub async fn capture(
     Ok(summary)
 }
 
-/// The restore operations of `capture_id`, in order.
-pub async fn restore_ops(
-    ctx: &AppState,
-    cfg: &DesiredConfig,
-    capture_id: &str,
-) -> Result<Vec<PrivOp>, String> {
-    let nics = support::host_nics(ctx, cfg).await?;
-    let topo = vop_network::HostTopology::from_config(cfg, &nics)
-        .and_then(|t| t.render())
-        .map_err(|e| e.to_string())?;
-    // The captured sysctl values are in the capture's root-only manifest;
-    // the helper's RestoreHostNetwork puts them back itself.
-    let plan = vop_network::capture::restore_plan(capture_id, &topo, &nics, true)
-        .map_err(|e| e.to_string())?;
-    Ok(plan.priv_ops())
-}
-
 fn resolve_capture(ctx: &AppState, requested: Option<String>) -> Result<String, ApiFailure> {
     let p = ctx.areas.lifecycle.store(ctx).load()?;
     match requested {
         Some(id) if p.captures.iter().any(|c| c.id == id) => Ok(id),
         Some(id) => Err(crate::error::not_found(format!("capture {id}"))),
         None => p
-            .activation_capture
-            .or_else(|| p.captures.first().map(|c| c.id.clone()))
-            .ok_or_else(|| invalid_state("no host network capture exists")),
+            .captures
+            .first()
+            .map(|c| c.id.clone())
+            .ok_or_else(|| invalid_state("no Ubuntu network backup has been recorded")),
     }
+}
+
+async fn stop_for_restore(ctx: &AppState) -> Result<(), String> {
+    let l = &ctx.areas.lifecycle;
+    let domain = l.store(ctx).load().map_err(|e| e.message)?.vm;
+    let supervised = l.subscribe_recovery().is_some();
+    // Recovery may already have queued a restart, even for a stopped VM.
+    // Check its state only after all such actions have completed.
+    recovery::stop_and_wait(ctx).await?;
+    let Some(vm) = domain else { return Ok(()) };
+    let error = match ctx.ports.hypervisor.domain_state(vm.uuid).await {
+        Ok(state) if state.is_active() => match vm::stop_vm(ctx, vm.uuid).await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        },
+        Ok(vop_virt::DomainState::ShutOff | vop_virt::DomainState::Crashed)
+        | Err(vop_virt::VirtError::DomainNotFound(_)) => return Ok(()),
+        Ok(_) => "cannot verify that the VM is stopped".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    // A failed stop can leave the router running. Preserve its supervision.
+    if supervised {
+        let Some((_, cfg)) = support::applied(ctx) else {
+            return Err(format!(
+                "{error}. Cannot resume recovery without the applied configuration"
+            ));
+        };
+        if let Err(e) = recovery::start(ctx, &cfg, false).await {
+            return Err(format!("{error}. Automatic recovery could not resume: {e}"));
+        }
+    }
+    Err(error)
 }
 
 async fn run_restore(
     ctx: &AppState,
     actor: &Actor,
-    cfg: &DesiredConfig,
     capture_id: &str,
-) -> Result<(), String> {
-    recovery::stop(ctx);
-    // `FallbackDeactivate` is always sent: the helper answers "not active"
-    // idempotently, and the recovery status cannot be trusted here because
-    // stopping the VM already stopped the recovery runtime (which may have
-    // been forwarding fail-open while restarting the VM).
-    for op in restore_ops(ctx, cfg, capture_id).await? {
+    applied: bool,
+) -> Result<String, String> {
+    let mut messages = Vec::new();
+    for op in vop_network::capture::restore_ops(capture_id).map_err(|e| e.to_string())? {
+        // No policy can have started the fallback before the first apply.
+        // Once a revision exists, always tear down the fallback with its
+        // policy grant, even if stopping the VM cleared recovery status.
+        let fallback = matches!(op, PrivOp::FallbackDeactivate);
+        if !applied && fallback {
+            continue;
+        }
+        let restoring = matches!(op, PrivOp::RestoreHostNetwork { .. });
         let summary = format!("deactivate and restore: {}", op.name());
-        support::priv_run(
+        let output = support::priv_run(
             ctx,
             Some(actor),
             ApprovalKind::DeactivateRestore,
             op,
             &summary,
         )
-        .await?;
+        .await
+        .map_err(|e| format!("{summary}: {e}"))?;
+        match output {
+            PrivOutput::Done { message } if restoring || fallback => messages.push(message),
+            PrivOutput::Done { .. } => {}
+            PrivOutput::FallbackDeactivated { message, .. } if fallback => messages.push(message),
+            _ => return Err(format!("{summary}: unexpected helper response")),
+        }
     }
-    Ok(())
+    Ok(messages.join(" · "))
 }
 
 /// `POST /network/deactivate-restore`.
@@ -231,37 +258,44 @@ pub async fn deactivate_restore(
             ),
         ));
     }
-    let cfg = support::applied(&ctx)
-        .map(|(_, c)| c)
-        .ok_or_else(|| invalid_state("vOPNsense has not been activated"))?;
     let capture_id = resolve_capture(&ctx, req.capture_id)?;
+    // An interrupted first activation can leave bridges in place before
+    // there is an applied revision. Distinguish that from a storage error.
+    let applied = ctx.config_txn.applied()?.is_some();
+    let check_id = capture_id.clone();
+    let check = ctx.clone();
     let c = ctx.clone();
     let c2 = ctx.clone();
-    let spec = OpSpec::new("network.deactivate-restore", ResourceDomain::Network)
+    let service = ctx.clone();
+    let spec = OpSpec::new(RESTORE_NETWORK, ResourceDomain::Network)
         .by(Some(op.actor.clone()), op.origin)
         .not_cancellable()
-        .step(step("stop VM", move |_| {
-            let c = c.clone();
+        .step(read_only("verify Ubuntu network backup", move |cx| {
+            let c = check.clone();
+            let capture_id = check_id.clone();
             async move {
-                if let Some(uuid) = support::vm_uuid(&c)
-                    && c.ports
-                        .hypervisor
-                        .domain_state(uuid)
-                        .await
-                        .is_ok_and(|s| s.is_active())
-                {
-                    vm::stop_vm(&c, uuid).await.map_err(StepError::new)?;
-                }
+                let out = support::priv_call(&c, PrivOp::ValidateHostCapture { capture_id })
+                    .await
+                    .map_err(StepError::new)?;
+                let PrivOutput::Done { message } = out else {
+                    return Err(StepError::new(
+                        "the helper did not verify the network backup",
+                    ));
+                };
+                cx.note_step(message);
                 Ok(())
             }
         }))
+        .step(step("stop VM", move |_| {
+            let c = c.clone();
+            async move { stop_for_restore(&c).await.map_err(StepError::new) }
+        }))
         .step(step("restore host network", move |cx| {
             let c = c2.clone();
-            let cfg = cfg.clone();
             let capture_id = capture_id.clone();
             async move {
                 let actor = support::actor_of(&cx)?;
-                run_restore(&c, &actor, &cfg, &capture_id)
+                let result = run_restore(&c, &actor, &capture_id, applied)
                     .await
                     .map_err(StepError::new)?;
                 c.areas
@@ -273,7 +307,34 @@ pub async fn deactivate_restore(
                 c.state.set_operator_stopped(Some(
                     "vOPNsense was deactivated and the host network restored".into(),
                 ));
-                cx.report(format!("restored capture {capture_id}"));
+                cx.note_step(result);
+                Ok(())
+            }
+        }))
+        .step(step("disable autostart", move |cx| {
+            let c = service.clone();
+            async move {
+                // Even if systemd refuses, the next controller start must
+                // leave the restored Ubuntu network alone.
+                let actor = support::actor_of(&cx)?;
+                let result = support::priv_approved(
+                    &c,
+                    &actor,
+                    ApprovalKind::DeactivateRestore,
+                    vop_network::capture::disable_autostart_op(),
+                    "disable vOPNsense autostart",
+                )
+                .await
+                .map_err(|e| {
+                    StepError::new(format!(
+                        "Ubuntu network restored, but autostart could not be disabled: {e}"
+                    ))
+                })?;
+                if !matches!(result, PrivOutput::Done { .. }) {
+                    return Err(StepError::new(
+                        "Ubuntu network restored, but the helper did not confirm that autostart is disabled",
+                    ));
+                }
                 Ok(())
             }
         }));
@@ -285,6 +346,53 @@ mod tests {
     use super::*;
     use crate::app::AppContext;
     use crate::areas::lifecycle::fakes;
+
+    #[tokio::test]
+    async fn restoration_waits_for_recovery_and_checks_for_late_restarts_even_on_retry() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let h = fakes::Harness::new(dir.path(), crate::app::Mode::Normal)
+            .await
+            .expect("harness");
+        let op = h
+            .activate(&dir.path().join("root"), crate::testkit::valid_config())
+            .await
+            .expect("activate");
+        assert_eq!(
+            op.state,
+            vop_domain::operation::OperationState::Succeeded,
+            "{op:?}"
+        );
+        let l = &h.ctx().areas.lifecycle;
+        // Keep an in-flight event sender alive while the VM is down.
+        let sender = l.recovery.read().as_ref().expect("runtime").events.clone();
+        let uuid = h.vm().expect("vm");
+        h.app
+            .hypervisor
+            .set_state(uuid, vop_virt::DomainState::ShutOff);
+        let mut tuning = l.tuning();
+        tuning.shutdown_timeout = Duration::from_millis(20);
+        l.set_tuning(tuning.clone());
+        let error = stop_for_restore(h.ctx()).await.expect_err("drain timeout");
+        assert!(error.contains("still finishing"), "{error}");
+        assert!(l.subscribe_recovery().is_none());
+
+        tuning.shutdown_timeout = Duration::from_secs(3);
+        l.set_tuning(tuning);
+        let mut retry = Box::pin(stop_for_restore(h.ctx()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut retry)
+                .await
+                .is_err()
+        );
+        // A queued restart took effect before the old runtime exited.
+        h.app
+            .hypervisor
+            .set_state(uuid, vop_virt::DomainState::Running);
+        drop(sender);
+        retry.await.expect("stopped");
+        assert!(!h.vm_running());
+        l.stop();
+    }
 
     #[tokio::test]
     async fn read_endpoints() {
@@ -328,7 +436,7 @@ mod tests {
             deactivate_restore(State(ctx.clone()), op, JsonBody(ok))
                 .await
                 .is_err(),
-            "not activated"
+            "backup missing"
         );
     }
 

@@ -13,7 +13,7 @@ import { h } from '../../dom';
 import { fmtMbps } from '../../format';
 import type { HostInventory, NicIdentity, NicInfo, ValidationIssue } from '../../generated/index';
 import { resource, type Resource } from '../../store/resource';
-import { grid, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
+import { grid, loaded, panel, reactiveForm, toolbar, type ViewContext } from '../../view';
 
 /**
  * Which host network manager configures a NIC (HW-05): the NetworkManager
@@ -131,10 +131,8 @@ export function nicRolePanel(ctx: ViewContext, inv: Resource<HostInventory>): HT
       '(its default route or your remote session) stops serving the host. Keep a third port for host administration, or administer the host from its local console.',
     ),
     loaded(ctx, inv, (v) =>
-      reactive(ctx.scope, () => {
-        const draft = cs.draft.get();
-        const applied = cs.applied.get().value;
-        const roles = (draft?.config ?? applied?.config)?.interfaces;
+      reactiveForm(ctx, () => {
+        const roles = cs.proposed()?.interfaces;
         const issues = cs.issues.get();
         const wan = roles?.wan ?? null;
         const lan = roles?.lan ?? null;

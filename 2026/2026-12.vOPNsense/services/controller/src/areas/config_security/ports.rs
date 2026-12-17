@@ -141,6 +141,8 @@ pub trait ApplyPorts: Send + Sync {
     async fn secret(&self, r: &SecretRef) -> Option<Secret<String>>;
     /// Stores secret values supplied with a draft (DAT-003).
     async fn store_secrets(&self, secrets: &SecretInputs) -> Result<(), PortError>;
+    /// Persist a host backup before a standalone topology change.
+    async fn capture_host_network(&self) -> Result<(), PortError>;
     /// Applies the host bridge topology (privileged). Returns the helper's
     /// result message (bridge netfilter keys turned off, HW-05 warnings).
     async fn apply_host_topology(
@@ -225,6 +227,9 @@ impl ApplyPorts for NoPorts {
         None
     }
     async fn store_secrets(&self, _secrets: &SecretInputs) -> Result<(), PortError> {
+        none()
+    }
+    async fn capture_host_network(&self) -> Result<(), PortError> {
         none()
     }
     async fn apply_host_topology(

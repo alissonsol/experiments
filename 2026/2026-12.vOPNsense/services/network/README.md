@@ -59,7 +59,11 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
    `HOST_NETWORK_CAPTURE_MANIFEST` (`manifest.json`). `CapturePlan::summary(now)`
    gives the `HostCapture` API record: the directories, the outputs and
    `manifest.json`, which is what the helper writes
-   (`capture_summary_names_what_the_helper_writes`). Store `capture_id` with the applied revision.
+   (`capture_summary_names_what_the_helper_writes`). The controller records
+   the ID confirmed by the helper in `lifecycle.json` before activation
+   changes the bridges or a later Apply changes host topology. The first
+   retained entry stays the default for manual recovery. The root-only
+   backups live under `<runtime-root>/host-capture/<id>/`.
 4. **Host topology** (design 12.1):
    - `HostTopology::from_config(&cfg, &nics)?` then `.render()? -> TopologyFiles`
      (`90-vopnsense-*` networkd files plus the NetworkManager drop-in).
@@ -180,23 +184,20 @@ behind `sys::ProfileStore` (`FsProfileStore`, `MemProfileStore` fake).
      `usepeerdns`, `replacedefaultroute`) in `/run/vopnsense-privileged/fallback`.
 7. **Deactivate and restore** (NET-010):
    `capture::restore_plan(capture_id, &topology_files, &nics, disable_autostart)? -> RestorePlan`.
-   Step order: stop VM, deactivate fallback, remove the nft tables (the
-   fallback, bridge and boot guard tables), then the steps the helper's
-   `RestoreHostNetwork` runs as one operation: remove the vOPNsense files,
-   delete `br-wan`/`br-lan`, restore the capture, regenerate netplan
-   (fixed argv `netplan generate`), reload networkd/NetworkManager,
-   `networkctl reconfigure <wan nic> <lan nic>`, restore the captured
-   sysctls (from the capture's `manifest.json`; the helper also removes
-   the persisted boot guard file at the end). Then remove the route guard
-   (only after the bridges are gone, so a failed restore leaves the host
-   closed; the deleting script also removes the persisted
-   `/etc/nftables.d/vopnsense_failclosed.nft`) and disable autostart.
-   `RestorePlan::priv_ops()` returns the privileged operations in order
-   (`FallbackDeactivate`, three `NftApply` removals,
-   `RestoreHostNetwork`, the route guard removal, `ServiceControl`
-   disable); it sends no `SetSysctl`.
-   `disclosures` tells the operator that cables must be moved back by hand;
-   the VM, cache and telemetry are kept.
+   `RestorePlan::priv_ops()` returns the privileged operations in order.
+   The controller uses `capture::restore_ops(capture_id)` to get the host
+   operations even if live NIC discovery fails. The helper reads its own
+   topology record. The controller verifies the backup with
+   `ValidateHostCapture` before stopping the VM and sends
+   `FallbackDeactivate` only if a revision has been applied.
+   After removing the fallback, bridge and boot guard tables,
+   `RestoreHostNetwork` restores saved files, removes appliance overrides
+   and bridges, reloads network services, restores sysctls from
+   `manifest.json` and removes the persisted boot guard. Route guard
+   removal follows successful host recovery. The controller records
+   deactivation before issuing `capture::disable_autostart_op()`.
+   See the [operator procedure](../../docs/recovery.md#4-deactivate-and-restore)
+   for cabling, retained data and retries.
 
 ## Modules
 

@@ -407,22 +407,21 @@ impl AppContext {
         *self.runtime_root.write() = Some(root);
     }
 
-    /// The newest open draft (draft, validated, planned or approved): the
-    /// one the setup wizard resumes and activates.
+    /// Only a live draft on the current base can be resumed by the wizard.
+    /// Approval freezes a revision for its exact plan.
     pub fn open_draft(&self) -> Result<Option<RevisionId>, ApiError> {
+        let base = self.config_txn.applied()?.map(|(id, ..)| id);
         Ok(self
             .config_txn
             .revisions()?
             .revisions
             .into_iter()
             .filter(|r| {
-                matches!(
-                    r.status,
-                    RevisionStatus::Draft
-                        | RevisionStatus::Validated
-                        | RevisionStatus::Planned
-                        | RevisionStatus::Approved
-                )
+                r.parent == base
+                    && matches!(
+                        r.status,
+                        RevisionStatus::Draft | RevisionStatus::Validated | RevisionStatus::Planned
+                    )
             })
             .map(|r| r.id)
             .max())

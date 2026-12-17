@@ -66,6 +66,7 @@ async fn first_apply_runs_the_pipeline_in_dependency_order() {
         h.ports.calls(),
         [
             "rogue-dhcp-check",
+            "capture-host-network",
             "host-topology",
             "guest-config",
             "guest-reload",
@@ -233,6 +234,19 @@ async fn a_failed_verification_rolls_back_to_the_previous_revision() {
 }
 
 #[tokio::test]
+async fn failed_backup_prevents_the_host_change() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    h.ports.fail_once("capture-host-network");
+    let (_, op) = h.apply(valid_config()).await;
+    assert_ne!(op.state, OperationState::Succeeded);
+    assert_eq!(
+        h.ports.calls(),
+        ["rogue-dhcp-check", "capture-host-network"]
+    );
+}
+
+#[tokio::test]
 async fn a_failed_guest_write_undoes_the_host_topology() {
     let dir = tempfile::tempdir().expect("tmp");
     let h = Harness::new(dir.path());
@@ -246,8 +260,8 @@ async fn a_failed_guest_write_undoes_the_host_topology() {
     assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
     let calls = h.ports.calls();
     assert_eq!(
-        calls.first().map(String::as_str),
-        Some("host-topology"),
+        &calls[..2],
+        ["capture-host-network", "host-topology"],
         "{calls:?}"
     );
     assert_eq!(

@@ -13,6 +13,8 @@
 //!   root is owned by the controller, so every write below it goes through
 //!   a descriptor-pinned [`DirHandle`] (no path re-resolution, no symlinks);
 //!   `host-capture` itself must be owned by the helper.
+//! * `ValidateHostCapture` checks the stored files before deactivation.
+//!   Restoration repeats these checks before its first write to /etc.
 //! * `ApplyHostTopology` first checks the NIC identities the spec carries
 //!   (udev `ID_PATH` and permanent MAC of each named NIC) and turns bridge
 //!   netfilter off when `br_netfilter` is loaded (`/proc/sys/net/bridge`
@@ -53,22 +55,28 @@ use crate::fsutil::{
     EntryKind, atomic_write, ensure_real_dir, list_dir, read_no_follow, read_text_no_follow,
 };
 use crate::render::{
-    FALLBACK_DROPIN_NAME, NM_UNMANAGED_FILE, is_vopnsense_dropin_dir, is_vopnsense_networkd_file,
-    networkd_files, nm_unmanaged,
+    BRIDGES, FALLBACK_DROPIN_NAME, NM_UNMANAGED_FILE, is_vopnsense_dropin_dir,
+    is_vopnsense_networkd_file, networkd_files, nm_unmanaged,
 };
 use crate::safedir::DirHandle;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+use uuid::Uuid;
 use vop_contracts::privileged::{
     HOST_NETWORK_CAPTURE_MANIFEST, HOST_NETWORK_CAPTURE_OUTPUTS, HostTopologySpec, PrivOutput,
+    validate_ifname,
 };
 use vop_domain::network::MacAddr;
 use vop_domain::units::UtcTimestamp;
 
-/// Manifest schema.
-const CAPTURE_SCHEMA: u32 = 1;
+/// Schema 2 adds checksums and active NetworkManager profiles. Existing
+/// schema 1 backups are still usable.
+const CAPTURE_SCHEMA: u32 = 2;
 /// Maximum files captured per source directory.
 const MAX_FILES: usize = 2000;
 /// Maximum size of one captured file.
@@ -106,6 +114,9 @@ pub struct CapturedFile {
     /// Symlink target (symlinks only).
     #[serde(default)]
     pub link_target: Option<String>,
+    /// SHA-256 of a regular file in captures created since schema 2.
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 /// One captured source directory.
@@ -146,6 +157,9 @@ pub struct CaptureManifest {
     pub commands: Vec<CapturedCommand>,
     /// Sysctl values.
     pub sysctls: BTreeMap<String, String>,
+    /// Active Ethernet profiles by NIC. Only role NICs are reconnected.
+    #[serde(default)]
+    pub nm_connections: BTreeMap<String, Uuid>,
 }
 
 /// Helper record of the applied topology (used by the restore).
@@ -153,6 +167,14 @@ pub struct CaptureManifest {
 struct TopologyRecord {
     wan_nic: String,
     lan_nic: String,
+}
+
+/// Independent of the live topology marker, which must be removed even
+/// if the operator has yet to reconnect the original cable.
+#[derive(Serialize, Deserialize)]
+struct PendingReconnect {
+    capture_id: String,
+    profiles: BTreeMap<String, Uuid>,
 }
 
 fn capture_id(ts: UtcTimestamp) -> String {
@@ -179,12 +201,21 @@ fn copy_tree(
     files: &mut Vec<CapturedFile>,
 ) -> Result<(), OpError> {
     if depth > MAX_DEPTH {
-        return Ok(());
+        return Err(OpError::Failed(format!(
+            "cannot back up {}: directory depth exceeds {MAX_DEPTH}",
+            src.join(rel).display()
+        )));
     }
     for (name, path, kind) in list_dir(&src.join(rel)).map_err(|e| OpError::io(src, e))? {
         if files.len() >= MAX_FILES {
             return Err(OpError::Failed(format!(
                 "{} has too many files",
+                src.display()
+            )));
+        }
+        if path.file_name().and_then(|s| s.to_str()).is_none() {
+            return Err(OpError::Invalid(format!(
+                "non-UTF-8 name in {}",
                 src.display()
             )));
         }
@@ -206,6 +237,7 @@ fn copy_tree(
                     rel: rel_text,
                     mode: meta.permissions().mode() & 0o7777,
                     link_target: None,
+                    sha256: Some(hex::encode(Sha256::digest(&bytes))),
                 });
             }
             EntryKind::Symlink => {
@@ -213,7 +245,15 @@ fn copy_tree(
                 files.push(CapturedFile {
                     rel: rel_text,
                     mode: 0o777,
-                    link_target: Some(target.to_string_lossy().into_owned()),
+                    link_target: Some(
+                        target
+                            .to_str()
+                            .ok_or_else(|| {
+                                OpError::Invalid(format!("non-UTF-8 link at {}", path.display()))
+                            })?
+                            .to_owned(),
+                    ),
+                    sha256: None,
                 });
             }
             EntryKind::Other => {}
@@ -236,21 +276,63 @@ fn check_owned(d: &DirHandle, what: &str) -> Result<(), OpError> {
     Ok(())
 }
 
-/// The capture base directory `<runtime-root>/host-capture`, created
-/// root-only if missing, pinned by descriptor and required to be owned by
-/// the helper (so the controller cannot rename captures inside it).
-fn capture_base(ctx: &OpContext) -> Result<DirHandle, OpError> {
+/// The capture base directory `<runtime-root>/host-capture`, pinned by
+/// descriptor and required to be owned by the helper. Only capture may
+/// create it. Read-only validation and restore never create missing data.
+fn capture_base(ctx: &OpContext, create: bool) -> Result<DirHandle, OpError> {
     let root = ctx.runtime_root()?;
     let rh = DirHandle::open(&root).map_err(|e| OpError::io(&root, e))?;
-    let base = rh
-        .ensure_dir("host-capture", 0o700)
-        .map_err(|e| OpError::io(&root.join("host-capture"), e))?;
+    let base = if create {
+        rh.ensure_dir("host-capture", 0o700)
+    } else {
+        rh.open_dir("host-capture")
+    }
+    .map_err(|e| OpError::io(&root.join("host-capture"), e))?;
     check_owned(&base, "capture directory")?;
     Ok(base)
 }
 
+/// A missing directory is fine. A source or an ancestor that has become
+/// a symlink, or cannot be read, must not be mistaken for an empty backup.
+fn real_directory(ctx: &OpContext, path: &Path) -> Result<bool, OpError> {
+    let root = &ctx.cfg.paths.sysroot;
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| OpError::Refused(format!("{} is outside the system root", path.display())))?;
+    match DirHandle::open(root).and_then(|d| d.open_path(rel, None)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(OpError::io(path, e)),
+    }
+}
+
+async fn active_connections(
+    ctx: &OpContext,
+    ethernet_only: bool,
+) -> Option<BTreeMap<String, Uuid>> {
+    let out = ctx
+        .probe(commands::nmcli_active_connections())
+        .await
+        .filter(|o| o.success())?;
+    Some(
+        out.stdout_text()
+            .lines()
+            .filter_map(|line| {
+                let (uuid, rest) = line.split_once(':')?;
+                let (kind, nic) = rest.split_once(':')?;
+                if (ethernet_only && !matches!(kind, "802-3-ethernet" | "ethernet"))
+                    || validate_ifname(nic).is_err()
+                {
+                    return None;
+                }
+                Some((nic.to_owned(), uuid.parse().ok()?))
+            })
+            .collect(),
+    )
+}
+
 pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
-    let base = capture_base(ctx)?;
+    let base = capture_base(ctx, true)?;
     let now = (ctx.clock)();
     let mut id = capture_id(now);
     let mut n = 1;
@@ -265,7 +347,7 @@ pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
 
     let mut sources = Vec::new();
     for (i, src) in ctx.cfg.paths.capture_sources.iter().enumerate() {
-        let existed = std::fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
+        let existed = real_directory(ctx, src)?;
         let mut files = Vec::new();
         if existed {
             let rel = Path::new("files").join(i.to_string());
@@ -332,10 +414,18 @@ pub(super) async fn capture(ctx: &OpContext) -> Result<PrivOutput, OpError> {
         sources,
         commands: cmds,
         sysctls,
+        nm_connections: active_connections(ctx, true).await.unwrap_or_default(),
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| OpError::Failed(e.to_string()))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(OpError::Failed(
+            "host network backup manifest exceeds the restore limit".into(),
+        ));
+    }
     dir.write(HOST_NETWORK_CAPTURE_MANIFEST, &bytes, 0o600, None)
         .map_err(|e| OpError::io(&dir_path.join(HOST_NETWORK_CAPTURE_MANIFEST), e))?;
+    // Only publish a backup that the restore path can actually read.
+    load_capture(ctx, &id)?;
     tracing::info!(capture_id = %id, failures, "host network captured");
     Ok(PrivOutput::Captured {
         capture_id: id,
@@ -543,6 +633,7 @@ pub(super) async fn apply_topology(
     spec: &HostTopologySpec,
 ) -> Result<PrivOutput, OpError> {
     verify_identities(ctx, spec).await?;
+    ctx.remove_file(&ctx.cfg.paths.reconnect_file())?;
     let nf_off = disable_bridge_netfilter(ctx).await?;
     let nf_note = if nf_off.is_empty() {
         String::new()
@@ -566,8 +657,18 @@ pub(super) async fn apply_topology(
             changed = true;
         }
     }
-    let nm = nm_unmanaged(spec);
-    changed |= write_if_changed(ctx, &paths.nm_conf_dir.join(&nm.name), &nm.content)?;
+    // Ubuntu Server can use only networkd. With ProtectSystem=strict the
+    // helper cannot create a missing /etc/NetworkManager tree, and there
+    // is no manager to opt out when neither the tree nor tools exist.
+    if real_directory(ctx, &paths.host_path(Path::new("/etc/NetworkManager")))?
+        || paths.host_path(Path::new(commands::NMCLI)).is_file()
+        || paths
+            .host_path(Path::new("/usr/sbin/NetworkManager"))
+            .is_file()
+    {
+        let nm = nm_unmanaged(spec);
+        changed |= write_if_changed(ctx, &paths.nm_conf_dir.join(&nm.name), &nm.content)?;
+    }
     let record = TopologyRecord {
         wan_nic: spec.wan_nic.clone(),
         lan_nic: spec.lan_nic.clone(),
@@ -597,9 +698,136 @@ pub(super) async fn apply_topology(
 fn safe_rel(rel: &str) -> Option<PathBuf> {
     let p = PathBuf::from(rel);
     let ok = !rel.is_empty()
+        && !rel.contains('\0')
         && p.components().count() <= MAX_DEPTH + 1
         && p.components().all(|c| matches!(c, Component::Normal(_)));
     ok.then_some(p)
+}
+
+/// The stored files are indexed by source position. Require exactly one
+/// entry for each source, in the same order as when the backup was taken.
+/// Check every file before changing any live profile. Read a file at a
+/// time so a large backup cannot exhaust the helper's memory.
+fn load_capture(
+    ctx: &OpContext,
+    capture_id: &str,
+) -> Result<(DirHandle, CaptureManifest), OpError> {
+    let base = capture_base(ctx, false)?;
+    let dir_path = base.path().join(capture_id);
+    let dir = base
+        .open_dir(capture_id)
+        .map_err(|e| OpError::io(&dir_path, e))?;
+    check_owned(&dir, "capture directory")?;
+    let manifest: CaptureManifest = serde_json::from_slice(
+        &dir.read(HOST_NETWORK_CAPTURE_MANIFEST, MAX_FILE)
+            .map_err(|e| OpError::io(&dir_path.join(HOST_NETWORK_CAPTURE_MANIFEST), e))?,
+    )
+    .map_err(|e| OpError::Invalid(format!("capture manifest: {e}")))?;
+    if !matches!(manifest.schema, 1 | CAPTURE_SCHEMA) || manifest.capture_id != capture_id {
+        return Err(OpError::Invalid(
+            "capture manifest does not match the capture".into(),
+        ));
+    }
+    let paths = &ctx.cfg.paths;
+    if manifest.sources.len() != paths.capture_sources.len() {
+        return Err(OpError::Invalid("incomplete capture source list".into()));
+    }
+    for (i, src) in manifest.sources.iter().enumerate() {
+        if src.path != paths.capture_sources[i] {
+            return Err(OpError::Refused(format!(
+                "{} is not the configured capture source at index {i}",
+                src.path.display()
+            )));
+        }
+        real_directory(ctx, &src.path)?;
+        if (!src.existed && !src.files.is_empty()) || src.files.len() > MAX_FILES {
+            return Err(OpError::Invalid(format!(
+                "invalid file list for {}",
+                src.path.display()
+            )));
+        }
+        let mut names = BTreeSet::new();
+        for f in &src.files {
+            let rel = safe_rel(&f.rel)
+                .ok_or_else(|| OpError::Invalid(format!("unsafe captured path {:?}", f.rel)))?;
+            if rel.components().collect::<PathBuf>().as_os_str() != f.rel.as_str()
+                || !names.insert(rel.clone())
+                || f.mode > 0o7777
+                || f.link_target
+                    .as_ref()
+                    .is_some_and(|s| s.is_empty() || s.contains('\0'))
+            {
+                return Err(OpError::Invalid(format!("invalid captured file {}", f.rel)));
+            }
+            let target = src.path.join(&rel);
+            if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+                return Err(OpError::Invalid(format!(
+                    "cannot restore a file over directory {}",
+                    target.display()
+                )));
+            }
+            if let Some(parent) = target.parent() {
+                real_directory(ctx, parent)?;
+            }
+            if f.link_target.is_none() {
+                let stored = Path::new("files").join(i.to_string()).join(&rel);
+                let bytes = dir
+                    .read_path(&stored, MAX_FILE)
+                    .map_err(|e| OpError::io(&dir_path.join(&stored), e))?;
+                if manifest.schema == CAPTURE_SCHEMA
+                    && f.sha256.as_ref() != Some(&hex::encode(Sha256::digest(&bytes)))
+                {
+                    return Err(OpError::Invalid(format!(
+                        "checksum mismatch for {}",
+                        target.display()
+                    )));
+                }
+            }
+        }
+        // A link restored by one entry cannot become another's parent.
+        for name in &names {
+            if name.ancestors().skip(1).any(|p| names.contains(p)) {
+                return Err(OpError::Invalid(format!(
+                    "conflicting captured paths at {}",
+                    name.display()
+                )));
+            }
+        }
+    }
+    for (key, value) in &manifest.sysctls {
+        if !CAPTURED_SYSCTLS.contains(&key.as_str()) || !matches!(value.as_str(), "0" | "1") {
+            return Err(OpError::Invalid(format!("invalid captured sysctl {key}")));
+        }
+    }
+    if manifest
+        .nm_connections
+        .keys()
+        .any(|nic| validate_ifname(nic).is_err())
+    {
+        return Err(OpError::Invalid(
+            "invalid NetworkManager interface in capture".into(),
+        ));
+    }
+    Ok((dir, manifest))
+}
+
+pub(super) fn validate_capture(ctx: &OpContext, capture_id: &str) -> Result<PrivOutput, OpError> {
+    load_capture(ctx, capture_id)?;
+    Ok(done(format!("host network backup {capture_id} validated")))
+}
+
+/// Pre-change backups taken while the appliance is running can include
+/// our own overrides. Never put those back during Ubuntu recovery.
+fn owned_file(ctx: &OpContext, source: &Path, rel: &str) -> bool {
+    let paths = &ctx.cfg.paths;
+    if source == paths.nm_conf_dir {
+        return rel == NM_UNMANAGED_FILE;
+    }
+    source == paths.networkd_dir
+        && match rel.split_once('/') {
+            None => is_vopnsense_networkd_file(rel),
+            Some((dir, leaf)) => is_vopnsense_dropin_dir(dir) && leaf == FALLBACK_DROPIN_NAME,
+        }
 }
 
 /// Removes the fail-open drop-in from a vOPNsense bridge drop-in
@@ -623,14 +851,15 @@ fn restore_source(
             .files
             .iter()
             .any(|f| f.rel == *name || f.rel.starts_with(&format!("{name}/")));
-        let ours_file = (is_vopnsense_networkd_file(name) || name == NM_UNMANAGED_FILE)
-            && *kind != EntryKind::Dir;
-        let ours_dropin = is_vopnsense_dropin_dir(name) && *kind == EntryKind::Dir;
-        if ours_file && !captured {
+        let ours_file = owned_file(ctx, &src.path, name) && *kind != EntryKind::Dir;
+        let ours_dropin = src.path == ctx.cfg.paths.networkd_dir
+            && is_vopnsense_dropin_dir(name)
+            && *kind == EntryKind::Dir;
+        if ours_file {
             ctx.remove_file(path)?;
-        } else if ours_dropin && !captured {
+        } else if ours_dropin {
             remove_our_dropin(ctx, path)?;
-        } else if !captured && !ours_file && !ours_dropin {
+        } else if !captured {
             w.push(format!(
                 "{} was added after the capture and was left in place",
                 path.display()
@@ -638,6 +867,9 @@ fn restore_source(
         }
     }
     for f in &src.files {
+        if owned_file(ctx, &src.path, &f.rel) {
+            continue;
+        }
         let Some(rel) = safe_rel(&f.rel) else {
             return Err(OpError::Invalid(format!(
                 "unsafe captured path {:?}",
@@ -671,40 +903,216 @@ fn restore_source(
     Ok(restored)
 }
 
+/// Skip an inactive networkd on Ubuntu Desktop, but never mistake a
+/// failure to query systemd for evidence that the service is stopped.
+async fn networkd_inactive(ctx: &OpContext) -> bool {
+    ctx.probe(commands::systemctl_is_active("systemd-networkd.service"))
+        .await
+        .is_some_and(|out| matches!(out.status, 3 | 4))
+}
+
+async fn remove_bridges(ctx: &OpContext, networkd: bool, w: &mut Warnings) -> Result<(), OpError> {
+    if networkd {
+        ctx.run_tolerant(commands::networkctl_delete(&BRIDGES), &["delete"], w)
+            .await;
+    }
+    // The previous activation may have failed with just one bridge
+    // present, or networkd may have stopped since it created the links.
+    for bridge in BRIDGES {
+        let dev = ctx
+            .cfg
+            .paths
+            .host_path(Path::new("/sys/class/net"))
+            .join(bridge);
+        if dev.join("bridge").is_dir()
+            && let Err(e) = ctx
+                .run(commands::ip_delete_bridge(bridge), &["delete"])
+                .await
+            && dev.join("bridge").is_dir()
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// NetworkManager does not reload connection profiles with a general
+/// reload. Restore them before releasing the role NICs from the unmanaged
+/// setting, then re-activate only previously active wired profiles.
+async fn reload_nm(
+    ctx: &OpContext,
+    profiles: &mut BTreeMap<String, Uuid>,
+    retry: bool,
+    w: &mut Warnings,
+) -> Result<bool, OpError> {
+    match ctx.run(commands::nmcli_connection_reload(), &[]).await {
+        Ok(_) => {}
+        Err(
+            OpError::Exec(crate::exec::ExecError::NotFound(_))
+            | OpError::CommandFailed { status: 8, .. },
+        ) if profiles.is_empty() => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    ctx.run(commands::nmcli_reload(), &[]).await?;
+    if profiles.is_empty() {
+        return Ok(true);
+    }
+    let Some(active) = active_connections(ctx, false).await else {
+        w.push("NetworkManager could not list active connections. Retry the restore to reconnect the original wired profiles.");
+        return Ok(true);
+    };
+    for (nic, uuid) in std::mem::take(profiles) {
+        if let Some(current) = active.get(&nic) {
+            if *current == uuid {
+                continue;
+            }
+            if retry {
+                w.push(format!("Another connection is now active on {nic}. Its current profile was left in place."));
+                continue;
+            }
+        }
+        if let Err(e) = ctx
+            .run(commands::nmcli_connection_up(uuid, &nic), &[])
+            .await
+        {
+            w.push(format!("NetworkManager could not reconnect {nic}. Check the cable and retry the restore or reconnect the original wired profile: {e}"));
+            profiles.insert(nic, uuid);
+        }
+    }
+    Ok(true)
+}
+
+async fn reload_managers(
+    ctx: &OpContext,
+    manifest: &CaptureManifest,
+    networkd: bool,
+    w: &mut Warnings,
+) -> Result<(), OpError> {
+    let paths = &ctx.cfg.paths;
+    let topo: Option<TopologyRecord> = read_no_follow(&paths.topology_file(), 64 * 1024)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let mut profiles = BTreeMap::new();
+    let mut ports = Vec::new();
+    if let Some(t) = &topo {
+        for nic in [&t.wan_nic, &t.lan_nic] {
+            if validate_ifname(nic).is_err() {
+                w.push("The topology record contains an invalid NIC name. Check the interface in Ubuntu.");
+            } else if let Some(uuid) = manifest.nm_connections.get(nic) {
+                profiles.insert(nic.clone(), *uuid);
+            } else {
+                ports.push(nic.clone());
+            }
+        }
+    } else if let Some(pending) = read_no_follow(&paths.reconnect_file(), 4096)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PendingReconnect>(&b).ok())
+        && pending.capture_id == manifest.capture_id
+        && pending.profiles.len() <= BRIDGES.len()
+    {
+        // Only retry failed role NICs from this same backup. The validated
+        // manifest remains authoritative for both interface and UUID.
+        profiles = pending.profiles;
+        profiles.retain(|nic, uuid| manifest.nm_connections.get(nic) == Some(uuid));
+    }
+    let mut result = Ok(());
+    if networkd {
+        result = ctx
+            .run(commands::networkctl_reload(), &[])
+            .await
+            .map(|_| ());
+        if result.is_ok() && !ports.is_empty() {
+            ctx.run_tolerant(commands::networkctl_reconfigure(&ports), &[], w)
+                .await;
+        }
+    }
+    // Still give NetworkManager a chance to recover the uplink if the
+    // networkd reload failed on a mixed-renderer host.
+    let nm = reload_nm(ctx, &mut profiles, topo.is_none(), w).await?;
+    if !networkd && !nm {
+        return Err(OpError::Failed("Ubuntu network files restored, but neither systemd-networkd nor NetworkManager is running. Start the original network service and retry.".into()));
+    }
+    result?;
+    if profiles.is_empty() {
+        ctx.remove_file(&paths.reconnect_file())?;
+    } else {
+        let pending = PendingReconnect {
+            capture_id: manifest.capture_id.clone(),
+            profiles,
+        };
+        let bytes = serde_json::to_vec(&pending).map_err(|e| OpError::Failed(e.to_string()))?;
+        ctx.write_file(&paths.reconnect_file(), &bytes, 0o600)?;
+    }
+    Ok(())
+}
+
+/// The backup includes every routing table. Only compare usable defaults
+/// from the main table with `ip route show default` after the reload.
+fn has_default_route(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Vec<serde_json::Value>>(bytes).is_ok_and(|routes| {
+        routes.iter().any(|r| {
+            matches!(r["dst"].as_str(), Some("default" | "0.0.0.0/0" | "::/0"))
+                && (r["table"].is_null() || r["table"] == "main" || r["table"] == 254)
+                && (r["type"].is_null() || r["type"] == "unicast")
+                && !r["flags"]
+                    .as_array()
+                    .is_some_and(|f| f.iter().any(|v| v == "linkdown"))
+        })
+    })
+}
+
+/// DHCP and IPv6 router advertisements can arrive after the manager's
+/// reload completes. Use only the local kernel routing tables and bound
+/// the total wait, including both families and the commands themselves.
+async fn check_default_routes(ctx: &OpContext, dir: &DirHandle, w: &mut Warnings) {
+    let [_, _, v4, v6, _] = HOST_NETWORK_CAPTURE_OUTPUTS;
+    let mut missing = [(false, v4), (true, v6)].map(|(ipv6, file)| {
+        (
+            ipv6,
+            dir.read(file, MAX_FILE)
+                .is_ok_and(|b| has_default_route(&b)),
+        )
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        for attempt in 0..ctx.cfg.link_verify_attempts.max(1) {
+            if !missing.iter().any(|(_, needed)| *needed) {
+                break;
+            }
+            if attempt > 0 {
+                tokio::time::sleep(ctx.cfg.link_verify_interval).await;
+            }
+            for (ipv6, needed) in &mut missing {
+                if *needed
+                    && let Some(out) = ctx.probe(commands::ip_route_default(*ipv6)).await
+                    && out.success()
+                    && has_default_route(&out.stdout)
+                {
+                    *needed = false;
+                }
+            }
+        }
+    })
+    .await;
+    for (ipv6, needed) in missing {
+        if needed {
+            let family = if ipv6 { "IPv6" } else { "IPv4" };
+            w.push(format!("The backup had an {family} default route. Ubuntu has not confirmed one yet. Check the original cable, router and Ubuntu network settings."));
+        }
+    }
+}
+
 pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOutput, OpError> {
     let paths = &ctx.cfg.paths;
-    let base = capture_base(ctx)?;
-    let dir_path = base.path().join(capture_id);
-    let dir = base
-        .open_dir(capture_id)
-        .map_err(|e| OpError::io(&dir_path, e))?;
-    check_owned(&dir, "capture directory")?;
-    let mp = dir_path.join(HOST_NETWORK_CAPTURE_MANIFEST);
-    let manifest: CaptureManifest = serde_json::from_slice(
-        &dir.read(HOST_NETWORK_CAPTURE_MANIFEST, MAX_FILE)
-            .map_err(|e| OpError::io(&mp, e))?,
-    )
-    .map_err(|e| OpError::Invalid(format!("capture manifest: {e}")))?;
-    if manifest.schema != CAPTURE_SCHEMA || manifest.capture_id != capture_id {
-        return Err(OpError::Invalid(
-            "capture manifest does not match the capture".into(),
-        ));
-    }
-    // validate the whole manifest before changing anything
-    for src in &manifest.sources {
-        if !paths.capture_sources.contains(&src.path) {
-            return Err(OpError::Refused(format!(
-                "{} is not a configured capture source",
-                src.path.display()
-            )));
-        }
-        if let Some(f) = src.files.iter().find(|f| safe_rel(&f.rel).is_none()) {
-            return Err(OpError::Invalid(format!(
-                "unsafe captured path {:?}",
-                f.rel
-            )));
-        }
-    }
+    let (dir, manifest) = load_capture(ctx, capture_id)?;
+    // A repeated restore after deactivation must not delete an unrelated
+    // bridge just because it now shares one of the appliance's names.
+    let had_topology = paths.topology_file().is_file()
+        || BRIDGES.iter().any(|br| {
+            paths
+                .networkd_dir
+                .join(format!("90-vopnsense-{br}.netdev"))
+                .is_file()
+        });
     let mut w = Warnings::default();
     let mut restored = 0;
     for (i, src) in manifest.sources.iter().enumerate() {
@@ -712,64 +1120,43 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
         let stored = if src.files.iter().any(|f| f.link_target.is_none()) {
             Some(
                 dir.open_path(&rel, None)
-                    .map_err(|e| OpError::io(&dir_path.join(&rel), e))?,
+                    .map_err(|e| OpError::io(&dir.path().join(&rel), e))?,
             )
         } else {
             None
         };
         restored += restore_source(ctx, src, stored.as_ref(), &mut w)?;
     }
-    // vOPNsense files outside the captured sources
-    for d in [&paths.networkd_dir, &paths.nm_conf_dir] {
-        if manifest.sources.iter().any(|s| &s.path == d) {
-            continue;
-        }
-        for (name, path, kind) in list_dir(d).map_err(|e| OpError::io(d, e))? {
-            if (is_vopnsense_networkd_file(&name) || name == NM_UNMANAGED_FILE)
-                && kind != EntryKind::Dir
-            {
-                ctx.remove_file(&path)?;
-            } else if is_vopnsense_dropin_dir(&name) && kind == EntryKind::Dir {
-                remove_our_dropin(ctx, &path)?;
+    let networkd = !networkd_inactive(ctx).await;
+    if had_topology {
+        remove_bridges(ctx, networkd, &mut w).await?;
+    }
+    let netplan = paths.host_path(Path::new("/etc/netplan"));
+    if paths.host_path(Path::new(commands::NETPLAN)).is_file()
+        || manifest
+            .sources
+            .iter()
+            .any(|s| s.path == netplan && s.files.iter().any(|f| f.rel.ends_with(".yaml")))
+    {
+        // Netplan parse errors may include the original line, including
+        // Wi-Fi passwords. Never forward its stderr to the controller.
+        ctx.run(commands::netplan_generate(), &[]).await.map_err(|_| OpError::Failed(
+            "Netplan could not generate Ubuntu network settings. Check /etc/netplan, including files added since this backup, and retry.".into()
+        ))?;
+    }
+    reload_managers(ctx, &manifest, networkd, &mut w).await?;
+    for (key, value) in &manifest.sysctls {
+        // default.forwarding is captured for diagnostics only.
+        if check_sysctl(key, value).is_ok() {
+            if BRIDGE_NF_KEYS.contains(&key.as_str()) {
+                ctx.run_tolerant(commands::sysctl_write(key, value), &[], &mut w)
+                    .await;
+            } else {
+                ctx.run(commands::sysctl_write(key, value), &[]).await?;
             }
         }
     }
-    let topo: Option<TopologyRecord> = read_no_follow(&paths.topology_file(), 64 * 1024)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
-    ctx.run_tolerant(
-        commands::networkctl_delete(&["br-wan", "br-lan"]),
-        &["delete"],
-        &mut w,
-    )
-    .await;
-    // the restored /etc/netplan must be rendered again before networkd
-    // reloads (skipped on hosts without netplan)
-    ctx.run_optional(commands::netplan_generate(), &[], &mut w)
-        .await;
-    ctx.run(commands::networkctl_reload(), &[]).await?;
-    if let Some(t) = &topo {
-        ctx.run_tolerant(
-            commands::networkctl_reconfigure(&[t.wan_nic.clone(), t.lan_nic.clone()]),
-            &[],
-            &mut w,
-        )
-        .await;
-    }
-    // NetworkManager never reloads connection profiles by itself: the
-    // restored /etc/NetworkManager/system-connections and the profiles
-    // netplan generated are read again before its configuration is
-    // (HW-05)
-    ctx.run_optional(commands::nmcli_connection_reload(), &[], &mut w)
-        .await;
-    ctx.run_optional(commands::nmcli_reload(), &[], &mut w)
-        .await;
-    for (key, value) in &manifest.sysctls {
-        if check_sysctl(key, value).is_ok() {
-            ctx.run_tolerant(commands::sysctl_write(key, value), &[], &mut w)
-                .await;
-        }
-    }
+    check_default_routes(ctx, &dir, &mut w).await;
     ctx.remove_file(&paths.topology_file())?;
     // The persisted boot guard belongs to the applied topology. With the
     // bridges gone, `vopnsense-boot-guard.service` would load it at every

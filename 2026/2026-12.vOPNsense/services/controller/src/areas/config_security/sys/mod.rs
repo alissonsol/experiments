@@ -184,6 +184,12 @@ impl ApplyPorts for LivePorts {
         .map_err(|e| PortError::Failed(e.to_string()))?
     }
 
+    async fn capture_host_network(&self) -> Result<(), PortError> {
+        crate::areas::lifecycle::network::capture(&self.ctx()?, "pre-change", false)
+            .await
+            .map(|_| ())
+            .map_err(PortError::Failed)
+    }
     async fn apply_host_topology(
         &self,
         actor: &Actor,

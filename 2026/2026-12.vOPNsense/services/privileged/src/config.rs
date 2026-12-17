@@ -156,6 +156,11 @@ impl HelperPaths {
         self.state_dir.join("privileged-topology.json")
     }
 
+    /// Wired profiles that failed to reconnect during the last restore.
+    pub fn reconnect_file(&self) -> PathBuf {
+        self.state_dir.join("privileged-reconnect.json")
+    }
+
     /// Helper-owned record of an active fallback.
     pub fn fallback_state_file(&self) -> PathBuf {
         self.state_dir.join("privileged-fallback.json")

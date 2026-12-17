@@ -18,6 +18,9 @@
 //!   the host network is restored from the pre-activation capture by the
 //!   helper and only then the route guard is removed with its persisted
 //!   file; the configuration stays unapplied;
+//! * if rollback itself fails, the operator can restore the original
+//!   Ubuntu profiles over the local socket before any revision exists.
+//!   A damaged backup is rejected before the host changes;
 //! * a failing topology step (networkd reload, or NICs that never join
 //!   their bridges) cleans up after itself: the helper restores the
 //!   pre-activation capture, so no staged vOPNsense networkd file stays
@@ -174,6 +177,117 @@ async fn failed_bootstrap_rolls_back_in_reverse_order() {
         vec!["prepare_image", "prepare_disks", "bootstrap"]
     );
     assert!(!h.ctx.ports.guest.is_connected());
+}
+
+async fn restore_original(h: &Itest) -> vop_domain::operation::Operation {
+    let (status, body) = h
+        .json(
+            "POST",
+            "/network/deactivate-restore",
+            Some(serde_json::json!({"confirmation": "DEACTIVATE"})),
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+    h.wait_accepted(&body).await.expect("restore finished")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_activation_can_be_recovered_locally_after_a_failed_backup_check() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use vopnsense_privileged::{CommandOutput, commands};
+
+    let h = Itest::new().await.expect("harness");
+    let yaml = h.host_path("/etc/netplan/01-desktop.yaml");
+    let wired = h.host_path("/etc/NetworkManager/system-connections/wired.nmconnection");
+    let uuid = uuid::Uuid::new_v4();
+    let netplan = "network:\n  version: 2\n  renderer: NetworkManager\n";
+    let profile =
+        format!("[connection]\nid=wired\nuuid={uuid}\ntype=ethernet\n[ipv4]\nmethod=auto\n");
+    for (file, content) in [(&yaml, netplan), (&wired, profile.as_str())] {
+        fs::create_dir_all(file.parent().expect("parent")).expect("directory");
+        fs::write(file, content).expect("original file");
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).expect("private");
+    }
+    // Active at capture, disconnected after takeover. Fail the automatic
+    // rollback once, after the helper has installed both network guards.
+    h.helper.host.fail(
+        &[commands::NMCLI, "-t"],
+        CommandOutput::ok(format!("{uuid}:802-3-ethernet:enp1s0\n")),
+        Some(1),
+    );
+    h.helper.host.fail(
+        &[commands::NMCLI, "connection", "reload"],
+        CommandOutput::fail(1, "NetworkManager could not reload"),
+        Some(1),
+    );
+    h.provisioner.fail(Some("bootstrap"));
+    let activation = h.activate(valid_config()).await.expect("activate");
+    assert_eq!(activation.state, OperationState::Failed, "{activation:?}");
+    assert!(h.ctx.config_txn.applied().expect("revision").is_none());
+    assert!(h.helper.host.table_loaded("inet", "vopnsense_failclosed"));
+    assert!(h.helper.paths.topology_file().exists());
+    assert!(!h.vm_running());
+
+    // A later manual repair modified the live files. Corrupt the saved
+    // profile in the second source. Even the first source must be untouched.
+    h.host.set_nics(Vec::new());
+    h.ctx.areas.lifecycle.store(&h.ctx).invalidate();
+    let (status, backups) = h.json("GET", "/network/host-captures", None).await;
+    assert_eq!(status, 200);
+    let id = backups["captures"][0]["id"].as_str().expect("original id");
+    let saved = h
+        .root_path
+        .join("host-capture")
+        .join(id)
+        .join("files/1/wired.nmconnection");
+    assert_eq!(fs::read_to_string(&saved).expect("backup"), profile);
+    fs::write(&saved, "damaged").expect("damage simulated backup");
+    fs::write(&yaml, "changed").expect("modify live netplan");
+    fs::remove_file(&wired).expect("remove live profile");
+    let before = h.priv_ops().len();
+    let failed = restore_original(&h).await;
+    assert_eq!(failed.state, OperationState::Failed, "{failed:?}");
+    assert!(
+        failed
+            .message
+            .as_deref()
+            .is_some_and(|s| s.contains("checksum mismatch")),
+        "{failed:?}"
+    );
+    assert_eq!(&h.priv_ops()[before..], ["validate_host_capture"]);
+    assert_eq!(fs::read_to_string(&yaml).expect("live netplan"), "changed");
+    assert!(!wired.exists());
+    assert!(h.helper.host.table_loaded("inet", "vopnsense_failclosed"));
+
+    // Repair the damaged backup using its original bytes. A fresh request
+    // rechecks it and reconnects the same wired profile to the released NIC.
+    fs::write(&saved, &profile).expect("repair simulated backup");
+    let before = h.priv_ops().len();
+    let restored = restore_original(&h).await;
+    assert_eq!(restored.state, OperationState::Succeeded, "{restored:?}");
+    let ops = h.priv_ops().split_off(before);
+    let restore = pos(&ops, "restore_host_network");
+    assert!(pos(&ops, "validate_host_capture") < restore);
+    assert!(restore < pos(&ops, "nft_apply:vopnsense_failclosed:remove"));
+    assert_eq!(fs::read_to_string(yaml).expect("restored netplan"), netplan);
+    assert_eq!(
+        fs::read_to_string(&wired).expect("restored profile"),
+        profile
+    );
+    assert_eq!(
+        fs::metadata(wired).expect("mode").permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        h.helper
+            .host
+            .calls()
+            .contains(&commands::nmcli_connection_up(uuid, "enp1s0").argv())
+    );
+    assert!(!h.helper.paths.topology_file().exists());
+    assert!(!h.helper.host.table_loaded("inet", "vopnsense_failclosed"));
+    assert!(!h.ctx.setup.read().activated);
 }
 
 /// The topology step's own failure leaves no staged topology: the
