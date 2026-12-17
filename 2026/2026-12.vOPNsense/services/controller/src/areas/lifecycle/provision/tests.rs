@@ -279,6 +279,8 @@ async fn truncated_and_overlong_repository_files_never_replace_the_cached_file()
 struct FakeFirmware {
     installed: Mutex<Vec<String>>,
     offered: Mutex<Vec<String>>,
+    /// Number of installed plugins at each catalog read.
+    catalog_reads: Mutex<Vec<usize>>,
     resets: Mutex<u32>,
     /// Mirrors set before the plugin installation.
     mirrors: Mutex<Vec<String>>,
@@ -299,6 +301,7 @@ struct FakeFirmware {
 impl Firmware for FakeFirmware {
     async fn catalog(&self) -> Result<Vec<PackageInfo>, String> {
         let installed = self.installed.lock().clone();
+        self.catalog_reads.lock().push(installed.len());
         Ok(self
             .offered
             .lock()
@@ -327,6 +330,10 @@ impl Firmware for FakeFirmware {
     async fn start_update(&self) -> Result<vop_opnsense::api::ActionBaseline, String> {
         *self.updates.lock() += 1;
         Ok(vop_opnsense::api::ActionBaseline::default())
+    }
+
+    fn update_poll_interval(&self) -> Duration {
+        Duration::from_millis(10)
     }
 
     async fn poll_update(&self, _: &vop_opnsense::api::ActionBaseline) -> UpdatePoll {
@@ -378,6 +385,10 @@ struct FakeIo {
 
 impl FakeIo {
     fn new(dir: &Path, guest: &FakeGuest) -> Self {
+        Self::with_guest_url(dir, guest.url())
+    }
+
+    fn with_guest_url(dir: &Path, guest_url: String) -> Self {
         let bundle = dir.join("vop-guest-1.0.0-freebsd15-amd64.tar.zst");
         std::fs::write(&bundle, b"guest bundle contents").expect("bundle");
         let firmware = Arc::new(FakeFirmware::default());
@@ -390,7 +401,7 @@ impl FakeIo {
             console: Mutex::new(std::collections::VecDeque::new()),
             fail_guest_connects: Mutex::new(0),
             secrets: Mutex::new(BTreeMap::new()),
-            guest_url: guest.url(),
+            guest_url,
             firmware,
             guest_addrs: Mutex::new(Vec::new()),
             api_addrs: Mutex::new(Vec::new()),
@@ -1157,6 +1168,125 @@ async fn an_outdated_core_is_updated_once_before_the_plugins() {
         .expect("bootstrap after a lost GUI");
     // One restart while the GUI was lost, one after the update.
     assert_eq!(guest.applies().len() - before, 2);
+}
+
+const CONFIGCTL_MISSING: &str =
+    "cannot start /usr/local/sbin/configctl: No such file or directory (os error 2)";
+
+/// Fail the first few web GUI restarts. Record when each request arrived so
+/// an in-flight recovery cannot accidentally replace the final restart.
+async fn core_update_with_failed_restart(
+    unavailable_polls: u32,
+    detail: &'static str,
+    failures: usize,
+) -> (Result<GuestFacts, ProvisionError>, Vec<&'static str>) {
+    use crate::areas::lifecycle::fakes::healthy_guest;
+    use vop_contracts::guest::{
+        ConfigApply, ConfigApplyResult, ConfigctlAction, ReloadResult, paths,
+    };
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let server = MockServer::start().await;
+    let mut io = FakeIo::with_guest_url(dir.path(), server.uri());
+    *io.firmware.core_outdated.lock() = true;
+    *io.firmware.unavailable_polls.lock() = unavailable_polls;
+    Mock::given(method("GET"))
+        .and(path(paths::HEALTH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(healthy_guest()))
+        .mount(&server)
+        .await;
+    let restarts = Arc::new(Mutex::new(Vec::new()));
+    let calls = restarts.clone();
+    let firmware = io.firmware.clone();
+    Mock::given(method("POST"))
+        .and(path(paths::CONFIG_APPLY))
+        .and(body_json(ConfigApply {
+            sections: Vec::new(),
+            reloads: vec![ConfigctlAction::new("webgui", "restart", &[])],
+        }))
+        .respond_with(move |_: &wiremock::Request| {
+            let mut calls = calls.lock();
+            let ok = calls.len() >= failures;
+            calls.push(if *firmware.core_outdated.lock() {
+                "updating"
+            } else {
+                "done"
+            });
+            ResponseTemplate::new(200).set_body_json(ConfigApplyResult {
+                applied: ok,
+                backup: "/conf/backup/config-1.xml".into(),
+                reloads: vec![ReloadResult {
+                    action: "configctl webgui restart".into(),
+                    ok,
+                    detail: if ok { "completed" } else { detail }.into(),
+                }],
+                rolled_back: !ok,
+            })
+        })
+        .mount(&server)
+        .await;
+
+    let fetch = FakeFetch::default();
+    let (mirror_url, yaml) = mirror(&fetch);
+    io.yaml = yaml;
+    let req = request(dir.path(), crate::testkit::valid_config());
+    let (report, _) = recorder();
+    preflight_packages(
+        &io,
+        &fetch,
+        &mirror_url,
+        dir.path(),
+        &req.config,
+        VERSION,
+        &report,
+    )
+    .await
+    .expect("preflight");
+    io.attach(Behaviour::Normal);
+    let result = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await;
+    assert_eq!(*io.firmware.updates.lock(), 1);
+    assert_eq!(io.firmware.mirrors.lock().len(), 1);
+    assert_eq!(*io.firmware.resets.lock(), 1);
+    if let Ok(facts) = &result {
+        assert_eq!(facts.plugins.len(), 3);
+        // Plan the install, confirm the API recovered, verify all plugins.
+        assert_eq!(*io.firmware.catalog_reads.lock(), [0, 0, 3]);
+    } else {
+        assert!(io.firmware.installed.lock().is_empty());
+    }
+    (result, restarts.lock().clone())
+}
+
+#[tokio::test]
+async fn missing_configctl_during_a_gui_outage_does_not_abort_the_update() {
+    let (result, restarts) =
+        core_update_with_failed_restart(GUI_LOST_POLLS + 1, CONFIGCTL_MISSING, 1).await;
+    result.expect("resume polling and install the plugins");
+    assert_eq!(restarts, ["updating", "done"]);
+}
+
+#[tokio::test]
+async fn missing_configctl_after_the_update_retries_the_final_restart() {
+    let (result, restarts) = core_update_with_failed_restart(0, CONFIGCTL_MISSING, 1).await;
+    result.expect("retry the restart and verify the API");
+    assert_eq!(restarts, ["done", "done"]);
+}
+
+#[tokio::test]
+async fn a_missing_configctl_after_the_retry_limit_stops_plugin_installation() {
+    let (result, restarts) =
+        core_update_with_failed_restart(0, CONFIGCTL_MISSING, usize::MAX).await;
+    assert!(matches!(result, Err(ProvisionError::Plugins(e)) if e.contains(CONFIGCTL_MISSING)));
+    assert_eq!(restarts, vec!["done"; GUI_LOST_POLLS as usize + 1]);
+}
+
+#[tokio::test]
+async fn a_denied_web_gui_restart_is_not_retried() {
+    let (result, restarts) = core_update_with_failed_restart(0, "action denied", 1).await;
+    assert!(matches!(result, Err(ProvisionError::Plugins(e)) if e.contains("action denied")));
+    assert_eq!(restarts, ["done"]);
 }
 
 #[tokio::test]

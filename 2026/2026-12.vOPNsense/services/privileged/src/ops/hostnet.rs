@@ -26,8 +26,9 @@
 //!   is applied, because `sysctl -w` does not survive a reboot). Then it
 //!   writes the `90-vopnsense-*` bridge files, the
 //!   `00-vopnsense-port-*` port files and the NetworkManager unmanaged
-//!   drop-in atomically, removes stale vOPNsense files, then `networkctl
-//!   reload` + `reconfigure`, and verifies with `ip -j link show dev <nic>`
+//!   drop-in atomically, removes stale vOPNsense files, and asks
+//!   NetworkManager to release the ports before `networkctl reload` and
+//!   `reconfigure`. It verifies with `ip -j link show dev <nic>`
 //!   that each NIC's master is its bridge (retried for
 //!   `link_verify_attempts`); a NIC kept out of its bridge by another
 //!   configuration fails the operation. It then checks, as warnings in
@@ -740,14 +741,17 @@ pub(super) async fn apply_topology(
         return Ok(done(format!("host topology unchanged{nf_note}")));
     }
     let mut w = Warnings::default();
+    // networkctl reload can immediately remove the port addresses. Load
+    // the unmanaged rules first so NetworkManager does not see a failed
+    // connection and try to reactivate the profile during the handoff.
+    ctx.run_optional(commands::nmcli_reload_conf(), &[], &mut w)
+        .await;
     ctx.run(commands::networkctl_reload(), &[]).await?;
     ctx.run(
         commands::networkctl_reconfigure(&[spec.wan_nic.clone(), spec.lan_nic.clone()]),
         &[],
     )
     .await?;
-    ctx.run_optional(commands::nmcli_reload_conf(), &[], &mut w)
-        .await;
     tokio::time::timeout(Duration::from_secs(10), verify_ports(ctx, spec))
         .await
         .map_err(|_| OpError::Failed("Timed out verifying Ubuntu bridge membership".into()))??;

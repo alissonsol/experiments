@@ -386,6 +386,17 @@ to create the directories and apply QEMU access permissions. Review the
 plan again from the local console before retrying activation. This failure
 occurs before the host bridge changes.
 
+During **unattended bootstrap**, a core update can temporarily take the
+OPNsense web interface and `configctl` offline. The controller polls the
+firmware API every five seconds. After 12 consecutive unavailable responses
+it requests a web interface restart through the guest agent. If the agent
+cannot find `configctl` at that point, the controller continues polling
+the same update. The update has a 30-minute limit. Once it finishes, the
+controller requires a successful restart and an API response before
+installing plugins. It allows up to one minute for a missing `configctl`
+to return. Check the failed step in **Operations & events** before
+changing any Ubuntu network settings.
+
 When the bootstrap fails, or `vop-guestd` does not answer after it, and
 the last prerequisites check found a host firewall warning on the input
 path (`firewall.ufw`, `firewall.firewalld`, `firewall.nftables`), the

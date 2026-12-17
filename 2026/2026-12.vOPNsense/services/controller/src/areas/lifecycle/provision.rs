@@ -498,6 +498,11 @@ pub trait Firmware: Send + Sync {
     /// current mirror (`/api/core/firmware/update`); the returned baseline
     /// tells this update's status from the previous action's.
     async fn start_update(&self) -> Result<vop_opnsense::api::ActionBaseline, String>;
+    /// Match the live VM provisioning cadence. The controller's 500 ms
+    /// health poll would try to restart the GUI during package replacement.
+    fn update_poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(5)
+    }
     /// Polls the update started with `baseline`.
     async fn poll_update(&self, baseline: &vop_opnsense::api::ActionBaseline) -> UpdatePoll;
     /// Points the guest's firmware mirror at `url` (the host package
@@ -1395,28 +1400,36 @@ async fn update_core(
     req: &BootstrapRequest,
 ) -> Result<(), String> {
     let baseline = fw.start_update().await?;
-    let deadline = tokio::time::Instant::now() + UPDATE_TIMEOUT;
-    let mut unavailable = 0u32;
-    loop {
-        match fw.poll_update(&baseline).await {
-            UpdatePoll::Done => break,
-            UpdatePoll::Failed(log) => return Err(format!("the update failed: {log}")),
-            UpdatePoll::Running => unavailable = 0,
-            UpdatePoll::Unavailable => {
-                unavailable += 1;
-                if unavailable >= GUI_LOST_POLLS {
-                    restart_gui_only(guest).await?;
+    let poll = fw.update_poll_interval();
+    let mut missing = None;
+    tokio::time::timeout(UPDATE_TIMEOUT, async {
+        let mut unavailable = 0u32;
+        loop {
+            match fw.poll_update(&baseline).await {
+                UpdatePoll::Done => return Ok(()),
+                UpdatePoll::Failed(log) => return Err(format!("the update failed: {log}")),
+                UpdatePoll::Running => {
                     unavailable = 0;
+                    missing = None;
+                }
+                UpdatePoll::Unavailable => {
+                    unavailable += 1;
+                    if unavailable >= GUI_LOST_POLLS {
+                        // The recovery request is best-effort while pkg is
+                        // replacing configctl. Keep polling the same update.
+                        missing = restart_gui_only(guest).await?;
+                        unavailable = 0;
+                    }
                 }
             }
+            tokio::time::sleep(poll).await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
-                "the update did not finish within {UPDATE_TIMEOUT:?}"
-            ));
-        }
-        tokio::time::sleep(req.poll).await;
-    }
+    })
+    .await
+    .map_err(|_| {
+        let detail = missing.map_or_else(String::new, |e| format!(": {e}"));
+        format!("the update did not finish within {UPDATE_TIMEOUT:?}{detail}")
+    })??;
     restart_web_gui(fw, guest, req).await
 }
 
@@ -1424,7 +1437,9 @@ async fn update_core(
 pub const UPDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 
 /// `configctl webgui restart` through guestd (a reload-only apply).
-async fn restart_gui_only(guest: &GuestLink) -> Result<(), String> {
+/// Returns the retryable spawn error if configctl or its interpreter
+/// is absent. All other failures, including denied actions, are fatal.
+async fn restart_gui_only(guest: &GuestLink) -> Result<Option<String>, String> {
     let c = guest.client().map_err(|e| e.to_string())?;
     let apply = vop_contracts::guest::ConfigApply {
         sections: Vec::new(),
@@ -1435,10 +1450,22 @@ async fn restart_gui_only(guest: &GuestLink) -> Result<(), String> {
         )],
     };
     let r = c.apply_config(&apply).await.map_err(|e| e.to_string())?;
-    if !r.applied {
-        return Err(format!("web GUI restart failed: {:?}", r.reloads));
+    if r.applied {
+        return Ok(None);
     }
-    Ok(())
+    // Existing guestd releases send the OS error only in ReloadResult.detail.
+    if let [reload] = r.reloads.as_slice()
+        && !reload.ok
+        && reload.action == apply.reloads[0].command_line()
+        && reload
+            .detail
+            .starts_with("cannot start /usr/local/sbin/configctl: ")
+        && reload.detail.ends_with("(os error 2)")
+    {
+        tracing::warn!(detail = %reload.detail, "configctl missing during core update, will retry");
+        return Ok(Some(reload.detail.clone()));
+    }
+    Err(format!("web GUI restart failed: {:?}", r.reloads))
 }
 
 /// Restarts the web GUI through guestd and waits until the OPNsense API
@@ -1448,7 +1475,18 @@ async fn restart_web_gui(
     guest: &GuestLink,
     req: &BootstrapRequest,
 ) -> Result<(), String> {
-    restart_gui_only(guest).await?;
+    // Once the update reports completion a successful restart is mandatory.
+    // Allow one GUI outage window for the executable to become available.
+    let mut retries = GUI_LOST_POLLS;
+    while let Some(detail) = restart_gui_only(guest).await? {
+        if retries == 0 {
+            return Err(format!(
+                "web GUI restart failed after the core update: {detail}"
+            ));
+        }
+        retries -= 1;
+        tokio::time::sleep(fw.update_poll_interval()).await;
+    }
     let up = support::wait_until(req.stage_timeout, req.poll, || async {
         fw.catalog().await.is_ok()
     })

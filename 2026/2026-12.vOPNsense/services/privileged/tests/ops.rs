@@ -493,9 +493,10 @@ async fn capture_apply_restore_cycle() {
     assert_eq!(
         h.argvs(),
         vec![
+            // networkd can start changing addresses on reload itself.
+            v(&[NMCLI, "general", "reload", "conf"]),
             v(&[NETWORKCTL, "reload"]),
             v(&[NETWORKCTL, "reconfigure", "enp1s0", "enp2s0"]),
-            v(&[NMCLI, "general", "reload", "conf"]),
             v(&[IP, "-j", "link", "show", "dev", "enp1s0"]),
             v(&[IP, "-j", "link", "show", "dev", "enp2s0"]),
             v(&[NMCLI, "-g", "GENERAL.STATE", "device", "show", "enp1s0"]),
