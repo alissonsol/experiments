@@ -181,7 +181,7 @@ export class ConfigSession {
    * independent proposal on the same base that must never be adopted. */
   private async latest(id: number): Promise<DraftView> {
     let d = checkedDraft(await this.api.draft(id), id);
-    while ((d.status === 'discarded' || d.status === 'failed') && d.replaced_by !== undefined) {
+    while ((d.status === 'discarded' || d.status === 'failed' || d.status === 'rolled_back') && d.replaced_by !== undefined) {
       if (!Number.isSafeInteger(d.replaced_by) || d.replaced_by <= d.id) throw new Error('Could not follow the saved draft. Reload the configuration.');
       d = checkedDraft(await this.api.draft(d.replaced_by), d.replaced_by);
     }

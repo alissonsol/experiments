@@ -478,6 +478,7 @@ impl Provisioner for FakeProvisioner {
             version: "26.7".into(),
             path: root.join("images/26.7/OPNsense-26.7-nano-amd64.img"),
             sha256: "00".repeat(32),
+            ids_sha256: None,
         })
     }
 

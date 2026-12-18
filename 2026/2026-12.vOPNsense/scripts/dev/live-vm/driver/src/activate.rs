@@ -507,6 +507,7 @@ pub async fn activate(a: &crate::Args) -> Result<()> {
             version: RELEASE.to_owned(),
             path: image,
             sha256: image_sha,
+            ids_sha256: None,
         },
         stage_timeout: timeout,
         poll: Duration::from_secs(5),

@@ -237,6 +237,9 @@ impl Provisioner for SysProvisioner {
     ) -> Result<PreparedImage, String> {
         use vop_opnsense::{download, images, verify};
         let fetch = vop_opnsense::sys::http::ReqwestFetcher::new().map_err(|e| e.to_string())?;
+        let ids_sha256 = super::provision::ids::prepare(&fetch, root, cfg, &report)
+            .await
+            .map_err(|e| e.to_string())?;
         let mirror = reqwest::Url::parse(images::DEFAULT_MIRROR).map_err(|e| e.to_string())?;
         // IMG-001 / PRE-005: only a release of a qualified series (one
         // with a compatibility entry) is provisioned; a newer unqualified
@@ -283,6 +286,7 @@ impl Provisioner for SysProvisioner {
             version: stored.version.to_string(),
             path: stored.path,
             sha256: stored.sha256,
+            ids_sha256,
         };
         super::provision::preflight_packages(
             &self.io,

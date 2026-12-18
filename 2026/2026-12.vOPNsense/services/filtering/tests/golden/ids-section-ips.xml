@@ -11,17 +11,17 @@
   <files>
     <file uuid="ffc10d15-a12c-476b-974b-023ac96516b5"><filename>emerging-activex.rules</filename><enabled>1</enabled></file>
     <file uuid="c150e44d-6c20-488f-97ef-1f2f763215ef"><filename>emerging-attack_response.rules</filename><enabled>1</enabled></file>
-    <file uuid="af3b62c2-5622-4967-8998-e5e621f5ed5e"><filename>emerging-botcc.rules</filename><enabled>1</enabled></file>
-    <file uuid="38d179f4-19a8-4cf5-8225-94cdf4148826"><filename>emerging-botcc.portgrouped.rules</filename><enabled>1</enabled></file>
+    <file uuid="f8afc613-a435-4534-82ed-a56063aab281"><filename>botcc.rules</filename><enabled>1</enabled></file>
+    <file uuid="55cc131a-fd04-4856-ab03-63dffa76ac35"><filename>botcc.portgrouped.rules</filename><enabled>1</enabled></file>
     <file uuid="d1fc6380-79bd-4d6f-a6fe-7bfbe53eab0f"><filename>emerging-chat.rules</filename><enabled>1</enabled></file>
-    <file uuid="eeaa5179-0a4e-4246-b5ec-b37526a4359a"><filename>emerging-ciarmy.rules</filename><enabled>1</enabled></file>
+    <file uuid="181366e4-d1c1-43fc-9cfe-cf6474462189"><filename>ciarmy.rules</filename><enabled>1</enabled></file>
     <file uuid="a3384204-a9ee-4e86-841e-6bec5bf61fef"><filename>emerging-coinminer.rules</filename><enabled>1</enabled></file>
-    <file uuid="74e62b21-de87-4c64-aac8-afc21ecf4e19"><filename>emerging-compromised.rules</filename><enabled>1</enabled></file>
+    <file uuid="575c0bff-a3ed-48b7-8e07-75c17fca7bdf"><filename>compromised.rules</filename><enabled>1</enabled></file>
     <file uuid="ecd858db-85a6-4272-88f2-7d1ef11841e4"><filename>emerging-current_events.rules</filename><enabled>1</enabled></file>
     <file uuid="3e40d16f-6952-4bc6-b056-f9e628f99de2"><filename>emerging-dns.rules</filename><enabled>1</enabled></file>
     <file uuid="65f26275-41a8-43dc-aea7-541fdd09871f"><filename>emerging-dos.rules</filename><enabled>1</enabled></file>
-    <file uuid="4dcf9f8d-1f07-47b3-814f-ce146c17cd34"><filename>emerging-drop.rules</filename><enabled>1</enabled></file>
-    <file uuid="ec5904c9-51b6-420b-9d84-492f0ae445a5"><filename>emerging-dshield.rules</filename><enabled>1</enabled></file>
+    <file uuid="8c5d25e6-eabf-405a-867a-4ddc0c2a8468"><filename>drop.rules</filename><enabled>1</enabled></file>
+    <file uuid="41e2d73c-bea2-4a6d-bb6f-ee6d2f5333a7"><filename>dshield.rules</filename><enabled>1</enabled></file>
     <file uuid="6b384f7d-c18e-442a-9c6b-a262a221b251"><filename>emerging-exploit.rules</filename><enabled>1</enabled></file>
     <file uuid="20f82116-ab61-4239-8124-397a72cce20f"><filename>emerging-exploit_kit.rules</filename><enabled>1</enabled></file>
     <file uuid="f2fd7c0f-75bd-4c3b-84be-db9f29a9fe44"><filename>emerging-ftp.rules</filename><enabled>1</enabled></file>
@@ -49,7 +49,7 @@
     <file uuid="145e6450-7afd-44eb-8a72-f972eec32bb6"><filename>emerging-sql.rules</filename><enabled>1</enabled></file>
     <file uuid="60ca2384-6f0c-4604-abee-4549733ca533"><filename>emerging-telnet.rules</filename><enabled>1</enabled></file>
     <file uuid="0ca5a014-48c8-4f6e-9bd3-0b19098c36a5"><filename>emerging-tftp.rules</filename><enabled>1</enabled></file>
-    <file uuid="19967c2c-bbfb-4d87-9c7c-7450162108e8"><filename>emerging-tor.rules</filename><enabled>1</enabled></file>
+    <file uuid="db383002-2fbb-439a-af41-be85f37ebb18"><filename>tor.rules</filename><enabled>1</enabled></file>
     <file uuid="a3b82735-692d-49ec-9b8e-b50defc9fe47"><filename>emerging-user_agents.rules</filename><enabled>1</enabled></file>
     <file uuid="5c121ab3-0516-449a-8862-a65ec7b171f4"><filename>emerging-voip.rules</filename><enabled>1</enabled></file>
     <file uuid="a3b811be-17df-422a-8129-34eec7946b7e"><filename>emerging-web_client.rules</filename><enabled>1</enabled></file>

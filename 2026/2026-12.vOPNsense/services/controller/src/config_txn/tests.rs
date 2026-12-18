@@ -413,6 +413,7 @@ async fn invalid_drafts_cannot_be_planned_and_secrets_are_checked() {
 struct TestPipeline {
     impact: ImpactKind,
     fail: bool,
+    undoable: bool,
     seen: Mutex<Option<ApplyInput>>,
 }
 
@@ -430,11 +431,11 @@ impl ApplyPipeline for TestPipeline {
 
     async fn steps(&self, input: &ApplyInput) -> Result<Vec<Box<dyn OpStep>>, ApiError> {
         *self.seen.lock() = Some(input.clone());
-        let ok: Box<dyn OpStep> = Box::new(
-            FnStep::new("prepare", Arc::new(|_| Box::pin(async { Ok(()) })))
-                .with_undo(Arc::new(|_| Box::pin(async { Ok(()) }))),
-        );
-        let mut steps = vec![ok];
+        let mut prepare = FnStep::new("prepare", Arc::new(|_| Box::pin(async { Ok(()) })));
+        if self.undoable {
+            prepare = prepare.with_undo(Arc::new(|_| Box::pin(async { Ok(()) })));
+        }
+        let mut steps: Vec<Box<dyn OpStep>> = vec![Box::new(prepare)];
         if self.fail {
             steps.push(Box::new(FnStep::new(
                 "apply",
@@ -451,6 +452,7 @@ async fn disruptive_plans_need_typed_confirmation_and_failures_keep_previous() {
     let p = Arc::new(TestPipeline {
         impact: ImpactKind::ForwardingInterruption,
         fail: false,
+        undoable: true,
         seen: Mutex::new(None),
     });
     f.txn.set_pipeline(p.clone());
@@ -496,6 +498,7 @@ async fn disruptive_plans_need_typed_confirmation_and_failures_keep_previous() {
     f.txn.set_pipeline(Arc::new(TestPipeline {
         impact: ImpactKind::Reload,
         fail: true,
+        undoable: true,
         seen: Mutex::new(None),
     }));
     let d2 = f
@@ -516,6 +519,83 @@ async fn disruptive_plans_need_typed_confirmation_and_failures_keep_previous() {
         f.txn.draft(d2.id).expect("get").status,
         RevisionStatus::RolledBack
     );
+}
+
+#[tokio::test]
+async fn failed_activation_after_apply_keeps_one_editable_unapproved_retry() {
+    for (undoable, operation, status) in [
+        (true, OperationState::RolledBack, RevisionStatus::RolledBack),
+        (false, OperationState::Failed, RevisionStatus::Failed),
+    ] {
+        let f = fx();
+        f.txn.set_pipeline(Arc::new(TestPipeline {
+            impact: ImpactKind::Reload,
+            fail: true,
+            undoable,
+            seen: Mutex::new(None),
+        }));
+        let first = create_valid(&f);
+        let plan = plan_and_approve(&f, first.id).await.expect("approve");
+        let op = start_apply(&f, first.id, &plan).await.expect("apply");
+        assert_eq!(f.ops.wait(op).await.expect("op").state, operation);
+        assert!(
+            f.txn
+                .draft(first.id)
+                .expect("original")
+                .replaced_by
+                .is_none()
+        );
+
+        f.txn
+            .activation_failed(&operator(), first.id)
+            .expect("retry");
+        let old = f.txn.draft(first.id).expect("original");
+        assert_eq!(old.status, status);
+        assert_eq!(stored_status(&f, first.id), rec::RevisionStatus::Failed);
+        let retry = f.txn.draft(old.replaced_by.expect("link")).expect("retry");
+        assert_eq!(retry.status, RevisionStatus::Draft);
+        assert_eq!(retry.base, None);
+        assert_eq!(retry.config, first.config);
+        for id in [first.id, retry.id] {
+            let err = start_apply(&f, id, &plan).await.expect_err("no approval");
+            assert_eq!(err.code, ApiErrorCode::ApprovalRequired);
+        }
+        assert!(f.txn.validate(retry.id).expect("editable").valid);
+        f.txn.discard(retry.id).expect("discard");
+        f.txn
+            .activation_failed(&operator(), first.id)
+            .expect("again");
+        assert_eq!(f.txn.revisions().expect("list").revisions.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn activation_retry_leaves_a_newer_approval_and_a_successful_apply_alone() {
+    let f = fx();
+    let first = create_valid(&f);
+    plan_and_approve(&f, first.id).await.expect("first");
+    let other = create_valid(&f);
+    let plan = plan_and_approve(&f, other.id).await.expect("other");
+    f.txn
+        .activation_failed(&operator(), first.id)
+        .expect("fail");
+    assert!(f.txn.draft(first.id).expect("first").replaced_by.is_none());
+    let op = start_apply(&f, other.id, &plan)
+        .await
+        .expect("other approval");
+    assert_eq!(
+        f.ops.wait(op).await.expect("op").state,
+        OperationState::Succeeded
+    );
+    // A later activation step can fail after the configuration was applied.
+    f.txn
+        .activation_failed(&operator(), other.id)
+        .expect("late failure");
+    f.txn
+        .activation_failed(&operator(), first.id)
+        .expect("stale base");
+    assert_eq!(f.txn.view().expect("view").revision, Some(other.id));
+    assert_eq!(f.txn.revisions().expect("list").revisions.len(), 2);
 }
 
 #[tokio::test]

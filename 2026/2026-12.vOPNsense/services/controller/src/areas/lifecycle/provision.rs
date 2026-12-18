@@ -33,6 +33,8 @@
 //! All side effects go through [`ProvisionIo`] (production adapter in
 //! `sys/`).
 
+pub(super) mod ids;
+
 use super::ports::{BootstrapRequest, Reporter};
 use super::support;
 use crate::guest::{GuestLink, OpnApiLink};
@@ -130,6 +132,9 @@ pub enum ProvisionError {
     /// The package cache could not be prepared.
     #[error("the offline package cache failed: {0}")]
     Preflight(String),
+    /// Offline network IDS rule preparation or delivery failed.
+    #[error("offline IDS rules: {0}")]
+    Ids(String),
     /// A provisioning server on the management link failed.
     #[error("the management link server failed: {0}")]
     Server(String),
@@ -849,15 +854,14 @@ impl LinkServers {
     }
 }
 
-/// Starts the package repository server when an offline cache exists;
-/// returns it with the mirror URL baked into `config.xml`.
+/// Starts the guest-only package server when an offline cache exists.
 async fn start_repo(
     root: &Path,
     caps: &ReleaseCapabilities,
     host: Ipv4Addr,
     guest: Ipv4Addr,
     repo_port: u16,
-) -> Result<Option<(RepoServer, String)>, ProvisionError> {
+) -> Result<Option<RepoServer>, ProvisionError> {
     if !cache_ready(root, caps) {
         return Ok(None);
     }
@@ -869,8 +873,7 @@ async fn start_repo(
     let r = vop_opnsense::repo_server::start(cfg)
         .await
         .map_err(|e| ProvisionError::Server(e.to_string()))?;
-    let mirror = format!("http://{}{}", r.local_addr, pkgcache::SERVE_PREFIX);
-    Ok(Some((r, mirror)))
+    Ok(Some(r))
 }
 
 async fn stop_repo(repo: Option<RepoServer>, report: &Reporter) {
@@ -892,11 +895,8 @@ async fn start_servers(
     guest: Ipv4Addr,
     repo_port: u16,
     timeout: std::time::Duration,
-) -> Result<(LinkServers, Option<String>), ProvisionError> {
-    let (repo, mirror) = match start_repo(root, caps, host, guest, repo_port).await? {
-        Some((r, m)) => (Some(r), Some(m)),
-        None => (None, None),
-    };
+) -> Result<LinkServers, ProvisionError> {
+    let repo = start_repo(root, caps, host, guest, repo_port).await?;
     let bundle = vop_opnsense::bundle_server::start(BundleServerConfig {
         bind: SocketAddr::new(host.into(), 0),
         file: bundle,
@@ -906,7 +906,7 @@ async fn start_servers(
     })
     .await;
     match bundle {
-        Ok(bundle) => Ok((LinkServers { repo, bundle }, mirror)),
+        Ok(bundle) => Ok(LinkServers { repo, bundle }),
         Err(e) => {
             if let Some(r) = repo {
                 r.stop().await;
@@ -1038,6 +1038,7 @@ fn guest_untouched(e: &BootstrapError) -> bool {
         | BootstrapError::ScriptDigest
         | BootstrapError::Config(_) => true,
         BootstrapError::ScriptFailed { .. }
+        | BootstrapError::SecurityContent { .. }
         | BootstrapError::MissingFingerprint
         | BootstrapError::WebguiFingerprintMismatch { .. } => false,
     }
@@ -1155,7 +1156,7 @@ pub async fn bootstrap(
         .map_err(ProvisionError::Store)?;
     report("guest credentials generated and stored".into());
 
-    let (servers, mirror) = start_servers(
+    let servers = start_servers(
         root,
         caps,
         bundle,
@@ -1165,29 +1166,29 @@ pub async fn bootstrap(
         req.stage_timeout.saturating_mul(BUNDLE_STAGES),
     )
     .await?;
+    let mirror = servers.repo.as_ref().map(|r| r.base_url.clone());
     if mirror.is_none() {
         report("no offline package cache: the plugins come from the official mirror".into());
     }
-    let script =
-        initial_document(cfg, caps, &material, pppoe.as_ref(), mirror.clone()).and_then(|doc| {
-            let url = reqwest::Url::parse(&servers.bundle.url)
-                .map_err(|e| ProvisionError::Render(e.to_string()))?;
-            vop_opnsense::first_boot::render(&FirstBootInput {
-                config_xml: doc,
-                root_password_hash: material.root_password_hash.clone(),
-                bundle_url: url,
-                bundle_pin: servers.bundle.curl_pin.clone(),
-                bundle_sha256: servers.bundle.file_sha256.clone(),
-                bundle_timeout_secs: u32::try_from(req.stage_timeout.as_secs())
-                    .unwrap_or(u32::MAX)
-                    .clamp(10, 86_400),
-                guestd_tls: material.guestd_tls(),
-                guestd_listen: SocketAddr::new(guest_ip.into(), cfg.mgmt.guestd_port),
-                webgui_cert_pem: material.webgui.cert_pem(),
-                reboot: true,
-            })
-            .map_err(|e| ProvisionError::Render(e.to_string()))
-        });
+    let script = initial_document(cfg, caps, &material, pppoe.as_ref(), mirror).and_then(|doc| {
+        let url = reqwest::Url::parse(&servers.bundle.url)
+            .map_err(|e| ProvisionError::Render(e.to_string()))?;
+        vop_opnsense::first_boot::render(&FirstBootInput {
+            config_xml: doc,
+            root_password_hash: material.root_password_hash.clone(),
+            bundle_url: url,
+            bundle_pin: servers.bundle.curl_pin.clone(),
+            bundle_sha256: servers.bundle.file_sha256.clone(),
+            bundle_timeout_secs: u32::try_from(req.stage_timeout.as_secs())
+                .unwrap_or(u32::MAX)
+                .clamp(10, 86_400),
+            guestd_tls: material.guestd_tls(),
+            guestd_listen: SocketAddr::new(guest_ip.into(), cfg.mgmt.guestd_port),
+            webgui_cert_pem: material.webgui.cert_pem(),
+            reboot: true,
+        })
+        .map_err(|e| ProvisionError::Render(e.to_string()))
+    });
     let script = match script {
         Ok(s) => s,
         Err(e) => {
@@ -1254,7 +1255,7 @@ pub async fn bootstrap(
         &mut facts,
         guest,
         opn,
-        mirror.as_deref(),
+        repo.as_ref(),
         report,
     )
     .await;
@@ -1290,10 +1291,7 @@ async fn resume(
     let root = req.runtime_root.as_path();
     let (host, guest_ip) = io.mgmt_addrs(&req.config);
     // The guest's firmware mirror may still point at the host repository.
-    let (repo, mirror) = match start_repo(root, caps, host, guest_ip, io.repo_port()).await? {
-        Some((r, m)) => (Some(r), Some(m)),
-        None => (None, None),
-    };
+    let repo = start_repo(root, caps, host, guest_ip, io.repo_port()).await?;
     let result = after_reboot(
         io,
         req,
@@ -1301,7 +1299,7 @@ async fn resume(
         &mut facts,
         guest,
         opn,
-        mirror.as_deref(),
+        repo.as_ref(),
         report,
     )
     .await;
@@ -1320,7 +1318,7 @@ async fn after_reboot(
     facts: &mut GuestFacts,
     guest: &GuestLink,
     opn: &OpnApiLink,
-    mirror: Option<&str>,
+    repo: Option<&RepoServer>,
     report: &Reporter,
 ) -> Result<(), ProvisionError> {
     let root = req.runtime_root.as_path();
@@ -1364,8 +1362,8 @@ async fn after_reboot(
     // The initial config.xml already names the host repository; a guest
     // resumed after an earlier attempt may have the official mirror again
     // (restored by that attempt), so it is set explicitly.
-    let result = match mirror {
-        Some(m) => match fw.set_mirror(m).await {
+    let result = match repo {
+        Some(r) => match fw.set_mirror(&r.base_url).await {
             Ok(()) => install_plugins(fw.as_ref(), guest, req, facts, report).await,
             Err(e) => Err(ProvisionError::Plugins(format!(
                 "pointing the firmware mirror at the host package repository: {e}"
@@ -1375,14 +1373,18 @@ async fn after_reboot(
     };
     // The host repository stops after provisioning: the official mirror is
     // restored whether or not the plugins succeeded.
-    if mirror.is_some() {
+    if repo.is_some() {
         match fw.reset_mirror().await {
             Ok(()) => report("official firmware mirror restored".into()),
             Err(e) if result.is_ok() => return Err(ProvisionError::Plugins(e)),
             Err(e) => tracing::warn!(error = %e, "the official firmware mirror was not restored"),
         }
     }
-    result
+    result?;
+    if let Some(digest) = req.image.ids_sha256 {
+        ids::install(io, req, repo, digest, report).await?;
+    }
+    Ok(())
 }
 
 /// Polls in a row without an API answer before the web GUI is restarted

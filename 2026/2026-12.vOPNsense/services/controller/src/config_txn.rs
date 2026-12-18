@@ -636,6 +636,12 @@ impl ConfigTxn {
 
     /// `POST /config/drafts`.
     pub fn create_draft(&self, actor: &Actor, req: CreateDraft) -> Result<DraftView, ApiError> {
+        let _edit = self.editing.lock();
+        self.create_draft_locked(actor, req)
+    }
+
+    // Keep the check for newer proposals and the retry insert under one edit lock.
+    fn create_draft_locked(&self, actor: &Actor, req: CreateDraft) -> Result<DraftView, ApiError> {
         let applied = self.applied()?;
         let applied_id = applied.as_ref().map(|(id, ..)| *id);
         if let Some(b) = req.base
@@ -984,37 +990,46 @@ impl ConfigTxn {
         Ok(())
     }
 
-    /// Activation approves before provisioning the VM. If provisioning
-    /// fails before apply consumes that approval, retire it and keep the
-    /// operator's settings editable even after the GUI is closed. Never
-    /// replace an independent proposal created during provisioning.
+    /// Preserve the operator's settings in a fresh, unapproved draft when
+    /// provisioning or the nested apply fails. Keep the apply outcome on
+    /// the original revision and leave any newer proposal alone.
     pub(crate) fn activation_failed(&self, actor: &Actor, id: RevisionId) -> Result<(), ApiError> {
         let _edit = self.editing.lock();
         let l = self.load(id)?;
-        if l.meta.status != RevisionStatus::Approved || self.tokens.lock().remove(&id).is_none() {
+        let mut meta = l.meta;
+        if meta.replaced_by.is_some() {
             return Ok(());
         }
-        self.set_storage_status(
-            id,
-            rec::RevisionStatus::Approved,
-            rec::RevisionStatus::Failed,
-        )?;
-        let mut meta = l.meta;
-        meta.status = RevisionStatus::Failed;
-        meta.summary = "activation stopped before applying settings".into();
-        self.store_meta(id, &meta)?;
+        match meta.status {
+            RevisionStatus::Approved if self.tokens.lock().remove(&id).is_some() => {
+                self.set_storage_status(
+                    id,
+                    rec::RevisionStatus::Approved,
+                    rec::RevisionStatus::Failed,
+                )?;
+                meta.status = RevisionStatus::Failed;
+                meta.summary = "activation stopped before applying settings".into();
+                self.store_meta(id, &meta)?;
+                self.event(id, ConfigChange::Failed);
+            }
+            // The apply already consumed the approval and recorded its outcome.
+            RevisionStatus::Failed | RevisionStatus::RolledBack => {}
+            _ => return Ok(()),
+        }
         let secrets = self.secrets.lock().remove(&id).unwrap_or_default();
-        self.event(id, ConfigChange::Failed);
         if meta.base_applied != self.applied_id()?
-            || self
-                .revisions()?
-                .revisions
-                .iter()
-                .any(|r| r.id > id && is_live(r.status))
+            || self.revisions()?.revisions.iter().any(|r| {
+                r.id > id
+                    && (is_live(r.status)
+                        || matches!(
+                            r.status,
+                            RevisionStatus::Approved | RevisionStatus::Applying
+                        ))
+            })
         {
             return Ok(());
         }
-        let replacement = self.create_draft(
+        let replacement = self.create_draft_locked(
             actor,
             CreateDraft {
                 base: meta.base_applied,

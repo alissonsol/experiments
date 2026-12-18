@@ -29,6 +29,7 @@ enum Behaviour {
     RefuseLogin,
     SkipBundle,
     WrongWebgui,
+    Ids,
 }
 
 fn heredoc_after(script: &str, marker: &str) -> Option<String> {
@@ -149,10 +150,33 @@ async fn console(io: DuplexStream, behaviour: Behaviour, password: String) {
                     out.push_str(&format!(
                         "VOP-FB-STEP config\r\nVOP-FB-STEP bundle\r\nVOP-FB-WEBGUI-SHA256 {sha}\r\nVOP-FB-RESULT ok\r\n"
                     ));
+                } else if line == "exit" {
+                    out.push_str("\r\nlogin: ");
                 } else if let Some(c) = end.captures(&line) {
                     let cmd = c.get(1).map_or("", |m| m.as_str());
                     let n = c.get(2).map_or("0", |m| m.as_str());
                     let (rc, o) = match cmd {
+                        c if behaviour == Behaviour::Ids => {
+                            if let Some(i) = c.find("http://127.0.0.1:") {
+                                let url = c[i..].trim_end_matches(')');
+                                assert!(url.ends_with("/pkgcache/security.tar"));
+                                let response = reqwest::Client::builder()
+                                    .no_proxy()
+                                    .build()
+                                    .unwrap()
+                                    .get(url)
+                                    .send()
+                                    .await
+                                    .unwrap()
+                                    .error_for_status()
+                                    .unwrap();
+                                script = response.bytes().await.unwrap().to_vec();
+                            }
+                            let bad = c.contains("sha256 -q security.tar")
+                                && (script.is_empty()
+                                    || !c.contains(&hex::encode(Sha256::digest(&script))));
+                            (i32::from(bad), String::new())
+                        }
                         "opnsense-version -v" => (0, "26.7_1".to_owned()),
                         "uname -r" => (0, "15.0-RELEASE-p2".to_owned()),
                         c if c.starts_with("umask 077") => {
@@ -381,6 +405,7 @@ struct FakeIo {
     api_addrs: Mutex<Vec<SocketAddr>>,
     yaml: String,
     fail_store: bool,
+    ids_console: bool,
 }
 
 impl FakeIo {
@@ -407,6 +432,7 @@ impl FakeIo {
             api_addrs: Mutex::new(Vec::new()),
             yaml: String::new(),
             fail_store: false,
+            ids_console: false,
         }
     }
 
@@ -443,6 +469,12 @@ impl ProvisionIo for FakeIo {
     }
 
     async fn open_console(&self) -> Result<Box<dyn ConsoleIo>, String> {
+        if self.ids_console && self.console.lock().is_empty() {
+            let password = self
+                .secret_value(secret_ids::ROOT_PASSWORD)
+                .expect("stored password");
+            self.attach_with(Behaviour::Ids, &password);
+        }
         self.console
             .lock()
             .pop_front()
@@ -537,6 +569,7 @@ fn request(root: &Path, cfg: DesiredConfig) -> BootstrapRequest {
             version: VERSION.into(),
             path: root.join("images/26.7/OPNsense-26.7-nano-amd64.img"),
             sha256: "00".repeat(32),
+            ids_sha256: None,
         },
         stage_timeout: Duration::from_secs(10),
         poll: Duration::from_millis(10),
@@ -1397,4 +1430,129 @@ fn only_releases_of_a_qualified_series_are_provisioned() {
     assert!(is_qualified(&v("26.7.3")));
     assert!(!is_qualified(&v("27.1")));
     assert!(!is_qualified(&v("25.7")));
+}
+
+/// A tiny synthetic feed with a selected file and an unrelated category.
+/// Exercise the real archive parser, without external network requests.
+fn ids_feed(fetch: &FakeFetch, case: &str) {
+    let out = std::process::Command::new("/usr/bin/python3")
+        .args(["-I", "-B", "-c", r##"
+import hashlib, io, sys, tarfile
+case = sys.argv[1]
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    def put(name, data, link=False):
+        info = tarfile.TarInfo(name)
+        if link:
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/etc/hosts"
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    name = "rules/emerging-scan.rules"
+    put(name, b"# disabled" if case == "empty" else b"alert tcp any any -> any any (sid:12345; rev:1;)")
+    put("rules/not-selected.rules", b"alert tcp any any -> any any (sid:7; rev:1;)")
+    if case == "traversal": put("../escaped", b"test")
+    if case == "link": put("rules/emerging-dns.rules", b"", True)
+    if case == "duplicate": put(name, b"test")
+blob = buf.getvalue()
+sys.stdout.buffer.write(hashlib.md5(blob, usedforsecurity=False).hexdigest().encode() + blob)
+"##, case])
+        .output().expect("test archive");
+    assert!(out.status.success());
+    let (sum, bytes) = out.stdout.split_at(32);
+    fetch.add(&format!("{}.md5", ids::ET_OPEN), sum);
+    fetch.add(ids::ET_OPEN, bytes);
+}
+
+#[tokio::test]
+async fn ids_preflight_filters_the_archive_and_fails_before_publishing_invalid_content() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path();
+    let fetch = FakeFetch::default();
+    let (report, _) = recorder();
+    let mut cfg = crate::testkit::valid_config();
+    cfg.ids.sources.clear();
+    assert!(
+        ids::prepare(&fetch, root, &cfg, &report)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(fetch.gets.lock().is_empty());
+    cfg.ids.sources.push(vop_domain::config::RuleSource::EtOpen);
+    ids_feed(&fetch, "normal");
+    let digest = ids::prepare(&fetch, root, &cfg, &report)
+        .await
+        .unwrap()
+        .unwrap();
+    let tar = root.join(PKGCACHE_DIR).join("security.tar");
+    let good = std::fs::read(&tar).unwrap();
+    assert_eq!(Sha256::digest(&good)[..], digest);
+    assert!(good.starts_with(b"rules/emerging-scan.rules\0"));
+    assert!(!String::from_utf8_lossy(&good).contains("not-selected"));
+    for case in ["empty", "traversal", "link", "duplicate", "checksum"] {
+        ids_feed(&fetch, case);
+        if case == "checksum" {
+            fetch.add(&format!("{}.md5", ids::ET_OPEN), &[b'0'; 32]);
+        }
+        assert!(
+            matches!(
+                ids::prepare(&fetch, root, &cfg, &report).await,
+                Err(ProvisionError::Ids(_))
+            ),
+            "{case}"
+        );
+        assert_eq!(std::fs::read(&tar).unwrap(), good);
+    }
+}
+
+#[tokio::test]
+async fn first_boot_and_resume_deliver_ids_and_reject_changed_repository_bytes() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path();
+    let guest = FakeGuest::start().await.expect("guest");
+    let fetch = FakeFetch::default();
+    let (mirror_url, yaml) = mirror(&fetch);
+    let mut io = FakeIo::new(root, &guest);
+    io.yaml = yaml;
+    io.ids_console = true;
+    let (report, log) = recorder();
+    let mut req = request(root, crate::testkit::valid_config());
+    ids_feed(&fetch, "normal");
+    req.image.ids_sha256 = ids::prepare(&fetch, root, &req.config, &report)
+        .await
+        .unwrap();
+    assert!(req.image.ids_sha256.is_some());
+    preflight_packages(
+        &io,
+        &fetch,
+        &mirror_url,
+        root,
+        &req.config,
+        VERSION,
+        &report,
+    )
+    .await
+    .expect("preflight");
+    io.attach(Behaviour::Normal);
+    for _ in 0..2 {
+        bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report)
+            .await
+            .expect("guest receives verified rules");
+    }
+    assert_eq!(
+        log.lock()
+            .iter()
+            .filter(|msg| msg.contains("verified and staged ET Open"))
+            .count(),
+        2
+    );
+    let before = io.secret_value(secret_ids::ROOT_PASSWORD);
+    std::fs::write(root.join(PKGCACHE_DIR).join("security.tar"), b"changed").unwrap();
+    let result = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await;
+    assert!(
+        matches!(&result, Err(ProvisionError::Ids(e)) if e.contains("SHA-256")),
+        "{result:?}"
+    );
+    assert_eq!(io.secret_value(secret_ids::ROOT_PASSWORD), before);
 }

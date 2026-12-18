@@ -397,6 +397,21 @@ installing plugins. It allows up to one minute for a missing `configctl`
 to return. Check the failed step in **Operations & events** before
 changing any Ubuntu network settings.
 
+When **ET Open** is selected, the controller downloads its Suricata rules
+and published checksum over HTTPS while Ubuntu still has its uplink.
+An invalid download stops activation before the bridge changes. On both
+first boot and retry, the guest fetches the selected files over the
+management link and verifies their SHA-256 digest against the value sent
+over the serial console. This lets the first IDS reload use real rules
+while the guest WAN is down. Other rule sources retain their own update
+and credential requirements.
+
+If an older release rolled back with `network IDS rule set is still empty`,
+update the installation and review the draft from the local console.
+After a failed configuration apply, the controller keeps the failure in
+the revision history and prepares an editable draft for a fresh approval.
+Validate the draft and review the activation plan again before retrying.
+
 When the bootstrap fails, or `vop-guestd` does not answer after it, and
 the last prerequisites check found a host firewall warning on the input
 path (`firewall.ufw`, `firewall.firewalld`, `firewall.nftables`), the

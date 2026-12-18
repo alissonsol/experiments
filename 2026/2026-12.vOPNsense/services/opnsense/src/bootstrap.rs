@@ -190,6 +190,14 @@ pub enum BootstrapError {
         /// Exit status.
         status: i32,
     },
+    /// A checked offline IDS provisioning command failed.
+    #[error("offline IDS rules: {step} failed (status {status})")]
+    SecurityContent {
+        /// Fixed description of the failed operation.
+        step: &'static str,
+        /// Exit status.
+        status: i32,
+    },
     /// The assembled script differs.
     #[error("assembled first-boot script digest mismatch")]
     ScriptDigest,
@@ -847,6 +855,101 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
         Ok(first_boot::parse_markers(&full))
     }
 
+    /// Stages network IDS rules for guestd on a new or resumed guest.
+    /// The host builds a tar containing only selected regular files in
+    /// rules/ and supplies its digest through the authenticated console.
+    /// Guestd applies the enabled files through OPNsense during activation.
+    pub async fn install_security_content(
+        &mut self,
+        repo: std::net::SocketAddrV4,
+        sha256: [u8; 32],
+    ) -> Result<(), BootstrapError> {
+        let url = format!(
+            "http://{repo}{}/security.tar",
+            crate::pkgcache::SERVE_PREFIX
+        );
+        let digest = hex::encode(sha256);
+        let commands: &[(&str, &str)] = &[
+            (
+                "create private workspace",
+                "umask 077 && work=$(mktemp -d /var/db/vop-ids.XXXXXXXXXX) && \
+                 trap 'cd / && rm -rf \"$work\"' EXIT && cd \"$work\"",
+            ),
+            // Limit the unauthenticated response to 256 MiB (512-byte
+            // blocks), allowing for tar overhead on the 128 MiB ruleset.
+            // Only the fetch subprocess inherits the file size limit.
+            (
+                "fetch security.tar",
+                &format!("(ulimit -f 524288 && fetch -qAd -T 120 -o security.tar {url})"),
+            ),
+            (
+                "verify security.tar SHA-256",
+                &format!("[ \"$(sha256 -q security.tar)\" = {digest} ]"),
+            ),
+            ("extract security.tar", "tar -xf security.tar"),
+            (
+                "check for active Suricata rules",
+                "set -- rules/*.rules; LC_ALL=C grep -Eq \
+                 '^[[:space:]]*(alert|drop|pass|reject(src|dst|both)?|config)[[:space:]]' \"$@\"",
+            ),
+            // FreeBSD stat reports the full octal mode, including the
+            // directory bit. First boot creates the parent root:vopicap
+            // 1775. Only that sticky parent may be group-writable.
+            (
+                "check /var/db/vopnsense",
+                "base=/var/db/vopnsense && dst=$base/ids-rules && \
+                 case $(stat -f '%u:%Op' \"$base\") in 0:41775|0:407[0145][0145]) :;; *) false;; esac",
+            ),
+            (
+                "check root-owned offline IDS directory",
+                "[ ! -L \"$dst\" ] && { [ -d \"$dst\" ] || mkdir -m 0755 \"$dst\"; } && \
+                 case $(stat -f '%u:%Op' \"$dst\") in 0:407[0145][0145]) :;; *) false;; esac",
+            ),
+            (
+                "check offline rule destinations",
+                "if [ -f rules/version.txt ]; then set -- \"$@\" rules/version.txt; fi; \
+                 (for src in \"$@\"; do file=$dst/${src##*/}; \
+                 [ ! -L \"$file\" ] && { [ ! -e \"$file\" ] || [ -f \"$file\" ]; } || exit 1; done)",
+            ),
+            // Safe replacement per file. Keep local additions and newer
+            // files, and preserve upstream timestamps for guestd's own
+            // comparison against files downloaded online by OPNsense.
+            (
+                "install offline IDS rules",
+                "(for src in \"$@\"; do file=$dst/${src##*/}; \
+                 if [ ! -e \"$file\" ] || [ \"$src\" -nt \"$file\" ]; then \
+                 install -pS -m 0644 -o root -g wheel \"$src\" \"$file\" || exit 1; fi; done)",
+            ),
+            (
+                "remove private workspace",
+                "cd / && rm -rf \"$work\" && trap - EXIT",
+            ),
+        ];
+        if commands
+            .iter()
+            .any(|(_, c)| c.len() > MAX_DIAGNOSTIC_COMMAND || c.contains(['\n', '\r']))
+        {
+            return Err(BootstrapError::Config("invalid IDS console command".into()));
+        }
+        self.login().await?;
+        let install = async {
+            for &(step, cmd) in commands {
+                let (status, _) = self
+                    .command(Stage::Execute, None, cmd, self.deadline())
+                    .await?;
+                if status != 0 {
+                    return Err(BootstrapError::SecurityContent { step, status });
+                }
+            }
+            Ok(())
+        }
+        .await;
+        // Logout runs the cleanup trap even on a failed check. Keep the
+        // first failure if the console also goes away during logout.
+        let logout = self.logout().await;
+        install.and(logout)
+    }
+
     /// Diagnostics session (design 10.3 "guest service list", live VM
     /// validation): logs in with the configured credentials, runs each
     /// read-only `commands` entry in the automaton's shell and returns its
@@ -989,6 +1092,8 @@ mod tests {
         start_at_menu: bool,
         /// The menu shown after `exit` ends by itself with `login:`.
         menu_ends: bool,
+        /// Reply to console commands outside of the first-boot sequence.
+        other_command: fn(&str) -> (i32, String),
     }
 
     impl Default for Fake {
@@ -1008,6 +1113,7 @@ mod tests {
                 tamper_script: false,
                 start_at_menu: false,
                 menu_ends: false,
+                other_command: |_| (127, "sh: not found".to_owned()),
             }
         }
     }
@@ -1147,7 +1253,7 @@ mod tests {
                                 (0, hex::encode(Sha256::digest(&script)))
                             }
                             c if c.starts_with("rm -f") => (0, String::new()),
-                            _ => (127, "sh: not found".to_owned()),
+                            _ => (f.other_command)(cmd),
                         };
                         // A stale marker first, to exercise the sequence check.
                         out.push_str(&format!(
@@ -1192,6 +1298,90 @@ mod tests {
         let t = auto.into_transcript();
         let uploaded = fake.await.unwrap();
         (r, t, uploaded)
+    }
+
+    #[tokio::test]
+    async fn security_content_verifies_before_installing_and_logs_out() {
+        let (result, sent) = security_session(|_| (0, String::new())).await;
+        result.unwrap();
+        let index = |text: &str| {
+            sent.find(text)
+                .unwrap_or_else(|| panic!("{text:?} missing: {sent}"))
+        };
+        let workspace = index("mktemp -d /var/db/vop-ids.");
+        let fetch = index("http://255.255.255.255:65535/pkgcache/security.tar");
+        let verify = index(&format!("sha256 -q security.tar)\" = {}", "ab".repeat(32)));
+        let extract = index("tar -xf security.tar");
+        let rules = index("grep -Eq");
+        let offline = index("dst=$base/ids-rules");
+        let install = index("install -pS -m 0644 -o root -g wheel");
+        assert!(workspace < fetch && fetch < verify && verify < extract);
+        assert!(extract < rules && rules < offline && offline < install);
+        assert!(index("[ ! -L \"$dst\" ]") < install);
+        assert!(index("[ ! -L \"$file\" ]") < install);
+        assert!(index("[ \"$src\" -nt \"$file\" ]") < install);
+        assert!(index("rules/version.txt") < install);
+        assert!(install < index("trap - EXIT"));
+    }
+
+    #[tokio::test]
+    async fn security_content_rejects_bad_digest_and_logs_out_without_extracting() {
+        let (result, sent) = security_session(|c| {
+            (
+                i32::from(c.contains("sha256 -q security.tar")),
+                String::new(),
+            )
+        })
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(BootstrapError::SecurityContent {
+                    step: "verify security.tar SHA-256",
+                    status: 1
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(sent.contains("trap 'cd / && rm -rf \"$work\"' EXIT"));
+        assert!(!sent.contains("tar -xf"));
+        assert!(!sent.contains("install -pS"));
+    }
+
+    async fn security_session(
+        other_command: fn(&str) -> (i32, String),
+    ) -> (Result<(), BootstrapError>, String) {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let fake = tokio::spawn(console(
+            b,
+            Fake {
+                other_command,
+                menu_ends: true,
+                ..Fake::default()
+            },
+        ));
+        let mut c = cfg();
+        c.nudge_interval = Duration::from_millis(40);
+        let mut auto = Automaton::new(a, c).unwrap();
+        let result = auto
+            .install_security_content("255.255.255.255:65535".parse().unwrap(), [0xab; 32])
+            .await;
+        let sent: String = auto
+            .transcript()
+            .entries()
+            .filter(|e| e.direction == Direction::Sent)
+            .map(|e| {
+                assert!(e.text.len() < 384 && e.text.lines().count() == 1, "{e:?}");
+                e.text.as_str()
+            })
+            .collect();
+        assert!(sent.ends_with("exit\n"), "{sent}");
+        // The next session must start at the protected login prompt.
+        let out = auto.diagnose(&["uname -r".to_owned()]).await.unwrap();
+        assert_eq!(out[0].status, 0);
+        drop(auto);
+        fake.await.unwrap();
+        (result, sent)
     }
 
     #[tokio::test]

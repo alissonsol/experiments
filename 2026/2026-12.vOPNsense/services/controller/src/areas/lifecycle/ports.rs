@@ -127,6 +127,8 @@ pub struct PreparedImage {
     pub path: PathBuf,
     /// SHA-256 of the image (hex).
     pub sha256: String,
+    /// SHA-256 of the selected offline IDS files prepared before handoff.
+    pub ids_sha256: Option<[u8; 32]>,
 }
 
 /// Inputs of the unattended bootstrap (design 11.2 step 3).

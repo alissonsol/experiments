@@ -112,6 +112,7 @@ impl RuleOrigin {
         if stem.starts_with("emerging")
             || stem.starts_with("et-open")
             || stem.starts_with("et_open")
+            || crate::ids_policy::source_files(RuleSource::EtOpen).contains(&base.as_str())
         {
             return RuleOrigin::EtOpen;
         }
@@ -914,6 +915,9 @@ alert tcp any any -> any any (msg:"no sid"; content:"x";)
 
     #[test]
     fn origin_classification() {
+        for f in crate::ids_policy::source_files(RuleSource::EtOpen) {
+            assert_eq!(RuleOrigin::classify(f), RuleOrigin::EtOpen, "{f}");
+        }
         assert_eq!(
             RuleOrigin::classify("rules/emerging-malware.rules"),
             RuleOrigin::EtOpen

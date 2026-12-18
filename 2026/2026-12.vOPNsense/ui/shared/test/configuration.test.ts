@@ -531,10 +531,10 @@ describe('configuration session', () => {
     expect(text(m.el)).toContain('Draft saved');
   });
 
-  it('edits the linked replacement after failed provisioning without creating a second retry draft', async () => {
+  it.each(['failed', 'rolled_back'] as const)('edits the linked replacement after %s provisioning without creating a second retry draft', async status => {
     const { ctx: { config: cs }, transport: t } = makeCtx({
       'GET /operations/op-x': operationResult('rolled_back'),
-      'GET /config/drafts/10': { ...draftView(10), status: 'failed', replaced_by: 11 },
+      'GET /config/drafts/10': { ...draftView(10), status, replaced_by: 11 },
       'GET /config/drafts/11': draftView(11),
       'PATCH /config/drafts/11': draftView(12),
     });
